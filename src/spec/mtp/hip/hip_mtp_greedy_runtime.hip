@@ -1328,7 +1328,10 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
                 index<drafts.size()?&drafts[index]:nullptr,
                 transaction?HipMtpHostRowSelector{[&](auto row){
                     try{return transaction->select(row);}catch(const MtpSelectionError& e){out.selection_failure=e.what();return 0U;}
-                }}:HipMtpHostRowSelector{});
+                }}:HipMtpHostRowSelector{},
+                transaction && transaction->supports_known_argmax()?HipMtpKnownRowSelector{[&](std::uint32_t tok,std::uint32_t status) -> std::optional<std::uint32_t> {
+                    try{return transaction->select_known(tok,status);}catch(const MtpSelectionError& e){out.selection_failure=e.what();return 0U;}
+                }}:HipMtpKnownRowSelector{});
             if(out.selection_failure.has_value()) {
                 out.selection_receipt=transaction->seal();i.busy=false;return out;
             }

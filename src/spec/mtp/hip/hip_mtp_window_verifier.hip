@@ -168,6 +168,7 @@ struct HipMtpWindowVerifier::Impl {
     bool block_bound=false;
     HipMtpWindowVerificationPolicy::WindowAgreement agree_window;
     std::vector<float> sampled_logits;
+    std::vector<float> transaction_logits;
     struct DeviceAccept {
         HipMtpDeviceAccept* owner = nullptr;
         std::uint64_t epoch = 0;
@@ -231,16 +232,16 @@ struct HipMtpWindowVerifier::Impl {
     HipMtpTargetWindowCapture::TransactionSelection transaction_selection(MtpSelectionTransaction& transaction,
         void* stream,std::span<const std::uint32_t> candidates,std::uint32_t rows,std::uint32_t budget,
         std::span<const std::uint32_t> eos) {
-        return [&transaction,stream,candidates,rows,budget,eos,host=std::vector<float>{},vocab=target->model().vocab_size](
-            std::span<const ExecutionBufferAddress> logits,std::span<const HipGreedyRowsReply> replies) mutable {
+        return [this,&transaction,stream,candidates,rows,budget,eos,vocab=target->model().vocab_size](
+            std::span<const ExecutionBufferAddress> logits,std::span<const HipGreedyRowsReply> replies) {
             return walk_mtp_selection(candidates,rows,budget,eos,[&](std::size_t r) {
                 const auto t0=std::chrono::steady_clock::now();
                 struct Timed {MtpSelectionTransaction& t;std::chrono::steady_clock::time_point t0;
                     ~Timed(){t.note_row_ns(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t0).count()));}}
                     timed{transaction,t0};
                 if(r<replies.size()) if(const auto known=transaction.select_known(replies[r].token,replies[r].status)) return *known;
-                read_hip_logits_row(logits[r],static_cast<std::uint32_t>(vocab),stream,host);
-                return transaction.select(host);
+                read_hip_logits_row(logits[r],static_cast<std::uint32_t>(vocab),stream,transaction_logits);
+                return transaction.select(transaction_logits);
             });
         };
     }
@@ -962,7 +963,7 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
             require(!sampler && q.verifier->policy_selection_admitted(),"MTP cohort policy route is not serial equivalent");
             q.transaction->reset();q.transaction->expect(q.candidates);
             p.capture->set_transaction_selection(i.transaction_selection(*q.transaction,p.capture->source_stream(),q.candidates,q.rows,
-                q.selection_rows?std::min(q.selection_rows,q.budget):q.budget,q.eos));
+                q.selection_rows?std::min(q.selection_rows,q.budget):q.budget,q.eos),q.transaction->supports_known_argmax());
         }
         // Rows past the active prefix are padding (outside the expert union) and never decided; the decisions are
         // positional (first + row), as the single-request verify's.
@@ -1598,7 +1599,7 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
             fixed_sample?drafts.first(std::min<std::size_t>(active-1U,drafts.size())):drafts,eos)); // padding rows are never decided
         else capture->set_row_selection({});
         if(transaction) capture->set_transaction_selection(i.transaction_selection(*transaction,capture->source_stream(),
-            candidates,diagnostic?1U:active,budget,eos));
+            candidates,diagnostic?1U:active,budget,eos),transaction->supports_known_argmax());
     }
     // The selection borrows this call's locals: never leave it attached past the call.
 
@@ -1720,7 +1721,10 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
                 index<drafts.size()?&drafts[index]:nullptr,
                 transaction?HipMtpHostRowSelector{[&](auto row){
                     try{return transaction->select(row);}catch(const MtpSelectionError& e){out.selection_failure=e.what();return 0U;}
-                }}:HipMtpHostRowSelector{});
+                }}:HipMtpHostRowSelector{},
+                transaction && transaction->supports_known_argmax()?HipMtpKnownRowSelector{[&](std::uint32_t tok,std::uint32_t status) -> std::optional<std::uint32_t> {
+                    try{return transaction->select_known(tok,status);}catch(const MtpSelectionError& e){out.selection_failure=e.what();return 0U;}
+                }}:HipMtpKnownRowSelector{});
             attempted_target=true;
             if(out.selection_failure.has_value())break;
             pending=ticket.predicted_token();out.committed_rows.push_back(std::move(ticket));out.emitted_tokens.push_back(pending);
