@@ -305,7 +305,7 @@ asigna cada etapa a su componente compartido e incluye la evidencia de cualifica
 
 **[Índice de documentación](docs/README.md)**
 
-- [Primeros pasos](docs/getting-started/README.es.md) · [Referencia de CLI](docs/getting-started/strix-cli.md) · [Matriz de soporte](docs/support-matrix.md)
+- [Primeros pasos](docs/getting-started/README.es.md) · [Referencia de CLI](docs/getting-started/strix-cli.md) · [Matriz de soporte](docs/support-matrix.md) · [Paquetes precompilados](docs/releasing/prebuilt-packages.md)
 - [Servicio HTTP](docs/serving.es.md) · [Estado del servicio](docs/operations/service-health.md) · [Comprobaciones de arranque](docs/operations/startup-preflight.md)
 - [Especificaciones de modelo](docs/model-specification.es.md) · [Reproducir mediciones](docs/reproduce.md) · [Catálogo de optimizaciones](docs/optimizations.md)
 

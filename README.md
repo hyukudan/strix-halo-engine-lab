@@ -336,7 +336,7 @@ and include the required qualification evidence.
 
 **[Documentation hub](docs/README.md)**
 
-- [Getting started](docs/getting-started/README.md) · [CLI reference](docs/getting-started/strix-cli.md) · [Support matrix](docs/support-matrix.md)
+- [Getting started](docs/getting-started/README.md) · [CLI reference](docs/getting-started/strix-cli.md) · [Support matrix](docs/support-matrix.md) · [Prebuilt packages](docs/releasing/prebuilt-packages.md)
 - [Serving](docs/serving.md) · [Service health](docs/operations/service-health.md) · [Startup preflight](docs/operations/startup-preflight.md)
 - [Model specifications](docs/model-specification.md) · [Benchmark reproduction](docs/reproduce.md) · [Optimization catalog](docs/optimizations.md)
 
