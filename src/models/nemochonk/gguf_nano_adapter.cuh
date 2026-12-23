@@ -18,6 +18,7 @@
 #include "core/screened_head.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -34,6 +35,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __HIPCC__
@@ -9664,6 +9666,7 @@ struct MtpDrafter {
         route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
                                                       cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
         matvec(p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, H, cfg.latent, -1.f, stream);
+
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
         if (tp2_moe) {
@@ -9848,6 +9851,7 @@ struct MtpDrafter {
         matvec(p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, H, cfg.latent, -1.f, stream);
         if (mark_dense) mark_dense();
 #endif
+
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
 #ifdef __HIPCC__
@@ -10764,6 +10768,60 @@ struct NanoRunner {
 #endif
     }
 
+    void reset_single_gdp() {
+        for (auto &[l, st] : gdp_state) {
+            gpu::check(STRIX_GN_API(MemsetAsync)(st->memory.p, 0, st->memory.n * sizeof(float), stream));
+            gpu::check(STRIX_GN_API(MemsetAsync)(st->history.p, 0, st->history.n * sizeof(float), stream));
+        }
+    }
+
+    bool capture_expert_stats = false;
+    std::vector<std::pair<unsigned, std::vector<unsigned>>> expert_stats_layers;
+    void reset_expert_stats() {
+        expert_stats_layers.clear();
+        expert_stats_layers.reserve(cfg.n_layers);
+    }
+    void record_expert_ids(unsigned layer, unsigned total_slots) {
+        if (!capture_expert_stats || total_slots == 0U) return;
+        expert_stats_layers.emplace_back(layer, std::vector<unsigned>(total_slots));
+        gpu::check(STRIX_GN_API(MemcpyAsync)(expert_stats_layers.back().second.data(),
+                                             pf.moe_ids->p,
+                                             size_t(total_slots) * sizeof(unsigned),
+                                             STRIX_GN_API(MemcpyDeviceToHost), stream));
+    }
+    struct ExpertStatsSummary {
+        unsigned layers = 0;
+        unsigned min_uniq = 0;
+        unsigned max_uniq = 0;
+        double mean_uniq = 0.0;
+        unsigned total_pairs = 0;
+    };
+    ExpertStatsSummary summarize_expert_stats() const {
+        ExpertStatsSummary s{};
+        if (expert_stats_layers.empty()) return s;
+        s.layers = unsigned(expert_stats_layers.size());
+        s.min_uniq = cfg.experts + 1U;
+        unsigned long long sum_uniq = 0ULL;
+        std::vector<unsigned> seen(cfg.experts, 0U);
+        unsigned epoch = 0U;
+        for (const auto &entry : expert_stats_layers) {
+            ++epoch;
+            unsigned uniq = 0U;
+            for (unsigned eid : entry.second) {
+                if (eid < cfg.experts && seen[eid] != epoch) {
+                    seen[eid] = epoch;
+                    ++uniq;
+                }
+            }
+            s.total_pairs += unsigned(entry.second.size());
+            if (uniq < s.min_uniq) s.min_uniq = uniq;
+            if (uniq > s.max_uniq) s.max_uniq = uniq;
+            sum_uniq += uniq;
+        }
+        s.mean_uniq = double(sum_uniq) / double(s.layers);
+        return s;
+    }
+
 #ifndef __HIPCC__
     void preconfigure_cuda_dyn_smem() {
         ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 2>, 52224U);
@@ -10774,13 +10832,6 @@ struct NanoRunner {
         ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 8>, 52224U);
         ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<32, 8>, 69632U);
         ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, 69632U);
-    }
-
-    void reset_single_gdp() {
-        for (auto &[l, st] : gdp_state) {
-            gpu::check(cudaMemsetAsync(st->memory.p, 0, st->memory.n * sizeof(float), stream));
-            gpu::check(cudaMemsetAsync(st->history.p, 0, st->history.n * sizeof(float), stream));
-        }
     }
 
     void restore_gdp_slot_snaps(unsigned C, const unsigned *d_accept) {
@@ -12539,6 +12590,8 @@ struct NanoRunner {
             }
         }
 
+        if (capture_expert_stats) record_expert_ids(l, T * cfg.top_k);
+
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
         constexpr unsigned INTER = 4096;
@@ -13611,7 +13664,7 @@ struct NanoRunner {
                                    bool multislot, bool multislot_verify2 = false) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         const bool use_ep_graph = (ep_world > 1U && !window_ring_mode && use_graph && T >= 1U && T <= kEpMaxGraphT &&
-                                   !multislot && !(profile_decode && dec_prof_active));
+                                   !multislot && !(profile_decode && dec_prof_active) && !capture_expert_stats);
         if (use_ep_graph) {
             auto &seq = ep_fwd_graphs[T][save_gdp_snaps ? 1 : 0];
             if (seq.captured && seq.d_pos0 == d_pos0) {
@@ -14361,6 +14414,102 @@ inline bool is_gguf_invocation(int argc, char **argv) {
     return false;
 }
 
+inline std::vector<unsigned> encode_distinct_prompt_ids(const GgufSet &set,
+                                                        const std::unordered_map<std::string, unsigned> &tok_map,
+                                                        const std::string &text,
+                                                        unsigned slot_idx) {
+    std::vector<unsigned> ids;
+    ids.push_back(set.cfg.bos_id);
+    if (!tok_map.empty()) {
+        static const std::string kSp = "\xe2\x96\x81"; // U+2581 '▁'
+        static const std::string kGp = "\xc4\xa0";     // U+0120 'Ġ'
+        size_t pos = 0;
+        while (pos < text.size()) {
+            bool leading_space = (text[pos] == ' ');
+            size_t base = leading_space ? pos + 1 : pos;
+            size_t max_len = std::min<size_t>(24, text.size() - base);
+            bool matched = false;
+            for (size_t len = max_len; len >= 1; --len) {
+                std::string piece = text.substr(base, len);
+                if (leading_space) {
+                    auto it_g = tok_map.find(kGp + piece);
+                    if (it_g != tok_map.end()) {
+                        ids.push_back(it_g->second);
+                        pos = base + len;
+                        matched = true;
+                        break;
+                    }
+                    auto it_s = tok_map.find(kSp + piece);
+                    if (it_s != tok_map.end()) {
+                        ids.push_back(it_s->second);
+                        pos = base + len;
+                        matched = true;
+                        break;
+                    }
+                    auto it_r = tok_map.find(" " + piece);
+                    if (it_r != tok_map.end()) {
+                        ids.push_back(it_r->second);
+                        pos = base + len;
+                        matched = true;
+                        break;
+                    }
+                } else {
+                    auto it = tok_map.find(piece);
+                    if (it != tok_map.end()) {
+                        ids.push_back(it->second);
+                        pos = base + len;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) ++pos;
+        }
+    }
+    if (ids.size() < 4U) {
+        // Deterministic fallback if GGUF vocab metadata is absent or sparse.
+        ids.clear();
+        ids.push_back(set.cfg.bos_id);
+        const unsigned vocab_span = (set.cfg.vocab > 256U) ? (set.cfg.vocab - 256U) : 1U;
+        for (unsigned k = 0; k < 12U; ++k) {
+            ids.push_back(128U + ((slot_idx * 997U + k * 379U + 53U) % vocab_span));
+        }
+    }
+    return ids;
+}
+
+inline std::vector<std::vector<unsigned>> build_distinct_prompts(const GgufSet &set,
+                                                                 unsigned concurrency,
+                                                                 const std::vector<unsigned> &slot0_prompt,
+                                                                 bool slot0_explicit) {
+    static const std::array<const char *, 8> kDistinctPool = {
+        "The capital of France is",
+        "def fib(n):\n    if n <= 1:\n        return n\n    return",
+        "Explain quantum entanglement in one concise paragraph:",
+        "SELECT department, COUNT(*) FROM employees GROUP BY",
+        "The difference between TCP and UDP is that",
+        "Write a haiku about a mountain stream in winter:",
+        "The Roman Empire fell in 476 AD primarily because",
+        "Photosynthesis converts sunlight, water, and carbon dioxide into",
+    };
+    std::unordered_map<std::string, unsigned> tok_map;
+    if (!set.vocab_tokens.empty()) {
+        tok_map.reserve(set.vocab_tokens.size() * 2U);
+        for (size_t i = 0; i < set.vocab_tokens.size(); ++i)
+            tok_map.emplace(set.vocab_tokens[i], unsigned(i));
+    }
+    std::vector<std::vector<unsigned>> prompts;
+    prompts.reserve(concurrency);
+    for (unsigned c = 0U; c < concurrency; ++c) {
+        if (c == 0U && slot0_explicit) {
+            prompts.push_back(slot0_prompt);
+        } else {
+            prompts.push_back(encode_distinct_prompt_ids(set, tok_map, kDistinctPool[c % kDistinctPool.size()], c));
+        }
+    }
+    return prompts;
+}
+
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
 inline int run_main(int argc, char **argv, Ep2Factory ep2_factory = {}) {
 #else
@@ -14368,8 +14517,10 @@ inline int run_main(int argc, char **argv) {
 #endif
     std::vector<std::string> shard_paths;
     std::string model_dir, mtp_path, prompt_ids_str = "1";
+    bool prompt_ids_set = false;
     unsigned max_tokens = 128, ctx = 8192, prefill_chunk = 2048, mtp_draft = 0, prompt_fill = 0, screened_bits = 0;
     unsigned concurrency = 1U;
+    bool distinct_prompts = false;
 #ifdef __HIPCC__
     unsigned screen_bits = 8;
     bool screen_bits_set = false;
@@ -14403,11 +14554,12 @@ inline int run_main(int argc, char **argv) {
         };
         if (a == "--model" || a == "--model-dir") model_dir = next();
         else if (a == "--shard") shard_paths.push_back(next());
-        else if (a == "--prompt-ids") prompt_ids_str = next();
+        else if (a == "--prompt-ids") { prompt_ids_str = next(); prompt_ids_set = true; }
         else if (a == "--prompt-fill") prompt_fill = unsigned(std::stoul(next()));
         else if (a == "--max-tokens" || a == "--tokens") max_tokens = unsigned(std::stoul(next()));
         else if (a == "--ctx") ctx = unsigned(std::stoul(next()));
         else if (a == "--concurrency") concurrency = unsigned(std::stoul(next()));
+        else if (a == "--distinct-prompts") distinct_prompts = true;
         else if (a == "--prefill-chunk") { prefill_chunk = unsigned(std::stoul(next())); prefill_chunk_set = true; }
         else if (a == "--mtp") mtp_path = next();
         else if (a == "--mtp-draft" || a == "--mtp-max-drafts") { mtp_draft = unsigned(std::stoul(next())); mtp_draft_set = true; }
@@ -14451,6 +14603,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --tokens/--max-tokens <N>  Tokens to generate (default: 128)\n"
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
                       << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8 (HIP: 1|2|4|8, 1x only; default: 1)\n"
+                      << "  --distinct-prompts         Populate each concurrent slot with a distinct prompt (and print expert stats)\n"
                       << "  --prefill-chunk <N>        Prefill chunk size (default: HIP 4096 (2048 if <4 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
                       << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
@@ -14569,6 +14722,10 @@ inline int run_main(int argc, char **argv) {
         throw std::invalid_argument(std::string(name) + "=" + raw + ": expected 0|1|false|true|off|on");
     };
     const bool pf_window_ring = parse_strict_flag("STRIX_NANO_PF_WINDOW_RING", false);
+    const bool want_expert_stats = distinct_prompts || strix::envcfg::flag("STRIX_NANO_EXPERT_STATS", false);
+    if (distinct_prompts && pf_window_ring) {
+        throw std::invalid_argument("--distinct-prompts is not supported with STRIX_NANO_PF_WINDOW_RING=1");
+    }
     if (pf_window_ring) {
         if (eff_ep_world != 2U)
             throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
@@ -14651,13 +14808,25 @@ inline int run_main(int argc, char **argv) {
         prompt[0] = set.cfg.bos_id;
     }
     if (prompt.empty()) prompt.push_back(set.cfg.bos_id);
-    if (size_t(prompt.size()) + size_t(max_tokens) > size_t(ctx)) {
-        throw std::invalid_argument("prompt length (" + std::to_string(prompt.size()) +
+    std::vector<std::vector<unsigned>> distinct_slot_prompts;
+    size_t max_prompt_len = prompt.size();
+    if (distinct_prompts && concurrency > 1U) {
+        distinct_slot_prompts = build_distinct_prompts(set, concurrency, prompt, prompt_ids_set || prompt_fill > 0);
+        prompt = distinct_slot_prompts[0];
+        max_prompt_len = 0;
+        for (const auto &dp : distinct_slot_prompts) {
+            if (dp.size() > max_prompt_len) max_prompt_len = dp.size();
+        }
+    }
+    const size_t mtp_verify_extra = (concurrency > 1U && mtp_draft > 0U) ? 1U : 0U;
+    if (max_prompt_len + size_t(max_tokens) + mtp_verify_extra > size_t(ctx)) {
+        throw std::invalid_argument("prompt length (" + std::to_string(max_prompt_len) +
                                     ") + max_tokens (" + std::to_string(max_tokens) +
+                                    (mtp_verify_extra ? ") + 1 (MTP verify" : "") +
                                     ") exceeds --ctx (" + std::to_string(ctx) + ")");
     }
     const bool force_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
-    const unsigned max_seq_est = unsigned(prompt.size()) + max_tokens;
+    const unsigned max_seq_est = unsigned(max_prompt_len) + max_tokens + unsigned(mtp_verify_extra);
     runner.skip_indexer = !force_indexer && (ctx <= set.cfg.idx_top_k || max_seq_est <= set.cfg.idx_top_k);
     auto t0 = Clock::now();
     const unsigned load_ep_world = runner.window_ring_mode ? 1U : eff_ep_world;
@@ -14955,27 +15124,93 @@ inline int run_main(int argc, char **argv) {
     size_t mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
     size_t multislot_total_gen = 0;
     bool multislot_parity_ok = true;
+    NanoRunner::ExpertStatsSummary expert_stats_summary{};
+    unsigned expert_stats_step = 0U;
+    unsigned expert_stats_rows = 0U;
+    size_t stats_step_gen = 0;
+
+    std::vector<unsigned> distinct_init_tok;
+    std::vector<unsigned> distinct_init_pos;
+    if (distinct_prompts && concurrency > 1U) {
+        distinct_init_tok.assign(concurrency, next_id);
+        distinct_init_pos.assign(concurrency, pos);
+        runner.copy_single_state_to_slot(0U);
+        for (unsigned c = 1U; c < concurrency; ++c) {
+            const auto &dp = distinct_slot_prompts[c];
+            runner.reset_single_gdp();
+            unsigned dpos = 0U;
+            for (size_t off = 0; off < dp.size(); off += chunk) {
+                const unsigned t = unsigned(std::min<size_t>(chunk, dp.size() - off));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, dp.data() + off,
+                                                     t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
+                                                     runner.stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &dpos, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                runner.forward_batch_device(t, runner.d_pos.p, false);
+                if (use_mtp && t > 1U) {
+                    const float *h_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+                    runner.warm_mtp_kv_batch(t - 1U, runner.pf.d_tok_ids->p + 1U, h_src, runner.d_pos.p, mtp_h_first);
+                }
+                dpos += t;
+            }
+            runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+            unsigned snext = 0, sbad = 0;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(&snext, runner.d_batch_best_id.p, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(&sbad, runner.bad_flag.p, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            if (use_mtp) {
+                const unsigned last_t = unsigned((dp.size() - 1) % chunk);
+                const float *h_last = (mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p) +
+                                      size_t(last_t) * set.cfg.hidden;
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, h_last, set.cfg.hidden * sizeof(float),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+            }
+            gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+            if (sbad) throw std::runtime_error("non-finite logits on distinct prompt prefill slot " + std::to_string(c));
+            distinct_init_tok[c] = snext;
+            distinct_init_pos[c] = dpos;
+            runner.copy_single_state_to_slot(c);
+        }
+    }
+
     auto d0 = Clock::now();
 #ifndef __HIPCC__
     if (concurrency > 1U && use_mtp) {
-        for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
-        std::vector<std::vector<unsigned>> slot_gen(concurrency, std::vector<unsigned>(1, next_id));
+        if (!distinct_prompts) {
+            for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
+        }
+        std::vector<std::vector<unsigned>> slot_gen(concurrency);
         std::vector<unsigned> slot_tok(concurrency, next_id);
         std::vector<unsigned> slot_pos(concurrency, pos);
+        for (unsigned c = 0; c < concurrency; ++c) {
+            if (distinct_prompts) {
+                slot_tok[c] = distinct_init_tok[c];
+                slot_pos[c] = distinct_init_pos[c];
+            }
+            slot_gen[c].push_back(slot_tok[c]);
+        }
         std::vector<unsigned> h_draft(concurrency, 0U);
         std::vector<unsigned> h_target(concurrency * 2U, 0U);
         std::vector<unsigned> h_accept(concurrency, 0U);
+        unsigned mtp_round_idx = 0U;
         while (true) {
             bool all_done = true;
             for (unsigned c = 0; c < concurrency; ++c) {
                 if (slot_gen[c].size() < max_tokens) all_done = false;
             }
             if (all_done) break;
+            ++mtp_round_idx;
             gpu::check(cudaMemcpyAsync(runner.d_slot_tok_ids->p, slot_tok.data(),
                                        concurrency * sizeof(unsigned), cudaMemcpyHostToDevice, runner.stream));
             gpu::check(cudaMemcpyAsync(runner.d_pos_slots->p, slot_pos.data(),
                                        concurrency * sizeof(unsigned), cudaMemcpyHostToDevice, runner.stream));
-            if (use_graph) {
+            const bool do_stats_round = want_expert_stats && mtp_round_idx == 1U;
+            if (do_stats_round) {
+                runner.capture_expert_stats = true;
+                runner.reset_expert_stats();
+                runner.multislot_mtp_round_body(concurrency, mtp_h_first);
+            } else if (use_graph) {
                 runner.multislot_mtp_graph.launch(runner.stream, [&]() {
                     runner.multislot_mtp_round_body(concurrency, mtp_h_first);
                 });
@@ -14989,9 +15224,20 @@ inline int run_main(int argc, char **argv) {
             gpu::check(cudaMemcpyAsync(&bad, runner.bad_flag.p, sizeof(unsigned),
                                        cudaMemcpyDeviceToHost, runner.stream));
             gpu::check(cudaStreamSynchronize(runner.stream));
+            if (do_stats_round) {
+                expert_stats_summary = runner.summarize_expert_stats();
+                expert_stats_step = mtp_round_idx;
+                expert_stats_rows = concurrency * 2U;
+                runner.capture_expert_stats = false;
+            }
             if (bad) throw std::runtime_error("non-finite logits during multislot MTP verify");
             bool any_reject = false;
+            size_t round_emitted = 0;
             for (unsigned c = 0; c < concurrency; ++c) {
+                if (slot_gen[c].size() >= max_tokens) {
+                    h_accept[c] = 0U;
+                    continue;
+                }
                 const bool acc = (h_target[c * 2U] == h_draft[c]) && (slot_gen[c].size() + 1U < max_tokens);
                 h_accept[c] = acc ? 1U : 0U;
                 if (!acc) any_reject = true;
@@ -15003,10 +15249,12 @@ inline int run_main(int argc, char **argv) {
                     slot_tok[c] = h_target[c * 2U + 1U];
                     slot_gen[c].push_back(slot_tok[c]);
                     slot_pos[c] += 2U;
+                    round_emitted += 2U;
                 } else {
                     if (slot_gen[c].size() < max_tokens) {
                         slot_tok[c] = h_target[c * 2U];
                         slot_gen[c].push_back(slot_tok[c]);
+                        round_emitted += 1U;
                     }
                     slot_pos[c] += 1U;
                 }
@@ -15017,27 +15265,47 @@ inline int run_main(int argc, char **argv) {
             const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
             mtp_copy_prev_h_slots_kernel<<<dim3((set.cfg.hidden + 255U) / 256U, concurrency), 256, 0, runner.stream>>>(
                 runner.mtp_prev_h_slots->p, hv_src, runner.d_slot_accept->p, set.cfg.hidden);
+            if (do_stats_round) {
+                gpu::check(cudaStreamSynchronize(runner.stream));
+                stats_step_gen = round_emitted;
+                d0 = Clock::now();
+            }
         }
         generated = slot_gen[0];
         multislot_total_gen = 0;
         for (unsigned c = 0; c < concurrency; ++c) {
             if (slot_gen[c].size() > 1) multislot_total_gen += slot_gen[c].size() - 1;
-            if (slot_gen[c] != slot_gen[0]) multislot_parity_ok = false;
+            if (!distinct_prompts && slot_gen[c] != slot_gen[0]) multislot_parity_ok = false;
         }
     } else
 #endif
     if (concurrency > 1U) {
-        // Clone prefilled slot-0 state to all C slots (works identically for same-prompt parity verification).
-        for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
-        std::vector<std::vector<unsigned>> slot_gen(concurrency, std::vector<unsigned>(1, next_id));
+        if (!distinct_prompts) {
+            // Clone prefilled slot-0 state to all C slots (works identically for same-prompt parity verification).
+            for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
+        }
+        std::vector<std::vector<unsigned>> slot_gen(concurrency);
         std::vector<unsigned> slot_tok(concurrency, next_id);
         std::vector<unsigned> slot_pos(concurrency, pos);
+        for (unsigned c = 0; c < concurrency; ++c) {
+            if (distinct_prompts) {
+                slot_tok[c] = distinct_init_tok[c];
+                slot_pos[c] = distinct_init_pos[c];
+            }
+            slot_gen[c].push_back(slot_tok[c]);
+        }
         for (unsigned step = 1; step < max_tokens; ++step) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, slot_tok.data(),
                                                  concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos_slots->p, slot_pos.data(),
                                                  concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-            if (profile_decode && step >= 3 && step < 19) {
+            const bool do_stats_step = want_expert_stats && step == 1U;
+            if (do_stats_step) {
+                runner.capture_expert_stats = true;
+                runner.reset_expert_stats();
+                runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
+                runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
+            } else if (profile_decode && step >= 3 && step < 19) {
                 runner.prof_begin_decode_step();
                 runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
                 runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
@@ -15056,6 +15324,14 @@ inline int run_main(int argc, char **argv) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+            if (do_stats_step) {
+                expert_stats_summary = runner.summarize_expert_stats();
+                expert_stats_step = step;
+                expert_stats_rows = concurrency;
+                runner.capture_expert_stats = false;
+                stats_step_gen = concurrency;
+                d0 = Clock::now();
+            }
             if (bad) throw std::runtime_error("non-finite logits at multislot decode step " + std::to_string(step));
             for (unsigned c = 0; c < concurrency; ++c) {
                 slot_gen[c].push_back(slot_tok[c]);
@@ -15064,8 +15340,10 @@ inline int run_main(int argc, char **argv) {
         }
         generated = slot_gen[0];
         multislot_total_gen = size_t(concurrency) * (generated.size() > 0 ? generated.size() - 1 : 0);
-        for (unsigned c = 1; c < concurrency; ++c) {
-            if (slot_gen[c] != slot_gen[0]) multislot_parity_ok = false;
+        if (!distinct_prompts) {
+            for (unsigned c = 1; c < concurrency; ++c) {
+                if (slot_gen[c] != slot_gen[0]) multislot_parity_ok = false;
+            }
         }
     } else
     if (use_mtp) {
@@ -15157,7 +15435,13 @@ inline int run_main(int argc, char **argv) {
                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-            if (profile_decode && step >= 3 && step < 19) {
+            const bool do_stats_step = want_expert_stats && step == 1U;
+            if (do_stats_step) {
+                runner.capture_expert_stats = true;
+                runner.reset_expert_stats();
+                runner.forward_batch_device(1, runner.d_pos.p, false);
+                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+            } else if (profile_decode && step >= 3 && step < 19) {
                 runner.prof_begin_decode_step();
                 runner.forward_batch_device(1, runner.d_pos.p, false);
                 runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
@@ -15176,6 +15460,14 @@ inline int run_main(int argc, char **argv) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+            if (do_stats_step) {
+                expert_stats_summary = runner.summarize_expert_stats();
+                expert_stats_step = step;
+                expert_stats_rows = 1U;
+                runner.capture_expert_stats = false;
+                stats_step_gen = 1U;
+                d0 = Clock::now();
+            }
             if (bad) throw std::runtime_error("non-finite logits at decode step " + std::to_string(step));
             generated.push_back(next_id);
             ++pos;
@@ -15189,16 +15481,48 @@ inline int run_main(int argc, char **argv) {
     if (profile_prefill) runner.pf_prof.print();
     if (profile_decode && runner.dec_prof.steps > 0) runner.dec_prof.print();
     if (concurrency > 1U && generated.size() > 1) {
+        const size_t timed_total = (multislot_total_gen >= stats_step_gen)
+                                       ? (multislot_total_gen - stats_step_gen)
+                                       : 0U;
         const size_t per_slot = generated.size() - 1;
-        const double agg_tps = double(multislot_total_gen) / std::max(decode_s, 1e-9);
-        const double per_tps = double(per_slot) / std::max(decode_s, 1e-9);
-        std::cout << "Decode (C=" << concurrency << "): " << multislot_total_gen << " tok ("
-                  << per_slot << " tok/slot) in " << decode_s << " s ("
-                  << agg_tps << " tok/s agg, " << per_tps << " tok/s/slot)"
-                  << " | slot_parity=" << (multislot_parity_ok ? "EXACT" : "MISMATCH") << "\n";
-    } else if (generated.size() > 1)
-        std::cout << "Decode: " << (generated.size() - 1) << " tok in " << decode_s << " s ("
-                  << (double(generated.size() - 1) / std::max(decode_s, 1e-9)) << " tok/s)\n";
+        std::cout << "Decode (C=" << concurrency << (distinct_prompts ? " distinct" : "") << "): "
+                  << multislot_total_gen << " tok ("
+                  << per_slot << " tok/slot) in " << decode_s << " s";
+        if (stats_step_gen > 0U) std::cout << " [excl. " << stats_step_gen << " stats tok]";
+        if (timed_total > 0U) {
+            const double timed_per_slot = double(timed_total) / double(concurrency);
+            const double agg_tps = double(timed_total) / std::max(decode_s, 1e-9);
+            const double per_tps = timed_per_slot / std::max(decode_s, 1e-9);
+            std::cout << " (" << agg_tps << " tok/s agg, " << per_tps << " tok/s/slot)";
+        } else {
+            std::cout << " (n/a tok/s agg, n/a tok/s/slot)";
+        }
+        std::cout << " | slot_parity=" << (distinct_prompts ? "DISTINCT" : (multislot_parity_ok ? "EXACT" : "MISMATCH")) << "\n";
+    } else if (generated.size() > 1) {
+        const size_t total_gen = generated.size() - 1;
+        const size_t timed_gen = (total_gen >= stats_step_gen) ? (total_gen - stats_step_gen) : 0U;
+        std::cout << "Decode: " << total_gen << " tok in " << decode_s << " s";
+        if (stats_step_gen > 0U) std::cout << " [excl. " << stats_step_gen << " stats tok]";
+        if (timed_gen > 0U) {
+            std::cout << " (" << (double(timed_gen) / std::max(decode_s, 1e-9)) << " tok/s)\n";
+        } else {
+            std::cout << " (n/a tok/s)\n";
+        }
+    }
+    if (want_expert_stats && expert_stats_summary.layers > 0U) {
+        std::cout << std::fixed << std::setprecision(1)
+                  << "Expert stats (C=" << concurrency
+                  << ", rows=" << expert_stats_rows
+                  << ", step=" << expert_stats_step
+                  << ", layers=" << expert_stats_summary.layers << "):"
+                  << " uniq/layer min=" << expert_stats_summary.min_uniq
+                  << " mean=" << expert_stats_summary.mean_uniq
+                  << " max=" << expert_stats_summary.max_uniq
+                  << " / " << set.cfg.experts
+                  << " | pairs/step=" << expert_stats_summary.total_pairs
+                  << " (" << (expert_stats_summary.total_pairs / expert_stats_summary.layers) << "/layer)\n"
+                  << std::setprecision(2);
+    }
     if (use_mtp && mtp_rounds > 0)
         std::cout << "MTP: K=" << mtp_draft << " rounds=" << mtp_rounds << " drafted=" << mtp_drafted
                   << " accepted=" << mtp_accepted << " ("
