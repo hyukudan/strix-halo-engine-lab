@@ -71,12 +71,19 @@ class PackedSlotCohort final : public CohortBackend {
     static constexpr bool kLogits = requires(Engine& engine, std::span<float> output) {
         engine.read_slot_logits(std::uint32_t{}, output);
     };
-    // The state hook is for a target-only engine. Device drafts need their
-    // own captured state and cannot use a target-only snapshot.
-    static constexpr bool kLaneState = !kDrafts && requires(Engine& engine, const session::RankState& state) {
+    // Engine lane state capture/restore is target-only. Active device drafts
+    // (SlotMtpDrafts / MtpChain / per-slot MTP KV cache + tail hidden buffer)
+    // do not yet implement draft state capture/restore, so lane state is gated
+    // at runtime on !drafts_.on() whenever kDrafts is true.
+    static constexpr bool kEngineLaneState = requires(Engine& engine, const session::RankState& state) {
         { engine.capture_slot(std::uint32_t{}, std::uint32_t{}) } -> std::same_as<session::RankState>;
         { engine.restore_slot(std::uint32_t{}, state, std::uint32_t{}) } -> std::same_as<bool>;
     };
+    [[nodiscard]] bool lane_state_active() const {
+        if constexpr (!kEngineLaneState) return false;
+        else if constexpr (kDrafts) return !drafts_.on();
+        else return true;
+    }
 
 public:
     template <class... DraftArgs>
@@ -127,8 +134,8 @@ public:
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
     [[nodiscard]] bool supports_final_logits() const override { return kLogits; }
     [[nodiscard]] PromptLeafPlan prompt_leaf_plan() const override {
-        if constexpr (kLogits && kLaneState)
-            if (emits_first_) return {1U, static_cast<std::uint32_t>(logits_.size())};
+        if constexpr (kLogits && kEngineLaneState)
+            if (emits_first_ && lane_state_active()) return {1U, static_cast<std::uint32_t>(logits_.size())};
         return {};
     }
     [[nodiscard]] bool reads_window_rows() const override { return kLogits; }
@@ -361,22 +368,24 @@ public:
         if constexpr (kDrafts) return drafts_.lane_chain_arms(lane, anchor);
         else return CohortBackend::lane_chain_arms(lane, anchor, position);
     }
-    [[nodiscard]] bool lane_state_supported() const override { return kLaneState; }
-    [[nodiscard]] bool decode_rows_reusable() const override { return kLaneState; }
+    [[nodiscard]] bool lane_state_supported() const override { return lane_state_active(); }
+    [[nodiscard]] bool decode_rows_reusable() const override { return lane_state_active(); }
     session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) override {
-        if constexpr (kLaneState) {
-            if (rows == 0U || rows > context_) throw std::invalid_argument("invalid packed cohort capture frontier");
-            return engine_.capture_slot(lane, static_cast<std::uint32_t>(rows));
-        } else {
-            return CohortBackend::capture_lane(lane, rows, purpose);
+        if constexpr (kEngineLaneState) {
+            if (lane_state_active()) {
+                if (rows == 0U || rows > context_) throw std::invalid_argument("invalid packed cohort capture frontier");
+                return engine_.capture_slot(lane, static_cast<std::uint32_t>(rows));
+            }
         }
+        return CohortBackend::capture_lane(lane, rows, purpose);
     }
     bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override {
-        if constexpr (kLaneState) {
-            return rows != 0U && rows <= context_ && engine_.restore_slot(lane, state, static_cast<std::uint32_t>(rows));
-        } else {
-            return CohortBackend::restore_lane(lane, state, rows);
+        if constexpr (kEngineLaneState) {
+            if (lane_state_active()) {
+                return rows != 0U && rows <= context_ && engine_.restore_slot(lane, state, static_cast<std::uint32_t>(rows));
+            }
         }
+        return CohortBackend::restore_lane(lane, state, rows);
     }
 
     void release(std::uint32_t lane) override {

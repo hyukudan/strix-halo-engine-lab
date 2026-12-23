@@ -2,6 +2,7 @@
 #include "strix/hip_runtime_allocator.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_setup_quiescence.hpp"
+#include "strix/indexed_attention_state.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <array>
@@ -66,6 +67,7 @@ struct HipServingPrefixCache::Impl {
     }
 };
 std::uint64_t HipServingPrefixCache::requested_reservation_bytes(const HipServingPrefixCachePolicy& p) {
+    validate_session_snapshot_policy(p.snapshot_policy);
     if(!p.max_entries || !p.snapshot_byte_budget || p.capture_peak_bytes<p.snapshot_byte_budget || !p.max_prefix_tokens ||
         !p.max_history_intervals || p.max_history_intervals>p.max_prefix_tokens ||
         p.max_entries==std::numeric_limits<std::size_t>::max() || p.max_prefix_tokens>std::numeric_limits<std::size_t>::max()/sizeof(std::uint32_t))
@@ -160,23 +162,52 @@ void HipServingPrefixCache::capture(const ModelContract& model,std::span<const s
     SerialSessionSnapshotRequest request;request.compiled_execution_identity=session.execution_identity;
     request.runtime_compatibility_identity=session.runtime_compatibility_identity;request.next_position=session.next_position;
     request.committed_tokens=session.committed_tokens;request.state=session.state;
+    request.policy=s.policy.snapshot_policy;
     const auto snapshot=build_serial_session_snapshot_plan(model,layout,request);
-    if(snapshot.ranges.size()!=7U) throw std::invalid_argument("serving prefix snapshot must cover all seven state components");
-    std::array<bool,7> components{};
-    for(const auto& range:snapshot.ranges) {
-        const auto index=static_cast<std::size_t>(range.component);
-        const auto* allocation=find_session_state_allocation(layout,range.component);
-        if(index>=components.size() || components[index] || !allocation || range.bytes!=allocation->bytes ||
-            range.storage!=allocation->storage || range.source_offset!=allocation->offset)
-            throw std::invalid_argument("serving prefix snapshot omits or truncates a state component");
-        components[index]=true;
+    if(s.policy.snapshot_policy==SessionSnapshotPolicy::occupied_kv_v1) {
+        validate_serial_session_snapshot_plan(model,layout,snapshot);
+        std::array<bool,7> components{};
+        std::uint64_t kv_ranges=0,kv_bytes=0;
+        for(const auto& range:snapshot.ranges) {
+            const auto index=static_cast<std::size_t>(range.component);
+            const auto* allocation=find_session_state_allocation(layout,range.component);
+            if(index>=components.size() || !allocation || range.storage!=allocation->storage ||
+                range.source_offset<allocation->offset || range.source_offset-allocation->offset>allocation->bytes ||
+                range.bytes>allocation->bytes-(range.source_offset-allocation->offset))
+                throw std::invalid_argument("serving prefix snapshot omits or truncates a state component");
+            if(range.component==SessionStateComponent::attention_kv) {
+                ++kv_ranges;
+                kv_bytes=sum(kv_bytes,range.bytes);
+            } else {
+                if(components[index] || range.bytes!=allocation->bytes || range.source_offset!=allocation->offset)
+                    throw std::invalid_argument("serving prefix snapshot omits or truncates a state component");
+            }
+            components[index]=true;
+        }
+        const auto* kv_alloc=find_session_state_allocation(layout,SessionStateComponent::attention_kv);
+        const auto expected_kv_bytes=product(product(model.full_attention_layers,session.next_position),
+            build_indexed_attention_state_layout(model).kv_row_bytes);
+        if(!kv_alloc || kv_ranges!=model.full_attention_layers || kv_bytes!=expected_kv_bytes ||
+            kv_bytes>kv_alloc->bytes || std::any_of(components.begin(),components.end(),[](bool seen){return !seen;}))
+            throw std::invalid_argument("serving prefix snapshot must cover all seven state components");
+    } else {
+        if(snapshot.ranges.size()!=7U) throw std::invalid_argument("serving prefix snapshot must cover all seven state components");
+        std::array<bool,7> components{};
+        for(const auto& range:snapshot.ranges) {
+            const auto index=static_cast<std::size_t>(range.component);
+            const auto* allocation=find_session_state_allocation(layout,range.component);
+            if(index>=components.size() || components[index] || !allocation || range.bytes!=allocation->bytes ||
+                range.storage!=allocation->storage || range.source_offset!=allocation->offset)
+                throw std::invalid_argument("serving prefix snapshot omits or truncates a state component");
+            components[index]=true;
+        }
     }
     const auto bytes=sum(snapshot.device_bytes,snapshot.host_bytes);
     if(bytes>s.policy.snapshot_byte_budget || bytes>s.policy.capture_peak_bytes ||
         s.cache.snapshot_bytes()>s.policy.capture_peak_bytes-bytes) {count(s.counters.skipped,1U,s.counters.saturated);return;}
     try {
         auto entry=SerialPrefixCacheEntry::capture(model,prefix,session,layout,state,*s.allocator,s.generations,transfer,64U,
-            SerialPrefixGreedyFrontier{s.content,s.vocabulary,pending});
+            SerialPrefixGreedyFrontier{s.content,s.vocabulary,pending},s.policy.snapshot_policy);
         const auto admission=s.cache.insert(std::move(entry),s.allocator);
         if(admission==SerialPrefixCacheAdmission::inserted) count(s.counters.inserted,1U,s.counters.saturated);
         else count(s.counters.skipped,1U,s.counters.saturated);

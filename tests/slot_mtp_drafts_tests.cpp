@@ -682,6 +682,42 @@ void wide_packed_ids_equal_solo(bool price_mixed_rows) {
     }
 }
 
+void lane_state_gating_with_drafts() {
+    struct StatefulSlotEngine : SlotEngine {
+        std::vector<std::uint32_t> saved_rows;
+        strix::session::RankState capture_slot(std::uint32_t lane, std::uint32_t rows) {
+            auto payload = std::make_shared<std::uint32_t>(lane * 1000U + rows);
+            return {payload, sizeof(std::uint32_t)};
+        }
+        bool restore_slot(std::uint32_t lane, const strix::session::RankState& state, std::uint32_t rows) {
+            const auto* payload = static_cast<const std::uint32_t*>(state.owner.get());
+            if (!payload) return false;
+            saved_rows.push_back(lane * 10000U + *payload + rows);
+            return true;
+        }
+    };
+    StatefulSlotEngine engine;
+    using StatefulDrafts = sv::SlotMtpDrafts<StatefulSlotEngine, Dev>;
+    sv::PackedSlotCohort<StatefulSlotEngine, StatefulDrafts> cohort(
+        engine, 2, 16, 512, StatefulDrafts::Declared{16, kArms});
+    // While MTP drafting is active, target-only lane state capture/restore must stay blocked.
+    SB_CHECK(cohort.device_drafts(), "MTP drafts active by default");
+    SB_CHECK(!cohort.lane_state_supported() && !cohort.decode_rows_reusable(),
+             "lane state blocked while device drafts are active");
+    SB_CHECK(cohort.prompt_leaf_plan().generation == 0U, "prompt leaf plan blocked while device drafts are active");
+
+    // Once drafting is disabled, engine lane state capture/restore is cleanly unblocked.
+    cohort.drafts().set_drafting(false);
+    SB_CHECK(!cohort.device_drafts(), "MTP drafts disabled");
+    SB_CHECK(cohort.lane_state_supported() && cohort.decode_rows_reusable(),
+             "lane state unblocked when device drafts are inactive");
+    SB_CHECK(cohort.prompt_leaf_plan().generation == 1U, "prompt leaf plan unblocked when device drafts are inactive");
+    const auto state = cohort.capture_lane(0U, 4U, sv::CohortBackend::LaneStatePurpose::prompt);
+    SB_CHECK(state.owner != nullptr && state.bytes == sizeof(std::uint32_t), "capture_lane succeeds when drafts are off");
+    SB_CHECK(cohort.restore_lane(1U, state, 4U) && engine.saved_rows.size() == 1U,
+             "restore_lane succeeds when drafts are off");
+}
+
 }  // namespace
 
 int main() {
@@ -698,5 +734,6 @@ int main() {
     wide_packed_ids_equal_solo(false);
     wide_packed_ids_equal_solo(true);
     packed_policy_windows();
+    lane_state_gating_with_drafts();
     return 0;
 }

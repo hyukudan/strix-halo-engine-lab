@@ -43,6 +43,10 @@ std::uint64_t build_prefix_identity(
     hash_u64(
         hash,
         snapshot.plan_identity);
+    if (snapshot.policy != SessionSnapshotPolicy::full_components) {
+        hash_u64(hash, 0x4f43434b565031ULL);
+        hash_u64(hash, static_cast<std::uint64_t>(snapshot.policy));
+    }
     hash_u64(
         hash,
         snapshot.next_position);
@@ -68,8 +72,10 @@ std::uint64_t build_prefix_identity(
 SerialPrefixSnapshot make_serial_prefix_snapshot(
     std::span<const std::uint32_t> prefix_tokens,
     const SerialSessionSnapshotPlan& snapshot,
-    const ArithmeticLineage& arithmetic_lineage) {
-    if (snapshot.policy != SessionSnapshotPolicy::full_components)
+    const ArithmeticLineage& arithmetic_lineage,
+    bool allow_occupied_kv) {
+    validate_session_snapshot_policy(snapshot.policy);
+    if (!allow_occupied_kv && snapshot.policy != SessionSnapshotPolicy::full_components)
         throw std::invalid_argument("serial prefix cache requires a full-component snapshot");
     if (prefix_tokens.empty()) {
         throw std::invalid_argument(
@@ -120,7 +126,9 @@ bool serial_prefix_snapshot_matches(
     std::uint64_t runtime_compatibility_identity,
     std::uint64_t state_layout_identity,
     const ArithmeticLineage* requested_history) noexcept {
-    if (prefix.snapshot.policy != SessionSnapshotPolicy::full_components || prefix.prefix_identity == 0 ||
+    if ((prefix.snapshot.policy != SessionSnapshotPolicy::full_components &&
+         prefix.snapshot.policy != SessionSnapshotPolicy::occupied_kv_v1) ||
+        prefix.prefix_identity == 0 ||
         prefix.snapshot.plan_identity == 0 ||
         requested_prefix.size() !=
             prefix.prefix_tokens.size() ||
@@ -197,7 +205,8 @@ void capture_serial_prefix_snapshot(
     const SerialSessionStateLayout& state_layout,
     const SessionStateMemoryBinding& state_memory,
     const SessionSnapshotMemoryBinding& snapshot_memory,
-    SessionSnapshotTransferBackend& backend) {
+    SessionSnapshotTransferBackend& backend,
+    const ModelContract* compact_model) {
     if (!serial_prefix_snapshot_matches(
             prefix,
             prefix.prefix_tokens,
@@ -232,7 +241,8 @@ void capture_serial_prefix_snapshot(
         state_layout,
         state_memory,
         snapshot_memory,
-        backend);
+        backend,
+        prefix.snapshot.policy == SessionSnapshotPolicy::occupied_kv_v1 ? compact_model : nullptr);
 }
 
 void restore_serial_prefix_snapshot(
@@ -264,7 +274,8 @@ void restore_serial_prefix_snapshot(
         state_layout,
         state_memory,
         snapshot_memory,
-        backend);
+        backend,
+        prefix.snapshot.policy == SessionSnapshotPolicy::occupied_kv_v1 ? &model : nullptr);
     session.arithmetic_lineage = std::move(restored_lineage);
 }
 
