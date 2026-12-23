@@ -281,6 +281,11 @@ struct EncoderOptions {
     // reads it): no device projector chain runs for such a family, so effective_arithmetic() leaves both projector
     // suffixes out whatever the projector switches say.
     bool host_projector = false;
+    // Maximum query rows dispatched per HIP dense attention launch (0 = single dispatch). Rounded down to a
+    // 128-row work-group multiple (>= 128) when slicing, so every BidirPolicy/StoragePolicy block aligns
+    // identically to an unsliced launch (bit-exact; does not affect effective_arithmetic). Tiles with
+    // <= attn_query_slice_rows rows remain a single identical dispatch.
+    unsigned attn_query_slice_rows = 4096U;
 };
 // Device bytes of one tower, exact for the runner: what a family reports to its memory budget before admission.
 struct EncoderPlan {
