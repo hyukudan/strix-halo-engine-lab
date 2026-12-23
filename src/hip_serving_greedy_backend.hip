@@ -251,10 +251,12 @@ struct HipServingGreedyBackend::Impl {
         output = std::make_unique<HipGreedyOutput>(static_cast<std::uint32_t>(model.vocab_size),
             *resources.scratch, owner, guard);
         {
-            static const bool screen_on=core::screened_head_plan::enabled() &&
-                strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD",false);
+            // Cauchy-Schwarz screened Q8_0 LM head is mathematically bit-exact (EXACT) for greedy argmax
+            // (default-on; STRIX_QWEN_SCREENED_LM_HEAD=0 or STRIX_SCREENED_HEAD=0 disables).
+            const bool screen_on = core::screened_head_plan::enabled() &&
+                strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true);
             const bool tiered = core::tiered_head::resolve().enabled;
-            if((tiered || (screen_on && config.product_tier_fast)) && config.prefetch_q8_lm_head &&
+            if ((tiered || screen_on) && config.prefetch_q8_lm_head &&
                 config.activation==HipActivationStorage::bf16 &&
                 serial.io.steps.back().reads.size()>=1) {
                 screened_hidden=resolve_execution_buffer(serial.execution_identity,serial.arena,
