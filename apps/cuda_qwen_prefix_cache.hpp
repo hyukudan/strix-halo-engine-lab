@@ -24,8 +24,9 @@ struct Settings {
     std::uint32_t block = 256;
     std::uint64_t stride = 16384;
     // Root mark: also checkpoint at the last block boundary inside the request's system + tools prefix
-    // (GenerationJob::stable_prefix), so other conversations with that prefix resume there. Off until measured.
-    bool root = false;
+    // (GenerationJob::stable_prefix), so other conversations with that prefix resume there.
+    // Opt-in via STRIX_CUDA_QWEN_CACHE_ROOT=1 (or --prefix-cache-root on); default off until measured.
+    bool root = default_root_enabled();
     std::optional<std::uint64_t> max_intermediate = {};
     std::uint64_t host_bytes = default_host_budget(), vram_bytes = 0;
     // Reply end (--reply-cache): when a reply finishes, keep the whole lane (rows [0, prompt + reply - 1) + fixed state)
