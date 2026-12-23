@@ -827,7 +827,8 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
     // also count on lgkmcnt, so any LDS wait would drain the weight ring.
     const auto* gw = (WideGV4*)(reinterpret_cast<const WideV4*>(d::uniform(w.trellis)));
     const std::size_t kstride = static_cast<std::size_t>(cols) * 2U * Bits, cbase = static_cast<std::size_t>(col0) * 2U * Bits;
-    WideV4 ring[kWideDepth][UPL];
+    constexpr unsigned depth = (R >= 8) ? 2U : kWideDepth;
+    WideV4 ring[depth][UPL];
     // Branch-free: lanes past the run re-load its last 16 bytes (same cache line, never read from rowbuf).
     auto load = [&](unsigned k, auto slot) __attribute__((always_inline)) {
         constexpr unsigned q = decltype(slot)::value;
@@ -845,13 +846,13 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
         for (int r = 0; r < R; ++r) sums[c][r][0] = sums[c][r][1] = 0.0F;
     const auto* rl = (d::LocalU32*)(reinterpret_cast<const std::uint32_t*>(rowbuf));
     const auto* xw = (d::LocalU32*)(reinterpret_cast<const std::uint32_t*>(xs)) + (lane & 3U);
-    // Unconditional LDS store (padded rowbuf) and compile-time Load flag instead of `if (k + kWideDepth < k1)`:
+    // Unconditional LDS store (padded rowbuf) and compile-time Load flag instead of `if (k + depth < k1)`:
     // a divergent store block or conditionally issued load makes the waitcnt pass fall back to vmcnt(0) inside the loop.
     auto step = [&](unsigned k, auto slot, auto with_load) __attribute__((always_inline)) {
         constexpr unsigned q = decltype(slot)::value;
 #pragma unroll
         for (unsigned u = 0; u < UPL; ++u) rowbuf[lane + 32U * u] = ring[q][u];
-        if constexpr (decltype(with_load)::value) load(k + kWideDepth, slot);
+        if constexpr (decltype(with_load)::value) load(k + depth, slot);
         d::Half2 act[R][2];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -873,8 +874,8 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
             }
             d::compute_slot<Bits, R>(cur, geo, static_cast<unsigned>(R), sums[c]);
         }
-        // Keep step boundaries: prevents hoisting LDS stores and sinking refill loads across steps.
-        __builtin_amdgcn_sched_barrier(0);
+        // Keep step boundaries when the 4-slot ring fits in registers (R < 8); for R >= 8 avoid pinning live ranges.
+        if constexpr (depth == kWideDepth) __builtin_amdgcn_sched_barrier(0);
     };
     using S0 = std::integral_constant<unsigned, 0>;
     using S1 = std::integral_constant<unsigned, 1>;
@@ -882,28 +883,43 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
     using S3 = std::integral_constant<unsigned, 3>;
     using Ld = std::true_type;
     using NoLd = std::false_type;
-    // Issue order pinned (sched barriers) so in-order vmcnt tracks slot 0 oldest -> slot 3 youngest.
-    __builtin_amdgcn_sched_barrier(0);
-    load(k0 + 0, S0{});
-    __builtin_amdgcn_sched_barrier(0);
-    load(k0 + 1, S1{});
-    __builtin_amdgcn_sched_barrier(0);
-    load(k0 + 2, S2{});
-    __builtin_amdgcn_sched_barrier(0);
-    load(k0 + 3, S3{});
-    __builtin_amdgcn_sched_barrier(0);
-    // k-tiles [k0, k1) in groups of kWideDepth (MiniMax splits are 24 k-tiles = 6 * 4); last group peeled at compile time.
-    unsigned k = k0;
-    for (; k + kWideDepth < k1; k += kWideDepth) {
-        step(k + 0, S0{}, Ld{});
-        step(k + 1, S1{}, Ld{});
-        step(k + 2, S2{}, Ld{});
-        step(k + 3, S3{}, Ld{});
+    if constexpr (depth == kWideDepth) {
+        // Issue order pinned (sched barriers) so in-order vmcnt tracks slot 0 oldest -> slot 3 youngest.
+        __builtin_amdgcn_sched_barrier(0);
+        load(k0 + 0, S0{});
+        __builtin_amdgcn_sched_barrier(0);
+        load(k0 + 1, S1{});
+        __builtin_amdgcn_sched_barrier(0);
+        load(k0 + 2, S2{});
+        __builtin_amdgcn_sched_barrier(0);
+        load(k0 + 3, S3{});
+        __builtin_amdgcn_sched_barrier(0);
+        // k-tiles [k0, k1) in groups of 4 (MiniMax splits are 24 k-tiles = 6 * 4); last group peeled at compile time.
+        unsigned k = k0;
+        for (; k + depth < k1; k += depth) {
+            step(k + 0, S0{}, Ld{});
+            step(k + 1, S1{}, Ld{});
+            step(k + 2, S2{}, Ld{});
+            step(k + 3, S3{}, Ld{});
+        }
+        step(k + 0, S0{}, NoLd{});
+        step(k + 1, S1{}, NoLd{});
+        step(k + 2, S2{}, NoLd{});
+        step(k + 3, S3{}, NoLd{});
+    } else {
+        static_assert(depth == 2U, "split16_core supports depth 2 or 4");
+        // High-row bucket (R >= 8): shallower 2-slot ring without sched_barrier pinning to avoid scratch blowup.
+        load(k0 + 0, S0{});
+        load(k0 + 1, S1{});
+        // k-tiles [k0, k1) in groups of 2 (MiniMax splits are 24 k-tiles = 12 * 2); last group peeled at compile time.
+        unsigned k = k0;
+        for (; k + depth < k1; k += depth) {
+            step(k + 0, S0{}, Ld{});
+            step(k + 1, S1{}, Ld{});
+        }
+        step(k + 0, S0{}, NoLd{});
+        step(k + 1, S1{}, NoLd{});
     }
-    step(k + 0, S0{}, NoLd{});
-    step(k + 1, S1{}, NoLd{});
-    step(k + 2, S2{}, NoLd{});
-    step(k + 3, S3{}, NoLd{});
 #pragma unroll
     for (unsigned c = 0; c < 4; ++c)
 #pragma unroll
