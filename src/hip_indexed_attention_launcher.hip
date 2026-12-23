@@ -278,7 +278,13 @@ struct GraphSelectionArguments {
 
 void check_hip(hipError_t status, const char* operation);
 
-GraphPositionKernelArguments graph_position_arguments() {
+GraphPositionKernelArguments graph_position_arguments(std::uint64_t scalar_position = 0, bool has_scalar_position = false) {
+    if (const auto* frontier = current_hip_mtp_window_frontier(); frontier && frontier->positions && frontier->status) {
+        if (!has_scalar_position || scalar_position < frontier->begin ||
+            scalar_position - frontier->begin >= frontier->rows)
+            throw std::invalid_argument("resident window frontier position out of range");
+        return {frontier->positions + (scalar_position - frontier->begin), frontier->context_tokens, frontier->status};
+    }
     const auto* scope = current_hip_launch_context();
     if (scope == nullptr || !scope->graph_capture) return {};
     return {hip_graph_position(), scope->context_tokens, hip_graph_status()};
@@ -326,9 +332,13 @@ __global__ void validate_indexed_graph_values(const float* values, std::uint32_t
 }
 
 void validate_graph_values(const float* values, std::uint32_t count) {
-    if (hip_graph_status() == nullptr) return;
+    auto* status = hip_graph_status();
+    if (status == nullptr) {
+        if (const auto* frontier = current_hip_mtp_window_frontier()) status = frontier->status;
+    }
+    if (status == nullptr) return;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_indexed_graph_values, dim3(1), dim3(kThreads), 0,
-        hip_execution_stream(), values, count, hip_graph_status(), nullptr);
+        hip_execution_stream(), values, count, status, nullptr);
     check_hip(hipGetLastError(), "HIP indexed-attention finite intermediate validation");
 }
 
@@ -2785,21 +2795,21 @@ void launch_norm_rope(
             SmallWeightKind::f32>(
                 values, heads, head_dim,
                 head_stride, *norm.runtime,
-                model, position, graph_position_arguments(), hip_execution_stream());
+                model, position, graph_position_arguments(position, true), hip_execution_stream());
         return;
     case SmallWeightKind::f16:
         launch_norm_rope_typed<
             SmallWeightKind::f16>(
                 values, heads, head_dim,
                 head_stride, *norm.runtime,
-                model, position, graph_position_arguments(), hip_execution_stream());
+                model, position, graph_position_arguments(position, true), hip_execution_stream());
         return;
     case SmallWeightKind::bf16:
         launch_norm_rope_typed<
             SmallWeightKind::bf16>(
                 values, heads, head_dim,
                 head_stride, *norm.runtime,
-                model, position, graph_position_arguments(), hip_execution_stream());
+                model, position, graph_position_arguments(position, true), hip_execution_stream());
         return;
         default: break;
     }
@@ -3085,7 +3095,7 @@ PreparedIndexedLaunch prepare_indexed_attention_launch(
         check_hip(hipStreamIsCapturing(hip_execution_stream(), &capture),
             "HIP wave8 QSA output capture query");
         if (capture != hipStreamCaptureStatusNone && !(capture == hipStreamCaptureStatusActive &&
-            dist::lockstep::WindowRecording::owns(hip_execution_stream())))
+            (dist::lockstep::WindowRecording::owns(hip_execution_stream()) || current_hip_mtp_window_frontier() != nullptr)))
             throw std::invalid_argument("wave8 QSA output supports eager execution only");
     }
     if (config.qsa_hierarchical_selection || config.qsa_gqa_heads_per_block != 1) {
@@ -3157,7 +3167,7 @@ PreparedIndexedLaunch prepare_indexed_attention_launch(
 
     const auto& session_layout =
         state_layout(context);
-    const auto dynamic_position = graph_position_arguments();
+    const auto dynamic_position = graph_position_arguments(context.position, true);
     const bool device_graph = dynamic_position.position != nullptr;
     if (!device_graph && context.position >=
         session_layout.context_tokens) {
@@ -3387,28 +3397,36 @@ PreparedIndexedLaunch prepare_indexed_attention_launch(
             throw std::invalid_argument("hierarchical QSA D1 record exceeds physical owner");
     }
     if (device_graph) {
-        const auto& scope = *current_hip_launch_context();
-        if (!config.enable_device_graph_inputs || scope.context_tokens != session_layout.context_tokens ||
-            scope.context_tokens > model.effective_max_positions() ||
-            scope.context_tokens > std::numeric_limits<std::uint32_t>::max()) {
-            throw std::invalid_argument("indexed-attention device graph context/configuration is invalid");
+        if (const auto* frontier = current_hip_mtp_window_frontier(); frontier && frontier->positions && frontier->status) {
+            if (frontier->context_tokens != session_layout.context_tokens ||
+                frontier->context_tokens > model.effective_max_positions() ||
+                frontier->context_tokens > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("indexed-attention resident window frontier context is invalid");
+            }
+        } else {
+            const auto& scope = *current_hip_launch_context();
+            if (!config.enable_device_graph_inputs || scope.context_tokens != session_layout.context_tokens ||
+                scope.context_tokens > model.effective_max_positions() ||
+                scope.context_tokens > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("indexed-attention device graph context/configuration is invalid");
+            }
+            GraphOperatorControlRequest request;
+            request.execution_identity = context.execution_identity;
+            request.context_tokens = scope.context_tokens;
+            request.arguments = scope.arguments;
+            request.status = scope.status;
+            for (const auto* view : {&input, &output}) request.resources.push_back(
+                {view->address, view->bytes, view->allocation_generation, 2});
+            request.resources.push_back({temporary.address, temporary.bytes, temporary.allocation_generation, 4});
+            for (const auto* state : {&kv_state, &raw_state}) request.resources.push_back(
+                {state->address, state->bytes, state->allocation_generation, 2});
+            for (const auto* tensor : {&tensors.q, &tensors.k, &tensors.v, &tensors.out,
+                &tensors.q_norm, &tensors.k_norm, &tensors.index_q, &tensors.index_k,
+                &tensors.index_q_norm, &tensors.index_k_norm}) request.resources.push_back(
+                {tensor->runtime->address, tensor->runtime->bytes, tensor->runtime->allocation_generation,
+                 tensor->manifest->ggml_type == 0 ? 4U : 2U});
+            (void)prepare_graph_operator_control(request);
         }
-        GraphOperatorControlRequest request;
-        request.execution_identity = context.execution_identity;
-        request.context_tokens = scope.context_tokens;
-        request.arguments = scope.arguments;
-        request.status = scope.status;
-        for (const auto* view : {&input, &output}) request.resources.push_back(
-            {view->address, view->bytes, view->allocation_generation, 2});
-        request.resources.push_back({temporary.address, temporary.bytes, temporary.allocation_generation, 4});
-        for (const auto* state : {&kv_state, &raw_state}) request.resources.push_back(
-            {state->address, state->bytes, state->allocation_generation, 2});
-        for (const auto* tensor : {&tensors.q, &tensors.k, &tensors.v, &tensors.out,
-            &tensors.q_norm, &tensors.k_norm, &tensors.index_q, &tensors.index_k,
-            &tensors.index_q_norm, &tensors.index_k_norm}) request.resources.push_back(
-            {tensor->runtime->address, tensor->runtime->bytes, tensor->runtime->allocation_generation,
-             tensor->manifest->ggml_type == 0 ? 4U : 2U});
-        (void)prepare_graph_operator_control(request);
     }
     if (config.qsa_hierarchical_selection || config.qsa_gqa_heads_per_block != 1)
         check_hip(hipPeekAtLastError(), "HIP hierarchical QSA preexisting error");
@@ -9231,6 +9249,13 @@ QsaPrefillPool* qsa_window_pool(const PreparedIndexedLaunch& a, std::uint32_t ra
 template <unsigned Rows>
 void enqueue_qsa_window_rows(std::span<const ExecutionDispatchContext> rows, const HipIndexedAttentionLauncherConfig& config,
     HipQsaIndexJournal journal) {
+    if (current_hip_mtp_window_frontier()) {
+        if (journal.address) throw std::invalid_argument("resident window graph QSA does not support index journaling");
+        auto row_config = config;
+        for (unsigned r = 0; r < Rows; ++r)
+            launch_indexed_attention(rows[r], &row_config);
+        return;
+    }
     const auto prepared = prepare_qsa_known_rows<Rows>(rows, config, journal);
     if (auto* pair = dist::lockstep::column_execution(hip_execution_stream())) {
         const auto* inputs = dist::lockstep::WindowFrontier::get();
@@ -10817,7 +10842,8 @@ void require_mtp_attention_stream(const MtpNativeContext& c,void* stream) {
     if(current_hip_launch_context()) throw std::invalid_argument("MTP attention cannot nest an active native scope");
     hipStreamCaptureStatus capture=hipStreamCaptureStatusNone;
     check_hip(hipStreamIsCapturing(static_cast<hipStream_t>(stream),&capture),"MTP attention capture query");
-    if(capture!=hipStreamCaptureStatusNone) throw std::invalid_argument("MTP attention supports eager execution only");
+    if(capture!=hipStreamCaptureStatusNone && !(capture==hipStreamCaptureStatusActive && c.device_position!=nullptr))
+        throw std::invalid_argument("MTP attention supports eager execution only");
 }
 template<WeightKind Kind> void mtp_project(const MtpDeviceView& input,const TensorPair& tensor,
     std::uint32_t width,std::uint32_t outputs,float* output,hipStream_t stream,const std::uint32_t* halt=nullptr) {
@@ -10927,19 +10953,31 @@ void launch_hip_mtp_indexer(const MtpNativeContext& c,void* raw_stream) {
     const auto p=prepare_mtp_attention(c);require_mtp_attention_stream(c,raw_stream);
     const std::uint32_t* halt=c.halt; // stage gate (cut word); nullptr = ungated
     const auto stream=static_cast<hipStream_t>(raw_stream);const auto& m=*c.model;const auto& w=p.workspace;
+    auto* cache_status=reinterpret_cast<std::uint32_t*>(p.status.address);
+    const bool dynamic_graph = c.device_position != nullptr;
+    const GraphPositionKernelArguments dynamic_pos = dynamic_graph
+        ? GraphPositionKernelArguments{c.device_position, c.resources->context_capacity(), cache_status}
+        : GraphPositionKernelArguments{};
     auto pool_access=mtp_pool_access(c,p,stream,false);
     // STRIX_QSA_SKIP_INDEX_Q=1: with every visible token selected (blocks <= topk) the index query,
     // its norm and its finite check feed nothing; the index key is still projected and stored.
-    const bool skip_index_q=qsa_skip_index_q_enabled() && p.blocks<=p.topk;
+    const bool skip_index_q=!dynamic_graph && qsa_skip_index_q_enabled() && p.blocks<=p.topk;
     if(!skip_index_q) mtp_project<WeightKind::bf16>(p.input,p.tensors.index_q,p.hidden,p.index_width,w.index_query,stream,halt);
     mtp_project<WeightKind::bf16>(p.input,p.tensors.index_k,p.hidden,p.index_dim,w.current_index_key,stream,halt);
     if(!skip_index_q) {
         launch_norm_rope_typed<SmallWeightKind::f32>(w.index_query,checked_u32(m.indexer_n_heads,"MTP index heads"),p.index_dim,p.index_dim,
-            *p.tensors.index_q_norm.runtime,m,c.position,{},stream,halt);
+            *p.tensors.index_q_norm.runtime,m,c.position,dynamic_pos,stream,halt);
         mtp_attention_finite(p,w.index_query,p.index_width,stream,false,halt);
     }
-    auto* cache_status=reinterpret_cast<std::uint32_t*>(p.status.address);
-    if (c.continuation.packet) {
+    if (dynamic_graph) {
+        mtp_attention_finite(p,w.current_index_key,p.index_dim,stream,false,halt);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_mtp_cache_casts,dim3(1),dim3(kThreads),0,stream,
+            w.current_index_key,p.index_dim,static_cast<const float*>(nullptr),static_cast<const float*>(nullptr),0U,cache_status, halt);
+        check_hip(hipGetLastError(),"MTP graph raw-index cache-cast validation enqueue");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, store_raw_index_key_kernel,dim3((p.index_dim+kThreads-1U)/kThreads),dim3(kThreads),0,stream,
+            w.current_index_key,reinterpret_cast<std::uint16_t*>(p.index.address),p.index_dim,c.position,dynamic_pos, halt);
+        check_hip(hipGetLastError(),"MTP graph raw index store enqueue");
+    } else if (c.continuation.packet) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_continuation_kernel, dim3(1), dim3(kThreads), 0, stream,
             w.current_index_key, p.index_dim, nullptr, nullptr, 0U, reinterpret_cast<std::uint16_t*>(p.index.address),
             nullptr, c.position, c.resources->context_capacity(), cache_status, c.continuation);
@@ -10960,8 +10998,26 @@ void launch_hip_mtp_indexer(const MtpNativeContext& c,void* raw_stream) {
             w.current_index_key,reinterpret_cast<std::uint16_t*>(p.index.address),p.index_dim,c.position,guarded_cache, halt);
         check_hip(hipGetLastError(),"MTP raw index store enqueue");
     }
-    const GraphSelectionArguments selection{{},p.ratio,p.topk};
-    if(p.blocks<=p.topk) {
+    const GraphSelectionArguments selection{dynamic_pos,p.ratio,p.topk};
+    if (dynamic_graph) {
+        const auto max_visible = checked_u32(c.resources->context_capacity(), "MTP graph context capacity");
+        const auto max_blocks = max_visible / p.ratio;
+        if (static_cast<std::uint64_t>(max_blocks) * sizeof(float) > c.resources->attention_workspace().block_scores_bytes)
+            throw std::invalid_argument("MTP graph block scores exceed retained workspace");
+        with_qwen_rotary(m, stream, [&](auto... rotary_source) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_kernel<SmallWeightKind::f32, decltype(rotary_source)...>),
+                dim3(std::max<std::uint32_t>(max_blocks, 1U)), dim3(p.index_dim),
+                2ULL*p.index_dim*sizeof(float), stream, w.index_query, reinterpret_cast<const std::uint16_t*>(p.index.address),
+                checked_u32(m.indexer_n_heads,"MTP index heads"), p.index_dim, p.ratio,
+                reinterpret_cast<const void*>(p.tensors.index_k_norm.runtime->address),
+                m.rms_norm_epsilon, checked_u32(m.rotary_dim(),"MTP rotary dimension"), m.rope_theta,
+                w.block_scores, selection, halt, rotary_source...);
+        });
+        check_hip(hipGetLastError(),"MTP graph compressed index score enqueue");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_blocks_kernel, dim3(1), dim3(kSelectThreads), 0, stream,
+            w.block_scores, max_blocks, p.topk, p.ratio, max_visible, w.selected_indices, selection, halt);
+        check_hip(hipGetLastError(),"MTP graph compressed selection enqueue");
+    } else if(p.blocks<=p.topk) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, fill_visible_indices_kernel,dim3((p.visible+kThreads-1U)/kThreads),dim3(kThreads),0,stream,w.selected_indices,p.visible, halt);
         check_hip(hipGetLastError(),"MTP full-visible index enqueue");
     } else {
@@ -11016,11 +11072,24 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft,
     // Gather the raw FP32 dots before normalization, RoPE and KV publication.
     if(pair) pair->gather({spec::DraftPlane::split(w.q_gate,p.q_width),
         spec::DraftPlane::split(w.current_k,p.kv_width),spec::DraftPlane::split(w.current_v,p.kv_width)},stream);
-    launch_norm_rope_typed<SmallWeightKind::f32>(w.q_gate,p.heads,p.dim,p.dim*2U,*p.tensors.q_norm.runtime,m,c.position,{},stream,halt);
-    launch_norm_rope_typed<SmallWeightKind::f32>(w.current_k,p.kv_heads,p.dim,p.dim,*p.tensors.k_norm.runtime,m,c.position,{},stream,halt);
-    mtp_attention_finite(p,w.q_gate,p.q_width,stream,false,halt);
     auto* cache_status=reinterpret_cast<std::uint32_t*>(p.status.address);
-    if (c.continuation.packet) {
+    const bool dynamic_graph = c.device_position != nullptr;
+    const GraphPositionKernelArguments dynamic_pos = dynamic_graph
+        ? GraphPositionKernelArguments{c.device_position, c.resources->context_capacity(), cache_status}
+        : GraphPositionKernelArguments{};
+    launch_norm_rope_typed<SmallWeightKind::f32>(w.q_gate,p.heads,p.dim,p.dim*2U,*p.tensors.q_norm.runtime,m,c.position,dynamic_pos,stream,halt);
+    launch_norm_rope_typed<SmallWeightKind::f32>(w.current_k,p.kv_heads,p.dim,p.dim,*p.tensors.k_norm.runtime,m,c.position,dynamic_pos,stream,halt);
+    mtp_attention_finite(p,w.q_gate,p.q_width,stream,false,halt);
+    if (dynamic_graph) {
+        mtp_attention_finite(p,w.current_k,p.kv_width,stream,unordered,halt);
+        mtp_attention_finite(p,w.current_v,p.kv_width,stream,unordered,halt);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_mtp_cache_casts,dim3(1),dim3(kThreads),0,stream,
+            static_cast<const float*>(nullptr),0U,w.current_k,w.current_v,p.kv_width,cache_status, halt);
+        check_hip(hipGetLastError(),"MTP graph KV cache-cast validation enqueue");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, store_kv_kernel,dim3((p.kv_width+kThreads-1U)/kThreads),dim3(kThreads),0,stream,w.current_k,w.current_v,
+            reinterpret_cast<std::uint16_t*>(p.kv.address),p.kv_width,c.position,dynamic_pos, halt);
+        check_hip(hipGetLastError(),"MTP graph KV store enqueue");
+    } else if (c.continuation.packet) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mtp_cache_publish_continuation_kernel, dim3(1), dim3(kThreads), 0, stream,
             nullptr, 0U, w.current_k, w.current_v, p.kv_width, nullptr, reinterpret_cast<std::uint16_t*>(p.kv.address),
             c.position, c.resources->context_capacity(), cache_status, c.continuation);
@@ -11043,7 +11112,33 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft,
             reinterpret_cast<std::uint16_t*>(p.kv.address),p.kv_width,c.position,guarded_cache, halt);
         check_hip(hipGetLastError(),"MTP KV store enqueue");
     }
-    const GraphSelectionArguments selection{{},p.ratio,p.topk};
+    const GraphSelectionArguments selection{dynamic_pos,p.ratio,p.topk};
+    if (dynamic_graph) {
+        const auto score_slots = eager_selected::graph_score_slots(
+            checked_u32(c.resources->context_capacity(), "MTP graph context"), p.maximum_selected);
+        const auto score_blocks64 = prepare_indexed_attention_score_grid(p.heads, score_slots);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_score_kernel,
+            dim3(static_cast<std::uint32_t>(score_blocks64)), dim3(kThreads), 0, stream,
+            w.q_gate, reinterpret_cast<const std::uint16_t*>(p.kv.address), w.selected_indices,
+            score_slots, p.maximum_selected, p.heads, p.kv_heads, p.dim, w.attention_scores, selection, halt);
+        check_hip(hipGetLastError(),"MTP graph attention scores enqueue");
+        if (qpersist_qsa_tail_enabled() && p.dim <= kThreads) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_tail_kernel, dim3(p.heads), dim3(kThreads), 0, stream,
+                w.q_gate, reinterpret_cast<const std::uint16_t*>(p.kv.address), w.selected_indices,
+                w.attention_scores, p.maximum_selected, p.maximum_selected, p.heads, p.kv_heads, p.dim,
+                w.attention_output, selection, halt);
+            check_hip(hipGetLastError(), "MTP graph fused attention tail enqueue");
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_softmax_kernel, dim3(p.heads), dim3(kThreads), 0, stream,
+                w.attention_scores, p.maximum_selected, p.maximum_selected, selection, halt);
+            check_hip(hipGetLastError(),"MTP graph attention softmax enqueue");
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_output_kernel, dim3(p.heads), dim3(p.dim), 0, stream,
+                w.q_gate, reinterpret_cast<const std::uint16_t*>(p.kv.address), w.selected_indices,
+                w.attention_scores, p.maximum_selected, p.maximum_selected, p.heads, p.kv_heads, p.dim,
+                w.attention_output, selection, halt);
+            check_hip(hipGetLastError(),"MTP graph attention value enqueue");
+        }
+    } else {
     // Q7 arm E (STRIX_QPERSIST_DRAFT_ATTN default on, =0 incumbent; on top of the D-059 score + tail
     // flags): draft only; draft_exact / teacher forward (draft == false) keep the incumbent kernels below.
     bool exact = false;
@@ -11107,6 +11202,7 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft,
         check_hip(hipGetLastError(),"MTP attention value enqueue");
     }
     } // incumbent score + tail
+    } // !dynamic_graph
     mtp_attention_finite(p,w.attention_output,p.attention_width,stream,false,halt);
     if(draft) {
         const auto slice=partition(p.hidden);

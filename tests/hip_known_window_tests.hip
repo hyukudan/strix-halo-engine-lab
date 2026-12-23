@@ -3307,6 +3307,25 @@ void mtp_resident_graph_fixture() {
     owner.finish();
     require(read(output)==bytes_of(std::vector<float>{1,2,7,8}),"resident eager fallback returned stale rows");
 
+    // Device-frontier graph replays across advancing positions without recapture.
+    auto df_key=key;
+    df_key.frontier_source=spec::MtpWindowFrontierSource::device_frontier;
+    df_key.frontier_packet=ids.address;
+    df_key.frontier_packet_generation=1U;
+    HipMtpWindowGraph df_graph;
+    require(df_graph.action(df_key,frontier)==Action::capture && df_graph.record(df_key,frontier,owner.stream,work),
+        "resident device-frontier capture failed");
+    df_graph.launch(owner.stream);
+    owner.finish();
+    require(read(output)==bytes_of(std::vector<float>{1,2,7,8}),"resident device-frontier captured wrong rows");
+    write(ids,bytes_of(std::vector<std::uint32_t>{3U,2U}));
+    require(df_graph.action(df_key,other)==Action::replay,"resident device-frontier failed to replay at advanced position");
+    df_graph.launch(owner.stream);
+    owner.finish();
+    require(read(output)==bytes_of(std::vector<float>{7,8,5,6}),"resident device-frontier replay did not reread device inputs");
+    const spec::MtpWindowFrontier oob{63U,0U,0U};
+    require(df_graph.action(df_key,oob)==Action::eager,"resident device-frontier replayed past captured capacity");
+
     HipMtpWindowGraph declined;
     require(!declined.record(key,frontier,owner.stream,[]{throw std::runtime_error("fixture capture decline");}) &&
         declined.action(key,frontier)==Action::eager,"failed resident graph did not return to eager admission");

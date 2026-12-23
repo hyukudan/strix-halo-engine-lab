@@ -112,7 +112,12 @@ struct MtpWindowFrontier {
 // address and allocation generation the key holds; its epoch is checked on
 // the device (mtp_continuation_matches). A program then replays across
 // advancing frontiers without recapture.
-enum class MtpWindowFrontierSource : std::uint32_t { host_scalars, continuation_packet };
+// device_frontier: every launcher reads its advancing positions (and row-0
+// token when host-fed) from an owner-managed device-visible frontier buffer
+// whose address and allocation generation the key holds. The host updates the
+// buffer before each replay, so a captured program replays across advancing
+// frontiers that fit the captured capacity without recapture.
+enum class MtpWindowFrontierSource : std::uint32_t { host_scalars, continuation_packet, device_frontier };
 
 // Only what a captured program depends on: shape, model and kernel plan,
 // allocations and the frontier source. Advancing scalars live in
@@ -131,11 +136,16 @@ struct MtpWindowGraphKey {
     friend bool operator==(const MtpWindowGraphKey&, const MtpWindowGraphKey&) = default;
 };
 
-// A host-scalar key names no packet; a packet key names a live, aligned one.
+[[nodiscard]] constexpr bool mtp_window_frontier_is_device(MtpWindowFrontierSource source) noexcept {
+    return source == MtpWindowFrontierSource::continuation_packet ||
+        source == MtpWindowFrontierSource::device_frontier;
+}
+
+// A host-scalar key names no packet; a device-frontier or packet key names a live, aligned one.
 [[nodiscard]] constexpr bool mtp_window_graph_key_valid(const MtpWindowGraphKey& key) noexcept {
     if (key.frontier_source == MtpWindowFrontierSource::host_scalars)
         return key.frontier_packet == 0U && key.frontier_packet_generation == 0U;
-    return key.frontier_source == MtpWindowFrontierSource::continuation_packet &&
+    return mtp_window_frontier_is_device(key.frontier_source) &&
         key.frontier_packet != 0U && key.frontier_packet % alignof(std::uint64_t) == 0U &&
         key.frontier_packet_generation != 0U;
 }
@@ -160,11 +170,11 @@ enum class MtpWindowGraphAction { eager, capture, replay };
     const MtpWindowGraphInstall* installed, const MtpWindowGraphKey& key,
     const MtpWindowFrontier& frontier) noexcept {
     if (!admitted || !mtp_window_graph_key_valid(key)) return MtpWindowGraphAction::eager;
-    const bool packet = key.frontier_source == MtpWindowFrontierSource::continuation_packet;
-    if (packet && !mtp_window_frontier_fits(key, frontier)) return MtpWindowGraphAction::eager;
+    const bool device_driven = mtp_window_frontier_is_device(key.frontier_source);
+    if (device_driven && !mtp_window_frontier_fits(key, frontier)) return MtpWindowGraphAction::eager;
     if (!installed) return MtpWindowGraphAction::capture;
     if (!(installed->key == key)) return MtpWindowGraphAction::eager;
-    return packet || installed->frontier == frontier ? MtpWindowGraphAction::replay : MtpWindowGraphAction::eager;
+    return device_driven || installed->frontier == frontier ? MtpWindowGraphAction::replay : MtpWindowGraphAction::eager;
 }
 
 } // namespace strix::spec

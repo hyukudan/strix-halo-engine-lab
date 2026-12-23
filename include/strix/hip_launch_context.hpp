@@ -91,4 +91,34 @@ private:
     HipLaunchContext context_;
     qpf2k::ModelScope qpf2k_scope_;
 };
+
+// Active only while recording a resident MTP window graph whose launchers read advancing
+// row positions and row-0 token from an owner-managed device-visible frontier buffer.
+struct HipMtpWindowFrontier {
+    const std::uint64_t* positions = nullptr;
+    const std::uint32_t* token0 = nullptr;
+    std::uint32_t* status = nullptr;
+    std::uint64_t context_tokens = 0;
+    std::uint64_t begin = 0;
+    std::uint32_t rows = 0;
+};
+inline thread_local const HipMtpWindowFrontier* active_hip_mtp_window_frontier = nullptr;
+[[nodiscard]] inline const HipMtpWindowFrontier* current_hip_mtp_window_frontier() noexcept {
+    return active_hip_mtp_window_frontier;
+}
+class HipMtpWindowFrontierScope {
+public:
+    explicit HipMtpWindowFrontierScope(const HipMtpWindowFrontier& frontier) : frontier_(frontier) {
+        if (active_hip_mtp_window_frontier || !frontier_.positions || !frontier_.token0 ||
+            !frontier_.status || !frontier_.context_tokens || !frontier_.rows) {
+            throw std::invalid_argument("HIP MTP window frontier scope requires valid device frontier");
+        }
+        active_hip_mtp_window_frontier = &frontier_;
+    }
+    ~HipMtpWindowFrontierScope() { active_hip_mtp_window_frontier = nullptr; }
+    HipMtpWindowFrontierScope(const HipMtpWindowFrontierScope&) = delete;
+    HipMtpWindowFrontierScope& operator=(const HipMtpWindowFrontierScope&) = delete;
+private:
+    HipMtpWindowFrontier frontier_;
+};
 } // namespace strix

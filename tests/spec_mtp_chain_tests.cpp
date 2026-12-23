@@ -721,6 +721,32 @@ void resident_window_schedule() {
     if (mtp_window_graph_action(true,nullptr,invalid,frontier)!=Action::eager)
         throw std::runtime_error("MTP packet graph admitted a missing packet");
 
+    // Device-frontier programs read advancing positions/tokens from an owner-managed device buffer.
+    auto device_frontier=key;
+    device_frontier.frontier_source=MtpWindowFrontierSource::device_frontier;
+    device_frontier.frontier_packet=8192U; device_frontier.frontier_packet_generation=3U;
+    const MtpWindowGraphInstall df_installed{device_frontier,frontier};
+    for (const MtpWindowFrontier next : {frontier,MtpWindowFrontier{0U,1U,0U},MtpWindowFrontier{59U,9U,0U},MtpWindowFrontier{60U,11U,0U}}) {
+        if (mtp_window_graph_action(true,&df_installed,device_frontier,next)!=Action::replay)
+            throw std::runtime_error("MTP device-frontier graph recaptured or ran eager at an advanced frontier");
+    }
+    if (mtp_window_graph_action(true,&df_installed,device_frontier,MtpWindowFrontier{61U,0U,0U})!=Action::eager ||
+        mtp_window_graph_action(true,nullptr,device_frontier,MtpWindowFrontier{64U,0U,0U})!=Action::eager)
+        throw std::runtime_error("MTP device-frontier graph ran rows past the captured capacity");
+    auto df_stale=device_frontier; ++df_stale.frontier_packet_generation;
+    auto df_moved=device_frontier; df_moved.frontier_packet+=8U;
+    if (mtp_window_graph_action(true,&df_installed,df_stale,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,&df_installed,df_moved,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,&df_installed,packet,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,&df_installed,key,frontier)!=Action::eager)
+        throw std::runtime_error("MTP device-frontier graph replayed across a frontier lifetime or source change");
+    auto df_bad=device_frontier; df_bad.frontier_packet_generation=0U;
+    if (mtp_window_graph_action(true,nullptr,df_bad,frontier)!=Action::eager)
+        throw std::runtime_error("MTP device-frontier graph admitted a missing generation");
+    df_bad=device_frontier; df_bad.frontier_packet=8193U;
+    if (mtp_window_graph_action(true,nullptr,df_bad,frontier)!=Action::eager)
+        throw std::runtime_error("MTP device-frontier graph admitted a misaligned frontier buffer");
+
     const std::array<std::uint32_t,3> proposals{2U,3U,4U};
     const std::array<std::uint32_t,4> reject{9U,3U,4U,5U}, partial{2U,9U,4U,5U}, accept{2U,3U,4U,5U};
     const std::array<std::uint32_t,1> eos{3U};

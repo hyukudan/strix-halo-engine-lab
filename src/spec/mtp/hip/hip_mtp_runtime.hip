@@ -553,6 +553,7 @@ struct HipMtpRuntime::Impl {
             const auto k=cs.k;
             {
                 auto c=context(next_source+k);c.halt=step_halt();
+                if(recording && fixed_frontier_device) c.device_position=&fixed_frontier_device->positions[k];
                 if(k && k<=cs.lookup_prefix.size()) launch_hip_mtp_embedding(c,cs.lookup_prefix[k-1U],stream);
                 else if(k) launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
                 else if(device_seed.packet) {
@@ -560,6 +561,7 @@ struct HipMtpRuntime::Impl {
                     const std::uint32_t* token=nullptr;
                     launch_hip_mtp_embedding_rows({&c,1U},{&token,1U},{&checkpoint.pending,1U},stream);
                 } else if(device_seed.input) launch_hip_mtp_embedding_device(c,device_seed.input.get(),stream);
+                else if(recording && fixed_frontier_device) launch_hip_mtp_embedding_device(c,&fixed_frontier_device->token0,stream);
                 else launch_hip_mtp_embedding(c,checkpoint.pending,stream);
                 auto input=fusion();input.halt=c.halt;
                 if(!forms.fusion) launch_hip_mtp_input_fusion(input,stream);
@@ -660,7 +662,30 @@ struct HipMtpRuntime::Impl {
             });
         } catch(...) {failure();throw;}
     }
+    struct FixedChainFrontier {
+        static constexpr std::size_t kMaxPositions = 16U;
+        std::uint64_t positions[kMaxPositions];
+        std::uint32_t token0;
+        std::uint32_t reserved;
+    };
+    std::unique_ptr<FixedChainFrontier,void(*)(FixedChainFrontier*)> fixed_frontier_host{
+        nullptr,[](FixedChainFrontier* p){ if(p) (void)hipHostFree(p); }};
+    const FixedChainFrontier* fixed_frontier_device=nullptr;
+    std::uint64_t fixed_frontier_generation=0U;
     HipMtpWindowGraph fixed_graph;
+    void ensure_fixed_frontier() {
+        if(fixed_frontier_host) return;
+        void* host=nullptr;
+        hip_check_message(hipHostMalloc(&host,sizeof(FixedChainFrontier),hipHostMallocMapped|hipHostMallocCoherent),
+            "MTP fixed-chain frontier allocation failed");
+        fixed_frontier_host.reset(static_cast<FixedChainFrontier*>(host));
+        *fixed_frontier_host={};
+        void* dev=nullptr;
+        hip_check_message(hipHostGetDevicePointer(&dev,host,0),"MTP fixed-chain frontier device view failed");
+        fixed_frontier_device=static_cast<const FixedChainFrontier*>(dev);
+        static std::atomic<std::uint64_t> next_gen{1U};
+        fixed_frontier_generation=next_gen.fetch_add(1U,std::memory_order_relaxed);
+    }
     void enqueue_resident_fixed_chain() {
         require(active && cs.policy.fixed() && !batch_stream && cs.k==0U,
             "MTP fixed-chain graph requires an unlaunched resident draft");
@@ -674,13 +699,23 @@ struct HipMtpRuntime::Impl {
             return;
         }
         const auto view=owner->view(HipMtpBuffer::wide_current);
-        // The chain launchers bake context(next_source + k) positions: host scalars.
+        const bool use_device_frontier=!device_seed.packet && cs.lookup_prefix.empty() &&
+            cs.depth<=FixedChainFrontier::kMaxPositions;
+        if(use_device_frontier) {
+            ensure_fixed_frontier();
+            for(std::uint32_t k=0;k<cs.depth;++k) fixed_frontier_host->positions[k]=next_source+k;
+            fixed_frontier_host->token0=checkpoint.pending;
+            std::atomic_thread_fence(std::memory_order_release);
+        }
         const spec::MtpWindowGraphKey key{cs.depth,draft->stats().rows,owner->context_capacity(),
             owner->physical_identity(),owner->plan().plan_identity,view.allocation_generation,
             {view.address,reinterpret_cast<std::uintptr_t>(draft->device_token(0)),
                 device_seed.packet?reinterpret_cast<std::uintptr_t>(device_seed.packet.get()):
-                    reinterpret_cast<std::uintptr_t>(device_seed.input.get())},
-            spec::MtpWindowFrontierSource::host_scalars,0U,0U};
+                device_seed.input?reinterpret_cast<std::uintptr_t>(device_seed.input.get()):
+                use_device_frontier?reinterpret_cast<std::uintptr_t>(&fixed_frontier_device->token0):0U},
+            use_device_frontier?spec::MtpWindowFrontierSource::device_frontier:spec::MtpWindowFrontierSource::host_scalars,
+            use_device_frontier?reinterpret_cast<std::uintptr_t>(fixed_frontier_device):0U,
+            use_device_frontier?fixed_frontier_generation:0U};
         const spec::MtpWindowFrontier frontier{next_source,device_seed.input?0U:checkpoint.pending,
             device_seed.expected.epoch};
         const auto stream=static_cast<hipStream_t>(owner->stream());

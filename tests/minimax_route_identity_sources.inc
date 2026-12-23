@@ -86,7 +86,7 @@
 {"include/strix/serve/decode_route.hpp", 0x29be0ae034b0d35cULL},
 {"include/strix/serve/engine.hpp", 0x1003c2fb4816b44dULL},
 {"include/strix/serve/fixed_kv_cohort.hpp", 0x00a07e42735fe2d7ULL},
-{"include/strix/serve/forward_graphs.hpp", 0x49e2f408976662b7ULL},
+{"include/strix/serve/forward_graphs.hpp", 0x6d9356720a84627aULL},
 {"include/strix/serve/logit_transform_selection.hpp", 0xd340b3032b2c1668ULL},
 {"include/strix/serve/mixed_prompt_windows.hpp", 0xe2b659c64bdfa3efULL},
 {"include/strix/serve/pair_lane_spec.hpp", 0x4cdb4dca71e14207ULL},

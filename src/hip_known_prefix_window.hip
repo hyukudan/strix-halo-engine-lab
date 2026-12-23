@@ -2451,9 +2451,31 @@ struct HipKnownPrefixWindow::Impl {
         std::copy_n(proposals.begin(),rows-1U,active_resident_tokens.begin()+1);
         return std::span<const std::uint32_t>(active_resident_tokens).first(rows);
     }
+    struct ResidentWindowFrontier {
+        static constexpr std::size_t kMaxPositions = 8U;
+        std::uint64_t positions[kMaxPositions];
+        std::uint32_t token0;
+        std::uint32_t status;
+    };
+    std::unique_ptr<void, HipHostFree> resident_frontier_host;
+    ResidentWindowFrontier* resident_frontier_device = nullptr;
+    std::uint64_t resident_frontier_generation = 0U;
     HipMtpWindowGraph resident_graph;
     std::weak_ptr<HipMtpTargetWindowCapture> resident_graph_capture;
     KnownWindowResult resident_graph_receipt;
+    void ensure_resident_frontier() {
+        if (resident_frontier_host) return;
+        void* host = nullptr;
+        hip_check(hipHostMalloc(&host, sizeof(ResidentWindowFrontier), hipHostMallocMapped | hipHostMallocCoherent),
+            "allocate resident window frontier");
+        resident_frontier_host.reset(host);
+        *static_cast<ResidentWindowFrontier*>(host) = {};
+        void* dev = nullptr;
+        hip_check(hipHostGetDevicePointer(&dev, host, 0), "map resident window frontier");
+        resident_frontier_device = static_cast<ResidentWindowFrontier*>(dev);
+        static std::atomic<std::uint64_t> next_gen{1U};
+        resident_frontier_generation = next_gen.fetch_add(1U, std::memory_order_relaxed);
+    }
     void prepare_capture(const std::shared_ptr<HipMtpTargetWindowCapture>& capture) {
         if(executing)throw std::logic_error("MTP target capture preparation requires an idle known-window owner");
         // Expired entries are reclaimed only during idle setup, never on token execution.
@@ -3676,7 +3698,15 @@ struct HipKnownPrefixWindow::Impl {
                         run.complete();
                         return run.publish();
                     }
-                    // Window launchers bake the frontier (QSA rows positions, row-0 embedding token): host scalars.
+                    const bool use_device_frontier = block_rows <= ResidentWindowFrontier::kMaxPositions;
+                    if (use_device_frontier) {
+                        ensure_resident_frontier();
+                        auto& host_frontier = *static_cast<ResidentWindowFrontier*>(resident_frontier_host.get());
+                        for (std::uint32_t r = 0; r < block_rows; ++r) host_frontier.positions[r] = first_position + r;
+                        host_frontier.token0 = tokens.front();
+                        host_frontier.status = 0U;
+                        std::atomic_thread_fence(std::memory_order_release);
+                    }
                     const spec::MtpWindowGraphKey key{block_rows,0U,
                         resources.session_state_layout->context_tokens,window.window_execution_identity,
                         window.window_kernel_plan_identity,scratch.allocation_generation,
@@ -3684,19 +3714,33 @@ struct HipKnownPrefixWindow::Impl {
                             reinterpret_cast<std::uintptr_t>(capture.get()),
                             resources.session_state_memory->device_base,
                             current_execution_telemetry()?1U:0U},
-                        spec::MtpWindowFrontierSource::host_scalars,0U,0U};
+                        use_device_frontier?spec::MtpWindowFrontierSource::device_frontier:spec::MtpWindowFrontierSource::host_scalars,
+                        use_device_frontier?reinterpret_cast<std::uintptr_t>(resident_frontier_device):0U,
+                        use_device_frontier?resident_frontier_generation:0U};
                     const spec::MtpWindowFrontier frontier{first_position,tokens.front(),0U};
                     const auto action=resident_graph.action(key,frontier);
+                    bool used_device_frontier_graph = false;
                     if(action==spec::MtpWindowGraphAction::replay && resident_graph_capture.lock()==capture) {
                         run.replay_launch_receipt(resident_graph_receipt);
                         resident_graph.launch(scope.stream);
                         capture->mark_graph_rows(true);
+                        used_device_frontier_graph = use_device_frontier;
                     } else if(action==spec::MtpWindowGraphAction::capture) {
                         auto initial_receipt=run.launch_receipt();
-                        if(resident_graph.record(key,frontier,scope.stream,work)) {
+                        const auto capture_work = [&] {
+                            if (use_device_frontier) {
+                                const HipMtpWindowFrontierScope frontier_scope({
+                                    resident_frontier_device->positions, &resident_frontier_device->token0,
+                                    &resident_frontier_device->status, resources.session_state_layout->context_tokens,
+                                    first_position, block_rows});
+                                work();
+                            } else work();
+                        };
+                        if(resident_graph.record(key,frontier,scope.stream,capture_work)) {
                             resident_graph_receipt=run.launch_receipt();
                             resident_graph_capture=capture;
                             resident_graph.launch(scope.stream);
+                            used_device_frontier_graph = use_device_frontier;
                         } else {
                             run.restore_launch_receipt(std::move(initial_receipt));
                             capture->mark_graph_rows(false);
@@ -3704,6 +3748,12 @@ struct HipKnownPrefixWindow::Impl {
                         }
                     } else work();
                     run.complete();
+                    if (used_device_frontier_graph) {
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        const auto& host_frontier = *static_cast<const ResidentWindowFrontier*>(resident_frontier_host.get());
+                        if (host_frontier.status != 0U)
+                            throw std::runtime_error("resident window graph device validation failed");
+                    }
                 } catch(...) {run.fail();throw;}
                 return run.publish();
             };
