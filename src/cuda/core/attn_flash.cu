@@ -56,6 +56,10 @@ constexpr unsigned kPreparedDim = head_shapes::kPreparedHeadDim;
 static_assert(QB == static_cast<int>(kPrefillFlashRowsPerTile) && KT == static_cast<int>(kPrefillFlashKeysPerTile));
 constexpr auto step_position_limit = std::numeric_limits<unsigned>::max() - QB - KT;
 
+[[nodiscard]] constexpr bool is_block_flash(const PreparedBf16Flash& p) noexcept {
+    return p.bidirectional || p.row_window;
+}
+
 bool four_stage_prompt(std::uint32_t rows) {
     // One four-stage lever: the prepared-flash SWZ4 opt-in and its eligibility rule (causal prompt, no device position).
     static const bool enabled = envcfg::flag("STRIX_CUDA_PREPARED_FLASH_SWZ4", false, EnvFlagMatch::exact);
@@ -374,8 +378,9 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
                                            std::uint32_t tail_w, const PreparedBf16Flash& prepared, const Keys& keys = {},
                                            const FlashProjection& projection = {}, unsigned char* lane_storage = nullptr,
                                            DecodeLanePartials lane_partials = {}, std::uint16_t* direct_bf16 = nullptr) {
+    constexpr bool BlockFlash = Bidirectional || RowWindow;
     static_assert(!SplitDecodeLanes || DecodeLanes);
-    static_assert(!DecodeLanes || (Prepared && !HeadRows && !Bidirectional && !Projected && !BiasAhead && !Fp16 &&
+    static_assert(!DecodeLanes || (Prepared && !HeadRows && !BlockFlash && !Projected && !BiasAhead && !Fp16 &&
                                    !SplitKeys && !Bf16Gate && LY::D == DecodeLaneLayout::D));
     constexpr bool PackDecodeQueries = DecodeQueryGroup != 0U;
     static_assert(!PackDecodeQueries || DecodeLanes);
@@ -389,11 +394,11 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
         if constexpr (requires { Keys::projected; }) return Keys::projected;
         else return false;
     }();
-    static_assert(!Projected || (Prepared && !Bidirectional && KeysAllowProjected), "projected bias: prompt rows only");
+    static_assert(!Projected || (Prepared && !BlockFlash && KeysAllowProjected), "projected bias: prompt rows only");
     static_assert(!QueryTwo || Fp16);
-    static_assert(!SplitKeys || HeadRows || Bidirectional);
+    static_assert(!SplitKeys || HeadRows || BlockFlash);
     // HeadRows: decode with the MMA rows = the query heads sharing one K/V head (block = K/V head), FP16 cache and query residual.
-    static_assert(!HeadRows || (Prepared && Fp16 && QueryTwo && !Bf16Gate && !Bidirectional && !Keys::step && !Projected && !BiasAhead));
+    static_assert(!HeadRows || (Prepared && Fp16 && QueryTwo && !Bf16Gate && !BlockFlash && !Keys::step && !Projected && !BiasAhead));
     constexpr int D = LY::D, KT = LY::keys;
     constexpr bool SliceValues = HeadRows && D == 512;
     constexpr int VD = SliceValues ? device::decode_geometry::F16ResidualFlashStorage<D>::value_width : D;
@@ -431,14 +436,13 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     const bool act = PackDecodeQueries ? panel_first < rows && (DecodeQueryPanels == 2U || warp == 0) :
         DecodeLanes ? static_cast<unsigned>(warp) < rows : SliceValues ? warp < D / VD :
         static_cast<std::uint32_t>(warp) - wlo < wn && (!Prepared || wrow0 < rows);  // warp-uniform
-    static_assert(!RowWindow || Bidirectional);
     const auto fixed = attn_core::mask::block_tile_range(pos0, rows, prepared.window, RowWindow);
-    std::uint32_t nkeys = Bidirectional ? fixed.end : pos0 + min(rows, row_base + QB);
-    std::uint32_t first_key = Bidirectional ? fixed.begin :
+    std::uint32_t nkeys = BlockFlash ? fixed.end : pos0 + min(rows, row_base + QB);
+    std::uint32_t first_key = BlockFlash ? fixed.begin :
         (Prepared ? attn_core::mask::window_lo(pos0 + row_base, prepared.window) : 0U);
     if constexpr (SplitKeys) {
         const auto plan = [&] {
-            if constexpr (Bidirectional)
+            if constexpr (BlockFlash)
                 return attn_core::dense::block_key_split_plan(pos0, rows, prepared.window, RowWindow);
             else
                 return attn_split::decode_split_plan(pos0, prepared.window);
@@ -582,9 +586,15 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
         }
     }
     [[maybe_unused]] const auto row_keys0 = RowWindow
-        ? attn_core::mask::block_row_range(pos0, rows, min(qrow0, rows - 1U), prepared.window) : fixed;
+        ? (Bidirectional
+               ? attn_core::mask::block_row_range(pos0, rows, min(qrow0, rows - 1U), prepared.window)
+               : attn_core::mask::block_causal_row_range(pos0, rows, min(qrow0, rows - 1U), prepared.window, true))
+        : fixed;
     [[maybe_unused]] const auto row_keys1 = RowWindow
-        ? attn_core::mask::block_row_range(pos0, rows, min(qrow1, rows - 1U), prepared.window) : fixed;
+        ? (Bidirectional
+               ? attn_core::mask::block_row_range(pos0, rows, min(qrow1, rows - 1U), prepared.window)
+               : attn_core::mask::block_causal_row_range(pos0, rows, min(qrow1, rows - 1U), prepared.window, true))
+        : fixed;
     [[maybe_unused]] const attn_core::RelativeBiasRows bias{prepared.relative_bias, d.heads, prepared.relative_extent};
     if constexpr (Prepared && !SplitKeys && !StridedDecodeKeys) {
         if constexpr (PackDecodeQueries && SplitDecodeLanes) {
@@ -593,7 +603,7 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
                 if (qrow0 < rows && shard == first_shard) { m0 = sinks.sink(qrow0, h0) * log2e; l0 = q4 == 0 ? 1.0f : 0.0f; }
                 if (qrow1 < rows && shard == first_shard1) { m1 = sinks.sink(qrow1, h1) * log2e; l1 = q4 == 0 ? 1.0f : 0.0f; }
             }
-        } else if (!Bidirectional && prepared.sinks != nullptr && (!SplitDecodeLanes || shard == first_shard)) {
+        } else if (!BlockFlash && prepared.sinks != nullptr && (!SplitDecodeLanes || shard == first_shard)) {
             const attn_core::AttentionSinkRows sinks{prepared.sinks, d.heads};
             if (qrow0 < rows) { m0 = sinks.sink(qrow0, h0) * log2e; l0 = q4 == 0 ? 1.0f : 0.0f; }
             if (qrow1 < rows) { m1 = sinks.sink(qrow1, h1) * log2e; l1 = q4 == 0 ? 1.0f : 0.0f; }
@@ -657,7 +667,7 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     // loaded one tile ahead. Same values (score_bias guards the extent and the causal side, qr < rows the row) and the
     // same arithmetic, but the load latency overlaps the previous tile instead of following this tile's scores. Masked
     // keys load a value that is never added. BiasAhead = false is the incumbent body (no look-ahead code is emitted).
-    constexpr bool kTileBias = Prepared && !Bidirectional && !Projected && BiasAhead;
+    constexpr bool kTileBias = Prepared && !BlockFlash && !Projected && BiasAhead;
     [[maybe_unused]] float bias_next[4][4] = {};
     [[maybe_unused]] const auto load_bias = [&](std::uint32_t key0, float (&dst)[4][4]) {
 #pragma unroll
@@ -780,13 +790,13 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
                     if constexpr (Prepared) {
                         const std::uint32_t kp = key0 + nt * 8 + 2 * q4 + (j & 1);
                         const std::uint32_t qp = j < 2 ? qpos0 : qpos1, qr = j < 2 ? qrow0 : qrow1;
-                        const auto lo = attn_core::mask::window_lo(qp, prepared.window);
-                        if constexpr (Bidirectional) {
+                        if constexpr (BlockFlash) {
                             const auto live_keys = j < 2 ? row_keys0 : row_keys1;
                             bool visible = qr < rows && live_keys.contains(kp);
                             if constexpr (SplitKeys) visible = visible && kp >= first_key && kp < nkeys;
                             if (!visible) v = attn_core::mask::excluded_score;
                         } else {
+                            const auto lo = attn_core::mask::window_lo(qp, prepared.window);
                             bool visible = qr < rows && attn_core::mask::causal_ok(kp, qp, lo);
                             if constexpr (SplitKeys) visible = visible && kp >= first_key && kp < nkeys;
                             if constexpr (Keys::step) visible = visible && keys.visible(kp);
@@ -925,11 +935,11 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     }
     if constexpr (SplitKeys) {
         constexpr unsigned stride = D + 2U;
-        const unsigned row0 = Bidirectional ? qrow0 : 0U;
-        const unsigned row1 = Bidirectional ? qrow1 : 0U;
+        const unsigned row0 = BlockFlash ? qrow0 : 0U;
+        const unsigned row1 = BlockFlash ? qrow1 : 0U;
         const auto query0 = std::size_t{row0} * d.heads + h0;
         const auto query1 = std::size_t{row1} * d.heads + h1;
-        float* part = out + std::size_t{blockIdx.y} * (Bidirectional ? rows : 1U) * d.heads * stride;
+        float* part = out + std::size_t{blockIdx.y} * (BlockFlash ? rows : 1U) * d.heads * stride;
         if ((!SliceValues || warp == 0) && q4 == 0) {
             if (qrow0 < rows) { part[query0 * stride] = m0; part[query0 * stride + 1] = l0; }
             if (qrow1 < rows) { part[query1 * stride] = m1; part[query1 * stride + 1] = l1; }
@@ -1101,7 +1111,7 @@ flash_paged_lanes_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16L
         lane.position, 1U, images.out + offset, 1U, d.heads, 8U, shape, view);
 }
 
-template <class LY, bool RowWindow>
+template <class LY, bool RowWindow, bool Bidirectional = true>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_block_at_position_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                                         const __nv_bfloat16* kc, const __nv_bfloat16* vc,
@@ -1113,12 +1123,12 @@ flash_prepared_block_at_position_kernel(AttentionDims d, PreparedBf16Flash prepa
     if (first > limit - rows) return;
     const auto keys = attn_core::mask::block_tile_range(first, rows, prepared.window, RowWindow);
     if (prepared.wrapped ? keys.end - keys.begin > d.max_positions : keys.end > d.max_positions) return;
-    flash_body<LY, true, false, true, ContiguousFlashKeys, false, false, false, false, false, false, RowWindow>(
+    flash_body<LY, true, false, Bidirectional, ContiguousFlashKeys, false, false, false, false, false, false, RowWindow>(
         d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc, first, rows, out, tiles, tiles * d.heads, 8U, prepared);
 }
 
 // The same tile body as the unsplit block, with per-(row, head) records.
-template <bool RowWindow>
+template <bool RowWindow, bool Bidirectional = true>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_block_split_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                                   const __nv_bfloat16* kc, const __nv_bfloat16* vc, std::uint32_t pos,
@@ -1132,10 +1142,10 @@ flash_prepared_block_split_kernel(AttentionDims d, PreparedBf16Flash prepared, c
     using LY = PadLayoutShape<kPreparedDim>;
     const GroupedView layout{rows, d.heads, d.head_dim};
     if (plan.splits == 1U) {
-        flash_body<LY, true, false, true, ContiguousFlashKeys, false, false, false, false, false, false, RowWindow>(
+        flash_body<LY, true, false, Bidirectional, ContiguousFlashKeys, false, false, false, false, false, false, RowWindow>(
             d, q, layout, nullptr, {}, kc, vc, pos, rows, out, 1U, d.heads, 8U, prepared);
     } else {
-        flash_body<LY, true, false, true, ContiguousFlashKeys, false, false, false, false, false, false, RowWindow, true>(
+        flash_body<LY, true, false, Bidirectional, ContiguousFlashKeys, false, false, false, false, false, false, RowWindow, true>(
             d, q, layout, nullptr, {}, kc, vc, pos, rows, partial, 1U, d.heads, 8U, prepared);
     }
 }
@@ -1324,8 +1334,17 @@ cudaError_t launch_flash_prepared(const AttentionDims& d, const PreparedBf16Flas
     if (device_position) {
         if constexpr (Bidirectional) {
             const auto tiles = (rows + QB - 1U) / QB;
-            const auto kernel = prepared.row_window ? flash_prepared_block_at_position_kernel<LY, true>
-                                                    : flash_prepared_block_at_position_kernel<LY, false>;
+            const auto kernel = prepared.row_window ? flash_prepared_block_at_position_kernel<LY, true, true>
+                                                    : flash_prepared_block_at_position_kernel<LY, false, true>;
+            if (auto e = flash_smem::reserve<smem_bytes<LY>()>(kernel);
+                e != cudaSuccess) return e;
+            const auto geometry = device::decode_geometry::prepared_flash(tiles * d.heads, 1, smem_bytes<LY>());
+            return resident_tail::launch_step(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream,
+                d, prepared, q, k_cache, v_cache, device_position, rows, out, tiles);
+        }
+        if (prepared.row_window) {
+            const auto tiles = (rows + QB - 1U) / QB;
+            const auto kernel = flash_prepared_block_at_position_kernel<LY, true, false>;
             if (auto e = flash_smem::reserve<smem_bytes<LY>()>(kernel);
                 e != cudaSuccess) return e;
             const auto geometry = device::decode_geometry::prepared_flash(tiles * d.heads, 1, smem_bytes<LY>());
@@ -1344,6 +1363,8 @@ cudaError_t launch_flash_prepared(const AttentionDims& d, const PreparedBf16Flas
     auto kernel = flash_prepared_kernel<LY, Bidirectional>;
     if constexpr (Bidirectional) {
         if (prepared.row_window) kernel = flash_prepared_kernel<LY, true, false, true>;
+    } else if (prepared.row_window) {
+        kernel = flash_prepared_kernel<LY, false, false, true>;
     } else {
         if (tiles > 1 && d.heads > 1 && prepared.window == 0 && attn_core::longest_first_prefill())
             kernel = flash_prepared_kernel<LY, false, true>;
@@ -1571,9 +1592,9 @@ bool can_launch_prepared_flash_geometry(const AttentionDims& d, const PreparedBf
             (!prepared.relative_bias || d.heads > max_floats / rows / prepared.relative_extent))) return false;
 
     const auto end = pos0 + rows;
-    if (prepared.bidirectional && (prepared.relative_bias || prepared.relative_extent || prepared.sinks)) return false;
-    if (prepared.row_window && !prepared.bidirectional) return false;
-    const auto begin = prepared.bidirectional
+    if (is_block_flash(prepared) && (prepared.relative_bias || prepared.relative_extent || prepared.sinks))
+        return false;
+    const auto begin = is_block_flash(prepared)
         ? attn_core::mask::block_tile_range(pos0, rows, prepared.window, prepared.row_window).begin
         : attn_core::mask::window_lo(pos0, prepared.window);
     return prepared.wrapped ? prepared.window != 0 && d.max_positions >= end - begin : d.max_positions >= end;
@@ -1591,12 +1612,12 @@ cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const Prepar
                                             const float* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                             std::uint32_t pos0, std::uint32_t rows, float* out, cudaStream_t stream,
                                             FlashPipe pipe, const std::uint32_t* device_position) {
-    if ((device_position && rows != 1U && !prepared.bidirectional) ||
+    if ((device_position && rows != 1U && !is_block_flash(prepared)) ||
         !can_launch_prepared_bf16_flash(d, prepared, q, k_cache, v_cache, pos0, rows, out, pipe)) {
         return cudaErrorInvalidValue;
     }
     static const bool four_stages = envcfg::flag("STRIX_CUDA_PREPARED_FLASH_SWZ4", false, EnvFlagMatch::exact);
-    if (prepared_flash_swz4_eligible(four_stages, rows, device_position != nullptr, prepared.bidirectional))
+    if (prepared_flash_swz4_eligible(four_stages, rows, device_position != nullptr, is_block_flash(prepared)))
         return launch_flash_prepared<SwzLayoutShape<kPreparedDim, 4>>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
                                                            nullptr);
     if (pipe == FlashPipe::swz3) {
@@ -1625,7 +1646,7 @@ cudaError_t attention_prefill_prepared_bf16_split_block(
     const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, std::uint32_t pos0, std::uint32_t rows,
     float* out, std::span<float> workspace, cudaStream_t stream, const std::uint32_t* device_position) {
     const auto needed = prepared_bf16_block_split_workspace_floats(d, rows, prepared.window);
-    if (!prepared.bidirectional || !prepared.window || !workspace.data() ||
+    if (!is_block_flash(prepared) || !prepared.window || !workspace.data() ||
         reinterpret_cast<std::uintptr_t>(workspace.data()) % 16U || needed == 0U || workspace.size() < needed ||
         !can_launch_prepared_bf16_flash(d, prepared, q, k_cache, v_cache, pos0, rows, out, FlashPipe::pad2))
         return cudaErrorInvalidValue;
@@ -1640,8 +1661,10 @@ cudaError_t attention_prefill_prepared_bf16_split_block(
         return attention_prefill_prepared_bf16(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream);
     const auto capacity = attn_core::dense::block_key_split_capacity(rows, prepared.window);
     const dim3 grid(d.heads, capacity);
-    const auto kernel = prepared.row_window ? flash_prepared_block_split_kernel<true>
-                                            : flash_prepared_block_split_kernel<false>;
+    const auto kernel = prepared.bidirectional
+        ? (prepared.row_window ? flash_prepared_block_split_kernel<true, true>
+                               : flash_prepared_block_split_kernel<false, true>)
+        : flash_prepared_block_split_kernel<true, false>;
     if (const auto status = resident_tail::launch_step(kernel, grid, 256, smem_bytes<PadLayoutShape<kPreparedDim>>(), stream,
             d, prepared, q, k_cache, v_cache, pos0, device_position, rows, workspace.data(), out);
         status != cudaSuccess) return status;
@@ -1662,7 +1685,7 @@ cudaError_t attention_decode_prepared_f16x2_impl(const AttentionDims& d, const P
     if (!head_shapes::f16x2_admits_head_dim(d.head_dim) || !d.kv_heads || !d.heads || d.heads % d.kv_heads ||
         d.heads / d.kv_heads > head_shapes::kF16x2GroupCapacity || d.heads > limit / d.head_dim || d.heads > max_floats / d.head_dim || !std::isfinite(d.scale) ||
         !d.max_positions || d.kv_heads > max_halves / d.max_positions / d.head_dim || pos > limit ||
-        prepared.bidirectional || !aligned(q) || !aligned(k) || !aligned(v) || !aligned(out) || q == out ||
+        is_block_flash(prepared) || !aligned(q) || !aligned(k) || !aligned(v) || !aligned(out) || q == out ||
         (prepared.relative_extent && (!prepared.relative_bias || d.heads > max_floats / prepared.relative_extent))) {
         return cudaErrorInvalidValue;
     }
@@ -1770,7 +1793,7 @@ bool can_launch_prepared_bf16_projected(const AttentionDims& d, const PreparedBf
     const auto aligned = [](const void* ptr) { return ptr && reinterpret_cast<std::uintptr_t>(ptr) % 16U == 0; };
     const auto extent = prepared.relative_extent;
     if (!aligned(projection.features) || !aligned(projection.weights) || prepared.relative_bias != nullptr ||
-        prepared.bidirectional || extent == 0 || extent > kPreparedProjectedBiasMaxExtent || extent % 8U != 0 ||
+        is_block_flash(prepared) || extent == 0 || extent > kPreparedProjectedBiasMaxExtent || extent % 8U != 0 ||
         rows == 0 || d.heads == 0 || d.heads > max_floats / rows / kPW) return false;
     auto geometry = prepared;  // every other operand is admitted as the image route admits it
     geometry.relative_extent = 0;
@@ -1950,7 +1973,7 @@ cudaError_t prepare_prepared_bf16_projected(const AttentionDims& d, const Prepar
     const auto aligned = [](const void* ptr) { return ptr && reinterpret_cast<std::uintptr_t>(ptr) % 16U == 0U; };
     const auto extent = prepared.relative_extent;
     if (!pages || !aligned(projection.features) || !aligned(projection.weights) || prepared.relative_bias != nullptr ||
-        prepared.bidirectional || extent == 0U || extent > kPreparedProjectedBiasMaxExtent || extent % 8U != 0U ||
+        is_block_flash(prepared) || extent == 0U || extent > kPreparedProjectedBiasMaxExtent || extent % 8U != 0U ||
         rows == 0U || d.heads == 0U || d.heads > max_floats / rows / kPW)
         return cudaSuccess;
     auto geometry = prepared;
@@ -2617,8 +2640,8 @@ __global__ void __launch_bounds__(256, 1)
                                        b.pos0, 1U, b.out, 1U, d.heads, 8, b.prepared);
 }
 
-// Each y slice runs the incumbent unsplit bidirectional block body.
-template <bool RowWindow, bool Indirect>
+// Each y slice runs the unsplit block body (bidirectional or causal-block row_window).
+template <bool RowWindow, bool Indirect, bool Bidirectional = true>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_blocks_kernel(AttentionDims dims, PreparedBf16Flash shape, PreparedBf16LaneImages image,
                              attn::lanes::BlockLaneBlock block, unsigned rows, unsigned tiles,
@@ -2629,7 +2652,7 @@ flash_prepared_blocks_kernel(AttentionDims dims, PreparedBf16Flash shape, Prepar
     const auto lane = Indirect ? caches.resolve(index) : block.lane[blockIdx.y];
     auto b = lanes_detail::bind_lane(dims, shape, image, lane, index * rows);
     b.pos0 = positions.resolve(index, b.pos0);
-    flash_body<PadLayoutShape<kPreparedDim>, true, false, true, ContiguousFlashKeys, false, false, false, false, false,
+    flash_body<PadLayoutShape<kPreparedDim>, true, false, Bidirectional, ContiguousFlashKeys, false, false, false, false, false,
                false, RowWindow>(
         b.dims, b.q, {rows, dims.heads, dims.head_dim}, nullptr, {}, b.k_cache, b.v_cache, b.pos0,
         rows, b.out, tiles, tiles * dims.heads, 8U, b.prepared);
@@ -3054,7 +3077,7 @@ cudaError_t lanes_detail::launch_prepared_bf16_lanes_flash(const AttentionDims& 
 cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, const PreparedBf16Flash& shape,
     const PreparedBf16LaneImages& image, unsigned rows, std::span<const attn::lanes::PreparedBf16Lane> lanes,
     cudaStream_t stream, attn::lanes::DeviceLanePositions positions, attn::lanes::DeviceLaneCaches caches) {
-    if (!shape.bidirectional || rows == 0U || lanes.empty() || lanes.size() > UINT_MAX / rows ||
+    if (!is_block_flash(shape) || rows == 0U || lanes.empty() || lanes.size() > UINT_MAX / rows ||
         !image.q || !image.out || image.relative_bias || image.sinks) return cudaErrorInvalidValue;
     for (std::size_t i = 0; i < lanes.size(); ++i) {
         const auto b = lanes_detail::bind_lane(dims, shape, image, lanes[i], i * rows);
@@ -3062,9 +3085,14 @@ cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, co
                                            FlashPipe::pad2)) return cudaErrorInvalidValue;
     }
     using Layout = PadLayoutShape<kPreparedDim>;
-    const auto kernel = caches.directory
-        ? (shape.row_window ? flash_prepared_blocks_kernel<true, true> : flash_prepared_blocks_kernel<false, true>)
-        : (shape.row_window ? flash_prepared_blocks_kernel<true, false> : flash_prepared_blocks_kernel<false, false>);
+    const auto kernel = shape.bidirectional
+        ? (caches.directory
+               ? (shape.row_window ? flash_prepared_blocks_kernel<true, true, true>
+                                   : flash_prepared_blocks_kernel<false, true, true>)
+               : (shape.row_window ? flash_prepared_blocks_kernel<true, false, true>
+                                   : flash_prepared_blocks_kernel<false, false, true>))
+        : (caches.directory ? flash_prepared_blocks_kernel<true, true, false>
+                            : flash_prepared_blocks_kernel<true, false, false>);
     if (const auto status = flash_smem::reserve<smem_bytes<Layout>()>(kernel); status != cudaSuccess) return status;
     const auto tiles = (rows + QB - 1U) / QB;
     constexpr auto band = attn::lanes::kMaxPreparedBf16BlockLanes;
@@ -3082,7 +3110,7 @@ bool can_launch_prepared_bf16_lanes(const AttentionDims& d, const PreparedBf16Fl
                                     std::span<const attn::lanes::PreparedBf16Lane> lanes, FlashPipe pipe) {
     // Distinct caches, or one sequence's consecutive rows on one cache whose ring holds them (a verify window at the
     // one-row decode geometry): the backend-neutral lanes cache rule the HIP lanes form admits as well.
-    if (lanes.empty() || shape.bidirectional || !attn::lanes::sequence_lane_caches(lanes, shape.window)) return false;
+    if (lanes.empty() || is_block_flash(shape) || !attn::lanes::sequence_lane_caches(lanes, shape.window)) return false;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const auto b = lanes_detail::bind_lane(d, shape, images, lanes[row], row);
         if (!can_launch_prepared_bf16_flash(b.dims, b.prepared, b.q, b.k_cache, b.v_cache, b.pos0, 1U, b.out, pipe))
