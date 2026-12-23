@@ -45,6 +45,9 @@ RUN apt-get update \
 
 COPY --from=builder /stage/usr /usr
 
+RUN useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin strix
+USER strix
+
 EXPOSE 8080
 ENTRYPOINT ["strix-serve"]
 CMD ["--help"]

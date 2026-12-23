@@ -30,6 +30,9 @@ add_test(NAME package-release-assets
         --root "${CMAKE_CURRENT_LIST_DIR}/../.." --work "${CMAKE_CURRENT_BINARY_DIR}"
         --bash "${STRIX_TEST_BASH}" --cmake "${CMAKE_COMMAND}" --finding 11 --version fixed)
 set_tests_properties(package-release-assets PROPERTIES TIMEOUT 90 LABELS "cpu;packaging")
+add_test(NAME package-dockerfiles
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_dockerfiles.py")
+set_tests_properties(package-dockerfiles PROPERTIES TIMEOUT 30 LABELS "cpu;packaging")
 if(WIN32)
     add_test(NAME package-win-cuda-unified
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/regressions.py"
