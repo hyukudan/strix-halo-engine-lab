@@ -419,7 +419,7 @@ bool qrtx_screened_head_enabled() {
 unsigned qrtx_screened_head_bits() {
     static const unsigned bits = [] {
         constexpr unsigned table[] = {2U, 4U, 8U};
-        return table[strix::env_choice("STRIX_QRTX_SCREENED_HEAD_BITS", 0U, {"2", "4", "8"})];
+        return table[strix::env_choice("STRIX_QRTX_SCREENED_HEAD_BITS", 2U, {"2", "4", "8"})];
     }();
     return bits;
 }
