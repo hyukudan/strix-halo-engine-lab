@@ -12017,27 +12017,46 @@ struct NanoRunner {
         static const bool hip_gdp_serial = (strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_SERIAL") != nullptr);
         const bool hip_use_wy = (!multislot && !save_snaps && T >= 16U && !hip_gdp_serial);
         if (hip_use_wy) {
-            const unsigned n_chunks = (T + 15U) / 16U;
-            if (pf.hip_wy_chunks < n_chunks) {
-                pf.hip_wy_chunks = n_chunks;
-                pf.hip_wy_q_dec = std::make_unique<gpu::Buffer<_Float16>>(flash_wy_fa::wy_q_dec_elems(GH, n_chunks));
-                pf.hip_wy_k_end = std::make_unique<gpu::Buffer<_Float16>>(flash_wy_fa::wy_k_end_elems(GH, n_chunks));
-                pf.hip_wy_w_mat = std::make_unique<gpu::Buffer<_Float16>>(flash_wy_fa::wy_w_elems(GH, n_chunks));
-                pf.hip_wy_a_mat = std::make_unique<gpu::Buffer<_Float16>>(flash_wy_fa::wy_a_elems(GH, n_chunks));
-                pf.hip_wy_p_mat = std::make_unique<gpu::Buffer<_Float16>>(flash_wy_fa::wy_p_elems(GH, n_chunks));
-                pf.hip_wy_gamma_end = std::make_unique<gpu::Buffer<float>>(flash_wy_fa::wy_g_elems(GH, n_chunks));
+            static const bool hip_wy_mall_chunk =
+                strix::envcfg::flag("STRIX_NANO_WY_MALL_CHUNK", false);
+            // Sub-chunk WY prep->scan to keep workspace inside the 32 MiB MALL on gfx1151
+            // (~27.9 MB for H=24 at 512 tokens vs ~223 MB at T=4096). 512 % 16 == 0 preserves
+            // exact 16-token inner chunk boundaries; memory & history thread bit-exact across calls.
+            constexpr unsigned kWyMallSubTok = 512U;
+            const unsigned wy_sub_tok = hip_wy_mall_chunk ? kWyMallSubTok : T;
+            const unsigned ws_chunks = (std::min(T, wy_sub_tok) + 15U) / 16U;
+            if (pf.hip_wy_chunks < ws_chunks) {
+                pf.hip_wy_chunks = ws_chunks;
+                pf.hip_wy_q_dec = std::make_unique<gpu::Buffer<_Float16>>(flash_wy_fa::wy_q_dec_elems(GH, ws_chunks));
+                pf.hip_wy_k_end = std::make_unique<gpu::Buffer<_Float16>>(flash_wy_fa::wy_k_end_elems(GH, ws_chunks));
+                pf.hip_wy_w_mat = std::make_unique<gpu::Buffer<_Float16>>(flash_wy_fa::wy_w_elems(GH, ws_chunks));
+                pf.hip_wy_a_mat = std::make_unique<gpu::Buffer<_Float16>>(flash_wy_fa::wy_a_elems(GH, ws_chunks));
+                pf.hip_wy_p_mat = std::make_unique<gpu::Buffer<_Float16>>(flash_wy_fa::wy_p_elems(GH, ws_chunks));
+                pf.hip_wy_gamma_end = std::make_unique<gpu::Buffer<float>>(flash_wy_fa::wy_g_elems(GH, ws_chunks));
             }
             flash_wy_fa::GdpWyWorkspace ws{
                 pf.hip_wy_q_dec->p, pf.hip_wy_k_end->p, pf.hip_wy_w_mat->p,
                 pf.hip_wy_a_mat->p, pf.hip_wy_p_mat->p, pf.hip_wy_gamma_end->p, pf.hip_wy_chunks};
-            flash_wy_fa::gdp_wy_prep_kernel<<<dim3(GH, n_chunks), 256, 0, stream>>>(
-                st.history.p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
-                gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"), T, -20.f, 1e-6f, ws);
-            double wy_p_ms = prof_mark(); pf_prof.gdp_wy_prep_ms += wy_p_ms;
-            flash_wy_fa::gdp_wy_scan_kernel<<<GH, 256, 0, stream>>>(
-                st.memory.p, st.history.p, pf.gdp_qkv->p, pf.gdp_gate->p,
-                store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, T, n_chunks, cfg.rms_eps, ws);
-            double wy_s_ms = prof_mark(); pf_prof.gdp_wy_scan_ms += wy_s_ms;
+            double wy_p_ms = 0.0, wy_s_ms = 0.0;
+            for (unsigned t0 = 0; t0 < T; t0 += wy_sub_tok) {
+                const unsigned sub_t = std::min(wy_sub_tok, T - t0);
+                const unsigned sub_chunks = (sub_t + 15U) / 16U;
+                const std::size_t qkv_off = std::size_t(t0) * GH * 704U;
+                const std::size_t beta_off = std::size_t(t0) * GH * 3U;
+                const std::size_t decay_off = std::size_t(t0) * GH;
+                const std::size_t gv_off = std::size_t(t0) * GH * 64U;
+                flash_wy_fa::gdp_wy_prep_kernel<<<dim3(GH, sub_chunks), 256, 0, stream>>>(
+                    st.history.p, pf.gdp_qkv->p + qkv_off, pf.gdp_taps->p,
+                    pf.gdp_beta_hr->p + beta_off, pf.gdp_decay->p + decay_off,
+                    gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"), sub_t, -20.f, 1e-6f, ws);
+                wy_p_ms += prof_mark();
+                flash_wy_fa::gdp_wy_scan_kernel<<<GH, 256, 0, stream>>>(
+                    st.memory.p, st.history.p, pf.gdp_qkv->p + qkv_off, pf.gdp_gate->p + gv_off,
+                    store.f32(p + "ssm_norm.weight"), pf.gdp_out->p + gv_off, sub_t, sub_chunks, cfg.rms_eps, ws);
+                wy_s_ms += prof_mark();
+            }
+            pf_prof.gdp_wy_prep_ms += wy_p_ms;
+            pf_prof.gdp_wy_scan_ms += wy_s_ms;
             pf_prof.gdp_recur_ms += (wy_p_ms + wy_s_ms);
         } else {
 #endif
