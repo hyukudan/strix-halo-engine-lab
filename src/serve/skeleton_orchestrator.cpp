@@ -542,7 +542,10 @@ struct VerdictTrie {
     std::vector<Node> nodes{1};
 };
 
-std::shared_ptr<const VerdictTrie> build_verdict_trie(const ApiTokenizer& tokenizer, bool allow_seq) {
+std::shared_ptr<const VerdictTrie> build_verdict_trie(
+    const ApiTokenizer& tokenizer,
+    bool allow_seq,
+    PlanClassHint plan_class) {
     auto trie = std::make_shared<VerdictTrie>();
     const std::size_t vocab = tokenizer.vocab_size();
     const auto insert = [&](std::string_view word) {
@@ -566,9 +569,15 @@ std::shared_ptr<const VerdictTrie> build_verdict_trie(const ApiTokenizer& tokeni
             }
         }
     };
-    if (allow_seq) insert("\nSEQ\n");
-    insert("\nLIST\n");
-    insert("\nCODE\n");
+    if (plan_class == PlanClassHint::list) {
+        insert("\nLIST\n");
+    } else if (plan_class == PlanClassHint::code) {
+        insert("\nCODE\n");
+    } else {
+        if (allow_seq) insert("\nSEQ\n");
+        insert("\nLIST\n");
+        insert("\nCODE\n");
+    }
     if (trie->nodes.empty() || trie->nodes[0].children.empty()) return {};
     return trie;
 }
@@ -777,7 +786,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (request.max_tokens < 2U * kMinSectionTokens + 1U) return single(request, nullptr, "budget");
         auto planner = request;
         const std::string hint_text = plan_v2
-            ? ("\n" + build_v2_planner_prompt(k, mode != SkeletonMode::on) + "\n")
+            ? ("\n" + build_v2_planner_prompt(k, mode != SkeletonMode::on, plan_class) + "\n")
             : ("\nPlan the answer in the user's language" +
                std::string(reasoning_end.empty() ? " without reasoning" : "") +
                ". Return only a JSON array of 2 to " +
@@ -848,7 +857,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 // api.cpp static_casts *published_history to ThinkingLoopGuard.
                 if (published_history) *published_history = inner_history;
                 if (engine_samples && (reasoning_end.empty() || marker < tokenizer.vocab_size())) {
-                    auto trie = build_verdict_trie(tokenizer, mode != SkeletonMode::on);
+                    auto trie = build_verdict_trie(tokenizer, mode != SkeletonMode::on, plan_class);
                     if (trie) {
                         const std::uint32_t close_id = reasoning_end.empty()
                             ? std::numeric_limits<std::uint32_t>::max()
@@ -947,6 +956,11 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 return single(request, nullptr, "planner_parse_failed");
             }
             v2_plan = parser.plan();
+            if ((plan_class == PlanClassHint::list && v2_plan.kind != PlanClass::sections) ||
+                (plan_class == PlanClassHint::code && v2_plan.kind != PlanClass::contract)) {
+                log_planner("plan_class_mismatch", tokenizer.decode(outline, false));
+                return single(request, nullptr, "plan_class_mismatch");
+            }
             if (spent + v2_plan.units.size() > request.max_tokens) {
                 log_planner("budget", tokenizer.decode(outline, false));
                 return single(request, nullptr, "budget");
@@ -1477,7 +1491,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         stats.cached_tokens = std::min(planner_cached_tokens, stats.prompt_tokens);
         const auto end = std::chrono::steady_clock::now();
         if (stats.generated_tokens) {
-            const auto decode_start = is_contract
+            const auto decode_start = plan_v2
                 ? (planner_saw_token ? planner_first_token : planner_start)
                 : first_emit;
             stats.decode_ms = std::chrono::duration<double, std::milli>(end - decode_start).count();

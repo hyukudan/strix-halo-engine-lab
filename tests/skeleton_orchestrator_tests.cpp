@@ -1877,6 +1877,140 @@ void test_roi4_lpt_dispatch_code_and_list() {
         check(out == "Z0O1T2T3", "LPT LIST streamed output must preserve original order 0,1,2,3");
     }
 }
+
+void test_plan_class_verdict_trie_mismatch_and_clock() {
+    // 1. Fixed plan_class (code / list) builds a single-path VerdictTrie where every step forces.
+    for (const PlanClassHint hint : {PlanClassHint::code, PlanClassHint::list}) {
+        const std::uint32_t expected_tok =
+            (hint == PlanClassHint::code) ? MockBpeVerdictTokenizer::kCode : MockBpeVerdictTokenizer::kList;
+        GenerationQueue queue;
+        MockBpeVerdictTokenizer tokenizer(false);
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'Q'};
+        request.max_tokens = 2048;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, "</think>"};
+        runner.mode = SkeletonMode::automatic; // Even with mode=auto, fixed plan_class forces only that verdict.
+        runner.plan_v2 = true;
+        runner.plan_class = hint;
+        std::jthread worker([&] { runner.run(request, parent, "plan-class-trie"); });
+
+        auto plan = queue.take(true).value();
+        auto h = plan.job.sampling.history;
+        check(h != nullptr, "fixed plan_class must attach VerdictTrieHistory");
+        h->commit(MockBpeVerdictTokenizer::kClose);
+
+        const auto p0 = h->patch();
+        check(p0.force == MockBpeVerdictTokenizer::kNl && p0.size == 0,
+              "fixed plan_class must force leading newline");
+        h->commit(MockBpeVerdictTokenizer::kNl);
+
+        const auto p1 = h->patch();
+        check(p1.force == expected_tok && p1.size == 0,
+              "fixed plan_class must force the requested verdict token with single-child force");
+        h->commit(expected_tok);
+
+        const auto p2 = h->patch();
+        check(p2.force == MockBpeVerdictTokenizer::kNl && p2.size == 0,
+              "fixed plan_class must force trailing newline");
+        h->commit(MockBpeVerdictTokenizer::kNl);
+
+        const auto p_done = h->patch();
+        check(p_done.force == UINT32_MAX && p_done.size == 0,
+              "fixed plan_class trie must complete after trailing newline");
+
+        parent.cancel();
+        queue.finish(plan, {});
+        worker.join();
+    }
+
+    // 2. Fallback to C=1 when parsed PlanClass disagrees with requested plan_class (e.g. engine_samples=false).
+    for (const PlanClassHint hint : {PlanClassHint::code, PlanClassHint::list}) {
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'P'};
+        request.max_tokens = 1024;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, ""};
+        runner.mode = SkeletonMode::on;
+        runner.plan_v2 = true;
+        runner.engine_samples = false;
+        runner.plan_class = hint;
+        std::jthread worker([&] { runner.run(request, parent, "plan-class-mismatch"); });
+
+        auto plan = queue.take(true).value();
+        const std::string wrong_plan = (hint == PlanClassHint::code)
+            ? "LIST\n4|Part A\n4|Part B\nEND\n"
+            : "CODE\n@@FILE a.js\n@@UNIT u1|4|fn a()\n@@UNIT u2|4|fn b()\nEND\n";
+        plan.ticket->publish_decode(plan.job.prompt.size(), tokenizer.encode(wrong_plan, false));
+        queue.finish(plan, {});
+
+        // Expect fallback to single C=1 request.
+        auto fallback = queue.take(true).value();
+        check(fallback.job.prompt == request.prompt, "mismatch fallback must submit original C=1 request");
+        fallback.ticket->publish_decode(fallback.job.prompt.size(), tokenizer.encode("SINGLE_OK", false));
+        queue.finish(fallback, {});
+        worker.join();
+
+        bool done = false;
+        const auto out = tokenizer.decode(parent.wait(1ms, done), true);
+        check(done && parent.error().empty(), "mismatch fallback must succeed");
+        check(out == "SINGLE_OK", "mismatch fallback must stream C=1 output");
+        const auto st = parent.stats();
+        const auto it = std::find_if(st.engine_extra.begin(), st.engine_extra.end(),
+                                     [](const auto& kv) { return kv.first == "skeleton_fallback_reason"; });
+        check(it != st.engine_extra.end() && it->second == "plan_class_mismatch",
+              "mismatch fallback must record skeleton_fallback_reason=plan_class_mismatch");
+    }
+
+    // 3. Unified decode_ms clock across LIST and CODE: both measure from planner_first_token, not first_emit.
+    for (const bool is_code : {false, true}) {
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'T'};
+        request.max_tokens = 2048;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, "!"};
+        runner.mode = SkeletonMode::on;
+        runner.plan_v2 = true;
+        runner.engine_samples = false;
+        std::jthread worker([&] { runner.run(request, parent, is_code ? "clock-code" : "clock-list"); });
+
+        auto plan = queue.take(true).value();
+        // Emit first planner thinking token, then sleep 45ms before finishing planner.
+        plan.ticket->publish_decode(plan.job.prompt.size(), tokenizer.encode("thinking...", false));
+        std::this_thread::sleep_for(45ms);
+        const std::string plan_body = is_code
+            ? "!\nCODE\n@@FILE app.js\n@@UNIT a|4|fn a()\n@@UNIT b|4|fn b()\nEND\n"
+            : "!\nLIST\n4|Part 1\n4|Part 2\nEND\n";
+        plan.ticket->publish_decode(plan.job.prompt.size(), tokenizer.encode(plan_body, false));
+        queue.finish(plan, {});
+
+        // Complete both branches immediately (< 5ms).
+        auto b0 = queue.take(true).value();
+        auto b1 = queue.take(true).value();
+        const std::string body0 = is_code ? "function a() { return 1; }\n```" : "Part 1\nAlpha";
+        const std::string body1 = is_code ? "function b() { return 2; }\n```" : "Part 2\nBeta";
+        b0.ticket->publish_decode(b0.job.prompt.size(), tokenizer.encode(body0, false));
+        queue.finish(b0, {});
+        b1.ticket->publish_decode(b1.job.prompt.size(), tokenizer.encode(body1, false));
+        queue.finish(b1, {});
+        worker.join();
+
+        bool done = false;
+        (void)parent.wait(1ms, done);
+        check(done && parent.error().empty(), "unified clock test run must succeed");
+        const auto st = parent.stats();
+        check(st.decode_ms >= 35.0,
+              is_code ? "CODE decode_ms must include planner time from planner_first_token"
+                      : "LIST decode_ms must include planner time from planner_first_token");
+    }
+}
 } // namespace
 
 int main() {
@@ -1973,5 +2107,6 @@ int main() {
     test_roi3_verdict_trie_history();
     test_p1_eos_prose_header_retry_and_stop_bare_at();
     test_roi4_lpt_dispatch_code_and_list();
+    test_plan_class_verdict_trie_mismatch_and_clock();
     std::cout << "PASS skeleton\n";
 }

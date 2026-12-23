@@ -528,6 +528,9 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
                 }
                 continue;
             }
+            if (trimmed.starts_with("@@UNIT") || trimmed.starts_with("@@FILE")) {
+                return set_invalid("invalid LIST line: CODE directive in LIST outline");
+            }
             const std::size_t bar = raw_line.find('|');
             if (bar == std::string_view::npos) {
                 return set_invalid("invalid LIST line: missing '|' separator");
@@ -537,8 +540,12 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
                 return set_invalid("invalid LIST line: size must be a positive integer");
             }
             std::string_view opening = raw_line.substr(bar + 1);
-            if (trim_hws(opening).empty()) {
+            const std::string_view trimmed_opening = trim_hws(opening);
+            if (trimmed_opening.empty()) {
                 return set_invalid("invalid LIST line: empty opening");
+            }
+            if (trimmed_opening.starts_with("@@UNIT") || trimmed_opening.starts_with("@@FILE")) {
+                return set_invalid("invalid LIST line: CODE directive in LIST outline");
             }
             PlanUnit unit;
             unit.id = std::to_string(plan_.units.size());
@@ -670,22 +677,42 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
     return set_invalid("expected SEQ, LIST, or CODE as first word");
 }
 
-std::string build_v2_planner_prompt(std::size_t max_units, bool allow_seq) {
+std::string build_v2_planner_prompt(std::size_t max_units, bool allow_seq, PlanClassHint hint) {
     const std::size_t k = std::max<std::size_t>(2, max_units);
     std::string out;
     out.append("---\n");
+    if (hint == PlanClassHint::code) {
+        out.append("Do not answer yet. Plan how to split the answer. First line: CODE\n");
+        out.append("CODE: \"@@FILE path\", then the real file text, with each large piece replaced by\n");
+        out.append("\"@@UNIT id|size|exact signatures and what it does\". Keep the frame minimal.\n");
+        out.append("The frame must be the complete valid file once units are filled in: units sit inside\n");
+        out.append("their wrappers (e.g. script tags), closers come after the last unit, never abbreviate with \"...\".\n");
+        out.append("size = expected length in hundreds of tokens. Finish with END.");
+        return out;
+    }
+    if (hint == PlanClassHint::list) {
+        out.append("Do not answer yet. Plan how to split the answer. First line: LIST\n");
+        out.append("LIST: optional \"=decision\" lines all parts must respect, then 2 to ");
+        out.append(std::to_string(k));
+        out.append(" lines\n");
+        out.append("\"size|first line of the part exactly as it should appear\", in the user's language.\n");
+        out.append("size = expected length in hundreds of tokens. Finish with END.");
+        return out;
+    }
     out.append("Do not answer yet. Plan how to split the answer. First line, one word:\n");
     if (allow_seq) {
         out.append("SEQ  if parts depend on each other's content, or the answer is short. Then stop.\n");
     }
-    out.append("LIST if parts can be written without seeing each other.\n");
-    out.append("CODE if the answer is files or code whose parts share names or types.\n");
+    out.append("CODE if the deliverable is one or more files or a program, even if its parts look independent.\n");
+    out.append("LIST only if the deliverable is prose whose parts can be written separately.\n");
+    out.append("CODE: \"@@FILE path\", then the real file text, with each large piece replaced by\n");
+    out.append("\"@@UNIT id|size|exact signatures and what it does\". Keep the frame minimal.\n");
+    out.append("The frame must be the complete valid file once units are filled in: units sit inside\n");
+    out.append("their wrappers (e.g. script tags), closers come after the last unit, never abbreviate with \"...\".\n");
     out.append("LIST: optional \"=decision\" lines all parts must respect, then 2 to ");
     out.append(std::to_string(k));
     out.append(" lines\n");
     out.append("\"size|first line of the part exactly as it should appear\", in the user's language.\n");
-    out.append("CODE: \"@@FILE path\", then the real file text, with each large piece replaced by\n");
-    out.append("\"@@UNIT id|size|exact signatures and what it does\". Keep the frame minimal.\n");
     out.append("size = expected length in hundreds of tokens. Finish with END.");
     return out;
 }
