@@ -190,10 +190,13 @@ std::string render_chat_template(const ChatTemplateInput& input) {
             raise("Unexpected message role.");
         }
     }
+    std::size_t boundary = out.size();
     if (input.add_generation_prompt) {
         out += "<|im_start|>assistant\n";
+        boundary = out.size();
         out += input.enable_thinking && !*input.enable_thinking ? "<think>\n\n</think>" + std::string(thinking_answer_separator) : "<think>\n";
     }
+    if (input.generation_boundary) *input.generation_boundary = boundary;
     return out;
 }
 

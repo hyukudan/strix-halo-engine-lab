@@ -1328,11 +1328,14 @@ struct ApiService::Impl {
         }
         std::string text;
         std::vector<std::size_t> breaks;
+        std::size_t generation_boundary = std::string::npos;
         input.literal_breaks = &breaks;
+        input.generation_boundary = &generation_boundary;
         try { text = config.chat_renderer ? config.chat_renderer(input) : render_chat_template(input); }
         catch (const ChatTemplateError& error) { throw ApiError(400, "invalid_request_error", error.what(), "messages"); }
         ChatPrompt out;
         input.literal_breaks = nullptr;
+        input.generation_boundary = nullptr;
         if (breaks.empty()) out.tokens = encode_prompt(text);
         else {
             breaks.push_back(text.size());
@@ -1371,9 +1374,12 @@ struct ApiService::Impl {
                 const MessageStartIdentity identity{"session-anchor", {}};
                 try {
                     const auto history = config.chat_renderer ? config.chat_renderer(head) : render_chat_template(head);
-                    if (const auto cut = message_start(text, out.tokens, history, identity, identity,
-                            [&](std::string_view part) { return tokenizer->encode(part, true); }))
-                        out.session_anchor = *cut;
+                    auto cut = message_start(text, out.tokens, history, identity, identity,
+                        [&](std::string_view part) { return tokenizer->encode(part, true); });
+                    if (!cut && generation_boundary < text.size())
+                        cut = message_start(text, out.tokens, std::string_view(text).substr(0, generation_boundary),
+                            identity, identity, [&](std::string_view part) { return tokenizer->encode(part, true); });
+                    if (cut) out.session_anchor = *cut;
                 } catch (const ChatTemplateError&) {}
             }
         // the stable prefix: the leading system messages and the tools rendered alone, when their tokens begin the prompt
