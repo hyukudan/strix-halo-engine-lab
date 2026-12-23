@@ -14,7 +14,7 @@
 
 namespace strix::cli {
 
-enum class Verb { help, version, doctor, support, devices, models, inspect, plan, run, serve, update, rollback };
+enum class Verb { help, version, doctor, support, devices, models, inspect, plan, run, serve };
 
 struct Request {
     Verb verb = Verb::help;

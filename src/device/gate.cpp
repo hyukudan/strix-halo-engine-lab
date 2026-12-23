@@ -249,9 +249,14 @@ Bound resolve(const Declaration* declaration, const std::vector<Visible>& all, c
                 if (auto denied = role_refusal(device, request.role); !denied.empty()) refuse(denied);
             return finish(Bound{std::move(device), gpu, "implicit", {}, {}, {}}, request);
         }
-        if (request.vendor == Vendor::amd && visible.size() == 1 && visible.front().integrated && request.select.empty() &&
-            request.profile != "generic-hip")
-            return finish(Bound{implicit_device(visible.front()), visible.front(), "implicit", {}, {}, {}}, request);
+        if (visible.size() == 1 && request.select.empty() &&
+            (request.ordinal < 0 || request.ordinal == visible.front().ordinal) &&
+            request.profile != "generic-hip") {
+            auto device = implicit_device(visible.front());
+            if (!request.role.empty())
+                if (auto denied = role_refusal(device, request.role); !denied.empty()) refuse(denied);
+            return finish(Bound{std::move(device), visible.front(), "implicit", {}, {}, {}}, request);
+        }
         std::string list;
         for (const auto& v : visible) list += (list.empty() ? "" : "; ") + describe(v);
         refuse("no device declaration was found, so every " + vendor +

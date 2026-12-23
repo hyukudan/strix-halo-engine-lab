@@ -219,8 +219,11 @@ void inspection(const fs::path& data, const Probes& probes, const ExecutableExis
     const auto& ceiling = planned.find("device_budgets")->as_array().front();
     require(ceiling.find("planned")->as_bool() && ceiling.find("arch")->as_string() == "gfx1151" &&
             ceiling.find("unified")->as_bool(), "profile-only CLI shape retains planning status and UMA facts");
-    require(invoke({"update"}, 2) == "not available in this release\n", "update stub");
-    require(invoke({"rollback"}, 2) == "not available in this release\n", "rollback stub");
+    refuses([&] { (void)parse({"update"}); }, "update ghost command removed");
+    refuses([&] { (void)parse({"rollback"}); }, "rollback ghost command removed");
+    require(invoke({"--help"}).find("update") == std::string::npos, "help omits update");
+    require(invoke({"--help"}).find("rollback") == std::string::npos, "help omits rollback");
+    require(parse({"run", "fixture-qwen", "--print-config"}).print_effective_config, "--print-config alias");
 
     const auto doctor_result = parse_json(invoke({"doctor", "--json"}));
     const auto& checks = doctor_result.find("checks")->as_array();
