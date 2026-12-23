@@ -2175,6 +2175,112 @@ void test_remote_planner_code_and_fallback() {
 }
 } // namespace
 
+void test_family_context_and_output_isolation() {
+    struct SafeContext final : GenerationContext {
+        int tag = 42;
+        bool skeleton_safe() const noexcept override { return true; }
+    };
+    // 1) Parallel branches: child jobs clear job.output and preserve job.family_context;
+    //    parent output->consume_tokens sees ONLY final emitted tokens (thought + ordered branches).
+    {
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        auto ctx = std::make_shared<SafeContext>();
+        auto out = std::make_shared<GenerationOutput>();
+        out->skeleton_safe = true;
+        Ids consumed;
+        out->consume_tokens = [&](std::span<const std::uint32_t> ids) {
+            consumed.insert(consumed.end(), ids.begin(), ids.end());
+            return true;
+        };
+        parent.attach_output(out);
+        GenerationJob request;
+        request.prompt = {'Q'};
+        request.max_tokens = 512;
+        request.stop_tokens = {0};
+        request.family_context = ctx;
+        request.output = out;
+        SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, "!"};
+        std::jthread worker([&] { runner.run(request, parent, "ctx-iso"); });
+        auto plan = queue.take(true).value();
+        check(!plan.job.output, "planner child must clear job.output");
+        check(plan.job.family_context == ctx, "planner child must preserve skeleton_safe family_context");
+        const auto make_stats = [](std::size_t prompt, std::size_t gen) {
+            GenerationStats s;
+            s.prompt_tokens = prompt;
+            s.generated_tokens = gen;
+            s.finish = "stop";
+            return s;
+        };
+        plan.job.on_tokens(tokenizer.encode("T![\"A\",\"B\"]", false));
+        queue.finish(plan, make_stats(plan.job.prompt.size(), 11));
+        std::vector<TakenJob> children;
+        for (int i = 0; i < 2; ++i) {
+            auto c = queue.take(true).value();
+            check(!c.job.output, "branch child must clear job.output");
+            check(c.job.family_context == ctx, "branch child must preserve skeleton_safe family_context");
+            children.push_back(std::move(c));
+        }
+        // Finish branch 1 before branch 0 to verify ordered delivery to output->consume_tokens.
+        children[1].job.on_tokens(Ids{'2', 0});
+        queue.finish(children[1], make_stats(children[1].job.prompt.size(), 2));
+        children[0].job.on_tokens(Ids{'1', 0});
+        queue.finish(children[0], make_stats(children[0].job.prompt.size(), 2));
+        worker.join();
+        bool done = false;
+        const auto emitted = parent.wait(100ms, done);
+        check(done && parent.error().empty(), "ctx-iso parent must finish cleanly");
+        check(emitted == (Ids{'T', '!', '1', '2'}), "ctx-iso emitted ids mismatch");
+        check(consumed == emitted, "output->consume_tokens must see exact emitted ids and never planner outline");
+    }
+    // 2) Single-job fallback: fallback child clears job.output so consume_tokens is invoked once.
+    {
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        auto ctx = std::make_shared<SafeContext>();
+        auto out = std::make_shared<GenerationOutput>();
+        out->skeleton_safe = true;
+        Ids consumed;
+        out->consume_tokens = [&](std::span<const std::uint32_t> ids) {
+            consumed.insert(consumed.end(), ids.begin(), ids.end());
+            return true;
+        };
+        parent.attach_output(out);
+        GenerationJob request;
+        request.prompt = {'Q'};
+        request.max_tokens = 512;
+        request.stop_tokens = {0};
+        request.family_context = ctx;
+        request.output = out;
+        SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, "!", nullptr, 512, SkeletonMode::automatic};
+        std::jthread worker([&] { runner.run(request, parent, "ctx-fb"); });
+        auto plan = queue.take(true).value();
+        check(!plan.job.output && plan.job.family_context == ctx, "fallback planner child isolation");
+        const auto make_stats = [](std::size_t prompt, std::size_t gen) {
+            GenerationStats s;
+            s.prompt_tokens = prompt;
+            s.generated_tokens = gen;
+            s.finish = "stop";
+            return s;
+        };
+        plan.job.on_tokens(tokenizer.encode("T![]", false));
+        queue.finish(plan, make_stats(plan.job.prompt.size(), 4));
+        auto fb = queue.take(true).value();
+        check(!fb.job.output, "fallback child must clear job.output");
+        check(fb.job.family_context == ctx, "fallback child must preserve family_context");
+        fb.job.on_tokens(Ids{'O', 'K'});
+        queue.finish(fb, make_stats(fb.job.prompt.size(), 2));
+        worker.join();
+        bool done = false;
+        const auto emitted = parent.wait(100ms, done);
+        check(done && parent.error().empty(), "fallback parent must finish cleanly");
+        check(emitted == (Ids{'O', 'K'}), "fallback emitted ids mismatch");
+        check(consumed == emitted, "fallback consume_tokens must run exactly once");
+    }
+}
+
 int main() {
     using S = SkeletonOrchestrator;
     check(S::parse_outline(R"({"points":[{"title":"a"},{"title":"b"}]})").size() == 2);
@@ -2271,5 +2377,6 @@ int main() {
     test_roi4_lpt_dispatch_code_and_list();
     test_plan_class_verdict_trie_mismatch_and_clock();
     test_remote_planner_code_and_fallback();
+    test_family_context_and_output_isolation();
     std::cout << "PASS skeleton\n";
 }

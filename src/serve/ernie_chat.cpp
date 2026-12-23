@@ -608,6 +608,7 @@ void bind_ernie_chat(ApiConfig& config, std::shared_ptr<const BpeTokenizer> toke
     config.stop_tokens = markers.stop_tokens();
     config.model_id = "ERNIE-5.5-Flash-Preview";
     config.default_thinking = true;
+    config.reasoning_end_marker = std::string(think_end);
     config.prepare_chat = [tokenizer](const Json& body) { return prepare(body, *tokenizer); };
     for (const char* field : {"chat_template_kwargs", "system_settings", "agent_storage", "examples", "options"})
         config.chat_extension_fields.emplace_back(field);
@@ -616,8 +617,10 @@ void bind_ernie_chat(ApiConfig& config, std::shared_ptr<const BpeTokenizer> toke
         if (previous) previous(request, body, job);
         const auto context = std::dynamic_pointer_cast<const ErnieRequest>(job.family_context);
         if (!context) return;
+        job.family_context.reset();
         job.output = make_token_output<ErnieCompletion>(
             tokenizer, markers, context->thinking, context->tools, context->tools_off);
+        job.output->skeleton_safe = !context->tools.size() && !context->tools_off;
     };
 }
 
