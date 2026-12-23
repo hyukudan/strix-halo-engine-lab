@@ -343,6 +343,188 @@ void test_mode_hint_and_planner_declined() {
     run_hint(SkeletonMode::automatic, R"({"mode":"sequential"})", "planner_declined");
     run_hint(SkeletonMode::on, "[bad", "planner_parse_failed");
 }
+
+void test_refill_and_order_with_slots_below_sections() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 2048;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 2, ""};
+    check(runner.max_sections == 0, "default max_sections must be 0 (auto)");
+    runner.max_sections = 6;
+    std::jthread worker([&] { runner.run(request, parent, "refill-order"); });
+
+    auto plan = queue.take(true).value();
+    plan.job.on_tokens(tokenizer.encode(R"(["S1","S2","S3","S4","S5","S6"])", false));
+    queue.finish(plan, {});
+
+    // Initial wave must launch at most slots=2 tickets.
+    auto b0 = queue.take(true).value();
+    auto b1 = queue.take(true).value();
+    check(!queue.take(false).has_value(), "initial wave must not exceed slots=2");
+
+    // Finish branch 1 before branch 0 (out-of-order completion).
+    b1.job.on_tokens(Ids{'B', 0});
+    queue.finish(b1, {});
+    // Freed slot must immediately refill with branch 2 (still <= 2 in flight).
+    auto b2 = queue.take(true).value();
+    check(!queue.take(false).has_value(), "refill after b1 must not exceed slots=2");
+
+    // Finish branch 2, refill with branch 3.
+    b2.job.on_tokens(Ids{'C', 0});
+    queue.finish(b2, {});
+    auto b3 = queue.take(true).value();
+    check(!queue.take(false).has_value(), "refill after b2 must not exceed slots=2");
+
+    // Finish branch 0, refill with branch 4.
+    b0.job.on_tokens(Ids{'A', 0});
+    queue.finish(b0, {});
+    auto b4 = queue.take(true).value();
+    check(!queue.take(false).has_value(), "refill after b0 must not exceed slots=2");
+
+    // Finish branch 4, refill with branch 5.
+    b4.job.on_tokens(Ids{'E', 0});
+    queue.finish(b4, {});
+    auto b5 = queue.take(true).value();
+    check(!queue.take(false).has_value(), "refill after b4 must not exceed slots=2");
+
+    // Finish branch 5 then branch 3.
+    b5.job.on_tokens(Ids{'F', 0});
+    queue.finish(b5, {});
+    b3.job.on_tokens(Ids{'D', 0});
+    queue.finish(b3, {});
+
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    check(done && parent.error().empty(), "refill run should finish cleanly");
+    check(ids == Ids{'A', 'B', 'C', 'D', 'E', 'F'}, "refill output order must stay strictly preserved");
+    check(extra_value(parent.stats(), "skeleton_branches") == "6", "expected 6 refilled branches");
+}
+
+void test_refill_cancel_cleans_active_tickets() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 2048;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 2, ""};
+    runner.max_sections = 6;
+    std::jthread worker([&] { runner.run(request, parent, "refill-cancel"); });
+
+    auto plan = queue.take(true).value();
+    plan.job.on_tokens(tokenizer.encode(R"(["S1","S2","S3","S4","S5","S6"])", false));
+    queue.finish(plan, {});
+
+    auto b0 = queue.take(true).value();
+    auto b1 = queue.take(true).value();
+    check(!queue.take(false).has_value(), "initial wave must not exceed slots=2");
+
+    // Finish b0 so b2 is refilled into the freed slot, leaving b1 and b2 active.
+    b0.job.on_tokens(Ids{'A', 0});
+    queue.finish(b0, {});
+    auto b2 = queue.take(true).value();
+    check(!queue.take(false).has_value(), "refill must keep at most slots=2 active");
+
+    parent.cancel();
+    worker.join();
+    check(b1.ticket->cancelled() && b2.ticket->cancelled(), "active refill tickets must be cancelled");
+    queue.finish(b1, {});
+    queue.finish(b2, {});
+    check(!queue.take(false).has_value(), "cancelled refill must not submit pending sections");
+    check(parent.stats().finish == "cancelled", "parent finish must be cancelled");
+}
+
+void test_explicit_max_sections_8_with_slots_2() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 2048;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 2, ""};
+    runner.max_sections = 8; // Explicit 8 must work even when slots=2.
+    std::jthread worker([&] { runner.run(request, parent, "refill-8"); });
+
+    auto plan = queue.take(true).value();
+    plan.job.on_tokens(tokenizer.encode(R"(["1","2","3","4","5","6","7","8"])", false));
+    queue.finish(plan, {});
+
+    std::vector<TakenJob> active;
+    active.emplace_back(queue.take(true).value());
+    active.emplace_back(queue.take(true).value());
+    check(!queue.take(false).has_value(), "initial wave must not exceed slots=2");
+    for (unsigned idx = 0; idx < 8; ++idx) {
+        auto job = std::move(active.front());
+        active.erase(active.begin());
+        job.job.on_tokens(Ids{static_cast<std::uint32_t>('1' + idx), 0});
+        queue.finish(job, {});
+        if (idx < 6) {
+            active.emplace_back(queue.take(true).value());
+            check(!queue.take(false).has_value(), "refill must not exceed slots=2");
+        }
+    }
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    check(done && parent.error().empty(), "explicit max_sections=8 run should succeed");
+    check(ids == Ids{'1', '2', '3', '4', '5', '6', '7', '8'}, "explicit max_sections=8 order mismatch");
+    check(extra_value(parent.stats(), "skeleton_branches") == "8", "expected 8 branches");
+}
+
+void test_refill_queue_full_retries() {
+    GenerationQueue queue(2);
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 1024;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 2, ""};
+    runner.max_sections = 3;
+    std::jthread worker([&] { runner.run(request, parent, "refill-retry"); });
+
+    auto plan = queue.take(true).value();
+    plan.job.on_tokens(tokenizer.encode(R"(["A","B","C"])", false));
+    queue.finish(plan, {});
+
+    auto b0 = queue.take(true).value();
+    auto b1 = queue.take(true).value();
+    // Fill both queue slots with unrelated jobs before finishing b0 so refill gets nullptr once.
+    GenerationJob filler;
+    filler.prompt = {'X'};
+    filler.max_tokens = 8;
+    auto f0 = queue.submit(filler);
+    auto f1 = queue.submit(filler);
+    check(f0 && f1, "fill bounded queue");
+
+    b0.job.on_tokens(Ids{'A', 0});
+    queue.finish(b0, {});
+    std::this_thread::sleep_for(25ms);
+    // Drain the fillers so the orchestrator's pending section C can refill cleanly.
+    auto tf0 = queue.take(true).value();
+    auto tf1 = queue.take(true).value();
+    queue.finish(tf0, {});
+    queue.finish(tf1, {});
+
+    auto b2 = queue.take(true).value();
+    b2.job.on_tokens(Ids{'C', 0});
+    queue.finish(b2, {});
+    b1.job.on_tokens(Ids{'B', 0});
+    queue.finish(b1, {});
+
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    check(done && parent.error().empty(), "queue-full refill should retry and succeed");
+    check(ids == Ids{'A', 'B', 'C'}, "queue-full refill order mismatch");
+}
 } // namespace
 
 int main() {
@@ -419,5 +601,9 @@ int main() {
     test_overload_status();
     test_control_token_think_stripped_when_reasoning_end_empty();
     test_mode_hint_and_planner_declined();
+    test_refill_and_order_with_slots_below_sections();
+    test_refill_cancel_cleans_active_tickets();
+    test_explicit_max_sections_8_with_slots_2();
+    test_refill_queue_full_retries();
     std::cout << "PASS skeleton\n";
 }
