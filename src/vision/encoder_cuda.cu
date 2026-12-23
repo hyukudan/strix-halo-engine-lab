@@ -85,6 +85,15 @@ struct Block {
     Dev n1w, n1b, n2w, n2b;
 };
 
+std::size_t tensor_scratch_bytes(const EncoderConfig& c, unsigned rows, unsigned chunk) {
+    const auto width = std::size_t{c.width};
+    const auto longest = std::size_t{rows};
+    const auto linear = std::max({longest * (width + c.patch_dim()), longest * 4 * width,
+                                  std::size_t{chunk} * (width + c.mlp_out())});
+    const auto attention = longest * (12 * width + 8 * c.heads * std::min(rows, 256U));
+    return std::max(linear * sizeof(float), attention);
+}
+
 }  // namespace
 
 bool cuda_supported(const EncoderConfig& c, std::string* why) {
@@ -304,14 +313,7 @@ EncoderOutput CudaEncoder::run(const PatchGrid& grid, const PositionInputs& pos,
     }
     // Reserve all tower temporaries before the first transfer. No allocation
     // inside a layer, including the first image or a larger grid.
-    if (im.blas) {
-        const auto width = std::size_t{c.width};
-        const auto longest = std::size_t{N};
-        const auto linear = std::max({longest * (width + c.patch_dim()), longest * 4 * width,
-                                      std::size_t{chunk} * (width + c.mlp_out())});
-        const auto attention = longest * (12 * width + 8 * c.heads * std::min(N, 256U));
-        im.scratch.reserve(std::max(linear * sizeof(float), attention));
-    }
+    if (im.blas) im.scratch.reserve(tensor_scratch_bytes(c, N, chunk));
     im.N = N;
     float* cur = im.ws.f();
     const auto take = [&](std::size_t count) {
@@ -339,13 +341,13 @@ EncoderOutput CudaEncoder::run(const PatchGrid& grid, const PositionInputs& pos,
     send(im.patches, grid.data);
     if (addend) send(im.pos, pos.addend);
     if (c.has_rope()) {
-        std::vector<float> cs(pos.angles.size()), sn(pos.angles.size());
-        for (std::size_t i = 0; i < cs.size(); ++i) {
-            cs[i] = static_cast<float>(std::cos(static_cast<double>(pos.angles[i])));
-            sn[i] = static_cast<float>(std::sin(static_cast<double>(pos.angles[i])));
-        }
-        send(im.cs, cs);
-        send(im.sn, sn);
+        const std::size_t count = pos.angles.size();
+        float* const cs = staging;
+        float* const sn = staging + count;
+        staging += 2U * count;
+        layout::compute_rope_trig(pos.angles.data(), count, cs, sn);
+        ck(cudaMemcpyAsync(im.cs, cs, count * 4U, cudaMemcpyHostToDevice, im.stream), "encode input");
+        ck(cudaMemcpyAsync(im.sn, sn, count * 4U, cudaMemcpyHostToDevice, im.stream), "encode input");
     }
     EncoderOutput out;
     out.rows = N;
@@ -380,6 +382,23 @@ EncoderOutput CudaEncoder::run(const PatchGrid& grid, const PositionInputs& pos,
 bool CudaEncoder::release_linear(const Tensor& w, const Tensor& bias) { return impl_->projector.release(w, bias); }
 
 void CudaEncoder::prepare_linear(const Tensor& w, const Tensor& bias) { (void)impl_->panel_for(w, bias); }
+
+void CudaEncoder::reserve(unsigned rows, unsigned tiles) {
+    auto& im = *impl_;
+    if (!rows || !tiles || tiles > rows) throw std::invalid_argument("vision cuda: reserve rows / tiles");
+    const auto& c = im.cfg;
+    const unsigned chunk = tower::mlp_chunk_rows(c, rows, im.opt.mlp_workspace_bytes);
+    const tower::Buffers b = tower::buffers(c, rows, chunk, c.has_learned());
+    const std::size_t bytes = b.total() * 4U;
+    if (im.ws.n < bytes) {
+        im.hidden = nullptr;
+        ++im.epoch;
+        im.ws.reset();
+        im.ws = Dev(bytes);
+    }
+    if (im.blas) im.scratch.reserve(tensor_scratch_bytes(c, rows, chunk));
+    im.reserve_host(std::max(b.x, b.patches + b.pos + 2 * b.trig));
+}
 
 void CudaEncoder::linear(const Tensor& w, const Tensor& bias, const float* x, std::size_t rows, float* y) {
     auto& im = *impl_;

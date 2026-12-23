@@ -151,6 +151,8 @@ struct Options {
     px::Settings prefix;
     std::string bind = "127.0.0.1", api_key_file, model_id{qx::kShape.name};
     std::string vision;  // --vision MMPROJ.gguf: image_url content parts (Qwen4 projector, shared media bridge)
+    bool vision_tensor_cores = false;  // --vision-tensor-cores: opt-in CUDA tensor-core vision tower (default off until gated)
+    bool vision_prepare = false;       // --vision-prepare: opt-in start-time projector/workspace prepare + warm-up (default off)
     std::vector<std::string> prompt_files;
     std::optional<std::uint32_t> generate;
     int port = 8080;
@@ -281,6 +283,8 @@ Options parse(int argc, char** argv) {
         else if (strix::residency::consume_cli_arg(a, next, residency_cli)) {}
         else if (a == "--slot-margin-mib") o.slot_margin_mib = static_cast<std::uint32_t>(std::stoul(next()));
         else if (a == "--vision") o.vision = next();
+        else if (a == "--vision-tensor-cores") o.vision_tensor_cores = true;
+        else if (a == "--vision-prepare") o.vision_prepare = true;
         else throw std::invalid_argument("unknown option " + a);
     }
     if (o.mtp_depth == 0 && request.engine.mtp_sidecar_gguf.empty()) request.no_mtp = true;
@@ -1796,13 +1800,16 @@ int main(int argc, char** argv) {
             vision_stack = strix::qwen_vision::make_serve_vision_stack(o.vision,
                 [&tokenizer](const std::string& text) { return tokenizer->encode(text); }, static_cast<std::uint32_t>(engine.hidden_size()),
                 config.vision.media.limits,
-                [](const strix::vision::EncoderConfig& c, const strix::vision::EncoderWeights& w) -> std::unique_ptr<strix::vision::EncoderBackend> {
+                [tensor_cores = o.vision_tensor_cores](const strix::vision::EncoderConfig& c, const strix::vision::EncoderWeights& w) -> std::unique_ptr<strix::vision::EncoderBackend> {
                     std::string why;
                     if (!strix::vision::cuda_supported(c, &why)) throw std::runtime_error("--vision: tower not supported on the device: " + why);
-                    auto e = std::make_unique<strix::vision::CudaEncoder>(c);
+                    strix::vision::CudaEncoderOptions opt;
+                    opt.tensor_cores = tensor_cores;
+                    auto e = std::make_unique<strix::vision::CudaEncoder>(c, opt);
                     e->load(w);
                     return e;
-                });
+                },
+                o.vision_prepare);
             config.vision.adapters = {vision_stack->bridge};
             config.vision.on_epoch = [](std::uint64_t) {};  // image prefixes are keyed by content (image_cache_key)
             std::cerr << "strix-cuda-qwen-serve: vision on (" << vision_stack->encoder->arithmetic() << " tower)" << std::endl;

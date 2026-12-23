@@ -1373,12 +1373,7 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
         }
         if (!pos.addend.empty()) std::memcpy(at(dpos), pos.addend.data(), pos.addend.size() * 4U);
         if (g.rope) {
-            float* const cs = at(dcos);
-            float* const sn = at(dsin);
-            for (std::size_t i = 0; i < pos.angles.size(); ++i) {
-                cs[i] = static_cast<float>(std::cos(static_cast<double>(pos.angles[i])));
-                sn[i] = static_cast<float>(std::sin(static_cast<double>(pos.angles[i])));
-            }
+            layout::compute_rope_trig(pos.angles.data(), pos.angles.size(), at(dcos), at(dsin));
         }
         ck(hipMemcpyAsync(im.ws.p, base, prefix, hipMemcpyHostToDevice, stream), "input upload");
     }
