@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1
+# Blueprint template — unbuilt pending first CI image build & smoke test.
+# CUDA 13.0 matches packaging/StrixSupportMatrix.cmake and docs/releasing/prebuilt-packages.md.
+
+ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.0.0-devel-ubuntu24.04
+ARG CUDA_RUNTIME_IMAGE=nvidia/cuda:13.0.0-runtime-ubuntu24.04
+
+FROM ${CUDA_DEVEL_IMAGE} AS builder
+
+ARG CUDA_ARCHS=120
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        cmake \
+        g++ \
+        git \
+        ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . .
+
+# Flags match packaging/package.sh (cuda-qwen mode) and CMakeLists.txt (STRIX_CUDA_QWEN_ONLY).
+RUN cmake -S . -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DBUILD_TESTING=OFF \
+        -DSTRIX_PACKAGING=ON \
+        -DCMAKE_SKIP_INSTALL_ALL_DEPENDENCY=ON \
+        -DSTRIX_LEGACY_MAINS=OFF \
+        -DSTRIX_WARNINGS_AS_ERRORS=ON \
+        -DSTRIX_CUDA_QWEN_ONLY=ON \
+        -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+    && targets="$(sed -En 's/^  (core|cuda):([A-Za-z0-9_.-]+)$/\2/p' build/packaging/build-cuda-qwen.txt)" \
+    && cmake --build build --parallel "$(nproc)" --target ${targets} \
+    && DESTDIR=/stage cmake --install build --component core --strip \
+    && DESTDIR=/stage cmake --install build --component cuda --strip
+
+FROM ${CUDA_RUNTIME_IMAGE} AS runtime
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /stage/usr /usr
+
+EXPOSE 8080
+ENTRYPOINT ["strix-serve"]
+CMD ["--help"]
