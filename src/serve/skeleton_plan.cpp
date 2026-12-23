@@ -256,6 +256,45 @@ bool contains_fence_line(std::string_view sv) {
     return false;
 }
 
+bool is_unindented_end(std::string_view raw_line) {
+    if (!raw_line.starts_with("END")) {
+        return false;
+    }
+    return trim_hws(raw_line.substr(3)).empty();
+}
+
+bool has_unclosed_opening_fence(std::string_view text) {
+    const std::string normalized = normalize_newlines(text);
+    std::string_view sv = strip_leading_blank_lines(normalized);
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+    }
+    if (!trim_hws(sv).starts_with("```")) {
+        return false;
+    }
+    const std::size_t first_nl = sv.find('\n');
+    if (first_nl == std::string_view::npos) {
+        return true;
+    }
+    const std::string_view rest = sv.substr(first_nl + 1);
+    std::string_view tail = rest;
+    while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.back()))) {
+        tail.remove_suffix(1);
+    }
+    if (!tail.ends_with("```")) {
+        return true;
+    }
+    const std::size_t fence_pos = tail.size() - 3;
+    if (fence_pos == 0 || tail[fence_pos - 1] == '\n') {
+        return false;
+    }
+    const std::size_t line_start = tail.rfind('\n', fence_pos - 1);
+    const std::string_view before = (line_start == std::string_view::npos)
+        ? tail.substr(0, fence_pos)
+        : tail.substr(line_start + 1, fence_pos - (line_start + 1));
+    return !trim_hws(before).empty();
+}
+
 } // namespace
 
 PlanParser::PlanParser(bool thinking_open)
@@ -402,7 +441,7 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
             const auto [raw_line, has_eol] = lines[i];
             const std::string_view trimmed = trim_hws(raw_line);
             if (!has_eol) {
-                if (eof && trimmed == "END") {
+                if (eof && is_unindented_end(raw_line)) {
                     flush_shell_text(plan_, current_file, pending_shell);
                     if (!seen_file) {
                         return set_invalid("CODE plan requires at least one @@FILE");
@@ -416,7 +455,7 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
                 return Status::more;
             }
 
-            if (trimmed == "END") {
+            if (is_unindented_end(raw_line)) {
                 flush_shell_text(plan_, current_file, pending_shell);
                 if (!seen_file) {
                     return set_invalid("CODE plan requires at least one @@FILE");
@@ -599,13 +638,13 @@ std::size_t merge_excess_units(
         return 0;
     }
 
-    auto find_unit_file = [&plan](std::size_t unit_idx) -> std::string_view {
-        for (const auto& piece : plan.shell) {
-            if (piece.unit.has_value() && *piece.unit == unit_idx) {
-                return piece.file;
+    auto find_unit_shell = [&plan](std::size_t unit_idx) -> std::optional<std::size_t> {
+        for (std::size_t s = 0; s < plan.shell.size(); ++s) {
+            if (plan.shell[s].unit.has_value() && *plan.shell[s].unit == unit_idx) {
+                return s;
             }
         }
-        return {};
+        return std::nullopt;
     };
 
     std::size_t merged = 0;
@@ -616,9 +655,22 @@ std::size_t merge_excess_units(
         std::uint64_t best_sum = 0;
         for (std::size_t i = 0; i + 1 < plan.units.size(); ++i) {
             if (plan.kind == PlanClass::contract) {
-                const std::string_view f0 = find_unit_file(i);
-                const std::string_view f1 = find_unit_file(i + 1);
-                if (f0 != f1) {
+                const auto pos0 = find_unit_shell(i);
+                const auto pos1 = find_unit_shell(i + 1);
+                if (!pos0.has_value() || !pos1.has_value() || *pos0 >= *pos1) {
+                    continue;
+                }
+                if (plan.shell[*pos0].file != plan.shell[*pos1].file) {
+                    continue;
+                }
+                bool gap_only_ws = true;
+                for (std::size_t s = *pos0 + 1; s < *pos1; ++s) {
+                    if (plan.shell[s].unit.has_value() || !trim_ws(plan.shell[s].text).empty()) {
+                        gap_only_ws = false;
+                        break;
+                    }
+                }
+                if (!gap_only_ws) {
                     continue;
                 }
             }
@@ -713,6 +765,10 @@ std::string strip_code_fence(std::string_view text) {
 }
 
 bool validate_code_unit(std::string_view text, std::string& reason) {
+    if (has_unclosed_opening_fence(text)) {
+        reason = "code unit has unclosed code fence";
+        return false;
+    }
     const std::string stripped = strip_code_fence(text);
     if (trim_ws(stripped).empty()) {
         reason = "code unit is empty after stripping fences";

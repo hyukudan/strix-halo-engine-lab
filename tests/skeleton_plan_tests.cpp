@@ -163,11 +163,13 @@ void test_code_single_file_html() {
     check(strip_code_fence("\n\n```py\n    if True:\n        return 1\n```") == "    if True:\n        return 1",
           "fenced python leading indent must be preserved");
 
-    // Reject stray fence lines and prose around fences.
+    // Reject stray fence lines, prose around fences, and unclosed opening fences.
     check(!validate_code_unit("Here is the code:\n```js\nconst x = 1;\n```", reason),
           "leading prose before fence must fail");
     check(!validate_code_unit("```js\nconst x = 1;\n```\nDone!", reason),
           "trailing prose after fence must fail");
+    check(!validate_code_unit("```js\nconst x = 1;\n", reason),
+          "unclosed opening fence must fail");
 
     check(!validate_code_unit("```\n   \n```", reason), "empty fenced unit should fail");
     check(!validate_code_unit("function x() {}\n@@UNIT y|1|z", reason), "leftover @@UNIT should fail");
@@ -204,6 +206,21 @@ void test_code_multi_file() {
     PlanParser p;
     check(p.feed(raw) == PlanParser::Status::complete, "multi-file CODE plan should complete");
     check(p.plan().units.size() == 3, "expected 3 units across 3 files");
+
+    // Indented END inside SQL/block must not terminate CODE plan.
+    {
+        PlanParser sp;
+        const std::string sql_raw =
+            "CODE\n"
+            "@@FILE query.sql\n"
+            "CASE WHEN x > 0 THEN 1\n"
+            "  END\n"
+            "@@UNIT u1|2|SELECT 1;\n"
+            "@@UNIT u2|2|SELECT 2;\n"
+            "END\n";
+        check(sp.feed(sql_raw) == PlanParser::Status::complete, "indented SQL END must not close CODE plan");
+        check(sp.plan().units.size() == 2, "expected 2 SQL units after indented END");
+    }
 
     const std::vector<std::string> bodies = {
         "struct Vec3 { float x, y, z; };",
@@ -323,6 +340,26 @@ void test_budgets_and_merging() {
         // Attempt to merge across different files (a.js vs b.js) must stop.
         check(merge_excess_units(cplan, 128U, 128U) == 0,
               "CODE merge must not merge across different files");
+    }
+
+    // CODE merge: must NOT merge units separated by non-whitespace shell code.
+    {
+        PlanParser cp;
+        const std::string sep_raw =
+            "CODE\n"
+            "@@FILE classes.hpp\n"
+            "class A {\n"
+            "@@UNIT a_body|1|int a;\n"
+            "};\n"
+            "class B {\n"
+            "@@UNIT b_body|1|int b;\n"
+            "};\n"
+            "END\n";
+        check(cp.feed(sep_raw) == PlanParser::Status::complete, "CODE separator setup failed");
+        SkeletonPlan cplan = cp.plan();
+        check(merge_excess_units(cplan, 128U, 128U) == 0,
+              "CODE merge must not merge across non-whitespace shell text");
+        check(cplan.units.size() == 2, "both units must remain separate");
     }
 }
 
