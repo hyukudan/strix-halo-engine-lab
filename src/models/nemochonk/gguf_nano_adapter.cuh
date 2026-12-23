@@ -13642,7 +13642,7 @@ struct NanoRunner {
                                    bool multislot, bool multislot_verify2 = false) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         const bool use_ep_graph = (ep_world > 1U && !window_ring_mode && use_graph && T >= 1U && T <= kEpMaxGraphT &&
-                                   !multislot && !(profile_decode && dec_prof_active));
+                                   !multislot && !(profile_decode && dec_prof_active) && !capture_expert_stats);
         if (use_ep_graph) {
             auto &seq = ep_fwd_graphs[T][save_gdp_snaps ? 1 : 0];
             if (seq.captured && seq.d_pos0 == d_pos0) {
@@ -14793,13 +14793,15 @@ inline int run_main(int argc, char **argv) {
             if (dp.size() > max_prompt_len) max_prompt_len = dp.size();
         }
     }
-    if (max_prompt_len + size_t(max_tokens) > size_t(ctx)) {
+    const size_t mtp_verify_extra = (concurrency > 1U && mtp_draft > 0U) ? 1U : 0U;
+    if (max_prompt_len + size_t(max_tokens) + mtp_verify_extra > size_t(ctx)) {
         throw std::invalid_argument("prompt length (" + std::to_string(max_prompt_len) +
                                     ") + max_tokens (" + std::to_string(max_tokens) +
+                                    (mtp_verify_extra ? ") + 1 (MTP verify" : "") +
                                     ") exceeds --ctx (" + std::to_string(ctx) + ")");
     }
     const bool force_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
-    const unsigned max_seq_est = unsigned(max_prompt_len) + max_tokens;
+    const unsigned max_seq_est = unsigned(max_prompt_len) + max_tokens + unsigned(mtp_verify_extra);
     runner.skip_indexer = !force_indexer && (ctx <= set.cfg.idx_top_k || max_seq_est <= set.cfg.idx_top_k);
     auto t0 = Clock::now();
     const unsigned load_ep_world = runner.window_ring_mode ? 1U : eff_ep_world;
@@ -15099,6 +15101,8 @@ inline int run_main(int argc, char **argv) {
     bool multislot_parity_ok = true;
     NanoRunner::ExpertStatsSummary expert_stats_summary{};
     unsigned expert_stats_step = 0U;
+    unsigned expert_stats_rows = 0U;
+    size_t stats_step_gen = 0;
 
     std::vector<unsigned> distinct_init_tok;
     std::vector<unsigned> distinct_init_pos;
@@ -15198,11 +15202,17 @@ inline int run_main(int argc, char **argv) {
             if (do_stats_round) {
                 expert_stats_summary = runner.summarize_expert_stats();
                 expert_stats_step = mtp_round_idx;
+                expert_stats_rows = concurrency * 2U;
                 runner.capture_expert_stats = false;
             }
             if (bad) throw std::runtime_error("non-finite logits during multislot MTP verify");
             bool any_reject = false;
+            size_t round_emitted = 0;
             for (unsigned c = 0; c < concurrency; ++c) {
+                if (slot_gen[c].size() >= max_tokens) {
+                    h_accept[c] = 0U;
+                    continue;
+                }
                 const bool acc = (h_target[c * 2U] == h_draft[c]) && (slot_gen[c].size() + 1U < max_tokens);
                 h_accept[c] = acc ? 1U : 0U;
                 if (!acc) any_reject = true;
@@ -15214,10 +15224,12 @@ inline int run_main(int argc, char **argv) {
                     slot_tok[c] = h_target[c * 2U + 1U];
                     slot_gen[c].push_back(slot_tok[c]);
                     slot_pos[c] += 2U;
+                    round_emitted += 2U;
                 } else {
                     if (slot_gen[c].size() < max_tokens) {
                         slot_tok[c] = h_target[c * 2U];
                         slot_gen[c].push_back(slot_tok[c]);
+                        round_emitted += 1U;
                     }
                     slot_pos[c] += 1U;
                 }
@@ -15228,6 +15240,11 @@ inline int run_main(int argc, char **argv) {
             const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
             mtp_copy_prev_h_slots_kernel<<<dim3((set.cfg.hidden + 255U) / 256U, concurrency), 256, 0, runner.stream>>>(
                 runner.mtp_prev_h_slots->p, hv_src, runner.d_slot_accept->p, set.cfg.hidden);
+            if (do_stats_round) {
+                gpu::check(cudaStreamSynchronize(runner.stream));
+                stats_step_gen = round_emitted;
+                d0 = Clock::now();
+            }
         }
         generated = slot_gen[0];
         multislot_total_gen = 0;
@@ -15285,7 +15302,10 @@ inline int run_main(int argc, char **argv) {
             if (do_stats_step) {
                 expert_stats_summary = runner.summarize_expert_stats();
                 expert_stats_step = step;
+                expert_stats_rows = concurrency;
                 runner.capture_expert_stats = false;
+                stats_step_gen = concurrency;
+                d0 = Clock::now();
             }
             if (bad) throw std::runtime_error("non-finite logits at multislot decode step " + std::to_string(step));
             for (unsigned c = 0; c < concurrency; ++c) {
@@ -15418,7 +15438,10 @@ inline int run_main(int argc, char **argv) {
             if (do_stats_step) {
                 expert_stats_summary = runner.summarize_expert_stats();
                 expert_stats_step = step;
+                expert_stats_rows = 1U;
                 runner.capture_expert_stats = false;
+                stats_step_gen = 1U;
+                d0 = Clock::now();
             }
             if (bad) throw std::runtime_error("non-finite logits at decode step " + std::to_string(step));
             generated.push_back(next_id);
@@ -15433,20 +15456,30 @@ inline int run_main(int argc, char **argv) {
     if (profile_prefill) runner.pf_prof.print();
     if (profile_decode && runner.dec_prof.steps > 0) runner.dec_prof.print();
     if (concurrency > 1U && generated.size() > 1) {
+        const size_t timed_total = (stats_step_gen > 0 && multislot_total_gen > stats_step_gen)
+                                       ? (multislot_total_gen - stats_step_gen)
+                                       : multislot_total_gen;
         const size_t per_slot = generated.size() - 1;
-        const double agg_tps = double(multislot_total_gen) / std::max(decode_s, 1e-9);
-        const double per_tps = double(per_slot) / std::max(decode_s, 1e-9);
+        const double timed_per_slot = double(timed_total) / double(concurrency);
+        const double agg_tps = double(timed_total) / std::max(decode_s, 1e-9);
+        const double per_tps = timed_per_slot / std::max(decode_s, 1e-9);
         std::cout << "Decode (C=" << concurrency << (distinct_prompts ? " distinct" : "") << "): "
                   << multislot_total_gen << " tok ("
                   << per_slot << " tok/slot) in " << decode_s << " s ("
                   << agg_tps << " tok/s agg, " << per_tps << " tok/s/slot)"
                   << " | slot_parity=" << (distinct_prompts ? "DISTINCT" : (multislot_parity_ok ? "EXACT" : "MISMATCH")) << "\n";
-    } else if (generated.size() > 1)
-        std::cout << "Decode: " << (generated.size() - 1) << " tok in " << decode_s << " s ("
-                  << (double(generated.size() - 1) / std::max(decode_s, 1e-9)) << " tok/s)\n";
+    } else if (generated.size() > 1) {
+        const size_t total_gen = generated.size() - 1;
+        const size_t timed_gen = (stats_step_gen > 0 && total_gen > stats_step_gen)
+                                     ? (total_gen - stats_step_gen)
+                                     : total_gen;
+        std::cout << "Decode: " << total_gen << " tok in " << decode_s << " s ("
+                  << (double(timed_gen) / std::max(decode_s, 1e-9)) << " tok/s)\n";
+    }
     if (want_expert_stats && expert_stats_summary.layers > 0U) {
         std::cout << std::fixed << std::setprecision(1)
                   << "Expert stats (C=" << concurrency
+                  << ", rows=" << expert_stats_rows
                   << ", step=" << expert_stats_step
                   << ", layers=" << expert_stats_summary.layers << "):"
                   << " uniq/layer min=" << expert_stats_summary.min_uniq
