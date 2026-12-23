@@ -28,6 +28,7 @@
 #include "qwen_gdn_replay.hpp"
 #include "cuda/core/recur_cuda.cuh"
 #include "../../core/head_argmax.cuh"
+#include "../../core/head_screened.cuh"
 #include "strix/cuda/qwen_hc.hpp"
 #include "strix/cuda/qwen_hc_fp16_range.hpp"
 #include "strix/cuda/amd_math.cuh"
@@ -406,7 +407,20 @@ struct SegTable {
     std::uint16_t* ple_before;
 };
 constexpr std::uint32_t kTableKey = 0xffffffffU;  // first word of a table-mode graph key (never a session id); multiseg: kTableKey - 1
-constexpr std::uint32_t kModeKey = 0xfffffff0U;   // session-keyed graphs: (kModeKey, multiseg) pair at the end (never a session id)
+constexpr std::uint32_t kModeKey = 0xfffffff0U;   // session-keyed graphs: (kModeKey, flags) pair at the end (never a session id)
+constexpr std::uint32_t kLogitsKey = 0xfffffff1U; // table-mode suffix when want_logits requires the full head alongside a screened head
+
+bool qrtx_screened_head_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QRTX_SCREENED_HEAD", false);
+    return on;
+}
+unsigned qrtx_screened_head_bits() {
+    static const unsigned bits = [] {
+        constexpr unsigned table[] = {2U, 4U, 8U};
+        return table[strix::env_choice("STRIX_QRTX_SCREENED_HEAD_BITS", 0U, {"2", "4", "8"})];
+    }();
+    return bits;
+}
 
 // dst = src (32-bit words), both read from table slots: the snapshot copies of a table-mode window.
 __global__ void copy_slot_kernel(std::uint16_t* const* src_slot, std::uint16_t* const* dst_slot, std::uint64_t words) {
@@ -543,6 +557,8 @@ struct Prefill::Impl : BlockFields {
     hc::HcPacked hc_out{};                     // final hyper mix (decode)
     float* head_logits = nullptr;              // decode: [cap][vocab]
     std::uint32_t* argmax_dev = nullptr;       // decode: [8]
+    std::unique_ptr<strix::cuda::core::head_screened::ResidentQ8Screen> target_screen;
+    float* target_screen_x = nullptr;          // decode: [max_lanes][hidden] FP32 activations for target_screen
     // ---- decode window (rollback of a partial accept); the window scratch below holds the rows of every session of the
     // open cohort window (session i at its window_offset) until commit_cohort.
     bool window = false;                       // run_block in window mode (GDN rows kept per layer, split state)
@@ -580,6 +596,8 @@ struct Prefill::Impl : BlockFields {
         if (mtp_stash_next) cudaFree(mtp_stash_next);
         if (gdn_replay) cudaFree(gdn_replay);
         if (gdn_replay_pinned) cudaFreeHost(gdn_replay_pinned);
+        if (target_screen_x) cudaFree(target_screen_x);
+        if (draft_screen_x) cudaFree(draft_screen_x);
     }
     std::size_t graph_cap = 512;                   // layouts up to 16 rows (C8 with 1-draft windows: 256)
     std::uint64_t graph_clock = 0, graph_captures = 0, graph_replays = 0, graph_evictions = 0, eager_windows = 0;
@@ -614,7 +632,7 @@ struct Prefill::Impl : BlockFields {
     void qsa_layer(std::uint32_t l, const Segment* seg, std::uint32_t count);
     bool multiseg = true;                          // STRIX_QRTX_MULTISEG=0: GDN/QSA cores launched per session
     void window_prologue(const Segment* seg, std::uint32_t count);
-    void step_tail(std::uint32_t rows);
+    void step_tail(std::uint32_t rows, bool want_logits = false);
     void commit_one(SessionState& s, std::uint32_t keep);
     void undo_one(SessionState& s);
     void poison(SessionState& s) noexcept;
@@ -638,6 +656,8 @@ struct Prefill::Impl : BlockFields {
     std::uint32_t* draft_ids = nullptr;
     std::uint32_t draft_vocab = 0;
     float* draft_logits = nullptr;
+    std::unique_ptr<strix::cuda::core::head_screened::ResidentQ8Screen> draft_screen;
+    float* draft_screen_x = nullptr;           // draft: [kMaxStepRows][hidden] FP32 activations for draft_screen
     float* draft_scratch = nullptr;            // routed experts [10][640]
     std::uint16_t* draft_wide = nullptr;       // [3][10240]
     std::uint32_t* draft_token = nullptr;      // device word: the token the next draft step embeds
@@ -1289,6 +1309,22 @@ void Prefill::Impl::upload_draft() {
     teacher_hidden = dev_alloc<std::uint16_t>((cohort_plan::kMaxWindowRows + 1) * geometry.model.expanded(), "teacher hidden");
     teacher_next = dev_alloc<std::uint32_t>(cohort_plan::kMaxWindowRows + 1, "teacher next");
     ck(cudaStreamSynchronize(stream), "draft upload");
+    if (qrtx_screened_head_enabled() && draft_head && draft_vocab > 0U) {
+        namespace hs = strix::cuda::core::head_screened;
+        const unsigned width = geometry.model.hidden;
+        const unsigned max_lanes = std::min<unsigned>(kMaxStepRows, strix::core::screened_head_plan::kMaxLanes);
+        const unsigned bits = qrtx_screened_head_bits();
+        auto screen = std::make_unique<hs::ResidentQ8Screen>(
+            static_cast<const std::uint8_t*>(draft_head), static_cast<std::size_t>(kRowBytes),
+            draft_vocab, width, 0.0F, stream, bits, max_lanes);
+        if (screen && screen->usable()) {
+            draft_screen_x = dev_alloc<float>(std::uint64_t{max_lanes} * width, "draft screen x");
+            std::fprintf(stderr, "qwen cuda screened draft head: %u-bit plane, vocab %u, width %u, max_lanes %u (%.1f MiB)\n",
+                         screen->plane_bits(), draft_vocab, width, max_lanes,
+                         static_cast<double>(screen->device_bytes()) / (1024.0 * 1024.0));
+            draft_screen = std::move(screen);
+        }
+    }
 }
 
 // The BlockFields buffers for blocks of up to `rows` rows (the current BlockFields set). qsa_chunk: rows per QSA chunk
@@ -1453,6 +1489,23 @@ void Prefill::Impl::allocate() {
         ck(cudaMallocHost(&moe_sticky_pinned, (1 + window_stride) * 4), "pinned moe sticky");
         win_rows = dev_zero<float>(std::uint64_t{geometry.model.gdn_layers()} * window_stride * gdn_stride, "window gdn rows");
         win_raw = dev_zero<float>(std::uint64_t{geometry.model.gdn_layers()} * window_stride * gdn::kConvWidth, "window conv inputs");
+        if (qrtx_screened_head_enabled()) {
+            namespace hs = strix::cuda::core::head_screened;
+            const void* head = w.get("output.weight");
+            const unsigned width = geometry.model.hidden;
+            const std::size_t q8_rb = std::size_t{width / 32U} * 34U;
+            const unsigned max_lanes = std::min<unsigned>(window_stride, strix::core::screened_head_plan::kMaxLanes);
+            const unsigned bits = qrtx_screened_head_bits();
+            auto screen = std::make_unique<hs::ResidentQ8Screen>(
+                static_cast<const std::uint8_t*>(head), q8_rb, hc::kVocab, width, 0.0F, stream, bits, max_lanes);
+            if (screen && screen->usable()) {
+                target_screen_x = dev_alloc<float>(std::uint64_t{max_lanes} * width, "target screen x");
+                std::fprintf(stderr, "qwen cuda screened head: %u-bit plane, vocab %u, width %u, max_lanes %u (%.1f MiB)\n",
+                             screen->plane_bits(), hc::kVocab, width, max_lanes,
+                             static_cast<double>(screen->device_bytes()) / (1024.0 * 1024.0));
+                target_screen = std::move(screen);
+            }
+        }
     }
     // host staging: every row component's rows plus the fixed blob
     const std::uint64_t P = cfg.max_positions;
@@ -2925,7 +2978,7 @@ void Prefill::Impl::window_prologue(const Segment* seg, std::uint32_t count) {
     }
 }
 
-void Prefill::Impl::step_tail(std::uint32_t rows) {
+void Prefill::Impl::step_tail(std::uint32_t rows, bool want_logits) {
     nvtx_push("head");
     struct Pop { ~Pop() { nvtx_pop(); } } pop;
     hc::HcMixArgs a;
@@ -2942,22 +2995,33 @@ void Prefill::Impl::step_tail(std::uint32_t rows) {
     else hc::hc_mix(a, tables, stream);
     const void* head = w.get("output.weight");
     static const bool head1 = strix::envcfg::flag("STRIX_QRTX_HEAD1", false);
-    if (head1)  // reference seam: the one-row kernel per row
-        for (std::uint32_t r = 0; r < rows; ++r)
-            hc::lm_head(hidden + std::uint64_t{r} * geometry.model.hidden, head, hc::kVocab, head_logits + std::uint64_t{r} * hc::kVocab, stream);
-    else
-        for (std::uint32_t r0 = 0; r0 < rows; r0 += 8U)  // the head kernel takes 1..8 rows; same per-row DAG at every count
-            hc::lm_head_rows(hidden + std::uint64_t{r0} * geometry.model.hidden, geometry.model.hidden, std::min(8U, rows - r0), head, hc::kVocab,
-                             head_logits + std::uint64_t{r0} * hc::kVocab, hc::kVocab, stream);
-    {  // greedy pick per row (select_greedy_token semantics: a non-finite logit -> 0xffffffff), shared multi-block form
+    const bool use_screened = !want_logits && !head1 && target_screen && target_screen->usable() &&
+                              rows > 0U && rows <= target_screen->max_lanes();
+    if (use_screened) {
+        namespace hs = strix::cuda::core::head_screened;
         namespace hp = strix::cuda::core::head_argmax;
-        hp::View v;
-        v.logits = head_logits;
-        v.stride = hc::kVocab;
-        v.count = hc::kVocab;
-        v.rows = rows;
-        v.partial = reinterpret_cast<strix::head_argmax::Pick*>(argmax_dev + window_stride);
-        ck(hp::pick_rows(v, hp::EmitIndexOrNone{argmax_dev}, stream), "head pick");
+        const unsigned width = geometry.model.hidden;
+        ck(hs::launch_widen_bf16_rows(hidden, rows, width, width, target_screen_x, width, stream), "head widen");
+        ck(target_screen->enqueue(target_screen_x, hp::EmitIndexOrNone{argmax_dev}, stream, rows, width),
+           "head screened");
+    } else {
+        if (head1)  // reference seam: the one-row kernel per row
+            for (std::uint32_t r = 0; r < rows; ++r)
+                hc::lm_head(hidden + std::uint64_t{r} * geometry.model.hidden, head, hc::kVocab, head_logits + std::uint64_t{r} * hc::kVocab, stream);
+        else
+            for (std::uint32_t r0 = 0; r0 < rows; r0 += 8U)  // the head kernel takes 1..8 rows; same per-row DAG at every count
+                hc::lm_head_rows(hidden + std::uint64_t{r0} * geometry.model.hidden, geometry.model.hidden, std::min(8U, rows - r0), head, hc::kVocab,
+                                 head_logits + std::uint64_t{r0} * hc::kVocab, hc::kVocab, stream);
+        {  // greedy pick per row (select_greedy_token semantics: a non-finite logit -> 0xffffffff), shared multi-block form
+            namespace hp = strix::cuda::core::head_argmax;
+            hp::View v;
+            v.logits = head_logits;
+            v.stride = hc::kVocab;
+            v.count = hc::kVocab;
+            v.rows = rows;
+            v.partial = reinterpret_cast<strix::head_argmax::Pick*>(argmax_dev + window_stride);
+            ck(hp::pick_rows(v, hp::EmitIndexOrNone{argmax_dev}, stream), "head pick");
+        }
     }
     ck(cudaMemcpyAsync(argmax_pinned, argmax_dev, std::uint64_t{rows} * 4, cudaMemcpyDeviceToHost, stream), "argmax d2h");
     if (window) ck(cudaMemcpyAsync(moe_sticky_pinned, moe_sticky, (1 + rows) * 4, cudaMemcpyDeviceToHost, stream), "moe sticky d2h");
@@ -3061,7 +3125,9 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
         }
         off += c.rows;
     }
-    if (!table) { key.push_back(kModeKey); key.push_back(multi_key ? 1U : 0U); }
+    const bool full_head = want_logits && m.target_screen != nullptr;
+    if (table) { if (full_head) key.push_back(kLogitsKey); }
+    else { key.push_back(kModeKey); key.push_back((multi_key ? 1U : 0U) | (full_head ? 2U : 0U)); }
     const auto n = static_cast<std::uint32_t>(segs.size());
     // registered before the first launch: any failure below poisons exactly these sessions (n-gram restored, length 0)
     for (auto* s : members) s->window_open = true;
@@ -3089,7 +3155,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
             // eager (also the warm-up before the first capture of this key)
             m.window_prologue(segs.data(), n);
             m.run_block(segs.data(), n, pad);
-            m.step_tail(total);
+            m.step_tail(total, want_logits);
             if (seen) *seen += 1;
             ++m.eager_windows;
         } else {
@@ -3131,7 +3197,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                     m.table_mode = table;
                     m.window_prologue(segs.data(), n);
                     m.run_block(segs.data(), n, pad);
-                    m.step_tail(total);
+                    m.step_tail(total, want_logits);
                     m.table_mode = false;
                     close();
                 } catch (...) {
@@ -4020,8 +4086,17 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
         hc::combine(m.shared_out, m.routed_out, 1, m.combined, m.stream);
         hc::inject(wide_attn, m.combined, m.injection, 1, wide_mlp, m.stream);
         mix(wide_mlp, mwf("nextn.hc_head_norm.weight"), nullptr, m.mtp_hc_head);
-        hc::lm_head(m.hidden, m.draft_head, m.draft_vocab, m.draft_logits, m.stream);
-        md::select(m.draft_logits, m.draft_vocab, m.draft_ids, m.draft_sel + 2 * k, m.draft_token, m.stream);
+        if (m.draft_screen && m.draft_screen->usable()) {
+            namespace hs = strix::cuda::core::head_screened;
+            const unsigned width = impl_->geometry.model.hidden;
+            ck(hs::launch_widen_bf16_rows(m.hidden, 1U, width, width, m.draft_screen_x, width, m.stream), "draft head widen");
+            ck(m.draft_screen->enqueue_draft(m.draft_screen_x, m.draft_ids, m.draft_sel + 2 * k, 2U, m.draft_token,
+                                             m.stream, 1U, width),
+               "draft head screened");
+        } else {
+            hc::lm_head(m.hidden, m.draft_head, m.draft_vocab, m.draft_logits, m.stream);
+            md::select(m.draft_logits, m.draft_vocab, m.draft_ids, m.draft_sel + 2 * k, m.draft_token, m.stream);
+        }
         ck(cudaMemcpyAsync(wide_src, wide_mlp, impl_->geometry.model.expanded() * 2, cudaMemcpyDeviceToDevice, m.stream), "draft state");
         source = wide_src;
         if (!per_step_sync) continue;
@@ -4192,10 +4267,19 @@ std::vector<Draft> Prefill::draft_cohort(const std::vector<DraftRequest>& reques
         hc::combine(m.shared_out, m.routed_out, a, m.combined, m.stream);
         hc::inject(wide_attn, m.combined, m.injection, a, wide_mlp, m.stream);
         mix(wide_mlp, a, mwf("nextn.hc_head_norm.weight"), nullptr, m.mtp_hc_head);
-        hc::lm_head_rows(m.hidden, impl_->geometry.model.hidden, a, m.draft_head, m.draft_vocab, m.bd_logits, m.draft_vocab, m.stream);
-        for (std::uint32_t j = 0; j < a; ++j)
-            md::select(m.bd_logits + std::uint64_t{j} * m.draft_vocab, m.draft_vocab, m.draft_ids,
-                m.bd_sel + (std::uint64_t{j} * kMaxStepRows + k) * 2, m.bd_token + j, m.stream);
+        if (m.draft_screen && m.draft_screen->usable() && a <= m.draft_screen->max_lanes()) {
+            namespace hs = strix::cuda::core::head_screened;
+            const unsigned width = impl_->geometry.model.hidden;
+            ck(hs::launch_widen_bf16_rows(m.hidden, a, width, width, m.draft_screen_x, width, m.stream), "draft head widen");
+            ck(m.draft_screen->enqueue_draft(m.draft_screen_x, m.draft_ids, m.bd_sel + 2U * k, 2U * kMaxStepRows,
+                                             m.bd_token, m.stream, a, width),
+               "draft head screened");
+        } else {
+            hc::lm_head_rows(m.hidden, impl_->geometry.model.hidden, a, m.draft_head, m.draft_vocab, m.bd_logits, m.draft_vocab, m.stream);
+            for (std::uint32_t j = 0; j < a; ++j)
+                md::select(m.bd_logits + std::uint64_t{j} * m.draft_vocab, m.draft_vocab, m.draft_ids,
+                    m.bd_sel + (std::uint64_t{j} * kMaxStepRows + k) * 2, m.bd_token + j, m.stream);
+        }
         ck(cudaMemcpyAsync(wide_src, wide_mlp, std::uint64_t{a} * impl_->geometry.model.expanded() * 2, cudaMemcpyDeviceToDevice, m.stream), "draft state");
     }
     std::vector<std::uint32_t> all(2ULL * kMaxStepRows * chains);
