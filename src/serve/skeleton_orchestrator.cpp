@@ -423,16 +423,19 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         } else {
                             thought.insert(thought.end(), ids.begin(), it + 1);
                             seen_reasoning_end = true;
-                            feed_span = std::span<const std::uint32_t>(&*(it + 1),
-                                static_cast<std::size_t>(ids.end() - (it + 1)));
+                            const auto after = static_cast<std::size_t>(it - ids.begin()) + 1;
+                            feed_span = std::span<const std::uint32_t>(ids).subspan(after);
                         }
                     } else {
                         feed_span = ids;
                     }
                     if (!feed_span.empty()) {
                         outline.insert(outline.end(), feed_span.begin(), feed_span.end());
-                        const auto chunk = tokenizer.decode(feed_span, false);
-                        status = parser.feed(chunk);
+                        // Decode the full accumulated outline so multi-byte UTF-8 sequences
+                        // split across streamed token chunks are never replaced with U+FFFD.
+                        const auto full_text = tokenizer.decode(outline, false);
+                        parser.reset(false);
+                        status = parser.feed(full_text);
                         if (status == PlanParser::Status::sequential ||
                             status == PlanParser::Status::complete ||
                             status == PlanParser::Status::invalid) {
@@ -481,9 +484,13 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 return single(request, nullptr, "budget");
             planned_count = v2_plan.units.size();
             merge_excess_units(v2_plan, budget, kMinSectionTokens);
-            if (v2_plan.units.size() < 2)
+            if (v2_plan.units.size() < 2 ||
+                static_cast<std::uint64_t>(v2_plan.units.size()) * kMinSectionTokens > budget)
                 return single(request, nullptr, "budget");
             unit_budgets = split_weighted_budgets(v2_plan, budget, kMinSectionTokens);
+            if (unit_budgets.size() != v2_plan.units.size() ||
+                std::any_of(unit_budgets.begin(), unit_budgets.end(), [](std::uint32_t b) { return b == 0; }))
+                return single(request, nullptr, "budget");
             is_contract = (v2_plan.kind == PlanClass::contract);
             plan_class_name = is_contract ? "contract" : "sections";
             titles.reserve(v2_plan.units.size());
@@ -511,9 +518,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                     suffix_texts.push_back(std::move(s));
                 } else {
                     titles.push_back(u.opening);
-                    retry_seeds.push_back("\n" + u.opening + "\n");
-                    std::string s = "\nWrite only part " + std::to_string(i + 1) + " starting with:\n" +
-                        u.opening + "\n";
+                    const std::string opening_seed = u.opening.starts_with('\n') ? u.opening : ("\n" + u.opening);
+                    retry_seeds.push_back(opening_seed + "\n");
+                    std::string s = "\nWrite only part " + std::to_string(i + 1) +
+                        ", starting with a newline and this exact line:\n" + u.opening + "\n";
                     if (!v2_plan.decisions.empty()) {
                         s += "Respect these decisions:\n";
                         for (const auto& dec : v2_plan.decisions) s += "- " + dec + "\n";
@@ -697,6 +705,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (!is_contract && !thought.empty() && !emit(thought)) return;
         OrderedBranchStreamer stream(count, emit);
         std::vector<Ids> unit_token_buffers(is_contract ? count : 0);
+        std::vector<bool> unit_invalid(is_contract ? count : 0, false);
         stats.prompt_tokens = request.prompt.size();
         stats.finish = "stop";
         std::vector<bool> retried(count, false);
@@ -787,13 +796,15 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                             const auto elapsed_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - branch_start[i]).count();
                             const auto child = ticket->stats();
-                            unit_token_buffers[i].clear();
-                            branch_tokens[i] = 0;
-                            emitted[i] = false;
                             if (retry_branch(i, true, raw_body.empty() ? "empty" : "invalid_code_unit",
-                                             false, elapsed_ms, child.finish))
+                                             false, elapsed_ms, child.finish)) {
+                                unit_token_buffers[i].clear();
+                                branch_tokens[i] = 0;
+                                emitted[i] = false;
                                 continue;
+                            }
                         }
+                        if (!valid) unit_invalid[i] = true;
                         const auto finish_time = std::chrono::steady_clock::now();
                         branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
                         const auto child = ticket->stats();
@@ -842,8 +853,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         }
         if (is_contract && !parent.cancelled()) {
             std::vector<std::string> unit_bodies(count);
-            for (std::size_t i = 0; i < count; ++i)
-                unit_bodies[i] = strip_code_fence(tokenizer.decode(unit_token_buffers[i], true));
+            for (std::size_t i = 0; i < count; ++i) {
+                if (!unit_invalid[i])
+                    unit_bodies[i] = strip_code_fence(tokenizer.decode(unit_token_buffers[i], true));
+            }
             const std::string stitched = stitch_contract_plan(v2_plan, unit_bodies);
             if (!thought.empty() && !emit(thought)) return;
             const auto stitched_ids = tokenizer.encode(stitched, false);
