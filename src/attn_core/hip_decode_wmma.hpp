@@ -10,6 +10,8 @@
 
 #include <cstdio>
 #include <iostream>
+#include <optional>
+#include <string>
 
 namespace strix::attn_core::dense::packed_decode {
 
@@ -26,15 +28,10 @@ inline unsigned split_fill_budget_units(const hip::arch::ProcessorUnits& process
     return processors.reported;
 }
 inline unsigned resolve_hip_decode_split_fill(profile::Name tier) {
-    const bool requested = envcfg::flag("STRIX_HIP_DECODE_SPLIT_FILL", false, EnvFlagMatch::exact);
+    static const bool requested = envcfg::flag("STRIX_HIP_DECODE_SPLIT_FILL", false, EnvFlagMatch::exact);
     const bool lossy = tier == profile::Name::fast || tier == profile::Name::turbo;
     hip::arch::ProcessorUnits processors{};
-    int device = 0;
-    hipDeviceProp_t properties{};
-    if (requested && hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&properties, device) == hipSuccess &&
-        properties.multiProcessorCount > 0)
-        processors = hip::arch::processor_units_from(properties.gcnArchName,
-                                                     static_cast<unsigned>(properties.multiProcessorCount));
+    if (requested) processors = hip::arch::detail::current_device_caps().processors;
     const unsigned units = split_fill_budget_units(processors);
     const unsigned bound = requested && lossy ? units : 0U;
     static bool reported = false;
@@ -56,8 +53,8 @@ inline unsigned resolve_hip_decode_split_fill(profile::Name tier) {
 // walking 8 serial key tiles; 16 splits give 128 work-groups of 4 tiles. The split count changes the merge order, so
 // FAST and EXACT keep the incumbent rule. One receipt line when the variable is set.
 inline unsigned resolve_hip_decode_step_splits(profile::Name tier) {
-    const int requested = envcfg::number<int>("STRIX_HIP_DECODE_STEP_SPLITS", 0, 0,
-                                              static_cast<int>(attn::split_fill::kMaxSplits));
+    static const int requested = envcfg::number<int>("STRIX_HIP_DECODE_STEP_SPLITS", 0, 0,
+                                                     static_cast<int>(attn::split_fill::kMaxSplits));
     const bool turbo = tier == profile::Name::turbo;
     const unsigned bound = requested >= 2 && turbo ? static_cast<unsigned>(requested) : 0U;
     static bool reported = false;
@@ -72,7 +69,7 @@ inline unsigned resolve_hip_decode_step_splits(profile::Name tier) {
 // STRIX_HIP_DECODE_FP8_RING (default off; TURBO only): the contiguous decode KV ring of a visit stores E4M3 group-32
 // rows (kv-e4m3-e8m0-g32-pow2-v1), written by the prepared GQA glue and read by the step flash and the WMMA route.
 inline bool resolve_hip_decode_fp8_ring(profile::Name tier) {
-    const bool requested = envcfg::flag("STRIX_HIP_DECODE_FP8_RING", false, EnvFlagMatch::exact);
+    static const bool requested = envcfg::flag("STRIX_HIP_DECODE_FP8_RING", false, EnvFlagMatch::exact);
     const bool turbo = tier == profile::Name::turbo;
     static bool reported = false;
     if (requested && !reported) {
@@ -89,18 +86,18 @@ inline attn::HipDecodeWmma resolve_hip_decode_wmma(profile::Name tier,
                                                     serve::ResidentArithmeticPolicy arithmetic = {},
                                                     std::string_view unset = "0") {
     const auto wmma = [&]() -> attn::HipDecodeWmma {
-        const auto* raw = envcfg::text(attn::kHipDecodeWmmaLever.env.data());
-        const std::string_view setting = raw ? raw : unset;
+        static const std::optional<std::string> raw = []() -> std::optional<std::string> {
+            const auto* v = envcfg::text(attn::kHipDecodeWmmaLever.env.data());
+            return v ? std::optional<std::string>(v) : std::nullopt;
+        }();
+        const std::string_view setting = raw ? std::string_view(*raw) : unset;
         const bool row = setting == "row";
         // Row and window modes reduce every row as a one-row tile: no width trial.
         const bool window = setting == "window";
         const bool trial = row || window || arithmetic.allow_width_dependent_trial(setting == "1",
             attn::kHipDecodeWmmaLever.env, std::cerr);
         if (!trial || (tier != profile::Name::fast && tier != profile::Name::turbo)) return {};
-        int device = 0;
-        hipDeviceProp_t properties{};
-        if (hipGetDevice(&device) != hipSuccess || hipGetDeviceProperties(&properties, device) != hipSuccess) return {};
-        const std::string_view target = properties.gcnArchName;
+        const std::string_view target = hip::arch::detail::current_device_caps().arch;
         return attn::HipDecodeWmma::resolve(tier, target.substr(0U, target.find(':')), trial, row, window);
     };
     auto result = wmma();

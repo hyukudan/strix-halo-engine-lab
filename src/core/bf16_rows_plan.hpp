@@ -123,7 +123,8 @@ inline bool bf16_rows_input_aligned(const float* input) noexcept {
 // route is a qualification arm. A width-invariant decode route needs no override.
 inline bool wide_bf16_verify_candidate(profile::all_on::Tier tier) {
     using enum profile::all_on::Tier;
-    return (tier == fast || tier == turbo) && envcfg::flag("STRIX_DENSE_WIDE_VERIFY", false);
+    static const bool enabled = envcfg::flag("STRIX_DENSE_WIDE_VERIFY", false);
+    return (tier == fast || tier == turbo) && enabled;
 }
 
 enum class WideBf16Verify { automatic, tight, refused };
