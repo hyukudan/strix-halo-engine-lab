@@ -17,6 +17,17 @@ struct HadamardUnobserved {
     static constexpr bool boundary = true;
     __device__ __forceinline__ void step(float) const {}
 };
+namespace detail {
+template <unsigned Stride, class Observe>
+__device__ __forceinline__ void hadamard128_step(float (&values)[4], unsigned lane, const Observe& observe) {
+    #pragma unroll
+    for(int j=0;j<4;++j) {
+        float peer=strix::hip_wave32_dpp::xor32<Stride,strix::hip_wave32_dpp::DppExchange>(values[j]);
+        values[j]=(lane&Stride)?peer-values[j]:values[j]+peer;
+        observe.step(values[j]);
+    }
+}
+} // namespace detail
 // Four contiguous wave-sized slices give each lane indices lane+32*j.
 // Strides 1..16 communicate across lanes; strides 32,64 remain in registers.
 // The operation order matches the ascending-stride FP32 reference exactly.
@@ -26,15 +37,13 @@ struct HadamardUnobserved {
 // RN32 boundary on the scaled values (a caller whose next RN16 conversion materializes itself may drop it).
 template <class Observe>
 __device__ __forceinline__ void hadamard128(float (&values)[4], unsigned lane, const Observe& observe) {
-    #pragma unroll
-    for(int stride=1;stride<32;stride*=2) {
-        #pragma unroll
-        for(int j=0;j<4;++j) {
-            float peer=strix::hip_wave32_dpp::xor32<strix::hip_wave32_dpp::DppExchange>(values[j],stride);
-            values[j]=(lane&static_cast<unsigned>(stride))?peer-values[j]:values[j]+peer;
-            observe.step(values[j]);
-        }
-    }
+    // Compile-time stride dispatch avoids the runtime 5-way switch in
+    // hip_wave32_dpp::xor32(value, distance) and keeps exact wave32 DPP.
+    detail::hadamard128_step<1>(values, lane, observe);
+    detail::hadamard128_step<2>(values, lane, observe);
+    detail::hadamard128_step<4>(values, lane, observe);
+    detail::hadamard128_step<8>(values, lane, observe);
+    detail::hadamard128_step<16>(values, lane, observe);
     #pragma unroll
     for(int stride=1;stride<4;stride*=2) {
         #pragma unroll
