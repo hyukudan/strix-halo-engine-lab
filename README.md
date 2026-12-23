@@ -162,6 +162,22 @@ Save your prompt as `prompt.txt`. The target-only CLI command works without a si
 | `turbo` | FAST plus additional options that pass the TURBO gate and improve on FAST in their regime. |
 | `quality` | Opt-in model-defined quality mode. The shared resolver adds declared loop depth to an EXACT or FAST base. Some native family tools expose a separate quality pack. |
 
+Both `fast` and `turbo` only turn on bit-changing optimizations after passing `gate v2` on held-out
+text against the same engine's `exact` reference (and an evaluation-order null). See
+[docs/methodology.md](docs/methodology.md) for the full class and window rules.
+
+| Gate v2 base bar (vs. `exact`) | `fast` | `turbo` |
+| --- | ---: | ---: |
+| KL divergence (max) | `0.02` | `0.12` |
+| Top-1 agreement (min) | `93%` | `85%` |
+| ΔNLL vs. `exact` (max, nats/token) | `0.01` | `0.06` |
+| MoE free-running route flip ratio vs. null (max) | `1.5×` | `3.0×` |
+
+In `fast`, a single-window catastrophe guard also rejects any window with KL above
+`max(0.06, 3 × mean null KL)` or top-1 agreement below `85%`; anything that passes `fast` belongs
+in `fast`, so `turbo` only adds levers that trade a bounded extra margin for measurable speed over
+`fast`.
+
 The TOML preset applies when a launcher resolves the profile. A route with native resolution
 delegates to the engine. Supply an explicit profile to compare runs under the same policy.
 
