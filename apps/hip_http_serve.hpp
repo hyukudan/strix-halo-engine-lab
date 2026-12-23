@@ -830,7 +830,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
             table->rows[request.id] = std::move(row);
             return;
         }
-        if (job.sampling.temperature == 0.0) return;
+        if (job.sampling.temperature == 0.0 && !job.sampling.history) return;
         if (!samples) throw std::invalid_argument("temperature must be 0 when Qwen HTTP sampling is disabled");
         std::string error;
         if (!make_http_mtp_sampler(job.sampling, error, options)) throw std::invalid_argument(error);
@@ -1076,7 +1076,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             request.tool_draft = job.tool_draft;
             request.ngram_peers = job.ngram_peers;
             std::string sampling = job.constraint && job.constraint->transform.active() ? "greedy-logit-transform-v1" : "greedy";
-            if (job.sampling.temperature != 0.0) {
+            if (job.sampling.temperature != 0.0 || job.sampling.history) {
                 std::string error;
                 // Coupled acceptance, the command line's default too: a drafted row draws the same keyed target uniform as
                 // a plain row, so a seed gives the same tokens whatever the cohort's draft schedule (exact in distribution).

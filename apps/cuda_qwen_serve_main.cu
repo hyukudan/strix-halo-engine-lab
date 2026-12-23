@@ -116,7 +116,7 @@ constexpr SamplingBinding kSampling{};
 #endif
 
 const char* unsupported_sampled_field(const serve::GenerationJob& job, bool cohort) {
-    if (job.sampling.temperature == 0.0) return nullptr;
+    if (job.sampling.temperature == 0.0 && !job.sampling.history) return nullptr;
     if (job.constraint) {
         if (job.constraint->thinking) return "thinking_policy";
         if (job.constraint->program) return "response_format";
@@ -497,7 +497,7 @@ public:
         if (!image_plan.empty()) image_key = strix::vision::image_cache_key(image_plan);
         const std::vector<std::uint32_t>& cache_key = image_plan.empty() ? job.prompt : image_key;
         std::optional<strix::TokenSampler> sampler;
-        if (job.sampling.temperature != 0.0) {
+        if (job.sampling.temperature != 0.0 || job.sampling.history) {
             if (!supports_sampling()) {
                 st.error_status = 400; st.error_code = "invalid_request_error";
                 throw serve::GenerationRequestError(st, "temperature: sampling is unavailable in this build");
@@ -928,7 +928,7 @@ private:
             st.error_code = "context_length_exceeded";
             error = "prompt longer than the context";
         }
-        else if (t.job.sampling.temperature != 0.0 && !kSampling.make) {
+        else if ((t.job.sampling.temperature != 0.0 || t.job.sampling.history) && !kSampling.make) {
             st.error_status = 400;
             st.error_code = "invalid_request_error";
             error = "temperature: sampling is unavailable in this build";
@@ -1121,7 +1121,7 @@ private:
             s.job.reset();
             return;
         }
-        if (job.sampling.temperature != 0.0) {
+        if (job.sampling.temperature != 0.0 || job.sampling.history) {
             try {
                 s.sampler = kSampling.make(job, o_.sampler_options);
             } catch (const std::invalid_argument& ex) {
