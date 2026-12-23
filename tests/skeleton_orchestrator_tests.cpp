@@ -1071,8 +1071,8 @@ void test_plan_v2_code_compact_prefix_and_length_fence() {
     u1.job.on_tokens(tokenizer.encode("```\nfunction initGL(c) { return c.getContext('webgl2');", false));
     queue.finish(u1, len_stats);
 
-    // u2: emits valid code then spills into @@UNIT on finish="length" -> must trim spillover and keep without retry!
-    u2.job.on_tokens(tokenizer.encode("function buildShaders(gl) { return 1; }\n@@UNIT extra|5|oops", false));
+    // u2: emits valid code then spills into truncated final-line @@UNI marker on finish="length" -> trim and keep without retry!
+    u2.job.on_tokens(tokenizer.encode("function buildShaders(gl) { return 1; }\n@@UNI", false));
     queue.finish(u2, len_stats);
 
     check(!queue.take(false).has_value(), "length-truncated valid CODE units must not trigger bogus retries");
@@ -1086,10 +1086,78 @@ void test_plan_v2_code_compact_prefix_and_length_fence() {
     const auto pos_sh = out.find("function buildShaders(gl)");
     const auto pos_close = out.find("</html>");
     check(pos_gl != std::string::npos, "leading bare fence + length unit must be preserved");
-    check(pos_sh != std::string::npos, "length unit before @@UNIT spillover must be preserved");
-    check(out.find("@@UNIT") == std::string::npos, "spilled @@UNIT marker must be trimmed");
+    check(pos_sh != std::string::npos, "length unit before truncated @@UNI spillover must be preserved");
+    check(out.find("@@UNI") == std::string::npos, "truncated @@UNI marker must be trimmed");
     check(pos_close != std::string::npos && pos_gl < pos_close && pos_sh < pos_close,
           "sibling units must appear before closing </html>");
+}
+
+void test_plan_v2_code_stop_bare_fence_and_prose_spillover_retry() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'R'};
+    request.max_tokens = 2048;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, ""};
+    runner.mode = SkeletonMode::on;
+    runner.plan_v2 = true;
+    std::jthread worker([&] { runner.run(request, parent, "v2-code-retries"); });
+
+    auto plan = queue.take(true).value();
+    const std::string code_plan =
+        "CODE\n"
+        "@@FILE app.html\n"
+        "<!DOCTYPE html><html><body><script>\n"
+        "@@UNIT a|10|Helper A\n"
+        "@@UNIT b|10|Helper B\n"
+        "</script></body></html>\n"
+        "END\n";
+    plan.job.on_tokens(tokenizer.encode(code_plan, false));
+    bool cancelled = false;
+    for (int i = 0; i < 200; ++i) {
+        if (plan.ticket->cancelled()) { cancelled = true; break; }
+        std::this_thread::sleep_for(2ms);
+    }
+    check(cancelled, "v2 CODE retries test must cancel planner on END");
+    queue.finish(plan, {});
+
+    auto u0 = queue.take(true).value();
+    auto u1 = queue.take(true).value();
+    // P2-4: trailing shell closes </script>, so worker suffix must mention </script>.
+    const auto u0_prompt = tokenizer.decode(u0.job.prompt, false);
+    check(u0_prompt.find("</script>, </body>, or </html>") != std::string::npos,
+          "HTML worker suffix must mention </script> when later shell closes it");
+
+    GenerationStats stop_stats;
+    stop_stats.finish = "stop";
+    GenerationStats len_stats;
+    len_stats.finish = "length";
+
+    // P1-2: leading bare ``` + prose on finish="stop" MUST yield empty body and trigger retry!
+    u0.job.on_tokens(tokenizer.encode("```\nThe unit is already covered in the shell.", false));
+    queue.finish(u0, stop_stats);
+    auto u0_retry = queue.take(true).value();
+    u0_retry.job.on_tokens(tokenizer.encode("function a() { return 1; }\n```", false));
+    queue.finish(u0_retry, stop_stats);
+
+    // P2-1: prose before @@UNIT on finish="length" (no code punctuation) MUST NOT pass validation -> must retry!
+    u1.job.on_tokens(tokenizer.encode("Here is the unit:\n@@UNIT extra|5|oops", false));
+    queue.finish(u1, len_stats);
+    auto u1_retry = queue.take(true).value();
+    u1_retry.job.on_tokens(tokenizer.encode("function b() { return 2; }\n```", false));
+    queue.finish(u1_retry, stop_stats);
+
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    const auto out = tokenizer.decode(ids, true);
+    check(done && parent.error().empty(), "v2 CODE retries test should succeed");
+    check(out.find("function a() { return 1; }") != std::string::npos, "retried unit a missing");
+    check(out.find("function b() { return 2; }") != std::string::npos, "retried unit b missing");
+    check(out.find("The unit is already covered") == std::string::npos, "stop bare-fence prose must not leak");
+    check(out.find("Here is the unit:") == std::string::npos, "prose before @@UNIT must not leak");
 }
 } // namespace
 
@@ -1181,5 +1249,6 @@ int main() {
     test_plan_v2_code_unclosed_trailing_and_length();
     test_plan_v2_code_no_thinking_leak_and_headroom();
     test_plan_v2_code_compact_prefix_and_length_fence();
+    test_plan_v2_code_stop_bare_fence_and_prose_spillover_retry();
     std::cout << "PASS skeleton\n";
 }

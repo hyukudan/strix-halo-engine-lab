@@ -397,32 +397,63 @@ void test_planner_prompt() {
 }
 
 void test_compact_code_contract() {
-    const std::string raw =
-        "CODE\n"
-        "=Use WebGL2\n"
-        "@@FILE index.html\n"
-        "<!DOCTYPE html>\n"
-        "<html><body><canvas id=\"c\"></canvas><script>\n"
-        "const LOOP = 24;\n"
-        "@@UNIT gl_core|12|initGL(canvas) -> gl\n"
-        "@@UNIT shaders|14|createShaders(gl) -> program\n"
-        "</script></body></html>\n"
-        "END\n";
-    PlanParser p;
-    check(p.feed(raw) == PlanParser::Status::complete, "compact contract plan parse failed");
-    const std::string compact = build_compact_code_contract(p.plan());
-    check(compact.find("Use WebGL2") != std::string::npos, "compact contract missing decision");
-    check(compact.find("const LOOP = 24;") != std::string::npos, "compact contract missing shell constant");
-    check(compact.find("gl_core: initGL(canvas) -> gl") != std::string::npos, "compact contract missing unit gl_core");
-    check(compact.find("shaders: createShaders(gl) -> program") != std::string::npos, "compact contract missing unit shaders");
-    check(compact.find("@@FILE") == std::string::npos && compact.find("@@UNIT") == std::string::npos,
-          "compact contract must not leak @@FILE/@@UNIT markers");
+    // HTML: verify placeholder order, decisions, shell constants, and no raw @@ markers.
+    {
+        const std::string raw =
+            "CODE\n"
+            "=Use WebGL2\n"
+            "@@FILE index.html\n"
+            "<!DOCTYPE html>\n"
+            "<html><body><canvas id=\"c\"></canvas><script>\n"
+            "const LOOP = 24;\n"
+            "@@UNIT gl_core|12|initGL(canvas) -> gl\n"
+            "@@UNIT shaders|14|createShaders(gl) -> program\n"
+            "</script></body></html>\n"
+            "END\n";
+        PlanParser p;
+        check(p.feed(raw) == PlanParser::Status::complete, "compact contract plan parse failed");
+        const std::string compact = build_compact_code_contract(p.plan());
+        check(compact.find("Use WebGL2") != std::string::npos, "compact contract missing decision");
+        check(compact.find("const LOOP = 24;") != std::string::npos, "compact contract missing shell constant");
+        check(compact.find("gl_core: initGL(canvas) -> gl") != std::string::npos, "compact contract missing unit gl_core");
+        check(compact.find("shaders: createShaders(gl) -> program") != std::string::npos, "compact contract missing unit shaders");
+        check(compact.find("@@FILE") == std::string::npos && compact.find("@@UNIT") == std::string::npos,
+              "compact contract must not leak @@FILE/@@UNIT markers");
 
-    // Verify shell truncation cap works.
-    const std::string capped = build_compact_code_contract(p.plan(), 32U);
-    check(capped.find("...\n") != std::string::npos, "compact contract should truncate oversized shell");
-    check(capped.find("shaders: createShaders(gl) -> program") != std::string::npos,
-          "unit list must still be preserved when shell is truncated");
+        const auto pos_script = compact.find("<script>");
+        const auto pos_u0 = compact.find("[unit gl_core here]");
+        const auto pos_u1 = compact.find("[unit shaders here]");
+        const auto pos_end_script = compact.find("</script>");
+        check(pos_script != std::string::npos && pos_u0 != std::string::npos &&
+              pos_u1 != std::string::npos && pos_end_script != std::string::npos,
+              "compact contract must emit in-place unit placeholders inside shell");
+        check(pos_script < pos_u0 && pos_u0 < pos_u1 && pos_u1 < pos_end_script,
+              "compact contract unit placeholders must preserve shell order");
+
+        // Verify shell truncation cap works.
+        const std::string capped = build_compact_code_contract(p.plan(), 32U);
+        check(capped.find("...\n") != std::string::npos, "compact contract should truncate oversized shell");
+        check(capped.find("shaders: createShaders(gl) -> program") != std::string::npos,
+              "unit list must still be preserved when shell is truncated");
+    }
+
+    // Python: verify leading indentation is preserved on both shell lines and unit placeholders.
+    {
+        const std::string py_raw =
+            "CODE\n"
+            "@@FILE model.py\n"
+            "class Foo:\n"
+            "    def __init__(self):\n"
+            "        self.x = 0\n"
+            "    @@UNIT methods|10|def bar(self) -> int\n"
+            "    @@UNIT helpers|10|def baz(self) -> int\n"
+            "END\n";
+        PlanParser p;
+        check(p.feed(py_raw) == PlanParser::Status::complete, "python compact contract parse failed");
+        const std::string compact = build_compact_code_contract(p.plan());
+        check(compact.find("class Foo:\n    def __init__(self):\n        self.x = 0\n    [unit methods here]\n    [unit helpers here]\n") != std::string::npos,
+              "compact contract must preserve Python indentation and in-place unit placeholder order");
+    }
 }
 
 void test_html_premature_close_handling() {
@@ -477,6 +508,94 @@ void test_html_premature_close_handling() {
         check(pos_script != std::string::npos && pos_close != std::string::npos,
               "HTML case B missing script or deferred </html>");
         check(pos_script < pos_close, "deferred </html> must appear after sibling units");
+    }
+
+    // Case C (P2-3): trailing shell has </html> WITHOUT </body>, unit 0 emits </body></html> -> </body> inserted BEFORE </html>.
+    {
+        const std::string raw =
+            "CODE\n"
+            "@@FILE order.html\n"
+            "<!DOCTYPE html>\n<html>\n"
+            "@@UNIT u0|6|Body markup\n"
+            "@@UNIT u1|10|Script logic\n"
+            "</html>\n"
+            "END\n";
+        PlanParser p;
+        check(p.feed(raw) == PlanParser::Status::complete, "HTML case C parse failed");
+        const std::vector<std::string> bodies = {
+            "<body><div id=\"app\"></div></body></html>",
+            "<script>boot();</script>"
+        };
+        const std::string stitched = stitch_contract_plan(p.plan(), bodies);
+        const auto pos_script = stitched.find("<script>boot();</script>");
+        const auto pos_body = stitched.find("</body>");
+        const auto pos_html = stitched.find("</html>");
+        check(pos_script != std::string::npos && pos_body != std::string::npos && pos_html != std::string::npos,
+              "HTML case C missing expected tags");
+        check(pos_script < pos_body && pos_body < pos_html,
+              "deferred </body> must be inserted after sibling units and before </html>");
+        check(stitched.find("</body>", pos_body + 1) == std::string::npos &&
+              stitched.find("</html>", pos_html + 1) == std::string::npos,
+              "HTML case C must not duplicate </body> or </html>");
+    }
+
+    // Case D (P2-3): no trailing shell closers, unit 0 emits </body></html> AND final unit 1 also emits </body></html> -> no duplicates.
+    {
+        const std::string raw =
+            "CODE\n"
+            "@@FILE dedup.html\n"
+            "<!DOCTYPE html>\n<html>\n"
+            "@@UNIT u0|6|Body markup\n"
+            "@@UNIT u1|10|Final script and close\n"
+            "END\n";
+        PlanParser p;
+        check(p.feed(raw) == PlanParser::Status::complete, "HTML case D parse failed");
+        const std::vector<std::string> bodies = {
+            "<body><canvas id=\"c\"></canvas></body></html>",
+            "<script>run();</script></body></html>"
+        };
+        const std::string stitched = stitch_contract_plan(p.plan(), bodies);
+        const auto pos_body = stitched.find("</body>");
+        const auto pos_html = stitched.find("</html>");
+        check(pos_body != std::string::npos && pos_html != std::string::npos && pos_body < pos_html,
+              "HTML case D missing closing tags");
+        check(stitched.find("</body>", pos_body + 1) == std::string::npos &&
+              stitched.find("</html>", pos_html + 1) == std::string::npos,
+              "HTML case D must not emit duplicate deferred </body></html> when final unit closes them");
+    }
+
+    // Case E (P2-4): trailing shell closes </script></body></html>; unit 0 emits premature </script></body></html> and unit 1 emits </body>.
+    {
+        const std::string raw =
+            "CODE\n"
+            "@@FILE script.html\n"
+            "<!DOCTYPE html>\n<html><body><script>\n"
+            "@@UNIT a|8|Helper A\n"
+            "@@UNIT b|8|Helper B\n"
+            "</script></body></html>\n"
+            "END\n";
+        PlanParser p;
+        check(p.feed(raw) == PlanParser::Status::complete, "HTML case E parse failed");
+        const std::vector<std::string> bodies = {
+            "function a() { return 1; }\n</script></body></html>",
+            "function b() { return 2; }\n</body>"
+        };
+        const std::string stitched = stitch_contract_plan(p.plan(), bodies);
+        const auto pos_a = stitched.find("function a()");
+        const auto pos_b = stitched.find("function b()");
+        const auto pos_end_script = stitched.find("</script>");
+        const auto pos_end_body = stitched.find("</body>");
+        const auto pos_end_html = stitched.find("</html>");
+        check(pos_a != std::string::npos && pos_b != std::string::npos &&
+              pos_end_script != std::string::npos && pos_end_body != std::string::npos &&
+              pos_end_html != std::string::npos,
+              "HTML case E missing expected parts");
+        check(pos_a < pos_b && pos_b < pos_end_script && pos_end_script < pos_end_body && pos_end_body < pos_end_html,
+              "HTML case E must strip premature </script></body></html> and </body> so both functions stay inside <script>");
+        check(stitched.find("</script>", pos_end_script + 1) == std::string::npos &&
+              stitched.find("</body>", pos_end_body + 1) == std::string::npos &&
+              stitched.find("</html>", pos_end_html + 1) == std::string::npos,
+              "HTML case E must not duplicate closing tags");
     }
 }
 
