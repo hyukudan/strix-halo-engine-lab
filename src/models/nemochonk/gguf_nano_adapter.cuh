@@ -10944,11 +10944,12 @@ struct NanoRunner {
         }
         return slot.get();
     }
-    void warmup_fp8_dense(unsigned T) {
+    void warmup_fp8_dense(unsigned T, const ResidentStore *target = nullptr) {
         if (!use_fp8_dense() || T <= 8U || (T % 16U) != 0U) return;
         auto *fp8 = get_fp8_soa(T);
         if (!fp8) return;
-        for (const auto &kv : store.map) {
+        const ResidentStore &st = target ? *target : store;
+        for (const auto &kv : st.map) {
             const auto &rt = kv.second;
             if (rt.dtype != GgmlType::IU4_G64_SOA && rt.dtype != GgmlType::Q8_0_SOA) continue;
             if (kv.first == "output.weight") continue;
@@ -14750,8 +14751,8 @@ inline int run_main(int argc, char **argv) {
     if (concurrency != 1U && concurrency != 2U && concurrency != 4U && concurrency != 8U &&
         concurrency != 16U && concurrency != 32U && concurrency != 64U)
         throw std::invalid_argument("--concurrency must be 1, 2, 4, 8, 16, 32, or 64");
-    if (profile == "exact" && concurrency > 8U)
-        throw std::invalid_argument("--concurrency > 8 is not supported with --profile exact (T > 8 uses the prefill MoE path)");
+    if (profile == "exact" && concurrency > 1U && concurrency * (mtp_draft > 0U ? 2U : 1U) > 8U)
+        throw std::invalid_argument("--profile exact requires concurrent batch rows <= 8 (C * (mtp_draft>0?2:1) > 8 uses the prefill MoE path)");
     if (concurrency > 1U) {
 #ifdef __HIPCC__
         if (ep2_world > 1U || ep2_rank >= 0 || !ep2_peer.empty())
@@ -15140,6 +15141,9 @@ inline int run_main(int argc, char **argv) {
         if (dense_fmt != DenseFmt::BF16) {
             if (concurrency >= 16U) runner.warmup_fp8_dense(concurrency);
             if (use_mtp && (concurrency * 2U) >= 16U) runner.warmup_fp8_dense(concurrency * 2U);
+        }
+        if (use_mtp && concurrency >= 16U) {
+            runner.warmup_fp8_dense(concurrency, &runner.mtp_drafter->store);
         }
     }
 #endif
