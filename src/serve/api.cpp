@@ -1,6 +1,7 @@
 #include "thinking_loop_guard.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/dashboard_html.hpp"
+#include "strix/serve/remote_planner.hpp"
 #include "strix/serve/skeleton_orchestrator.hpp"
 #include <thread>
 #include "strix/dist/transport.hpp"
@@ -2108,6 +2109,19 @@ struct ApiService::Impl {
             runner.engine_samples = engine_samples;
             runner.planner_url = std::move(planner_url);
             runner.planner_model = std::move(planner_model);
+            if (!runner.remote_planner && !runner.planner_url.empty()) {
+                runner.remote_planner = [](std::string_view url, std::string_view model,
+                                           std::string_view user_prompt, std::string_view planner_prompt,
+                                           std::uint32_t max_tokens) -> RemotePlanReply {
+                    RemotePlannerConfig cfg;
+                    cfg.url = std::string(url);
+                    cfg.model = std::string(model);
+                    cfg.max_tokens = max_tokens;
+                    auto res = strix::serve::call_remote_planner(cfg, user_prompt, planner_prompt);
+                    return RemotePlanReply{res.ok, std::move(res.content), std::move(res.error),
+                                           res.completion_tokens, res.elapsed_ms};
+                };
+            }
             api_request_scope->skeleton_worker = std::jthread(
                 [runner, ticket, job = std::move(job), id = current_request_id] {
                     runner.run(job, *ticket, id);

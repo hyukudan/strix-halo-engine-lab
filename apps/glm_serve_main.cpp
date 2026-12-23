@@ -2016,7 +2016,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                     req.reuse = req.retain = false;  // virtual handles belong to this media request only
                     ops.cohort_embeds[req.id] = job.embeds;
                 }
-                if (job.sampling.temperature == 0.0) return;
+                if (job.sampling.temperature == 0.0 && !job.sampling.history) return;
                 if (!enabled) throw std::invalid_argument("temperature requires a GLM cohort with sampled G2 MTP");
                 req.sampler_options = sampler_options;
             };

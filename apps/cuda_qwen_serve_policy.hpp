@@ -19,9 +19,9 @@ namespace cuda_qwen_serve {
 // reads the final logits row back (4 x vocab bytes) until the shared CUDA device sampler binds here.
 inline std::optional<strix::TokenSampler> make_job_sampler(const strix::serve::GenerationJob& job,
     const strix::TokenSamplerOptions& options = {}) {
-    const auto shared = strix::serve::make_job_sampler(job.sampling, options);
+    auto shared = strix::serve::make_job_sampler(job.sampling, options);
     if (!shared) return std::nullopt;
-    return std::optional<strix::TokenSampler>(std::in_place, shared->policy(), shared->options());
+    return std::optional<strix::TokenSampler>(std::move(*shared));
 }
 
 inline std::uint32_t decide_on_host(strix::TokenSampler& sampler, std::span<const float> final_logits,
