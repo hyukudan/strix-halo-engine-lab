@@ -24,6 +24,7 @@ PromptBand whole_prompt_band(const strix::profile::Resolution&) { return {8128U,
 }
 namespace cohort {
 namespace ds = strix::deepseek41;
+constexpr std::uint32_t kMinRows = 9U;
 struct BatchForward {
     static constexpr unsigned max_rows = 8U;
     ds::AttentionState state;
@@ -35,6 +36,7 @@ struct Prefill {
     ds::AttentionState state;
     bool admit = true;
     unsigned whole = 0, extended = 0;
+    void set_prompt_rows(std::uint32_t) {}
     void import_state(const ds::AttentionState& st) { state = st; }
     ds::AttentionState export_state() const { return state; }
     ds::DevicePrefill::DraftSeed draft_seed() const { return {}; }
@@ -58,6 +60,7 @@ struct Prefill {
 };
 struct Host {
     struct Args { unsigned prefill_rows = 32768U, context = 32768U; std::string session_dir; } a_;
+    std::uint32_t max_rows_ = 0U;
     BatchForward fwd;
     BatchForward& fwd_ = fwd;
     Prefill device;
