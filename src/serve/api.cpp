@@ -2059,7 +2059,7 @@ struct ApiService::Impl {
             const auto ceiling = request_context_ceiling ? std::min(context_tokens, request_context_ceiling) : context_tokens;
             SkeletonOrchestrator runner{queue, *tokenizer, ceiling, config.http_slots,
                                         thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard,
-                                        config.planner_max_tokens};
+                                        config.planner_max_tokens, mode};
             api_request_scope->skeleton_worker = std::jthread(
                 [runner, ticket, job = std::move(job), id = current_request_id] {
                     runner.run(job, *ticket, id);

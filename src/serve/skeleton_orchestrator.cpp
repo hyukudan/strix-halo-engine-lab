@@ -47,9 +47,17 @@ bool SkeletonOrchestrator::should_parallelize(SkeletonMode mode, std::string_vie
     return false;
 }
 
-std::vector<std::string> SkeletonOrchestrator::parse_outline(std::string_view text, std::size_t max_sections) {
-    if (max_sections < 2) return {};
+namespace {
+
+struct OutlineParseResult {
     std::vector<std::string> titles;
+    bool declined = false;
+};
+
+OutlineParseResult parse_outline_detail(std::string_view text, std::size_t max_sections) {
+    if (max_sections < 2) return {};
+    OutlineParseResult result;
+    auto& titles = result.titles;
     const auto trim = [](std::string_view s) {
         const auto start = s.find_first_not_of(" \t\r\n");
         if (start == s.npos) return std::string_view{};
@@ -64,14 +72,21 @@ std::vector<std::string> SkeletonOrchestrator::parse_outline(std::string_view te
     const auto try_json = [&](std::string_view candidate, bool allow_empty) {
         try {
             const auto root = parse_json_unique(candidate);
-            if (const auto* mode = root.find("mode"); mode && (!mode->is_string() || mode->as_string() != "parallel"))
+            if (const auto* mode = root.find("mode"); mode && (!mode->is_string() || mode->as_string() != "parallel")) {
+                result.declined = true;
                 return true; // explicit non-parallel mode: stop parsing
+            }
             const auto* points = root.is_array() ? &root : root.find("points");
             if (!points || !points->is_array()) return false;
             const auto before = titles.size();
             for (const auto& point : points->as_array()) {
                 const auto* title = point.is_string() ? &point : point.find("title");
                 if (title && title->is_string()) add(title->as_string());
+            }
+            if (points->as_array().empty()) {
+                if (!allow_empty) return false;
+                result.declined = true;
+                return true;
             }
             if (!allow_empty && titles.size() == before) return false;
             return true;
@@ -155,9 +170,18 @@ std::vector<std::string> SkeletonOrchestrator::parse_outline(std::string_view te
             }
         }
     }
-    if (titles.size() < 2) return {};
+    if (titles.size() < 2) {
+        titles.clear();
+        return result;
+    }
     if (titles.size() > max_sections) titles.resize(max_sections);
-    return titles;
+    return result;
+}
+
+} // namespace
+
+std::vector<std::string> SkeletonOrchestrator::parse_outline(std::string_view text, std::size_t max_sections) {
+    return parse_outline_detail(text, max_sections).titles;
 }
 
 namespace {
@@ -283,7 +307,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         const std::string hint_text = "\nPlan the answer in the user's language" +
             std::string(reasoning_end.empty() ? " without reasoning" : "") +
             ". Return only a JSON array of 2 to " +
-            std::to_string(k) + " independent section titles, or [] for a sequential task.\n";
+            std::to_string(k) + " independent section titles" +
+            (mode == SkeletonMode::on ? "" : ", or [] for a sequential task") + ".\n";
         const auto hint = tokenizer.encode(hint_text, false);
         planner.prompt.insert(planner.prompt.end(), hint.begin(), hint.end());
         // Force greedy sampling for the planner so outline structure is deterministic.
@@ -368,12 +393,14 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         } else {
             outline_text = tokenizer.decode(outline, true);
         }
-        auto titles = parse_outline(outline_text, k);
-        if (titles.empty()) {
-            log_planner_fallback("planner_parse_failed", request_id, spent, planner.max_tokens,
+        const auto parsed = parse_outline_detail(outline_text, k);
+        if (parsed.titles.empty()) {
+            const std::string_view reason = parsed.declined ? "planner_declined" : "planner_parse_failed";
+            log_planner_fallback(reason, request_id, spent, planner.max_tokens,
                                  !reasoning_end.empty(), raw_outline);
-            return single(request, nullptr, "planner_parse_failed");
+            return single(request, nullptr, reason);
         }
+        auto titles = parsed.titles;
         if (spent + titles.size() > request.max_tokens)
             return single(request, nullptr, "budget");
         const auto budget = request.max_tokens - static_cast<std::uint32_t>(spent);

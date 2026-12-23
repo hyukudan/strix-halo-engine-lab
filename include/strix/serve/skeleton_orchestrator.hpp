@@ -33,6 +33,7 @@ struct SkeletonOrchestrator {
     // Written by the worker before parent.finish(). The caller reads only after draining.
     std::shared_ptr<SamplingHistory>* published_history = nullptr;
     std::uint32_t planner_max_tokens = 512;
+    SkeletonMode mode = SkeletonMode::automatic;
     static constexpr std::uint32_t kDefaultMaxSections = 8;
     static constexpr std::uint32_t kMinSectionTokens = 128;
     static bool should_parallelize(SkeletonMode mode, std::string_view prompt, std::uint32_t budget);
