@@ -12,6 +12,19 @@
 #include <vector>
 
 namespace strix::dist {
+inline constexpr std::size_t kDefaultRouteHostMaxBytes = 65536U;
+inline constexpr std::size_t kDefaultRouteGpuMidMaxBytes = 1048576U;
+
+struct DefaultRouteTableOptions {
+    // Upper bound (inclusive) of the small-message host band when host streams exist (0..1048576; 0 routes decode
+    // <=64 KiB straight to GPU-direct). Override via STRIX_DIST_ROUTE_HOST_MAX_BYTES for 2x Strix A/B.
+    std::size_t host_max_bytes = kDefaultRouteHostMaxBytes;
+    // Large-message (>1 MiB) path when host streams exist: "host" (incumbent measured default: host up to max_bytes,
+    // mix beyond), "gpu" (all rings GPU-direct, closing the 16 MiB prefill host hole), or "mix" (35% host + all rings).
+    // Override via STRIX_DIST_ROUTE_LARGE for 2x Strix A/B.
+    std::string_view large_path = "host";
+};
+
 [[nodiscard]] constexpr std::string_view resolve_device_route(std::string_view value) noexcept {
     return value.empty() ? "table" : value;
 }
@@ -21,10 +34,81 @@ namespace strix::dist {
     return resolve_device_route(value ? std::string_view(value) : std::string_view{});
 }
 
+[[nodiscard]] inline std::string_view parse_default_route_large_path(const char* raw) {
+    if (!raw || !*raw) return "host";
+    const std::string_view value(raw);
+    if (value == "host" || value == "gpu" || value == "mix") return value;
+    throw std::invalid_argument("STRIX_DIST_ROUTE_LARGE: expected host, gpu or mix; got \"" + std::string(value) + "\"");
+}
+
+[[nodiscard]] inline DefaultRouteTableOptions configured_default_route_table_options() {
+    DefaultRouteTableOptions options;
+    options.host_max_bytes = envcfg::number<std::size_t>("STRIX_DIST_ROUTE_HOST_MAX_BYTES",
+                                                         kDefaultRouteHostMaxBytes, 0U, kDefaultRouteGpuMidMaxBytes);
+    options.large_path = parse_default_route_large_path(envcfg::text("STRIX_DIST_ROUTE_LARGE"));
+    return options;
+}
+
+// Builds the default ("table") size-router specification for the given host capability, host capacity and ring count.
+// Default options (host_max_bytes=65536, large_path="host") preserve the exact measured incumbent table:
+//   host_allowed && max_bytes > 1 MiB  -> "65536:host,1048576:gpu:2,<max_bytes>:host,inf:mix:<rings>:35"
+//   host_allowed && max_bytes >= 64KiB -> "65536:host,1048576:gpu:2,inf:mix:<rings>:35"
+//   otherwise                          -> "32768:gpu:1,262144:gpu:2,inf:gpu:<rings>"
+[[nodiscard]] inline std::string build_default_route_table(bool host_allowed, std::size_t max_bytes, unsigned rings,
+                                                           DefaultRouteTableOptions options = {}) {
+    const auto all = std::to_string(rings);
+    const std::string all_gpu = "32768:gpu:1,262144:gpu:2,inf:gpu:" + all;
+    if (!host_allowed) return all_gpu;
+    if (options.host_max_bytes > kDefaultRouteGpuMidMaxBytes)
+        throw std::invalid_argument("STRIX_DIST_ROUTE_HOST_MAX_BYTES: must be at most 1048576");
+    if (options.large_path != "host" && options.large_path != "gpu" && options.large_path != "mix")
+        throw std::invalid_argument("STRIX_DIST_ROUTE_LARGE: expected host, gpu or mix");
+    if (options.host_max_bytes > 0U && max_bytes < options.host_max_bytes) return all_gpu;
+    if (options.host_max_bytes == 0U && options.large_path == "gpu") return all_gpu;
+
+    std::string table;
+    if (options.host_max_bytes == 0U) {
+        table = "32768:gpu:1,1048576:gpu:2";
+    } else if (options.host_max_bytes < kDefaultRouteGpuMidMaxBytes) {
+        table = std::to_string(options.host_max_bytes) + ":host,1048576:gpu:2";
+    } else {
+        if (options.large_path == "host" && max_bytes > kDefaultRouteGpuMidMaxBytes)
+            return std::to_string(max_bytes) + ":host,inf:mix:" + all + ":35";
+        table = "1048576:host";
+    }
+
+    if (options.large_path == "gpu")
+        table += ",inf:gpu:" + all;
+    else if (options.large_path == "mix")
+        table += ",inf:mix:" + all + ":35";
+    else if (max_bytes > kDefaultRouteGpuMidMaxBytes)
+        table += "," + std::to_string(max_bytes) + ":host,inf:mix:" + all + ":35";
+    else
+        table += ",inf:mix:" + all + ":35";
+    return table;
+}
+
 [[nodiscard]] constexpr std::uint64_t device_route_identity(std::string_view value) noexcept {
     std::uint64_t hash = 14695981039346656037ULL;
     for (const char byte : resolve_device_route(value))
         hash = (hash ^ static_cast<unsigned char>(byte)) * 1099511628211ULL;
+    return hash;
+}
+
+// Route identity exchanged in setup handshakes: identical to device_route_identity(configured_device_route()) for
+// default settings, and folds non-default STRIX_DIST_ROUTE_HOST_MAX_BYTES / STRIX_DIST_ROUTE_LARGE overrides so
+// ranks with mismatched A/B settings fail closed before any exchange.
+[[nodiscard]] inline std::uint64_t configured_device_route_identity() {
+    const auto mode = configured_device_route();
+    std::uint64_t hash = device_route_identity(mode);
+    if (mode == "table") {
+        const auto options = configured_default_route_table_options();
+        if (options.host_max_bytes != kDefaultRouteHostMaxBytes || options.large_path != "host") {
+            const std::string extra = ";" + std::to_string(options.host_max_bytes) + ";" + std::string(options.large_path);
+            for (const char byte : extra)
+                hash = (hash ^ static_cast<unsigned char>(byte)) * 1099511628211ULL;
+        }
+    }
     return hash;
 }
 

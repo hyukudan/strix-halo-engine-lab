@@ -16,7 +16,30 @@ int main() try {
     require(resolve_device_route({}) == "table");
     require(device_route_identity({}) == device_route_identity("table"));
     require(device_route_identity("auto") != device_route_identity("table"));
+    require(device_route_identity("gpu_table") != device_route_identity("table"));
     require(device_route_identity("65536:host,inf:gpu:2") != device_route_identity("65536:host,inf:gpu:1"));
+    // Default route table builder: preserves exact incumbent string and supports safe A/B overrides.
+    require(build_default_route_table(true, 16U << 20U, 2U) == "65536:host,1048576:gpu:2,16777216:host,inf:mix:2:35");
+    require(build_default_route_table(true, 4U << 20U, 4U) == "65536:host,1048576:gpu:2,4194304:host,inf:mix:4:35");
+    require(build_default_route_table(true, 1U << 20U, 2U) == "65536:host,1048576:gpu:2,inf:mix:2:35");
+    require(build_default_route_table(true, 32768U, 2U) == "32768:gpu:1,262144:gpu:2,inf:gpu:2");
+    require(build_default_route_table(false, 16U << 20U, 4U) == "32768:gpu:1,262144:gpu:2,inf:gpu:4");
+    require(build_default_route_table(true, 16U << 20U, 2U, {0U, "gpu"}) == "32768:gpu:1,262144:gpu:2,inf:gpu:2");
+    require(build_default_route_table(true, 16U << 20U, 2U, {0U, "host"}) == "32768:gpu:1,1048576:gpu:2,16777216:host,inf:mix:2:35");
+    require(build_default_route_table(true, 16U << 20U, 2U, {0U, "mix"}) == "32768:gpu:1,1048576:gpu:2,inf:mix:2:35");
+    require(build_default_route_table(true, 16U << 20U, 2U, {65536U, "gpu"}) == "65536:host,1048576:gpu:2,inf:gpu:2");
+    require(build_default_route_table(true, 16U << 20U, 2U, {65536U, "mix"}) == "65536:host,1048576:gpu:2,inf:mix:2:35");
+    require(build_default_route_table(true, 16U << 20U, 2U, {4096U, "gpu"}) == "4096:host,1048576:gpu:2,inf:gpu:2");
+    require(build_default_route_table(true, 16U << 20U, 2U, {1048576U, "gpu"}) == "1048576:host,inf:gpu:2");
+    require(build_default_route_table(true, 16U << 20U, 2U, {1048576U, "host"}) == "16777216:host,inf:mix:2:35");
+    {
+        bool bad_large = false;
+        try { (void)parse_default_route_large_path("invalid"); } catch (const std::invalid_argument&) { bad_large = true; }
+        require(bad_large);
+        bool bad_host_max = false;
+        try { (void)build_default_route_table(true, 16U << 20U, 2U, {1048577U, "host"}); } catch (const std::invalid_argument&) { bad_host_max = true; }
+        require(bad_host_max);
+    }
     // One dialect for every pair binary: both spellings of each USB4 kind, TCP endpoints and device lists.
     const auto dialect = pair_transport;
     for (const char* host : {"usb4auto", "usb4-auto"})
