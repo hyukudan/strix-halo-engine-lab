@@ -62,13 +62,20 @@ struct PreparedBonusFallback {
 };
 
 template<unsigned M>
-STRIX_WINDOW_ACCEPT_HD constexpr BonusSummary<M> capture_bonus_row(
-    PreparedBonusRow row, BonusPolicy policy) {
-    BonusSummary<M> summary{};
-    if (!policy.eligible()) return summary;
+STRIX_WINDOW_ACCEPT_HD constexpr void capture_bonus_row_into(
+    PreparedBonusRow row, BonusPolicy policy, BonusSummary<M>& summary) {
+    summary = {};
+    if (!policy.eligible()) return;
     if (!policy.sampled) summary.capture_argmax(row.selection);
     else for (std::uint32_t j = 0; j < row.count; ++j)
         summary.observe(row.tokens[j], row.probabilities[j]);
+}
+
+template<unsigned M>
+STRIX_WINDOW_ACCEPT_HD constexpr BonusSummary<M> capture_bonus_row(
+    PreparedBonusRow row, BonusPolicy policy) {
+    BonusSummary<M> summary{};
+    capture_bonus_row_into(row, policy, summary);
     return summary;
 }
 
@@ -79,7 +86,7 @@ template<unsigned M>
 __global__ void capture_bonus_kernel(const PreparedBonusRow* rows, BonusPolicy policy,
                                      BonusSummary<M>* summaries, std::uint32_t count) {
     const auto i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) summaries[i] = capture_bonus_row<M>(rows[i], policy);
+    if (i < count) capture_bonus_row_into(rows[i], policy, summaries[i]);
 }
 
 // One thread per window. Producers can instead call observe directly in
