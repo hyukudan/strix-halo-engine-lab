@@ -10469,18 +10469,20 @@ struct NanoRunner {
     gpu::Buffer<float> x_buf, mtp_emb_buf, mtp_prev_h, mtp_h_out;
     unsigned argmax_blocks = 0;
     unsigned soa_argmax_blocks = 0;
+    unsigned argmax_batch_cap = 16U;
     gpu::Buffer<float> d_batch_part_val, d_batch_best_val;
     gpu::Buffer<unsigned> d_token_id, d_pos, d_mtp_pos[4], d_batch_part_id, d_batch_best_id, d_draft_ids, bad_flag;
 
-    NanoRunner(const ModelConfig &c, unsigned cap, bool graph = true)
+    NanoRunner(const ModelConfig &c, unsigned cap, bool graph = true, unsigned max_batch = 16U)
         : cfg(c), capacity(cap), use_graph(graph),
           x_buf(c.hidden), mtp_emb_buf(c.hidden), mtp_prev_h(c.hidden), mtp_h_out(c.hidden),
           argmax_blocks((c.vocab + 7U) / 8U),
           soa_argmax_blocks(std::min<unsigned>((c.vocab + 7U) / 8U, 752U)),
-          d_batch_part_val(size_t(16) * ((c.vocab + 7U) / 8U)), d_batch_best_val(16),
+          argmax_batch_cap(std::max(16U, max_batch)),
+          d_batch_part_val(size_t(argmax_batch_cap) * ((c.vocab + 7U) / 8U)), d_batch_best_val(argmax_batch_cap),
           d_token_id(1), d_pos(1),
           d_mtp_pos{gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1)},
-          d_batch_part_id(size_t(16) * ((c.vocab + 7U) / 8U)), d_batch_best_id(16), d_draft_ids(16), bad_flag(1) {
+          d_batch_part_id(size_t(argmax_batch_cap) * ((c.vocab + 7U) / 8U)), d_batch_best_id(argmax_batch_cap), d_draft_ids(16), bad_flag(1) {
         gpu::check(STRIX_GN_API(StreamCreateWithFlags)(&stream, STRIX_GN_API(StreamNonBlocking)));
         gpu::check(STRIX_GN_API(EventCreate)(&pe0));
         gpu::check(STRIX_GN_API(EventCreate)(&pe1));
@@ -10699,6 +10701,43 @@ struct NanoRunner {
     void init_multislot(unsigned C, bool with_mtp = false) {
         concurrency = C;
         if (C <= 1U) return;
+        const unsigned max_m = with_mtp ? (C * 2U) : C;
+        if (max_m > argmax_batch_cap) {
+            throw std::invalid_argument("init_multislot: batch width " + std::to_string(max_m) +
+                                        " exceeds argmax_batch_cap=" + std::to_string(argmax_batch_cap));
+        }
+        // Fail cleanly with an explicit VRAM estimate before allocating per-slot state for large C * ctx.
+        {
+            const unsigned idx_dim = skip_indexer ? 0U : cfg.idx_dim;
+            const size_t attn_bytes_per_layer =
+                size_t(C) * size_t(capacity) *
+                (size_t(2U) * cfg.head_dim +
+                 size_t(2U) * ((cfg.head_dim + 127U) >> 7) * sizeof(float) +
+                 size_t(idx_dim) +
+                 (idx_dim ? size_t((idx_dim + 127U) >> 7) * sizeof(float) : 0ULL));
+            size_t need_bytes = size_t(C) * sizeof(unsigned);
+            for (const auto &[l, st] : gdp_state) {
+                (void)l;
+                need_bytes += size_t(C) * (st->memory.n + st->history.n) * sizeof(float) * (with_mtp ? 2U : 1U);
+            }
+            need_bytes += attn_cache.size() * attn_bytes_per_layer;
+#ifndef __HIPCC__
+            if (with_mtp && mtp_drafter) {
+                need_bytes += attn_bytes_per_layer;
+                need_bytes += size_t(C) * (4ULL * cfg.hidden * sizeof(float) + 4ULL * sizeof(unsigned));
+            }
+#endif
+            size_t free_b = 0, total_b = 0;
+            gpu::check(STRIX_GN_API(MemGetInfo)(&free_b, &total_b));
+            if (need_bytes > free_b) {
+                throw std::runtime_error(
+                    "insufficient VRAM for --concurrency " + std::to_string(C) +
+                    " with --ctx " + std::to_string(capacity) +
+                    ": need ~" + std::to_string(double(need_bytes) / double(1ULL << 30)) +
+                    " GiB, free " + std::to_string(double(free_b) / double(1ULL << 30)) +
+                    " GiB (reduce --concurrency or --ctx)");
+            }
+        }
         d_pos_slots = std::make_unique<gpu::Buffer<unsigned>>(C);
         gdp_mem_slots.clear();
         gdp_hist_slots.clear();
@@ -13748,9 +13787,9 @@ struct NanoRunner {
     void argmax_iu4_device(const Byte *w_iu4, const float *h_batch, unsigned M, unsigned *out_ids,
                            unsigned vocab_n = 0U, unsigned grid_blocks = 0U) {
 #ifdef __HIPCC__
-        if (M == 0U || M > 16U) {
+        if (M == 0U || M > argmax_batch_cap) {
             throw std::invalid_argument("argmax_iu4_device: unsupported batch width M=" + std::to_string(M) +
-                                        " (expected 1..16)");
+                                        " (expected 1.." + std::to_string(argmax_batch_cap) + ")");
         }
         const unsigned vn = vocab_n ? vocab_n : cfg.vocab;
         const unsigned gb = grid_blocks ? grid_blocks : argmax_blocks;
@@ -13857,9 +13896,9 @@ struct NanoRunner {
     }
 
     void argmax_batch_device(const float *h_batch, unsigned M) {
-        if (M == 0U || M > 16U) {
+        if (M == 0U || M > argmax_batch_cap) {
             throw std::invalid_argument("argmax_batch_device: unsupported batch width M=" + std::to_string(M) +
-                                        " (expected 1..16)");
+                                        " (expected 1.." + std::to_string(argmax_batch_cap) + ")");
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (ep_world > 1U && !window_ring_mode) {
@@ -13941,16 +13980,16 @@ struct NanoRunner {
                 else if (M == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
                 else if (M == 4) launch(std::true_type{}, std::integral_constant<int, 4>{});
                 else if (M == 8) launch(std::true_type{}, std::integral_constant<int, 8>{});
-                else if (M == 16) {
+                else if (M >= 16U && (M % 8U) == 0U) {
                     const unsigned s8 = iu4_h2_smem_bytes(8U, cfg.hidden);
                     ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 8>, s8);
-                    argmax_soa_batch_partial_cuda_kernel<true, 8, 8><<<soa_argmax_blocks, 256, s8, stream>>>(
-                        out_w.dev->p, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
-                    argmax_soa_batch_partial_cuda_kernel<true, 8, 8><<<soa_argmax_blocks, 256, s8, stream>>>(
-                        out_w.dev->p, h_batch + size_t(8) * cfg.hidden,
-                        d_batch_part_val.p + size_t(8) * soa_argmax_blocks,
-                        d_batch_part_id.p + size_t(8) * soa_argmax_blocks,
-                        bad_flag.p, cfg.hidden, cfg.vocab);
+                    for (unsigned off = 0U; off < M; off += 8U) {
+                        argmax_soa_batch_partial_cuda_kernel<true, 8, 8><<<soa_argmax_blocks, 256, s8, stream>>>(
+                            out_w.dev->p, h_batch + size_t(off) * cfg.hidden,
+                            d_batch_part_val.p + size_t(off) * soa_argmax_blocks,
+                            d_batch_part_id.p + size_t(off) * soa_argmax_blocks,
+                            bad_flag.p, cfg.hidden, cfg.vocab);
+                    }
                 } else {
                     for (unsigned m = 0; m < M; ++m)
                         argmax_soa_batch_partial_cuda_kernel<true, 8, 1><<<soa_argmax_blocks, 256, iu4_h2_smem_bytes(1U, cfg.hidden), stream>>>(
@@ -13965,14 +14004,14 @@ struct NanoRunner {
                 else if (M == 3) launch(std::false_type{}, std::integral_constant<int, 3>{});
                 else if (M == 4) launch(std::false_type{}, std::integral_constant<int, 4>{});
                 else if (M == 8) launch(std::false_type{}, std::integral_constant<int, 8>{});
-                else if (M == 16) {
-                    argmax_soa_batch_partial_cuda_kernel<false, 8, 8><<<soa_argmax_blocks, 256, 0, stream>>>(
-                        out_w.dev->p, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
-                    argmax_soa_batch_partial_cuda_kernel<false, 8, 8><<<soa_argmax_blocks, 256, 0, stream>>>(
-                        out_w.dev->p, h_batch + size_t(8) * cfg.hidden,
-                        d_batch_part_val.p + size_t(8) * soa_argmax_blocks,
-                        d_batch_part_id.p + size_t(8) * soa_argmax_blocks,
-                        bad_flag.p, cfg.hidden, cfg.vocab);
+                else if (M >= 16U && (M % 8U) == 0U) {
+                    for (unsigned off = 0U; off < M; off += 8U) {
+                        argmax_soa_batch_partial_cuda_kernel<false, 8, 8><<<soa_argmax_blocks, 256, 0, stream>>>(
+                            out_w.dev->p, h_batch + size_t(off) * cfg.hidden,
+                            d_batch_part_val.p + size_t(off) * soa_argmax_blocks,
+                            d_batch_part_id.p + size_t(off) * soa_argmax_blocks,
+                            bad_flag.p, cfg.hidden, cfg.vocab);
+                    }
                 } else {
                     for (unsigned m = 0; m < M; ++m)
                         argmax_soa_batch_partial_cuda_kernel<false, 8, 1><<<soa_argmax_blocks, 256, 0, stream>>>(
@@ -14539,7 +14578,16 @@ inline std::vector<std::vector<unsigned>> build_distinct_prompts(const GgufSet &
         if (c == 0U && slot0_explicit) {
             prompts.push_back(slot0_prompt);
         } else {
-            prompts.push_back(encode_distinct_prompt_ids(set, tok_map, kDistinctPool[c % kDistinctPool.size()], c));
+            const unsigned round = c / unsigned(kDistinctPool.size());
+            std::string text = kDistinctPool[c % kDistinctPool.size()];
+            if (round > 0U) {
+                static const std::array<const char *, 8> kVariants = {
+                    " (brief)", " (detailed)", " (step by step)", " (with example)",
+                    " (formal)", " (casual)", " (technical)", " (summary)",
+                };
+                text += kVariants[(c + round) % kVariants.size()];
+            }
+            prompts.push_back(encode_distinct_prompt_ids(set, tok_map, text, c));
         }
     }
     return prompts;
@@ -14637,7 +14685,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --prompt-ids <csv>         Comma-separated prompt token IDs\n"
                       << "  --tokens/--max-tokens <N>  Tokens to generate (default: 128)\n"
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
-                      << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8 (HIP: 1|2|4|8, 1x only; default: 1)\n"
+                      << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8|16|32|64 (HIP: 1x only; default: 1)\n"
                       << "  --distinct-prompts         Populate each concurrent slot with a distinct prompt (and print expert stats)\n"
                       << "  --prefill-chunk <N>        Prefill chunk size (default: HIP 4096 (2048 if <4 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
@@ -14697,8 +14745,9 @@ inline int run_main(int argc, char **argv) {
               << ", mtp_draft=" << mtp_draft << ")\n";
 
     if (mtp_draft > 3) throw std::invalid_argument("--mtp-draft must be in [0, 3]");
-    if (concurrency != 1U && concurrency != 2U && concurrency != 4U && concurrency != 8U)
-        throw std::invalid_argument("--concurrency must be 1, 2, 4, or 8");
+    if (concurrency != 1U && concurrency != 2U && concurrency != 4U && concurrency != 8U &&
+        concurrency != 16U && concurrency != 32U && concurrency != 64U)
+        throw std::invalid_argument("--concurrency must be 1, 2, 4, 8, 16, 32, or 64");
     if (concurrency > 1U) {
 #ifdef __HIPCC__
         if (ep2_world > 1U || ep2_rank >= 0 || !ep2_peer.empty())
@@ -14770,7 +14819,8 @@ inline int run_main(int argc, char **argv) {
         throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
 #endif
     }
-    NanoRunner runner(set.cfg, ctx, use_graph);
+    const unsigned max_argmax_batch = std::max(16U, concurrency * (mtp_draft > 0U ? 2U : 1U));
+    NanoRunner runner(set.cfg, ctx, use_graph, max_argmax_batch);
     runner.ep_rank = eff_ep_rank;
     runner.ep_world = eff_ep_world;
     runner.local_gdp_heads = set.cfg.gdp_heads;
