@@ -56,6 +56,7 @@ struct ReplicaProxyConfig {
     std::string policy_preset = "incumbent";
     bool idle_peer_guard = false;  // an idle replica takes a request from a busy replica that holds its prefix
     bool slot_cap = false;         // never forward more generation requests to a worker than its slots_total
+    bool session_escape_when_full = false; // escape a full pinned holder to an idle peer for full-prompt requests
     // Idle-peer guard: shortest matched prefix (estimated tokens) a busy holder keeps. 0 = by block size: one block
     // with the priced policy, whose cost comparison decides; 16 blocks with the others, which have no other test.
     std::uint64_t guard_min_prefix_tokens = ReplicaRouterOptions::kGuardPrefixAuto;

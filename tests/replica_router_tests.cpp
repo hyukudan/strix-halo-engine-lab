@@ -1427,6 +1427,91 @@ void option_validation() {
     require(refuses(bad) && refuses(smart(), 0) && refuses(smart(), 65) && !refuses(smart(), 64), "geometry limits");
 }
 
+void cohort_dilation_steers_from_heavy_decode() {
+    const std::vector<ReplicaState> states{worker(64), worker(64)};
+    const std::string prefill_bytes(2000, 'p');
+    const std::string decode_bytes(16, 'd');
+    const std::string short_bytes(400, 's');
+    const auto prefill_job = job(prefill_bytes, 256);   // 500 prompt tokens
+    const auto decode_job = job(decode_bytes, 256);      // 4 prompt tokens
+    const auto short_req = job(short_bytes, 256);        // 100 prompt tokens
+
+    // Before speed estimates diverge, cohort_dilation > 0 prevents piling a short prefill onto 30 active decoders.
+    auto dilated = smart();
+    dilated.cohort_dilation = 0.1;
+    ReplicaRouter router(2, dilated);
+    require(router.place(prefill_job, states, 2U) == 0, "replica 0 gets one 500-token prefill");
+    for (int i = 0; i < 30; ++i) {
+        require(router.place(decode_job, states, 1U) == 1, "replica 1 gets an active decoder");
+        router.first_token(1, decode_job, 0.0);
+    }
+    require(router.place(short_req, states) == 0,
+        "cohort_dilation steers a short prefill away from 30 active decoders");
+
+    // Control: with cohort_dilation = 0 and no measured speeds, the 30-decoder replica looks cheaper.
+    auto neutral = dilated;
+    neutral.cohort_dilation = 0.0;
+    ReplicaRouter zero_router(2, neutral);
+    require(zero_router.place(prefill_job, states, 2U) == 0, "replica 0 gets one 500-token prefill");
+    for (int i = 0; i < 30; ++i) {
+        require(zero_router.place(decode_job, states, 1U) == 1, "replica 1 gets an active decoder");
+        zero_router.first_token(1, decode_job, 0.0);
+    }
+    require(zero_router.place(short_req, states) == 1,
+        "cohort_dilation = 0 fails to penalize 30 active decoders before estimates diverge");
+}
+
+void session_escape_when_full() {
+    require(!ReplicaRouterOptions{}.session_escape_when_full, "session escape is opt-in");
+    auto options = smart();
+    options.session_escape_when_full = true;
+    std::vector<ReplicaState> states{worker(1), worker(1)};
+
+    // Full-prompt request escapes a full pinned holder to an idle peer and re-binds there.
+    {
+        ReplicaRouter router(2, options);
+        auto req = job("hello full prompt", 64, "conv-full");
+        req.full_prompt = true;
+        require(router.place(req, states) == 0, "session starts on replica 0 (now full)");
+        require(router.place(req, states) == 1 && router.last_reason() == RouteReason::load,
+            "full-prompt request escapes full pinned holder to idle peer");
+        require(router.session_replica("conv-full") == 1, "escaped session re-binds to the idle peer");
+    }
+
+    // State-only request (full_prompt = false) stays pinned even when holder is full and peer is idle.
+    {
+        ReplicaRouter router(2, options);
+        auto req = job("delta", 64, "conv-state");
+        require(!req.full_prompt, "default RouteRequest is state-only");
+        require(router.place(req, states) == 0, "session starts on replica 0 (now full)");
+        require(router.place(req, states) == kNoReplica && router.last_reason() == RouteReason::saturated,
+            "state-only pinned request stays pinned even when holder is full and peer is idle");
+        require(router.session_replica("conv-state") == 0, "state-only session remains bound to holder");
+    }
+
+    // Full-prompt request does NOT escape when the peer is busy (not idle).
+    {
+        ReplicaRouter router(2, options);
+        std::vector<ReplicaState> busy_peer{worker(1), worker(2)};
+        auto req = job("hello full prompt", 64, "conv-busy");
+        req.full_prompt = true;
+        auto filler = job("other", 64);
+        require(router.place(req, busy_peer) == 0, "session starts on replica 0 (now full)");
+        require(router.place(filler, busy_peer) == 1, "peer has an active request (no longer idle)");
+        require(router.place(req, busy_peer) == kNoReplica && router.last_reason() == RouteReason::saturated,
+            "session does not escape to a non-idle peer");
+    }
+
+    // route_request_from_http marks stateless generation routes full_prompt, and /v1/sessions/* state-only.
+    RouteKeyStorage storage;
+    const auto chat = route_request_from_http("/v1/chat/completions", "conv-1",
+        R"({"model":"m","messages":[{"role":"user","content":"hi"}]})", storage);
+    require(chat.full_prompt, "chat completions carries full prompt");
+    const auto sess = route_request_from_http("/v1/sessions/conv-1/generate", "",
+        R"({"prompt":"next turn"})", storage);
+    require(!sess.full_prompt, "session generate route is state-only");
+}
+
 } // namespace
 
 int main() {
@@ -1463,6 +1548,8 @@ int main() {
         queue_exception_safety();
         published_capacity();
         option_validation();
+        cohort_dilation_steers_from_heavy_decode();
+        session_escape_when_full();
     } catch (const std::exception& e) {
         std::cerr << "replica_router_tests: " << e.what() << "\n";
         return 1;
