@@ -1,12 +1,22 @@
 <#
 .SYNOPSIS
-Combines a Windows CUDA Qwen ZIP and a Windows CUDA DS41 ZIP into one unified CUDA bundle.
+Combines two or more Windows CUDA family ZIP archives into one unified CUDA bundle.
 
 .DESCRIPTION
-Extracts both archives into a temporary staging directory, verifies that shared files match
-(allowing shared core executables in bin\ when both archives come from the same git revision),
-merges share\strix\support\ metadata (executables-cuda.txt, without-help-cuda.txt, cuda-archs.txt,
+Extracts all input archives into a temporary staging directory, verifies that shared files match
+(allowing shared core executables in bin\ when archives come from the same git revision),
+merges share\strix\support\ metadata (executables-*.txt, without-help-*.txt, cuda-archs.txt,
 server.json, and build-cuda.txt), and writes strix-cuda-<ver>-windows-<arch>.zip plus its .sha256.
+
+Supports both the generalized -Archives list (any number of CUDA family ZIPs) and the
+backwards-compatible -QwenZip / -Ds41Zip parameters.
+
+.EXAMPLE
+powershell -ExecutionPolicy Bypass -File packaging\windows\merge-bundle.ps1 `
+    -Archives build-qwen\strix-cuda-qwen-0.1.0-windows-x86_64.zip, `
+              build-ds41\strix-cuda-ds41-0.1.0-windows-x86_64.zip, `
+              build-full\strix-cuda-full-0.1.0-windows-x86_64.zip `
+    -OutDir build-all
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File packaging\windows\merge-bundle.ps1 `
@@ -16,8 +26,9 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\merge-bundle.ps1 `
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$QwenZip,
-    [Parameter(Mandatory)][string]$Ds41Zip,
+    [string[]]$Archives = @(),
+    [string]$QwenZip = '',
+    [string]$Ds41Zip = '',
     [Parameter(Mandatory)][string]$OutDir,
     [string]$PackageName = '',
     [switch]$AllowDifferentRevisions
@@ -25,15 +36,34 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$QwenZip = [IO.Path]::GetFullPath($QwenZip)
-$Ds41Zip = [IO.Path]::GetFullPath($Ds41Zip)
+$inputArchives = [Collections.Generic.List[string]]::new()
+if ($QwenZip -ne '') {
+    $full = [IO.Path]::GetFullPath($QwenZip)
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "missing Qwen ZIP: $full" }
+    $inputArchives.Add($full)
+}
+if ($Ds41Zip -ne '') {
+    $full = [IO.Path]::GetFullPath($Ds41Zip)
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "missing DS41 ZIP: $full" }
+    $inputArchives.Add($full)
+}
+foreach ($arch in $Archives) {
+    if ([string]::IsNullOrWhiteSpace($arch)) { continue }
+    $full = [IO.Path]::GetFullPath($arch)
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "missing CUDA archive: $full" }
+    $inputArchives.Add($full)
+}
+if ($inputArchives.Count -lt 2) {
+    throw "merge-bundle.ps1 requires at least two archives via -Archives or -QwenZip/-Ds41Zip (got $($inputArchives.Count))"
+}
+
 $OutDir = [IO.Path]::GetFullPath($OutDir)
-if (-not (Test-Path -LiteralPath $QwenZip -PathType Leaf)) { throw "missing Qwen ZIP: $QwenZip" }
-if (-not (Test-Path -LiteralPath $Ds41Zip -PathType Leaf)) { throw "missing DS41 ZIP: $Ds41Zip" }
 
 if ($PackageName -eq '') {
-    $base = [IO.Path]::GetFileNameWithoutExtension($QwenZip)
-    if ($base -match '^strix-cuda-qwen-(.+)$') {
+    $base = [IO.Path]::GetFileNameWithoutExtension($inputArchives[0])
+    if ($base -match '^strix-cuda-[a-z0-9_-]+-(\d+\..+)$') {
+        $PackageName = "strix-cuda-$($Matches[1])"
+    } elseif ($base -match '^strix-cuda-[a-z0-9]+-(.+)$') {
         $PackageName = "strix-cuda-$($Matches[1])"
     } else {
         $PackageName = 'strix-cuda-windows-x86_64'
@@ -107,27 +137,38 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $work = Join-Path $OutDir ('.strix-merge-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 try {
-    $qwenDir = Join-Path $work 'qwen'
-    $ds41Dir = Join-Path $work 'ds41'
+    $roots = [Collections.Generic.List[string]]::new()
+    $revs = [Collections.Generic.List[string]]::new()
+    $baseRev = $null
+    $sameRev = $true
+    for ($i = 0; $i -lt $inputArchives.Count; $i++) {
+        $extractDir = Join-Path $work "archive-$i"
+        [IO.Compression.ZipFile]::ExtractToDirectory($inputArchives[$i], $extractDir)
+        $root = Get-SingleRoot $extractDir
+        $roots.Add($root)
+        $receiptPath = Join-Path $root 'share\strix\support\build-cuda.txt'
+        $rev = Get-ReceiptField $receiptPath 'revision'
+        $revs.Add($rev)
+        if ($rev) {
+            if ($null -eq $baseRev) {
+                $baseRev = $rev
+            } elseif ($rev -ine $baseRev) {
+                $sameRev = $false
+                if (-not $AllowDifferentRevisions) {
+                    throw "cannot merge bundles from different revisions: base=$baseRev archive[$i]=$rev"
+                }
+            }
+        }
+    }
+    if ($null -eq $baseRev) { $sameRev = $false }
+
     $stageParent = Join-Path $work 'stage'
     $stageRoot = Join-Path $stageParent $PackageName
-    [IO.Compression.ZipFile]::ExtractToDirectory($QwenZip, $qwenDir)
-    [IO.Compression.ZipFile]::ExtractToDirectory($Ds41Zip, $ds41Dir)
-    $qwenRoot = Get-SingleRoot $qwenDir
-    $ds41Root = Get-SingleRoot $ds41Dir
 
-    $qwenReceipt = Join-Path $qwenRoot 'share\strix\support\build-cuda.txt'
-    $ds41Receipt = Join-Path $ds41Root 'share\strix\support\build-cuda.txt'
-    $qwenRev = Get-ReceiptField $qwenReceipt 'revision'
-    $ds41Rev = Get-ReceiptField $ds41Receipt 'revision'
-    $sameRev = ($qwenRev -and $ds41Rev -and ($qwenRev -ieq $ds41Rev))
-    if ((-not $AllowDifferentRevisions) -and $qwenRev -and $ds41Rev -and (-not $sameRev)) {
-        throw "cannot merge bundles from different revisions: qwen=$qwenRev ds41=$ds41Rev"
-    }
-
-    # Copy all Qwen files as the base.
-    foreach ($file in (Get-ChildItem -LiteralPath $qwenRoot -File -Recurse)) {
-        $rel = $file.FullName.Substring($qwenRoot.Length + 1)
+    # Copy all files from the first archive as the base.
+    $baseRoot = $roots[0]
+    foreach ($file in (Get-ChildItem -LiteralPath $baseRoot -File -Recurse)) {
+        $rel = $file.FullName.Substring($baseRoot.Length + 1)
         $dst = Join-Path $stageRoot $rel
         New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
         [IO.File]::Copy($file.FullName, $dst, $true)
@@ -136,52 +177,59 @@ try {
     $mergeLineFiles = @(
         'share\strix\support\executables-cuda.txt',
         'share\strix\support\without-help-cuda.txt',
+        'share\strix\support\executables-core.txt',
+        'share\strix\support\without-help-core.txt',
+        'share\strix\support\executables-tools.txt',
+        'share\strix\support\without-help-tools.txt',
         'share\strix\support\cuda-archs.txt'
     )
 
-    # Merge DS41 files on top.
-    foreach ($file in (Get-ChildItem -LiteralPath $ds41Root -File -Recurse)) {
-        $rel = $file.FullName.Substring($ds41Root.Length + 1)
-        $dst = Join-Path $stageRoot $rel
-        if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) {
-            New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
-            [IO.File]::Copy($file.FullName, $dst, $true)
-            continue
-        }
-        if ($mergeLineFiles -contains $rel) {
-            $merged = Merge-UniqueLines $dst $file.FullName
-            [IO.File]::WriteAllText($dst, $merged, [Text.UTF8Encoding]::new($false))
-            continue
-        }
-        if ($rel -ieq 'share\strix\support\server.json') {
-            $existingMeta = Get-Content -LiteralPath $dst -Raw | ConvertFrom-Json
-            $incomingMeta = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
-            if ((-not $existingMeta.health) -and $incomingMeta.health) {
+    # Merge each remaining archive on top.
+    for ($i = 1; $i -lt $roots.Count; $i++) {
+        $curRoot = $roots[$i]
+        foreach ($file in (Get-ChildItem -LiteralPath $curRoot -File -Recurse)) {
+            $rel = $file.FullName.Substring($curRoot.Length + 1)
+            $dst = Join-Path $stageRoot $rel
+            if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) {
+                New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
                 [IO.File]::Copy($file.FullName, $dst, $true)
+                continue
             }
-            continue
-        }
-        if ($rel -ieq 'share\strix\support\build-cuda.txt') {
-            $qwenMode = Get-ReceiptField $dst 'build-mode'
-            $ds41Mode = Get-ReceiptField $file.FullName 'build-mode'
-            if ($qwenMode -and ($qwenMode -ine 'cuda-all')) {
-                [IO.File]::Copy($dst, (Join-Path $stageRoot "share\strix\support\build-$qwenMode.txt"), $true)
+            if ($mergeLineFiles -contains $rel) {
+                $merged = Merge-UniqueLines $dst $file.FullName
+                [IO.File]::WriteAllText($dst, $merged, [Text.UTF8Encoding]::new($false))
+                continue
             }
-            if ($ds41Mode -and ($ds41Mode -ine 'cuda-all')) {
-                [IO.File]::Copy($file.FullName, (Join-Path $stageRoot "share\strix\support\build-$ds41Mode.txt"), $true)
+            if ($rel -ieq 'share\strix\support\server.json') {
+                $existingMeta = Get-Content -LiteralPath $dst -Raw | ConvertFrom-Json
+                $incomingMeta = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+                if ((-not $existingMeta.health) -and $incomingMeta.health) {
+                    [IO.File]::Copy($file.FullName, $dst, $true)
+                }
+                continue
             }
-            $mergedReceipt = Merge-BuildReceipt $dst $file.FullName
-            [IO.File]::WriteAllText($dst, $mergedReceipt, [Text.UTF8Encoding]::new($false))
-            continue
+            if ($rel -ieq 'share\strix\support\build-cuda.txt') {
+                $existingMode = Get-ReceiptField $dst 'build-mode'
+                $incomingMode = Get-ReceiptField $file.FullName 'build-mode'
+                if ($existingMode -and ($existingMode -ine 'cuda-all')) {
+                    [IO.File]::Copy($dst, (Join-Path $stageRoot "share\strix\support\build-$existingMode.txt"), $true)
+                }
+                if ($incomingMode -and ($incomingMode -ine 'cuda-all')) {
+                    [IO.File]::Copy($file.FullName, (Join-Path $stageRoot "share\strix\support\build-$incomingMode.txt"), $true)
+                }
+                $mergedReceipt = Merge-BuildReceipt $dst $file.FullName
+                [IO.File]::WriteAllText($dst, $mergedReceipt, [Text.UTF8Encoding]::new($false))
+                continue
+            }
+            $dstHash = (Get-FileHash -LiteralPath $dst).Hash
+            $srcHash = (Get-FileHash -LiteralPath $file.FullName).Hash
+            if ($dstHash -eq $srcHash) { continue }
+            # Shared core executables under bin\ compiled in separate build trees may differ in PE timestamp/PDB path.
+            if (($sameRev -or $AllowDifferentRevisions) -and $rel.StartsWith('bin\', [StringComparison]::OrdinalIgnoreCase)) {
+                continue
+            }
+            throw "conflicting file in merged CUDA bundle: $rel"
         }
-        $dstHash = (Get-FileHash -LiteralPath $dst).Hash
-        $srcHash = (Get-FileHash -LiteralPath $file.FullName).Hash
-        if ($dstHash -eq $srcHash) { continue }
-        # Shared core executables under bin\ compiled in separate build trees may differ in PE timestamp/PDB path.
-        if (($sameRev -or $AllowDifferentRevisions) -and $rel.StartsWith('bin\', [StringComparison]::OrdinalIgnoreCase)) {
-            continue
-        }
-        throw "conflicting file in merged CUDA bundle: $rel"
     }
 
     $outZip = Join-Path $OutDir ($PackageName + '.zip')

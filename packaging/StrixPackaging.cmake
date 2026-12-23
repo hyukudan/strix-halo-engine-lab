@@ -1,6 +1,6 @@
 include_guard(GLOBAL)
 
-# Install rules and CPack packages for every build mode (host, HIP, CUDA Qwen, CUDA DeepSeek).
+# Install rules and CPack packages for every build mode (host, HIP, CUDA Qwen, CUDA DeepSeek, CUDA Core/Full).
 # The root CMakeLists.txt includes this file deferred (cmake_language(DEFER)), so every target exists here, also in
 # the CUDA modes that return() early. The lists below name user-facing executables only: tests, probes, benches,
 # lab/, artifacts/, weights, mmproj files and captures are never installed. A listed target that this build mode
@@ -26,10 +26,18 @@ elseif(STRIX_CUDA_DS41_ONLY)
     set(STRIX_PACKAGE_BACKEND cuda)
     set(_strix_pkg_flavor cuda-ds41)
     set(_strix_pkg_required strix-cuda-ds41-replica)
+elseif(STRIX_CUDA_CORE_ONLY)
+    set(STRIX_PACKAGE_BACKEND cuda)
+    set(_strix_pkg_flavor cuda-core)
+    set(_strix_pkg_required strix-cuda-qwen35-decode)
 elseif(STRIX_ENABLE_HIP_RUNTIME)
     set(STRIX_PACKAGE_BACKEND hip)
     set(_strix_pkg_flavor hip)
     set(_strix_pkg_required strix-hip-decode-token)
+elseif(STRIX_CUDA_CORE OR STRIX_ENABLE_CUDA_RUNTIME OR STRIX_ENABLE_CUDA OR STRIX_ENABLE_CUDA_DS41)
+    set(STRIX_PACKAGE_BACKEND cuda)
+    set(_strix_pkg_flavor cuda-full)
+    set(_strix_pkg_required "")
 else()
     set(STRIX_PACKAGE_BACKEND host)
     set(_strix_pkg_flavor host)
@@ -44,6 +52,31 @@ set(STRIX_PACKAGE_TOOLS_TARGETS strix-inspect-gguf strix-tokenize strix-model-ma
 foreach(_backend HIP CUDA)
     strix_model_products(STRIX_PACKAGE_${_backend}_TARGETS ${_backend})
 endforeach()
+
+# Additional real CUDA family executables outside strix_model_products (dense cohort/spec,
+# vision tower, nemotron_cascade3, minimax H3 image, minimax RTX prefill, muse_glimmer,
+# nemochonk). Appended only when the target exists in the configured build so
+# STRIX_CUDA_QWEN_ONLY and STRIX_CUDA_DS41_ONLY stay unchanged.
+set(_strix_pkg_extra_cuda_candidates
+    strix-cuda-qwen35-cohort
+    strix-cuda-qwen35-spec
+    strix-qwen4-vision-cuda
+    strix-cuda-nemotron-cascade3
+    strix-h3-image-cuda
+    mm-rtx-prefill
+)
+if(NOT STRIX_ENABLE_HIP_RUNTIME)
+    list(APPEND _strix_pkg_extra_cuda_candidates strix-muse-glimmer-serve)
+    if(NOT STRIX_NEMOCHONK_HIP)
+        list(APPEND _strix_pkg_extra_cuda_candidates strix-nemochonk-run)
+    endif()
+endif()
+foreach(_t IN LISTS _strix_pkg_extra_cuda_candidates)
+    if(TARGET ${_t})
+        list(APPEND STRIX_PACKAGE_CUDA_TARGETS ${_t})
+    endif()
+endforeach()
+list(REMOVE_DUPLICATES STRIX_PACKAGE_CUDA_TARGETS)
 
 if(STRIX_PACKAGE_BACKEND STREQUAL "host")
     list(APPEND STRIX_PACKAGE_CORE_TARGETS strix-gemma4-decode strix-gemma4-serve)
