@@ -387,13 +387,21 @@ void test_budgets_and_merging() {
 
 void test_planner_prompt() {
     const std::string p1 = build_v2_planner_prompt(16, true);
-    check(p1.find("SEQ") != std::string::npos, "allow_seq=true should mention SEQ");
+    check(p1.find("SEQ  if") != std::string::npos, "allow_seq=true should mention SEQ");
     check(p1.find("2 to 16 lines") != std::string::npos, "max_units should appear in prompt");
-    check(p1.find("2 to 16 balanced") != std::string::npos, "CODE unit cap and balance should appear in prompt");
-    check(p1.find("<= 2x") != std::string::npos, "balanced size ratio guidance should appear in prompt");
-    check(p1.find("</html>") != std::string::npos, "HTML wrapper/closing tag guidance should appear in prompt");
+    check(p1.find("CODE: \"@@FILE path\", then the real file text, with each large piece replaced by\n"
+                  "\"@@UNIT id|size|exact signatures and what it does\". Keep the frame minimal.\n") != std::string::npos,
+          "restored concise CODE prompt phrasing missing");
+    check(p1.find("Finish with END.") != std::string::npos, "Finish with END. missing");
+    check(p1.find("~80-160") == std::string::npos &&
+          p1.find("size 10-20") == std::string::npos &&
+          p1.find("<= 2x") == std::string::npos &&
+          p1.find("<!DOCTYPE html>") == std::string::npos &&
+          p1.find("</html>") == std::string::npos,
+          "arithmetic sizing rules and literal HTML tags must be absent from concise v2 planner prompt");
     const std::string p2 = build_v2_planner_prompt(8, false);
     check(p2.find("SEQ  if") == std::string::npos, "allow_seq=false should omit SEQ rule");
+    check(p2.find("2 to 8 lines") != std::string::npos, "allow_seq=false should keep LIST max_units");
 }
 
 void test_compact_code_contract() {

@@ -684,13 +684,8 @@ std::string build_v2_planner_prompt(std::size_t max_units, bool allow_seq) {
     out.append(std::to_string(k));
     out.append(" lines\n");
     out.append("\"size|first line of the part exactly as it should appear\", in the user's language.\n");
-    out.append("CODE: optional \"=decision\" lines, then \"@@FILE path\" and minimal file shell with 2 to ");
-    out.append(std::to_string(k));
-    out.append(" balanced\n");
-    out.append("\"@@UNIT id|size|exact signatures and what it does\" lines (~80-160 lines / size 10-20 each;\n");
-    out.append("split oversized modules so largest/smallest size ratio stays <= 2x).\n");
-    out.append("Keep outer wrapper and closing tags in the file shell,\n");
-    out.append("never inside a unit; each unit emits only its own slice.\n");
+    out.append("CODE: \"@@FILE path\", then the real file text, with each large piece replaced by\n");
+    out.append("\"@@UNIT id|size|exact signatures and what it does\". Keep the frame minimal.\n");
     out.append("size = expected length in hundreds of tokens. Finish with END.");
     return out;
 }

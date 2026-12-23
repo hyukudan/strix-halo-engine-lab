@@ -1,9 +1,21 @@
 #include "strix/serve/skeleton_orchestrator.hpp"
 #include "strix/token_sampling.hpp"
+#include "../src/serve/thinking_loop_guard.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <thread>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#else
+#include <unistd.h>
+#include <fcntl.h>
+#endif
 
 using namespace strix::serve;
 using namespace std::chrono_literals;
@@ -785,30 +797,36 @@ void test_plan_v2_code_html_stitch_and_retry() {
     check(cancelled, "v2 CODE must cancel planner ticket on END");
     queue.finish(plan, {});
 
-    auto u0 = queue.take(true).value();
-    auto u1 = queue.take(true).value();
-    check(u1.job.max_tokens > u0.job.max_tokens, "v2 CODE must apply weighted budgets");
-    const auto u0_prompt = tokenizer.decode(u0.job.prompt, false);
-    const auto u1_prompt = tokenizer.decode(u1.job.prompt, false);
-    check(u0_prompt.ends_with("Output only the complete code for this unit, starting immediately with no preamble and no reasoning.\n```\n"),
+    // LPT dispatch order for CODE: js (size=2) is dispatched BEFORE css (size=1).
+    auto u_js = queue.take(true).value();
+    auto u_css = queue.take(true).value();
+    check(u_js.job.max_tokens > u_css.job.max_tokens, "v2 CODE must apply weighted budgets and dispatch largest first");
+    const auto u_js_prompt = tokenizer.decode(u_js.job.prompt, false);
+    const auto u_css_prompt = tokenizer.decode(u_css.job.prompt, false);
+    check(u_js_prompt.find("Implement ONLY unit js") != std::string::npos, "largest unit js must be dispatched first");
+    check(u_css_prompt.find("Implement ONLY unit css") != std::string::npos, "smaller unit css must be dispatched second");
+    check(u_css_prompt.ends_with("Output only the complete code for this unit, starting immediately with no preamble and no reasoning.\n```\n"),
           "v2 CODE branch prompt must end with seeded opening fence");
-    check(u1_prompt.ends_with("\n```\n"), "v2 CODE branch u1 prompt must end with seeded opening fence");
-    // Return invalid code unit (leftover @@UNIT) for u0 -> must retry once WITHOUT "## " heading seed,
-    // and keep the same seeded opening fence suffix.
-    u0.job.on_tokens(tokenizer.encode("@@UNIT bad\n```", false));
-    queue.finish(u0, {});
-    auto u0_retry = queue.take(true).value();
-    check(!u0_retry.job.fork_frontier, "v2 CODE retry must clear fork_frontier");
-    const auto u0_retry_prompt = tokenizer.decode(u0_retry.job.prompt, false);
-    check(u0_retry_prompt.find("\n## ") == std::string::npos, "v2 CODE retry must not add '## ' heading seed");
-    check(u0_retry_prompt.ends_with("Output only the complete code for this unit, starting immediately with no preamble and no reasoning.\n```\n"),
-          "v2 CODE retry prompt must keep seeded opening fence");
+    check(u_js_prompt.ends_with("\n```\n"), "v2 CODE branch js prompt must end with seeded opening fence");
+    // Return invalid code unit (leftover @@UNIT) for css -> must retry once WITHOUT "## " heading seed,
+    // with a non-identical corrective reminder BEFORE the seeded opening fence.
+    u_css.job.on_tokens(tokenizer.encode("@@UNIT bad\n```", false));
+    queue.finish(u_css, {});
+    auto u_css_retry = queue.take(true).value();
+    check(!u_css_retry.job.fork_frontier, "v2 CODE retry must clear fork_frontier");
+    const auto u_css_retry_prompt = tokenizer.decode(u_css_retry.job.prompt, false);
+    check(u_css_retry.job.prompt != u_css.job.prompt, "v2 CODE retry prompt must differ from first attempt");
+    check(u_css_retry_prompt.find("\n## ") == std::string::npos, "v2 CODE retry must not add '## ' heading seed");
+    check(u_css_retry_prompt.find("Previous attempt was invalid.") != std::string::npos,
+          "v2 CODE retry prompt must include corrective reminder");
+    check(u_css_retry_prompt.ends_with("@@UNIT/@@FILE markers.\n```\n"),
+          "v2 CODE retry prompt must place corrective reminder right before seeded opening fence");
     std::this_thread::sleep_for(15ms);
-    u0_retry.job.on_tokens(tokenizer.encode("body { margin: 0; }\n```", false));
-    queue.finish(u0_retry, {});
+    u_css_retry.job.on_tokens(tokenizer.encode("body { margin: 0; }\n```", false));
+    queue.finish(u_css_retry, {});
 
-    u1.job.on_tokens(tokenizer.encode("<script>console.log('hi');</script>\n```", false));
-    queue.finish(u1, {});
+    u_js.job.on_tokens(tokenizer.encode("<script>console.log('hi');</script>\n```", false));
+    queue.finish(u_js, {});
     worker.join();
 
     bool done = false;
@@ -937,9 +955,14 @@ void test_plan_v2_code_no_thinking_leak_and_headroom() {
     check(cancelled, "v2 CODE think test must cancel planner on END");
     queue.finish(plan, {});
 
-    auto u0 = queue.take(true).value();
+    // LPT dispatch order for CODE: draw (size=2) first, then boot (size=1), then audio (size=1).
     auto u1 = queue.take(true).value();
+    auto u0 = queue.take(true).value();
     auto u2 = queue.take(true).value();
+    check(tokenizer.decode(u1.job.prompt, false).find("Implement ONLY unit draw") != std::string::npos &&
+          tokenizer.decode(u0.job.prompt, false).find("Implement ONLY unit boot") != std::string::npos &&
+          tokenizer.decode(u2.job.prompt, false).find("Implement ONLY unit audio") != std::string::npos,
+          "v2 CODE LPT order should dispatch draw(2), boot(1), audio(1)");
     // 1. CODE workers must clear sampling.history, inject reasoning_end token before fence, and forbid deliberation.
     check(!u0.job.sampling.history && !u1.job.sampling.history && !u2.job.sampling.history,
           "v2 CODE workers must run with sampling.history cleared");
@@ -985,6 +1008,11 @@ void test_plan_v2_code_no_thinking_leak_and_headroom() {
 
     auto u2_retry = queue.take(true).value();
     check(!u2_retry.job.sampling.history, "v2 CODE retry must also keep sampling.history cleared");
+    const auto u2_retry_prompt = tokenizer.decode(u2_retry.job.prompt, false);
+    check(u2_retry.job.prompt != u2.job.prompt, "v2 CODE thinking retry prompt must differ from initial attempt");
+    check(u2_retry_prompt.find("Previous attempt was invalid.") != std::string::npos &&
+          u2_retry_prompt.ends_with("@@UNIT/@@FILE markers.\n</think>\n```\n"),
+          "v2 CODE thinking retry must insert corrective reminder before </think> + opening fence");
     u2_retry.job.on_tokens(tokenizer.encode("function audio() { return 3; }\n```", false));
     queue.finish(u2_retry, stop_stats);
 
@@ -1039,9 +1067,14 @@ void test_plan_v2_code_compact_prefix_and_length_fence() {
     check(cancelled, "v2 CODE compact test must cancel planner on END");
     queue.finish(plan, {});
 
-    auto u0 = queue.take(true).value();
+    // LPT dispatch order for CODE: gl_core(12), shaders_mesh(12), html_css(10).
     auto u1 = queue.take(true).value();
     auto u2 = queue.take(true).value();
+    auto u0 = queue.take(true).value();
+    check(tokenizer.decode(u1.job.prompt, false).find("Implement ONLY unit gl_core") != std::string::npos &&
+          tokenizer.decode(u2.job.prompt, false).find("Implement ONLY unit shaders_mesh") != std::string::npos &&
+          tokenizer.decode(u0.job.prompt, false).find("Implement ONLY unit html_css") != std::string::npos,
+          "v2 CODE compact test LPT order should dispatch gl_core(12), shaders_mesh(12), html_css(10)");
     check(u0.job.fork_frontier && u0.job.fork_frontier == u1.job.fork_frontier && u1.job.fork_frontier == u2.job.fork_frontier,
           "compact CODE workers must share fork_frontier");
     const auto u0_prompt = tokenizer.decode(u0.job.prompt, false);
@@ -1159,6 +1192,691 @@ void test_plan_v2_code_stop_bare_fence_and_prose_spillover_retry() {
     check(out.find("The unit is already covered") == std::string::npos, "stop bare-fence prose must not leak");
     check(out.find("Here is the unit:") == std::string::npos, "prose before @@UNIT must not leak");
 }
+struct ScopedStderrCapture {
+    std::filesystem::path tmp_path;
+    int saved_fd = -1;
+    ScopedStderrCapture() {
+        tmp_path = std::filesystem::temp_directory_path() /
+            ("strix_sot_stderr_" + std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count()) + ".log");
+        std::fflush(stderr);
+#ifdef _WIN32
+        saved_fd = _dup(2);
+        const int fd = _open(tmp_path.string().c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC, 0600);
+        if (fd >= 0) {
+            _dup2(fd, 2);
+            _close(fd);
+        }
+#else
+        saved_fd = dup(2);
+        const int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) {
+            dup2(fd, 2);
+            close(fd);
+        }
+#endif
+    }
+    std::string stop_and_read() {
+        if (saved_fd >= 0) {
+            std::fflush(stderr);
+#ifdef _WIN32
+            _dup2(saved_fd, 2);
+            _close(saved_fd);
+#else
+            dup2(saved_fd, 2);
+            close(saved_fd);
+#endif
+            saved_fd = -1;
+        }
+        std::ifstream in(tmp_path, std::ios::binary);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return ss.str();
+    }
+    ~ScopedStderrCapture() {
+        if (saved_fd >= 0) (void)stop_and_read();
+    }
+};
+
+struct RecordingHistory final : strix::SamplingHistory {
+    std::shared_ptr<unsigned> last_fresh_limit;
+    explicit RecordingHistory(std::shared_ptr<unsigned> rec) : last_fresh_limit(std::move(rec)) {}
+    std::shared_ptr<strix::SamplingHistory> fresh(unsigned limit) const override {
+        if (last_fresh_limit) *last_fresh_limit = limit;
+        return std::make_shared<RecordingHistory>(last_fresh_limit);
+    }
+    void commit(std::uint32_t) noexcept override {}
+    strix::LogitPatch patch() const noexcept override { return {}; }
+    std::unique_ptr<strix::SamplingHistory> preview() const override {
+        return std::make_unique<RecordingHistory>(last_fresh_limit);
+    }
+};
+
+// Custom BPE tokenizer testing single-token and multi-token verdict sequences.
+struct MockBpeVerdictTokenizer final : ApiTokenizer {
+    static constexpr std::uint32_t kClose = 500;
+    static constexpr std::uint32_t kNl = 501;
+    static constexpr std::uint32_t kSeq = 502;
+    static constexpr std::uint32_t kList = 503;
+    static constexpr std::uint32_t kCode = 504;
+    static constexpr std::uint32_t kSingleSeq = 505;
+    static constexpr std::uint32_t kSingleList = 506;
+    static constexpr std::uint32_t kSingleCode = 507;
+    bool single_token = false;
+    explicit MockBpeVerdictTokenizer(bool single) : single_token(single) {}
+
+    Ids encode(std::string_view s, bool) const override {
+        if (single_token) {
+            if (s == "\nSEQ\n") return {kSingleSeq};
+            if (s == "\nLIST\n") return {kSingleList};
+            if (s == "\nCODE\n") return {kSingleCode};
+        } else {
+            if (s == "\nSEQ\n") return {kNl, kSeq, kNl};
+            if (s == "\nLIST\n") return {kNl, kList, kNl};
+            if (s == "\nCODE\n") return {kNl, kCode, kNl};
+        }
+        return {s.begin(), s.end()};
+    }
+    std::string decode(std::span<const std::uint32_t> ids, bool skip_control) const override {
+        std::string out;
+        for (const auto id : ids) {
+            if (id == kClose) {
+                if (!skip_control) out += "</think>";
+            } else if (id == kNl) out += "\n";
+            else if (id == kSeq) out += "SEQ";
+            else if (id == kList) out += "LIST";
+            else if (id == kCode) out += "CODE";
+            else if (id == kSingleSeq) out += "\nSEQ\n";
+            else if (id == kSingleList) out += "\nLIST\n";
+            else if (id == kSingleCode) out += "\nCODE\n";
+            else out.push_back(static_cast<char>(id));
+        }
+        return out;
+    }
+    std::string token_bytes(std::uint32_t id) const override {
+        if (id == kClose) return "</think>";
+        if (id == kNl) return "\n";
+        if (id == kSeq) return "SEQ";
+        if (id == kList) return "LIST";
+        if (id == kCode) return "CODE";
+        if (id == kSingleSeq) return "\nSEQ\n";
+        if (id == kSingleList) return "\nLIST\n";
+        if (id == kSingleCode) return "\nCODE\n";
+        return {static_cast<char>(id)};
+    }
+    std::size_t vocab_size() const override { return 600; }
+    std::uint32_t find(std::string_view s) const override {
+        if (s == "</think>") return kClose;
+        return UINT32_MAX;
+    }
+};
+
+bool patch_has_entry(const strix::LogitPatch& p, std::uint32_t tok, float delta) {
+    for (unsigned i = 0; i < p.size; ++i) {
+        if (p.entries[i].token == tok && p.entries[i].delta == delta) return true;
+    }
+    return false;
+}
+
+void test_roi1_planner_cap_2048_and_telemetry() {
+    // 1. Verify fresh() receives min(planner_job.max_tokens, 2048U) == 2048U when planner_max_tokens == 4096U.
+    {
+        GenerationQueue queue;
+        ControlThinkTokenizer tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'Q'};
+        request.max_tokens = 16384; // default v2 planner cap -> 4096U
+        request.stop_tokens = {0};
+        auto rec = std::make_shared<unsigned>(0);
+        request.sampling.history = std::make_shared<RecordingHistory>(rec);
+        SkeletonOrchestrator runner{queue, tokenizer, 32768, 4, "</think>"};
+        runner.mode = SkeletonMode::on;
+        runner.plan_v2 = true;
+        std::jthread worker([&] { runner.run(request, parent, "cap-2048"); });
+
+        auto plan = queue.take(true).value();
+        check(plan.job.max_tokens == 4096U, "v2 planner max_tokens should reach 4096U");
+        check(*rec == 2048U, "v2 planner thinking history fresh() cap must be 2048U");
+        parent.cancel();
+        queue.finish(plan, {});
+        worker.join();
+    }
+
+    // 2. Verify ThinkingLoopGuard gets 1536 thinking budget (75% of 2048U) and strix-sot-planner/v1 logs
+    //    thought_tokens, outline_tokens, and closure_reason on BOTH success and failure.
+    {
+        ScopedStderrCapture cap;
+        // 2a. Success with budget closure at 1536 thinking tokens.
+        {
+            GenerationQueue queue;
+            ControlThinkTokenizer tokenizer;
+            GenerationTicket parent;
+            GenerationJob request;
+            request.prompt = {'Q'};
+            request.max_tokens = 16384;
+            request.stop_tokens = {0};
+            request.sampling.history = std::make_shared<ThinkingLoopGuard>(
+                ControlThinkTokenizer::kClose, 4096U, std::make_shared<LoopMetrics>());
+            std::shared_ptr<strix::SamplingHistory> published;
+            SkeletonOrchestrator runner{queue, tokenizer, 32768, 4, "</think>"};
+            runner.mode = SkeletonMode::on;
+            runner.plan_v2 = true;
+            runner.published_history = &published;
+            std::jthread worker([&] { runner.run(request, parent, "tel-ok"); });
+
+            auto plan = queue.take(true).value();
+            check(plan.job.sampling.history != nullptr, "planner must have VerdictTrieHistory");
+            check(published != nullptr && published != plan.job.sampling.history,
+                  "published_history must be inner ThinkingLoopGuard, not VerdictTrieHistory");
+            auto* guard = dynamic_cast<ThinkingLoopGuard*>(published.get());
+            check(guard != nullptr, "published_history must cast to ThinkingLoopGuard");
+
+            // Feed 1536 non-repeating tokens (distinct pairs so loop detectors don't trip before 1536).
+            Ids thought_ids;
+            thought_ids.reserve(1537);
+            for (unsigned t = 0; t < 1536; ++t) {
+                const std::uint32_t tok = static_cast<std::uint32_t>((t * 7U + (t / 29U) * 13U) % 200U + 32U);
+                if (t == 800) {
+                    // Must NOT be forced at the old 768 budget!
+                    check(plan.job.sampling.history->patch().force == UINT32_MAX,
+                          "2048U cap must not force </think> at 800 tokens (old 768 cap)");
+                }
+                plan.job.sampling.history->commit(tok);
+                thought_ids.push_back(tok);
+            }
+            check(plan.job.sampling.history->patch().force == ControlThinkTokenizer::kClose,
+                  "2048U cap must force </think> at 1536 thinking tokens");
+            plan.job.sampling.history->commit(ControlThinkTokenizer::kClose);
+            thought_ids.push_back(ControlThinkTokenizer::kClose);
+            check(std::string_view(guard->closure_reason()) == "budget",
+                  "inner ThinkingLoopGuard closure_reason must be budget");
+
+            const std::string body =
+                "\nCODE\n@@FILE a.js\n@@UNIT u0|10|func a\n@@UNIT u1|10|func b\nEND\n";
+            const auto body_ids = tokenizer.encode(body, false);
+            for (auto id : body_ids) plan.job.sampling.history->commit(id);
+            Ids all_ids = thought_ids;
+            all_ids.insert(all_ids.end(), body_ids.begin(), body_ids.end());
+            plan.job.on_tokens(all_ids);
+            for (int i = 0; i < 200 && !plan.ticket->cancelled(); ++i) std::this_thread::sleep_for(2ms);
+            queue.finish(plan, {});
+
+            auto b0 = queue.take(true).value();
+            auto b1 = queue.take(true).value();
+            b0.job.on_tokens(tokenizer.encode("function a() { return 1; }\n```", false));
+            b1.job.on_tokens(tokenizer.encode("function b() { return 2; }\n```", false));
+            queue.finish(b0, {});
+            queue.finish(b1, {});
+            worker.join();
+            check(parent.error().empty(), "telemetry ok run must succeed");
+        }
+
+        // 2b. Failure (planner_parse_failed) with natural closure.
+        {
+            GenerationQueue queue;
+            ControlThinkTokenizer tokenizer;
+            GenerationTicket parent;
+            GenerationJob request;
+            request.prompt = {'Q'};
+            request.max_tokens = 1024;
+            request.stop_tokens = {0};
+            request.sampling.history = std::make_shared<ThinkingLoopGuard>(
+                ControlThinkTokenizer::kClose, 4096U, std::make_shared<LoopMetrics>());
+            SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, "</think>"};
+            runner.mode = SkeletonMode::on;
+            runner.plan_v2 = true;
+            std::jthread worker([&] { runner.run(request, parent, "tel-fail"); });
+
+            auto plan = queue.take(true).value();
+            Ids ids = tokenizer.encode("hi", false);
+            ids.push_back(ControlThinkTokenizer::kClose);
+            const auto bad = tokenizer.encode("\nGARBAGE\n", false);
+            ids.insert(ids.end(), bad.begin(), bad.end());
+            for (auto id : ids) plan.job.sampling.history->commit(id);
+            plan.job.on_tokens(ids);
+            for (int i = 0; i < 200 && !plan.ticket->cancelled(); ++i) std::this_thread::sleep_for(2ms);
+            queue.finish(plan, {});
+
+            auto fb = queue.take(true).value();
+            fb.job.on_tokens(Ids{'O', 'K', 0});
+            queue.finish(fb, {});
+            worker.join();
+        }
+
+        const std::string logs = cap.stop_and_read();
+        check(logs.find("strix-sot-planner/v1 reason=ok req=tel-ok") != std::string::npos,
+              "strix-sot-planner/v1 must log on success");
+        check(logs.find("thought_tokens=1537 outline_tokens=") != std::string::npos &&
+              logs.find("closure_reason=budget") != std::string::npos,
+              "success telemetry must include thought_tokens, outline_tokens, and closure_reason=budget");
+        check(logs.find("strix-sot-planner/v1 reason=planner_parse_failed req=tel-fail") != std::string::npos &&
+              logs.find("thought_tokens=3 outline_tokens=9 closure_reason=natural") != std::string::npos,
+              "failure telemetry must include thought_tokens, outline_tokens, and closure_reason=natural");
+    }
+}
+
+void test_roi2_eos_spillover_salvage_and_prose_rejected() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'S'};
+    request.max_tokens = 2048;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, ""};
+    runner.mode = SkeletonMode::on;
+    runner.plan_v2 = true;
+    std::jthread worker([&] { runner.run(request, parent, "eos-spill"); });
+
+    auto plan = queue.take(true).value();
+    const std::string code_plan =
+        "CODE\n"
+        "@@FILE app.js\n"
+        "@@UNIT a|10|Helper A\n"
+        "@@UNIT b|10|Helper B\n"
+        "@@UNIT c|10|Helper C\n"
+        "END\n";
+    plan.job.on_tokens(tokenizer.encode(code_plan, false));
+    for (int i = 0; i < 200 && !plan.ticket->cancelled(); ++i) std::this_thread::sleep_for(2ms);
+    queue.finish(plan, {});
+
+    auto u0 = queue.take(true).value();
+    auto u1 = queue.take(true).value();
+    auto u2 = queue.take(true).value();
+
+    GenerationStats stop_stats;
+    stop_stats.finish = "stop";
+
+    // u0: valid code + @@UNIT spillover on EOS ("stop") -> salvaged in 0 retries!
+    u0.job.on_tokens(tokenizer.encode("function a() { return 1; }\n@@UNIT b|10|spilled\nfunction b() {}", false));
+    queue.finish(u0, stop_stats);
+
+    // u1: valid code + @@FILE spillover on EOS ("stop") -> salvaged in 0 retries!
+    u1.job.on_tokens(tokenizer.encode("function b() { return 2; }\n@@FILE other.js\nconst z = 9;", false));
+    queue.finish(u1, stop_stats);
+
+    // u2: prose before @@UNIT on EOS ("stop", NO code punctuation) -> MUST STILL BE REJECTED and retried!
+    u2.job.on_tokens(tokenizer.encode("Here is the code for unit c:\n@@UNIT extra|5|oops", false));
+    queue.finish(u2, stop_stats);
+
+    // Only u2 should retry; u0 and u1 must NOT retry!
+    auto u2_retry = queue.take(true).value();
+    check(tokenizer.decode(u2_retry.job.prompt, false).find("Implement ONLY unit c") != std::string::npos,
+          "only prose-before-marker unit c must retry; valid EOS spillover units a and b must have 0 retries");
+    check(u2_retry.job.prompt != u2.job.prompt, "retried unit c must have modified suffix");
+    check(!queue.take(false).has_value(), "no extra retries expected");
+
+    u2_retry.job.on_tokens(tokenizer.encode("function c() { return 3; }\n```", false));
+    queue.finish(u2_retry, stop_stats);
+
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    const auto out = tokenizer.decode(ids, true);
+    check(done && parent.error().empty(), "EOS spillover test must succeed");
+    check(out.find("function a() { return 1; }") != std::string::npos, "salvaged unit a missing");
+    check(out.find("function b() { return 2; }") != std::string::npos, "salvaged unit b missing");
+    check(out.find("function c() { return 3; }") != std::string::npos, "retried unit c missing");
+    check(out.find("@@UNIT") == std::string::npos && out.find("@@FILE") == std::string::npos,
+          "spilled @@UNIT/@@FILE markers must be stripped");
+    check(out.find("const z = 9;") == std::string::npos, "trailing spilled file content must be stripped");
+    check(out.find("Here is the code for unit c:") == std::string::npos, "prose before marker must not leak");
+}
+
+void test_roi3_verdict_trie_history() {
+    // 1. Multi-token BPE with ThinkingLoopGuard (mode == automatic vs mode == on):
+    //    single-child force, multi-child +100.0f exclusive patch, preview() clone, published_history is inner guard.
+    for (const bool allow_seq : {true, false}) {
+        GenerationQueue queue;
+        MockBpeVerdictTokenizer tokenizer(false);
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'Q'};
+        request.max_tokens = 2048;
+        request.stop_tokens = {0};
+        // Default ThinkGuardPolicy has answer_tail=false, so inner->preview() returns nullptr after </think>!
+        request.sampling.history = std::make_shared<ThinkingLoopGuard>(
+            MockBpeVerdictTokenizer::kClose, 1024U, std::make_shared<LoopMetrics>());
+        std::shared_ptr<strix::SamplingHistory> published;
+        SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, "</think>"};
+        runner.mode = allow_seq ? SkeletonMode::automatic : SkeletonMode::on;
+        runner.plan_v2 = true;
+        runner.published_history = &published;
+        std::jthread worker([&] { runner.run(request, parent, "trie-multi"); });
+
+        auto plan = queue.take(true).value();
+        auto h = plan.job.sampling.history;
+        check(h != nullptr, "planner must attach VerdictTrieHistory");
+        check(published != nullptr && published != h &&
+              dynamic_cast<const ThinkingLoopGuard*>(published.get()) != nullptr,
+              "published_history must be inner ThinkingLoopGuard, never VerdictTrieHistory");
+
+        // Inside thinking: patch delegates to inner (empty initially).
+        const auto p_think = h->patch();
+        check(p_think.force == UINT32_MAX && p_think.size == 0, "before </think>, trie must not patch");
+
+        // preview() while inside thinking returns cloned wrapper that crosses </think> independently.
+        auto pre_think = h->preview();
+        check(pre_think != nullptr, "preview() while awaiting </think> must return non-null clone");
+        pre_think->commit(MockBpeVerdictTokenizer::kClose);
+        const auto p_pre_root = pre_think->patch();
+        check(p_pre_root.force == MockBpeVerdictTokenizer::kNl && p_pre_root.size == 0,
+              "cloned preview after </think> must force single-child newline");
+        // Original history must remain untouched (still awaiting </think>).
+        check(h->patch().force == UINT32_MAX && h->patch().size == 0,
+              "preview() mutations must not affect real VerdictTrieHistory");
+
+        // Commit </think> on real history: inner ThinkingLoopGuard closes (live()==false, inner->preview()==nullptr).
+        h->commit(MockBpeVerdictTokenizer::kClose);
+        check(published->preview() == nullptr, "inner ThinkingLoopGuard preview() should be nullptr when closed with tail==0");
+        // VerdictTrieHistory::preview() MUST STILL return a non-null clone while verdict is pending!
+        auto pre_after_close = h->preview();
+        check(pre_after_close != nullptr, "VerdictTrieHistory::preview() must never be nullptr while verdict is pending");
+
+        // Node 0: single child kNl -> exclusive force patch.
+        const auto p0 = h->patch();
+        check(p0.force == MockBpeVerdictTokenizer::kNl && p0.size == 0,
+              "single-child trie node must return exclusive force patch");
+        h->commit(MockBpeVerdictTokenizer::kNl);
+
+        // Node 1: multi-child -> exclusive +100.0f patch (SEQ included iff allow_seq).
+        const auto p1 = h->patch();
+        check(p1.force == UINT32_MAX, "multi-child trie node must not set force");
+        check(p1.size == (allow_seq ? 3U : 2U), "multi-child patch size must match allowed verdict count");
+        check(patch_has_entry(p1, MockBpeVerdictTokenizer::kList, 100.0F), "LIST must get +100.0f");
+        check(patch_has_entry(p1, MockBpeVerdictTokenizer::kCode, 100.0F), "CODE must get +100.0f");
+        check(patch_has_entry(p1, MockBpeVerdictTokenizer::kSeq, 100.0F) == allow_seq,
+              "SEQ must be present iff mode != SkeletonMode::on");
+
+        // Commit CODE -> Node has single child kNl -> force kNl.
+        h->commit(MockBpeVerdictTokenizer::kCode);
+        const auto p2 = h->patch();
+        check(p2.force == MockBpeVerdictTokenizer::kNl && p2.size == 0,
+              "post-CODE trie node must force trailing newline");
+        h->commit(MockBpeVerdictTokenizer::kNl);
+
+        // Trie completed -> delegates patch() and preview() back to inner ThinkingLoopGuard!
+        const auto p_done = h->patch();
+        check(p_done.force == UINT32_MAX && p_done.size == 0, "completed trie must delegate patch() back to inner");
+        check(h->preview() == nullptr, "completed trie must delegate preview() back to inner");
+
+        parent.cancel();
+        queue.finish(plan, {});
+        worker.join();
+    }
+
+    // 2. Single-token BPE with non-thinking model (reasoning_end == "", request.sampling.history == nullptr):
+    //    trie starts immediately on token 0!
+    {
+        GenerationQueue queue;
+        MockBpeVerdictTokenizer tokenizer(true);
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'Q'};
+        request.max_tokens = 2048;
+        request.stop_tokens = {0};
+        std::shared_ptr<strix::SamplingHistory> published = std::make_shared<DummyHistory>();
+        SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, ""};
+        runner.mode = SkeletonMode::on;
+        runner.plan_v2 = true;
+        runner.published_history = &published;
+        std::jthread worker([&] { runner.run(request, parent, "trie-single-nothink"); });
+
+        auto plan = queue.take(true).value();
+        check(published == nullptr, "published_history must be nullptr when inner history is nullptr");
+        auto h = plan.job.sampling.history;
+        check(h != nullptr, "non-thinking v2 planner must still attach VerdictTrieHistory");
+        auto pre = h->preview();
+        check(pre != nullptr, "non-thinking VerdictTrieHistory::preview() must be non-null while pending");
+        const auto p0 = h->patch();
+        check(p0.force == UINT32_MAX && p0.size == 2U, "single-token BPE with mode=on must bias 2 tokens on token 0");
+        check(patch_has_entry(p0, MockBpeVerdictTokenizer::kSingleList, 100.0F) &&
+              patch_has_entry(p0, MockBpeVerdictTokenizer::kSingleCode, 100.0F) &&
+              !patch_has_entry(p0, MockBpeVerdictTokenizer::kSingleSeq, 100.0F),
+              "single-token BPE with mode=on must bias LIST/CODE and exclude SEQ");
+        h->commit(MockBpeVerdictTokenizer::kSingleCode);
+        const auto p1 = h->patch();
+        check(p1.force == UINT32_MAX && p1.size == 0, "single-token trie must complete after 1 token");
+        check(h->preview() == nullptr, "completed trie with null inner must return nullptr preview()");
+
+        parent.cancel();
+        queue.finish(plan, {});
+        worker.join();
+    }
+
+    // 3. P1-2: when engine_samples == false (greedy-only backend that cannot read final logits, e.g. Nemochonk Nano),
+    //    VerdictTrieHistory MUST NOT be attached and planner_job.sampling.history must stay nullptr!
+    for (const std::string close_marker : {std::string{}, std::string{"</think>"}}) {
+        GenerationQueue queue;
+        MockBpeVerdictTokenizer tokenizer(false);
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'Q'};
+        request.max_tokens = 2048;
+        request.stop_tokens = {0};
+        std::shared_ptr<strix::SamplingHistory> published = std::make_shared<DummyHistory>();
+        SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, close_marker};
+        runner.mode = SkeletonMode::on;
+        runner.plan_v2 = true;
+        runner.engine_samples = false;
+        runner.published_history = &published;
+        std::jthread worker([&] { runner.run(request, parent, "trie-no-logits"); });
+
+        auto plan = queue.take(true).value();
+        check(plan.job.sampling.history == nullptr,
+              "when engine_samples == false, VerdictTrieHistory must not be attached and history must remain nullptr");
+        check(published == nullptr, "published_history must remain nullptr when engine_samples == false");
+        parent.cancel();
+        queue.finish(plan, {});
+        worker.join();
+    }
+}
+
+void test_p1_eos_prose_header_retry_and_stop_bare_at() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'D'};
+    request.max_tokens = 4096;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 16384, 4, ""};
+    runner.mode = SkeletonMode::on;
+    runner.plan_v2 = true;
+    std::jthread worker([&] { runner.run(request, parent, "p1-eos-prose"); });
+
+    auto plan = queue.take(true).value();
+    const std::string code_plan =
+        "CODE\n"
+        "@@FILE mesh.js\n"
+        "@@UNIT draw|10|Draw mesh\n"
+        "@@UNIT same|10|Same unit spill\n"
+        "@@UNIT literal_at|10|Literal @@ tail\n"
+        "END\n";
+    plan.job.on_tokens(tokenizer.encode(code_plan, false));
+    for (int i = 0; i < 200 && !plan.ticket->cancelled(); ++i) std::this_thread::sleep_for(2ms);
+    queue.finish(plan, {});
+
+    auto u_draw = queue.take(true).value();
+    auto u_same = queue.take(true).value();
+    auto u_at = queue.take(true).value();
+
+    GenerationStats stop_stats;
+    stop_stats.finish = "stop";
+
+    // P1-1 exact regression: prose header with '(' before current unit's own @@UNIT marker MUST trigger retry!
+    u_draw.job.on_tokens(tokenizer.encode(
+        "Implementing drawMesh(gl, mesh):\n@@UNIT draw|10|...\nfunction drawMesh(gl, mesh) { return gl; }", false));
+    queue.finish(u_draw, stop_stats);
+
+    auto u_draw_retry = queue.take(true).value();
+    check(tokenizer.decode(u_draw_retry.job.prompt, false).find("Implement ONLY unit draw") != std::string::npos,
+          "prose header before current unit @@UNIT draw must trigger retry on first attempt");
+    u_draw_retry.job.on_tokens(tokenizer.encode("function drawMesh(gl, mesh) { return gl; }\n```", false));
+    queue.finish(u_draw_retry, stop_stats);
+
+    // Same-unit marker after real code on stop: retries on attempt 1, then salvages if still spilling on attempt 2.
+    u_same.job.on_tokens(tokenizer.encode("function helper() { return 1; }\n@@UNIT same|10|repeat", false));
+    queue.finish(u_same, stop_stats);
+    auto u_same_retry = queue.take(true).value();
+    check(tokenizer.decode(u_same_retry.job.prompt, false).find("Implement ONLY unit same") != std::string::npos,
+          "same-unit @@UNIT spillover on stop must retry on attempt 1");
+    u_same_retry.job.on_tokens(tokenizer.encode("function helper() { return 1; }\n@@UNIT same|10|repeat", false));
+    queue.finish(u_same_retry, stop_stats);
+
+    // P2 #1: legitimate last line of '@@' on stop must NOT be silently trimmed (0 retries, preserved intact).
+    u_at.job.on_tokens(tokenizer.encode("const sep = `line1\n@@`;\n// trailing marker:\n@@", false));
+    queue.finish(u_at, stop_stats);
+
+    check(!queue.take(false).has_value(), "no unexpected retries expected");
+    worker.join();
+
+    bool done = false;
+    const auto out = tokenizer.decode(parent.wait(1ms, done), true);
+    check(done && parent.error().empty(), "P1 EOS prose/same-unit/literal-at test must succeed");
+    check(out.find("function drawMesh(gl, mesh) { return gl; }") != std::string::npos,
+          "retried drawMesh function must be present");
+    check(out.find("Implementing drawMesh(gl, mesh):") == std::string::npos,
+          "prose header before @@UNIT draw must not be salvaged");
+    check(out.find("function helper() { return 1; }") != std::string::npos,
+          "post-retry salvage of same-unit spillover with real code must preserve helper()");
+    check(out.find("// trailing marker:\n@@") != std::string::npos,
+          "legitimate trailing @@ line on stop must not be trimmed");
+}
+
+void test_roi4_lpt_dispatch_code_and_list() {
+    // 1. CODE with slots=2 and 4 units of sizes a=4, b=18, c=12, d=18:
+    //    Dispatch order MUST be b(18), d(18) in initial wave, then c(12), then a(4).
+    //    Stitched output MUST preserve original file order a, b, c, d!
+    {
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'L'};
+        request.max_tokens = 4096;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 16384, 2, ""};
+        runner.max_sections = 4;
+        runner.mode = SkeletonMode::on;
+        runner.plan_v2 = true;
+        std::jthread worker([&] { runner.run(request, parent, "lpt-code"); });
+
+        auto plan = queue.take(true).value();
+        const std::string code_plan =
+            "CODE\n"
+            "@@FILE order.js\n"
+            "@@UNIT a|4|Small A\n"
+            "@@UNIT b|18|Huge B\n"
+            "@@UNIT c|12|Mid C\n"
+            "@@UNIT d|18|Huge D\n"
+            "END\n";
+        plan.job.on_tokens(tokenizer.encode(code_plan, false));
+        for (int i = 0; i < 200 && !plan.ticket->cancelled(); ++i) std::this_thread::sleep_for(2ms);
+        queue.finish(plan, {});
+
+        auto t0 = queue.take(true).value();
+        auto t1 = queue.take(true).value();
+        check(!queue.take(false).has_value(), "LPT CODE initial wave must respect slots=2");
+        check(tokenizer.decode(t0.job.prompt, false).find("Implement ONLY unit b") != std::string::npos,
+              "LPT CODE 1st dispatch must be unit b (size=18, tie-broken before d)");
+        check(tokenizer.decode(t1.job.prompt, false).find("Implement ONLY unit d") != std::string::npos,
+              "LPT CODE 2nd dispatch must be unit d (size=18)");
+
+        t0.job.on_tokens(tokenizer.encode("const B = 2;\n```", false));
+        queue.finish(t0, {});
+        auto t2 = queue.take(true).value();
+        check(tokenizer.decode(t2.job.prompt, false).find("Implement ONLY unit c") != std::string::npos,
+              "LPT CODE 3rd dispatch must be unit c (size=12)");
+
+        t1.job.on_tokens(tokenizer.encode("const D = 4;\n```", false));
+        queue.finish(t1, {});
+        auto t3 = queue.take(true).value();
+        check(tokenizer.decode(t3.job.prompt, false).find("Implement ONLY unit a") != std::string::npos,
+              "LPT CODE 4th dispatch must be unit a (size=4)");
+
+        t2.job.on_tokens(tokenizer.encode("const C = 3;\n```", false));
+        queue.finish(t2, {});
+        t3.job.on_tokens(tokenizer.encode("const A = 1;\n```", false));
+        queue.finish(t3, {});
+
+        worker.join();
+        bool done = false;
+        const auto out = tokenizer.decode(parent.wait(1ms, done), true);
+        check(done && parent.error().empty(), "LPT CODE run must succeed");
+        const auto pa = out.find("const A = 1;");
+        const auto pb = out.find("const B = 2;");
+        const auto pc = out.find("const C = 3;");
+        const auto pd = out.find("const D = 4;");
+        check(pa != std::string::npos && pb != std::string::npos &&
+              pc != std::string::npos && pd != std::string::npos &&
+              pa < pb && pb < pc && pc < pd,
+              "LPT CODE stitched output must preserve original unit order a, b, c, d");
+    }
+
+    // 2. LIST with slots=2 and 4 units of sizes 2, 5, 14, 9:
+    //    Branch 0 (size=2) MUST stay FIRST for TTFT; remaining 1..3 sorted descending -> 2(14), 3(9), 1(5).
+    {
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'L'};
+        request.max_tokens = 4096;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 16384, 2, ""};
+        runner.max_sections = 4;
+        runner.mode = SkeletonMode::on;
+        runner.plan_v2 = true;
+        std::jthread worker([&] { runner.run(request, parent, "lpt-list"); });
+
+        auto plan = queue.take(true).value();
+        const std::string list_plan =
+            "LIST\n"
+            "2|## Zero\n"
+            "5|## One\n"
+            "14|## Two\n"
+            "9|## Three\n"
+            "END\n";
+        plan.job.on_tokens(tokenizer.encode(list_plan, false));
+        for (int i = 0; i < 200 && !plan.ticket->cancelled(); ++i) std::this_thread::sleep_for(2ms);
+        queue.finish(plan, {});
+
+        auto t0 = queue.take(true).value();
+        auto t1 = queue.take(true).value();
+        check(!queue.take(false).has_value(), "LPT LIST initial wave must respect slots=2");
+        check(tokenizer.decode(t0.job.prompt, false).find("## Zero") != std::string::npos,
+              "LPT LIST must keep branch 0 first for TTFT");
+        check(tokenizer.decode(t1.job.prompt, false).find("## Two") != std::string::npos,
+              "LPT LIST 2nd dispatch must be largest remaining branch (Two, size=14)");
+
+        t0.job.on_tokens(tokenizer.encode("Z0", false));
+        queue.finish(t0, {});
+        auto t2 = queue.take(true).value();
+        check(tokenizer.decode(t2.job.prompt, false).find("## Three") != std::string::npos,
+              "LPT LIST 3rd dispatch must be Three (size=9)");
+
+        t1.job.on_tokens(tokenizer.encode("T2", false));
+        queue.finish(t1, {});
+        auto t3 = queue.take(true).value();
+        check(tokenizer.decode(t3.job.prompt, false).find("## One") != std::string::npos,
+              "LPT LIST 4th dispatch must be One (size=5)");
+
+        t2.job.on_tokens(tokenizer.encode("T3", false));
+        queue.finish(t2, {});
+        t3.job.on_tokens(tokenizer.encode("O1", false));
+        queue.finish(t3, {});
+
+        worker.join();
+        bool done = false;
+        const auto out = tokenizer.decode(parent.wait(1ms, done), true);
+        check(done && parent.error().empty(), "LPT LIST run must succeed");
+        check(out == "Z0O1T2T3", "LPT LIST streamed output must preserve original order 0,1,2,3");
+    }
+}
 } // namespace
 
 int main() {
@@ -1250,5 +1968,10 @@ int main() {
     test_plan_v2_code_no_thinking_leak_and_headroom();
     test_plan_v2_code_compact_prefix_and_length_fence();
     test_plan_v2_code_stop_bare_fence_and_prose_spillover_retry();
+    test_roi1_planner_cap_2048_and_telemetry();
+    test_roi2_eos_spillover_salvage_and_prose_rejected();
+    test_roi3_verdict_trie_history();
+    test_p1_eos_prose_header_retry_and_stop_bare_at();
+    test_roi4_lpt_dispatch_code_and_list();
     std::cout << "PASS skeleton\n";
 }
