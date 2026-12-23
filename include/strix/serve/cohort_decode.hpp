@@ -975,6 +975,8 @@ public:
     // holds. A progress checkpoint may capture it. Never throws (a failed checkpoint is the home's own accounting).
     virtual void prompt_read(std::uint32_t lane, const CohortRequest& request,
                              std::span<const std::uint32_t> committed) noexcept = 0;
+    // True when prompt_read() retains shared prompt checkpoints across lanes (false for resident-only or no-op homes).
+    [[nodiscard]] virtual bool supports_prompt_checkpoints() const noexcept { return false; }
     // The request leaves the lane, before release(lane). `committed` = the lane's committed inputs (prompt ++ ids,
     // cut at the lane's position); `complete` = it ended by stop / length / context without error or cancellation.
     // Called for every admitted request, also failed / cancelled ones. Never throws.
@@ -1223,14 +1225,19 @@ struct CohortConfig {
     // prompt still runs the separate pass it would run later (same call, same rows): only the step boundary moves.
     std::uint32_t prefill_drain_tokens = 0U;
     // Prefix sharing inside a burst (the engine's data; needs a shared KV home in prompt mode and the unbounded
-    // prompt schedule; STRIX_SERVE_BURST_PREFIX_ROWS=0 is the off switch): a waiting request whose prompt shares at
-    // least burst_prefix_rows rows (cut down to a multiple of burst_prefix_align, leaving each prompt its last token)
-    // with a live lane that has not read that far waits at admission. That lane's prompt piece ends at the shared
-    // boundary, the home keeps a checkpoint there (CohortLaneHome::prompt_read), and the waiting request is then
-    // admitted and restores it instead of reading the same rows again. Scheduling only: a restored lane's ids are
-    // those of its solo run when the backend continues a state bitwise at an aligned boundary (the alignment's job).
+    // prompt schedule; STRIX_SERVE_BURST_PREFIX=0 or STRIX_SERVE_BURST_PREFIX_ROWS=0 is the off switch): a waiting
+    // request whose prompt shares at least burst_prefix_rows rows (cut down to a multiple of burst_prefix_align,
+    // leaving each prompt its last token) with a live lane that has not read that far waits at admission. That lane's
+    // prompt piece ends at the shared boundary, the home keeps a checkpoint there (CohortLaneHome::prompt_read), and
+    // the waiting request is then admitted and restores it instead of reading the same rows again. When
+    // burst_prefix_rows == 0 and burst_prefix_auto is true, CohortDecoder enables a safe default (at least
+    // kDefaultBurstPrefixRows, aligned to backend.lane_restore_alignment()) whenever lane_home supports prompt
+    // checkpoints and backend.lane_state_supported() holds. Scheduling only: a restored lane's ids are those of its
+    // solo run when the backend continues a state bitwise at an aligned boundary (the alignment's job).
+    static constexpr std::uint32_t kDefaultBurstPrefixRows = 64;
     std::uint32_t burst_prefix_rows = 0;
     std::uint32_t burst_prefix_align = 0;
+    bool burst_prefix_auto = true;
     std::uint64_t short_first_rows = 2048;
     PromptOrder prompt_order = PromptOrder::short_class;
     // Unit of the eight-overtake starvation bound (short_first.hpp OvertakeUnit): one charge per overtaking request,

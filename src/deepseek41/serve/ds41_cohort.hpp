@@ -757,6 +757,7 @@ private:
     // its checkpoint at the last shared block boundary (the private lead served them from its prefix cache)
     config.burst_prefix_rows = c.prefix_block;
     config.burst_prefix_align = c.prefix_block;
+    config.burst_prefix_auto = false;
     // Beside decoding lanes a prompt is read in pieces of the device prefill's default piece, one decode round each
     // (share 0): the decoders' gap is one piece, not the whole prompt. STRIX_SERVE_PROMPT_PIECES=0 = whole prompts.
     if (c.prompt_piece_rows != 0U && c.prompt_piece_rows < c.capacity)

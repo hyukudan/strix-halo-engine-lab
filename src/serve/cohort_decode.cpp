@@ -1225,10 +1225,33 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
                      : !certified ? "no-one-pass-capacity" : "certified-one-pass");
         if (!certified) config_.burst_one_pass = false;
     }
-    // the engine's burst prefix sharing data, or the A/B switch (0 = off; rows otherwise); scheduling only
+    // the engine's burst prefix sharing data, or the A/B switch (0 = off; rows otherwise); scheduling only.
+    // Outside explicit backend configuration (e.g. DS41), enable a safe default when lane_home supports shared prompt
+    // checkpoints and the backend supports lane state capture/restore (STRIX_SERVE_BURST_PREFIX=0 disables it).
+    const bool burst_prefix_flag = envcfg::strict_flag("STRIX_SERVE_BURST_PREFIX", true);
+    if (!burst_prefix_flag) {
+        config_.burst_prefix_rows = 0U;
+    } else if (config_.burst_prefix_rows == 0U && config_.burst_prefix_auto &&
+               config_.lane_home != nullptr && config_.lane_home->supports_prompt_checkpoints() &&
+               backend_.lane_state_supported()) {
+        const std::uint64_t align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
+        const std::uint64_t rows = std::max<std::uint64_t>(align, CohortConfig::kDefaultBurstPrefixRows);
+        config_.burst_prefix_rows = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(rows, std::numeric_limits<std::uint32_t>::max()));
+        if (config_.burst_prefix_align == 0U) {
+            config_.burst_prefix_align = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(align, std::numeric_limits<std::uint32_t>::max()));
+        }
+    }
     config_.burst_prefix_rows = env_number<std::uint32_t>("STRIX_SERVE_BURST_PREFIX_ROWS", config_.burst_prefix_rows, 0U,
                                                           std::numeric_limits<std::uint32_t>::max());
-    if (config_.burst_prefix_rows != 0U && config_.burst_prefix_align == 0U) config_.burst_prefix_align = 1U;
+    if (config_.burst_prefix_rows != 0U && config_.burst_prefix_align == 0U) {
+        const std::uint64_t align = backend_.lane_state_supported()
+                                        ? std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U)
+                                        : 1U;
+        config_.burst_prefix_align = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(align, std::numeric_limits<std::uint32_t>::max()));
+    }
     // Apply the diagnostic controls before the EXACT and qualification guards.
     config_.lane_speculation.select_by_live =
         env_number<unsigned>("STRIX_SERVE_LANE_SELECT_BY_LIVE", config_.lane_speculation.select_by_live ? 1U : 0U, 0U,
