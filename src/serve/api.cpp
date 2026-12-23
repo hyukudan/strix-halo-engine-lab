@@ -3789,6 +3789,34 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             response.send(200, "application/json", impl.capabilities_document.dump());
             return;
         }
+        if (is_get && request.path == "/v1/effective-config") {
+            Json env_obj = Json::object();
+            Json levers_obj = Json::object();
+            Json effective_obj = Json::object();
+            const auto published_levers = ::strix::levers::published();
+            for (const auto& entry : published_levers.entries) {
+                Json row = Json::object();
+                row.set("value", Json(entry.value));
+                row.set("source", Json(::strix::levers::source_name(entry.source)));
+                levers_obj.set(entry.name, std::move(row));
+                effective_obj.set(entry.name, Json(entry.value));
+            }
+            for (const auto& entry : ::strix::envcfg::registered()) {
+                Json row = Json::object();
+                row.set("value", Json(entry.value));
+                row.set("set", Json(entry.set));
+                env_obj.set(entry.name, std::move(row));
+                effective_obj.set(entry.name, Json(entry.value));
+            }
+            Json out = Json::object();
+            out.set("object", Json("strix.effective_config"));
+            out.set("version", Json(1));
+            out.set("env", std::move(env_obj));
+            out.set("levers", std::move(levers_obj));
+            out.set("effective", std::move(effective_obj));
+            response.send(200, "application/json", out.dump());
+            return;
+        }
         const auto model_object = [&] {
             Json model = Json::object();
             model.set("id", Json(impl.config.model_id)); model.set("object", Json("model")); if (!impl.config.minimal_metadata) model.set("created", Json(impl.start_unix));
@@ -3818,6 +3846,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         const auto known_get_route = [&](std::string_view p) {
             return p == "/" || p == "/dashboard" || p == "/dashboard/bench.js" || p == "/health" || p == "/v1/health" ||
                 p == "/metrics" || p == "/api/status" || p == "/status" || p == "/v1/models" ||
+                p == "/v1/effective-config" ||
                 (p.starts_with("/v1/models/") && p.size() > std::string_view("/v1/models/").size()) ||
                 (p == "/v1/capabilities" && impl.config.capabilities) ||
                 (p == "/v1/cache/stats" && impl.config.state_cache_stats);
