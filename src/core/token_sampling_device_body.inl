@@ -117,6 +117,9 @@ struct CompactBonusFallback {
 
 __global__ void finish_sample_windows_kernel(SampleWindows batch, const Result* results,
                                              const Candidate* compact, spec::SampledWindowResult* output) {
+    // Launched with dim3(pe.groups), dim3(1): single thread per block, so LDS avoids 288 B private scratch.
+    alignas(spec::BonusSummary<8>) __shared__ unsigned char summary_storage[sizeof(spec::BonusSummary<8>)];
+    auto& summary = *reinterpret_cast<spec::BonusSummary<8>*>(summary_storage);
     const auto& window = batch.windows[blockIdx.x];
     spec::SampledWindowResult selected{};
     for (unsigned row = 0; row < window.rows; ++row) {
@@ -126,7 +129,7 @@ __global__ void finish_sample_windows_kernel(SampleWindows batch, const Result* 
         if (result.flags == flag_deferred) {
             const auto* entries = compact + (window.offset + row) * kCand;
             const auto count = result.token;
-            spec::BonusSummary<8> summary{};
+            summary = {};
             for (unsigned j = 0; j < count; ++j) summary.observe(entries[j].id, entries[j].w);
             result.token = spec::deferred_bonus(&summary, 0, {true, true}, window.bonus_draw,
                                                 CompactBonusFallback{entries, count});
