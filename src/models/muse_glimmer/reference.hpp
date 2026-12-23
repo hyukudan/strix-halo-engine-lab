@@ -196,6 +196,9 @@ public:
     virtual std::uint32_t prefill_slot(unsigned slot, unsigned pos,
                                        std::span<const std::uint32_t> tokens) = 0;
     virtual std::vector<std::uint32_t> batch_step(std::span<const SlotSegment> segments) = 0;
+    virtual std::vector<std::uint32_t> batch_step_scored(std::span<const SlotSegment> segments) {
+        return batch_step(segments);
+    }
     virtual std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots) = 0;
     virtual std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots,
                                                      unsigned /*max_draft_rows*/) {

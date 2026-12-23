@@ -385,8 +385,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
               filtered(std::size_t{max_rows}*hidden), delta(std::size_t{slots}*block_rows*1664),
               selector(std::size_t{slots}*block_rows*256), unary(std::size_t{slots}*block_rows*16),
               candidates(std::size_t{slots}*block_rows*16), failure(1),
-              chunk_scores(std::size_t{slots}*(block_rows-1)*df::packed::chunks*16),
-              chunk_ids(std::size_t{slots}*(block_rows-1)*df::packed::chunks*16),
+              chunk_scores(std::size_t{slots}*block_rows*df::packed::chunks*16),
+              chunk_ids(std::size_t{slots}*block_rows*df::packed::chunks*16),
               edges(std::size_t{block_rows-1}*16*16),
               batch_input(slots>1 && max_rows>scratch ? std::size_t{max_rows}*33280 : 0ULL),
               batch_output(slots>1 ? std::size_t{slots}*block_rows*vocab : 0ULL),
@@ -1582,7 +1582,7 @@ public:
                     std::vector<unsigned> toks(cmd.tokens.begin(), cmd.tokens.begin()+n);
                     std::vector<strix::exec::dense_step::RowPos> rpos(n);
                     peer_->receive(std::as_writable_bytes(std::span(rpos)));
-                    batch_step_impl(n, toks, rpos, false);
+                    batch_step_impl(n, toks, rpos, false, cmd.start != 0U);
                 } else if (is_propose) {
                     if (!work_ || !sharded_draft_ || !n || n>work_->max_rows || n>scratch)
                         throw std::runtime_error("invalid Muse TP2 cohort propose");
@@ -2176,7 +2176,7 @@ public:
             hidden, draft_config_.eps, false, false, 1);
         for (unsigned l = 0; l < 5; ++l) {
             auto att = "layers." + std::to_string(l) + ".self_attn.";
-            const bool reuse_ctx =
+            const bool reuse_ctx = (wmma_ && !plan_.nvfp4) ||
 #ifdef STRIX_PACKED_ROWS_SM120
                 (tensor_ && plan_.nvfp4) || (tensor_ && !plan_.nvfp4 && !peer_ && count <= w.a8_max_rows);
 #else
@@ -2624,18 +2624,61 @@ public:
     std::vector<std::uint32_t> batch_step_impl(unsigned total_rows,
                                                const std::vector<unsigned>& toks,
                                                const std::vector<strix::exec::dense_step::RowPos>& rpos,
-                                               bool plain_batch) {
+                                               bool plain_batch,
+                                               bool reads_scores = false) {
         namespace op = strix::exec::dense_step;
         auto& w = *work_;
         const auto stream = stream_.get();
         gpu::StreamDrainOnError drain(stream, poisoned_);
         gpu::copy(w.command.data() + 1, toks.data(), toks.size() * sizeof(unsigned), gpu::host_to_device, stream);
         gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
+        const bool shard_head =
+#if defined(__HIPCC__)
+            peer_ && mapped_ && !plan_.nvfp4 && !reads_scores;
+#else
+            false;
+#endif
+        (void)reads_scores;
 #if defined(__HIPCC__)
         if (mapped_) mapped_->begin_step(stream, cohort_max_wire_floats(total_rows, total_rows > 32U));
 #endif
         auto step_batch = [&] {
             target_layers_batched(total_rows);
+#if defined(__HIPCC__)
+            if (shard_head) {
+                constexpr unsigned vocab_split = 101056U;
+                const unsigned vocab_base = rank_ ? vocab_split : 0U;
+                const unsigned vocab_n = rank_ ? (vocab - vocab_split) : vocab_split;
+                float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
+                auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
+                op::norm<<<total_rows, 256, 0, stream>>>(w.x.data(), w.y.data(), weights, hidden, 1e-5F, false, false, 1);
+                linear_batched("lm_head", w.y.data(), logits_out, hidden, vocab_n, total_rows, false, false, false, vocab_base);
+                if (wmma_) {
+                    df::packed::shortlist_batched<true><<<dim3(total_rows, df::packed::chunks), 256, 0, stream>>>(
+                        logits_out, vocab_n, plan_.multiplier, plan_.cap, w.chunk_ids.data(), w.chunk_scores.data(), 1U, nullptr, vocab_base);
+                    df::packed::shortlist<true><<<total_rows, 256, 0, stream>>>(
+                        w.chunk_scores.data(), df::packed::chunks * 16U, 1.F, 0.F,
+                        w.candidates.data(), w.unary.data(), w.chunk_ids.data(), w.failure.data());
+                } else {
+                    df::packed::shortlist_batched<true><<<dim3(total_rows, 1U), 256, 0, stream>>>(
+                        logits_out, vocab_n, plan_.multiplier, plan_.cap, w.candidates.data(), w.unary.data(), 1U, w.failure.data(), vocab_base);
+                }
+                const unsigned sl_count = total_rows * 16U;
+                const unsigned sl_blocks = (sl_count + 255U) / 256U;
+                dist::pack_shortlist<<<sl_blocks, 256, 0, stream>>>(w.unary.data(), w.candidates.data(), mapped_->local(), sl_count);
+                mapped_->submit(stream, sl_count * 2U);
+                if (!rank_) {
+                    dist::unpack_shortlist<<<sl_blocks, 256, 0, stream>>>(
+                        mapped_->local(), mapped_->remote(), w.chunk_scores.data(), w.chunk_ids.data(), total_rows, 16U);
+                    df::packed::shortlist<true><<<total_rows, 256, 0, stream>>>(
+                        w.chunk_scores.data(), 32U, 1.F, 0.F, w.candidates.data(), w.unary.data(), w.chunk_ids.data(), w.failure.data());
+                    gpu::check(hipMemcpy2DAsync(w.result.data(), sizeof(unsigned),
+                        w.candidates.data(), 16U * sizeof(unsigned),
+                        sizeof(unsigned), total_rows, hipMemcpyDeviceToDevice, stream),
+                        "extract sharded target argmax");
+                }
+            } else
+#endif
             if (!rank_) {
                 float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
                 auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
@@ -2655,8 +2698,8 @@ public:
 #endif
         constexpr std::size_t kMaxBatchGraphs = 64U;
 #if defined(__HIPCC__)
-        if (direct_ && (w.direct_batch_step_graphs.contains(total_rows) || w.direct_batch_step_graphs.size() < kMaxBatchGraphs)) {
-            const unsigned messages = 52U * 4U + (packed_draft_ && sharded_draft_ ? 1U : 0U);
+        if (direct_ && (!peer_ || shard_head) && (w.direct_batch_step_graphs.contains(total_rows) || w.direct_batch_step_graphs.size() < kMaxBatchGraphs)) {
+            const unsigned messages = 52U * 4U + (shard_head ? 1U : 0U) + (packed_draft_ && sharded_draft_ ? 1U : 0U);
             launched = mapped_->launch(w.direct_batch_step_graphs[total_rows], stream, messages, step_batch);
         } else
 #endif
@@ -2674,7 +2717,7 @@ public:
         return out;
     }
 
-    std::vector<std::uint32_t> batch_step(std::span<const SlotSegment> segments) override {
+    std::vector<std::uint32_t> batch_step_dispatch(std::span<const SlotSegment> segments, bool reads_scores) {
         namespace op = strix::exec::dense_step;
         if (poisoned_) throw std::runtime_error("Muse device stream failed");
         if (!work_ || segments.empty()) throw std::invalid_argument("Muse batch_step: empty segments");
@@ -2694,13 +2737,21 @@ public:
         if (total_rows > w.max_rows) throw std::invalid_argument("Muse batch_step: rows exceed workspace");
         if (peer_ && !rank_) {
             if (total_rows > scratch) throw std::invalid_argument("Muse batch_step: TP2 rows exceed command buffer");
-            Command command{0U, cohort_flag | cohort_step_flag | total_rows, 0U, {}};
+            Command command{reads_scores ? 1U : 0U, cohort_flag | cohort_step_flag | total_rows, 0U, {}};
             std::copy_n(toks.data(), total_rows, command.tokens.data());
             peer_->send(std::as_bytes(std::span(&command, 1)));
             peer_->send(std::as_bytes(std::span(rpos)));
         }
         const bool plain_batch = (total_rows == segments.size());
-        return batch_step_impl(total_rows, toks, rpos, plain_batch);
+        return batch_step_impl(total_rows, toks, rpos, plain_batch, reads_scores);
+    }
+
+    std::vector<std::uint32_t> batch_step(std::span<const SlotSegment> segments) override {
+        return batch_step_dispatch(segments, false);
+    }
+
+    std::vector<std::uint32_t> batch_step_scored(std::span<const SlotSegment> segments) override {
+        return batch_step_dispatch(segments, true);
     }
 
     std::vector<std::uint32_t> propose_batch_impl(unsigned batch, unsigned depth, unsigned total_rows,
@@ -2711,7 +2762,7 @@ public:
         const unsigned draft_rows = batch * depth;
         const auto stream = stream_.get();
         const bool nv = plan_.nvfp4;
-        const bool reuse_draft = (tensor_ && nv) ||
+        const bool reuse_draft = (wmma_ && !nv) || (tensor_ && nv) ||
 #ifdef STRIX_PACKED_ROWS_SM120
             (tensor_ && !nv && !peer_ && total_rows <= w.a8_max_rows);
 #else
