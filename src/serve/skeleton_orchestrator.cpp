@@ -248,6 +248,23 @@ void log_planner_fallback(std::string_view reason, std::string_view request_id,
         tokens, cap, has_reasoning_end ? 1 : 0, text.size(),
         sanitize_preview(text).c_str());
 }
+
+void log_branches(std::string_view request_id, std::uint32_t slots,
+                  std::size_t planned, double wall_ms,
+                  const std::vector<std::size_t>& tokens,
+                  const std::vector<double>& ms) {
+    std::string branches;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if (i) branches.push_back(',');
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%zu:%zu:%.1f", i, tokens[i], ms[i]);
+        branches += buf;
+    }
+    std::fprintf(stderr,
+        "strix-sot-branches/v1 req=%.*s slots=%u planned=%zu wall_ms=%.1f branches=%s\n",
+        static_cast<int>(request_id.size()), request_id.data(),
+        slots, planned, wall_ms, branches.c_str());
+}
 } // namespace
 
 void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& parent, std::string request_id) const {
@@ -300,8 +317,11 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         children.tickets.clear();
     };
     const auto execute = [&] {
-        const auto k = std::min(slots, kDefaultMaxSections);
-        if (k < 2) return single(request, nullptr, "slots");
+        const auto section_cap = std::min<std::size_t>(max_sections, kMaxBudgetSections);
+        const auto k = (max_sections == kDefaultMaxSections)
+            ? std::min<std::size_t>(slots, kDefaultMaxSections)
+            : section_cap;
+        if (slots < 2 || k < 2) return single(request, nullptr, "slots");
         if (request.max_tokens < 2U * kMinSectionTokens + 1U) return single(request, nullptr, "budget");
         auto planner = request;
         const std::string hint_text = "\nPlan the answer in the user's language" +
@@ -448,8 +468,25 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         }
         if (parent.cancelled()) return;
         std::vector<GenerationJob> branch_jobs = branches;
-        children.tickets = queue.submit_group(std::move(branches));
-        if (children.tickets.empty()) return single(request, nullptr, "group_submit_failed");
+        const std::size_t initial_wave = std::min<std::size_t>(count, slots);
+        children.tickets.assign(count, {});
+        std::vector<std::chrono::steady_clock::time_point> branch_start(count);
+        std::vector<std::size_t> branch_tokens(count, 0);
+        std::vector<double> branch_ms(count, 0.0);
+        std::size_t next_to_submit = initial_wave;
+        {
+            std::vector<GenerationJob> initial_jobs;
+            initial_jobs.reserve(initial_wave);
+            for (std::size_t i = 0; i < initial_wave; ++i)
+                initial_jobs.push_back(branch_jobs[i]);
+            const auto submit_time = std::chrono::steady_clock::now();
+            auto wave_tickets = queue.submit_group(std::move(initial_jobs));
+            if (wave_tickets.empty()) return single(request, nullptr, "group_submit_failed");
+            for (std::size_t i = 0; i < initial_wave; ++i) {
+                children.tickets[i] = std::move(wave_tickets[i]);
+                branch_start[i] = submit_time;
+            }
+        }
         if (!thought.empty() && !emit(thought)) return;
         OrderedBranchStreamer stream(count, emit);
         stats.prompt_tokens = request.prompt.size();
@@ -476,20 +513,34 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         auto replacement = queue.submit(std::move(retry_job));
                         if (!replacement) throw QueueUnavailableError(queue.draining());
                         ticket = std::move(replacement);
+                        branch_start[i] = std::chrono::steady_clock::now();
                         continue;
                     }
                     throw std::runtime_error(ticket->error());
                 }
                 ids.erase(std::find_if(ids.begin(), ids.end(), stop), ids.end());
-                if (!ids.empty()) emitted[i] = true;
+                if (!ids.empty()) {
+                    emitted[i] = true;
+                    branch_tokens[i] += ids.size();
+                }
                 if (!stream.push(i, ids, done)) return;
                 if (done) {
+                    const auto finish_time = std::chrono::steady_clock::now();
+                    branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
                     const auto child = ticket->stats();
                     accumulate(child);
                     if (child.finish != "stop") stats.finish = child.finish;
                     stats.sampling = child.sampling;
                     ticket.reset();
                     --left;
+                    if (next_to_submit < count && !parent.cancelled()) {
+                        const std::size_t j = next_to_submit++;
+                        auto next_job = branch_jobs[j];
+                        auto next_ticket = queue.submit(std::move(next_job));
+                        if (!next_ticket) throw QueueUnavailableError(queue.draining());
+                        children.tickets[j] = std::move(next_ticket);
+                        branch_start[j] = std::chrono::steady_clock::now();
+                    }
                 }
             }
         }
@@ -497,7 +548,9 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         const auto end = std::chrono::steady_clock::now();
         if (stats.generated_tokens)
             stats.decode_ms = std::chrono::duration<double, std::milli>(end - first_emit).count();
-        const auto seconds = std::chrono::duration<double>(end - start).count();
+        const auto wall_ms = std::chrono::duration<double, std::milli>(end - start).count();
+        const auto seconds = wall_ms / 1000.0;
+        log_branches(plan.request_id, slots, planned_count, wall_ms, branch_tokens, branch_ms);
         stats.engine_extra.emplace_back("skeleton_branches", std::to_string(count));
         if (planned_count > count)
             stats.engine_extra.emplace_back("skeleton_planned_branches", std::to_string(planned_count));

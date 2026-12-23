@@ -35,7 +35,9 @@ struct SkeletonOrchestrator {
     std::uint32_t planner_max_tokens = 512;
     SkeletonMode mode = SkeletonMode::automatic;
     static constexpr std::uint32_t kDefaultMaxSections = 8;
+    static constexpr std::uint32_t kMaxBudgetSections = 64;
     static constexpr std::uint32_t kMinSectionTokens = 128;
+    std::size_t max_sections = kDefaultMaxSections;
     static bool should_parallelize(SkeletonMode mode, std::string_view prompt, std::uint32_t budget);
     static std::vector<std::string> parse_outline(std::string_view text, std::size_t max_sections = kDefaultMaxSections);
     // Runs outside the engine owner thread. The caller owns and drains the parent ticket.
