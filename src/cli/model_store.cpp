@@ -9,6 +9,22 @@
 #include <set>
 #include <stdexcept>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 namespace strix::cli::model_store {
 namespace {
 
@@ -429,6 +445,48 @@ bool is_safe_relative_path(std::string_view rel) noexcept {
     return true;
 }
 
+bool is_safe_download_url(std::string_view url) noexcept {
+    std::string_view rest;
+    if (url.starts_with("https://")) {
+        rest = url.substr(8);
+    } else if (url.starts_with("http://")) {
+        rest = url.substr(7);
+    } else {
+        return false;
+    }
+    if (rest.empty()) return false;
+    const char first = rest.front();
+    if (first == '/' || first == '?' || first == '#' || first == '@' || first == ':') return false;
+    for (unsigned char c : url) {
+        if (c <= 0x20u || c >= 0x7fu) return false;
+        switch (static_cast<char>(c)) {
+            case ';':
+            case '|':
+            case '&':
+            case '`':
+            case '$':
+            case '<':
+            case '>':
+            case '(':
+            case ')':
+            case '{':
+            case '}':
+            case '\'':
+            case '"':
+            case '\\':
+            case '*':
+            case '!':
+            case '^':
+            case '[':
+            case ']':
+                return false;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
 Catalog parse_catalog(const md::ModelDescription& doc) {
     Catalog catalog;
     const auto* schema_val = doc.find("schema");
@@ -638,6 +696,440 @@ PullPlan build_pull_plan(
     }
     plan.already_complete = all_verified;
     return plan;
+}
+
+namespace {
+
+#if defined(_WIN32)
+std::wstring quote_win32_arg(std::wstring_view arg) {
+    std::wstring result(1, L'"');
+    std::size_t slashes = 0;
+    for (const wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++slashes;
+            continue;
+        }
+        result.append(ch == L'"' ? 2 * slashes + 1 : slashes, L'\\');
+        slashes = 0;
+        result.push_back(ch);
+    }
+    result.append(2 * slashes, L'\\');
+    result.push_back(L'"');
+    return result;
+}
+
+bool utf8_to_wide(std::string_view input, std::wstring& out) {
+    if (input.empty()) {
+        out.clear();
+        return true;
+    }
+    const int needed = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), nullptr, 0);
+    if (needed <= 0) return false;
+    out.resize(static_cast<std::size_t>(needed));
+    const int written = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), out.data(), needed);
+    return written == needed;
+}
+
+bool find_curl_executable(std::wstring& out_path) {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = SearchPathW(nullptr, L"curl.exe", nullptr, static_cast<DWORD>(buf.size()), buf.data(), nullptr);
+        if (len == 0) return false;
+        if (len < buf.size()) {
+            buf.resize(len);
+            out_path = std::move(buf);
+            return true;
+        }
+        buf.resize(static_cast<std::size_t>(len) + 1);
+    }
+}
+#endif
+
+bool atomic_replace_file(const fs::path& src, const fs::path& dst, std::string& error) {
+#if defined(_WIN32)
+    if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD err = GetLastError();
+        error = "failed to promote '" + src.string() + "' to '" + dst.string() +
+                "' (Win32 error " + std::to_string(err) + ")";
+        return false;
+    }
+    return true;
+#else
+    std::error_code ec;
+    fs::rename(src, dst, ec);
+    if (ec) {
+        error = "failed to promote '" + src.string() + "' to '" + dst.string() + "': " + ec.message();
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool verify_part_file(
+    const PullStep& step,
+    std::uint64_t& out_size,
+    std::string& out_sha256,
+    std::string& out_error) {
+    std::error_code ec;
+    if (!fs::is_regular_file(step.part_path, ec)) {
+        out_error = "downloaded partial file missing: " + step.part_path.string();
+        return false;
+    }
+    const auto sz = fs::file_size(step.part_path, ec);
+    if (ec) {
+        out_error = "failed to stat partial file '" + step.part_path.string() + "': " + ec.message();
+        return false;
+    }
+    out_size = static_cast<std::uint64_t>(sz);
+    if (step.expected_size > 0 && out_size != step.expected_size) {
+        out_error = "size mismatch for '" + step.key + "': expected " + std::to_string(step.expected_size) +
+                    " bytes, got " + std::to_string(out_size);
+        return false;
+    }
+    if (!step.expected_sha256.empty()) {
+        try {
+            out_sha256 = to_lower_ascii(sha256_file_hex(step.part_path));
+        } catch (const std::exception& err) {
+            out_error = "failed to hash partial file for '" + step.key + "': " + err.what();
+            return false;
+        }
+        if (out_sha256 != step.expected_sha256) {
+            out_error = "sha256 mismatch for '" + step.key + "': expected " + step.expected_sha256 +
+                        ", got " + out_sha256;
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+DownloadResult download_with_curl(const DownloadRequest& req) {
+    DownloadResult res;
+    if (!is_safe_download_url(req.url)) {
+        res.error = "refusing unsafe download URL: '" + req.url + "'";
+        return res;
+    }
+    if (req.part_path.empty()) {
+        res.error = "download destination part_path is empty";
+        return res;
+    }
+#if defined(_WIN32)
+    std::wstring curl_path;
+    if (!find_curl_executable(curl_path)) {
+        res.backend_unavailable = true;
+        res.error = "curl.exe not found on PATH; install curl or fetch the model files manually (see 'strix pull <model> --plan')";
+        return res;
+    }
+    std::wstring wurl;
+    if (!utf8_to_wide(req.url, wurl)) {
+        res.error = "download URL is not valid UTF-8";
+        return res;
+    }
+    std::vector<std::wstring> args = {
+        L"--fail",
+        L"--location",
+        L"--silent",
+        L"--show-error",
+    };
+    if (req.resume_offset > 0) {
+        args.push_back(L"--continue-at");
+        args.push_back(L"-");
+    }
+    args.push_back(L"--output");
+    args.push_back(req.part_path.wstring());
+    args.push_back(L"--");
+    args.push_back(wurl);
+
+    std::wstring cmdline = quote_win32_arg(curl_path);
+    for (const auto& a : args) {
+        cmdline.push_back(L' ');
+        cmdline.append(quote_win32_arg(a));
+    }
+    cmdline.push_back(L'\0');
+
+    STARTUPINFOW startup{};
+    startup.cb = static_cast<DWORD>(sizeof(startup));
+    PROCESS_INFORMATION child{};
+    if (!CreateProcessW(
+            curl_path.c_str(), cmdline.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &child)) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            res.backend_unavailable = true;
+            res.error = "curl.exe not found on PATH; install curl or fetch the model files manually (see 'strix pull <model> --plan')";
+        } else {
+            res.error = "failed to launch curl.exe (Win32 error " + std::to_string(err) + ")";
+        }
+        return res;
+    }
+    CloseHandle(child.hThread);
+    DWORD code = 0;
+    const bool waited = WaitForSingleObject(child.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+                        GetExitCodeProcess(child.hProcess, &code);
+    const DWORD wait_err = waited ? 0 : GetLastError();
+    CloseHandle(child.hProcess);
+    if (!waited) {
+        res.error = "failed waiting for curl.exe (Win32 error " + std::to_string(wait_err) + ")";
+        return res;
+    }
+    res.exit_code = static_cast<int>(code);
+    if (code == 0) {
+        res.ok = true;
+    } else {
+        res.error = "curl.exe failed with exit code " + std::to_string(code) + " for " + req.url;
+    }
+    return res;
+#else
+    int err_pipe[2] = {-1, -1};
+    if (pipe(err_pipe) != 0) {
+        res.error = std::string("failed to create pipe for curl: ") + std::strerror(errno);
+        return res;
+    }
+    (void)fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
+
+    std::vector<std::string> storage = {
+        "curl",
+        "--fail",
+        "--location",
+        "--silent",
+        "--show-error",
+    };
+    if (req.resume_offset > 0) {
+        storage.push_back("--continue-at");
+        storage.push_back("-");
+    }
+    storage.push_back("--output");
+    storage.push_back(req.part_path.string());
+    storage.push_back("--");
+    storage.push_back(req.url);
+
+    std::vector<char*> argv;
+    argv.reserve(storage.size() + 1);
+    for (auto& s : storage) argv.push_back(s.data());
+    argv.push_back(nullptr);
+
+    const pid_t pid = fork();
+    if (pid < 0) {
+        const int err = errno;
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        res.error = std::string("failed to fork for curl: ") + std::strerror(err);
+        return res;
+    }
+    if (pid == 0) {
+        close(err_pipe[0]);
+        execvp("curl", argv.data());
+        const int err = errno;
+        const auto ignored = write(err_pipe[1], &err, sizeof(err));
+        (void)ignored;
+        close(err_pipe[1]);
+        _exit(127);
+    }
+
+    close(err_pipe[1]);
+    int child_errno = 0;
+    ssize_t nread = 0;
+    do {
+        nread = read(err_pipe[0], &child_errno, sizeof(child_errno));
+    } while (nread < 0 && errno == EINTR);
+    close(err_pipe[0]);
+
+    int status = 0;
+    pid_t waited = -1;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+
+    if (nread == static_cast<ssize_t>(sizeof(child_errno)) && child_errno != 0) {
+        if (child_errno == ENOENT || child_errno == EACCES) {
+            res.backend_unavailable = true;
+            res.error = "curl not found on PATH; install curl or fetch the model files manually (see 'strix pull <model> --plan')";
+        } else {
+            res.error = std::string("failed to launch curl: ") + std::strerror(child_errno);
+        }
+        return res;
+    }
+    if (waited < 0) {
+        res.error = std::string("failed waiting for curl: ") + std::strerror(errno);
+        return res;
+    }
+    if (WIFEXITED(status)) {
+        res.exit_code = WEXITSTATUS(status);
+        if (res.exit_code == 0) {
+            res.ok = true;
+        } else {
+            res.error = "curl failed with exit code " + std::to_string(res.exit_code) + " for " + req.url;
+        }
+        return res;
+    }
+    if (WIFSIGNALED(status)) {
+        res.exit_code = 128 + WTERMSIG(status);
+        res.error = "curl terminated by signal " + std::to_string(WTERMSIG(status)) + " for " + req.url;
+        return res;
+    }
+    res.error = "curl ended abnormally for " + req.url;
+    return res;
+#endif
+}
+
+PullExecutionResult execute_pull_plan(const PullPlan& plan, const DownloadFn& user_downloader) {
+    PullExecutionResult result;
+    if (!plan.error.empty()) {
+        result.status = "failed";
+        result.error = plan.error;
+        return result;
+    }
+    if (plan.already_complete) {
+        result.ok = true;
+        result.already_complete = true;
+        result.status = "already_complete";
+        for (const auto& step : plan.steps) {
+            PullStepResult sr;
+            sr.order = step.order;
+            sr.key = step.key;
+            sr.action = step.action;
+            sr.status = PullStepStatus::skipped_verified;
+            sr.dest_path = step.dest_path;
+            sr.final_bytes = step.expected_size;
+            sr.actual_sha256 = step.expected_sha256;
+            result.steps.push_back(std::move(sr));
+        }
+        return result;
+    }
+
+    const DownloadFn dl = user_downloader ? user_downloader : DownloadFn(download_with_curl);
+
+    for (const auto& step : plan.steps) {
+        PullStepResult sr;
+        sr.order = step.order;
+        sr.key = step.key;
+        sr.action = step.action;
+        sr.dest_path = step.dest_path;
+
+        if (step.action == PullAction::skip_verified) {
+            sr.status = PullStepStatus::skipped_verified;
+            sr.final_bytes = step.expected_size;
+            sr.actual_sha256 = step.expected_sha256;
+            result.steps.push_back(std::move(sr));
+            continue;
+        }
+
+        if (step.action == PullAction::verify_manifest) {
+            sr.status = PullStepStatus::failed;
+            sr.error = "cannot verify '" + step.key + "': no pinned sha256 digest in catalog";
+            result.status = "failed";
+            result.error = sr.error;
+            result.steps.push_back(std::move(sr));
+            return result;
+        }
+
+        if (!is_safe_download_url(step.url)) {
+            sr.status = PullStepStatus::failed;
+            sr.error = "unsafe or invalid download URL for '" + step.key + "': '" + step.url + "'";
+            result.status = "failed";
+            result.error = sr.error;
+            result.steps.push_back(std::move(sr));
+            return result;
+        }
+
+        std::error_code ec;
+        if (!step.dest_path.parent_path().empty()) {
+            fs::create_directories(step.dest_path.parent_path(), ec);
+            if (ec) {
+                sr.status = PullStepStatus::failed;
+                sr.error = "failed to create directory '" + step.dest_path.parent_path().string() + "': " + ec.message();
+                result.status = "failed";
+                result.error = sr.error;
+                result.steps.push_back(std::move(sr));
+                return result;
+            }
+        }
+
+        std::uint64_t resume_offset = 0;
+        bool already_staged_valid = false;
+        if (step.action == PullAction::redownload_corrupt) {
+            fs::remove(step.part_path, ec);
+            ec.clear();
+        } else if (fs::is_regular_file(step.part_path, ec)) {
+            const auto psz = fs::file_size(step.part_path, ec);
+            if (!ec) {
+                const auto part_bytes = static_cast<std::uint64_t>(psz);
+                if (step.expected_size > 0 && part_bytes > step.expected_size) {
+                    // Oversized stale .part file; restart cleanly.
+                    fs::remove(step.part_path, ec);
+                    ec.clear();
+                } else if (step.expected_size > 0 && part_bytes == step.expected_size) {
+                    // Already has expected byte count; verify before issuing a range request.
+                    std::uint64_t verified_size = 0;
+                    std::string verified_sha;
+                    std::string verify_err;
+                    if (verify_part_file(step, verified_size, verified_sha, verify_err)) {
+                        already_staged_valid = true;
+                        sr.resumed_from_bytes = part_bytes;
+                        sr.final_bytes = verified_size;
+                        sr.actual_sha256 = std::move(verified_sha);
+                    } else {
+                        fs::remove(step.part_path, ec);
+                        ec.clear();
+                    }
+                } else {
+                    resume_offset = part_bytes;
+                }
+            }
+        }
+
+        if (!already_staged_valid) {
+            sr.resumed_from_bytes = resume_offset;
+            const DownloadRequest req{step.url, step.part_path, resume_offset, step.expected_size};
+            const DownloadResult dl_res = dl(req);
+            if (!dl_res.ok) {
+                sr.status = PullStepStatus::failed;
+                sr.error = dl_res.error.empty() ? ("download failed for '" + step.key + "'") : dl_res.error;
+                result.backend_unavailable = dl_res.backend_unavailable;
+                result.status = dl_res.backend_unavailable ? "download_backend_unavailable" : "failed";
+                result.error = sr.error;
+                result.steps.push_back(std::move(sr));
+                return result;
+            }
+
+            std::uint64_t verified_size = 0;
+            std::string verified_sha;
+            std::string verify_err;
+            if (!verify_part_file(step, verified_size, verified_sha, verify_err)) {
+                // Corrupt or mismatched download: remove .part and refuse to touch dest_path.
+                fs::remove(step.part_path, ec);
+                sr.status = PullStepStatus::failed;
+                sr.error = std::move(verify_err);
+                result.status = "failed";
+                result.error = sr.error;
+                result.steps.push_back(std::move(sr));
+                return result;
+            }
+            sr.final_bytes = verified_size;
+            sr.actual_sha256 = std::move(verified_sha);
+        }
+
+        std::string promote_err;
+        if (!atomic_replace_file(step.part_path, step.dest_path, promote_err)) {
+            sr.status = PullStepStatus::failed;
+            sr.error = std::move(promote_err);
+            result.status = "failed";
+            result.error = sr.error;
+            result.steps.push_back(std::move(sr));
+            return result;
+        }
+
+        sr.status = PullStepStatus::downloaded;
+        result.steps.push_back(std::move(sr));
+    }
+
+    result.ok = true;
+    result.already_complete = false;
+    result.status = "completed";
+    return result;
 }
 
 ModelVerification verify_model(

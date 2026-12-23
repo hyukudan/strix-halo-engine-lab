@@ -272,6 +272,143 @@ void test_resolve_verify_pull_list_remove() {
     expect(ms::list_installed(tmp.path, &catalog).empty(), "store empty after remove");
 }
 
+void test_download_url_validation() {
+    expect(ms::is_safe_download_url("https://huggingface.co/org/repo/resolve/abc123/model.gguf"), "valid https URL accepted");
+    expect(ms::is_safe_download_url("http://127.0.0.1:8080/models/test_1.0-rc1.gguf"), "valid http localhost URL accepted");
+    expect(!ms::is_safe_download_url(""), "empty URL rejected");
+    expect(!ms::is_safe_download_url("file:///etc/passwd"), "file:// scheme rejected");
+    expect(!ms::is_safe_download_url("ftp://example.com/model.gguf"), "ftp:// scheme rejected");
+    expect(!ms::is_safe_download_url("https://"), "missing host rejected");
+    expect(!ms::is_safe_download_url("https:///only-path"), "empty host rejected");
+    expect(!ms::is_safe_download_url("https://example.com/a b.gguf"), "space in URL rejected");
+    expect(!ms::is_safe_download_url("https://example.com/a;rm -rf /"), "semicolon in URL rejected");
+    expect(!ms::is_safe_download_url("https://example.com/a|cat"), "pipe in URL rejected");
+    expect(!ms::is_safe_download_url("https://example.com/a&b"), "ampersand in URL rejected");
+    expect(!ms::is_safe_download_url("https://example.com/$(id)"), "subshell in URL rejected");
+    expect(!ms::is_safe_download_url("https://example.com/`id`"), "backtick in URL rejected");
+    expect(!ms::is_safe_download_url("https://example.com/a\nb"), "newline control char rejected");
+    expect(!ms::is_safe_download_url("https://example.com/a\"b"), "double quote rejected");
+    expect(!ms::is_safe_download_url("https://example.com/a'b"), "single quote rejected");
+    expect(!ms::is_safe_download_url("https://example.com/a\\b"), "backslash rejected");
+}
+
+void test_execute_pull_plan_offline() {
+    TempDir tmp("exec_pull");
+    const std::string model_data = "strix-offline-download-payload-0123456789";
+    const std::string model_sha = ms::sha256_hex(model_data);
+    const std::string sidecar_data = "sidecar-tables-payload";
+    const std::string sidecar_sha = ms::sha256_hex(sidecar_data);
+
+    const std::string toml =
+        "schema = \"strix-catalog/v1\"\n"
+        "[models.exec_demo]\n"
+        "name = \"exec-demo\"\n"
+        "repo = \"org/exec-demo\"\n"
+        "revision = \"deadbeef\"\n"
+        "[models.exec_demo.files.model]\n"
+        "path = \"model.gguf\"\nrole = \"model\"\nsha256 = \"" + model_sha + "\"\n"
+        "size_bytes = " + std::to_string(model_data.size()) + "\nrequired = true\n"
+        "[models.exec_demo.files.tables]\n"
+        "path = \"sidecars/tables.bin\"\nrole = \"tables\"\nsha256 = \"" + sidecar_sha + "\"\n"
+        "size_bytes = " + std::to_string(sidecar_data.size()) + "\nrequired = true\n";
+
+    const auto catalog = ms::parse_catalog(md::parse(toml));
+    const auto* entry = catalog.find("exec-demo");
+    expect(entry != nullptr, "exec-demo found");
+
+    // 1. Fresh download of two files (including nested subdir creation) + atomic promotion.
+    int calls = 0;
+    const ms::DownloadFn full_dl = [&](const ms::DownloadRequest& req) -> ms::DownloadResult {
+        ++calls;
+        if (req.url.ends_with("/model.gguf")) {
+            write_bytes(req.part_path, model_data);
+        } else if (req.url.ends_with("/sidecars/tables.bin")) {
+            write_bytes(req.part_path, sidecar_data);
+        } else {
+            return {false, false, 1, "unexpected url: " + req.url};
+        }
+        return {true, false, 0, {}};
+    };
+
+    const auto plan1 = ms::build_pull_plan(*entry, tmp.path);
+    const auto exec1 = ms::execute_pull_plan(plan1, full_dl);
+    expect(exec1.ok, "fresh execute_pull_plan succeeds");
+    expect(exec1.status == "completed", "fresh status is completed");
+    expect(calls == 2, "fresh download called downloader twice");
+    expect(fs::exists(tmp.path / "exec_demo" / "model.gguf"), "model.gguf promoted");
+    expect(!fs::exists(tmp.path / "exec_demo" / "model.gguf.part"), "model.gguf.part cleaned up after promote");
+    expect(ms::verify_model(*entry, tmp.path).ok, "verify_model passes after fresh pull");
+
+    // 2. Already-complete skip: downloader must NEVER be called.
+    int skip_calls = 0;
+    const auto plan2 = ms::build_pull_plan(*entry, tmp.path);
+    expect(plan2.already_complete, "plan2 already_complete");
+    const auto exec2 = ms::execute_pull_plan(plan2, [&](const ms::DownloadRequest&) -> ms::DownloadResult {
+        ++skip_calls;
+        return {false, false, 1, "should not be called"};
+    });
+    expect(exec2.ok && exec2.already_complete && exec2.status == "already_complete", "already_complete skipped cleanly");
+    expect(skip_calls == 0, "downloader never called when already_complete");
+
+    // 3. Partial .part resume: remove model.gguf, seed 10-byte .part, verify resume_offset == 10 and append.
+    fs::remove(tmp.path / "exec_demo" / "model.gguf");
+    const std::size_t prefix_len = 10;
+    write_bytes(tmp.path / "exec_demo" / "model.gguf.part", model_data.substr(0, prefix_len));
+    std::uint64_t seen_offset = 0;
+    int resume_calls = 0;
+    const auto plan3 = ms::build_pull_plan(*entry, tmp.path);
+    const auto exec3 = ms::execute_pull_plan(plan3, [&](const ms::DownloadRequest& req) -> ms::DownloadResult {
+        ++resume_calls;
+        seen_offset = req.resume_offset;
+        std::ofstream out(req.part_path, std::ios::binary | std::ios::app);
+        const std::string tail = model_data.substr(static_cast<std::size_t>(req.resume_offset));
+        out.write(tail.data(), static_cast<std::streamsize>(tail.size()));
+        return {true, false, 0, {}};
+    });
+    expect(exec3.ok && exec3.status == "completed", "resumed execute_pull_plan succeeds");
+    expect(resume_calls == 1, "only missing file downloaded (verified sidecar skipped)");
+    expect(seen_offset == prefix_len, "resume_offset equals existing .part bytes");
+    expect(ms::sha256_file_hex(tmp.path / "exec_demo" / "model.gguf") == model_sha, "resumed file matches sha256");
+    expect(!fs::exists(tmp.path / "exec_demo" / "model.gguf.part"), "resumed .part removed after promote");
+
+    // 4. SHA-256 mismatch rejection: cleans up .part and refuses to create dest_path.
+    fs::remove(tmp.path / "exec_demo" / "model.gguf");
+    const auto plan4 = ms::build_pull_plan(*entry, tmp.path);
+    const auto exec4 = ms::execute_pull_plan(plan4, [&](const ms::DownloadRequest& req) -> ms::DownloadResult {
+        std::string bad = model_data;
+        bad[0] = 'Z';
+        write_bytes(req.part_path, bad);
+        return {true, false, 0, {}};
+    });
+    expect(!exec4.ok && exec4.status == "failed", "sha256 mismatch fails");
+    expect(exec4.error.find("sha256 mismatch") != std::string::npos, "sha256 mismatch error reported");
+    expect(!fs::exists(tmp.path / "exec_demo" / "model.gguf"), "corrupt download never promoted to dest_path");
+    expect(!fs::exists(tmp.path / "exec_demo" / "model.gguf.part"), "corrupt .part cleaned up on mismatch");
+
+    // 5. Backend unavailable propagates cleanly and preserves .part for resume.
+    write_bytes(tmp.path / "exec_demo" / "model.gguf.part", model_data.substr(0, 6));
+    const auto plan5 = ms::build_pull_plan(*entry, tmp.path);
+    const auto exec5 = ms::execute_pull_plan(plan5, [](const ms::DownloadRequest&) -> ms::DownloadResult {
+        return {false, true, 0, "curl not found on PATH"};
+    });
+    expect(!exec5.ok && exec5.backend_unavailable && exec5.status == "download_backend_unavailable",
+           "backend_unavailable propagated");
+    expect(fs::exists(tmp.path / "exec_demo" / "model.gguf.part"), "partial .part preserved on backend_unavailable");
+
+    // 6. Unsafe URL rejected before downloader is ever invoked.
+    ms::PullPlan unsafe_plan = plan5;
+    for (auto& s : unsafe_plan.steps) {
+        if (s.key == "model") s.url = "https://example.com/model.gguf;echo pwned";
+    }
+    int unsafe_calls = 0;
+    const auto exec6 = ms::execute_pull_plan(unsafe_plan, [&](const ms::DownloadRequest&) -> ms::DownloadResult {
+        ++unsafe_calls;
+        return {true, false, 0, {}};
+    });
+    expect(!exec6.ok && exec6.status == "failed", "unsafe URL fails execute_pull_plan");
+    expect(unsafe_calls == 0, "downloader never called for unsafe URL");
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -280,6 +417,8 @@ int main(int argc, char** argv) try {
     test_sha256_vectors();
     test_catalog_parse_and_real_file(repo_root);
     test_resolve_verify_pull_list_remove();
+    test_download_url_validation();
+    test_execute_pull_plan_offline();
     std::cout << g_checks << " checks, " << g_failures << " failures\n";
     return g_failures == 0 ? 0 : 1;
 } catch (const std::exception& err) {

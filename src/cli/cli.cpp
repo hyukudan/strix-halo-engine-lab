@@ -182,7 +182,10 @@ serve::Json pull_plan_json(const model_store::PullPlan& plan, bool dry_run,
     return result;
 }
 
-int dispatch_pull(const Request& req, const std::filesystem::path& data, std::ostream& out) {
+} // namespace
+
+int dispatch_pull(const Request& req, const std::filesystem::path& data, std::ostream& out,
+                  const model_store::DownloadFn& downloader) {
     const auto catalog_path = req.catalog.empty() ? (data / "models/catalog.toml") : std::filesystem::path(req.catalog);
     const auto catalog = model_store::load_catalog(catalog_path);
     const auto* entry = catalog.find(req.model);
@@ -198,11 +201,19 @@ int dispatch_pull(const Request& req, const std::filesystem::path& data, std::os
         if (plan.already_complete) {
             status = "already_complete";
         } else {
-            status = "download_backend_unavailable";
-            message = "network download backend is not wired yet; inspect the plan with 'strix pull " + req.model +
-                      " --plan' or fetch the listed URLs into " + plan.model_dir.string() +
-                      " (resumable .part files and SHA-256 verification are supported by strix pull)";
-            exit_code = 2;
+            const auto exec = model_store::execute_pull_plan(plan, downloader);
+            if (exec.ok) {
+                status = exec.already_complete ? "already_complete" : "completed";
+                exit_code = 0;
+            } else if (exec.backend_unavailable) {
+                status = "download_backend_unavailable";
+                message = exec.error;
+                exit_code = 2;
+            } else {
+                status = "failed";
+                message = exec.error;
+                exit_code = 1;
+            }
         }
     }
 
@@ -229,8 +240,6 @@ int dispatch_pull(const Request& req, const std::filesystem::path& data, std::os
     if (!message.empty()) out << "note: " << message << '\n';
     return exit_code;
 }
-
-} // namespace
 
 std::string_view platform_name(Platform platform) {
     switch (platform) {

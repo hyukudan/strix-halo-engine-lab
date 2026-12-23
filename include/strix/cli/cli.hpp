@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/cli/model_store.hpp"
 #include "strix/model_binding.hpp"
 #include "strix/profile/model_preset.hpp"
 #include "strix/session/kv_precision.hpp"
@@ -101,6 +102,8 @@ int launch_native(const Request&, const model_registry::Entry&, const model_desc
 [[nodiscard]] std::string command_line(const Command&);
 int dispatch(const Request&, const std::filesystem::path& bin, const std::filesystem::path& data,
              const DoctorProbes&, const ExecutableExists&, std::ostream& out);
+int dispatch_pull(const Request&, const std::filesystem::path& data, std::ostream& out,
+                  const model_store::DownloadFn& downloader = {});
 int main(const std::vector<std::string>& args);
 
 } // namespace strix::cli
