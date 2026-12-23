@@ -1,4 +1,5 @@
 #include "strix/cli/cli.hpp"
+#include "strix/cli/model_store.hpp"
 #include "strix/core/parse_number.hpp"
 #include "strix/build_info.hpp"
 #include "strix/serve/replica_router.hpp"
@@ -42,6 +43,7 @@ constexpr std::string_view usage =
     "       strix devices init [--output PATH]\n"
     "       strix support [--family F] [--backend B] [--state S] [--json]\n"
     "       strix models list [--json] | inspect MODEL [--json]\n"
+    "       strix pull MODEL [--profile NAME] [--store-dir DIR] [--catalog FILE] [--dry-run|--plan] [--json]\n"
     "       strix plan MODEL --context N [--devices FILE] --json\n"
     "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--rot-lut auto|off|PATH] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
     "             [--moe-topk off|N] [--moe-norm-scale none|eq4] (default native, none)\n"
@@ -135,6 +137,99 @@ serve::Json entry_json(const model_registry::Entry& entry) {
                                {"description", entry.description}};
 }
 
+std::string_view pull_action_name(model_store::PullAction action) noexcept {
+    switch (action) {
+    case model_store::PullAction::skip_verified: return "skip_verified";
+    case model_store::PullAction::download: return "download";
+    case model_store::PullAction::redownload_corrupt: return "redownload_corrupt";
+    case model_store::PullAction::verify_manifest: return "verify_manifest";
+    }
+    return "download";
+}
+
+serve::Json pull_plan_json(const model_store::PullPlan& plan, bool dry_run,
+                           std::string_view status, std::string_view message) {
+    serve::Json steps = serve::Json::array();
+    for (const auto& step : plan.steps) {
+        steps.push(serve::Json::Object{
+            {"order", static_cast<std::uint64_t>(step.order)},
+            {"action", std::string(pull_action_name(step.action))},
+            {"key", step.key},
+            {"role", step.role},
+            {"url", step.url},
+            {"dest_path", step.dest_path.string()},
+            {"part_path", step.part_path.string()},
+            {"existing_part_bytes", step.existing_part_bytes},
+            {"expected_size", step.expected_size},
+            {"expected_sha256", step.expected_sha256},
+            {"reason", step.reason},
+        });
+    }
+    serve::Json result(serve::Json::Object{
+        {"schema", "strix-pull-plan/v1"},
+        {"status", std::string(status)},
+        {"dry_run", dry_run},
+        {"model_id", plan.model_id},
+        {"model_name", plan.model_name},
+        {"profile", plan.profile},
+        {"model_dir", plan.model_dir.string()},
+        {"already_complete", plan.already_complete},
+        {"total_expected_bytes", plan.total_expected_bytes},
+        {"download_bytes", plan.download_bytes},
+        {"steps", std::move(steps)},
+    });
+    if (!message.empty()) result.set("message", std::string(message));
+    return result;
+}
+
+int dispatch_pull(const Request& req, const std::filesystem::path& data, std::ostream& out) {
+    const auto catalog_path = req.catalog.empty() ? (data / "models/catalog.toml") : std::filesystem::path(req.catalog);
+    const auto catalog = model_store::load_catalog(catalog_path);
+    const auto* entry = catalog.find(req.model);
+    if (!entry) invalid("unknown model '" + req.model + "' in catalog " + catalog_path.string());
+    const auto store_dir = req.store_dir.empty() ? model_store::default_store_dir() : std::filesystem::path(req.store_dir);
+    const auto plan = model_store::build_pull_plan(*entry, store_dir, req.pull_profile);
+    if (!plan.error.empty()) invalid(plan.error);
+
+    std::string_view status = "planned";
+    std::string message;
+    int exit_code = 0;
+    if (!req.dry_run) {
+        if (plan.already_complete) {
+            status = "already_complete";
+        } else {
+            status = "download_backend_unavailable";
+            message = "network download backend is not wired yet; inspect the plan with 'strix pull " + req.model +
+                      " --plan' or fetch the listed URLs into " + plan.model_dir.string() +
+                      " (resumable .part files and SHA-256 verification are supported by strix pull)";
+            exit_code = 2;
+        }
+    }
+
+    if (req.json) {
+        out << pull_plan_json(plan, req.dry_run, status, message).dump() << '\n';
+        return exit_code;
+    }
+
+    out << "model: " << plan.model_name << " (" << plan.model_id << ")\n"
+        << "profile: " << plan.profile << '\n'
+        << "store: " << plan.model_dir.string() << '\n'
+        << "status: " << (plan.already_complete ? "already_complete" : status) << '\n';
+    for (const auto& step : plan.steps) {
+        out << "  [" << step.order << "] " << pull_action_name(step.action) << ' ' << step.key
+            << " (" << step.role << "): " << step.reason << '\n'
+            << "      url:  " << (step.url.empty() ? "(none)" : step.url) << '\n'
+            << "      dest: " << step.dest_path.string() << '\n';
+        if (step.existing_part_bytes > 0) {
+            out << "      part: " << step.part_path.string() << " (" << step.existing_part_bytes << " bytes)\n";
+        }
+        out << "      sha256: " << (step.expected_sha256.empty() ? "(unpinned; verify against SHA256SUMS)" : step.expected_sha256) << '\n';
+        if (step.expected_size > 0) out << "      size: " << step.expected_size << " bytes\n";
+    }
+    if (!message.empty()) out << "note: " << message << '\n';
+    return exit_code;
+}
+
 } // namespace
 
 std::string_view platform_name(Platform platform) {
@@ -165,6 +260,7 @@ Request parse(const std::vector<std::string>& args) {
     else if (verb == "models" && i < args.size() && args[i++] == "list") r.verb = Verb::models;
     else if (verb == "inspect") r.verb = Verb::inspect;
     else if (verb == "plan") r.verb = Verb::plan;
+    else if (verb == "pull") r.verb = Verb::pull;
     else if (verb == "run") r.verb = Verb::run;
     else if (verb == "serve") r.verb = Verb::serve;
     else invalid("unknown command; see strix --help");
@@ -175,8 +271,9 @@ Request parse(const std::vector<std::string>& args) {
         ++i;
     }
     const bool allows_json = r.verb == Verb::doctor || r.verb == Verb::devices ||
-        r.verb == Verb::models || r.verb == Verb::inspect || r.verb == Verb::plan || r.verb == Verb::support;
-    if (launch || r.verb == Verb::inspect || r.verb == Verb::plan) {
+        r.verb == Verb::models || r.verb == Verb::inspect || r.verb == Verb::plan ||
+        r.verb == Verb::pull || r.verb == Verb::support;
+    if (launch || r.verb == Verb::inspect || r.verb == Verb::plan || r.verb == Verb::pull) {
         if (launch && i < args.size() && args[i] == "--model") ++i;
         if (i == args.size() || !value_token(args[i])) invalid(verb + " requires MODEL");
         r.model = args[i++];
@@ -266,6 +363,17 @@ Request parse(const std::vector<std::string>& args) {
             r.devices = value();
         else if (r.verb == Verb::plan && arg == "--context" && !r.context)
             r.context = number(value(), "--context", 1, UINT32_MAX);
+        else if (r.verb == Verb::pull && (arg == "--dry-run" || arg == "--plan") && !r.dry_run)
+            r.dry_run = true;
+        else if (r.verb == Verb::pull && (arg == "--profile" || arg.starts_with("--profile=")) && r.pull_profile.empty()) {
+            const std::string_view p = arg == "--profile" ? std::string_view(value()) : std::string_view(arg).substr(10);
+            if (!value_token(p)) invalid("--profile requires a value");
+            r.pull_profile = std::string(p);
+        }
+        else if (r.verb == Verb::pull && arg == "--store-dir" && r.store_dir.empty())
+            r.store_dir = value();
+        else if (r.verb == Verb::pull && arg == "--catalog" && r.catalog.empty())
+            r.catalog = value();
         else invalid("unexpected argument '" + arg + "'; see strix --help");
     }
     if (launch) r.moe_expansion.extract(r.args);
@@ -619,6 +727,7 @@ int dispatch(const Request& req, const std::filesystem::path& bin, const std::fi
         out << (req.json ? result.dump() : result.dump_spaced()) << '\n';
         return 0;
     }
+    case Verb::pull: return dispatch_pull(req, data, out);
     default: break;
     }
     const auto entries = model_registry::load((data / "models/registry.toml").string());
