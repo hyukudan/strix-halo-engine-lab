@@ -830,6 +830,35 @@ inline void enqueue_quantise(const float* x, unsigned x_stride, const Act& a, hi
                              QuantiseSchedule schedule = QuantiseSchedule::by_width) {
     enqueue_quantise_map2<detail::Ident>(x, nullptr, x_stride, a, s, schedule);
 }
+// Reuse-quantized-X helper: tracks the exact (x, rows, in) activation image stored in an Act buffer
+// so multiple dense GEMMs sharing the same input tensor quantise X once on the same stream.
+// Callers must invalidate() whenever x's contents may be modified in place or the buffer is reused.
+struct ActCacheKey {
+    const float* x = nullptr;
+    unsigned rows = 0U;
+    unsigned in = 0U;
+    bool valid = false;
+
+    bool matches(const float* x_ptr, unsigned r, unsigned k) const {
+        return valid && x == x_ptr && rows == r && in == k;
+    }
+    void set(const float* x_ptr, unsigned r, unsigned k) {
+        x = x_ptr;
+        rows = r;
+        in = k;
+        valid = true;
+    }
+    void invalidate() {
+        x = nullptr;
+        rows = 0U;
+        in = 0U;
+        valid = false;
+    }
+};
+inline void quantise_x(const float* x, unsigned x_stride, const Act& a, hipStream_t s,
+                       QuantiseSchedule schedule = QuantiseSchedule::by_width) {
+    enqueue_quantise(x, x_stride, a, s, schedule);
+}
 // The row-major image of the grouped launch (same values as enqueue_quantise; byte sizes act_*_bytes).
 inline void enqueue_quantise_rows(const float* x, unsigned x_stride, const Act& a, hipStream_t s,
                                   QuantiseSchedule schedule = QuantiseSchedule::by_width) {
@@ -882,5 +911,9 @@ inline void enqueue_gemm(const Weights& w, const Act& a, Cols cols, hipStream_t 
     const unsigned gm = (mtiles + kCtaTilesM - 1U) / kCtaTilesM, gn = (ntiles + kCtaTilesN - 1U) / kCtaTilesN;
     const dim3 grid = detail::kStagedStore<Store> ? dim3(gn, gm) : dim3(gm, gn);  // the kernel's CTA order (gemm_kernel)
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemm_kernel<Cols, Store>), grid, dim3(32U * kWavesN * kWavesM), 0, s, w, a, cols, store);
+}
+template <class Cols, class Store = f16_dense_tall::RawStore>
+inline void matmul_prequantized(const Weights& w, const Act& a, Cols cols, hipStream_t s, Store store = {}) {
+    enqueue_gemm(w, a, cols, s, store);
 }
 }  // namespace strix::core::iu4a4_dense

@@ -10446,6 +10446,7 @@ struct NanoRunner {
         std::unique_ptr<gpu::Buffer<Byte>> hip_a4_codes;
         std::unique_ptr<gpu::Buffer<std::uint32_t>> hip_a4_u;
         std::unique_ptr<gpu::Buffer<float>> hip_a4_base;
+        strix::core::iu4a4_dense::ActCacheKey hip_a4_cache{};
 #endif
         std::unique_ptr<gpu::Buffer<float>> dense_act;
         std::unique_ptr<gpu::Buffer<float>> attn_q, attn_k, attn_v, attn_out, idx_k;
@@ -10622,6 +10623,28 @@ struct NanoRunner {
             const size_t x16_need = std::max(T * H, size_t(std::min<unsigned>(max_t, 15U)) * max_k);
             if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
                 pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
+        }
+        if (dense_iu4a4_enabled() && max_t >= 16U) {
+            namespace iu4d = strix::core::iu4a4_dense;
+            const size_t max_k = std::max<size_t>({
+                H,
+                size_t(local_dinter),
+                size_t(local_shexp_inter),
+                size_t(cfg.latent),
+                size_t(local_gdp_heads) * 64U,
+                size_t(local_attn_heads) * cfg.head_dim,
+            });
+            const unsigned max_k_u = (unsigned(max_k) + 127U) & ~127U;
+            const size_t cb = iu4d::act_code_bytes(max_t, max_k_u);
+            const size_t ub = iu4d::act_u_bytes(max_t, max_k_u) / sizeof(std::uint32_t);
+            const size_t bb = iu4d::act_base_bytes(max_t) / sizeof(float);
+            if (!pf.hip_a4_codes || pf.hip_a4_codes->n < cb)
+                pf.hip_a4_codes = std::make_unique<gpu::Buffer<Byte>>(cb);
+            if (!pf.hip_a4_u || pf.hip_a4_u->n < ub)
+                pf.hip_a4_u = std::make_unique<gpu::Buffer<std::uint32_t>>(ub);
+            if (!pf.hip_a4_base || pf.hip_a4_base->n < bb)
+                pf.hip_a4_base = std::make_unique<gpu::Buffer<float>>(bb);
+            pf.hip_a4_cache.invalidate();
         }
         if (split_kv_enabled && cfg.head_dim == strix::hip::core::attn_splitkv::kHeadDim) {
             const unsigned t_sk = std::min<unsigned>(max_t, 16U);
@@ -10922,9 +10945,21 @@ struct NanoRunner {
         else run_copies();
     }
 
+#ifdef __HIPCC__
+    struct A4ReuseScope {
+        strix::core::iu4a4_dense::ActCacheKey &key;
+        bool active;
+        A4ReuseScope(strix::core::iu4a4_dense::ActCacheKey &k, bool enable) : key(k), active(enable) {
+            key.invalidate();
+        }
+        ~A4ReuseScope() { key.invalidate(); }
+    };
+#endif
+
     void launch_matmat(const std::string &name, const float *X, float *Y, unsigned T, unsigned k,
-                       unsigned rows, float clamp = -1.f, bool reuse_x_bf16 = false) {
-        launch_matmat_from(store, name, X, Y, T, k, rows, clamp, reuse_x_bf16);
+                       unsigned rows, float clamp = -1.f, bool reuse_x_bf16 = false,
+                       bool reuse_x_a4 = false) {
+        launch_matmat_from(store, name, X, Y, T, k, rows, clamp, reuse_x_bf16, reuse_x_a4);
     }
 
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
@@ -10989,7 +11024,7 @@ struct NanoRunner {
 
     void launch_matmat_from(const ResidentStore &st, const std::string &name, const float *X, float *Y,
                             unsigned T, unsigned k, unsigned rows, float clamp = -1.f,
-                            bool reuse_x_bf16 = false) {
+                            bool reuse_x_bf16 = false, bool reuse_x_a4 = false) {
         GgmlType type{};
         const void *w = st.mat_ptr(name, type);
 #ifdef __HIPCC__
@@ -11033,14 +11068,18 @@ struct NanoRunner {
                     if (!pf.hip_a4_base || pf.hip_a4_base->n < bb)
                         pf.hip_a4_base = std::make_unique<gpu::Buffer<float>>(bb);
                     const iu4d::Act act{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, T, k};
-                    iu4d::enqueue_quantise(X, k, act, stream);
+                    if (!(reuse_x_a4 && pf.hip_a4_cache.matches(X, T, k))) {
+                        iu4d::quantise_x(X, k, act, stream);
+                        if (reuse_x_a4) pf.hip_a4_cache.set(X, T, k);
+                        else pf.hip_a4_cache.invalidate();
+                    }
                     const iu4d::Weights iw{aw.codes->p, aw.steps->p, aw.in, aw.n};
                     if (clamp >= 0.0f) {
-                        iu4d::enqueue_gemm(iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
-                                           flash_w4a16::ClampRelu2Store{Y, rows, 0U, rows, clamp});
+                        iu4d::matmul_prequantized(iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
+                                                  flash_w4a16::ClampRelu2Store{Y, rows, 0U, rows, clamp});
                     } else {
-                        iu4d::enqueue_gemm(iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
-                                           iu4d::StagedRawStore{});
+                        iu4d::matmul_prequantized(iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
+                                                  iu4d::StagedRawStore{});
                     }
                     return;
                 }
@@ -11830,23 +11869,29 @@ struct NanoRunner {
 #endif
             }
 #endif
-            launch_matmat(p + "attn_q.weight", pf.x->p, pf.gdp_q->p, T, cfg.hidden, GH * 128, -1.f, false);
+#ifdef __HIPCC__
+            A4ReuseScope a4_gdp_scope(pf.hip_a4_cache, dense_iu4a4_enabled() && T >= 16U);
+            const bool a4_gdp_reuse = a4_gdp_scope.active;
+#else
+            const bool a4_gdp_reuse = false;
+#endif
+            launch_matmat(p + "attn_q.weight", pf.x->p, pf.gdp_q->p, T, cfg.hidden, GH * 128, -1.f, false, a4_gdp_reuse);
             double mq = prof_mark(); pf_prof.gdp_q_ms += mq;
-            launch_matmat(p + "attn_k.weight", pf.x->p, pf.gdp_k->p, T, cfg.hidden, GH * 384, -1.f, x_cast);
+            launch_matmat(p + "attn_k.weight", pf.x->p, pf.gdp_k->p, T, cfg.hidden, GH * 384, -1.f, x_cast, a4_gdp_reuse);
             double mk = prof_mark(); pf_prof.gdp_k_ms += mk;
-            launch_matmat(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, T, cfg.hidden, GH * 192, -1.f, x_cast);
+            launch_matmat(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, T, cfg.hidden, GH * 192, -1.f, x_cast, a4_gdp_reuse);
             double mv = prof_mark(); pf_prof.gdp_v_ms += mv;
             launch_matmat(p + "ssm_beta.weight", pf.x->p, pf.gdp_beta->p, T, cfg.hidden, GH * 3, -1.f,
 #ifndef __HIPCC__
-                          false
+                          false,
 #else
-                          x_cast
+                          x_cast,
 #endif
-                          );
+                          a4_gdp_reuse);
             double mb = prof_mark(); pf_prof.gdp_beta_ms += mb;
-            launch_matmat(p + "ssm_alpha.weight", pf.x->p, pf.gdp_decay->p, T, cfg.hidden, GH, -1.f, x_cast);
+            launch_matmat(p + "ssm_alpha.weight", pf.x->p, pf.gdp_decay->p, T, cfg.hidden, GH, -1.f, x_cast, a4_gdp_reuse);
             double ma = prof_mark(); pf_prof.gdp_alpha_ms += ma;
-            launch_matmat(p + "attn_gate.weight", pf.x->p, pf.gdp_gate->p, T, cfg.hidden, GH * 64, -1.f, x_cast);
+            launch_matmat(p + "attn_gate.weight", pf.x->p, pf.gdp_gate->p, T, cfg.hidden, GH * 64, -1.f, x_cast, a4_gdp_reuse);
             double mg = prof_mark(); pf_prof.gdp_gate_ms += mg;
             pf_prof.gdp_proj_ms = pf_prof.gdp_q_ms + pf_prof.gdp_k_ms + pf_prof.gdp_v_ms +
                                   pf_prof.gdp_beta_ms + pf_prof.gdp_alpha_ms + pf_prof.gdp_gate_ms;
@@ -12219,11 +12264,17 @@ struct NanoRunner {
 #endif
             }
 #endif
-            launch_matmat(p + "attn_q.weight", pf.x->p, pf.attn_q->p, T, cfg.hidden, AH * cfg.head_dim, -1.f, x_cast);
-            launch_matmat(p + "attn_k.weight", pf.x->p, pf.attn_k->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast);
-            launch_matmat(p + "attn_v.weight", pf.x->p, pf.attn_v->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast);
+#ifdef __HIPCC__
+            A4ReuseScope a4_attn_scope(pf.hip_a4_cache, dense_iu4a4_enabled() && T >= 16U);
+            const bool a4_attn_reuse = a4_attn_scope.active;
+#else
+            const bool a4_attn_reuse = false;
+#endif
+            launch_matmat(p + "attn_q.weight", pf.x->p, pf.attn_q->p, T, cfg.hidden, AH * cfg.head_dim, -1.f, x_cast, a4_attn_reuse);
+            launch_matmat(p + "attn_k.weight", pf.x->p, pf.attn_k->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast, a4_attn_reuse);
+            launch_matmat(p + "attn_v.weight", pf.x->p, pf.attn_v->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast, a4_attn_reuse);
             if (!skip_indexer)
-                launch_matmat(p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, T, cfg.hidden, cfg.idx_dim, -1.f, x_cast);
+                launch_matmat(p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, T, cfg.hidden, cfg.idx_dim, -1.f, x_cast, a4_attn_reuse);
         }
         if (!skip_indexer)
             layernorm_batch_kernel<<<T, 256, 0, stream>>>(
@@ -12648,19 +12699,25 @@ struct NanoRunner {
             } else
 #endif
             {
+#ifdef __HIPCC__
+            A4ReuseScope a4_moe_scope(pf.hip_a4_cache, dense_iu4a4_enabled() && T >= 16U);
+            const bool a4_moe_reuse = a4_moe_scope.active;
+#else
+            const bool a4_moe_reuse = false;
+#endif
 #ifndef __HIPCC__
             const bool sc_reuse = pair_fp8 ? true : sc_cast;
-            launch_matmat(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden, cfg.experts, -1.f, false);
+            launch_matmat(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden, cfg.experts, -1.f, false, a4_moe_reuse);
 #else
             const bool sc_reuse = sc_cast;
-            launch_matmat(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden, cfg.experts, -1.f, sc_cast);
+            launch_matmat(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden, cfg.experts, -1.f, sc_cast, a4_moe_reuse);
 #endif
             pf_prof.moe_gate_gemm_ms += prof_mark();
             route_fast_batch_kernel<<<T, 32, 0, stream>>>(
                 pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
                 pf.moe_weights->p);
             pf_prof.moe_topk_ms += prof_mark();
-            launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_reuse);
+            launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_reuse, a4_moe_reuse);
             pf_prof.moe_lat_down_ms += prof_mark();
             pf_prof.moe_route_ms = pf_prof.moe_gate_gemm_ms + pf_prof.moe_topk_ms + pf_prof.moe_lat_down_ms;
             }
@@ -13338,10 +13395,16 @@ struct NanoRunner {
             x_cast = true;
         }
 #endif
-        launch_matmat_from(mtp_drafter->store, p + "attn_k.weight", pf.x->p, pf.attn_k->p, t_warm, H, cfg.head_dim, -1.f, false);
-        launch_matmat_from(mtp_drafter->store, p + "attn_v.weight", pf.x->p, pf.attn_v->p, t_warm, H, cfg.head_dim, -1.f, x_cast);
+#ifdef __HIPCC__
+        A4ReuseScope a4_mtp_scope(pf.hip_a4_cache, dense_iu4a4_enabled() && t_warm >= 16U);
+        const bool a4_mtp_reuse = a4_mtp_scope.active;
+#else
+        const bool a4_mtp_reuse = false;
+#endif
+        launch_matmat_from(mtp_drafter->store, p + "attn_k.weight", pf.x->p, pf.attn_k->p, t_warm, H, cfg.head_dim, -1.f, false, a4_mtp_reuse);
+        launch_matmat_from(mtp_drafter->store, p + "attn_v.weight", pf.x->p, pf.attn_v->p, t_warm, H, cfg.head_dim, -1.f, x_cast, a4_mtp_reuse);
         if (!skip_indexer) {
-            launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast);
+            launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast, a4_mtp_reuse);
             layernorm_batch_kernel<<<t_warm, 256, 0, stream>>>(
                 pf.idx_k->p, pf.idx_k->p,
                 mtp_drafter->store.f32(p + "indexer.k_norm.weight"),
