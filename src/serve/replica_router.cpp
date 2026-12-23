@@ -215,7 +215,8 @@ ReplicaRouter::ReplicaRouter(std::size_t replicas, const ReplicaRouterOptions& o
       inflight_tokens_(options.work != WorkPolicy::count ? replicas : 0U, 0), reserved_kv_bytes_(replicas, 0),
       ewma_decode_(replicas), ewma_prefill_(replicas),
       sessions_(options.affinity_entries), chains_(options.affinity_entries),
-      session_ways_(std::clamp<std::size_t>(options.affinity_entries, 1U, kSessionWays)) {
+      session_ways_(std::clamp<std::size_t>(options.affinity_entries, 1U, kSessionWays)),
+      prefix_ways_(std::clamp<std::size_t>(options.affinity_entries, 1U, kPrefixWays)) {
     if (replicas == 0 || replicas > kMaxReplicas) throw std::invalid_argument("replica router: 1..64 replicas");
     if (options.cluster) {
         validate_cluster_policy(*options.cluster);
@@ -278,6 +279,54 @@ void ReplicaRouter::bind_session_slot(std::uint64_t key, std::size_t replica) no
         }
     }
     *target = Session{key, static_cast<std::uint32_t>(replica + 1U), ++session_clock_};
+}
+
+// First slot of the prefix key's set. The table is sets of prefix_ways_ slots; slots past the last whole set stay unused.
+std::size_t ReplicaRouter::chain_set(std::uint64_t key) const noexcept {
+    return static_cast<std::size_t>(key % (chains_.size() / prefix_ways_)) * prefix_ways_;
+}
+
+const ReplicaRouter::Chain* ReplicaRouter::find_chain(std::uint64_t key) const noexcept {
+    const std::size_t first = chain_set(key);
+    for (std::size_t way = 0; way < prefix_ways_; ++way) {
+        const Chain& slot = chains_[first + way];
+        if (slot.key == key && slot.mask != 0U) return &slot;
+    }
+    return nullptr;
+}
+
+void ReplicaRouter::record_chain(std::uint64_t key, std::size_t replica) noexcept {
+    const std::size_t first = chain_set(key);
+    Chain* target = nullptr;
+    for (std::size_t way = 0; way < prefix_ways_ && !target; ++way)
+        if (chains_[first + way].key == key && chains_[first + way].mask != 0U)
+            target = &chains_[first + way];
+    for (std::size_t way = 0; way < prefix_ways_ && !target; ++way)
+        if (chains_[first + way].mask == 0U) target = &chains_[first + way];
+    if (!target) {
+        // The set is full: the slot unused for the longest (distance on the wrapping clock) gives way.
+        target = &chains_[first];
+        for (std::size_t way = 1; way < prefix_ways_; ++way) {
+            Chain& slot = chains_[first + way];
+            if (chain_clock_ - slot.used > chain_clock_ - target->used) target = &slot;
+        }
+        *target = Chain{key, 0U, 0U};
+    } else if (target->key != key) {
+        *target = Chain{key, 0U, 0U};
+    }
+    target->mask |= 1ULL << replica;
+    target->used = ++chain_clock_;
+}
+
+void ReplicaRouter::clear_chain(std::uint64_t key, std::size_t replica) noexcept {
+    const std::size_t first = chain_set(key);
+    for (std::size_t way = 0; way < prefix_ways_; ++way) {
+        Chain& slot = chains_[first + way];
+        if (slot.key != key || slot.mask == 0U) continue;
+        slot.mask &= ~(1ULL << replica);
+        if (!slot.mask) slot = Chain{};
+        return;
+    }
 }
 
 void ReplicaRouter::observe_ownership(std::size_t leader, bool joint, std::uint64_t epoch) noexcept {
@@ -555,8 +604,8 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
     double chosen_fraction = 0;
     if (chosen == kNoReplica) {
         // Per replica: the depth of the deepest block recorded for it. The key of a block is the hash of the whole
-        // prefix up to it, so a recorded block proves every block before it: a slot that another prompt took in
-        // between (the table is direct-mapped) is passed over and the scan goes on to the deeper blocks.
+        // prefix up to it, so a recorded block proves every block before it: a slot that another prompt evicted in
+        // between is passed over and the scan goes on to the deeper blocks.
         std::uint64_t usable_mask = 0;
         for (std::size_t r = 0; r < n; ++r) if (usable(r)) usable_mask |= 1ULL << r;
         std::array<std::size_t, kMaxReplicas> blocks{};
@@ -564,8 +613,8 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         std::size_t depth = 0, at = 0;
         for_each_block(request.prompt_bytes, [&](std::uint64_t key) {
             ++at;
-            const Chain& c = chains_[key % chains_.size()];
-            const std::uint64_t holders = c.key == key ? c.mask & usable_mask : 0U;
+            const Chain* c = find_chain(key);
+            const std::uint64_t holders = c ? c->mask & usable_mask : 0U;
             if (!holders) return true;
             best_mask = holders; depth = at;
             for (std::size_t r = 0; r < n; ++r) if ((holders >> r) & 1U) blocks[r] = at;
@@ -733,9 +782,7 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
     if (holds) {
         if (session_key != 0U) bind_session_slot(session_key, chosen);
         for_each_block(request.prompt_bytes, [&](std::uint64_t key) {
-            Chain& c = chains_[key % chains_.size()];
-            if (c.key != key) c = Chain{key, 0};
-            c.mask |= 1ULL << chosen;
+            record_chain(key, chosen);
             return true;
         });
     }
@@ -798,6 +845,30 @@ void ReplicaRouter::forget(std::size_t replica) noexcept {
         if (!c.mask) c = Chain{};
     }
     ewma_decode_[replica] = ewma_prefill_[replica] = Estimate{};   // unmeasured, and warming up again
+}
+
+void ReplicaRouter::forget_prefix(std::uint64_t prefix_hash, std::size_t replica) noexcept {
+    const std::lock_guard lock(mutex_);
+    if (prefix_hash == 0U || replica >= inflight_.size()) return;
+    clear_chain(prefix_hash, replica);
+}
+
+void ReplicaRouter::forget_prefix(std::string_view prompt_bytes, std::size_t replica) noexcept {
+    const std::lock_guard lock(mutex_);
+    if (prompt_bytes.empty() || replica >= inflight_.size()) return;
+    for_each_block(prompt_bytes, [&](std::uint64_t key) {
+        clear_chain(key, replica);
+        return true;
+    });
+}
+
+std::uint64_t ReplicaRouter::prefix_hash(std::string_view prompt_bytes) const noexcept {
+    std::uint64_t deepest = 0;
+    for_each_block(prompt_bytes, [&](std::uint64_t key) {
+        deepest = key;
+        return true;
+    });
+    return deepest;
 }
 
 void ReplicaRouter::bind_session(std::string_view session_key, std::size_t replica) noexcept {
@@ -863,8 +934,8 @@ std::size_t ReplicaRouter::matching_blocks(std::string_view prompt_bytes, std::s
     std::size_t depth = 0, at = 0;
     for_each_block(prompt_bytes, [&](std::uint64_t key) {
         ++at;
-        const Chain& c = chains_[key % chains_.size()];
-        if (c.key == key && ((c.mask >> replica) & 1U)) depth = at;
+        const Chain* c = find_chain(key);
+        if (c && ((c->mask >> replica) & 1U)) depth = at;
         return true;
     });
     return depth;
