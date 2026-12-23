@@ -65,6 +65,27 @@ private:
 sv::AssistantOutput parse_output(const std::string& text, bool thinking, const sv::Json& tools) {
     return sv::chat_kit::parse_namespaced_xml_output(text, thinking, "<mm:think>", "</mm:think>", "]<]minimax[>[", tools);
 }
+MinimaxChatOptions resolve_chat_options(const sv::Json& body) {
+    MinimaxChatOptions chat;
+    if (const auto* kw=body.find("chat_template_kwargs"); kw && kw->is_object()) {
+        if (const auto* v=kw->find("thinking_mode"); v && v->is_string()) chat.thinking_mode=v->as_string();
+        if (const auto* v=kw->find("reasoning_effort"); v && v->is_string()) chat.reasoning_effort=v->as_string();
+    }
+    if (const auto* v=body.find("reasoning_effort"); v && v->is_string()) chat.reasoning_effort=v->as_string();
+    if (const auto* t=body.find("thinking"); t && t->is_object()) {
+        if (const auto* type=t->find("type"); type && type->is_string()) chat.thinking_mode=type->as_string();
+    }
+    if (const auto* t=body.find("enable_thinking"); t && t->is_bool()) chat.thinking_mode=t->as_bool() ? "enabled" : "disabled";
+    const auto has_budget = [&] {
+        if (const auto* v=body.find("thinking_budget"); v && !v->is_null()) return true;
+        if (const auto* v=body.find("max_thinking_tokens"); v && !v->is_null()) return true;
+        if (const auto* s=body.find("strix"); s && s->is_object() && (s->find("thinking_policy") || s->find("max_thinking_tokens"))) return true;
+        if (const auto* t=body.find("thinking"); t && t->is_object() && t->find("budget_tokens") && !t->find("budget_tokens")->is_null()) return true;
+        return false;
+    }();
+    if (has_budget && (!chat.thinking_mode || *chat.thinking_mode == "adaptive")) chat.thinking_mode = "enabled";
+    return chat;
+}
 void validate(const sv::HttpRequest& request, const sv::Json& body) {
     if (request.path!="/v1/chat/completions" && request.path!="/v1/completions" &&
         request.path!="/v1/messages" && request.path!="/v1/responses") return;
@@ -76,6 +97,7 @@ void validate(const sv::HttpRequest& request, const sv::Json& body) {
     if (const auto* strix=body.find("strix"); strix && strix->is_object())
         for (const auto& [key,value]:strix->as_object()) {
             if (value.is_null()) continue;
+            if (key=="skeleton") continue;
             if (request.path!="/v1/completions" && (key=="thinking_policy" || key=="max_thinking_tokens" || key=="answer_room_tokens")) continue;
             refuse("strix."+key);
         }
@@ -116,6 +138,18 @@ void validate(const sv::HttpRequest& request, const sv::Json& body) {
     }
     if (const auto* kw=body.find("chat_template_kwargs"); kw && kw->is_object())
         for (const auto& [key,value]:kw->as_object()) if (key!="thinking_mode" && key!="reasoning_effort" && !value.is_null()) refuse("chat_template_kwargs."+key);
+    if (request.path!="/v1/completions") {
+        auto skeleton_mode = request.header("x-strix-skeleton");
+        if (const auto* strix=body.find("strix"); strix && strix->is_object())
+            if (const auto* field=strix->find("skeleton"); field && field->is_string() && !field->as_string().empty())
+                skeleton_mode = field->as_string();
+        if (skeleton_mode=="on" || skeleton_mode=="auto") {
+            const auto chat = resolve_chat_options(body);
+            if (!chat.thinking_mode || (*chat.thinking_mode!="enabled" && *chat.thinking_mode!="disabled"))
+                throw sv::RequestFieldError("strix.skeleton",
+                    "skeleton mode requires explicit thinking mode (enabled or disabled); adaptive thinking is unsupported");
+        }
+    }
 }
 } // namespace
 
@@ -207,6 +241,9 @@ MinimaxApi::MinimaxApi(ApiTokenizer tokenizer, sv::GenerationQueue& queue, Minim
     config.exact_max_tokens=true;
     config.minimal_metadata=true;
     config.status_slots=shared_options->http_slots;
+    if (shared_options->concurrent_cohort && shared_options->http_slots >= 2U)
+        config.http_slots = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(shared_options->http_slots, std::numeric_limits<std::uint32_t>::max()));
     config.explicit_thinking_only=true;
     config.tokenize_text_field=true;
     config.session_error_envelope=true;
@@ -229,24 +266,7 @@ MinimaxApi::MinimaxApi(ApiTokenizer tokenizer, sv::GenerationQueue& queue, Minim
     config.prepare_chat=[tokenizer](const sv::Json& body) {
         const auto* messages=body.find("messages");
         if (!messages || !messages->is_array() || !messages->size()) throw std::invalid_argument("messages required");
-        MinimaxChatOptions chat;
-        if (const auto* kw=body.find("chat_template_kwargs"); kw && kw->is_object()) {
-            if (const auto* v=kw->find("thinking_mode"); v && v->is_string()) chat.thinking_mode=v->as_string();
-            if (const auto* v=kw->find("reasoning_effort"); v && v->is_string()) chat.reasoning_effort=v->as_string();
-        }
-        if (const auto* v=body.find("reasoning_effort"); v && v->is_string()) chat.reasoning_effort=v->as_string();
-        if (const auto* t=body.find("thinking"); t && t->is_object()) {
-            if (const auto* type=t->find("type"); type && type->is_string()) chat.thinking_mode=type->as_string();
-        }
-        if (const auto* t=body.find("enable_thinking"); t && t->is_bool()) chat.thinking_mode=t->as_bool() ? "enabled" : "disabled";
-        const auto has_budget = [&] {
-            if (const auto* v=body.find("thinking_budget"); v && !v->is_null()) return true;
-            if (const auto* v=body.find("max_thinking_tokens"); v && !v->is_null()) return true;
-            if (const auto* s=body.find("strix"); s && s->is_object() && (s->find("thinking_policy") || s->find("max_thinking_tokens"))) return true;
-            if (const auto* t=body.find("thinking"); t && t->is_object() && t->find("budget_tokens") && !t->find("budget_tokens")->is_null()) return true;
-            return false;
-        }();
-        if (has_budget && (!chat.thinking_mode || *chat.thinking_mode == "adaptive")) chat.thinking_mode = "enabled";
+        const MinimaxChatOptions chat = resolve_chat_options(body);
         const auto* choice=body.find("tool_choice");
         const auto* type=choice && choice->is_object() ? choice->find("type") : choice;
         const bool off=type && type->is_string() && type->as_string()=="none";
