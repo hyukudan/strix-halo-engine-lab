@@ -533,9 +533,22 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         if (const Session* session = find_session(session_key)) {
             const std::size_t holder = session->replica_plus_one - 1U;
             if (holder < n && states[holder].healthy && !((excluded >> holder) & 1U)) {
-                if (!usable(holder)) return refused(waits_for_capacity(holder));
-                chosen = holder;
-                reason = RouteReason::session;
+                if (!usable(holder)) {
+                    // Only escape when opted in, holder is at slot capacity, the request carries its full prompt
+                    // (not worker-only session state), and another usable replica is genuinely idle.
+                    const bool full_holder = options_.slot_cap && holds && !slot_free(holder);
+                    bool has_idle_peer = false;
+                    if (options_.session_escape_when_full && full_holder && request.full_prompt &&
+                        !request.prompt_bytes.empty()) {
+                        for (std::size_t r = 0; r < n; ++r) {
+                            if (r != holder && usable(r) && idle(r)) { has_idle_peer = true; break; }
+                        }
+                    }
+                    if (!has_idle_peer) return refused(waits_for_capacity(holder));
+                } else {
+                    chosen = holder;
+                    reason = RouteReason::session;
+                }
             }
         }
     }
@@ -957,6 +970,7 @@ RouteRequest route_request_from_http(std::string_view path, std::string_view ses
     RouteRequest out;
     out.session_key = storage.session;
     out.prompt_bytes = storage.prompt;
+    out.full_prompt = !path.starts_with(sessions) && !storage.prompt.empty();
     // Text at four bytes a token; a media part at a fixed row estimate (its digest placeholder adds a few text tokens).
     const std::uint64_t media_parts = media.inline_payloads + media.remote_parts;
     out.media_parts = media_parts;

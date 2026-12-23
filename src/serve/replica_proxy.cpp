@@ -125,6 +125,7 @@ ReplicaRouterOptions router_options(const ReplicaProxyConfig& config) {
     options.prefer_capacity = config.pair;
     options.idle_peer_guard = config.idle_peer_guard;
     options.slot_cap = config.slot_cap;
+    options.session_escape_when_full = config.session_escape_when_full;
     options.guard_min_prefix_tokens = config.guard_min_prefix_tokens;
     options.guard_cost_ratio = config.guard_cost_ratio;
     options.cohort_dilation = config.cohort_dilation;
@@ -491,6 +492,7 @@ Json ReplicaProxy::status() const {
     out.set("policy_preset", Json(config_.policy_preset));
     out.set("idle_peer_guard", Json(config_.idle_peer_guard));
     out.set("slot_cap", Json(config_.slot_cap));
+    out.set("session_escape_when_full", Json(config_.session_escape_when_full));
     out.set("cohort_dilation", Json(config_.cohort_dilation));
     // Speeds are measured on SSE generation streams only (token events); other generations give no sample.
     out.set("estimator_source", Json(config_.work == WorkPolicy::priced ? "sse-token-events" : "off"));

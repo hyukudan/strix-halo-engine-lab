@@ -73,6 +73,8 @@ struct RouteRequest {
     std::uint64_t kv_bytes_per_token = 0;
     bool co_forward_eligible = false; // exact prompt rows, greedy whole prompt, no selection policy
     bool local_only = false;  // a coordinated worker explicitly declined joint admission before work
+    // True when the request carries its full prompt rather than a delta against worker-only session state.
+    bool full_prompt = false;
 };
 
 [[nodiscard]] std::uint64_t estimated_kv_bytes(const RouteRequest& request, const ReplicaState& worker) noexcept;
@@ -124,6 +126,9 @@ struct ReplicaRouterOptions {
     bool idle_peer_guard = false;
     // Never place more slot-holding requests on a replica than its slots_total.
     bool slot_cap = false;
+    // When a pinned session's holder is at slot capacity and another usable replica is idle, escape and re-bind
+    // ONLY for requests carrying their full prompt (not worker-only session state).
+    bool session_escape_when_full = false;
     // Shortest matched prefix (estimated tokens, bytes / 4) a busy holder keeps. kGuardPrefixAuto scales with the
     // block size: one block for the priced policy (the shortest prefix the router recognises; its cost comparison
     // decides), kGuardCountingBlocks blocks for the counting and token-sum policies.
