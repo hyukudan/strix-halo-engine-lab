@@ -35,7 +35,6 @@
 #include <thrust/sort.h>
 
 #include <algorithm>
-#include <cctype>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -2803,6 +2802,7 @@ class FlashFastCudaRunner {
     gpu::GatedBank *ts_bank_ = nullptr;
     ts_dg_device_view ts_view_{};
     bool ts_1pass_enabled_ = true; // default on; override with STRIX_F422_TS_1PASS=0
+    bool ts_t1_overlap_enabled_ = true; // default on; override with STRIX_F422_TS_T1_OVERLAP=0
     bool ts_1pass_open_ = false;
     std::unique_ptr<gpu::Buffer<unsigned>> ts_route_view_buf_;
     std::vector<std::vector<int32_t>> ts_last_hot_;
@@ -3604,6 +3604,17 @@ class FlashFastCudaRunner {
         reduce_routed_slots_batch_kernel<<<(n_mix + 255U) / 256U, 256, 0, stream_>>>(
             d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
     }
+
+    void launch_routed_ts_t1(int g) {
+        const dim3 g1((kHidden + 3U) / 4U, kTopK);
+        mxfp4_w1_routed_ts_kernel<<<g1, 128, 0, stream_>>>(
+            ts_view_, g, d_route_ids_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
+        const dim3 g2((kLatent + 7U) / 8U, kTopK);
+        mxfp4_w2_routed_ts_kernel<<<g2, 256, 0, stream_>>>(
+            ts_view_, g, d_route_ids_.ptr, d_act_slots_.ptr, d_y_slots_.ptr);
+        reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
+            d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale);
+    }
 #endif
 
     void run_moe(CudaMoE &m, const float *routed_in, unsigned T) {
@@ -3643,14 +3654,7 @@ class FlashFastCudaRunner {
                 if (ts_1pass_open_) {
                     ts_bank_->export_wait_layer(
                         ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(kTopK), stream_);
-                    const dim3 g1((kHidden + 3U) / 4U, kTopK);
-                    mxfp4_w1_routed_ts_kernel<<<g1, 128, 0, stream_>>>(
-                        ts_view_, g, d_route_ids_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
-                    const dim3 g2((kLatent + 7U) / 8U, kTopK);
-                    mxfp4_w2_routed_ts_kernel<<<g2, 256, 0, stream_>>>(
-                        ts_view_, g, d_route_ids_.ptr, d_act_slots_.ptr, d_y_slots_.ptr);
-                    reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
-                        d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale);
+                    launch_routed_ts_t1(g);
                 } else {
                     gpu::check(cudaStreamSynchronize(stream_));
                     if (!ts_route_view_buf_)
@@ -3667,14 +3671,7 @@ class FlashFastCudaRunner {
                         ~RestoreView() { b.p = p; b.n = n; }
                     } restore_guard{route_view_buf, orig_p, orig_n};
                     ts_bank_->begin(ts_slot, route_view_buf, {}, 1U);
-                    const dim3 g1((kHidden + 3U) / 4U, kTopK);
-                    mxfp4_w1_routed_ts_kernel<<<g1, 128, 0, stream_>>>(
-                        ts_view_, g, d_route_ids_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
-                    const dim3 g2((kLatent + 7U) / 8U, kTopK);
-                    mxfp4_w2_routed_ts_kernel<<<g2, 256, 0, stream_>>>(
-                        ts_view_, g, d_route_ids_.ptr, d_act_slots_.ptr, d_y_slots_.ptr);
-                    reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
-                        d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale);
+                    launch_routed_ts_t1(g);
                     gpu::check(cudaStreamSynchronize(stream_));
                     ts_bank_->end();
                 }
@@ -3775,9 +3772,27 @@ class FlashFastCudaRunner {
             auto &L = layers_[l];
             if (L.kind == 'E') continue;
             if (L.has_moe) {
+                auto &m = *L.moe;
                 wide_read_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_x_.ptr, L.moe->shortcut_read, kD, 1U);
-                do_norm(d_x_.ptr, d_shortcut_.ptr, L.moe->shortcut_norm, nullptr, kD, 1U, 1e-5f);
+                    d_lanes_.ptr, d_x_.ptr, m.shortcut_read, kD, 1U);
+                do_norm(d_x_.ptr, d_shortcut_.ptr, m.shortcut_norm, nullptr, kD, 1U, 1e-5f);
+#ifdef STRIX_ROW_TIERSTREAM
+                const bool use_ts_layer = (use_ts_1pass && m.slot >= ts_slot_offset_);
+                const bool overlap_ts = (use_ts_layer && ts_t1_overlap_enabled_);
+                if (overlap_ts) {
+                    // Overlap window: route from d_shortcut_ and issue export_layer BEFORE attention + shared_experts
+                    // so TierStream resolves/fetches routed experts while GDP/DSA + shared_w1/w2 execute on GPU.
+                    // Aliasing safety: attention & shared_w1/w2 never write d_shortcut_/d_z_/d_logits_/
+                    // d_route_ids_/d_wts_, and routed MoE + up_proj never write d_sh_out_.
+                    const unsigned ts_slot = m.slot - ts_slot_offset_;
+                    linear_proj(m.down_proj, d_shortcut_.ptr, d_z_.ptr, 1U);
+                    linear_proj(m.gate, d_shortcut_.ptr, d_logits_.ptr, 1U);
+                    route_batch_kernel<<<1U, 32, 0, stream_>>>(
+                        d_logits_.ptr, m.router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, 1U);
+                    ts_bank_->export_layer(
+                        ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(kTopK), stream_);
+                }
+#endif
                 wide_read_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
                     d_lanes_.ptr, d_x_.ptr, L.attn_read, kD, 1U);
                 do_norm(d_x_.ptr, d_x_.ptr, L.attn_norm, nullptr, kD, 1U, 1e-5f);
@@ -3791,31 +3806,38 @@ class FlashFastCudaRunner {
                 wide_read_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
                     d_lanes_.ptr, d_x_.ptr, L.ffn_read, kD, 1U);
                 do_norm(d_x_.ptr, d_x_.ptr, L.ffn_norm, nullptr, kD, 1U, 1e-5f);
-                auto &m = *L.moe;
-                linear_proj(m.down_proj, d_shortcut_.ptr, d_z_.ptr, 1U);
-                linear_proj(m.gate, d_shortcut_.ptr, d_logits_.ptr, 1U);
-                route_batch_kernel<<<1U, 32, 0, stream_>>>(
-                    d_logits_.ptr, m.router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, 1U);
 #ifdef STRIX_ROW_TIERSTREAM
-                if (use_ts_1pass && m.slot >= ts_slot_offset_) {
+                if (overlap_ts) {
+                    linear_proj(m.shared_w1, d_x_.ptr, d_sh_h_.ptr, 1U, kClamp);
+                    linear_proj(m.shared_w2, d_sh_h_.ptr, d_sh_out_.ptr, 1U);
+
                     const unsigned ts_slot = m.slot - ts_slot_offset_;
                     const int g = ts_bank_->gated_layer(ts_slot);
-                    ts_bank_->export_wait_layer(
-                        ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(kTopK), stream_);
-                    const dim3 g1((kHidden + 3U) / 4U, kTopK);
-                    mxfp4_w1_routed_ts_kernel<<<g1, 128, 0, stream_>>>(
-                        ts_view_, g, d_route_ids_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
-                    const dim3 g2((kLatent + 7U) / 8U, kTopK);
-                    mxfp4_w2_routed_ts_kernel<<<g2, 256, 0, stream_>>>(
-                        ts_view_, g, d_route_ids_.ptr, d_act_slots_.ptr, d_y_slots_.ptr);
-                    reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
-                        d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale);
-                }
+                    ts_bank_->wait_layer(ts_slot, stream_);
+                    launch_routed_ts_t1(g);
+                    do_norm(d_mixed_.ptr, d_up_norm_.ptr, m.routed_norm, nullptr, kLatent, 1U, 1e-5f);
+                    linear_proj(m.up_proj, d_up_norm_.ptr, d_y_.ptr, 1U);
+                } else
 #endif
-                do_norm(d_mixed_.ptr, d_up_norm_.ptr, m.routed_norm, nullptr, kLatent, 1U, 1e-5f);
-                linear_proj(m.up_proj, d_up_norm_.ptr, d_y_.ptr, 1U);
-                linear_proj(m.shared_w1, d_x_.ptr, d_sh_h_.ptr, 1U, kClamp);
-                linear_proj(m.shared_w2, d_sh_h_.ptr, d_sh_out_.ptr, 1U);
+                {
+                    linear_proj(m.down_proj, d_shortcut_.ptr, d_z_.ptr, 1U);
+                    linear_proj(m.gate, d_shortcut_.ptr, d_logits_.ptr, 1U);
+                    route_batch_kernel<<<1U, 32, 0, stream_>>>(
+                        d_logits_.ptr, m.router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, 1U);
+#ifdef STRIX_ROW_TIERSTREAM
+                    if (use_ts_layer) {
+                        const unsigned ts_slot = m.slot - ts_slot_offset_;
+                        const int g = ts_bank_->gated_layer(ts_slot);
+                        ts_bank_->export_wait_layer(
+                            ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(kTopK), stream_);
+                        launch_routed_ts_t1(g);
+                    }
+#endif
+                    do_norm(d_mixed_.ptr, d_up_norm_.ptr, m.routed_norm, nullptr, kLatent, 1U, 1e-5f);
+                    linear_proj(m.up_proj, d_up_norm_.ptr, d_y_.ptr, 1U);
+                    linear_proj(m.shared_w1, d_x_.ptr, d_sh_h_.ptr, 1U, kClamp);
+                    linear_proj(m.shared_w2, d_sh_h_.ptr, d_sh_out_.ptr, 1U);
+                }
                 add_inplace_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_y_.ptr, d_sh_out_.ptr, kD);
                 wide_write_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
                     d_lanes_.ptr, d_y_.ptr, L.ffn_write, kD, 1U);
@@ -3930,16 +3952,18 @@ class FlashFastCudaRunner {
                     d_lanes_.ptr, d_x_.ptr, L.moe->shortcut_read, kD, T);
                 do_norm(d_x_.ptr, d_shortcut_.ptr, L.moe->shortcut_norm, nullptr, kD, T, 1e-5f);
 #ifdef STRIX_ROW_TIERSTREAM
-                const bool use_ts_overlap = (ts_bank_ && L.moe->slot >= ts_slot_offset_ && T > 1U &&
-                                             !(ragged_ && ragged_->is_compacted(L.moe->slot)));
+                const bool use_ts_layer = (ts_bank_ && L.moe->slot >= ts_slot_offset_ &&
+                                           !(ragged_ && ragged_->is_compacted(L.moe->slot)));
+                const bool use_ts_overlap = use_ts_layer &&
+                                            (T > 1U || (ts_1pass_open_ && ts_t1_overlap_enabled_));
 #else
                 constexpr bool use_ts_overlap = false;
 #endif
                 if (use_ts_overlap) {
 #ifdef STRIX_ROW_TIERSTREAM
                     // route-first: router depends only on d_shortcut_ (computed before this layer's attention!).
-                    // Compute down_proj, gate, route, sync IDs, split VRAM hits vs Host/File misses, and
-                    // enqueue landing prefetch for misses BEFORE launching GDP/DSA, attn_write, ffn_norm, shared_expert.
+                    // Compute down_proj, gate, route, and issue TierStream export (T=1 1-pass) or landing
+                    // prefetch (T>1) BEFORE launching GDP/DSA, attn_write, ffn_norm, shared_expert.
                     const unsigned ts_slot = L.moe->slot - ts_slot_offset_;
                     const int g = ts_bank_->gated_layer(ts_slot);
                     const auto tp0 = std::chrono::steady_clock::now();
@@ -3948,9 +3972,14 @@ class FlashFastCudaRunner {
                     route_batch_kernel<<<T, 32, 0, stream_>>>(
                         d_logits_.ptr, L.moe->router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, T);
                     prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
-                    prepare_ts_route_and_prefetch(ts_slot, g, T);
+                    if (T == 1U) {
+                        ts_bank_->export_layer(
+                            ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(kTopK), stream_);
+                    } else {
+                        prepare_ts_route_and_prefetch(ts_slot, g, T);
+                    }
 
-                    // Attention + FFN norm + shared_expert (queued on stream_, overlapping with miss NVMe reads).
+                    // Attention + FFN norm + shared_expert (queued on stream_, overlapping with TierStream fetch).
                     wide_read_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
                         d_lanes_.ptr, d_x_.ptr, L.attn_read, kD, T);
                     do_norm(d_x_.ptr, d_x_.ptr, L.attn_norm, nullptr, kD, T, 1e-5f);
@@ -3973,9 +4002,14 @@ class FlashFastCudaRunner {
                     linear_proj(L.moe->shared_w2, d_sh_h_.ptr, d_sh_out_.ptr, T);
                     prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsh0).count();
 
-                    // hit-first MoE: run VRAM-resident hits before hold()/wait for Host/File misses,
-                    // then reduce in fixed top-k order (100% bit-exact).
-                    run_ts_hits_then_misses(ts_slot, g, T);
+                    if (T == 1U) {
+                        ts_bank_->wait_layer(ts_slot, stream_);
+                        launch_routed_ts_t1(g);
+                    } else {
+                        // hit-first MoE: run VRAM-resident hits before hold()/wait for Host/File misses,
+                        // then reduce in fixed top-k order (100% bit-exact).
+                        run_ts_hits_then_misses(ts_slot, g, T);
+                    }
 
                     const auto tp1 = std::chrono::steady_clock::now();
                     do_norm(d_mixed_.ptr, d_up_norm_.ptr, L.moe->routed_norm, nullptr, kLatent, T, 1e-5f);
@@ -4065,23 +4099,11 @@ class FlashFastCudaRunner {
                                 dense_iu4_);
         if (head_inherited && head_iu4_)
             std::cerr << "[flash-cuda] head_fmt=auto inherited iu4 from dense_fmt=iu4 (pass --head-fmt bf16 to keep BF16 head)\n";
-        auto parse_bool_env = [](const char *name, bool def_val) -> bool {
-            const char *v = strix::envcfg::lookup_unrecorded(name);
-            bool res = def_val;
-            if (v && *v) {
-                std::string s(v);
-                for (char &c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
-                if (s == "0" || s == "off" || s == "false" || s == "no") res = false;
-                else if (s == "1" || s == "on" || s == "true" || s == "yes") res = true;
-                else throw std::invalid_argument(std::string("invalid boolean value for ") + name + ": " + v);
-            }
-            strix::envcfg::record(name, v, res ? "1" : "0");
-            return res;
-        };
 #ifdef STRIX_ROW_TIERSTREAM
-        ts_1pass_enabled_ = parse_bool_env("STRIX_F422_TS_1PASS", true);
+        ts_1pass_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_1PASS", true);
+        ts_t1_overlap_enabled_ = strix::envcfg::strict_flag("STRIX_F422_TS_T1_OVERLAP", true);
 #endif
-        cuda_graphs_enabled_ = parse_bool_env("STRIX_F422_CUDA_GRAPHS", false);
+        cuda_graphs_enabled_ = strix::envcfg::strict_flag("STRIX_F422_CUDA_GRAPHS", false);
         emb_tensor_ = &w_.require("tok_embeddings.weight", {kVocab, kD}, "BF16");
         if (emb_tensor_->payload.source) {
             const auto ms = emb_tensor_->payload.source->map(emb_tensor_->payload.range, emb_map_);
