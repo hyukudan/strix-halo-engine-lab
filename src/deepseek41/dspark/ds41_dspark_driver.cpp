@@ -1,6 +1,7 @@
 #include "strix/model_input.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 #include "strix/spec/hybrid_proposer.hpp"
+#include "strix/spec/selector/drafting.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/spec/verify/prefix_acceptance.hpp"
 #include "strix/spec/window_rate.hpp"
@@ -94,15 +95,45 @@ spec::ExpertWindow expert_window(std::string_view mode) {
     return {384U, 6U, 3.0 * 5120 * 2304 * 40 * (3.02 / 8.0) / 2.0, gbps * 1e9};
 }
 
+std::size_t WindowController::context_bin(std::uint64_t positions) {
+    static_assert(WindowController::context_bins == spec::context_bins);
+    return spec::context_bin(positions);
+}
+
 double WindowController::verify_cost(std::uint32_t rows) const {
-    const double fitted = fitted_verify_cost(rows);
+    return verify_cost(rows, context_);
+}
+
+double WindowController::verify_cost(std::uint32_t rows, std::uint64_t context) const {
+    const double fitted = fitted_verify_cost(rows, context);
     if (rows <= 1U || !expert_.bytes_per_second) return fitted;
-    return std::max(fitted, fitted_verify_cost(1U) + expert_.seconds(1U, rows, 0.0));
+    return std::max(fitted, fitted_verify_cost(1U, context) + expert_.seconds(1U, rows, 0.0));
+}
+
+std::uint32_t WindowController::verify_samples(std::uint32_t rows, std::uint64_t context) const {
+    if (rows > max_rows) return 0U;
+    const auto bin = context_bin(context);
+    return bin == 0U ? costs_.samples[rows] : context_bins_[bin - 1U].samples[rows];
 }
 
 double WindowController::fitted_verify_cost(std::uint32_t rows) const {
+    return fitted_verify_cost(rows, context_);
+}
+
+double WindowController::fitted_verify_cost(std::uint32_t rows, std::uint64_t context) const {
+    const auto bin = context_bin(context);
+    const std::array<float, max_rows + 1U>* src = &costs_.verify;
+    if (bin != 0U) {
+        const auto& bv = context_bins_[bin - 1U].verify;
+        for (std::uint32_t r = 1; r <= max_rows; ++r) {
+            if (bv[r] > 0.0F) {
+                src = &bv;
+                break;
+            }
+        }
+    }
     std::array<double, max_rows + 1U> v{};
-    for (std::uint32_t r = 0; r <= max_rows; ++r) v[r] = static_cast<double>(costs_.verify[r]);
+    for (std::uint32_t r = 0; r <= max_rows; ++r) v[r] = static_cast<double>((*src)[r]);
     const auto x = static_cast<double>(rows);
     if (rows >= 1U && rows <= max_rows && v[rows] > 0.0) return v[rows];
     std::uint32_t lo = 0, hi = 0;
@@ -131,7 +162,9 @@ double WindowController::probability(std::uint32_t depth, float confidence) cons
 
 std::uint32_t WindowController::hybrid_depth(const Draft& draft, std::uint32_t limit) const {
     limit = std::min(limit, block_size);
-    if (!(costs_.draft > 0) || !(costs_.verify[1] > 0)) return limit;
+    const auto bin = context_bin(context_);
+    const bool has_r1 = (bin != 0U && context_bins_[bin - 1U].verify[1] > 0.0F) || costs_.verify[1] > 0.0F;
+    if (!(costs_.draft > 0) || !has_r1) return limit;
     std::array<double, block_size> survival{};
     double best = 1. / verify_cost(1);
     std::uint32_t depth = 0;
@@ -175,11 +208,12 @@ double WindowController::window_rate(std::uint32_t drafts, const std::array<doub
     return expected.tokens / (costs_.draft + verify_cost(drafts + 1U) + costs_.extra);
 }
 
-void WindowController::observe_verify(unsigned rows, double seconds, bool captured) {
+void WindowController::observe_verify(unsigned rows, double seconds, bool captured, std::uint64_t context) {
     if (captured) return;
     if (!rows || rows > max_rows || !(seconds > 0)) return;
-    auto& value = costs_.verify[rows];
-    auto& samples = costs_.samples[rows];
+    const auto bin = context_bin(context == ~std::uint64_t{0} ? context_ : context);
+    auto& value = bin == 0U ? costs_.verify[rows] : context_bins_[bin - 1U].verify[rows];
+    auto& samples = bin == 0U ? costs_.samples[rows] : context_bins_[bin - 1U].samples[rows];
     value = static_cast<float>(samples ? .8 * value + .2 * seconds : seconds);
     ++samples;
 }
@@ -243,7 +277,7 @@ std::uint32_t WindowController::choose(const Draft& d, unsigned limit) {
     if (explore_) {
         std::uint32_t k = 1;
         for (std::uint32_t c = 2; c <= limit; ++c)
-            if (costs_.samples[c + 1U] < costs_.samples[k + 1U]) k = c;
+            if (verify_samples(c + 1U, context_) < verify_samples(k + 1U, context_)) k = c;
         return k;
     }
     std::array<double, block_size + 1U> cost{};
