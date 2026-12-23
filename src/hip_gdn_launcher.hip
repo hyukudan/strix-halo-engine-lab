@@ -8340,7 +8340,7 @@ void hip_gdn_decode_step_slots(const HipGdnDimsStep& v, const HipGdnSlotGroups& 
     if (v.conv_out || v.conv_tape || v.checkpoints)
         throw std::invalid_argument("hip_gdn_decode_step_slots: staged convolution and checkpoint views require one lane");
     if (groups.count == 0U || groups.count > kHipGdnSlotGroups)
-        throw std::invalid_argument("hip_gdn_decode_step_slots: 1..16 groups");
+        throw std::invalid_argument("hip_gdn_decode_step_slots: 1..64 groups");
     std::uint32_t next = 0;
     for (std::uint32_t g = 0; g < groups.count; ++g) {
         const HipGdnSlotGroup& x = groups.group[g];

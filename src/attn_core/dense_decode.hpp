@@ -663,7 +663,7 @@ struct SlotKeys {
     __device__ __forceinline__ unsigned last(unsigned t) const { return pos[t]; }
     __device__ __forceinline__ unsigned slot(unsigned t, unsigned k) const { return base[t] + k; }
 };
-// Host: the keys of a map whose groups address the slot cache by group index (needs 16 << shift to fit 32 bits).
+// Host: the keys of a map whose groups address the slot cache by group index (needs groups << shift to fit 32 bits).
 inline SlotKeys slot_keys(const session::RowSlotMap& m, unsigned shift) {
     SlotKeys k{};
     for (unsigned r = 0; r < m.rows; ++r) {
