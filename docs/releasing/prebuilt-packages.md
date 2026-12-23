@@ -11,9 +11,10 @@ For how to install or build today's packages, see [docs/install.md](../install.m
 | **Linux CUDA** | `sm_120a` (`120`, NVIDIA RTX Blackwell) | `.deb`, `.rpm`, `.tar.gz` | `strix-core` + `strix-tools` + `strix-docs` + `strix-cuda` | Unqualified (compile-only today) |
 | **Windows CUDA** | `sm_120a` (`120`, NVIDIA RTX Blackwell) | Single `.zip` (optional NSIS / WiX) | Unified `strix-cuda-<ver>-windows-x86_64.zip` merging Qwen + DS41 CUDA servers, `strix.exe`, `strix-serve.exe`, static `cudart`, and MSVC runtime DLLs | Qualified on Windows 11 + RTX PRO 6000 |
 
-**Goal for Windows CUDA:** replace the two separate ZIPs currently produced by `packaging/windows/package.cmd`
-(`strix-cuda-qwen-*.zip` via `-DSTRIX_CUDA_QWEN_ONLY=ON` and `strix-cuda-ds41-*.zip` via `-DSTRIX_CUDA_DS41_ONLY=ON`)
-with one download-and-run archive so users do not have to choose a flavor before downloading.
+**Goal for Windows CUDA:** ship one download-and-run archive (`strix-cuda-<ver>-windows-x86_64.zip`)
+combining the Qwen (`-DSTRIX_CUDA_QWEN_ONLY=ON`) and DeepSeek (`-DSTRIX_CUDA_DS41_ONLY=ON`) CUDA servers
+so users do not have to choose a flavor before downloading, while keeping `qwen` and `ds41` standalone
+builds and side-by-side installs supported.
 
 ## Exact current state on `main`
 
@@ -34,17 +35,23 @@ Verified against [.github/workflows/packages.yml](../../.github/workflows/packag
   aggregate `SHA256SUMS` and `release-notes.md`, then creates a **draft** GitHub release for manual review.
 - **Linux `cuda` (not in CI):** `packaging/package.sh ... cuda-qwen --cuda-archs 120` configures and builds locally,
   but there is no `linux-cuda` job in `.github/workflows/packages.yml` and no Linux RTX qualification yet.
-- **Windows `cuda` (not in CI, split builds):** built manually via `packaging/windows/package.cmd` in two separate
-  modes (`qwen` and `ds41`). Static `cudart` and MSVC runtime DLLs are already bundled, and single-GPU startup no
-  longer requires `devices.toml`, but the two modes are not yet unified into one archive.
+- **Windows `cuda` (not in CI, unified bundle + side-by-side install ready):** built manually via
+  `packaging/windows/package.cmd` in standalone (`qwen`, `ds41`) or unified (`all` / `cuda-all`, combining both
+  ZIPs via `packaging/windows/merge-bundle.ps1` into `strix-cuda-<ver>-windows-x86_64.zip` + `.sha256`) modes.
+  `packaging/windows/install.ps1` installs either the unified archive or both standalone `qwen` and `ds41` ZIPs
+  side-by-side into one `-Prefix` (SHA-256 check on unowned colliding files, merging `share/strix/support/`
+  manifests, preserving HTTP-capable `server.json`, and keeping `install-manifest.json` uninstall safety).
+  Static `cudart` and MSVC runtime DLLs are bundled, and single-GPU startup no longer requires `devices.toml`.
 - **Containers:** zero `Dockerfile`s exist in the repository today; no GHCR images are published.
 
 ## Checklist before tagging a public download-and-run release
 
-- [ ] **Unify Windows CUDA bundle:** combine `cuda-qwen` and `cuda-ds41` targets into a single CPack archive
-  (`strix-cuda-<ver>-windows-x86_64.zip`) carrying `strix.exe`, `strix-serve.exe`, all qualified CUDA backends,
-  static `cudart`, and MSVC runtime DLLs. Remove the obsolete `devices.toml` requirement from `install.ps1` /
-  `docs/install.md` for single-GPU setups.
+- [x] **Unify Windows CUDA bundle & side-by-side install:** `packaging/windows/package.cmd BUILD_DIR all`
+  (via `packaging/windows/merge-bundle.ps1`) produces one unified `strix-cuda-<ver>-windows-x86_64.zip`
+  combining `qwen` and `ds41` CUDA servers, `strix.exe`, static `cudart`, and MSVC runtime DLLs;
+  `packaging/windows/install.ps1` also merges standalone `qwen` and `ds41` installs cleanly into one prefix
+  with uninstall manifest safety. (Follow-up: update `docs/install.md` to drop the obsolete single-GPU
+  `devices.toml` note.)
 - [ ] **Add Windows & Linux CUDA CI jobs:** wire automated `windows-cuda` (`sm_120a`) and `linux-cuda` (`sm_120a`)
   build + artifact upload jobs into `.github/workflows/packages.yml` (hosted or self-hosted runners with CUDA 13.0).
 - [ ] **Clean VM / container smoke tests:**
