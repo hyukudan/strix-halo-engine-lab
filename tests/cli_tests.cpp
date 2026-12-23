@@ -219,8 +219,8 @@ void inspection(const fs::path& data, const Probes& probes, const ExecutableExis
     const auto& ceiling = planned.find("device_budgets")->as_array().front();
     require(ceiling.find("planned")->as_bool() && ceiling.find("arch")->as_string() == "gfx1151" &&
             ceiling.find("unified")->as_bool(), "profile-only CLI shape retains planning status and UMA facts");
-    refuses([&] { (void)parse({"update"}); }, "update ghost command removed");
-    refuses([&] { (void)parse({"rollback"}); }, "rollback ghost command removed");
+    refuses([&] { (void)parse({"update"}); }, "unknown command");
+    refuses([&] { (void)parse({"rollback"}); }, "unknown command");
     require(invoke({"--help"}).find("update") == std::string::npos, "help omits update");
     require(invoke({"--help"}).find("rollback") == std::string::npos, "help omits rollback");
     require(parse({"run", "fixture-qwen", "--print-config"}).print_effective_config, "--print-config alias");

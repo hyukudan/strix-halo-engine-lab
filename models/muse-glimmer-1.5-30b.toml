@@ -50,3 +50,15 @@ forward_rows = 16
 default_rows = 16
 window_rows = 16
 physical_rows = 16
+
+[presets]
+default = "fast"
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+levers = "turbo"

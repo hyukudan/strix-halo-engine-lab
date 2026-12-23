@@ -21,7 +21,7 @@
 // two additions; extending the audit's other exact scopes is separate work.
 // CMakeLists.txt after the tier planner, prefix ring, screened head and reference-test folds: shared
 // tier and prefix libraries, DS41 targets and the isolated reference build switch only.
-// cmake/families/builtin.cmake adds one inspection-only family. No MiniMax row changed.
+// cmake/families/builtin.cmake adds inspection-only families/models (nemochonk_nano_95b, muse_glimmer_15_30b). No MiniMax row changed.
 // src/moe_core/grouped_integer_decode.hpp takes its E2M1 byte decode from
 // include/strix/moe/b17_decode.cuh. The moved body is unchanged.
 // src/moe_core/hip_b17_short.inc is included only by the DS41 HIP format unit.
@@ -34,7 +34,7 @@
 {"cmake/StrixModelFamilies.cmake", 0xdec7ef5398476e98ULL},
 {"cmake/StrixServeSources.cmake", 0x1afb9ddbea48cf13ULL},
 {"cmake/StrixSession.cmake", 0x706db0404e4eea08ULL},
-{"cmake/families/builtin.cmake", 0xad17f257eeb78950ULL},
+{"cmake/families/builtin.cmake", 0xdc26211c481f04b5ULL},
 {"include/strix/bp_codec.hpp", 0x879520c3a673e0acULL},
 {"include/strix/core/parse_number.hpp", 0xb07e5386eb9b92c8ULL},
 {"include/strix/dist/block_partials.hpp", 0xceb7fc6a92d69f39ULL},
