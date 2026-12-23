@@ -237,24 +237,53 @@ PositionInputs default_positions(const EncoderConfig& c, const EncoderWeights& w
     PositionInputs p;
     if (c.has_learned()) {
         if (!w.pos_embed || w.pos_embed.rows != std::size_t{c.pos_grid} * c.pos_grid || w.pos_embed.cols != c.width) bad("pos_embed");
+        if (!w.pos_embed.data) throw std::logic_error("vision: tensor has no host payload");
         if (!g.grid_h || !g.grid_w) bad("patch grid size");
         const unsigned G = c.pos_grid, W = c.width;
-        p.addend.resize(std::size_t{g.rows} * W);
-        const auto coord = [G](unsigned i, unsigned n) { return n > 1U ? static_cast<float>(i) * static_cast<float>(G - 1U) / static_cast<float>(n - 1U) : 0.0F; };
-        for (unsigned r = 0; r < g.rows; ++r) {
+        for (unsigned r = 0; r < g.rows; ++r)
             if (g.y[r] >= g.grid_h || g.x[r] >= g.grid_w) bad("patch coordinate outside the grid");
-            const float fy = coord(g.y[r], g.grid_h), fx = coord(g.x[r], g.grid_w);
-            const unsigned y0 = static_cast<unsigned>(fy), x0 = static_cast<unsigned>(fx);
-            const unsigned y1 = std::min(y0 + 1U, G - 1U), x1 = std::min(x0 + 1U, G - 1U);
-            const float dy = fy - static_cast<float>(y0), dx = fx - static_cast<float>(x0);
-            const float wt[4] = {(1.0F - dy) * (1.0F - dx), (1.0F - dy) * dx, dy * (1.0F - dx), dy * dx};
-            const std::size_t idx[4] = {std::size_t{y0} * G + x0, std::size_t{y0} * G + x1, std::size_t{y1} * G + x0, std::size_t{y1} * G + x1};
-            for (unsigned k = 0; k < W; ++k) {
-                float acc = 0.0F;
-                for (unsigned j = 0; j < 4U; ++j) acc += w.pos_embed.at(idx[j] * W + k) * wt[j];
-                p.addend[std::size_t{r} * W + k] = acc;
-            }
+        p.addend.resize(std::size_t{g.rows} * W);
+        std::vector<float> pos_f32;
+        const float* pos_data = nullptr;
+        if (w.pos_embed.type == Tensor::Type::f32) {
+            pos_data = static_cast<const float*>(w.pos_embed.data);
+        } else if (std::size_t{g.rows} * 4U > w.pos_embed.rows) {
+            pos_f32.resize(w.pos_embed.size());
+            for (std::size_t i = 0; i < pos_f32.size(); ++i) pos_f32[i] = w.pos_embed.at(i);
+            pos_data = pos_f32.data();
         }
+        const auto coord = [G](unsigned i, unsigned n) { return n > 1U ? static_cast<float>(i) * static_cast<float>(G - 1U) / static_cast<float>(n - 1U) : 0.0F; };
+        parallel_for(g.rows, std::size_t{W} * 4U, [&](std::size_t r0, std::size_t r1) {
+            for (std::size_t r = r0; r < r1; ++r) {
+                const float fy = coord(g.y[r], g.grid_h), fx = coord(g.x[r], g.grid_w);
+                const unsigned y0 = static_cast<unsigned>(fy), x0 = static_cast<unsigned>(fx);
+                const unsigned y1 = std::min(y0 + 1U, G - 1U), x1 = std::min(x0 + 1U, G - 1U);
+                const float dy = fy - static_cast<float>(y0), dx = fx - static_cast<float>(x0);
+                const float wt[4] = {(1.0F - dy) * (1.0F - dx), (1.0F - dy) * dx, dy * (1.0F - dx), dy * dx};
+                const std::size_t idx[4] = {std::size_t{y0} * G + x0, std::size_t{y0} * G + x1, std::size_t{y1} * G + x0, std::size_t{y1} * G + x1};
+                float* const dst = p.addend.data() + r * W;
+                if (pos_data) {
+                    const float* const p0 = pos_data + idx[0] * W;
+                    const float* const p1 = pos_data + idx[1] * W;
+                    const float* const p2 = pos_data + idx[2] * W;
+                    const float* const p3 = pos_data + idx[3] * W;
+                    for (unsigned k = 0; k < W; ++k) {
+                        float acc = 0.0F;
+                        acc += p0[k] * wt[0];
+                        acc += p1[k] * wt[1];
+                        acc += p2[k] * wt[2];
+                        acc += p3[k] * wt[3];
+                        dst[k] = acc;
+                    }
+                } else {
+                    for (unsigned k = 0; k < W; ++k) {
+                        float acc = 0.0F;
+                        for (unsigned j = 0; j < 4U; ++j) acc += w.pos_embed.at(idx[j] * W + k) * wt[j];
+                        dst[k] = acc;
+                    }
+                }
+            }
+        });
     }
     if (c.has_rope()) {
         const unsigned half = c.head_dim() / 2U, nf = half / 2U;

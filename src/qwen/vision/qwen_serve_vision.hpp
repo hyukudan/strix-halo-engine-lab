@@ -50,9 +50,10 @@ using ServeVisionBackend = std::function<std::unique_ptr<vision::EncoderBackend>
 
 // encode(text) -> ids with special tokens parsed (the server's tokenizer). Throws on any refusal (the server then
 // does not start).
-// prepare_device: a device tower pays the first image's first-use costs at start (vision::prepare_backend: projector
-// panels, the workspace of the largest admitted image and, STRIX_VISION_WARMUP default 1, one grey image through
-// the whole encode path, outside the embed cache). The rows of a request are the same either way.
+// prepare_device: a device tower pays first-use costs at start (vision::prepare_backend: projector panels, tower
+// workspace up to vision::kPrepareEncoderRows — larger admitted images still grow the workspace on demand — and,
+// with STRIX_VISION_WARMUP default 1, one grey image through the encode path, outside the embed cache). The rows
+// of a request are the same either way.
 [[nodiscard]] inline std::unique_ptr<ServeVisionStack> make_serve_vision_stack_for(
     const std::filesystem::path& file, const std::function<std::vector<std::uint32_t>(const std::string&)>& encode,
     std::uint32_t lm_hidden, const LanguageBinding& lm, const std::function<void(const VisionConfig&)>& require_tower,

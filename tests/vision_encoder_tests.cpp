@@ -1385,6 +1385,71 @@ void test_panel_cache_and_drive() {
     CHECK(out.taps.size() == 1U);
 }
 
+void test_parallel_positions_and_trig() {
+    // Parallel cos/sin above the 16384-element work threshold must be bitwise identical to the serial loop.
+    constexpr std::size_t kAngles = 40000;
+    std::vector<float> angles(kAngles), cs(kAngles), sn(kAngles), cs_ref(kAngles), sn_ref(kAngles);
+    for (std::size_t i = 0; i < kAngles; ++i) angles[i] = static_cast<float>(i) * 0.00137F - 17.25F;
+    layout::compute_rope_trig(angles.data(), kAngles, cs.data(), sn.data());
+    for (std::size_t i = 0; i < kAngles; ++i) {
+        cs_ref[i] = static_cast<float>(std::cos(static_cast<double>(angles[i])));
+        sn_ref[i] = static_cast<float>(std::sin(static_cast<double>(angles[i])));
+    }
+    CHECK(std::memcmp(cs.data(), cs_ref.data(), kAngles * sizeof(float)) == 0);
+    CHECK(std::memcmp(sn.data(), sn_ref.data(), kAngles * sizeof(float)) == 0);
+
+    // Parallel default_positions (both F32 and BF16 tables) above the parallel threshold must be bitwise identical.
+    EncoderConfig cfg = base_config();
+    cfg.width = 32;
+    cfg.heads = 2;
+    cfg.pos_grid = 8;
+    cfg.pos = EncoderConfig::Pos::rope2d_plus_learned;
+    const unsigned gh = 64, gw = 64, rows = gh * gw, G = cfg.pos_grid, W = cfg.width;
+    PatchGrid grid;
+    grid.grid_h = gh;
+    grid.grid_w = gw;
+    grid.rows = rows;
+    grid.patch_dim = cfg.patch_dim();
+    grid.y.resize(rows);
+    grid.x.resize(rows);
+    for (unsigned r = 0; r < rows; ++r) {
+        grid.y[r] = static_cast<std::uint16_t>(r / gw);
+        grid.x[r] = static_cast<std::uint16_t>(r % gw);
+    }
+    std::vector<float> table_f32(std::size_t{G} * G * W);
+    std::vector<std::uint16_t> table_bf16(table_f32.size());
+    for (std::size_t i = 0; i < table_f32.size(); ++i) {
+        table_f32[i] = static_cast<float>(static_cast<int>(i % 97U) - 48) * 0.0625F;
+        table_bf16[i] = to_bf16(table_f32[i]);
+    }
+    const auto check_table = [&](Tensor pos_embed) {
+        EncoderWeights w;
+        w.pos_embed = pos_embed;
+        const PositionInputs got = default_positions(cfg, w, grid);
+        std::vector<float> want(std::size_t{rows} * W);
+        const auto coord = [G](unsigned i, unsigned n) {
+            return n > 1U ? static_cast<float>(i) * static_cast<float>(G - 1U) / static_cast<float>(n - 1U) : 0.0F;
+        };
+        for (unsigned r = 0; r < rows; ++r) {
+            const float fy = coord(grid.y[r], gh), fx = coord(grid.x[r], gw);
+            const unsigned y0 = static_cast<unsigned>(fy), x0 = static_cast<unsigned>(fx);
+            const unsigned y1 = std::min(y0 + 1U, G - 1U), x1 = std::min(x0 + 1U, G - 1U);
+            const float dy = fy - static_cast<float>(y0), dx = fx - static_cast<float>(x0);
+            const float wt[4] = {(1.0F - dy) * (1.0F - dx), (1.0F - dy) * dx, dy * (1.0F - dx), dy * dx};
+            const std::size_t idx[4] = {std::size_t{y0} * G + x0, std::size_t{y0} * G + x1, std::size_t{y1} * G + x0, std::size_t{y1} * G + x1};
+            for (unsigned k = 0; k < W; ++k) {
+                float acc = 0.0F;
+                for (unsigned j = 0; j < 4U; ++j) acc += pos_embed.at(idx[j] * W + k) * wt[j];
+                want[std::size_t{r} * W + k] = acc;
+            }
+        }
+        CHECK(got.addend.size() == want.size());
+        CHECK(std::memcmp(got.addend.data(), want.data(), want.size() * sizeof(float)) == 0);
+    };
+    check_table(Tensor{table_f32.data(), Tensor::Type::f32, std::size_t{G} * G, W});
+    check_table(Tensor{table_bf16.data(), Tensor::Type::bf16, std::size_t{G} * G, W});
+}
+
 int main(int argc, char** argv) {
 #ifdef _MSC_VER
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -1434,6 +1499,7 @@ int main(int argc, char** argv) {
         test_merge_project_overflow();
         test_resident_owner();
         test_prepare_backend();
+        test_parallel_positions_and_trig();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL exception: %s\n", e.what());
         return 1;
