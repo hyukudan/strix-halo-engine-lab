@@ -4,6 +4,7 @@
 // tensor (C order). Host only.
 // dtypes: bf16 f16 f32 f64 i8 u8 i16 i32 i64 bool(u8). Each entry carries its sha256.
 #include "core/sha256.hpp"
+#include "strix/serve/json.hpp"
 
 #include <bit>
 #include <cmath>
@@ -52,171 +53,55 @@ struct Json {
     }
 };
 
+namespace detail {
+inline Json from_serve_json(const serve::Json& src) {
+    Json out;
+    switch (src.kind()) {
+        case serve::Json::Kind::null:
+            out.v = nullptr;
+            break;
+        case serve::Json::Kind::boolean:
+            out.v = src.as_bool();
+            break;
+        case serve::Json::Kind::number:
+            out.v = src.as_double();
+            break;
+        case serve::Json::Kind::string:
+            out.v = src.as_string();
+            break;
+        case serve::Json::Kind::array: {
+            auto a = std::make_shared<JsonArray>();
+            a->reserve(src.as_array().size());
+            for (const auto& item : src.as_array()) a->push_back(from_serve_json(item));
+            out.v = std::move(a);
+            break;
+        }
+        case serve::Json::Kind::object: {
+            auto o = std::make_shared<JsonObject>();
+            o->reserve(src.as_object().size());
+            for (const auto& [k, val] : src.as_object()) o->emplace_back(k, from_serve_json(val));
+            out.v = std::move(o);
+            break;
+        }
+    }
+    return out;
+}
+}  // namespace detail
+
 class JsonParser {
 public:
     explicit JsonParser(std::string_view s) : s_(s) {}
-    Json parse() {
-        Json j = value();
-        ws();
-        if (p_ != s_.size()) fail("trailing data");
-        return j;
+    Json parse() const {
+        static constexpr serve::JsonAssetPolicy kPolicy{127U, "fixture json: invalid structure"};
+        try {
+            return detail::from_serve_json(serve::parse_json_asset(s_, kPolicy));
+        } catch (const serve::JsonError& e) {
+            throw std::runtime_error(std::string("fixture json: ") + e.what());
+        }
     }
 
 private:
-    // Nesting bound as the shared serve::parse_json_unique: deep input is an error, not a stack overflow.
-    static constexpr int kMaxDepth = 128;
     std::string_view s_;
-    std::size_t p_ = 0;
-    int depth_ = 0;
-    [[noreturn]] void fail(const char* what) const {
-        throw std::runtime_error(std::string("fixture json: ") + what + " at " + std::to_string(p_));
-    }
-    void ws() {
-        while (p_ < s_.size() && (s_[p_] == ' ' || s_[p_] == '\n' || s_[p_] == '\r' || s_[p_] == '\t')) ++p_;
-    }
-    char peek() {
-        ws();
-        if (p_ >= s_.size()) fail("unexpected end");
-        return s_[p_];
-    }
-    void expect(char c) {
-        if (peek() != c) fail("unexpected character");
-        ++p_;
-    }
-    bool lit(std::string_view w) {
-        if (s_.substr(p_, w.size()) == w) {
-            p_ += w.size();
-            return true;
-        }
-        return false;
-    }
-    static void utf8(std::string& o, std::uint32_t cp) {
-        if (cp < 0x80) {
-            o += static_cast<char>(cp);
-        } else if (cp < 0x800) {
-            o += static_cast<char>(0xC0 | (cp >> 6));
-            o += static_cast<char>(0x80 | (cp & 0x3F));
-        } else if (cp < 0x10000) {
-            o += static_cast<char>(0xE0 | (cp >> 12));
-            o += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-            o += static_cast<char>(0x80 | (cp & 0x3F));
-        } else {
-            o += static_cast<char>(0xF0 | (cp >> 18));
-            o += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-            o += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-            o += static_cast<char>(0x80 | (cp & 0x3F));
-        }
-    }
-    std::uint32_t hex4() {
-        if (p_ + 4 > s_.size()) fail("bad escape");
-        std::uint32_t v = 0;
-        for (int i = 0; i < 4; ++i) {
-            char c = s_[p_++];
-            v <<= 4;
-            if (c >= '0' && c <= '9') v |= static_cast<std::uint32_t>(c - '0');
-            else if (c >= 'a' && c <= 'f') v |= static_cast<std::uint32_t>(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') v |= static_cast<std::uint32_t>(c - 'A' + 10);
-            else fail("bad hex");
-        }
-        return v;
-    }
-    std::string string() {
-        expect('"');
-        std::string o;
-        while (true) {
-            if (p_ >= s_.size()) fail("unterminated string");
-            char c = s_[p_++];
-            if (c == '"') break;
-            if (c != '\\') {
-                o += c;
-                continue;
-            }
-            if (p_ >= s_.size()) fail("bad escape");
-            char e = s_[p_++];
-            switch (e) {
-                case '"': o += '"'; break;
-                case '\\': o += '\\'; break;
-                case '/': o += '/'; break;
-                case 'b': o += '\b'; break;
-                case 'f': o += '\f'; break;
-                case 'n': o += '\n'; break;
-                case 'r': o += '\r'; break;
-                case 't': o += '\t'; break;
-                case 'u': {
-                    std::uint32_t cp = hex4();
-                    if (cp >= 0xD800 && cp < 0xDC00 && lit("\\u")) {
-                        std::uint32_t lo = hex4();
-                        if (lo < 0xDC00 || lo > 0xDFFF) fail("bad surrogate pair");
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                    }
-                    utf8(o, cp);
-                    break;
-                }
-                default: fail("bad escape");
-            }
-        }
-        return o;
-    }
-    Json value() {
-        char c = peek();
-        Json j;
-        if ((c == '{' || c == '[') && ++depth_ > kMaxDepth) fail("nesting too deep");
-        if (c == '{') {
-            ++p_;
-            auto o = std::make_shared<JsonObject>();
-            if (peek() != '}') {
-                while (true) {
-                    std::string k = string();
-                    expect(':');
-                    o->emplace_back(std::move(k), value());
-                    if (peek() == ',') {
-                        ++p_;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            expect('}');
-            --depth_;
-            j.v = o;
-        } else if (c == '[') {
-            ++p_;
-            auto a = std::make_shared<JsonArray>();
-            if (peek() != ']') {
-                while (true) {
-                    a->push_back(value());
-                    if (peek() == ',') {
-                        ++p_;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            expect(']');
-            --depth_;
-            j.v = a;
-        } else if (c == '"') {
-            j.v = string();
-        } else if (lit("true")) {
-            j.v = true;
-        } else if (lit("false")) {
-            j.v = false;
-        } else if (lit("null")) {
-            j.v = nullptr;
-        } else if (lit("NaN")) {
-            j.v = std::nan("");
-        } else if (lit("Infinity")) {
-            j.v = HUGE_VAL;
-        } else if (lit("-Infinity")) {
-            j.v = -HUGE_VAL;
-        } else {
-            std::size_t b = p_;
-            while (p_ < s_.size() && std::strchr("+-0123456789.eE", s_[p_]) != nullptr) ++p_;
-            if (b == p_) fail("bad value");
-            j.v = std::stod(std::string(s_.substr(b, p_ - b)));
-        }
-        return j;
-    }
 };
 
 using strix::core::sha256_hex;

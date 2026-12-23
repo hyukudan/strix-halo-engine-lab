@@ -157,6 +157,41 @@ void directory_contract(const std::string& fixture, const mg::ModelGraph& graph)
     };
     write_index(inventory());
     CHECK(gm::print_model_graph(root.string()) == mg::dump(graph));
+    // Verify auxiliary mtp.safetensors header scanning via shared weight::load_safetensors.
+    {
+        std::vector<std::string> trunk;
+        std::string mtp_hdr = "{";
+        std::uint64_t offset = 0;
+        bool comma = false;
+        for (const auto& name : inventory()) {
+            if (name.starts_with("model.language_model.layers.45.")) {
+                if (comma) mtp_hdr += ',';
+                comma = true;
+                mtp_hdr += '"' + name + ".trellis\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[" +
+                           std::to_string(offset) + ',' + std::to_string(offset + 4) + "]}";
+                offset += 4;
+            } else {
+                trunk.push_back(name);
+            }
+        }
+        mtp_hdr += '}';
+        write_index(trunk);
+        const auto write_mtp = [&](std::uint64_t hdr_len, const std::string& body, std::size_t payload_bytes) {
+            std::ofstream file(root / "mtp.safetensors", std::ios::binary);
+            unsigned char len_bytes[8] = {};
+            for (int i = 0; i < 8; ++i) len_bytes[i] = static_cast<unsigned char>((hdr_len >> (8 * i)) & 0xFFU);
+            file.write(reinterpret_cast<const char*>(len_bytes), 8);
+            file.write(body.data(), static_cast<std::streamsize>(body.size()));
+            std::string zeros(payload_bytes, '\0');
+            if (!zeros.empty()) file.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        };
+        write_mtp(mtp_hdr.size(), mtp_hdr, static_cast<std::size_t>(offset));
+        CHECK(gm::print_model_graph(root.string()) == mg::dump(graph));
+        // Truncated payload must be rejected by shared safetensors header validation.
+        write_mtp(mtp_hdr.size(), mtp_hdr, 0);
+        rejects([&] { (void)gm::print_model_graph(root.string()); });
+        std::filesystem::remove(root / "mtp.safetensors");
+    }
     auto names = inventory(); names.pop_back(); write_index(names);
     rejects([&] { (void)gm::print_model_graph(root.string()); });
     write_index(inventory());
