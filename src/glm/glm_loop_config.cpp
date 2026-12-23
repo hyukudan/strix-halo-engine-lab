@@ -223,7 +223,7 @@ GlmLoopConfig parse_glm_loop_config(std::string_view json_text) {
     t.index_n_heads = require_u32(tc, "index_n_heads", "text_config");
     t.index_head_dim = require_u32(tc, "index_head_dim", "text_config");
     t.index_topk = require_u32(tc, "index_topk", "text_config");
-    t.indexer_rope_interleave = optional_bool(tc, "indexer_rope_interleave", "text_config", false);
+    t.indexer_rope_interleave = optional_bool(tc, "indexer_rope_interleave", "text_config", true);
     t.index_share_for_mtp_iteration = optional_bool(tc, "index_share_for_mtp_iteration", "text_config", false);
     t.indexer_types = require_string_array(tc, "indexer_types", "text_config");
 
@@ -242,7 +242,7 @@ GlmLoopConfig parse_glm_loop_config(std::string_view json_text) {
     t.scoring_func = optional_string(tc, "scoring_func", "text_config");
     t.topk_method = optional_string(tc, "topk_method", "text_config");
 
-    t.rope_interleave = optional_bool(tc, "rope_interleave", "text_config", false);
+    t.rope_interleave = optional_bool(tc, "rope_interleave", "text_config", true);
     const Json& rp = require_field(tc, "rope_parameters", "text_config");
     if (!rp.is_object()) {
         throw std::runtime_error("text_config.rope_parameters: expected object");
@@ -251,13 +251,17 @@ GlmLoopConfig parse_glm_loop_config(std::string_view json_text) {
     t.rope.rope_theta = require_double(rp, "rope_theta", "text_config.rope_parameters");
     t.rope.partial_rotary_factor =
         optional_double(rp, "partial_rotary_factor", "text_config.rope_parameters", 1.0);
-    if (rp.find("mrope_section")) {
+    if (const Json* m = rp.find("mrope_section"); m && !m->is_null()) {
         t.rope.mrope_section = require_u32_array(rp, "mrope_section", "text_config.rope_parameters");
     }
 
-    // vision_config (optional in case a text-only fixture omits it, validated if present)
-    if (const Json* vc = root.find("vision_config")) {
+    // vision_config (optional in case a text-only fixture omits or nulls it, validated if present)
+    if (const Json* vc = root.find("vision_config"); vc && !vc->is_null()) {
+        if (!vc->is_object()) {
+            throw std::runtime_error("vision_config: expected object or null");
+        }
         auto& v = cfg.vision;
+        v.present = true;
         v.model_type = require_string(*vc, "model_type", "vision_config");
         v.hidden_act = optional_string(*vc, "hidden_act", "vision_config", "silu");
         v.attention_bias = optional_bool(*vc, "attention_bias", "vision_config", false);
@@ -277,10 +281,10 @@ GlmLoopConfig parse_glm_loop_config(std::string_view json_text) {
         v.initializer_range = optional_double(*vc, "initializer_range", "vision_config", 0.0);
     }
 
-    // quantization_config (optional)
-    if (const Json* qc = root.find("quantization_config")) {
+    // quantization_config (optional; null is treated as absent)
+    if (const Json* qc = root.find("quantization_config"); qc && !qc->is_null()) {
         if (!qc->is_object()) {
-            throw std::runtime_error("quantization_config: expected object");
+            throw std::runtime_error("quantization_config: expected object or null");
         }
         auto& q = cfg.quantization;
         q.present = true;
@@ -288,14 +292,12 @@ GlmLoopConfig parse_glm_loop_config(std::string_view json_text) {
         q.fmt = optional_string(*qc, "fmt", "quantization_config");
         q.scale_fmt = optional_string(*qc, "scale_fmt", "quantization_config");
         q.activation_scheme = optional_string(*qc, "activation_scheme", "quantization_config");
-        if (qc->find("weight_block_size")) {
+        if (const Json* wb = qc->find("weight_block_size"); wb && !wb->is_null()) {
             q.weight_block_size = require_u32_array(*qc, "weight_block_size", "quantization_config");
         }
-        if (const Json* skip = qc->find("modules_to_not_convert")) {
-            if (!skip->is_array()) {
-                throw std::runtime_error("quantization_config.modules_to_not_convert: expected array");
-            }
-            q.modules_to_not_convert_count = static_cast<std::uint32_t>(skip->as_array().size());
+        if (const Json* skip = qc->find("modules_to_not_convert"); skip && !skip->is_null()) {
+            q.modules_to_not_convert =
+                require_string_array(*qc, "modules_to_not_convert", "quantization_config");
         }
     }
 
@@ -324,6 +326,13 @@ std::vector<std::string> validate_glm_loop_config(const GlmLoopConfig& cfg) {
     if (t.intermediate_size == 0) err("text_config.intermediate_size must be > 0");
     if (t.rms_norm_eps <= 0.0) err("text_config.rms_norm_eps must be > 0");
 
+    // Currently only single-layer MTP (layer id == num_hidden_layers) is supported;
+    // extend this bound and mtp_layer_id() if multi-token MTP checkpoints appear.
+    if (t.num_nextn_predict_layers > 1) {
+        err("text_config.num_nextn_predict_layers must be <= 1, got " +
+            std::to_string(t.num_nextn_predict_layers));
+    }
+
     // Loop topology checks
     const std::uint64_t seg_sum =
         std::uint64_t{t.loop_prelude_layers} + t.loop_layers + t.loop_coda_layers;
@@ -335,8 +344,14 @@ std::vector<std::string> validate_glm_loop_config(const GlmLoopConfig& cfg) {
         err("loop_cycles must be >= 1");
     } else if (t.loop_layers == 0 && t.loop_cycles > 1) {
         err("loop_layers must be > 0 when loop_cycles > 1");
+    } else if (t.loop_cycles > 1 && t.loop_swa_window == 0) {
+        err("loop_swa_window must be > 0 when loop_cycles > 1");
     }
-    if (!t.loop_plan().valid()) {
+    if (t.effective_layers() > std::numeric_limits<std::uint32_t>::max()) {
+        err("effective_layers overflows uint32");
+    }
+    if (seg_sum == t.num_hidden_layers &&
+        !t.loop_plan(strix::core::LoopKv::per_pass).valid()) {
         err("derived strix::core::LoopPlan is invalid");
     }
 
@@ -366,6 +381,14 @@ std::vector<std::string> validate_glm_loop_config(const GlmLoopConfig& cfg) {
         if (!t.indexer_types.empty() && t.indexer_types[0] != "full") {
             err("indexer_types[0] must be 'full'");
         }
+        const std::uint64_t ls = t.loop_start();
+        const std::uint64_t le = std::uint64_t{t.loop_prelude_layers} + t.loop_layers;
+        if (ls < t.indexer_types.size() && t.indexer_types[ls] != "full") {
+            err("indexer_types[loop_start] (" + std::to_string(ls) + ") must be 'full'");
+        }
+        if (le < t.indexer_types.size() && t.indexer_types[le] != "full") {
+            err("indexer_types[loop_end] (" + std::to_string(le) + ") must be 'full'");
+        }
     }
 
     if (t.mlp_layer_types.size() != t.num_hidden_layers) {
@@ -392,7 +415,7 @@ std::vector<std::string> validate_glm_loop_config(const GlmLoopConfig& cfg) {
     if (t.num_attention_heads == 0) err("num_attention_heads must be > 0");
     if (t.num_key_value_heads == 0) err("num_key_value_heads must be > 0");
     if (t.q_lora_rank == 0 || t.kv_lora_rank == 0) err("q_lora_rank and kv_lora_rank must be > 0");
-    if (t.qk_nope_head_dim + t.qk_rope_head_dim != t.qk_head_dim) {
+    if (std::uint64_t{t.qk_nope_head_dim} + t.qk_rope_head_dim != t.qk_head_dim) {
         err("qk_nope_head_dim + qk_rope_head_dim must equal qk_head_dim");
     }
     if (t.qk_rope_head_dim % 2 != 0) err("qk_rope_head_dim must be even");
@@ -408,11 +431,19 @@ std::vector<std::string> validate_glm_loop_config(const GlmLoopConfig& cfg) {
     if (t.num_experts_per_tok == 0 || t.num_experts_per_tok > t.n_routed_experts) {
         err("num_experts_per_tok must be in [1, n_routed_experts]");
     }
+    if (t.n_group > 0 && t.topk_group > t.n_group) {
+        err("topk_group must be <= n_group");
+    }
     if (t.moe_intermediate_size == 0) err("moe_intermediate_size must be > 0");
+    if (t.scoring_func.empty()) err("text_config.scoring_func must be non-empty");
+    if (t.topk_method.empty()) err("text_config.topk_method must be non-empty");
 
     // RoPE / MRoPE checks
     if (!(t.rope.rope_theta > 0.0)) {
         err("text_config.rope_parameters.rope_theta must be > 0");
+    }
+    if (!(t.rope.partial_rotary_factor > 0.0 && t.rope.partial_rotary_factor <= 1.0)) {
+        err("text_config.rope_parameters.partial_rotary_factor must be in (0, 1]");
     }
     if (t.rope.mrope_section.empty()) {
         err("text_config.rope_parameters.mrope_section must be non-empty");
@@ -425,7 +456,7 @@ std::vector<std::string> validate_glm_loop_config(const GlmLoopConfig& cfg) {
     }
 
     // Vision config checks (when present)
-    if (!cfg.vision.model_type.empty()) {
+    if (cfg.vision.present) {
         const auto& v = cfg.vision;
         if (v.model_type != "glm_loop_vision") {
             err("vision_config.model_type must be 'glm_loop_vision', got '" + v.model_type + "'");
@@ -440,6 +471,20 @@ std::vector<std::string> validate_glm_loop_config(const GlmLoopConfig& cfg) {
         }
         if (v.out_hidden_size != t.hidden_size) {
             err("vision_config.out_hidden_size must equal text_config.hidden_size");
+        }
+    }
+
+    // MXFP8 quantization config checks (when present)
+    if (cfg.quantization.present && cfg.quantization.quant_method == "mxfp8") {
+        const auto& q = cfg.quantization;
+        if (q.fmt != "e4m3") {
+            err("quantization_config.fmt must be 'e4m3' for mxfp8, got '" + q.fmt + "'");
+        }
+        if (q.scale_fmt != "ue8m0") {
+            err("quantization_config.scale_fmt must be 'ue8m0' for mxfp8, got '" + q.scale_fmt + "'");
+        }
+        if (q.weight_block_size.size() != 2 || q.weight_block_size[0] != 1 || q.weight_block_size[1] != 32) {
+            err("quantization_config.weight_block_size must be [1, 32] for mxfp8");
         }
     }
 
