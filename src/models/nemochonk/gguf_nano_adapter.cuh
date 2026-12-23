@@ -13066,23 +13066,24 @@ struct NanoRunner {
                         pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
                 }
             } else if (multislot && T >= 2 && T <= 8 && total_slots <= 128U) {
-                strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 1, 0, stream>>>(
+                const unsigned dedup_grid_y = (total_slots < 16U) ? total_slots : 16U;
+                strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 128, 0, stream>>>(
                     pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
                 if (up_exps.dtype == GgmlType::MXFP4_SOA) {
-                    strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<4, 8><<<dim3((INTER + 3) / 4, total_slots), 128, 0, stream>>>(
+                    strix::hip::core::nano_slot::moe_mxfp4_soa_up_compact_dedup128_kernel<4, 8><<<dim3((INTER + 3) / 4, dedup_grid_y), 128, 0, stream>>>(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                 } else {
-                    strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<4, 8><<<dim3((INTER + 3) / 4, total_slots), 128, 0, stream>>>(
+                    strix::hip::core::nano_slot::moe_b17_up_compact_dedup128_kernel<4, 8><<<dim3((INTER + 3) / 4, dedup_grid_y), 128, 0, stream>>>(
                         up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                 }
                 if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                    strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<4, 8><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
+                    strix::hip::core::nano_slot::moe_mxfp4_soa_down_compact_dedup128_kernel<4, 8><<<dim3((cfg.latent + 3) / 4, dedup_grid_y), 128, 0, stream>>>(
                         dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                 } else {
-                    strix::hip::core::nano_slot::moe_b17_down_compact_dedup128_kernel<4, 8><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
+                    strix::hip::core::nano_slot::moe_b17_down_compact_dedup128_kernel<4, 8><<<dim3((cfg.latent + 3) / 4, dedup_grid_y), 128, 0, stream>>>(
                         dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
                 }
