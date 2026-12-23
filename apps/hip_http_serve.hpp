@@ -769,7 +769,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     const auto& regimes = verify.regimes;
     HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
                                 [table](std::uint64_t id) { return table->find(id); }, lane_spec, regimes,
-                                [images](std::uint64_t id) { return images->find(id); });
+                                [images](std::uint64_t id) { return images->find(id); }, verify.plain_shared);
     backend.keep_configured_step(tier != profile::Name::fast && tier != profile::Name::turbo);
     // One decode loop: a lone live greedy lane runs the single-request command's cycle (mtp_native_cycle) on its
     // slot. STRIX_SERVE_NATIVE_CYCLE=0 or the baseline mode keeps the cohort pass for it.

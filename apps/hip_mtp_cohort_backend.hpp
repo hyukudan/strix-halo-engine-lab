@@ -83,6 +83,7 @@ public:
 
     struct VerifyPolicy {
         bool wide_verify = false;
+        bool plain_shared = false;
         bool incumbent_trial = false;
         bool speculation_floor = false;  // serve::CohortConfig::speculation_floor (qwen::profile::served_speculation_floor)
         std::uint32_t fixed_depth_rows = 0U;  // serve::CohortConfig::fixed_depth_rows (qwen::profile::served_fixed_depth_rows)
@@ -95,7 +96,8 @@ public:
         const auto tier = options.product_profile.profile;
         const char* setting = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES");
         VerifyPolicy out;
-        out.wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
+        out.wide_verify = !options.baseline && strix::envcfg::strict_flag("STRIX_SERVE_WIDE_VERIFY", false);
+        out.plain_shared = !options.baseline && strix::envcfg::strict_flag("STRIX_SERVE_COHORT_PLAIN_SHARED", false);
         out.speculation_floor = ::strix::qwen::profile::served_speculation_floor(
             qwen4 && model_data::qwen4_35b_a3b::drafter::policy::served_speculation_floor, options.baseline, tier);
         out.fixed_depth_rows = ::strix::qwen::profile::served_fixed_depth_rows(
@@ -163,9 +165,12 @@ public:
     using ImageOf = std::function<std::shared_ptr<HipImagePrompt>(std::uint64_t request_id)>;
     static constexpr std::uint32_t kImageTrait = 0x494d4731U;
     HipMtpCohortBackend(MtpBatchRunner& runner, std::uint32_t max_positions, bool wide_verify, ConstraintOf constraint_of = {},
-                        bool full_draft_round = false, serve::CohortRegimes regimes = {}, ImageOf image_of = {})
+                        bool full_draft_round = false, serve::CohortRegimes regimes = {}, ImageOf image_of = {},
+                        std::optional<bool> plain_shared = std::nullopt)
         : constraint_of_(std::move(constraint_of)), image_of_(std::move(image_of)), runner_(runner), lanes_(static_cast<std::uint32_t>(runner.slots())), max_positions_(max_positions),
-          wide_verify_(wide_verify), full_draft_round_(full_draft_round), regimes_(regimes), state_(lanes_) {
+          wide_verify_(wide_verify),
+          plain_shared_(plain_shared ? *plain_shared : strix::envcfg::strict_flag("STRIX_SERVE_COHORT_PLAIN_SHARED", false)),
+          full_draft_round_(full_draft_round), regimes_(regimes), state_(lanes_) {
         if (lanes_ == 0U || max_positions_ < kOwnerRows) throw std::invalid_argument("cohort backend: slots and context");
         runner_.use_external_scheduler();
         if (strix::envcfg::flag("STRIX_HIP_PACKED_SLOTS", false))
@@ -617,7 +622,6 @@ private:
         const auto regime = budget_tail ? serve::CohortRegime::batched : pass_regime_;
         const bool tiled_wide = regime != serve::CohortRegime::incumbent;
         const bool wide = tiled_wide || (wide_verify_ && groups_.size() >= kWideMinLanes);
-        static const bool plain_shared = strix::envcfg::flag("STRIX_SERVE_COHORT_PLAIN_SHARED", false);
         regime_lanes_.clear();
         regime_ = serve::CohortRegime::incumbent;
         try {
@@ -673,7 +677,7 @@ private:
                     // a sampled or constrained lone pending row verifies alone.
                     if (g.rows == 1U) {
                         if (strix::cohort_policy_row_verifies_alone(g.rows, st.sampler || st.selection)) continue;
-                        if (plain_shared) {
+                        if (plain_shared_) {
                             if (!strix::cohort_plain_lane_shares_pass(groups_.size(), fits_pending(g.lane), false)) continue;
                         } else if (regime == serve::CohortRegime::wide || groups_.size() == 1U) continue;
                     }
@@ -681,7 +685,7 @@ private:
                         return fits_prefix(g.lane, rows, g.rows);
                     });
                 } else if (!packed && st.candidates.empty()) {
-                    if ((!wide && !plain_shared) ||
+                    if ((!wide && !plain_shared_) ||
                         !strix::cohort_plain_lane_shares_pass(groups_.size(), fits_pending(g.lane),
                                                               image_bound || st.sampler || st.selection)) continue;
                     owner = 2U;
@@ -1148,6 +1152,7 @@ private:
     std::uint32_t lanes_;
     std::uint32_t max_positions_;
     bool wide_verify_;
+    bool plain_shared_;
     bool full_draft_round_;
     bool class_priced_ = false;  // keep_configured_step(false): FAST / TURBO priced budget (draft_rows_by_live)
     bool native_cycle_ = false;  // set_native_cycle (serve_http_cohort: STRIX_SERVE_NATIVE_CYCLE, default on)

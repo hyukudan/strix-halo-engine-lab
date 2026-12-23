@@ -84,7 +84,7 @@ inline MtpDecodeBatchServe make_cohort_tiled_run(const Options& options, const M
                 throw std::invalid_argument("shared cohort context or token budget exceeds uint32");
             const bool drafts = !strix::envcfg::flag("STRIX_QWEN_FLASH_SPEC_OFF", false);
             HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), verify.wide_verify,
-                                        {}, false, verify.regimes);
+                                        {}, false, verify.regimes, {}, verify.plain_shared);
             const auto tier = options.product_profile.profile;
             backend.keep_configured_step(tier != profile::Name::fast && tier != profile::Name::turbo);
             auto config = backend.cohort_config(drafts, false);

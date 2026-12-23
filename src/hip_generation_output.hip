@@ -281,7 +281,7 @@ struct HipGreedyOutput::Impl {
             throw;
         }
     }
-    std::uint32_t complete() {
+    HipGreedyRowsReply complete_checked(bool require_finite) {
         require(!broken && pending, "GPU greedy owner has no completable pending request");
         const auto epoch = last_epoch;
         const auto position = pending_position;
@@ -300,10 +300,11 @@ struct HipGreedyOutput::Impl {
             guard->require_original();
             pending = false;
             require(greedy_reply::current(*host_reply, epoch, position, execution_identity), "stale GPU greedy result");
-            require(host_reply->status == 0 && host_reply->token < vocabulary,
-                    "GPU greedy logits must all be finite and selection valid");
+            if (require_finite)
+                require(host_reply->status == 0 && host_reply->token < vocabulary,
+                        "GPU greedy logits must all be finite and selection valid");
             ++counters.completed;
-            return host_reply->token;
+            return {host_reply->token, host_reply->status};
         } catch (...) {
             broken = true; ++counters.failures;
             // D1 may already have committed this token. Its abort() alone is NOT
@@ -312,6 +313,8 @@ struct HipGreedyOutput::Impl {
             throw;
         }
     }
+    std::uint32_t complete() { return complete_checked(true).token; }
+    HipGreedyRowsReply complete_reply() { return complete_checked(false); }
 };
 std::uint64_t HipGreedyOutput::required_scratch_bytes(std::uint32_t vocabulary) {
     return mtp_payload::selector(vocabulary);
@@ -330,6 +333,12 @@ void HipGreedyOutput::submit(const ExecutionBufferAddress& input,
     impl_->submit(input, vocab, position, epoch);
 }
 std::uint32_t HipGreedyOutput::complete() { return impl_->complete(); }
+HipGreedyRowsReply HipGreedyOutput::select_reply(const ExecutionBufferAddress& input,
+    std::uint32_t vocab, std::uint64_t position, std::uint64_t epoch) {
+    impl_->submit(input, vocab, position, epoch);
+    return impl_->complete_reply();
+}
+HipGreedyRowsReply HipGreedyOutput::complete_reply() { return impl_->complete_reply(); }
 HipGreedyOutputStats HipGreedyOutput::stats() const noexcept { return impl_->counters; }
 bool HipGreedyOutput::failed() const noexcept { return impl_->broken; }
 std::uint64_t HipGreedyOutput::scratch_bytes() const noexcept { return required_scratch_bytes(impl_->vocabulary); }
