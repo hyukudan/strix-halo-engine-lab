@@ -26,6 +26,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <limits>
 #include <type_traits>
 #include <cstdint>
 #include <memory>
@@ -59,9 +60,9 @@ using plan::Launch;
 using plan::PlaneView;
 using plan::State;
 
-// The incumbent post-transform: the same function row_transforms::Bf16Softcap applies.
+// The incumbent post-transform: softcap(bf16(y)) when cap > 0, identity (raw FP32 logit) when cap == 0.
 __device__ __forceinline__ float head_transform(float y, float cap) {
-    return ::strix::core::row_transforms::bf16_softcap(y, cap);
+    return cap > 0.0F ? ::strix::core::row_transforms::bf16_softcap(y, cap) : y;
 }
 
 namespace detail {
@@ -316,6 +317,157 @@ __global__ void __launch_bounds__(plan::kPackedPass2Threads) packed_pass2_kernel
         PackedWarpSum{}, PackedSoftcap{head.softcap});
 }
 
+// BF16 -> FP32 activation row widener (template so several TUs may include this header without duplicate symbols).
+template <class Src = std::uint16_t>
+__global__ void __launch_bounds__(256) widen_bf16_rows_kernel(const Src* src, unsigned rows,
+                                                              unsigned width, unsigned src_stride,
+                                                              float* dst, unsigned dst_stride) {
+    const std::size_t idx = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    const std::size_t total = std::size_t{rows} * width;
+    if (idx >= total) return;
+    const std::size_t r = idx / width;
+    const std::size_t c = idx % width;
+    dst[r * dst_stride + c] = __uint_as_float(static_cast<unsigned>(src[r * src_stride + c]) << 16U);
+}
+
+// Q8_0 pass-2 kernel (mapped candidate rows, or all rows when count > capacity).
+// When width is a multiple of 256, uses the exact prefetch8 Q8_0 FMA order (lm_head_q8_fma_body.inc) so candidate
+// logits and greedy picks are bit-identical to the incumbent Q8_0 LM head. Otherwise uses block-ordered Q8_0 FMA.
+template <bool Pdl>
+__global__ void __launch_bounds__(256) q8_pass2_kernel(HeadSpec head, const float* x, float* y,
+                                                       const std::uint32_t* ids, const State* state,
+                                                       unsigned capacity, Strides strides) {
+    enter_stage<Pdl>();
+    const std::size_t lane_row = blockIdx.y;
+    const unsigned count = state[lane_row].count;
+    const bool all = count > capacity;
+    const unsigned n = all ? head.rows : count;
+    if (blockIdx.x * 8U >= n) return;
+    const unsigned warp = threadIdx.x / 32U;
+    const unsigned lane = threadIdx.x & 31U;
+    const float* xrow = x + lane_row * strides.x;
+    float* yrow = y + lane_row * strides.y;
+    const std::uint32_t* idrow = ids + lane_row * strides.ids;
+    const unsigned width = head.width;
+    const std::size_t row_bytes = head.q8_row_bytes;
+    const std::uint8_t* wbase = head.q8_data;
+    const bool prefetch8 = (width % 256U) == 0U;
+    for (unsigned idx = blockIdx.x * 8U + warp; idx < n; idx += gridDim.x * 8U) {
+        const unsigned row = all ? idx : idrow[idx];
+        const std::uint8_t* blocks = wbase + std::size_t{row} * row_bytes;
+        float dot = 0.0F;
+        if (prefetch8) {
+            float partial[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+            for (unsigned chunk = 0U; chunk < width; chunk += 256U) {
+                const unsigned feature = chunk + 8U * lane;
+                const std::uint8_t* blk = blocks + std::size_t{feature / 32U} * 34U;
+                const auto* h = reinterpret_cast<const std::uint16_t*>(blk);
+                const float scale = __half2float(__ushort_as_half(h[0]));
+                const unsigned o = 1U + (feature % 32U) / 2U;
+                const std::uint16_t pairs[4] = {h[o], h[o + 1U], h[o + 2U], h[o + 3U]};
+                const float4 x0 = *reinterpret_cast<const float4*>(xrow + feature);
+                const float4 x1 = *reinterpret_cast<const float4*>(xrow + feature + 4U);
+                const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+                for (unsigned l = 0U; l < 8U; ++l) {
+                    const signed char code = static_cast<signed char>((pairs[l / 2U] >> (8U * (l % 2U))) & 255U);
+                    partial[l] = __fmaf_rn(xv[l], __fmul_rn(scale, static_cast<float>(code)), partial[l]);
+                }
+            }
+#pragma unroll
+            for (unsigned d = 16U; d > 0U; d /= 2U)
+#pragma unroll
+                for (unsigned l = 0U; l < 8U; ++l) {
+                    const float partner = __shfl_down_sync(0xffffffffU, partial[l], d);
+                    if (lane < d) partial[l] = __fadd_rn(partial[l], partner);
+                }
+            if (lane == 0U) {
+                partial[0] = __fadd_rn(partial[0], partial[4]);
+                partial[1] = __fadd_rn(partial[1], partial[5]);
+                partial[2] = __fadd_rn(partial[2], partial[6]);
+                partial[3] = __fadd_rn(partial[3], partial[7]);
+                partial[0] = __fadd_rn(partial[0], partial[2]);
+                partial[1] = __fadd_rn(partial[1], partial[3]);
+                dot = __fadd_rn(partial[0], partial[1]);
+            }
+        } else {
+            const unsigned nblocks = width / 32U;
+            float acc = 0.0F;
+            for (unsigned b = lane; b < nblocks; b += 32U) {
+                const std::uint8_t* blk = blocks + std::size_t{b} * 34U;
+                const auto* h = reinterpret_cast<const std::uint16_t*>(blk);
+                const float scale = __half2float(__ushort_as_half(h[0]));
+                for (unsigned j = 0U; j < 16U; ++j) {
+                    const std::uint16_t pair = h[1U + j];
+                    const signed char c0 = static_cast<signed char>(pair & 255U);
+                    const signed char c1 = static_cast<signed char>(pair >> 8U);
+                    acc = __fmaf_rn(xrow[b * 32U + 2U * j], __fmul_rn(scale, static_cast<float>(c0)), acc);
+                    acc = __fmaf_rn(xrow[b * 32U + 2U * j + 1U], __fmul_rn(scale, static_cast<float>(c1)), acc);
+                }
+            }
+            dot = ::strix::cuda_core::warp_sum_xor(acc);
+        }
+        if (lane == 0U) yrow[idx] = head_transform(dot, head.softcap);
+    }
+}
+
+// Draft pick over rescored candidates: emits (token, softmax_prob_over_candidates) to out[lane * out_stride + {0,1}]
+// and token to next_token[lane]. When launched with runner_up = true, both top-1 and top-2 (plus all rows with
+// upper >= L_(2)) are guaranteed in the candidate set, so the argmax token is exact and the top-k softmax estimate
+// reflects close competitors for min_probability early stopping.
+template <bool Pdl>
+__global__ void __launch_bounds__(256) pick_draft_kernel(const float* y, const std::uint32_t* ids,
+                                                         const State* state, unsigned rows, unsigned capacity,
+                                                         Strides strides, const std::uint32_t* token_ids,
+                                                         std::uint32_t* out, unsigned out_stride,
+                                                         std::uint32_t* next_token) {
+    enter_stage<Pdl>();
+    const unsigned lane_row = blockIdx.x;
+    const unsigned count = state[lane_row].count;
+    y += std::size_t{lane_row} * strides.y;
+    ids += std::size_t{lane_row} * strides.ids;
+    const bool all = count > capacity;
+    const unsigned n = all ? rows : count;
+    ha::Pick p;
+    for (unsigned i = threadIdx.x; i < n; i += 256U) {
+        const float v = y[i];
+        const std::uint32_t id = all ? i : ids[i];
+        if (!isfinite(v)) ++p.nonfinite;
+        else if (ha::better(v, id, p.value, p.index)) { p.value = v; p.index = id; }
+    }
+    p = ::strix::cuda::core::head_argmax::detail::block_merge(p);
+    __shared__ float best_val;
+    __shared__ unsigned best_idx;
+    __shared__ unsigned best_nf;
+    __shared__ float partial[8];
+    if (threadIdx.x == 0U) {
+        best_val = p.value;
+        best_idx = p.index;
+        best_nf = p.nonfinite;
+    }
+    __syncthreads();
+    const float m = best_val;
+    const unsigned arg = best_idx;
+    const unsigned nf = best_nf;
+    float s = 0.0F;
+    if (arg < rows && nf == 0U) {
+        for (unsigned i = threadIdx.x; i < n; i += 256U) s = __fadd_rn(s, __expf(__fsub_rn(y[i], m)));
+    }
+    s = ::strix::cuda_core::warp_sum_xor(s);
+    if ((threadIdx.x & 31U) == 0U) partial[threadIdx.x / 32U] = s;
+    __syncthreads();
+    if (threadIdx.x == 0U) {
+        float total = 0.0F;
+        for (unsigned w = 0U; w < 8U; ++w) total = __fadd_rn(total, partial[w]);
+        const unsigned token = arg < rows ? (token_ids ? token_ids[arg] : arg) : 0U;
+        const float prob = (arg < rows && nf == 0U && total > 0.0F && isfinite(total)) ? __fdiv_rn(1.0F, total) : 0.0F;
+        std::uint32_t* dst = out + std::size_t{lane_row} * out_stride;
+        dst[0] = token;
+        dst[1] = __float_as_uint(prob);
+        if (next_token) next_token[lane_row] = token;
+    }
+}
+
 // y already holds G(y) (stored by the mapped pass 2 like the incumbent's softcap store): fold with the shared rule
 // (P = ha::Pick, or ha::Pick2 for the runner-up trait). blockIdx.x = lane; emit(lane, P).
 template <class Emit, class P, bool Pdl>
@@ -502,6 +654,29 @@ inline cudaError_t launch_compact(const Launch& a, cudaStream_t stream) {
     return a.runner_up ? launch.template operator()<true>() : launch.template operator()<false>();
 }
 
+// Header-only BF16 -> FP32 activation widener for callers feeding BF16 hidden rows into the screened head.
+inline cudaError_t launch_widen_bf16_rows(const std::uint16_t* src, unsigned rows, unsigned width, unsigned src_stride,
+                                          float* dst, unsigned dst_stride, cudaStream_t stream) {
+    if (rows == 0U || width == 0U) return cudaSuccess;
+    if (!src || !dst || src_stride < width || dst_stride < width) return cudaErrorInvalidValue;
+    const std::size_t total = std::size_t{rows} * width;
+    const unsigned blocks = static_cast<unsigned>((total + 255U) / 256U);
+    detail::widen_bf16_rows_kernel<std::uint16_t><<<blocks, 256U, 0, stream>>>(
+        src, rows, width, src_stride, dst, dst_stride);
+    return cudaGetLastError();
+}
+
+// Header-only Q8_0 pass-2 launcher (zero link dependency on dense.cu).
+inline cudaError_t launch_pass2_q8(const Launch& a, cudaStream_t stream) {
+    if (!a.head.q8_data || a.head.width % 32U != 0U || a.head.q8_row_bytes < std::size_t{a.head.width / 32U} * 34U ||
+        a.head.q8_row_bytes % 2U != 0U)
+        return cudaErrorInvalidValue;
+    const auto p = detail::parts(a);
+    const auto geometry = plan::pass2_grid(a);
+    return detail::select_stage(detail::q8_pass2_kernel<false>, detail::q8_pass2_kernel<true>,
+        geometry.grid<dim3>(), geometry.block<dim3>(), stream, a.head, a.x, p.y, p.ids, p.state, a.capacity, p.strides);
+}
+
 inline cudaError_t launch_pass2(const Launch& a, cudaStream_t stream) {
     const auto p = detail::parts(a);
     const auto geometry = plan::pass2_grid(a);
@@ -515,11 +690,22 @@ inline cudaError_t launch_pass2(const Launch& a, cudaStream_t stream) {
         return a.head.candidates.format == int8_row ? launch.template operator()<int8_row>()
                                                     : launch.template operator()<q6p32>();
     }
+    if (a.head.q8_data != nullptr) return launch_pass2_q8(a, stream);
     const ::strix::cuda_core::MappedLaneStrides lanes{p.strides.x, p.strides.y, p.strides.ids,
                                                       sizeof(State) / sizeof(std::uint32_t)};
     return ::strix::cuda_core::dense_bf16_fp32_r1_mapped_epilogue(
         a.head.weights, a.x, p.y, p.ids, &p.state->count, a.capacity, a.head.rows, a.head.width,
         ::strix::cuda_core::Bf16Fp32Store::softcap, a.head.softcap, geometry.blocks[0], stream, geometry.blocks[1], lanes);
+}
+
+inline cudaError_t launch_pick_draft(const Launch& a, const std::uint32_t* token_ids, std::uint32_t* out,
+                                     unsigned out_stride, std::uint32_t* next_token, cudaStream_t stream) {
+    if (!out || out_stride < 2U) return cudaErrorInvalidValue;
+    const auto p = detail::parts(a);
+    const auto geometry = plan::lane_grid(a);
+    return detail::select_stage(detail::pick_draft_kernel<false>, detail::pick_draft_kernel<true>,
+        geometry.grid<dim3>(), geometry.block<dim3>(), stream, p.y, p.ids, p.state, a.head.rows, a.capacity, p.strides,
+        token_ids, out, out_stride, next_token);
 }
 
 // emit(lane, ha::Pick) runs on the device once per lane (head_argmax Emit contract, the engine's adapter); the Pick's
@@ -593,6 +779,46 @@ cudaError_t enqueue(const Launch& a, Emit emit, cudaStream_t stream, EnqueueFaul
     if (const auto e = stage(Stage::pass2, launch_pass2(a, stream)); e != cudaSuccess) return e;
     if constexpr (TopTwo) return stage(Stage::pick, launch_pick2(a, emit, stream));
     else return stage(Stage::pick, launch_pick(a, emit, stream));
+}
+
+// Header-only Q8_0 five-stage enqueue (avoids referencing BF16 dense.cu symbols in standalone Q8_0 model libraries).
+template <bool TopTwo = false, class Emit>
+cudaError_t enqueue_q8(const Launch& a, Emit emit, cudaStream_t stream, EnqueueFault* fault = nullptr) {
+    if (const auto rejected = plan::launch_fault(a);
+        rejected != plan::LaunchFault::none || !a.head.q8_data || (TopTwo && !a.runner_up)) {
+        if (fault) *fault = {Stage::plan, rejected, cudaErrorInvalidValue, cudaSuccess};
+        return cudaErrorInvalidValue;
+    }
+    const cudaError_t pending = fault ? cudaPeekAtLastError() : cudaSuccess;
+    const auto stage = [&](Stage s, cudaError_t e) {
+        if (fault && e != cudaSuccess) *fault = {s, plan::LaunchFault::none, e, pending};
+        return e;
+    };
+    if (const auto e = stage(Stage::prep, launch_prep(a, stream)); e != cudaSuccess) return e;
+    if (const auto e = stage(Stage::pass1, launch_pass1(a, stream)); e != cudaSuccess) return e;
+    if (const auto e = stage(Stage::compact, launch_compact(a, stream)); e != cudaSuccess) return e;
+    if (const auto e = stage(Stage::pass2, launch_pass2_q8(a, stream)); e != cudaSuccess) return e;
+    if constexpr (TopTwo) return stage(Stage::pick, launch_pick2(a, emit, stream));
+    else return stage(Stage::pick, launch_pick(a, emit, stream));
+}
+
+inline cudaError_t enqueue_q8_draft(const Launch& a, const std::uint32_t* token_ids, std::uint32_t* out,
+                                    unsigned out_stride, std::uint32_t* next_token, cudaStream_t stream,
+                                    EnqueueFault* fault = nullptr) {
+    if (const auto rejected = plan::launch_fault(a); rejected != plan::LaunchFault::none || !a.head.q8_data) {
+        if (fault) *fault = {Stage::plan, rejected, cudaErrorInvalidValue, cudaSuccess};
+        return cudaErrorInvalidValue;
+    }
+    const cudaError_t pending = fault ? cudaPeekAtLastError() : cudaSuccess;
+    const auto stage = [&](Stage s, cudaError_t e) {
+        if (fault && e != cudaSuccess) *fault = {s, plan::LaunchFault::none, e, pending};
+        return e;
+    };
+    if (const auto e = stage(Stage::prep, launch_prep(a, stream)); e != cudaSuccess) return e;
+    if (const auto e = stage(Stage::pass1, launch_pass1(a, stream)); e != cudaSuccess) return e;
+    if (const auto e = stage(Stage::compact, launch_compact(a, stream)); e != cudaSuccess) return e;
+    if (const auto e = stage(Stage::pass2, launch_pass2_q8(a, stream)); e != cudaSuccess) return e;
+    return stage(Stage::pick, launch_pick_draft(a, token_ids, out, out_stride, next_token, stream));
 }
 
 // Grids from the device: pass 1 / compact / pass 2 blocks as multiples of the SM count (no laboratory value compiled in).
@@ -772,6 +998,140 @@ private:
     std::size_t shared_limit_ = 48U * 1024U;
     // Pass-1 resident blocks per instantiation: [runner_up][log2 lanes per group], measured at load (0: not prepared).
     static constexpr unsigned kForms = 4U;  // 1, 2, 4, 8 lanes per group (plan::kMaxPass1Lanes)
+    static_assert(plan::kMaxPass1Lanes == 1U << (kForms - 1U), "one resident entry per pass-1 lane form");
+    static constexpr unsigned form_index(unsigned per_group) noexcept {
+        unsigned i = 0U;
+        while (i + 1U < kForms && (1U << i) < per_group) ++i;
+        return i;
+    }
+    unsigned resident_[2][kForms] = {};
+};
+
+// Resident screen of one Q8_0 LM head (self-contained, header-only: no dependency on dense.cu or tiered_head_plan.cpp).
+// Built once at load from resident Q8_0 rows; defaults to a 2-bit plane and supports softcap == 0 (identity transform).
+class ResidentQ8Screen {
+public:
+    static constexpr unsigned kCapacity = plan::kCapacity;
+
+    ResidentQ8Screen(const std::uint8_t* device_q8_data, std::size_t q8_row_bytes, unsigned rows, unsigned width,
+                     float softcap, cudaStream_t stream, unsigned bits = 2U, unsigned max_lanes = 1U) {
+        if (!plan::head_shape_supported(device_q8_data, rows, width, bits)) return;
+        if (softcap != 0.0F && !(softcap > 0.0F && std::isfinite(softcap))) return;
+        if (max_lanes == 0U || max_lanes > plan::kMaxLanes) return;
+        if (width % 32U != 0U || q8_row_bytes < std::size_t{width / 32U} * 34U || q8_row_bytes % 2U != 0U) return;
+        if (reinterpret_cast<std::uintptr_t>(device_q8_data) % 16U != 0U) return;
+        if (q8_row_bytes > std::numeric_limits<std::size_t>::max() / rows) return;
+        int device = 0;
+        check(cudaGetDevice(&device));
+        shared_limit_ = detail::shared_limit(device);
+        if (plan::pass1_lanes(width, 1U, shared_limit_) == 0U) return;
+        const std::size_t total = std::size_t{rows} * q8_row_bytes;
+        std::vector<std::uint8_t> host(total);
+        check(cudaMemcpyAsync(host.data(), device_q8_data, total, cudaMemcpyDeviceToHost, stream));
+        check(cudaStreamSynchronize(stream));
+        const auto built = plan::plan_resident_q8(host.data(), q8_row_bytes, rows, width, bits);
+        host.clear();
+        host.shrink_to_fit();
+        if (!built.usable) return;
+        const auto& plane = built.plane;
+        data_ = upload(plane.data.data(), plane.data.size());
+        residual_ = upload(plane.residual.data(), plane.residual.size() * sizeof(float));
+        amplitude_ = upload(plane.amplitude.data(), plane.amplitude.size() * sizeof(float));
+        const auto layout = plan::lanes_layout(rows, kCapacity, max_lanes);
+        scratch_ = allocate(layout.bytes);
+        bytes_ = plane.bytes() + layout.bytes;
+        max_lanes_ = max_lanes;
+        view_ = plan::make_view(built, data_.get(), residual_.get(), amplitude_.get(), rows, width, plane.layout.bits);
+        bound_ = built.bound;
+        head_ = HeadSpec{nullptr, rows, width, softcap, {}, device_q8_data, q8_row_bytes};
+        grids_ = default_grids(device);
+        for (const bool second : {false, true}) {
+            const auto prepare = [&](unsigned lanes) {
+                const auto a = launch({}, lanes, width, second);
+                check(prepare_pass1(a, resident_[second ? 1 : 0][form_index(a.pass1_lanes)]));
+            };
+            for (unsigned lanes = 1U; lanes <= max_lanes; lanes *= 2U) prepare(lanes);
+            prepare(max_lanes);
+        }
+    }
+
+    [[nodiscard]] bool usable() const noexcept { return scratch_ != nullptr; }
+    [[nodiscard]] std::size_t device_bytes() const noexcept { return bytes_; }
+    [[nodiscard]] unsigned max_lanes() const noexcept { return max_lanes_; }
+    [[nodiscard]] unsigned plane_bits() const noexcept { return view_.bits; }
+    void set_grids(const Grids& g) noexcept { grids_ = g; }
+    [[nodiscard]] const Grids& grids() const noexcept { return grids_; }
+
+    [[nodiscard]] Launch launch(const float* x, unsigned lanes = 1U, unsigned x_stride = 0U,
+                                bool runner_up = false) const noexcept {
+        const unsigned per_group = plan::pass1_lanes(head_.width, lanes, shared_limit_);
+        return {view_,
+                bound_,
+                head_,
+                x,
+                static_cast<std::uint8_t*>(scratch_.get()),
+                kCapacity,
+                lanes,
+                lanes > 1U ? x_stride : head_.width,
+                grids_,
+                per_group,
+                runner_up,
+                resident_[runner_up ? 1 : 0][form_index(per_group)]};
+    }
+
+    template <class Emit>
+    cudaError_t enqueue(const float* x, Emit emit, cudaStream_t stream, unsigned lanes = 1U, unsigned x_stride = 0U,
+                        EnqueueFault* fault = nullptr) const {
+        if (!usable()) return cudaErrorNotReady;
+        if (lanes == 0U || lanes > max_lanes_) {
+            if (fault) *fault = {Stage::plan, plan::LaunchFault::lanes, cudaErrorInvalidValue, cudaSuccess};
+            return cudaErrorInvalidValue;
+        }
+        return head_screened::enqueue_q8(launch(x, lanes, x_stride), emit, stream, fault);
+    }
+
+    cudaError_t enqueue_draft(const float* x, const std::uint32_t* token_ids, std::uint32_t* out, unsigned out_stride,
+                              std::uint32_t* next_token, cudaStream_t stream, unsigned lanes = 1U,
+                              unsigned x_stride = 0U, EnqueueFault* fault = nullptr) const {
+        if (!usable()) return cudaErrorNotReady;
+        if (lanes == 0U || lanes > max_lanes_) {
+            if (fault) *fault = {Stage::plan, plan::LaunchFault::lanes, cudaErrorInvalidValue, cudaSuccess};
+            return cudaErrorInvalidValue;
+        }
+        // runner_up = true guarantees both top-1 and top-2 (plus close competitors) enter pass-2 for the
+        // draft softmax probability estimate while keeping the argmax token exact.
+        return head_screened::enqueue_q8_draft(launch(x, lanes, x_stride, true), token_ids, out, out_stride, next_token,
+                                               stream, fault);
+    }
+
+private:
+    struct Free {
+        void operator()(void* p) const noexcept { (void)cudaFree(p); }
+    };
+    using Device = std::unique_ptr<void, Free>;
+    static void check(cudaError_t status) {
+        if (status != cudaSuccess) throw std::runtime_error(std::string("screened head: ") + cudaGetErrorString(status));
+    }
+    static Device allocate(std::size_t bytes) {
+        void* p = nullptr;
+        check(cudaMalloc(&p, bytes));
+        return Device(p);
+    }
+    static Device upload(const void* host, std::size_t bytes) {
+        auto device = allocate(bytes);
+        check(cudaMemcpy(device.get(), host, bytes, cudaMemcpyHostToDevice));
+        return device;
+    }
+
+    Device data_, residual_, amplitude_, scratch_;
+    PlaneView view_{};
+    sh::Bound bound_{};
+    HeadSpec head_{};
+    Grids grids_{};
+    std::size_t bytes_ = 0;
+    unsigned max_lanes_ = 0;
+    std::size_t shared_limit_ = 48U * 1024U;
+    static constexpr unsigned kForms = 4U;
     static_assert(plan::kMaxPass1Lanes == 1U << (kForms - 1U), "one resident entry per pass-1 lane form");
     static constexpr unsigned form_index(unsigned per_group) noexcept {
         unsigned i = 0U;
