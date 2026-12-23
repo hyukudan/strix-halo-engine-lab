@@ -1,0 +1,708 @@
+#include "strix/serve/skeleton_plan.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <limits>
+#include <numeric>
+
+namespace strix::serve {
+namespace {
+
+std::string_view trim_hws(std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+std::string_view trim_ws(std::string_view sv) {
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+bool is_prefix_of(std::string_view prefix, std::string_view target) {
+    return prefix.size() <= target.size() && target.substr(0, prefix.size()) == prefix;
+}
+
+bool parse_positive_u32(std::string_view sv, std::uint32_t& out) {
+    sv = trim_hws(sv);
+    if (sv.empty()) {
+        return false;
+    }
+    std::uint64_t val = 0;
+    for (const char ch : sv) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        val = val * 10U + static_cast<std::uint64_t>(ch - '0');
+        if (val > std::numeric_limits<std::uint32_t>::max()) {
+            return false;
+        }
+    }
+    if (val == 0) {
+        return false;
+    }
+    out = static_cast<std::uint32_t>(val);
+    return true;
+}
+
+bool has_control_chars(std::string_view sv) {
+    for (const char ch : sv) {
+        const auto uc = static_cast<unsigned char>(ch);
+        if (uc < 0x20U || uc == 0x7FU) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string normalize_newlines(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == '\n') {
+                continue;
+            }
+            if (i + 1 == raw.size()) {
+                // Hold off on a trailing bare '\r' in case '\n' arrives next chunk.
+                break;
+            }
+            out.push_back('\n');
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
+
+// Strips optional leading reasoning block ending in </think> or </thinking>.
+// Sets waiting_for_close=true if an opening <think>/<thinking> tag is seen without closing yet.
+std::string_view strip_reasoning_prefix(std::string_view text, bool& waiting_for_close) {
+    waiting_for_close = false;
+    constexpr std::string_view kCloseThink = "</think>";
+    constexpr std::string_view kCloseThinking = "</thinking>";
+    constexpr std::string_view kOpenThink = "<think>";
+    constexpr std::string_view kOpenThinking = "<thinking>";
+
+    const std::size_t pos_close_short = text.find(kCloseThink);
+    const std::size_t pos_close_long = text.find(kCloseThinking);
+
+    std::size_t best_end = std::string_view::npos;
+    if (pos_close_short != std::string_view::npos) {
+        best_end = pos_close_short + kCloseThink.size();
+    }
+    if (pos_close_long != std::string_view::npos) {
+        const std::size_t end_long = pos_close_long + kCloseThinking.size();
+        if (best_end == std::string_view::npos || end_long < best_end) {
+            best_end = end_long;
+        }
+    }
+    if (best_end != std::string_view::npos) {
+        return text.substr(best_end);
+    }
+
+    // No closing tag yet; check if an opening tag is present or being streamed.
+    std::string_view trimmed = text;
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) {
+        trimmed.remove_prefix(1);
+    }
+    if (trimmed.empty()) {
+        return trimmed;
+    }
+    if (trimmed.find(kOpenThink) == 0 || trimmed.find(kOpenThinking) == 0 ||
+        is_prefix_of(trimmed, kOpenThink) || is_prefix_of(trimmed, kOpenThinking) ||
+        is_prefix_of(trimmed, kCloseThink) || is_prefix_of(trimmed, kCloseThinking)) {
+        waiting_for_close = true;
+        return {};
+    }
+    return text;
+}
+
+std::string_view file_extension_lower(std::string_view path) {
+    const std::size_t slash = path.find_last_of("/\\");
+    const std::string_view base = (slash == std::string_view::npos) ? path : path.substr(slash + 1);
+    const std::size_t dot = base.find_last_of('.');
+    if (dot == std::string_view::npos || dot + 1 >= base.size()) {
+        return {};
+    }
+    return base.substr(dot + 1);
+}
+
+bool iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string make_comment(std::string_view file, std::string_view text) {
+    const std::string_view ext = file_extension_lower(file);
+    if (iequals(ext, "html") || iequals(ext, "htm") || iequals(ext, "xml") || iequals(ext, "svg")) {
+        return std::string("<!-- ").append(text).append(" -->");
+    }
+    if (iequals(ext, "py") || iequals(ext, "sh") || iequals(ext, "yaml") || iequals(ext, "yml") ||
+        iequals(ext, "toml") || iequals(ext, "rb") || iequals(ext, "r")) {
+        return std::string("# ").append(text);
+    }
+    if (iequals(ext, "sql") || iequals(ext, "lua")) {
+        return std::string("-- ").append(text);
+    }
+    return std::string("// ").append(text);
+}
+
+void flush_shell_text(SkeletonPlan& plan, std::string_view file, std::string& pending) {
+    if (!pending.empty()) {
+        plan.shell.push_back(ShellPiece{std::string(file), std::move(pending), std::nullopt});
+        pending.clear();
+    }
+}
+
+std::vector<std::pair<std::string_view, bool>> split_lines_with_eol(std::string_view sv) {
+    std::vector<std::pair<std::string_view, bool>> lines;
+    std::size_t start = 0;
+    while (start < sv.size()) {
+        const std::size_t nl = sv.find('\n', start);
+        if (nl == std::string_view::npos) {
+            lines.emplace_back(sv.substr(start), false);
+            break;
+        }
+        lines.emplace_back(sv.substr(start, nl - start), true);
+        start = nl + 1;
+    }
+    return lines;
+}
+
+bool valid_unit_id(std::string_view id) {
+    if (id.empty()) {
+        return false;
+    }
+    for (const char ch : id) {
+        const auto uc = static_cast<unsigned char>(ch);
+        if (uc <= 0x20U || uc == 0x7FU) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+PlanParser::Status PlanParser::set_invalid(std::string_view message) {
+    error_.assign(message.data(), message.size());
+    status_ = Status::invalid;
+    return status_;
+}
+
+PlanParser::Status PlanParser::feed(std::string_view text) {
+    if (status_ != Status::more) {
+        return status_;
+    }
+    buffer_.append(text.data(), text.size());
+    return parse_buffer();
+}
+
+PlanParser::Status PlanParser::parse_buffer() {
+    plan_ = SkeletonPlan{};
+    error_.clear();
+
+    const std::string normalized = normalize_newlines(buffer_);
+    bool waiting_for_close = false;
+    std::string_view body = strip_reasoning_prefix(normalized, waiting_for_close);
+    if (waiting_for_close) {
+        return Status::more;
+    }
+
+    // Skip leading blank lines and whitespace.
+    while (!body.empty() && std::isspace(static_cast<unsigned char>(body.front()))) {
+        body.remove_prefix(1);
+    }
+    if (body.empty()) {
+        return Status::more;
+    }
+
+    const auto lines = split_lines_with_eol(body);
+    if (lines.empty()) {
+        return Status::more;
+    }
+
+    const auto [raw_first, first_has_eol] = lines[0];
+    const std::string_view first = trim_hws(raw_first);
+
+    // Check early SEQ verdict immediately on the first word.
+    if (first == "SEQ" ||
+        (first.size() > 3 && first.substr(0, 3) == "SEQ" &&
+         (first[3] == ' ' || first[3] == '\t'))) {
+        plan_.kind = PlanClass::sequential;
+        status_ = Status::sequential;
+        return status_;
+    }
+
+    if (!first_has_eol) {
+        if (is_prefix_of(first, "SEQ") ||
+            is_prefix_of(first, "LIST") ||
+            is_prefix_of(first, "CODE")) {
+            return Status::more;
+        }
+        return set_invalid("expected SEQ, LIST, or CODE as first word");
+    }
+
+    if (first == "LIST") {
+        plan_.kind = PlanClass::sections;
+        for (std::size_t i = 1; i < lines.size(); ++i) {
+            const auto [raw_line, has_eol] = lines[i];
+            const std::string_view trimmed = trim_hws(raw_line);
+            if (!has_eol) {
+                if (trimmed == "END") {
+                    if (plan_.units.size() < 2) {
+                        return set_invalid("LIST plan requires at least 2 units");
+                    }
+                    status_ = Status::complete;
+                    return status_;
+                }
+                return Status::more;
+            }
+            if (trimmed.empty()) {
+                continue;
+            }
+            if (trimmed == "END") {
+                if (plan_.units.size() < 2) {
+                    return set_invalid("LIST plan requires at least 2 units");
+                }
+                status_ = Status::complete;
+                return status_;
+            }
+            if (trimmed.front() == '=') {
+                std::string_view dec = trim_hws(trimmed.substr(1));
+                if (!dec.empty()) {
+                    plan_.decisions.emplace_back(dec);
+                }
+                continue;
+            }
+            const std::size_t bar = raw_line.find('|');
+            if (bar == std::string_view::npos) {
+                return set_invalid("invalid LIST line: missing '|' separator");
+            }
+            std::uint32_t size = 0;
+            if (!parse_positive_u32(raw_line.substr(0, bar), size)) {
+                return set_invalid("invalid LIST line: size must be a positive integer");
+            }
+            std::string_view opening = raw_line.substr(bar + 1);
+            if (trim_hws(opening).empty()) {
+                return set_invalid("invalid LIST line: empty opening");
+            }
+            PlanUnit unit;
+            unit.id = std::to_string(plan_.units.size());
+            unit.opening.assign(opening.data(), opening.size());
+            unit.size = size;
+            plan_.units.push_back(std::move(unit));
+        }
+        return Status::more;
+    }
+
+    if (first == "CODE") {
+        plan_.kind = PlanClass::contract;
+        bool seen_file = false;
+        std::string current_file;
+        std::string pending_shell;
+
+        for (std::size_t i = 1; i < lines.size(); ++i) {
+            const auto [raw_line, has_eol] = lines[i];
+            const std::string_view trimmed = trim_hws(raw_line);
+            if (!has_eol) {
+                if (trimmed == "END") {
+                    flush_shell_text(plan_, current_file, pending_shell);
+                    if (!seen_file) {
+                        return set_invalid("CODE plan requires at least one @@FILE");
+                    }
+                    if (plan_.units.size() < 2) {
+                        return set_invalid("CODE plan requires at least 2 units");
+                    }
+                    status_ = Status::complete;
+                    return status_;
+                }
+                return Status::more;
+            }
+
+            if (trimmed == "END") {
+                flush_shell_text(plan_, current_file, pending_shell);
+                if (!seen_file) {
+                    return set_invalid("CODE plan requires at least one @@FILE");
+                }
+                if (plan_.units.size() < 2) {
+                    return set_invalid("CODE plan requires at least 2 units");
+                }
+                status_ = Status::complete;
+                return status_;
+            }
+
+            if (trimmed.starts_with("@@FILE")) {
+                if (trimmed.size() < 7 || trimmed[6] != ' ') {
+                    return set_invalid("invalid @@FILE directive");
+                }
+                const std::string_view path = trim_hws(trimmed.substr(7));
+                if (!is_safe_relative_path(path)) {
+                    return set_invalid("unsafe relative path in @@FILE");
+                }
+                flush_shell_text(plan_, current_file, pending_shell);
+                current_file.assign(path.data(), path.size());
+                seen_file = true;
+                continue;
+            }
+
+            if (!seen_file) {
+                if (trimmed.empty()) {
+                    continue;
+                }
+                if (trimmed.front() == '=') {
+                    const std::string_view dec = trim_hws(trimmed.substr(1));
+                    if (!dec.empty()) {
+                        plan_.decisions.emplace_back(dec);
+                    }
+                    continue;
+                }
+                if (trimmed.starts_with("@@UNIT")) {
+                    return set_invalid("@@UNIT appeared before @@FILE");
+                }
+                return set_invalid("unexpected line before @@FILE in CODE plan");
+            }
+
+            if (trimmed.starts_with("@@UNIT")) {
+                if (trimmed.size() < 7 || trimmed[6] != ' ') {
+                    return set_invalid("invalid @@UNIT directive");
+                }
+                const std::string_view spec = trimmed.substr(7);
+                const std::size_t bar1 = spec.find('|');
+                if (bar1 == std::string_view::npos) {
+                    return set_invalid("invalid @@UNIT: missing first '|'");
+                }
+                const std::size_t bar2 = spec.find('|', bar1 + 1);
+                if (bar2 == std::string_view::npos) {
+                    return set_invalid("invalid @@UNIT: missing second '|'");
+                }
+                const std::string_view id = trim_hws(spec.substr(0, bar1));
+                if (!valid_unit_id(id)) {
+                    return set_invalid("invalid @@UNIT: bad unit id");
+                }
+                for (const auto& existing : plan_.units) {
+                    if (existing.id == id) {
+                        return set_invalid("duplicate @@UNIT id");
+                    }
+                }
+                std::uint32_t size = 0;
+                if (!parse_positive_u32(spec.substr(bar1 + 1, bar2 - bar1 - 1), size)) {
+                    return set_invalid("invalid @@UNIT: size must be a positive integer");
+                }
+                const std::string_view duty = trim_hws(spec.substr(bar2 + 1));
+                if (duty.empty()) {
+                    return set_invalid("invalid @@UNIT: empty duty");
+                }
+                flush_shell_text(plan_, current_file, pending_shell);
+                const std::size_t unit_index = plan_.units.size();
+                PlanUnit unit;
+                unit.id.assign(id.data(), id.size());
+                unit.duty.assign(duty.data(), duty.size());
+                unit.size = size;
+                plan_.units.push_back(std::move(unit));
+                plan_.shell.push_back(ShellPiece{current_file, {}, unit_index});
+                continue;
+            }
+
+            pending_shell.append(raw_line.data(), raw_line.size());
+            pending_shell.push_back('\n');
+        }
+        return Status::more;
+    }
+
+    return set_invalid("expected SEQ, LIST, or CODE as first word");
+}
+
+std::string build_v2_planner_prompt(std::size_t max_units, bool allow_seq) {
+    const std::size_t k = std::max<std::size_t>(2, max_units);
+    std::string out;
+    out.append("---\n");
+    out.append("Do not answer yet. Plan how to split the answer. First line, one word:\n");
+    if (allow_seq) {
+        out.append("SEQ  if parts depend on each other's content, or the answer is short. Then stop.\n");
+    }
+    out.append("LIST if parts can be written without seeing each other.\n");
+    out.append("CODE if the answer is files or code whose parts share names or types.\n");
+    out.append("LIST: optional \"=decision\" lines all parts must respect, then 2 to ");
+    out.append(std::to_string(k));
+    out.append(" lines\n");
+    out.append("\"size|first line of the part exactly as it should appear\", in the user's language.\n");
+    out.append("CODE: \"@@FILE path\", then the real file text, with each large piece replaced by\n");
+    out.append("\"@@UNIT id|size|exact signatures and what it does\". Keep the frame minimal.\n");
+    out.append("size = expected length in hundreds of tokens. Finish with END.");
+    return out;
+}
+
+std::vector<std::uint32_t> split_weighted_budgets(
+    const SkeletonPlan& plan,
+    std::uint32_t total_budget,
+    std::uint32_t min_unit_tokens) {
+    const std::size_t n = plan.units.size();
+    if (n == 0) {
+        return {};
+    }
+    if (total_budget == 0) {
+        return std::vector<std::uint32_t>(n, 0);
+    }
+
+    const std::uint64_t min_total = static_cast<std::uint64_t>(n) * static_cast<std::uint64_t>(min_unit_tokens);
+    const std::uint32_t reserve = total_budget / 8U;
+    std::uint32_t pool = total_budget - reserve;
+    std::uint32_t floor_tokens = min_unit_tokens;
+
+    if (min_total <= pool) {
+        // Reserve 1/8 and satisfy floor inside pool.
+    } else if (min_total <= total_budget) {
+        // Drop reserve so every unit can satisfy the floor.
+        pool = total_budget;
+    } else {
+        // Even total_budget cannot give every unit min_unit_tokens.
+        pool = total_budget;
+        floor_tokens = 0;
+    }
+
+    std::uint64_t weight_sum = 0;
+    for (const auto& u : plan.units) {
+        weight_sum += std::max<std::uint32_t>(1U, u.size);
+    }
+
+    std::vector<std::uint32_t> budgets(n, floor_tokens);
+    const std::uint32_t extra = pool - static_cast<std::uint32_t>(static_cast<std::uint64_t>(n) * floor_tokens);
+    if (extra == 0 || weight_sum == 0) {
+        return budgets;
+    }
+
+    std::vector<std::pair<std::uint64_t, std::size_t>> remainders;
+    remainders.reserve(n);
+    std::uint64_t distributed = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint64_t w = std::max<std::uint32_t>(1U, plan.units[i].size);
+        const std::uint64_t num = static_cast<std::uint64_t>(extra) * w;
+        const std::uint64_t add = num / weight_sum;
+        const std::uint64_t rem = num % weight_sum;
+        budgets[i] += static_cast<std::uint32_t>(add);
+        distributed += add;
+        remainders.emplace_back(rem, i);
+    }
+
+    std::uint64_t leftover = static_cast<std::uint64_t>(extra) - distributed;
+    std::stable_sort(remainders.begin(), remainders.end(),
+        [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (std::size_t i = 0; i < remainders.size() && leftover > 0; ++i, --leftover) {
+        budgets[remainders[i].second] += 1U;
+    }
+
+    return budgets;
+}
+
+std::size_t merge_excess_units(
+    SkeletonPlan& plan,
+    std::uint32_t total_budget,
+    std::uint32_t min_unit_tokens) {
+    if (min_unit_tokens == 0) {
+        return 0;
+    }
+    std::size_t merged = 0;
+    while (plan.units.size() > 1 &&
+           static_cast<std::uint64_t>(plan.units.size()) * min_unit_tokens > total_budget) {
+        std::size_t best_i = 0;
+        std::uint64_t best_sum = static_cast<std::uint64_t>(plan.units[0].size) + plan.units[1].size;
+        for (std::size_t i = 1; i + 1 < plan.units.size(); ++i) {
+            const std::uint64_t sum = static_cast<std::uint64_t>(plan.units[i].size) + plan.units[i + 1].size;
+            if (sum < best_sum) {
+                best_sum = sum;
+                best_i = i;
+            }
+        }
+
+        PlanUnit& dst = plan.units[best_i];
+        const PlanUnit& src = plan.units[best_i + 1];
+        const std::uint64_t new_size = static_cast<std::uint64_t>(dst.size) + src.size;
+        dst.size = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(new_size, std::numeric_limits<std::uint32_t>::max()));
+        if (!src.duty.empty()) {
+            if (!dst.duty.empty()) {
+                dst.duty.append("; ");
+            }
+            dst.duty.append(src.duty);
+        }
+
+        for (auto& piece : plan.shell) {
+            if (!piece.unit.has_value()) {
+                continue;
+            }
+            if (*piece.unit == best_i + 1) {
+                piece.unit = best_i;
+            } else if (*piece.unit > best_i + 1) {
+                *piece.unit -= 1;
+            }
+        }
+
+        plan.units.erase(plan.units.begin() + static_cast<std::ptrdiff_t>(best_i + 1));
+        ++merged;
+    }
+    return merged;
+}
+
+std::string strip_code_fence(std::string_view text) {
+    std::string normalized = normalize_newlines(text);
+    std::string_view sv = trim_ws(normalized);
+    if (!sv.starts_with("```")) {
+        return std::string(sv);
+    }
+
+    const std::size_t first_nl = sv.find('\n');
+    if (first_nl == std::string_view::npos) {
+        return {};
+    }
+    sv.remove_prefix(first_nl + 1);
+
+    // Strip trailing closing fence line if present.
+    std::string_view tail = sv;
+    while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.back()))) {
+        tail.remove_suffix(1);
+    }
+    if (tail.ends_with("```")) {
+        const std::size_t fence_pos = tail.size() - 3;
+        if (fence_pos == 0) {
+            return {};
+        }
+        if (tail[fence_pos - 1] == '\n') {
+            sv = tail.substr(0, fence_pos - 1);
+        } else {
+            // Check if the fence line only had horizontal whitespace before ```.
+            const std::size_t line_start = tail.rfind('\n', fence_pos - 1);
+            const std::string_view before = (line_start == std::string_view::npos)
+                ? tail.substr(0, fence_pos)
+                : tail.substr(line_start + 1, fence_pos - (line_start + 1));
+            if (trim_hws(before).empty()) {
+                sv = (line_start == std::string_view::npos) ? std::string_view{} : tail.substr(0, line_start);
+            }
+        }
+    }
+    return std::string(sv);
+}
+
+bool validate_code_unit(std::string_view text, std::string& reason) {
+    const std::string stripped = strip_code_fence(text);
+    if (trim_ws(stripped).empty()) {
+        reason = "code unit is empty after stripping fences";
+        return false;
+    }
+    if (stripped.find("@@FILE") != std::string::npos || stripped.find("@@UNIT") != std::string::npos) {
+        reason = "code unit contains leftover @@FILE or @@UNIT marker";
+        return false;
+    }
+    reason.clear();
+    return true;
+}
+
+std::string stitch_contract_plan(
+    const SkeletonPlan& plan,
+    std::span<const std::string> unit_bodies) {
+    std::size_t distinct_files = 0;
+    std::string last_counted_file;
+    for (const auto& piece : plan.shell) {
+        if (distinct_files == 0 || piece.file != last_counted_file) {
+            ++distinct_files;
+            last_counted_file = piece.file;
+        }
+    }
+    const bool multi_file = distinct_files > 1;
+
+    std::string out;
+    std::string current_file;
+    bool started = false;
+    for (const auto& piece : plan.shell) {
+        if (multi_file && (!started || piece.file != current_file)) {
+            if (!out.empty()) {
+                if (out.back() != '\n') {
+                    out.push_back('\n');
+                }
+                out.push_back('\n');
+            }
+            out.append(make_comment(piece.file, std::string("FILE: ") + piece.file));
+            out.push_back('\n');
+            current_file = piece.file;
+        }
+        started = true;
+
+        if (!piece.unit.has_value()) {
+            out.append(piece.text);
+            continue;
+        }
+
+        const std::size_t idx = *piece.unit;
+        const std::string unit_id = (idx < plan.units.size())
+            ? plan.units[idx].id
+            : std::to_string(idx);
+        std::string body;
+        if (idx < unit_bodies.size()) {
+            body = strip_code_fence(unit_bodies[idx]);
+        }
+        if (trim_ws(body).empty()) {
+            out.append(make_comment(piece.file, "STRIX_MISSING_UNIT: " + unit_id));
+            out.push_back('\n');
+        } else {
+            out.append(body);
+            if (body.back() != '\n') {
+                out.push_back('\n');
+            }
+        }
+    }
+    return out;
+}
+
+bool is_safe_relative_path(std::string_view path) {
+    if (path.empty()) {
+        return false;
+    }
+    if (has_control_chars(path)) {
+        return false;
+    }
+    if (path.front() == '/' || path.front() == '\\') {
+        return false;
+    }
+    if (path.size() >= 2 && std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':') {
+        return false;
+    }
+    if (path.find(':') != std::string_view::npos) {
+        return false;
+    }
+
+    std::size_t start = 0;
+    while (start <= path.size()) {
+        std::size_t sep = path.find_first_of("/\\", start);
+        const std::string_view seg = (sep == std::string_view::npos)
+            ? path.substr(start)
+            : path.substr(start, sep - start);
+        if (seg.empty() || seg == "..") {
+            return false;
+        }
+        if (sep == std::string_view::npos) {
+            break;
+        }
+        start = sep + 1;
+    }
+    return true;
+}
+
+} // namespace strix::serve
