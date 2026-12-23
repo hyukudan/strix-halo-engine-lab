@@ -23,6 +23,34 @@ struct Bytes final : ApiTokenizer {
     std::size_t vocab_size() const override { return 256; }
     std::uint32_t find(std::string_view) const override { return '!'; }
 };
+// Models control-token <think> (254) and </think> (255) stripped when skip_control=true.
+struct ControlThinkTokenizer final : ApiTokenizer {
+    static constexpr std::uint32_t kOpen = 254;
+    static constexpr std::uint32_t kClose = 255;
+    Ids encode(std::string_view s, bool) const override { return {s.begin(), s.end()}; }
+    std::string decode(std::span<const std::uint32_t> ids, bool skip_control) const override {
+        std::string out;
+        for (const auto id : ids) {
+            if (id == kOpen || id == kClose) {
+                if (!skip_control) out += (id == kOpen ? "<think>" : "</think>");
+                continue;
+            }
+            out.push_back(static_cast<char>(id));
+        }
+        return out;
+    }
+    std::string token_bytes(std::uint32_t id) const override {
+        if (id == kOpen) return "<think>";
+        if (id == kClose) return "</think>";
+        return {static_cast<char>(id)};
+    }
+    std::size_t vocab_size() const override { return 256; }
+    std::uint32_t find(std::string_view s) const override {
+        if (s == "<think>") return kOpen;
+        if (s == "</think>") return kClose;
+        return UINT32_MAX;
+    }
+};
 void cycle(unsigned k, bool cancel, unsigned cap = 512, unsigned req_max = 1200) {
     GenerationQueue queue;
     Bytes tokenizer;
@@ -249,6 +277,37 @@ void test_overload_status() {
     check(parent2.stats().error_status == 429, "full queue must return 429");
     full.shutdown();
 }
+
+void test_control_token_think_stripped_when_reasoning_end_empty() {
+    GenerationQueue queue;
+    ControlThinkTokenizer tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 512;
+    request.stop_tokens = {0};
+    // Empty reasoning_end: control <think>/</think> must still be seen by parse_outline().
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    std::jthread worker([&] { runner.run(request, parent, "ctrl-think"); });
+    auto plan = queue.take(true).value();
+    Ids ids{ControlThinkTokenizer::kOpen};
+    const std::string thought = "Draft with [bad] {noise}!";
+    ids.insert(ids.end(), thought.begin(), thought.end());
+    ids.push_back(ControlThinkTokenizer::kClose);
+    const std::string json = R"(["Alpha","Beta"])";
+    ids.insert(ids.end(), json.begin(), json.end());
+    plan.job.on_tokens(ids);
+    queue.finish(plan, {});
+    auto b0 = queue.take(true).value();
+    auto b1 = queue.take(true).value();
+    b0.job.on_tokens(Ids{'A', 0});
+    b1.job.on_tokens(Ids{'B', 0});
+    queue.finish(b0, {});
+    queue.finish(b1, {});
+    worker.join();
+    check(parent.error().empty() && extra_value(parent.stats(), "skeleton_branches") == "2",
+          "control-token <think>...</think> should be stripped when reasoning_end is empty");
+}
 } // namespace
 
 int main() {
@@ -284,6 +343,13 @@ int main() {
           "unclosed think with JSON must fail");
     check(S::parse_outline("<think>ok</think>[\"A\",\"B\"]<think>trailing").empty(),
           "trailing unclosed think must fail");
+    // <thinking> / </thinking> tags handled identically.
+    const auto alt_think = S::parse_outline(
+        "<thinking>Draft [1] note.</thinking>\n[\"Alpha\",\"Beta\"]");
+    check(alt_think.size() == 2 && alt_think[0] == "Alpha" && alt_think[1] == "Beta",
+          "thinking tag variant JSON outline");
+    check(S::parse_outline("<thinking>- Alpha\n- Beta").empty(),
+          "unclosed <thinking> tag must fail");
     // Excess titles trimmed to max_sections (default 8) instead of returning empty.
     check(S::parse_outline(R"(["1","2","3","4","5","6","7","8","9","10"])").size() == 8, "trim to default 8");
     check(S::parse_outline("1. a\n2) a").empty() && S::parse_outline("[bad").empty());
@@ -316,5 +382,6 @@ int main() {
     test_section_retry_once();
     test_section_retry_exhausted();
     test_overload_status();
+    test_control_token_think_stripped_when_reasoning_end_empty();
     std::cout << "PASS skeleton\n";
 }

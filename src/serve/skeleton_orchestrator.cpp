@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cctype>
+#include <cstdio>
 
 namespace strix::serve {
 
@@ -77,12 +78,15 @@ std::vector<std::string> SkeletonOrchestrator::parse_outline(std::string_view te
         } catch (const JsonError&) { return false; }
     };
     text = trim(text);
-    // Strip thinking blocks (</think> closes an implicit or explicit <think> prefix).
-    if (const auto close = text.rfind("</think>"); close != text.npos) {
-        text.remove_prefix(close + std::string_view("</think>").size());
-        text = trim(text);
+    // Strip thinking blocks (</think> or </thinking> closes an implicit or explicit opening tag).
+    for (const std::string_view close_tag : {"</think>", "</thinking>"}) {
+        if (const auto close = text.rfind(close_tag); close != text.npos) {
+            text.remove_prefix(close + close_tag.size());
+            text = trim(text);
+        }
     }
-    if (text.find("<think>") != text.npos) return {}; // truncated/unclosed thinking block
+    if (text.find("<think>") != text.npos || text.find("<thinking>") != text.npos)
+        return {}; // truncated/unclosed thinking block
     // Strip optional outer markdown code fence (```json ... ``` or ``` ... ```).
     if (text.starts_with("```")) {
         const auto nl = text.find('\n');
@@ -185,6 +189,39 @@ struct Children {
 session::TokenReference reference(const Ids& ids) {
     return {session::TokenBuffer(ids), 0, ids.size()};
 }
+
+std::string sanitize_preview(std::string_view text, std::size_t edge = 120) {
+    auto escape = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (unsigned char c : s) {
+            if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else if (c == '\t') out += "\\t";
+            else if (c < 0x20U || c == 0x7fU) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\x%02x", c);
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        }
+        return out;
+    };
+    if (text.size() <= 2 * edge) return escape(text);
+    return escape(text.substr(0, edge)) + " ... " + escape(text.substr(text.size() - edge));
+}
+
+void log_planner_fallback(std::string_view reason, std::string_view request_id,
+                          std::size_t tokens, std::uint32_t cap,
+                          bool has_reasoning_end, std::string_view text) {
+    std::fprintf(stderr,
+        "strix-sot-planner/v1 reason=%.*s req=%.*s tokens=%zu cap=%u reasoning_end=%d bytes=%zu text=\"%s\"\n",
+        static_cast<int>(reason.size()), reason.data(),
+        static_cast<int>(request_id.size()), request_id.data(),
+        tokens, cap, has_reasoning_end ? 1 : 0, text.size(),
+        sanitize_preview(text).c_str());
+}
 } // namespace
 
 void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& parent, std::string request_id) const {
@@ -282,14 +319,30 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (!reasoning_end.empty()) {
             const auto marker = tokenizer.find(reasoning_end);
             const auto it = std::find(outline.begin(), outline.end(), marker);
-            if (it == outline.end() || marker >= tokenizer.vocab_size())
+            if (it == outline.end() || marker >= tokenizer.vocab_size()) {
+                log_planner_fallback("planner_no_reasoning_end", request_id, spent, planner.max_tokens,
+                                     true, tokenizer.decode(outline, false));
                 return single(request, nullptr, "planner_no_reasoning_end");
+            }
             thought.assign(outline.begin(), it + 1);
             outline.erase(outline.begin(), it + 1);
         }
         if (outline.empty()) return single(request, nullptr, "planner_empty");
-        auto titles = parse_outline(tokenizer.decode(outline, true), k);
-        if (titles.empty()) return single(request, nullptr, "planner_parse_failed");
+        // Keep control tokens visible when checking for thinking tags so skip_control=true
+        // cannot silently erase <think>/</think> when reasoning_end is empty.
+        const auto raw_outline = tokenizer.decode(outline, false);
+        const bool raw_has_think = reasoning_end.empty() &&
+            (raw_outline.find("</think>") != std::string::npos ||
+             raw_outline.find("<think>") != std::string::npos ||
+             raw_outline.find("</thinking>") != std::string::npos ||
+             raw_outline.find("<thinking>") != std::string::npos);
+        const auto outline_text = raw_has_think ? raw_outline : tokenizer.decode(outline, true);
+        auto titles = parse_outline(outline_text, k);
+        if (titles.empty()) {
+            log_planner_fallback("planner_parse_failed", request_id, spent, planner.max_tokens,
+                                 !reasoning_end.empty(), raw_outline);
+            return single(request, nullptr, "planner_parse_failed");
+        }
         if (spent + titles.size() > request.max_tokens)
             return single(request, nullptr, "budget");
         const auto budget = request.max_tokens - static_cast<std::uint32_t>(spent);
