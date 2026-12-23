@@ -2665,6 +2665,15 @@ void CohortDecoder::admit() {
             if (restored > p.size() - (l.whole ? 0U : 1U))
                 throw std::logic_error("cohort decoder: restore returned more rows than the lane may restore");
             l.prompt_read = l.prompt_start = l.position = l.result.restored = restored;
+            if (config_.lane_home != nullptr && config_.lane_home->supports_root_checkpoint() &&
+                l.request.retain && !l.request.turn && !l.request.prompt_scores &&
+                !l.request.fork_frontier && l.request.stable_prefix != 0U && l.share_at == 0U) {
+                const std::uint64_t align = std::max<std::uint64_t>(
+                    backend_.lane_restore_alignment(), std::max<std::uint64_t>(config_.burst_prefix_align, 1U));
+                const std::uint64_t prompt_rows_total = p.size() - (l.whole ? 0U : 1U);
+                const std::uint64_t root = (static_cast<std::uint64_t>(l.request.stable_prefix) / align) * align;
+                if (root > l.prompt_start && root < prompt_rows_total && root < p.size()) l.share_at = root;
+            }
             if (config_.lane_home != nullptr && l.share_at == 0U) {
                 if (const auto boundary = config_.lane_home->aligned_capture_boundary(l.request, l.prompt_start); boundary != 0U) {
                     l.share_at = boundary;
@@ -7165,6 +7174,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                   decision_ms, commit_ms);
     verification_ = std::move(scratch);
     for (auto& [l, error] : done) finish(*l, std::move(error));
+}
+
+CohortCacheStats CohortDecoder::cache_stats() const noexcept {
+    if (config_.lane_home != nullptr) return config_.lane_home->cache_stats();
+    if (paged_prefix_home_) return paged_prefix_home_->cache_stats();
+    return {};
 }
 
 void CohortDecoder::run() {

@@ -7,6 +7,7 @@
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/lane_state_file.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
+#include "strix/serve/conversation_lane_cache.hpp"
 #include "strix/session/checkpoint_io.hpp"
 
 #include <algorithm>
@@ -121,6 +122,7 @@ public:
     bool lane_state_supported() const override { return true; }
     session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) override {
         check(window_.empty(), "lane capture with an open window");
+        if (fail_capture) throw std::runtime_error("capture failed");
         const auto limit = purpose == LaneStatePurpose::prompt ? reuse_limit : UINT64_MAX;
         const auto expected = std::min<std::uint64_t>(ctx_.at(lane).size(), limit);
         check(rows == expected || (alignment > 1U && rows < expected),
@@ -166,7 +168,7 @@ public:
     int saves = 0, loads = 0;
     bool fail_save = false;
 
-    bool reusable = false, decline = false, fail = false;
+    bool reusable = false, decline = false, fail = false, fail_capture = false;
     std::uint64_t prompt_rows = 0, own_restores = 0, own_captures = 0, restores = 0;
     std::map<std::uint32_t, std::uint64_t> captures;
 
@@ -1057,6 +1059,147 @@ void test_session_cli() {
     fs::remove_all(base);
 }
 
+void test_stable_prefix_root_checkpoint() {
+    LaneBackend be(2);
+    be.alignment = 4U;
+    GenerationQueue queue;
+    CohortConfig cfg = config(nullptr);
+    cfg.prompt_share = 0.0;
+    CohortSessionHooks hooks;
+    hooks.retention = retention(false);
+    hooks.scheduler_admin = true;
+    hooks.scheduler_metrics = true;
+    CohortSession sess(queue, be, cfg, hooks);
+    check(sess.lane_store() != nullptr, "stable_prefix: lane store active");
+
+    // Two chats share the same 8-token system prompt (stable_prefix=8) with different user messages.
+    const Rows sys = {1, 2, 3, 4, 5, 6, 7, 8};
+    Rows prompt_a = sys;
+    for (std::uint32_t t : {10U, 11U, 12U, 13U, 14U, 15U}) prompt_a.push_back(t);
+    Rows prompt_b = sys;
+    for (std::uint32_t t : {20U, 21U, 22U, 23U, 24U, 25U}) prompt_b.push_back(t);
+    Rows prompt_c = sys;
+    for (std::uint32_t t : {30U, 31U, 32U, 33U, 34U, 35U}) prompt_c.push_back(t);
+    Rows prompt_d = {91U, 92U, 93U, 94U, 95U, 96U, 97U, 98U, 99U, 100U};
+
+    GenerationJob job_a;
+    job_a.prompt = prompt_a;
+    job_a.stable_prefix = 8U;
+    job_a.max_tokens = 4;
+    auto ticket_a = queue.submit(job_a);
+    drain_owner(sess.runtime(), queue);
+    std::string error;
+    const auto ids_a = finished(ticket_a, error);
+    check(error.empty() && ids_a == solo(prompt_a, 4), "stable_prefix: chat A ids == solo");
+    check(ticket_a->stats().cached_tokens == 0U, "stable_prefix: chat A starts cold");
+
+    GenerationJob job_b;
+    job_b.prompt = prompt_b;
+    job_b.stable_prefix = 8U;
+    job_b.max_tokens = 4;
+    auto ticket_b = queue.submit(job_b);
+    drain_owner(sess.runtime(), queue);
+    const auto ids_b = finished(ticket_b, error);
+    check(error.empty() && ids_b == solo(prompt_b, 4), "stable_prefix: chat B ids == solo");
+    check(ticket_b->stats().cached_tokens == 8U,
+          "stable_prefix: chat B restored the shared system-prompt root checkpoint");
+
+    // Declined restore increments restore_declined and miss_declined.
+    be.decline = true;
+    GenerationJob job_c;
+    job_c.prompt = prompt_c;
+    job_c.stable_prefix = 8U;
+    job_c.max_tokens = 4;
+    auto ticket_c = queue.submit(job_c);
+    drain_owner(sess.runtime(), queue);
+    const auto ids_c = finished(ticket_c, error);
+    check(error.empty() && ids_c == solo(prompt_c, 4) && ticket_c->stats().cached_tokens == 0U,
+          "stable_prefix: declined restore runs cold");
+    be.decline = false;
+
+    // Capture failure increments capture_failed and miss_no_match on a distinct prompt.
+    be.fail_capture = true;
+    GenerationJob job_d;
+    job_d.prompt = prompt_d;
+    job_d.stable_prefix = 4U;
+    job_d.max_tokens = 4;
+    auto ticket_d = queue.submit(job_d);
+    drain_owner(sess.runtime(), queue);
+    const auto ids_d = finished(ticket_d, error);
+    check(error.empty() && ids_d == solo(prompt_d, 4), "stable_prefix: capture failure does not fail request");
+    be.fail_capture = false;
+
+    const auto cs = sess.cache_stats();
+    check(cs.hits == 1U && cs.restored_rows == 8U, "stable_prefix: cache_stats hit/restored_rows");
+    check(cs.restore_declined == 1U && cs.miss_declined == 1U, "stable_prefix: cache_stats restore_declined");
+    check(cs.miss_no_match == 2U && cs.misses == 3U, "stable_prefix: cache_stats miss_no_match");
+    check(cs.capture_failed >= 1U, "stable_prefix: cache_stats capture_failed");
+}
+
+void test_conversation_lane_cache_stats() {
+    class CheckpointBackend final : public CohortBackend {
+    public:
+        std::uint32_t lanes() const override { return 1; }
+        std::uint32_t rows_per_forward() const override { return 4; }
+        std::uint32_t max_positions() const override { return 64; }
+        void prefill(std::uint32_t, std::span<const std::uint32_t>, bool) override {}
+        void verify(std::span<const CohortGroup>, std::span<const std::uint32_t>, std::span<std::uint32_t>) override {}
+        void commit(std::span<const std::uint32_t>) override {}
+        void release(std::uint32_t) override {}
+        std::uint64_t lane_checkpoint_bytes(std::uint32_t, std::uint64_t rows) override { return rows * 4U; }
+        std::vector<std::uint8_t> capture_lane_checkpoint(std::uint32_t, std::uint64_t rows) override {
+            if (throw_capture) throw std::runtime_error("capture boom");
+            if (short_capture) return {1U};
+            return std::vector<std::uint8_t>(static_cast<std::size_t>(rows * 4U), 7U);
+        }
+        bool restore_lane_checkpoint(std::uint32_t, std::uint64_t, std::span<const std::uint8_t>) override {
+            if (throw_restore) throw std::runtime_error("restore boom");
+            return !decline_restore;
+        }
+        bool throw_capture = false, short_capture = false, decline_restore = false, throw_restore = false;
+    } be;
+
+    ConversationLaneCache cache(be, 1U << 16, 4U, ConversationLaneCache::Storage::lane);
+    CohortRequest req;
+    req.prompt = {1, 2, 3, 4, 5, 6};
+
+    // 1. No-match miss.
+    check(cache.admit(0, req) == 0U, "conv cache: cold miss");
+    // 2. Ineligible miss (reuse = false).
+    req.reuse = false;
+    check(cache.admit(0, req) == 0U, "conv cache: reuse=false miss");
+    req.reuse = true;
+    // 3. Capture failures (short payload, then exception).
+    be.short_capture = true;
+    cache.prefill_checkpoint(0, req, std::span(req.prompt).first(4U));
+    be.short_capture = false;
+    be.throw_capture = true;
+    cache.prefill_checkpoint(0, req, std::span(req.prompt).first(4U));
+    be.throw_capture = false;
+    // 4. Good capture, then hit.
+    cache.prefill_checkpoint(0, req, std::span(req.prompt).first(4U));
+    cache.retire(0, req, req.prompt, true);
+    check(cache.admit(0, req) == 4U, "conv cache: warm hit");
+    cache.retire(0, req, req.prompt, true);
+    // 5. Declined restore.
+    be.decline_restore = true;
+    check(cache.admit(0, req) == 0U, "conv cache: declined restore");
+    be.decline_restore = false;
+    // Re-capture and test throwing restore.
+    cache.prefill_checkpoint(0, req, std::span(req.prompt).first(4U));
+    cache.retire(0, req, req.prompt, true);
+    be.throw_restore = true;
+    check(cache.admit(0, req) == 0U, "conv cache: failed restore");
+    be.throw_restore = false;
+
+    const auto s = cache.cache_stats();
+    check(s.hits == 1U && s.restored_rows == 4U, "conv cache: hits/restored_rows");
+    check(s.capture_failed == 2U, "conv cache: capture_failed == 2");
+    check(s.restore_declined == 1U && s.miss_declined == 1U, "conv cache: restore_declined == 1");
+    check(s.restore_failed == 1U && s.miss_failed == 1U, "conv cache: restore_failed == 1");
+    check(s.miss_no_match == 1U && s.miss_ineligible == 1U && s.misses == 4U, "conv cache: miss reasons");
+}
+
 } // namespace
 
 int main() {
@@ -1076,6 +1219,8 @@ int main() {
         test_turn_files();
         test_turn_generations();
         test_session_cli();
+        test_stable_prefix_root_checkpoint();
+        test_conversation_lane_cache_stats();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: unexpected exception: " << ex.what() << '\n';
         return 1;

@@ -22,6 +22,7 @@ namespace strix::serve {
 void bind_cohort_generation(const GenerationJob& job, CohortRequest& request) {
     request.prompt = job.prompt;
     request.fork_frontier = job.fork_frontier;
+    request.stable_prefix = job.stable_prefix;
     request.max_tokens = job.max_tokens;
     request.stop = job.stop_tokens;
     request.sampling = job_sampling_policy(job.sampling);
@@ -298,10 +299,29 @@ Json cohort_timeline_json(const CohortTimelineEvent& event) {
 }
 
 CohortSession::SchedulerCounters CohortSession::SchedulerCounters::since(const SchedulerCounters& base) const noexcept {
+    const CohortCacheStats cache_delta{
+        .entries = cache.entries,
+        .bytes = cache.bytes,
+        .hits = cache.hits - base.cache.hits,
+        .misses = cache.misses - base.cache.misses,
+        .restored_rows = cache.restored_rows - base.cache.restored_rows,
+        .capture_failed = cache.capture_failed - base.cache.capture_failed,
+        .restore_declined = cache.restore_declined - base.cache.restore_declined,
+        .restore_failed = cache.restore_failed - base.cache.restore_failed,
+        .miss_no_match = cache.miss_no_match - base.cache.miss_no_match,
+        .miss_ineligible = cache.miss_ineligible - base.cache.miss_ineligible,
+        .miss_declined = cache.miss_declined - base.cache.miss_declined,
+        .miss_failed = cache.miss_failed - base.cache.miss_failed,
+    };
     return {steps - base.steps, decode_passes - base.decode_passes, step_rows - base.step_rows, units - base.units,
             prompt_rows - base.prompt_rows, mixed_prefill_passes - base.mixed_prefill_passes,
             prompt_groups - base.prompt_groups, grouped_prompts - base.grouped_prompts,
-            gap_overshoots - base.gap_overshoots, step_s - base.step_s, prefill_s - base.prefill_s};
+            gap_overshoots - base.gap_overshoots, step_s - base.step_s, prefill_s - base.prefill_s, cache_delta};
+}
+
+CohortCacheStats CohortSession::cache_stats() const noexcept {
+    const std::lock_guard lock(scheduler_mutex_);
+    return scheduler_.cache;
 }
 
 void CohortSession::publish_scheduler() {
@@ -309,7 +329,7 @@ void CohortSession::publish_scheduler() {
     scheduler_ = {cohort_.steps(), cohort_.decode_passes(), cohort_.physical_rows(), cohort_.prefill_passes(),
                   cohort_.prefill_rows(), cohort_.forward_prompt_passes(), cohort_.prompt_groups(),
                   cohort_.grouped_prompts(), cohort_.gap_overshoots(),
-                  cohort_.decode_ms() / 1000.0, cohort_.prompt_ms() / 1000.0};
+                  cohort_.decode_ms() / 1000.0, cohort_.prompt_ms() / 1000.0, cohort_.cache_stats()};
     applied_gap_ms_ = cohort_.prompt_gap_ms();
 }
 
@@ -376,6 +396,22 @@ Json CohortSession::scheduler_admin(const HttpRequest& request) const {
     counters.set("step_s", Json(counts.step_s));
     counters.set("prefill_s", Json(counts.prefill_s));
     result.set("counters", std::move(counters));
+    Json cache = Json::object();
+    cache.set("entries", Json(counts.cache.entries));
+    cache.set("bytes", Json(counts.cache.bytes));
+    cache.set("hits", Json(counts.cache.hits));
+    cache.set("misses", Json(counts.cache.misses));
+    cache.set("restored_rows", Json(counts.cache.restored_rows));
+    cache.set("capture_failed", Json(counts.cache.capture_failed));
+    cache.set("restore_declined", Json(counts.cache.restore_declined));
+    cache.set("restore_failed", Json(counts.cache.restore_failed));
+    Json miss_reasons = Json::object();
+    miss_reasons.set("no_match", Json(counts.cache.miss_no_match));
+    miss_reasons.set("ineligible", Json(counts.cache.miss_ineligible));
+    miss_reasons.set("restore_declined", Json(counts.cache.miss_declined));
+    miss_reasons.set("restore_failed", Json(counts.cache.miss_failed));
+    cache.set("miss_reasons", std::move(miss_reasons));
+    result.set("cache", std::move(cache));
     return result;
 }
 
@@ -399,6 +435,16 @@ std::string CohortSession::scheduler_metrics() const {
     counter("strix_cohort_grouped_prompts_total", "Prompts in completed group dispatches.", counts.grouped_prompts);
     counter("strix_cohort_decode_seconds_total", "Time spent in cohort decode passes.", counts.step_s);
     counter("strix_cohort_prefill_seconds_total", "Time spent serving prompts outside decode passes.", counts.prefill_s);
+    counter("strix_cohort_cache_hits_total", "Cohort prefix cache hits.", counts.cache.hits);
+    counter("strix_cohort_cache_misses_total", "Cohort prefix cache misses.", counts.cache.misses);
+    counter("strix_cohort_cache_restored_rows_total", "Prompt rows restored from cohort prefix cache.", counts.cache.restored_rows);
+    counter("strix_cohort_cache_capture_failed_total", "Cohort prefix cache capture failures.", counts.cache.capture_failed);
+    counter("strix_cohort_cache_restore_declined_total", "Cohort prefix cache restores declined by backend.", counts.cache.restore_declined);
+    counter("strix_cohort_cache_restore_failed_total", "Cohort prefix cache restores failed with an error.", counts.cache.restore_failed);
+    counter("strix_cohort_cache_miss_no_match_total", "Cohort prefix cache misses with no matching prefix.", counts.cache.miss_no_match);
+    counter("strix_cohort_cache_miss_ineligible_total", "Cohort prefix cache misses for ineligible requests.", counts.cache.miss_ineligible);
+    counter("strix_cohort_cache_miss_declined_total", "Cohort prefix cache misses caused by declined restores.", counts.cache.miss_declined);
+    counter("strix_cohort_cache_miss_failed_total", "Cohort prefix cache misses caused by failed restores.", counts.cache.miss_failed);
     return lines.str();
 }
 
@@ -633,7 +679,7 @@ void CohortSession::turn(SessionRuntime& owner) {
         }
         step_family_round_end();
         if (timing) timing->step_end = CohortHostStep::now();
-        if (owner_.scheduler_admin || owner_.scheduler_metrics) publish_scheduler();
+        if (owner_.scheduler_admin || owner_.scheduler_metrics || home_) publish_scheduler();
     } else if (owner_.idle && owner.live() == 0 && !owner.reservation()) {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_idle_ >= owner_.idle_interval) {
