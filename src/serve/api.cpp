@@ -2076,6 +2076,7 @@ struct ApiService::Impl {
                                         thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard,
                                         config.planner_max_tokens, mode};
             runner.plan_v2 = plan_v2;
+            runner.engine_samples = engine_samples;
             api_request_scope->skeleton_worker = std::jthread(
                 [runner, ticket, job = std::move(job), id = current_request_id] {
                     runner.run(job, *ticket, id);

@@ -280,12 +280,12 @@ bool contains_ascii_ci(std::string_view haystack, std::string_view lower_needle)
     return false;
 }
 
-bool is_plan_marker_line(std::string_view trimmed_line, bool is_last_line) {
+bool is_plan_marker_line(std::string_view trimmed_line, bool is_last_line, bool allow_partial_prefix) {
     if (trimmed_line.starts_with("@@UNIT ") || trimmed_line.starts_with("@@FILE ") ||
         trimmed_line == "@@UNIT" || trimmed_line == "@@FILE") {
         return true;
     }
-    if (is_last_line && trimmed_line.starts_with("@@")) {
+    if (allow_partial_prefix && is_last_line && trimmed_line.starts_with("@@")) {
         constexpr std::string_view kUnit = "@@UNIT";
         constexpr std::string_view kFile = "@@FILE";
         const bool p_unit = trimmed_line.size() <= kUnit.size() &&
@@ -297,10 +297,77 @@ bool is_plan_marker_line(std::string_view trimmed_line, bool is_last_line) {
     return false;
 }
 
-// If a length-truncated CODE unit produced real code and then spilled into a trailing
-// @@UNIT / @@FILE directive (or truncated final-line @@ prefix), cut before that line.
-std::string trim_length_plan_spillover(std::string_view sv, bool& trimmed) {
-    trimmed = false;
+std::string_view trim_hws_local(std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) sv.remove_suffix(1);
+    return sv;
+}
+
+bool is_same_unit_or_file_marker(std::string_view trimmed_line,
+                                 std::string_view unit_id,
+                                 std::string_view unit_file) {
+    if (trimmed_line == "@@UNIT" || trimmed_line == "@@FILE") return true;
+    if (trimmed_line.starts_with("@@UNIT ")) {
+        const auto spec = trim_hws_local(trimmed_line.substr(7));
+        if (spec.empty()) return true;
+        const auto delim = spec.find_first_of("| \t:");
+        const auto marker_id = trim_hws_local(delim == std::string_view::npos ? spec : spec.substr(0, delim));
+        return marker_id.empty() || (!unit_id.empty() && marker_id == unit_id);
+    }
+    if (trimmed_line.starts_with("@@FILE ")) {
+        const auto marker_file = trim_hws_local(trimmed_line.substr(7));
+        return marker_file.empty() || (!unit_file.empty() && marker_file == unit_file);
+    }
+    return false;
+}
+
+bool looks_like_code_prefix(std::string_view sv) {
+    std::size_t non_empty_lines = 0;
+    std::string_view first_line;
+    std::string_view last_line;
+    std::size_t pos = 0;
+    while (pos < sv.size()) {
+        const auto nl = sv.find('\n', pos);
+        const auto raw = (nl == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, nl - pos);
+        const auto line = trim_hws_local(raw);
+        if (!line.empty()) {
+            if (!non_empty_lines) first_line = line;
+            last_line = line;
+            ++non_empty_lines;
+        }
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+    if (non_empty_lines == 0) return false;
+    if (sv.find_first_of("{};=") != std::string_view::npos) return true;
+    if (non_empty_lines == 1 && last_line.ends_with(':')) return false;
+    for (std::size_t i = 0; i + 1 < sv.size(); ++i) {
+        if (sv[i] == '<' && (std::isalpha(static_cast<unsigned char>(sv[i + 1])) ||
+                             sv[i + 1] == '/' || sv[i + 1] == '!')) {
+            if (sv.find('>', i + 1) != std::string_view::npos) return true;
+        }
+    }
+    if (non_empty_lines >= 2) {
+        for (const std::string_view kw : {"def ", "async def ", "class ", "import ", "from ",
+                                          "return ", "if ", "for ", "while ", "@"}) {
+            if (first_line.starts_with(kw)) return true;
+        }
+    }
+    return false;
+}
+
+struct SpilloverTrim {
+    std::string text;
+    bool trimmed = false;
+    bool same_target_marker = false;
+};
+
+// If a CODE unit produced real code and then spilled into a trailing @@UNIT / @@FILE directive
+// (or a truncated final-line @@ prefix when allow_partial_prefix is true), cut before that line.
+SpilloverTrim trim_length_plan_spillover(std::string_view sv,
+                                         bool allow_partial_prefix,
+                                         std::string_view unit_id,
+                                         std::string_view unit_file) {
     std::size_t pos = 0;
     while (pos < sv.size()) {
         const auto nl = sv.find('\n', pos);
@@ -310,11 +377,10 @@ std::string trim_length_plan_spillover(std::string_view sv, bool& trimmed) {
         if (nh != std::string_view::npos) {
             auto t = line.substr(nh);
             while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.remove_suffix(1);
-            if (is_plan_marker_line(t, is_last_line)) {
+            if (is_plan_marker_line(t, is_last_line, allow_partial_prefix)) {
                 const auto before = sv.substr(0, pos);
                 if (before.find_first_not_of(" \t\r\n") != std::string_view::npos) {
-                    trimmed = true;
-                    return std::string(before);
+                    return {std::string(before), true, is_same_unit_or_file_marker(t, unit_id, unit_file)};
                 }
                 break;
             }
@@ -322,7 +388,7 @@ std::string trim_length_plan_spillover(std::string_view sv, bool& trimmed) {
         if (is_last_line) break;
         pos = nl + 1;
     }
-    return std::string(sv);
+    return {std::string(sv), false, false};
 }
 
 // Prepares a CODE branch body emitted after a seeded opening fence ("```\n"):
@@ -781,7 +847,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 // Publish ONLY the inner ThinkingLoopGuard (never VerdictTrieHistory) because
                 // api.cpp static_casts *published_history to ThinkingLoopGuard.
                 if (published_history) *published_history = inner_history;
-                if (reasoning_end.empty() || marker < tokenizer.vocab_size()) {
+                if (engine_samples && (reasoning_end.empty() || marker < tokenizer.vocab_size())) {
                     auto trie = build_verdict_trie(tokenizer, mode != SkeletonMode::on);
                     if (trie) {
                         const std::uint32_t close_id = reasoning_end.empty()
@@ -1309,20 +1375,33 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         bool trimmed_spillover = false;
                         if (!has_unclosed_think &&
                             prepared.find("@@") != std::string::npos) {
-                            prepared = trim_length_plan_spillover(prepared, trimmed_spillover);
+                            const std::string_view unit_id =
+                                (i < v2_plan.units.size()) ? std::string_view(v2_plan.units[i].id) : std::string_view{};
+                            const std::string_view unit_file =
+                                (i < unit_files.size()) ? std::string_view(unit_files[i]) : std::string_view{};
+                            auto trim = trim_length_plan_spillover(prepared, is_length, unit_id, unit_file);
+                            if (trim.trimmed) {
+                                const bool allow_salvage = is_length ||
+                                    (!trim.same_target_marker && looks_like_code_prefix(trim.text)) ||
+                                    (retried[i] && looks_like_code_prefix(trim.text));
+                                if (allow_salvage) {
+                                    prepared = std::move(trim.text);
+                                    trimmed_spillover = true;
+                                }
+                            }
                         }
                         const bool has_non_ws = prepared.find_first_not_of(" \t\r\n") != std::string::npos;
-                        const bool has_code_punct = prepared.find_first_of("{}();=<>[]") != std::string::npos;
+                        const bool has_code_prefix = looks_like_code_prefix(prepared);
                         std::string invalid_reason;
                         const bool trivial_stub =
                             (branch_tokens[i] < 8 && prepared.find_first_of("{}();=<>[]:") == std::string::npos) ||
-                            (trimmed_spillover && !has_code_punct);
+                            (trimmed_spillover && !has_code_prefix);
                         const bool structurally_valid =
                             !has_unclosed_think && has_non_ws && !trivial_stub &&
                             validate_code_unit(prepared, invalid_reason);
                         const bool keep_partial =
                             is_length && has_non_ws && !has_unclosed_think &&
-                            (!trimmed_spillover || has_code_punct) &&
+                            (!trimmed_spillover || has_code_prefix) &&
                             prepared.find("@@FILE") == std::string::npos &&
                             prepared.find("@@UNIT") == std::string::npos;
                         const bool valid = structurally_valid || keep_partial;

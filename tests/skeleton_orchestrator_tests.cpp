@@ -1646,6 +1646,105 @@ void test_roi3_verdict_trie_history() {
         queue.finish(plan, {});
         worker.join();
     }
+
+    // 3. P1-2: when engine_samples == false (greedy-only backend that cannot read final logits, e.g. Nemochonk Nano),
+    //    VerdictTrieHistory MUST NOT be attached and planner_job.sampling.history must stay nullptr!
+    for (const std::string close_marker : {std::string{}, std::string{"</think>"}}) {
+        GenerationQueue queue;
+        MockBpeVerdictTokenizer tokenizer(false);
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'Q'};
+        request.max_tokens = 2048;
+        request.stop_tokens = {0};
+        std::shared_ptr<strix::SamplingHistory> published = std::make_shared<DummyHistory>();
+        SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, close_marker};
+        runner.mode = SkeletonMode::on;
+        runner.plan_v2 = true;
+        runner.engine_samples = false;
+        runner.published_history = &published;
+        std::jthread worker([&] { runner.run(request, parent, "trie-no-logits"); });
+
+        auto plan = queue.take(true).value();
+        check(plan.job.sampling.history == nullptr,
+              "when engine_samples == false, VerdictTrieHistory must not be attached and history must remain nullptr");
+        check(published == nullptr, "published_history must remain nullptr when engine_samples == false");
+        parent.cancel();
+        queue.finish(plan, {});
+        worker.join();
+    }
+}
+
+void test_p1_eos_prose_header_retry_and_stop_bare_at() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'D'};
+    request.max_tokens = 4096;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 16384, 4, ""};
+    runner.mode = SkeletonMode::on;
+    runner.plan_v2 = true;
+    std::jthread worker([&] { runner.run(request, parent, "p1-eos-prose"); });
+
+    auto plan = queue.take(true).value();
+    const std::string code_plan =
+        "CODE\n"
+        "@@FILE mesh.js\n"
+        "@@UNIT draw|10|Draw mesh\n"
+        "@@UNIT same|10|Same unit spill\n"
+        "@@UNIT literal_at|10|Literal @@ tail\n"
+        "END\n";
+    plan.job.on_tokens(tokenizer.encode(code_plan, false));
+    for (int i = 0; i < 200 && !plan.ticket->cancelled(); ++i) std::this_thread::sleep_for(2ms);
+    queue.finish(plan, {});
+
+    auto u_draw = queue.take(true).value();
+    auto u_same = queue.take(true).value();
+    auto u_at = queue.take(true).value();
+
+    GenerationStats stop_stats;
+    stop_stats.finish = "stop";
+
+    // P1-1 exact regression: prose header with '(' before current unit's own @@UNIT marker MUST trigger retry!
+    u_draw.job.on_tokens(tokenizer.encode(
+        "Implementing drawMesh(gl, mesh):\n@@UNIT draw|10|...\nfunction drawMesh(gl, mesh) { return gl; }", false));
+    queue.finish(u_draw, stop_stats);
+
+    auto u_draw_retry = queue.take(true).value();
+    check(tokenizer.decode(u_draw_retry.job.prompt, false).find("Implement ONLY unit draw") != std::string::npos,
+          "prose header before current unit @@UNIT draw must trigger retry on first attempt");
+    u_draw_retry.job.on_tokens(tokenizer.encode("function drawMesh(gl, mesh) { return gl; }\n```", false));
+    queue.finish(u_draw_retry, stop_stats);
+
+    // Same-unit marker after real code on stop: retries on attempt 1, then salvages if still spilling on attempt 2.
+    u_same.job.on_tokens(tokenizer.encode("function helper() { return 1; }\n@@UNIT same|10|repeat", false));
+    queue.finish(u_same, stop_stats);
+    auto u_same_retry = queue.take(true).value();
+    check(tokenizer.decode(u_same_retry.job.prompt, false).find("Implement ONLY unit same") != std::string::npos,
+          "same-unit @@UNIT spillover on stop must retry on attempt 1");
+    u_same_retry.job.on_tokens(tokenizer.encode("function helper() { return 1; }\n@@UNIT same|10|repeat", false));
+    queue.finish(u_same_retry, stop_stats);
+
+    // P2 #1: legitimate last line of '@@' on stop must NOT be silently trimmed (0 retries, preserved intact).
+    u_at.job.on_tokens(tokenizer.encode("const sep = `line1\n@@`;\n// trailing marker:\n@@", false));
+    queue.finish(u_at, stop_stats);
+
+    check(!queue.take(false).has_value(), "no unexpected retries expected");
+    worker.join();
+
+    bool done = false;
+    const auto out = tokenizer.decode(parent.wait(1ms, done), true);
+    check(done && parent.error().empty(), "P1 EOS prose/same-unit/literal-at test must succeed");
+    check(out.find("function drawMesh(gl, mesh) { return gl; }") != std::string::npos,
+          "retried drawMesh function must be present");
+    check(out.find("Implementing drawMesh(gl, mesh):") == std::string::npos,
+          "prose header before @@UNIT draw must not be salvaged");
+    check(out.find("function helper() { return 1; }") != std::string::npos,
+          "post-retry salvage of same-unit spillover with real code must preserve helper()");
+    check(out.find("// trailing marker:\n@@") != std::string::npos,
+          "legitimate trailing @@ line on stop must not be trimmed");
 }
 
 void test_roi4_lpt_dispatch_code_and_list() {
@@ -1872,6 +1971,7 @@ int main() {
     test_roi1_planner_cap_2048_and_telemetry();
     test_roi2_eos_spillover_salvage_and_prose_rejected();
     test_roi3_verdict_trie_history();
+    test_p1_eos_prose_header_retry_and_stop_bare_at();
     test_roi4_lpt_dispatch_code_and_list();
     std::cout << "PASS skeleton\n";
 }
