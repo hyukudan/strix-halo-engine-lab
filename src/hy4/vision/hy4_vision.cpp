@@ -351,6 +351,8 @@ vision::Size VisionAdapter::target(int width, int height) const {
     const auto mh = static_cast<std::uint64_t>(out.height / cell);
     const auto mw = static_cast<std::uint64_t>(out.width / cell);
     require(mh * mw <= config_.max_image_tokens, "resized image exceeds img_max_token_num");
+    const std::uint64_t span_rows = mh * mw + (recipe_.row_newlines ? mh : 0U);
+    require(span_rows <= config_.max_span_rows(), "resized image exceeds maximum span rows");
     vision::check_grid_axes(static_cast<std::uint64_t>(out.height) / config_.patch,
                             static_cast<std::uint64_t>(out.width) / config_.patch);
     return out;
@@ -481,7 +483,9 @@ void VisionAdapter::bind(vision::WeightSource& source, vision::EncoderWeights& w
 }
 
 vision::MergedGrid VisionAdapter::checked_grid(const vision::PatchGrid& grid) const {
-    return vision::checked_merged_grid(grid, config_.merge, config_.max_image_tokens, false);
+    const vision::MergedGrid mg = vision::checked_merged_grid(grid, config_.merge, config_.max_image_tokens, false);
+    require(span_row_count(mg) <= config_.max_span_rows(), "patch grid exceeds maximum span rows");
+    return mg;
 }
 
 std::vector<float> VisionAdapter::project_f32(const vision::EncoderOutput& hidden, const vision::PatchGrid& grid,

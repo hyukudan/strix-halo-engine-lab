@@ -16,6 +16,7 @@
 // The projector's merge, RMSNorm, and activation run on the host in project_f32(), while both linear projections
 // go through DenseOps::linear() (so EncoderOptions::host_projector is set on the device runner).
 // Zero model weight edits: safetensors are bound via vision::LookupWeights (or any vision::WeightSource).
+#include "strix/session/embed_rows.hpp"
 #include "strix/vision/adapter.hpp"
 #include "strix/vision/preprocess.hpp"
 #include "strix/weight/tensor_access.hpp"
@@ -86,10 +87,11 @@ struct VisionConfig {
     }
     [[nodiscard]] std::uint32_t merged_width() const noexcept { return merge * merge * width; }
     [[nodiscard]] std::uint32_t max_span_rows() const noexcept {
-        // Worst case with per-row newlines: max_image_tokens cells plus one newline per merged row.
-        // For square / bounded images, max_image_size / cell <= 64 rows; we allow up to 2x only as a
-        // conservative upper bound while respecting the caller's kEmbedMaxRows cap.
-        return max_image_tokens + (cell() ? max_image_size / cell() : 0U);
+        // Worst case with per-row newlines across admitted aspect ratios: at mw == 1, mh can reach
+        // max_image_tokens, giving mh * mw + mh == 2 * max_image_tokens rows, clamped to kEmbedMaxRows (16,384).
+        const std::uint64_t worst = std::uint64_t{max_image_tokens} * 2U;
+        return static_cast<std::uint32_t>(
+            worst < session::kEmbedMaxRows ? worst : std::uint64_t{session::kEmbedMaxRows});
     }
 };
 

@@ -308,6 +308,144 @@ void test_synthetic_tower(bool norm_pre_merge, bool row_newlines) {
     CHECK(adapter.identity() != a3.identity());
 }
 
+void check_hy4_size_case(const strix::hy4::VisionAdapter& adapter, int w, int h, bool must_succeed) {
+    const std::uint32_t max_rows = adapter.resize().max_rows;
+    CHECK(max_rows > 0U && max_rows <= strix::session::kEmbedMaxRows);
+    bool target_threw = false;
+    strix::vision::Size sz{};
+    try {
+        sz = adapter.target(w, h);
+    } catch (const std::invalid_argument&) {
+        target_threw = true;
+    }
+    if (target_threw) {
+        CHECK(!must_succeed);
+        CHECK(throws_invalid([&] { (void)adapter.rows_for_size(w, h); }));
+        return;
+    }
+    const std::uint64_t est = adapter.rows_for_size(w, h);
+    CHECK(est > 0U);
+    CHECK(est <= max_rows);
+    CHECK(est <= strix::session::kEmbedMaxRows);
+
+    const auto patch = adapter.model().patch;
+    strix::vision::PatchGrid grid;
+    grid.grid_h = static_cast<unsigned>(sz.height / static_cast<int>(patch));
+    grid.grid_w = static_cast<unsigned>(sz.width / static_cast<int>(patch));
+    grid.rows = grid.grid_h * grid.grid_w;
+    const auto lay = adapter.layout(grid);
+    CHECK(est == lay.rows());
+    CHECK(lay.rows() <= max_rows);
+}
+
+void test_highres_size_table() {
+    const strix::hy4::VisionConfig cfg;  // default official Hy4 geometry: max_image_tokens=4096, max_image_size=2048
+    CHECK(cfg.max_span_rows() == 8192U);
+    CHECK(cfg.max_span_rows() <= strix::session::kEmbedMaxRows);
+
+    for (bool row_newlines : {true, false}) {
+        strix::hy4::VisionRecipe recipe;
+        recipe.row_newlines = row_newlines;
+        const strix::hy4::VisionAdapter adapter(cfg, std::string(64, 'b'), recipe);
+        CHECK(adapter.resize().max_rows == 8192U);
+
+        // Regression checks for the exact reported portrait cases (previously failed 4,160 cap).
+        const auto p4k = adapter.target(2160, 3840);
+        CHECK(p4k.width == 1536 && p4k.height == 2720);  // 48 x 85 cells
+        CHECK(adapter.rows_for_size(2160, 3840) == (row_newlines ? 4165U : 4080U));
+        CHECK(adapter.rows_for_size(2160, 3840) <= adapter.resize().max_rows);
+
+        const auto p1x4 = adapter.target(1024, 4096);
+        CHECK(p1x4.width == 1024 && p1x4.height == 4096);  // 32 x 128 cells
+        CHECK(adapter.rows_for_size(1024, 4096) == (row_newlines ? 4224U : 4096U));
+        CHECK(adapter.rows_for_size(1024, 4096) <= adapter.resize().max_rows);
+
+        // Worst-case 1-column portrait hitting max_image_tokens cells (1 x 4096 -> 8192 rows with newlines).
+        CHECK(adapter.rows_for_size(32, 131072) == (row_newlines ? 8192U : 4096U));
+        CHECK(adapter.rows_for_size(32, 131072) <= adapter.resize().max_rows);
+
+        struct Case {
+            int w, h;
+            bool must_succeed;
+        };
+        const Case cases[] = {
+            {1024, 1024, true},
+            {2048, 2048, true},
+            {3840, 2160, true},
+            {2160, 3840, true},
+            {4096, 4096, true},
+            {1024, 4096, true},
+            {4096, 1024, true},
+            // 1:4 and 4:1 aspect ratios
+            {512, 2048, true},
+            {2048, 512, true},
+            {2048, 8192, true},
+            {8192, 2048, true},
+            // Extreme 1:200 and 200:1 aspect ratios across pixel scales
+            {1, 200, false},
+            {200, 1, false},
+            {16, 3200, false},
+            {3200, 16, false},
+            {32, 6400, false},
+            {6400, 32, false},
+            {100, 20000, false},
+            {20000, 100, false},
+            {200, 40000, false},
+            {40000, 200, false},
+            // Worst-case single-column and over-token refusal
+            {32, 131072, true},
+            {1, 200000, false},
+            {64, 1000000, false},
+        };
+        for (const auto& c : cases) check_hy4_size_case(adapter, c.w, c.h, c.must_succeed);
+    }
+
+    // End-to-end patches() -> layout() check on 4K portrait and 1024x4096.
+    {
+        const strix::hy4::VisionAdapter adapter(cfg, std::string(64, 'c'));
+        for (const auto [w, h] : std::array<std::pair<int, int>, 2>{{{2160, 3840}, {1024, 4096}}}) {
+            strix::vision::Image img;
+            img.width = w;
+            img.height = h;
+            img.rgb.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U, 128U);
+            const auto grid = adapter.patches(img);
+            const auto lay = adapter.layout(grid);
+            CHECK(adapter.rows_for_size(w, h) == lay.rows());
+            CHECK(lay.rows() <= adapter.resize().max_rows);
+            CHECK(lay.rows() <= strix::session::kEmbedMaxRows);
+        }
+    }
+
+    // 14-bit kEmbedMaxRows (16,384) clamp check: when max_image_tokens == 16384, max_span_rows() clamps to
+    // kEmbedMaxRows and grids whose cells + newlines would exceed 16,384 are cleanly refused with invalid_argument.
+    {
+        strix::hy4::VisionConfig wide = cfg;
+        wide.max_image_size = 4096;
+        wide.max_image_tokens = strix::session::kEmbedMaxRows;
+        CHECK(wide.max_span_rows() == strix::session::kEmbedMaxRows);
+
+        strix::hy4::VisionRecipe with_nl;
+        with_nl.row_newlines = true;
+        const strix::hy4::VisionAdapter adapter_nl(wide, std::string(64, 'd'), with_nl);
+        CHECK(adapter_nl.resize().max_rows == strix::session::kEmbedMaxRows);
+        // 4096x4096 -> 128x128 cells -> 16384 + 128 = 16512 > 16384: must refuse cleanly, never overflow.
+        CHECK(throws_invalid([&] { (void)adapter_nl.target(4096, 4096); }));
+        CHECK(throws_invalid([&] { (void)adapter_nl.rows_for_size(4096, 4096); }));
+        strix::vision::PatchGrid over_grid;
+        over_grid.grid_h = 256;
+        over_grid.grid_w = 256;
+        over_grid.rows = 256U * 256U;
+        CHECK(throws_invalid([&] { (void)adapter_nl.layout(over_grid); }));
+        check_hy4_size_case(adapter_nl, 2048, 2048, true);
+
+        strix::hy4::VisionRecipe no_nl;
+        no_nl.row_newlines = false;
+        const strix::hy4::VisionAdapter adapter_no_nl(wide, std::string(64, 'd'), no_nl);
+        CHECK(adapter_no_nl.rows_for_size(4096, 4096) == strix::session::kEmbedMaxRows);
+        check_hy4_size_case(adapter_no_nl, 4096, 4096, true);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -315,6 +453,7 @@ int main() {
     test_refusals();
     test_synthetic_tower(false, true);
     test_synthetic_tower(true, false);
+    test_highres_size_table();
     if (failures == 0) {
         std::cout << "hy4-vision tests PASS\n";
         return 0;
