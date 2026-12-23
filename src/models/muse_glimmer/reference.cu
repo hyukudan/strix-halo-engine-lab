@@ -322,7 +322,9 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         unsigned num_slots;
         unsigned max_rows;
         unsigned capacity;
+        bool kv4_pack;
         std::size_t slot_kv_stride;
+        std::size_t slot_kv_q4_stride;
         std::size_t slot_draft_stride;
         gpu::Buffer<unsigned> command, result, stops;
         gpu::Buffer<strix::exec::dense_step::RowPos> row_pos;
@@ -337,6 +339,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         gpu::Buffer<float> fragments;
         gpu::Buffer<__half> draft_cache;
         gpu::Buffer<__half> kv;
+        gpu::Buffer<weight::FractionalKV> kv_q4;
 #if defined(__HIPCC__)
         dist::MappedReduction::Graph direct_plain, direct_single, direct_four, direct_verify, direct_speculative, direct_spec_four;
         dist::MappedReduction::Graph direct_selector, direct_propose;
@@ -370,11 +373,13 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #endif
             return need;
         }
-        explicit Workspace(unsigned length, bool draft, bool wmma, bool tensor=false, bool sharded_draft=false, unsigned slots=1, unsigned block_rows=16U)
+        explicit Workspace(unsigned length, bool draft, bool wmma, bool tensor=false, bool sharded_draft=false, unsigned slots=1, unsigned block_rows=16U, bool kv4_pack_in=false)
             : num_slots(slots),
               max_rows(std::max(scratch, slots*block_rows)),
               capacity(length),
-              slot_kv_stride((39ULL*(2048+scratch)+13ULL*length)*512ULL),
+              kv4_pack(kv4_pack_in),
+              slot_kv_stride(kv4_pack_in ? 39ULL*(2048+scratch)*512ULL : (39ULL*(2048+scratch)+13ULL*length)*512ULL),
+              slot_kv_q4_stride(kv4_pack_in ? 13ULL*length*16ULL : 0ULL),
               slot_draft_stride(draft ? 5ULL*(2048+scratch)*(sharded_draft?1024ULL:2048ULL) : 0ULL),
               command(max_rows+1), result(max_rows+1), stops(vocab+1),
               row_pos(slots>1 ? max_rows : 0),
@@ -392,7 +397,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
               batch_output(slots>1 ? std::size_t{slots}*block_rows*vocab : 0ULL),
               fragments(fragment_floats(max_rows,slots,block_rows,wmma)),
               draft_cache(draft ? std::size_t{slots}*slot_draft_stride : 0ULL),
-              kv(std::size_t{slots}*slot_kv_stride)
+              kv(std::size_t{slots}*slot_kv_stride),
+              kv_q4(std::size_t{slots}*slot_kv_q4_stride)
 #ifdef STRIX_PACKED_ROWS_SM120
             , partial(tensor ? 32ULL*slots*block_rows*strix::cuda::core::sm120::kv_splits : 0ULL)
             , a8_max_rows(tensor ? std::max<std::size_t>(std::size_t{slots}*block_rows, 128ULL) : 0ULL)
@@ -407,7 +413,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     df::Config draft_config_;
     std::map<std::string,float> draft_scales_;
     bool device_target_ = false, direct_ = false, adaptive_ = false, wide_ = false, tensor_ = false;
-    bool wmma_ = false, sharded_draft_ = false;
+    bool wmma_ = false, sharded_draft_ = false, kv4_pack_ = false;
     unsigned block_ = 16U;
 #if defined(__HIPCC__)
     unsigned prefill_tile_ = 256U;
@@ -995,6 +1001,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             embed_device(rows,true);
 
             auto cache=w.kv.data();
+            auto cache_q4=w.kv_q4.data();
 #if defined(__HIPCC__)
             const bool fuse_norms = wmma_ && !nv && rows >= 16 && (rows % 16) == 0;
             const bool fuse_int8_norm = fuse_norms && peer_ && rows > block_ && int8_wire_ && (rows * hidden) % 256 == 0;
@@ -1074,40 +1081,57 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 op::norm<<<rows*heads,128,0,stream>>>(w.q.data(),w.q.data(),nullptr,128,1e-5F,false,false,3.87F);
                 op::norm<<<rows*kv,128,0,stream>>>(w.k.data(),w.k.data(),nullptr,128,1e-5F,false,false,1);
                 unsigned capacity=layer.window ? layer.window+scratch : w.capacity;
-                op::store_heads<<<dim3(heads+kv,rows),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
-                    cache,w.command.data(),capacity,heads,kv,layer.theta,!nv && !layer.window);
+                if (w.kv4_pack && !nv && !layer.window) {
+                    op::store_heads<<<dim3(heads+kv,rows),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
+                        cache_q4,w.command.data(),capacity,heads,kv,layer.theta);
 #if defined(__HIPCC__)
-                // Fragment storage is idle between projection launches.
-                if (wmma_ && rows<=block_)
-                    op::split_gate(w.q.data(),w.gate.data(),cache,w.command.data(),capacity,
-                        layer.window,heads,kv,rows,w.fragments.data(),stream);
-                else if (wmma_ && wide_ && rows>=16)
-                    op::causal_gate_wmma<<<dim3(heads,(rows+63)/64),128,0,stream>>>(w.q.data(),w.gate.data(),
-                        cache,w.command.data(),capacity,layer.window,heads,kv,rows);
-                else if (wide_ && rows>=16 && rows%16==0)
-                    op::causal_gate<4,4><<<dim3(heads,rows/16),128,0,stream>>>(w.q.data(),w.gate.data(),
-                        cache,w.command.data(),capacity,layer.window,heads,kv);
-                else
+                    if (wmma_ && rows<=block_)
+                        op::split_gate(w.q.data(),w.gate.data(),cache_q4,w.command.data(),capacity,
+                            layer.window,heads,kv,rows,w.fragments.data(),stream);
+                    else if (wide_ && rows>=16 && rows%16==0)
+                        op::causal_gate<4,4><<<dim3(heads,rows/16),128,0,stream>>>(w.q.data(),w.gate.data(),
+                            cache_q4,w.command.data(),capacity,layer.window,heads,kv);
+                    else
+#endif
+                    op::causal_gate<<<dim3(heads,rows),32,0,stream>>>(w.q.data(),w.gate.data(),
+                        cache_q4,w.command.data(),capacity,layer.window,heads,kv);
+                    cache_q4+=std::size_t{capacity}*16ULL;
+                } else {
+                    op::store_heads<<<dim3(heads+kv,rows),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
+                        cache,w.command.data(),capacity,heads,kv,layer.theta,!nv && !layer.window);
+#if defined(__HIPCC__)
+                    // Fragment storage is idle between projection launches.
+                    if (wmma_ && rows<=block_)
+                        op::split_gate(w.q.data(),w.gate.data(),cache,w.command.data(),capacity,
+                            layer.window,heads,kv,rows,w.fragments.data(),stream);
+                    else if (wmma_ && wide_ && rows>=16)
+                        op::causal_gate_wmma<<<dim3(heads,(rows+63)/64),128,0,stream>>>(w.q.data(),w.gate.data(),
+                            cache,w.command.data(),capacity,layer.window,heads,kv,rows);
+                    else if (wide_ && rows>=16 && rows%16==0)
+                        op::causal_gate<4,4><<<dim3(heads,rows/16),128,0,stream>>>(w.q.data(),w.gate.data(),
+                            cache,w.command.data(),capacity,layer.window,heads,kv);
+                    else
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
-                if (tensor_ && rows<=block_)
-                    strix::cuda::core::sm120::split_attention(w.q.data(),w.gate.data(),cache,w.command.data(),
-                        capacity,layer.window,heads,kv,rows,0,w.partial.data(),stream);
-                else if (tensor_ && wide_ && rows>=256)
-                    gpu::check(strix::cuda::core::sm120::launch_gqa_fa_wide(
-                        w.q.data(),w.gate.data(),cache,w.command.data(),
-                        capacity,layer.window,heads,kv,rows,stream), "gqa_fa_wide");
-                else if (tensor_ && wide_ && rows>=64)
-                    strix::cuda::core::sm120::tensor_attention<<<dim3(heads,(rows+63)/64),128,0,stream>>>(
-                        w.q.data(),w.gate.data(),cache,w.command.data(),capacity,layer.window,heads,kv,rows);
-                else if (wide_ && rows>=64)
-                    strix::cuda::core::sm120::causal_rows<<<dim3(heads,(rows+15)/16),256,0,stream>>>(
-                        w.q.data(),w.gate.data(),cache,w.command.data(),capacity,layer.window,heads,kv,rows);
-                else
+                    if (tensor_ && rows<=block_)
+                        strix::cuda::core::sm120::split_attention(w.q.data(),w.gate.data(),cache,w.command.data(),
+                            capacity,layer.window,heads,kv,rows,0,w.partial.data(),stream);
+                    else if (tensor_ && wide_ && rows>=256)
+                        gpu::check(strix::cuda::core::sm120::launch_gqa_fa_wide(
+                            w.q.data(),w.gate.data(),cache,w.command.data(),
+                            capacity,layer.window,heads,kv,rows,stream), "gqa_fa_wide");
+                    else if (tensor_ && wide_ && rows>=64)
+                        strix::cuda::core::sm120::tensor_attention<<<dim3(heads,(rows+63)/64),128,0,stream>>>(
+                            w.q.data(),w.gate.data(),cache,w.command.data(),capacity,layer.window,heads,kv,rows);
+                    else if (wide_ && rows>=64)
+                        strix::cuda::core::sm120::causal_rows<<<dim3(heads,(rows+15)/16),256,0,stream>>>(
+                            w.q.data(),w.gate.data(),cache,w.command.data(),capacity,layer.window,heads,kv,rows);
+                    else
 #endif
-                op::causal_gate<<<dim3(heads,rows),32,0,stream>>>(w.q.data(),w.gate.data(),
-                    cache,w.command.data(),capacity,layer.window,heads,kv);
-                cache+=capacity*512;
+                    op::causal_gate<<<dim3(heads,rows),32,0,stream>>>(w.q.data(),w.gate.data(),
+                        cache,w.command.data(),capacity,layer.window,heads,kv);
+                    cache+=capacity*512;
+                }
 #if defined(__HIPCC__)
                 linear(att+"o_proj",w.q.data(),y,heads*128,hidden,true,false,0,0,false,nullptr,
                        fuse_int8_norm || fuse_bf16_norm, col_ptr, rows);
@@ -1448,6 +1472,7 @@ public:
         tensor_=tensor;
         (void)turbo;
         block_=static_cast<unsigned>(envcfg::number<int>("STRIX_DFLASH_BLOCK",16,4,static_cast<int>(max_block)));
+        kv4_pack_=envcfg::strict_flag("STRIX_MUSE_KV4_PACK",false) && !plan_.nvfp4;
         direct_=direct!=nullptr;
 #if defined(__HIPCC__) && defined(__linux__)
         // Keep measured rounds local to the deployment. Explicit --window-ms
@@ -1603,7 +1628,7 @@ public:
                 if (!device_target_ || !sharded_draft_ || cmd.rows!=block_ || cmd.capacity>context_tokens())
                     throw std::runtime_error("invalid Muse TP2 selector command");
                 if (!work_ || work_->capacity!=cmd.capacity)
-                    work_=std::make_unique<Workspace>(cmd.capacity,true,wmma_,false,true,1U,block_);
+                    work_=std::make_unique<Workspace>(cmd.capacity,true,wmma_,false,true,1U,block_,kv4_pack_);
                 resident_forward(std::span<const unsigned>(cmd.tokens).first(1),cmd.start,true,nullptr,false,false,true);
                 continue;
             }
@@ -1617,7 +1642,7 @@ public:
                     (cmd.start && (!work_ || work_->capacity!=cmd.capacity)))
                     throw std::runtime_error("invalid peer cache capacity");
                 if (!work_ || work_->capacity!=cmd.capacity)
-                    work_=std::make_unique<Workspace>(cmd.capacity,sharded_draft_,wmma_,false,sharded_draft_,1U,block_);
+                    work_=std::make_unique<Workspace>(cmd.capacity,sharded_draft_,wmma_,false,sharded_draft_,1U,block_,kv4_pack_);
                 resident_forward(std::span<const unsigned>(cmd.tokens).first(cmd.rows),cmd.start,false,nullptr,plain);
             } else {
                 if (cmd.capacity) throw std::runtime_error("mismatched TP2 modes");
@@ -1646,7 +1671,7 @@ public:
         if (device_target_) {
             unsigned need=static_cast<unsigned>(job.prompt.size()+job.max_tokens);
             if (!prices_[1]) need=std::max(need,static_cast<unsigned>(job.prompt.size())+block_);
-            if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_),wmma_,tensor_,sharded_draft_,1U,block_);
+            if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_),wmma_,tensor_,sharded_draft_,1U,block_,kv4_pack_);
         }
         if (packed_draft_) {
             if (job.stop_tokens.size()>vocab) throw std::invalid_argument("too many stop tokens");
@@ -2218,6 +2243,7 @@ public:
         const unsigned heads = peer_ ? 16U : 32U, kv = peer_ ? 1U : 2U, ff = peer_ ? 9984U : 19968U;
         const bool allow_wire = solo_slot.has_value() || total_rows > 32U;
         auto cache = w.kv.data();
+        auto cache_q4 = w.kv_q4.data();
 #if defined(__HIPCC__)
         const bool fuse_norms = wmma_ && !nv && total_rows >= 16 && (total_rows % 16) == 0;
         const bool fuse_int8_norm = fuse_norms && peer_ && allow_wire && total_rows > block_ && int8_wire_ && (total_rows * hidden) % 256U == 0U;
@@ -2283,46 +2309,66 @@ public:
             op::norm<<<total_rows*heads, 128, 0, stream>>>(w.q.data(), w.q.data(), nullptr, 128, 1e-5F, false, false, 3.87F);
             op::norm<<<total_rows*kv, 128, 0, stream>>>(w.k.data(), w.k.data(), nullptr, 128, 1e-5F, false, false, 1);
             unsigned capacity = layer.window ? layer.window + scratch : w.capacity;
-            op::store_heads_batched<<<dim3(heads+kv, total_rows), 64, 0, stream>>>(
-                w.q.data(), w.k.data(), w.v.data(), cache, w.row_pos.data(), w.slot_kv_stride,
-                capacity, heads, kv, layer.theta, !nv && !layer.window);
+            if (w.kv4_pack && !nv && !layer.window) {
+                op::store_heads_batched<<<dim3(heads+kv, total_rows), 64, 0, stream>>>(
+                    w.q.data(), w.k.data(), w.v.data(), cache_q4, w.row_pos.data(), w.slot_kv_q4_stride,
+                    capacity, heads, kv, layer.theta);
 #if defined(__HIPCC__)
-            if (solo_slot && wmma_ && wide_ && total_rows >= 16)
-                op::causal_gate_wmma<<<dim3(heads, (total_rows+63)/64), 128, 0, stream>>>(
-                    w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
-                    w.command.data(), capacity, layer.window, heads, kv, total_rows);
-            else if (solo_slot && wide_ && total_rows >= 16 && total_rows % 16 == 0)
-                op::causal_gate<4, 4><<<dim3(heads, total_rows/16), 128, 0, stream>>>(
-                    w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
-                    w.command.data(), capacity, layer.window, heads, kv);
-            else if (wmma_ && total_rows <= w.num_slots * block_)
-                op::split_gate_batched(w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
-                    capacity, layer.window, heads, kv, total_rows, w.fragments.data(), stream);
-            else
+                if (solo_slot && wide_ && total_rows >= 16 && total_rows % 16 == 0)
+                    op::causal_gate<4, 4><<<dim3(heads, total_rows/16), 128, 0, stream>>>(
+                        w.q.data(), w.gate.data(), cache_q4 + std::size_t{*solo_slot} * w.slot_kv_q4_stride,
+                        w.command.data(), capacity, layer.window, heads, kv);
+                else if (wmma_ && total_rows <= w.num_slots * block_)
+                    op::split_gate_batched(w.q.data(), w.gate.data(), cache_q4, w.row_pos.data(), w.slot_kv_q4_stride,
+                        capacity, layer.window, heads, kv, total_rows, w.fragments.data(), stream);
+                else
+#endif
+                op::causal_gate_batched<<<dim3(heads, total_rows), 32, 0, stream>>>(
+                    w.q.data(), w.gate.data(), cache_q4, w.row_pos.data(), w.slot_kv_q4_stride,
+                    capacity, layer.window, heads, kv);
+                cache_q4 += std::size_t{capacity} * 16ULL;
+            } else {
+                op::store_heads_batched<<<dim3(heads+kv, total_rows), 64, 0, stream>>>(
+                    w.q.data(), w.k.data(), w.v.data(), cache, w.row_pos.data(), w.slot_kv_stride,
+                    capacity, heads, kv, layer.theta, !nv && !layer.window);
+#if defined(__HIPCC__)
+                if (solo_slot && wmma_ && wide_ && total_rows >= 16)
+                    op::causal_gate_wmma<<<dim3(heads, (total_rows+63)/64), 128, 0, stream>>>(
+                        w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
+                        w.command.data(), capacity, layer.window, heads, kv, total_rows);
+                else if (solo_slot && wide_ && total_rows >= 16 && total_rows % 16 == 0)
+                    op::causal_gate<4, 4><<<dim3(heads, total_rows/16), 128, 0, stream>>>(
+                        w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
+                        w.command.data(), capacity, layer.window, heads, kv);
+                else if (wmma_ && total_rows <= w.num_slots * block_)
+                    op::split_gate_batched(w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
+                        capacity, layer.window, heads, kv, total_rows, w.fragments.data(), stream);
+                else
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
-            if (solo_slot && tensor_ && wide_ && total_rows >= 256)
-                gpu::check(strix::cuda::core::sm120::launch_gqa_fa_wide(
-                    w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
-                    w.command.data(), capacity, layer.window, heads, kv, total_rows, stream), "gqa_fa_wide");
-            else if (solo_slot && tensor_ && wide_ && total_rows >= 64)
-                strix::cuda::core::sm120::tensor_attention<<<dim3(heads, (total_rows+63)/64), 128, 0, stream>>>(
-                    w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
-                    w.command.data(), capacity, layer.window, heads, kv, total_rows);
-            else if (solo_slot && wide_ && total_rows >= 64)
-                strix::cuda::core::sm120::causal_rows<<<dim3(heads, (total_rows+15)/16), 256, 0, stream>>>(
-                    w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
-                    w.command.data(), capacity, layer.window, heads, kv, total_rows);
-            else if (tensor_ && total_rows <= w.num_slots * block_)
-                strix::cuda::core::sm120::split_attention_batched(
-                    w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
-                    capacity, layer.window, heads, kv, total_rows, w.partial.data(), stream);
-            else
+                if (solo_slot && tensor_ && wide_ && total_rows >= 256)
+                    gpu::check(strix::cuda::core::sm120::launch_gqa_fa_wide(
+                        w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
+                        w.command.data(), capacity, layer.window, heads, kv, total_rows, stream), "gqa_fa_wide");
+                else if (solo_slot && tensor_ && wide_ && total_rows >= 64)
+                    strix::cuda::core::sm120::tensor_attention<<<dim3(heads, (total_rows+63)/64), 128, 0, stream>>>(
+                        w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
+                        w.command.data(), capacity, layer.window, heads, kv, total_rows);
+                else if (solo_slot && wide_ && total_rows >= 64)
+                    strix::cuda::core::sm120::causal_rows<<<dim3(heads, (total_rows+15)/16), 256, 0, stream>>>(
+                        w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
+                        w.command.data(), capacity, layer.window, heads, kv, total_rows);
+                else if (tensor_ && total_rows <= w.num_slots * block_)
+                    strix::cuda::core::sm120::split_attention_batched(
+                        w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
+                        capacity, layer.window, heads, kv, total_rows, w.partial.data(), stream);
+                else
 #endif
-            op::causal_gate_batched<<<dim3(heads, total_rows), 32, 0, stream>>>(
-                w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
-                capacity, layer.window, heads, kv);
-            cache += std::size_t{capacity} * 512;
+                op::causal_gate_batched<<<dim3(heads, total_rows), 32, 0, stream>>>(
+                    w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
+                    capacity, layer.window, heads, kv);
+                cache += std::size_t{capacity} * 512;
+            }
 #if defined(__HIPCC__)
             linear_batched(att + "o_proj", w.q.data(), w.y.data(), heads*128, hidden, total_rows, true, false, false, 0,
                            nullptr, fuse_int8_norm || fuse_bf16_norm, col_ptr, total_rows, allow_wire);
@@ -2498,7 +2544,7 @@ public:
             throw std::invalid_argument("Muse batched cohort requires --device-target");
         if (slots == 0 || context == 0 || context > context_tokens())
             throw std::invalid_argument("Muse batched cohort: invalid slots or context");
-        work_ = std::make_unique<Workspace>(std::max(4096U, context), bool(packed_draft_), wmma_, tensor_, sharded_draft_, slots, block_);
+        work_ = std::make_unique<Workspace>(std::max(4096U, context), bool(packed_draft_), wmma_, tensor_, sharded_draft_, slots, block_, kv4_pack_);
 #ifdef STRIX_PACKED_ROWS_SM120
         if (wide_ && tensor_ && !lt_ && !fractional_ && !fp8_int4_) prepare_prompt();
 #endif

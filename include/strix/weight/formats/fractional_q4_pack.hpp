@@ -50,27 +50,38 @@ STRIX_FRAC_Q4_PACK_HD inline std::uint8_t fractional_q4_clamp_code(float q) {
     return static_cast<std::uint8_t>(q);
 }
 
+STRIX_FRAC_Q4_PACK_HD inline std::uint8_t* fractional_q4_packed_ptr(FractionalKV& group) {
+    return reinterpret_cast<std::uint8_t*>(&group.packed);
+}
+
+STRIX_FRAC_Q4_PACK_HD inline const std::uint8_t* fractional_q4_packed_ptr(const FractionalKV& group) {
+    return reinterpret_cast<const std::uint8_t*>(&group.packed);
+}
+
 STRIX_FRAC_Q4_PACK_HD inline void pack_q4_codes(const std::uint8_t codes[kFractionalQ4GroupSize],
                                                 std::uint16_t scale_bits,
                                                 std::uint16_t offset_bits,
                                                 FractionalKV& out) {
+    std::uint8_t* dst = fractional_q4_packed_ptr(out);
     for (std::size_t b = 0; b < 16; ++b) {
         const std::uint8_t lo = static_cast<std::uint8_t>(codes[2 * b] & 0x0FU);
         const std::uint8_t hi = static_cast<std::uint8_t>(codes[2 * b + 1] & 0x0FU);
-        out.packed[b] = static_cast<std::uint8_t>(lo | static_cast<std::uint8_t>(hi << 4U));
+        dst[b] = static_cast<std::uint8_t>(lo | static_cast<std::uint8_t>(hi << 4U));
     }
     out.scale = scale_bits;
     out.offset = offset_bits;
 }
 
 STRIX_FRAC_Q4_PACK_HD inline std::uint8_t unpack_q4_code(const FractionalKV& group, unsigned i) {
-    return static_cast<std::uint8_t>((group.packed[i >> 1U] >> (4U * (i & 1U))) & 0x0FU);
+    const std::uint8_t* src = fractional_q4_packed_ptr(group);
+    return static_cast<std::uint8_t>((src[i >> 1U] >> (4U * (i & 1U))) & 0x0FU);
 }
 
 STRIX_FRAC_Q4_PACK_HD inline void unpack_q4_group(const FractionalKV& group,
                                                   std::uint8_t codes[kFractionalQ4GroupSize]) {
+    const std::uint8_t* src = fractional_q4_packed_ptr(group);
     for (std::size_t b = 0; b < 16; ++b) {
-        const std::uint8_t byte = group.packed[b];
+        const std::uint8_t byte = src[b];
         codes[2 * b] = static_cast<std::uint8_t>(byte & 0x0FU);
         codes[2 * b + 1] = static_cast<std::uint8_t>((byte >> 4U) & 0x0FU);
     }
@@ -92,10 +103,11 @@ STRIX_FRAC_Q4_PACK_HD inline void pack_q4_group(const float src[kFractionalQ4Gro
     const float s = f16_bits_to_f32(out.scale);
     out.offset = f32_to_f16_bits(lo / s);
     const float o = f16_bits_to_f32(out.offset);
+    std::uint8_t* dst = fractional_q4_packed_ptr(out);
     for (std::size_t b = 0; b < 16; ++b) {
         const std::uint8_t c0 = fractional_q4_clamp_code(fractional_q4_nearbyint(src[2 * b] / s - o));
         const std::uint8_t c1 = fractional_q4_clamp_code(fractional_q4_nearbyint(src[2 * b + 1] / s - o));
-        out.packed[b] = static_cast<std::uint8_t>(c0 | static_cast<std::uint8_t>(c1 << 4U));
+        dst[b] = static_cast<std::uint8_t>(c0 | static_cast<std::uint8_t>(c1 << 4U));
     }
 }
 
@@ -110,8 +122,9 @@ STRIX_FRAC_Q4_PACK_HD inline void dequant_q4_group(const FractionalKV& group,
     using namespace numeric::f16_bits;
     const float s = f16_bits_to_f32(group.scale);
     const float o = f16_bits_to_f32(group.offset);
+    const std::uint8_t* src = fractional_q4_packed_ptr(group);
     for (std::size_t b = 0; b < 16; ++b) {
-        const std::uint8_t byte = group.packed[b];
+        const std::uint8_t byte = src[b];
         dst[2 * b] = (static_cast<float>(byte & 0x0FU) + o) * s;
         dst[2 * b + 1] = (static_cast<float>((byte >> 4U) & 0x0FU) + o) * s;
     }
@@ -122,8 +135,9 @@ STRIX_FRAC_Q4_PACK_HD inline void dequant_q4_group_f16_bits(const FractionalKV& 
     using namespace numeric::f16_bits;
     const float s = f16_bits_to_f32(group.scale);
     const float o = f16_bits_to_f32(group.offset);
+    const std::uint8_t* src = fractional_q4_packed_ptr(group);
     for (std::size_t b = 0; b < 16; ++b) {
-        const std::uint8_t byte = group.packed[b];
+        const std::uint8_t byte = src[b];
         dst[2 * b] = f32_to_f16_bits((static_cast<float>(byte & 0x0FU) + o) * s);
         dst[2 * b + 1] = f32_to_f16_bits((static_cast<float>((byte >> 4U) & 0x0FU) + o) * s);
     }
