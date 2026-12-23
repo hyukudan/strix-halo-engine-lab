@@ -76,6 +76,7 @@ void validate(const sv::HttpRequest& request, const sv::Json& body) {
     if (const auto* strix=body.find("strix"); strix && strix->is_object())
         for (const auto& [key,value]:strix->as_object()) {
             if (value.is_null()) continue;
+            if (key=="skeleton") continue;
             if (request.path!="/v1/completions" && (key=="thinking_policy" || key=="max_thinking_tokens" || key=="answer_room_tokens")) continue;
             refuse("strix."+key);
         }
@@ -207,6 +208,9 @@ MinimaxApi::MinimaxApi(ApiTokenizer tokenizer, sv::GenerationQueue& queue, Minim
     config.exact_max_tokens=true;
     config.minimal_metadata=true;
     config.status_slots=shared_options->http_slots;
+    if (shared_options->concurrent_cohort && shared_options->http_slots >= 2U)
+        config.http_slots = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(shared_options->http_slots, std::numeric_limits<std::uint32_t>::max()));
     config.explicit_thinking_only=true;
     config.tokenize_text_field=true;
     config.session_error_envelope=true;

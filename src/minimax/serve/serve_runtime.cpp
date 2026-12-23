@@ -784,6 +784,7 @@ public:
             }
             cohort_session = std::make_unique<sv::CohortSession>(queue, *cohort_lead.replica, cohort_config,
                                                                  std::move(hooks));
+            concurrent_cohort = eng.slots() >= 2U;
             if (session_cli) {
                 // the session command line through the shared home's disk tier (one named session, then exit)
                 if (!cohort_turns) throw std::runtime_error("MiniMax session command line: named sessions are off");

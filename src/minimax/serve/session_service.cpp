@@ -379,6 +379,7 @@ public:
             observer_=std::make_unique<Observer>(assets_->info);
             MinimaxApiOptions ao;
             ao.http_slots=assets_->info.slots; ao.model_id=p.model_id;
+            ao.concurrent_cohort=assets_->concurrent_cohort;
             ao.default_max_tokens=p.max_tokens; ao.context_tokens=assets_->info.context_tokens;
             ao.session_enabled=assets_->session_enabled; ao.deployment=assets_->deployment;
             ao.engine_samples=assets_->supports_sampling();
