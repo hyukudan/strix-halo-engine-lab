@@ -403,6 +403,7 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
     namespace coop = strix::dist::coop;
     const unsigned rank = a.lockstep ? topo.local_rank : 0U;
     const bool speculative = !a.dflash.empty();
+    const bool window_ring_pf = a.lockstep && strix::envcfg::flag("STRIX_INKLING_PF_WINDOW_RING", false);
     std::unique_ptr<MiniResidentDFlash> draft;
     if (speculative && (!rank || a.parallel_draft)) {
         if (const auto why = mini_dflash_asset_problem(a.dflash); !why.empty())
@@ -439,7 +440,8 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
                       (unsigned(a.split_kv) << 6U) | (unsigned(a.trunk) << 7U) | (unsigned(a.rounded_slots) << 9U) |
                       (unsigned(a.row_cuts) << 10U) | (unsigned(a.attention.output) << 11U) |
                       (unsigned(a.attention.rounded) << 12U) | (unsigned(a.balance_tiles) << 13U) |
-                      (unsigned(a.attention.heads) << 14U) | (unsigned(a.attention.partial) << 15U);
+                      (unsigned(a.attention.heads) << 14U) | (unsigned(a.attention.partial) << 15U) |
+                      (unsigned(window_ring_pf) << 16U);
         hello.profile = static_cast<unsigned>(draft_tier);
         hello.slots = d.max_verify_rows();
         hello.rank = rank;
@@ -510,7 +512,6 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
     }
     const auto position = [&] { return std::uint64_t{d.committed()}; };
     const auto swap = rounds::compact_verify_exchange([&](auto out, auto in) { link->exchange_host(out, in); });
-    const bool window_ring_pf = a.lockstep && strix::envcfg::flag("STRIX_INKLING_PF_WINDOW_RING", false);
     const auto ring_ws = window_ring_pf ? prompt_windows(d, prompt.size(), a.width) : std::vector<layers::Window>{};
     const bool use_window_ring = window_ring_pf && link && ring_ws.size() >= 2U;
     if (window_ring_pf && link && !use_window_ring)
@@ -531,6 +532,7 @@ int lockstep_run(MiniResidentDecoder& d, const strix::device::Topology& topo, co
             draft->observe_prompt_tokens(0U, prompt);
         }
         const auto begin = Clock::now();
+        if (use_window_ring) link->quiesce(d.stream());
         const unsigned first = use_window_ring
             ? ring_prefill(d, link->transport(), rank, prompt, ring_ws, pack_id, bool(draft), peer_drafts)
             : d.prefill(prompt);
