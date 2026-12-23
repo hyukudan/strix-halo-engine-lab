@@ -245,6 +245,10 @@ class GatedBank {
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
         ~Wait() { bank.waited += std::chrono::steady_clock::now() - start; }
     };
+    struct ResetRows {
+        std::vector<uint32_t> &rows;
+        ~ResetRows() noexcept { std::fill(rows.begin(), rows.end(), 0U); }
+    };
     int gated(unsigned layer) const {
         int index = layer < rows.size() ? ts_dg_gated_index(ctx.get(), int(layer)) : -1;
         if (index < 0)
@@ -376,11 +380,13 @@ class GatedBank {
             local = std::make_unique<Buffer<unsigned>>(selected);
             routes = local.get();
         }
-        open = true;
         gate.join_rows();
-        rows[layer] = count;
-        checked(ts_begin(c, rows.data(), int(rows.size())));
-        rows[layer] = 0;
+        {
+            ResetRows reset_rows{rows};
+            rows[layer] = count;
+            checked(ts_begin(c, rows.data(), int(rows.size())));
+        }
+        open = true;
         checked(ts_dg_enqueue_begin(c, gate.stream));
         checked(ts_dg_enqueue_export(c, g, reinterpret_cast<const int32_t *>(routes->p), routes->n, 0, gate.stream));
         checked(ts_dg_enqueue_wait(c, g, gate.stream));
@@ -404,13 +410,15 @@ class GatedBank {
         Wait wait{*this};
         auto c = ctx.get();
         const unsigned n = static_cast<unsigned>(rows.size());
-        std::fill(rows.begin(), rows.end(), 0);
-        const unsigned lim = (active_layers == 0 || active_layers >= n) ? n : active_layers;
-        for (unsigned i = 0; i < lim; ++i)
-            rows[i] = 1;
-        gate.join_rows();
-        checked(ts_begin(c, rows.data(), int(rows.size())));
-        std::fill(rows.begin(), rows.end(), 0);
+        {
+            ResetRows reset_rows{rows};
+            std::fill(rows.begin(), rows.end(), 0U);
+            const unsigned lim = (active_layers == 0 || active_layers >= n) ? n : active_layers;
+            for (unsigned i = 0; i < lim; ++i)
+                rows[i] = 1;
+            gate.join_rows();
+            checked(ts_begin(c, rows.data(), int(rows.size())));
+        }
         open = true;
         try {
             checked(ts_dg_enqueue_begin(c, stream));
@@ -420,12 +428,21 @@ class GatedBank {
             throw;
         }
     }
-    void export_wait_layer(unsigned layer, const int32_t *d_ids, int count, Queue stream) {
+    void export_layer(unsigned layer, const int32_t *d_ids, int count, Queue stream) {
         Wait wait{*this};
         auto c = ctx.get();
         g = gated(layer);
         checked(ts_dg_enqueue_export(c, g, d_ids, count, 0, stream));
+    }
+    void wait_layer(unsigned layer, Queue stream) {
+        Wait wait{*this};
+        auto c = ctx.get();
+        g = gated(layer);
         checked(ts_dg_enqueue_wait(c, g, stream));
+    }
+    void export_wait_layer(unsigned layer, const int32_t *d_ids, int count, Queue stream) {
+        export_layer(layer, d_ids, count, stream);
+        wait_layer(layer, stream);
     }
     void end_pass(Queue stream) {
         if (!std::exchange(open, false))
@@ -442,13 +459,15 @@ class GatedBank {
         Wait wait{*this};
         auto c = ctx.get();
         const unsigned n = static_cast<unsigned>(rows.size());
-        std::fill(rows.begin(), rows.end(), 0);
-        const unsigned lim = (active_layers == 0 || active_layers >= n) ? n : active_layers;
-        for (unsigned i = 0; i < lim; ++i)
-            rows[i] = 1;
-        gate.join_rows();
-        checked(ts_begin(c, rows.data(), int(rows.size())));
-        std::fill(rows.begin(), rows.end(), 0);
+        {
+            ResetRows reset_rows{rows};
+            std::fill(rows.begin(), rows.end(), 0U);
+            const unsigned lim = (active_layers == 0 || active_layers >= n) ? n : active_layers;
+            for (unsigned i = 0; i < lim; ++i)
+                rows[i] = 1;
+            gate.join_rows();
+            checked(ts_begin(c, rows.data(), int(rows.size())));
+        }
         open = true;
     }
     void enqueue_begin_pass(Queue stream) {
