@@ -1,10 +1,42 @@
-# Server configuration example.
-# - strix-hip-decode-token --serve-config FILE reads the nested [http] table below.
-# - strix-serve --serve-config FILE reads flat root keys (e.g. model, asset, bind, port, profile, backend);
-#   run `strix-serve --print-serve-config --serve-config FILE` to inspect expanded options.
-# - Linux systemd defaults read STRIX_MODEL / STRIX_SERVE_ARGS from strix.env; Windows uses serve.args.
+# Server configuration for `strix-serve --serve-config FILE` (flat root keys only).
+# Inspect expanded options with:
+#   strix-serve --serve-config /etc/strix/serve.toml --print-serve-config
+#
+# Schema matches shell_options[] in src/serve/run.cpp. Command-line flags override
+# values set here. Do NOT add a [http] table: strix-serve rejects nested tables.
+#
+# Note: `strix-hip-decode-token --serve-config FILE` uses a separate nested schema
+# (e.g. [http] serve = true, bind = "...", port = 8080); see docs/engine/serving/serve-config.md.
+# The default Linux strix.service unit reads STRIX_MODEL / STRIX_SERVE_ARGS from
+# /etc/strix/strix.env and does not read this file. Windows uses serve.args.
 
-[http]
-serve = true
+# HTTP listener address and port.
 bind = "127.0.0.1"
 port = 8080
+
+# Model selection and registry lookup (registry paths resolve relative to this file).
+# model = "qwen3.8-flash-next"
+# registry_root = "/usr/share/strix"
+# registry = "models/registry.toml"
+# description = "models/qwen3.8-flash-next.toml"
+# asset = "/var/lib/strix/models/model.gguf"
+# vision = "/var/lib/strix/models/mmproj.gguf"
+
+# Backend, profile, and precision selection.
+# backend = "hip"                 # hip | cuda
+# profile = "exact"               # exact | fast | quality | turbo
+# kv = "native"                   # native | fp32 | fp16 | bf16 | fp8 | int8 | int4 | nvfp4 | k8v4 | nvfp4-rne
+
+# Placement and multi-device controls.
+# device_count = 1                # 1..64
+# concurrency = 1                 # 1..4096
+# placement = "single"            # single | replica | layers | tensor | speculation | hybrid_ep_tp | prefill_decode
+
+# Prefix cache, MoE expansion, all-on, and loop controls.
+# prefix_cache_intermediate_limit = 0
+# all_on = false
+# all_on_band = "default"
+# moe_topk = "off"                # off | N
+# moe_norm_scale = "none"         # none | eq4 (requires moe_topk)
+# loop = "off"                    # off | N | auto
+# loop_exit = "off"               # off | on
