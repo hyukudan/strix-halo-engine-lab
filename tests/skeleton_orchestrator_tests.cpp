@@ -39,9 +39,9 @@ void cycle(unsigned k, bool cancel, unsigned cap = 512, unsigned req_max = 1200)
     auto plan = queue.take(true).value();
     // B2: planner must always run greedy.
     check(plan.job.sampling.temperature == 0.0 && plan.job.sampling.top_p == 1.0, "planner must be greedy");
-    // B11: default planner cap (512) = clamp(max_tokens / 4, 48, 128); explicit overrides apply up to max_tokens / 2.
+    // B11: default planner cap (512) = clamp(max_tokens / 4, 48, 256); explicit overrides apply up to max_tokens / 2.
     const auto expected_cap = (cap == 512U)
-        ? std::min(std::clamp<unsigned>(req_max / 4U, 48U, 128U), req_max / 2U)
+        ? std::min(std::clamp<unsigned>(req_max / 4U, 48U, 256U), req_max / 2U)
         : std::min(cap, req_max / 2U);
     check(plan.job.max_tokens == expected_cap, "unexpected planner max_tokens cap");
     std::string outline = "T!";
@@ -250,6 +250,26 @@ int main() {
     check(bold_wrapped.size() == 2 && bold_wrapped[0] == "Alpha" && bold_wrapped[1] == "Beta", "strip trailing **");
     const auto cited = S::parse_outline("1. Item [1]\n2. Other");
     check(cited.size() == 2 && cited[0] == "Item [1]" && cited[1] == "Other", "ignore bracketed [1] in numbered list");
+    // Thinking-wrapped JSON outlines (closed think tags, bracket noise inside think, markdown fence after </think>).
+    const auto think_wrapped = S::parse_outline(
+        "<think>Compare [1] and {draft} first.</think>\n[\"Paxos\",\"Raft\",\"PBFT\"]");
+    check(think_wrapped.size() == 3 && think_wrapped[0] == "Paxos" && think_wrapped[2] == "PBFT",
+          "thinking-wrapped JSON outline");
+    const auto implicit_think = S::parse_outline(
+        "Reasoning with [note] inside.</think>\n```json\n[\"Zab\",\"Tendermint\"]\n```");
+    check(implicit_think.size() == 2 && implicit_think[0] == "Zab" && implicit_think[1] == "Tendermint",
+          "implicit-open think tag with fenced JSON");
+    const auto multi_think = S::parse_outline(
+        "<think>first [x]</think>\n<think>second [y]</think>\n[\"A\",\"B\"]");
+    check(multi_think.size() == 2 && multi_think[0] == "A" && multi_think[1] == "B",
+          "multiple think blocks before JSON");
+    // Truncated/unclosed <think> blocks must return empty instead of parsing partial reasoning.
+    check(S::parse_outline("<think>Let me list:\n- Paxos\n- Raft\n- PBFT").empty(),
+          "truncated think with bullets must fail");
+    check(S::parse_outline("<think>[\"Paxos\",\"Raft\"]").empty(),
+          "unclosed think with JSON must fail");
+    check(S::parse_outline("<think>ok</think>[\"A\",\"B\"]<think>trailing").empty(),
+          "trailing unclosed think must fail");
     // Excess titles trimmed to max_sections (default 8) instead of returning empty.
     check(S::parse_outline(R"(["1","2","3","4","5","6","7","8","9","10"])").size() == 8, "trim to default 8");
     check(S::parse_outline("1. a\n2) a").empty() && S::parse_outline("[bad").empty());
@@ -275,7 +295,8 @@ int main() {
     cycle(16, false);   // Trimmed to default max 8 sections.
     for (unsigned k = 4; k <= 8; ++k) cycle(k, false);
     cycle(4, true);
-    cycle(4, false, 300, 1200); // Explicit planner_max_tokens override (>128) respected up to max_tokens / 2.
+    cycle(6, false, 512, 1024); // Default cap gives 256 tokens at max_tokens=1024 (6 x 128 section budget remains).
+    cycle(4, false, 300, 1200); // Explicit planner_max_tokens override (>256) respected up to max_tokens / 2.
     test_budget_reduction_and_fallback();
     test_fail_fast_before_planner();
     test_section_retry_once();
