@@ -14820,7 +14820,7 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--mtp-draft" || a == "--mtp-max-drafts") { mtp_draft = unsigned(std::stoul(next())); mtp_draft_set = true; }
         else if (a == "--mtp-h-first") mtp_h_first = true;
         else if (a == "--mtp-pre-norm") mtp_pre_norm = true;
-        else if (a == "--no-graph") use_graph = false;
+        else if (a == "--no-graph" || a == "--no-hip-graphs") use_graph = false;
         else if (a == "--profile") profile = next();
         else if (a == "--profile-prefill") profile_prefill = true;
         else if (a == "--profile-decode") profile_decode = true;
@@ -14862,7 +14862,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --prefill-chunk <N>        Prefill chunk size (default: HIP 4096 (2048 if <4 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
                       << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
-                      << "  --no-graph                 Disable CUDA/HIP Graphs\n"
+                      << "  --no-graph/--no-hip-graphs Disable CUDA/HIP Graphs\n"
                       << "  --profile-prefill          Print event-based prefill profile\n"
                       << "  --ep2-rank <0|1>           EP2 rank (with --ep2-peer)\n"
                       << "  --ep2-peer <spec>          EP2 transport (usb4auto|HOST:PORT|...)\n"
@@ -15303,7 +15303,8 @@ inline int run_main(int argc, char **argv) {
     gpu::check(STRIX_GN_API(MemGetInfo)(&free_b, &total_b));
     std::cout << std::fixed << std::setprecision(2) << "Loaded "
               << (double(runner.store.total_bytes) / double(1ULL << 30)) << " GiB in " << load_s
-              << " s | chunk=" << runner.prefill_chunk << " graph=" << (use_graph ? "on" : "off")
+              << " s | chunk=" << runner.prefill_chunk
+              << " graph=" << (!use_graph ? "off" : (concurrency > 8U ? "off(c>8)" : "on"))
               << " concurrency=" << concurrency
               << " mtp=" << (runner.mtp_drafter ? "loaded" : "off")
               << " indexer=" << (runner.skip_indexer ? "skip(ctx<=2048)" : "append")
@@ -15596,7 +15597,11 @@ inline int run_main(int argc, char **argv) {
                 runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
                 runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
                 runner.prof_end_decode_step();
-            } else if (use_graph) {
+            } else if (use_graph && concurrency <= 8U) {
+                // Only capture multislot_decode_graph for concurrency <= 8: wider batches (16/32/64)
+                // enter T > 8 / T >= 16 branches that can lazily allocate scratch buffers (e.g.
+                // pf.hip_x16_tmp / pf.hip_x16_act) or synchronize inside stream capture, matching
+                // the <= 8 guard in nano_cohort_backend.hpp.
                 runner.multislot_decode_graph.launch(runner.stream, [&]() {
                     runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
                     runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
