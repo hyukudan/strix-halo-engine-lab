@@ -102,6 +102,20 @@ are not yet driven by the declarations, and prefix transfer is unbound; no shipp
 DS41's declaration estimates tensor/token capacity; `ds41_serialized_bytes` uses the actual vectors and serializer
 layout for traffic, including framing and short or absent top-k data.
 
+### Heterogeneous and multi-device state contract
+
+Each `state::Piece` (`include/strix/pair/state_owners.hpp`) carries optional wire-compatibility metadata:
+
+- `dtype` (`state::Dtype`, default `unspecified`) — wire element type (`f32`, `bf16`, `f16`, `fp8_e4m3`, `fp8_block`, `fp4_block`, `i8`, `i4`, `u32`, `raw_bytes`)
+- `layout` (`state::Layout`, default `unspecified`) — wire memory layout (`row_major`, `head_major`, `paged`, `planar`, `interleaved`)
+- `numeric_identity` (`uint64_t`, default `0` = unspecified) — non-zero values bind producer and consumer numeric identity
+
+In `include/strix/pair/prefill_decode.hpp`, `Plan` and `check_family_compatibility()` support any `world >= 1`.
+`check_piece_compatibility()` and `check_family_compatibility()` negotiate sender and receiver declarations
+fail-closed: both sides leaving `dtype`, `layout`, or `numeric_identity` unspecified remains backward-compatible,
+while any mismatch in `world`, piece count, `bytes`, `dtype`, `layout`, or `numeric_identity` (including specified vs
+unspecified) fails closed with a diagnostic reason.
+
 ## More than two nodes
 
 The host planners take any number of ranks. `strix/pair/split_plan.hpp` prices a line of N layer stages

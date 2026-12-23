@@ -1010,12 +1010,18 @@ window stream shared by all slots. The calibration replay runs once.
 | `POST /v1/responses` | OpenAI Responses format, stateless; `stream` with typed events |
 | `GET /v1/models` | the served model (with `capabilities_id`) |
 | `GET /v1/capabilities` | what this server executes: endpoints, sampling policy and modes, stream features, unavailable features |
+| `GET /v1/effective-config` | authenticated `strix.effective_config` JSON combining `strix::envcfg::registered()` (`env`) and `strix::levers::published()` (`levers`) |
 | `POST /tokenize`, `POST /detokenize` | `{"text"}` ↔ `{"tokens"}` with the model tokenizer |
 | `GET /health`, `GET /v1/health` | Qwen [service health record](../../operations/service-health.md), with build/assets, resolved settings and backend evidence; `STRIX_SERVE_HEALTH_RECORD=0` restores the legacy body (including `capabilities_id` when enabled). Failed/draining: 503 |
 | `GET /metrics` | Prometheus text: request counters, token counters, queue depth, busy time |
 | `GET /api/status` | JSON snapshot (`"schema":"strix-serve-status-v1"`): state, queue, totals, recent requests |
+| `GET /dashboard`, `GET /dashboard/bench.js` | built-in status UI and lazy-loaded **Benchmark** tab for [`strix-bench-web`](../../benchmarking/bench-web.md) |
 
-`/health`, `/metrics` and `/api/status` do not require the API key.
+`/health`, `/metrics`, `/api/status`, `/dashboard` and `/dashboard/bench.js` do not require the API key. `GET /v1/effective-config` requires the API key when `--http-api-key-file` is set.
+
+### Remote planner
+
+`call_remote_planner()` (`include/strix/serve/remote_planner.hpp`, `src/serve/remote_planner.cpp`) sends OpenAI-compatible `/v1/chat/completions` POST requests through the in-process HTTP/1.1 client (`src/serve/http_client.cpp`) without spawning a `curl` subprocess. The built-in transport supports `http://` endpoints directly; `https://` endpoints are refused unless the caller supplies a custom `HttpPostFn`.
 
 ### Chat requests
 

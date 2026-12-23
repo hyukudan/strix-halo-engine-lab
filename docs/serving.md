@@ -52,9 +52,16 @@ serial fallback; `--http-selection-mtp off` forces the latter. See
 
 The HTTP servers (`strix-hip-decode-token --http-serve` and `strix-deepseek41-serve`) listen on loopback unless
 `--http-bind` says otherwise. They have no TLS of their own. Authentication is one optional shared key:
-with `--http-api-key-file FILE` every API and admin route (completions, `/admin/drain`, `/admin/import-state`)
+with `--http-api-key-file FILE` every API and admin route (completions, `GET /v1/effective-config`, `/admin/drain`, `/admin/import-state`)
 needs `Authorization: Bearer <key>` or `x-api-key: <key>`; without it the server accepts any client. `/health`,
-`/metrics` and `/api/status` answer without the key. Bodies, queued requests and open connections are bounded
+`/metrics`, `/api/status` and `/dashboard` answer without the key. `GET /v1/effective-config` returns the active
+`strix::envcfg::registered()` and `strix::levers::published()` configuration snapshot (`strix.effective_config`).
+Opening `/dashboard` also provides a **Benchmark** tab (`/dashboard/bench.js`) that pairs with the loopback
+[web benchmark sidecar (`strix-bench-web`)](benchmarking/bench-web.md).
+
+The optional remote planner client (`include/strix/serve/remote_planner.hpp`, `src/serve/remote_planner.cpp`) uses the
+in-process HTTP/1.1 client (`src/serve/http_client.cpp`) with no `curl` subprocess. Plain `http://` endpoints work out
+of the box; `https://` endpoints are rejected by the default transport and require a caller-supplied `HttpPostFn`. Bodies, queued requests and open connections are bounded
 (`--http-max-queue`, `--http-max-connections`). The HTTP servers close a request that is not fully received
 within 60 seconds (408; plus one second per MiB of body) and treat a client that accepts no data for 60 seconds as
 gone, cancelling its generation. Ambiguous request framing (conflicting Content-Length, any Transfer-Encoding,
