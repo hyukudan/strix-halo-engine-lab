@@ -1,5 +1,6 @@
 // Shared KV home of a cohort (strix/serve/cohort_lane_store.hpp).
 #include "strix/serve/cohort_lane_store.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/session/state_image.hpp"
 
@@ -48,7 +49,19 @@ CohortLaneStore::CohortLaneStore(CohortBackend& backend, CohortRetention retenti
     : backend_(backend), retention_(checked(backend, std::move(retention))),
       lane_handle_(backend.lanes()), slot_lane_(backend.lanes(), UINT32_MAX),
       resident_(backend.lanes()), leaf_retained_(backend.lanes()),
-      store_(backend.lanes(), 1U, hooks()), cache_(home_policy(retention_.policy), retention_.owner) {}
+      store_(backend.lanes(), 1U, hooks()), cache_(home_policy(retention_.policy), retention_.owner) {
+    if (strix::envcfg::strict_flag("STRIX_SERVE_DISK_ROOT_CACHE", false)) {
+        std::string dir = retention_.disk_root_dir;
+        if (dir.empty()) {
+            if (const char* env_dir = strix::envcfg::text("STRIX_SERVE_DISK_ROOT_DIR"); env_dir && env_dir[0] != '\0')
+                dir = env_dir;
+        }
+        if (!dir.empty() && prompt_mode() && backend_.lane_state_files()) {
+            disk_root_dir_ = std::move(dir);
+            disk_root_enabled_ = true;
+        }
+    }
+}
 
 CohortLaneStore::~CohortLaneStore() {
     for (std::uint32_t lane = 0; lane < lane_handle_.size(); ++lane) release(lane);
@@ -232,6 +245,9 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
         }
     } else if (!turn && prompt_mode()) {
         hit = cache_.lookup(prompt, retention_.identity, key);
+        if (!hit && disk_root_enabled_ && request.stable_prefix != 0U) {
+            hit = load_disk_root(prompt, request.stable_prefix, request.cache_template);
+        }
         if (hit) rows = hit->state.tokens.size();
     } else {
         return 0;  // neither a hit nor a miss
@@ -316,7 +332,17 @@ void CohortLaneStore::prompt_read(std::uint32_t lane, const CohortRequest& reque
         } else if (align > 1U && committed.size() % align != 0U) {
             return;
         }
-        if (cache_.admit(capture(lane, committed))) ++stats_.checkpoints;
+        auto snap = capture(lane, committed);
+        if (cache_.admit(snap)) {
+            ++stats_.checkpoints;
+            if (disk_root_enabled_ && request.stable_prefix != 0U) {
+                const auto expected_root = CohortPrefillPrefix::aligned(request.stable_prefix, align);
+                if (expected_root != 0U && committed.size() == expected_root &&
+                    committed.size() < request.prompt.size()) {
+                    save_disk_root(*snap, request.cache_template);
+                }
+            }
+        }
     } catch (...) {
         ++stats_.capture_failed;
     }
@@ -557,25 +583,61 @@ void remove_other_generations(const std::string& directory, const std::string& k
         if (it->is_directory(removed)) fs::remove_all(it->path(), removed);
     }
 }
-} // namespace
 
-bool CohortLaneStore::save_turn(const CohortTurn& turn, const std::string& directory,
-                                std::span<const CohortTurnAttachment> attachments) {
-    if (!turn_mode() || !turn.metadata.known() || !backend_.lane_state_files()) return false;
-    const auto snap = cache_.latest_turn(retention_.identity, turn.metadata);
-    if (!snap || snap->state.ranks.size() != 1U) return false;
-    for (std::size_t i = 0; i < attachments.size(); ++i)
-        if (!attachment_name(attachments[i].name) ||
-            std::ranges::any_of(attachments.first(i), [&](const auto& a) { return a.name == attachments[i].name; }))
-            throw std::invalid_argument("cohort lane store: invalid or repeated attachment name");
+constexpr std::string_view kRootDirPrefix = "root-";
+
+std::string hex64(std::uint64_t value) {
+    char hex[kGenerationChars + 1U];
+    std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(value));
+    return std::string(hex, kGenerationChars);
+}
+
+std::string root_contract_key(const session::Identity& id, std::uint64_t fixed_prefill_row_bytes,
+                              std::uint64_t align, std::string_view cache_template) {
+    return id.model + "|" + id.profile + "|" + id.state_format + "|" + std::to_string(id.ranks) + "|" +
+           std::to_string(fixed_prefill_row_bytes) + "|" + std::to_string(align) + "|" +
+           std::string(cache_template);
+}
+
+std::string root_prefix_hash(std::string_view contract_key, std::span<const std::uint32_t> tokens) {
+    std::uint64_t h = image_io::fnv64(std::as_bytes(std::span(contract_key.data(), contract_key.size())));
+    std::byte len_bytes[8];
+    const std::uint64_t n = tokens.size();
+    for (unsigned i = 0; i < 8U; ++i) len_bytes[i] = static_cast<std::byte>((n >> (8U * i)) & 0xFFU);
+    h = image_io::fnv64(len_bytes, h);
+    for (const std::uint32_t tok : tokens) {
+        std::byte t[4];
+        for (unsigned i = 0; i < 4U; ++i) t[i] = static_cast<std::byte>((tok >> (8U * i)) & 0xFFU);
+        h = image_io::fnv64(t, h);
+    }
+    return hex64(h);
+}
+
+std::string root_manifest_layout(const std::string& contract_key, const std::string& prefix_hash) {
+    return "cohort-lane-store-root-manifest/v1|" + contract_key + "|" + prefix_hash;
+}
+
+std::string root_item_layout(const std::string& contract_key, const std::string& prefix_hash,
+                             const std::string& generation) {
+    return "cohort-lane-store-root/v1|" + contract_key + "|" + prefix_hash + "|" + generation;
+}
+
+std::string root_entry_directory(const std::string& base_dir, const std::string& prefix_hash) {
+    return base_dir + "/" + std::string(kRootDirPrefix) + prefix_hash;
+}
+
+template <typename ItemLayoutFn>
+void save_generation_files(CohortBackend& backend, const session::PrefixSnapshot& snap,
+                           const std::string& directory, const std::string& layout,
+                           ItemLayoutFn&& item_layout,
+                           std::span<const CohortTurnAttachment> attachments) {
     namespace io = session::checkpoint_io;
     io::create_directories(directory, true);
     const io::DirectoryLock writer(directory, io::LockMode::blocking);  // one saver per directory
     Manifest manifest;
     manifest.generation = new_generation(directory);
-    manifest.position = snap->state.consumed;
+    manifest.position = snap.state.consumed;
     const auto generation_dir = generation_directory(directory, manifest.generation);
-    const auto layout = manifest_layout(retention_.identity, turn.metadata);
     // Everything below writes inside the new generation directory. The published manifest and the generation it
     // names are untouched until the manifest replacement, so a failure here costs only this directory.
     struct Abandon {
@@ -587,15 +649,15 @@ bool CohortLaneStore::save_turn(const CohortTurn& turn, const std::string& direc
         }
     } abandon{generation_dir};
     io::create_directories(generation_dir, true);
-    backend_.save_lane_state(snap->state.ranks.front(), generation_dir + "/" + std::string(kLaneName));
-    for (auto& name : lane_file_names(backend_, generation_dir)) {
+    backend.save_lane_state(snap.state.ranks.front(), generation_dir + "/" + std::string(kLaneName));
+    for (auto& name : lane_file_names(backend, generation_dir)) {
         const auto path = generation_dir + "/" + name;
         manifest.files.push_back(digest_file(path, std::move(name)));
     }
     image_io::Image image;
-    image.layout = turn_layout(retention_.identity, turn.metadata, manifest.generation);
-    image.position = snap->state.consumed;
-    image.tokens = snap->state.tokens;
+    image.layout = item_layout(manifest.generation);
+    image.position = snap.state.consumed;
+    image.tokens = snap.state.tokens;
     const auto encoded = image_io::encode(image);
     io::atomic_write(generation_dir + "/" + std::string(kTurnName), encoded);
     manifest.files.push_back(digest_of(std::string(kTurnName), encoded));
@@ -615,59 +677,173 @@ bool CohortLaneStore::save_turn(const CohortTurn& turn, const std::string& direc
     }
     abandon.armed = false;
     remove_other_generations(directory, manifest.generation);
+}
+
+struct VerifiedGeneration {
+    Manifest manifest;
+    std::string generation_dir;
+    image_io::Image image;
+};
+
+template <typename ItemLayoutFn>
+VerifiedGeneration read_generation_metadata(const std::string& directory, const std::string& layout,
+                                            ItemLayoutFn&& item_layout, std::vector<std::uint8_t>& raw) {
+    namespace io = session::checkpoint_io;
+    const auto manifest_path = directory + "/" + std::string(kManifestName);
+    io::read(manifest_path, raw, io::DirectIo::buffered, false);
+    auto manifest = decode_manifest(std::as_bytes(std::span(raw)), layout);
+    auto generation_dir = generation_directory(directory, manifest.generation);
+    io::read(generation_dir + "/" + std::string(kTurnName), raw, io::DirectIo::buffered, false);
+    require_recorded(manifest, digest_of(std::string(kTurnName), std::as_bytes(std::span(raw))));
+    auto image = image_io::decode(std::as_bytes(std::span(raw)), item_layout(manifest.generation));
+    if (image.position != image.tokens.size() || image.tokens.empty() || !image.regions.empty() ||
+        image.position != manifest.position)
+        throw std::runtime_error("cohort lane store: saved turn frontier and tokens disagree");
+    return {std::move(manifest), std::move(generation_dir), std::move(image)};
+}
+
+session::RankState verify_and_load_generation_lane(CohortBackend& backend, const VerifiedGeneration& gen,
+                                                   bool allow_attachments,
+                                                   std::vector<CohortTurnAttachment>* loaded_attachments,
+                                                   std::vector<std::uint8_t>& raw) {
+    namespace io = session::checkpoint_io;
+    // Every file this rank reads belongs to the manifest's generation, byte for byte, before the backend sees one.
+    for (const auto& file : gen.manifest.files) {
+        const auto path = gen.generation_dir + "/" + file.name;
+        if (file.name.compare(0U, kAttachmentPrefix.size(), kAttachmentPrefix) == 0) {
+            if (!allow_attachments)
+                throw std::runtime_error("cohort lane store: unexpected attachment in saved root checkpoint");
+            io::read(path, raw, io::DirectIo::buffered, false);
+            const auto bytes = std::as_bytes(std::span(raw));
+            require_recorded(gen.manifest, digest_of(file.name, bytes));
+            if (loaded_attachments)
+                loaded_attachments->push_back(
+                    {file.name.substr(kAttachmentPrefix.size()), std::vector<std::byte>(bytes.begin(), bytes.end())});
+        } else if (file.name != kTurnName) {
+            require_recorded(gen.manifest, digest_file(path, file.name));
+        }
+    }
+    for (const auto& name : lane_file_names(backend, gen.generation_dir)) (void)recorded(gen.manifest, name);
+    return backend.load_lane_state(gen.generation_dir + "/" + std::string(kLaneName));
+}
+} // namespace
+
+void CohortLaneStore::save_disk_root(const session::PrefixSnapshot& snap, std::string_view cache_template) noexcept {
+    if (!disk_root_enabled_ || snap.state.ranks.size() != 1U || snap.state.tokens.empty()) return;
+    try {
+        const auto align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
+        const auto contract = root_contract_key(retention_.identity, retention_.fixed_prefill_row_bytes,
+                                                align, cache_template);
+        const auto prefix_hash = root_prefix_hash(contract, snap.state.tokens);
+        const auto entry_dir = root_entry_directory(disk_root_dir_, prefix_hash);
+        const auto layout = root_manifest_layout(contract, prefix_hash);
+        save_generation_files(
+            backend_, snap, entry_dir, layout,
+            [&](const std::string& gen) { return root_item_layout(contract, prefix_hash, gen); },
+            {});
+        ++stats_.disk_roots_saved;
+    } catch (...) {
+        // Best-effort disk persistence: RAM checkpoint is already admitted.
+    }
+}
+
+std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::load_disk_root(
+    std::span<const std::uint32_t> prompt, std::uint32_t stable_prefix,
+    std::string_view cache_template) noexcept {
+    if (!disk_root_enabled_ || stable_prefix == 0U || prompt.size() < 2U) return {};
+    const auto align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
+    const auto root = CohortPrefillPrefix::aligned(
+        std::min<std::uint64_t>(stable_prefix, prompt.size() - 1U), align);
+    if (root == 0U) return {};
+    const auto prefix = prompt.first(static_cast<std::size_t>(root));
+    const auto contract = root_contract_key(retention_.identity, retention_.fixed_prefill_row_bytes,
+                                            align, cache_template);
+    const auto prefix_hash = root_prefix_hash(contract, prefix);
+    const auto entry_dir = root_entry_directory(disk_root_dir_, prefix_hash);
+    std::error_code exists_ec;
+    if (!fs::exists(fs::path(entry_dir), exists_ec) || exists_ec) return {};
+    const auto layout = root_manifest_layout(contract, prefix_hash);
+    try {
+        std::vector<std::uint8_t> raw;
+        auto gen = read_generation_metadata(
+            entry_dir, layout,
+            [&](const std::string& g) { return root_item_layout(contract, prefix_hash, g); },
+            raw);
+        if (gen.image.tokens.size() != root || !std::ranges::equal(gen.image.tokens, prefix))
+            throw std::runtime_error("cohort lane store: saved root tokens do not match requested prefix");
+        if (const auto width = retention_.fixed_prefill_row_bytes) {
+            if (root > UINT64_MAX / width)
+                throw std::runtime_error("cohort lane store: saved root size overflow");
+            if (!cache_.can_admit_prompt(retention_.identity, root, root * width)) return {};
+        }
+        std::vector<session::RankState> ranks;
+        ranks.push_back(verify_and_load_generation_lane(backend_, gen, false, nullptr, raw));
+        if (const auto width = retention_.fixed_prefill_row_bytes;
+            width && ranks.front().bytes != root * width)
+            throw std::runtime_error("cohort lane store: saved root has the wrong fixed-size byte count");
+        auto snap = std::make_shared<session::PrefixSnapshot>();
+        snap->identity = retention_.identity;
+        snap->state = store_.adopt_prompt(std::move(gen.image.tokens), std::move(ranks));
+        snap->attention_frontier = snap->recurrent_frontier = snap->state.consumed;
+        if (!cache_.admit(snap)) return {};
+        ++stats_.disk_roots_loaded;
+        return snap;
+    } catch (...) {
+        // Fail-closed: remove corrupt or mismatched disk root directory and fall through to cold miss.
+        ++stats_.disk_roots_rejected;
+        std::error_code ec;
+        fs::remove_all(fs::path(entry_dir), ec);
+        return {};
+    }
+}
+
+bool CohortLaneStore::save_turn(const CohortTurn& turn, const std::string& directory,
+                                std::span<const CohortTurnAttachment> attachments) {
+    if (!turn_mode() || !turn.metadata.known() || !backend_.lane_state_files()) return false;
+    const auto snap = cache_.latest_turn(retention_.identity, turn.metadata);
+    if (!snap || snap->state.ranks.size() != 1U) return false;
+    for (std::size_t i = 0; i < attachments.size(); ++i)
+        if (!attachment_name(attachments[i].name) ||
+            std::ranges::any_of(attachments.first(i), [&](const auto& a) { return a.name == attachments[i].name; }))
+            throw std::invalid_argument("cohort lane store: invalid or repeated attachment name");
+    const auto layout = manifest_layout(retention_.identity, turn.metadata);
+    save_generation_files(
+        backend_, *snap, directory, layout,
+        [&](const std::string& gen) { return turn_layout(retention_.identity, turn.metadata, gen); },
+        attachments);
     return true;
 }
 
 bool CohortLaneStore::load_turn(const CohortTurn& turn, const std::string& directory,
                                 std::vector<CohortTurnAttachment>* attachments) {
     if (!turn_mode() || !turn.metadata.known() || !backend_.lane_state_files()) return false;
-    namespace io = session::checkpoint_io;
     const auto manifest_path = directory + "/" + std::string(kManifestName);
     if (!fs::exists(fs::path(manifest_path)) && fs::exists(fs::path(directory) / std::string(kTurnName)))
         throw std::runtime_error("cohort lane store: this session was saved without a generation manifest, so its turn and "
                                  "lane files cannot be matched; save it again");
     std::vector<std::uint8_t> raw;
-    io::read(manifest_path, raw, io::DirectIo::buffered, false);
-    const auto manifest = decode_manifest(std::as_bytes(std::span(raw)), manifest_layout(retention_.identity, turn.metadata));
-    const auto generation_dir = generation_directory(directory, manifest.generation);
-    io::read(generation_dir + "/" + std::string(kTurnName), raw, io::DirectIo::buffered, false);
-    require_recorded(manifest, digest_of(std::string(kTurnName), std::as_bytes(std::span(raw))));
-    auto image = image_io::decode(std::as_bytes(std::span(raw)),
-                                  turn_layout(retention_.identity, turn.metadata, manifest.generation));
-    if (image.position != image.tokens.size() || image.tokens.empty() || !image.regions.empty() ||
-        image.position != manifest.position)
-        throw std::runtime_error("cohort lane store: saved turn frontier and tokens disagree");
-    const auto bound = turn_bound(retention_, turn, image.tokens.size());
+    auto gen = read_generation_metadata(
+        directory, manifest_layout(retention_.identity, turn.metadata),
+        [&](const std::string& g) { return turn_layout(retention_.identity, turn.metadata, g); },
+        raw);
+    const auto bound = turn_bound(retention_, turn, gen.image.tokens.size());
     if (!bound) {
         ++stats_.turn_refused;
         return false;
     }
-    auto credit = cache_.reserve_turn(retention_.identity, turn.metadata, image.tokens.size(), bound);
+    auto credit = cache_.reserve_turn(retention_.identity, turn.metadata, gen.image.tokens.size(), bound);
     if (!credit) {
         ++stats_.turn_refused;
         return false;
     }
-    // Every file this rank reads belongs to the manifest's generation, byte for byte, before the backend sees one.
     std::vector<CohortTurnAttachment> loaded;
-    for (const auto& file : manifest.files) {
-        const auto path = generation_dir + "/" + file.name;
-        if (file.name.compare(0U, kAttachmentPrefix.size(), kAttachmentPrefix) == 0) {
-            io::read(path, raw, io::DirectIo::buffered, false);
-            const auto bytes = std::as_bytes(std::span(raw));
-            require_recorded(manifest, digest_of(file.name, bytes));
-            loaded.push_back({file.name.substr(kAttachmentPrefix.size()), std::vector<std::byte>(bytes.begin(), bytes.end())});
-        } else if (file.name != kTurnName) {
-            require_recorded(manifest, digest_file(path, file.name));
-        }
-    }
-    for (const auto& name : lane_file_names(backend_, generation_dir)) (void)recorded(manifest, name);
     std::vector<session::RankState> ranks;
-    ranks.push_back(backend_.load_lane_state(generation_dir + "/" + std::string(kLaneName)));
+    ranks.push_back(verify_and_load_generation_lane(backend_, gen, true, &loaded, raw));
     if (ranks.front().bytes > bound || (retention_.fixed_prefill_row_bytes && ranks.front().bytes != bound))
         throw std::runtime_error("cohort lane store: saved turn exceeds its bound or has the wrong row count");
     auto snap = std::make_shared<session::PrefixSnapshot>();
     snap->identity = retention_.identity;
-    snap->state = store_.adopt_prompt(std::move(image.tokens), std::move(ranks));
+    snap->state = store_.adopt_prompt(std::move(gen.image.tokens), std::move(ranks));
     snap->attention_frontier = snap->recurrent_frontier = snap->state.consumed;
     snap->turn = turn.metadata;
     if (!cache_.admit(std::move(snap), &credit)) {
