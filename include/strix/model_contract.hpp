@@ -27,6 +27,69 @@ using AttentionKvStorage = kv::Form;
     return kv::name(storage).data();  // every name is a string literal: NUL-terminated
 }
 
+// Data-driven descriptor for a Qwen family contract (populated from models/<name>.toml via generated
+// include/strix/model_data/<ident>.hpp headers, or directly by callers/tests). Passing a descriptor to
+// ModelContract::from_qwen_descriptor() constructs a complete ModelContract without per-size C++ factory code.
+struct QwenContractDescriptor {
+    std::string_view name = "qwen3.8-flash-next";
+    std::string_view gguf_architecture = "qwen4exp";
+    std::string_view source_pack = "Q4_K_XL";
+    std::string_view fast_gate_v2{};
+    std::string_view fast_gate_v2_prompt{};
+    std::string_view fast_gate_v2_a8_envelope{};
+    std::string_view turbo_decode_iu4_gate{};
+    std::span<const std::string_view> turbo_decode_iu4_packs{};
+    std::uint64_t vocab_size = 248320;
+    std::uint64_t hidden_size = 2560;
+    std::uint64_t max_position_embeddings = 262144;
+    std::uint64_t hidden_layers = 48;
+    std::uint64_t full_attention_interval = 4;
+    std::uint64_t full_attention_layers = 12;
+    std::uint64_t gdn_layers = 36;
+    std::uint64_t attention_heads = 24;
+    std::uint64_t kv_heads = 2;
+    std::uint64_t head_dim = 256;
+    std::uint64_t gdn_key_heads = 16;
+    std::uint64_t gdn_key_head_dim = 128;
+    std::uint64_t gdn_value_heads = 48;
+    std::uint64_t gdn_value_head_dim = 128;
+    std::uint64_t gdn_conv_kernel = 4;
+    std::uint64_t indexer_n_heads = 4;
+    std::uint64_t indexer_kv_heads = 1;
+    std::uint64_t indexer_head_dim = 128;
+    std::uint64_t indexer_budget = 2048;
+    std::uint64_t indexer_compress_ratio = 4;
+    std::uint64_t moe_intermediate_size = 640;
+    std::uint64_t shared_expert_intermediate_size = 640;
+    std::uint64_t num_experts = 512;
+    std::uint64_t num_experts_per_token = 10;
+    std::uint64_t ple_layer_1based = 2;
+    std::uint64_t ple_embed_dim = 2560;
+    std::uint64_t ple_conv_kernel_size = 4;
+    std::uint64_t ngram_size = 3;
+    std::uint64_t heads_per_ngram = 8;
+    std::uint64_t ngram_vocab_size_base = 20'000'000;
+    std::uint64_t ngram_vocab_divisor = 128;
+    std::uint64_t ngram_hash_seed = 1234;
+    std::uint64_t ple_eos_token_id = 248044;
+    std::uint64_t hc_count = 4;
+    std::uint64_t hc_lowrank = 320;
+    std::uint64_t mtp_full_attention_layers = 1;
+    bool mtp_use_dedicated_embeddings = false;
+    bool mtp_hidden_state_source_layer_explicit = false;
+    float partial_rotary_factor = 0.25F;
+    float rope_theta = 10'000'000.0F;
+    float rms_norm_epsilon = 1e-6F;
+    bool norm_topk_probability = true;
+    bool gdn_output_gate_sigmoid = true;
+    bool gdn_qk_l2norm = true;
+    float gdn_qk_l2_epsilon = 1e-6F;
+    bool gdn_conv_silu = true;
+    std::uint64_t bytes_bf16 = 2;
+    std::uint64_t bytes_fp32 = 4;
+    AttentionKvStorage attention_kv_storage = AttentionKvStorage::bf16;
+};
+
 // Captured from the official Qwen config pinned in artifacts/. These values
 // describe shapes only; they do not define operator semantics.
 struct ModelContract {
@@ -111,6 +174,12 @@ struct ModelContract {
     // Rounding cadence of a 16-bit GDN state across a known window (STRIX_RECURRENT_STATE_ACCUM; row = incumbent).
     RecurrentStateCadence recurrent_state_cadence = RecurrentStateCadence::row;
     AttentionKvStorage attention_kv_storage = AttentionKvStorage::bf16;
+
+    // Parameterized factory: builds a Qwen ModelContract from a descriptor row (fed by models/*.toml
+    // generated headers or caller-supplied descriptor data) and binds the runtime recurrent-state policy.
+    [[nodiscard]] static ModelContract from_qwen_descriptor(const QwenContractDescriptor& descriptor);
+    // Registered Qwen contract descriptors (models/*.toml -> model_data::*), Flash Next first.
+    [[nodiscard]] static std::span<const QwenContractDescriptor> described_qwen_descriptors() noexcept;
 
     [[nodiscard]] static ModelContract qwen38_flash_next();
     // Same operator graph, smaller dimensions (models/qwen4-35b-a3b.toml, bound from its generated header).
