@@ -146,7 +146,7 @@ inline Options options_from(bool device_prefill, Env env) {
 
 inline Options options_from_env(bool device_prefill) {
     auto o = options_from(device_prefill, [](const char* k) -> std::string {
-        const char* v = std::getenv(k);
+        const char* v = ::strix::envcfg::lookup_unrecorded(k);
         return v ? std::string(v) : std::string();
     });
     // STRIX_SERVE_DUE_FIRST_MS (milliseconds, 0..60000; default 0 = off): serve::DecodeDeadline::due_ms, interleave only

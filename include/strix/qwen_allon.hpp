@@ -9,6 +9,7 @@
 // the profile. The profile exports plain environment variables before main, exactly as a user would, so every lever keeps
 // its own admission, decline notice and off switch. Build-time levers (STRIX_DPP_REDUCE) and levers that replace one
 // another (TILE64 instead of the tier split, TIERS=2 instead of 1) are not part of the profile; they are separate arms.
+#include "strix/env_flags.hpp"
 #include "strix/profile/member_override.hpp"
 
 #include <array>
@@ -86,7 +87,7 @@ Mode mode(Get get) {
     if (text == "fast") return Mode::fast;
     return Mode::invalid;
 }
-inline Mode mode() { return mode([](const char* name) { return std::getenv(name); }); }
+inline Mode mode() { return mode([](const char* name) { return ::strix::envcfg::lookup_unrecorded(name); }); }
 
 inline const char* mode_name(Mode value) noexcept {
     return value == Mode::exact ? "exact" : value == Mode::fast ? "fast" : value == Mode::invalid ? "invalid" : "off";
@@ -167,6 +168,6 @@ std::string json(Get get, std::size_t rows = 0) {
     }
     return out + "]}";
 }
-inline std::string json() { return json([](const char* name) { return std::getenv(name); }); }
+inline std::string json() { return json([](const char* name) { return ::strix::envcfg::lookup_unrecorded(name); }); }
 
 }  // namespace strix::qwen_allon

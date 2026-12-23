@@ -21,7 +21,7 @@ inline bool strix_dispatch_fuse_enabled() noexcept {
 // Cache only the raw tri-state. Owner filtering must run at every invocation,
 // including calls made after a different owner initialized these lazy statics.
 inline int strix_fuse_raw_switch(const char* name) noexcept {
-    const char* v = std::getenv(name);
+    const char* v = ::strix::envcfg::lookup_unrecorded(name);
     return v && *v ? (v[0] == '1' ? 1 : 0) : -1;
 }
 inline bool strix_fuse_decision(int raw) noexcept {

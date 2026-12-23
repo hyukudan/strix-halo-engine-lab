@@ -11,6 +11,7 @@
 // STRIX_SESSION_DIRECT_IO=0 keeps the callers' original buffered paths. Other platforms always
 // use the original paths (unbuffered_io_enabled() is false there). STRIX_SESSION_READAHEAD=0
 // reads synchronously (no helper thread).
+#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -42,7 +43,7 @@ inline constexpr std::size_t alignment = 4096;
 inline constexpr std::size_t chunk_bytes = std::size_t{8} << 20;
 
 inline bool switch_enabled(const char* name) noexcept {
-    const char* value = std::getenv(name);
+    const char* value = ::strix::envcfg::lookup_unrecorded(name);
     return !(value && std::string_view(value) == "0");
 }
 inline bool unbuffered_io_enabled() noexcept {
