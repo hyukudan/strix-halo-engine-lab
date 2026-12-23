@@ -22,6 +22,7 @@
 #include "attn_core/sparse_flash_mla.hpp"
 #include "core/f16_dense_q8a8.hpp"
 #include "core/hip_prompt_projection.hpp"
+#include "core/hip_screened_head.hpp"
 #include "core/hc_core.hpp"
 #include "core/wmma_tiled.hpp"
 #include "core/hip_range_weight_loader.hpp"
@@ -365,6 +366,10 @@ struct Forward::Impl {
     } rot_moe;
     bool head_q8_on = false;                // options.head_q8 (FAST row head_q8 of strix/profiles/hy4.hpp)
     const std::uint8_t* head_q8 = nullptr;  // Q8_0 copy shared by the output.weight projection sites
+    // Opt-in EXACT Cauchy-Schwarz screened greedy LM head (core/hip_screened_head.hpp, STRIX_HY4_SCREENED_LM_HEAD=1).
+    // Default off until live A/B; active on single-node greedy decode when output.weight is Q8_0.
+    bool screened_head_on = false;
+    std::unique_ptr<strix::core::hip_screened_head::ResidentScreen> screened_head;
     // TURBO decode_iu4 (strix/profiles/hy4.hpp): calibrated IU4 g64 copies of the admitted Q8_0 projection classes, from the
     // pack beside each GGUF part (shared binding strix/hip_lowbit_iu4_copies.hpp), registered in the shared q6p::iu4
     // registry. The stock q8_rows sites of linear() (decode step, drafter) and of the verify rows read them
@@ -1150,6 +1155,28 @@ struct Forward::Impl {
                              " copy_GiB=" + std::to_string(static_cast<double>(bytes) / 1073741824.0) +
                              " freed_source=" + (freed ? "1" : "0") +
                              " input=f32 sites=prompt_last,step,verify,shared_draft_head\n";
+    }
+    void build_screened_head() {
+        screened_head.reset();
+        if (!screened_head_on || last != c.layers || rot_head.rows != 0U || w.find("output.weight") == w.end())
+            return;
+        if (!strix::core::screened_head_plan::enabled()) return;
+        const auto& tw = t("output.weight");
+        if (tw.type != 8U || tw.dims.size() != 2U || tw.dims[0] != c.hidden || tw.dims[1] != c.vocab)
+            return;
+        if (iu4.sources.count(tw.p) != 0U || q6.sources.count(tw.p) != 0U) return;
+        const std::size_t q8_stride = row_bytes(8U, c.hidden);
+        auto screen = std::make_unique<strix::core::hip_screened_head::ResidentScreen>(
+            tw.p, q8_stride, c.vocab, c.hidden, 0.0F, s,
+            strix::core::screened_head_plan::kQ8PlaneBits, 1U,
+            strix::core::tiered_head::Order::dense16);
+        if (screen && screen->usable()) {
+            report.queue_line += "decode head screened_lm_head=q8_0 bits=" +
+                                 std::to_string(screen->plane_bits()) +
+                                 " device_MiB=" +
+                                 std::to_string(static_cast<double>(screen->device_bytes()) / 1048576.0) + "\n";
+            screened_head = std::move(screen);
+        }
     }
     // Drafter-only compaction of blk.<layers> (blk.42) MTP routed experts: existing Q4_K_M packs ship blk.42 experts
     // unquantized in BF16 (6.97 GiB). Transcode BF16 -> Q4_0 (~1.97 GiB, -5.00 GiB UMA) or Q8_0 (~3.71 GiB) at load
@@ -2937,24 +2964,28 @@ struct Forward::Impl {
                 check(hcc::enqueue_collapse<kHead>(x0, mixh, 1U, c.hidden, u, s), "head collapse");
                 norm(u, t("output_norm.weight").f(), c.hidden, c.rms_eps, xn);
                 const auto vocab_rows = share(c.vocab);  // enable_tp: this rank's vocabulary rows, then the logits joined
-                linear_rows("output.weight", xn, c.hidden, c.vocab, vocab_rows, logits_d, false);
-                if (tp.world == 2U && greedy) {
-                    // Exact 8 B split argmax across TP2 ranks (241.7 KB -> 8 B wire): bitwise identical to full gather +
-                    // enqueue_hip_greedy_rows_device (lowest token on ties, NaN/Inf detection via status).
-                    hipLaunchKernelGGL(strix::core::tp_join::tp_pick_finite_kernel, dim3(1U), dim3(1024U), 0U, s,
-                                       logits_d + vocab_rows.first, static_cast<unsigned>(vocab_rows.count),
-                                       static_cast<int>(vocab_rows.first), tp.pick + 2U * tp.rank);
-                    check(hipGetLastError(), "tp split argmax pick");
-                    tp_gather(tp.pick, 2U * sizeof(float));
-                    hipLaunchKernelGGL(strix::core::tp_join::tp_pick_join_finite_kernel, dim3(1U), dim3(32U), 0U, s,
-                                       tp.pick, 2U, &greedy_device_reply->token, &greedy_device_reply->status);
-                    check(hipGetLastError(), "tp split argmax join");
+                if (tp.world == 1U && greedy && screened_head && screened_head->usable()) {
+                    check(screened_head->enqueue(xn, greedy_device_reply, s), "screened head");
                 } else {
-                    if (tp.world == 2U) tp_gather(logits_d, vocab_rows.count * 4U);
-                    if (greedy) {  // the shared device greedy row: first max, lowest token on ties (no logits copy)
-                        const strix::ExecutionBufferAddress lg{{}, reinterpret_cast<std::uintptr_t>(logits_d), std::uint64_t{c.vocab} * 4U, 0U};
-                        const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(greedy_partials), greedy_bytes, 0U};
-                        strix::enqueue_hip_greedy_rows_device(std::span<const strix::ExecutionBufferAddress>(&lg, 1U), c.vocab, pa, greedy_device_reply, s);
+                    linear_rows("output.weight", xn, c.hidden, c.vocab, vocab_rows, logits_d, false);
+                    if (tp.world == 2U && greedy) {
+                        // Exact 8 B split argmax across TP2 ranks (241.7 KB -> 8 B wire): bitwise identical to full gather +
+                        // enqueue_hip_greedy_rows_device (lowest token on ties, NaN/Inf detection via status).
+                        hipLaunchKernelGGL(strix::core::tp_join::tp_pick_finite_kernel, dim3(1U), dim3(1024U), 0U, s,
+                                           logits_d + vocab_rows.first, static_cast<unsigned>(vocab_rows.count),
+                                           static_cast<int>(vocab_rows.first), tp.pick + 2U * tp.rank);
+                        check(hipGetLastError(), "tp split argmax pick");
+                        tp_gather(tp.pick, 2U * sizeof(float));
+                        hipLaunchKernelGGL(strix::core::tp_join::tp_pick_join_finite_kernel, dim3(1U), dim3(32U), 0U, s,
+                                           tp.pick, 2U, &greedy_device_reply->token, &greedy_device_reply->status);
+                        check(hipGetLastError(), "tp split argmax join");
+                    } else {
+                        if (tp.world == 2U) tp_gather(logits_d, vocab_rows.count * 4U);
+                        if (greedy) {  // the shared device greedy row: first max, lowest token on ties (no logits copy)
+                            const strix::ExecutionBufferAddress lg{{}, reinterpret_cast<std::uintptr_t>(logits_d), std::uint64_t{c.vocab} * 4U, 0U};
+                            const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(greedy_partials), greedy_bytes, 0U};
+                            strix::enqueue_hip_greedy_rows_device(std::span<const strix::ExecutionBufferAddress>(&lg, 1U), c.vocab, pa, greedy_device_reply, s);
+                        }
                     }
                 }
             };
@@ -3600,6 +3631,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (o.verify_rows > verify_limit) throw std::invalid_argument("hy4 hip forward: verify rows exceed the arena");
     impl_->vr.max = o.verify_rows;
     impl_->head_q8_on = o.head_q8;
+    impl_->screened_head_on = strix::envcfg::strict_flag("STRIX_HY4_SCREENED_LM_HEAD", false);
     impl_->rot_binding = o.rot_lut;
     impl_->iu4_set = o.decode_iu4;
     impl_->pf_expert_a8 = o.prefill_expert_a8;
@@ -3619,6 +3651,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->build_head_q8();
     impl_->build_iu4();
     impl_->build_q6();
+    impl_->build_screened_head();
     if (impl_->rmax) impl_->allocate_prompt(o.moe_route_bf16);
     if (impl_->rmax) impl_->build_router_wmma();
     if (impl_->rmax && impl_->pf_w4a4) impl_->build_w4a4();
@@ -3763,6 +3796,7 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather) {
     (void)htp::half(c.vocab, rank);
     (void)htp::half(c.dense_ff, rank);
     (void)htp::moe(rank, c.top_k, c.latent, c.shared_ff);
+    im.screened_head.reset();
     im.tp.int8_wire = strix::pair::int8_g256_wire::int8_wire_enabled(false);
     im.allocate_tp();
     im.tp.rank = rank;
@@ -3799,6 +3833,7 @@ Forward::~Forward() {
                          static_cast<unsigned long long>(graphs.runs()));
             impl_->vrows_graphs.reset();
         }
+        impl_->screened_head.reset();
         impl_->nx.q8.reset();  // the draft heads synchronise their stream (s) on destruction
         impl_->nx.q4.reset();
         (void)hipStreamDestroy(impl_->s);
