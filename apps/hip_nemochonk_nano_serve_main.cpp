@@ -264,6 +264,7 @@ struct ServeOptions {
     unsigned screen_bits = 0;
     int device = 0;
     bool use_graph = true;
+    bool prefill_chunk_set = false;
     bool dense_fmt_set = false;
     bool head_fmt_set = false;
     bool screen_bits_set = false;
@@ -281,7 +282,7 @@ void print_usage(std::ostream& out) {
         << "  --model-id <id>           Public model id (default: nemochonk_nano_95b)\n"
         << "  --profile <exact|fast|turbo> Profile tier (default: fast)\n"
         << "  --ctx <tokens>            Context capacity (default: 8192)\n"
-        << "  --prefill-chunk <tokens>  Prefill chunk size (default: 2048)\n"
+        << "  --prefill-chunk <tokens>  Prefill chunk size (default: 4096 if >=4 GiB free VRAM, else 2048)\n"
         << "  --max-tokens <tokens>     Default max_tokens (default: 256)\n"
         << "  --max-queue <n>           Queue depth cap (default: 64)\n"
         << "  --dense-fmt <fmt>         Dense weight format override\n"
@@ -311,7 +312,7 @@ ServeOptions parse_args(int argc, char** argv) {
         } else if (arg == "--model-id") opts.model_id = next();
         else if (arg == "--profile") opts.profile = next();
         else if (arg == "--ctx") opts.ctx = static_cast<unsigned>(std::stoul(next()));
-        else if (arg == "--prefill-chunk") opts.prefill_chunk = static_cast<unsigned>(std::stoul(next()));
+        else if (arg == "--prefill-chunk") { opts.prefill_chunk = static_cast<unsigned>(std::stoul(next())); opts.prefill_chunk_set = true; }
         else if (arg == "--max-tokens") opts.default_max_tokens = static_cast<unsigned>(std::stoul(next()));
         else if (arg == "--max-queue") opts.max_queue = static_cast<unsigned>(std::stoul(next()));
         else if (arg == "--dense-fmt") { opts.dense_fmt = gn::parse_dense_fmt(next()); opts.dense_fmt_set = true; }
@@ -359,6 +360,24 @@ ServeOptions parse_args(int argc, char** argv) {
         throw std::invalid_argument("tokenizer missing (supply --tokenizer <tekken.json>)");
     }
     return opts;
+}
+
+void apply_default_prefill_chunk(gn::NanoRunner& runner, bool prefill_chunk_set) {
+    if (prefill_chunk_set) return;
+    // Match CLI admission in gguf_nano_adapter.cuh (eff_ep_world == 1): promote default to
+    // 4096 when >=4 GiB VRAM is free, else fall back cleanly to 2048.
+    constexpr std::size_t kChunk4096MinFreeBytes = 4ULL << 30;
+    std::size_t free_b = 0, total_b = 0;
+    gpu::check(STRIX_NANO_SERVE_API(MemGetInfo)(&free_b, &total_b));
+    if (free_b >= kChunk4096MinFreeBytes) {
+        runner.prefill_chunk = 4096U;
+    } else {
+        runner.prefill_chunk = 2048U;
+        std::cerr << "strix serve: nemochonk nano prefill_chunk falling back to 2048 "
+                  << "(free_vram=" << (free_b >> 20) << " MiB < "
+                  << (kChunk4096MinFreeBytes >> 20) << " MiB headroom required for 4096)"
+                  << std::endl;
+    }
 }
 
 std::string compute_weights_identity(const std::vector<std::string>& shards) {
@@ -430,12 +449,14 @@ int run(int argc, char** argv) {
         runner.store.quantize_output_head_q8(runner.stream, set.cfg.vocab);
         if (!opts.screen_bits_set) eff_screen_bits = 6U;
     }
+    apply_default_prefill_chunk(runner, opts.prefill_chunk_set);
     runner.ensure_prefill_scratch(runner.prefill_chunk);
     runner.init_screened_head(eff_screen_bits);
     const bool hc_f16_out = gn::NanoRunner::hc_f16_out_enabled();
 #else
     const gn::HeadFmt eff_head_fmt = opts.head_fmt;
     const unsigned eff_screen_bits = opts.screen_bits;
+    apply_default_prefill_chunk(runner, opts.prefill_chunk_set);
     runner.ensure_prefill_scratch(runner.prefill_chunk);
     const bool hc_f16_out = false;
 #endif
