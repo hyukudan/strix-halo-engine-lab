@@ -36,8 +36,10 @@
 #include "strix/device/set.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/pair/link.hpp"
+#include "strix/pair/link_mux.hpp"
 #include "strix/pair/planner.hpp"
 #include "strix/pair/split_plan.hpp"
+#include "strix/pair/window_ring.hpp"
 #include "strix/pair/loop_adapter.hpp"
 #include "strix/pair/tp_inputs.hpp"
 #include "strix/qwen35/hip_engine.hpp"
@@ -489,16 +491,132 @@ int main(int argc, char** argv) try {
     std::vector<std::uint32_t> ptop(std::max(E->prefill_rows(), HipEngine::max_rows()));
     std::uint32_t first_top = 0;  // the selected token after the prompt
     double pf_ms = 0.0;
+    // Opt-in context-parallel window ring prefill (strix/pair/window_ring.hpp, default off until hardware-gated):
+    // window k runs on rank k % 2 through every layer; layer state rows cross between windows (full GDN state + conv
+    // history for recurrent layers, window K/V rows for attention layers). Every window runs the exact one-node kernels
+    // on the one-node inputs, so state and first token are bitwise equal to one-node prefill.
+    const bool pf_window_ring = strix::envcfg::flag("STRIX_QWEN27_PF_WINDOW_RING", false);
+    const bool ring_prefill = pf_window_ring && !looped && tp_opened && tp_rates.size() == 2U && repeat == 1U && resumed == 0U &&
+                              state_out.empty() && dump.empty() && !pplan.row_path && pf.tf_rows == 0U && E->config().layers >= 2U &&
+                              strix::pair::ring::admits(uprompt.size(), E->prefill_rows()) &&
+                              pplan.windows.size() == strix::pair::layers::windows(uprompt.size(), E->prefill_rows()).size();
+    if (pf_window_ring && !ring_prefill) {
+        std::fprintf(stderr, "qwen35: STRIX_QWEN27_PF_WINDOW_RING=1 ignored (requires world=2 pair, single non-looped pass, "
+                             "no dump/state-out/row-path, and >= 2 prefill windows of %u rows for %zu tokens)\n",
+                     E->prefill_rows(), uprompt.size());
+    }
     // Layer-split prefill of the tensor-parallel pair (shared layer pipeline, strix/pair/layer_pipeline.hpp): stage 0 runs
     // the leading layers, stage 1 the rest, window by window over the pair link (a flow shop: the wall is ~(W + 1) / 2 window
     // times instead of W), then every layer's state is handed to the other rank and the head stage returns the final
     // trunk rows the MTP chain reads. Each layer range runs the same launches as the whole range, so the state, the first
     // token and the drafter feed are the replicated prefill's, bit for bit. STRIX_TP_PREFILL_SPLIT=0 keeps the replicated one.
-    const bool split_prefill = !looped && tp_opened && strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true) && repeat == 1U && resumed == 0U &&
+    const bool split_prefill = !ring_prefill && !looped && tp_opened && strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true) && repeat == 1U && resumed == 0U &&
                                state_out.empty() && dump.empty() && !pplan.row_path && pf.tf_rows == 0U && E->config().layers >= 2U &&
                                strix::pair::layers::pipeline_prefill_wins(pplan.windows.size()) &&
                                pplan.windows.size() == strix::pair::layers::windows(uprompt.size(), E->prefill_rows()).size();
-    if (tp_opened && !split_prefill) make_tpg();
+    if (tp_opened && !ring_prefill && !split_prefill) make_tpg();
+    if (ring_prefill) {
+        namespace layers = strix::pair::layers;
+        namespace ring = strix::pair::ring;
+        const std::uint32_t L = E->config().layers, width = E->prefill_rows();
+        const unsigned rank = static_cast<unsigned>(tp_rank);
+        const auto wins = layers::windows(uprompt.size(), width);
+        const std::size_t last = wins.size() - 1U;
+        const std::size_t row_bytes = E->hidden_row_bytes();
+        const auto stream = static_cast<hipStream_t>(E->stream_handle());
+        const auto hk = [](hipError_t e, const char* what) { if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e)); };
+        auto* host = tp_opened->host.get();
+        const std::uint64_t identity = layers::fnv(layers::fnv(14695981039346656037ULL,
+            "qwen35-tp-ring|" + std::to_string(std::filesystem::file_size(model)) + "|" + std::to_string(L) + "|" + std::to_string(width)),
+            std::span<const std::uint32_t>(uprompt));
+        E->reset();
+        if (chain) chain->reset();
+        E->sync();
+        const auto t_pf0 = std::chrono::steady_clock::now();
+        std::vector<std::byte> tail_store;
+        if (chain) tail_store.resize(uprompt.size() * row_bytes);
+        ring::Ops ops;
+        ops.run = [&](std::size_t k, const layers::Window& w, std::uint32_t l) {
+            if (l == 0U) E->bench_seek(w.start);
+            const bool is_last_win = k == last;
+            const bool is_last_layer = l + 1U == L;
+            const auto want = (is_last_win && is_last_layer) ? LogitRows::last : LogitRows::none;
+            const auto o = E->forward_range(l, l + 1U, l == 0U ? uprompt.data() + w.start : nullptr, w.rows, want);
+            if (!is_last_layer) return;
+            if (is_last_win) {
+                if (host_rows) first_top = sample_row(o, 0U, uprompt.size());
+                else E->read_top(o, 1, &first_top);
+            }
+            if (chain) {
+                hk(hipMemcpyAsync(tail_store.data() + std::size_t(w.start) * row_bytes, o.hidden_post,
+                                  std::size_t(w.rows) * row_bytes, hipMemcpyDeviceToHost, stream), "ring tail rows copy");
+                E->sync();
+            }
+        };
+        ops.bytes = [&](const layers::Window& w, std::uint32_t l) {
+            return E->state_row_bytes(l, w.start, w.start + w.rows);
+        };
+        ops.save = [&](const layers::Window& w, std::uint32_t l, std::span<std::byte> out) {
+            E->export_state_rows(l, w.start, w.start + w.rows, out.data());
+        };
+        ops.load = [&](const layers::Window& w, std::uint32_t l, std::span<const std::byte> in) {
+            E->import_state_rows(l, w.start, w.start + w.rows, in.data());
+        };
+        ring::Stats rs;
+        {
+            strix::pair::LinkMux mux([host](std::span<const std::byte> d) { host->send(d); },
+                                     [host](std::span<std::byte> d) { host->receive(d); },
+                                     [host](const std::string& why) { host->abort(why); },
+                                     1U, std::size_t{16} << 20U);
+            const ring::Link lk{[&mux](std::span<const std::byte> d) { mux.send(0U, d); },
+                                [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
+                                [&mux](const std::string& why) { mux.abort(why); }};
+            rs = ring::prefill(wins, L, rank, identity, lk, ops);
+            mux.close();
+        }
+        const double ring_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+        E->bench_seek(static_cast<std::uint32_t>(uprompt.size()));
+        if (rank == ring::owner(last)) host->send(std::as_bytes(std::span(&first_top, 1U)));
+        else host->receive(std::as_writable_bytes(std::span(&first_top, 1U)));
+        double observe_ms = 0.0;
+        if (chain) {
+            const auto send_own = [&] {
+                for (std::size_t k = rank; k < wins.size(); k += 2U)
+                    host->send(std::span<const std::byte>(tail_store.data() + std::size_t(wins[k].start) * row_bytes,
+                                                          std::size_t(wins[k].rows) * row_bytes));
+            };
+            const auto recv_peer = [&] {
+                for (std::size_t k = 1U - rank; k < wins.size(); k += 2U)
+                    host->receive(std::span<std::byte>(tail_store.data() + std::size_t(wins[k].start) * row_bytes,
+                                                       std::size_t(wins[k].rows) * row_bytes));
+            };
+            if (rank == 0U) { send_own(); recv_peer(); }
+            else { recv_peer(); send_own(); }
+            float* dev = nullptr;
+            hk(hipMalloc(&dev, std::size_t(width) * row_bytes), "ring tail rows buffer");
+            const auto o0 = std::chrono::steady_clock::now();
+            for (const auto& w : wins) {
+                hk(hipMemcpyAsync(dev, tail_store.data() + std::size_t(w.start) * row_bytes,
+                                  std::size_t(w.rows) * row_bytes, hipMemcpyHostToDevice, stream), "ring tail rows upload");
+                HipRowsOut rows;
+                rows.hidden_post = dev;
+                rows.hidden_pre = dev;
+                const bool last_w = std::size_t(w.start) + w.rows == uprompt.size();
+                chain->observe_prefill(rows, w.rows, uprompt.data() + w.start, last_w ? first_top : uprompt[w.start + w.rows]);
+                E->sync();
+            }
+            observe_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - o0).count();
+            hk(hipFree(dev), "ring tail rows buffer free");
+        }
+        E->sync();
+        pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+        std::printf("prefill window ring: rank %u, %zu windows (here %zu) of %u rows: ring %.1f ms (run %.1f, wait %.1f, "
+                    "load %.1f, save %.1f, send-wait %.1f; sent %.1f MB, recv %.1f MB), chain feed %.1f ms, total %.1f ms = %.1f tok/s\n",
+                    rank, wins.size(), rs.windows_here, width, ring_ms, rs.run_ms, rs.wait_ms, rs.load_ms, rs.save_ms,
+                    rs.send_wait_ms, double(rs.sent) / 1e6, double(rs.received) / 1e6, observe_ms, pf_ms,
+                    double(prompt.size()) * 1000.0 / pf_ms);
+        make_tpg();
+    }
     if (split_prefill) {
         namespace layers = strix::pair::layers;
         const std::uint32_t L = E->config().layers, width = E->prefill_rows();
@@ -613,7 +731,7 @@ int main(int argc, char** argv) try {
                     double(prompt.size()) * 1000.0 / pf_ms, barrier_at, handoff_at, observe_ms);
         make_tpg();
     }
-    for (unsigned pass = 0; pass < (split_prefill ? 0U : repeat); ++pass) {
+    for (unsigned pass = 0; pass < ((ring_prefill || split_prefill) ? 0U : repeat); ++pass) {
     if (pass) { E->reset(); dumped.clear(); }
     if (chain) chain->reset();
     const auto t_pf0 = std::chrono::steady_clock::now();

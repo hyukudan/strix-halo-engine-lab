@@ -236,6 +236,12 @@ public:
     [[nodiscard]] std::size_t state_bytes(std::uint32_t first, std::uint32_t last) const;
     void export_state(std::uint32_t first, std::uint32_t last, void* host) const;
     void import_state(std::uint32_t first, std::uint32_t last, std::uint32_t positions, const void* host);
+    // Row-range variant for context-parallel window ring (strix/pair/window_ring.hpp): for GDN layers the full recurrent
+    // matrix + conv history; for attention layers only K then V rows [row_begin, row_end) (position-major).
+    // export synchronizes; import overwrites [row_begin, row_end) and drops the V^T / shadow copies so they rebuild.
+    [[nodiscard]] std::size_t state_row_bytes(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end) const;
+    void export_state_rows(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end, void* host) const;
+    void import_state_rows(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end, const void* host);
     [[nodiscard]] void* stream_handle() const;          // hipStream_t of every launch (staging copies order on it)
 
     void read_top(const HipRowsOut& o, std::uint32_t rows, std::uint32_t* host) const;  // synchronizes
