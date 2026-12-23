@@ -687,6 +687,7 @@ std::string build_v2_planner_prompt(std::size_t max_units, bool allow_seq, PlanC
         out.append("\"@@UNIT id|size|exact signatures and what it does\". Keep the frame minimal.\n");
         out.append("The frame must be the complete valid file once units are filled in: units sit inside\n");
         out.append("their wrappers (e.g. script tags), closers come after the last unit, never abbreviate with \"...\".\n");
+        out.append("Never write function bodies or implementation code in the frame — only wrapper tags and @@UNIT lines.\n");
         out.append("size = expected length in hundreds of tokens. Finish with END.");
         return out;
     }
@@ -709,6 +710,7 @@ std::string build_v2_planner_prompt(std::size_t max_units, bool allow_seq, PlanC
     out.append("\"@@UNIT id|size|exact signatures and what it does\". Keep the frame minimal.\n");
     out.append("The frame must be the complete valid file once units are filled in: units sit inside\n");
     out.append("their wrappers (e.g. script tags), closers come after the last unit, never abbreviate with \"...\".\n");
+    out.append("Never write function bodies or implementation code in the frame — only wrapper tags and @@UNIT lines.\n");
     out.append("LIST: optional \"=decision\" lines all parts must respect, then 2 to ");
     out.append(std::to_string(k));
     out.append(" lines\n");
