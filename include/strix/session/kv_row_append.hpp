@@ -375,6 +375,37 @@ std::uint64_t visit_state_bytes(const Plan& plan, typename Plan::Visit visit, un
     return total;
 }
 
+// One visit's handoff regions for a single window [p0, p1) (pair context-parallel window ring, strix/pair/window_ring.hpp):
+// every KV slot written by positions [p0, p1) (clamped to the ring when p1 - p0 > ring) plus every convolution history
+// stream (fixed-size recurrent state, overwritten whole on load).
+template <class Plan>
+std::vector<VisitStateRegion> visit_state_row_regions(const Plan& plan, typename Plan::Visit visit,
+                                                      std::uint64_t p0, std::uint64_t p1) {
+    if (!plan.valid(visit)) throw std::invalid_argument("visit state row regions: invalid visit");
+    if (p1 < p0) throw std::invalid_argument("visit state row regions: inverted range");
+    const auto& layout = plan.visit(visit);
+    std::vector<VisitStateRegion> out;
+    const std::uint64_t width = plan.paged() ? layout.kv_row_words() : layout.kv.width;
+    const auto end = layout.kv.ring != 0U ? p1 : std::min<std::uint64_t>(p1, layout.kv_rows);
+    const auto spans = attn::cache_rows::slot_spans(layout.kv, p0, end);
+    for (const auto plane : {VisitStatePlane::keys, VisitStatePlane::values})
+        for (unsigned i = 0; i < spans.count; ++i)
+            if (spans.span[i].rows != 0U)
+                out.push_back({plane, layout.kv_offset + spans.span[i].slot * width, spans.span[i].rows * width,
+                               sizeof(std::uint16_t)});
+    for (std::size_t stream = 0; stream < layout.convolution_offsets.size(); ++stream)
+        if (const auto n = layout.convolution_elements(stream); n != 0U)
+            out.push_back({VisitStatePlane::history, layout.convolution_offsets[stream], n, sizeof(float)});
+    return out;
+}
+template <class Plan>
+std::uint64_t visit_state_row_bytes(const Plan& plan, typename Plan::Visit visit,
+                                    std::uint64_t p0, std::uint64_t p1) {
+    std::uint64_t total = 0;
+    for (const auto& r : visit_state_row_regions(plan, visit, p0, p1)) total += r.bytes();
+    return total;
+}
+
 template <std::size_t Streams>
 struct VisitCacheRows {
     VisitKvRows kv;
@@ -724,6 +755,14 @@ public:
         if (poisoned_ || staged() || unresolved_count_ != 0U || rows == 0U || rows > committed_)
             throw std::invalid_argument("invalid resident append reopen");
         committed_ -= rows;
+    }
+
+    // Pair window ring: advance the frontier past window rows computed by the peer rank whose cache rows are imported
+    // over the ring link before any later window or decode step reads them.
+    void advance_frontier(unsigned rows) {
+        if (poisoned_ || staged() || unresolved_count_ != 0U || rows == 0U || !plan_.admits_sequence(committed_, rows))
+            throw std::invalid_argument("invalid resident append advance");
+        committed_ += rows;
     }
 
     // If a later chunk fails after earlier publication, prevent a retry from
