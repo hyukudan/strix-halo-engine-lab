@@ -53,7 +53,7 @@ public:
         if (a_.device_prefill) {
             namespace sc = strix::deepseek41::sched;
             if (!sc::auto_wide_pieces([](const char* key) {
-                    const char* value = std::getenv(key); return value ? std::string(value) : std::string();
+                    const char* value = strix::envcfg::lookup_unrecorded(key); return value ? std::string(value) : std::string();
                 })) throw std::invalid_argument("prefill workspace estimate unqualified for these prefill options; use --prefill-path rows");
             strix::deepseek41::PrefillOptions po;
             po.layers = a_.layers; po.max_positions = context; po.rank = rank; po.world = world;

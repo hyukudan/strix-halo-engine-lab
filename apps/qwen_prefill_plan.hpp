@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/env_flags.hpp"
 #include "qwen_prompt_organization.hpp"
 #include "qwen_yarn_owner_inventory.hpp"
 #include "qwen_mtp_owner_plan.hpp"
@@ -51,7 +52,7 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         if (numerical_profile_fast_prefill(pair.prefill))
             binding_request.prefill_arithmetic_identity = prefill_arithmetic_identity(pair,
                 options.resolved_prefill_option_mask.value_or(resolve_prefill_options(
-                    [](const char* name) { return std::getenv(name); }, options.prefill_exact_fp16, options.prefill_disabled)),
+                    [](const char* name) { return strix::envcfg::lookup_unrecorded(name); }, options.prefill_exact_fp16, options.prefill_disabled)),
                 qpf2k::has_gsq_gate(manifest), options.resolved_qsa_prefill_budget ?
                     *options.resolved_qsa_prefill_budget : qsa_prefill_budget_active());
         catalog_config.numerical_profile = pair.prefill;

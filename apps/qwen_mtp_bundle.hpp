@@ -323,9 +323,9 @@ inline void verify_mtp_bundle_sidecar(const std::string& path, const std::string
         throw std::invalid_argument("MTP bundle sidecar size/SHA256 mismatch");
 }
 inline std::filesystem::path mtp_golden_cache_dir() {
-    if (const char* xdg=std::getenv("XDG_CACHE_HOME"); xdg && *xdg)
+    if (const char* xdg=strix::envcfg::lookup_unrecorded("XDG_CACHE_HOME"); xdg && *xdg)
         return std::filesystem::path(xdg)/"strix-engine/goldens";
-    if (const char* home=std::getenv("HOME"); home && *home)
+    if (const char* home=strix::envcfg::lookup_unrecorded("HOME"); home && *home)
         return std::filesystem::path(home)/".cache/strix-engine/goldens";
     throw std::runtime_error("no golden cache home");
 }

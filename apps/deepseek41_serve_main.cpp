@@ -337,7 +337,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
 // Fill only compatible implicit settings, then apply order-independent OFF vetoes.
 void apply_cache_profile(Args& a) {
     const char* dir = ::strix::levers::raw("STRIX_DS41_PREFIX_DIR");
-    const char* home = std::getenv("HOME");
+    const char* home = strix::envcfg::lookup_unrecorded("HOME");
     // DAYAUDIT 1: no stored state under a prefill whose continuation differs from its cold run (same rule, both ranks:
     // the FAST levers are agreed by the pair); the session cache resumes through the same import + extend
     a.continuation_decline = strix::deepseek41::prefix_continuation_decline();
@@ -4936,7 +4936,7 @@ serve::PrefillAdmission auto_prefill_rows(const Args& a, BatchForward& fwd, stri
         if (a.vision_peak) room.own_weights += a.vision_peak(rank, a.context);
         // the drafter is already loaded (its host copy freed): device free and MemAvailable include it, no reservation
         room.wide_pieces = sc::auto_wide_pieces([](const char* k) {
-            const char* v = std::getenv(k);
+            const char* v = strix::envcfg::lookup_unrecorded(k);
             return v ? std::string(v) : std::string();
         });
         // the tier's whole-prompt band (FAST / TURBO: D1 up to 32,768 rows; TURBO R256 up to 8,192) asks for that capacity first

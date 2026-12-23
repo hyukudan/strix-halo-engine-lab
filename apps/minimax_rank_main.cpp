@@ -722,7 +722,7 @@ bool dspark_deskew() {
 // STRIX_MM_MARKOV=full, or the master STRIX_MM_BASELINE=1 (an explicit STRIX_MM_MARKOV wins), restores the full chain.
 // The four STRIX_MM_MARKOV* items live in the mm_defaults table: print_or_apply() exports their resolved values (explicit
 // env > STRIX_MM_BASELINE > default) before any reader runs, so the fallbacks below only matter without apply().
-bool mm_baseline() { return strix::minimax::defaults::baseline([](const char* n) { return std::getenv(n); }); }
+bool mm_baseline() { return strix::minimax::defaults::baseline([](const char* n) { return strix::envcfg::lookup_unrecorded(n); }); }
 bool markov_cand_session() {
     static int n = 0;
     const auto form = markov_config().form;
@@ -1268,7 +1268,7 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     // 0 auto / 4 / 8), default A = 1 (key split), B = 3 (row groups, auto rows); restored after the A/B.
     struct FlashArm { unsigned mode, rows; };
     const auto flash_arm = [](const char* name, const char* dflt) {
-        const char* e = std::getenv(name);
+        const char* e = strix::envcfg::lookup_unrecorded(name);
         const std::string t = e != nullptr ? e : dflt;
         FlashArm x{0U, 0U};
         if (t.empty() || t[0] < '0' || t[0] > '3' || (t.size() != 1 && t != std::string(1, t[0]) + "r4" && t != std::string(1, t[0]) + "r8" &&
@@ -2274,7 +2274,7 @@ int main(int argc, char** argv) {
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * kHidden, 256 * 782 * 128) * sizeof(float);
         // STRIX_MM_XFER=load|on: exchange module for decode steps (shares the host transport)
         namespace md = strix::minimax::defaults;
-        const auto xfer_mode = md::decode_exchange([](const char* key) { return std::getenv(key); });
+        const auto xfer_mode = md::decode_exchange([](const char* key) { return strix::envcfg::lookup_unrecorded(key); });
         const bool xfer_load = xfer_mode != md::DecodeExchange::off;
         std::unique_ptr<strix::minimax::xfer::Exchanger> exchanger;
         if (xfer_load) {
@@ -2328,7 +2328,7 @@ int main(int argc, char** argv) {
             strix::minimax::defaults::Cli cli; cli.slots=opt.slots; cli.capacity=opt.capacity; cli.max_rows=opt.max_rows;
             strix::minimax::defaults::SessionConfig config;
             try {
-                config = strix::minimax::defaults::session_config(cli, [](const char* key) { return std::getenv(key); }, UINT64_MAX, true,
+                config = strix::minimax::defaults::session_config(cli, [](const char* key) { return strix::envcfg::lookup_unrecorded(key); }, UINT64_MAX, true,
                     !session_options.save.empty() ? session_options.save : !session_options.load.empty() ? session_options.load : session_options.directory);
                 if ((!session_options.save.empty() || !session_options.load.empty()) && !config.disk) {
                     config.enabled = false; config.reason = config.disk_reason;

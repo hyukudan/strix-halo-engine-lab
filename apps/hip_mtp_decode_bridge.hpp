@@ -3560,7 +3560,7 @@ private:
         const auto line = [](const std::string& name, const char* env, bool active, const std::string& value) {
             std::fprintf(stderr, "serve lever name=%s env=%s active=%d value=%s\n", name.c_str(), env, active ? 1 : 0, value.c_str());
         };
-        const auto raw = [](const char* name) { const char* v = std::getenv(name); return std::string(v && *v ? v : "unset"); };
+        const auto raw = [](const char* name) { const char* v = strix::envcfg::lookup_unrecorded(name); return std::string(v && *v ? v : "unset"); };
         line("receipt", "STRIX_SERVE_RECEIPT", true, "1");
         for (const auto& l : hip_mtp_serve_levers()) line(l.name, l.env.c_str(), l.active, l.value);
         line("prompt_small", "STRIX_BATCH_PROMPT_SMALL", batch_prompt_small(options_), batch_prompt_small(options_) ? "1" : "0");

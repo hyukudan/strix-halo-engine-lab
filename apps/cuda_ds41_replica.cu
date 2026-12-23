@@ -591,7 +591,7 @@ int main(int argc, char** argv) {
         warmup_graphs = residency_seed = residency_save = "none";
         o.engram_cache_mb = 0;
         // Respect a caller's explicit load policy, including DG_LOAD_SERIAL=0.
-        if (!std::getenv("DG_LOAD_SERIAL")) {
+        if (!strix::envcfg::lookup_unrecorded("DG_LOAD_SERIAL")) {
 #ifdef _WIN32
             _putenv_s("DG_LOAD_SERIAL", "1");
 #else
@@ -1463,7 +1463,7 @@ int main(int argc, char** argv) {
         str("residency_seed", residency_seed.empty() ? "none" : (residency_auto ? "auto:" : "") + residency_seed);
         str("residency_save", residency_save.empty() ? "none" : residency_save);
         if (!fixed_keys.empty()) field("fixed_experts", fixed_keys.size());
-        const char* serial = std::getenv("DG_LOAD_SERIAL");
+        const char* serial = strix::envcfg::lookup_unrecorded("DG_LOAD_SERIAL");
         field("load_serial", serial && std::string(serial) == "1");
         field("layers", layers_arg); field("warm", warm); field("draft_device", draft_device);
         field("attn_warps", attn_warps ? attn_warps : dsrtxk_on ? 4 : 0);
@@ -1544,7 +1544,7 @@ int main(int argc, char** argv) {
     // the request variables as the process started (before any --env): every request rebuilds its environment from it
     std::map<std::string, std::string> start_env;
     for (const char* n : {"STRIX_DS41_CUDA_ENGRAM_CHECK", "STRIX_DS41_REPLICA_WINDOW_ENGRAM_PREFETCH"}) {
-        const char* v = std::getenv(n);
+        const char* v = strix::envcfg::lookup_unrecorded(n);
         start_env[n] = v ? std::string(v) : std::string("\x01");
     }
     const auto apply_env = [&]() {  // start values, then every --env of the launch args and the request, in order
@@ -4681,7 +4681,7 @@ int main(int argc, char** argv) {
                     for (const char* n : {"STRIX_DS41_CUDA_ENGRAM_CHECK", "STRIX_DS41_REPLICA_WINDOW_ENGRAM_PREFETCH", "STRIX_DS41_REPLICA_MAPPED_HIDDEN",
                                           "STRIX_DS41_CUDA_DSPARK_GRAPH", "STRIX_DS41_CUDA_COMMIT_NEGATIVE_CONTROL", "CUDA_VISIBLE_DEVICES",
                                           "CUDA_DEVICE_ORDER", "CUDA_MODULE_LOADING", "STRIX_SESSION_CACHE"}) {
-                        const char* v = std::getenv(n);
+                        const char* v = strix::envcfg::lookup_unrecorded(n);
                         os << (first ? "" : ",") << rs::json_str(n) << ":" << (v ? rs::json_str(v) : std::string("null"));
                         first = false;
                     }
