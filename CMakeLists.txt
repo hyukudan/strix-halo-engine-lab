@@ -2477,6 +2477,23 @@ target_compile_features(strix_serve_json PUBLIC cxx_std_20)
 strix_target_warnings(strix_serve_json)
 target_link_libraries(strix_core PUBLIC strix_serve_json)
 
+# Portable host distributed transport primitives (CRC-32C, memory_pair, USB4 host/pairing/layout,
+# POSIX TCP, stream sockets, and Linux GPU queue adapter): zero HIP dependencies, always available
+# even when STRIX_ENABLE_HIP_RUNTIME=OFF. strix_dist links this PUBLICly so HIP callers stay unchanged.
+add_library(strix_dist_host STATIC ${STRIX_DIST_HOST_SOURCES})
+target_include_directories(strix_dist_host PUBLIC include PRIVATE src)
+target_compile_features(strix_dist_host PUBLIC cxx_std_20)
+find_package(Threads REQUIRED)
+target_link_libraries(strix_dist_host PUBLIC strix_dist_stream Threads::Threads PRIVATE strix_serve_json)
+strix_target_warnings(strix_dist_host)
+if(BUILD_TESTING)
+    add_executable(strix-dist-host-transport-tests tests/dist_host_transport_tests.cpp)
+    target_link_libraries(strix-dist-host-transport-tests PRIVATE strix_dist_host)
+    target_compile_features(strix-dist-host-transport-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-dist-host-transport-tests)
+    add_test(NAME strix-dist-host-transport-tests COMMAND strix-dist-host-transport-tests)
+endif()
+
 # GLM-5.4 (glm_loop) config model and validator (pure CPU, zero runtime dependencies).
 add_library(strix_glm_loop_config STATIC src/glm/glm_loop_config.cpp)
 target_include_directories(strix_glm_loop_config PUBLIC include)
@@ -4485,8 +4502,8 @@ if(BUILD_TESTING)
         add_test(NAME strix-linux-gpu-queue-safety-tests COMMAND strix-linux-gpu-queue-safety-tests)
         # dist::Communicator exchange contract on the host (CPU HIP stub, in-process pair): exchange_host/exchange
         # interchangeable with deferred CRCs, one-way transfer() on every route.
-        add_executable(strix-dist-exchange-contract-tests tests/dist_exchange_contract_tests.cpp src/dist_communicator.cpp
-            src/serve/json.cpp)
+        add_executable(strix-dist-exchange-contract-tests tests/dist_exchange_contract_tests.cpp
+            src/dist_host_transport.cpp src/dist_communicator.cpp src/serve/json.cpp)
         target_include_directories(strix-dist-exchange-contract-tests PRIVATE tests/stubs/dist_communicator include src)
         target_link_libraries(strix-dist-exchange-contract-tests PRIVATE Threads::Threads)
         target_compile_features(strix-dist-exchange-contract-tests PRIVATE cxx_std_20)
@@ -4502,7 +4519,8 @@ if(BUILD_TESTING)
         set_tests_properties(strix-dist-exchange-contract-tests PROPERTIES TIMEOUT 120)
         # Per-stream integrity of the USB4 host transport (sequence + CRC + acknowledgement + resend): two ranks
         # through a relay that drops, damages and duplicates 4 KiB frames; every byte arrives or the error is named.
-        add_executable(strix-dist-stream-link-tests tests/dist_stream_link_tests.cpp src/dist_communicator.cpp src/serve/json.cpp)
+        add_executable(strix-dist-stream-link-tests tests/dist_stream_link_tests.cpp
+            src/dist_host_transport.cpp src/dist_communicator.cpp src/serve/json.cpp)
         target_include_directories(strix-dist-stream-link-tests PRIVATE tests/stubs/dist_communicator include src)
         target_link_libraries(strix-dist-stream-link-tests PRIVATE Threads::Threads)
         target_compile_features(strix-dist-stream-link-tests PRIVATE cxx_std_20)
@@ -8767,15 +8785,16 @@ int main() { return 0; }"
 endif()
 
 if(STRIX_ENABLE_HIP_RUNTIME)
-    # Two-rank distributed runtime: transports and the device-buffer communicator.
-    add_library(strix_dist STATIC ${STRIX_DIST_SOURCES})
+    # Two-rank distributed runtime: HIP-bound device-buffer communicator and direct transports,
+    # layered over the portable host transport library (strix_dist_host).
+    add_library(strix_dist STATIC ${STRIX_DIST_HIP_SOURCES})
     target_include_directories(strix_dist PUBLIC include)
     target_include_directories(strix_dist PRIVATE src)
     target_include_directories(strix_dist SYSTEM PUBLIC "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_features(strix_dist PUBLIC cxx_std_20)
     target_compile_definitions(strix_dist PUBLIC $<$<COMPILE_LANGUAGE:CXX>:__HIP_PLATFORM_AMD__=1>)
     find_package(Threads REQUIRED)
-    target_link_libraries(strix_dist PUBLIC "${STRIX_HIP_RUNTIME_LIBRARY}" Threads::Threads PRIVATE strix_serve strix_dist_stream)
+    target_link_libraries(strix_dist PUBLIC strix_dist_host "${STRIX_HIP_RUNTIME_LIBRARY}" Threads::Threads PRIVATE strix_serve strix_dist_stream)
     if(STRIX_HAVE_RDMA)
         target_include_directories(strix_dist SYSTEM PRIVATE "${STRIX_INFINIBAND_INCLUDE_DIR}")
         target_link_libraries(strix_dist PRIVATE "${STRIX_IBVERBS_LIBRARY}")
