@@ -7,10 +7,12 @@ deployment's environment (pack paths), listed below.
 ## Skeleton Thinking
 
 Use `--skeleton-planner-tokens N` at server startup to cap planning on native
-and cohort routes. The default is 512. The planner uses at most half the
-request token budget and falls back to one generation if the outline is
-unusable. Changing the cap or retaining the planner hint in section prompts
-can change generated tokens.
+and cohort routes. The default is 512, which is capped at
+`clamp(max_tokens / 4, 48, 256)`; explicit overrides apply up to half the
+request token budget. The planner always uses at most half the request token
+budget and falls back to one generation if the outline is unusable. Changing
+the cap or retaining the planner hint in section prompts can change generated
+tokens.
 
 Skeleton Thinking is opt-in via `strix.skeleton` set to `on` or `auto`.
 Native serving (including `--transport single`) uses `--slots` for admission,

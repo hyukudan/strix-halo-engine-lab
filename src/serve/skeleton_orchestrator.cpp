@@ -77,6 +77,12 @@ std::vector<std::string> SkeletonOrchestrator::parse_outline(std::string_view te
         } catch (const JsonError&) { return false; }
     };
     text = trim(text);
+    // Strip thinking blocks (</think> closes an implicit or explicit <think> prefix).
+    if (const auto close = text.rfind("</think>"); close != text.npos) {
+        text.remove_prefix(close + std::string_view("</think>").size());
+        text = trim(text);
+    }
+    if (text.find("<think>") != text.npos) return {}; // truncated/unclosed thinking block
     // Strip optional outer markdown code fence (```json ... ``` or ``` ... ```).
     if (text.starts_with("```")) {
         const auto nl = text.find('\n');
@@ -235,15 +241,18 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (k < 2) return single(request, nullptr, "slots");
         if (request.max_tokens < 2U * kMinSectionTokens + 1U) return single(request, nullptr, "budget");
         auto planner = request;
-        const auto hint = tokenizer.encode("\nPlan the answer in the user's language. Return only a JSON array of 2 to " +
-            std::to_string(k) + " independent section titles, or [] for a sequential task.\n", false);
+        const std::string hint_text = "\nPlan the answer in the user's language" +
+            std::string(reasoning_end.empty() ? " without reasoning" : "") +
+            ". Return only a JSON array of 2 to " +
+            std::to_string(k) + " independent section titles, or [] for a sequential task.\n";
+        const auto hint = tokenizer.encode(hint_text, false);
         planner.prompt.insert(planner.prompt.end(), hint.begin(), hint.end());
         // Force greedy sampling for the planner so outline structure is deterministic.
         planner.sampling.temperature = 0.0;
         planner.sampling.top_p = 1.0;
-        // Default planner budget (512) is capped at clamp(max_tokens / 4, 48, 128); explicit overrides apply up to max_tokens / 2.
+        // Default planner budget (512) is capped at clamp(max_tokens / 4, 48, 256); explicit overrides apply up to max_tokens / 2.
         const auto effective_cap = (planner_max_tokens == 512U)
-            ? std::clamp<std::uint32_t>(request.max_tokens / 4U, 48U, 128U)
+            ? std::clamp<std::uint32_t>(request.max_tokens / 4U, 48U, 256U)
             : planner_max_tokens;
         planner.max_tokens = std::min(effective_cap, request.max_tokens / 2U);
         if (!planner.max_tokens || planner.prompt.size() + planner.max_tokens > context)
