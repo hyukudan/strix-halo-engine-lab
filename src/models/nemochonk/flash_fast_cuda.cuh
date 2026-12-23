@@ -19,8 +19,9 @@
 
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
-#include "strix/exec/gpu_rows.cuh"
+#include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/exec/gpu_rows.cuh"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/reference_checkpoint.hpp"
 #ifdef STRIX_ROW_TIERSTREAM
@@ -2878,9 +2879,11 @@ class FlashFastCudaRunner {
                                         " (supported: bf16, iu4)");
         };
         const char *v = strix::envcfg::lookup_unrecorded(env_name);
-        if (v && *v) return parse(v, env_name);
-        if (!cli_val.empty()) return parse(cli_val, env_name);
-        return fallback;
+        bool res = fallback;
+        if (v && *v) res = parse(v, env_name);
+        else if (!cli_val.empty()) res = parse(cli_val, env_name);
+        strix::envcfg::record(env_name, v, res ? "iu4" : "bf16");
+        return res;
     }
 
     void read_f32_vec(const std::string &name, std::size_t expected, DevBuf<float> &dst) {
@@ -2942,6 +2945,8 @@ class FlashFastCudaRunner {
         destroy_decode_graph();
         scratch_T_ = T;
         d_emb_.ensure(std::size_t(T) * kD);
+        d_emb_bf16_.ensure(std::size_t(T) * kD);
+        d_dsa_pos_.ensure(1U);
         d_lanes_.ensure(std::size_t(T) * 3U * kD);
         d_x_.ensure(std::size_t(T) * kD);
         d_shortcut_.ensure(std::size_t(T) * kD);
@@ -2987,9 +2992,14 @@ class FlashFastCudaRunner {
         h_misses_.reserve(kExperts);
         h_pf_ids_.reserve(kExperts);
 #endif
-        if (T > 1U && dsa_layers_ > 0U) {
-            // Pre-size indexer score tile buffer to 64 MiB so it never cudaFree+reallocs at 6K/8K.
-            d_idx_scores_.ensure((64ULL << 20) / sizeof(float));
+        if (dsa_layers_ > 0U) {
+            // Size d_idx_ids_ here (not lazily in run_dsa) so any growth triggers destroy_decode_graph()
+            // and a captured T=1 decode graph can never replay against a freed buffer in multi-turn runs.
+            d_idx_ids_.ensure(std::size_t(T) * kDsaTop);
+            if (T > 1U) {
+                // Pre-size indexer score tile buffer to 64 MiB so it never cudaFree+reallocs at 6K/8K.
+                d_idx_scores_.ensure((64ULL << 20) / sizeof(float));
+            }
         }
     }
 
@@ -3210,7 +3220,10 @@ class FlashFastCudaRunner {
                     const unsigned max_q_tile = std::max(1U, unsigned((64ULL << 20) / (std::size_t(n_end) * sizeof(float))));
                     const unsigned q_tile_cap = std::min(sel_total, max_q_tile);
                     d_idx_scores_.ensure(std::size_t(q_tile_cap) * n_end);
-                    d_idx_ids_.ensure(std::size_t(q_tile_cap) * kDsaTop);
+                    // d_idx_ids_ is sized in ensure_scratch(T) to T * kDsaTop (>= q_tile_cap * kDsaTop)
+                    // so growing it always invalidates any captured decode CUDA graph.
+                    if (d_idx_ids_.count < std::size_t(q_tile_cap) * kDsaTop)
+                        throw std::logic_error("flash_fast_cuda: d_idx_ids_ undersized (missing ensure_scratch)");
                     for (unsigned off = 0U; off < sel_total; off += q_tile_cap) {
                         const unsigned q_cnt = std::min(q_tile_cap, sel_total - off);
                         const unsigned t0 = sel_start + off;
@@ -3260,23 +3273,28 @@ class FlashFastCudaRunner {
     static int mxfp4_multi_mode() {
         static const int mode = [] {
             const char *v = strix::envcfg::lookup_unrecorded("STRIX_F422_MXFP4_MULTI");
-            if (!v || !*v) return 1; // default: verify / small T <= 4
-            if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) return 0;
-            if (std::strcmp(v, "2") == 0 || std::strcmp(v, "all") == 0) return 2; // also prefill n_rows <= 8
-            return 1;
+            int res = 1; // default: verify / small T <= 4
+            if (v && *v) {
+                if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) res = 0;
+                else if (std::strcmp(v, "2") == 0 || std::strcmp(v, "all") == 0) res = 2; // also prefill n_rows <= 8
+            }
+            strix::envcfg::record("STRIX_F422_MXFP4_MULTI", v, std::to_string(res));
+            return res;
         }();
         return mode;
     }
     static bool pf_mxf8_enabled() {
         static const bool enabled = [] {
             const char *v = strix::envcfg::lookup_unrecorded("STRIX_F422_PF_MXF8");
-            if (!v || !*v || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0)
-                return false;
-            int dev = 0, major = 0;
-            if (cudaGetDevice(&dev) != cudaSuccess) return false;
-            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
-                return false;
-            return major >= 12;
+            bool res = false;
+            if (v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0) {
+                int dev = 0, major = 0;
+                if (cudaGetDevice(&dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess)
+                    res = (major >= 12);
+            }
+            strix::envcfg::record("STRIX_F422_PF_MXF8", v, res ? "1" : "0");
+            return res;
         }();
         return enabled;
     }
@@ -3746,7 +3764,7 @@ class FlashFastCudaRunner {
         }
     }
 
-    void emit_decode_step_t1_graph_body(unsigned mode, unsigned dsa_cap, bool use_ts_1pass) {
+    void emit_decode_step_t1_graph_body(unsigned mode, unsigned dsa_cap, [[maybe_unused]] bool use_ts_1pass) {
         init_lanes_bf16_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
             d_emb_bf16_.ptr, d_lanes_.ptr, kD, 1U);
 #ifdef STRIX_ROW_TIERSTREAM
@@ -3867,7 +3885,6 @@ class FlashFastCudaRunner {
                             h_emb_bf16_.data() + std::size_t(t) * kD, kD))));
             }
         }
-        d_emb_bf16_.ensure(std::size_t(T) * kD);
         d_emb_bf16_.upload(h_emb_bf16_.data(), std::size_t(T) * kD, stream_);
         init_lanes_bf16_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
             d_emb_bf16_.ptr, d_lanes_.ptr, kD, T);
@@ -4050,12 +4067,16 @@ class FlashFastCudaRunner {
             std::cerr << "[flash-cuda] head_fmt=auto inherited iu4 from dense_fmt=iu4 (pass --head-fmt bf16 to keep BF16 head)\n";
         auto parse_bool_env = [](const char *name, bool def_val) -> bool {
             const char *v = strix::envcfg::lookup_unrecorded(name);
-            if (!v || !*v) return def_val;
-            std::string s(v);
-            for (char &c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
-            if (s == "0" || s == "off" || s == "false" || s == "no") return false;
-            if (s == "1" || s == "on" || s == "true" || s == "yes") return true;
-            throw std::invalid_argument(std::string("invalid boolean value for ") + name + ": " + v);
+            bool res = def_val;
+            if (v && *v) {
+                std::string s(v);
+                for (char &c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+                if (s == "0" || s == "off" || s == "false" || s == "no") res = false;
+                else if (s == "1" || s == "on" || s == "true" || s == "yes") res = true;
+                else throw std::invalid_argument(std::string("invalid boolean value for ") + name + ": " + v);
+            }
+            strix::envcfg::record(name, v, res ? "1" : "0");
+            return res;
         };
 #ifdef STRIX_ROW_TIERSTREAM
         ts_1pass_enabled_ = parse_bool_env("STRIX_F422_TS_1PASS", true);
@@ -4257,7 +4278,9 @@ class FlashFastCudaRunner {
         }
         unsigned dsa_pos = 0U;
         bool has_dsa = false;
+#ifdef STRIX_ROW_TIERSTREAM
         unsigned ts_trunk_moe = 0U;
+#endif
         if (can_graph) {
             for (const auto &L : layers_) {
                 if (L.kind == 'E') continue;
@@ -4311,50 +4334,33 @@ class FlashFastCudaRunner {
 
         ensure_scratch(1U);
         last_row_ = 0U;
-        d_emb_bf16_.ensure(kD);
-        d_dsa_pos_.ensure(1U);
-        if (mode == 1) {
-            d_idx_scores_.ensure(dsa_cap);
-            d_idx_ids_.ensure(kDsaTop);
-        }
 
         const bool need_capture = (decode_graph_exec_ == nullptr) ||
                                   (mode != graph_mode_) ||
                                   (dsa_cap != graph_dsa_cap_);
         if (need_capture) {
             destroy_decode_graph();
-            cudaGraph_t graph = nullptr;
+            if (mode == 1)
+                d_idx_scores_.ensure(dsa_cap);
             gpu::check(cudaStreamSynchronize(stream_));
-            const cudaError_t cap_begin = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
-            if (cap_begin != cudaSuccess) {
-                std::cerr << "[flash-cuda] CUDA Graph begin capture failed ("
-                          << cudaGetErrorString(cap_begin) << "); falling back to eager\n";
-                cuda_graphs_enabled_ = false;
-                forward_token(id);
-                return select_next();
-            }
-            try {
+            bool capturing = false;
+            const char *cause = nullptr;
+            std::string detail;
+            auto capture_body = [&]() {
                 emit_decode_step_t1_graph_body(unsigned(mode), dsa_cap, use_ts_1pass);
-            } catch (const std::exception &e) {
-                cudaGraph_t dummy = nullptr;
-                (void)cudaStreamEndCapture(stream_, &dummy);
-                if (dummy) (void)cudaGraphDestroy(dummy);
-                std::cerr << "[flash-cuda] CUDA Graph capture exception ("
-                          << e.what() << "); falling back to eager\n";
+            };
+            cudaGraph_t graph = device::native::record_step_graph(
+                stream_, capturing, capture_body, &cause, &detail);
+            if (!graph) {
+                std::cerr << "[flash-cuda] CUDA Graph capture failed ("
+                          << (cause ? cause : "unknown")
+                          << (detail.empty() ? "" : (": " + detail))
+                          << "); falling back to eager\n";
                 cuda_graphs_enabled_ = false;
                 forward_token(id);
                 return select_next();
             }
-            const cudaError_t cap_end = cudaStreamEndCapture(stream_, &graph);
-            if (cap_end != cudaSuccess || !graph) {
-                if (graph) (void)cudaGraphDestroy(graph);
-                std::cerr << "[flash-cuda] CUDA Graph end capture failed ("
-                          << cudaGetErrorString(cap_end) << "); falling back to eager\n";
-                cuda_graphs_enabled_ = false;
-                forward_token(id);
-                return select_next();
-            }
-            const cudaError_t inst = cudaGraphInstantiate(&decode_graph_exec_, graph, nullptr, nullptr, 0);
+            const cudaError_t inst = device::native::instantiate_step_graph(&decode_graph_exec_, graph);
             (void)cudaGraphDestroy(graph);
             if (inst != cudaSuccess || !decode_graph_exec_) {
                 decode_graph_exec_ = nullptr;
