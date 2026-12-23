@@ -28,6 +28,7 @@
 // CMakeLists.txt adds standalone strix_glm_loop_config and strix-glm-loop-config-tests; no MiniMax selector changed.
 // Propagate CohortRequest::stable_prefix for system/tools root checkpoints and expose CohortCacheStats
 // (capture_failed, restore_declined, miss reasons); no MiniMax rank arithmetic selector changed.
+// Opt-in disk root persistence in CohortLaneStore (STRIX_SERVE_DISK_ROOT_CACHE, default false); no MiniMax selector changed.
 {"CMakeLists.txt", 0x02440e73ea279f06ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb6a0502a8a164cbbULL},
@@ -76,7 +77,7 @@
 {"include/strix/serve/cohort_draft_context.hpp", 0x6cdbaab32fc21d3cULL},
 {"include/strix/serve/cohort_draft_context_hip.hpp", 0x8d8bb9a7a4109e90ULL},
 {"include/strix/serve/cohort_host_timing.hpp", 0x3e7673655c3191cfULL},
-{"include/strix/serve/cohort_lane_store.hpp", 0x4a1329f1332e253bULL},
+{"include/strix/serve/cohort_lane_store.hpp", 0x206f736d75163bb5ULL},
 {"include/strix/serve/cohort_pair_hello.hpp", 0xe36300ad93f7b747ULL},
 {"include/strix/serve/cohort_pass_limits.hpp", 0x54d35753293c0e71ULL},
 {"include/strix/serve/cohort_passes.hpp", 0x477132aab5773494ULL},
@@ -457,7 +458,7 @@
 {"src/serve/adaptive_cluster.cpp", 0x90d0c2a4b13ac1f9ULL},
 {"src/serve/cluster_handoff.cpp", 0x8e3c783c11996b3fULL},
 {"src/serve/cohort_decode.cpp", 0x51bb47e4690b3b36ULL},
-{"src/serve/cohort_lane_store.cpp", 0xef66451b3848acd0ULL},
+{"src/serve/cohort_lane_store.cpp", 0x2f33148fde82236dULL},
 {"src/serve/cohort_passes.cpp", 0xa3835a5cd68821d5ULL},
 {"src/serve/cohort_session.cpp", 0x8bf8be252f6d03aeULL},
 {"src/serve/cohort_session_cli.cpp", 0x57584dc2a75a42a3ULL},

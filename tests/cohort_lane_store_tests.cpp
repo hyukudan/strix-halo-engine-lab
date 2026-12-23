@@ -4,6 +4,7 @@
 // declined restore leaves the lane fresh, a throwing one fails only that request; without a home the decoder makes
 // the round-1 backend calls (restore / capture) and never touches lane state.
 #include "strix/serve/cohort_lane_store.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/lane_state_file.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
@@ -1200,6 +1201,217 @@ void test_conversation_lane_cache_stats() {
     check(s.miss_no_match == 1U && s.miss_ineligible == 1U && s.misses == 4U, "conv cache: miss reasons");
 }
 
+struct ScopedEnv {
+    std::string key;
+    bool had_old = false;
+    std::string old_val;
+    ScopedEnv(const char* k, const char* value) : key(k) {
+        if (const char* cur = strix::envcfg::lookup_unrecorded(k)) {
+            had_old = true;
+            old_val = cur;
+        }
+        set(value);
+    }
+    ~ScopedEnv() { set(had_old ? old_val.c_str() : nullptr); }
+    void set(const char* value) const {
+#ifdef _WIN32
+        _putenv_s(key.c_str(), value ? value : "");
+#else
+        if (value) ::setenv(key.c_str(), value, 1);
+        else ::unsetenv(key.c_str());
+#endif
+    }
+};
+
+void test_disk_root_persistence() {
+    namespace fs = std::filesystem;
+    const auto dir = (fs::temp_directory_path() / "strix-cohort-disk-root-test").string();
+    fs::remove_all(dir);
+
+    const Rows sys = {1, 2, 3, 4, 5, 6, 7, 8};
+    Rows prompt_a = sys;
+    for (std::uint32_t t : {10U, 11U, 12U, 13U, 14U, 15U}) prompt_a.push_back(t);
+    Rows prompt_b = sys;
+    for (std::uint32_t t : {20U, 21U, 22U, 23U, 24U, 25U}) prompt_b.push_back(t);
+    Rows prompt_c = sys;
+    for (std::uint32_t t : {30U, 31U, 32U, 33U, 34U, 35U}) prompt_c.push_back(t);
+    Rows unnamed = {17U, 18U, 19U, 20U, 21U, 22U, 23U, 24U, 25U, 26U};
+
+    const auto make_hooks = [&](const std::string& model_name) {
+        CohortSessionHooks hooks;
+        hooks.retention = retention(false);
+        hooks.retention.identity.model = model_name;
+        hooks.retention.disk_root_dir = dir;
+        return hooks;
+    };
+    CohortConfig cfg = config(nullptr);
+    cfg.prompt_share = 0.0;
+    std::string error;
+
+    // 1. Default STRIX_SERVE_DISK_ROOT_CACHE=0 (unset and explicit "0") writes nothing.
+    for (const char* flag : {static_cast<const char*>(nullptr), "0"}) {
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", flag);
+        LaneBackend be(2);
+        be.alignment = 4U;
+        GenerationQueue queue;
+        CohortSession sess(queue, be, cfg, make_hooks("fake-model"));
+        GenerationJob job;
+        job.prompt = prompt_a;
+        job.stable_prefix = 8U;
+        job.max_tokens = 4;
+        auto t1 = queue.submit(job);
+        drain_owner(sess.runtime(), queue);
+        check(finished(t1, error) == solo(prompt_a, 4) && error.empty(), "disk root off: stable_prefix job == solo");
+        GenerationJob plain;
+        plain.prompt = unnamed;
+        plain.max_tokens = 4;
+        auto t2 = queue.submit(plain);
+        drain_owner(sess.runtime(), queue);
+        check(finished(t2, error) == solo(unnamed, 4) && error.empty(), "disk root off: unnamed job == solo");
+        check(sess.lane_store()->stats().disk_roots_saved == 0U && be.saves == 0 && !fs::exists(dir),
+              "disk root off: nothing written to disk");
+    }
+
+    // 2. Opt-in STRIX_SERVE_DISK_ROOT_CACHE=1: instance 1 saves root, fresh instance 2 reloads it.
+    fs::path saved_root_dir;
+    {
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+        LaneBackend be1(2);
+        be1.alignment = 4U;
+        GenerationQueue q1;
+        CohortSession s1(q1, be1, cfg, make_hooks("fake-model"));
+        GenerationJob job_a;
+        job_a.prompt = prompt_a;
+        job_a.stable_prefix = 8U;
+        job_a.max_tokens = 4;
+        auto ta = q1.submit(job_a);
+        drain_owner(s1.runtime(), q1);
+        check(finished(ta, error) == solo(prompt_a, 4) && error.empty() && ta->stats().cached_tokens == 0U,
+              "disk root on: instance 1 cold run == solo");
+        check(s1.lane_store()->stats().disk_roots_saved == 1U && be1.saves == 1,
+              "disk root on: instance 1 persisted the stable_prefix root");
+
+        // Unnamed prompt (stable_prefix=0) must NOT write another disk root.
+        GenerationJob plain;
+        plain.prompt = unnamed;
+        plain.max_tokens = 4;
+        auto tp = q1.submit(plain);
+        drain_owner(s1.runtime(), q1);
+        check(finished(tp, error) == solo(unnamed, 4) && error.empty(), "disk root on: unnamed prompt == solo");
+        check(s1.lane_store()->stats().disk_roots_saved == 1U && be1.saves == 1,
+              "disk root on: unnamed prompt writes nothing to disk");
+    }
+    unsigned root_dir_count = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.is_directory() && entry.path().filename().string().rfind("root-", 0) == 0U) {
+            saved_root_dir = entry.path();
+            ++root_dir_count;
+        }
+    }
+    check(root_dir_count == 1U, "disk root on: exactly one root-* directory persisted");
+
+    // Fresh instance 2 (simulating server restart) reloads the root and gets a hit on chat B.
+    {
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+        LaneBackend be2(2);
+        be2.alignment = 4U;
+        GenerationQueue q2;
+        CohortSession s2(q2, be2, cfg, make_hooks("fake-model"));
+        GenerationJob job_b;
+        job_b.prompt = prompt_b;
+        job_b.stable_prefix = 8U;
+        job_b.max_tokens = 4;
+        auto tb = q2.submit(job_b);
+        drain_owner(s2.runtime(), q2);
+        check(finished(tb, error) == solo(prompt_b, 4) && error.empty(), "disk root reload: chat B == solo");
+        check(tb->stats().cached_tokens == 8U, "disk root reload: chat B restored 8 root rows after restart");
+        check(s2.lane_store()->stats().disk_roots_loaded == 1U && be2.loads == 1,
+              "disk root reload: loaded once from disk");
+        check(be2.prompt_rows == prompt_b.size() - 1U - 8U,
+              "disk root reload: prefilled only non-root suffix rows");
+
+        // Follow-up chat C in instance 2 hits RAM without reloading from disk.
+        GenerationJob job_c;
+        job_c.prompt = prompt_c;
+        job_c.stable_prefix = 8U;
+        job_c.max_tokens = 4;
+        auto tc = q2.submit(job_c);
+        drain_owner(s2.runtime(), q2);
+        check(finished(tc, error) == solo(prompt_c, 4) && error.empty() && tc->stats().cached_tokens == 8U,
+              "disk root reload: chat C hits RAM cache");
+        check(be2.loads == 1, "disk root reload: chat C did not re-read disk");
+    }
+
+    // 3. Identity mismatch is rejected cleanly without crash (both different hash and swapped manifest).
+    {
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+        // 3a: Different identity computes a different directory hash -> clean miss.
+        LaneBackend be3(2);
+        be3.alignment = 4U;
+        GenerationQueue q3;
+        CohortSession s3(q3, be3, cfg, make_hooks("other-model"));
+        GenerationJob job_b;
+        job_b.prompt = prompt_b;
+        job_b.stable_prefix = 8U;
+        job_b.max_tokens = 4;
+        auto tb = q3.submit(job_b);
+        drain_owner(s3.runtime(), q3);
+        check(finished(tb, error) == solo(prompt_b, 4) && error.empty() && tb->stats().cached_tokens == 0U,
+              "disk root identity mismatch: different model does not load fake-model root");
+        check(be3.loads == 0 && s3.lane_store()->stats().disk_roots_loaded == 0U,
+              "disk root identity mismatch: zero loads");
+
+        // Find other-model's root dir and overwrite it with fake-model's files to test manifest layout verification.
+        fs::path other_root_dir;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (entry.is_directory() && entry.path() != saved_root_dir &&
+                entry.path().filename().string().rfind("root-", 0) == 0U) {
+                other_root_dir = entry.path();
+                break;
+            }
+        }
+        check(!other_root_dir.empty(), "disk root identity mismatch: other-model root directory exists");
+        fs::remove_all(other_root_dir);
+        fs::copy(saved_root_dir, other_root_dir, fs::copy_options::recursive);
+
+        LaneBackend be4(2);
+        be4.alignment = 4U;
+        GenerationQueue q4;
+        CohortSession s4(q4, be4, cfg, make_hooks("other-model"));
+        auto tb2 = q4.submit(job_b);
+        drain_owner(s4.runtime(), q4);
+        check(finished(tb2, error) == solo(prompt_b, 4) && error.empty() && tb2->stats().cached_tokens == 0U,
+              "disk root swapped identity: manifest layout mismatch runs cold cleanly");
+        check(s4.lane_store()->stats().disk_roots_rejected == 1U && be4.loads == 0,
+              "disk root swapped identity: rejected before backend load");
+    }
+
+    // 4. Corrupted lane bytes are rejected fail-closed without crash and corrupt dir is deleted.
+    {
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+        const auto lane_file = (generation_of(saved_root_dir.string()) / "lane").string();
+        std::vector<std::uint8_t> raw;
+        session::checkpoint_io::read(lane_file, raw, session::checkpoint_io::DirectIo::buffered, false);
+        raw[raw.size() / 2U] ^= 0x5AU;
+        session::checkpoint_io::atomic_write(lane_file, std::as_bytes(std::span(raw)));
+
+        LaneBackend be5(2);
+        be5.alignment = 4U;
+        CohortRetention ret = retention(false);
+        ret.disk_root_dir = dir;
+        CohortLaneStore home5(be5, ret);
+        CohortRequest req = request(1U, prompt_b, 4U);
+        req.stable_prefix = 8U;
+        req.retain = false;  // do not re-save so we can verify fail-closed deletion
+        check(home5.admit(0U, req) == 0U, "disk root corrupt: admit misses cleanly without throwing");
+        check(home5.stats().disk_roots_rejected == 1U && home5.stats().disk_roots_loaded == 0U && be5.loads == 0,
+              "disk root corrupt: checksum rejected before backend load");
+        check(!fs::exists(saved_root_dir), "disk root corrupt: fail-closed removed corrupted root directory");
+    }
+
+    fs::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -1221,6 +1433,7 @@ int main() {
         test_session_cli();
         test_stable_prefix_root_checkpoint();
         test_conversation_lane_cache_stats();
+        test_disk_root_persistence();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: unexpected exception: " << ex.what() << '\n';
         return 1;

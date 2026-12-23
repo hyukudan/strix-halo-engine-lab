@@ -52,6 +52,9 @@ struct CohortRetention {
     // prefill prefixes. A named turn keeps the whole history, but only the
     // backend-certified leading prefill rows may be restored.
     std::uint64_t fixed_prefill_row_bytes = 0;
+    // Opt-in disk directory for persistent system/tools root checkpoints
+    // (gated by STRIX_SERVE_DISK_ROOT_CACHE=1; optional env fallback STRIX_SERVE_DISK_ROOT_DIR).
+    std::string disk_root_dir = {};
 };
 
 // A positional slot's last prefill. Decode/verify advance the live position
@@ -103,6 +106,7 @@ struct CohortLaneStoreStats {
     std::uint64_t capture_failed = 0, restore_declined = 0, restore_failed = 0;
     std::uint64_t resident_hits = 0, resident_reply_hits = 0, resident_reply_rows = 0;
     std::uint64_t leaf_hits = 0, leaves_kept = 0;
+    std::uint64_t disk_roots_saved = 0, disk_roots_loaded = 0, disk_roots_rejected = 0;
 };
 
 class CohortLaneStore final : public CohortLaneHome {
@@ -195,9 +199,15 @@ private:
                                                                    std::span<const std::uint32_t> committed);
     void release(std::uint32_t lane) noexcept;
     [[nodiscard]] session::Hooks hooks();
+    void save_disk_root(const session::PrefixSnapshot& snap, std::string_view cache_template) noexcept;
+    [[nodiscard]] std::shared_ptr<const session::PrefixSnapshot> load_disk_root(
+        std::span<const std::uint32_t> prompt, std::uint32_t stable_prefix,
+        std::string_view cache_template) noexcept;
 
     CohortBackend& backend_;
     CohortRetention retention_;
+    std::string disk_root_dir_;
+    bool disk_root_enabled_ = false;
     std::vector<session::KvHandle> lane_handle_;  // per backend lane: its lease while a request holds the lane
     std::vector<std::uint32_t> slot_lane_;        // per store slot: the backend lane of its live lease
     struct ResidentLane {
