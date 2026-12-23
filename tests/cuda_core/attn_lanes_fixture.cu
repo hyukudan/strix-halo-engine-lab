@@ -129,7 +129,7 @@ bool run_case(const char* name, bool sliding, cc::FlashPipe pipe, const std::vec
     return ok;
 }
 
-bool run_block_case(unsigned count, unsigned rows, bool row_window) {
+bool run_block_case(unsigned count, unsigned rows, bool row_window, bool bidirectional = true) {
     constexpr unsigned window = 64U;
     const unsigned slots = window + rows;
     constexpr auto query_width = std::size_t{kHeads} * kDim;
@@ -140,7 +140,7 @@ bool run_block_case(unsigned count, unsigned rows, bool row_window) {
     const Device<float> reference(std::vector<float>(elements, NAN));
     const Device<float> packed(std::vector<float>(elements, -NAN));
     const cc::AttentionDims dims{kHeads, kKvHeads, kDim, 1.0F / std::sqrt(static_cast<float>(kDim)), slots};
-    const cc::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
+    const cc::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, bidirectional, row_window};
     std::vector<std::unique_ptr<Device<__nv_bfloat16>>> keys, vals;
     std::vector<lanes_ns::PreparedBf16Lane> lanes;
     for (unsigned i = 0U; i < count; ++i) {
@@ -151,15 +151,87 @@ bool run_block_case(unsigned count, unsigned rows, bool row_window) {
                          reinterpret_cast<std::uint16_t*>(vals.back()->data()), first, slots, 1U});
         const auto offset = i * rows * query_width;
         check(cc::attention_prefill_prepared_bf16(dims, policy, q.data() + offset, keys.back()->data(),
-            vals.back()->data(), first, rows, reference.data() + offset, nullptr), "single bidirectional block");
+            vals.back()->data(), first, rows, reference.data() + offset, nullptr), "single block");
     }
     const cc::PreparedBf16LaneImages image{.q = q.data(), .out = packed.data()};
-    check(cc::attention_prefill_prepared_bf16_blocks(dims, policy, image, rows, lanes, nullptr), "batched bidirectional blocks");
-    check(cudaDeviceSynchronize(), "sync bidirectional block");
+    check(cc::attention_prefill_prepared_bf16_blocks(dims, policy, image, rows, lanes, nullptr), "batched blocks");
+    check(cudaDeviceSynchronize(), "sync block");
     const bool match = same_bytes(reference.download(), packed.download());
-    std::printf("attn-blocks lanes=%u rows=%u row_window=%u %s\n", count, rows, static_cast<unsigned>(row_window),
+    std::printf("attn-blocks lanes=%u rows=%u bidir=%u row_window=%u %s\n", count, rows,
+                static_cast<unsigned>(bidirectional), static_cast<unsigned>(row_window),
                 match ? "PASS" : "FAIL");
     return match;
+}
+
+bool run_causal_block_bounds_and_parity() {
+    constexpr auto query_width = std::size_t{kHeads} * kDim;
+    constexpr auto kv_width = std::size_t{kKvHeads} * kDim;
+    bool ok = true;
+    for (const unsigned window : {5U, 64U}) {
+        for (const unsigned rows : {6U, 8U, 16U}) {
+            const unsigned tight_slots = window + rows - 1U;
+            const unsigned anchor = tight_slots + 11U;
+            Values values(211U + window * 17U + rows);
+            const Device<float> q(values.make<float>(rows * query_width, 1.5F));
+            const Device<float> out_causal(std::vector<float>(rows * query_width, NAN));
+            const Device<float> out_devpos(std::vector<float>(rows * query_width, -NAN));
+            const Device<float> out_cut(std::vector<float>(rows * query_width, NAN));
+            const Device<__nv_bfloat16> k(values.make<__nv_bfloat16>(tight_slots * kv_width, 1.0F));
+            const Device<__nv_bfloat16> v(values.make<__nv_bfloat16>(tight_slots * kv_width, 1.0F));
+            const Device<std::uint32_t> dev_anchor(std::vector<std::uint32_t>{anchor});
+
+            const cc::AttentionDims dims{kHeads, kKvHeads, kDim, 1.0F / std::sqrt(static_cast<float>(kDim)), tight_slots};
+            const cc::PreparedBf16Flash causal_policy{nullptr, nullptr, 0U, window, true, false, true};
+            const cc::PreparedBf16Flash bidir_policy{nullptr, nullptr, 0U, window, true, true, true};
+
+            // Admission bounds: tight ring passes, 1-slot-short ring fails, bias/sinks fail, decode lanes refuse.
+            cc::AttentionDims short_dims = dims;
+            short_dims.max_positions = tight_slots - 1U;
+            cc::PreparedBf16Flash bad_bias = causal_policy;
+            bad_bias.relative_bias = q.data();
+            bad_bias.relative_extent = 8U;
+            cc::PreparedBf16Flash bad_sinks = causal_policy;
+            bad_sinks.sinks = q.data();
+            ok = ok && cc::can_launch_prepared_bf16_flash(dims, causal_policy, q.data(), k.data(), v.data(),
+                                                          anchor, rows, out_causal.data(), cc::FlashPipe::pad2);
+            ok = ok && !cc::can_launch_prepared_bf16_flash(short_dims, causal_policy, q.data(), k.data(), v.data(),
+                                                           anchor, rows, out_causal.data(), cc::FlashPipe::pad2);
+            ok = ok && !cc::can_launch_prepared_bf16_flash(dims, bad_bias, q.data(), k.data(), v.data(),
+                                                           anchor, rows, out_causal.data(), cc::FlashPipe::pad2);
+            ok = ok && !cc::can_launch_prepared_bf16_flash(dims, bad_sinks, q.data(), k.data(), v.data(),
+                                                           anchor, rows, out_causal.data(), cc::FlashPipe::pad2);
+            const lanes_ns::PreparedBf16Lane one_lane{reinterpret_cast<std::uint16_t*>(k.data()),
+                                                      reinterpret_cast<std::uint16_t*>(v.data()), anchor, tight_slots, 1U};
+            const cc::PreparedBf16LaneImages lane_img{.q = q.data(), .out = out_causal.data()};
+            ok = ok && !cc::can_launch_prepared_bf16_lanes(dims, causal_policy, lane_img,
+                                                           std::span(&one_lane, 1U), cc::FlashPipe::pad2);
+
+            check(cc::attention_prefill_prepared_bf16(dims, causal_policy, q.data(), k.data(), v.data(),
+                      anchor, rows, out_causal.data(), nullptr), "causal block host pos");
+            check(cc::attention_prefill_prepared_bf16(dims, causal_policy, q.data(), k.data(), v.data(),
+                      0U, rows, out_devpos.data(), nullptr, cc::FlashPipe::pad2, dev_anchor.data()),
+                  "causal block device pos");
+            check(cudaDeviceSynchronize(), "sync causal block");
+            const auto causal_host = out_causal.download();
+            const auto devpos_host = out_devpos.download();
+            ok = ok && same_bytes(causal_host, devpos_host);
+
+            // Causal row r must match the last row of a bidirectional row_window block cut to r + 1 rows.
+            for (unsigned r = 0U; r < rows; ++r) {
+                check(cc::attention_prefill_prepared_bf16(dims, bidir_policy, q.data(), k.data(), v.data(),
+                          anchor, r + 1U, out_cut.data(), nullptr), "cut bidir block");
+                check(cudaDeviceSynchronize(), "sync cut bidir block");
+                const auto cut_host = out_cut.download();
+                const auto row_offset = std::size_t{r} * query_width;
+                for (std::size_t i = 0U; i < query_width; ++i) {
+                    const float a = causal_host[row_offset + i], b = cut_host[row_offset + i];
+                    if (!std::isfinite(a) || !std::isfinite(b) || std::fabs(a - b) > 1e-5F) ok = false;
+                }
+            }
+        }
+    }
+    std::printf("attn-blocks causal-bounds-and-parity %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 // Admission refuses a bad lane (past capacity) and shared caches before any store: caches stay untouched.
@@ -360,6 +432,11 @@ int main() {
         run(run_block_case(17U, 8U, row_window));
         run(run_block_case(17U, 129U, row_window));
     }
+    run(run_block_case(1U, 6U, true, false));
+    run(run_block_case(1U, 8U, true, false));
+    run(run_block_case(17U, 8U, true, false));
+    run(run_block_case(17U, 16U, true, false));
+    run(run_causal_block_bounds_and_parity());
     run(refuses_before_store());
     run(sequence_refusals());
     for (const bool split : {false, true}) {

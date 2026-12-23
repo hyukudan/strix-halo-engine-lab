@@ -413,6 +413,62 @@ void split_kv_statement_cases() {
     std::printf("PASS split-KV window statement: causal rows (worst |delta| %.3g)\n", worst);
 }
 
+void cuda_causal_block_bounds_cases() {
+    for (const auto& [heads, kv_heads] : {std::pair{32U, 8U}, std::pair{16U, 2U}}) {
+        for (const unsigned window : {1U, 5U, 16U, 2048U}) {
+            for (const unsigned block : {6U, 8U, 12U, 16U}) {
+                dflash::Config c;
+                c.hidden = 2048U;
+                c.intermediate = 6144U;
+                c.layers = 5U;
+                c.heads = heads;
+                c.kv_heads = kv_heads;
+                c.head_dim = 128U;
+                c.vocab = 248320U;
+                c.block = block;
+                c.window = window;
+                c.embed_scale = 1.0F;
+                c.causal_block = true;
+                c.target_layers = {19U, 23U, 27U, 31U, 35U};
+
+                const dflash::ResidentPlan plan(c, c.vocab, 256U, 16U, false);
+                check(plan.row_window, "causal_block always plans row_window=true");
+                check(plan.attention_window() == window, "causal_block preserves inclusive window");
+                check(plan.ring_slots() == window + block, "causal_block ring_slots = window + block");
+                // Device-position wrapped store admission: retained_window - row_window <= max_positions - rows.
+                check(plan.attention_window() - 1U <= plan.ring_slots() - block,
+                      "causal_block ring fits device-position wrapped store admission");
+
+                for (const unsigned anchor : {0U, 1U, 7U, 124U, 2047U, 2048U, 2049U, 70001U}) {
+                    const auto tile = mask::block_tile_range(anchor, block, plan.attention_window(), plan.row_window);
+                    check(tile.begin == mask::window_lo(anchor, window),
+                          "causal block tile begin matches window_lo(anchor, window)");
+                    check(tile.end == anchor + block, "causal block tile end is anchor + block");
+                    check(tile.end - tile.begin <= plan.ring_slots(),
+                          "causal block live key span fits ring_slots");
+                    check(tile.end - tile.begin <= window + block - 1U,
+                          "causal block live key span fits tight ring window + block - 1");
+                    for (unsigned row = 0U; row < block; ++row) {
+                        const auto r = mask::block_causal_row_range(anchor, block, row, plan.attention_window(),
+                                                                    plan.row_window);
+                        check(r.begin >= tile.begin && r.end <= tile.end,
+                              "causal row range stays inside loaded block tile range");
+                        check(r.begin <= anchor && r.end == anchor + row + 1U,
+                              "causal row keeps block prefix 0..row and excludes later block rows");
+                        if (window >= block) {
+                            check(r.begin == mask::window_lo(anchor + row, window),
+                                  "when window >= block, causal row lower bound is window_lo(anchor + row, window)");
+                            if (anchor + row + 1U >= window)
+                                check(r.end - r.begin == window, "full sliding window covers exactly window keys");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("PASS causal block window and ring bounds (B in {6,8,12,16}, GQA 4/8)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -422,6 +478,7 @@ int main(int argc, char** argv) {
         host_drafter_cases();
         oracle_cases();
         split_kv_statement_cases();
+        cuda_causal_block_bounds_cases();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL exception: %s\n", e.what());
         return 1;

@@ -1095,7 +1095,7 @@ cudaError_t append_attention_prepared_bf16(const AttentionDims& d, const Prepare
                                            __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, std::uint32_t pos0,
                                            std::uint32_t rows, float* out, cudaStream_t stream,
                                            FlashPipe pipe, unsigned* failure, const std::uint32_t* device_position, bool kv_written) {
-    if ((device_position && rows > 1U && !prepared.bidirectional) ||
+    if ((device_position && rows > 1U && !(prepared.bidirectional || prepared.row_window)) ||
         !can_launch_prepared_bf16_flash(d, prepared, q, k_cache, v_cache, pos0, rows, out, pipe))
         return cudaErrorInvalidValue;
     if (!kv_written) {
@@ -1115,7 +1115,7 @@ namespace {
 bool admits_prepared_kv_view(const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
                              const float* k, const float* v, void* keys, void* values, std::uint32_t first,
                              std::uint32_t rows, float* out, unsigned* failure, PreparedKvTail tail) {
-    if (!k || !v || !failure || prepared.bidirectional || rows > kMaxStoreGridRows ||
+    if (!k || !v || !failure || prepared.bidirectional || prepared.row_window || rows > kMaxStoreGridRows ||
         !can_launch_prepared_bf16_flash(d, prepared, q, static_cast<const __nv_bfloat16*>(keys),
             static_cast<const __nv_bfloat16*>(values), first, rows, out, FlashPipe::pad2)) return false;
     if (!tail.keys && !tail.values) return tail.device_rows == 0U;
@@ -1181,7 +1181,7 @@ cudaError_t append_attention_prepared_paged(const AttentionDims& d, const Prepar
     namespace pk = attn_core::paged_kv;
     const pk::Append append{pages, k, v, first, rows, d.kv_heads, d.head_dim, d.max_positions, prepared.wrapped, failure,
                             writer};
-    if (!pk::valid(append) || prepared.bidirectional ||
+    if (!pk::valid(append) || prepared.bidirectional || prepared.row_window ||
         !admits_paged_row_split(d, prepared, form, row_split) ||
         !can_launch_prepared_flash_geometry(d, prepared, q, first, rows, out, FlashPipe::pad2))
         return cudaErrorInvalidValue;
@@ -1206,7 +1206,7 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const 
                                                  kv::Writer writer) {
     namespace grouped = attn::kv_grouped_rows;
     namespace pk = attn_core::paged_kv;
-    if (shape.bidirectional || lanes.empty() || !admits_paged_row_split(d, shape, form, row_split) ||
+    if (shape.bidirectional || shape.row_window || lanes.empty() || !admits_paged_row_split(d, shape, form, row_split) ||
         (metadata.lanes ? metadata.count != lanes.size() :
         !grouped::valid_lanes(lanes, d.max_positions, shape.wrapped, shape.window))) return cudaErrorInvalidValue;
     const auto count = static_cast<unsigned>(lanes.size());
@@ -1273,7 +1273,7 @@ cudaError_t append_attention_prepared_paged_step_lanes(const AttentionDims& d, c
     if (lanes.first_row != 0U || lanes.count == 0U || lanes.count > 65535U || lanes.count != view.lanes ||
         !view.entries || !view.position || !view.slot || !view.flags || view.slots == 0U || view.stride == 0U ||
         lanes.table.state == state::kNoLanePlane || lanes.table.offset % alignof(std::uintptr_t) != 0U ||
-        shape.bidirectional || !images.k || !images.v || !failure || !admits_paged_row_split(d, shape, form, row_split) ||
+        shape.bidirectional || shape.row_window || !images.k || !images.v || !failure || !admits_paged_row_split(d, shape, form, row_split) ||
         !can_launch_prepared_flash_geometry(d, geometry, images.q, 0U, 1U, images.out, FlashPipe::pad2))
         return cudaErrorInvalidValue;
     const pk::Append stores{{}, images.k, images.v, 0U, lanes.count, d.kv_heads, d.head_dim,
@@ -1494,7 +1494,7 @@ bool can_launch_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedB
                                          const PreparedBf16LaneImages& images, const PreparedBf16StepLanes& lanes,
                                          FlashPipe pipe) {
     const auto& view = lanes.lanes;
-    if (shape.bidirectional || !view.position || !view.slot || !view.flags || !view.entries || view.slots == 0U ||
+    if (shape.bidirectional || shape.row_window || !view.position || !view.slot || !view.flags || !view.entries || view.slots == 0U ||
         view.lanes == 0U || view.lanes > 65535U || lanes.cache_slots == 0U || lanes.keys.offset % 16U != 0U ||
         lanes.values.offset % 16U != 0U || (lanes.keys.state == lanes.values.state &&
                                             lanes.keys.offset == lanes.values.offset))

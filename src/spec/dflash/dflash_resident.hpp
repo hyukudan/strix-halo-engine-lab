@@ -7,7 +7,7 @@
 // table + embedding norm, its head and its committed tap plane. The composition reuses shared device pieces only: the
 // backend's BF16 dense rows, the RMS rows, split-half RoPE, the prepared BF16 attention (bidirectional block + preceding
 // window bounded by the block or query position through attn_core::mask::block_row_range; with the config's is_causal
-// each block row stops at its own position, attn_core::mask::block_causal_row_range, HIP only), SwiGLU, and the KV row
+// each block row stops at its own position, attn_core::mask::block_causal_row_range), SwiGLU, and the KV row
 // store. Its own pointwise functors cover grouped convolution, canonical top-k, selector edge scores and path, so
 // one body serves CUDA and HIP.
 //
@@ -486,13 +486,14 @@ inline void attend(unsigned heads, unsigned kv_heads, unsigned window, bool row_
         : (row_window ? dispatch.template operator()<true, false>() : dispatch.template operator()<false, false>());
     check(status, "attend DFlash block");
 #else
-    // The CUDA block flash has no causal form: Resident refuses such a config before any pass.
-    if (causal) throw std::invalid_argument("DFlash device drafter: causal block rows are bound on HIP only");
+    // Causal block rows on CUDA use the per-query row-window form (ResidentPlan always enables row_window for causal_block).
+    if (causal && !row_window)
+        throw std::invalid_argument("DFlash device drafter: causal block rows on CUDA require row_window");
     (void)zeros;
     (void)window_workspace;
     (void)staged_block;  // HIP only: the drafter refuses the switch on this backend
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), ring.slots};
-    const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
+    const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, !causal, row_window};
     auto* keys = reinterpret_cast<__nv_bfloat16*>(ring.keys.data());
     auto* values = reinterpret_cast<__nv_bfloat16*>(ring.values.data());
     if (split_workspace.empty()) {
@@ -578,11 +579,12 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
         check(hipErrorInvalidValue, "attend DFlash block lanes");
     }
 #else
-    if (causal) throw std::invalid_argument("DFlash device drafter: causal block rows are bound on HIP only");
+    if (causal && !row_window)
+        throw std::invalid_argument("DFlash device drafter: causal block rows on CUDA require row_window");
     (void)zeros;
     (void)window_workspace;
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), 0U};
-    const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
+    const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, !causal, row_window};
     check(cuda_core::attention_prefill_prepared_bf16_blocks(dims, policy, {.q = q, .out = output}, rows, lanes, stream, positions, caches),
           "attend DFlash block lanes");
     check(attn_core::enqueue_validate_prepared_finite(
@@ -1003,10 +1005,6 @@ private:
         device_ops::gpu::clear(zero_.data(), zero_.span().size_bytes(), stream_);
         device_ops::gpu::synchronize(stream_);
         reserve_solo_reply();
-#if !defined(__HIPCC__)
-        // Refused at construction, before a draft: the causal block form of the attention kernels is HIP only.
-        if (c_.causal_block) throw std::invalid_argument("DFlash resident: causal block rows are bound on HIP only");
-#endif
         tap_contract_ = bind_tap_contract();
         bind_width_planner();
         // The block drafter levers resolve through the shared profile resolver (strix/profile/drafter.hpp) over the
