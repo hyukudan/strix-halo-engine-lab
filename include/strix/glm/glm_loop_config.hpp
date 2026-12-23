@@ -63,7 +63,7 @@ struct GlmLoopTextConfig {
     std::uint32_t index_n_heads = 0;
     std::uint32_t index_head_dim = 0;
     std::uint32_t index_topk = 0;
-    bool indexer_rope_interleave = false;
+    bool indexer_rope_interleave = true;
     bool index_share_for_mtp_iteration = false;
     std::vector<std::string> indexer_types;
 
@@ -85,21 +85,28 @@ struct GlmLoopTextConfig {
     std::string topk_method;
 
     // RoPE
-    bool rope_interleave = false;
+    bool rope_interleave = true;
     GlmLoopRopeConfig rope;
 
     // Derived loop schedule helpers
     [[nodiscard]] std::uint32_t loop_start() const noexcept { return loop_prelude_layers; }
     [[nodiscard]] std::uint32_t loop_end() const noexcept { return loop_prelude_layers + loop_layers; }
-    [[nodiscard]] std::uint32_t effective_layers() const noexcept {
-        return loop_prelude_layers + loop_layers * loop_cycles + loop_coda_layers;
+    [[nodiscard]] std::uint64_t effective_layers() const noexcept {
+        return std::uint64_t{loop_prelude_layers} +
+               std::uint64_t{loop_layers} * std::uint64_t{loop_cycles} +
+               std::uint64_t{loop_coda_layers};
     }
-    [[nodiscard]] strix::core::LoopPlan loop_plan() const noexcept {
+    [[nodiscard]] bool has_mtp() const noexcept { return num_nextn_predict_layers > 0; }
+    [[nodiscard]] std::uint32_t mtp_layer_id() const noexcept {
+        return has_mtp() ? num_hidden_layers : 0;
+    }
+    [[nodiscard]] strix::core::LoopPlan loop_plan(strix::core::LoopKv kv) const noexcept {
         return strix::core::LoopPlan{
             num_hidden_layers,
             loop_prelude_layers,
             loop_prelude_layers + loop_layers,
             loop_cycles,
+            kv,
         };
     }
     [[nodiscard]] std::uint32_t count_indexer_type(std::string_view kind) const noexcept;
@@ -107,6 +114,7 @@ struct GlmLoopTextConfig {
 };
 
 struct GlmLoopVisionConfig {
+    bool present = false;
     std::string model_type;
     std::string hidden_act;
     bool attention_bias = false;
@@ -133,7 +141,10 @@ struct GlmLoopQuantConfig {
     std::string scale_fmt;
     std::string activation_scheme;
     std::vector<std::uint32_t> weight_block_size;
-    std::uint32_t modules_to_not_convert_count = 0;
+    std::vector<std::string> modules_to_not_convert;
+    [[nodiscard]] std::uint32_t modules_to_not_convert_count() const noexcept {
+        return static_cast<std::uint32_t>(modules_to_not_convert.size());
+    }
 };
 
 struct GlmLoopConfig {

@@ -38,7 +38,7 @@ Factual architecture summary derived from the official `zai-org/GLM-5.4` `config
 | Dense SwiGLU MLP | 3 × `226.49 M` | `0.679 B` |
 | MoE (256 routed + 1 shared + router gate) | 75 × `9.703 B` (`37.75 M`/expert) | `727.725 B` |
 | **Total trunk** | **78 physical layers** | **~743.38 B** |
-| **Active params / token (excl. embed/head)** | **106 effective layers** (`loop_cycles=2`) | **~53.52 B** |
+| **Active params / token (excl. embed/head)** | **106 effective layers** (`loop_cycles=2`) | **~53.52 B** (no cycle-1 indexer) / **~53.59 B** (if pass 1 re-runs indexers: 21 physical full vs 28 visits) |
 
 ## Loop Topology
 
@@ -56,7 +56,10 @@ GLM-5.4 uses a **recurrent-depth looped middle block** (`prelude -> loop × 2 ->
   - `model.language_model.loop_damp_gates.0` (+ `.bias`)
   - `model.language_model.loop_damp_gates.1` (+ `.bias`)
 - **Boundary alignment**: both loop entry (layer `26`) and coda entry (layer `54`) are `"full"` indexer layers.
-- **Unverified runtime details**: `config.json` alone does not specify the exact `loop_damp_gates` equation, the exact interaction between `loop_swa_window=128` and the indexed attention KV cache across loop iterations, or whether per-pass KV rows are independent (`LoopKv::per_pass`) or shared (`LoopKv::shared_first`). Those must be confirmed against the checkpoint tensors and reference implementation before writing kernels.
+- **Public vLLM PR #77220 / announcement (`vllm-project/vllm#77220`, post `2135740619331125483`)**: documents the following loop semantics (from the public design doc — **still pending parity verification against official checkpoint tensors**):
+  - **Damping gates (`loop_damp_gates`)**: `x0 = prelude(x)`, `β_k = σ(gate_k(rmsnorm(x_k)))`, `z_k = loop(x_k)`, `x_{k+1} = x_k + β_k·(z_k - x_k)` (`Linear(6144, 1)` + bias, scalar per token).
+  - **Cycle 1 KV (`prefix_window`)**: reads cycle 0 KV at top-k (`2048`) ∪ own KV in `[t-127, t]` (`128`) in **one unified softmax** (duplicates count twice, no sink tokens), retaining **only** the `128`-token window (`-25%` KV: `15.6 -> 11.6 GiB/rank` at 128K BF16, `31.1 -> 23.3 GiB/rank` at 256K).
+  - **No cycle-1 indexer**: cycle 1 **never** runs the indexer; it reuses cycle 0's top-k selection by offset.
 
 ## Attention and Indexer (`indexed_attention`)
 
@@ -125,13 +128,15 @@ All vision modules (`visual`, `model.visual.blocks.*`, `patch_embed`, `downsampl
 | `fmt` / `scale_fmt` | `e4m3` / `ue8m0` |
 | `activation_scheme` | `dynamic` |
 | `weight_block_size` | `[1, 32]` |
-| `modules_to_not_convert` | `893` entries (embed, `lm_head`, norms, MoE routers + `e_score_correction_bias`, full indexers, `loop_damp_gates.{0,1}`, MTP layer `78` projections/norms, all vision modules) |
+| `modules_to_not_convert` | `893` entries (embed, `lm_head`, norms, MoE routers + `e_score_correction_bias`, full-indexer `k_norm`/`k_norm.bias`/`weights_proj` only — **not** `wk`/`wq_b`, which remain MXFP8-quantized — `loop_damp_gates.{0,1}`, MTP layer `78` projections/norms, all vision modules) |
 
-## What Reuses Existing Code Unchanged
+## What Reuses Existing Code
 
-- **`include/strix/core/loop_plan.hpp` & `src/core/looped_layers.hpp`**: `strix::core::LoopPlan{78, 26, 54, 2}` directly models GLM-5.4's prelude/loop/coda visit schedule and pipeline cut keys.
-- **`src/core/`**: low-bit codecs (`rot_lut225`, `rot_lut275`, `trellis_codec`), `mxfp8_quant` / `mxfp8_quant_hip`, `hc_*` / `ordered_reduce`, `tp_join`, `byte_budget`, `weight_slice_loader` / `tierstream` primitives.
-- **`src/glm/`**: MLA/DSA projection & indexer building blocks, `sigmoid` + `noaux_tc` MoE routing math, `serve_json` parsing patterns (`src/glm/load/glm_model_description.cpp`), TP2 collective patterns.
+- **`include/strix/core/loop_plan.hpp` & `src/core/looped_layers.hpp`**: `strix::core::LoopPlan{78, 26, 54, 2, kv}` models GLM-5.4's prelude/loop/coda visit schedule and pipeline cut keys (callers pass an explicit `LoopKv`).
+- **Hy4 shared sparse/window MLA**: reuse `mla_contract.hpp` and `sparse_flash_mla.hpp` (do **not** assume `src/glm` MLA drops in unchanged).
+- **HIP interleaved RoPE**: reuse `rope_device.hpp`.
+- **`src/core/`**: low-bit codecs including **`rot-lut225`** (matrix columns divisible by 64: `6144`, `2048`, `576`), `rot_lut275`, `trellis_codec`, `mxfp8_quant` / `mxfp8_quant_hip`, `hc_*` / `ordered_reduce`, `tp_join`, `byte_budget`, `weight_slice_loader` / `tierstream` primitives.
+- **`src/glm/`**: `sigmoid` + `noaux_tc` MoE routing math, `serve_json` parsing patterns (`src/glm/load/glm_model_description.cpp`), TP2 collective patterns.
 - **`src/vision/`**: ViT patchify/resize/encoder scaffolding and media bridge.
 
 ## Exact Gaps for Target Hardware
@@ -147,7 +152,7 @@ All vision modules (`visual`, `model.visual.blocks.*`, `patch_embed`, `downsampl
 ### 2. Memory & Backend Gaps
 - **2× Strix Halo (2×128 GiB = 256 GiB unified memory)**:
   - Even `MXFP4-FP8` is `384.2 GiB`, which exceeds total 2×128 GiB unified memory.
-  - Resident TP2 requires a **~2.0–2.5 bpw** quantization (e.g., `rot_lut225` / low-bit trellis) for the 727.7 B MoE weights (at 2.25 bpw, ~743 B trunk is ~209 GiB before KV/scratch/OS headroom), **or** disk/TierStream expert streaming.
+  - Resident TP2 requires a **~2.0–2.5 bpw** quantization (e.g., `rot-lut225` / low-bit trellis) for the 727.7 B MoE weights (`743.4 B × 2.25 bpw = 209 GB ≈ 194.7 GiB`, ~`97 GiB/rank` before KV/scratch/OS headroom), **or** disk/TierStream expert streaming.
 - **RTX PRO 6000 (96 GiB VRAM)**:
   - Cannot hold the trunk resident at 4-bit or 2.25-bit.
   - Requires **`TierStream`** expert streaming (host/NVMe -> VRAM) for the 75 sparse MoE layers, keeping attention/shared/embed/head/indexer/damp gates resident on GPU.

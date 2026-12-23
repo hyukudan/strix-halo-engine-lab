@@ -1,7 +1,9 @@
 #include "strix/glm/glm_loop_config.hpp"
 
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -165,9 +167,15 @@ void test_valid_config() {
     check(cfg.text.loop_cycles == 2 && cfg.text.loop_swa_window == 128, "loop cycles/swa");
     check(cfg.text.effective_layers() == 106, "effective_layers == 106");
 
-    const auto plan = cfg.text.loop_plan();
-    check(plan.valid() && plan.looped() && plan.visits() == 106, "shared LoopPlan matches 106 visits");
+    const auto plan = cfg.text.loop_plan(strix::core::LoopKv::per_pass);
+    check(plan.valid() && plan.looped() && plan.visits() == 106 && plan.kv == strix::core::LoopKv::per_pass,
+          "shared LoopPlan (per_pass) matches 106 visits");
+    const auto shared_plan = cfg.text.loop_plan(strix::core::LoopKv::shared_first);
+    check(shared_plan.valid() && shared_plan.looped() && shared_plan.visits() == 106 &&
+              shared_plan.kv == strix::core::LoopKv::shared_first && shared_plan.state_slots() == 78,
+          "shared LoopPlan (shared_first) uses 78 state slots");
 
+    check(cfg.text.has_mtp() && cfg.text.mtp_layer_id() == 78, "MTP layer id == 78");
     check(cfg.text.count_indexer_type("full") == 21, "21 full indexer layers");
     check(cfg.text.count_indexer_type("shared") == 57, "57 shared indexer layers");
     check(cfg.text.count_mlp_layer_type("dense") == 3, "3 dense layers");
@@ -175,9 +183,66 @@ void test_valid_config() {
     check(cfg.text.n_routed_experts == 256 && cfg.text.num_experts_per_tok == 8, "MoE expert counts");
     check(cfg.text.rope.mrope_section.size() == 3 && cfg.text.rope.rope_theta == 8000000.0, "MRoPE config");
 
-    check(cfg.vision.depth == 24 && cfg.vision.out_hidden_size == 6144, "vision config");
+    check(cfg.vision.present && cfg.vision.depth == 24 && cfg.vision.out_hidden_size == 6144, "vision config");
     check(cfg.quantization.present && cfg.quantization.quant_method == "mxfp8", "quant config");
-    check(cfg.quantization.modules_to_not_convert_count == 2, "modules_to_not_convert count");
+    check(cfg.quantization.modules_to_not_convert_count() == 2, "modules_to_not_convert count");
+    check(cfg.quantization.modules_to_not_convert.size() == 2 &&
+              cfg.quantization.modules_to_not_convert[0] == "lm_head" &&
+              cfg.quantization.modules_to_not_convert[1] == "model.language_model.loop_damp_gates.0",
+          "modules_to_not_convert names preserved");
+}
+
+void test_defaults_and_null_sections() {
+    using namespace strix::glm::loop;
+
+    // 1. Omitted rope_interleave and indexer_rope_interleave default to true.
+    {
+        std::string j = make_valid_glm54_json();
+        const auto erase_line = [&j](const std::string& needle) {
+            const auto pos = j.find(needle);
+            check(pos != std::string::npos, "fixture contains " + needle);
+            if (pos != std::string::npos) j.erase(pos, needle.size());
+        };
+        erase_line("\"indexer_rope_interleave\": true,\n");
+        erase_line("\"rope_interleave\": true,\n");
+        const GlmLoopConfig cfg = load_glm_loop_config(j);
+        check(cfg.text.indexer_rope_interleave, "omitted indexer_rope_interleave defaults to true");
+        check(cfg.text.rope_interleave, "omitted rope_interleave defaults to true");
+    }
+
+    // 2. null vision_config and null quantization_config treated as absent.
+    {
+        std::string j = make_valid_glm54_json();
+        const auto vc = j.find("\"vision_config\": {");
+        check(vc != std::string::npos, "fixture contains vision_config");
+        if (vc != std::string::npos) {
+            j.resize(vc);
+            j += "\"vision_config\": null, \"quantization_config\": null}";
+        }
+        const GlmLoopConfig cfg = load_glm_loop_config(j);
+        check(!cfg.vision.present, "null vision_config treated as absent");
+        check(!cfg.quantization.present, "null quantization_config treated as absent");
+    }
+}
+
+void test_optional_golden_config() {
+    using namespace strix::glm::loop;
+    const char* golden_path =
+        R"(C:\Users\Usuario\.agyai-home\.gemini\antigravity-cli\brain\410ea211-ed42-45de-bbd8-b652218d947b\scratch\glm54_config.json)";
+    std::ifstream ifs(golden_path);
+    if (!ifs) {
+        std::cout << "glm_loop_config_tests: golden config not present, skipping\n";
+        return;
+    }
+    const std::string json_text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const GlmLoopConfig cfg = load_glm_loop_config(json_text);
+    check(cfg.text.num_hidden_layers == 78, "golden: num_hidden_layers == 78");
+    check(cfg.text.effective_layers() == 106, "golden: effective_layers == 106");
+    check(cfg.text.has_mtp() && cfg.text.mtp_layer_id() == 78, "golden: mtp_layer_id == 78");
+    check(cfg.text.count_indexer_type("full") == 21, "golden: 21 full indexers");
+    check(cfg.text.indexer_rope_interleave && cfg.text.rope_interleave, "golden: interleave RoPE true");
+    check(cfg.quantization.present && cfg.quantization.modules_to_not_convert_count() == 893,
+          "golden: 893 modules_to_not_convert");
 }
 
 void test_invalid_configs() {
@@ -296,13 +361,98 @@ void test_invalid_configs() {
         const auto cfg = parse_glm_loop_config(j);
         check(!validate_glm_loop_config(cfg).empty(), "rejects empty mrope_section");
     }
+    // 15. Missing/zero loop_swa_window when loop_cycles > 1
+    {
+        std::string j = make_valid_glm54_json();
+        const auto pos = j.find("\"loop_swa_window\": 128");
+        check(pos != std::string::npos, "fixture contains loop_swa_window");
+        if (pos != std::string::npos) j.replace(pos, 22, "\"loop_swa_window\": 0");
+        const auto cfg = parse_glm_loop_config(j);
+        check(!validate_glm_loop_config(cfg).empty(), "rejects loop_swa_window == 0 with loop_cycles > 1");
+    }
+    // 16. shared indexer at loop_start (layer 26)
+    {
+        const std::string bad_idx = json_array(78, [](std::size_t i) {
+            if (i == 26) return "shared";
+            return (i < 3 || (i >= 2 && (i - 2) % 4 == 0)) ? "full" : "shared";
+        });
+        const auto cfg = parse_glm_loop_config(make_valid_glm54_json(26, 28, 24, 2, 78, 256, 3, "glm_loop", bad_idx));
+        check(!validate_glm_loop_config(cfg).empty(), "rejects shared indexer at layer 26");
+    }
+    // 17. shared indexer at loop_end (layer 54)
+    {
+        const std::string bad_idx = json_array(78, [](std::size_t i) {
+            if (i == 54) return "shared";
+            return (i < 3 || (i >= 2 && (i - 2) % 4 == 0)) ? "full" : "shared";
+        });
+        const auto cfg = parse_glm_loop_config(make_valid_glm54_json(26, 28, 24, 2, 78, 256, 3, "glm_loop", bad_idx));
+        check(!validate_glm_loop_config(cfg).empty(), "rejects shared indexer at layer 54");
+    }
+    // 18. Invalid MXFP8 fmt
+    {
+        std::string j = make_valid_glm54_json();
+        const auto pos = j.find("\"fmt\": \"e4m3\"");
+        check(pos != std::string::npos, "fixture contains mxfp8 fmt");
+        if (pos != std::string::npos) j.replace(pos, 13, "\"fmt\": \"e5m2\"");
+        const auto cfg = parse_glm_loop_config(j);
+        check(!validate_glm_loop_config(cfg).empty(), "rejects invalid MXFP8 fmt");
+    }
+    // 19. Invalid MXFP8 scale_fmt
+    {
+        std::string j = make_valid_glm54_json();
+        const auto pos = j.find("\"scale_fmt\": \"ue8m0\"");
+        check(pos != std::string::npos, "fixture contains mxfp8 scale_fmt");
+        if (pos != std::string::npos) j.replace(pos, 20, "\"scale_fmt\": \"fp32\"");
+        const auto cfg = parse_glm_loop_config(j);
+        check(!validate_glm_loop_config(cfg).empty(), "rejects invalid MXFP8 scale_fmt");
+    }
+    // 20. Invalid MXFP8 weight_block_size
+    {
+        std::string j = make_valid_glm54_json();
+        const auto pos = j.find("\"weight_block_size\": [1, 32]");
+        check(pos != std::string::npos, "fixture contains weight_block_size");
+        if (pos != std::string::npos) j.replace(pos, 28, "\"weight_block_size\": [1, 16]");
+        const auto cfg = parse_glm_loop_config(j);
+        check(!validate_glm_loop_config(cfg).empty(), "rejects invalid MXFP8 weight_block_size");
+    }
+    // 21. Empty vision_config.model_type rejected when vision_config is present
+    {
+        std::string j = make_valid_glm54_json();
+        const auto pos = j.find("\"model_type\": \"glm_loop_vision\"");
+        check(pos != std::string::npos, "fixture contains vision model_type");
+        if (pos != std::string::npos) j.replace(pos, 31, "\"model_type\": \"\"");
+        const auto cfg = parse_glm_loop_config(j);
+        check(!validate_glm_loop_config(cfg).empty(), "rejects empty vision_config.model_type");
+    }
+    // 22. qk_nope_head_dim + qk_rope_head_dim uint32 overflow
+    {
+        auto cfg = parse_glm_loop_config(make_valid_glm54_json());
+        cfg.text.qk_nope_head_dim = 0xFFFFFFC0u;
+        cfg.text.qk_rope_head_dim = 64u;
+        cfg.text.qk_head_dim = 0u;  // would match wrapped uint32 sum if not widened to uint64
+        check(!validate_glm_loop_config(cfg).empty(), "rejects qk_nope + qk_rope uint32 overflow");
+    }
+    // 23. partial_rotary_factor out of (0, 1]
+    {
+        auto cfg = parse_glm_loop_config(make_valid_glm54_json());
+        cfg.text.rope.partial_rotary_factor = 0.0;
+        check(!validate_glm_loop_config(cfg).empty(), "rejects partial_rotary_factor == 0");
+    }
+    // 24. num_nextn_predict_layers > 1
+    {
+        auto cfg = parse_glm_loop_config(make_valid_glm54_json());
+        cfg.text.num_nextn_predict_layers = 2;
+        check(!validate_glm_loop_config(cfg).empty(), "rejects num_nextn_predict_layers > 1");
+    }
 }
 
 }  // namespace
 
 int main() {
     test_valid_config();
+    test_defaults_and_null_sections();
     test_invalid_configs();
+    test_optional_golden_config();
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return EXIT_FAILURE;
