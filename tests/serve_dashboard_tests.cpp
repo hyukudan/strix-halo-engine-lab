@@ -1,5 +1,6 @@
 // Embedded web dashboard (GET /, GET /dashboard, GET /status) in ApiService and ReplicaProxy (host-only).
 #include "strix/serve/api.hpp"
+#include "strix/serve/dashboard_bench_js.hpp"
 #include "strix/serve/dashboard_html.hpp"
 #include "strix/serve/replica_proxy.hpp"
 
@@ -76,6 +77,28 @@ void verify_dashboard_reply(const Sink& s, const std::string& label) {
           label + ": zero external URLs / CDN references");
 }
 
+void verify_bench_js_reply(const Sink& s, const std::string& label) {
+    check(s.status == 200, label + ": HTTP 200 (got " + std::to_string(s.status) + ")");
+    check(s.content_type == "application/javascript; charset=utf-8",
+          label + ": content-type application/javascript; charset=utf-8 (got " + s.content_type + ")");
+    check(!s.body.empty() && s.body.size() < 64U * 1024U,
+          label + ": body non-empty and < 64 KiB (" + std::to_string(s.body.size()) + ")");
+    check(s.body == dashboard_bench_js(), label + ": body matches embedded dashboard_bench_js()");
+    check(s.body.find("http://") == std::string::npos && s.body.find("https://") == std::string::npos,
+          label + ": zero external URLs / CDN references");
+    check(s.body.find("sessionStorage") != std::string::npos && s.body.find("localStorage") == std::string::npos,
+          label + ": persists token only in sessionStorage");
+    check(s.body.find("python tools/bench/web/server.py") != std::string::npos,
+          label + ": shows sidecar launch instructions when offline");
+    check(s.body.find("n < 100") != std::string::npos, label + ": handles null p95 as n < 100");
+    check(s.body.find("setBenchBusy") != std::string::npos, label + ": pauses dashboard polling while active");
+    check(s.body.find("svgBarIqr") != std::string::npos && s.body.find("svgScatter") != std::string::npos &&
+          s.body.find("svgConcurrency") != std::string::npos && s.body.find("svgAbDelta") != std::string::npos,
+          label + ": includes zero-dep SVG chart builders");
+    check(s.body.find("E(name)") != std::string::npos && s.body.find("E(nm)") != std::string::npos,
+          label + ": escapes user-controlled run names");
+}
+
 }  // namespace
 
 int main() try {
@@ -97,6 +120,25 @@ int main() try {
             Sink sink;
             api.handle(req, sink);
             verify_dashboard_reply(sink, std::string("ApiService GET ") + path);
+        }
+
+        // Lazy-loaded Benchmark JS asset: GET returns 200 with JS MIME; POST returns 405
+        {
+            HttpRequest req;
+            req.method = "GET";
+            req.path = "/dashboard/bench.js";
+            Sink sink;
+            api.handle(req, sink);
+            verify_bench_js_reply(sink, "ApiService GET /dashboard/bench.js");
+        }
+        {
+            HttpRequest req;
+            req.method = "POST";
+            req.path = "/dashboard/bench.js";
+            req.headers = {{"authorization", "Bearer secret-key"}};
+            Sink sink;
+            api.handle(req, sink);
+            check(sink.status == 405, "ApiService POST /dashboard/bench.js returns 405 (got " + std::to_string(sink.status) + ")");
         }
 
         // /api/status remains intact and /status is a JSON alias
@@ -152,6 +194,31 @@ int main() try {
                   std::string("ReplicaProxy GET ") + path + " sets security headers");
         }
 
+        // Router serves GET /dashboard/bench.js with security headers and rejects POST with 405
+        {
+            HttpRequest req;
+            req.method = "GET";
+            req.path = "/dashboard/bench.js";
+            Sink sink;
+            proxy.handle(req, sink);
+            verify_bench_js_reply(sink, "ReplicaProxy GET /dashboard/bench.js");
+            bool has_xfo = false, has_xcto = false, has_rp = false;
+            for (const auto& [k, v] : sink.headers) {
+                if (k == "X-Frame-Options" && v == "DENY") has_xfo = true;
+                if (k == "X-Content-Type-Options" && v == "nosniff") has_xcto = true;
+                if (k == "Referrer-Policy" && v == "no-referrer") has_rp = true;
+            }
+            check(has_xfo && has_xcto && has_rp, "ReplicaProxy GET /dashboard/bench.js sets security headers");
+        }
+        {
+            HttpRequest req;
+            req.method = "POST";
+            req.path = "/dashboard/bench.js";
+            Sink sink;
+            proxy.handle(req, sink);
+            check(sink.status == 405, "ReplicaProxy POST /dashboard/bench.js returns 405 (got " + std::to_string(sink.status) + ")");
+        }
+
         // Dashboard SPA includes P0/P1 controls: Thinking view, Stop button, document.hidden pause, TPOT/live tok/s
         {
             const auto html = dashboard_html();
@@ -165,6 +232,10 @@ int main() try {
                   "dashboard displays honest last-request TPOT");
             check(html.find("'live'") == std::string_view::npos,
                   "dashboard does not mislabel completion-delta as live throughput");
+            check(html.find("id=\"tm-ben\"") != std::string_view::npos && html.find("/dashboard/bench.js") != std::string_view::npos,
+                  "dashboard includes Benchmark tab with lazy bench.js loader");
+            check(html.find("setBenchBusy") != std::string_view::npos,
+                  "dashboard exposes polling-pause hook for active benchmarks");
         }
 
         // Router-native Prometheus metrics on GET/HEAD /metrics

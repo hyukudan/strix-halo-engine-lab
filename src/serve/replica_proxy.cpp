@@ -1,6 +1,7 @@
 #include "strix/serve/replica_proxy.hpp"
 
 #include "strix/serve/dashboard_html.hpp"
+#include "strix/serve/dashboard_bench_js.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/serve/http_client.hpp"
 
@@ -569,6 +570,20 @@ void ReplicaProxy::handle(const HttpRequest& request, HttpResponseWriter& respon
     const bool is_get = request.method == "GET" || request.method == "HEAD";
     if (is_get && (request.path == "/" || request.path == "/dashboard")) {
         response.send(200, "text/html; charset=utf-8", dashboard_html(),
+                      {{"Cache-Control", "no-store"},
+                       {"X-Frame-Options", "DENY"},
+                       {"X-Content-Type-Options", "nosniff"},
+                       {"Referrer-Policy", "no-referrer"}});
+        return;
+    }
+    if (request.path == "/dashboard/bench.js") {
+        if (!is_get) {
+            response.send(405, "application/json",
+                          error_body("invalid_request_error", "method not allowed: " + request.method + " " + request.path),
+                          {{"Allow", "GET, HEAD"}});
+            return;
+        }
+        response.send(200, "application/javascript; charset=utf-8", dashboard_bench_js(),
                       {{"Cache-Control", "no-store"},
                        {"X-Frame-Options", "DENY"},
                        {"X-Content-Type-Options", "nosniff"},
