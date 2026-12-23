@@ -3130,10 +3130,12 @@ void test_sibling_frontier_checkpoint_home() {
     struct CountingBackend final : FakeBackend {
         using FakeBackend::FakeBackend;
         std::uint64_t prefill_rows = 0;
+        std::function<void(std::uint32_t, std::uint64_t)> on_prefill;
         void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> prompt, bool reset,
                              const CohortPrefillScope& scope) override {
             prefill_rows += prompt.size();
             FakeBackend::prefill_request(lane, prompt, reset, scope);
+            if (on_prefill) on_prefill(lane, ctx_.at(lane).size());
         }
         std::vector<std::uint32_t> snapshot_ctx(std::uint32_t lane) const { return ctx_.at(lane); }
         void restore_ctx(std::uint32_t lane, const std::vector<std::uint32_t>& rows) { ctx_[lane] = rows; }
@@ -3172,6 +3174,7 @@ void test_sibling_frontier_checkpoint_home() {
         cfg.context_draft = false;
         cfg.prompt_slice = 64;
         cfg.lane_home = &home;
+        cfg.burst_prefix_rows = 1;
         cfg.burst_prefix_align = 4;  // frontier 5 rounds down to 4
         CohortDecoder decoder(backend, cfg);
         auto boundary = std::make_shared<const std::size_t>(5);
@@ -3212,14 +3215,19 @@ void test_sibling_frontier_checkpoint_home() {
         check(cold == 1U, "checkpoint-home frontier: exactly one cold leader");
     }
 
-    // (c): Leader cancels before publishing -> sibling falls back to cold prefill without deadlock.
+    // (c): Leader cancels mid-prefill before publishing -> waiting sibling falls back to cold prefill without deadlock.
     {
         CountingBackend backend(2, 8, 23);
         CheckpointHome home(backend);
         CohortConfig cfg;
         cfg.context_draft = false;
-        cfg.prompt_slice = 64;
+        cfg.prompt_slice = 2;  // smaller than frontier 4 so leader cancels after its first piece
         cfg.lane_home = &home;
+        cfg.burst_prefix_rows = 1;
+        bool cancel_leader = false;
+        backend.on_prefill = [&](std::uint32_t lane, std::uint64_t rows) {
+            if (lane == 0 && rows < 4U) cancel_leader = true;
+        };
         CohortDecoder decoder(backend, cfg);
         auto boundary = std::make_shared<const std::size_t>(4);
         CohortRequest leader;
@@ -3227,7 +3235,7 @@ void test_sibling_frontier_checkpoint_home() {
         leader.prompt = {1, 2, 3, 4, 0, 9};
         leader.max_tokens = 8;
         leader.fork_frontier = boundary;
-        leader.cancelled = [] { return true; };
+        leader.cancelled = [&] { return cancel_leader; };
 
         CohortRequest sibling;
         sibling.id = 2;
@@ -3236,7 +3244,7 @@ void test_sibling_frontier_checkpoint_home() {
         FakeBackend single(1, 8, 23);
         CohortConfig solo_cfg;
         solo_cfg.context_draft = false;
-        solo_cfg.prompt_slice = 64;
+        solo_cfg.prompt_slice = 2;
         CohortDecoder solo(single, solo_cfg);
         solo.submit(sibling);
         solo.run();
@@ -3248,6 +3256,9 @@ void test_sibling_frontier_checkpoint_home() {
         decoder.run();
         const auto results = decoder.take_finished();
         check(results.size() == 2, "checkpoint-home cancel fallback: both requests finish");
+        check(decoder.burst_prefix_waits() >= 1U,
+              "checkpoint-home cancel fallback: sibling waited on leader before cancellation");
+        check(cancel_leader, "checkpoint-home cancel fallback: leader cancelled after first prefill piece");
         for (const auto& result : results) {
             if (result.id == 1) {
                 check(result.cancelled && result.restored == 0U,

@@ -2151,24 +2151,25 @@ double CohortDecoder::timeline_now_ms() {
 bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
     if (request.fork_frontier && request.reuse) {
         const bool native_fork = backend_.supports_lane_fork();
-        const bool checkpoint_home = config_.lane_home != nullptr;
+        const bool checkpoint_home = config_.lane_home != nullptr && config_.burst_prefix_rows != 0U;
         if (native_fork || (checkpoint_home && !request.turn)) {
             const std::uint64_t align =
                 native_fork ? 1U : std::max<std::uint32_t>(config_.burst_prefix_align, 1U);
             const std::uint64_t n = (static_cast<std::uint64_t>(*request.fork_frontier) / align) * align;
-            if (n == 0U) return false;
-            for (auto& lane : lanes_) {
-                if (!lane || lane->request.fork_frontier != request.fork_frontier || lane->riding ||
-                    lane->share_done || lane->prompt_read >= n || n >= request.prompt.size() ||
-                    n >= lane->request.prompt.size() || lane->windowed) continue;
-                if (!native_fork && (!lane->request.retain || lane->request.turn)) continue;
-                if (!native_fork && lane->share_at == 0U && config_.prompt_slice_decoding != 0U &&
-                    lane->prompt_read > lane->prompt_start) continue;
-                if (lane->share_at == 0U) lane->share_at = n;
-                if (lane->share_at == n) return true;
+            if (n != 0U) {
+                for (auto& lane : lanes_) {
+                    if (!lane || lane->request.fork_frontier != request.fork_frontier || lane->riding ||
+                        lane->share_done || lane->prompt_read >= n || n >= request.prompt.size() ||
+                        n >= lane->request.prompt.size() || lane->windowed) continue;
+                    if (!native_fork && (!lane->request.retain || lane->request.turn)) continue;
+                    if (!native_fork && lane->share_at == 0U && config_.prompt_slice_decoding != 0U &&
+                        lane->prompt_read > lane->prompt_start) continue;
+                    if (lane->share_at == 0U) lane->share_at = n;
+                    if (lane->share_at == n) return true;
+                }
             }
+            if (native_fork) return false;
         }
-        return false;
     }
     if (paged_prefix_home_) {
         // The producer uses its ordinary prefill plan. If it passes the
