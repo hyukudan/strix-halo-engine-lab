@@ -14,6 +14,8 @@ struct HipServingPrefixCachePolicy {
     std::uint64_t snapshot_byte_budget=0,capture_peak_bytes=0,max_prefix_tokens=0;
     // Explicit recipe.maximum_history_intervals(max_prefix_tokens) for chunks.
     std::uint64_t max_history_intervals=1;
+    // Defaults to full_components; occupied_kv_v1 copies only occupied KV rows [0, prefix.size()) per layer.
+    SessionSnapshotPolicy snapshot_policy=SessionSnapshotPolicy::full_components;
 };
 struct HipServingPrefixCacheStats {
     std::uint64_t lookups=0,hits=0,restored_prefix_tokens=0,capture_attempts=0;
