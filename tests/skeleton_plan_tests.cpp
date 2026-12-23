@@ -163,6 +163,28 @@ void test_code_single_file_html() {
     check(strip_code_fence("\n\n```py\n    if True:\n        return 1\n```") == "    if True:\n        return 1",
           "fenced python leading indent must be preserved");
 
+    // Strip explicit <think>...</think>, <thinking>...</thinking>, and implicit-open ...</think> before fences.
+    check(strip_code_fence("<think>plan it</think>\n```glsl\nvoid main() {}\n```") == "void main() {}",
+          "explicit <think> before fence must strip cleanly");
+    check(strip_code_fence("<thinking>plan it</thinking>\n```js\nconst x = 1;\n```") == "const x = 1;",
+          "explicit <thinking> before fence must strip cleanly");
+    check(strip_code_fence("Do not write the whole file.</think>```glsl\nvoid main() {}\n```") == "void main() {}",
+          "implicit-open ...</think> before fence must strip cleanly");
+    check(strip_code_fence("```\nDo not write the whole file.</think>```glsl\nvoid main() {}\n```") == "void main() {}",
+          "seeded fence followed by implicit-open ...</think> and fenced code must strip cleanly");
+    check(validate_code_unit("Do not write the whole file.</think>```glsl\nvoid main() {}\n```", reason),
+          "valid code after implicit-open </think> must pass");
+    check(validate_code_unit("<think>draft</think>\n```js\nconst x = 1;\n```", reason),
+          "valid code after <think>...</think> must pass");
+    check(!validate_code_unit("<think>still thinking\n```js\nconst x = 1;\n```", reason),
+          "unclosed <think> must be rejected");
+    check(!validate_code_unit("<thinking>still thinking\nconst x = 1;", reason),
+          "unclosed <thinking> must be rejected");
+    check(!validate_code_unit("<think>ok</think>```js\nconst x = 1;\n```<think>unclosed", reason),
+          "trailing unclosed <think> must be rejected");
+    check(!validate_code_unit("draft</think>\n```js\nconst x = 1;\n", reason),
+          "unclosed fence after </think> must be rejected");
+
     // Reject stray fence lines, prose around fences, and unclosed opening fences.
     check(!validate_code_unit("Here is the code:\n```js\nconst x = 1;\n```", reason),
           "leading prose before fence must fail");

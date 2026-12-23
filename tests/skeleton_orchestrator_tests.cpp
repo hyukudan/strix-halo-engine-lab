@@ -787,17 +787,26 @@ void test_plan_v2_code_html_stitch_and_retry() {
     auto u0 = queue.take(true).value();
     auto u1 = queue.take(true).value();
     check(u1.job.max_tokens > u0.job.max_tokens, "v2 CODE must apply weighted budgets");
-    // Return invalid code unit (leftover @@UNIT) for u0 -> must retry once WITHOUT "## " heading seed.
-    u0.job.on_tokens(tokenizer.encode("```css\n@@UNIT bad\n```", false));
+    const auto u0_prompt = tokenizer.decode(u0.job.prompt, false);
+    const auto u1_prompt = tokenizer.decode(u1.job.prompt, false);
+    check(u0_prompt.ends_with("Output only the complete code for this unit, starting immediately with no preamble and no reasoning.\n```\n"),
+          "v2 CODE branch prompt must end with seeded opening fence");
+    check(u1_prompt.ends_with("\n```\n"), "v2 CODE branch u1 prompt must end with seeded opening fence");
+    // Return invalid code unit (leftover @@UNIT) for u0 -> must retry once WITHOUT "## " heading seed,
+    // and keep the same seeded opening fence suffix.
+    u0.job.on_tokens(tokenizer.encode("@@UNIT bad\n```", false));
     queue.finish(u0, {});
     auto u0_retry = queue.take(true).value();
     check(!u0_retry.job.fork_frontier, "v2 CODE retry must clear fork_frontier");
     const auto u0_retry_prompt = tokenizer.decode(u0_retry.job.prompt, false);
     check(u0_retry_prompt.find("\n## ") == std::string::npos, "v2 CODE retry must not add '## ' heading seed");
-    u0_retry.job.on_tokens(tokenizer.encode("```css\nbody { margin: 0; }\n```", false));
+    check(u0_retry_prompt.ends_with("Output only the complete code for this unit, starting immediately with no preamble and no reasoning.\n```\n"),
+          "v2 CODE retry prompt must keep seeded opening fence");
+    std::this_thread::sleep_for(15ms);
+    u0_retry.job.on_tokens(tokenizer.encode("body { margin: 0; }\n```", false));
     queue.finish(u0_retry, {});
 
-    u1.job.on_tokens(tokenizer.encode("```html\n<script>console.log('hi');</script>\n```", false));
+    u1.job.on_tokens(tokenizer.encode("<script>console.log('hi');</script>\n```", false));
     queue.finish(u1, {});
     worker.join();
 
@@ -813,6 +822,7 @@ void test_plan_v2_code_html_stitch_and_retry() {
           "v2 CODE output must not contain @@UNIT/@@FILE markers");
     check(out.find("## ") == std::string::npos, "v2 CODE output must not contain '## ' heading seeds");
     check(out.find("```") == std::string::npos, "v2 CODE output must strip code fences");
+    check(parent.stats().decode_ms >= 10.0, "v2 CODE decode_ms must reflect branch execution loop, not emit time");
     check(extra_value(parent.stats(), "skeleton_plan_class") == "contract",
           "v2 CODE must record skeleton_plan_class=contract");
     check(extra_value(parent.stats(), "skeleton_branches") == "2", "expected 2 v2 CODE branches");

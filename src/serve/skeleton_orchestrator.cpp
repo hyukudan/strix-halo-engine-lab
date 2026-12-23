@@ -515,7 +515,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         s += "Respect these decisions:\n";
                         for (const auto& dec : v2_plan.decisions) s += "- " + dec + "\n";
                     }
-                    s += "Emit ONLY that unit's code inside a single fenced code block. Do not include @@FILE, @@UNIT, or other units.\n";
+                    s += "Output only the complete code for this unit, starting immediately with no preamble and no reasoning.\n```\n";
                     suffix_texts.push_back(std::move(s));
                 } else {
                     titles.push_back(u.opening);
@@ -690,19 +690,26 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 ++active;
             }
         };
+        const auto branches_start = std::chrono::steady_clock::now();
         {
             std::vector<GenerationJob> initial_jobs;
             initial_jobs.reserve(initial_wave);
             for (std::size_t i = 0; i < initial_wave; ++i)
                 initial_jobs.push_back(branch_jobs[i]);
-            const auto submit_time = std::chrono::steady_clock::now();
             auto wave_tickets = queue.submit_group(std::move(initial_jobs));
             if (wave_tickets.empty()) return single(request, nullptr, "group_submit_failed");
             for (std::size_t i = 0; i < initial_wave; ++i) {
                 children.tickets[i] = std::move(wave_tickets[i]);
-                branch_start[i] = submit_time;
+                branch_start[i] = branches_start;
             }
         }
+        const auto wrap_code_body = [](std::string_view body) {
+            std::string out;
+            out.reserve(4 + body.size());
+            out.append("```\n");
+            out.append(body);
+            return out;
+        };
         if (!is_contract && !thought.empty() && !emit(thought)) return;
         OrderedBranchStreamer stream(count, emit);
         std::vector<Ids> unit_token_buffers(is_contract ? count : 0);
@@ -792,7 +799,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                     if (done) {
                         const auto raw_body = tokenizer.decode(unit_token_buffers[i], true);
                         std::string invalid_reason;
-                        const bool valid = !raw_body.empty() && validate_code_unit(raw_body, invalid_reason);
+                        const bool valid = !raw_body.empty() &&
+                                           validate_code_unit(wrap_code_body(raw_body), invalid_reason);
                         if (!valid && !retried[i]) {
                             const auto elapsed_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - branch_start[i]).count();
@@ -852,11 +860,12 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             if (!waited && active == 0 && next_to_submit < count && !parent.cancelled())
                 std::this_thread::sleep_for(5ms);
         }
+        const auto branches_end = std::chrono::steady_clock::now();
         if (is_contract && !parent.cancelled()) {
             std::vector<std::string> unit_bodies(count);
             for (std::size_t i = 0; i < count; ++i) {
                 if (!unit_invalid[i])
-                    unit_bodies[i] = strip_code_fence(tokenizer.decode(unit_token_buffers[i], true));
+                    unit_bodies[i] = strip_code_fence(wrap_code_body(tokenizer.decode(unit_token_buffers[i], true)));
             }
             const std::string stitched = stitch_contract_plan(v2_plan, unit_bodies);
             if (!thought.empty() && !emit(thought)) return;
@@ -865,8 +874,11 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         }
         stats.cached_tokens = std::min(planner_cached_tokens, stats.prompt_tokens);
         const auto end = std::chrono::steady_clock::now();
-        if (stats.generated_tokens)
-            stats.decode_ms = std::chrono::duration<double, std::milli>(end - first_emit).count();
+        if (stats.generated_tokens) {
+            stats.decode_ms = is_contract
+                ? std::chrono::duration<double, std::milli>(branches_end - branches_start).count()
+                : std::chrono::duration<double, std::milli>(end - first_emit).count();
+        }
         const auto wall_ms = std::chrono::duration<double, std::milli>(end - start).count();
         const auto seconds = wall_ms / 1000.0;
         log_branches(plan.request_id, slots, planned_count, wall_ms, branch_tokens, branch_ms, retried, retry_err);
