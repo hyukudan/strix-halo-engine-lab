@@ -214,8 +214,8 @@ public:
         if (!body::available(format)) throw std::invalid_argument("tensor projection requires the bound RDNA WMMA layout");
         const bool narrow = (group6 && schedule != TensorSchedule::incumbent) || candidate;
         const auto tile = narrow ? kTensorW6HipTile : core::f16_tile_gemm::kBN;
-        const bool tiled = group6 && (tiled_candidate || (outputs >= w6::kTileOutputs &&
-            envcfg::flag("STRIX_HIP_Q6P32_TILED", false, EnvFlagMatch::exact)));
+        static const bool hip_q6p32_tiled = envcfg::flag("STRIX_HIP_Q6P32_TILED", false, EnvFlagMatch::exact);
+        const bool tiled = group6 && (tiled_candidate || (outputs >= w6::kTileOutputs && hip_q6p32_tiled));
         const auto tiled_bytes = tiled ? w6::storage_bytes(w6::tiled_outputs(outputs), inputs) : 0U;
         if (tiled && tiled_bytes == 0U) throw std::invalid_argument("invalid tiled Q6P32 image geometry");
         const auto sizes = group6 ? (tiled_bytes != 0U ? tiled_bytes : w6_bytes) :
@@ -284,7 +284,8 @@ public:
                 body::prepare_tight_row_weight(contract, plan, device.caps, cap->pdl, image->local_group_launch_,
                                                device.units) != success)
                 image->local_group_launch_ = {};
-            if (tight && envcfg::flag("STRIX_CUDA_ROW_WEIGHT_FUSE_A16", true, EnvFlagMatch::exact)) {
+            static const bool fuse_a16 = envcfg::flag("STRIX_CUDA_ROW_WEIGHT_FUSE_A16", true, EnvFlagMatch::exact);
+            if (tight && fuse_a16) {
                 auto fused = contract;
                 fused.a = {Format::fp32};
                 gpu::check(body::prepare_tight_row_weight(fused, plan, device.caps, cap->pdl, image->fused_launch_,

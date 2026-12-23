@@ -284,7 +284,10 @@ inline PlaneView make_view(const ResidentPlan& plan, const void* data, const voi
 }
 
 // Off switch of every binding (EXACT: same token and status either way). STRIX_SCREENED_HEAD=0 restores the full head.
-inline bool enabled() { return env_flag_default_on("STRIX_SCREENED_HEAD"); }
+inline bool enabled() {
+    static const bool on = env_flag_default_on("STRIX_SCREENED_HEAD");
+    return on;
+}
 
 // Plane code width of the BF16 binding (EXACT at every width: the bound is rigorous, so a narrower plane only changes how
 // many rows the BF16 rescore keeps). STRIX_SCREENED_HEAD_BITS=8 (default) | 4 | 2. Measured on gfx1151 (inkling2 C1 EXACT,
@@ -622,7 +625,10 @@ inline bool rescore_launch_valid(const RescoreLaunch& a) noexcept {
 inline constexpr unsigned kRescoreResidentK = 256U;
 inline constexpr unsigned kRescoreResidentCapacity = 1024U;
 // Off switch of every resident rescore binding (STRIX_HEAD_RESCORE=0: the approximate scores stay as computed).
-inline bool rescore_enabled() { return env_flag_default_on("STRIX_HEAD_RESCORE"); }
+inline bool rescore_enabled() {
+    static const bool on = env_flag_default_on("STRIX_HEAD_RESCORE");
+    return on;
+}
 
 }  // namespace strix::core::screened_head_plan
 

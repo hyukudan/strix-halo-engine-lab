@@ -11103,10 +11103,12 @@ struct NanoRunner {
         }
 #endif
 #ifdef STRIX_NANO_HAS_BLAS
+#ifndef __HIPCC__
+        static const bool t16_fp8 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_T16_FP8") != nullptr);
+#endif
         if (T > 8
 #ifndef __HIPCC__
-            && !(T == 16U && (type == GgmlType::IU4_G64_SOA || type == GgmlType::Q8_0_SOA) &&
-                 !strix::envcfg::lookup_unrecorded("STRIX_NANO_T16_FP8"))
+            && !(T == 16U && (type == GgmlType::IU4_G64_SOA || type == GgmlType::Q8_0_SOA) && !t16_fp8)
 #endif
         ) {
 #ifdef __HIPCC__
@@ -12107,7 +12109,8 @@ struct NanoRunner {
         }
 
 #ifndef __HIPCC__
-        const bool use_wy = (!multislot && !save_snaps && T >= 16U && !strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_SERIAL"));
+        static const bool gdp_serial = (strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_SERIAL") != nullptr);
+        const bool use_wy = (!multislot && !save_snaps && T >= 16U && !gdp_serial);
         if (use_wy) {
             const unsigned num_chunks = (T + unsigned(gdp_wy::kC) - 1U) / unsigned(gdp_wy::kC);
             if (pf.gdp_wy_chunks < num_chunks) {
@@ -12449,7 +12452,8 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.attn_kv_ms);
         if (!multislot && ac.d == 256U && (AH == 16U || AH == 8U) && T >= 16U) {
 #ifndef __HIPCC__
-            if (!strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR")) {
+            static const bool cuda_attn_scalar = (strix::envcfg::lookup_unrecorded("STRIX_NANO_ATTN_SCALAR") != nullptr);
+            if (!cuda_attn_scalar) {
                 attn_mqa_fa::launch_mqa_fa_sm120(
                     ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, T, AH, stream);
             } else
