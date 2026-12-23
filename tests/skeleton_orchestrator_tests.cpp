@@ -1,4 +1,5 @@
 #include "strix/serve/skeleton_orchestrator.hpp"
+#include "strix/token_sampling.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -889,6 +890,116 @@ void test_plan_v2_code_unclosed_trailing_and_length() {
     check(out.find("function c() {") != std::string::npos, "length-truncated partial unit c must be kept");
     check(out.find("```") == std::string::npos, "no fence markers should remain in stitched CODE output");
 }
+
+struct DummyHistory final : strix::SamplingHistory {
+    std::shared_ptr<strix::SamplingHistory> fresh(unsigned) const override {
+        return std::make_shared<DummyHistory>();
+    }
+    void commit(std::uint32_t) noexcept override {}
+    strix::LogitPatch patch() const noexcept override { return {}; }
+    std::unique_ptr<strix::SamplingHistory> preview() const override {
+        return std::make_unique<DummyHistory>();
+    }
+};
+
+void test_plan_v2_code_no_thinking_leak_and_headroom() {
+    GenerationQueue queue;
+    ControlThinkTokenizer tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'P', ControlThinkTokenizer::kOpen};
+    request.max_tokens = 4096;
+    request.stop_tokens = {0};
+    request.sampling.history = std::make_shared<DummyHistory>();
+    SkeletonOrchestrator runner{queue, tokenizer, 16384, 4, "</think>"};
+    runner.mode = SkeletonMode::on;
+    runner.plan_v2 = true;
+    std::jthread worker([&] { runner.run(request, parent, "v2-code-think"); });
+
+    auto plan = queue.take(true).value();
+    Ids plan_ids = tokenizer.encode("plan thought", false);
+    plan_ids.push_back(ControlThinkTokenizer::kClose);
+    const auto plan_body = tokenizer.encode(
+        "CODE\n"
+        "@@FILE pagoda.html\n"
+        "<html><script>\n"
+        "@@UNIT boot|1|Boot routine\n"
+        "@@UNIT draw|2|Draw routine\n"
+        "@@UNIT audio|1|Audio routine\n"
+        "END\n", false);
+    plan_ids.insert(plan_ids.end(), plan_body.begin(), plan_body.end());
+    plan.job.on_tokens(plan_ids);
+    bool cancelled = false;
+    for (int i = 0; i < 200; ++i) {
+        if (plan.ticket->cancelled()) { cancelled = true; break; }
+        std::this_thread::sleep_for(2ms);
+    }
+    check(cancelled, "v2 CODE think test must cancel planner on END");
+    queue.finish(plan, {});
+
+    auto u0 = queue.take(true).value();
+    auto u1 = queue.take(true).value();
+    auto u2 = queue.take(true).value();
+    // 1. CODE workers must clear sampling.history, inject reasoning_end token before fence, and forbid deliberation.
+    check(!u0.job.sampling.history && !u1.job.sampling.history && !u2.job.sampling.history,
+          "v2 CODE workers must run with sampling.history cleared");
+    const auto u0_prompt = tokenizer.decode(u0.job.prompt, false);
+    check(u0_prompt.find("Do not deliberate") != std::string::npos,
+          "v2 CODE worker prompt must explicitly forbid deliberation");
+    check(u0_prompt.ends_with("</think>\n```\n"),
+          "v2 CODE worker prompt must inject reasoning_end token before seeded fence");
+    // 2. Per-branch max_tokens headroom: weighted 1:2:1 out of ~3950 budget -> base u0 ~864, boosted u0 ~1728 > 1400,
+    //    u1 > u0, and all bounded by remaining budget.
+    check(u0.job.max_tokens > 1400U, "v2 CODE worker should get 2x budget headroom");
+    check(u1.job.max_tokens > u0.job.max_tokens, "v2 CODE headroom must preserve weighted ordering");
+    check(u1.job.max_tokens <= request.max_tokens - plan_ids.size(), "v2 CODE worker budget must stay <= remaining budget");
+
+    GenerationStats stop_stats;
+    stop_stats.finish = "stop";
+    // 3a. Control-token <think>...</think> followed by fenced code: skip_control=true must NOT leak thinking prose!
+    Ids u0_ids;
+    u0_ids.push_back(ControlThinkTokenizer::kOpen);
+    const auto leak_prose = tokenizer.encode("Wait - let me re-plan boot.", false);
+    u0_ids.insert(u0_ids.end(), leak_prose.begin(), leak_prose.end());
+    u0_ids.push_back(ControlThinkTokenizer::kClose);
+    const auto u0_code = tokenizer.encode("\n```js\nfunction boot() { return 1; }\n```\n", false);
+    u0_ids.insert(u0_ids.end(), u0_code.begin(), u0_code.end());
+    u0.job.on_tokens(u0_ids);
+    queue.finish(u0, stop_stats);
+
+    // 3b. Prose preamble before opening ```js fence: must drop preamble and keep code inside ```js ... ```!
+    u1.job.on_tokens(tokenizer.encode(
+        "Wait - the user asked for the whole file, let me write draw.\n"
+        "```js\nfunction draw() { return 2; }\n```\nDone!\n", false));
+    queue.finish(u1, stop_stats);
+
+    // 3c. Unclosed control-token <think> with finish="length": must NOT keep as partial code; must retry!
+    Ids u2_bad;
+    u2_bad.push_back(ControlThinkTokenizer::kOpen);
+    const auto u2_think = tokenizer.encode("Wait - still thinking about audio...", false);
+    u2_bad.insert(u2_bad.end(), u2_think.begin(), u2_think.end());
+    u2.job.on_tokens(u2_bad);
+    GenerationStats len_stats;
+    len_stats.finish = "length";
+    queue.finish(u2, len_stats);
+
+    auto u2_retry = queue.take(true).value();
+    check(!u2_retry.job.sampling.history, "v2 CODE retry must also keep sampling.history cleared");
+    u2_retry.job.on_tokens(tokenizer.encode("function audio() { return 3; }\n```", false));
+    queue.finish(u2_retry, stop_stats);
+
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    const auto out = tokenizer.decode(ids, true);
+    check(done && parent.error().empty(), "v2 CODE think test should succeed");
+    check(out.find("function boot() { return 1; }") != std::string::npos, "missing boot unit after control </think>");
+    check(out.find("function draw() { return 2; }") != std::string::npos, "missing draw unit after preamble + ```js");
+    check(out.find("function audio() { return 3; }") != std::string::npos, "missing retried audio unit");
+    check(out.find("Wait -") == std::string::npos, "leaked thinking prose must not appear in stitched CODE output");
+    check(out.find("Done!") == std::string::npos, "trailing prose must not appear in stitched CODE output");
+    check(out.find("```") == std::string::npos, "no fence markers should remain in stitched CODE output");
+}
 } // namespace
 
 int main() {
@@ -977,5 +1088,6 @@ int main() {
     test_plan_v2_list_weighted_and_exact_opening();
     test_plan_v2_code_html_stitch_and_retry();
     test_plan_v2_code_unclosed_trailing_and_length();
+    test_plan_v2_code_no_thinking_leak_and_headroom();
     std::cout << "PASS skeleton\n";
 }
