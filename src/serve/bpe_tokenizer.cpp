@@ -49,10 +49,11 @@ struct CodePoints {
     std::vector<std::uint32_t> cp;
     std::vector<std::size_t> offset; // size cp.size() + 1
 };
-CodePoints decode_utf8(std::string_view text, bool opaque_invalid = false) {
-    CodePoints out;
-    out.cp.reserve(text.size());
-    out.offset.reserve(text.size() + 1U);
+void decode_utf8_into(std::string_view text, CodePoints& out, bool opaque_invalid = false) {
+    out.cp.clear();
+    out.offset.clear();
+    if (out.cp.capacity() < text.size()) out.cp.reserve(text.size());
+    if (out.offset.capacity() < text.size() + 1U) out.offset.reserve(text.size() + 1U);
     std::size_t i = 0;
     while (i < text.size()) {
         out.offset.push_back(i);
@@ -78,6 +79,10 @@ CodePoints decode_utf8(std::string_view text, bool opaque_invalid = false) {
         i += length;
     }
     out.offset.push_back(text.size());
+}
+CodePoints decode_utf8(std::string_view text, bool opaque_invalid = false) {
+    CodePoints out;
+    decode_utf8_into(text, out, opaque_invalid);
     return out;
 }
 
@@ -550,6 +555,11 @@ struct BpeTokenizer::Impl {
     std::array<std::vector<std::uint32_t>, 256> specials_by_byte;
     std::array<std::string, 256> byte_unicode = tokenizer_utf8::byte_bpe_alphabet();
     std::unordered_map<std::uint32_t, unsigned char> unicode_byte;
+    // Flat precomputed raw byte table for O(1), zero-allocation token_bytes_view() lookups.
+    // `decoded_invalid` stays empty when every normal token maps cleanly into `unicode_byte`.
+    std::vector<char> decoded_bytes;
+    std::vector<std::uint32_t> decoded_offsets;
+    std::vector<std::uint8_t> decoded_invalid;
     std::string pre;
     const PreSplitRule* rule = &kPreSplitRules[0];
     // tokenizer.json `ignore_merges`: a pre-token piece that is itself a vocabulary entry is emitted as that ID
@@ -702,6 +712,35 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::from_parts(std::vector<std::st
         const auto points = decode_utf8(impl.byte_unicode[b]);
         impl.unicode_byte.emplace(points.cp.at(0), static_cast<unsigned char>(b));
     }
+    const std::size_t vocab = impl.tokens.size();
+    impl.decoded_offsets.resize(vocab + 1U);
+    std::size_t total_token_bytes = 0;
+    for (const auto& tok : impl.tokens) total_token_bytes += tok.size();
+    impl.decoded_bytes.reserve(total_token_bytes);
+    CodePoints cp_scratch;
+    for (std::size_t i = 0; i < vocab; ++i) {
+        impl.decoded_offsets[i] = static_cast<std::uint32_t>(impl.decoded_bytes.size());
+        const auto t = static_cast<TokenType>(impl.types[i]);
+        const auto& text = impl.tokens[i];
+        if (t == TokenType::control || t == TokenType::user_defined || t == TokenType::unused) {
+            impl.decoded_bytes.insert(impl.decoded_bytes.end(), text.begin(), text.end());
+            continue;
+        }
+        decode_utf8_into(text, cp_scratch);
+        const std::size_t mark = impl.decoded_bytes.size();
+        bool valid = true;
+        for (const auto cp : cp_scratch.cp) {
+            const auto b = impl.unicode_byte.find(cp);
+            if (b == impl.unicode_byte.end()) { valid = false; break; }
+            impl.decoded_bytes.push_back(static_cast<char>(b->second));
+        }
+        if (!valid) {
+            impl.decoded_bytes.resize(mark);
+            if (impl.decoded_invalid.empty()) impl.decoded_invalid.assign(vocab, 0U);
+            impl.decoded_invalid[i] = 1U;
+        }
+    }
+    impl.decoded_offsets[vocab] = static_cast<std::uint32_t>(impl.decoded_bytes.size());
     return out;
 }
 
@@ -941,27 +980,26 @@ bool BpeTokenizer::encode_some(std::string_view text, bool parse_special, Encode
     }
 }
 
-std::string BpeTokenizer::token_bytes(std::uint32_t id) const {
+std::string_view BpeTokenizer::token_bytes_view(std::uint32_t id) const {
     if (id >= impl_->tokens.size()) throw std::out_of_range("tokenizer: token ID outside the vocabulary");
-    const auto t = static_cast<TokenType>(impl_->types[id]);
-    const auto& text = impl_->tokens[id];
-    if (t == TokenType::control || t == TokenType::user_defined || t == TokenType::unused) return text;
-    std::string out;
-    const auto points = decode_utf8(text);
-    for (const auto cp : points.cp) {
-        const auto b = impl_->unicode_byte.find(cp);
-        if (b == impl_->unicode_byte.end()) throw std::runtime_error("tokenizer: token text outside the byte alphabet");
-        out.push_back(static_cast<char>(b->second));
-    }
-    return out;
+    if (!impl_->decoded_invalid.empty() && impl_->decoded_invalid[id])
+        throw std::runtime_error("tokenizer: token text outside the byte alphabet");
+    const std::size_t begin = impl_->decoded_offsets[id];
+    const std::size_t end = impl_->decoded_offsets[id + 1U];
+    return begin == end ? std::string_view{} : std::string_view(impl_->decoded_bytes.data() + begin, end - begin);
+}
+
+std::string BpeTokenizer::token_bytes(std::uint32_t id) const {
+    return std::string(token_bytes_view(id));
 }
 
 std::string BpeTokenizer::decode(std::span<const std::uint32_t> ids, bool skip_control) const {
     std::string out;
+    out.reserve(ids.size() * 4U);
     for (const auto id : ids) {
         if (impl_->rule->opaque_invalid_bytes && id >= impl_->tokens.size()) continue;
         if (skip_control && id < impl_->types.size() && static_cast<TokenType>(impl_->types[id]) == TokenType::control) continue;
-        out += token_bytes(id);
+        out.append(token_bytes_view(id));
     }
     if (impl_->rule->opaque_invalid_bytes) {
         std::string valid;

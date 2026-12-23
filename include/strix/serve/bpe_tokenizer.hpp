@@ -70,9 +70,10 @@ public:
     bool encode_some(std::string_view text, bool parse_special, EncodeCursor& cursor, std::size_t slice_bytes,
                      std::vector<std::uint32_t>& out) const;
     // Joined token bytes. Control tokens are rendered as their text unless skip_control. The HF o200k layout
-    // performs lossy UTF-8 decoding of the final byte sequence. token_bytes always returns raw bytes.
+    // performs lossy UTF-8 decoding of the final byte sequence. token_bytes / token_bytes_view always return raw bytes.
     [[nodiscard]] std::string decode(std::span<const std::uint32_t> ids, bool skip_control = false) const;
     [[nodiscard]] std::string token_bytes(std::uint32_t id) const;
+    [[nodiscard]] std::string_view token_bytes_view(std::uint32_t id) const;
     [[nodiscard]] std::size_t vocab_size() const noexcept;
     [[nodiscard]] TokenType type(std::uint32_t id) const;
     // ID of an exact token text (special or normal byte-level form), or UINT32_MAX.

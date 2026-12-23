@@ -232,13 +232,19 @@ public:
         if (!streaming_ || gone_) return false;
         if (head_only) return !peer_closed();
         if (data.empty()) return !peer_closed();
-        if (http_10) return send_all(data) && !peer_closed();
+        if (http_10) return send_all(data);
         char size[32];
-        const auto n = std::snprintf(size, sizeof(size), "%zx\r\n", data.size());
-        std::string chunk(size, static_cast<std::size_t>(n));
-        chunk.append(data);
-        chunk += "\r\n";
-        return send_all(chunk) && !peer_closed();
+        const auto [ptr, ec] = std::to_chars(size, size + sizeof(size) - 2U, data.size(), 16);
+        (void)ec;
+        ptr[0] = '\r';
+        ptr[1] = '\n';
+        const auto head_len = static_cast<std::size_t>(ptr - size) + 2U;
+        chunk_buf_.clear();
+        chunk_buf_.reserve(head_len + data.size() + 2U);
+        chunk_buf_.append(size, head_len);
+        chunk_buf_.append(data);
+        chunk_buf_.append("\r\n", 2U);
+        return send_all(chunk_buf_);
     }
     void end_stream() override {
         if (!streaming_) return;
@@ -246,22 +252,24 @@ public:
         if (!http_10 && !head_only) send_all("0\r\n\r\n");
     }
     bool client_gone() const override { return gone_ || const_cast<Connection*>(this)->peer_closed(); }
-    // A readable socket with no data pending (orderly shutdown) or an error means the client left.
+    // A single non-blocking peek detects orderly shutdown (0) or socket errors without a separate poll() syscall.
+    // Accepted sockets are already non-blocking (FIONBIO on Winsock, O_NONBLOCK on POSIX).
     bool peer_closed() {
         if (gone_) return true;
-        pollfd p{fd_, kPeerData, 0};
-        if (::poll(&p, 1, 0) > 0) {
-            if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) { gone_ = true; return true; }
-            char probe;
-            const auto n = ::recv(fd_, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
-            if (n == 0) { gone_ = true; return true; }
-        }
-        return false;
+        char probe;
+        const auto n = ::recv(fd_, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n > 0) return false;
+        if (n == 0) { gone_ = true; return true; }
+        if (interrupted() || timed_out()) return false;
+        gone_ = true;
+        return true;
     }
     void add_response_header(std::string name, std::string value) override { extra_.emplace_back(std::move(name), std::move(value)); }
     void reset() {
         responded_ = streaming_ = head_only = http_10 = false;
         extra_.clear();
+        chunk_buf_.clear();
+        if (chunk_buf_.capacity() > 65536U) chunk_buf_.shrink_to_fit();
     }
     bool responded() const { return responded_; }
     bool keep_alive = true;
@@ -274,6 +282,7 @@ private:
     int write_seconds_;
     bool responded_ = false, streaming_ = false, gone_ = false;
     std::vector<std::pair<std::string, std::string>> extra_;  // add_response_header() of the current request
+    std::string chunk_buf_;
 };
 }  // namespace
 
