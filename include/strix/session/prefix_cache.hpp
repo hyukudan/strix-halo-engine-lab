@@ -47,6 +47,16 @@ struct PrefixSnapshot {
   std::uint64_t recurrent_frontier = 0;
   std::optional<TurnMetadata> turn;
   std::shared_ptr<const PromptLeaf> leaf = {};
+  // True only when the snapshot's physical state is pure positional KV that
+  // can be safely truncated to a leading prefix < state.tokens.size().
+  // Hybrid/recurrent (GDN/conv/SSM) snapshots must keep this false.
+  bool positional_kv_truncatable = false;
+};
+
+struct PrefixHit {
+  std::shared_ptr<const PrefixSnapshot> snapshot;
+  std::uint64_t matched_tokens = 0;
+  bool truncated = false;
 };
 
 // A free physical slot, not an immutable payload. Valid only while its store
@@ -64,7 +74,7 @@ struct ResidentHit {
   std::uint64_t rows = 0;
 };
 
-enum class EvictionPolicy { lru, fifo };
+enum class EvictionPolicy { lru, fifo, fair };
 struct Policy {
   bool enabled = true;
   bool store = true;
@@ -137,6 +147,15 @@ public:
   std::size_t purge_prefixes(std::span<const std::uint32_t> prompt, const Identity& identity) noexcept;
   [[nodiscard]] std::shared_ptr<const PrefixSnapshot> lookup(
       std::span<const std::uint32_t>, const Identity&, const PromptLeafKey* = nullptr) const;
+  // Longest-common-prefix lookup. When allow_positional_truncation is false
+  // (default), matches only complete cached prefixes (same as lookup()). When
+  // true, entries marked `positional_kv_truncatable` may match on a shared
+  // leading prefix shorter than their stored token count; non-truncatable
+  // entries (hybrid/recurrent GDN/conv state) still require an exact prefix
+  // match. Respects policy_.leave_one_token and never truncates leaf entries.
+  [[nodiscard]] PrefixHit find_longest_prefix(
+      std::span<const std::uint32_t> prompt, const Identity& identity,
+      bool allow_positional_truncation = false, const PromptLeafKey* key = nullptr) const;
   [[nodiscard]] std::shared_ptr<const PrefixSnapshot> lookup_turn(
       std::span<const std::uint32_t>, const Identity&, const TurnMetadata&) const;
   // The completed turn of this conversation sharing the longest leading run of tokens with `prompt` (a follow-up
@@ -182,6 +201,9 @@ std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget);
 PrefixCacheAllocator make_page_locked_allocator(std::shared_ptr<PageLockedHostPool> pool);
 std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget,
     std::shared_ptr<PageLockedHostPool> pin_pool);
+std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget,
+    std::shared_ptr<PageLockedHostPool> pin_pool,
+    PrefixCacheRetention retention);
 
 // Named, opaque, immutable checkpoints. Physical codecs, paired
 // agreement and durable manifests stay with the family. This owner supplies
