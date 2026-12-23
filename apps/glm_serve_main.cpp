@@ -1399,7 +1399,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         if (const char* s = ::strix::levers::raw("STRIX_GLM_SERVE_SHORT_FIRST"); s != nullptr && *s != '\0') short_first = std::string(s) != "0";
         if (short_first_flag >= 0) short_first = short_first_flag != 0;
         if (const char* m = ::strix::levers::raw("STRIX_GLM_SERVE_MTP"); m != nullptr && std::string(m) == "0") serve_mtp = false;
-        if (strix::session::speculation_environment_off(std::getenv(strix::session::speculation_environment))) serve_mtp = false;
+        if (strix::session::speculation_environment_off(strix::envcfg::lookup_unrecorded(strix::session::speculation_environment))) serve_mtp = false;
         bool serve_g2 = true;
         if (const char* g = ::strix::levers::raw("STRIX_GLM_SERVE_G2"); g != nullptr && std::string(g) == "0") serve_g2 = false;
         const bool sparse_g2 = strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_SPARSE");

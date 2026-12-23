@@ -1495,18 +1495,18 @@ static int run_decode_entry(
     // In particular, do this before eager exec: inherited levers are no longer
     // recorded as profile-injected by static initialization in the new image.
     const bool allon_active = strix::qwen_allon::mode(
-        [](const char* name) { return std::getenv(name); }) != strix::qwen_allon::Mode::off;
+        [](const char* name) { return strix::envcfg::lookup_unrecorded(name); }) != strix::qwen_allon::Mode::off;
     std::string allon_gate_off;
     if (allon_active) {
         strix::qwen_allon::gate_long_prompt(options.tokens.size(),
-            [](const char* name) { return std::getenv(name); },
+            [](const char* name) { return strix::envcfg::lookup_unrecorded(name); },
             [&](const char* name, const char* value) {
                 if (::setenv(name, value, 1) != 0)
                     throw std::runtime_error("qwen allon long-prompt gate: setenv failed");
             });
         // Include inherited OFF values after eager exec; report the actual state.
         for (const auto& lever : strix::qwen_allon::levers) {
-            const char* value = std::getenv(lever.env);
+            const char* value = strix::envcfg::lookup_unrecorded(lever.env);
             if (strix::qwen_allon::long_prompt_declined(lever.env, options.tokens.size()) &&
                 value && std::string_view(value) == "0") {
                 if (!allon_gate_off.empty()) allon_gate_off += ", ";
@@ -2972,7 +2972,7 @@ static int run_decode_entry(
         for (const auto* name : {"GPU_MAX_HW_QUEUES", "HSA_ENABLE_SDMA", "HSA_OVERRIDE_GFX_VERSION", "AMD_SERIALIZE_KERNEL",
                 "AMD_SERIALIZE_COPY", "HIP_LAUNCH_BLOCKING", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"}) {
             live.resolved_configuration += ';'; live.resolved_configuration += name; live.resolved_configuration += '=';
-            if (const auto* value = std::getenv(name)) {
+            if (const auto* value = strix::envcfg::lookup_unrecorded(name)) {
                 std::size_t size = 0;
                 while (size <= 4096U && value[size]) ++size;
                 if (size > 4096U) throw std::invalid_argument("offline tuning runtime setting is oversized");
@@ -6308,7 +6308,7 @@ static int run_decode_entry(
     std::filesystem::path raw_executable;
     std::optional<strix::FinalGenerationStateMetadata> final_state_metadata;
     if (!options.raw_recording_path.empty() || !options.validation_final_state_path.empty()) {
-        if (const char* override_arch = std::getenv("HSA_OVERRIDE_GFX_VERSION"); override_arch && *override_arch) throw std::invalid_argument("RAW native target recording rejects architecture override");
+        if (const char* override_arch = strix::envcfg::lookup_unrecorded("HSA_OVERRIDE_GFX_VERSION"); override_arch && *override_arch) throw std::invalid_argument("RAW native target recording rejects architecture override");
 #if defined(__linux__)
         raw_executable = "/proc/self/exe";
 #else
@@ -6344,7 +6344,7 @@ static int run_decode_entry(
                 actual_owner.device_allocation_generation != expected_state_owner.device_allocation_generation || actual_owner.host_base != expected_state_owner.host_base ||
                 actual_owner.host_bytes != expected_state_owner.host_bytes || actual_owner.host_allocation_generation != expected_state_owner.host_allocation_generation)
                 throw std::runtime_error("RAW native device/runtime/state owner identity changed");
-            if (const char* override_arch = std::getenv("HSA_OVERRIDE_GFX_VERSION"); override_arch && *override_arch) throw std::runtime_error("RAW architecture override changed");
+            if (const char* override_arch = strix::envcfg::lookup_unrecorded("HSA_OVERRIDE_GFX_VERSION"); override_arch && *override_arch) throw std::runtime_error("RAW architecture override changed");
         };
         raw_drain_or_fail = [device, require_original_binding = raw_require_identity] {
             try {

@@ -387,7 +387,7 @@ int main(int argc, char** argv) {
         const char* oom = ::strix::levers::raw("STRIX_GLM_OOM_SCORE_ADJ");
         if (!(oom != nullptr && std::string(oom) == "keep") && !strix::glm::engine::mem::set_oom_score_adj(oom ? std::atoi(oom) : 1000))
             std::fprintf(stderr, "warning: could not set oom_score_adj\n");
-        const char* frag = std::getenv("HSA_DISABLE_FRAGMENT_ALLOCATOR");
+        const char* frag = strix::envcfg::lookup_unrecorded("HSA_DISABLE_FRAGMENT_ALLOCATOR");
         const char* trace = ::strix::levers::raw("STRIX_GLM_MEMTRACE");
         std::printf("rank %u: pid %d, HSA_DISABLE_FRAGMENT_ALLOCATOR=%s, memtrace %s\n", opt.rank, static_cast<int>(::getpid()),
                     frag ? frag : "(unset)", trace ? trace : "off");

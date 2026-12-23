@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/env_flags.hpp"
 #include "strix/spec/mtp/hip_mtp_device_accept.hpp"
 #include <strix/weight/family.hpp>
 
@@ -3437,7 +3438,7 @@ inline PrefillMemory observe_prefill_memory(PrefillCapabilities& capabilities, b
     const auto* bound = device::hip_bound();
     if (!bound)
         for (const char* name : {"HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"})
-            if (const char* value = std::getenv(name); value && *value) {
+            if (const char* value = strix::envcfg::lookup_unrecorded(name); value && *value) {
                 bind_prefill_observation(result, capabilities, {}, nullptr);
                 return result;
             }
@@ -3758,7 +3759,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     // STRIX_QWEN_ALLON composition profile (include/strix/qwen_allon.hpp); absent unless the switch is set.
     if (const auto allon = qwen_allon::json([&](const char* name) -> const char* {
             const auto it = config.environment.find(name);
-            return it == config.environment.end() ? std::getenv(name) : it->second.c_str();
+            return it == config.environment.end() ? strix::envcfg::lookup_unrecorded(name) : it->second.c_str();
         }, o.tokens.size()); !allon.empty()) out << "\"allon\":" << allon << ",";
     out << prefill_identity_fields(config.prefill_option_mask, o.resolved_qsa_prefill_budget.value_or(0U)) << ",";
     out << "\"session_cache\":" << session.dump() << ",\"http_slots\":{";

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hip_decode_receipt_json.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/launch_dispatch.hpp"
 
 #include <array>
@@ -63,7 +64,7 @@ inline std::string hip_runtime_environment_receipt(Getter&& get) {
     return out.str();
 }
 inline std::string hip_runtime_environment_receipt() {
-    return hip_runtime_environment_receipt([](const char* name) { return std::getenv(name); });
+    return hip_runtime_environment_receipt([](const char* name) { return strix::envcfg::lookup_unrecorded(name); });
 }
 
 // Describes this compiled decode selection, not a general capability catalog or

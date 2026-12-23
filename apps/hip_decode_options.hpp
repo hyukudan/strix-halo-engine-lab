@@ -1102,7 +1102,7 @@ template<class Get>
     return {};
 }
 [[nodiscard]] inline std::string_view ple_mtp_lease_inactive_reason() noexcept {
-    return ple_mtp_lease_inactive_reason([](const char* name) { return std::getenv(name); });
+    return ple_mtp_lease_inactive_reason([](const char* name) { return strix::envcfg::lookup_unrecorded(name); });
 }
 
 [[nodiscard]] inline std::string_view ple_reclaim_inactive_reason(const Options& options,
@@ -1552,7 +1552,7 @@ inline std::uint64_t mtp_target_profile_identity(DecodeNumericalProfile profile,
 // The resolved prefill option mask, or the environment/CLI resolution when the effective config has not set it yet.
 inline unsigned effective_prefill_option_mask(const Options& options) {
     return options.resolved_prefill_option_mask.value_or(strix::resolve_prefill_options(
-        [](const char* name) { return std::getenv(name); }, options.prefill_exact_fp16, options.prefill_disabled));
+        [](const char* name) { return strix::envcfg::lookup_unrecorded(name); }, options.prefill_exact_fp16, options.prefill_disabled));
 }
 
 inline void validate_prefill_numerical_profile_cli(const Options& options) {
@@ -3415,10 +3415,10 @@ inline qwen_lever::Tier lever_tier(strix::profile::Name tier) noexcept {
 // The two raw environment reads of parse_options. They stay in this header, as written before the parser moved out
 // of line, so the per-file raw getenv count of the layering ratchet (tools/ci/check_layering.py) is unchanged.
 inline const char* parse_options_speculation_environment() {
-    return std::getenv(strix::session::speculation_environment);
+    return strix::envcfg::lookup_unrecorded(strix::session::speculation_environment);
 }
 inline std::optional<std::string_view> parse_options_prefix_cache_environment(const char* name) {
-    if (const char* v = std::getenv(name)) return v;
+    if (const char* v = strix::envcfg::lookup_unrecorded(name)) return v;
     return std::nullopt;
 }
 
