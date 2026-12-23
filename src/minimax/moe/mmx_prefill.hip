@@ -1580,9 +1580,13 @@ struct DevLayout {
 // 5T c + 129 max_n (f(n) - c n), c = 2 x 1536 + 6144 (the splits are 1 for large n). Bits do not enter the policy at
 // these shapes; the bound still takes the maximum over them.
 std::size_t dev_part_floats(unsigned T, unsigned groups = kDevGroups) {
+    static std::mutex mu;
     static unsigned cached_t = 0, cached_groups = 0;
     static std::size_t cached = 0;
-    if (cached_t == T && cached_groups == groups) return cached;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (cached_t == T && cached_groups == groups) return cached;
+    }
     constexpr std::size_t c = 2ULL * kInter + kHidden;
     std::size_t extra = 0;
     for (unsigned n = 1; n <= T; ++n)
@@ -1591,10 +1595,14 @@ std::size_t dev_part_floats(unsigned T, unsigned groups = kDevGroups) {
                                   std::size_t{route::gemm_splits(kInter, kHidden, bits, n)} * n * kHidden;
             if (f > c * n) extra = std::max(extra, f - c * n);
         }
-    cached = 5ULL * T * c + std::size_t{groups} * extra;
-    cached_t = T;
-    cached_groups = groups;
-    return cached;
+    const std::size_t result = 5ULL * T * c + std::size_t{groups} * extra;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        cached = result;
+        cached_t = T;
+        cached_groups = groups;
+    }
+    return result;
 }
 // classes = 1: the per-chunk plan; kGwClasses: the group-wide plan (641 groups, their item queues and seg_count).
 DevLayout dev_layout(unsigned T,bool i4=false,unsigned classes=1) {

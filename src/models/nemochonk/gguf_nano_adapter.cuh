@@ -1732,7 +1732,10 @@ struct GgufSet {
         if (!f)
             throw std::runtime_error("cannot open shard: " + path);
         f.seekg(0, std::ios::end);
-        const std::uint64_t file_size = std::uint64_t(f.tellg());
+        const std::streamoff end_pos = f.tellg();
+        if (end_pos < 0)
+            throw std::runtime_error("cannot determine shard size: " + path);
+        const std::uint64_t file_size = static_cast<std::uint64_t>(end_pos);
         f.seekg(0, std::ios::beg);
         char magic[4]{};
         f.read(magic, 4);
@@ -1830,7 +1833,10 @@ struct GgufSet {
                 throw std::runtime_error("unsupported tensor dtype on " + ti.name);
             local.push_back(std::move(ti));
         }
-        const std::uint64_t pos = std::uint64_t(f.tellg());
+        const std::streamoff raw_pos = f.tellg();
+        if (raw_pos < 0)
+            throw std::runtime_error("cannot determine shard data offset: " + path);
+        const std::uint64_t pos = static_cast<std::uint64_t>(raw_pos);
         const std::uint64_t a = meta.alignment ? meta.alignment : 32;
         meta.data_start = ((pos + a - 1) / a) * a;
         meta.expected_end = meta.data_start;

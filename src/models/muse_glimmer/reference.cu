@@ -821,7 +821,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 project_draft(att+"k_proj",src,w.k.data(),hidden,d_kv*128,false,!context && reuse_draft);
                 project_draft(att+"v_proj",src,w.v.data(),hidden,d_kv*128,false,reuse_draft);
                 normalize_draft(att+"k_norm",w.k.data(),w.k.data(),d_kv);
-                auto cache=w.draft_cache.data()+l*slots*(d_kv*256);
+                auto cache=w.draft_cache.data()+std::size_t{l}*slots*(d_kv*256);
                 unsigned heads=context?0:d_heads;
                 op::store_heads<<<dim3(heads+d_kv,count),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
                     cache,w.command.data(),slots,heads,d_kv,draft_config_.rope_theta,false);
@@ -1350,13 +1350,13 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             peer_->send(std::as_bytes(std::span(&command,1)));
         }
         const unsigned qw = peer_ ? 2048 : 4096, kw = peer_ ? 128 : 256;
-        Vec x(rows*hidden);
+        Vec x(std::size_t{rows}*hidden);
         for (unsigned r=0; r<rows; ++r) {
-            auto row=std::span<float>(x).subspan(r*hidden,hidden);
+            auto row=std::span<float>(x).subspan(std::size_t{r}*hidden,hidden);
             embed(ids[r],row);
             rms(row,1e-5F);
         }
-        if (draft_) taps_.resize(rows*5*hidden);
+        if (draft_) taps_.resize(std::size_t{rows}*5*hidden);
         for (unsigned l=0; l<52; ++l) {
             const auto& layer = plan_.layers[l];
             auto& cache = cache_[l];
@@ -1385,10 +1385,10 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             }
             Vec out(q.size());
             for (unsigned r=0; r<rows; ++r)
-                layer.reference_row(start+r,std::span<float>(q).subspan(r*qw,qw),
-                    std::span<float>(k).subspan(r*kw,kw),std::span<float>(v).subspan(r*kw,kw),
-                    std::span<const float>(gate).subspan(r*qw,qw),cache.keys,cache.values,
-                    std::span<float>(out).subspan(r*qw,qw));
+                layer.reference_row(start+r,std::span<float>(q).subspan(std::size_t{r}*qw,qw),
+                    std::span<float>(k).subspan(std::size_t{r}*kw,kw),std::span<float>(v).subspan(std::size_t{r}*kw,kw),
+                    std::span<const float>(gate).subspan(std::size_t{r}*qw,qw),cache.keys,cache.values,
+                    std::span<float>(out).subspan(std::size_t{r}*qw,qw));
             for (auto& f : out) f = fp::bf16_round(f);
             y = project(att+"o_proj",std::move(out),rows);
             normalize(y,prefix+"post_attention_layernorm",true);
@@ -1404,16 +1404,16 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             for (std::size_t i=0; i<x.size(); ++i) x[i] = fp::bf16_round(x[i]+y[i]);
             if (draft_ && l%12==1)
                 for (unsigned r=0; r<rows; ++r)
-                    std::copy_n(x.data()+r*hidden,hidden,taps_.data()+(5*r+l/12)*hidden);
+                    std::copy_n(x.data()+std::size_t{r}*hidden,hidden,taps_.data()+(std::size_t{5}*r+l/12)*hidden);
         }
         if (rank_) return {};
         normalize(x,std::string(root)+"norm",false,false);
-        Vec logits(rows*vocab);
+        Vec logits(std::size_t{rows}*vocab);
         head(x,rows,logits);
         for (auto& value : logits) value=plan_.logit(value);
         Tokens selected;
         for (unsigned r=0; r<rows; ++r) {
-            auto begin = logits.begin()+r*vocab;
+            auto begin = logits.begin()+static_cast<std::ptrdiff_t>(std::size_t{r}*vocab);
             selected.push_back(static_cast<unsigned>(std::max_element(begin,begin+vocab)-begin));
         }
         return selected;
@@ -1704,7 +1704,7 @@ public:
         const auto& prices=prices_;
         auto target_law=[&](unsigned row) {
             Vec raw(vocab);
-            transfer(raw.data(),output_.data()+row*vocab,vocab*sizeof(float),gpu::device_to_host);
+            transfer(raw.data(),output_.data()+std::size_t{row}*vocab,std::size_t{vocab}*sizeof(float),gpu::device_to_host);
             for (float& x:raw) x=plan_.logit(x);
             return head_law(raw,{},policy);
         };

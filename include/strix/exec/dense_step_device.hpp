@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/weight/formats/packed_four_tile.hpp"
+#include <cstddef>
 
 namespace strix::exec::dense_step {
 namespace fp = weight::scalar_float;
@@ -9,9 +10,9 @@ __global__ void embedding(const unsigned* ids, const unsigned char* codes,
                           const void* scales, const __half* offsets, float global,
                           float* out, unsigned width) {
     unsigned j = blockIdx.x*256+threadIdx.x;
-    unsigned i = ids[blockIdx.y]*width+j;
-    unsigned q = weight::nibble(codes[i/2],i);
-    out[blockIdx.y*width+j] = offsets ?
+    std::size_t i = std::size_t{ids[blockIdx.y]}*width+j;
+    unsigned q = weight::nibble(codes[i/2], static_cast<unsigned>(i & 1U));
+    out[std::size_t{blockIdx.y}*width+j] = offsets ?
         weight::fractional_q4(q,__half2float(offsets[i/256]),
             __half2float(static_cast<const __half*>(scales)[i/256])) :
         bf16_round(weight::nvfp4_weight(q,static_cast<const unsigned char*>(scales)[i/16],global));

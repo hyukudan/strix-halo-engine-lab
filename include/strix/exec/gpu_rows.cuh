@@ -225,9 +225,10 @@ inline void append(Byte *dst, float *scales, Row x) {
     check(STRIX_ROWS_API(Memcpy)(scales, factors.data(), factors.size() * sizeof(float),
                                  STRIX_ROWS_API(MemcpyHostToDevice)));
 }
-static __device__ float cached(const Byte *data, const float *scales, unsigned row, unsigned width,
+static __device__ float cached(const Byte *data, const float *scales, size_t row, unsigned width,
                                unsigned col) {
-    return sf::e4m3(data[row * width + col]) * scales[row * ((width + 127) / 128) + col / 128];
+    return sf::e4m3(data[row * size_t(width) + col]) *
+           scales[row * size_t((width + 127) / 128) + col / 128];
 }
 static __global__ void index_scores(const Byte *keys, const float *scales, const float *q, const float *w,
                                     float *scores, unsigned n, unsigned m, unsigned heads) {
@@ -238,7 +239,7 @@ static __global__ void index_scores(const Byte *keys, const float *scales, const
     for (unsigned h = 0; h < heads; h++) {
         float a = 0;
         for (unsigned j = 0; j < m; j++)
-            a += q[h * m + j] * cached(keys, scales, i, m, j);
+            a += q[size_t(h) * m + j] * cached(keys, scales, i, m, j);
         sum += w[h] * fmaxf(a, 0.f);
     }
     scores[i] = sum / sqrtf(float(m * heads));
@@ -250,7 +251,8 @@ static __global__ void selected(const Byte *cache, const float *scales, const fl
     for (unsigned t = j; t < n; t += blockDim.x) {
         float a = 0;
         for (unsigned i = 0; i < d; i++)
-            a += q[h * d + i] * (plain ? plain[ids[t] * 2 * d + i] : cached(cache, scales, ids[t] * 2, d, i));
+            a += q[size_t(h) * d + i] *
+                 (plain ? plain[size_t(ids[t]) * 2 * d + i] : cached(cache, scales, size_t(ids[t]) * 2, d, i));
         scores[t] = a / sqrtf(float(d));
     }
     __syncthreads();
@@ -261,10 +263,10 @@ static __global__ void selected(const Byte *cache, const float *scales, const fl
         for (unsigned i = 0; i < n; i++) {
             float a = expf(scores[i] - peak);
             total += a;
-            sum +=
-                a * (plain ? plain[(ids[i] * 2 + 1) * d + j] : cached(cache, scales, ids[i] * 2 + 1, d, j));
+            sum += a * (plain ? plain[(size_t(ids[i]) * 2 + 1) * d + j]
+                              : cached(cache, scales, size_t(ids[i]) * 2 + 1, d, j));
         }
-        out[h * d + j] = sum / total;
+        out[size_t(h) * d + j] = sum / total;
     }
 }
 using Ids = std::vector<unsigned>;
@@ -291,15 +293,15 @@ struct Cache {
         if (plain.n > 1) {
             Vec pair(k.begin(), k.end());
             pair.insert(pair.end(), v.begin(), v.end());
-            check(STRIX_ROWS_API(Memcpy)(plain.p + used * 2 * d, pair.data(), pair.size() * sizeof(float),
+            check(STRIX_ROWS_API(Memcpy)(plain.p + size_t(used) * 2 * d, pair.data(), pair.size() * sizeof(float),
                                          STRIX_ROWS_API(MemcpyHostToDevice)));
         } else {
             auto groups = (d + 127) / 128;
-            append(kv.p + used * 2 * d, kv_scales.p + used * 2 * groups, k);
-            append(kv.p + (used * 2 + 1) * d, kv_scales.p + (used * 2 + 1) * groups, v);
+            append(kv.p + size_t(used) * 2 * d, kv_scales.p + size_t(used) * 2 * groups, k);
+            append(kv.p + (size_t(used) * 2 + 1) * d, kv_scales.p + (size_t(used) * 2 + 1) * groups, v);
         }
         if (m) {
-            append(index.p + used * m, index_scales.p + used * ((m + 127) / 128), key);
+            append(index.p + size_t(used) * m, index_scales.p + size_t(used) * ((m + 127) / 128), key);
             ids.resize(n);
             for (unsigned i = 0; i < n; i++)
                 ids[i] = i;
