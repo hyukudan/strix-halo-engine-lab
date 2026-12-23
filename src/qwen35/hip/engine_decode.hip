@@ -23,6 +23,26 @@
 
 namespace strix::qwen35 {
 
+namespace hip_engine_detail {
+
+// Unpacks ResidentScreen replies into contiguous token ids and propagates any non-finite status
+// using the exact argmax::pick_store rule (status == 0 leaves *status untouched; nonzero writes id 0).
+struct UnpackScreenReply {
+    const HipGreedyRowsReply* replies;
+    int* out;
+    unsigned* status;
+    __device__ void operator()(unsigned i) const {
+        const auto r = replies[i];
+        out[i] = r.status ? 0 : static_cast<int>(r.token);
+        if (r.status) {
+            *status = r.status;
+            __threadfence_system();
+        }
+    }
+};
+
+}  // namespace hip_engine_detail
+
 // Exact TP joins / split argmax: shared HIP core (src/core/tp_join.hpp).
 using core::tp_join::tp_join_kernel;
 using core::tp_join::tp_join16_kernel;
@@ -115,6 +135,8 @@ void HipEngine::Impl::tp_gate_up(const Tensor& g, const Tensor& u, const float* 
 }
 
 void HipEngine::Impl::reset_state(LoopData& data) {
+    deferred_trunk_head = {};
+    deferred_mtp_head = {};
     HK(hipMemsetAsync(gdn_buf.committed(), 0, sb * n_gdn, stream));
     HK(hipMemsetAsync(conv_all, 0, cb * n_gdn, stream));
     // Every pass uses the same committed frontier as the trunk. Resetting it
@@ -195,6 +217,7 @@ void HipEngine::Impl::commit_gdn_row_span(unsigned keep) {
 }
 
 HipRowsOut HipEngine::Impl::run_tp(const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer) {
+    deferred_trunk_head = {};
     if (n < 1U || n > kMaxRows) throw std::invalid_argument("tensor-parallel windows take 1..16 rows");
     if (pending) { commit_gdn_row_span(0U); pending = 0; }  // an uncommitted window is discarded
     core::require_capacity(committed, n, opt.max_positions);
@@ -292,15 +315,45 @@ const float* HipEngine::Impl::head_input(const HipRowsOut& out, unsigned first, 
     return xn;
 }
 
+bool HipEngine::Impl::try_screen_head(const float* normalized, unsigned rows, int* out, unsigned* status) const {
+    if (!screen || !screen->usable() || !screen_reply.dev || rows == 0U ||
+        rows > screen->max_lanes() || rows > screen_reply.capacity)
+        return false;
+    const hipError_t rc = rows == 1U
+        ? screen->enqueue(normalized, screen_reply.dev, stream)
+        : screen->enqueue_lanes(normalized, rows, H, screen_reply.dev, stream, true);
+    if (rc != hipSuccess) return false;
+    STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<1, 64, 0, stream>>>(
+        rows, UnpackScreenReply{screen_reply.dev, out, status}));
+    return true;
+}
+
+void HipEngine::Impl::materialize_head(DeferredHead& d) {
+    if (!d.rows) return;
+    for (unsigned r = 0; r < d.rows; r += kMaxRows)
+        linear(head, d.input + std::size_t(r) * H, d.output + std::size_t(r) * V, std::min(kMaxRows, d.rows - r), stream, wide, iu4);
+    d = {};
+}
+
+void HipEngine::Impl::materialize_logits(const float* ptr) {
+    if (deferred_trunk_head.contains(ptr, V)) materialize_head(deferred_trunk_head);
+    else if (deferred_mtp_head.contains(ptr, V)) materialize_head(deferred_mtp_head);
+}
+
 HipRowsOut HipEngine::Impl::tp_head(unsigned n, LogitRows want) {
+    deferred_trunk_head = {};
     float* slot = tp_slot();
     auto out = trunk_hidden(n);
     if (want != LogitRows::none) {
         const unsigned first = want == LogitRows::last ? n - 1U : 0U, m = want == LogitRows::last ? 1U : n;
         const auto* normalized = head_input(out, first, m);
         if (!tp.head_split) {
-            linear(head, normalized, logits, m, stream, wide, iu4);
-            STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(logits, V, d_arg, pick.dev));
+            if (!tp.full_logits && try_screen_head(normalized, m, d_arg, pick.dev)) {
+                deferred_trunk_head = {normalized, logits, m};
+            } else {
+                linear(head, normalized, logits, m, stream, wide, iu4);
+                STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(logits, V, d_arg, pick.dev));
+            }
             out.logits = logits;
         } else {
             tp_cols(head, normalized, tp.hd0, tp.hdn, slot, tp.hdn, m);
@@ -881,6 +934,7 @@ void HipEngine::Impl::loop_layer(core::LayerVisit visit, unsigned n, unsigned po
 // After the last pass the extrapolation from m of the previous pass (thinking rows), then the coda and the head.
 HipRowsOut HipEngine::Impl::run_looped(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
                       bool packed, bool last_kv_only) {
+    deferred_trunk_head = {};
     if (packed || first != 0U || last != cfg.layers)
         throw std::invalid_argument("looped depth: one lane over the whole model only");
     static_assert(kMaxRows <= core::ThinkingRows::mask_rows);
@@ -962,17 +1016,22 @@ HipRowsOut HipEngine::Impl::run_looped(unsigned first, unsigned last, const std:
     if (!tp.on && want != LogitRows::none) {  // the head of run_range (same final norm, 16-row slices, argmax of the last row)
         const unsigned f = want == LogitRows::last ? n - 1U : 0U, m = want == LogitRows::last ? 1U : n;
         float* lg = logits;
-        if (m > kMaxRows) {
+        const bool wide_diagnostic = m > kMaxRows;
+        if (wide_diagnostic) {
             if (!wide_logits) alloc0(&wide_logits, std::size_t(V) * std::max(kMaxRows, opt.prefill_rows) * 4U);
             lg = wide_logits;
         }
         const auto* normalized = head_input(out, f, m);
-        for (unsigned r = 0; r < m; r += kMaxRows)
-            linear(head, normalized + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
-        if (m > kMaxRows)
-            STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, d_arg, pick.dev));
-        else
-            STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(lg, V, d_arg, pick.dev));
+        if (!wide_diagnostic && try_screen_head(normalized, m, d_arg, pick.dev)) {
+            deferred_trunk_head = {normalized, lg, m};
+        } else {
+            for (unsigned r = 0; r < m; r += kMaxRows)
+                linear(head, normalized + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
+            if (wide_diagnostic)
+                STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, d_arg, pick.dev));
+            else
+                STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(lg, V, d_arg, pick.dev));
+        }
         out.logits = lg;
         out.top = reinterpret_cast<const std::uint32_t*>(d_arg);
     }
@@ -993,6 +1052,7 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
     if (decode_failed) throw std::logic_error("Qwen decode state requires reset");
     if (tp.on) throw std::logic_error("tensor-parallel windows run the whole model (forward_rows / forward_commit)");
     if (lp.on) return run_looped(first, last, tokens, n, want, defer, !packed.empty(), last_kv_only);
+    deferred_trunk_head = {};
     if (first >= last || first < own_begin || last > own_end)
         throw std::invalid_argument("layer range must be non-empty and inside the owned range");
     if (defer && (own_begin != 0U || own_end != cfg.layers || first != 0U || last != cfg.layers))
@@ -1172,12 +1232,16 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
         } else {
             rmsnorm(x + std::size_t(score_start) * H, onorm, H, cfg.rms_eps, xn, m, stream);
         }
-        for (unsigned r = 0; r < m; r += kMaxRows)
-            linear(head, xn + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
         auto* output = resident ? reinterpret_cast<int*>(resident->output) : d_arg;
         auto* status = resident ? resident->status : pick.dev;
-        if (wide_diagnostic) STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, output, status));
-        else STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(lg, V, output, status));
+        if (!wide_diagnostic && try_screen_head(xn, m, output, status)) {
+            if (!resident) deferred_trunk_head = {xn, lg, m};
+        } else {
+            for (unsigned r = 0; r < m; r += kMaxRows)
+                linear(head, xn + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
+            if (wide_diagnostic) STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, output, status));
+            else STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(lg, V, output, status));
+        }
         out.logits = lg;
         out.top = reinterpret_cast<const std::uint32_t*>(output);
     }
@@ -1197,6 +1261,7 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
 // read F32 rows). Every column / head / candidate is computed by one rank with the one-rank kernel; norms, adds,
 // embedding and concat are replicated: the drafts are the one-rank drafts.
 HipMtpOut HipEngine::Impl::mtp_run_tp(const int* ids, const float* hidden_dev, unsigned n, unsigned pos0, bool want_top, int* top) {
+    deferred_mtp_head = {};
     auto& y = mtp.blk;
     float* slot = tp_slot();
     const unsigned nb = (n * H + 255U) / 256U;
@@ -1244,8 +1309,10 @@ HipMtpOut HipEngine::Impl::mtp_run_tp(const int* ids, const float* hidden_dev, u
             STRIX_HIP_LAUNCH(Rdna3Layout, tp_draft_map_kernel<<<1, 32, 0, stream>>>(tp.didx, live, d_dmap, kIu4DraftGroup, n, top));
         } else if (!tp.head_split) {  // full head not splittable (non-IU4 or V % 64 != 0): the one-rank head on every
             // rank, as the target does (a split share would cover one 64-column unit only)
-            linear(head, mtp.mxn, mtp.mlogits, n, stream, wide, iu4);
-            STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<n, 1024, 0, stream>>>(mtp.mlogits, V, top, pick.dev));
+            if (!try_screen_head(mtp.mxn, n, top, pick.dev)) {
+                linear(head, mtp.mxn, mtp.mlogits, n, stream, wide, iu4);
+                STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<n, 1024, 0, stream>>>(mtp.mlogits, V, top, pick.dev));
+            }
         } else {  // full head: the trunk head's vocab shares
             tp_part(head, mtp.mxn, tp.hd0, tp.hdn, slot, n);
             STRIX_HIP_LAUNCH(Rdna3Layout, tp_pick_kernel<<<n, 1024, 0, stream>>>(slot, tp.hdn, tp.hdn, int(tp.hd0), mine));

@@ -335,6 +335,7 @@ HipMtpOut HipEngine::Impl::mtp_run(const std::uint32_t* next_tokens, const float
 // blocks only (attn_core::dense_decode::launch_kv). Same projection calls on the same operands as mtp_layer, so the cache
 // bytes are the full step's. Nothing is read back and no output is produced.
 void HipEngine::Impl::mtp_kv(const std::uint32_t* next_tokens, const float* hidden_dev, unsigned n, unsigned pos0) {
+    deferred_mtp_head = {};
     if (!mtp.ok) throw std::runtime_error("mtp_kv: no MTP tensors loaded");
     if (n < 1U || n > kMaxRows) throw std::invalid_argument("mtp_kv: rows must be 1..16");
     core::require_capacity(pos0, n, opt.max_positions);
@@ -395,6 +396,7 @@ void HipEngine::Impl::mtp_feed_read(unsigned n, std::uint32_t* host) {
 // empty = one run of all n rows at pos0 on the selected cache.
 HipMtpOut HipEngine::Impl::mtp_layer(const int* ids, const float* hidden_dev, unsigned n, unsigned pos0, bool want_top, int* top,
                     std::span<const AttnRun> runs, const MtpOneLaunch* one) {
+    deferred_mtp_head = {};
     if (tp.on && tp.split_draft) return mtp_run_tp(ids, hidden_dev, n, pos0, want_top, top);
     auto& y = mtp.blk;
     STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, ids, mtp.tA));
@@ -439,8 +441,12 @@ HipMtpOut HipEngine::Impl::mtp_layer(const int* ids, const float* hidden_dev, un
         o.logits = mtp.mlogits;
         o.top = reinterpret_cast<const std::uint32_t*>(top);
     } else if (want_top) {
-        linear(head, mtp.mxn, mtp.mlogits, n, stream, wide, iu4);
-        STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<n, 1024, 0, stream>>>(mtp.mlogits, V, top, pick.dev));
+        if (try_screen_head(mtp.mxn, n, top, pick.dev)) {
+            deferred_mtp_head = {mtp.mxn, mtp.mlogits, n};
+        } else {
+            linear(head, mtp.mxn, mtp.mlogits, n, stream, wide, iu4);
+            STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<n, 1024, 0, stream>>>(mtp.mlogits, V, top, pick.dev));
+        }
         o.logits = mtp.mlogits;
         o.top = reinterpret_cast<const std::uint32_t*>(top);
     }
