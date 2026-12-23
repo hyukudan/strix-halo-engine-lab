@@ -384,34 +384,236 @@ __device__ __forceinline__ float mxfp4_soa_dot32_hip(const uint4 *__restrict__ c
 
 // On-device deduplication of active experts for C5..C8 (T <= 8, total_slots <= 128).
 // Uses two uint64_t mask words per unique expert (d_uniq_mask[u * 2 + 0..1], 256 words max).
-// Static launch grid + early exit when u >= *d_uniq_count => 100% HIP Graph capturable!
+// Launch: <<<1, 128, 0, stream>>>. Wave32 ballot prefix-sum assigns unique indices in exact
+// first-seen slot order; mask words are built without atomics for bit-identical parity.
+// Static launch grid + grid-stride loop over u < *d_uniq_count => 100% HIP Graph capturable!
 template <int = 0>
 __global__ void moe_dedup_slots128_kernel(const unsigned *__restrict__ d_ids, unsigned total_slots,
                                           unsigned *__restrict__ d_uniq_eid,
                                           std::uint64_t *__restrict__ d_uniq_mask,
                                           unsigned *__restrict__ d_uniq_count) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    unsigned ucount = 0;
-    for (unsigned s = 0; s < total_slots && s < 128U; ++s) {
-        const unsigned e = d_ids[s];
-        const unsigned word = s >> 6U;
-        const std::uint64_t bit = std::uint64_t(1) << (s & 63U);
-        bool found = false;
-        for (unsigned u = 0; u < ucount; ++u) {
-            if (d_uniq_eid[u] == e) {
-                d_uniq_mask[u * 2U + word] |= bit;
-                found = true;
+    const unsigned n = (total_slots < 128U) ? total_slots : 128U;
+    const unsigned s = threadIdx.x;
+    if (blockIdx.x != 0 || s >= 128U) return;
+
+    __shared__ unsigned s_ids[128];
+    __shared__ unsigned s_uniq_eid[128];
+    __shared__ unsigned s_leader_slot[128];
+    __shared__ unsigned s_wave_cnt[4];
+
+    if (s < n) s_ids[s] = d_ids[s];
+    __syncthreads();
+
+    unsigned active_leader = 0U;
+    unsigned e_self = 0U;
+    if (s < n) {
+        e_self = s_ids[s];
+        active_leader = 1U;
+        for (unsigned j = 0; j < s; ++j) {
+            if (s_ids[j] == e_self) {
+                active_leader = 0U;
                 break;
             }
         }
-        if (!found) {
-            d_uniq_eid[ucount] = e;
-            d_uniq_mask[ucount * 2U + 0U] = (word == 0U) ? bit : 0ULL;
-            d_uniq_mask[ucount * 2U + 1U] = (word == 1U) ? bit : 0ULL;
-            ++ucount;
+    }
+
+    // All 32 lanes of each wave participate in __ballot (outside divergent s < n).
+    const unsigned wid = s >> 5U;
+    const unsigned lane = s & 31U;
+    const std::uint64_t wmask = static_cast<std::uint64_t>(__ballot(active_leader != 0U));
+    const unsigned before_in_wave = static_cast<unsigned>(__popcll(wmask & ((1ULL << lane) - 1ULL)));
+    if (lane == 0U) {
+        s_wave_cnt[wid] = static_cast<unsigned>(__popcll(wmask));
+    }
+    __syncthreads();
+
+    unsigned wave_off = 0U;
+    for (unsigned w = 0; w < wid; ++w) wave_off += s_wave_cnt[w];
+    const unsigned u_leader = wave_off + before_in_wave;
+    if (active_leader != 0U) {
+        d_uniq_eid[u_leader] = e_self;
+        s_uniq_eid[u_leader] = e_self;
+        s_leader_slot[u_leader] = s;
+    }
+    const unsigned ucount = s_wave_cnt[0] + s_wave_cnt[1] + s_wave_cnt[2] + s_wave_cnt[3];
+    if (s == 0U) *d_uniq_count = ucount;
+    __syncthreads();
+
+    if (s < ucount) {
+        const unsigned e = s_uniq_eid[s];
+        const unsigned first_s = s_leader_slot[s];
+        std::uint64_t m0 = 0ULL;
+        std::uint64_t m1 = 0ULL;
+        for (unsigned j = first_s; j < n; ++j) {
+            if (s_ids[j] == e) {
+                if (j < 64U)
+                    m0 |= (1ULL << j);
+                else
+                    m1 |= (1ULL << (j - 64U));
+            }
+        }
+        d_uniq_mask[s * 2U + 0U] = m0;
+        d_uniq_mask[s * 2U + 1U] = m1;
+    }
+}
+
+template <int NS, int MAX_T>
+__device__ __forceinline__ void mxfp4_soa_compact_dedup_accum(
+    const uint4 *__restrict__ codes, const std::uint8_t *__restrict__ scales,
+    const float *__restrict__ x_base, const unsigned *__restrict__ row_idx,
+    unsigned row_stride, unsigned nblocks, unsigned lane, int ns_runtime,
+    float (&sums)[MAX_T]) {
+    namespace sf = ::strix::weight::scalar_float;
+    const float4 *x4_ptrs[MAX_T];
+#pragma unroll
+    for (int t = 0; t < ((NS > 0) ? NS : MAX_T); ++t) {
+        if constexpr (NS == 0) {
+            if (t >= ns_runtime) break;
+        }
+        x4_ptrs[t] = reinterpret_cast<const float4 *>(x_base + size_t(row_idx[t]) * row_stride);
+    }
+    for (unsigned b = lane; b < nblocks; b += 32U) {
+        const float scale = sf::e8m0(scales[b]);
+        const uint4 q4 = codes[b];
+        const std::uint32_t words[4] = {q4.x, q4.y, q4.z, q4.w};
+        const unsigned blk_f4 = b * 8U;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const std::uint32_t w = words[g];
+            const std::uint8_t b0 = std::uint8_t(w), b1 = std::uint8_t(w >> 8U),
+                               b2 = std::uint8_t(w >> 16U), b3 = std::uint8_t(w >> 24U);
+            const float wl0 = e2m1_lut(b0 & 15U), wl1 = e2m1_lut(b1 & 15U),
+                        wl2 = e2m1_lut(b2 & 15U), wl3 = e2m1_lut(b3 & 15U);
+            const float wh0 = e2m1_lut(b0 >> 4U), wh1 = e2m1_lut(b1 >> 4U),
+                        wh2 = e2m1_lut(b2 >> 4U), wh3 = e2m1_lut(b3 >> 4U);
+            if constexpr (NS > 0) {
+#pragma unroll
+                for (int t = 0; t < NS; ++t) {
+                    const float4 *x4 = x4_ptrs[t] + blk_f4;
+                    const float4 xl = __ldg(x4 + g), xh = __ldg(x4 + g + 4);
+                    float acc = fmaf(wl0, xl.x, fmaf(wl1, xl.y, fmaf(wl2, xl.z, wl3 * xl.w)));
+                    acc = fmaf(wh0, xh.x, fmaf(wh1, xh.y, fmaf(wh2, xh.z, fmaf(wh3, xh.w, acc))));
+                    sums[t] = fmaf(acc, scale, sums[t]);
+                }
+            } else {
+                for (int t = 0; t < ns_runtime; ++t) {
+                    const float4 *x4 = x4_ptrs[t] + blk_f4;
+                    const float4 xl = __ldg(x4 + g), xh = __ldg(x4 + g + 4);
+                    float acc = fmaf(wl0, xl.x, fmaf(wl1, xl.y, fmaf(wl2, xl.z, wl3 * xl.w)));
+                    acc = fmaf(wh0, xh.x, fmaf(wh1, xh.y, fmaf(wh2, xh.z, fmaf(wh3, xh.w, acc))));
+                    sums[t] = fmaf(acc, scale, sums[t]);
+                }
+            }
         }
     }
-    *d_uniq_count = ucount;
+}
+
+template <int MAX_T>
+__device__ __forceinline__ void mxfp4_soa_compact_dedup_dispatch(
+    const uint4 *__restrict__ codes, const std::uint8_t *__restrict__ scales,
+    const float *__restrict__ x_base, const unsigned *__restrict__ row_idx,
+    unsigned row_stride, unsigned nblocks, unsigned lane, int ns,
+    float (&sums)[MAX_T]) {
+    switch (ns) {
+    case 2:
+        mxfp4_soa_compact_dedup_accum<2, MAX_T>(codes, scales, x_base, row_idx, row_stride, nblocks, lane, ns, sums);
+        break;
+    case 3:
+        mxfp4_soa_compact_dedup_accum<3, MAX_T>(codes, scales, x_base, row_idx, row_stride, nblocks, lane, ns, sums);
+        break;
+    case 4:
+        mxfp4_soa_compact_dedup_accum<4, MAX_T>(codes, scales, x_base, row_idx, row_stride, nblocks, lane, ns, sums);
+        break;
+    case 8:
+        if constexpr (MAX_T >= 8) {
+            mxfp4_soa_compact_dedup_accum<8, MAX_T>(codes, scales, x_base, row_idx, row_stride, nblocks, lane, ns, sums);
+            break;
+        }
+        [[fallthrough]];
+    default:
+        mxfp4_soa_compact_dedup_accum<0, MAX_T>(codes, scales, x_base, row_idx, row_stride, nblocks, lane, ns, sums);
+        break;
+    }
+}
+
+template <int NS, int MAX_T>
+__device__ __forceinline__ void b17_compact_dedup_accum(
+    const std::uint8_t *__restrict__ wrow,
+    const float *__restrict__ x_base, const unsigned *__restrict__ row_idx,
+    unsigned row_stride, unsigned nblocks, unsigned lane, int ns_runtime,
+    float (&sums)[MAX_T]) {
+    namespace sf = ::strix::weight::scalar_float;
+    const float4 *x4_ptrs[MAX_T];
+#pragma unroll
+    for (int t = 0; t < ((NS > 0) ? NS : MAX_T); ++t) {
+        if constexpr (NS == 0) {
+            if (t >= ns_runtime) break;
+        }
+        x4_ptrs[t] = reinterpret_cast<const float4 *>(x_base + size_t(row_idx[t]) * row_stride);
+    }
+    for (unsigned b = lane; b < nblocks; b += 32U) {
+        const std::uint8_t *blk = wrow + b * 17U;
+        const float scale = sf::e8m0(blk[0]);
+        const std::uint8_t *q = blk + 1;
+        const unsigned blk_f4 = b * 8U;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            std::uint32_t w;
+            __builtin_memcpy(&w, q + g * 4, 4);
+            const std::uint8_t b0 = std::uint8_t(w), b1 = std::uint8_t(w >> 8U),
+                               b2 = std::uint8_t(w >> 16U), b3 = std::uint8_t(w >> 24U);
+            const float wl0 = e2m1_lut(b0 & 15U), wl1 = e2m1_lut(b1 & 15U),
+                        wl2 = e2m1_lut(b2 & 15U), wl3 = e2m1_lut(b3 & 15U);
+            const float wh0 = e2m1_lut(b0 >> 4U), wh1 = e2m1_lut(b1 >> 4U),
+                        wh2 = e2m1_lut(b2 >> 4U), wh3 = e2m1_lut(b3 >> 4U);
+            if constexpr (NS > 0) {
+#pragma unroll
+                for (int t = 0; t < NS; ++t) {
+                    const float4 *x4 = x4_ptrs[t] + blk_f4;
+                    const float4 xl = __ldg(x4 + g), xh = __ldg(x4 + g + 4);
+                    float acc = fmaf(wl0, xl.x, fmaf(wl1, xl.y, fmaf(wl2, xl.z, wl3 * xl.w)));
+                    acc = fmaf(wh0, xh.x, fmaf(wh1, xh.y, fmaf(wh2, xh.z, fmaf(wh3, xh.w, acc))));
+                    sums[t] = fmaf(acc, scale, sums[t]);
+                }
+            } else {
+                for (int t = 0; t < ns_runtime; ++t) {
+                    const float4 *x4 = x4_ptrs[t] + blk_f4;
+                    const float4 xl = __ldg(x4 + g), xh = __ldg(x4 + g + 4);
+                    float acc = fmaf(wl0, xl.x, fmaf(wl1, xl.y, fmaf(wl2, xl.z, wl3 * xl.w)));
+                    acc = fmaf(wh0, xh.x, fmaf(wh1, xh.y, fmaf(wh2, xh.z, fmaf(wh3, xh.w, acc))));
+                    sums[t] = fmaf(acc, scale, sums[t]);
+                }
+            }
+        }
+    }
+}
+
+template <int MAX_T>
+__device__ __forceinline__ void b17_compact_dedup_dispatch(
+    const std::uint8_t *__restrict__ wrow,
+    const float *__restrict__ x_base, const unsigned *__restrict__ row_idx,
+    unsigned row_stride, unsigned nblocks, unsigned lane, int ns,
+    float (&sums)[MAX_T]) {
+    switch (ns) {
+    case 2:
+        b17_compact_dedup_accum<2, MAX_T>(wrow, x_base, row_idx, row_stride, nblocks, lane, ns, sums);
+        break;
+    case 3:
+        b17_compact_dedup_accum<3, MAX_T>(wrow, x_base, row_idx, row_stride, nblocks, lane, ns, sums);
+        break;
+    case 4:
+        b17_compact_dedup_accum<4, MAX_T>(wrow, x_base, row_idx, row_stride, nblocks, lane, ns, sums);
+        break;
+    case 8:
+        if constexpr (MAX_T >= 8) {
+            b17_compact_dedup_accum<8, MAX_T>(wrow, x_base, row_idx, row_stride, nblocks, lane, ns, sums);
+            break;
+        }
+        [[fallthrough]];
+    default:
+        b17_compact_dedup_accum<0, MAX_T>(wrow, x_base, row_idx, row_stride, nblocks, lane, ns, sums);
+        break;
+    }
 }
 
 template <int RPB = 4, int MAX_T = 8>
@@ -423,68 +625,49 @@ __global__ void moe_mxfp4_soa_up_compact_dedup128_kernel(const std::uint8_t *__r
                                                          float *__restrict__ d_act_orig,
                                                          unsigned experts, unsigned latent, unsigned inter,
                                                          unsigned top_k, float clamp) {
-    namespace sf = ::strix::weight::scalar_float;
-
-    const unsigned u = blockIdx.y;
-    if (u >= *d_uniq_count) return;
+    const unsigned uniq_count = *d_uniq_count;
+    if (blockIdx.y >= uniq_count) return;
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
     if (r >= inter) return;
-    const unsigned eid = d_uniq_eid[u];
-    unsigned slots[MAX_T];
-    unsigned toks[MAX_T];
-    float sums[MAX_T]{};
-    int ns = 0;
-#pragma unroll
-    for (int word = 0; word < 2; ++word) {
-        std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
-        while (mask && ns < MAX_T) {
-            const int s = (word << 6) + (__ffsll(static_cast<long long>(mask)) - 1);
-            slots[ns] = unsigned(s);
-            toks[ns] = unsigned(s) / top_k;
-            ++ns;
-            mask &= (mask - 1ULL);
-        }
-    }
-    if (ns == 0) return;
     const unsigned nblocks = latent >> 5;
     const size_t exp_blocks = size_t(inter) * nblocks;
-    const size_t row_blk = size_t(eid) * exp_blocks + size_t(r) * nblocks;
-    const uint4 *codes = reinterpret_cast<const uint4 *>(up_exps) + row_blk;
-    const std::uint8_t *scales = up_exps + size_t(experts) * exp_blocks * 16U + row_blk;
-    if (ns == 1) {
-        const float *z = z_b + size_t(toks[0]) * latent;
-        float sum = 0.f;
-        for (unsigned b = lane; b < nblocks; b += 32U)
-            sum += mxfp4_soa_dot32_hip(codes + b, scales[b], z + b * 32U);
-        sum = warp_sum32(sum);
-        if (lane == 0) d_act_orig[size_t(slots[0]) * inter + r] = apply_sq_clamp(sum, clamp);
-        return;
-    }
-    for (unsigned b = lane; b < nblocks; b += 32U) {
-        const float scale = sf::e8m0(scales[b]);
-        const uint4 q4 = codes[b];
-        const std::uint32_t words[4] = {q4.x, q4.y, q4.z, q4.w};
+    const std::uint8_t *scales_base = up_exps + size_t(experts) * exp_blocks * 16U;
+
+    for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
+        const unsigned eid = d_uniq_eid[u];
+        unsigned slots[MAX_T];
+        unsigned toks[MAX_T];
+        float sums[MAX_T]{};
+        int ns = 0;
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const std::uint32_t w = words[g];
-            const std::uint8_t b0 = std::uint8_t(w), b1 = std::uint8_t(w >> 8U),
-                               b2 = std::uint8_t(w >> 16U), b3 = std::uint8_t(w >> 24U);
-            const float wl0 = e2m1_lut(b0 & 15U), wl1 = e2m1_lut(b1 & 15U),
-                        wl2 = e2m1_lut(b2 & 15U), wl3 = e2m1_lut(b3 & 15U);
-            const float wh0 = e2m1_lut(b0 >> 4U), wh1 = e2m1_lut(b1 >> 4U),
-                        wh2 = e2m1_lut(b2 >> 4U), wh3 = e2m1_lut(b3 >> 4U);
-            for (int t = 0; t < ns; ++t) {
-                const float4 *x4 = reinterpret_cast<const float4 *>(z_b + size_t(toks[t]) * latent + b * 32U);
-                const float4 xl = __ldg(x4 + g), xh = __ldg(x4 + g + 4);
-                float acc = fmaf(wl0, xl.x, fmaf(wl1, xl.y, fmaf(wl2, xl.z, wl3 * xl.w)));
-                acc = fmaf(wh0, xh.x, fmaf(wh1, xh.y, fmaf(wh2, xh.z, fmaf(wh3, xh.w, acc))));
-                sums[t] = fmaf(acc, scale, sums[t]);
+        for (int word = 0; word < 2; ++word) {
+            std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
+            while (mask && ns < MAX_T) {
+                const int s = (word << 6) + (__ffsll(static_cast<long long>(mask)) - 1);
+                slots[ns] = unsigned(s);
+                toks[ns] = unsigned(s) / top_k;
+                ++ns;
+                mask &= (mask - 1ULL);
             }
         }
-    }
-    for (int t = 0; t < ns; ++t) {
-        const float v = warp_sum32(sums[t]);
-        if (lane == 0) d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp(v, clamp);
+        if (ns == 0) continue;
+        const size_t row_blk = size_t(eid) * exp_blocks + size_t(r) * nblocks;
+        const uint4 *codes = reinterpret_cast<const uint4 *>(up_exps) + row_blk;
+        const std::uint8_t *scales = scales_base + row_blk;
+        if (ns == 1) {
+            const float *z = z_b + size_t(toks[0]) * latent;
+            float sum = 0.f;
+            for (unsigned b = lane; b < nblocks; b += 32U)
+                sum += mxfp4_soa_dot32_hip(codes + b, scales[b], z + b * 32U);
+            sum = warp_sum32(sum);
+            if (lane == 0) d_act_orig[size_t(slots[0]) * inter + r] = apply_sq_clamp(sum, clamp);
+            continue;
+        }
+        mxfp4_soa_compact_dedup_dispatch<MAX_T>(codes, scales, z_b, toks, latent, nblocks, lane, ns, sums);
+        for (int t = 0; t < ns; ++t) {
+            const float v = warp_sum32(sums[t]);
+            if (lane == 0) d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp(v, clamp);
+        }
     }
 }
 
@@ -496,66 +679,47 @@ __global__ void moe_mxfp4_soa_down_compact_dedup128_kernel(const std::uint8_t *_
                                                            const float *__restrict__ d_act_orig,
                                                            float *__restrict__ d_slots_orig,
                                                            unsigned experts, unsigned inter, unsigned latent) {
-    namespace sf = ::strix::weight::scalar_float;
-
-    const unsigned u = blockIdx.y;
-    if (u >= *d_uniq_count) return;
+    const unsigned uniq_count = *d_uniq_count;
+    if (blockIdx.y >= uniq_count) return;
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
     if (r >= latent) return;
-    const unsigned eid = d_uniq_eid[u];
-    unsigned slots[MAX_T];
-    float sums[MAX_T]{};
-    int ns = 0;
-#pragma unroll
-    for (int word = 0; word < 2; ++word) {
-        std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
-        while (mask && ns < MAX_T) {
-            const int s = (word << 6) + (__ffsll(static_cast<long long>(mask)) - 1);
-            slots[ns] = unsigned(s);
-            ++ns;
-            mask &= (mask - 1ULL);
-        }
-    }
-    if (ns == 0) return;
     const unsigned nblocks = inter >> 5;
     const size_t exp_blocks = size_t(latent) * nblocks;
-    const size_t row_blk = size_t(eid) * exp_blocks + size_t(r) * nblocks;
-    const uint4 *codes = reinterpret_cast<const uint4 *>(dn_exps) + row_blk;
-    const std::uint8_t *scales = dn_exps + size_t(experts) * exp_blocks * 16U + row_blk;
-    if (ns == 1) {
-        const float *act_row = d_act_orig + size_t(slots[0]) * inter;
-        float sum = 0.f;
-        for (unsigned b = lane; b < nblocks; b += 32U)
-            sum += mxfp4_soa_dot32_hip(codes + b, scales[b], act_row + b * 32U);
-        sum = warp_sum32(sum);
-        if (lane == 0) d_slots_orig[size_t(slots[0]) * latent + r] = sum;
-        return;
-    }
-    for (unsigned b = lane; b < nblocks; b += 32U) {
-        const float scale = sf::e8m0(scales[b]);
-        const uint4 q4 = codes[b];
-        const std::uint32_t words[4] = {q4.x, q4.y, q4.z, q4.w};
+    const std::uint8_t *scales_base = dn_exps + size_t(experts) * exp_blocks * 16U;
+
+    for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
+        const unsigned eid = d_uniq_eid[u];
+        unsigned slots[MAX_T];
+        float sums[MAX_T]{};
+        int ns = 0;
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const std::uint32_t w = words[g];
-            const std::uint8_t b0 = std::uint8_t(w), b1 = std::uint8_t(w >> 8U),
-                               b2 = std::uint8_t(w >> 16U), b3 = std::uint8_t(w >> 24U);
-            const float wl0 = e2m1_lut(b0 & 15U), wl1 = e2m1_lut(b1 & 15U),
-                        wl2 = e2m1_lut(b2 & 15U), wl3 = e2m1_lut(b3 & 15U);
-            const float wh0 = e2m1_lut(b0 >> 4U), wh1 = e2m1_lut(b1 >> 4U),
-                        wh2 = e2m1_lut(b2 >> 4U), wh3 = e2m1_lut(b3 >> 4U);
-            for (int t = 0; t < ns; ++t) {
-                const float4 *x4 = reinterpret_cast<const float4 *>(d_act_orig + size_t(slots[t]) * inter + b * 32U);
-                const float4 xl = __ldg(x4 + g), xh = __ldg(x4 + g + 4);
-                float acc = fmaf(wl0, xl.x, fmaf(wl1, xl.y, fmaf(wl2, xl.z, wl3 * xl.w)));
-                acc = fmaf(wh0, xh.x, fmaf(wh1, xh.y, fmaf(wh2, xh.z, fmaf(wh3, xh.w, acc))));
-                sums[t] = fmaf(acc, scale, sums[t]);
+        for (int word = 0; word < 2; ++word) {
+            std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
+            while (mask && ns < MAX_T) {
+                const int s = (word << 6) + (__ffsll(static_cast<long long>(mask)) - 1);
+                slots[ns] = unsigned(s);
+                ++ns;
+                mask &= (mask - 1ULL);
             }
         }
-    }
-    for (int t = 0; t < ns; ++t) {
-        const float v = warp_sum32(sums[t]);
-        if (lane == 0) d_slots_orig[size_t(slots[t]) * latent + r] = v;
+        if (ns == 0) continue;
+        const size_t row_blk = size_t(eid) * exp_blocks + size_t(r) * nblocks;
+        const uint4 *codes = reinterpret_cast<const uint4 *>(dn_exps) + row_blk;
+        const std::uint8_t *scales = scales_base + row_blk;
+        if (ns == 1) {
+            const float *act_row = d_act_orig + size_t(slots[0]) * inter;
+            float sum = 0.f;
+            for (unsigned b = lane; b < nblocks; b += 32U)
+                sum += mxfp4_soa_dot32_hip(codes + b, scales[b], act_row + b * 32U);
+            sum = warp_sum32(sum);
+            if (lane == 0) d_slots_orig[size_t(slots[0]) * latent + r] = sum;
+            continue;
+        }
+        mxfp4_soa_compact_dedup_dispatch<MAX_T>(codes, scales, d_act_orig, slots, inter, nblocks, lane, ns, sums);
+        for (int t = 0; t < ns; ++t) {
+            const float v = warp_sum32(sums[t]);
+            if (lane == 0) d_slots_orig[size_t(slots[t]) * latent + r] = v;
+        }
     }
 }
 
@@ -568,63 +732,45 @@ __global__ void moe_b17_up_compact_dedup128_kernel(const std::uint8_t *__restric
                                                    float *__restrict__ d_act_orig,
                                                    unsigned latent, unsigned inter, unsigned top_k,
                                                    float clamp) {
-    namespace sf = ::strix::weight::scalar_float;
-
-    const unsigned u = blockIdx.y;
-    if (u >= *d_uniq_count) return;
+    const unsigned uniq_count = *d_uniq_count;
+    if (blockIdx.y >= uniq_count) return;
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
     if (r >= inter) return;
-    const unsigned eid = d_uniq_eid[u];
-    unsigned slots[MAX_T];
-    unsigned toks[MAX_T];
-    float sums[MAX_T]{};
-    int ns = 0;
-#pragma unroll
-    for (int word = 0; word < 2; ++word) {
-        std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
-        while (mask && ns < MAX_T) {
-            const int s = (word << 6) + (__ffsll(static_cast<long long>(mask)) - 1);
-            slots[ns] = unsigned(s);
-            toks[ns] = unsigned(s) / top_k;
-            ++ns;
-            mask &= (mask - 1ULL);
-        }
-    }
-    if (ns == 0) return;
     const unsigned nblocks = latent >> 5;
-    const std::uint8_t *wrow = up_exps + (size_t(eid) * inter + r) * nblocks * 17U;
-    if (ns == 1) {
-        const float *z = z_b + size_t(toks[0]) * latent;
-        float sum = 0.f;
-        for (unsigned b = lane; b < nblocks; b += 32U)
-            sum += b17_dot32(wrow + b * 17U, z + b * 32U);
-        sum = warp_sum32(sum);
-        if (lane == 0) d_act_orig[size_t(slots[0]) * inter + r] = apply_sq_clamp(sum, clamp);
-        return;
-    }
-    for (unsigned b = lane; b < nblocks; b += 32U) {
-        const std::uint8_t *blk = wrow + b * 17U;
-        const float scale = sf::e8m0(blk[0]);
-        const std::uint8_t *q = blk + 1;
+
+    for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
+        const unsigned eid = d_uniq_eid[u];
+        unsigned slots[MAX_T];
+        unsigned toks[MAX_T];
+        float sums[MAX_T]{};
+        int ns = 0;
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const std::uint8_t b0 = q[g * 4 + 0], b1 = q[g * 4 + 1], b2 = q[g * 4 + 2], b3 = q[g * 4 + 3];
-            const float wl0 = e2m1_lut(b0 & 15U), wl1 = e2m1_lut(b1 & 15U),
-                        wl2 = e2m1_lut(b2 & 15U), wl3 = e2m1_lut(b3 & 15U);
-            const float wh0 = e2m1_lut(b0 >> 4U), wh1 = e2m1_lut(b1 >> 4U),
-                        wh2 = e2m1_lut(b2 >> 4U), wh3 = e2m1_lut(b3 >> 4U);
-            for (int t = 0; t < ns; ++t) {
-                const float4 *x4 = reinterpret_cast<const float4 *>(z_b + size_t(toks[t]) * latent + b * 32U);
-                const float4 xl = __ldg(x4 + g), xh = __ldg(x4 + g + 4);
-                float acc = fmaf(wl0, xl.x, fmaf(wl1, xl.y, fmaf(wl2, xl.z, wl3 * xl.w)));
-                acc = fmaf(wh0, xh.x, fmaf(wh1, xh.y, fmaf(wh2, xh.z, fmaf(wh3, xh.w, acc))));
-                sums[t] = fmaf(acc, scale, sums[t]);
+        for (int word = 0; word < 2; ++word) {
+            std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
+            while (mask && ns < MAX_T) {
+                const int s = (word << 6) + (__ffsll(static_cast<long long>(mask)) - 1);
+                slots[ns] = unsigned(s);
+                toks[ns] = unsigned(s) / top_k;
+                ++ns;
+                mask &= (mask - 1ULL);
             }
         }
-    }
-    for (int t = 0; t < ns; ++t) {
-        const float v = warp_sum32(sums[t]);
-        if (lane == 0) d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp(v, clamp);
+        if (ns == 0) continue;
+        const std::uint8_t *wrow = up_exps + (size_t(eid) * inter + r) * nblocks * 17U;
+        if (ns == 1) {
+            const float *z = z_b + size_t(toks[0]) * latent;
+            float sum = 0.f;
+            for (unsigned b = lane; b < nblocks; b += 32U)
+                sum += b17_dot32(wrow + b * 17U, z + b * 32U);
+            sum = warp_sum32(sum);
+            if (lane == 0) d_act_orig[size_t(slots[0]) * inter + r] = apply_sq_clamp(sum, clamp);
+            continue;
+        }
+        b17_compact_dedup_dispatch<MAX_T>(wrow, z_b, toks, latent, nblocks, lane, ns, sums);
+        for (int t = 0; t < ns; ++t) {
+            const float v = warp_sum32(sums[t]);
+            if (lane == 0) d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp(v, clamp);
+        }
     }
 }
 
@@ -636,61 +782,43 @@ __global__ void moe_b17_down_compact_dedup128_kernel(const std::uint8_t *__restr
                                                      const float *__restrict__ d_act_orig,
                                                      float *__restrict__ d_slots_orig,
                                                      unsigned inter, unsigned latent) {
-    namespace sf = ::strix::weight::scalar_float;
-
-    const unsigned u = blockIdx.y;
-    if (u >= *d_uniq_count) return;
+    const unsigned uniq_count = *d_uniq_count;
+    if (blockIdx.y >= uniq_count) return;
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
     if (r >= latent) return;
-    const unsigned eid = d_uniq_eid[u];
-    unsigned slots[MAX_T];
-    float sums[MAX_T]{};
-    int ns = 0;
-#pragma unroll
-    for (int word = 0; word < 2; ++word) {
-        std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
-        while (mask && ns < MAX_T) {
-            const int s = (word << 6) + (__ffsll(static_cast<long long>(mask)) - 1);
-            slots[ns] = unsigned(s);
-            ++ns;
-            mask &= (mask - 1ULL);
-        }
-    }
-    if (ns == 0) return;
     const unsigned nblocks = inter >> 5;
-    const std::uint8_t *wrow = dn_exps + (size_t(eid) * latent + r) * nblocks * 17U;
-    if (ns == 1) {
-        const float *act_row = d_act_orig + size_t(slots[0]) * inter;
-        float sum = 0.f;
-        for (unsigned b = lane; b < nblocks; b += 32U)
-            sum += b17_dot32(wrow + b * 17U, act_row + b * 32U);
-        sum = warp_sum32(sum);
-        if (lane == 0) d_slots_orig[size_t(slots[0]) * latent + r] = sum;
-        return;
-    }
-    for (unsigned b = lane; b < nblocks; b += 32U) {
-        const std::uint8_t *blk = wrow + b * 17U;
-        const float scale = sf::e8m0(blk[0]);
-        const std::uint8_t *q = blk + 1;
+
+    for (unsigned u = blockIdx.y; u < uniq_count; u += gridDim.y) {
+        const unsigned eid = d_uniq_eid[u];
+        unsigned slots[MAX_T];
+        float sums[MAX_T]{};
+        int ns = 0;
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const std::uint8_t b0 = q[g * 4 + 0], b1 = q[g * 4 + 1], b2 = q[g * 4 + 2], b3 = q[g * 4 + 3];
-            const float wl0 = e2m1_lut(b0 & 15U), wl1 = e2m1_lut(b1 & 15U),
-                        wl2 = e2m1_lut(b2 & 15U), wl3 = e2m1_lut(b3 & 15U);
-            const float wh0 = e2m1_lut(b0 >> 4U), wh1 = e2m1_lut(b1 >> 4U),
-                        wh2 = e2m1_lut(b2 >> 4U), wh3 = e2m1_lut(b3 >> 4U);
-            for (int t = 0; t < ns; ++t) {
-                const float4 *x4 = reinterpret_cast<const float4 *>(d_act_orig + size_t(slots[t]) * inter + b * 32U);
-                const float4 xl = __ldg(x4 + g), xh = __ldg(x4 + g + 4);
-                float acc = fmaf(wl0, xl.x, fmaf(wl1, xl.y, fmaf(wl2, xl.z, wl3 * xl.w)));
-                acc = fmaf(wh0, xh.x, fmaf(wh1, xh.y, fmaf(wh2, xh.z, fmaf(wh3, xh.w, acc))));
-                sums[t] = fmaf(acc, scale, sums[t]);
+        for (int word = 0; word < 2; ++word) {
+            std::uint64_t mask = d_uniq_mask[u * 2U + unsigned(word)];
+            while (mask && ns < MAX_T) {
+                const int s = (word << 6) + (__ffsll(static_cast<long long>(mask)) - 1);
+                slots[ns] = unsigned(s);
+                ++ns;
+                mask &= (mask - 1ULL);
             }
         }
-    }
-    for (int t = 0; t < ns; ++t) {
-        const float v = warp_sum32(sums[t]);
-        if (lane == 0) d_slots_orig[size_t(slots[t]) * latent + r] = v;
+        if (ns == 0) continue;
+        const std::uint8_t *wrow = dn_exps + (size_t(eid) * latent + r) * nblocks * 17U;
+        if (ns == 1) {
+            const float *act_row = d_act_orig + size_t(slots[0]) * inter;
+            float sum = 0.f;
+            for (unsigned b = lane; b < nblocks; b += 32U)
+                sum += b17_dot32(wrow + b * 17U, act_row + b * 32U);
+            sum = warp_sum32(sum);
+            if (lane == 0) d_slots_orig[size_t(slots[0]) * latent + r] = sum;
+            continue;
+        }
+        b17_compact_dedup_dispatch<MAX_T>(wrow, d_act_orig, slots, inter, nblocks, lane, ns, sums);
+        for (int t = 0; t < ns; ++t) {
+            const float v = warp_sum32(sums[t]);
+            if (lane == 0) d_slots_orig[size_t(slots[t]) * latent + r] = v;
+        }
     }
 }
 
