@@ -186,6 +186,100 @@ void decisions() {
     require(mode() == Mode::lockstep_pair, "measured joint prefill");
     p.curve.lockstep_ms[0] = 10.1;
     require(mode() == Mode::local_single, "prefill qualified losing decode");
+    // Decoupled window_ring prefill + independent decode (opt-in).
+    {
+        // Default-off JSON omits allow_ring_prefill_dp_decode; legacy JSON without the key parses cleanly.
+        require(!cluster_policy_json(p).find("allow_ring_prefill_dp_decode"),
+                "default-off policy emitted allow_ring_prefill_dp_decode");
+        const auto legacy = parse_cluster_policy(parse_json_unique(cluster_policy_json(p).dump()));
+        require(!legacy.allow_ring_prefill_dp_decode, "legacy JSON enabled ring prefill");
+
+        const auto off = choose_cluster_mode(p, d);
+        require(off.mode == Mode::local_single && !off.prefill_ring, "incumbent refusal leaked");
+        ClusterCounters off_counters;
+        off_counters.record(off);
+        require(!off_counters.json().find("last")->find("prefill_ring"),
+                "counters emitted prefill_ring when false");
+
+        p.allow_ring_prefill_dp_decode = true;
+        const auto on_json = cluster_policy_json(p);
+        const auto* on_flag = on_json.find("allow_ring_prefill_dp_decode");
+        require(on_flag && on_flag->as_bool(), "enabled policy omitted allow_ring_prefill_dp_decode");
+        require(parse_cluster_policy(parse_json_unique(on_json.dump())).allow_ring_prefill_dp_decode,
+                "ring prefill policy round trip failed");
+
+        // (b) Opt-in on, idle peer, long prompt, winning ring prefill, losing lockstep decode.
+        const auto on = choose_cluster_mode(p, d);
+        require(on.mode == Mode::local_single && on.prefill_ring &&
+                on.reason == "ring_prefill_dp_decode", "decoupled ring prefill missed");
+        ClusterCounters on_counters;
+        on_counters.record(on);
+        const auto on_counters_json = on_counters.json();
+        const auto* emitted_ring = on_counters_json.find("last")->find("prefill_ring");
+        require(emitted_ring && emitted_ring->as_bool(), "counters omitted prefill_ring when true");
+
+        // Requires positive lockstep_ms[0].
+        const double saved_lockstep0 = p.curve.lockstep_ms[0];
+        p.curve.lockstep_ms[0] = 0;
+        require(!choose_cluster_mode(p, d).prefill_ring, "unqualified lockstep_ms[0] chose ring prefill");
+        p.curve.lockstep_ms[0] = saved_lockstep0;
+
+        // Short prompt does not trigger decoupled ring prefill.
+        d.prompt_tokens = p.long_prefill_tokens - 1;
+        require(!choose_cluster_mode(p, d).prefill_ring, "short prompt chose ring prefill");
+        d.prompt_tokens = 32768;
+
+        // Losing ring prefill does not trigger decoupled ring prefill.
+        p.pair_prefill_ms_per_ktok = 150;
+        require(!choose_cluster_mode(p, d).prefill_ring, "slow ring prefill selected");
+        p.pair_prefill_ms_per_ktok = 50;
+
+        // min_gain, setup, prefix cost boundary and pair_active waiving pair_setup_ms.
+        {
+            auto b = p;
+            b.curve.lockstep_ms[0] = 10.1;
+            b.min_gain = 0.03;
+            b.pair_prefill_ms_per_ktok = 50;
+            ClusterDemand bd = d;
+            bd.prompt_tokens = 10000; // local = 1000ms, pair = 500ms
+            bd.prefix_saved_ms = 0;
+            // Threshold: (setup + 500) * 1.03 < 1000 => setup < 470.8737...
+            b.pair_setup_ms = 471;
+            bd.pair_active = false;
+            require(!choose_cluster_mode(b, bd).prefill_ring, "setup + min_gain boundary leaked");
+            bd.pair_active = true;
+            require(choose_cluster_mode(b, bd).prefill_ring, "pair_active did not waive setup cost");
+            bd.pair_active = false;
+            b.pair_setup_ms = 470;
+            require(choose_cluster_mode(b, bd).prefill_ring, "setup just under boundary missed");
+            bd.prefix_saved_ms = 1;
+            require(!choose_cluster_mode(b, bd).prefill_ring, "prefix cost boundary leaked");
+        }
+
+        // Deadband also considers ring prefill when peer is idle (!pair_active).
+        {
+            auto db = p;
+            db.curve.lockstep_ms[0] = 9.9; // within 3% deadband of local 10.0
+            db.pair_setup_ms = 0;
+            ClusterDemand dbd = d;
+            dbd.prompt_tokens = 4096;
+            dbd.output_tokens = 10000; // prefill delta/tok is -0.02ms, keeping total price inside deadband
+            dbd.pair_active = false;
+            dbd.prefix_saved_ms = 0;
+            const auto deadband_on = choose_cluster_mode(db, dbd);
+            require(deadband_on.mode == Mode::local_single && deadband_on.prefill_ring &&
+                    deadband_on.reason == "ring_prefill_dp_decode", "deadband ring prefill missed");
+            dbd.pair_active = true;
+            const auto deadband_held = choose_cluster_mode(db, dbd);
+            require(deadband_held.mode == Mode::lockstep_pair && deadband_held.held && !deadband_held.prefill_ring,
+                    "deadband did not hold active pair");
+        }
+
+        // (c) Busy peer stays on independent replica prefill.
+        d.requests = 2;
+        const auto busy = choose_cluster_mode(p, d);
+        require(busy.mode == Mode::replicated_dp && !busy.prefill_ring, "busy peer chose ring prefill");
+    }
     p = policy();
     require(!cluster_rejoin_worthwhile(p, {1, 50, true, true}), "short rejoin");
     require(!cluster_rejoin_worthwhile(p, {100, 50, false, true}), "busy rejoin");
@@ -377,6 +471,47 @@ void ownership_sweep() {
     cost.finished(selected, short_request);
     require(cost.place(job(1, 100), states) == 0 && cost.cluster_counters().last.mode == Mode::lockstep_pair,
             "paid idle rejoin declined");
+
+    // After a confirmed split with losing lockstep decode (lockstep_ms[0] >= local_ms[0]),
+    // opt-in ring prefill must still trigger once dwell elapses and emit prefill_ring: true.
+    auto ring = policy();
+    ring.curve.lockstep_ms[0] = 10.1;
+    ring.pair_prefill_ms_per_ktok = 50;
+    ring.pair_setup_ms = 0;
+    ring.rejoin_dwell_ms = 0;
+    const auto long_job = job(32768, 64);
+
+    // Default-off: stays local_single without prefill_ring.
+    ReplicaRouter ring_off(2, options(ring));
+    ring_off.confirm_ownership(0, false, 1);
+    require(ring_off.place(long_job, states) < 2, "ring_off placement failed");
+    require(ring_off.cluster_counters().last.mode == Mode::local_single &&
+            !ring_off.cluster_counters().last.prefill_ring &&
+            !ring_off.cluster_counters().json().find("last")->find("prefill_ring"),
+            "default-off split triggered ring prefill");
+
+    // Opt-in on with dwell elapsed: reaches ring_prefill_dp_decode and emits prefill_ring: true.
+    ring.allow_ring_prefill_dp_decode = true;
+    ReplicaRouter ring_on(2, options(ring));
+    ring_on.confirm_ownership(0, false, 1);
+    require(ring_on.place(long_job, states) < 2, "ring_on placement failed");
+    const auto ring_last = ring_on.cluster_counters().last;
+    require(ring_last.mode == Mode::local_single && ring_last.prefill_ring &&
+            ring_last.reason == "ring_prefill_dp_decode",
+            "split pair did not reach ring_prefill_dp_decode");
+    const auto ring_counters_json = ring_on.cluster_counters().json();
+    const auto* ring_json_flag = ring_counters_json.find("last")->find("prefill_ring");
+    require(ring_json_flag && ring_json_flag->as_bool(),
+            "router cluster_counters JSON omitted prefill_ring");
+
+    // Respects rejoin_dwell_ms after a confirmed split.
+    ring.rejoin_dwell_ms = 60000;
+    ReplicaRouter ring_dwell(2, options(ring));
+    ring_dwell.confirm_ownership(0, false, 1);
+    require(ring_dwell.place(long_job, states) < 2, "ring_dwell placement failed");
+    require(ring_dwell.cluster_counters().last.mode == Mode::local_single &&
+            !ring_dwell.cluster_counters().last.prefill_ring,
+            "ring prefill bypassed rejoin_dwell_ms");
 }
 
 void burst_crossover() {

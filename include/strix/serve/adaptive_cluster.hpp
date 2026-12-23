@@ -38,6 +38,7 @@ struct ClusterPolicy {
     std::uint32_t long_prefill_tokens = 0;
     bool memory_fit_single_node = true;
     bool defer_unprotected_prefill = true; // wait for idle if bounded mixing is unavailable
+    bool allow_ring_prefill_dp_decode = false; // decouple ring prefill from lockstep decode when peer is idle
     std::uint32_t rejoin_dwell_ms = 100; // minimum time after a confirmed split
     std::uint32_t arrival_gather_ms = 0; // optional bounded lookahead at an idle, detachable pair
 };
@@ -94,6 +95,7 @@ struct ClusterDemand {
     std::uint64_t batch_size = 1; // compatible queued arrivals, including this request
 
     std::array<std::uint64_t, 2> local_limits{UINT64_MAX, UINT64_MAX};
+    bool ring_prefill_capable = false; // peer idle and eligible for ring prefill independent of decode rejoin
 
     [[nodiscard]] std::uint64_t priced_width() const noexcept {
         const auto extra = batch_size > 1 ? batch_size - 1 : 0;
@@ -109,6 +111,7 @@ struct ClusterDecision {
     double dp_worst_ms = 0, pair_ms = 0;
     double prefix_saved_ms = 0;
     bool held = false;
+    bool prefill_ring = false; // advisory: ring prefill beats local with peer idle; ReplicaProxy still dispatches local until worker protocol reserves peer
     double marginal_ms = 0;
     double uncached_tokens = 0;
     std::size_t selected = 0;

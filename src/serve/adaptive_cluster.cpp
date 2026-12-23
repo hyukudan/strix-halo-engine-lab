@@ -101,7 +101,8 @@ void validate_cluster_policy(const ClusterPolicy& p) {
 ClusterPolicy parse_cluster_policy(const Json& j) {
     fields(j, {"version", "execution_identity", "profile", "memory_fit_single_node", "local_ms", "lockstep_ms",
                "prefill_ms_per_ktok", "long_prefill_tokens", "prefix_credit", "min_gain", "pair_setup_ms",
-               "pair_prefill_ms_per_ktok", "defer_unprotected_prefill", "arrival_gather_ms", "rejoin_dwell_ms"});
+               "pair_prefill_ms_per_ktok", "defer_unprotected_prefill", "allow_ring_prefill_dp_decode",
+               "arrival_gather_ms", "rejoin_dwell_ms"});
     if (count(j, "version") != 1) invalid("version");
     ClusterPolicy p;
     p.execution_identity = field(j, "execution_identity").as_string();
@@ -119,12 +120,13 @@ ClusterPolicy parse_cluster_policy(const Json& j) {
     p.pair_setup_ms = field(j, "pair_setup_ms").as_double();
     if (const auto* v = j.find("pair_prefill_ms_per_ktok")) p.pair_prefill_ms_per_ktok = v->as_double();
     if (const auto* v = j.find("defer_unprotected_prefill")) p.defer_unprotected_prefill = v->as_bool();
+    if (const auto* v = j.find("allow_ring_prefill_dp_decode")) p.allow_ring_prefill_dp_decode = v->as_bool();
     validate_cluster_policy(p);
     return p;
 }
 
 Json cluster_policy_json(const ClusterPolicy& p) {
-    return Json::Object{{"version", 1}, {"execution_identity", p.execution_identity}, {"profile", tier_word(p.tier)},
+    Json::Object out{{"version", 1}, {"execution_identity", p.execution_identity}, {"profile", tier_word(p.tier)},
         {"memory_fit_single_node", p.memory_fit_single_node}, {"local_ms", prices(p.curve.local_ms)},
         {"lockstep_ms", prices(p.curve.lockstep_ms)}, {"prefill_ms_per_ktok", p.prefill_ms_per_ktok},
         {"long_prefill_tokens", std::uint64_t{p.long_prefill_tokens}}, {"prefix_credit", p.prefix_credit},
@@ -133,6 +135,8 @@ Json cluster_policy_json(const ClusterPolicy& p) {
         {"min_gain", p.min_gain}, {"pair_setup_ms", p.pair_setup_ms},
         {"pair_prefill_ms_per_ktok", p.pair_prefill_ms_per_ktok},
         {"defer_unprotected_prefill", p.defer_unprotected_prefill}};
+    if (p.allow_ring_prefill_dp_decode) out.emplace_back("allow_ring_prefill_dp_decode", true);
+    return out;
 }
 
 Json cluster_worker_json(const ClusterWorker& w) {
@@ -217,7 +221,30 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
     if (result.pair_ms > 0) result.pair_tokens_s = 1000 * width / result.pair_ms;
     const Mode independent = multiple ? Mode::replicated_dp : Mode::local_single;
     if (d.prefill_pressure && multiple) return decide(Mode::asymmetric_dp_with_prefill_offload, "protect_decode");
-    if (!d.lockstep_capable) return decide(independent, "independent_workers");
+    // Advisory decoupled window_ring prefill check (independent of decode rejoin).
+    // ReplicaProxy::place still dispatches local until the worker execution protocol
+    // supports reserving the peer for ring prefill with independent decode.
+    const bool ring_eligible = p.allow_ring_prefill_dp_decode && d.requests == 1 && !multiple &&
+        d.prompt_tokens >= p.long_prefill_tokens && p.pair_prefill_ms_per_ktok > 0 &&
+        !p.curve.lockstep_ms.empty() && p.curve.lockstep_ms.front() > 0 &&
+        (d.ring_prefill_capable || d.lockstep_capable) &&
+        (p.tier != profile::Name::standard || d.lockstep_exact) && d.can_split;
+    const double local_prefill = d.local_prefill_ms_per_ktok > 0 ? d.local_prefill_ms_per_ktok : p.prefill_ms_per_ktok;
+    const double pair_prefill = p.pair_prefill_ms_per_ktok > 0 ? p.pair_prefill_ms_per_ktok : local_prefill;
+    const auto maybe_ring_prefill = [&]() -> bool {
+        if (!ring_eligible) return false;
+        const double local_prefill_ms = local_prefill * d.prompt_tokens / 1000;
+        const double ring_prefill_ms = (d.pair_active ? 0 : p.pair_setup_ms) + d.prefix_saved_ms +
+            pair_prefill * d.prompt_tokens / 1000;
+        return ring_prefill_ms * (1 + p.min_gain) < local_prefill_ms;
+    };
+    if (!d.lockstep_capable) {
+        if (maybe_ring_prefill()) {
+            result.prefill_ring = true;
+            return decide(independent, "ring_prefill_dp_decode");
+        }
+        return decide(independent, "independent_workers");
+    }
     if (p.tier == profile::Name::standard && !d.lockstep_exact) return decide(independent, "exact_required");
     if (!d.can_split) return decide(independent, "unbound_split");
     if (result.dp_tokens_s <= 0 || result.pair_ms <= 0 || local(priced) <= 0) return decide(independent, "unpriced_width");
@@ -234,8 +261,6 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
     // aggregate rate and their slowest user, and against a single full cohort.
     const double independent_ms = std::min(result.dp_worst_ms, 1000 * width / result.dp_tokens_s);
     const double target = single_fits ? std::min(local(priced), independent_ms) : independent_ms;
-    const double local_prefill = d.local_prefill_ms_per_ktok > 0 ? d.local_prefill_ms_per_ktok : p.prefill_ms_per_ktok;
-    const double pair_prefill = p.pair_prefill_ms_per_ktok > 0 ? p.pair_prefill_ms_per_ktok : local_prefill;
     const double arrivals = static_cast<double>(priced - d.requests + 1);
     // Charge a serial prompt per arrival on the pair. Two independent
     // workers can run their equal-sized prompts concurrently.
@@ -243,14 +268,32 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
         d.prompt_tokens / 1000;
     const double switch_ms = (d.pair_active ? 0 : p.pair_setup_ms) + d.prefix_saved_ms + prefill_delta;
     const double price = result.pair_ms + switch_ms / std::max(1.0, d.output_tokens);
-    // Prefill savings cannot qualify a losing decode partition.
-    if (single_fits && result.pair_ms >= local(priced)) return decide(independent, "one_worker_faster");
-    if (result.pair_ms > target * (1 + p.min_gain)) return decide(independent, "independent_gain");
+    // Prefill savings cannot qualify a losing decode partition. When opted in,
+    // allow advisory decoupled window_ring prefill with independent decode if
+    // the peer is idle and ring prefill wins after setup and prefix costs.
+    const bool decode_loses = (single_fits && result.pair_ms >= local(priced)) ||
+        result.pair_ms > target * (1 + p.min_gain);
+    if (decode_loses) {
+        if (maybe_ring_prefill()) {
+            result.prefill_ring = true;
+            return decide(independent, "ring_prefill_dp_decode");
+        }
+        if (single_fits && result.pair_ms >= local(priced)) return decide(independent, "one_worker_faster");
+        return decide(independent, "independent_gain");
+    }
     if (price * (1 + p.min_gain) < target)
         return decide(Mode::lockstep_pair, priced > d.requests ? "batch_gain" : "pair_gain");
     if (price <= target * (1 + p.min_gain)) {
+        if (!d.pair_active && maybe_ring_prefill()) {
+            result.prefill_ring = true;
+            return decide(independent, "ring_prefill_dp_decode");
+        }
         result.held = true;
         return decide(d.pair_active ? Mode::lockstep_pair : independent, "deadband");
+    }
+    if (maybe_ring_prefill()) {
+        result.prefill_ring = true;
+        return decide(independent, "ring_prefill_dp_decode");
     }
     return decide(independent, "independent_gain");
 }
@@ -266,14 +309,15 @@ void ClusterCounters::record(const ClusterDecision& decision) noexcept {
 Json ClusterCounters::json() const {
     auto totals = Json::object();
     for (std::size_t i = 0; i < decisions.size(); ++i) totals.set(std::string(kModes[i]), decisions[i]);
+    Json::Object last_obj{{"mode", cluster_mode_name(last.mode)}, {"reason", last.reason},
+        {"requests", last.requests}, {"priced_width", last.priced_width},
+        {"dp_tokens_s", last.dp_tokens_s}, {"pair_tokens_s", last.pair_tokens_s},
+        {"dp_worst_ms", last.dp_worst_ms}, {"pair_ms", last.pair_ms}, {"prefix_saved_ms", last.prefix_saved_ms},
+        {"independent_marginal_ms", last.marginal_ms}, {"uncached_tokens", last.uncached_tokens},
+        {"selected", static_cast<std::uint64_t>(last.selected)}};
+    if (last.prefill_ring) last_obj.emplace_back("prefill_ring", true);
     return Json::Object{{"decisions", totals}, {"changes", changes}, {"held", held},
-        {"prefill_deferral_attempts", prefill_deferrals},
-        {"last", Json::Object{{"mode", cluster_mode_name(last.mode)}, {"reason", last.reason},
-            {"requests", last.requests}, {"priced_width", last.priced_width},
-            {"dp_tokens_s", last.dp_tokens_s}, {"pair_tokens_s", last.pair_tokens_s},
-            {"dp_worst_ms", last.dp_worst_ms}, {"pair_ms", last.pair_ms}, {"prefix_saved_ms", last.prefix_saved_ms},
-            {"independent_marginal_ms", last.marginal_ms}, {"uncached_tokens", last.uncached_tokens},
-            {"selected", static_cast<std::uint64_t>(last.selected)}}}};
+        {"prefill_deferral_attempts", prefill_deferrals}, {"last", std::move(last_obj)}};
 }
 
 } // namespace strix::serve
