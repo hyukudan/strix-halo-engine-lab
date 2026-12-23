@@ -66,19 +66,23 @@ Expected size is 926,117,504 bytes. Expected SHA-256 is
 
 ## Start HTTP
 
-The ordinary HIP HTTP route needs the pinned sidecar and a startup calibration
-prompt with at least 17 IDs from the target tokenizer. Use representative plain
-text and the [same tokenization procedure](../getting-started/README.md#prepare-token-ids)
-to create `calibration.ids`. On the first launch, model loading and golden
-calibration run before the listener starts. Allow time for both and wait for the
-listener message. The calibration input is local to startup.
+The ordinary HIP HTTP route needs the pinned sidecar. When `--prompt-ids` is
+omitted, startup automatically synthesizes a deterministic 17-token in-vocab
+calibration sequence so no manual `calibration.ids` file is required. On the
+first launch, model loading and golden calibration run before the listener
+starts (and cache the golden for subsequent launches). Allow time for both and
+wait for the listener message. The calibration input is local to startup.
 
 In the server terminal, run:
 
 ```sh
 ./build/strix-serve --model qwen4-35b-a3b --asset qwen4-35b-a3b-q4_k.gguf \
-  --bind 127.0.0.1 --port 8080 -- --prompt-ids calibration.ids --generate 64
+  --bind 127.0.0.1 --port 8080
 ```
+
+You can still supply an explicit calibration prompt file (`>= 17` whitespace-separated
+token IDs from the [tokenization procedure](../getting-started/README.md#prepare-token-ids))
+via `-- --prompt-ids calibration.ids --generate 64` to override the automatic sequence.
 
 In a second terminal, send a request after the listener starts:
 
@@ -90,7 +94,7 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 
 The response contains the generated answer in `choices[0].message.content`.
 If startup refuses the drafter or calibration route, check the sidecar path and
-hash and count the whitespace-separated IDs with `wc -w < calibration.ids`.
+hash (and if using an explicit `--prompt-ids` file, verify `wc -w < calibration.ids` is at least 17).
 
 ## Tier defaults
 
