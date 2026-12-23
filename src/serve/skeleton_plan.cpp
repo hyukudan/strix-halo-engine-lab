@@ -592,11 +592,21 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
                 return status_;
             }
 
-            if (trimmed.starts_with("@@FILE")) {
-                if (trimmed.size() < 7 || trimmed[6] != ' ') {
+            std::string_view file_directive = trimmed;
+            if (!seen_file && (file_directive.starts_with("CODE:") || file_directive.starts_with("code:"))) {
+                std::string_view inner = trim_hws(file_directive.substr(5));
+                if (inner.size() >= 2 && inner.front() == '"' && inner.back() == '"') {
+                    inner = trim_hws(inner.substr(1, inner.size() - 2));
+                }
+                if (inner.starts_with("@@FILE ")) {
+                    file_directive = inner;
+                }
+            }
+            if (file_directive.starts_with("@@FILE")) {
+                if (file_directive.size() < 7 || file_directive[6] != ' ') {
                     return set_invalid("invalid @@FILE directive");
                 }
-                const std::string_view path = trim_hws(trimmed.substr(7));
+                const std::string_view path = trim_hws(file_directive.substr(7));
                 if (!is_safe_relative_path(path)) {
                     return set_invalid("unsafe relative path in @@FILE");
                 }
@@ -683,8 +693,8 @@ std::string build_v2_planner_prompt(std::size_t max_units, bool allow_seq, PlanC
     out.append("---\n");
     if (hint == PlanClassHint::code) {
         out.append("Do not answer yet. Plan how to split the answer. First line: CODE\n");
-        out.append("CODE: \"@@FILE path\", then the real file text, with each large piece replaced by\n");
-        out.append("\"@@UNIT id|size|exact signatures and what it does\". Keep the frame minimal.\n");
+        out.append("Then write @@FILE path, followed by the real file text with each large piece replaced by\n");
+        out.append("@@UNIT id|size|exact signatures and what it does. Keep the frame minimal.\n");
         out.append("The frame must be the complete valid file once units are filled in: units sit inside\n");
         out.append("their wrappers (e.g. script tags), closers come after the last unit, never abbreviate with \"...\".\n");
         out.append("Never write function bodies or implementation code in the frame — only wrapper tags and @@UNIT lines.\n");
