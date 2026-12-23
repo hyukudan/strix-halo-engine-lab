@@ -32,6 +32,7 @@ struct MuseCohortConfig {
     std::uint32_t prompt_tile = 0;
     std::uint32_t target_tile_rows = 32U;
     std::vector<std::uint32_t> max_draft_by_live{};
+    bool burst_admission = false;
 };
 
 template <class Ops = BatchOps>
@@ -130,7 +131,7 @@ public:
     void stage_slot_rows(std::span<const strix::serve::SlotRows> lanes,
                          std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top,
-                         bool /*reads_scores*/ = false) {
+                         bool reads_scores = false) {
         if (staged_)
             throw std::logic_error("Muse cohort decoder: a staged pass is still open");
         segments_.clear();
@@ -150,7 +151,12 @@ public:
         }
         if (offset != tokens.size() || offset != top.size())
             throw std::invalid_argument("Muse cohort decoder: mismatched staged row count");
-        const auto ids = ops_.batch_step(segments_);
+        const auto ids = [&] {
+            if constexpr (requires { ops_.batch_step_scored(segments_); })
+                return reads_scores ? ops_.batch_step_scored(segments_) : ops_.batch_step(segments_);
+            else
+                return ops_.batch_step(segments_);
+        }();
         if (ids.size() != offset)
             throw std::runtime_error("Muse cohort decoder: staged batch_step returned wrong row count");
         std::copy(ids.begin(), ids.end(), top.begin());
@@ -297,6 +303,7 @@ muse_draft_caps_for_tile(std::uint32_t slots, std::uint32_t max_draft, std::uint
         ? cfg.max_draft_by_live
         : muse_draft_caps_for_tile(cfg.slots, out.max_draft, cfg.target_tile_rows);
     out.context_draft = false;
+    out.burst_admission = cfg.burst_admission;
     if (prompt_tile != 0U) out.prompt_slice = prompt_tile;
     else if (cfg.prompt_tile != 0U) out.prompt_slice = cfg.prompt_tile;
     return out;
