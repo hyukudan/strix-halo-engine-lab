@@ -785,8 +785,11 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (slots < 2 || k < 2) return single(request, nullptr, "slots");
         if (request.max_tokens < 2U * kMinSectionTokens + 1U) return single(request, nullptr, "budget");
         auto planner = request;
+        const std::string v2_prompt = plan_v2
+            ? build_v2_planner_prompt(k, mode != SkeletonMode::on, plan_class)
+            : std::string{};
         const std::string hint_text = plan_v2
-            ? ("\n" + build_v2_planner_prompt(k, mode != SkeletonMode::on, plan_class) + "\n")
+            ? ("\n" + v2_prompt + "\n")
             : ("\nPlan the answer in the user's language" +
                std::string(reasoning_end.empty() ? " without reasoning" : "") +
                ". Return only a JSON array of 2 to " +
@@ -839,127 +842,179 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         };
 
         if (plan_v2) {
-            PlanParser parser(false);
-            auto status = PlanParser::Status::more;
-            bool seen_reasoning_end = reasoning_end.empty();
-            const auto marker = reasoning_end.empty() ? std::numeric_limits<std::uint32_t>::max()
-                                                      : tokenizer.find(reasoning_end);
-            bool early_stopped = false;
-            try {
-                auto planner_job = planner;
-                std::shared_ptr<SamplingHistory> inner_history;
-                if (planner_job.sampling.history) {
-                    inner_history = planner_job.sampling.history->fresh(
-                        std::min<std::uint32_t>(planner_job.max_tokens, 2048U));
+            bool remote_ok = false;
+            if (remote_planner && !planner_url.empty()) {
+                const std::string user_text = tokenizer.decode(request.prompt, true);
+                const auto remote_start = std::chrono::steady_clock::now();
+                RemotePlanReply reply;
+                try {
+                    reply = remote_planner(planner_url, planner_model, user_text, v2_prompt, planner.max_tokens);
+                } catch (const std::exception& e) {
+                    reply.ok = false;
+                    reply.error = e.what();
                 }
-                last_planner_inner_history = inner_history;
-                // Publish ONLY the inner ThinkingLoopGuard (never VerdictTrieHistory) because
-                // api.cpp static_casts *published_history to ThinkingLoopGuard.
-                if (published_history) *published_history = inner_history;
-                if (engine_samples && (reasoning_end.empty() || marker < tokenizer.vocab_size())) {
-                    auto trie = build_verdict_trie(tokenizer, mode != SkeletonMode::on, plan_class);
-                    if (trie) {
-                        const std::uint32_t close_id = reasoning_end.empty()
-                            ? std::numeric_limits<std::uint32_t>::max()
-                            : marker;
-                        planner_job.sampling.history = std::make_shared<VerdictTrieHistory>(
-                            inner_history, std::move(trie), close_id);
+                if (parent.cancelled()) return;
+                const double measured_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - remote_start).count();
+                const double remote_ms = (reply.elapsed_ms > 0.0) ? reply.elapsed_ms : measured_ms;
+                const auto log_remote = [&](std::string_view reason) {
+                    std::fprintf(stderr,
+                        "strix-sot-planner/v1 source=remote model=%.*s ms=%.1f tokens=%u reason=%.*s\n",
+                        static_cast<int>(planner_model.size()), planner_model.data(),
+                        remote_ms, reply.tokens,
+                        static_cast<int>(reason.size()), reason.data());
+                };
+                if (!reply.ok) {
+                    log_remote(reply.error.empty() ? "remote_error" : reply.error);
+                } else if (reply.content.empty()) {
+                    log_remote("planner_empty");
+                } else {
+                    PlanParser remote_parser(false);
+                    auto remote_status = remote_parser.feed(reply.content);
+                    if (remote_status == PlanParser::Status::more) remote_status = remote_parser.finish();
+                    if (remote_status == PlanParser::Status::complete) {
+                        const auto& candidate = remote_parser.plan();
+                        if ((plan_class == PlanClassHint::list && candidate.kind != PlanClass::sections) ||
+                            (plan_class == PlanClassHint::code && candidate.kind != PlanClass::contract)) {
+                            log_remote("plan_class_mismatch");
+                        } else {
+                            v2_plan = candidate;
+                            outline = tokenizer.encode(reply.content, false);
+                            spent = 0;
+                            planner_ms = remote_ms;
+                            remote_ok = true;
+                            log_remote("ok");
+                        }
+                    } else if (remote_status == PlanParser::Status::sequential) {
+                        log_remote("planner_declined");
+                    } else {
+                        log_remote("planner_parse_failed");
+                    }
+                }
+            }
+            if (!remote_ok) {
+                PlanParser parser(false);
+                auto status = PlanParser::Status::more;
+                bool seen_reasoning_end = reasoning_end.empty();
+                const auto marker = reasoning_end.empty() ? std::numeric_limits<std::uint32_t>::max()
+                                                          : tokenizer.find(reasoning_end);
+                bool early_stopped = false;
+                try {
+                    auto planner_job = planner;
+                    std::shared_ptr<SamplingHistory> inner_history;
+                    if (planner_job.sampling.history) {
+                        inner_history = planner_job.sampling.history->fresh(
+                            std::min<std::uint32_t>(planner_job.max_tokens, 2048U));
+                    }
+                    last_planner_inner_history = inner_history;
+                    // Publish ONLY the inner ThinkingLoopGuard (never VerdictTrieHistory) because
+                    // api.cpp static_casts *published_history to ThinkingLoopGuard.
+                    if (published_history) *published_history = inner_history;
+                    if (engine_samples && (reasoning_end.empty() || marker < tokenizer.vocab_size())) {
+                        auto trie = build_verdict_trie(tokenizer, mode != SkeletonMode::on, plan_class);
+                        if (trie) {
+                            const std::uint32_t close_id = reasoning_end.empty()
+                                ? std::numeric_limits<std::uint32_t>::max()
+                                : marker;
+                            planner_job.sampling.history = std::make_shared<VerdictTrieHistory>(
+                                inner_history, std::move(trie), close_id);
+                        } else {
+                            planner_job.sampling.history = inner_history;
+                        }
                     } else {
                         planner_job.sampling.history = inner_history;
                     }
-                } else {
-                    planner_job.sampling.history = inner_history;
-                }
-                children.submit(queue, std::move(planner_job));
-                auto& ticket = children.tickets.back();
-                bool done = false;
-                while (!done && !parent.cancelled()) {
-                    auto ids = ticket->wait(20ms, done);
-                    if (ids.empty()) continue;
-                    if (!planner_saw_token) {
-                        planner_first_token = std::chrono::steady_clock::now();
-                        planner_saw_token = true;
-                    }
-                    spent += ids.size();
-                    const auto stop_it = std::find_if(ids.begin(), ids.end(), stop);
-                    const bool hit_stop = (stop_it != ids.end());
-                    if (hit_stop) ids.erase(stop_it, ids.end());
-                    std::span<const std::uint32_t> feed_span;
-                    if (!seen_reasoning_end) {
-                        const auto it = (marker < tokenizer.vocab_size())
-                            ? std::find(ids.begin(), ids.end(), marker)
-                            : ids.end();
-                        if (it == ids.end()) {
-                            thought.insert(thought.end(), ids.begin(), ids.end());
+                    children.submit(queue, std::move(planner_job));
+                    auto& ticket = children.tickets.back();
+                    bool done = false;
+                    while (!done && !parent.cancelled()) {
+                        auto ids = ticket->wait(20ms, done);
+                        if (ids.empty()) continue;
+                        if (!planner_saw_token) {
+                            planner_first_token = std::chrono::steady_clock::now();
+                            planner_saw_token = true;
+                        }
+                        spent += ids.size();
+                        const auto stop_it = std::find_if(ids.begin(), ids.end(), stop);
+                        const bool hit_stop = (stop_it != ids.end());
+                        if (hit_stop) ids.erase(stop_it, ids.end());
+                        std::span<const std::uint32_t> feed_span;
+                        if (!seen_reasoning_end) {
+                            const auto it = (marker < tokenizer.vocab_size())
+                                ? std::find(ids.begin(), ids.end(), marker)
+                                : ids.end();
+                            if (it == ids.end()) {
+                                thought.insert(thought.end(), ids.begin(), ids.end());
+                            } else {
+                                thought.insert(thought.end(), ids.begin(), it + 1);
+                                seen_reasoning_end = true;
+                                const auto after = static_cast<std::size_t>(it - ids.begin()) + 1;
+                                feed_span = std::span<const std::uint32_t>(ids).subspan(after);
+                            }
                         } else {
-                            thought.insert(thought.end(), ids.begin(), it + 1);
-                            seen_reasoning_end = true;
-                            const auto after = static_cast<std::size_t>(it - ids.begin()) + 1;
-                            feed_span = std::span<const std::uint32_t>(ids).subspan(after);
+                            feed_span = ids;
                         }
-                    } else {
-                        feed_span = ids;
-                    }
-                    if (!feed_span.empty()) {
-                        outline.insert(outline.end(), feed_span.begin(), feed_span.end());
-                        // Decode the full accumulated outline so multi-byte UTF-8 sequences
-                        // split across streamed token chunks are never replaced with U+FFFD.
-                        const auto full_text = tokenizer.decode(outline, false);
-                        parser.reset(false);
-                        status = parser.feed(full_text);
-                        if (status == PlanParser::Status::sequential ||
-                            status == PlanParser::Status::complete ||
-                            status == PlanParser::Status::invalid) {
-                            early_stopped = true;
-                            ticket->cancel();
-                            break;
+                        if (!feed_span.empty()) {
+                            outline.insert(outline.end(), feed_span.begin(), feed_span.end());
+                            // Decode the full accumulated outline so multi-byte UTF-8 sequences
+                            // split across streamed token chunks are never replaced with U+FFFD.
+                            const auto full_text = tokenizer.decode(outline, false);
+                            parser.reset(false);
+                            status = parser.feed(full_text);
+                            if (status == PlanParser::Status::sequential ||
+                                status == PlanParser::Status::complete ||
+                                status == PlanParser::Status::invalid) {
+                                early_stopped = true;
+                                ticket->cancel();
+                                break;
+                            }
                         }
+                        if (hit_stop) break;
                     }
-                    if (hit_stop) break;
+                    if (parent.cancelled()) return;
+                    if (!early_stopped && !ticket->error().empty()) throw std::runtime_error(ticket->error());
+                    planner_cached_tokens = ticket->stats().cached_tokens;
+                    accumulate(ticket->stats());
+                    children.tickets.clear();
+                } catch (const QueueUnavailableError&) {
+                    throw;
+                } catch (const std::exception& e) {
+                    planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
+                    children.tickets.clear();
+                    if (parent.cancelled()) return;
+                    log_planner("planner_error", e.what());
+                    return single(request, nullptr, "planner_error");
                 }
-                if (parent.cancelled()) return;
-                if (!early_stopped && !ticket->error().empty()) throw std::runtime_error(ticket->error());
-                planner_cached_tokens = ticket->stats().cached_tokens;
-                accumulate(ticket->stats());
-                children.tickets.clear();
-            } catch (const QueueUnavailableError&) {
-                throw;
-            } catch (const std::exception& e) {
                 planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
-                children.tickets.clear();
                 if (parent.cancelled()) return;
-                log_planner("planner_error", e.what());
-                return single(request, nullptr, "planner_error");
-            }
-            planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
-            if (parent.cancelled()) return;
-            if (spent == 0) {
-                log_planner("planner_empty", {});
-                return single(request, nullptr, "planner_empty");
-            }
-            if (!seen_reasoning_end) {
-                log_planner("planner_no_reasoning_end", tokenizer.decode(thought, false));
-                return single(request, nullptr, "planner_no_reasoning_end");
-            }
-            if (outline.empty()) {
-                log_planner("planner_empty", {});
-                return single(request, nullptr, "planner_empty");
-            }
-            if (status == PlanParser::Status::more) status = parser.finish();
-            if (status == PlanParser::Status::sequential) {
-                log_planner("planner_declined", tokenizer.decode(outline, false));
-                return single(request, nullptr, "planner_declined");
-            }
-            if (status != PlanParser::Status::complete) {
-                log_planner("planner_parse_failed",
-                            std::string(parser.error()) + " | " + tokenizer.decode(outline, false));
-                return single(request, nullptr, "planner_parse_failed");
-            }
-            v2_plan = parser.plan();
-            if ((plan_class == PlanClassHint::list && v2_plan.kind != PlanClass::sections) ||
-                (plan_class == PlanClassHint::code && v2_plan.kind != PlanClass::contract)) {
-                log_planner("plan_class_mismatch", tokenizer.decode(outline, false));
-                return single(request, nullptr, "plan_class_mismatch");
+                if (spent == 0) {
+                    log_planner("planner_empty", {});
+                    return single(request, nullptr, "planner_empty");
+                }
+                if (!seen_reasoning_end) {
+                    log_planner("planner_no_reasoning_end", tokenizer.decode(thought, false));
+                    return single(request, nullptr, "planner_no_reasoning_end");
+                }
+                if (outline.empty()) {
+                    log_planner("planner_empty", {});
+                    return single(request, nullptr, "planner_empty");
+                }
+                if (status == PlanParser::Status::more) status = parser.finish();
+                if (status == PlanParser::Status::sequential) {
+                    log_planner("planner_declined", tokenizer.decode(outline, false));
+                    return single(request, nullptr, "planner_declined");
+                }
+                if (status != PlanParser::Status::complete) {
+                    log_planner("planner_parse_failed",
+                                std::string(parser.error()) + " | " + tokenizer.decode(outline, false));
+                    return single(request, nullptr, "planner_parse_failed");
+                }
+                v2_plan = parser.plan();
+                if ((plan_class == PlanClassHint::list && v2_plan.kind != PlanClass::sections) ||
+                    (plan_class == PlanClassHint::code && v2_plan.kind != PlanClass::contract)) {
+                    log_planner("plan_class_mismatch", tokenizer.decode(outline, false));
+                    return single(request, nullptr, "plan_class_mismatch");
+                }
             }
             if (spent + v2_plan.units.size() > request.max_tokens) {
                 log_planner("budget", tokenizer.decode(outline, false));
@@ -985,7 +1040,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             }
             is_contract = (v2_plan.kind == PlanClass::contract);
             plan_class_name = is_contract ? "contract" : "sections";
-            log_planner("ok", tokenizer.decode(outline, false));
+            if (!remote_ok) log_planner("ok", tokenizer.decode(outline, false));
             titles.reserve(v2_plan.units.size());
             suffix_texts.reserve(v2_plan.units.size());
             if (!is_contract) retry_seeds.reserve(v2_plan.units.size());

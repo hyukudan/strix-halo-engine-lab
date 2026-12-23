@@ -2025,6 +2025,8 @@ struct ApiService::Impl {
         SkeletonMode mode = SkeletonMode::off;
         bool plan_v2 = false;
         PlanClassHint plan_class = PlanClassHint::auto_select;
+        std::string planner_url;
+        std::string planner_model;
         if (api_request_scope) {
             auto value = api_request_scope->request.header("x-strix-skeleton");
             const auto* options = body.find("strix");
@@ -2061,6 +2063,20 @@ struct ApiService::Impl {
                 else if (pc == "code") plan_class = PlanClassHint::code;
                 else throw ApiError(400, "invalid_request_error", "expected auto, list or code", "strix.plan_class");
             }
+
+            const auto* planner_url_field = options ? options->find("planner_url") : nullptr;
+            if (planner_url_field && !planner_url_field->is_null()) {
+                if (!planner_url_field->is_string() || planner_url_field->as_string().empty())
+                    throw ApiError(400, "invalid_request_error", "expected non-empty string", "strix.planner_url");
+                planner_url = planner_url_field->as_string();
+            }
+
+            const auto* planner_model_field = options ? options->find("planner_model") : nullptr;
+            if (planner_model_field && !planner_model_field->is_null()) {
+                if (!planner_model_field->is_string() || planner_model_field->as_string().empty())
+                    throw ApiError(400, "invalid_request_error", "expected non-empty string", "strix.planner_model");
+                planner_model = planner_model_field->as_string();
+            }
         }
         // A stateful session, structured decoder or family parser owns a
         // single continuation. Preserve its original admission and output.
@@ -2090,6 +2106,8 @@ struct ApiService::Impl {
             runner.plan_v2 = plan_v2;
             runner.plan_class = plan_class;
             runner.engine_samples = engine_samples;
+            runner.planner_url = std::move(planner_url);
+            runner.planner_model = std::move(planner_model);
             api_request_scope->skeleton_worker = std::jthread(
                 [runner, ticket, job = std::move(job), id = current_request_id] {
                     runner.run(job, *ticket, id);

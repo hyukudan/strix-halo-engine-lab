@@ -2011,6 +2011,168 @@ void test_plan_class_verdict_trie_mismatch_and_clock() {
                       : "LIST decode_ms must include planner time from planner_first_token");
     }
 }
+
+void test_remote_planner_code_and_fallback() {
+    // 1. Remote planner returns valid CODE plan -> local planner is NOT called,
+    //    planner_model is passed through verbatim, CODE branches run and stitch cleanly.
+    {
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Build a minimal HTML page", false);
+        request.max_tokens = 2048;
+        request.stop_tokens = {0};
+
+        std::string seen_url;
+        std::string seen_model;
+        std::string seen_user;
+        std::string seen_planner_prompt;
+        std::uint32_t seen_cap = 0;
+        int remote_calls = 0;
+
+        SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, ""};
+        runner.mode = SkeletonMode::on;
+        runner.plan_v2 = true;
+        runner.plan_class = PlanClassHint::code;
+        runner.planner_url = "http://192.168.1.50:8080/v1/chat/completions";
+        runner.planner_model = "qwen3-coder-30b-a3b";
+        runner.remote_planner = [&](std::string_view url,
+                                    std::string_view model,
+                                    std::string_view user_prompt,
+                                    std::string_view planner_prompt,
+                                    std::uint32_t max_tokens) -> RemotePlanReply {
+            ++remote_calls;
+            seen_url = std::string(url);
+            seen_model = std::string(model);
+            seen_user = std::string(user_prompt);
+            seen_planner_prompt = std::string(planner_prompt);
+            seen_cap = max_tokens;
+            RemotePlanReply r;
+            r.ok = true;
+            r.tokens = 42;
+            r.elapsed_ms = 12.5;
+            r.content =
+                "CODE\n"
+                "=Keep it minimal.\n"
+                "@@FILE index.html\n"
+                "<!DOCTYPE html>\n<html><head><style>\n"
+                "@@UNIT css|1|Basic styles\n"
+                "</style></head><body>\n"
+                "@@UNIT js|2|Render greeting\n"
+                "</body></html>\n"
+                "END\n";
+            return r;
+        };
+
+        std::jthread worker([&] { runner.run(request, parent, "remote-code-ok"); });
+
+        // First jobs taken from the queue MUST be the two CODE branches (no local planner submitted!).
+        auto b_js = queue.take(true).value();
+        auto b_css = queue.take(true).value();
+        check(!queue.take(false).has_value(), "remote planner must not submit a local planner job");
+        const auto p_js = tokenizer.decode(b_js.job.prompt, false);
+        const auto p_css = tokenizer.decode(b_css.job.prompt, false);
+        check(p_js.find("Implement ONLY unit js") != std::string::npos,
+              "first dispatched job must be unit js (LPT order)");
+        check(p_css.find("Implement ONLY unit css") != std::string::npos,
+              "second dispatched job must be unit css (LPT order)");
+        check(p_js.find("Do not answer yet.") == std::string::npos,
+              "local planner prompt must not be submitted when remote succeeds");
+
+        b_js.job.on_tokens(tokenizer.encode("document.body.textContent = 'hi';\n```", false));
+        queue.finish(b_js, {});
+        b_css.job.on_tokens(tokenizer.encode("body { margin: 0; }\n```", false));
+        queue.finish(b_css, {});
+        worker.join();
+
+        bool done = false;
+        const auto out = tokenizer.decode(parent.wait(1ms, done), true);
+        check(done && parent.error().empty(), "remote CODE plan must succeed cleanly");
+        check(remote_calls == 1, "remote_planner must be called once");
+        check(seen_url == "http://192.168.1.50:8080/v1/chat/completions", "planner_url mismatch");
+        check(seen_model == "qwen3-coder-30b-a3b", "planner_model must be passed through verbatim");
+        check(seen_user == "Build a minimal HTML page", "user_prompt mismatch");
+        check(seen_planner_prompt.find("CODE") != std::string::npos, "planner_prompt must contain v2 prompt");
+        check(seen_cap > 0, "planner max_tokens cap must be positive");
+        check(out.find("body { margin: 0; }") != std::string::npos &&
+              out.find("document.body.textContent = 'hi';") != std::string::npos,
+              "stitched output must contain both CODE unit bodies");
+        check(extra_value(parent.stats(), "skeleton_plan_class") == "contract",
+              "remote CODE plan must record skeleton_plan_class=contract");
+        check(extra_value(parent.stats(), "skeleton_branches") == "2",
+              "remote CODE plan must record 2 branches");
+    }
+
+    // 2. Remote planner returns error, invalid plan, or plan_class mismatch ->
+    //    cleanly falls back to local planner without failing the request.
+    for (const int mode_case : {0, 1, 2}) {
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Write two helpers", false);
+        request.max_tokens = 2048;
+        request.stop_tokens = {0};
+
+        int remote_calls = 0;
+        SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, ""};
+        runner.mode = SkeletonMode::on;
+        runner.plan_v2 = true;
+        runner.plan_class = PlanClassHint::code;
+        runner.planner_url = "http://192.168.1.50:8080/v1/chat/completions";
+        runner.planner_model = "remote-fallback-model";
+        runner.remote_planner = [&](std::string_view,
+                                    std::string_view model,
+                                    std::string_view,
+                                    std::string_view,
+                                    std::uint32_t) -> RemotePlanReply {
+            ++remote_calls;
+            check(model == "remote-fallback-model", "planner_model must be passed on fallback cases too");
+            RemotePlanReply r;
+            if (mode_case == 0) {
+                r.ok = false;
+                r.error = "connection_refused";
+            } else if (mode_case == 1) {
+                r.ok = true;
+                r.tokens = 5;
+                r.content = "GARBAGE_NOT_A_PLAN";
+            } else {
+                r.ok = true;
+                r.tokens = 15;
+                r.content = "LIST\n1|Part A\n1|Part B\nEND\n"; // mismatch vs PlanClassHint::code
+            }
+            return r;
+        };
+
+        std::jthread worker([&] { runner.run(request, parent, "remote-fallback"); });
+
+        // Local planner MUST be submitted as fallback.
+        auto local_plan = queue.take(true).value();
+        const auto local_prompt = tokenizer.decode(local_plan.job.prompt, false);
+        check(local_prompt.find("Do not answer yet.") != std::string::npos,
+              "fallback must invoke local v2 planner");
+        local_plan.job.on_tokens(tokenizer.encode(
+            "CODE\n@@FILE app.js\n@@UNIT a|2|Helper A\n@@UNIT b|1|Helper B\nEND\n", false));
+        queue.finish(local_plan, {});
+
+        auto b0 = queue.take(true).value();
+        auto b1 = queue.take(true).value();
+        b0.job.on_tokens(tokenizer.encode("function a() { return 1; }\n```", false));
+        queue.finish(b0, {});
+        b1.job.on_tokens(tokenizer.encode("function b() { return 2; }\n```", false));
+        queue.finish(b1, {});
+        worker.join();
+
+        bool done = false;
+        const auto out = tokenizer.decode(parent.wait(1ms, done), true);
+        check(done && parent.error().empty(), "remote fallback to local planner must succeed");
+        check(remote_calls == 1, "remote_planner must be attempted once before local fallback");
+        check(out.find("function a()") != std::string::npos &&
+              out.find("function b()") != std::string::npos,
+              "local fallback must produce stitched CODE output");
+    }
+}
 } // namespace
 
 int main() {
@@ -2108,5 +2270,6 @@ int main() {
     test_p1_eos_prose_header_retry_and_stop_bare_at();
     test_roi4_lpt_dispatch_code_and_list();
     test_plan_class_verdict_trie_mismatch_and_clock();
+    test_remote_planner_code_and_fallback();
     std::cout << "PASS skeleton\n";
 }
