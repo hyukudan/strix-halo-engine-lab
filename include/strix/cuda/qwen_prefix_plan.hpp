@@ -5,9 +5,14 @@
 #include <stdexcept>
 #include <vector>
 
+#include "strix/env_flags.hpp"
 #include "strix/session/mark_plan.hpp"
 
 namespace strix::cuda::qwen_prefix {
+
+[[nodiscard]] inline bool default_root_enabled() {
+    return strix::envcfg::strict_flag("STRIX_CUDA_QWEN_CACHE_ROOT", false);
+}
 
 inline void validate_block(std::uint32_t block) {
     if (!block || block % 4) throw std::invalid_argument("--prefix-cache-block must be a positive multiple of 4");
