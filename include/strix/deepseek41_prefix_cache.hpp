@@ -90,6 +90,8 @@ struct PrefixCacheOptions {
 struct PrefixCacheStats {
     std::uint64_t bytes = 0, blocks = 0, snapshots = 0;
     std::uint64_t lookups = 0, hits = 0, hit_tokens = 0, inserts = 0, evicted_snapshots = 0, evicted_blocks = 0, refused = 0;
+    // Snapshot-less fork gaps observed by lookup (shared > resume).
+    std::uint64_t fork_gap_lookups = 0, fork_gap_rows = 0, fork_gap_max_rows = 0;
     std::uint64_t capture_checks = 0, capture_bypasses = 0, capture_predicted_peak = 0, host_ceiling_bytes = 0;
     std::uint64_t ram_dropped = 0;  // RAM snapshots removed by forget()
     std::uint64_t export_bytes = 0, export_inrun = 0, export_run = 0, export_handoff = 0, export_session = 0;
