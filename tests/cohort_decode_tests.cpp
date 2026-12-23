@@ -3126,6 +3126,142 @@ void test_sibling_fork() {
         check(result.ids == reference.at(result.id - 1), "fork preserves solo ids");
 }
 
+void test_sibling_frontier_checkpoint_home() {
+    struct CountingBackend final : FakeBackend {
+        using FakeBackend::FakeBackend;
+        std::uint64_t prefill_rows = 0;
+        void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> prompt, bool reset,
+                             const CohortPrefillScope& scope) override {
+            prefill_rows += prompt.size();
+            FakeBackend::prefill_request(lane, prompt, reset, scope);
+        }
+        std::vector<std::uint32_t> snapshot_ctx(std::uint32_t lane) const { return ctx_.at(lane); }
+        void restore_ctx(std::uint32_t lane, const std::vector<std::uint32_t>& rows) { ctx_[lane] = rows; }
+    };
+    struct CheckpointHome final : CohortLaneHome {
+        CountingBackend& backend;
+        std::vector<std::uint32_t> checkpoint_prompt;
+        std::vector<std::uint32_t> checkpoint_ctx;
+        std::vector<std::uint64_t> checkpoint_lengths;
+        std::uint64_t restores = 0;
+        explicit CheckpointHome(CountingBackend& b) : backend(b) {}
+        std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) override {
+            if (checkpoint_prompt.empty() || !request.reuse || request.prompt.size() <= checkpoint_prompt.size())
+                return 0;
+            if (!std::equal(checkpoint_prompt.begin(), checkpoint_prompt.end(), request.prompt.begin())) return 0;
+            backend.restore_ctx(lane, checkpoint_ctx);
+            ++restores;
+            return checkpoint_prompt.size();
+        }
+        void prompt_read(std::uint32_t lane, const CohortRequest&,
+                         std::span<const std::uint32_t> committed) noexcept override {
+            if (committed.empty()) return;
+            checkpoint_prompt.assign(committed.begin(), committed.end());
+            checkpoint_ctx = backend.snapshot_ctx(lane);
+            checkpoint_lengths.push_back(committed.size());
+        }
+        void retire(std::uint32_t, const CohortRequest&, std::span<const std::uint32_t>, bool) noexcept override {}
+    };
+
+    // (a)+(b): Siblings wait for the leader to publish at the aligned frontier and restore it without fork_slot.
+    {
+        CountingBackend backend(4, 8, 23);
+        check(!backend.supports_lane_fork(), "checkpoint-home frontier test runs without native fork_slot");
+        CheckpointHome home(backend);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 64;
+        cfg.lane_home = &home;
+        cfg.burst_prefix_align = 4;  // frontier 5 rounds down to 4
+        CohortDecoder decoder(backend, cfg);
+        auto boundary = std::make_shared<const std::size_t>(5);
+        std::vector<std::vector<std::uint32_t>> reference;
+        for (unsigned i = 0; i < 4; ++i) {
+            CohortRequest request;
+            request.id = i + 1;
+            request.prompt = {1, 2, 3, 4, 5, i, 9};
+            request.max_tokens = 8;
+            FakeBackend single(1, 8, 23);
+            CohortConfig solo_cfg;
+            solo_cfg.context_draft = false;
+            solo_cfg.prompt_slice = 64;
+            CohortDecoder solo(single, solo_cfg);
+            solo.submit(request);
+            solo.run();
+            reference.push_back(solo.take_finished().at(0).ids);
+            request.fork_frontier = boundary;
+            decoder.submit(request);
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 4, "checkpoint-home frontier: all 4 siblings finish");
+        check(decoder.burst_prefix_waits() >= 1U, "checkpoint-home frontier: siblings wait for leader");
+        check(decoder.burst_prefix_checkpoints() == 1U, "checkpoint-home frontier: leader publishes one checkpoint");
+        check(!home.checkpoint_lengths.empty() && home.checkpoint_lengths.front() == 4U,
+              "checkpoint-home frontier: frontier 5 rounded down to alignment 4");
+        check(home.restores == 3U, "checkpoint-home frontier: three siblings restore from checkpoint");
+        check(backend.prefill_rows == 6U + 3U * 2U,
+              "checkpoint-home frontier: shared prefix prefilled once (" + std::to_string(backend.prefill_rows) + ")");
+        std::uint64_t cold = 0;
+        for (const auto& result : results) {
+            check(result.error.empty() && result.ids == reference.at(result.id - 1),
+                  "checkpoint-home frontier: preserves solo ids");
+            if (result.restored == 0U) ++cold;
+            else check(result.restored == 4U, "checkpoint-home frontier: restored rows equal aligned frontier");
+        }
+        check(cold == 1U, "checkpoint-home frontier: exactly one cold leader");
+    }
+
+    // (c): Leader cancels before publishing -> sibling falls back to cold prefill without deadlock.
+    {
+        CountingBackend backend(2, 8, 23);
+        CheckpointHome home(backend);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 64;
+        cfg.lane_home = &home;
+        CohortDecoder decoder(backend, cfg);
+        auto boundary = std::make_shared<const std::size_t>(4);
+        CohortRequest leader;
+        leader.id = 1;
+        leader.prompt = {1, 2, 3, 4, 0, 9};
+        leader.max_tokens = 8;
+        leader.fork_frontier = boundary;
+        leader.cancelled = [] { return true; };
+
+        CohortRequest sibling;
+        sibling.id = 2;
+        sibling.prompt = {1, 2, 3, 4, 1, 9};
+        sibling.max_tokens = 8;
+        FakeBackend single(1, 8, 23);
+        CohortConfig solo_cfg;
+        solo_cfg.context_draft = false;
+        solo_cfg.prompt_slice = 64;
+        CohortDecoder solo(single, solo_cfg);
+        solo.submit(sibling);
+        solo.run();
+        const auto expected = solo.take_finished().at(0).ids;
+        sibling.fork_frontier = boundary;
+
+        decoder.submit(leader);
+        decoder.submit(sibling);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 2, "checkpoint-home cancel fallback: both requests finish");
+        for (const auto& result : results) {
+            if (result.id == 1) {
+                check(result.cancelled && result.restored == 0U,
+                      "checkpoint-home cancel fallback: leader cancelled without publishing");
+            } else {
+                check(result.error.empty() && result.restored == 0U && result.ids == expected,
+                      "checkpoint-home cancel fallback: sibling runs cold prefill and matches solo ids");
+            }
+        }
+        check(decoder.burst_prefix_checkpoints() == 0U,
+              "checkpoint-home cancel fallback: no checkpoint published by cancelled leader");
+    }
+}
+
 void test_burst_admission() {
     const std::uint32_t vocab = 23;
     std::vector<CohortRequest> burst;
@@ -5222,6 +5358,7 @@ int main(int argc, char** argv) {
     test_stepped_units_keep_bits();
     test_step_trace_changes_nothing();
     test_sibling_fork();
+    test_sibling_frontier_checkpoint_home();
     test_burst_admission();
     test_grouped_burst_before_decode();
     test_whole_burst_admission_long_prompts();

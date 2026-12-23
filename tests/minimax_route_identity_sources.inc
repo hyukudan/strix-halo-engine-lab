@@ -453,7 +453,7 @@
 {"src/moe_core/wide_moe_plan.hpp", 0x026bdb299ac29b75ULL},
 {"src/serve/adaptive_cluster.cpp", 0xcd56e84e0ae8b154ULL},
 {"src/serve/cluster_handoff.cpp", 0x8e3c783c11996b3fULL},
-{"src/serve/cohort_decode.cpp", 0x84b8ffd47fcd9b3fULL},
+{"src/serve/cohort_decode.cpp", 0xbdacc6a271b33258ULL},
 {"src/serve/cohort_lane_store.cpp", 0xef66451b3848acd0ULL},
 {"src/serve/cohort_passes.cpp", 0xa3835a5cd68821d5ULL},
 {"src/serve/cohort_session.cpp", 0xf409cba7366f7a4cULL},
