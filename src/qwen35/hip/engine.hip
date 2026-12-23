@@ -1492,6 +1492,59 @@ void HipEngine::import_state(std::uint32_t first, std::uint32_t last, std::uint3
     p.kv8_valid = 0;  // and the Int8G16 shadow by the next window
     HK(hipStreamSynchronize(p.stream));
 }
+std::size_t HipEngine::state_row_bytes(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end) const {
+    const auto& p = *p_;
+    core::require_single_pass_state(p.lp.on, "state_row_bytes");
+    if (p.tp.on) throw std::logic_error("state_row_bytes: tensor-parallel decode is on (the caches hold this rank's heads only)");
+    if (layer < p.own_begin || layer >= p.own_end) throw std::invalid_argument("state_row_bytes: layer outside the owned range");
+    if (row_begin >= row_end || row_end > p.opt.max_positions)
+        throw std::invalid_argument("state_row_bytes: invalid row range");
+    return p.gdn_index[layer] != ~0U ? p.sb + p.cb : 2U * std::size_t(row_end - row_begin) * p.KW * 2U;
+}
+void HipEngine::export_state_rows(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end, void* host) const {
+    auto& p = *p_;
+    core::require_single_pass_state(p.lp.on, "export_state_rows");
+    if (p.tp.on) throw std::logic_error("export_state_rows: tensor-parallel decode is on (the caches hold this rank's heads only)");
+    if (p.pending) throw std::logic_error("export_state_rows: a deferred window is pending");
+    (void)state_row_bytes(layer, row_begin, row_end);
+    auto* out = static_cast<std::byte*>(host);
+    const auto copy = [&](const void* d, std::size_t bytes) {
+        HK(hipMemcpyAsync(out, d, bytes, hipMemcpyDeviceToHost, p.stream)); out += bytes; };
+    const auto& y = p.L[layer];
+    if (p.gdn_index[layer] != ~0U) {
+        copy(p.gdn_buf.committed_at(std::size_t(p.gdn_index[layer]) * p.sb / 4U), p.sb);
+        copy(y.conv_state, p.cb);
+    } else {
+        const auto kv = std::size_t(row_end - row_begin) * p.KW * 2U;
+        const auto off = std::size_t(row_begin) * p.KW;
+        copy(y.k_cache + off, kv);
+        copy(y.v_cache + off, kv);
+    }
+    HK(hipStreamSynchronize(p.stream));
+}
+void HipEngine::import_state_rows(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end, const void* host) {
+    auto& p = *p_;
+    core::require_single_pass_state(p.lp.on, "import_state_rows");
+    if (p.tp.on) throw std::logic_error("import_state_rows: tensor-parallel decode is on (the caches hold this rank's heads only)");
+    if (p.pending) throw std::logic_error("import_state_rows: a deferred window is pending");
+    (void)state_row_bytes(layer, row_begin, row_end);
+    const auto* in = static_cast<const std::byte*>(host);
+    const auto copy = [&](void* d, std::size_t bytes) {
+        HK(hipMemcpyAsync(d, in, bytes, hipMemcpyHostToDevice, p.stream)); in += bytes; };
+    auto& y = p.L[layer];
+    if (p.gdn_index[layer] != ~0U) {
+        copy(p.gdn_buf.committed_at(std::size_t(p.gdn_index[layer]) * p.sb / 4U), p.sb);
+        copy(y.conv_state, p.cb);
+    } else {
+        const auto kv = std::size_t(row_end - row_begin) * p.KW * 2U;
+        const auto off = std::size_t(row_begin) * p.KW;
+        copy(y.k_cache + off, kv);
+        copy(y.v_cache + off, kv);
+    }
+    p.vt_valid = 0;   // imported V rows: the V^T copy is rebuilt from the cache by the next wide window
+    p.kv8_valid = 0;  // and the Int8G16 shadow by the next window
+    HK(hipStreamSynchronize(p.stream));
+}
 void HipEngine::bench_seek(std::uint32_t pos) {
     if (pos > p_->opt.max_positions) throw std::invalid_argument("bench_seek beyond max_positions");
     p_->committed = pos;
