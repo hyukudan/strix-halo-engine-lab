@@ -830,6 +830,12 @@ PrefixLookup PrefixCache::lookup(std::span<const std::uint32_t> tokens, std::uin
         ++stats_.hits;
         stats_.hit_tokens += out.resume;
     }
+    if (out.shared > out.resume) {
+        const std::uint64_t gap = out.shared - out.resume;
+        ++stats_.fork_gap_lookups;
+        stats_.fork_gap_rows += gap;
+        if (gap > stats_.fork_gap_max_rows) stats_.fork_gap_max_rows = gap;
+    }
     return out;
 }
 

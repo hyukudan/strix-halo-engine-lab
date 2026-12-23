@@ -418,6 +418,67 @@ void test_bounded_plan() {
     expect(rejected == 4U, "bounded plan rejects a bound that is not a positive multiple of the window, and no new row");
 }
 
+void test_fork_resume_cone() {
+    using namespace strix::ds41;
+    const SuffixReplayGeometry g; // 40 layers, first_decoder 20, window 128, draft 128 x 3
+
+    // (a) shared == resume (no gap): decoder layers match plan_suffix_replay, zero gap row-layers.
+    {
+        const auto cone = plan_fork_resume_cone(g, 4096, 4096, 8192);
+        const auto ref = plan_suffix_replay(g, 4096, 8192);
+        expect(cone.fork_gap_rows == 0U && cone.suffix_rows == 4096U &&
+               cone.encoder_gap_row_layers == 0U && cone.decoder_gap_row_layers == 0U &&
+               cone.full_gap_row_layers == 0U && !cone.decoder_crosses_shared,
+               "fork resume cone (a): no gap reports zero gap work");
+        bool same_dec = cone.layers.size() == ref.layers.size();
+        for (std::uint32_t l = g.first_decoder; same_dec && l < g.layers; ++l)
+            same_dec = cone.layers[l].out_begin == ref.layers[l].out_begin &&
+                       cone.layers[l].kv_begin == ref.layers[l].kv_begin;
+        expect(same_dec, "fork resume cone (a): decoder layers match plan_suffix_replay");
+    }
+
+    // (b) shared > resume with suffix >= decoder cone: encoder-only cone in the gap.
+    {
+        const auto cone = plan_fork_resume_cone(g, 20000, 0, 24000);
+        // sum_{m=0}^{19} 127 * m = 127 * 190 = 24,130 encoder gap row-layers.
+        expect(cone.fork_gap_rows == 20000U && cone.suffix_rows == 4000U &&
+               !cone.decoder_crosses_shared && cone.decoder_gap_row_layers == 0U &&
+               cone.encoder_gap_row_layers == 24130U &&
+               cone.encoder_output_begin == 20000U &&
+               cone.encoder_input_begin == 20000U - 19U * 127U &&
+               cone.full_gap_row_layers == 20000U * 40U,
+               "fork resume cone (b): 20K gap with long suffix needs exactly 24,130 encoder gap row-layers");
+    }
+
+    // (c) shared > resume with short suffix: decoder cone and encoder cone both cross shared_kv_end.
+    {
+        const auto cone = plan_fork_resume_cone(g, 20000, 0, 20100);
+        expect(cone.fork_gap_rows == 20000U && cone.suffix_rows == 100U &&
+               cone.decoder_crosses_shared && cone.decoder_gap_row_layers > 0U &&
+               cone.encoder_gap_row_layers > 24130U &&
+               cone.encoder_output_begin == cone.decoder_input_begin &&
+               cone.encoder_input_begin < cone.encoder_output_begin,
+               "fork resume cone (c): short suffix extends both decoder and encoder cones into the gap");
+    }
+
+    // (d) out-of-bounds / empty prompt edge cases.
+    {
+        const auto empty_work = plan_fork_resume_cone(g, 1024, 1024, 1024);
+        expect(empty_work.fork_gap_rows == 0U && empty_work.suffix_rows == 0U &&
+               empty_work.encoder_gap_row_layers == 0U && empty_work.decoder_gap_row_layers == 0U,
+               "fork resume cone (d): resume == shared == prompt_len is zero-work");
+        unsigned rejected = 0;
+        const auto check_bad = [&](std::uint64_t shared, std::uint64_t resume, std::uint64_t total) {
+            try { (void)plan_fork_resume_cone(g, shared, resume, total); }
+            catch (const std::invalid_argument&) { ++rejected; }
+        };
+        check_bad(0, 0, 0);        // empty prompt
+        check_bad(100, 101, 200);  // resume > shared
+        check_bad(201, 100, 200);  // shared > prompt_len
+        expect(rejected == 3U, "fork resume cone (d): rejects empty prompt and out-of-bounds indices");
+    }
+}
+
 int main() {
     {
         using Plan = strix::ds41::EngramOverlap;
@@ -510,6 +571,7 @@ int main() {
     invalid([&] { validate_bounded_replay(256, true, 0, 40, 64, 0, true, false); });
     expect(rejected == 7U, "bounded replay rejects unsupported and contradictory configurations");
     test_passes();
+    test_fork_resume_cone();
     test_memory_admission();
     test_state_transfer_framing();
     if (failures) {
