@@ -198,6 +198,8 @@ std::string sanitize_preview(std::string_view text, std::size_t edge = 120) {
             if (c == '\n') out += "\\n";
             else if (c == '\r') out += "\\r";
             else if (c == '\t') out += "\\t";
+            else if (c == '"') out += "\\\"";
+            else if (c == '\\') out += "\\\\";
             else if (c < 0x20U || c == 0x7fU) {
                 char buf[8];
                 std::snprintf(buf, sizeof(buf), "\\x%02x", c);
@@ -336,7 +338,36 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
              raw_outline.find("<think>") != std::string::npos ||
              raw_outline.find("</thinking>") != std::string::npos ||
              raw_outline.find("<thinking>") != std::string::npos);
-        const auto outline_text = raw_has_think ? raw_outline : tokenizer.decode(outline, true);
+        std::string outline_text;
+        if (raw_has_think) {
+            std::size_t after_close = 0;
+            bool found_close_token = false;
+            for (const std::string_view close_tag : {"</think>", "</thinking>"}) {
+                const auto id = tokenizer.find(close_tag);
+                if (id >= tokenizer.vocab_size()) continue;
+                for (std::size_t i = outline.size(); i > 0; --i) {
+                    if (outline[i - 1] == id) {
+                        if (!found_close_token || i > after_close) {
+                            after_close = i;
+                            found_close_token = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (found_close_token) {
+                const auto tail = std::span<const std::uint32_t>(outline).subspan(after_close);
+                const auto raw_tail = tokenizer.decode(tail, false);
+                const bool tail_unclosed =
+                    raw_tail.find("<think>") != std::string::npos ||
+                    raw_tail.find("<thinking>") != std::string::npos;
+                outline_text = tail_unclosed ? raw_tail : tokenizer.decode(tail, true);
+            } else {
+                outline_text = raw_outline;
+            }
+        } else {
+            outline_text = tokenizer.decode(outline, true);
+        }
         auto titles = parse_outline(outline_text, k);
         if (titles.empty()) {
             log_planner_fallback("planner_parse_failed", request_id, spent, planner.max_tokens,
