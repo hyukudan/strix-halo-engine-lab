@@ -1036,7 +1036,10 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         std::fprintf(stderr, "%s\n", config_.lane_speculation.adaptive_draft.table_receipt().c_str());
     }
     config_.prompt_order = static_cast<PromptOrder>(envcfg::choice(
-        "STRIX_SERVE_PROMPT_ORDER", {"short-class", "shortest", "longest"}, static_cast<int>(config_.prompt_order)));
+        "STRIX_SERVE_PROMPT_ORDER", {"short-class", "shortest", "longest", "short-class-srf"},
+        static_cast<int>(config_.prompt_order)));
+    config_.prompt_gap_ms = envcfg::number<double>(
+        "STRIX_SERVE_PROMPT_GAP_MS", config_.prompt_gap_ms, 0.0, std::numeric_limits<double>::max());
     config_.overtake_unit = static_cast<OvertakeUnit>(envcfg::choice(
         "STRIX_SERVE_OVERTAKE_UNIT", {"request", "step"}, static_cast<int>(config_.overtake_unit)));
     config_.prompt_group.route_lookahead = envcfg::number<std::uint32_t>("STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD",

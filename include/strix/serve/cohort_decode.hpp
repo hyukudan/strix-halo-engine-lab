@@ -1152,6 +1152,7 @@ struct CohortConfig {
     // the actual chunk, an absorbed tail included); a piece whose predicted pass still exceeds the target (the floor,
     // or the smallest bit-safe piece when no cut fits) is recorded (CohortDecoder::gap_overshoots). The row cost is
     // learned only from calls of one backend pass of at least the floor.
+    // STRIX_SERVE_PROMPT_GAP_MS=<ms> overrides this value (default 0 = off, backward-compatible).
     double prompt_gap_ms = 0.0;
     double prompt_pass_fixed_ms = 0.0;  // the backend's fixed cost of one prefill pass (data: weights re-read per pass)
     double prompt_share = 1.0;          // ms of decode owed per ms of prompt while lanes decode
