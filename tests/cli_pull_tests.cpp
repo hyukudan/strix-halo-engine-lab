@@ -199,33 +199,58 @@ void test_pull_resume_verify_and_offline_guard() {
         expect(step.find("url")->as_string() == "https://huggingface.co/org/tiny-demo/resolve/cafebabe/tiny.gguf", "exact URL surfaced");
     }
 
-    // 2. Non-dry-run when incomplete returns exit code 2 with clear actionable message (no crash, no silent stub).
+    // 2. When download backend is unavailable (e.g. curl missing), returns exit code 2 with clear actionable message.
+    const ms::DownloadFn missing_curl = [](const ms::DownloadRequest&) -> ms::DownloadResult {
+        return {false, true, 0, "curl not found on PATH; install curl or fetch the model files manually"};
+    };
     {
         std::ostringstream out;
-        const int rc = cli::dispatch(
+        const int rc = cli::dispatch_pull(
             cli::parse({"pull", "td", "--store-dir", store_dir.string(), "--catalog", catalog_path.string()}),
-            "bin", tmp.path, probes, exists, out);
-        expect(rc == 2, "incomplete non-dry-run pull returns exit code 2");
-        expect(out.str().find("network download backend is not wired yet") != std::string::npos,
+            tmp.path, out, missing_curl);
+        expect(rc == 2, "missing curl pull returns exit code 2");
+        expect(out.str().find("curl not found on PATH") != std::string::npos,
                "clear actionable message printed when download backend unavailable");
         expect(out.str().find("tiny.gguf.part (6 bytes)") != std::string::npos,
                "text output prints resumable .part info");
     }
 
-    // 3. Non-dry-run with --json when incomplete still emits valid JSON and returns 2.
+    // 3. Non-dry-run with --json when backend unavailable emits valid JSON and returns 2.
     {
         std::ostringstream out;
-        const int rc = cli::dispatch(
+        const int rc = cli::dispatch_pull(
             cli::parse({"pull", "td", "--json", "--store-dir", store_dir.string(), "--catalog", catalog_path.string()}),
-            "bin", tmp.path, probes, exists, out);
-        expect(rc == 2, "incomplete non-dry-run json pull returns 2");
+            tmp.path, out, missing_curl);
+        expect(rc == 2, "missing curl json pull returns 2");
         const auto doc = strix::serve::parse_json(out.str());
         expect(doc.find("status")->as_string() == "download_backend_unavailable", "json status download_backend_unavailable");
         expect(doc.find("message") != nullptr && !doc.find("message")->as_string().empty(), "json includes actionable message");
     }
 
-    // 4. Populate verified file -> non-dry-run pull succeeds offline with exit code 0!
-    write_bytes(store_dir / "tiny_demo" / "tiny.gguf", model_bytes);
+    // 4. Resumable download from existing 6-byte .part file succeeds offline via mock downloader!
+    {
+        std::uint64_t observed_resume_offset = 0;
+        const ms::DownloadFn resume_dl = [&](const ms::DownloadRequest& req) -> ms::DownloadResult {
+            observed_resume_offset = req.resume_offset;
+            std::ofstream f(req.part_path, std::ios::binary | std::ios::app);
+            const std::string tail = model_bytes.substr(static_cast<std::size_t>(req.resume_offset));
+            f.write(tail.data(), static_cast<std::streamsize>(tail.size()));
+            return {true, false, 0, {}};
+        };
+        std::ostringstream out;
+        const int rc = cli::dispatch_pull(
+            cli::parse({"pull", "td", "--json", "--store-dir", store_dir.string(), "--catalog", catalog_path.string()}),
+            tmp.path, out, resume_dl);
+        expect(rc == 0, "resumed pull exits 0");
+        expect(observed_resume_offset == 6, "resumed pull passed existing .part offset 6");
+        const auto doc = strix::serve::parse_json(out.str());
+        expect(doc.find("status")->as_string() == "completed", "resumed pull json status completed");
+        expect(fs::exists(store_dir / "tiny_demo" / "tiny.gguf"), "resumed file promoted to dest_path");
+        expect(!fs::exists(store_dir / "tiny_demo" / "tiny.gguf.part"), "resumed .part cleaned up");
+        expect(ms::sha256_file_hex(store_dir / "tiny_demo" / "tiny.gguf") == model_sha, "resumed file sha256 matches");
+    }
+
+    // 5. Already-verified file -> non-dry-run pull via cli::dispatch succeeds offline with exit code 0!
     {
         std::ostringstream out;
         const int rc = cli::dispatch(
@@ -238,7 +263,7 @@ void test_pull_resume_verify_and_offline_guard() {
         expect(doc.find("steps")->as_array().at(0).find("action")->as_string() == "skip_verified", "verified file skipped");
     }
 
-    // 5. Corrupt file -> plan reports redownload_corrupt.
+    // 6. Corrupt file -> plan reports redownload_corrupt, and SHA-256 mismatch during redownload is rejected.
     std::string corrupt = model_bytes;
     corrupt[0] = 'X';
     write_bytes(store_dir / "tiny_demo" / "tiny.gguf", corrupt);
@@ -252,6 +277,42 @@ void test_pull_resume_verify_and_offline_guard() {
         expect(!doc.find("already_complete")->as_bool(), "corrupt file not already_complete");
         expect(doc.find("steps")->as_array().at(0).find("action")->as_string() == "redownload_corrupt",
                "corrupt file flagged as redownload_corrupt");
+    }
+    {
+        const ms::DownloadFn bad_dl = [&](const ms::DownloadRequest& req) -> ms::DownloadResult {
+            std::string wrong = model_bytes;
+            wrong[0] = 'Y';
+            write_bytes(req.part_path, wrong);
+            return {true, false, 0, {}};
+        };
+        std::ostringstream out;
+        const int rc = cli::dispatch_pull(
+            cli::parse({"pull", "td", "--json", "--store-dir", store_dir.string(), "--catalog", catalog_path.string()}),
+            tmp.path, out, bad_dl);
+        expect(rc == 1, "sha256 mismatch returns exit code 1");
+        const auto doc = strix::serve::parse_json(out.str());
+        expect(doc.find("status")->as_string() == "failed", "sha256 mismatch status failed");
+        expect(doc.find("message")->as_string().find("sha256 mismatch") != std::string::npos,
+               "sha256 mismatch message surfaced");
+        expect(!fs::exists(store_dir / "tiny_demo" / "tiny.gguf.part"), "corrupt .part cleaned up on mismatch");
+    }
+
+    // 7. Redownload corrupt with valid payload atomically replaces corrupt file.
+    {
+        std::uint64_t redownload_offset = 999;
+        const ms::DownloadFn good_dl = [&](const ms::DownloadRequest& req) -> ms::DownloadResult {
+            redownload_offset = req.resume_offset;
+            write_bytes(req.part_path, model_bytes);
+            return {true, false, 0, {}};
+        };
+        std::ostringstream out;
+        const int rc = cli::dispatch_pull(
+            cli::parse({"pull", "td", "--json", "--store-dir", store_dir.string(), "--catalog", catalog_path.string()}),
+            tmp.path, out, good_dl);
+        expect(rc == 0, "redownload_corrupt with valid bytes exits 0");
+        expect(redownload_offset == 0, "redownload_corrupt starts from offset 0");
+        expect(ms::sha256_file_hex(store_dir / "tiny_demo" / "tiny.gguf") == model_sha,
+               "redownload_corrupt atomically replaced corrupt file");
     }
 }
 
