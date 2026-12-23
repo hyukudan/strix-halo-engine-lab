@@ -202,50 +202,6 @@ __global__ __launch_bounds__(256) void hc_pre_v3_kernel(const float* X, const fl
         xr[d] = core::hc::packed_dot(m, Xr, d, kHidden);
 }
 
-// R1 router: block (group of 32 outputs, row); LDS tiles of 32 rows x 256 inputs (F16 -> float, exact) + the x tile,
-// loaded by waves 1..7; lanes 0..31 of wave 0 run the 32 chains.
-constexpr unsigned kTR = 128;  // router tile width: 2 x 32 x 129 floats + x tiles = 34 KB of LDS
-__global__ __launch_bounds__(256) void router_dense_kernel(const float* x, const std::uint16_t* W, float* y) {
-    __shared__ float wt[2][32][kTR + 1];
-    __shared__ float xt[2][kTR];
-    const unsigned g = blockIdx.x, r = blockIdx.y, l = threadIdx.x;
-    const unsigned o0 = g * 32, nout = kExperts - o0 < 32 ? kExperts - o0 : 32;
-    const float* xr = x + static_cast<std::size_t>(r) * kHidden;
-    constexpr unsigned kTiles = kHidden / kTR;
-    auto load = [&](unsigned t, unsigned buf) {
-        for (unsigned idx = l - 32; idx < (32 + 1) * kTR; idx += 224) {
-            const unsigned j = idx / kTR, k = idx % kTR;
-            if (j < 32) {
-                if (j < nout) wt[buf][j][k] = f16_to_float(W[static_cast<std::size_t>(o0 + j) * kHidden + t * kTR + k]);
-            } else {
-                xt[buf][k] = xr[t * kTR + k];
-            }
-        }
-    };
-    if (l >= 32) load(0, 0);
-    __syncthreads();
-    float acc = 0.0F;
-    for (unsigned t = 0; t < kTiles; ++t) {
-        const unsigned b = t & 1U;
-        if (l >= 32 && t + 1 < kTiles) load(t + 1, b ^ 1U);
-        if (l < nout)
-            for (unsigned k = 0; k < kTR; ++k) acc = __builtin_fmaf(xt[b][k], wt[b][l][k], acc);
-        __syncthreads();
-    }
-    if (l < nout) y[static_cast<std::size_t>(r) * kExperts + o0 + l] = acc;
-}
-
-// R1 router, pipelined: block (group of 32 outputs, row), 3-stage LDS tiles of 32 x 128 (F16 -> float, exact).
-__global__ __launch_bounds__(256) void router_dense_v2_kernel(const float* x, const std::uint16_t* W, float* y) {
-    __shared__ __attribute__((aligned(16))) float wt[3][32][128 + 4];
-    __shared__ __attribute__((aligned(16))) float xt[3][128];
-    const unsigned g = blockIdx.x, r = blockIdx.y, l = threadIdx.x;
-    const unsigned o0 = g * 32, nout = kExperts - o0 < 32 ? kExperts - o0 : 32;
-    const float acc = lds_chains<32, 128, 3, true>(x + static_cast<std::size_t>(r) * kHidden, W + static_cast<std::size_t>(o0) * kHidden,
-                                                   kHidden, nout, kHidden, wt, xt);
-    if (l < nout) y[static_cast<std::size_t>(r) * kExperts + o0 + l] = acc;
-}
-
 // f(std::integral_constant<unsigned, i>{}) for i = 0..N-1, unrolled at compile time (register-array indices stay constant).
 template <unsigned N, class Fn> __device__ __forceinline__ void static_for(Fn&& fn) {
     [&]<unsigned... I>(std::integer_sequence<unsigned, I...>) { (fn(std::integral_constant<unsigned, I>{}), ...); }(std::make_integer_sequence<unsigned, N>{});
@@ -448,27 +404,53 @@ __global__ __launch_bounds__(1024) void hc_pre_v5_kernel(const float* X, const f
         xr[d] = core::hc::packed_dot(m, Xr, d, kHidden);
 }
 
-__global__ __launch_bounds__(1024) void router_dense_v3_kernel(const float* x, const std::uint16_t* W, float* y) {
-    __shared__ __attribute__((aligned(16))) float wt[3][32][128 + 4];
-    __shared__ __attribute__((aligned(16))) float xt[3][128];
+// R1 router variants (all bitwise == Tier A):
+//   V == 0: 32 outputs / 256 threads, 2-stage 32 x 128 LDS tiles (F16 -> float, exact), scalar chain step (34 KB LDS).
+//   V == 1: 32 outputs / 256 threads, 3-stage 32 x 128 LDS tiles via lds_chains.
+//   V == 2: 32 outputs / 1024 threads, 3-stage 32 x 128 LDS tiles via lds_chains_deep (8 tiles in flight).
+//   V == 3: 8 outputs / 256 threads (36 blocks/row), 3-stage 8 x 128 LDS tiles via lds_chains_deep with LDS-only barriers.
+constexpr unsigned kTR = 128;  // router tile width
+template <int V, unsigned NOUT, unsigned NT, bool LB = false>
+__global__ __launch_bounds__(NT) void router_dense_kernel(const float* x, const std::uint16_t* W, float* y) {
+    static_assert(V >= 0 && V <= 3, "unknown router_dense variant");
+    static_assert(V != 3 || kExperts % NOUT == 0, "36 full groups");
+    constexpr unsigned kStages = V == 0 ? 2 : 3;
+    constexpr unsigned kPad = V == 0 ? 1 : 4;
+    __shared__ __attribute__((aligned(16))) float wt[kStages][NOUT][kTR + kPad];
+    __shared__ __attribute__((aligned(16))) float xt[kStages][kTR];
     const unsigned g = blockIdx.x, r = blockIdx.y, l = threadIdx.x;
-    const unsigned o0 = g * 32, nout = kExperts - o0 < 32 ? kExperts - o0 : 32;
-    const float acc = lds_chains_deep<32, 128, 3, 8, true, 1024>(x + static_cast<std::size_t>(r) * kHidden, W + static_cast<std::size_t>(o0) * kHidden,
-                                                           kHidden, nout, kHidden, wt, xt);
+    const unsigned o0 = g * NOUT;
+    const unsigned nout = (kExperts % NOUT == 0) ? NOUT : (kExperts - o0 < NOUT ? kExperts - o0 : NOUT);
+    const float* xr = x + static_cast<std::size_t>(r) * kHidden;
+    const std::uint16_t* Wr = W + static_cast<std::size_t>(o0) * kHidden;
+    float acc = 0.0F;
+    if constexpr (V == 0) {
+        constexpr unsigned kTiles = kHidden / kTR;
+        auto load = [&](unsigned t, unsigned buf) {
+            for (unsigned idx = l - 32; idx < (NOUT + 1) * kTR; idx += NT - 32) {
+                const unsigned j = idx / kTR, k = idx % kTR;
+                if (j < NOUT) {
+                    if (j < nout) wt[buf][j][k] = f16_to_float(Wr[static_cast<std::size_t>(j) * kHidden + t * kTR + k]);
+                } else {
+                    xt[buf][k] = xr[t * kTR + k];
+                }
+            }
+        };
+        if (l >= 32) load(0, 0);
+        __syncthreads();
+        for (unsigned t = 0; t < kTiles; ++t) {
+            const unsigned b = t & 1U;
+            if (l >= 32 && t + 1 < kTiles) load(t + 1, b ^ 1U);
+            if (l < nout)
+                for (unsigned k = 0; k < kTR; ++k) acc = __builtin_fmaf(xt[b][k], wt[b][l][k], acc);
+            __syncthreads();
+        }
+    } else if constexpr (V == 1) {
+        acc = lds_chains<NOUT, kTR, kStages, true>(xr, Wr, kHidden, nout, kHidden, wt, xt);
+    } else {
+        acc = lds_chains_deep<NOUT, kTR, kStages, 8, true, NT, LB>(xr, Wr, kHidden, nout, kHidden, wt, xt);
+    }
     if (l < nout) y[static_cast<std::size_t>(r) * kExperts + o0 + l] = acc;
-}
-
-// Variant 3: 8 outputs per 256-thread block (36 blocks per row instead of 9, so more of the GPU streams the 2.36 MB),
-// LDS-only tile barriers. 160 loader lanes (8 x 16 F16 items + 32 x items), lanes 0..7 run the chains.
-__global__ __launch_bounds__(256) void router_dense_v4_kernel(const float* x, const std::uint16_t* W, float* y) {
-    __shared__ __attribute__((aligned(16))) float wt[3][8][128 + 4];
-    __shared__ __attribute__((aligned(16))) float xt[3][128];
-    const unsigned g = blockIdx.x, r = blockIdx.y, l = threadIdx.x;
-    const unsigned o0 = g * 8;
-    static_assert(kExperts % 8 == 0, "36 full groups");
-    const float acc = lds_chains_deep<8, 128, 3, 8, true, 256, true>(x + static_cast<std::size_t>(r) * kHidden, W + static_cast<std::size_t>(o0) * kHidden,
-                                                                     kHidden, 8, kHidden, wt, xt);
-    if (l < 8) y[static_cast<std::size_t>(r) * kExperts + o0 + l] = acc;
 }
 
 // Diagnostic (timing only, design notes): the 24 consumer chains of hc_pre over 128 tiles that all read ONE LDS stage
@@ -536,10 +518,10 @@ void hc_pre_v3(const float* X, const float* fn, const float* base, const float* 
 }
 void router_dense(const float* x, const std::uint16_t* router, float* logits, unsigned rows, hipStream_t s, int variant) {
     if (variant < 0) variant = rows <= 2 ? 3 : 2;  // measured crossover between 2 and 4 rows
-    if (variant == 0) router_dense_kernel<<<dim3((kExperts + 31) / 32, rows), 256, 0, s>>>(x, router, logits);
-    else if (variant == 1) router_dense_v2_kernel<<<dim3((kExperts + 31) / 32, rows), 256, 0, s>>>(x, router, logits);
-    else if (variant == 2) router_dense_v3_kernel<<<dim3((kExperts + 31) / 32, rows), 1024, 0, s>>>(x, router, logits);
-    else router_dense_v4_kernel<<<dim3(kExperts / 8, rows), 256, 0, s>>>(x, router, logits);
+    if (variant == 0) router_dense_kernel<0, 32, 256><<<dim3((kExperts + 31) / 32, rows), 256, 0, s>>>(x, router, logits);
+    else if (variant == 1) router_dense_kernel<1, 32, 256><<<dim3((kExperts + 31) / 32, rows), 256, 0, s>>>(x, router, logits);
+    else if (variant == 2) router_dense_kernel<2, 32, 1024, false><<<dim3((kExperts + 31) / 32, rows), 1024, 0, s>>>(x, router, logits);
+    else router_dense_kernel<3, 8, 256, true><<<dim3(kExperts / 8, rows), 256, 0, s>>>(x, router, logits);
     ok(hipGetLastError(), "glm router_dense");
 }
 void hc_chains_lds_only(const float* F, const float* fn, float* z, hipStream_t s, int pf) {
