@@ -744,12 +744,14 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
     };
     const auto emit = [&](std::span<const std::uint32_t> ids) {
         if (!stats.generated_tokens) first_emit = std::chrono::steady_clock::now();
-        if (!parent.publish_decode(request.prompt.size(), ids)) return false;
+        const bool keep = !request.output || !request.output->consume_tokens || request.output->consume_tokens(ids);
+        if (!parent.publish_decode(request.prompt.size(), ids) || !keep) return false;
         stats.generated_tokens += ids.size();
         return true;
     };
     std::shared_ptr<SamplingHistory> last_planner_inner_history;
     const auto single = [&](GenerationJob job, Ids* outline, std::string_view fallback_reason = {}) {
+        job.output.reset();
         if (job.sampling.history) job.sampling.history = job.sampling.history->fresh(job.max_tokens);
         if (outline) last_planner_inner_history = job.sampling.history;
         // The planner owns the published thought unless a single-job fallback replaces it.
@@ -785,6 +787,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (slots < 2 || k < 2) return single(request, nullptr, "slots");
         if (request.max_tokens < 2U * kMinSectionTokens + 1U) return single(request, nullptr, "budget");
         auto planner = request;
+        planner.output.reset();
         const std::string v2_prompt = plan_v2
             ? build_v2_planner_prompt(k, mode != SkeletonMode::on, plan_class)
             : std::string{};
@@ -1262,6 +1265,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         branches.reserve(count);
         for (const auto& point : plan.points) {
             auto child = request;
+            child.output.reset();
             child.prompt = prefix;
             const auto suffix = point.suffix.tokens();
             child.prompt.insert(child.prompt.end(), suffix.begin(), suffix.end());

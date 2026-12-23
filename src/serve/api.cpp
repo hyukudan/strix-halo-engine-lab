@@ -444,6 +444,7 @@ struct ApiRequestScope {
     std::shared_ptr<ApiConnection> connection;
     std::shared_ptr<GenerationTicket> ticket; // one external generation per request
     std::shared_ptr<SamplingHistory> thinking_guard;
+    std::shared_ptr<GenerationContext> skeleton_context;
     std::jthread skeleton_worker;
     std::string skeleton_requested, skeleton_decline;
     ClusterLease cluster_lease;
@@ -2089,8 +2090,8 @@ struct ApiService::Impl {
             else if (!job.session_id.empty() || !job.cache_conversation.empty() || !job.session.empty() ||
                      body.find("session")) reason = "session";
             else if (job.constraint || body.find("response_format")) reason = "constraint";
-            else if (job.output) reason = "output";
-            else if (job.family_context) reason = "family_context";
+            else if (job.output && !job.output->skeleton_safe) reason = "output";
+            else if (job.family_context && !job.family_context->skeleton_safe()) reason = "family_context";
             else if (job.embeds) reason = "embeds";
             else if (job.trace_emissions) reason = "trace";
             else if (job.prompt_tail) reason = "prompt_tail";
@@ -2100,6 +2101,7 @@ struct ApiService::Impl {
         }
         if (mode != SkeletonMode::off && api_request_scope->skeleton_decline.empty()) {
             ticket = std::make_shared<GenerationTicket>();
+            if (job.output) ticket->attach_output(job.output);
             const auto ceiling = request_context_ceiling ? std::min(context_tokens, request_context_ceiling) : context_tokens;
             SkeletonOrchestrator runner{queue, *tokenizer, ceiling, config.http_slots,
                                         thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard,
@@ -2122,6 +2124,7 @@ struct ApiService::Impl {
                                            res.completion_tokens, res.elapsed_ms};
                 };
             }
+            api_request_scope->skeleton_context = job.family_context;
             api_request_scope->skeleton_worker = std::jthread(
                 [runner, ticket, job = std::move(job), id = current_request_id] {
                     runner.run(job, *ticket, id);
