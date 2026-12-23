@@ -38,6 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import threading
@@ -579,36 +580,66 @@ def validate_emission_trace(trace, tokens):
     return (times, counts), None
 
 
-def sse_data(response):
+def _resolve_api_key(api_key=None):
+    """Return explicit api_key or read from env; never log or persist the returned value."""
+    if api_key is not None:
+        return api_key or None
+    return os.environ.get("STRIX_API_KEY") or os.environ.get("OPENAI_API_KEY") or None
+
+
+def sse_data(response, *, is_cancelled=None):
     """Yield payloads from the serving API's one-line SSE data fields."""
     for line in response:
+        if is_cancelled is not None and is_cancelled():
+            break
         if line.startswith(b"data:"):
             yield line[5:].strip()
+        if is_cancelled is not None and is_cancelled():
+            break
 
 
-def stream_request(url, body, timeout, clock=time.perf_counter, *, on_content=None):
+def stream_request(url, body, timeout, clock=time.perf_counter, *, on_content=None,
+                   api_key=None, is_cancelled=None, on_open=None):
     """Sends one streamed request and returns its event record (see request_metrics)."""
     event = dict(arrival=clock(), token_times=[], chunk_token_counts=[], tokens=None, error=None)
-    request = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    if is_cancelled is not None and is_cancelled():
+        event["cancelled"] = True
+        return event
+    headers = {"Content-Type": "application/json"}
+    token = _resolve_api_key(api_key)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
+            if on_open is not None:
+                on_open(response)
             for key, header in (("replica", "X-Strix-Replica"), ("cluster_mode", "X-Strix-Cluster-Mode")):
                 value = getattr(response, "headers", {}).get(header)
                 if value:
                     event[key] = value
-            for payload in sse_data(response):
+            for payload in sse_data(response, is_cancelled=is_cancelled):
                 now = clock()
                 if payload == b"[DONE]":
                     event["finished"] = now
                     break
                 chunk = json.loads(payload)
-                trace = find_key(chunk.get("strix"), "token_emissions")
+                strix_chunk = chunk.get("strix")
+                if isinstance(strix_chunk, dict):
+                    event.setdefault("strix", {}).update(strix_chunk)
+                timings_chunk = chunk.get("timings")
+                if isinstance(timings_chunk, dict):
+                    event.setdefault("timings", {}).update(timings_chunk)
+                trace = find_key(strix_chunk, "token_emissions")
                 if trace is not None:
                     event["emission_trace_present"] = True
                     event["emission_trace"] = trace
                 if "error" in chunk:
                     event["error"] = "server error: " + json.dumps(chunk["error"])[:200]
                     break
+                for choice in chunk.get("choices") or []:
+                    if isinstance(choice, dict) and isinstance(choice.get("finish_reason"), str):
+                        event["finish_reason"] = choice["finish_reason"]
                 if _chunk_has_text(chunk):
                     event["token_times"].append(now)
                     if on_content is not None:
@@ -624,23 +655,31 @@ def stream_request(url, body, timeout, clock=time.perf_counter, *, on_content=No
                         event["tokens"] = usage["completion_tokens"]
                     if isinstance(usage.get("prompt_tokens"), int):
                         event["prompt_tokens"] = usage["prompt_tokens"]
+                    details = usage.get("prompt_tokens_details")
+                    if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+                        event["cached_tokens"] = details["cached_tokens"]
                 for key in RESTORED_KEYS:
                     value = find_key(chunk, key)
                     if isinstance(value, int) and not isinstance(value, bool):
                         event["restored_tokens"] = value
                         break
-                sampling = find_key(chunk.get("strix"), "sampling_receipt")
+                sampling = find_key(strix_chunk, "sampling_receipt")
                 if isinstance(sampling, dict) and isinstance(sampling.get("rng_digest"), str):
                     event["rng_digest"] = sampling["rng_digest"]
                 for key in ID_KEYS:
-                    ids = find_key(chunk.get("strix"), key)
+                    ids = find_key(strix_chunk, key)
                     if isinstance(ids, list):
                         if all(type(token) is int and 0 <= token <= 0xffffffff for token in ids):
                             event["ids_count"] = len(ids)
                         event["ids_sha256"] = hashlib.sha256(",".join(map(str, ids)).encode()).hexdigest()
                         break
+            if is_cancelled is not None and is_cancelled() and "finished" not in event:
+                event["cancelled"] = True
     except (urllib.error.URLError, OSError, ValueError) as error:
-        event["error"] = f"{type(error).__name__}: {error}"[:200]
+        if is_cancelled is not None and is_cancelled():
+            event["cancelled"] = True
+        else:
+            event["error"] = f"{type(error).__name__}: {error}"[:200]
     # A usage mismatch can reveal omitted textless/EOS tokens. Never distribute
     # those tokens over chunks or derive a count from final/cumulative metadata.
     if (event["chunk_token_counts"] is not None and event["tokens"] is not None
@@ -721,9 +760,14 @@ def run_campaign(url, prompts, concurrency, count, max_tokens, chat, extra, time
         return [request.result() for request in pending]
 
 
-def get_status(base, path, timeout=30):
+def get_status(base, path, timeout=30, api_key=None):
     try:
-        with urllib.request.urlopen(base + path, timeout=timeout) as response:
+        headers = {}
+        token = _resolve_api_key(api_key)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request(base + path, headers=headers)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read())
     except (urllib.error.URLError, OSError, ValueError):
         return None
