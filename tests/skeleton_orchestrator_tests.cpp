@@ -308,6 +308,41 @@ void test_control_token_think_stripped_when_reasoning_end_empty() {
     check(parent.error().empty() && extra_value(parent.stats(), "skeleton_branches") == "2",
           "control-token <think>...</think> should be stripped when reasoning_end is empty");
 }
+
+void test_mode_hint_and_planner_declined() {
+    auto run_hint = [](SkeletonMode mode, std::string_view planner_output, std::string_view expected_reason) {
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'Q'};
+        request.max_tokens = 512;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+        runner.mode = mode;
+        std::jthread worker([&] { runner.run(request, parent, "mode-test"); });
+        auto plan = queue.take(true).value();
+        const auto hint = tokenizer.decode(plan.job.prompt, false);
+        const bool has_decline_clause = hint.find(", or [] for a sequential task") != std::string::npos;
+        if (mode == SkeletonMode::on)
+            check(!has_decline_clause, "skeleton:on planner hint must omit [] decline clause");
+        else
+            check(has_decline_clause, "skeleton:auto planner hint must keep [] decline clause");
+        plan.job.on_tokens(tokenizer.encode(planner_output, false));
+        queue.finish(plan, {});
+        auto fallback = queue.take(true).value();
+        check(fallback.job.prompt == request.prompt && !fallback.job.fork_frontier, "fallback must run raw prompt");
+        fallback.job.on_tokens(Ids{'O', 'K'});
+        queue.finish(fallback, {});
+        worker.join();
+        check(parent.error().empty() && extra_value(parent.stats(), "skeleton_fallback_reason") == expected_reason,
+              "unexpected fallback reason");
+    };
+    run_hint(SkeletonMode::on, "```json\n[]\n```", "planner_declined");
+    run_hint(SkeletonMode::automatic, "```json\n[]\n```", "planner_declined");
+    run_hint(SkeletonMode::automatic, R"({"mode":"sequential"})", "planner_declined");
+    run_hint(SkeletonMode::on, "[bad", "planner_parse_failed");
+}
 } // namespace
 
 int main() {
@@ -383,5 +418,6 @@ int main() {
     test_section_retry_exhausted();
     test_overload_status();
     test_control_token_think_stripped_when_reasoning_end_empty();
+    test_mode_hint_and_planner_declined();
     std::cout << "PASS skeleton\n";
 }
