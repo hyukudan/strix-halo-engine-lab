@@ -178,6 +178,22 @@ public:
     // Copies the last computed logits [vocab] from device to `dst` (must have size == config().vocab).
     void copy_last_logits(std::span<float> dst) const;
 
+    // Row-range state transfer helpers for context-parallel window ring prefill (strix/pair/window_ring.hpp).
+    //   - mamba2 layers: full recurrent SSM + conv state (independent of [row_begin, row_end))
+    //   - attention layers: K then V cache rows [row_begin, row_end) (position-major)
+    //   - moe layers: 0 bytes (stateless; export/import are no-ops after argument validation)
+    // Both export_state_rows and import_state_rows synchronize on the engine stream before returning.
+    [[nodiscard]] std::size_t state_row_bytes(std::uint32_t layer, std::uint32_t row_begin,
+                                              std::uint32_t row_end) const;
+    void export_state_rows(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end,
+                           void* host) const;
+    void import_state_rows(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end,
+                           const void* host);
+
+    // True when this engine holds full (unsharded) layer weights on this rank (world_size == 1).
+    // Context-parallel window_ring prefill requires full weights on both ranks.
+    [[nodiscard]] bool has_full_weights() const noexcept;
+
     // Enables or disables HIP Graph capture/replay for decode_step() without reloading weights.
     void set_use_hip_graph(bool enabled);
 
