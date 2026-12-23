@@ -4,9 +4,11 @@
 // Does not define any device kernels or roll a custom HTTP server.
 
 #include "../src/models/nemochonk/gguf_nano_adapter.cuh"
+#include "../src/models/nemochonk/nano_cohort_backend.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/cohort_session.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
@@ -258,6 +260,7 @@ struct ServeOptions {
     std::string profile = "fast";
     std::string api_key_file;
     unsigned ctx = 8192;
+    unsigned slots = 1;
     unsigned prefill_chunk = 2048;
     unsigned default_max_tokens = 256;
     unsigned max_queue = 64;
@@ -282,6 +285,7 @@ void print_usage(std::ostream& out) {
         << "  --model-id <id>           Public model id (default: nemochonk_nano_95b)\n"
         << "  --profile <exact|fast|turbo> Profile tier (default: fast)\n"
         << "  --ctx <tokens>            Context capacity (default: 8192)\n"
+        << "  --slots <n>               Concurrent HTTP decode slots, 1..64 (default: 1 = serial)\n"
         << "  --prefill-chunk <tokens>  Prefill chunk size (default: 4096 if >=5 GiB free VRAM, else 2048, capped at --ctx)\n"
         << "  --max-tokens <tokens>     Default max_tokens (default: 256)\n"
         << "  --max-queue <n>           Queue depth cap (default: 64)\n"
@@ -312,6 +316,13 @@ ServeOptions parse_args(int argc, char** argv) {
         } else if (arg == "--model-id") opts.model_id = next();
         else if (arg == "--profile") opts.profile = next();
         else if (arg == "--ctx") opts.ctx = static_cast<unsigned>(std::stoul(next()));
+        else if (arg == "--slots") {
+            const unsigned long s = std::stoul(next());
+            if (s < 1UL || s > static_cast<unsigned long>(NanoCohortBackend::kMaxSlots)) {
+                throw std::invalid_argument("invalid --slots (expected 1..64)");
+            }
+            opts.slots = static_cast<unsigned>(s);
+        }
         else if (arg == "--prefill-chunk") { opts.prefill_chunk = static_cast<unsigned>(std::stoul(next())); opts.prefill_chunk_set = true; }
         else if (arg == "--max-tokens") opts.default_max_tokens = static_cast<unsigned>(std::stoul(next()));
         else if (arg == "--max-queue") opts.max_queue = static_cast<unsigned>(std::stoul(next()));
@@ -343,6 +354,9 @@ ServeOptions parse_args(int argc, char** argv) {
         if (!opts.head_fmt_set) opts.head_fmt = gn::HeadFmt::IU4;
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + opts.profile);
+    }
+    if (opts.profile == "exact" && opts.slots > 8U) {
+        throw std::invalid_argument("--slots > 8 is disallowed under --profile exact (matching CLI T > 8 guard)");
     }
 
     if (!opts.model_dir.empty()) {
@@ -417,7 +431,7 @@ int run(int argc, char** argv) {
     }
     if (!set.all_intact()) throw std::runtime_error("GGUF shard bounds check failed");
 
-    gn::NanoRunner runner(set.cfg, opts.ctx, opts.use_graph);
+    gn::NanoRunner runner(set.cfg, opts.ctx, opts.use_graph, /*max_batch=*/std::max(16U, opts.slots));
     runner.prefill_chunk = std::max(1U, opts.prefill_chunk);
 
     const bool split_kv_default = (opts.profile == "fast" || opts.profile == "turbo");
@@ -468,6 +482,10 @@ int run(int argc, char** argv) {
     }
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
     runner.ensure_prefill_scratch(runner.prefill_chunk);
+    if (opts.slots >= 2U) {
+        // Initialize multi-slot before init_screened_head so the screened head sizes for opts.slots.
+        runner.init_multislot(opts.slots, /*with_mtp=*/false);
+    }
     runner.init_screened_head(eff_screen_bits);
     const bool hc_f16_out = gn::NanoRunner::hc_f16_out_enabled();
 #else
@@ -475,6 +493,9 @@ int run(int argc, char** argv) {
     const unsigned eff_screen_bits = opts.screen_bits;
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
     runner.ensure_prefill_scratch(runner.prefill_chunk);
+    if (opts.slots >= 2U) {
+        runner.init_multislot(opts.slots, /*with_mtp=*/false);
+    }
     const bool hc_f16_out = false;
 #endif
     gpu::check(STRIX_NANO_SERVE_API(DeviceSynchronize)());
@@ -498,7 +519,7 @@ int run(int argc, char** argv) {
     config.stop_tokens = {set.cfg.eos_id};
     config.sampling_policy = "greedy";
     config.request_timings = true;
-    config.http_slots = 1U;
+    config.http_slots = (opts.slots >= 2U) ? opts.slots : 1U;
 
     // Minimal Tekken chat handler: refuse multi-turn/system/tools explicitly rather than mis-rendering under a Qwen template.
     config.prepare_chat = [tokenizer](const sv::Json& body) -> sv::ApiChatPrompt {
@@ -545,12 +566,16 @@ int run(int argc, char** argv) {
            << ",ctx=" << opts.ctx
            << ",hipblas=" << (use_hipblas ? 1 : 0)
            << ",tok=" << tok_identity;
+    if (opts.slots >= 2U) {
+        levers << ",slots=" << opts.slots;
+    }
     sv::bind_worker_execution_identity(config.deployment, "nemochonk", weights_hex, opts.profile, levers.str());
 
     sv::GenerationQueue queue(opts.max_queue);
-    config.deployment.capacity_provider = [&queue] {
+    const unsigned capacity_slots = (opts.slots >= 2U) ? opts.slots : 1U;
+    config.deployment.capacity_provider = [&queue, capacity_slots] {
         const auto q = queue.snapshot();
-        return sv::fixed_slot_capacity(1U, q.running, q.queued, std::nullopt);
+        return sv::fixed_slot_capacity(capacity_slots, q.running, q.queued, std::nullopt);
     };
     const int gpu_device = opts.device;
     config.device_memory_provider = [&runner, gpu_device] {
@@ -579,10 +604,32 @@ int run(int argc, char** argv) {
         status.set("head_fmt", sv::Json(std::string(gn::head_fmt_name(eff_head_fmt))));
         status.set("screen_bits", sv::Json(static_cast<std::uint64_t>(eff_screen_bits)));
         status.set("use_graph", sv::Json(runner.use_graph));
+        if (opts.slots >= 2U) {
+            status.set("slots", sv::Json(static_cast<std::uint64_t>(opts.slots)));
+        }
     };
 
-    NanoHttpEngine engine(runner, opts.ctx, set.cfg.eos_id);
-    sv::SerialSessionOwner owner(queue, engine);
+    std::unique_ptr<NanoHttpEngine> serial_engine;
+    std::unique_ptr<sv::SerialSessionOwner> serial_owner;
+    std::unique_ptr<NanoCohortBackend> cohort_backend;
+    std::unique_ptr<sv::CohortSession> cohort_session;
+    sv::SessionRuntime* runtime_ptr = nullptr;
+    if (opts.slots >= 2U) {
+        cohort_backend = std::make_unique<NanoCohortBackend>(runner, opts.slots, opts.ctx);
+        sv::CohortConfig cohort_cfg;
+        cohort_cfg.context_draft = false;
+        cohort_cfg.max_draft = 0U;
+        cohort_cfg.prompt_slice = opts.ctx;
+        cohort_cfg.forward_prompts = false;
+        cohort_cfg.burst_one_pass = false;
+        cohort_session = std::make_unique<sv::CohortSession>(queue, *cohort_backend, std::move(cohort_cfg));
+        cohort_session->configure_api(config);
+        runtime_ptr = &cohort_session->runtime();
+    } else {
+        serial_engine = std::make_unique<NanoHttpEngine>(runner, opts.ctx, set.cfg.eos_id);
+        serial_owner = std::make_unique<sv::SerialSessionOwner>(queue, *serial_engine);
+        runtime_ptr = &serial_owner->runtime();
+    }
     sv::ApiService api(config, sv::ApiTokenizerBinding(tokenizer), queue, opts.ctx, /*engine_samples=*/false);
 
     sv::HttpServerConfig http_cfg;
@@ -600,7 +647,7 @@ int run(int argc, char** argv) {
     std::once_flag shutdown_once;
     const auto shutdown_all = [&] {
         std::call_once(shutdown_once, [&] {
-            owner.runtime().shutdown();
+            runtime_ptr->shutdown();
             queue.shutdown();
             server.stop();
         });
@@ -609,13 +656,17 @@ int run(int argc, char** argv) {
     server.listen();
     api.set_state("ready");
     std::cerr << "strix serve: nemochonk nano listening on " << opts.bind << ':' << server.port()
-              << " model " << opts.model_id << std::endl;
+              << " model " << opts.model_id;
+    if (opts.slots >= 2U) {
+        std::cerr << " slots=" << opts.slots << " (cohort)";
+    }
+    std::cerr << std::endl;
 
     std::exception_ptr owner_error;
     std::thread owner_thread([&] {
         try {
             gpu::check(STRIX_NANO_SERVE_API(SetDevice)(gpu_device));
-            owner.runtime().run();
+            runtime_ptr->run();
         } catch (...) {
             owner_error = std::current_exception();
         }
@@ -625,8 +676,9 @@ int run(int argc, char** argv) {
     std::atomic<bool> stopper_done{false};
     std::thread stopper([&] {
         while (!stopper_done.load(std::memory_order_acquire)) {
-            if (g_stop_requested.load(std::memory_order_acquire) || engine.failed()) {
-                if (engine.failed()) {
+            const bool engine_failed = serial_engine && serial_engine->failed();
+            if (g_stop_requested.load(std::memory_order_acquire) || engine_failed) {
+                if (engine_failed) {
                     try { api.set_state("failed"); } catch (...) {}
                 }
                 shutdown_all();
@@ -643,7 +695,7 @@ int run(int argc, char** argv) {
     if (owner_thread.joinable()) owner_thread.join();
 
     if (owner_error) std::rethrow_exception(owner_error);
-    if (engine.failed()) {
+    if (serial_engine && serial_engine->failed()) {
         throw std::runtime_error("strix serve: nemochonk nano stopped after an engine failure");
     }
     std::cerr << "strix serve: nemochonk nano stopped" << std::endl;
