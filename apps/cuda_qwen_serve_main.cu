@@ -85,6 +85,13 @@
 #include "qwen/vision/qwen_serve_vision.hpp"
 #include "strix/vision/encoder_cuda.hpp"
 #endif
+#if defined(STRIX_QWEN_CUDA_DFLASH)
+#include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/profile/drafter.hpp"
+#include "strix/spec/dflash/post_mix_drafter.hpp"
+#include "strix/spec/dflash/post_mix_ledger.hpp"
+#include "strix/spec/target_tap.hpp"
+#endif
 #include "strix/qwen_weight_packs.hpp"
 
 // The node's preflight (src/preflight.cpp) is POSIX-only; it is reached only through ApiConfig::health_record, which this
@@ -153,6 +160,10 @@ struct Options {
     std::string vision;  // --vision MMPROJ.gguf: image_url content parts (Qwen4 projector, shared media bridge)
     bool vision_tensor_cores = false;  // --vision-tensor-cores: opt-in CUDA tensor-core vision tower (default off until gated)
     bool vision_prepare = false;       // --vision-prepare: opt-in start-time projector/workspace prepare + warm-up (default off)
+    std::string dflash_dir;            // --dflash DIR: DFlash-2 block drafter directory (config.json + model.safetensors)
+    std::string dflash_tap;            // --dflash-tap block-input|stream0|mean (empty = model default)
+    std::uint32_t dflash_block = 0;    // --dflash-block B: optional draft block cap (>= 2; 0 = checkpoint native block)
+    strix::profile::Name resolved_profile = strix::profile::Name::standard;
     std::vector<std::string> prompt_files;
     std::optional<std::uint32_t> generate;
     int port = 8080;
@@ -285,14 +296,33 @@ Options parse(int argc, char** argv) {
         else if (a == "--vision") o.vision = next();
         else if (a == "--vision-tensor-cores") o.vision_tensor_cores = true;
         else if (a == "--vision-prepare") o.vision_prepare = true;
+        else if (a == "--dflash") o.dflash_dir = next();
+        else if (a == "--dflash-tap") {
+            const auto v = next();
+            if (v != "block-input" && v != "stream0" && v != "mean")
+                throw std::invalid_argument("--dflash-tap requires block-input, stream0 or mean");
+            o.dflash_tap = v;
+        }
+        else if (a == "--dflash-block") {
+            const auto v = static_cast<std::uint32_t>(qo::number(a, next()));
+            if (v < 2U) throw std::invalid_argument("--dflash-block must be >= 2");
+            o.dflash_block = v;
+        }
         else throw std::invalid_argument("unknown option " + a);
     }
+    if (o.dflash_dir.empty() && (!o.dflash_tap.empty() || o.dflash_block != 0U))
+        throw std::invalid_argument("--dflash-tap / --dflash-block require --dflash DIR");
+    if (!o.dflash_dir.empty() && request.engine.mtp_sidecar_gguf.empty()) {
+        request.auto_mtp = false;
+        request.no_mtp = true;
+    }
     if (o.mtp_depth == 0 && request.engine.mtp_sidecar_gguf.empty()) request.no_mtp = true;
-    request.auto_mtp = o.mtp_depth != 0U;
+    request.auto_mtp = request.auto_mtp && o.mtp_depth != 0U;
     if (const char* v = ::strix::levers::raw("STRIX_QRTX_COHORT"); v && v[0] == '0') o.http_slots = 1;
     if (o.http_slots == 0) throw std::invalid_argument("--http-slots must be >= 1");
     const auto resolved = qo::resolve(request, qo::Entry::serve);
     o.engine = resolved.config;
+    o.resolved_profile = resolved.resolution.profile;
     {
         // The draft min-p is keyed on the resolved sidecar's SHA-256 (the same registry profile as HIP), read through
         // the profile's CUDA column (the legacy 0.7 until an RTX receipt qualifies another value).
@@ -480,10 +510,204 @@ bool image_fits(std::uint64_t free, std::uint64_t margin, std::uint64_t image) {
     return image == 0 || (free >= margin && free - margin >= image);
 }
 
+// DFlash-2 resident block drafter binding for CUDA Qwen serving (--dflash DIR). Owns a dedicated non-blocking
+// CUDA stream (required for STRIX_DFLASH_GRAPH=1 capture/replay), lends token_embd.weight and output.weight in place
+// from Prefill, and implements qp::TapObserver to capture strictly live target rows into PostMixState.
+#if defined(STRIX_QWEN_CUDA_DFLASH)
+class CudaQwenDflash final : public qp::TapObserver {
+public:
+    CudaQwenDflash(qp::Prefill& engine, const Options& o)
+        : hidden_(engine.hidden_size()), streams_(engine.stream_count()) {
+        const auto err = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
+        if (err != cudaSuccess)
+            throw std::runtime_error(std::string("--dflash: create drafter stream: ") + cudaGetErrorString(err));
+        try {
+            std::string_view tap_name = o.dflash_tap;
+            if (tap_name.empty() && qx::kShape.name == strix::model_data::qwen4_35b_a3b::name)
+                tap_name = strix::model_data::qwen4_35b_a3b::drafter::policy::block_drafter_tap;
+            sp::TargetTapPoint point = sp::TargetTapPoint::post_mix_stream0;
+            if (tap_name == "block-input") point = sp::TargetTapPoint::block_input;
+            else if (tap_name == "mean") point = sp::TargetTapPoint::post_mix_stream_mean;
+
+            const auto embed = engine.embed_table();
+            const auto head = engine.head_table();
+            sp::dflash::PostMixDrafterBinding b;
+            b.directory = o.dflash_dir;
+            b.tier = o.resolved_profile;
+            b.schedule = strix::profile::drafter::post_mix_schedule(b.tier, false);
+            b.hidden = hidden_;
+            b.streams = streams_;
+            b.target_layers = engine.layer_count();
+            b.vocab = engine.vocab_size();
+            b.max_positions = engine.max_positions();
+            b.tap_point = point;
+            b.embed = embed.data;
+            b.embed_rows = embed.rows;
+            b.embed_ggml_type = embed.ggml_type;
+            b.head_table = head.data;
+            b.head_ggml_type = head.ggml_type;
+            b.stream = stream_;
+            if (qx::kShape.name == strix::model_data::qwen4_35b_a3b::name) {
+                namespace policy = strix::model_data::qwen4_35b_a3b::drafter::policy::block_shortlist;
+                b.shortlist.vocab = b.vocab;
+                b.shortlist.static_rows = static_cast<std::uint32_t>(policy::static_rows);
+                b.shortlist.dynamic_rows = static_cast<std::uint32_t>(policy::dynamic_rows);
+                b.shortlist.control[0] = {static_cast<std::uint32_t>(policy::control_begin),
+                                          static_cast<std::uint32_t>(policy::control_end)};
+                b.shortlist.control_ranges = 1U;
+                b.pressure = {static_cast<unsigned>(policy::miss_window), static_cast<unsigned>(policy::miss_trigger)};
+                b.shortlist_default = policy::default_on;
+            }
+            drafter_ = std::make_unique<sp::dflash::PostMixDrafter>(b);
+            proposer_ = drafter_->block_proposer();
+            const auto& c = drafter_->config();
+            const std::uint32_t cap = std::min(c.block, engine.window_capacity());
+            max_block_ = o.dflash_block != 0U ? std::min(o.dflash_block, cap) : cap;
+            if (max_block_ < 2U)
+                throw std::invalid_argument("--dflash: effective block size must be >= 2");
+            std::string taps;
+            for (const auto l : c.target_layers) taps += (taps.empty() ? "" : ",") + std::to_string(l);
+            std::cerr << "strix-dflash-binding/v1 arm=speculation layers=" << c.layers << " block=" << max_block_
+                      << " native_block=" << c.block << " max_candidates=" << (max_block_ - 1U)
+                      << " causal=" << (c.causal_block ? 1 : 0) << " taps=" << taps
+                      << " tap_point=" << sp::target_tap_point_name(point)
+                      << " context_rows=" << drafter_->context_rows()
+                      << " embedding=" << sp::dflash::post_mix_table_name(embed.ggml_type) << "-in-place"
+                      << " head=" << sp::dflash::post_mix_table_name(head.ggml_type) << "-in-place\n";
+        } catch (...) {
+            proposer_.reset();
+            drafter_.reset();
+            (void)cudaStreamDestroy(stream_);
+            stream_ = nullptr;
+            throw;
+        }
+    }
+
+    ~CudaQwenDflash() override {
+        try {
+            if (drafter_) {
+                std::cerr << "strix-dflash-speculation/v1 " << drafter_->block_stats().json() << '\n';
+                std::cerr << "strix-dflash-head/v1 " << drafter_->head_json()
+                          << " block_rows_tapped=" << block_rows_tapped_ << '\n';
+            }
+        } catch (...) {}
+        proposer_.reset();
+        drafter_.reset();
+        if (stream_) {
+            (void)cudaStreamSynchronize(stream_);
+            (void)cudaStreamDestroy(stream_);
+        }
+    }
+    CudaQwenDflash(const CudaQwenDflash&) = delete;
+    CudaQwenDflash& operator=(const CudaQwenDflash&) = delete;
+
+    [[nodiscard]] bool tap_block_input() const noexcept override {
+        return drafter_->tap_point() == sp::TargetTapPoint::block_input;
+    }
+    [[nodiscard]] bool taps(std::uint32_t layer) const noexcept override { return drafter_->taps(layer); }
+    void begin_sequence(std::uint64_t prompt_rows) noexcept override {
+        const std::uint64_t keep = drafter_->context_rows();
+        prompt_floor_ = (drafter_->tap_tail() && keep != 0U && prompt_rows > keep) ? (prompt_rows - keep) : 0U;
+        proposer_->begin_sequence();
+    }
+    void capture(std::uint32_t layer, const void* data, std::uint64_t first_position, std::uint32_t rows,
+                 unsigned element_bytes, bool block_input, bool is_window, void* producer_stream) override {
+        if (rows == 0U) return;
+        const std::uint64_t row_bytes = std::uint64_t{hidden_} * (block_input ? 1U : streams_) * element_bytes;
+        const auto base = reinterpret_cast<std::uintptr_t>(data);
+        if (is_window) {
+            for (std::uint32_t r = 0U; r < rows; ++r) {
+                drafter_->capture_step_row({layer, first_position + r, base + std::size_t{r} * row_bytes, row_bytes,
+                                            element_bytes, 1ULL, producer_stream});
+            }
+            drafter_->finish_step();
+            return;
+        }
+        const auto plan = sp::dflash::prefill_tap_rows(first_position, rows, drafter_->context_rows(), prompt_floor_);
+        if (plan.sequence_start) {
+            drafter_->capture_step_row({layer, first_position, base, row_bytes, element_bytes, 1ULL, producer_stream});
+            ++block_rows_tapped_;
+        }
+        for (std::uint32_t r = plan.first; r < rows; ++r) {
+            drafter_->capture_step_row({layer, first_position + r, base + std::size_t{r} * row_bytes, row_bytes,
+                                        element_bytes, 1ULL, producer_stream});
+        }
+        drafter_->finish_step();
+        block_rows_tapped_ += rows - plan.first;
+    }
+    void commit_through(std::uint64_t end) override { (void)drafter_->commit_through(end); }
+    void rollback(std::uint64_t) noexcept override { proposer_->abandoned(); }
+
+    void start_request(std::span<const std::uint32_t> prompt) {
+        begin_sequence(prompt.size() > 0U ? prompt.size() - 1U : 0U);
+        drafter_->context_tokens(prompt);
+    }
+    [[nodiscard]] bool propose(std::uint32_t pending, std::uint64_t position, std::uint32_t max_candidates,
+                               std::vector<std::uint32_t>& out) {
+        out.clear();
+        proposal_.clear();
+        const auto depth = std::min(max_candidates, max_block_ - 1U);
+        if (depth == 0U) return false;
+        proposer_->propose(pending, position, depth, proposal_);
+        out = proposal_.tokens;
+        return !out.empty();
+    }
+    void committed(const sp::BlockCycle& cycle) { proposer_->committed(cycle); }
+    void abandoned() noexcept { proposer_->abandoned(); }
+    [[nodiscard]] std::uint32_t max_block() const noexcept { return max_block_; }
+    [[nodiscard]] std::string status_json() const {
+        return std::string("{\"enabled\":true,\"block\":") + std::to_string(max_block_) +
+               ",\"tap_point\":\"" + sp::target_tap_point_name(drafter_->tap_point()) +
+               "\",\"stats\":" + drafter_->block_stats().json() + ",\"head\":" + drafter_->head_json() + "}";
+    }
+
+private:
+    std::uint32_t hidden_ = 0U, streams_ = 0U, max_block_ = 2U;
+    std::uint64_t prompt_floor_ = 0U, block_rows_tapped_ = 0U;
+    cudaStream_t stream_ = nullptr;
+    std::unique_ptr<sp::dflash::PostMixDrafter> drafter_;
+    std::shared_ptr<sp::BlockProposer> proposer_;
+    sp::BlockProposal proposal_;
+};
+#else
+class CudaQwenDflash final : public qp::TapObserver {
+public:
+    [[nodiscard]] bool tap_block_input() const noexcept override { return true; }
+    [[nodiscard]] bool taps(std::uint32_t) const noexcept override { return false; }
+    void capture(std::uint32_t, const void*, std::uint64_t, std::uint32_t, unsigned, bool, bool, void*) override {}
+    void begin_sequence(std::uint64_t) noexcept override {}
+    void commit_through(std::uint64_t) override {}
+    void rollback(std::uint64_t) noexcept override {}
+    void start_request(std::span<const std::uint32_t>) {}
+    [[nodiscard]] bool propose(std::uint32_t, std::uint64_t, std::uint32_t, std::vector<std::uint32_t>&) { return false; }
+    void committed(const sp::BlockCycle&) {}
+    void abandoned() noexcept {}
+    [[nodiscard]] std::uint32_t max_block() const noexcept { return 1U; }
+    [[nodiscard]] std::string status_json() const { return "{\"enabled\":false}"; }
+};
+#endif
+
+struct ScopedTapAttach {
+    qp::Prefill& engine;
+    qp::SessionId session;
+    bool active = false;
+    ScopedTapAttach(qp::Prefill& e, qp::SessionId s, qp::TapObserver* obs) : engine(e), session(s), active(obs != nullptr) {
+        if (active) engine.set_tap_observer(session, obs);
+    }
+    ~ScopedTapAttach() {
+        if (active) {
+            try { engine.set_tap_observer(session, nullptr); } catch (...) {}
+        }
+    }
+    ScopedTapAttach(const ScopedTapAttach&) = delete;
+    ScopedTapAttach& operator=(const ScopedTapAttach&) = delete;
+};
+
 class CudaQwenEngine final : public serve::GenerationEngine {
 public:
-    CudaQwenEngine(qp::Prefill& engine, const Options& o, px::Cache& cache, serve::ArgmaxConstraintRequests& constraints)
-        : e_(engine), o_(o), cache_(cache), constraints_(constraints) {}
+    CudaQwenEngine(qp::Prefill& engine, const Options& o, px::Cache& cache, serve::ArgmaxConstraintRequests& constraints,
+                   CudaQwenDflash* dflash = nullptr)
+        : e_(engine), o_(o), cache_(cache), constraints_(constraints), dflash_(dflash) {}
 
     serve::GenerationStats generate(serve::GenerationJob& job) override {
         serve::GenerationStats st;
@@ -549,6 +773,9 @@ public:
         }
         // bound after admission counted its bytes; cleared when the request ends
         const qp::ScopedImagePrompt image_scope(e_, image_plan, image_axis(), image_pool_group());
+        const bool use_dflash = dflash_ != nullptr && !sampler && qc::speculation_enabled();
+        const ScopedTapAttach dflash_scope(e_, 0, use_dflash ? dflash_ : nullptr);
+        if (use_dflash) dflash_->start_request(job.prompt);
         if (job.on_progress) job.on_progress({serve::GenerationPhase::prefill, 0, 0, n});
         double prefix_restore_ms = 0, prefix_capture_ms = 0;
         if (!cache_.enabled()) e_.run(job.prompt, n - 1, [](const qp::Piece&) {});
@@ -598,7 +825,7 @@ public:
         QwenGreedyLane lane(e_, pos, mtp ? std::min(depth, qc::kWindowRows - 1U) : 0U, o_.min_p, copy);
         std::optional<serve::LaneSpeculator> speculator;
         serve::CohortConfig::LaneSpeculation lane_config;
-        if (!sampler && !transaction && (mtp || copy)) {
+        if (!use_dflash && !sampler && !transaction && (mtp || copy)) {
             speculator.emplace(lane, 0U, lane_config, lane.rows_per_forward());
             speculator->start(pending, job.prompt);
         }
@@ -626,10 +853,23 @@ public:
             const auto tw = Clock::now();
             std::vector<std::uint32_t> rows{pending};
             std::vector<float> probs;
+            bool dflash_proposed = false;
             // Config::defer_prompt_mtp: the prompt's MTP rows are not computed yet; they only feed drafts, so this step
             // verifies the pending token alone and enqueues them after the verify
             const bool defer_step = mtp && e_.mtp_deferred(0);
-            if (mtp && !defer_step) {
+            if (use_dflash) {
+                const auto budget = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>({cap - pos, job.max_tokens - st.generated_tokens, dflash_->max_block()}));
+                if (budget > 1U) {
+                    std::vector<std::uint32_t> cand;
+                    dflash_proposed = dflash_->propose(pending, pos, budget - 1U, cand);
+                    if (dflash_proposed) {
+                        rows.insert(rows.end(), cand.begin(), cand.end());
+                        st.proposed += cand.size();
+                    }
+                }
+            }
+            if (!dflash_proposed && mtp && !defer_step) {
                 const std::uint32_t want = dh.on() ? dh.plan(depth) : depth;
                 const auto td = Clock::now();
                 const auto d = e_.draft(pending, want, dh.on() ? dh.min_p() : o_.min_p);
@@ -645,7 +885,7 @@ public:
             const auto room = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows.size(), cap - pos));
             rows.resize(room);
             bool selected = false;
-            if (dh.on() && !defer_step) {
+            if (!dflash_proposed && dh.on() && !defer_step) {
                 probs.resize(std::min<std::size_t>(probs.size(), rows.size() - 1));
                 if (probs.size() + 1 == rows.size()) {
                     const auto before = rows.size();
@@ -673,6 +913,7 @@ public:
                     chosen = strix::select_greedy_window(*transaction, std::span<const std::uint32_t>(rows).subspan(1), verified);
                 } catch (const strix::MtpSelectionError& ex) {
                     e_.commit(0);  // undo the window (exact); the request ends with the refusal
+                    if (use_dflash) dflash_->abandoned();
                     if (defer_step) e_.mtp_settle(0);
                     st.error_status = 400; st.error_code = "constraint_failure";
                     throw serve::GenerationRequestError(st, ex.what());
@@ -684,6 +925,10 @@ public:
                     std::span<const std::uint32_t>(rows).subspan(1), verified));
             }
             e_.commit(keep);
+            if (use_dflash) {
+                dflash_->committed({pending, pos, verified.first(keep),
+                                    static_cast<std::uint32_t>(rows.size() - 1U), keep - 1U, dflash_proposed});
+            }
             if (chosen.receipt) chosen.receipt->publish();
             if (defer_step) e_.mtp_settle(0);  // no host wait; the next draft reads them in stream order
             if (dh.on()) {
@@ -709,9 +954,11 @@ public:
         if (speculator && speculator->selector())
             extra += ",\"speculation_selector\":" + serve::Json(sp::selector_receipt(*speculator->selector())).dump();
         extra += ",\"prefix_cached\":" + std::to_string(st.cached_tokens) + ",\"prefix_restore_ms\":" + std::to_string(prefix_restore_ms)
-            + ",\"prefix_capture_ms\":" + std::to_string(prefix_capture_ms) + ",\"draft_chain\":" + e_.draft_stats() + "}";
+            + ",\"prefix_capture_ms\":" + std::to_string(prefix_capture_ms) + ",\"draft_chain\":" + e_.draft_stats();
+        if (use_dflash) extra += ",\"dflash\":" + dflash_->status_json();
+        extra += "}";
         st.engine_extra.emplace_back("rtx", extra);
-        if (selection) st.constraint = selection->verdict(st.finish, mtp ? "mtp-host" : "serial-host");
+        if (selection) st.constraint = selection->verdict(st.finish, (mtp || use_dflash) ? "mtp-host" : "serial-host");
         return st;
     }
     [[nodiscard]] std::uint64_t context_tokens() const override { return o_.engine.max_positions; }
@@ -722,6 +969,7 @@ private:
     const Options& o_;
     px::Cache& cache_;
     serve::ArgmaxConstraintRequests& constraints_;
+    CudaQwenDflash* dflash_ = nullptr;
 };
 
 // Continuous batching over up to http_slots requests (one engine session each): between scheduler steps it admits
@@ -730,8 +978,9 @@ private:
 // The tokens a request emits, its stop rule and its receipts follow CudaQwenEngine::generate() exactly.
 class CohortServer {
 public:
-    CohortServer(qp::Prefill& engine, const Options& o, serve::GenerationQueue& queue, px::Cache& cache, serve::ArgmaxConstraintRequests& constraints)
-        : e_(engine), o_(o), queue_(queue), cache_(cache), constraints_(constraints) {
+    CohortServer(qp::Prefill& engine, const Options& o, serve::GenerationQueue& queue, px::Cache& cache,
+                 serve::ArgmaxConstraintRequests& constraints, CudaQwenDflash* dflash = nullptr)
+        : e_(engine), o_(o), queue_(queue), cache_(cache), constraints_(constraints), dflash_(dflash) {
         prompt_groups_ = serve::PrefillGroupPolicy::from_env([](const char* name) {
             const auto* value = strix::envcfg::text(name);
             return std::string(value ? value : "");
@@ -1148,6 +1397,11 @@ private:
                     return c;
                 });
         }
+        if (dflash_ && !dflash_owner_ && !s.sampler && qc::speculation_enabled()) {
+            e_.set_tap_observer(s.session, dflash_);
+            dflash_owner_ = &s;
+            dflash_->start_request(job.prompt);
+        }
         s.prefilled = cache_.restore(e_, s.session, cache_key(s), s.prefix_restore_ms);
         s.st.cached_tokens = s.prefilled;
         s.marks = cache_.plan(job, s.prefilled);
@@ -1418,6 +1672,71 @@ private:
         return step;
     }
 
+    qc::StreamStep step_dflash(Slot& s, qc::Stream& stream) {
+        const auto& job = s.job->job;
+        const auto cap = std::min<std::uint64_t>(o_.engine.max_positions, e_.capacity(stream.session));
+        const auto remaining = job.max_tokens > s.st.generated_tokens ? job.max_tokens - s.st.generated_tokens : 1U;
+        const auto room = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>({cap - stream.position, remaining, dflash_->max_block()}));
+        std::vector<std::uint32_t> rows{stream.pending};
+        bool proposed = false;
+        if (room > 1U) {
+            std::vector<std::uint32_t> cand;
+            proposed = dflash_->propose(stream.pending, stream.position, room - 1U, cand);
+            if (proposed) rows.insert(rows.end(), cand.begin(), cand.end());
+        }
+        if (!proposed && mtp_ && room > 1U && !e_.mtp_deferred(stream.session)) {
+            const auto depth = std::min<std::uint32_t>(o_.mtp_depth, std::min(room - 1U, qc::kWindowRows - 1U));
+            if (depth > 0U) {
+                const auto d = e_.draft(stream.session, stream.pending, depth, o_.min_p);
+                rows.insert(rows.end(), d.tokens.begin(), d.tokens.end());
+            }
+        }
+        const auto verified_res = e_.verify_cohort(
+            {{stream.session, rows.data(), static_cast<std::uint32_t>(rows.size()), stream.position}}, false);
+        const auto& r = verified_res.front();
+        qc::StreamStep step;
+        step.rows = step.window_rows = static_cast<std::uint32_t>(rows.size());
+        step.window_sessions = 1U;
+        if (!r.ok) {
+            e_.commit_cohort({0U});
+            dflash_->abandoned();
+            step.failed = true;
+            step.error = r.error;
+            return step;
+        }
+        std::uint32_t keep = 1U;
+        std::span<const std::uint32_t> verified(r.argmax.data(), rows.size());
+        strix::GreedyWindowSelection chosen;
+        if (s.transaction) {
+            try {
+                chosen = strix::select_greedy_window(*s.transaction, std::span<const std::uint32_t>(rows).subspan(1), verified);
+            } catch (const strix::MtpSelectionError& ex) {
+                e_.commit_cohort({0U});
+                dflash_->abandoned();
+                step.failed = true;
+                step.error = std::string("constraint selection: ") + ex.what();
+                return step;
+            }
+            keep = static_cast<std::uint32_t>(chosen.ids.size());
+            verified = chosen.ids;
+        } else {
+            keep += static_cast<std::uint32_t>(strix::spec::greedy_matching_prefix(
+                std::span<const std::uint32_t>(rows).subspan(1), verified));
+        }
+        e_.commit_cohort({keep});
+        if (chosen.receipt) chosen.receipt->publish();
+        dflash_->committed({stream.pending, stream.position, verified.first(keep),
+                            static_cast<std::uint32_t>(rows.size() - 1U), keep - 1U, proposed});
+        step.tokens.assign(verified.begin(), verified.begin() + keep);
+        step.drafted = static_cast<std::uint32_t>(rows.size() - 1U);
+        step.mtp_proposed = step.drafted;
+        step.mtp_accepted = keep - 1U;
+        stream.position += keep;
+        stream.pending = step.tokens.back();
+        return step;
+    }
+
     void decode_step() {
         std::vector<Slot*> live;
         std::vector<qc::Stream> streams;
@@ -1445,12 +1764,21 @@ private:
         std::vector<qc::StreamStep> r;
         const auto ts = Clock::now();
         try {
-            const bool lane = live.size() == 1U && !opt.sample_row && !inflight_ &&
+            const bool dflash_lone = dflash_ && live.size() == 1U && live.front() == dflash_owner_ &&
+                !opt.sample_row && !inflight_;
+            const bool lane = !dflash_lone && live.size() == 1U && !opt.sample_row && !inflight_ &&
                 !live.front()->transaction && !streams.front().copy_rows && !streams.front().window_rows &&
                 (mtp_ || live.front()->ctx);
-            if (lane) {
+            if (dflash_lone) {
+                r.push_back(step_dflash(*live.front(), streams.front()));
+            } else if (lane) {
                 r.push_back(step_lone(*live.front(), streams.front(), opt.depth, opt.min_p));
             } else {
+                const auto dflash_idx = std::find(live.begin(), live.end(), dflash_owner_);
+                const std::uint32_t dflash_pending = dflash_idx != live.end()
+                    ? streams[static_cast<std::size_t>(dflash_idx - live.begin())].pending : 0U;
+                const std::uint64_t dflash_pos = dflash_idx != live.end()
+                    ? streams[static_cast<std::size_t>(dflash_idx - live.begin())].position : 0U;
                 for (auto* slot : live) if (slot->lane_spec) slot->lane_spec->suspend();
                 // A session below its image prompt's boundary verifies alone (eager, its own gathered table); the
                 // others share one window as before. Text cohorts are one window, unchanged.
@@ -1475,6 +1803,14 @@ private:
                             r[part[k]] = std::move(pr[k]);
                         }
                     }
+                }
+                if (dflash_ && dflash_idx != live.end()) {
+                    const auto idx = static_cast<std::size_t>(dflash_idx - live.begin());
+                    if (r[idx].failed) dflash_->abandoned();
+                    else if (!r[idx].tokens.empty())
+                        dflash_->committed({dflash_pending, dflash_pos, r[idx].tokens,
+                                            r[idx].rows > 0U ? r[idx].rows - 1U : 0U,
+                                            static_cast<std::uint32_t>(r[idx].tokens.size() - 1U), false});
                 }
             }
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - ts).count();
@@ -1564,8 +1900,14 @@ private:
         extra += ",\"prefix_cached\":" + std::to_string(st.cached_tokens) + ",\"prefix_restore_ms\":" + std::to_string(s.prefix_restore_ms)
             + ",\"prefix_capture_ms\":" + std::to_string(s.prefix_capture_ms) + ",\"prefix_join\":" + std::to_string(s.join_boundary)
             + ",\"grouped_prefill_chunks\":" + std::to_string(s.grouped_chunks)
-            + ",\"prefill_overtakes\":" + std::to_string(s.overtakes) + ",\"draft_chain\":" + e_.draft_stats() + "}";
+            + ",\"prefill_overtakes\":" + std::to_string(s.overtakes) + ",\"draft_chain\":" + e_.draft_stats();
+        if (dflash_ && dflash_owner_ == &s) extra += ",\"dflash\":" + dflash_->status_json();
+        extra += "}";
         st.engine_extra.emplace_back("rtx", extra);
+        if (dflash_owner_ == &s) {
+            try { e_.set_tap_observer(s.session, nullptr); } catch (...) {}
+            dflash_owner_ = nullptr;
+        }
         if (error.empty() && s.phase == Phase::decode && st.finish != "cancelled")
             cache_.capture_reply(e_, s.session, cache_key(s), s.emitted);
         end_prefix_entries(s);
@@ -1584,6 +1926,8 @@ private:
     serve::GenerationQueue& queue_;
     px::Cache& cache_;
     serve::ArgmaxConstraintRequests& constraints_;
+    CudaQwenDflash* dflash_ = nullptr;
+    Slot* dflash_owner_ = nullptr;
     std::vector<Slot> slots_;
     bool mtp_ = false;
     std::vector<qc::DraftRoundCost> round_costs_;
@@ -1660,6 +2004,7 @@ int main(int argc, char** argv) {
         if (strix::device::wants_help(argc, argv)) {
             std::cout << "usage: strix-cuda-qwen-serve --model FIRST_PART.gguf --tables DIR --rope-table FILE\n"
                          "         [--mtp-sidecar FILE | --no-mtp] [--draft-vocab FILE] [--bind ADDR] [--port N]\n"
+                         "         [--dflash DIR [--dflash-tap block-input|stream0|mean] [--dflash-block B]]\n"
                          "         [--api-key-file FILE] [--prefix-cache on|off] [--devices FILE | --device-id ID]\n"
                          "         [--prompt-ids FILE ... [--generate N]]\n"
                          "Serves Qwen3.8-Flash-Next from one CUDA GPU (OpenAI and Anthropic APIs, /health).\n"
@@ -1710,6 +2055,14 @@ int main(int argc, char** argv) {
             << ", context_draft_applicable=" << (o.http_slots > 1 ? "cohort" : "single lane") << std::endl;
         o.engine.max_positions = engine.max_positions();  // resolved limit for admission, cache and capabilities
         std::cerr << "strix-cuda-qwen-serve: loaded " << engine.describe() << std::endl;
+        std::unique_ptr<CudaQwenDflash> dflash;
+        if (!o.dflash_dir.empty()) {
+#if defined(STRIX_QWEN_CUDA_DFLASH)
+            dflash = std::make_unique<CudaQwenDflash>(engine, o);
+#else
+            throw std::invalid_argument("--dflash: built without strix_spec_dflash_post_mix_cuda (configure with -DSTRIX_CUDA_CORE=ON)");
+#endif
+        }
         if (budget.device_capped()) {
             // Measured after the load: what is on the card + one session + margin must fit the budget (the shared plan).
             std::size_t free = 0, total = 0;
@@ -1750,29 +2103,32 @@ int main(int argc, char** argv) {
         // argmax (select_greedy_window), the HIP server's rule. No response_format / logprobs / logit transforms here.
         serve::ArgmaxConstraintRequests constraints(tokenizer);
         const bool mtp_windows = qc::speculation_enabled() && !o.engine.mtp_sidecar_gguf.empty() && o.mtp_depth > 0;
+        const bool dflash_windows = qc::speculation_enabled() && dflash != nullptr;
         config.engine_thinking_budget = serve::thinking_closure_usable(*tokenizer, config.stop_tokens);
         config.enforce_anthropic_thinking_budget = o.anthropic_thinking_budget_enforce;
-        config.constraint_execution_routes = {mtp_windows ? "mtp-host" : "serial-host"};
+        config.constraint_execution_routes = {(mtp_windows || dflash_windows) ? "mtp-host" : "serial-host"};
         serve::GenerationQueue queue(o.max_queue);
         px::Cache prefix_cache(o.engine, o.prefix);
         config.state_cache_stats = [&prefix_cache] { return prefix_cache.stats_json(); };
         // /api/status names the bound device (id, UUID, PCI, attach) next to the prefix cache counters.
         const std::string device_json = strix::device::receipt_json(strix::device::bind_cuda());
-        config.status_extra = [&prefix_cache, device_json, &engine, &o, mtp_windows](serve::Json& status) {
+        CudaQwenDflash* dflash_ptr = dflash.get();
+        config.status_extra = [&prefix_cache, device_json, &engine, &o, mtp_windows, dflash_windows, dflash_ptr](serve::Json& status) {
             status.set("expert_residency", serve::parse_json(engine.residency_json()));
             status.set("expert_residency_receipt", serve::parse_json(engine.residency_receipt_json()));
             status.set("moe_window_rows_receipt", serve::parse_json(engine.moe_rows_receipt_json()));
             status.set("expert_dispatch", qo::expert_dispatch_json(o.engine, engine.weight_pack_id(), engine.native_experts(), engine.moe_rows()));
             status.set("prefix_cache", serve::parse_json(prefix_cache.stats_json()));
             status.set("device", serve::parse_json(device_json));
-            status.set("speculation", mtp_windows || (o.http_slots == 1U &&
+            status.set("speculation", mtp_windows || dflash_windows || (o.http_slots == 1U &&
                 qc::speculation_enabled() && qc::context_mode_default() != qc::ContextMode::off));
             status.set("lane_speculation", mtp_windows && o.http_slots > 1U && qc::round_cost_enabled());
+            if (dflash_ptr) status.set("dflash", serve::parse_json(dflash_ptr->status_json()));
         };
-        CudaQwenEngine adapter(engine, o, prefix_cache, constraints);
+        CudaQwenEngine adapter(engine, o, prefix_cache, constraints, dflash_ptr);
         std::optional<CohortServer> cohort;  // --http-slots > 1: continuous batching; 1: the serialized queue.run path
         if (o.http_slots > 1) {
-            cohort.emplace(engine, o, queue, prefix_cache, constraints);
+            cohort.emplace(engine, o, queue, prefix_cache, constraints, dflash_ptr);
             std::cerr << "strix-cuda-qwen-serve: " << o.http_slots << " slots (cohort decode), sessions "
                       << cuda_qwen_serve::describe(o.session) << ", prefill chunk "
                       << (o.prefill_chunk ? std::to_string(o.prefill_chunk) + " rows" : std::string("auto"))

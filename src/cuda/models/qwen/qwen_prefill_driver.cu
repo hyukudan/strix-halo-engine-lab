@@ -44,6 +44,7 @@
 #include "strix/cuda/qwen_window_budget.hpp"
 #include "strix/spec/mtp/mtp_draft_split.hpp"
 #include "strix/spec/verify/commit_tail.hpp"
+#include "strix/spec/block/window_tap.hpp"
 #include "strix/cuda/qwen_transcode.hpp"
 #include "strix/cuda/core/moe_route_tap.hpp"
 #include "strix/cuda/core/nvfp4_a8_cuda.hpp"
@@ -308,6 +309,7 @@ struct SessionState {
     std::uint64_t capacity = 0;          // positions the row buffers hold (<= Config::max_positions; reserve_session)
     std::uint64_t bytes = 0;             // device bytes of all of the above
     std::unique_ptr<SessionImage> image; // the image prompt of this session's request (null: text)
+    TapObserver* tap_observer = nullptr; // optional DFlash-2 tap observer (borrowed; null: no taps)
 };
 
 struct StateCopyStream {
@@ -603,6 +605,8 @@ struct Prefill::Impl : BlockFields {
         if (bd_token_pinned) cudaFreeHost(bd_token_pinned);
         if (bd_sel_pinned) cudaFreeHost(bd_sel_pinned);
         if (teacher_next_pinned) cudaFreeHost(teacher_next_pinned);
+        if (tap_pos_dev) cudaFree(tap_pos_dev);
+        if (tap_pos_pinned) cudaFreeHost(tap_pos_pinned);
     }
     std::size_t graph_cap = 512;                   // layouts up to 16 rows (C8 with 1-draft windows: 256)
     std::uint64_t graph_clock = 0, graph_captures = 0, graph_replays = 0, graph_evictions = 0, eager_windows = 0;
@@ -615,6 +619,15 @@ struct Prefill::Impl : BlockFields {
     std::uint32_t* moe_sticky_pinned = nullptr;    // [1 + 8]
     SegTable* seg_table = nullptr;                 // decode: device [8] (graph descriptor table)
     SegTable* seg_table_pinned = nullptr;          // [8] host source of the table copy captured in the window prologue
+    std::uint64_t* tap_pos_dev = nullptr;          // decode: device [1] live window position for graph-captured LiveTap
+    std::uint64_t* tap_pos_pinned = nullptr;       // pinned [1] host source of tap_pos_dev copy in window_prologue
+    bool window_has_taps = false;                  // active verify window has a session with a tap_observer
+    void replay_taps(const Segment& seg);          // host ledger update before replaying a graph-captured tap window
+    void tap_begin_sequence(SessionState& s, std::uint64_t prompt_rows) noexcept {
+        if (!s.tap_observer) return;
+        warmed.clear();
+        s.tap_observer->begin_sequence(prompt_rows);
+    }
     gdn::ReplayWindow* gdn_replay = nullptr;
     gdn::ReplayWindow* gdn_replay_pinned = nullptr;
     bool uses_gdn_replay(const Segment* seg, std::uint32_t count) const noexcept {
@@ -1494,6 +1507,9 @@ void Prefill::Impl::allocate() {
         seg_table = dev_zero<SegTable>(kMaxStepRows, "graph descriptor table");
         ck(cudaMallocHost(&seg_table_pinned, kMaxStepRows * sizeof(SegTable)), "pinned descriptor table");
         std::memset(seg_table_pinned, 0, kMaxStepRows * sizeof(SegTable));
+        tap_pos_dev = dev_zero<std::uint64_t>(1, "tap position");
+        ck(cudaMallocHost(&tap_pos_pinned, sizeof(std::uint64_t)), "pinned tap position");
+        *tap_pos_pinned = 0;
         if (strix::envcfg::flag("STRIX_QRTX_GDN_REPLAY", false) && strix::envcfg::flag("STRIX_QRTX_GDN_DECODE", true)) {
             gdn_replay = dev_alloc<gdn::ReplayWindow>(1, "GDN replay window");
             ck(cudaMallocHost(&gdn_replay_pinned, sizeof(gdn::ReplayWindow)), "pinned GDN replay window");
@@ -2075,6 +2091,43 @@ void Prefill::drop_image(SessionId session) noexcept {
 }
 
 std::uint32_t Prefill::hidden_size() const noexcept { return static_cast<std::uint32_t>(impl_->geometry.model.hidden); }
+std::uint32_t Prefill::layer_count() const noexcept { return impl_->geometry.model.layers; }
+std::uint32_t Prefill::stream_count() const noexcept { return impl_->geometry.model.hc_streams; }
+std::uint32_t Prefill::vocab_size() const noexcept { return impl_->geometry.model.vocab; }
+
+ResidentTable Prefill::embed_table() const {
+    const auto& m = *impl_;
+    const auto* ptr = static_cast<const std::uint8_t*>(m.w.get("token_embd.weight"));
+    std::uint32_t ggml_type = 8U;
+    for (const auto& t : m.info.tensors)
+        if (t.name == "token_embd.weight") { ggml_type = t.ggml_type; break; }
+    return {ptr, m.geometry.model.vocab, m.geometry.model.hidden, ggml_type};
+}
+
+ResidentTable Prefill::head_table() const {
+    const auto& m = *impl_;
+    if (!m.cfg.decode) throw std::logic_error("head_table() needs Config::decode");
+    const auto* ptr = static_cast<const std::uint8_t*>(m.w.get("output.weight"));
+    std::uint32_t ggml_type = 8U;
+    for (const auto& t : m.info.tensors)
+        if (t.name == "output.weight") { ggml_type = t.ggml_type; break; }
+    return {ptr, m.geometry.model.vocab, m.geometry.model.hidden, ggml_type};
+}
+
+void Prefill::set_tap_observer(SessionId session, TapObserver* observer) {
+    auto& m = *impl_;
+    auto& s = m.session(session);
+    if (s.window_open || s.prefilling || m.cohort_open)
+        throw std::logic_error("set_tap_observer() with an open window or a chunk in flight");
+    if (s.tap_observer == observer) return;
+    if (m.stream) {
+        ck(cudaStreamSynchronize(m.stream), "set_tap_observer sync");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
+    }
+    m.drop_session_graphs(session);
+    s.tap_observer = observer;
+}
 
 Prefill::~Prefill() = default;
 const weight::WeightMap& Prefill::weight_map() const noexcept { return impl_->source_weights; }
@@ -2267,6 +2320,16 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         mix(lw[l].p[k_hc_attn_norm], lw[l].p[k_hc_attn_inject], hc_attn[l]);
         sp.end();
         nv.pop();
+        // block_input tap for layer t = l - 1: `hidden` holds the collapsed [pad][hidden] BF16 input of layer l.
+        // Capture strictly the live seg[i].rows of each segment (never padding rows).
+        if (l > 0U) {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (auto* obs = seg[i].s->tap_observer; obs && obs->tap_block_input() && obs->taps(l - 1U)) {
+                    obs->capture(l - 1U, hidden + std::uint64_t{seg[i].offset} * geometry.model.hidden,
+                                 seg[i].p0, seg[i].rows, sizeof(std::uint16_t), true, window, stream);
+                }
+            }
+        }
         if (!geometry.model.is_qsa(l)) {
             // gated delta net: qkv||z (A8), core, ssm_out (A8)
             const auto o = geometry.model.gdn_ordinal(l);
@@ -2535,6 +2598,16 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             else ck(cudaMemcpyAsync(window ? tap : block_tap(), wide, std::uint64_t{pad} * geometry.model.expanded() * 2,
                                     cudaMemcpyDeviceToDevice, stream), "tap");
         }
+        // post_mix tap for layer l (stream0 / mean): `wide` (or `wide_f32`) holds [pad][streams * hidden] after MLP inject.
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (auto* obs = seg[i].s->tap_observer; obs && !obs->tap_block_input() && obs->taps(l)) {
+                const void* src = f32_residual
+                    ? static_cast<const void*>(wide_f32 + std::uint64_t{seg[i].offset} * geometry.model.expanded())
+                    : static_cast<const void*>(wide + std::uint64_t{seg[i].offset} * geometry.model.expanded());
+                obs->capture(l, src, seg[i].p0, seg[i].rows,
+                             f32_residual ? sizeof(float) : sizeof(std::uint16_t), false, window, stream);
+            }
+        }
         if (after_layer) after_layer(l);
     }
     final_wide = wide;
@@ -2676,6 +2749,7 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
     std::uint8_t* out = m.host;
     const std::uint8_t* held = nullptr;
     S.ngram[0] = S.ngram[1] = 0;
+    m.tap_begin_sequence(S, position);
     while (p0 < position) {
         const auto rows = plan[k];
         mark_stream(m.stream, "block_start", k, {}, p0, rows, 0);
@@ -2835,6 +2909,7 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
         if (k == 0) timing.first_block_s = bs;
         for (const auto& p : pend) emit(Piece{false, p.name, p.first, p.count, p.data, p.bytes});
         p0 += rows;
+        if (S.tap_observer) S.tap_observer->commit_through(p0);
         ++k;
     }
     // fixed blob pieces (offsets inside each component)
@@ -2957,6 +3032,7 @@ void Prefill::Impl::poison(SessionState& s) noexcept {
     s.ngram[1] = s.ngram_before[1];
     s.window_open = false;
     s.length = 0;
+    tap_begin_sequence(s, 0);
 }
 
 void Prefill::commit_cohort(const std::vector<std::uint32_t>& keep) {
@@ -2981,6 +3057,13 @@ void Prefill::commit_cohort(const std::vector<std::uint32_t>& keep) {
         // verify window queues behind it on this stream; a device fault in the tail surfaces at the next stream query/sync.
         if (m.commit_tail.after_commit()) ck(cudaStreamSynchronize(m.stream), "commit");
         else ck(cudaGetLastError(), "commit enqueue");
+        // Commit or truncate captured verify-window taps per session to strictly the kept frontier.
+        for (std::size_t i = 0; i < keep.size(); ++i) {
+            if (auto* obs = members[i]->tap_observer) {
+                if (keep[i] == 0) obs->rollback(members[i]->length);
+                else obs->commit_through(members[i]->length);
+            }
+        }
     } catch (...) {
         cudaStreamSynchronize(m.stream);
         m.commit_tail.synced();
@@ -3001,11 +3084,33 @@ void Prefill::abort_cohort() noexcept {
     m.cohort.clear();
     m.cohort_open = false;
     m.window = false;
+    m.window_has_taps = false;
     m.qsa_cut = nullptr;
+}
+
+void Prefill::Impl::replay_taps(const Segment& seg) {
+    auto* obs = seg.s->tap_observer;
+    if (!obs) return;
+    const bool f32_residual = cfg.decode_f32_residual;
+    const ::strix::spec::WindowTap scope(tap_pos_dev, seg.p0, true);
+    if (obs->tap_block_input()) {
+        const void* src = hidden + std::uint64_t{seg.offset} * geometry.model.hidden;
+        for (std::uint32_t l = 1U; l < geometry.model.layers; ++l)
+            if (obs->taps(l - 1U)) obs->capture(l - 1U, src, seg.p0, seg.rows, sizeof(std::uint16_t), true, true, stream);
+    } else {
+        const void* src = f32_residual
+            ? static_cast<const void*>(wide_a_f32 + std::uint64_t{seg.offset} * geometry.model.expanded())
+            : static_cast<const void*>(wide_a + std::uint64_t{seg.offset} * geometry.model.expanded());
+        for (std::uint32_t l = 0U; l < geometry.model.layers; ++l)
+            if (obs->taps(l)) obs->capture(l, src, seg.p0, seg.rows,
+                                           f32_residual ? sizeof(float) : sizeof(std::uint16_t), false, true, stream);
+    }
 }
 
 void Prefill::Impl::window_prologue(const Segment* seg, std::uint32_t count) {
     ck(cudaMemsetAsync(moe_sticky, 0, (1 + window_stride) * 4, stream), "moe sticky clear");
+    if (window_has_taps && tap_pos_dev && tap_pos_pinned)
+        ck(cudaMemcpyAsync(tap_pos_dev, tap_pos_pinned, sizeof(std::uint64_t), cudaMemcpyHostToDevice, stream), "tap position upload");
     if (uses_gdn_replay(seg, count))
         ck(cudaMemcpyAsync(gdn_replay, gdn_replay_pinned, sizeof(gdn::ReplayWindow), cudaMemcpyHostToDevice, stream),
             "GDN replay window upload");
@@ -3155,7 +3260,11 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
     }
     std::vector<Segment> segs;
     Impl::GraphKey key;
-    const bool table = m.use_graphs && m.graph_table;  // key = rows per entry; sessions and parity via the descriptor table
+    bool has_taps = false;
+    for (const auto* s : members) has_taps = has_taps || s->tap_observer != nullptr;
+    // Tapped sessions capture pointers to their own PostMixState plane; keep their graphs session-keyed (never shared
+    // across sessions via table_mode) so drop_session_graphs() drops them on observer change.
+    const bool table = m.use_graphs && m.graph_table && !has_taps;
     const bool multi_key = m.multiseg && cohort.size() > 1;  // single-session windows launch the same in both modes
     if (table) key.push_back(multi_key ? kTableKey - 1U : kTableKey);
     std::uint32_t off = 0;
@@ -3179,7 +3288,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
     }
     const bool full_head = want_logits && m.target_screen != nullptr;
     if (table) { if (full_head) key.push_back(kLogitsKey); }
-    else { key.push_back(kModeKey); key.push_back((multi_key ? 1U : 0U) | (full_head ? 2U : 0U)); }
+    else { key.push_back(kModeKey); key.push_back((multi_key ? 1U : 0U) | (full_head ? 2U : 0U) | (has_taps ? 4U : 0U)); }
     const auto n = static_cast<std::uint32_t>(segs.size());
     // registered before the first launch: any failure below poisons exactly these sessions (n-gram restored, length 0)
     for (auto* s : members) s->window_open = true;
@@ -3187,6 +3296,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
     m.cohort_open = true;
     std::vector<float> logits;
     m.window = true;
+    m.window_has_taps = has_taps && n == 1U;
     try {
         if (m.uses_gdn_replay(segs.data(), n)) {
             const auto& s = *segs[0].s;
@@ -3196,7 +3306,9 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
         }
         // a window with rows under an image prompt's overrides runs eager (its rows read the gathered table / spliced rows)
         // Descriptor tables and replay maps only cover native segmented windows.
-        const bool graphs = n <= kMaxStepRows && m.use_graphs && !m.image_window(segs.data(), n);
+        // Multi-session tapped windows run eager; single-session tapped windows capture dynamic-position LiveTap nodes.
+        const bool graphs = n <= kMaxStepRows && m.use_graphs && !m.image_window(segs.data(), n) &&
+                            !(has_taps && (n > 1U || !m.tap_pos_dev || !m.tap_pos_pinned));
         auto it = graphs ? m.graphs.find(key) : m.graphs.end();
         std::uint32_t* seen = nullptr;
         if (graphs && it == m.graphs.end()) {
@@ -3205,12 +3317,14 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
         }
         if (!graphs || (it == m.graphs.end() && *seen == 0)) {
             // eager (also the warm-up before the first capture of this key)
+            if (m.window_has_taps && m.tap_pos_pinned) *m.tap_pos_pinned = segs[0].p0;
             m.window_prologue(segs.data(), n);
             m.run_block(segs.data(), n, pad);
             m.step_tail(total, want_logits);
             if (seen) *seen += 1;
             ++m.eager_windows;
         } else {
+            bool captured_this_call = false;
             if (it == m.graphs.end()) {
                 // capture: the same launches as the eager path, cut at every QSA core; host-side PLE hashing during the
                 // capture is undone (the replay hashes the window itself)
@@ -3238,6 +3352,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                     ck(cudaStreamSynchronize(m.stream), "verify capture commit tail");
                     m.commit_tail.synced();
                 }
+                if (m.window_has_taps) *m.tap_pos_pinned = segs[0].p0;
                 ck(cudaStreamBeginCapture(m.stream, cudaStreamCaptureModeRelaxed), "begin capture");
                 if (dev_qsa) {  // one graph: the QSA cores read the maps the replay copies first
                     ck(cudaMemcpyAsync(m.qsa_maps, m.qsa_maps_pinned, impl_->geometry.model.qsa_layers() * sizeof(qsa::ReplaySegmentMap), cudaMemcpyHostToDevice, m.stream),
@@ -3252,7 +3367,12 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                 try {
                     m.table_mode = table;
                     m.window_prologue(segs.data(), n);
-                    m.run_block(segs.data(), n, pad);
+                    if (m.window_has_taps) {
+                        const ::strix::spec::WindowTap tap_scope(m.tap_pos_dev, segs[0].p0, false);
+                        m.run_block(segs.data(), n, pad);
+                    } else {
+                        m.run_block(segs.data(), n, pad);
+                    }
                     m.step_tail(total, want_logits);
                     m.table_mode = false;
                     close();
@@ -3275,6 +3395,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                 m.warmed.erase(key);
                 ++m.graph_captures;
                 it = m.graphs.emplace(key, std::move(g)).first;
+                captured_this_call = true;
             }
             it->second.used = ++m.graph_clock;
             if (table)  // this window's sessions and buffer parity (the replay copies it to the device first)
@@ -3282,6 +3403,10 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                     const auto& ss = *segs[i].s;
                     m.seg_table_pinned[i] = SegTable{ss.gdn_state, ss.gdn_other, ss.gdn_conv, ss.ple_conv, ss.conv_before, ss.ple_before};
                 }
+            if (m.window_has_taps) {
+                *m.tap_pos_pinned = segs[0].p0;
+                if (!captured_this_call) m.replay_taps(segs[0]);
+            }
             for (const auto& sg : segs)
                 pm::ple_history_hash_rows(m.ple_contract, sg.tokens, sg.rows, sg.p0, sg.s->ngram,
                                   m.ple_ids_host + std::uint64_t{sg.offset} * pm::kPleHeads);
@@ -3299,6 +3424,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
             ++m.graph_replays;
         }
         m.window = false;
+        m.window_has_taps = false;
         if (want_logits) {
             logits.resize(std::uint64_t{total} * hc::kVocab);
             ck(cudaMemcpyAsync(logits.data(), m.head_logits, logits.size() * 4, cudaMemcpyDeviceToHost, m.stream), "logits d2h");
@@ -3309,6 +3435,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
         m.mtp_inflight = false;
     } catch (...) {
         m.window = false;
+        m.window_has_taps = false;
         m.qsa_cut = nullptr;
         cudaStreamSynchronize(m.stream);
         m.commit_tail.synced();
@@ -3375,6 +3502,7 @@ void Prefill::reserve_session(SessionId session, std::uint64_t positions) {
     if (s.window_open || s.prefilling || m.cohort_open) throw std::logic_error("reserve_session() with an open window or a chunk in flight");
     if (positions == 0 || positions > m.cfg.max_positions) throw std::invalid_argument("reserve_session(): positions 1..max_positions");
     m.mtp_on(qmd::Use::replace_rows, s);  // the state is discarded
+    m.tap_begin_sequence(s, 0);
     if (positions == s.capacity) { s.length = 0; return; }
     ck(cudaStreamSynchronize(m.stream), "session resize");
     m.commit_tail.synced();
@@ -3502,6 +3630,10 @@ void Prefill::import_state(SessionId session, std::uint64_t length, const std::v
     for (auto& valid : s.pooled_valid) valid = 0;
     s.mtp_pooled_valid = 0;
     s.length = length;
+    if (s.tap_observer) {
+        m.tap_begin_sequence(s, 0);
+        s.tap_observer->commit_through(s.length);
+    }
 }
 
 CanonicalState Prefill::capture_canonical(SessionId session) {
@@ -3601,6 +3733,10 @@ void Prefill::restore_canonical(const CanonicalState& state, SessionId session) 
         s.mtp_pooled_valid=state.pool_valid[impl_->geometry.model.qsa_layers()];
     }
     s.length = state.length;
+    if (s.tap_observer) {
+        m.tap_begin_sequence(s, 0);
+        s.tap_observer->commit_through(s.length);
+    }
 }
 
 void Prefill::set_graphs(bool on) {
@@ -3689,6 +3825,7 @@ void Prefill::Impl::prefill_reset(SessionState& S, std::uint64_t position) {
     ck(cudaMemsetAsync(S.ple_conv, 0, geometry.ple_conv_bytes(), stream), "ple conv clear");
     S.ngram[0] = S.ngram[1] = 0;
     S.length = 0;
+    tap_begin_sequence(S, position);
 }
 
 void Prefill::Impl::prefill_draft(const Segment& seg, std::span<const std::uint32_t> tokens, std::uint64_t position,
@@ -3805,6 +3942,7 @@ std::uint64_t Prefill::prefill_chunk(SessionId session, const std::vector<std::u
     m.commit_tail.synced();
     m.mtp_inflight = false;
     S.length = from + rows;
+    if (S.tap_observer) S.tap_observer->commit_through(S.length);
     return S.length;
 }
 
@@ -3882,7 +4020,10 @@ void Prefill::prefill_group(std::span<const PrefillMember> members) {
         ck(cudaStreamSynchronize(m.stream), "grouped prefill chunk");
         m.commit_tail.synced();
         m.mtp_inflight = false;
-        for (const auto& seg : std::span(segments).first(count)) seg.s->length = seg.p0 + seg.rows;
+        for (const auto& seg : std::span(segments).first(count)) {
+            seg.s->length = seg.p0 + seg.rows;
+            if (seg.s->tap_observer) seg.s->tap_observer->commit_through(seg.s->length);
+        }
     } catch (...) {
         (void)cudaStreamSynchronize(m.stream);
         m.commit_tail.synced();
@@ -4020,6 +4161,7 @@ PrefillChunk Prefill::prefill_wait() {
     float ms = 0.0F;
     ck(cudaEventElapsedTime(&ms, m.pre_start, m.pre_end), "prefill chunk time");
     S.length = m.pre_length;
+    if (S.tap_observer) S.tap_observer->commit_through(S.length);
     return PrefillChunk{S.length, static_cast<double>(ms)};
 }
 
