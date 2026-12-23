@@ -473,7 +473,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 return single(request, nullptr, "planner_declined");
             if (status != PlanParser::Status::complete) {
                 log_planner_fallback("planner_parse_failed", request_id, spent, planner.max_tokens,
-                                     !reasoning_end.empty(), parser.error());
+                                     !reasoning_end.empty(),
+                                     std::string(parser.error()) + " | " + tokenizer.decode(outline, false));
                 return single(request, nullptr, "planner_parse_failed");
             }
             v2_plan = parser.plan();

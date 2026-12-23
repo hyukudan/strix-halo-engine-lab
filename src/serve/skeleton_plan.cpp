@@ -357,13 +357,41 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
         return Status::more;
     }
 
-    const auto [raw_first, first_has_eol] = lines[0];
-    const std::string_view first = trim_hws(raw_first);
+    std::size_t first_idx = 0;
+    while (first_idx < lines.size()) {
+        const auto [rl, has_eol] = lines[first_idx];
+        const std::string_view t = trim_hws(rl);
+        if (t.empty()) {
+            if (!has_eol) return Status::more;
+            ++first_idx;
+            continue;
+        }
+        // Tolerate an optional leading markdown code fence (``` / ```text / ```plan).
+        if (t.starts_with("```")) {
+            if (!has_eol) return Status::more;
+            ++first_idx;
+            continue;
+        }
+        if (!has_eol && is_prefix_of(t, "```")) {
+            return Status::more;
+        }
+        break;
+    }
+    if (first_idx >= lines.size()) {
+        return Status::more;
+    }
+
+    const auto [raw_first, first_has_eol] = lines[first_idx];
+    std::string_view first = trim_hws(raw_first);
+    if (first.ends_with(':') && first.size() > 1) {
+        first.remove_suffix(1);
+        first = trim_hws(first);
+    }
 
     // Check early SEQ verdict immediately on the first word.
     if (first == "SEQ" ||
         (first.size() > 3 && first.substr(0, 3) == "SEQ" &&
-         (first[3] == ' ' || first[3] == '\t'))) {
+         (first[3] == ' ' || first[3] == '\t' || first[3] == ':'))) {
         plan_.kind = PlanClass::sequential;
         status_ = Status::sequential;
         return status_;
@@ -380,7 +408,7 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
 
     if (first == "LIST") {
         plan_.kind = PlanClass::sections;
-        for (std::size_t i = 1; i < lines.size(); ++i) {
+        for (std::size_t i = first_idx + 1; i < lines.size(); ++i) {
             const auto [raw_line, has_eol] = lines[i];
             const std::string_view trimmed = trim_hws(raw_line);
             if (!has_eol) {
@@ -437,7 +465,7 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
         std::string current_file;
         std::string pending_shell;
 
-        for (std::size_t i = 1; i < lines.size(); ++i) {
+        for (std::size_t i = first_idx + 1; i < lines.size(); ++i) {
             const auto [raw_line, has_eol] = lines[i];
             const std::string_view trimmed = trim_hws(raw_line);
             if (!has_eol) {
