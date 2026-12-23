@@ -1,5 +1,6 @@
 #include "strix/preflight.hpp"
 #include "strix/build_info.hpp"
+#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -291,7 +292,7 @@ std::string_view configured_build_info() noexcept {
 std::optional<StartupPreflight> emit_qwen_startup_diagnostics(bool inspection,const PreflightPaths& paths,const PreflightFactProvider& facts) noexcept {
     if(inspection) return {};
     try {
-        const auto enabled=[](const char* key){const auto* v=std::getenv(key);return !v || std::string_view(v)!="0";};
+        const auto enabled=[](const char* key){const auto* v=::strix::envcfg::lookup_unrecorded(key);return !v || std::string_view(v)!="0";};
         // Preserve the startup off switch: without events, collection remains disabled.
         if(!enabled("STRIX_RELEASE_EVENTS")) return {};
         std::cerr<<"strix-build-info "<<configured_build_info()<<'\n';

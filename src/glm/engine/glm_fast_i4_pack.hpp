@@ -9,6 +9,7 @@
 // converted; STRIX_GLM_FAST_I4_PACK_WRITE=1 writes them (tmp + rename, manifest last), at most
 // STRIX_GLM_FAST_I4_PACK_LAYERS=N new layers, and never with less than the layer + 8 GiB free on the file system.
 #include <sys/statvfs.h>
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "strix/model_content_hash.hpp"
 
@@ -120,7 +121,7 @@ struct Pack {
         Pack p;
         const char* d = ::strix::levers::raw("STRIX_GLM_FAST_I4_PACK");
         auto flag = [](const char* name, bool dflt) {
-            const char* v = std::getenv(name);
+            const char* v = ::strix::envcfg::lookup_unrecorded(name);
             if (!v || !*v) return dflt;
             if (std::strcmp(v, "1") == 0) return true;
             if (std::strcmp(v, "0") == 0) return false;

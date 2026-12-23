@@ -1,4 +1,5 @@
 #include "strix/device/process_topology.hpp"
+#include "strix/env_flags.hpp"
 
 #include <cstdlib>
 #include <mutex>
@@ -25,7 +26,7 @@ void export_env(const char* key, const std::string& value) {
 #endif
 }
 bool env_set(const char* key) {
-    const char* v = std::getenv(key);
+    const char* v = ::strix::envcfg::lookup_unrecorded(key);
     return v && *v;
 }
 // A legacy result that a caller with more facts may replace.

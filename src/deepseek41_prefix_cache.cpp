@@ -462,7 +462,7 @@ std::uint64_t prefix_key(std::span<const std::uint32_t> tokens, std::uint32_t bl
 namespace {
 
 std::string env_or(const char* name, const char* fallback = "") {
-    const char* v = std::getenv(name);
+    const char* v = ::strix::envcfg::lookup_unrecorded(name);
     return v != nullptr && *v != 0 ? std::string(v) : std::string(fallback);
 }
 

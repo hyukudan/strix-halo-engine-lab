@@ -3,6 +3,7 @@
 #include "strix/device/budget.hpp"
 #include "strix/device/link_class.hpp"
 #include "strix/device/profiles.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/model_description.hpp"
 
 #include <algorithm>
@@ -253,17 +254,8 @@ std::string fnv1a64(std::string_view s) {
 }
 
 std::string env(const char* name) {
-#ifdef _WIN32
-    char* value = nullptr;
-    std::size_t length = 0;
-    if (_dupenv_s(&value, &length, name) != 0 || !value) return {};
-    std::string out(value);
-    std::free(value);
-    return out;
-#else
-    const char* value = std::getenv(name);
+    const char* value = ::strix::envcfg::lookup_unrecorded(name);
     return value ? std::string(value) : std::string();
-#endif
 }
 
 } // namespace
