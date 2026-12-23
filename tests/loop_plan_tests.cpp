@@ -105,6 +105,43 @@ void plan() {
     threw = false;
     try { (void)runtime.trunk_first_slot({6, 2, 6}); } catch (const std::out_of_range&) { threw = true; }
     check(threw, "an inconsistent visit must not select another pass's state");
+
+    // GLM-5.4 geometry: 78 physical layers, core [26, 54), 2 passes (106 visits).
+    // Verify mtp_state_slot() never collides with any (layer, pass) state_slot or trunk_first_slot.
+    const core::LoopPlan glm_per_pass{78, 26, 54, 2};
+    check(glm_per_pass.visits() == 106U && glm_per_pass.state_slots() == 106U &&
+              glm_per_pass.mtp_state_slot() == 106U, "glm per_pass slot budget");
+    check(core::loop_kv_name(core::LoopKv::per_pass) == "per_pass" &&
+              core::loop_mix_name(core::LoopMix::restore_entry) == "restore_entry", "per_pass/restore_entry names");
+    check(glm_per_pass.state_slot(50U, 1U) == 78U && glm_per_pass.trunk_first_slot({26U, 1U, 54U}) == 78U,
+          "MTP layer 78 would collide with (50,1) in state_slot and (26,1) in trunk_first_slot");
+
+    const core::LoopPlan glm_shared{78, 26, 54, 2, core::LoopKv::shared_first};
+    check(glm_shared.visits() == 106U && glm_shared.state_slots() == 78U && glm_shared.mtp_state_slot() == 78U,
+          "glm shared_first slot budget");
+    check(core::loop_kv_name(core::LoopKv::shared_first) == "shared_first", "shared_first name");
+
+    core::LoopPlan glm_prefix{78, 26, 54, 2, core::LoopKv::prefix_window};
+    glm_prefix.kv_window = 128U;
+    glm_prefix.mix = core::LoopMix::damp_gate;
+    check(glm_prefix.visits() == 106U && glm_prefix.state_slots() == 106U && glm_prefix.mtp_state_slot() == 106U &&
+              glm_prefix.kv_window == 128U && glm_prefix.mix == core::LoopMix::damp_gate, "glm prefix_window budget");
+    check(core::loop_kv_name(core::LoopKv::prefix_window) == "prefix_window" &&
+              core::loop_mix_name(core::LoopMix::damp_gate) == "damp_gate", "prefix_window/damp_gate names");
+
+    for (const auto& p : {glm_per_pass, glm_shared, glm_prefix}) {
+        const unsigned mtp_slot = p.mtp_state_slot();
+        for (const auto& v : p.schedule()) {
+            check(p.state_slot(v.physical_layer, v.pass) < mtp_slot, "state_slot strictly below mtp_state_slot");
+            check(p.trunk_first_slot(v) < mtp_slot, "trunk_first_slot strictly below mtp_state_slot");
+            check(p.prefix_slot(v) == p.state_slot(v.physical_layer, 0U), "prefix_slot matches pass 0 slot");
+            const bool expect_windowed = p.kv == core::LoopKv::prefix_window && p.is_core(v.physical_layer) && v.pass > 0U;
+            check(p.windowed(v) == expect_windowed, "windowed predicate");
+        }
+    }
+    threw = false;
+    try { (void)glm_prefix.prefix_slot({26U, 1U, 26U}); } catch (const std::out_of_range&) { threw = true; }
+    check(threw, "prefix_slot rejects invalid visit");
 }
 
 md::ModelDescription model(std::string_view tail) {
