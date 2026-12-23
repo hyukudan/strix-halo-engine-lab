@@ -1000,6 +1000,97 @@ void test_plan_v2_code_no_thinking_leak_and_headroom() {
     check(out.find("Done!") == std::string::npos, "trailing prose must not appear in stitched CODE output");
     check(out.find("```") == std::string::npos, "no fence markers should remain in stitched CODE output");
 }
+
+void test_plan_v2_code_compact_prefix_and_length_fence() {
+    GenerationQueue queue;
+    ControlThinkTokenizer tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'U', 'S', 'E', 'R', ControlThinkTokenizer::kOpen};
+    request.max_tokens = 4096;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 16384, 4, "</think>"};
+    runner.mode = SkeletonMode::on;
+    runner.plan_v2 = true;
+    std::jthread worker([&] { runner.run(request, parent, "v2-code-compact"); });
+
+    auto plan = queue.take(true).value();
+    std::string long_thought(600, 't');
+    long_thought = "PLANNER_DELIBERATION_" + long_thought;
+    Ids plan_ids = tokenizer.encode(long_thought, false);
+    plan_ids.push_back(ControlThinkTokenizer::kClose);
+    const auto plan_body = tokenizer.encode(
+        "CODE\n"
+        "=Single-file WebGL2 app\n"
+        "@@FILE index.html\n"
+        "<!DOCTYPE html>\n<html>\n"
+        "@@UNIT html_css|10|Canvas #c and styles\n"
+        "@@UNIT gl_core|12|initGL(canvas) -> gl\n"
+        "@@UNIT shaders_mesh|12|buildShaders(gl) -> prog\n"
+        "</body></html>\n"
+        "END\n", false);
+    plan_ids.insert(plan_ids.end(), plan_body.begin(), plan_body.end());
+    plan.job.on_tokens(plan_ids);
+    bool cancelled = false;
+    for (int i = 0; i < 200; ++i) {
+        if (plan.ticket->cancelled()) { cancelled = true; break; }
+        std::this_thread::sleep_for(2ms);
+    }
+    check(cancelled, "v2 CODE compact test must cancel planner on END");
+    queue.finish(plan, {});
+
+    auto u0 = queue.take(true).value();
+    auto u1 = queue.take(true).value();
+    auto u2 = queue.take(true).value();
+    check(u0.job.fork_frontier && u0.job.fork_frontier == u1.job.fork_frontier && u1.job.fork_frontier == u2.job.fork_frontier,
+          "compact CODE workers must share fork_frontier");
+    const auto u0_prompt = tokenizer.decode(u0.job.prompt, false);
+    check(u0_prompt.find("Do not answer yet.") == std::string::npos,
+          "CODE worker prefix must omit planner meta-instructions");
+    check(u0_prompt.find("PLANNER_DELIBERATION_") == std::string::npos,
+          "CODE worker prefix must omit planner thinking monologue");
+    check(u0_prompt.find("@@UNIT") == std::string::npos && u0_prompt.find("@@FILE") == std::string::npos,
+          "CODE worker prefix must omit raw @@UNIT/@@FILE markers");
+    check(u0_prompt.find("Single-file WebGL2 app") != std::string::npos,
+          "CODE worker prefix must keep shared decisions");
+    check(u0_prompt.find("gl_core: initGL(canvas) -> gl") != std::string::npos,
+          "CODE worker prefix must keep sibling unit signatures");
+    check(u0_prompt.find("Do not emit closing wrapper tags") != std::string::npos,
+          "HTML non-final unit suffix should warn against premature closing wrapper tags");
+
+    GenerationStats stop_stats;
+    stop_stats.finish = "stop";
+    GenerationStats len_stats;
+    len_stats.finish = "length";
+
+    // u0: emits premature </body></html> despite reminder -> stitcher must strip it so siblings stay inside HTML.
+    u0.job.on_tokens(tokenizer.encode("<head><style>body{margin:0}</style></head><body><canvas id=\"c\"></canvas></body></html>\n```", false));
+    queue.finish(u0, stop_stats);
+
+    // u1: emits redundant leading bare ``` without closing fence and hits finish="length" -> must keep without retry!
+    u1.job.on_tokens(tokenizer.encode("```\nfunction initGL(c) { return c.getContext('webgl2');", false));
+    queue.finish(u1, len_stats);
+
+    // u2: emits valid code then spills into @@UNIT on finish="length" -> must trim spillover and keep without retry!
+    u2.job.on_tokens(tokenizer.encode("function buildShaders(gl) { return 1; }\n@@UNIT extra|5|oops", false));
+    queue.finish(u2, len_stats);
+
+    check(!queue.take(false).has_value(), "length-truncated valid CODE units must not trigger bogus retries");
+    worker.join();
+
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    const auto out = tokenizer.decode(ids, true);
+    check(done && parent.error().empty(), "v2 CODE compact test should succeed");
+    const auto pos_gl = out.find("function initGL(c)");
+    const auto pos_sh = out.find("function buildShaders(gl)");
+    const auto pos_close = out.find("</html>");
+    check(pos_gl != std::string::npos, "leading bare fence + length unit must be preserved");
+    check(pos_sh != std::string::npos, "length unit before @@UNIT spillover must be preserved");
+    check(out.find("@@UNIT") == std::string::npos, "spilled @@UNIT marker must be trimmed");
+    check(pos_close != std::string::npos && pos_gl < pos_close && pos_sh < pos_close,
+          "sibling units must appear before closing </html>");
+}
 } // namespace
 
 int main() {
@@ -1089,5 +1180,6 @@ int main() {
     test_plan_v2_code_html_stitch_and_retry();
     test_plan_v2_code_unclosed_trailing_and_length();
     test_plan_v2_code_no_thinking_leak_and_headroom();
+    test_plan_v2_code_compact_prefix_and_length_fence();
     std::cout << "PASS skeleton\n";
 }

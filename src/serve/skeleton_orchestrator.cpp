@@ -252,6 +252,42 @@ bool is_markdown_file(std::string_view path) {
            std::tolower(static_cast<unsigned char>(ext[1])) == 'd';
 }
 
+bool is_html_file(std::string_view path) {
+    const auto slash = path.find_last_of("/\\");
+    const auto base = (slash == std::string_view::npos) ? path : path.substr(slash + 1);
+    const auto dot = base.find_last_of('.');
+    if (dot == std::string_view::npos || dot + 1 >= base.size()) return false;
+    const auto ext = base.substr(dot + 1);
+    if (ext.size() != 3 && ext.size() != 4) return false;
+    auto lc = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+    return lc(ext[0]) == 'h' && lc(ext[1]) == 't' && lc(ext[2]) == 'm' &&
+           (ext.size() == 3 || lc(ext[3]) == 'l');
+}
+
+// If a length-truncated CODE unit produced real code and then spilled into a trailing
+// @@UNIT or @@FILE directive, cut before that directive so the valid partial code is kept.
+std::string trim_length_plan_spillover(std::string_view sv) {
+    std::size_t pos = 0;
+    while (pos < sv.size()) {
+        const auto nl = sv.find('\n', pos);
+        const auto line = (nl == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, nl - pos);
+        const auto nh = line.find_first_not_of(" \t");
+        if (nh != std::string_view::npos) {
+            const auto t = line.substr(nh);
+            if (t.starts_with("@@UNIT ") || t.starts_with("@@FILE ")) {
+                const auto before = sv.substr(0, pos);
+                if (before.find_first_not_of(" \t\r\n") != std::string_view::npos) {
+                    return std::string(before);
+                }
+                break;
+            }
+        }
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+    return std::string(sv);
+}
+
 // Prepares a CODE branch body emitted after a seeded opening fence ("```\n"):
 // - strips any reasoning prefix ending in reasoning_end, </think>, or </thinking>
 // - drops any redundant opening fence (```lang or leading ``` with a matching close) and any
@@ -320,7 +356,8 @@ std::string prepare_seeded_code_body(std::string_view raw, bool is_markdown, std
                 while (!after.empty() && after.front() == '`') after.remove_prefix(1);
                 const bool has_lang = after.find_first_not_of(" \t") != std::string_view::npos;
                 const std::string_view rest = (nl == std::string_view::npos) ? std::string_view{} : sv.substr(nl + 1);
-                if (!stripped_inner_open && (has_lang || (!saw_non_blank && has_later_fence(rest)))) {
+                const bool rest_non_blank = rest.find_first_not_of(" \t\r\n") != std::string_view::npos;
+                if (!stripped_inner_open && (has_lang || (!saw_non_blank && (has_later_fence(rest) || rest_non_blank)))) {
                     // Opening fence (with language tag or leading redundant fence): drop preamble/fence line.
                     sv = rest;
                     start = 0;
@@ -655,9 +692,20 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 if (is_contract) {
                     titles.push_back(u.id);
                     std::string unit_file;
-                    for (const auto& piece : v2_plan.shell) {
+                    bool has_later_html = false;
+                    for (std::size_t s = 0; s < v2_plan.shell.size(); ++s) {
+                        const auto& piece = v2_plan.shell[s];
                         if (piece.unit.has_value() && *piece.unit == i) {
                             unit_file = piece.file;
+                            if (is_html_file(unit_file)) {
+                                for (std::size_t t = s + 1; t < v2_plan.shell.size() && v2_plan.shell[t].file == unit_file; ++t) {
+                                    if (v2_plan.shell[t].unit.has_value() ||
+                                        v2_plan.shell[t].text.find_first_not_of(" \t\r\n") != std::string::npos) {
+                                        has_later_html = true;
+                                        break;
+                                    }
+                                }
+                            }
                             break;
                         }
                     }
@@ -665,9 +713,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                     std::string s = "\nImplement ONLY unit " + u.id;
                     if (!unit_file.empty()) s += " in " + unit_file;
                     s += ": " + u.duty + ".\n";
-                    if (!v2_plan.decisions.empty()) {
-                        s += "Respect these decisions:\n";
-                        for (const auto& dec : v2_plan.decisions) s += "- " + dec + "\n";
+                    if (has_later_html) {
+                        s += "Do not emit closing wrapper tags (such as </body> or </html>) that belong after later units.\n";
                     }
                     s += "The plan is already final. Do not deliberate, re-plan, or explain. "
                          "Output only the complete code for this unit, starting immediately with no preamble and no reasoning.\n";
@@ -782,9 +829,17 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         }
 
         const auto budget = request.max_tokens - static_cast<std::uint32_t>(spent);
-        Ids prefix = std::move(planner.prompt);
-        prefix.insert(prefix.end(), thought.begin(), thought.end());
-        prefix.insert(prefix.end(), outline.begin(), outline.end());
+        Ids prefix;
+        if (is_contract) {
+            prefix = request.prompt;
+            const std::string compact = "\n" + build_compact_code_contract(v2_plan);
+            const auto compact_ids = tokenizer.encode(compact, false);
+            prefix.insert(prefix.end(), compact_ids.begin(), compact_ids.end());
+        } else {
+            prefix = std::move(planner.prompt);
+            prefix.insert(prefix.end(), thought.begin(), thought.end());
+            prefix.insert(prefix.end(), outline.begin(), outline.end());
+        }
         session::ParallelJob plan;
         plan.request_id = request_id.empty() ? "skeleton" : request_id;
         plan.prefix = reference(prefix);
@@ -888,6 +943,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (!is_contract && !thought.empty() && !emit(thought)) return;
         OrderedBranchStreamer stream(count, emit);
         std::vector<Ids> unit_token_buffers(is_contract ? count : 0);
+        std::vector<std::string> unit_prepared(is_contract ? count : 0);
         std::vector<bool> unit_invalid(is_contract ? count : 0, false);
         stats.prompt_tokens = request.prompt.size();
         stats.finish = "stop";
@@ -975,17 +1031,23 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         const auto child = ticket->stats();
                         const bool is_md = i < unit_files.size() && is_markdown_file(unit_files[i]);
                         bool has_unclosed_think = false;
-                        const std::string prepared = decode_seeded_code_body(
+                        std::string prepared = decode_seeded_code_body(
                             tokenizer, unit_token_buffers[i], reasoning_end, is_md, has_unclosed_think);
+                        if (child.finish == "length" && !has_unclosed_think &&
+                            (prepared.find("@@FILE") != std::string::npos ||
+                             prepared.find("@@UNIT") != std::string::npos)) {
+                            prepared = trim_length_plan_spillover(prepared);
+                        }
+                        const bool has_non_ws = prepared.find_first_not_of(" \t\r\n") != std::string::npos;
                         std::string invalid_reason;
                         const bool trivial_stub =
                             branch_tokens[i] < 8 &&
                             prepared.find_first_of("{}();=<>[]:") == std::string::npos;
                         const bool structurally_valid =
-                            !has_unclosed_think && !prepared.empty() && !trivial_stub &&
+                            !has_unclosed_think && has_non_ws && !trivial_stub &&
                             validate_code_unit(prepared, invalid_reason);
                         const bool keep_partial =
-                            child.finish == "length" && !prepared.empty() && !has_unclosed_think &&
+                            child.finish == "length" && has_non_ws && !has_unclosed_think &&
                             prepared.find("@@FILE") == std::string::npos &&
                             prepared.find("@@UNIT") == std::string::npos;
                         const bool valid = structurally_valid || keep_partial;
@@ -995,12 +1057,18 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                             if (retry_branch(i, true, unit_token_buffers[i].empty() ? "empty" : "invalid_code_unit",
                                              false, elapsed_ms, child.finish)) {
                                 unit_token_buffers[i].clear();
+                                unit_prepared[i].clear();
                                 branch_tokens[i] = 0;
                                 emitted[i] = false;
                                 continue;
                             }
                         }
-                        if (!valid) unit_invalid[i] = true;
+                        if (!valid) {
+                            unit_invalid[i] = true;
+                            unit_prepared[i].clear();
+                        } else {
+                            unit_prepared[i] = strip_code_fence(prepared);
+                        }
                         const auto finish_time = std::chrono::steady_clock::now();
                         branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
                         accumulate(child);
@@ -1047,16 +1115,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 std::this_thread::sleep_for(5ms);
         }
         if (is_contract && !parent.cancelled()) {
-            std::vector<std::string> unit_bodies(count);
-            for (std::size_t i = 0; i < count; ++i) {
-                if (!unit_invalid[i]) {
-                    const bool is_md = i < unit_files.size() && is_markdown_file(unit_files[i]);
-                    bool ignored_unclosed = false;
-                    unit_bodies[i] = strip_code_fence(decode_seeded_code_body(
-                        tokenizer, unit_token_buffers[i], reasoning_end, is_md, ignored_unclosed));
-                }
-            }
-            const std::string stitched = stitch_contract_plan(v2_plan, unit_bodies);
+            const std::string stitched = stitch_contract_plan(v2_plan, unit_prepared);
             if (!thought.empty() && !emit(thought)) return;
             const auto stitched_ids = tokenizer.encode(stitched, false);
             if (!stitched_ids.empty() && !emit(stitched_ids)) return;
