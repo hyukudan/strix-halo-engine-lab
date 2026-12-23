@@ -17,7 +17,8 @@ bool ahead(const StepLane& a, const StepLane& b, const StepLimits& limits) {
     if (limits.prompt_order == PromptOrder::longest) return a.prompt_remaining > b.prompt_remaining;
     if (limits.prompt_order == PromptOrder::shortest) return a.prompt_remaining < b.prompt_remaining;
     const bool sa = a.prompt_remaining <= limits.short_first_rows, sb = b.prompt_remaining <= limits.short_first_rows;
-    return sa && !sb;
+    if (sa != sb) return sa;
+    return !sa && a.prompt_remaining < b.prompt_remaining;
 }
 
 // Position in `arrival` of the lane that runs first, or kNone. The first aged lane wins; if it cannot

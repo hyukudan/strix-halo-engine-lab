@@ -41,7 +41,7 @@ struct StepLane {
 };
 
 enum class PromptOrder : std::uint8_t {
-    short_class,  // prompts with at most short_first_rows left go first, oldest first inside each class
+    short_class,  // prompts with at most short_first_rows left go first (oldest first); longer prompts run shortest-remaining-first (oldest first on ties)
     shortest,     // fewest rows left first when short-first service is enabled
     longest,      // most rows left first, with the same aging and tie break
 };

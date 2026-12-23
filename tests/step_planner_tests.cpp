@@ -43,8 +43,11 @@ struct SliceReference {
         const SliceSlot* prompt = nullptr;
         bool decoding = false;
         const auto ahead = [&](const SliceSlot& a, const SliceSlot& b) {
-            const bool sa = short_rows && a.remaining <= short_rows, sb = short_rows && b.remaining <= short_rows;
-            return sa != sb ? sa : a.order < b.order;
+            if (!short_rows) return a.order < b.order;
+            const bool sa = a.remaining <= short_rows, sb = b.remaining <= short_rows;
+            if (sa != sb) return sa;
+            if (!sa && a.remaining != b.remaining) return a.remaining < b.remaining;
+            return a.order < b.order;
         };
         for (const auto& s : slots) {
             if (s.prefilling && (!prompt || ahead(s, *prompt))) prompt = &s;
@@ -196,6 +199,65 @@ void starvation_tests() {
         check(ran_at == static_cast<int>(kMaxQueueOvertakes), "starvation: the long prompt runs after exactly the overtake bound");
         check(long_overtakes == kMaxQueueOvertakes, "starvation: overtakes never pass the bound");
     }
+}
+
+void long_prompt_shortest_remaining_tests() {
+    StepPlanner planner;
+    StepLimits limits;
+    limits.prompt_order = PromptOrder::short_class;
+    limits.short_first_rows = 2048U;
+
+    // (a) A 3K prompt overtakes a 100K prompt under shortest-remaining-first in the long class.
+    const std::vector<StepLane> two_long{
+        {0U, true, 100000U, 0U, 0U},
+        {1U, true, 3000U, 1U, 0U},
+    };
+    auto plan = planner.plan(two_long, limits);
+    check(plan.prompt.size() == 1U && plan.prompt[0].lane == 1U,
+          "long SRF: 3K prompt overtakes 100K prompt");
+    check(plan.overtaken.size() == 1U && plan.overtaken[0] == 0U,
+          "long SRF: overtaken 100K prompt is charged");
+
+    // (b) The 100K prompt still runs once the aging bound triggers (zero starvation).
+    unsigned long_overtakes = 0U;
+    std::uint64_t next_order = 1U;
+    int ran_at = -1;
+    for (int step = 0; step < 64 && ran_at < 0; ++step) {
+        std::vector<StepLane> lanes;
+        lanes.push_back({0U, true, 100000U, 0U, long_overtakes});
+        // Continuous stream of fresh 3K prompts arriving every step.
+        lanes.push_back({static_cast<std::uint32_t>(next_order), true, 3000U, next_order, 0U});
+        ++next_order;
+        plan = planner.plan(lanes, limits);
+        check(plan.prompt.size() == 1U, "long SRF starvation: one prompt unit per step");
+        if (plan.prompt[0].lane == 0U) ran_at = step;
+        for (const auto id : plan.overtaken) if (id == 0U) ++long_overtakes;
+    }
+    check(ran_at == static_cast<int>(kMaxQueueOvertakes),
+          "long SRF starvation: 100K prompt runs at exact aging bound");
+    check(long_overtakes == kMaxQueueOvertakes,
+          "long SRF starvation: overtakes never exceed bound");
+
+    // (c) Tie-breaking remains FIFO (older arrival order wins when remaining rows are equal).
+    const std::vector<StepLane> tied_long{
+        {10U, true, 5000U, 2U, 0U},
+        {11U, true, 5000U, 1U, 0U},
+        {12U, true, 5000U, 3U, 0U},
+    };
+    plan = planner.plan(tied_long, limits);
+    check(plan.prompt.size() == 1U && plan.prompt[0].lane == 11U && plan.overtaken.empty(),
+          "long SRF ties: oldest prompt wins in FIFO order");
+
+    // Short class (<= 2048) still stays strictly FIFO and still beats the long class.
+    const std::vector<StepLane> mixed{
+        {0U, true, 100000U, 0U, 0U},
+        {1U, true, 3000U, 1U, 0U},
+        {2U, true, 2000U, 2U, 0U},
+        {3U, true, 100U, 3U, 0U},
+    };
+    plan = planner.plan(mixed, limits);
+    check(plan.prompt.size() == 1U && plan.prompt[0].lane == 2U,
+          "long SRF: short class stays FIFO and beats long class");
 }
 
 void longest_prompt_tests() {
@@ -630,6 +692,7 @@ int main() {
     check(StepPlanner::short_pass_rows(16, 8, 39, 5, 0, 2) == 8, "one physical pass");
     check(StepPlanner::short_pass_rows(16, 8, 6, 5, 0, 2) == 0, "mandatory decode leaves no company");
     time_slice_equivalence_tests(); short_first_equivalence_tests(); starvation_tests(); piece_overtake_tests(); co_forward_equivalence_tests();
+    long_prompt_shortest_remaining_tests();
     longest_prompt_tests();
     adaptive_mixed_prefill_tests(); certified_phase_budget(); decode_gap_tests(); gap_simulation_tests(); debt_tests();
     std::cout << "step planner failures: " << failures << '\n';
