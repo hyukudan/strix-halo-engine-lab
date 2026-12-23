@@ -538,6 +538,13 @@ int main(int argc, char** argv) try {
     expect_invalid([] { (void)parse_config_json(small_config("kv_source_layer_ids", "[2,1,]")); }, "trailing comma in JSON");
     expect_invalid([] { (void)parse_config_json(R"({"text_config":{"a":1,"a":2}})"); }, "duplicate JSON key", "duplicate");
     expect_invalid([] { (void)parse_config_json(small_config("hidden_size", "256.5")); }, "non-integer size", "hidden_size");
+    expect_invalid([] { (void)parse_config_json(small_config("hidden_size", "256.0")); }, "float-formatted integer rejected", "hidden_size");
+    expect_invalid([] { (void)parse_config_json(small_config("hidden_size", "-256")); }, "negative integer rejected", "hidden_size");
+    expect_invalid([] { (void)parse_config_json(small_config() + " trailing"); }, "trailing bytes in JSON");
+    expect_invalid([] { (void)parse_config_json(R"({"text_config":{"a":"unterminated)"); }, "unterminated JSON string");
+    expect_invalid([] { (void)parse_config_json("[]"); }, "non-object JSON root", "object");
+    expect_invalid([] { (void)parse_config_json("{}"); }, "missing text_config key", "missing key text_config");
+    expect_invalid([] { (void)parse_config_json(small_config("scoring_func", "123")); }, "wrong type for string field", "scoring_func");
     expect_invalid([] { (void)parse_config_json(small_config("compress_ratios", "[0,2,1,1,2]")); }, "draft stage that compresses", "draft");
     expect_invalid([] { (void)layer_attributes(parse_config_json(small_config("compress_ratios", "[0,1,2,1,0]"))); },
                    "layer reads KV of another ratio", "ratio");

@@ -1,5 +1,6 @@
 #include "h3/vae/vae_io.hpp"
 
+#include "strix/serve/json.hpp"
 #include "strix/weight/admission.hpp"
 
 #include <cstdio>
@@ -11,74 +12,36 @@
 namespace strix::h3::vae {
 
 namespace {
-struct Parser {
-    const std::string& s;
-    std::size_t i = 0;
-    void ws() { while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) ++i; }
-    [[noreturn]] void fail(const char* what) const { throw std::runtime_error(std::string("json: ") + what + " at " + std::to_string(i)); }
-    std::string string_lit() {
-        if (s[i] != '"') fail("expected string");
-        ++i;
-        std::string out;
-        while (i < s.size() && s[i] != '"') {
-            if (s[i] == '\\') {
-                ++i;
-                const char c = s[i];
-                if (c == 'n') out += '\n';
-                else if (c == 't') out += '\t';
-                else if (c == 'u') { out += '?'; i += 4; }
-                else out += c;
-                ++i;
-            } else out += s[i++];
-        }
-        ++i;
-        return out;
+Json from_serve_json(const serve::Json& src) {
+    Json out;
+    switch (src.kind()) {
+    case serve::Json::Kind::null:
+        out.kind = Json::Null;
+        break;
+    case serve::Json::Kind::boolean:
+        out.kind = Json::Bool;
+        out.b = src.as_bool();
+        break;
+    case serve::Json::Kind::number:
+        out.kind = Json::Num;
+        out.num = src.as_double();
+        break;
+    case serve::Json::Kind::string:
+        out.kind = Json::Str;
+        out.str = src.as_string();
+        break;
+    case serve::Json::Kind::array:
+        out.kind = Json::Arr;
+        out.arr.reserve(src.as_array().size());
+        for (const auto& item : src.as_array()) out.arr.push_back(from_serve_json(item));
+        break;
+    case serve::Json::Kind::object:
+        out.kind = Json::Obj;
+        for (const auto& [k, v] : src.as_object()) out.obj[k] = from_serve_json(v);
+        break;
     }
-    Json value() {
-        ws();
-        Json j;
-        if (i >= s.size()) fail("eof");
-        const char c = s[i];
-        if (c == '{') {
-            j.kind = Json::Obj;
-            ++i; ws();
-            if (s[i] == '}') { ++i; return j; }
-            for (;;) {
-                ws();
-                std::string k = string_lit();
-                ws();
-                if (s[i] != ':') fail("expected :");
-                ++i;
-                j.obj[k] = value();
-                ws();
-                if (s[i] == ',') { ++i; continue; }
-                if (s[i] == '}') { ++i; return j; }
-                fail("expected , or }");
-            }
-        }
-        if (c == '[') {
-            j.kind = Json::Arr;
-            ++i; ws();
-            if (s[i] == ']') { ++i; return j; }
-            for (;;) {
-                j.arr.push_back(value());
-                ws();
-                if (s[i] == ',') { ++i; continue; }
-                if (s[i] == ']') { ++i; return j; }
-                fail("expected , or ]");
-            }
-        }
-        if (c == '"') { j.kind = Json::Str; j.str = string_lit(); return j; }
-        if (s.compare(i, 4, "true") == 0) { j.kind = Json::Bool; j.b = true; i += 4; return j; }
-        if (s.compare(i, 5, "false") == 0) { j.kind = Json::Bool; i += 5; return j; }
-        if (s.compare(i, 4, "null") == 0) { i += 4; return j; }
-        std::size_t used = 0;
-        j.kind = Json::Num;
-        j.num = std::stod(s.substr(i, 40), &used);
-        i += used;
-        return j;
-    }
-};
+    return out;
+}
 std::string dtype_norm(const std::string& d) {
     if (d == "F16" || d == "float16") return "f16";
     if (d == "F32" || d == "float32") return "f32";
@@ -97,8 +60,7 @@ const Json& Json::operator[](const std::string& k) const {
     return *j;
 }
 Json Json::parse(const std::string& text) {
-    Parser p{text};
-    return p.value();
+    return from_serve_json(serve::parse_json(text));
 }
 
 std::int64_t TensorInfo::numel() const {

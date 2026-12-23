@@ -2,6 +2,7 @@
 
 #include "strix/model_content_hash.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/serve/json.hpp"
 #include "strix/weight/hybrid_rot_lut_agreement.hpp"
 
 #include <algorithm>
@@ -22,181 +23,32 @@ void require(bool condition, const std::string& message) {
     if (!condition) fail(message);
 }
 
-// ---- strict JSON (objects, arrays, strings, numbers, true/false/null) ----
+// ---- strict JSON (via shared strix::serve::Json) ----
 
-struct Json {
-    enum class Kind : std::uint8_t { null, boolean, number, string, array, object } kind = Kind::null;
-    bool boolean = false;
-    double number = 0.0;
-    bool integral = false;  // written without fraction or exponent
-    std::int64_t integer = 0;
-    std::string text;
-    std::vector<Json> items;
-    struct Member;
-    std::vector<Member> members;
+using serve::Json;
 
-    const Json* find(std::string_view key) const;
-};
-struct Json::Member {
-    std::string first;
-    Json second;
-};
-const Json* Json::find(std::string_view key) const {
-    for (const auto& [name, value] : members)
-        if (name == key) return &value;
-    return nullptr;
+Json parse_strict_json(std::string_view text) {
+    try {
+        return serve::parse_json_unique(text);
+    } catch (const serve::JsonError& error) {
+        fail(std::string("config JSON: ") + error.what());
+    }
 }
 
-class JsonParser {
-public:
-    explicit JsonParser(std::string_view text) : text_(text) {}
-    Json parse() {
-        Json value = parse_value(0);
-        skip_space();
-        require(pos_ == text_.size(), "config JSON has trailing bytes");
-        return value;
-    }
-
-private:
-    void skip_space() {
-        while (pos_ < text_.size() && (text_[pos_] == ' ' || text_[pos_] == '\n' || text_[pos_] == '\r' || text_[pos_] == '\t'))
-            ++pos_;
-    }
-    char peek() {
-        skip_space();
-        require(pos_ < text_.size(), "config JSON ends early");
-        return text_[pos_];
-    }
-    void expect(char c) {
-        require(peek() == c, std::string("config JSON expected '") + c + "'");
-        ++pos_;
-    }
-    bool literal(std::string_view word) {
-        if (text_.substr(pos_, word.size()) != word) return false;
-        pos_ += word.size();
-        return true;
-    }
-    Json parse_value(int depth) {
-        require(depth < 32, "config JSON nests too deeply");
-        Json value;
-        const char c = peek();
-        if (c == '{') {
-            value.kind = Json::Kind::object;
-            ++pos_;
-            std::set<std::string> seen;
-            if (peek() == '}') { ++pos_; return value; }
-            for (;;) {
-                require(peek() == '"', "config JSON object key must be a string");
-                std::string key = parse_string();
-                require(seen.insert(key).second, "config JSON duplicate key " + key);
-                expect(':');
-                value.members.push_back({std::move(key), parse_value(depth + 1)});
-                if (peek() == ',') { ++pos_; continue; }
-                expect('}');
-                return value;
-            }
-        }
-        if (c == '[') {
-            value.kind = Json::Kind::array;
-            ++pos_;
-            if (peek() == ']') { ++pos_; return value; }
-            for (;;) {
-                value.items.push_back(parse_value(depth + 1));
-                if (peek() == ',') { ++pos_; continue; }
-                expect(']');
-                return value;
-            }
-        }
-        if (c == '"') {
-            value.kind = Json::Kind::string;
-            value.text = parse_string();
-            return value;
-        }
-        if (literal("true")) { value.kind = Json::Kind::boolean; value.boolean = true; return value; }
-        if (literal("false")) { value.kind = Json::Kind::boolean; return value; }
-        if (literal("null")) return value;
-        return parse_number();
-    }
-    std::string parse_string() {
-        expect('"');
-        std::string out;
-        for (;;) {
-            require(pos_ < text_.size(), "config JSON unterminated string");
-            const char c = text_[pos_++];
-            if (c == '"') return out;
-            require(static_cast<unsigned char>(c) >= 0x20U, "config JSON control character in string");
-            if (c != '\\') { out.push_back(c); continue; }
-            require(pos_ < text_.size(), "config JSON bad escape");
-            const char e = text_[pos_++];
-            switch (e) {
-            case '"': case '\\': case '/': out.push_back(e); break;
-            case 'b': out.push_back('\b'); break;
-            case 'f': out.push_back('\f'); break;
-            case 'n': out.push_back('\n'); break;
-            case 'r': out.push_back('\r'); break;
-            case 't': out.push_back('\t'); break;
-            case 'u': {
-                require(pos_ + 4 <= text_.size(), "config JSON bad \\u escape");
-                unsigned code = 0;
-                const auto r = std::from_chars(text_.data() + pos_, text_.data() + pos_ + 4, code, 16);
-                require(r.ec == std::errc{} && r.ptr == text_.data() + pos_ + 4, "config JSON bad \\u escape");
-                pos_ += 4;
-                // Keys and values used here are ASCII; keep other code points as UTF-8 (BMP only).
-                if (code < 0x80U) {
-                    out.push_back(static_cast<char>(code));
-                } else if (code < 0x800U) {
-                    out.push_back(static_cast<char>(0xC0U | (code >> 6)));
-                    out.push_back(static_cast<char>(0x80U | (code & 0x3FU)));
-                } else {
-                    out.push_back(static_cast<char>(0xE0U | (code >> 12)));
-                    out.push_back(static_cast<char>(0x80U | ((code >> 6) & 0x3FU)));
-                    out.push_back(static_cast<char>(0x80U | (code & 0x3FU)));
-                }
-                break;
-            }
-            default: fail("config JSON bad escape");
-            }
-        }
-    }
-    Json parse_number() {
-        const std::size_t begin = pos_;
-        if (pos_ < text_.size() && text_[pos_] == '-') ++pos_;
-        bool digits = false, integral = true;
-        while (pos_ < text_.size()) {
-            const char c = text_[pos_];
-            if (c >= '0' && c <= '9') { digits = true; ++pos_; continue; }
-            if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') { integral = false; ++pos_; continue; }
-            break;
-        }
-        require(digits, "config JSON invalid value");
-        const char* first = text_.data() + begin;
-        const char* last = text_.data() + pos_;
-        Json value;
-        value.kind = Json::Kind::number;
-        const auto r = std::from_chars(first, last, value.number);
-        require(r.ec == std::errc{} && r.ptr == last && std::isfinite(value.number), "config JSON invalid number");
-        if (integral) {
-            const auto ri = std::from_chars(first, last, value.integer);
-            require(ri.ec == std::errc{} && ri.ptr == last, "config JSON integer out of range");
-            value.integral = true;
-        }
-        return value;
-    }
-
-    std::string_view text_;
-    std::size_t pos_ = 0;
-};
-
 const Json& member(const Json& object, std::string_view key) {
-    require(object.kind == Json::Kind::object, "config JSON expected an object");
+    require(object.is_object(), "config JSON expected an object");
     const auto* value = object.find(key);
     require(value != nullptr, "config JSON missing key " + std::string(key));
     return *value;
 }
 std::uint64_t as_u64(const Json& value, std::string_view key) {
-    require(value.kind == Json::Kind::number && value.integral && value.integer >= 0,
+    require(value.is_number(), "config " + std::string(key) + " must be a non-negative integer");
+    const auto& src = value.number_source();
+    std::int64_t integer = 0;
+    const auto r = std::from_chars(src.data(), src.data() + src.size(), integer);
+    require(r.ec == std::errc{} && r.ptr == src.data() + src.size() && integer >= 0,
             "config " + std::string(key) + " must be a non-negative integer");
-    return static_cast<std::uint64_t>(value.integer);
+    return static_cast<std::uint64_t>(integer);
 }
 std::uint32_t as_u32(const Json& value, std::string_view key) {
     const auto v = as_u64(value, key);
@@ -204,22 +56,28 @@ std::uint32_t as_u32(const Json& value, std::string_view key) {
     return static_cast<std::uint32_t>(v);
 }
 double as_f64(const Json& value, std::string_view key) {
-    require(value.kind == Json::Kind::number, "config " + std::string(key) + " must be a number");
-    return value.number;
+    require(value.is_number(), "config " + std::string(key) + " must be a number");
+    try {
+        const double v = value.as_double();
+        require(std::isfinite(v), "config " + std::string(key) + " must be a finite number");
+        return v;
+    } catch (const serve::JsonError&) {
+        fail("config " + std::string(key) + " must be a number");
+    }
 }
 std::string as_text(const Json& value, std::string_view key) {
-    require(value.kind == Json::Kind::string, "config " + std::string(key) + " must be a string");
-    return value.text;
+    require(value.is_string(), "config " + std::string(key) + " must be a string");
+    return value.as_string();
 }
 bool as_bool(const Json& value, std::string_view key) {
-    require(value.kind == Json::Kind::boolean, "config " + std::string(key) + " must be a boolean");
-    return value.boolean;
+    require(value.is_bool(), "config " + std::string(key) + " must be a boolean");
+    return value.as_bool();
 }
 template <typename T>
 std::vector<T> as_vector(const Json& value, std::string_view key) {
-    require(value.kind == Json::Kind::array, "config " + std::string(key) + " must be an array");
+    require(value.is_array(), "config " + std::string(key) + " must be an array");
     std::vector<T> out;
-    for (const auto& item : value.items) out.push_back(static_cast<T>(sizeof(T) == 4 ? as_u32(item, key) : as_u64(item, key)));
+    for (const auto& item : value.as_array()) out.push_back(static_cast<T>(sizeof(T) == 4 ? as_u32(item, key) : as_u64(item, key)));
     return out;
 }
 
@@ -495,7 +353,7 @@ gguf::Limits vision_reader_limits() noexcept {
 gguf::FileInfo read_file(const std::filesystem::path& path) { return gguf::read_file(path, reader_limits()); }
 
 Config parse_config_json(std::string_view json) {
-    const Json root = JsonParser(json).parse();
+    const Json root = parse_strict_json(json);
     const Json& t = member(root, "text_config");
     Config c;
     const auto u32 = [&](const char* key) { return as_u32(member(t, key), key); };
