@@ -60,7 +60,7 @@
 {"include/strix/pair/control_channel.hpp", 0x9215f3c3be81ffa5ULL},
 {"include/strix/pair/prefill_group.hpp", 0xc3ac8b416909ff3dULL},
 {"include/strix/pair/replicated_state.hpp", 0xa606e1b3b37aa33cULL},
-{"include/strix/pair/state_owners.hpp", 0x71574a2631be1b6fULL},
+{"include/strix/pair/state_owners.hpp", 0x3af2ef05fb09277dULL},
 {"include/strix/pair/tp_binding.hpp", 0x7b67cbb97a92cf92ULL},
 {"include/strix/pinned_host.hpp", 0xf08b4e94e80fede7ULL},
 {"include/strix/prefill_headless.hpp", 0xf242052dcb4a1b87ULL},

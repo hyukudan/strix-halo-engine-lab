@@ -54,6 +54,65 @@ struct Frame {
 //           the window and its bytes travel while the later layers still compute.
 enum class Order : std::uint8_t { pieces, layers };
 
+// Wire compatibility result for sender vs receiver state piece/family declarations.
+struct Compatibility {
+    bool ok = true;
+    std::string reason{};
+    explicit operator bool() const noexcept { return ok; }
+};
+
+// Fail-closed comparison of sender vs receiver Piece lists on bytes, dtype, layout, and numeric_identity.
+// Both sides leaving dtype/layout/numeric_identity unspecified (default) is backward-compatible; any disagreement
+// (including one side specifying a value while the other leaves it unspecified) fails closed with a diagnostic.
+[[nodiscard]] inline Compatibility check_piece_compatibility(std::span<const state::Piece> sender,
+                                                             std::span<const state::Piece> receiver) {
+    if (sender.size() != receiver.size()) {
+        return {false, "prefill/decode: piece count mismatch (sender=" + std::to_string(sender.size()) +
+                           ", receiver=" + std::to_string(receiver.size()) + ")"};
+    }
+    for (std::size_t i = 0; i < sender.size(); ++i) {
+        const auto& s = sender[i];
+        const auto& r = receiver[i];
+        const std::string_view label = !s.name.empty() ? s.name : r.name;
+        const auto prefix = [&] {
+            std::string p = "prefill/decode: piece[" + std::to_string(i) + "]";
+            if (!label.empty()) p += " (" + std::string(label) + ")";
+            return p;
+        };
+        if (s.bytes != r.bytes) {
+            return {false, prefix() + " bytes mismatch (sender=" + std::to_string(s.bytes) +
+                               ", receiver=" + std::to_string(r.bytes) + ")"};
+        }
+        if (s.dtype != r.dtype) {
+            return {false, prefix() + " dtype mismatch (sender=" + std::string(state::dtype_name(s.dtype)) +
+                               ", receiver=" + std::string(state::dtype_name(r.dtype)) + ")"};
+        }
+        if (s.layout != r.layout) {
+            return {false, prefix() + " layout mismatch (sender=" + std::string(state::layout_name(s.layout)) +
+                               ", receiver=" + std::string(state::layout_name(r.layout)) + ")"};
+        }
+        if (s.numeric_identity != r.numeric_identity) {
+            return {false, prefix() + " numeric_identity mismatch (sender=" + std::to_string(s.numeric_identity) +
+                               ", receiver=" + std::to_string(r.numeric_identity) + ")"};
+        }
+    }
+    return {true, {}};
+}
+
+// Fail-closed comparison of sender vs receiver Family declarations (world >= 1, matching world, and piece compatibility).
+[[nodiscard]] inline Compatibility check_family_compatibility(const state::Family& sender,
+                                                              const state::Family& receiver) {
+    if (sender.world == 0U || receiver.world == 0U) {
+        return {false, "prefill/decode: invalid world size (sender=" + std::to_string(sender.world) +
+                           ", receiver=" + std::to_string(receiver.world) + ")"};
+    }
+    if (sender.world != receiver.world) {
+        return {false, "prefill/decode: world mismatch (sender=" + std::to_string(sender.world) +
+                           ", receiver=" + std::to_string(receiver.world) + ")"};
+    }
+    return check_piece_compatibility(sender.pieces, receiver.pieces);
+}
+
 class Plan {
 public:
     // `frontiers` are the ends of the native prefill windows in Family::rows_of units. `append_only`
@@ -62,9 +121,10 @@ public:
     // `continuation_bytes` is the native entry to the first decode step (e.g. the prompt logits).
     Plan(const state::Family& family, std::span<const std::uint64_t> frontiers,
          std::span<const std::size_t> append_only, std::size_t continuation_bytes,
-         std::size_t frame_bytes = seam_piece_bytes, Order order = Order::pieces) : order_(order) {
+         std::size_t frame_bytes = seam_piece_bytes, Order order = Order::pieces)
+        : order_(order), world_(family.world) {
         constexpr std::size_t max_plan_entries = 1U << 20U;
-        if (family.world != 1U || family.name.empty() || family.pieces.empty() || family.pieces.size() > max_plan_entries ||
+        if (family.world == 0U || family.name.empty() || family.pieces.empty() || family.pieces.size() > max_plan_entries ||
             frontiers.empty() || frontiers.size() > max_plan_entries || frame_bytes == 0U || frame_bytes > seam_piece_bytes ||
             continuation_bytes == 0U || continuation_bytes > frame_bytes)
             throw std::invalid_argument("prefill/decode: invalid whole-model state, windows or frame size");
@@ -148,6 +208,13 @@ public:
         }
         // The piece order keeps the hash it always had; another order is part of the identity.
         if (order != Order::pieces) words(order);
+        // Preserve legacy world==1 / unspecified-metadata hashes; bind non-default world and piece metadata into identity.
+        if (world_ != 1U) words(0x574F524C44ULL, world_);
+        for (std::size_t i = 0; i < family.pieces.size(); ++i) {
+            const auto& p = family.pieces[i];
+            if (p.dtype != state::Dtype::unspecified || p.layout != state::Layout::unspecified || p.numeric_identity != 0U)
+                words(0x5049454345ULL, i, p.dtype, p.layout, p.numeric_identity);
+        }
     }
 
     [[nodiscard]] std::span<const std::uint64_t> windows() const { return windows_; }
@@ -155,11 +222,13 @@ public:
     [[nodiscard]] std::size_t first_frame(std::size_t window) const { return window_first_.at(window); }
     [[nodiscard]] std::uint64_t hash() const { return hash_; }
     [[nodiscard]] Order order() const { return order_; }
+    [[nodiscard]] std::uint32_t world() const { return world_; }
     // One past the last model layer that carries state: the bound a window runs to.
     [[nodiscard]] std::uint64_t layers() const { return layers_; }
 
 private:
     Order order_;
+    std::uint32_t world_ = 1;
     std::uint64_t layers_ = 0;
     std::vector<std::uint64_t> windows_;
     std::vector<std::size_t> window_first_;

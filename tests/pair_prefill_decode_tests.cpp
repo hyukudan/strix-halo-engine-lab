@@ -210,12 +210,178 @@ void plan_and_budget() {
         try { make(); } catch (const std::invalid_argument&) { return; }
         throw std::runtime_error("invalid plan or link admitted");
     };
-    refuses([&] { (void)pd::Plan(state::decl::qwen_pair, windows, {}, 4); });
+    state::Family zero_world = whole;
+    zero_world.world = 0;
+    refuses([&] { (void)pd::Plan(zero_world, windows, {}, 4); });
+    const pd::Plan qwen_pair_plan(state::decl::qwen_pair, qwen_windows, qwen_rows, logits.size());
+    require(qwen_pair_plan.world() == 2U && qwen_pair_plan.hash() != qwen.hash(),
+            "world > 1 (2x Strix) is admitted and distinguished in wire identity");
     constexpr std::array<std::size_t, 1> fixed{2};
     refuses([&] { (void)pd::Plan(whole, windows, fixed, 4); });
     constexpr std::array<std::uint64_t, 2> reversed{9, 3};
     refuses([&] { (void)pd::Plan(whole, reversed, early, 4); });
     refuses([&] { (void)pd::budget(plan, {}, timings); });
+}
+
+void multi_world_and_piece_compatibility() {
+    // Backward-compatible default-initialized Piece values.
+    constexpr state::Piece def_piece{};
+    require(def_piece.dtype == state::Dtype::unspecified && def_piece.layout == state::Layout::unspecified &&
+                def_piece.numeric_identity == 0U,
+            "default-initialized Piece metadata must be unspecified/0");
+    require(pieces[0].dtype == state::Dtype::unspecified && pieces[0].layout == state::Layout::unspecified &&
+                pieces[0].numeric_identity == 0U,
+            "legacy 11-field aggregate Piece initializer must default new metadata");
+    require(bool(pd::check_piece_compatibility(pieces, pieces)), "default pieces are compatible");
+    require(bool(pd::check_family_compatibility(whole, whole)), "default family is compatible");
+
+    // world = 2 (e.g. 2x Strix) with matching explicit CUDA/HIP wire contract.
+    std::array<state::Piece, 4> sender_pieces = pieces;
+    sender_pieces[0].dtype = state::Dtype::bf16;
+    sender_pieces[0].layout = state::Layout::row_major;
+    sender_pieces[0].numeric_identity = 0xC0DA0001ULL;
+    std::array<state::Piece, 4> receiver_pieces = sender_pieces;
+
+    state::Family sender_fam = whole;
+    sender_fam.world = 2;
+    sender_fam.pieces = sender_pieces;
+    state::Family receiver_fam = sender_fam;
+    receiver_fam.pieces = receiver_pieces;
+
+    require(bool(pd::check_family_compatibility(sender_fam, receiver_fam)),
+            "matching world=2 families with identical piece metadata must be compatible");
+
+    // End-to-end loopback with world = 2 and matching metadata commits cleanly.
+    {
+        const pd::Plan p_send(sender_fam, windows, early, logits.size(), 13);
+        const pd::Plan p_recv(receiver_fam, windows, early, logits.size(), 13);
+        require(p_send.world() == 2U && p_recv.world() == 2U && p_send.hash() == p_recv.hash(),
+                "matching world=2 plans must agree on hash");
+        Mailboxes boxes;
+        End src(boxes, 0U), dst(boxes, 1U);
+        std::array<pd::TransferResult, 2> results{};
+        std::array<std::exception_ptr, 2> errors{};
+        {
+            std::jthread consumer([&] {
+                try {
+                    results[1] = pd::receive(dst, p_recv, kRequest, [](const auto&, auto) {},
+                                             [](auto cont) { require(std::ranges::equal(cont, logits), "world=2 logits"); });
+                } catch (...) { errors[1] = std::current_exception(); }
+            });
+            std::jthread producer([&] {
+                try {
+                    results[0] = pd::send(src, p_send, kRequest, [](auto) {},
+                                          [](const auto&, auto out) { std::ranges::fill(out, std::byte{0}); },
+                                          [](auto cont) { std::ranges::copy(logits, cont.begin()); });
+                } catch (...) { errors[0] = std::current_exception(); }
+            });
+        }
+        for (const auto& e : errors) if (e) std::rethrow_exception(e);
+        require(results == std::array{pd::TransferResult::committed, pd::TransferResult::committed},
+                "world=2 matching transfer must commit");
+    }
+
+    // Helper: verifies both check_family_compatibility fails closed with expected substring AND wire handshake rejects.
+    const auto expect_mismatch = [&](const state::Family& s_fam, const state::Family& r_fam,
+                                     std::string_view expected_diag, const char* what) {
+        const auto compat = pd::check_family_compatibility(s_fam, r_fam);
+        require(!compat && compat.reason.find(expected_diag) != std::string::npos, what);
+        if (s_fam.world > 0U && r_fam.world > 0U) {
+            const pd::Plan p_send(s_fam, windows, early, logits.size(), 13);
+            const pd::Plan p_recv(r_fam, windows, early, logits.size(), 13);
+            require(p_send.hash() != p_recv.hash(), what);
+            Mailboxes boxes;
+            End src(boxes, 0U), dst(boxes, 1U);
+            std::exception_ptr e0, e1;
+            unsigned windows_run = 0;
+            {
+                std::jthread consumer([&] {
+                    try {
+                        (void)pd::receive(dst, p_recv, kRequest, [](const auto&, auto) {}, [](auto) {});
+                    } catch (...) { e1 = std::current_exception(); }
+                });
+                std::jthread producer([&] {
+                    try {
+                        (void)pd::send(src, p_send, kRequest, [&](auto) { ++windows_run; },
+                                       [](const auto&, auto) {}, [](auto) {});
+                    } catch (...) { e0 = std::current_exception(); }
+                });
+            }
+            require(e0 && e1 && windows_run == 0U, "mismatched wire contract must fail closed before prefill");
+        }
+    };
+
+    // World == 0 rejected by compatibility check.
+    {
+        auto bad = receiver_fam;
+        bad.world = 0;
+        const auto compat = pd::check_family_compatibility(sender_fam, bad);
+        require(!compat && compat.reason.find("invalid world size") != std::string::npos, "world=0 must fail closed");
+    }
+    // World mismatch (world = 2 vs world = 1).
+    {
+        auto bad = receiver_fam;
+        bad.world = 1;
+        expect_mismatch(sender_fam, bad, "world mismatch", "world mismatch must fail closed");
+    }
+    // Bytes mismatch.
+    {
+        auto bad_pieces = receiver_pieces;
+        bad_pieces[0].bytes = 4;
+        auto bad = receiver_fam;
+        bad.pieces = bad_pieces;
+        expect_mismatch(sender_fam, bad, "bytes mismatch", "bytes mismatch must fail closed");
+    }
+    // Dtype mismatch: BF16 vs FP8.
+    {
+        auto bad_pieces = receiver_pieces;
+        bad_pieces[0].dtype = state::Dtype::fp8_e4m3;
+        auto bad = receiver_fam;
+        bad.pieces = bad_pieces;
+        expect_mismatch(sender_fam, bad, "dtype mismatch", "BF16 vs FP8 dtype mismatch must fail closed");
+    }
+    // Dtype mismatch: specified vs unspecified.
+    {
+        auto bad_pieces = receiver_pieces;
+        bad_pieces[0].dtype = state::Dtype::unspecified;
+        auto bad = receiver_fam;
+        bad.pieces = bad_pieces;
+        expect_mismatch(sender_fam, bad, "dtype mismatch", "specified vs unspecified dtype must fail closed");
+    }
+    // Layout mismatch: row_major vs paged.
+    {
+        auto bad_pieces = receiver_pieces;
+        bad_pieces[0].layout = state::Layout::paged;
+        auto bad = receiver_fam;
+        bad.pieces = bad_pieces;
+        expect_mismatch(sender_fam, bad, "layout mismatch", "row_major vs paged layout mismatch must fail closed");
+    }
+    // Numeric identity mismatch: CUDA vs HIP.
+    {
+        auto bad_pieces = receiver_pieces;
+        bad_pieces[0].numeric_identity = 0xB1050002ULL;
+        auto bad = receiver_fam;
+        bad.pieces = bad_pieces;
+        expect_mismatch(sender_fam, bad, "numeric_identity mismatch",
+                        "CUDA vs HIP numeric_identity mismatch must fail closed");
+    }
+    // Numeric identity mismatch: specified vs unspecified (0).
+    {
+        auto bad_pieces = receiver_pieces;
+        bad_pieces[0].numeric_identity = 0U;
+        auto bad = receiver_fam;
+        bad.pieces = bad_pieces;
+        expect_mismatch(sender_fam, bad, "numeric_identity mismatch",
+                        "specified vs unspecified numeric_identity must fail closed");
+    }
+    // Piece count mismatch.
+    {
+        auto bad = receiver_fam;
+        bad.pieces = std::span(receiver_pieces).first(3);
+        const auto compat = pd::check_family_compatibility(sender_fam, bad);
+        require(!compat && compat.reason.find("piece count mismatch") != std::string::npos,
+                "piece count mismatch must fail closed");
+    }
 }
 
 void landing_pause_and_retry() {
@@ -263,6 +429,7 @@ void landing_pause_and_retry() {
 int main() {
     try {
         plan_and_budget();
+        multi_world_and_piece_compatibility();
         landing_pause_and_retry();
         for (const auto fault : {Fault::request_fault, Fault::layout, Fault::crc, Fault::producer, Fault::restore, Fault::publish,
                                  Fault::none}) loopback(fault);
