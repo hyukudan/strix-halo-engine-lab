@@ -425,6 +425,9 @@ int run(int argc, char** argv) {
     if (opts.profile == "exact" && runner.split_kv_enabled) {
         throw std::invalid_argument("STRIX_NANO_SPLIT_KV=1 is disallowed under --profile exact");
     }
+    if (opts.profile == "exact" && gn::wmma_decode_enabled()) {
+        throw std::invalid_argument("STRIX_NANO_WMMA_DECODE=1 is disallowed under --profile exact");
+    }
     if (gn::dense_iu4a4_enabled()) {
         throw std::invalid_argument(
             "STRIX_NANO_DENSE_IU4A4 is not supported by hip_nemochonk_nano_serve "
@@ -531,6 +534,7 @@ int run(int argc, char** argv) {
            << ",split_kv=" << (runner.split_kv_enabled ? 1 : 0)
            << ",skip_idx=" << (runner.skip_indexer ? 1 : 0)
            << ",hc_f16_out=" << (hc_f16_out ? 1 : 0)
+           << ",wmma_decode=" << (gn::wmma_decode_enabled() ? 1 : 0)
            << ",prefill_chunk=" << runner.prefill_chunk
            << ",ctx=" << opts.ctx
            << ",hipblas=" << (use_hipblas ? 1 : 0)
@@ -562,6 +566,7 @@ int run(int argc, char** argv) {
         status.set("split_kv", sv::Json(runner.split_kv_enabled));
         status.set("skip_indexer", sv::Json(runner.skip_indexer));
         status.set("hc_f16_out", sv::Json(hc_f16_out));
+        status.set("wmma_decode", sv::Json(gn::wmma_decode_enabled()));
         status.set("hipblas", sv::Json(use_hipblas));
         status.set("dense_fmt", sv::Json(std::string(gn::dense_fmt_name(opts.dense_fmt))));
         status.set("head_fmt", sv::Json(std::string(gn::head_fmt_name(eff_head_fmt))));
