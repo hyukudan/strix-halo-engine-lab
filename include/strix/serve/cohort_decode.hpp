@@ -933,6 +933,13 @@ public:
     // A prefill piece just committed these rows, before first-token publication.
     virtual void prefill_checkpoint(std::uint32_t, const CohortRequest&,
                                     std::span<const std::uint32_t>) noexcept {}
+    // Non-zero when a retainable prompt whose length is not a multiple of the backend's restore alignment must pause
+    // at that aligned boundary to capture its prefix state (e.g., hybrid recurrent+KV backends that cannot slice state
+    // backward after prefill).
+    [[nodiscard]] virtual std::uint64_t aligned_capture_boundary(const CohortRequest&,
+                                                                 std::uint64_t /*prompt_start*/) const noexcept {
+        return 0U;
+    }
     // Before the lane's first prompt row (after bind_lane): rows of `request.prompt` restored into `lane`, at most
     // prompt.size() - 1 (0 = none: the lane prefills from row 0). Throws = the request fails at admission.
     virtual std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) = 0;
