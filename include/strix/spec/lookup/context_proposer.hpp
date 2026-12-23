@@ -30,6 +30,7 @@ struct ProposerConfig {
     std::uint32_t min_match = 2;                     // shortest fresh match proposed
     std::uint32_t edit_copy_scan = 0;                // committed history to search on an ordinary lookup miss
     SamConfig dual_sam{};
+    bool counter_continuation = true;                // constant-step numeric/periodic counter fallback on lookup miss
 };
 
 class ContextProposer {
@@ -52,6 +53,7 @@ public:
 
 private:
     void propose_edit(Proposal& out, std::size_t max_len) const;
+    void propose_counter(Proposal& out, std::span<const std::uint32_t> extra, std::span<std::uint32_t> scratch) const;
 
     ProposerConfig config_;
     std::unique_ptr<strix::lookup::Index> index_;
