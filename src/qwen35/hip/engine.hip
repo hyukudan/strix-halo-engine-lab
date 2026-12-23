@@ -763,12 +763,13 @@ void HipEngine::Impl::load(const std::string& path) {
     // Screened LM head: opt-in Q8_0 identity-transform binding for greedy decode (STRIX_QWEN_SCREENED_LM_HEAD=1 enables).
     if (own_end == cfg.layers && head.fmt == 8U && !tp.slots &&
         env_flag_default_off("STRIX_QWEN_SCREENED_LM_HEAD") && core::screened_head_plan::enabled()) {
-        screen.emplace(head.data, head.row_bytes, V, H, 0.0F, stream, core::screened_head_plan::kQ8PlaneBits);
+        const unsigned lanes = std::min(std::max(kMaxRows, opt.packed_rows), core::screened_head_plan::kMaxLanes);
+        screen.emplace(head.data, head.row_bytes, V, H, 0.0F, stream, core::screened_head_plan::kQ8PlaneBits, lanes);
         if (screen->usable()) {
-            screen_reply.init();
+            screen_reply.init(lanes);
             if (!opt.quiet)
-                std::printf("screened-head: Q8_0 %u-bit plane, %u rows x %u, %.1f KiB plane+norms\n",
-                            screen->plane_bits(), V, H, double(screen->device_bytes()) / 1024.0);
+                std::printf("screened-head: Q8_0 %u-bit plane, %u rows x %u, %u lanes, %.1f KiB plane+norms\n",
+                            screen->plane_bits(), V, H, screen->max_lanes(), double(screen->device_bytes()) / 1024.0);
         } else {
             screen.reset();
         }
@@ -1308,7 +1309,9 @@ const float* HipEngine::slot_logits_at(std::uint32_t row) const {
         if (it == ends.end()) throw std::invalid_argument("invalid grouped Qwen prompt score row");
         score = static_cast<std::size_t>(it - ends.begin());
     }
-    return p_->slot_out.logits + score * p_->V;
+    const float* ptr = p_->slot_out.logits + score * p_->V;
+    p_->materialize_logits(ptr);
+    return ptr;
 }
 void HipEngine::read_slot_logits(std::uint32_t row, std::span<float> logits) const {
     if (logits.size() != p_->V) throw std::invalid_argument("invalid packed Qwen vocabulary width");
@@ -1321,6 +1324,7 @@ bool HipEngine::sample_logits_rows(const HipRowsOut& out, TokenSampler& sampler,
     if (!device_token_sampling_enabled(sampler.policy())) return false;
     if (!out.logits || ids.empty() || ids.size() > HipEngine::max_rows())
         throw std::invalid_argument("invalid Qwen sample rows");
+    p_->materialize_logits(out.logits);
     std::array<DeviceSampleRow, HipEngine::max_rows()> rows{};
     for (std::size_t row = 0; row < ids.size(); ++row)
         rows[row] = {{{}, reinterpret_cast<std::uintptr_t>(out.logits + row * p_->V),
@@ -1437,6 +1441,7 @@ void HipEngine::read_top(const HipRowsOut& o, std::uint32_t rows, std::uint32_t*
     p_->pick.check("read_top");
 }
 void HipEngine::read_logits(const HipRowsOut& o, std::uint32_t rows, float* host) const {
+    p_->materialize_logits(o.logits);
     HK(hipMemcpyAsync(host, o.logits, std::size_t(rows) * p_->V * 4U, hipMemcpyDeviceToHost, p_->stream));
     HK(hipStreamSynchronize(p_->stream));
 }
@@ -1592,6 +1597,7 @@ void HipEngine::recover_tp_scores(Rows& window, std::uint32_t count) {
     // from the still-live trunk rows, without a collective the follower cannot expect.
     const auto* input = p.head_input(window, 0U, count);
     p.tp_cols(p.head, input, 0U, p.V, p.logits, p.V, count);
+    p.deferred_trunk_head = {};
     window.logits = p.logits;
 }
 void HipEngine::begin_tp_prompt() {

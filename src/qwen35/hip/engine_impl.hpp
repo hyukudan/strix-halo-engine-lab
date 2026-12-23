@@ -180,17 +180,38 @@ struct HipEngine::Impl {
     std::optional<core::hip_screened_head::ResidentScreen> screen;
     struct ScreenReply {
         HipGreedyRowsReply *host = nullptr, *dev = nullptr;
-        void init() {
-            HK(hipHostMalloc(reinterpret_cast<void**>(&host), sizeof(HipGreedyRowsReply),
+        unsigned capacity = 0;
+        void init(unsigned lanes) {
+            if (host) {
+                (void)hipHostFree(host);
+                host = dev = nullptr;
+                capacity = 0;
+            }
+            HK(hipHostMalloc(reinterpret_cast<void**>(&host), std::size_t(lanes) * sizeof(HipGreedyRowsReply),
                              hipHostMallocMapped | hipHostMallocCoherent));
-            *host = {};
+            std::memset(host, 0, std::size_t(lanes) * sizeof(HipGreedyRowsReply));
             HK(hipHostGetDevicePointer(reinterpret_cast<void**>(&dev), host, 0));
+            capacity = lanes;
         }
         ScreenReply() = default;
         ScreenReply(const ScreenReply&) = delete;
         ScreenReply& operator=(const ScreenReply&) = delete;
         ~ScreenReply() { if (host) (void)hipHostFree(host); }
     } screen_reply;
+    struct DeferredHead {
+        const float* input = nullptr;  // device [rows][H] normalized hidden rows
+        float* output = nullptr;       // device [rows][V] logits buffer
+        unsigned rows = 0;
+        bool contains(const float* ptr, unsigned vocab) const noexcept {
+            if (!rows || !output || !ptr) return false;
+            const auto base = reinterpret_cast<std::uintptr_t>(output);
+            const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+            const auto span = std::size_t(rows) * vocab * sizeof(float);
+            return addr >= base && addr - base < span;
+        }
+    };
+    DeferredHead deferred_trunk_head;
+    DeferredHead deferred_mtp_head;
     unsigned committed = 0, pending = 0;
     bool decode_failed = false;
     struct SlotAllocation {
@@ -581,6 +602,9 @@ struct HipEngine::Impl {
     HipRowsOut tp_head(unsigned n, LogitRows want);
     HipRowsOut trunk_hidden(unsigned n);
     const float* head_input(const HipRowsOut& out, unsigned first, unsigned rows);
+    bool try_screen_head(const float* normalized, unsigned rows, int* out, unsigned* status) const;
+    void materialize_head(DeferredHead& d);
+    void materialize_logits(const float* ptr);
     // Columns [first, first + count) of a row-major weight (q8_0 / bf16: output column n = bytes [n, n + 1) x row_bytes):
     // the same kernel on a sub-tensor computes each column with the full tensor's arithmetic (grid over outputs).
     static Tensor tp_sub(const Tensor& w, unsigned first, unsigned count) {
