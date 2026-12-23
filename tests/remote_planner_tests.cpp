@@ -1,10 +1,30 @@
 #include "strix/serve/remote_planner.hpp"
 #include "strix/serve/json.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using namespace strix::serve;
 
@@ -242,6 +262,199 @@ void test_call_remote_planner_mock() {
     }
 }
 
+#if defined(_WIN32)
+using TestSocket = SOCKET;
+constexpr TestSocket kInvalidTestSocket = INVALID_SOCKET;
+void close_test_socket(TestSocket s) { closesocket(s); }
+bool init_test_sockets() {
+    static const bool ok = [] { WSADATA d{}; return WSAStartup(MAKEWORD(2, 2), &d) == 0; }();
+    return ok;
+}
+#else
+using TestSocket = int;
+constexpr TestSocket kInvalidTestSocket = -1;
+void close_test_socket(TestSocket s) { ::close(s); }
+bool init_test_sockets() { return true; }
+#endif
+
+struct OneShotHttpServer {
+    TestSocket listen_fd = kInvalidTestSocket;
+    std::uint16_t port = 0;
+    std::thread worker;
+    std::string received_request;
+    std::atomic<bool> stop_sleep{false};
+
+    OneShotHttpServer(std::string raw_response, int delay_ms = 0) {
+        check(init_test_sockets(), "init test sockets");
+        listen_fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        check(listen_fd != kInvalidTestSocket, "create listen socket");
+
+        int reuse = 1;
+        (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        check(::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0, "bind loopback");
+        check(::listen(listen_fd, 4) == 0, "listen loopback");
+
+        socklen_t len = sizeof(addr);
+        check(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0, "getsockname");
+        port = ntohs(addr.sin_port);
+
+        worker = std::thread([this, resp = std::move(raw_response), delay_ms]() {
+            TestSocket client = ::accept(listen_fd, nullptr, nullptr);
+            if (client == kInvalidTestSocket) return;
+
+            std::string req;
+            char buf[4096];
+            std::size_t header_end = std::string::npos;
+            std::size_t content_len = 0;
+            for (;;) {
+                const auto n = ::recv(client, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<std::size_t>(n));
+                if (header_end == std::string::npos) {
+                    header_end = req.find("\r\n\r\n");
+                    if (header_end != std::string::npos) {
+                        const std::string hdrs = req.substr(0, header_end);
+                        const auto pos = hdrs.find("Content-Length:");
+                        if (pos != std::string::npos) {
+                            content_len = static_cast<std::size_t>(std::stoul(hdrs.substr(pos + 15)));
+                        }
+                    }
+                }
+                if (header_end != std::string::npos && req.size() >= header_end + 4 + content_len) {
+                    break;
+                }
+            }
+            received_request = std::move(req);
+
+            if (delay_ms > 0) {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
+                while (!stop_sleep.load() && std::chrono::steady_clock::now() < until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            }
+            if (!resp.empty()) {
+                std::size_t sent = 0;
+                while (sent < resp.size()) {
+                    const auto n = ::send(client, resp.data() + sent, static_cast<int>(resp.size() - sent), 0);
+                    if (n <= 0) break;
+                    sent += static_cast<std::size_t>(n);
+                }
+            }
+            close_test_socket(client);
+        });
+    }
+
+    ~OneShotHttpServer() {
+        stop_sleep.store(true);
+        if (listen_fd != kInvalidTestSocket) {
+            close_test_socket(listen_fd);
+            listen_fd = kInvalidTestSocket;
+        }
+        if (worker.joinable()) worker.join();
+    }
+};
+
+void test_default_inprocess_http_transport() {
+    // 1. https:// returns explicit diagnostic without spawning any subprocess
+    {
+        RemotePlannerConfig cfg;
+        cfg.url = "https://127.0.0.1:8443/v1/chat/completions";
+        cfg.model = "qwen4-35b";
+        cfg.timeout_ms = 2000;
+        const RemotePlannerResult res = call_remote_planner(cfg, "Hello", "Plan");
+        check(!res.ok, "https:// rejected by default in-process HTTP client");
+        check(res.error.find("https://") != std::string::npos, "https:// error mentions https://");
+        check(res.error.find("TLS") != std::string::npos, "https:// error mentions TLS");
+    }
+
+    // 2. Out-of-range port rejected cleanly
+    {
+        RemotePlannerConfig cfg;
+        cfg.url = "http://127.0.0.1:99999/v1/chat/completions";
+        cfg.model = "qwen4-35b";
+        cfg.timeout_ms = 2000;
+        const RemotePlannerResult res = call_remote_planner(cfg, "Hello", "Plan");
+        check(!res.ok, "out-of-range port rejected");
+        check(res.error.find("port") != std::string::npos, "invalid port error reported");
+    }
+
+    // 3. Real loopback 200 OK exchange
+    {
+        const std::string body =
+            R"({"choices":[{"message":{"content":"CODE: @@FILE app.cpp\nEND"}}],"usage":{"completion_tokens":17}})";
+        const std::string raw =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n"
+            "Connection: close\r\n\r\n" + body;
+        OneShotHttpServer srv(raw);
+
+        RemotePlannerConfig cfg;
+        cfg.url = "http://127.0.0.1:" + std::to_string(srv.port) + "/v1/chat/completions";
+        cfg.model = "qwen4-35b";
+        cfg.max_tokens = 512;
+        cfg.timeout_ms = 5000;
+
+        const RemotePlannerResult res = call_remote_planner(cfg, "Build app.cpp", "Plan only");
+        srv.worker.join();
+
+        check(res.ok, "loopback 200 OK succeeds");
+        check(res.content == "CODE: @@FILE app.cpp\nEND", "loopback 200 content matches");
+        check(res.completion_tokens == 17, "loopback 200 completion_tokens matches");
+        check(srv.received_request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"), "loopback POST target");
+        check(srv.received_request.find("Content-Type: application/json\r\n") != std::string::npos, "Content-Type header sent");
+        const auto sep = srv.received_request.find("\r\n\r\n");
+        check(sep != std::string::npos, "request has header/body separator");
+        const Json req_json = parse_json(srv.received_request.substr(sep + 4));
+        check(req_json.find("model")->as_string() == "qwen4-35b", "loopback request model matches");
+    }
+
+    // 4. Real loopback 503 with API error JSON body
+    {
+        const std::string body = R"({"error":{"message":"planner busy"}})";
+        const std::string raw =
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n"
+            "Connection: close\r\n\r\n" + body;
+        OneShotHttpServer srv(raw);
+
+        RemotePlannerConfig cfg;
+        cfg.url = "http://127.0.0.1:" + std::to_string(srv.port) + "/v1/chat/completions";
+        cfg.model = "qwen4-35b";
+        cfg.timeout_ms = 5000;
+
+        const RemotePlannerResult res = call_remote_planner(cfg, "Build app.cpp", "Plan only");
+        srv.worker.join();
+
+        check(!res.ok, "loopback 503 fails");
+        check(res.error.find("HTTP 503") != std::string::npos, "loopback 503 status reported");
+        check(res.error.find("planner busy") != std::string::npos, "loopback 503 API error extracted");
+    }
+
+    // 5. Real loopback timeout enforcement
+    {
+        OneShotHttpServer srv("", /*delay_ms=*/3000);
+
+        RemotePlannerConfig cfg;
+        cfg.url = "http://127.0.0.1:" + std::to_string(srv.port) + "/v1/chat/completions";
+        cfg.model = "qwen4-35b";
+        cfg.timeout_ms = 250;
+
+        const RemotePlannerResult res = call_remote_planner(cfg, "Build app.cpp", "Plan only");
+        srv.stop_sleep.store(true);
+        srv.worker.join();
+
+        check(!res.ok, "loopback timeout fails");
+        check(res.error.find("timed out") != std::string::npos, "loopback timeout error message");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -249,6 +462,7 @@ int main() {
     test_build_request_json();
     test_parse_response();
     test_call_remote_planner_mock();
+    test_default_inprocess_http_transport();
     std::cout << "remote_planner_tests: ALL PASSED\n";
     return 0;
 }
