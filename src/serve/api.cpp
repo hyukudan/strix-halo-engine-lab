@@ -2211,7 +2211,10 @@ struct ApiService::Impl {
                 d.push(Json(v));
             e.set("draft_sources", std::move(d)); // [shadow, scored, right rows, frame cycles, frame shadows]
         }
-        for (const auto& [name, value] : o.stats.engine_extra) e.set(name, parse_json(value));
+        for (const auto& [name, value] : o.stats.engine_extra) {
+            if (name == "skeleton_fallback_reason") e.set(name, Json(value));
+            else e.set(name, parse_json(value));
+        }
         if (config.thinking_loop_guard || config.numeric_reasoning_effort || (o.constraint && o.constraint->thinking))
             e.set("closure_reason", Json(o.closure_reason));
         if (o.repetition) e.set("loop_guard", o.repetition->json());
