@@ -282,7 +282,7 @@ void print_usage(std::ostream& out) {
         << "  --model-id <id>           Public model id (default: nemochonk_nano_95b)\n"
         << "  --profile <exact|fast|turbo> Profile tier (default: fast)\n"
         << "  --ctx <tokens>            Context capacity (default: 8192)\n"
-        << "  --prefill-chunk <tokens>  Prefill chunk size (default: 4096 if >=4 GiB free VRAM, else 2048)\n"
+        << "  --prefill-chunk <tokens>  Prefill chunk size (default: 4096 if >=5 GiB free VRAM, else 2048, capped at --ctx)\n"
         << "  --max-tokens <tokens>     Default max_tokens (default: 256)\n"
         << "  --max-queue <n>           Queue depth cap (default: 64)\n"
         << "  --dense-fmt <fmt>         Dense weight format override\n"
@@ -362,21 +362,25 @@ ServeOptions parse_args(int argc, char** argv) {
     return opts;
 }
 
-void apply_default_prefill_chunk(gn::NanoRunner& runner, bool prefill_chunk_set) {
-    if (prefill_chunk_set) return;
-    // Match CLI admission in gguf_nano_adapter.cuh (eff_ep_world == 1): promote default to
-    // 4096 when >=4 GiB VRAM is free, else fall back cleanly to 2048.
-    constexpr std::size_t kChunk4096MinFreeBytes = 4ULL << 30;
+void apply_default_prefill_chunk(gn::NanoRunner& runner, unsigned ctx, bool prefill_chunk_set) {
+    if (prefill_chunk_set || runner.ep_world != 1U) return;
+    // DP2/adaptive deployments should pin --prefill-chunk explicitly so replica identities don't depend on free VRAM.
+    // Match CLI admission in gguf_nano_adapter.cuh (ep_world == 1) with a 5 GiB threshold to cover
+    // the screened head (~0.55 GiB) allocated after this check and first-prefill buffers (~0.3 GiB).
+    constexpr std::size_t kChunk4096MinFreeBytes = 5ULL << 30;
     std::size_t free_b = 0, total_b = 0;
     gpu::check(STRIX_NANO_SERVE_API(MemGetInfo)(&free_b, &total_b));
+    const unsigned ctx_cap = std::max(1U, ctx);
     if (free_b >= kChunk4096MinFreeBytes) {
-        runner.prefill_chunk = 4096U;
+        runner.prefill_chunk = std::min(4096U, ctx_cap);
     } else {
-        runner.prefill_chunk = 2048U;
-        std::cerr << "strix serve: nemochonk nano prefill_chunk falling back to 2048 "
-                  << "(free_vram=" << (free_b >> 20) << " MiB < "
-                  << (kChunk4096MinFreeBytes >> 20) << " MiB headroom required for 4096)"
-                  << std::endl;
+        runner.prefill_chunk = std::min(2048U, ctx_cap);
+        if (ctx_cap > 2048U) {
+            std::cerr << "strix serve: nemochonk nano prefill_chunk falling back to " << runner.prefill_chunk
+                      << " (free_vram=" << (free_b >> 20) << " MiB < "
+                      << (kChunk4096MinFreeBytes >> 20) << " MiB headroom required for 4096)"
+                      << std::endl;
+        }
     }
 }
 
@@ -449,14 +453,14 @@ int run(int argc, char** argv) {
         runner.store.quantize_output_head_q8(runner.stream, set.cfg.vocab);
         if (!opts.screen_bits_set) eff_screen_bits = 6U;
     }
-    apply_default_prefill_chunk(runner, opts.prefill_chunk_set);
+    apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
     runner.ensure_prefill_scratch(runner.prefill_chunk);
     runner.init_screened_head(eff_screen_bits);
     const bool hc_f16_out = gn::NanoRunner::hc_f16_out_enabled();
 #else
     const gn::HeadFmt eff_head_fmt = opts.head_fmt;
     const unsigned eff_screen_bits = opts.screen_bits;
-    apply_default_prefill_chunk(runner, opts.prefill_chunk_set);
+    apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
     runner.ensure_prefill_scratch(runner.prefill_chunk);
     const bool hc_f16_out = false;
 #endif
