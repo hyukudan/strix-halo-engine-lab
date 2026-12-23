@@ -45,18 +45,23 @@ public:
         invalid
     };
 
+    explicit PlanParser(bool thinking_open = false);
+    void reset(bool thinking_open = false);
+
     Status feed(std::string_view text);
+    Status finish();
     const SkeletonPlan& plan() const { return plan_; }
     std::string_view error() const { return error_; }
 
 private:
     Status set_invalid(std::string_view message);
-    Status parse_buffer();
+    Status parse_buffer(bool eof);
 
     std::string buffer_;
     SkeletonPlan plan_{};
     std::string error_{};
     Status status_ = Status::more;
+    bool thinking_open_ = false;
 };
 
 std::string build_v2_planner_prompt(std::size_t max_units, bool allow_seq);

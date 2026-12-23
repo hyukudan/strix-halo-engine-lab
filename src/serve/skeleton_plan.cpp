@@ -85,8 +85,9 @@ std::string normalize_newlines(std::string_view raw) {
 }
 
 // Strips optional leading reasoning block ending in </think> or </thinking>.
-// Sets waiting_for_close=true if an opening <think>/<thinking> tag is seen without closing yet.
-std::string_view strip_reasoning_prefix(std::string_view text, bool& waiting_for_close) {
+// Sets waiting_for_close=true if an opening <think>/<thinking> tag is seen without closing yet,
+// or if thinking_open=true and no closing tag has arrived yet.
+std::string_view strip_reasoning_prefix(std::string_view text, bool thinking_open, bool& waiting_for_close) {
     waiting_for_close = false;
     constexpr std::string_view kCloseThink = "</think>";
     constexpr std::string_view kCloseThinking = "</thinking>";
@@ -108,6 +109,11 @@ std::string_view strip_reasoning_prefix(std::string_view text, bool& waiting_for
     }
     if (best_end != std::string_view::npos) {
         return text.substr(best_end);
+    }
+
+    if (thinking_open) {
+        waiting_for_close = true;
+        return {};
     }
 
     // No closing tag yet; check if an opening tag is present or being streamed.
@@ -200,7 +206,68 @@ bool valid_unit_id(std::string_view id) {
     return true;
 }
 
+bool is_windows_reserved_name(std::string_view seg) {
+    const std::size_t dot = seg.find('.');
+    const std::string_view stem = (dot == std::string_view::npos) ? seg : seg.substr(0, dot);
+    static constexpr std::string_view kFixed[] = {"CON", "PRN", "AUX", "NUL"};
+    for (const auto name : kFixed) {
+        if (iequals(stem, name)) {
+            return true;
+        }
+    }
+    if (stem.size() == 4 &&
+        (iequals(stem.substr(0, 3), "COM") || iequals(stem.substr(0, 3), "LPT")) &&
+        stem[3] >= '1' && stem[3] <= '9') {
+        return true;
+    }
+    return false;
+}
+
+std::string_view strip_leading_blank_lines(std::string_view sv) {
+    while (!sv.empty()) {
+        const std::size_t nl = sv.find('\n');
+        const std::string_view line = (nl == std::string_view::npos) ? sv : sv.substr(0, nl);
+        if (!trim_hws(line).empty()) {
+            break;
+        }
+        if (nl == std::string_view::npos) {
+            return {};
+        }
+        sv.remove_prefix(nl + 1);
+    }
+    return sv;
+}
+
+bool contains_fence_line(std::string_view sv) {
+    std::size_t start = 0;
+    while (start <= sv.size()) {
+        const std::size_t nl = sv.find('\n', start);
+        const std::string_view line = (nl == std::string_view::npos)
+            ? sv.substr(start)
+            : sv.substr(start, nl - start);
+        if (trim_hws(line).starts_with("```")) {
+            return true;
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        start = nl + 1;
+    }
+    return false;
+}
+
 } // namespace
+
+PlanParser::PlanParser(bool thinking_open)
+    : thinking_open_(thinking_open) {}
+
+void PlanParser::reset(bool thinking_open) {
+    buffer_.clear();
+    plan_ = SkeletonPlan{};
+    error_.clear();
+    status_ = Status::more;
+    thinking_open_ = thinking_open;
+}
 
 PlanParser::Status PlanParser::set_invalid(std::string_view message) {
     error_.assign(message.data(), message.size());
@@ -213,16 +280,27 @@ PlanParser::Status PlanParser::feed(std::string_view text) {
         return status_;
     }
     buffer_.append(text.data(), text.size());
-    return parse_buffer();
+    return parse_buffer(false);
 }
 
-PlanParser::Status PlanParser::parse_buffer() {
+PlanParser::Status PlanParser::finish() {
+    if (status_ != Status::more) {
+        return status_;
+    }
+    const Status st = parse_buffer(true);
+    if (st == Status::more) {
+        return set_invalid("incomplete plan: missing END");
+    }
+    return st;
+}
+
+PlanParser::Status PlanParser::parse_buffer(bool eof) {
     plan_ = SkeletonPlan{};
     error_.clear();
 
     const std::string normalized = normalize_newlines(buffer_);
     bool waiting_for_close = false;
-    std::string_view body = strip_reasoning_prefix(normalized, waiting_for_close);
+    std::string_view body = strip_reasoning_prefix(normalized, thinking_open_, waiting_for_close);
     if (waiting_for_close) {
         return Status::more;
     }
@@ -267,7 +345,7 @@ PlanParser::Status PlanParser::parse_buffer() {
             const auto [raw_line, has_eol] = lines[i];
             const std::string_view trimmed = trim_hws(raw_line);
             if (!has_eol) {
-                if (trimmed == "END") {
+                if (eof && trimmed == "END") {
                     if (plan_.units.size() < 2) {
                         return set_invalid("LIST plan requires at least 2 units");
                     }
@@ -324,7 +402,7 @@ PlanParser::Status PlanParser::parse_buffer() {
             const auto [raw_line, has_eol] = lines[i];
             const std::string_view trimmed = trim_hws(raw_line);
             if (!has_eol) {
-                if (trimmed == "END") {
+                if (eof && trimmed == "END") {
                     flush_shell_text(plan_, current_file, pending_shell);
                     if (!seen_file) {
                         return set_invalid("CODE plan requires at least one @@FILE");
@@ -520,17 +598,39 @@ std::size_t merge_excess_units(
     if (min_unit_tokens == 0) {
         return 0;
     }
+
+    auto find_unit_file = [&plan](std::size_t unit_idx) -> std::string_view {
+        for (const auto& piece : plan.shell) {
+            if (piece.unit.has_value() && *piece.unit == unit_idx) {
+                return piece.file;
+            }
+        }
+        return {};
+    };
+
     std::size_t merged = 0;
     while (plan.units.size() > 1 &&
            static_cast<std::uint64_t>(plan.units.size()) * min_unit_tokens > total_budget) {
+        bool found = false;
         std::size_t best_i = 0;
-        std::uint64_t best_sum = static_cast<std::uint64_t>(plan.units[0].size) + plan.units[1].size;
-        for (std::size_t i = 1; i + 1 < plan.units.size(); ++i) {
+        std::uint64_t best_sum = 0;
+        for (std::size_t i = 0; i + 1 < plan.units.size(); ++i) {
+            if (plan.kind == PlanClass::contract) {
+                const std::string_view f0 = find_unit_file(i);
+                const std::string_view f1 = find_unit_file(i + 1);
+                if (f0 != f1) {
+                    continue;
+                }
+            }
             const std::uint64_t sum = static_cast<std::uint64_t>(plan.units[i].size) + plan.units[i + 1].size;
-            if (sum < best_sum) {
+            if (!found || sum < best_sum) {
+                found = true;
                 best_sum = sum;
                 best_i = i;
             }
+        }
+        if (!found) {
+            break;
         }
 
         PlanUnit& dst = plan.units[best_i];
@@ -538,6 +638,12 @@ std::size_t merge_excess_units(
         const std::uint64_t new_size = static_cast<std::uint64_t>(dst.size) + src.size;
         dst.size = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(new_size, std::numeric_limits<std::uint32_t>::max()));
+        if (plan.kind == PlanClass::sections && !src.opening.empty()) {
+            if (!dst.opening.empty()) {
+                dst.opening.push_back('\n');
+            }
+            dst.opening.append(src.opening);
+        }
         if (!src.duty.empty()) {
             if (!dst.duty.empty()) {
                 dst.duty.append("; ");
@@ -545,14 +651,17 @@ std::size_t merge_excess_units(
             dst.duty.append(src.duty);
         }
 
-        for (auto& piece : plan.shell) {
-            if (!piece.unit.has_value()) {
-                continue;
-            }
-            if (*piece.unit == best_i + 1) {
-                piece.unit = best_i;
-            } else if (*piece.unit > best_i + 1) {
-                *piece.unit -= 1;
+        if (plan.kind == PlanClass::contract) {
+            for (std::size_t s = 0; s < plan.shell.size();) {
+                auto& piece = plan.shell[s];
+                if (piece.unit.has_value() && *piece.unit == best_i + 1) {
+                    plan.shell.erase(plan.shell.begin() + static_cast<std::ptrdiff_t>(s));
+                    continue;
+                }
+                if (piece.unit.has_value() && *piece.unit > best_i + 1) {
+                    *piece.unit -= 1;
+                }
+                ++s;
             }
         }
 
@@ -563,9 +672,12 @@ std::size_t merge_excess_units(
 }
 
 std::string strip_code_fence(std::string_view text) {
-    std::string normalized = normalize_newlines(text);
-    std::string_view sv = trim_ws(normalized);
-    if (!sv.starts_with("```")) {
+    const std::string normalized = normalize_newlines(text);
+    std::string_view sv = strip_leading_blank_lines(normalized);
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+    }
+    if (!trim_hws(sv).starts_with("```")) {
         return std::string(sv);
     }
 
@@ -588,7 +700,6 @@ std::string strip_code_fence(std::string_view text) {
         if (tail[fence_pos - 1] == '\n') {
             sv = tail.substr(0, fence_pos - 1);
         } else {
-            // Check if the fence line only had horizontal whitespace before ```.
             const std::size_t line_start = tail.rfind('\n', fence_pos - 1);
             const std::string_view before = (line_start == std::string_view::npos)
                 ? tail.substr(0, fence_pos)
@@ -605,6 +716,10 @@ bool validate_code_unit(std::string_view text, std::string& reason) {
     const std::string stripped = strip_code_fence(text);
     if (trim_ws(stripped).empty()) {
         reason = "code unit is empty after stripping fences";
+        return false;
+    }
+    if (contains_fence_line(stripped)) {
+        reason = "code unit contains stray code fence marker";
         return false;
     }
     if (stripped.find("@@FILE") != std::string::npos || stripped.find("@@UNIT") != std::string::npos) {
@@ -694,7 +809,13 @@ bool is_safe_relative_path(std::string_view path) {
         const std::string_view seg = (sep == std::string_view::npos)
             ? path.substr(start)
             : path.substr(start, sep - start);
-        if (seg.empty() || seg == "..") {
+        if (seg.empty() || seg == "." || seg == "..") {
+            return false;
+        }
+        if (seg.back() == '.' || seg.back() == ' ') {
+            return false;
+        }
+        if (is_windows_reserved_name(seg)) {
             return false;
         }
         if (sep == std::string_view::npos) {

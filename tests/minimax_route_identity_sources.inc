@@ -25,13 +25,13 @@
 // src/moe_core/grouped_integer_decode.hpp takes its E2M1 byte decode from
 // include/strix/moe/b17_decode.cuh. The moved body is unchanged.
 // src/moe_core/hip_b17_short.inc is included only by the DS41 HIP format unit.
-{"CMakeLists.txt", 0xfc310eef1079d58cULL},
+{"CMakeLists.txt", 0x83673e4c05310bb9ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb6a0502a8a164cbbULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
 {"cmake/StrixCli.cmake", 0xac4a8b9f93479807ULL},
 {"cmake/StrixModelFamilies.cmake", 0xdec7ef5398476e98ULL},
-{"cmake/StrixServeSources.cmake", 0x92e09cc992251317ULL},
+{"cmake/StrixServeSources.cmake", 0x1afb9ddbea48cf13ULL},
 {"cmake/StrixSession.cmake", 0x706db0404e4eea08ULL},
 {"cmake/families/builtin.cmake", 0xad17f257eeb78950ULL},
 {"include/strix/bp_codec.hpp", 0x879520c3a673e0acULL},

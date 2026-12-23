@@ -1,5 +1,6 @@
 #include "strix/serve/skeleton_plan.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <numeric>
 #include <stdexcept>
@@ -91,10 +92,33 @@ void test_list_plan_and_streaming() {
         check(p.plan().units.size() == 2, "complete lines should be preserved before END");
     }
 
-    // LIST ending without trailing newline after END.
+    // LIST ending without trailing newline waits for newline or finish().
     {
         PlanParser p;
-        check(p.feed("LIST\n2|## A\n3|## B\nEND") == PlanParser::Status::complete, "LIST END without NL completes");
+        check(p.feed("LIST\n2|## A\n3|## B\nEND") == PlanParser::Status::more, "LIST END without NL waits");
+        check(p.finish() == PlanParser::Status::complete, "LIST finish() accepts unterminated END");
+    }
+
+    // END split across chunk boundary before POINT must become invalid, not complete.
+    {
+        PlanParser p;
+        check(p.feed("LIST\n2|## A\n3|## B\nEND") == PlanParser::Status::more, "END without NL stays more");
+        check(p.feed("POINT\n") == PlanParser::Status::invalid, "ENDPOINT must be rejected as invalid");
+    }
+
+    // Implicit-open reasoning chunks (thinking_open=true) stay more until </think>.
+    {
+        PlanParser p(true);
+        check(p.feed("thinking about splitting") == PlanParser::Status::more, "implicit open waits");
+        check(p.feed(" still reasoning</think>\nSEQ") == PlanParser::Status::sequential,
+              "implicit open resolves after </think>");
+    }
+
+    // Truncated stream rejected on finish().
+    {
+        PlanParser p;
+        check(p.feed("LIST\n2|## A\n3|## B\n") == PlanParser::Status::more, "missing END stays more");
+        check(p.finish() == PlanParser::Status::invalid, "finish() rejects missing END");
     }
 
     // LIST with < 2 units rejected.
@@ -133,6 +157,17 @@ void test_code_single_file_html() {
     const std::string fenced_tree = "```js\nfunction buildTree(rng) { return 1; }\n```";
     check(strip_code_fence(fenced_tree) == "function buildTree(rng) { return 1; }", "fence strip mismatch");
     check(validate_code_unit(fenced_tree, reason), "valid fenced tree should pass");
+
+    // Preserve Python leading indentation on first code line.
+    check(strip_code_fence("    return x + 1\n") == "    return x + 1", "leading indent must be preserved");
+    check(strip_code_fence("\n\n```py\n    if True:\n        return 1\n```") == "    if True:\n        return 1",
+          "fenced python leading indent must be preserved");
+
+    // Reject stray fence lines and prose around fences.
+    check(!validate_code_unit("Here is the code:\n```js\nconst x = 1;\n```", reason),
+          "leading prose before fence must fail");
+    check(!validate_code_unit("```js\nconst x = 1;\n```\nDone!", reason),
+          "trailing prose after fence must fail");
 
     check(!validate_code_unit("```\n   \n```", reason), "empty fenced unit should fail");
     check(!validate_code_unit("function x() {}\n@@UNIT y|1|z", reason), "leftover @@UNIT should fail");
@@ -197,6 +232,12 @@ void test_security_and_invalid_rejections() {
     check(!is_safe_relative_path("bad\x01name.js"), "control char unsafe");
     check(!is_safe_relative_path("bad\nname.js"), "newline unsafe");
     check(!is_safe_relative_path("dir/"), "trailing slash unsafe");
+    check(!is_safe_relative_path("./index.js"), "dot segment unsafe");
+    check(!is_safe_relative_path("file.txt."), "trailing dot unsafe");
+    check(!is_safe_relative_path("file.txt "), "trailing space unsafe");
+    check(!is_safe_relative_path("CON"), "windows reserved CON unsafe");
+    check(!is_safe_relative_path("src/NUL.txt"), "windows reserved NUL.txt unsafe");
+    check(!is_safe_relative_path("com1"), "windows reserved com1 unsafe");
 
     // Duplicate unit ID.
     {
@@ -253,6 +294,36 @@ void test_budgets_and_merging() {
     check(merged == 2, "expected 2 merges (4 -> 2 for 300 budget at 128 min)");
     check(plan.units.size() == 2, "expected 2 units remaining");
     check(plan.units[0].size + plan.units[1].size == 10, "merged sizes must be preserved");
+    check(plan.units[0].opening.find("## A") != std::string::npos &&
+          plan.units[0].opening.find("## B") != std::string::npos,
+          "LIST merge must preserve both openings");
+
+    // CODE merge: only same-file adjacent units, and merged body emitted only once.
+    {
+        PlanParser cp;
+        const std::string code_raw =
+            "CODE\n"
+            "@@FILE a.js\n"
+            "@@UNIT u1|1|first\n"
+            "@@UNIT u2|1|second\n"
+            "@@FILE b.js\n"
+            "@@UNIT u3|1|third\n"
+            "END\n";
+        check(cp.feed(code_raw) == PlanParser::Status::complete, "CODE merge setup failed");
+        SkeletonPlan cplan = cp.plan();
+        const std::size_t cmerged = merge_excess_units(cplan, 256U, 128U);
+        check(cmerged == 1, "expected 1 same-file CODE merge");
+        check(cplan.units.size() == 2, "expected 2 CODE units after merge");
+        const std::vector<std::string> bodies = {"BODY_1_2", "BODY_3"};
+        const std::string stitched = stitch_contract_plan(cplan, bodies);
+        const std::size_t first_pos = stitched.find("BODY_1_2");
+        check(first_pos != std::string::npos, "merged body missing");
+        check(stitched.find("BODY_1_2", first_pos + 1) == std::string::npos,
+              "merged body must not be emitted twice");
+        // Attempt to merge across different files (a.js vs b.js) must stop.
+        check(merge_excess_units(cplan, 128U, 128U) == 0,
+              "CODE merge must not merge across different files");
+    }
 }
 
 void test_planner_prompt() {
