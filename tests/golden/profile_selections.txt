@@ -44,6 +44,11 @@ A deepseek41-rtx fast file_tier=on s3
 A deepseek41-rtx fast residency_auto=on s3
 A deepseek41-rtx fast warmup_graphs=on s3
 A deepseek41-rtx fast engram_cache=on s3
+A deepseek41-rtx fast fast_attention=off s3
+A deepseek41-rtx fast fast_index=off s3
+A deepseek41-rtx fast fast_dense=off s3
+A deepseek41-rtx fast prompt_tile_kernels=off s3
+A deepseek41-rtx fast hc_pdl=off s3
 A deepseek41-rtx fast prompt_layer_major=off s4
 A deepseek41-rtx fast host_promote=on s3
 A deepseek41-rtx fast batch_long=off s4
@@ -943,8 +948,24 @@ D gemma4 turbo app2 decode_identity=g4-a8-v1 s0
 D gemma4 turbo app2 decode_attention=exact s3
 D gemma4 turbo app2 a8_ffn_ple_fuse=1 s3
 D gemma4 turbo app4 throws profile 'turbo' requires prefill_linears = wmma: the prefill bench runs WMMA prefill linears (g4-wmma-pf-v1; STRIX_G4_PREFILL_LINEAR_POLICY selects g4-wmma-pf-v2), stamped unqualified here: the engine applies the qualified identity per profile and pack; measure prefill-exact through strix-gemma4-decode prompt prefill (--allow-pending runs the unqualified implementation, benchmarking only)
-E ds41-rtx turbo app1 throws ds41 RTX: --profile turbo is not bound on this backend yet (pending: RTX cache namespace and turbo column; use the pair engine's ds41-turbo-v1)
-E ds41-rtx turbo app2 throws ds41 RTX: --profile turbo is not bound on this backend yet (pending: RTX cache namespace and turbo column; use the pair engine's ds41-turbo-v1)
+E ds41-rtx turbo app1 lean_state=on s0
+E ds41-rtx turbo app1 q8_r1=on s0
+E ds41-rtx turbo app1 dsrtxk=on s0
+E ds41-rtx turbo app1 fuse=on s0
+E ds41-rtx turbo app1 decode_forms=on s0
+E ds41-rtx turbo app1 evict_auto=on s0
+E ds41-rtx turbo app1 controller=on s0
+E ds41-rtx turbo app1 draft_keep=on s0
+E ds41-rtx turbo app1 draft_vocab_auto=on s0
+E ds41-rtx turbo app1 wb_defer=on s0
+E ds41-rtx turbo app1 ce_pacing=on s0
+E ds41-rtx turbo app1 wb_stream=on s0
+E ds41-rtx turbo app1 file_tier=on s0
+E ds41-rtx turbo app1 residency_auto=on s0
+E ds41-rtx turbo app1 warmup_graphs=on s0
+E ds41-rtx turbo app1 engram_cache=on s0
+E ds41-rtx turbo app1 prompt_layer_major=off s5
+E ds41-rtx turbo app2 throws ds41 RTX turbo requires the replica session namespace
 F glm-rtx fast expert_tier=tierstream s0
 F glm-rtx fast placement=on s0
 F glm-rtx fast eviction_policy=auto s0
@@ -1317,7 +1338,7 @@ G hy4 turbo d1 t1 ctx=32768 moe_route_bf16=0 s4
 G hy4 turbo d1 t1 ctx=32768 pf_store_epilogue=1 s3
 G hy4 turbo d1 t1 ctx=32768 prompt_q8_f16=0 s3
 G hy4 turbo d1 t1 ctx=32768 pf_router_wmma=0 s3
-H minimax fast msa_flash=1 router_wmma=1 bundle=1 id=prefill_msa=msa-flash-bf16-l40-v1;prefill_router=mm-pf-router-wmma-v1-l40-59;prefill_order=mmx-pf-linear-s1-v1
+H minimax fast msa_flash=1 router_wmma=1 bundle=1 id=prefill_msa=msa-flash-bf16-l40-v1;tp2_exchange_fmt=bf16;prefill_router=mm-pf-router-wmma-v1-l40-59;prefill_order=mmx-pf-linear-s1-v1
 H minimax fast msa_flash=1 s0
 H minimax fast msa_flash_layers=40-59 s1
 H minimax fast model_format=exl3 s3
@@ -1325,14 +1346,14 @@ H minimax fast iu4_layers=none s3
 H minimax fast iu4_a8=0 s3
 H minimax fast idx_wmma=0 s3
 H minimax fast idx_wmma_layers=40-59 s3
-H minimax fast tp2_exchange_fmt=f32 s3
+H minimax fast tp2_exchange_fmt=bf16 s1
 H minimax fast router_wmma=1 s0
 H minimax fast router_wmma_layers=40-59 s1
 H minimax fast decode_wire_bf16=1 s0
 H minimax fast decode_sp4=0 s4
 H minimax fast pf_dense_tail_fixed=0 s3
 H minimax fast moe_expert_gemm=table s3
-H minimax turbo msa_flash=1 router_wmma=1 bundle=1 id=prefill_msa=msa-flash-bf16-l40-v1;prefill_router=mm-pf-router-wmma-v1-l40-59;prefill_order=mmx-pf-linear-s1-v1;turbo=minimax-turbo-v1,levers=0aa81d1a3b47cb35,weights=native
+H minimax turbo msa_flash=1 router_wmma=1 bundle=1 id=prefill_msa=msa-flash-bf16-l40-v1+tp2-xchg-i8b64-maxabs-v1;tp2_exchange_fmt=i8b64;prefill_router=mm-pf-router-wmma-v1-l40-59;prefill_order=mmx-pf-linear-s1-v1;turbo=minimax-turbo-v1,levers=313774ae65455405,weights=native
 H minimax turbo msa_flash=1 s0
 H minimax turbo msa_flash_layers=40-59 s1
 H minimax turbo model_format=exl3 s3
@@ -1340,10 +1361,10 @@ H minimax turbo iu4_layers=none s4
 H minimax turbo iu4_a8=0 s3
 H minimax turbo idx_wmma=0 s3
 H minimax turbo idx_wmma_layers=40-59 s3
-H minimax turbo tp2_exchange_fmt=f32 s3
+H minimax turbo tp2_exchange_fmt=i8b64 s1
 H minimax turbo router_wmma=1 s0
 H minimax turbo router_wmma_layers=40-59 s1
-H minimax turbo decode_wire_bf16=1 s0
+H minimax turbo decode_wire_bf16=i8b64 s0
 H minimax turbo decode_sp4=0 s4
 H minimax turbo pf_dense_tail_fixed=0 s3
 H minimax turbo moe_expert_gemm=table s3
