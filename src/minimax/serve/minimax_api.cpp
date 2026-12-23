@@ -97,7 +97,7 @@ void validate(const sv::HttpRequest& request, const sv::Json& body) {
     if (const auto* strix=body.find("strix"); strix && strix->is_object())
         for (const auto& [key,value]:strix->as_object()) {
             if (value.is_null()) continue;
-            if (key=="skeleton") continue;
+            if (key=="skeleton" || key=="plan") continue;
             if (request.path!="/v1/completions" && (key=="thinking_policy" || key=="max_thinking_tokens" || key=="answer_room_tokens")) continue;
             refuse("strix."+key);
         }

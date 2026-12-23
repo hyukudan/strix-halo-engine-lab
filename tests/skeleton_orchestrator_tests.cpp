@@ -655,6 +655,168 @@ void test_refill_queue_full_retries() {
     check(done && parent.error().empty(), "queue-full refill should retry and succeed");
     check(ids == Ids{'A', 'B', 'C'}, "queue-full refill order mismatch");
 }
+
+void test_plan_v2_seq_early_cancel_fallback() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 1024;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    runner.mode = SkeletonMode::automatic;
+    runner.plan_v2 = true;
+    std::jthread worker([&] { runner.run(request, parent, "v2-seq"); });
+
+    auto plan = queue.take(true).value();
+    const auto hint = tokenizer.decode(plan.job.prompt, false);
+    check(hint.find("Do not answer yet.") != std::string::npos, "v2 planner must use v2 prompt");
+    check(hint.find("SEQ ") != std::string::npos, "v2 auto mode must allow SEQ");
+    // Stream SEQ early; orchestrator must cancel planner ticket before queue.finish().
+    plan.job.on_tokens(tokenizer.encode("SEQ\n", false));
+    bool cancelled = false;
+    for (int i = 0; i < 200; ++i) {
+        if (plan.ticket->cancelled()) { cancelled = true; break; }
+        std::this_thread::sleep_for(2ms);
+    }
+    check(cancelled, "v2 SEQ must cancel planner ticket early");
+    queue.finish(plan, {});
+
+    auto fallback = queue.take(true).value();
+    check(fallback.job.prompt == request.prompt && !fallback.job.fork_frontier, "v2 SEQ fallback must run raw prompt");
+    fallback.job.on_tokens(Ids{'O', 'K', 0});
+    queue.finish(fallback, {});
+    worker.join();
+    check(parent.error().empty(), "v2 SEQ fallback must succeed");
+    check(extra_value(parent.stats(), "skeleton_fallback_reason") == "planner_declined",
+          "v2 SEQ fallback reason must be planner_declined");
+}
+
+void test_plan_v2_list_weighted_and_exact_opening() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 1200;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    runner.mode = SkeletonMode::on;
+    runner.plan_v2 = true;
+    std::jthread worker([&] { runner.run(request, parent, "v2-list"); });
+
+    auto plan = queue.take(true).value();
+    const std::string list_plan =
+        "LIST\n"
+        "=Use metric units.\n"
+        "1|### First item\n"
+        "4|### Second item\n"
+        "END\n";
+    plan.job.on_tokens(tokenizer.encode(list_plan, false));
+    bool cancelled = false;
+    for (int i = 0; i < 200; ++i) {
+        if (plan.ticket->cancelled()) { cancelled = true; break; }
+        std::this_thread::sleep_for(2ms);
+    }
+    check(cancelled, "v2 LIST must cancel planner ticket on END");
+    queue.finish(plan, {});
+
+    auto b0 = queue.take(true).value();
+    auto b1 = queue.take(true).value();
+    check(b1.job.max_tokens > b0.job.max_tokens * 2U, "v2 LIST must apply weighted budgets (4x vs 1x)");
+    // Trigger empty retry on b0 -> seed must be exact opening ("### First item"), NO hardcoded "## ".
+    b0.job.on_tokens(Ids{0});
+    queue.finish(b0, {});
+    auto b0_retry = queue.take(true).value();
+    const auto exact_seed = tokenizer.encode("\n### First item\n", false);
+    const auto retry_prompt_str = tokenizer.decode(b0_retry.job.prompt, false);
+    check(retry_prompt_str.ends_with("\n### First item\n"), "v2 LIST empty retry must use exact opening");
+    check(retry_prompt_str.find("## ###") == std::string::npos, "v2 LIST empty retry must not prepend '## '");
+
+    b0_retry.job.on_tokens(tokenizer.encode("Body1", false));
+    queue.finish(b0_retry, {});
+    b1.job.on_tokens(tokenizer.encode("Body2", false));
+    queue.finish(b1, {});
+    worker.join();
+
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    const auto out = tokenizer.decode(ids, true);
+    check(done && parent.error().empty(), "v2 LIST should succeed");
+    check(out == "\n### First item\nBody1Body2", "v2 LIST output mismatch");
+    check(extra_value(parent.stats(), "skeleton_plan_class") == "sections",
+          "v2 LIST must record skeleton_plan_class=sections");
+    check(extra_value(parent.stats(), "skeleton_branches") == "2", "expected 2 v2 LIST branches");
+}
+
+void test_plan_v2_code_html_stitch_and_retry() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'H'};
+    request.max_tokens = 1200;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    runner.mode = SkeletonMode::on;
+    runner.plan_v2 = true;
+    std::jthread worker([&] { runner.run(request, parent, "v2-code"); });
+
+    auto plan = queue.take(true).value();
+    const std::string code_plan =
+        "CODE\n"
+        "=Keep it minimal.\n"
+        "@@FILE index.html\n"
+        "<!DOCTYPE html>\n"
+        "<html><head><style>\n"
+        "@@UNIT css|1|Basic body styles\n"
+        "</style></head><body>\n"
+        "@@UNIT js|2|Render greeting\n"
+        "</body></html>\n"
+        "END\n";
+    plan.job.on_tokens(tokenizer.encode(code_plan, false));
+    bool cancelled = false;
+    for (int i = 0; i < 200; ++i) {
+        if (plan.ticket->cancelled()) { cancelled = true; break; }
+        std::this_thread::sleep_for(2ms);
+    }
+    check(cancelled, "v2 CODE must cancel planner ticket on END");
+    queue.finish(plan, {});
+
+    auto u0 = queue.take(true).value();
+    auto u1 = queue.take(true).value();
+    check(u1.job.max_tokens > u0.job.max_tokens, "v2 CODE must apply weighted budgets");
+    // Return invalid code unit (leftover @@UNIT) for u0 -> must retry once WITHOUT "## " heading seed.
+    u0.job.on_tokens(tokenizer.encode("```css\n@@UNIT bad\n```", false));
+    queue.finish(u0, {});
+    auto u0_retry = queue.take(true).value();
+    check(!u0_retry.job.fork_frontier, "v2 CODE retry must clear fork_frontier");
+    const auto u0_retry_prompt = tokenizer.decode(u0_retry.job.prompt, false);
+    check(u0_retry_prompt.find("\n## ") == std::string::npos, "v2 CODE retry must not add '## ' heading seed");
+    u0_retry.job.on_tokens(tokenizer.encode("```css\nbody { margin: 0; }\n```", false));
+    queue.finish(u0_retry, {});
+
+    u1.job.on_tokens(tokenizer.encode("```html\n<script>console.log('hi');</script>\n```", false));
+    queue.finish(u1, {});
+    worker.join();
+
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    const auto out = tokenizer.decode(ids, true);
+    check(done && parent.error().empty(), "v2 CODE should succeed");
+    check(out.find("<!DOCTYPE html>") != std::string::npos, "v2 CODE output missing DOCTYPE");
+    check(out.find("</html>") != std::string::npos, "v2 CODE output missing </html>");
+    check(out.find("body { margin: 0; }") != std::string::npos, "v2 CODE output missing css unit");
+    check(out.find("<script>console.log('hi');</script>") != std::string::npos, "v2 CODE output missing js unit");
+    check(out.find("@@UNIT") == std::string::npos && out.find("@@FILE") == std::string::npos,
+          "v2 CODE output must not contain @@UNIT/@@FILE markers");
+    check(out.find("## ") == std::string::npos, "v2 CODE output must not contain '## ' heading seeds");
+    check(out.find("```") == std::string::npos, "v2 CODE output must strip code fences");
+    check(extra_value(parent.stats(), "skeleton_plan_class") == "contract",
+          "v2 CODE must record skeleton_plan_class=contract");
+    check(extra_value(parent.stats(), "skeleton_branches") == "2", "expected 2 v2 CODE branches");
+}
 } // namespace
 
 int main() {
@@ -739,5 +901,8 @@ int main() {
     test_refill_cancel_cleans_active_tickets();
     test_explicit_max_sections_8_with_slots_2();
     test_refill_queue_full_retries();
+    test_plan_v2_seq_early_cancel_fallback();
+    test_plan_v2_list_weighted_and_exact_opening();
+    test_plan_v2_code_html_stitch_and_retry();
     std::cout << "PASS skeleton\n";
 }
