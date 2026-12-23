@@ -83,7 +83,16 @@ earns only the fraction set by `prefix_credit` in [0,1] and always leaves a suff
 prefix directory still verifies actual state. Turn the credit off for a binding with no cache reuse.
 
 A long, uncached prompt normally runs to completion on an idle worker. Joint long prefill needs a
-positive `pair_prefill_ms_per_ktok`. With busy workers the router favors an effective bounded phase
+positive `pair_prefill_ms_per_ktok`. Setting optional `allow_ring_prefill_dp_decode: true` (default
+`false`, omitted from emitted JSON when false) lets the scheduler recommend decoupled `window_ring`
+prefill with independent decode on a single idle request whose prompt reaches `long_prefill_tokens`,
+even when lockstep decode loses or falls inside the deadband (including after a confirmed split).
+It requires positive `lockstep_ms[0]` and `pair_prefill_ms_per_ktok`, an idle peer, and a ring
+prefill time (including `pair_setup_ms` when inactive and `prefix_saved_ms`) that beats local
+prefill by more than `min_gain`. The `prefill_ring: true` field emitted under
+`adaptive_cluster.last` is currently advisory: `ReplicaProxy::place` continues to dispatch `local`
+until the worker execution protocol supports reserving the peer for ring prefill with independent
+decode. With busy workers the router favors an effective bounded phase
 program in FAST or TURBO. The idle guard grants credit only to plain completion token arrays
 with explicit zero temperature, no session, selection policy or prefix hit, and an exact row
 count within the worker's `phase_prompt_rows`.

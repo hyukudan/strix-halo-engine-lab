@@ -687,11 +687,13 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
                 std::chrono::milliseconds(policy->rejoin_dwell_ms);
             const bool rejoin_ok = !rejoining || cluster_rejoin_worthwhile(*policy,
                 {generation_work(request, options_.default_generation_tokens), price.prefix_saved_ms, idle(peer), dwell});
-            demand.lockstep_capable = !request.local_only && owned && rejoin_ok && usable(leader) && usable(peer) &&
+            const bool pair_eligible = !request.local_only && owned && usable(leader) && usable(peer) &&
                 fits_batch(leader) && fits_batch(peer) &&
                 demand.priced_width() <= std::min({std::uint64_t{a.lockstep_slots}, std::uint64_t{b.lockstep_slots},
                                                    states[leader].capacity.slots_total, states[peer].capacity.slots_total}) &&
                 (reason != RouteReason::session || chosen == leader);
+            demand.lockstep_capable = pair_eligible && rejoin_ok;
+            demand.ring_prefill_capable = pair_eligible && (!rejoining || (idle(peer) && dwell));
             demand.lockstep_exact = a.exact && b.exact;
             demand.can_split = a.can_split && b.can_split;
         }
