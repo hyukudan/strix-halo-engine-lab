@@ -105,6 +105,17 @@ std::uint64_t CohortLaneStore::restored_reply_rows(std::uint32_t lane) const noe
     return lane < resident_.size() ? resident_[lane].restored_reply : 0U;
 }
 
+std::uint64_t CohortLaneStore::aligned_capture_boundary(const CohortRequest& request,
+                                                        std::uint64_t prompt_start) const noexcept {
+    if (!request.retain || request.turn || request.prompt_scores || !prompt_mode() || !retention_.policy.store ||
+        retention_.fixed_prefill_row_bytes != 0U)
+        return 0U;
+    const auto align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
+    if (align <= 1U || request.prompt.size() % align == 0U) return 0U;
+    const auto rows = CohortPrefillPrefix::aligned(request.prompt.size(), align);
+    return rows > prompt_start ? rows : 0U;
+}
+
 void CohortLaneStore::forget_resident(std::uint32_t lane) noexcept {
     if (lane < resident_.size()) resident_[lane] = {};
 }
@@ -296,11 +307,14 @@ void CohortLaneStore::prompt_read(std::uint32_t lane, const CohortRequest& reque
                                   std::span<const std::uint32_t> committed) noexcept {
     if (!request.retain || request.turn || !prompt_mode() || !retention_.policy.store || committed.empty()) return;
     try {
+        const auto align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
         if (const auto width = retention_.fixed_prefill_row_bytes) {
-            const auto rows = CohortPrefillPrefix::aligned(committed.size(), backend_.lane_restore_alignment());
+            const auto rows = CohortPrefillPrefix::aligned(committed.size(), align);
             if (!rows || rows > UINT64_MAX / width ||
                 !cache_.can_admit_prompt(retention_.identity, rows, rows * width)) return;
             committed = committed.first(static_cast<std::size_t>(rows));
+        } else if (align > 1U && committed.size() % align != 0U) {
+            return;
         }
         if (cache_.admit(capture(lane, committed))) ++stats_.checkpoints;
     } catch (...) {

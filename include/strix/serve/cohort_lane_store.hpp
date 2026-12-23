@@ -121,6 +121,8 @@ public:
                      std::shared_ptr<const session::PromptLeaf>) noexcept override;
     [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane, const CohortRequest& request) const noexcept override;
     [[nodiscard]] std::uint64_t restored_reply_rows(std::uint32_t lane) const noexcept override;
+    [[nodiscard]] std::uint64_t aligned_capture_boundary(const CohortRequest& request,
+                                                         std::uint64_t prompt_start) const noexcept override;
     void forget_resident(std::uint32_t lane) noexcept override;
     void prompt_read(std::uint32_t lane, const CohortRequest& request,
                      std::span<const std::uint32_t> committed) noexcept override;

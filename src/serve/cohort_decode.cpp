@@ -581,6 +581,7 @@ struct CohortDecoder::Lane {
     // reached it (checkpoint handed to the home, or the lane read past it in one pass).
     std::uint64_t share_at = 0;
     bool share_done = false;
+    bool share_aligned = false;
     struct PromptReplay {
         std::size_t rows;
         CohortPrefillScope scope;
@@ -2162,9 +2163,12 @@ bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
                         lane->share_done || lane->prompt_read >= n || n >= request.prompt.size() ||
                         n >= lane->request.prompt.size() || lane->windowed) continue;
                     if (!native_fork && (!lane->request.retain || lane->request.turn)) continue;
-                    if (!native_fork && lane->share_at == 0U && config_.prompt_slice_decoding != 0U &&
+                    if (!native_fork && (lane->share_at == 0U || lane->share_aligned) && config_.prompt_slice_decoding != 0U &&
                         lane->prompt_read > lane->prompt_start) continue;
-                    if (lane->share_at == 0U) lane->share_at = n;
+                    if (lane->share_at == 0U || lane->share_aligned) {
+                        lane->share_at = n;
+                        lane->share_aligned = false;
+                    }
                     if (lane->share_at == n) return true;
                 }
             }
@@ -2198,10 +2202,11 @@ bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
         while (shared < limit && p[shared] == q[shared]) ++shared;
         const std::uint64_t boundary = shared / align * align;
         if (boundary < config_.burst_prefix_rows || boundary <= l.prompt_start) continue;
-        if (l.share_at == 0U) {
+        if (l.share_at == 0U || l.share_aligned) {
             if (l.prompt_read > boundary) continue;  // read past it already: nothing to hand over
             if (config_.prompt_slice_decoding != 0U && l.prompt_read > l.prompt_start) continue;  // pieces already cut
             l.share_at = boundary;
+            l.share_aligned = false;
         }
         if (boundary >= l.share_at) return true;  // its checkpoint at share_at matches this prompt
     }
@@ -2660,6 +2665,12 @@ void CohortDecoder::admit() {
             if (restored > p.size() - (l.whole ? 0U : 1U))
                 throw std::logic_error("cohort decoder: restore returned more rows than the lane may restore");
             l.prompt_read = l.prompt_start = l.position = l.result.restored = restored;
+            if (config_.lane_home != nullptr && l.share_at == 0U) {
+                if (const auto boundary = config_.lane_home->aligned_capture_boundary(l.request, l.prompt_start); boundary != 0U) {
+                    l.share_at = boundary;
+                    l.share_aligned = true;
+                }
+            }
             if (config_.lane_home)
                 l.result.restored_reply = config_.lane_home->restored_reply_rows(index);
             if (restored != 0 && l.request.prefilled) l.request.prefilled(restored);
@@ -3273,7 +3284,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         config_.lane_home->prompt_read(
             static_cast<std::uint32_t>(index), l->request,
             std::span<const std::uint32_t>(l->request.prompt.data(), static_cast<std::size_t>(l->share_at)));
-        ++burst_prefix_checkpoints_;
+        if (!l->share_aligned) ++burst_prefix_checkpoints_;
     };
     for (std::size_t i = 0; i < lanes_.size(); ++i) share_boundary(i);
     auto& round = *step_scratch_;

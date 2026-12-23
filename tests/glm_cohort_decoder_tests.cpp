@@ -1578,6 +1578,89 @@ void prompt_retention_and_media_binding() {
     }
 }
 
+void prompt_retention_unaligned_capture() {
+    for (const bool solo_whole : {false, true}) {
+        for (const bool mtp : {false, true}) {
+            constexpr std::uint32_t chunk = 4U;
+            RetentionEngine engine(8U, chunk);
+            engine.allow_whole = solo_whole;
+            gs::CohortDecoderConfig cfg;
+            cfg.slots = 8U;
+            cfg.capacity = 128U;
+            cfg.prefill_chunk = chunk;
+            cfg.solo_whole_prompt = solo_whole;
+            cfg.mtp = mtp;
+            cfg.kmax = mtp ? 3U : 0U;
+            cfg.batch_mtp = mtp;
+            cfg.lane_spec = sv::PairLaneSpec::plain;
+            auto backend = gs::make_glm_cohort(engine, cfg);
+
+            sv::CohortRetention retention;
+            retention.identity = {"toy-glm", "exact", "glm-prompt-trunk-v1", 1U};
+            retention.policy.max_entries = 8U;
+            retention.policy.max_bytes = 4096U;
+            sv::CohortLaneStore home(*backend, retention);
+
+            auto sched = gs::glm_cohort_scheduling(cfg);
+            sched.lane_home = &home;
+            sv::CohortDecoder dec(*backend, sched);
+
+            // 11 tokens with chunk 4: not a multiple of chunk, so capture pauses at aligned boundary 8.
+            sv::CohortRequest first;
+            first.id = 101U;
+            first.prompt = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U};
+            first.max_tokens = 5U;
+            dec.submit(first);
+            dec.run();
+            auto res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 0U && res[0].ids == solo(first),
+                  "unaligned prompt (11 tokens, chunk 4): cold run produces exact ids");
+            check(home.stats().checkpoints == 1U && home.stats().capture_failed == 0U &&
+                  dec.burst_prefix_checkpoints() == 0U && engine.chunk_ok,
+                  "unaligned prompt captures at aligned boundary 8 without capture_failed");
+
+            // Follow-up of 13 tokens sharing the first 11 tokens: restores 8 rows and captures at aligned boundary 12.
+            sv::CohortRequest second = first;
+            second.id = 102U;
+            second.prompt.insert(second.prompt.end(), {12U, 13U});
+            dec.submit(second);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 8U && res[0].ids == solo(second),
+                  "follow-up hits aligned 8-token prefix and produces identical ids");
+            check(home.stats().hits == 1U && home.stats().restored_rows == 8U &&
+                  home.stats().checkpoints == 2U && home.stats().capture_failed == 0U && engine.chunk_ok,
+                  "follow-up restores 8 rows and captures new aligned boundary 12");
+
+            // Second follow-up of 15 tokens sharing the first 13 tokens: restores 12 rows.
+            sv::CohortRequest third = second;
+            third.id = 103U;
+            third.prompt.insert(third.prompt.end(), {14U, 15U});
+            dec.submit(third);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 12U && res[0].ids == solo(third),
+                  "second follow-up hits aligned 12-token prefix and produces identical ids");
+            check(home.stats().hits == 2U && home.stats().restored_rows == 20U &&
+                  home.stats().capture_failed == 0U && engine.chunk_ok,
+                  "second follow-up restores 12 rows without capture_failed");
+
+            // Prompt shorter than one chunk (3 tokens): no aligned boundary, no capture_failed.
+            sv::CohortRequest short_req;
+            short_req.id = 104U;
+            short_req.prompt = {21U, 22U, 23U};
+            short_req.max_tokens = 4U;
+            dec.submit(short_req);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 0U && res[0].ids == solo(short_req),
+                  "prompt shorter than one chunk runs cleanly with exact ids");
+            check(home.stats().capture_failed == 0U && engine.chunk_ok,
+                  "prompt shorter than one chunk incurs no capture_failed");
+        }
+    }
+}
+
 
 // Solo-prefill parity (strix/serve/solo_prefill.hpp) on the GLM cohort route.
 struct LadderEngine : GroupEngine {
@@ -1802,6 +1885,7 @@ int main() {
         solo_prefill_schedule();
         prefill_arithmetic_by_slot();
         prompt_retention_and_media_binding();
+        prompt_retention_unaligned_capture();
         seeded_draft_pricing();
         cohort_mtp_lookup_and_legacy_modes();
         (void)run_pair(4U, 3U, true, true, true, sv::PairLaneSpec::speculate, false, true);
