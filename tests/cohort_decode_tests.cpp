@@ -3124,6 +3124,51 @@ void test_sibling_fork() {
     check(results.size() == 4 && backend.forks == 3, "one prefill and three sibling forks");
     for (const auto& result : results)
         check(result.ids == reference.at(result.id - 1), "fork preserves solo ids");
+
+    // Aligned native fork (e.g. paged KV block_rows=4): fork_frontier=5 rounds down to 4 and forks cleanly.
+    struct AlignedForkBackend final : FakeBackend {
+        using FakeBackend::FakeBackend;
+        unsigned forks = 0;
+        std::uint64_t prefill_rows = 0;
+        std::uint32_t paged_kv_block_rows() const override { return 4U; }
+        bool supports_lane_fork() const override { return true; }
+        void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> prompt, bool reset,
+                             const CohortPrefillScope& scope) override {
+            prefill_rows += prompt.size();
+            FakeBackend::prefill_request(lane, prompt, reset, scope);
+        }
+        bool fork_lane_from(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) override {
+            check(rows == 4U && ctx_[src].size() == 4U, "aligned native fork uses block-aligned frontier");
+            ctx_[dst] = ctx_[src];
+            ++forks;
+            return true;
+        }
+    };
+    AlignedForkBackend aligned_backend(4, 8, 23);
+    CohortDecoder aligned_decoder(aligned_backend, cfg);
+    auto unaligned_boundary = std::make_shared<const std::size_t>(5);
+    std::vector<std::vector<std::uint32_t>> aligned_ref;
+    for (unsigned i = 0; i < 4; ++i) {
+        CohortRequest request;
+        request.id = i + 1;
+        request.prompt = {1, 2, 3, 4, 5, i, 9};
+        request.max_tokens = 8;
+        FakeBackend single(1, 8, 23);
+        CohortDecoder solo(single, cfg);
+        solo.submit(request);
+        solo.run();
+        aligned_ref.push_back(solo.take_finished().at(0).ids);
+        request.fork_frontier = unaligned_boundary;
+        aligned_decoder.submit(request);
+    }
+    aligned_decoder.run();
+    const auto aligned_results = aligned_decoder.take_finished();
+    check(aligned_results.size() == 4 && aligned_backend.forks == 3,
+          "aligned native fork: one prefill and three sibling forks");
+    check(aligned_backend.prefill_rows == 6U + 3U * 2U,
+          "aligned native fork: shared 4-row prefix prefilled once");
+    for (const auto& result : aligned_results)
+        check(result.ids == aligned_ref.at(result.id - 1), "aligned native fork preserves solo ids");
 }
 
 void test_sibling_frontier_checkpoint_home() {

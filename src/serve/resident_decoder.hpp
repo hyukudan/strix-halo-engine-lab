@@ -701,6 +701,19 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool supports_fork_slot() const {
+        return layout_.paged() && layout_.kv_form() == kv::Form::bf16 &&
+            (!(lowbit_timing_ || calibrated_decode_) || supports_decode_independent_prompt_kv());
+    }
+
+    bool fork_slot(unsigned src, unsigned dst, std::uint64_t rows) {
+        if (src == dst || src >= slots_.size() || dst >= slots_.size() || rows == 0U || !supports_fork_slot())
+            return false;
+        auto image = capture_slot_prefix(src, rows);
+        if (!image) return false;
+        return restore_slot_prefix(dst, rows, *image);
+    }
+
     [[nodiscard]] std::uint64_t slot_checkpoint_bytes(unsigned slot, std::uint64_t rows) {
         auto* owner = slots_.get_if(slot);
         const auto* state = owner ? owner->active_state() : nullptr;

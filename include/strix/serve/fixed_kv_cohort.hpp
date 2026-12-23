@@ -1689,12 +1689,50 @@ public:
     }
 
     bool supports_lane_fork() const override {
-        return kForks;
+        if constexpr (kForks) {
+            if constexpr (requires(const Decoder& decoder) { { decoder.supports_fork_slot() } -> std::convertible_to<bool>; })
+                return decoder_->supports_fork_slot();
+            else return true;
+        } else if constexpr (kPagedPrefix) {
+            if constexpr (requires(const Decoder& decoder) { decoder.paged_kv_block_rows(); })
+                return decoder_->paged_kv_block_rows() != 0U;
+            else return true;
+        } else if constexpr (kLaneState) {
+            return decoder_->slot_state_supported();
+        } else {
+            return false;
+        }
+    }
+    bool fork_slot(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) {
+        return fork_lane_from(src, dst, rows);
     }
     bool fork_lane_from(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) override {
+        if (src == dst || src >= lanes_ || dst >= lanes_ || rows == 0U || rows >= context_) return false;
         if constexpr (kForks) {
+            if (!supports_lane_fork()) return false;
             before_work();
             if (!decoder_->fork_slot(src, dst, rows)) return false;
+            if (dst < generations_.size()) generations_[dst] = {};
+            return true;
+        } else if constexpr (kPagedPrefix) {
+            if (!supports_lane_fork()) return false;
+            before_work();
+            auto image = decoder_->capture_slot_prefix(src, rows);
+            if (!image) return false;
+            if (!decoder_->restore_slot_prefix(dst, rows, *image)) return false;
+            if (dst < generations_.size()) generations_[dst] = {};
+            return true;
+        } else if constexpr (kLaneState) {
+            if (!decoder_->slot_state_supported()) return false;
+            before_work();
+            session::RankState state;
+            try {
+                state = decoder_->capture_slot_state(src, rows, LaneStatePurpose::prompt);
+            } catch (const std::invalid_argument&) {
+                return false;
+            }
+            if (!state.owner) return false;
+            if (!decoder_->restore_slot_state(dst, state, rows)) return false;
             if (dst < generations_.size()) generations_[dst] = {};
             return true;
         }
@@ -2162,6 +2200,10 @@ private:
     };
     static constexpr bool kForks = requires(Decoder& decoder) {
         { decoder.fork_slot(std::uint32_t{}, std::uint32_t{}, std::uint64_t{}) } -> std::convertible_to<bool>;
+    };
+    static constexpr bool kPagedPrefix = requires(Decoder& decoder, const CohortPrefixImage& image) {
+        { decoder.capture_slot_prefix(std::uint32_t{}, std::uint64_t{}) } -> std::same_as<std::unique_ptr<const CohortPrefixImage>>;
+        { decoder.restore_slot_prefix(std::uint32_t{}, std::uint64_t{}, image) } -> std::convertible_to<bool>;
     };
     static constexpr bool kReleases = requires(Decoder& decoder) { decoder.release_slot(std::uint32_t{}); };
     static constexpr bool kProposes = requires(Decoder& decoder, std::vector<std::uint32_t>& tokens,

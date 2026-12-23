@@ -2457,7 +2457,288 @@ void fixed_kv_phase_programs_without_prefill_pick() {
     step.commit(keep);
 }
 
+void test_fork_slot_and_shared_prefix() {
+    using strix::serve::CohortConfig;
+    using strix::serve::CohortDecoder;
+    using strix::serve::CohortPrefixImage;
+    using strix::serve::CohortRequest;
+    using strix::serve::CohortBackend;
+    using strix::session::RankState;
+
+    auto next_id = [](const std::vector<std::uint32_t>& kv) -> std::uint32_t {
+        std::uint32_t h = 2166136261U;
+        for (const auto t : kv) {
+            h ^= t + 17U;
+            h *= 16777619U;
+        }
+        return (h % 97U) + 1U;
+    };
+
+    // 1. Direct decoder fork_slot + FixedKvCohort::fork_slot guards & fail-closed behavior.
+    {
+        struct ForkSlotDecoder {
+            std::vector<std::vector<std::uint32_t>> slots;
+            bool fork_enabled = true;
+            unsigned fork_calls = 0;
+            std::uint64_t prefill_rows = 0;
+            std::function<std::uint32_t(const std::vector<std::uint32_t>&)> step;
+            void allocate_slots(std::uint32_t lanes) { slots.assign(lanes, {}); }
+            void prefill_slot(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) {
+                if (first) slots.at(lane).clear();
+                slots.at(lane).insert(slots.at(lane).end(), tokens.begin(), tokens.end());
+                prefill_rows += tokens.size();
+            }
+            void decode_slots(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> tokens,
+                              std::span<std::uint32_t> top) {
+                for (std::size_t i = 0; i < lanes.size(); ++i) {
+                    auto& kv = slots.at(lanes[i]);
+                    kv.push_back(tokens[i]);
+                    top[i] = step(kv);
+                }
+            }
+            [[nodiscard]] bool supports_fork_slot() const { return fork_enabled; }
+            bool fork_slot(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) {
+                ++fork_calls;
+                if (src >= slots.size() || dst >= slots.size() || slots[src].size() != rows) return false;
+                slots[dst] = slots[src];
+                return true;
+            }
+        };
+        auto dec = std::make_unique<ForkSlotDecoder>();
+        dec->step = next_id;
+        auto* raw = dec.get();
+        FixedKvCohort<ForkSlotDecoder> cohort(std::move(dec), 32U, 8U, 4U);
+        check(cohort.supports_lane_fork(), "direct fork_slot: advertises supports_lane_fork");
+        cohort.prefill(0U, std::array<std::uint32_t, 4>{1U, 2U, 3U, 4U}, true);
+
+        // Bounds / capacity / state guards must fail closed without touching the decoder.
+        check(!cohort.fork_slot(0U, 0U, 4U), "direct fork_slot: self-fork refused");
+        check(!cohort.fork_slot(4U, 1U, 4U), "direct fork_slot: out-of-range src refused");
+        check(!cohort.fork_slot(0U, 4U, 4U), "direct fork_slot: out-of-range dst refused");
+        check(!cohort.fork_slot(0U, 1U, 0U), "direct fork_slot: zero rows refused");
+        check(!cohort.fork_slot(0U, 1U, 32U), "direct fork_slot: rows >= context refused");
+        check(raw->fork_calls == 0U, "direct fork_slot: guards fail closed before decoder call");
+
+        raw->fork_enabled = false;
+        check(!cohort.supports_lane_fork(), "direct fork_slot: supports_fork_slot()==false reflected");
+        check(!cohort.fork_slot(0U, 1U, 4U) && raw->fork_calls == 0U,
+              "direct fork_slot: disabled fork fails closed");
+
+        raw->fork_enabled = true;
+        check(!cohort.fork_slot(0U, 1U, 3U) && raw->fork_calls == 1U,
+              "direct fork_slot: mismatched frontier fails closed");
+        check(cohort.fork_slot(0U, 1U, 4U) && raw->fork_calls == 2U,
+              "direct fork_slot: valid fork succeeds");
+        check(raw->slots[1] == raw->slots[0], "direct fork_slot: destination slot holds shared KV prefix");
+    }
+
+    // 2. CoW paged-prefix fallback (capture_slot_prefix + restore_slot_prefix) under CohortDecoder.
+    {
+        struct CowImage final : CohortPrefixImage {
+            std::shared_ptr<const std::vector<std::uint32_t>> shared_pages;
+            std::uint64_t rows = 0;
+        };
+        struct PagedPrefixForkDecoder {
+            std::vector<std::shared_ptr<const std::vector<std::uint32_t>>> cow_prefix;
+            std::vector<std::vector<std::uint32_t>> suffix;
+            std::uint32_t block_rows = 4U;
+            unsigned captures = 0;
+            unsigned restores = 0;
+            std::uint64_t prefill_rows = 0;
+            std::function<std::uint32_t(const std::vector<std::uint32_t>&)> step;
+            void allocate_slots(std::uint32_t lanes) {
+                cow_prefix.assign(lanes, {});
+                suffix.assign(lanes, {});
+            }
+            [[nodiscard]] std::uint32_t paged_kv_block_rows() const { return block_rows; }
+            std::vector<std::uint32_t> materialize(std::uint32_t lane) const {
+                std::vector<std::uint32_t> full;
+                if (cow_prefix.at(lane)) full = *cow_prefix[lane];
+                full.insert(full.end(), suffix.at(lane).begin(), suffix.at(lane).end());
+                return full;
+            }
+            void prefill_slot(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) {
+                if (first) {
+                    cow_prefix.at(lane).reset();
+                    suffix.at(lane).clear();
+                }
+                suffix.at(lane).insert(suffix.at(lane).end(), tokens.begin(), tokens.end());
+                prefill_rows += tokens.size();
+            }
+            void decode_slots(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> tokens,
+                              std::span<std::uint32_t> top) {
+                for (std::size_t i = 0; i < lanes.size(); ++i) {
+                    suffix.at(lanes[i]).push_back(tokens[i]);
+                    top[i] = step(materialize(lanes[i]));
+                }
+            }
+            [[nodiscard]] std::unique_ptr<const CohortPrefixImage> capture_slot_prefix(
+                std::uint32_t lane, std::uint64_t rows) {
+                if (block_rows == 0U || rows == 0U || rows % block_rows != 0U) return {};
+                const auto full = materialize(lane);
+                if (full.size() != rows) return {};
+                ++captures;
+                auto img = std::make_unique<CowImage>();
+                if (!cow_prefix[lane] || cow_prefix[lane]->size() != rows) {
+                    cow_prefix[lane] = std::make_shared<const std::vector<std::uint32_t>>(full);
+                    suffix[lane].clear();
+                }
+                img->shared_pages = cow_prefix[lane];
+                img->rows = rows;
+                return img;
+            }
+            bool restore_slot_prefix(std::uint32_t lane, std::uint64_t rows, const CohortPrefixImage& saved) {
+                const auto* img = dynamic_cast<const CowImage*>(&saved);
+                if (!img || img->rows != rows || !img->shared_pages) return false;
+                ++restores;
+                cow_prefix.at(lane) = img->shared_pages;
+                suffix.at(lane).clear();
+                return true;
+            }
+        };
+
+        auto dec = std::make_unique<PagedPrefixForkDecoder>();
+        dec->step = next_id;
+        auto* raw = dec.get();
+        FixedKvCohort<PagedPrefixForkDecoder> backend(std::move(dec), 64U, 8U, 4U);
+        check(backend.supports_lane_fork(), "paged-prefix fork: advertises supports_lane_fork");
+        raw->block_rows = 0U;
+        check(!backend.supports_lane_fork(), "paged-prefix fork: disabled when paged_kv_block_rows()==0");
+        raw->block_rows = 4U;
+
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 64U;
+        CohortDecoder scheduler(backend, cfg);
+        auto boundary = std::make_shared<const std::size_t>(5U);  // aligns down to block_rows=4
+        std::vector<std::vector<std::uint32_t>> reference;
+        for (unsigned i = 0; i < 4U; ++i) {
+            CohortRequest req;
+            req.id = i + 1U;
+            req.prompt = {10U, 20U, 30U, 40U, 50U, i + 1U, 99U};
+            req.max_tokens = 6U;
+            auto solo_dec = std::make_unique<PagedPrefixForkDecoder>();
+            solo_dec->step = next_id;
+            FixedKvCohort<PagedPrefixForkDecoder> solo_backend(std::move(solo_dec), 64U, 8U, 1U);
+            CohortDecoder solo(solo_backend, cfg);
+            solo.submit(req);
+            solo.run();
+            reference.push_back(solo.take_finished().at(0).ids);
+            req.fork_frontier = boundary;
+            scheduler.submit(req);
+        }
+        scheduler.run();
+        const auto results = scheduler.take_finished();
+        check(results.size() == 4U, "paged-prefix fork: all 4 siblings complete");
+        check(raw->captures == 3U && raw->restores == 3U,
+              "paged-prefix fork: 3 siblings fork via CoW paged prefix helper");
+        // Leader prefills 6 rows (prompt.size()-1); each of 3 siblings prefills only 2 suffix rows (6 - 4).
+        check(raw->prefill_rows == 6U + 3U * 2U,
+              "paged-prefix fork: zero redundant prefill of 4 shared prefix rows (" +
+                  std::to_string(raw->prefill_rows) + ")");
+        for (const auto& r : results) {
+            check(r.error.empty() && r.ids == reference.at(r.id - 1U),
+                  "paged-prefix fork: sibling output ids match solo");
+        }
+        // CoW sharing: all 4 slots hold the exact same shared_ptr buffer for the 4-row prefix.
+        check(raw->cow_prefix[0] != nullptr && raw->cow_prefix[1] == raw->cow_prefix[0] &&
+                  raw->cow_prefix[2] == raw->cow_prefix[0] && raw->cow_prefix[3] == raw->cow_prefix[0],
+              "paged-prefix fork: all siblings share CoW prefix buffer");
+        // Unaligned direct fork fails closed.
+        check(!backend.fork_slot(0U, 1U, 3U), "paged-prefix fork: unaligned rows fail closed");
+    }
+
+    // 3. Lane-state fallback (capture_slot_state + restore_slot_state) under CohortDecoder.
+    {
+        struct LaneStateForkDecoder {
+            std::vector<std::vector<std::uint32_t>> slots;
+            bool state_supported = true;
+            std::uint64_t prefill_rows = 0;
+            unsigned captures = 0;
+            unsigned restores = 0;
+            std::function<std::uint32_t(const std::vector<std::uint32_t>&)> step;
+            void allocate_slots(std::uint32_t lanes) { slots.assign(lanes, {}); }
+            void prefill_slot(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) {
+                if (first) slots.at(lane).clear();
+                slots.at(lane).insert(slots.at(lane).end(), tokens.begin(), tokens.end());
+                prefill_rows += tokens.size();
+            }
+            void decode_slots(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> tokens,
+                              std::span<std::uint32_t> top) {
+                for (std::size_t i = 0; i < lanes.size(); ++i) {
+                    auto& kv = slots.at(lanes[i]);
+                    kv.push_back(tokens[i]);
+                    top[i] = step(kv);
+                }
+            }
+            [[nodiscard]] bool slot_state_supported() const { return state_supported; }
+            [[nodiscard]] bool decode_rows_reusable() const { return false; }
+            [[nodiscard]] RankState capture_slot_state(std::uint32_t lane, std::uint64_t rows,
+                                                       CohortBackend::LaneStatePurpose) {
+                if (slots.at(lane).size() != rows)
+                    throw std::invalid_argument("lane state frontier mismatch");
+                ++captures;
+                auto copy = std::make_shared<std::vector<std::uint32_t>>(slots[lane]);
+                return {copy, copy->size() * sizeof(std::uint32_t)};
+            }
+            [[nodiscard]] bool restore_slot_state(std::uint32_t lane, const RankState& state, std::uint64_t rows) {
+                const auto* copy = static_cast<const std::vector<std::uint32_t>*>(state.owner.get());
+                if (!copy || copy->size() != rows) return false;
+                ++restores;
+                slots.at(lane) = *copy;
+                return true;
+            }
+        };
+
+        auto dec = std::make_unique<LaneStateForkDecoder>();
+        dec->step = next_id;
+        auto* raw = dec.get();
+        FixedKvCohort<LaneStateForkDecoder> backend(std::move(dec), 64U, 8U, 3U);
+        check(backend.supports_lane_fork(), "lane-state fork: advertises supports_lane_fork");
+        raw->state_supported = false;
+        check(!backend.supports_lane_fork(), "lane-state fork: disabled when slot_state_supported()==false");
+        raw->state_supported = true;
+
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 64U;
+        CohortDecoder scheduler(backend, cfg);
+        auto boundary = std::make_shared<const std::size_t>(4U);
+        std::vector<std::vector<std::uint32_t>> reference;
+        for (unsigned i = 0; i < 3U; ++i) {
+            CohortRequest req;
+            req.id = i + 1U;
+            req.prompt = {5U, 6U, 7U, 8U, i + 10U, 42U};
+            req.max_tokens = 5U;
+            auto solo_dec = std::make_unique<LaneStateForkDecoder>();
+            solo_dec->step = next_id;
+            FixedKvCohort<LaneStateForkDecoder> solo_backend(std::move(solo_dec), 64U, 8U, 1U);
+            CohortDecoder solo(solo_backend, cfg);
+            solo.submit(req);
+            solo.run();
+            reference.push_back(solo.take_finished().at(0).ids);
+            req.fork_frontier = boundary;
+            scheduler.submit(req);
+        }
+        scheduler.run();
+        const auto results = scheduler.take_finished();
+        check(results.size() == 3U && raw->captures == 2U && raw->restores == 2U,
+              "lane-state fork: 2 siblings fork from leader");
+        // Leader prefills 5 rows; 2 siblings prefill 1 suffix row each.
+        check(raw->prefill_rows == 5U + 2U * 1U,
+              "lane-state fork: zero redundant prefill of shared prefix (" +
+                  std::to_string(raw->prefill_rows) + ")");
+        for (const auto& r : results) {
+            check(r.error.empty() && r.ids == reference.at(r.id - 1U),
+                  "lane-state fork: sibling output ids match solo");
+        }
+        // Incompatible frontier throws std::invalid_argument inside capture_slot_state -> fails closed.
+        check(!backend.fork_slot(0U, 1U, 2U), "lane-state fork: mismatched frontier fails closed");
+    }
+}
+
 int main() {
+    test_fork_slot_and_shared_prefix();
     fixed_kv_generic_phase_programs();
     fixed_kv_phase_programs_without_prefill_pick();
     test_settle_releases_startup_drafter_lanes();
