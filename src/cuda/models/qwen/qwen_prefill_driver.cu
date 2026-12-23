@@ -574,12 +574,17 @@ struct Prefill::Impl : BlockFields {
     std::uint32_t* trace_host = nullptr;          // pinned [layer][rows][top_k]
     std::uint32_t trace_cap = 0, trace_step = 0;
     ~Impl() {
+        if (stream && (commit_tail.pending || mtp_inflight)) (void)cudaStreamSynchronize(stream);
         if (trace_file) std::fclose(trace_file);
         if (trace_host) cudaFreeHost(trace_host);
         if (mtp_stash) cudaFree(mtp_stash);
         if (mtp_stash_next) cudaFree(mtp_stash_next);
         if (gdn_replay) cudaFree(gdn_replay);
         if (gdn_replay_pinned) cudaFreeHost(gdn_replay_pinned);
+        if (draft_sel_pinned) cudaFreeHost(draft_sel_pinned);
+        if (bd_token_pinned) cudaFreeHost(bd_token_pinned);
+        if (bd_sel_pinned) cudaFreeHost(bd_sel_pinned);
+        if (teacher_next_pinned) cudaFreeHost(teacher_next_pinned);
     }
     std::size_t graph_cap = 512;                   // layouts up to 16 rows (C8 with 1-draft windows: 256)
     std::uint64_t graph_clock = 0, graph_captures = 0, graph_replays = 0, graph_evictions = 0, eager_windows = 0;
@@ -642,6 +647,7 @@ struct Prefill::Impl : BlockFields {
     std::uint16_t* draft_wide = nullptr;       // [3][10240]
     std::uint32_t* draft_token = nullptr;      // device word: the token the next draft step embeds
     std::uint32_t* draft_sel = nullptr;        // device [8][2] token, probability
+    std::uint32_t* draft_sel_pinned = nullptr; // pinned [8][2] D2H target (avoids pageable D2H sync/bounce)
     // draft chain graphs (STRIX_QRTX_DRAFT_GRAPH, default on): one graph per (session buffers, depth); positions, the pending
     // token and the QSA maps (qsa_maps[12 + k]) are copied from pinned memory at the start of every replay
     using DraftKey = std::array<std::uintptr_t, 5>;
@@ -666,9 +672,12 @@ struct Prefill::Impl : BlockFields {
     std::uint16_t* bd_fused = nullptr;         // [8][10240] input-fusion rows
     float* bd_logits = nullptr;                // [8][draft_vocab]
     std::uint32_t* bd_token = nullptr;         // [8] the token each chain's next step embeds
+    std::uint32_t* bd_token_pinned = nullptr;  // pinned [8] H2D staging for draft_cohort
     std::uint32_t* bd_sel = nullptr;           // [8 chains][8 steps][2]
+    std::uint32_t* bd_sel_pinned = nullptr;    // pinned [8][8][2] D2H staging for draft_cohort
     std::uint16_t* teacher_hidden = nullptr;   // [9][10240]
     std::uint32_t* teacher_next = nullptr;     // [9]
+    std::uint32_t* teacher_next_pinned = nullptr; // pinned [window_stride] H2D staging for async commit_one
     void upload_draft();
     pm::MtpWeights mtp_weights() const {
         pm::MtpWeights mwts{};
@@ -732,6 +741,8 @@ struct Prefill::Impl : BlockFields {
             ck(cudaStreamCreateWithFlags(&state_copy.stream, cudaStreamNonBlocking), "state copy stream");
         mtp_on(qmd::Use::read_rows, s);  // the rows a copy reads are complete (an import drops them first)
         ck(cudaStreamSynchronize(stream), "state copy producer");
+        commit_tail.synced();
+        mtp_inflight = false;
         return state_copy.stream;
     }
     void copy_rows(SessionState& s, std::uint64_t first, std::uint64_t count, void* data, bool importing, bool target_only = false);
@@ -1278,6 +1289,7 @@ void Prefill::Impl::upload_draft() {
     draft_wide = dev_alloc<std::uint16_t>(3 * geometry.model.expanded(), "draft wide");
     draft_token = dev_alloc<std::uint32_t>(1, "draft token");
     draft_sel = dev_alloc<std::uint32_t>(2 * kMaxStepRows, "draft selections");
+    ck(cudaMallocHost(&draft_sel_pinned, 2ULL * kMaxStepRows * sizeof(std::uint32_t)), "pinned draft selections");
     draft_pos = dev_zero<std::uint64_t>(kMaxStepRows, "draft positions");
     ck(cudaMallocHost(&draft_pos_pinned, (kMaxStepRows + 1U) * sizeof(std::uint64_t)), "pinned draft positions");
     std::memset(draft_pos_pinned, 0, (kMaxStepRows + 1U) * sizeof(std::uint64_t));
@@ -1285,9 +1297,13 @@ void Prefill::Impl::upload_draft() {
     bd_fused = dev_alloc<std::uint16_t>(std::uint64_t{kMaxStepRows} * geometry.model.expanded(), "batched draft fused");
     bd_logits = dev_alloc<float>(std::uint64_t{kMaxStepRows} * ids.size(), "batched draft logits");
     bd_token = dev_alloc<std::uint32_t>(kMaxStepRows, "batched draft tokens");
+    ck(cudaMallocHost(&bd_token_pinned, std::uint64_t{kMaxStepRows} * sizeof(std::uint32_t)), "pinned batched draft tokens");
     bd_sel = dev_alloc<std::uint32_t>(2ULL * kMaxStepRows * kMaxStepRows, "batched draft selections");
+    ck(cudaMallocHost(&bd_sel_pinned, 2ULL * kMaxStepRows * kMaxStepRows * sizeof(std::uint32_t)), "pinned batched draft selections");
     teacher_hidden = dev_alloc<std::uint16_t>((cohort_plan::kMaxWindowRows + 1) * geometry.model.expanded(), "teacher hidden");
     teacher_next = dev_alloc<std::uint32_t>(cohort_plan::kMaxWindowRows + 1, "teacher next");
+    const std::uint32_t teacher_pin_words = std::max(window_stride, cohort_plan::kMaxWindowRows + 1U);
+    ck(cudaMallocHost(&teacher_next_pinned, std::uint64_t{teacher_pin_words} * sizeof(std::uint32_t)), "pinned teacher next");
     ck(cudaStreamSynchronize(stream), "draft upload");
 }
 
@@ -1957,6 +1973,8 @@ void Prefill::set_rotary_rows(SessionId session, std::span<const std::array<std:
     if (S.window_open || S.prefilling) throw std::logic_error("set_rotary_rows() with an open window or a chunk in flight");
     if (S.image && S.image->rope) {  // drop a previous gathered table
         ck(cudaStreamSynchronize(m.stream), "rotary rows clear");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         ck(cudaFree(S.image->rope), "rotary rows free");
         S.image->rope = nullptr;
         S.image->rope_until = 0;
@@ -1997,6 +2015,8 @@ void Prefill::drop_image(SessionId session) noexcept {
         auto& S = impl_->session(session);
         if (!S.image) return;
         (void)cudaStreamSynchronize(impl_->stream);  // no launch of this session still reads its rows or table
+        impl_->commit_tail.synced();
+        impl_->mtp_inflight = false;
         S.image.reset();
     } catch (...) {}
 }
@@ -2080,9 +2100,16 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
     // windows already route exactly their rows), so the real rows' bits are unchanged. Prefill blocks and the tiered
     // path keep `pad`.
     const std::uint32_t moe_rows = moe_block_rows(moe_rows_policy(cfg.moe_real_rows, tier != nullptr), window, rows, pad);
+    const bool f32_residual = window && cfg.decode_f32_residual;
+    // Opt-in (default off until live RTX parity/perf gate): unlock FAST MMA on wide decode windows and fuse decode
+    // MoE commit/combine/inject (bit-identical) without altering EXACT/FAST defaults.
+    static const bool window_mma = strix::envcfg::flag("STRIX_QRTX_WINDOW_MMA", false);
+    static const bool decode_fuse = strix::envcfg::flag("STRIX_QRTX_DECODE_FUSE", false);
+    const bool observed = nvtx_on() || after_layer || trace_file || ::strix::cuda::core::route_tap_active();
     const bool inject_at_commit = !window && moe::commit_injection_requested() &&
-        moe_slot_merge::CommitInjection::admits(moe_rows, pad, window, tier != nullptr, route_policy.enabled,
-            nvtx_on() || after_layer || trace_file || ::strix::cuda::core::route_tap_active());
+        moe_slot_merge::CommitInjection::admits(moe_rows, pad, window, tier != nullptr, route_policy.enabled, observed);
+    const bool window_inject_at_commit = window && decode_fuse &&
+        moe_slot_merge::CommitInjection::admits_window(moe_rows, pad, tier != nullptr, route_policy.enabled, f32_residual, observed);
     if (window) {  // verify_cohort packs every segment into the same contiguous pinned input.
         ck(cudaMemcpyAsync(ids, ids_pinned, std::uint64_t{rows} * sizeof(*ids), cudaMemcpyHostToDevice, stream), "window ids");
     } else {
@@ -2094,7 +2121,6 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
     for (std::uint32_t i = 0; i < count; ++i)  // image prompt: positions inside a span take the session's provided rows
         if (const SessionImage* im = seg[i].s->image.get(); im && im->rows.active())
             im->rows.apply(seg[i].p0, seg[i].rows, seg[i].tokens, emb + seg[i].offset * geometry.model.hidden, stream);
-    const bool f32_residual = window && cfg.decode_f32_residual;
     if (f32_residual) hc::hyper_expand(emb, pad, wide_a_f32, stream);
     else hc::hyper_expand(emb, pad, wide_a, stream);
     nv.pop();
@@ -2112,7 +2138,9 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         a.normalized = normalized;
         a.injection = injection;
         a.output = hidden;
-        a.mma = cfg.forms.hc_mma && !window;  // FAST form on run()'s prefill blocks only; verify/step windows stay exact
+        // Default: FAST form on run()'s prefill blocks only; STRIX_QRTX_WINDOW_MMA=1 also unlocks hc_mma on cohort
+        // decode windows above decode_rows_max() (where hc_mix_rows cannot run and exact scalar FMA under-occupies).
+        a.mma = cfg.forms.hc_mma && (!window || (window_mma && pad > ::strix::cuda::core::decode_rows_max() && !f32_residual));
         a.inject_exp = hc_inject_exp;
         a.workspace_layout = hc::HcWorkspaceLayout::automatic;
         if (f32_residual) hc::hc_mix_f32(a, wide_f32, router_input, tables, stream);
@@ -2375,22 +2403,26 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         if (lowbit_prompt && ::strix::qwen::prefill_lowbit::cuda_expert_rows(rows) && prefill_lowbit_int8 && !tier && !route_policy.enabled &&
             !cfg.forms.moe_mma && allocated_prefill[l].routed_experts && moe::gsq_types(ew))
             ew.arithmetic = qwen_packs::ExpertArithmetic::gsq_i8_turbo;
+        const bool moe_mma_arg = cfg.forms.moe_mma && (!window || window_mma);
+        const bool fused_commit_inject = inject_at_commit || window_inject_at_commit;
         nv.push("moe_routed");
         sp.begin(StageProf::kMoeRouted);
         if (!tier) {
-            // FAST form: prefill blocks only; the receipt records what was dispatched (native experts fall back).
-            // The prefill block owns separate allocations for each image. The combined
-            // scratch is private to the combine/inject pair and has no subsequent reader.
+            // FAST form: prefill blocks by default (or wide decode windows with STRIX_QRTX_WINDOW_MMA=1; qwen_moe.cu
+            // keeps <= 8 rows on decode rows kernels and accurately reports whether MMA dispatched).
+            // With window_inject_at_commit && side, wait_before_commit joins side_stream right before commit_inject_kernel
+            // so shared_expert still overlaps prologue/routed/merge while fusing commit + combine + inject.
             const moe_slot_merge::CommitInjection post{shared_out, wide, injection, wide_next};
             executed_forms.moe_mma |= moe::enqueue(mr, moe_rows, geometry.model.hidden, ew, tables, nullptr, stream,
-                                                    cfg.forms.moe_mma && !window, inject_at_commit ? &post : nullptr);
+                                                    moe_mma_arg, fused_commit_inject ? &post : nullptr,
+                                                    (window_inject_at_commit && side) ? side_join : nullptr);
         } else {
             // Tiered: the prologue reads the real ids; publish maps them to slots (misses -> the zero slot) and hands the
             // misses to the host; the routed kernels run on the slot routes; gather brings the host raw dots back.
             moe::enqueue_prologue(mr, pad, geometry.model.hidden, stream);
             tier->publish(l, rows, pad, routes, tier_routes, moe_codes, moe_deltas, moe_sums, stream);
             mr.routes = {tier_routes, geometry.model.top_k * 4};
-            executed_forms.moe_mma |= moe::enqueue_routed(mr, pad, ew, tables, stream, cfg.forms.moe_mma && !window);
+            executed_forms.moe_mma |= moe::enqueue_routed(mr, pad, ew, tables, stream, moe_mma_arg);
             tier->wait_gather(rows, moe_raw, mr.rawdots.stride, moe_status, mr.status.stride, csr.summary, stream);
             if (!window) {
                 // Latch the pre-combine summary before the next prologue clears
@@ -2427,9 +2459,16 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             moe_sticky_kernel<<<1, 32, 0, stream>>>(csr.summary, moe_status, 4, moe_rows, moe_sticky);
             ck(cudaGetLastError(), "moe sticky");
         }
-        if (side) ck(cudaStreamWaitEvent(stream, side_join, 0), "side join wait");
-        if (inject_at_commit) {
+        if (side && !window_inject_at_commit) ck(cudaStreamWaitEvent(stream, side_join, 0), "side join wait");
+        if (fused_commit_inject) {
             std::swap(wide, wide_next);
+        } else if (window && decode_fuse && !f32_residual) {
+            nv.push("hc");
+            sp.begin(StageProf::kHc);
+            hc::combine_inject(wide, shared_out, routed_out, injection, pad, wide_next, stream);
+            std::swap(wide, wide_next);
+            sp.end();
+            nv.pop();
         } else {
             nv.push("hc");
             sp.begin(StageProf::kHc);
@@ -2734,6 +2773,8 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
         }
         mark_stream(m.stream, "block_end", k, {}, p0, rows, 0);
         ck(cudaStreamSynchronize(m.stream), "block");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         timing.executed_forms = m.executed_forms;
         timing.executed_moe_route_bf16 = m.executed_moe_route_bf16;
         const double bs = std::chrono::duration<double>(Clock::now() - tb).count();
@@ -2761,6 +2802,8 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
     if (!m.cfg.export_state) {  // decode-only session: nothing leaves the device
         if (m.tier) m.tier_step_end(position);
         else ck(cudaStreamSynchronize(m.stream), "prefill");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         timing.rows = position;
         timing.total_s = std::chrono::duration<double>(Clock::now() - t0).count();
         S.length = position;
@@ -2823,7 +2866,8 @@ void Prefill::Impl::commit_one(SessionState& s, std::uint32_t keep) {
         ck(cudaMemcpyAsync(teacher_hidden, s.held, wb, cudaMemcpyDeviceToDevice, stream), "teacher h");
         if (keep > 1)
             ck(cudaMemcpyAsync(teacher_hidden + geometry.model.expanded(), tap + off * geometry.model.expanded(), (keep - 1) * wb, cudaMemcpyDeviceToDevice, stream), "teacher taps");
-        ck(cudaMemcpyAsync(teacher_next, s.window_tokens.data(), std::uint64_t{keep} * 4, cudaMemcpyHostToDevice, stream), "teacher next");
+        std::memcpy(teacher_next_pinned + off, s.window_tokens.data(), std::uint64_t{keep} * 4);
+        ck(cudaMemcpyAsync(teacher_next, teacher_next_pinned + off, std::uint64_t{keep} * 4, cudaMemcpyHostToDevice, stream), "teacher next");
         // in pieces of <= 8 rows: the decode-shaped cache-row kernels (rows <= 8) at every keep, so a 9..16-row copy
         // window writes the same MTP cache bits as two narrow windows (the rows are independent: one position each)
         for (std::uint32_t r0 = 0; r0 < keep; r0 += 8U)
@@ -2879,13 +2923,15 @@ void Prefill::commit_cohort(const std::vector<std::uint32_t>& keep) {
             if (keep[done] == 0) m.undo_one(*members[done]);
             else m.commit_one(*members[done], keep[done]);
         }
-        // Async tail (opt-in): no host reads the commit and it reads no pinned input, so the call returns here; the next
-        // draft queues behind it on this stream and the next window synchronises first (verify_cohort). A device fault
-        // in the tail surfaces at that next synchronisation.
+        // Async tail (opt-in): teacher_next_pinned is disjoint per cohort member and idle at commit entry (verify_cohort
+        // always synchronises before returning), so the H2D DMA is genuinely pinned and stream-ordered. The next draft or
+        // verify window queues behind it on this stream; a device fault in the tail surfaces at the next stream query/sync.
         if (m.commit_tail.after_commit()) ck(cudaStreamSynchronize(m.stream), "commit");
         else ck(cudaGetLastError(), "commit enqueue");
     } catch (...) {
         cudaStreamSynchronize(m.stream);
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         for (std::size_t i = done; i < members.size(); ++i) m.poison(*members[i]);
         if (done == members.size())  // the final sync failed: nothing is known to be committed
             for (auto* s : members) m.poison(*s);
@@ -2896,6 +2942,8 @@ void Prefill::commit_cohort(const std::vector<std::uint32_t>& keep) {
 void Prefill::abort_cohort() noexcept {
     auto& m = *impl_;
     cudaStreamSynchronize(m.stream);
+    m.commit_tail.synced();
+    m.mtp_inflight = false;
     for (auto* s : m.cohort) m.poison(*s);  // conv/PLE histories may have advanced: the session needs a new prefill
     m.cohort.clear();
     m.cohort_open = false;
@@ -3024,19 +3072,23 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
             ++m.moe_padded_windows;
         }
     }
-    // The pinned window inputs (ids_pinned, ple_ids_host, seg_table_pinned) are rewritten below and read by the copies of
-    // this window only when it executes: every earlier window synchronized the decode stream before returning, so no
-    // reader is in flight. Enforced here (one query), so a later change that returns before the sync fails loudly
-    // instead of cross-wiring sessions.
-    // Both tails use this stream. A completed stream needs no further host wait.
+    // The pinned window inputs (ids_pinned, ple_ids_host, seg_table_pinned, gdn_replay_pinned, qsa_maps_pinned) are
+    // rewritten below and read by the copies of this window only when it executes: every earlier window synchronized the
+    // decode stream before returning, and commit_one/undo_one never read any of those pinned buffers on the device.
+    // With STRIX_QRTX_COMMIT_ASYNC=1 (non-tiered, no mtp_inflight), host prep overlaps the pending commit tail and
+    // verify launches directly behind it on m.stream (one-time graph capture below still drains first).
     const auto ready = cudaStreamQuery(m.stream);
     if (ready != cudaSuccess && ready != cudaErrorNotReady) ck(ready, "verify stream");
-    if (m.commit_tail.verify_needs_sync() || m.mtp_inflight) {
-        if (ready == cudaErrorNotReady) ck(cudaStreamSynchronize(m.stream), "verify tails");
+    if (ready == cudaSuccess) {
         m.commit_tail.synced();
         m.mtp_inflight = false;
-    } else if (ready == cudaErrorNotReady)
+    } else if (m.mtp_inflight || (m.commit_tail.verify_needs_sync() && m.tier)) {
+        ck(cudaStreamSynchronize(m.stream), "verify tails");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
+    } else if (!m.commit_tail.verify_overlap_ok(false, m.mtp_inflight || m.tier != nullptr)) {
         throw std::logic_error("verify_cohort(): the decode stream is still busy (pinned window inputs would race)");
+    }
     std::vector<Segment> segs;
     Impl::GraphKey key;
     const bool table = m.use_graphs && m.graph_table;  // key = rows per entry; sessions and parity via the descriptor table
@@ -3116,6 +3168,10 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                     ck(st, "graph instantiate");
                     g.seg.push_back(exec);
                 };
+                if (m.commit_tail.verify_needs_sync()) {
+                    ck(cudaStreamSynchronize(m.stream), "verify capture commit tail");
+                    m.commit_tail.synced();
+                }
                 ck(cudaStreamBeginCapture(m.stream, cudaStreamCaptureModeRelaxed), "begin capture");
                 if (dev_qsa) {  // one graph: the QSA cores read the maps the replay copies first
                     ck(cudaMemcpyAsync(m.qsa_maps, m.qsa_maps_pinned, impl_->geometry.model.qsa_layers() * sizeof(qsa::ReplaySegmentMap), cudaMemcpyHostToDevice, m.stream),
@@ -3183,10 +3239,14 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
         }
         if (m.tier) m.tier_step_end(cohort_high(cohort));
         else ck(cudaStreamSynchronize(m.stream), "step");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
     } catch (...) {
         m.window = false;
         m.qsa_cut = nullptr;
         cudaStreamSynchronize(m.stream);
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         for (auto* s : members) m.poison(*s);
         m.cohort.clear();
         m.cohort_open = false;
@@ -3251,6 +3311,8 @@ void Prefill::reserve_session(SessionId session, std::uint64_t positions) {
     m.mtp_on(qmd::Use::replace_rows, s);  // the state is discarded
     if (positions == s.capacity) { s.length = 0; return; }
     ck(cudaStreamSynchronize(m.stream), "session resize");
+    m.commit_tail.synced();
+    m.mtp_inflight = false;
     m.drop_session_graphs(session);
     for (void* p : s.row_allocations) cudaFree(p);
     s.row_allocations.clear();
@@ -3277,6 +3339,8 @@ void Prefill::destroy_session(SessionId session) {
     if (s.window_open || s.prefilling) throw std::logic_error("destroy_session() with an open window or a chunk in flight");
     m.mtp_on(qmd::Use::replace_rows, s);  // never launched into freed rows
     ck(cudaStreamSynchronize(m.stream), "session drop");
+    m.commit_tail.synced();
+    m.mtp_inflight = false;
     m.drop_session_graphs(session);
     for (void* p : s.row_allocations) cudaFree(p);
     for (void* p : s.allocations) cudaFree(p);
@@ -3672,6 +3736,8 @@ std::uint64_t Prefill::prefill_chunk(SessionId session, const std::vector<std::u
     const auto rows = m.prefill_enqueue(S, tokens, position, from, max_rows, m.cfg.defer_prompt_mtp);
     if (m.tier) m.tier_step_end(from + rows);
     else ck(cudaStreamSynchronize(m.stream), "prefill chunk");
+    m.commit_tail.synced();
+    m.mtp_inflight = false;
     S.length = from + rows;
     return S.length;
 }
@@ -3748,9 +3814,13 @@ void Prefill::prefill_group(std::span<const PrefillMember> members) {
         for (std::size_t i = 0; i < members.size(); ++i)
             m.prefill_draft(segments[i], members[i].tokens, members[i].end, false);
         ck(cudaStreamSynchronize(m.stream), "grouped prefill chunk");
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         for (const auto& seg : std::span(segments).first(count)) seg.s->length = seg.p0 + seg.rows;
     } catch (...) {
         (void)cudaStreamSynchronize(m.stream);
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
         for (const auto& seg : std::span(segments).first(count)) m.poison(*seg.s);
         throw;
     }
@@ -3831,6 +3901,14 @@ void Prefill::prefill_chunk_async(SessionId session, const std::vector<std::uint
     // this session's deferred MTP rows: discarded by a fresh state, else launched on the engine stream (other rows than
     // the chunk's; the prefill set's buffers are its own)
     m.mtp_on(qmd::Use::async_block, S, from == 0);
+    // An async commit tail on m.stream may still be writing session buffers (GDN/PLE/MTP/held); drain before launching
+    // on the separate overlap stream m.pre->stream to prevent a cross-stream data race.
+    if (m.commit_tail.verify_needs_sync()) {
+        const auto qs = cudaStreamQuery(m.stream);
+        if (qs != cudaSuccess && qs != cudaErrorNotReady) ck(qs, "prefill async commit tail");
+        if (qs == cudaErrorNotReady) ck(cudaStreamSynchronize(m.stream), "prefill async commit tail");
+        m.commit_tail.synced();
+    }
     // enqueue with the prefill set swapped in: every launch reads the prefill stream and buffers; nothing is shared with
     // the decode windows (the session is in no window until prefill_wait()).
     std::swap(static_cast<BlockFields&>(m), *m.pre);
@@ -3910,7 +3988,6 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
     std::uint16_t* wide_attn = m.draft_wide;
     std::uint16_t* wide_mlp = m.draft_wide + impl_->geometry.model.expanded();
     std::uint16_t* wide_src = m.draft_wide + 2 * impl_->geometry.model.expanded();
-    std::uint32_t sel[2];
     static const bool per_step_sync = strix::envcfg::flag("STRIX_QRTX_DRAFT_SYNC", false);
     const auto mix = [&](const std::uint16_t* in, const float* norm, const float* inject, const hc::HcPacked& packed) {
         hc::HcMixArgs a;
@@ -3939,8 +4016,14 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
     bool capture = false;
     // stream idle, or only an async commit tail in flight (it reads none of the pinned inputs written below; every earlier
     // chain synchronised before returning), and no deferred MTP rows (strix/spec/commit_tail.hpp)
+    const auto draft_qs = cudaStreamQuery(m.stream);
+    if (draft_qs != cudaSuccess && draft_qs != cudaErrorNotReady) ck(draft_qs, "draft stream");
+    if (draft_qs == cudaSuccess) {
+        m.commit_tail.synced();
+        m.mtp_inflight = false;
+    }
     if (m.use_graphs && m.qsa_graph && m.draft_graph && !per_step_sync && S.mtp_pooled &&
-        m.commit_tail.draft_replay_ok(cudaStreamQuery(m.stream) == cudaSuccess, m.mtp_inflight) &&
+        m.commit_tail.draft_replay_ok(draft_qs == cudaSuccess, m.mtp_inflight) &&
         qsa::graph_shape(&one_row, 1, m.qws, dshape)) {
         const auto it = m.draft_graphs.find(dkey);
         if (it != m.draft_graphs.end()) {
@@ -3955,7 +4038,7 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
     }
     const std::uint32_t valid_before = S.mtp_pooled_valid;
     try {
-    if (dexec || capture) {  // this chain's inputs (the stream is idle: no copy of an earlier replay is in flight)
+    if (dexec || capture) {  // this chain's inputs (stream idle or only commit tail in flight: no copy of an earlier replay is in flight)
         for (std::uint32_t k = k0; k < k1; ++k) {
             m.draft_pos_pinned[k] = S.length - 1 + k;
             const qsa::SegmentState st{1, S.length - 1 + k, qsa::LayerState{S.mtp_kv, S.mtp_index, S.mtp_pooled, &S.mtp_pooled_valid}};
@@ -3963,9 +4046,14 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
         }
         std::memcpy(m.draft_pos_pinned + kMaxStepRows, &pending, 4);
     } else if (k0 == 0) {
-        ck(cudaMemcpyAsync(m.draft_token, &pending, 4, cudaMemcpyHostToDevice, m.stream), "draft pending");
+        std::memcpy(m.draft_pos_pinned + kMaxStepRows, &pending, 4);
+        ck(cudaMemcpyAsync(m.draft_token, m.draft_pos_pinned + kMaxStepRows, 4, cudaMemcpyHostToDevice, m.stream), "draft pending");
     }
     if (capture) {
+        if (draft_qs == cudaErrorNotReady) {
+            ck(cudaStreamSynchronize(m.stream), "draft capture commit tail");
+            m.commit_tail.synced();
+        }
         ck(cudaStreamBeginCapture(m.stream, cudaStreamCaptureModeRelaxed), "begin draft capture");
         if (k0 == 0)
             ck(cudaMemcpyAsync(m.draft_token, m.draft_pos_pinned + kMaxStepRows, 4, cudaMemcpyHostToDevice, m.stream), "draft pending");
@@ -4017,20 +4105,26 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
             m.tables), "draft shared expert");
         md::routed_q8_one_row(m.hidden, m.routes, m.route_w, mw("ffn_gate_exps.weight"), mw("ffn_up_exps.weight"),
             mw("ffn_down_exps.weight"), m.draft_scratch, m.routed_out, m.stream);
-        hc::combine(m.shared_out, m.routed_out, 1, m.combined, m.stream);
-        hc::inject(wide_attn, m.combined, m.injection, 1, wide_mlp, m.stream);
+        static const bool decode_fuse = strix::envcfg::flag("STRIX_QRTX_DECODE_FUSE", false);
+        if (decode_fuse) {
+            hc::combine_inject(wide_attn, m.shared_out, m.routed_out, m.injection, 1, wide_mlp, m.stream);
+        } else {
+            hc::combine(m.shared_out, m.routed_out, 1, m.combined, m.stream);
+            hc::inject(wide_attn, m.combined, m.injection, 1, wide_mlp, m.stream);
+        }
         mix(wide_mlp, mwf("nextn.hc_head_norm.weight"), nullptr, m.mtp_hc_head);
         hc::lm_head(m.hidden, m.draft_head, m.draft_vocab, m.draft_logits, m.stream);
         md::select(m.draft_logits, m.draft_vocab, m.draft_ids, m.draft_sel + 2 * k, m.draft_token, m.stream);
         ck(cudaMemcpyAsync(wide_src, wide_mlp, impl_->geometry.model.expanded() * 2, cudaMemcpyDeviceToDevice, m.stream), "draft state");
         source = wide_src;
         if (!per_step_sync) continue;
-        ck(cudaMemcpyAsync(sel, m.draft_sel + 2 * k, 8, cudaMemcpyDeviceToHost, m.stream), "draft read");
+        ck(cudaMemcpyAsync(m.draft_sel_pinned, m.draft_sel + 2 * k, 8, cudaMemcpyDeviceToHost, m.stream), "draft read");
         ck(cudaStreamSynchronize(m.stream), "draft step");
         m.commit_tail.synced();
+        m.mtp_inflight = false;
         float probability;
-        std::memcpy(&probability, &sel[1], 4);
-        out.tokens.push_back(sel[0]);
+        std::memcpy(&probability, &m.draft_sel_pinned[1], 4);
+        out.tokens.push_back(m.draft_sel_pinned[0]);
         out.probability.push_back(probability);
         if (probability < min_probability) { stopped = true; break; }  // the node keeps the low draft and stops after it
     }
@@ -4067,16 +4161,15 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
         throw;
     }
     if (!per_step_sync) {
-        // every step was launched back to back; one read, then the same stop rule (later steps are discarded)
-        // (one segment = the whole chain: the same stop rule; a stop in segment 1 skips segment 2, whose steps it discards)
-        std::uint32_t all[2 * kMaxStepRows];
-        ck(cudaMemcpyAsync(all, m.draft_sel + 2 * k0, std::uint64_t{k1 - k0} * 8, cudaMemcpyDeviceToHost, m.stream), "draft read");
+        // every step was launched back to back; one pinned D2H read + sync (avoids pageable D2H bounce/double-sync)
+        ck(cudaMemcpyAsync(m.draft_sel_pinned, m.draft_sel + 2 * k0, std::uint64_t{k1 - k0} * 8, cudaMemcpyDeviceToHost, m.stream), "draft read");
         ck(cudaStreamSynchronize(m.stream), "draft chain");
         m.commit_tail.synced();
+        m.mtp_inflight = false;
         for (std::uint32_t k = k0; k < k1; ++k) {
             float probability;
-            std::memcpy(&probability, &all[2 * (k - k0) + 1], 4);
-            out.tokens.push_back(all[2 * (k - k0)]);
+            std::memcpy(&probability, &m.draft_sel_pinned[2 * (k - k0) + 1], 4);
+            out.tokens.push_back(m.draft_sel_pinned[2 * (k - k0)]);
             out.probability.push_back(probability);
             if (probability < min_probability) { stopped = true; break; }
         }
@@ -4119,9 +4212,8 @@ std::vector<Draft> Prefill::draft_cohort(const std::vector<DraftRequest>& reques
     std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) { return depth[a] > depth[b]; });
     const auto chains = static_cast<std::uint32_t>(order.size());
     const std::uint32_t steps = depth[order[0]];
-    std::uint32_t pending[kMaxStepRows];
-    for (std::uint32_t j = 0; j < chains; ++j) pending[j] = requests[order[j]].pending;
-    ck(cudaMemcpyAsync(m.bd_token, pending, chains * 4, cudaMemcpyHostToDevice, m.stream), "draft pending");
+    for (std::uint32_t j = 0; j < chains; ++j) m.bd_token_pinned[j] = requests[order[j]].pending;
+    ck(cudaMemcpyAsync(m.bd_token, m.bd_token_pinned, chains * 4, cudaMemcpyHostToDevice, m.stream), "draft pending");
     const auto mw = [&](const char* n) { return m.mw.get(impl_->geometry.mtp_name("") + n); };
     const auto mwf = [&](const char* n) { return static_cast<const float*>(mw(n)); };
     const auto mwts = m.mtp_weights();
@@ -4189,8 +4281,13 @@ std::vector<Draft> Prefill::draft_cohort(const std::vector<DraftRequest>& reques
             md::routed_q8_one_row(m.hidden + std::uint64_t{j} * impl_->geometry.model.hidden, m.routes + std::uint64_t{j} * impl_->geometry.model.top_k,
                 m.route_w + std::uint64_t{j} * impl_->geometry.model.top_k, mw("ffn_gate_exps.weight"), mw("ffn_up_exps.weight"), mw("ffn_down_exps.weight"),
                 m.draft_scratch, m.routed_out + std::uint64_t{j} * impl_->geometry.model.hidden, m.stream);
-        hc::combine(m.shared_out, m.routed_out, a, m.combined, m.stream);
-        hc::inject(wide_attn, m.combined, m.injection, a, wide_mlp, m.stream);
+        static const bool decode_fuse = strix::envcfg::flag("STRIX_QRTX_DECODE_FUSE", false);
+        if (decode_fuse) {
+            hc::combine_inject(wide_attn, m.shared_out, m.routed_out, m.injection, a, wide_mlp, m.stream);
+        } else {
+            hc::combine(m.shared_out, m.routed_out, a, m.combined, m.stream);
+            hc::inject(wide_attn, m.combined, m.injection, a, wide_mlp, m.stream);
+        }
         mix(wide_mlp, a, mwf("nextn.hc_head_norm.weight"), nullptr, m.mtp_hc_head);
         hc::lm_head_rows(m.hidden, impl_->geometry.model.hidden, a, m.draft_head, m.draft_vocab, m.bd_logits, m.draft_vocab, m.stream);
         for (std::uint32_t j = 0; j < a; ++j)
@@ -4198,16 +4295,17 @@ std::vector<Draft> Prefill::draft_cohort(const std::vector<DraftRequest>& reques
                 m.bd_sel + (std::uint64_t{j} * kMaxStepRows + k) * 2, m.bd_token + j, m.stream);
         ck(cudaMemcpyAsync(wide_src, wide_mlp, std::uint64_t{a} * impl_->geometry.model.expanded() * 2, cudaMemcpyDeviceToDevice, m.stream), "draft state");
     }
-    std::vector<std::uint32_t> all(2ULL * kMaxStepRows * chains);
-    ck(cudaMemcpyAsync(all.data(), m.bd_sel, all.size() * 4, cudaMemcpyDeviceToHost, m.stream), "draft read");
+    const std::size_t sel_words = 2ULL * kMaxStepRows * chains;
+    ck(cudaMemcpyAsync(m.bd_sel_pinned, m.bd_sel, sel_words * 4, cudaMemcpyDeviceToHost, m.stream), "draft read");
     ck(cudaStreamSynchronize(m.stream), "draft chains");
     m.commit_tail.synced();
+    m.mtp_inflight = false;
     for (std::uint32_t j = 0; j < chains; ++j) {
         const auto i = order[j];
         for (std::uint32_t k = 0; k < depth[i]; ++k) {
             float probability;
-            std::memcpy(&probability, &all[(std::uint64_t{j} * kMaxStepRows + k) * 2 + 1], 4);
-            out[i].tokens.push_back(all[(std::uint64_t{j} * kMaxStepRows + k) * 2]);
+            std::memcpy(&probability, &m.bd_sel_pinned[(std::uint64_t{j} * kMaxStepRows + k) * 2 + 1], 4);
+            out[i].tokens.push_back(m.bd_sel_pinned[(std::uint64_t{j} * kMaxStepRows + k) * 2]);
             out[i].probability.push_back(probability);
             if (probability < requests[i].min_probability) break;  // the same stop rule as draft()
         }

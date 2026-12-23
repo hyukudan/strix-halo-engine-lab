@@ -674,7 +674,8 @@ Cache& cache() {
 #include "../../core/moe_mxfp8_gemm_body.inc"
 
 bool try_enqueue(const Rows& v, std::uint32_t rows, std::uint32_t clear_words, const Weights& w,
-                 std::uint32_t* record, cudaStream_t s, const moe_slot_merge::CommitInjection* injection) {
+                 std::uint32_t* record, cudaStream_t s, const moe_slot_merge::CommitInjection* injection,
+                 cudaEvent_t wait_before_commit) {
     if (!enabled() || rows < 256U) return false;
     static bool logged_skip = false;
     if (w.arithmetic != ExpertArithmetic::incumbent || w.gate_type != type_q4_k || w.down_type != type_q5_1) {
@@ -735,6 +736,7 @@ bool try_enqueue(const Rows& v, std::uint32_t rows, std::uint32_t clear_words, c
         lw->down_codes, lw->down_scales, c.down_codes, c.down_scales, v);
     check(cudaGetLastError(), "mxfp8 down");
     if (prof) cudaEventRecord(ev[4], s);
+    if (wait_before_commit) check(cudaStreamWaitEvent(s, wait_before_commit, 0), "mxfp8 pre-commit wait");
     enqueue_commit(v, rows, record, s, injection);
     if (prof) {
         cudaEventRecord(ev[5], s);
@@ -760,17 +762,19 @@ bool try_enqueue(const Rows& v, std::uint32_t rows, std::uint32_t clear_words, c
 #endif
 
 bool enqueue(const Rows& v, std::uint32_t rows, std::uint32_t clear_words, const Weights& w, const amdmath::Tables& tables,
-             std::uint32_t* record, cudaStream_t s, bool moe_mma, const moe_slot_merge::CommitInjection* injection) {
+             std::uint32_t* record, cudaStream_t s, bool moe_mma, const moe_slot_merge::CommitInjection* injection,
+             cudaEvent_t wait_before_commit) {
     validate_expert_arithmetic(w,moe_mma);
     validate_route_storage(v, rows);
 #if !defined(__HIPCC__)
-    if (moe_mxfp8::try_enqueue(v, rows, clear_words, w, record, s, injection)) return moe_mma;
+    if (moe_mxfp8::try_enqueue(v, rows, clear_words, w, record, s, injection, wait_before_commit)) return moe_mma;
 #endif
     if (v.route_bf16 && (native_types(w) || w.arithmetic==ExpertArithmetic::gsq_a8_dot4))
         qwen_route::require_composition(true, qwen_route::Composition::other_weight_pack);
     enqueue_prologue(v, rows, clear_words, s);
     const bool dispatched = enqueue_routed(v, rows, w, tables, s, moe_mma);
     enqueue_merge(v, rows, s);
+    if (wait_before_commit) check(cudaStreamWaitEvent(s, wait_before_commit, 0), "MoE pre-commit wait");
     enqueue_commit(v, rows, record, s, injection);
     return dispatched;
 }

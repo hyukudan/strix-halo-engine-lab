@@ -2,13 +2,14 @@
 
 // [O] with the whole 80-word weight chain of a thread loaded into registers before any compute (all loads in flight at
 // once), FB features x 4 streams per block. The chain per (row, feature, stream) is unchanged.
-template <unsigned R, unsigned RG, unsigned FB>
+template <unsigned R, unsigned RG, unsigned FB, bool Compact = false>
 __global__ __launch_bounds__(FB * 4U) void hc_output_rows_reg_kernel(const float* __restrict__ normalized,
     const std::uint32_t* __restrict__ up_codes, const float* __restrict__ up_scales, std::uint16_t* __restrict__ output,
-    am::Tables t) {
+    am::Tables t, const std::uint16_t* __restrict__ xin = nullptr, const float* __restrict__ xnorm = nullptr) {
     __shared__ float lows[kRank][RG];
     const unsigned r0 = blockIdx.y * RG;
     const unsigned s = threadIdx.x % 4U, f = blockIdx.x * FB + threadIdx.x / 4U;
+    const float wn = Compact ? xnorm[s * kHidden + f] : 0.0F;
     std::uint32_t words[kRank / 4U];
     float scales[kRank / 32U];
 #pragma unroll
@@ -39,7 +40,12 @@ __global__ __launch_bounds__(FB * 4U) void hc_output_rows_reg_kernel(const float
         if (r0 + rr >= R) break;
         const unsigned r = r0 + rr;
         const float term = amd_sigmoid(t, g[rr]);
-        const float n = normalized[static_cast<std::size_t>(r) * kNormalizedPitch + s * kHidden + f];
+        float n;
+        if constexpr (Compact)
+            n = norm_value(xin[static_cast<std::size_t>(r) * kWide + s * kHidden + f],
+                           normalized[static_cast<std::size_t>(r) * kNormalizedPitch + s], wn);
+        else
+            n = normalized[static_cast<std::size_t>(r) * kNormalizedPitch + s * kHidden + f];
         float sig[4], nv[4];
 #pragma unroll
         for (unsigned k = 0; k < 4U; ++k) {

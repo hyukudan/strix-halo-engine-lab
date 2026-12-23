@@ -171,45 +171,74 @@ bool hc_rows_split_enabled() {
     static const bool on = strix::envcfg::flag("STRIX_QRTX_HC_ROWS_SPLIT", true);
     return on;
 }
-template <unsigned R, unsigned OG, unsigned RG, unsigned RO>
+bool hc_out_reg_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QRTX_HC_OUT_REG", true);
+    return on;
+}
+// Opt-in (default off until live RTX parity/perf gate): compact norm on decode rows forms (bit-identical; skips the
+// 40 KB/row FP32 normalized write/read) and wider row reuse (halves down/up weight re-reads for 4..16-row windows).
+bool hc_rows_compact_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QRTX_HC_ROWS_COMPACT", false);
+    return on;
+}
+bool hc_rows_wide_reuse_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QRTX_HC_ROWS_WIDE", false);
+    return on;
+}
+template <unsigned R, unsigned OG, unsigned RG, unsigned RO, bool Compact>
 void hc_mix_rows_g(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream, bool split) {
-    hc_projection_rows_kernel<R, OG, RG><<<dim3(kRank / OG + (a.inject ? 1U : 0U), (R + RG - 1U) / RG), 512U, 0, stream>>>(
-        a.normalized, a.packed.down_codes, a.packed.down_scales, a.inject, a.normalized, a.injection, tables);
+    hc_projection_rows_kernel<R, OG, RG, Compact><<<dim3(kRank / OG + (a.inject ? 1U : 0U), (R + RG - 1U) / RG), 512U, 0, stream>>>(
+        a.normalized, a.packed.down_codes, a.packed.down_scales, a.inject, a.normalized, a.injection, tables, a.input, a.norm);
     check(cudaGetLastError(), "projection rows launch");
-    static const bool reg = strix::envcfg::flag("STRIX_QRTX_HC_OUT_REG", true);
-    if (reg && split)  // legacy seam (HC_ROWS_SPLIT=0) keeps the old kernel
-        hc_output_rows_reg_kernel<R, RO, 16U><<<dim3(kHidden / 16U, (R + RO - 1U) / RO), 64U, 0, stream>>>(a.normalized,
+    if constexpr (Compact) {
+        hc_output_rows_reg_kernel<R, RO, 16U, true><<<dim3(kHidden / 16U, (R + RO - 1U) / RO), 64U, 0, stream>>>(a.normalized,
+            a.packed.up_codes, a.packed.up_scales, a.output, tables, a.input, a.norm);
+    } else if (hc_out_reg_enabled() && split) {  // legacy seam (HC_ROWS_SPLIT=0) keeps the old kernel
+        hc_output_rows_reg_kernel<R, RO, 16U, false><<<dim3(kHidden / 16U, (R + RO - 1U) / RO), 64U, 0, stream>>>(a.normalized,
             a.packed.up_codes, a.packed.up_scales, a.output, tables);
-    else
-    hc_output_rows_kernel<R, RO><<<dim3(kHidden / 32U, (R + RO - 1U) / RO), 128U, 0, stream>>>(a.normalized, a.packed.up_codes,
-        a.packed.up_scales, a.output, tables);
+    } else {
+        hc_output_rows_kernel<R, RO><<<dim3(kHidden / 32U, (R + RO - 1U) / RO), 128U, 0, stream>>>(a.normalized, a.packed.up_codes,
+            a.packed.up_scales, a.output, tables);
+    }
     check(cudaGetLastError(), "output rows launch");
 }
-template <unsigned R> void hc_mix_rows_r(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream) {
+template <unsigned R, bool Compact> void hc_mix_rows_r(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream) {
     constexpr unsigned OG = R >= 8U ? 8U : R >= 4U ? 4U : R >= 2U ? 2U : 1U, RG = R >= 8U ? 2U : 1U, RO = R >= 4U ? 2U : 1U;
-    if (hc_rows_split_enabled()) hc_mix_rows_g<R, OG, RG, RO>(a, tables, stream, true);
-    else hc_mix_rows_g<R, 1U, R, R>(a, tables, stream, false);
+    if (!hc_rows_split_enabled()) {
+        hc_mix_rows_g<R, 1U, R, R, Compact>(a, tables, stream, false);
+    } else if (hc_rows_wide_reuse_enabled()) {
+        constexpr unsigned WOG = R >= 4U ? 4U : OG;
+        constexpr unsigned WRG = R >= 8U ? 4U : 1U;
+        constexpr unsigned WRO = R >= 4U ? 4U : 1U;
+        hc_mix_rows_g<R, WOG, WRG, WRO, Compact>(a, tables, stream, true);
+    } else {
+        hc_mix_rows_g<R, OG, RG, RO, Compact>(a, tables, stream, true);
+    }
 }
-void hc_mix_rows(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream) {
+template <unsigned R, bool Compact> void hc_mix_rows_hi(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream) {
+    if (hc_rows_wide_reuse_enabled()) hc_mix_rows_g<R, 4U, 4U, 4U, Compact>(a, tables, stream, true);
+    else hc_mix_rows_g<R, 8U, 2U, 2U, Compact>(a, tables, stream, true);
+}
+template <bool Compact> void hc_mix_rows(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream) {
     switch (a.rows) {
-    case 1: hc_mix_rows_r<1>(a, tables, stream); break;
-    case 2: hc_mix_rows_r<2>(a, tables, stream); break;
-    case 3: hc_mix_rows_r<3>(a, tables, stream); break;
-    case 4: hc_mix_rows_r<4>(a, tables, stream); break;
-    case 5: hc_mix_rows_r<5>(a, tables, stream); break;
-    case 6: hc_mix_rows_r<6>(a, tables, stream); break;
-    case 7: hc_mix_rows_r<7>(a, tables, stream); break;
-    case 8: hc_mix_rows_r<8>(a, tables, stream); break;
-    // 9..16 rows (core::decode_rows_max, split forms only): R is only the row bound of the 2-row groups, so each row's
-    // chains are the R = 8 ones (OG 8, RG 2, RO 2)
-    case 9: hc_mix_rows_g<9, 8U, 2U, 2U>(a, tables, stream, true); break;
-    case 10: hc_mix_rows_g<10, 8U, 2U, 2U>(a, tables, stream, true); break;
-    case 11: hc_mix_rows_g<11, 8U, 2U, 2U>(a, tables, stream, true); break;
-    case 12: hc_mix_rows_g<12, 8U, 2U, 2U>(a, tables, stream, true); break;
-    case 13: hc_mix_rows_g<13, 8U, 2U, 2U>(a, tables, stream, true); break;
-    case 14: hc_mix_rows_g<14, 8U, 2U, 2U>(a, tables, stream, true); break;
-    case 15: hc_mix_rows_g<15, 8U, 2U, 2U>(a, tables, stream, true); break;
-    default: hc_mix_rows_g<16, 8U, 2U, 2U>(a, tables, stream, true); break;
+    case 1: hc_mix_rows_r<1, Compact>(a, tables, stream); break;
+    case 2: hc_mix_rows_r<2, Compact>(a, tables, stream); break;
+    case 3: hc_mix_rows_r<3, Compact>(a, tables, stream); break;
+    case 4: hc_mix_rows_r<4, Compact>(a, tables, stream); break;
+    case 5: hc_mix_rows_r<5, Compact>(a, tables, stream); break;
+    case 6: hc_mix_rows_r<6, Compact>(a, tables, stream); break;
+    case 7: hc_mix_rows_r<7, Compact>(a, tables, stream); break;
+    case 8: hc_mix_rows_r<8, Compact>(a, tables, stream); break;
+    // 9..16 rows (core::decode_rows_max, split forms only): R is only the row bound of the row groups, so each row's
+    // chains are the R = 8 ones
+    case 9: hc_mix_rows_hi<9, Compact>(a, tables, stream); break;
+    case 10: hc_mix_rows_hi<10, Compact>(a, tables, stream); break;
+    case 11: hc_mix_rows_hi<11, Compact>(a, tables, stream); break;
+    case 12: hc_mix_rows_hi<12, Compact>(a, tables, stream); break;
+    case 13: hc_mix_rows_hi<13, Compact>(a, tables, stream); break;
+    case 14: hc_mix_rows_hi<14, Compact>(a, tables, stream); break;
+    case 15: hc_mix_rows_hi<15, Compact>(a, tables, stream); break;
+    default: hc_mix_rows_hi<16, Compact>(a, tables, stream); break;
     }
 }
 bool route_split_enabled() {
@@ -467,10 +496,17 @@ void hc_mix(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream, u
     }
 #endif
     if (a.rows > 65535U * kProjRows) throw std::invalid_argument("qwen_hc mix: too many rows");
-    // rows_cap = the rows_form bound below: an exact automatic call that the rows forms can take is never made compact.
+    // rows_cap = the rows_form bound below: an exact automatic call that the rows forms can take is never made compact
+    // unless opt-in STRIX_QRTX_HC_ROWS_COMPACT=1 is set.
     const unsigned rows_cap = hc_rows_split_enabled() ? core::decode_rows_max() : 8U;
-    const bool compact = hc_compact_workspace(a, stages, hc_compact_norm_enabled(), decode_rows_enabled(), rows_cap,
-        hc_exact_full_enabled());
+    const bool rows_form = a.rows <= 8U || (a.rows <= core::decode_rows_max() && hc_rows_split_enabled());
+    const bool rows_compact = rows_form && stages == 15U && !a.gates && !a.mma && decode_rows_enabled() &&
+        hc_rows_compact_enabled() && hc_rows_split_enabled() && hc_out_reg_enabled() &&
+        a.workspace_layout == HcWorkspaceLayout::automatic && a.input && a.norm &&
+        (reinterpret_cast<std::uintptr_t>(a.input) & 7U) == 0U &&
+        (reinterpret_cast<std::uintptr_t>(a.norm) & 15U) == 0U;
+    const bool compact = rows_compact || hc_compact_workspace(a, stages, hc_compact_norm_enabled(), decode_rows_enabled(),
+        rows_cap, hc_exact_full_enabled());
     if ((stages & 1U) && compact) hc_norm_kernel<true><<<dim3(a.rows, kStreams), 256U, 0, stream>>>(a.input, a.norm, a.epsilon, a.normalized, tables);
     else if (stages & 1U) hc_norm_kernel<<<dim3(a.rows, kStreams), 256U, 0, stream>>>(a.input, a.norm, a.epsilon, a.normalized, tables);
     check(cudaGetLastError(), "norm launch");
@@ -497,9 +533,9 @@ void hc_mix(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream, u
                 a.output, tables);
         return;
     }
-    const bool rows_form = a.rows <= 8U || (a.rows <= core::decode_rows_max() && hc_rows_split_enabled());
-    if (!compact && rows_form && stages == 15U && !a.gates && decode_rows_enabled()) {
-        hc_mix_rows(a, tables, stream);
+    if ((!compact || rows_compact) && rows_form && stages == 15U && !a.gates && decode_rows_enabled()) {
+        if (rows_compact) hc_mix_rows<true>(a, tables, stream);
+        else hc_mix_rows<false>(a, tables, stream);
         return;
     }
     const dim3 proj_grid(out_blocks, (a.rows + kProjRows - 1U) / kProjRows);
@@ -597,6 +633,18 @@ void combine(const std::uint16_t* shared, const std::uint16_t* routed, std::uint
     if (!total) return;
     combine_kernel<<<blocks_for(total, 256U), 256U, 0, stream>>>(shared, routed, out, total);
     check(cudaGetLastError(), "combine launch");
+}
+void combine_inject(const std::uint16_t* hyper, const std::uint16_t* shared, const std::uint16_t* routed,
+    const float* injection, std::uint32_t rows, std::uint16_t* out, cudaStream_t stream) {
+    const std::size_t total = std::size_t{rows} * kWide;
+    if (!total) return;
+    const bool aligned = ((reinterpret_cast<std::uintptr_t>(hyper) | reinterpret_cast<std::uintptr_t>(shared) |
+                           reinterpret_cast<std::uintptr_t>(routed) | reinterpret_cast<std::uintptr_t>(out)) & 15U) == 0U;
+    if (aligned && rows <= 65535U && hc_inject_vec_enabled())
+        combine_inject_vec_kernel<<<dim3((kWide / 8U + 255U) / 256U, rows), 256U, 0, stream>>>(hyper, shared, routed, injection, out);
+    else
+        combine_inject_kernel<<<blocks_for(total, 256U), 256U, 0, stream>>>(hyper, shared, routed, injection, out, total);
+    check(cudaGetLastError(), "combine_inject launch");
 }
 void route_logits(const std::uint16_t* hidden, const float* gate_inp, std::uint32_t rows, float* logits, cudaStream_t stream) {
     if (!rows) return;

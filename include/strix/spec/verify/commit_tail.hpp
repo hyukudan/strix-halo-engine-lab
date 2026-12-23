@@ -37,6 +37,12 @@ struct CommitTail {
     void synced() { pending = false; }
     // Verify prologue: synchronise before the window's pinned inputs are rewritten.
     [[nodiscard]] bool verify_needs_sync() const { return pending; }
+    // Verify window overlap: true when the stream is idle, or when only a commit tail is pending and no other
+    // unvouched work (e.g. deferred drafter rows, tiered residency) is in flight. Safe when the backend's commit/undo
+    // reads none of the verify window's pinned host inputs and the verify window is enqueued on the same stream.
+    [[nodiscard]] bool verify_overlap_ok(bool stream_idle, bool other_inflight) const {
+        return stream_idle || (pending && !other_inflight);
+    }
     // Drafter graph replay: stream_idle = the backend's stream query; other_inflight = enqueued work that is not the
     // commit tail (e.g. deferred drafter rows).
     [[nodiscard]] bool draft_replay_ok(bool stream_idle, bool other_inflight) const {

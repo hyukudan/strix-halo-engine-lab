@@ -711,8 +711,6 @@ cudaError_t shared_expert(cudaStream_t stream, std::uint32_t rows, const SharedE
     gate_up.segment[1] = {w.up_q8, w.intermediate, workspace + w.intermediate, workspace_stride};
     cudaError_t e = quantize_project(stream, gate_up, rows, Input::bf16, input, input_stride, codes, deltas, pitch);
     if (e != cudaSuccess) return e;
-    e = shared_activation(stream, rows, workspace, workspace_stride, input, input_stride, w.scalar, w.intermediate, w.hidden, tables);
-    if (e != cudaSuccess) return e;
     Site down{};
     down.store = Store::bf16_gated;
     down.width = w.intermediate;
@@ -720,6 +718,27 @@ cudaError_t shared_expert(cudaStream_t stream, std::uint32_t rows, const SharedE
     down.segment[0] = {w.down_q8, w.hidden, output, output_stride};
     down.gate = workspace + w.intermediate;   // the scalar overwrote up[0] (HIP site.gate[r], :1874)
     down.gate_stride = workspace_stride;
+    // Opt-in (default off until live RTX parity/perf gate): fuse shared_activation + A8 quantize on the A8 path
+    // (bit-identical; skips writing/re-reading FP32 workspace[0..intermediate) and saves one launch per layer).
+    static const bool fuse_act_quant = strix::envcfg::flag("STRIX_QRTX_SHARED_ACT_QUANT", false);
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+    const bool down_may_use_lt = dense_lt::enabled() && rows >= 256U;
+#else
+    const bool down_may_use_lt = false;
+#endif
+    if (fuse_act_quant && !down_may_use_lt && rows > 0U && w.intermediate > 0U && (w.intermediate % 64U) == 0U &&
+        workspace_stride >= 2ULL * w.intermediate && workspace && input && w.scalar && pitch >= rows && codes && deltas &&
+        (reinterpret_cast<std::uintptr_t>(codes) & 15U) == 0U &&
+        reinterpret_cast<std::uintptr_t>(deltas) % alignof(float) == 0U) {
+        const dim3 grid((w.intermediate + chain::kThreads - 1U) / chain::kThreads, rows);
+        shared_activation_quantize_site<<<grid, chain::kThreads, 0, stream>>>(
+            workspace, workspace_stride, input, input_stride, w.scalar, w.intermediate, w.hidden, tables,
+            codes, deltas, pitch);
+        e = cudaGetLastError();
+        return e != cudaSuccess ? e : project(stream, down, rows, codes, deltas, pitch);
+    }
+    e = shared_activation(stream, rows, workspace, workspace_stride, input, input_stride, w.scalar, w.intermediate, w.hidden, tables);
+    if (e != cudaSuccess) return e;
     return quantize_project(stream, down, rows, Input::f32, workspace, workspace_stride, codes, deltas, pitch);
 }
 
