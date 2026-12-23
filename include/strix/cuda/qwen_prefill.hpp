@@ -214,6 +214,37 @@ struct PrefillChunk {
     std::uint64_t length = 0;           // the session length after the chunk
     double gpu_ms = 0;                  // the chunk's time on its stream (events)
 };
+
+// A resident [rows][width] checkpoint table lent in place to a block drafter (Q8_0, F32, ...).
+struct ResidentTable {
+    const std::uint8_t* data = nullptr;
+    std::uint32_t rows = 0;
+    std::uint32_t width = 0;
+    std::uint32_t ggml_type = 0;
+};
+
+// Host observer of a session's target hidden rows for an external block drafter (e.g., DFlash-2 PostMixDrafter).
+// Every call runs on the host thread that enqueues the engine's launches; capture() receives strictly live rows
+// (seg[i].rows, never padding rows) on `producer_stream`. Read-only on target state: never changes committed tokens.
+class TapObserver {
+public:
+    virtual ~TapObserver() = default;
+    // true: tap the collapsed block input [rows][hidden] of layer t + 1 (after attn hc_mix);
+    // false: tap the post-mix residual [rows][streams * hidden] of layer t (after mlp inject).
+    [[nodiscard]] virtual bool tap_block_input() const noexcept = 0;
+    // Whether target layer `layer` (0-based, e.g., 19, 23, 27, 31, 35) is tapped.
+    [[nodiscard]] virtual bool taps(std::uint32_t layer) const noexcept = 0;
+    // Enqueue a copy of `rows` contiguous live rows for `layer` starting at `first_position` from `data` on
+    // `producer_stream`. element_bytes: 2 = BF16, 4 = FP32. is_window: true inside verify/decode windows.
+    virtual void capture(std::uint32_t layer, const void* data, std::uint64_t first_position, std::uint32_t rows,
+                         unsigned element_bytes, bool block_input, bool is_window, void* producer_stream) = 0;
+    // Fresh sequence (prefill from 0, prefix restore, session reset/poison): `prompt_rows` is the prompt length if known.
+    virtual void begin_sequence(std::uint64_t prompt_rows) noexcept = 0;
+    // The session committed every position below `end`; drop any captured rows at or past `end`.
+    virtual void commit_through(std::uint64_t end) = 0;
+    // A verify window was undone (keep == 0) at frontier `end`; discard any uncommitted rows from that window.
+    virtual void rollback(std::uint64_t end) noexcept = 0;
+};
 struct GraphCounters {
     std::size_t cached = 0, cap = 0;
     std::uint64_t captures = 0, replays = 0, evictions = 0, eager_windows = 0;
@@ -448,6 +479,15 @@ public:
     [[nodiscard]] GraphCounters graph_counters() const;
     [[nodiscard]] std::uint32_t max_positions() const;
     [[nodiscard]] std::uint32_t hidden_size() const noexcept;  // the language model width of this build's shape
+    [[nodiscard]] std::uint32_t layer_count() const noexcept;
+    [[nodiscard]] std::uint32_t stream_count() const noexcept;
+    [[nodiscard]] std::uint32_t vocab_size() const noexcept;
+    [[nodiscard]] ResidentTable embed_table() const;
+    [[nodiscard]] ResidentTable head_table() const;
+    // Attach or clear a session's tap observer (nullptr detaches). Drops cached decode graphs for that session so
+    // graphs captured with/without taps never alias across observers. Not while a window or chunk is in flight.
+    void set_tap_observer(SessionId session, TapObserver* observer);
+    void set_tap_observer(TapObserver* observer) { set_tap_observer(0, observer); }
     [[nodiscard]] bool has_mtp() const;
 
     // Diagnostics for the bitwise gates: the wide residual rows after layer 47 of the last run (BF16 [rows][10240]).
