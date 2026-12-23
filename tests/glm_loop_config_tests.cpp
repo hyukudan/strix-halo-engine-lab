@@ -239,6 +239,63 @@ void test_invalid_configs() {
         }
         check(threw, "throws on malformed JSON");
     }
+    // 10. Duplicate JSON key (parse_json_unique)
+    {
+        bool threw = false;
+        try {
+            (void)parse_glm_loop_config(
+                R"({"model_type":"glm_loop","model_type":"glm_loop","architectures":["GlmLoopForConditionalGeneration"]})");
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "throws on duplicate JSON key");
+    }
+    // 11. Non-integer uint32 field
+    {
+        std::string j = make_valid_glm54_json();
+        const auto pos = j.find("\"loop_cycles\": 2");
+        check(pos != std::string::npos, "fixture contains loop_cycles");
+        if (pos != std::string::npos) j.replace(pos, 16, "\"loop_cycles\": 2.5");
+        bool threw = false;
+        try {
+            (void)parse_glm_loop_config(j);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "throws on non-integer loop_cycles");
+    }
+    // 12. Missing rope_parameters
+    {
+        std::string j = make_valid_glm54_json();
+        const auto pos = j.find("\"rope_parameters\"");
+        check(pos != std::string::npos, "fixture contains rope_parameters");
+        if (pos != std::string::npos) j.replace(pos, 17, "\"rope_params_gone\"");
+        bool threw = false;
+        try {
+            (void)parse_glm_loop_config(j);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "throws on missing rope_parameters");
+    }
+    // 13. rope_theta == 0 rejected by validator
+    {
+        std::string j = make_valid_glm54_json();
+        const auto pos = j.find("8000000");
+        check(pos != std::string::npos, "fixture contains rope_theta");
+        if (pos != std::string::npos) j.replace(pos, 7, "0");
+        const auto cfg = parse_glm_loop_config(j);
+        check(!validate_glm_loop_config(cfg).empty(), "rejects rope_theta == 0");
+    }
+    // 14. Empty mrope_section rejected by validator
+    {
+        std::string j = make_valid_glm54_json();
+        const auto pos = j.find("[8, 12, 12]");
+        check(pos != std::string::npos, "fixture contains mrope_section");
+        if (pos != std::string::npos) j.replace(pos, 11, "[]");
+        const auto cfg = parse_glm_loop_config(j);
+        check(!validate_glm_loop_config(cfg).empty(), "rejects empty mrope_section");
+    }
 }
 
 }  // namespace

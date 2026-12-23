@@ -65,6 +65,10 @@ std::uint32_t as_u32(const Json& v, std::string_view label) {
     if (!v.is_number()) {
         throw std::runtime_error(std::string(label) + ": expected unsigned integer");
     }
+    const std::string& src = v.number_source();
+    if (src.empty() || !std::all_of(src.begin(), src.end(), [](unsigned char c) { return c >= '0' && c <= '9'; })) {
+        throw std::runtime_error(std::string(label) + ": expected unsigned integer, got '" + src + "'");
+    }
     const std::int64_t val = v.as_int();
     if (val < 0 || val > std::numeric_limits<std::uint32_t>::max()) {
         throw std::runtime_error(std::string(label) + ": integer out of uint32 range");
@@ -158,7 +162,7 @@ std::uint32_t GlmLoopTextConfig::count_mlp_layer_type(std::string_view kind) con
 GlmLoopConfig parse_glm_loop_config(std::string_view json_text) {
     Json root;
     try {
-        root = strix::serve::parse_json(json_text);
+        root = strix::serve::parse_json_unique(json_text);
     } catch (const strix::serve::JsonError& err) {
         throw std::runtime_error(std::string("glm_loop config JSON parse error: ") + err.what());
     }
@@ -239,17 +243,16 @@ GlmLoopConfig parse_glm_loop_config(std::string_view json_text) {
     t.topk_method = optional_string(tc, "topk_method", "text_config");
 
     t.rope_interleave = optional_bool(tc, "rope_interleave", "text_config", false);
-    if (const Json* rp = tc.find("rope_parameters")) {
-        if (!rp->is_object()) {
-            throw std::runtime_error("text_config.rope_parameters: expected object");
-        }
-        t.rope.rope_type = optional_string(*rp, "rope_type", "text_config.rope_parameters", "default");
-        t.rope.rope_theta = optional_double(*rp, "rope_theta", "text_config.rope_parameters", 0.0);
-        t.rope.partial_rotary_factor =
-            optional_double(*rp, "partial_rotary_factor", "text_config.rope_parameters", 1.0);
-        if (rp->find("mrope_section")) {
-            t.rope.mrope_section = require_u32_array(*rp, "mrope_section", "text_config.rope_parameters");
-        }
+    const Json& rp = require_field(tc, "rope_parameters", "text_config");
+    if (!rp.is_object()) {
+        throw std::runtime_error("text_config.rope_parameters: expected object");
+    }
+    t.rope.rope_type = optional_string(rp, "rope_type", "text_config.rope_parameters", "default");
+    t.rope.rope_theta = require_double(rp, "rope_theta", "text_config.rope_parameters");
+    t.rope.partial_rotary_factor =
+        optional_double(rp, "partial_rotary_factor", "text_config.rope_parameters", 1.0);
+    if (rp.find("mrope_section")) {
+        t.rope.mrope_section = require_u32_array(rp, "mrope_section", "text_config.rope_parameters");
     }
 
     // vision_config (optional in case a text-only fixture omits it, validated if present)
@@ -408,7 +411,12 @@ std::vector<std::string> validate_glm_loop_config(const GlmLoopConfig& cfg) {
     if (t.moe_intermediate_size == 0) err("moe_intermediate_size must be > 0");
 
     // RoPE / MRoPE checks
-    if (!t.rope.mrope_section.empty()) {
+    if (!(t.rope.rope_theta > 0.0)) {
+        err("text_config.rope_parameters.rope_theta must be > 0");
+    }
+    if (t.rope.mrope_section.empty()) {
+        err("text_config.rope_parameters.mrope_section must be non-empty");
+    } else {
         std::uint64_t mrope_sum = 0;
         for (std::uint32_t s : t.rope.mrope_section) mrope_sum += s;
         if (mrope_sum * 2 != t.qk_rope_head_dim) {
