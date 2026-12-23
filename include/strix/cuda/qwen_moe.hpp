@@ -111,8 +111,11 @@ bool enqueue_routed(const Rows&, std::uint32_t rows, const Weights&, const amdma
 void enqueue_combine(const Rows&, std::uint32_t rows, std::uint32_t* record, cudaStream_t);
 [[nodiscard]] bool commit_injection_requested();
 // A caller supplying injection owns distinct full-block images and the BF16 HC swap.
+// Optional wait_before_commit: if non-null, stream waits on this event immediately before enqueue_commit
+// (allowing a side stream producing CommitInjection::shared to overlap prologue/routed/merge).
 bool enqueue(const Rows&, std::uint32_t rows, std::uint32_t clear_words, const Weights&, const amdmath::Tables&,
-             std::uint32_t* record, cudaStream_t, bool moe_mma = false, const moe_slot_merge::CommitInjection* injection = nullptr);
+             std::uint32_t* record, cudaStream_t, bool moe_mma = false, const moe_slot_merge::CommitInjection* injection = nullptr,
+             cudaEvent_t wait_before_commit = nullptr);
 // True when the expert types are not the A8 profile's (gate Q4_K/Q5_K with down Q5_1/Q8_0): enqueue() then runs the native
 // FAST path (any cuda_qwen_quant.cuh type; needs Rows::intermediates for the FP32 h values).
 [[nodiscard]] bool native_types(const Weights&);

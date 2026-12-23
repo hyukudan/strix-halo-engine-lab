@@ -113,6 +113,9 @@ void inject(const float* hyper, const std::uint16_t* hidden, const float* inject
 // combine_rows_kernel<u16>: out[r][f] = bf16(shared + routed).
 void combine(const std::uint16_t* shared, const std::uint16_t* routed, std::uint32_t rows, std::uint16_t* out,
     cudaStream_t stream);
+// Fused combine + inject (bit-identical to combine() followed by inject()): avoids the intermediate combined buffer.
+void combine_inject(const std::uint16_t* hyper, const std::uint16_t* shared, const std::uint16_t* routed,
+    const float* injection, std::uint32_t rows, std::uint16_t* out, cudaStream_t stream);
 
 // lanes_tiles_moe_route_logits_kernel<u16,2,64>: logits[r][e] = fma chain over f = 0..2559 ascending from 0.
 void route_logits(const std::uint16_t* hidden, const float* gate_inp, std::uint32_t rows, float* logits, cudaStream_t stream);
