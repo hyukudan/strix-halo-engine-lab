@@ -26,13 +26,13 @@
 // include/strix/moe/b17_decode.cuh. The moved body is unchanged.
 // src/moe_core/hip_b17_short.inc is included only by the DS41 HIP format unit.
 // CMakeLists.txt adds standalone strix_glm_loop_config and strix-glm-loop-config-tests; no MiniMax selector changed.
-{"CMakeLists.txt", 0xdef49a96633a40e2ULL},
+{"CMakeLists.txt", 0xd5ada3b7c86ae231ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb6a0502a8a164cbbULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
 {"cmake/StrixCli.cmake", 0x9ecd97e92a2bc6fdULL},
 {"cmake/StrixModelFamilies.cmake", 0xdec7ef5398476e98ULL},
-{"cmake/StrixServeSources.cmake", 0x1afb9ddbea48cf13ULL},
+{"cmake/StrixServeSources.cmake", 0x83a8530c98765f7bULL},
 {"cmake/StrixSession.cmake", 0x706db0404e4eea08ULL},
 {"cmake/families/builtin.cmake", 0xa77eb921e136099dULL},
 {"include/strix/bp_codec.hpp", 0x879520c3a673e0acULL},
