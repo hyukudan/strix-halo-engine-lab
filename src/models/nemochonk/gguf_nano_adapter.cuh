@@ -4163,8 +4163,8 @@ __global__ void extract_screened_reply_single_kernel(
 __global__ void extract_screened_reply_batch_kernel(
     const HipGreedyRowsReply *__restrict__ rep, unsigned M, unsigned *__restrict__ out_ids,
     unsigned *__restrict__ bad_flag) {
-    const unsigned i = threadIdx.x;
-    if (blockIdx.x == 0 && i < M) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < M) {
         out_ids[i] = rep[i].token;
         if (rep[i].status != 0U) atomicExch(bad_flag, 1U);
     }
@@ -10724,17 +10724,18 @@ struct NanoRunner {
 #ifndef __HIPCC__
             if (with_mtp && mtp_drafter) {
                 need_bytes += attn_bytes_per_layer;
-                need_bytes += size_t(C) * (4ULL * cfg.hidden * sizeof(float) + 4ULL * sizeof(unsigned));
+                need_bytes += size_t(C) * (5ULL * cfg.hidden * sizeof(float) + 4ULL * sizeof(unsigned));
             }
 #endif
+            static constexpr size_t kVramSafetyMargin = 1ULL << 30; // 1 GiB headroom
             size_t free_b = 0, total_b = 0;
             gpu::check(STRIX_GN_API(MemGetInfo)(&free_b, &total_b));
-            if (need_bytes > free_b) {
+            if (need_bytes > free_b || (free_b - need_bytes) < kVramSafetyMargin) {
                 throw std::runtime_error(
                     "insufficient VRAM for --concurrency " + std::to_string(C) +
                     " with --ctx " + std::to_string(capacity) +
                     ": need ~" + std::to_string(double(need_bytes) / double(1ULL << 30)) +
-                    " GiB, free " + std::to_string(double(free_b) / double(1ULL << 30)) +
+                    " GiB (+1.0 GiB margin), free " + std::to_string(double(free_b) / double(1ULL << 30)) +
                     " GiB (reduce --concurrency or --ctx)");
             }
         }
@@ -10927,7 +10928,7 @@ struct NanoRunner {
     }
 
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
-    std::unique_ptr<strix::cuda::core::nvfp4::sm120::FourLtFp8Soa> fp8_soa;
+    std::unordered_map<unsigned, std::unique_ptr<strix::cuda::core::nvfp4::sm120::FourLtFp8Soa>> fp8_soa_cache;
     bool use_fp8_dense() const {
         static const bool force_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
         return !force_bf16;
@@ -10936,11 +10937,12 @@ struct NanoRunner {
         if (T == 0U || (T % 16U) != 0U) return nullptr;
         const unsigned max_k = std::max<unsigned>(12288U, cfg.hidden);
         static const bool fp8_fa = (strix::envcfg::lookup_unrecorded("STRIX_NANO_FP8_FAST_ACCUM") != nullptr);
-        if (!fp8_soa || fp8_soa->num_rows() != T || fp8_soa->max_k_dim() < max_k) {
-            fp8_soa = std::make_unique<strix::cuda::core::nvfp4::sm120::FourLtFp8Soa>(
+        auto &slot = fp8_soa_cache[T];
+        if (!slot || slot->max_k_dim() < max_k) {
+            slot = std::make_unique<strix::cuda::core::nvfp4::sm120::FourLtFp8Soa>(
                 T, max_k, 48ULL << 20, /*fast_accum=*/fp8_fa, /*autotune=*/true);
         }
-        return fp8_soa.get();
+        return slot.get();
     }
     void warmup_fp8_dense(unsigned T) {
         if (!use_fp8_dense() || T <= 8U || (T % 16U) != 0U) return;
@@ -13957,7 +13959,7 @@ struct NanoRunner {
         if (screened_head && screened_head->usable() && M <= screened_head->max_lanes) {
             gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
             gpu::check(screened_head->enqueue_lanes(h_batch, M, cfg.hidden, d_screen_replies->p, stream));
-            extract_screened_reply_batch_kernel<<<1, 32, 0, stream>>>(
+            extract_screened_reply_batch_kernel<<<(M + 31U) / 32U, 32, 0, stream>>>(
                 d_screen_replies->p, M, d_batch_best_id.p, bad_flag.p);
             return;
         }
@@ -14748,6 +14750,8 @@ inline int run_main(int argc, char **argv) {
     if (concurrency != 1U && concurrency != 2U && concurrency != 4U && concurrency != 8U &&
         concurrency != 16U && concurrency != 32U && concurrency != 64U)
         throw std::invalid_argument("--concurrency must be 1, 2, 4, 8, 16, 32, or 64");
+    if (profile == "exact" && concurrency > 8U)
+        throw std::invalid_argument("--concurrency > 8 is not supported with --profile exact (T > 8 uses the prefill MoE path)");
     if (concurrency > 1U) {
 #ifdef __HIPCC__
         if (ep2_world > 1U || ep2_rank >= 0 || !ep2_peer.empty())
@@ -15130,11 +15134,13 @@ inline int run_main(int argc, char **argv) {
         const unsigned warm_t = unsigned(std::min<size_t>(runner.prefill_chunk, prompt.size()));
         runner.warmup_fp8_dense((warm_t / 16U) * 16U);
     }
-    if (concurrency > 1U && use_mtp && (concurrency * 2U) >= 16U) {
+    if (concurrency >= 16U || (concurrency > 1U && use_mtp && (concurrency * 2U) >= 16U)) {
         if (!runner.pf.w_bf16_tmp || runner.pf.w_bf16_tmp->n < 12288ULL * 4096ULL)
             runner.pf.w_bf16_tmp = std::make_unique<gpu::Buffer<std::uint16_t>>(12288ULL * 4096ULL);
-        if (dense_fmt != DenseFmt::BF16)
-            runner.warmup_fp8_dense(concurrency * 2U);
+        if (dense_fmt != DenseFmt::BF16) {
+            if (concurrency >= 16U) runner.warmup_fp8_dense(concurrency);
+            if (use_mtp && (concurrency * 2U) >= 16U) runner.warmup_fp8_dense(concurrency * 2U);
+        }
     }
 #endif
 
