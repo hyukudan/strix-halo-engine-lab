@@ -2147,7 +2147,7 @@ int main(int argc, char** argv) try {
     const std::string auth = "Authorization: Bearer secret\r\n";
     {
         const auto path_chat = "/v1/chat/completions";
-        const auto body_chat = R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":256,"strix":{"skeleton":"on"}})";
+        const auto body_chat = R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":512,"strix":{"skeleton":"on"}})";
         const auto fanout = http(port, "POST", path_chat, body_chat, auth);
         check(fanout.status == 200 && fanout.body.find("FirstSecond") != std::string::npos &&
               fanout.body.find("skeleton_branches") != std::string::npos &&
@@ -2168,7 +2168,7 @@ int main(int argc, char** argv) try {
         check(at(automatic, "requested").as_string() == "auto" && at(automatic, "effective").as_string() == "off" &&
               at(automatic, "reason").as_string() == "classifier", "ignore system list instruction");
         const auto events = http(port, "POST", path_chat,
-            R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":256,"stream":true})",
+            R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":512,"stream":true})",
             auth + "X-Strix-Skeleton: on\r\n");
         check(events.status == 200 && events.body.find("skeleton_branches") != std::string::npos &&
               events.body.find("[DONE]") != std::string::npos, "stream skeleton header");

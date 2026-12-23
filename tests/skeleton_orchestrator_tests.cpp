@@ -39,8 +39,10 @@ void cycle(unsigned k, bool cancel, unsigned cap = 512, unsigned req_max = 1200)
     auto plan = queue.take(true).value();
     // B2: planner must always run greedy.
     check(plan.job.sampling.temperature == 0.0 && plan.job.sampling.top_p == 1.0, "planner must be greedy");
-    // B11: planner cap = min(cap, clamp(max_tokens / 4, 48, 128), max_tokens / 2).
-    const auto expected_cap = std::min({cap, std::clamp<unsigned>(req_max / 4U, 48U, 128U), req_max / 2U});
+    // B11: default planner cap (512) = clamp(max_tokens / 4, 48, 128); explicit overrides apply up to max_tokens / 2.
+    const auto expected_cap = (cap == 512U)
+        ? std::min(std::clamp<unsigned>(req_max / 4U, 48U, 128U), req_max / 2U)
+        : std::min(cap, req_max / 2U);
     check(plan.job.max_tokens == expected_cap, "unexpected planner max_tokens cap");
     std::string outline = "T!";
     std::string body;
@@ -56,7 +58,9 @@ void cycle(unsigned k, bool cancel, unsigned cap = 512, unsigned req_max = 1200)
     part.cycles = 4;
     part.proposed = 6;
     part.accepted = 5;
-    queue.finish(plan, part);
+    GenerationStats planner_part = part;
+    planner_part.cached_tokens = 0; // Cold planner: children restoring planner prefix must not inflate cached_tokens.
+    queue.finish(plan, planner_part);
     const unsigned expected_branches = (k == 1) ? 1U : std::min(k, SkeletonOrchestrator::kDefaultMaxSections);
     std::vector<TakenJob> jobs;
     auto total = outline.size();
@@ -104,9 +108,9 @@ void cycle(unsigned k, bool cancel, unsigned cap = 512, unsigned req_max = 1200)
         check(total == request.max_tokens && ids.size() == expected_branches + 2 && ids[0] == 'T' && ids[1] == '!', "output ids mismatch");
         for (unsigned i = 0; i < expected_branches; ++i) check(ids[2 + i] == i + 1, "branch order mismatch");
         const auto stats = parent.stats();
-        // B10: cached_tokens clamped to prompt_tokens (never summed above prompt_tokens).
+        // B10: cached_tokens uses planner's own cached_tokens (clamped to prompt_tokens), never children's restored prefix.
         check(stats.prefill_ms == (expected_branches + 1) * 2.5, "prefill_ms mismatch");
-        check(stats.cached_tokens <= stats.prompt_tokens, "cached_tokens must not exceed prompt_tokens");
+        check(stats.cached_tokens == 0, "cold planner must report cached_tokens == 0");
         check(stats.cycles == (expected_branches + 1) * 4 && stats.proposed == (expected_branches + 1) * 6 && stats.accepted == (expected_branches + 1) * 5, "spec stats mismatch");
         check(stats.decode_ms > 0 && stats.decode_ms < part.decode_ms, "decode_ms mismatch");
         check(extra_value(stats, "skeleton_branches") == std::to_string(expected_branches), "skeleton_branches mismatch");
@@ -139,6 +143,25 @@ void test_budget_reduction_and_fallback() {
     }
     worker.join();
     check(parent.error().empty() && extra_value(parent.stats(), "skeleton_branches") == "2", "expected 2 reduced branches");
+    check(extra_value(parent.stats(), "skeleton_planned_branches") == "4", "expected skeleton_planned_branches=4");
+}
+
+void test_fail_fast_before_planner() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 256; // < 2 * 128 + 1 -> must skip planner immediately
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 8, ""};
+    std::jthread worker([&] { runner.run(request, parent, "fail-fast-budget"); });
+    auto job = queue.take(true).value();
+    check(job.job.prompt == request.prompt && !job.job.fork_frontier, "must fall back directly without planner");
+    job.job.on_tokens(Ids{'O', 'K'});
+    queue.finish(job, {});
+    worker.join();
+    check(parent.error().empty() && extra_value(parent.stats(), "skeleton_fallback_reason") == "budget",
+          "expected budget fallback reason");
 }
 
 void test_section_retry_once() {
@@ -220,8 +243,13 @@ int main() {
     check(S::parse_outline(R"(["a","b"])").size() == 2);
     check(S::parse_outline("```json\n[\"a\",\"b\"]\n```").size() == 2, "markdown fence parse");
     check(S::parse_outline("Sure, here is the outline:\n[\"a\",\"b\",\"c\"]\nDone.").size() == 3, "prose-wrapped JSON");
+    check(S::parse_outline("[\"a\",\"b\"]\nDone.").size() == 2, "trailing prose after JSON array");
     check(S::parse_outline("- first\n- second\n* third").size() == 3, "bullet list parse");
     check(S::parse_outline("**1.** Alpha\n**2.** Beta\n**3**. Gamma").size() == 3, "bold numbered parse");
+    const auto bold_wrapped = S::parse_outline("**1. Alpha**\n**2. Beta**");
+    check(bold_wrapped.size() == 2 && bold_wrapped[0] == "Alpha" && bold_wrapped[1] == "Beta", "strip trailing **");
+    const auto cited = S::parse_outline("1. Item [1]\n2. Other");
+    check(cited.size() == 2 && cited[0] == "Item [1]" && cited[1] == "Other", "ignore bracketed [1] in numbered list");
     // Excess titles trimmed to max_sections (default 8) instead of returning empty.
     check(S::parse_outline(R"(["1","2","3","4","5","6","7","8","9","10"])").size() == 8, "trim to default 8");
     check(S::parse_outline("1. a\n2) a").empty() && S::parse_outline("[bad").empty());
@@ -247,7 +275,9 @@ int main() {
     cycle(16, false);   // Trimmed to default max 8 sections.
     for (unsigned k = 4; k <= 8; ++k) cycle(k, false);
     cycle(4, true);
+    cycle(4, false, 300, 1200); // Explicit planner_max_tokens override (>128) respected up to max_tokens / 2.
     test_budget_reduction_and_fallback();
+    test_fail_fast_before_planner();
     test_section_retry_once();
     test_section_retry_exhausted();
     test_overload_status();

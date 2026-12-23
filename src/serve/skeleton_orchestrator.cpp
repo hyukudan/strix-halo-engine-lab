@@ -60,17 +60,19 @@ std::vector<std::string> SkeletonOrchestrator::parse_outline(std::string_view te
         if (title.size() <= 512 && std::find(titles.begin(), titles.end(), title) == titles.end())
             titles.emplace_back(title);
     };
-    const auto try_json = [&](std::string_view candidate) {
+    const auto try_json = [&](std::string_view candidate, bool allow_empty) {
         try {
             const auto root = parse_json_unique(candidate);
             if (const auto* mode = root.find("mode"); mode && (!mode->is_string() || mode->as_string() != "parallel"))
                 return true; // explicit non-parallel mode: stop parsing
             const auto* points = root.is_array() ? &root : root.find("points");
             if (!points || !points->is_array()) return false;
+            const auto before = titles.size();
             for (const auto& point : points->as_array()) {
                 const auto* title = point.is_string() ? &point : point.find("title");
                 if (title && title->is_string()) add(title->as_string());
             }
+            if (!allow_empty && titles.size() == before) return false;
             return true;
         } catch (const JsonError&) { return false; }
     };
@@ -86,21 +88,22 @@ std::vector<std::string> SkeletonOrchestrator::parse_outline(std::string_view te
     }
     bool parsed_json = false;
     if (text.starts_with('{') || text.starts_with('[')) {
-        parsed_json = try_json(text);
-    } else {
-        // Tolerate leading/trailing prose around a JSON array or object.
+        parsed_json = try_json(text, true);
+    }
+    if (!parsed_json) {
+        // Tolerate leading/trailing prose around a JSON array or object (ignore inline citations like [1]).
         const auto arr_start = text.find('[');
         const auto arr_end = text.rfind(']');
         if (arr_start != text.npos && arr_end != text.npos && arr_end > arr_start)
-            parsed_json = try_json(text.substr(arr_start, arr_end - arr_start + 1));
+            parsed_json = try_json(text.substr(arr_start, arr_end - arr_start + 1), false);
         if (!parsed_json) {
             const auto obj_start = text.find('{');
             const auto obj_end = text.rfind('}');
             if (obj_start != text.npos && obj_end != text.npos && obj_end > obj_start)
-                parsed_json = try_json(text.substr(obj_start, obj_end - obj_start + 1));
+                parsed_json = try_json(text.substr(obj_start, obj_end - obj_start + 1), false);
         }
     }
-    if (!parsed_json && !text.starts_with('{') && !text.starts_with('[')) {
+    if (!parsed_json) {
         while (!text.empty()) {
             auto line = text.substr(0, text.find('\n'));
             text.remove_prefix(std::min(text.size(), line.size() + 1));
@@ -115,7 +118,7 @@ std::vector<std::string> SkeletonOrchestrator::parse_outline(std::string_view te
                 add(line.substr(4));
                 continue;
             }
-            // Bold numbered lines: "**1.** title" or "**1)** title" or "**1**. title"
+            // Bold numbered lines: "**1.** title", "**1)** title", "**1**. title", "**1. Title**"
             bool bold = false;
             if (line.starts_with("**")) {
                 bold = true;
@@ -126,7 +129,11 @@ std::vector<std::string> SkeletonOrchestrator::parse_outline(std::string_view te
             const auto [ptr, error] = std::from_chars(line.data(), end, number);
             if (error == std::errc{} && number && ptr != end && (*ptr == '.' || *ptr == ')')) {
                 auto rest = std::string_view(ptr + 1, end);
-                if (bold && rest.starts_with("**")) rest.remove_prefix(2);
+                if (bold) {
+                    if (rest.starts_with("**")) rest.remove_prefix(2);
+                    rest = trim(rest);
+                    if (rest.ends_with("**")) rest.remove_suffix(2);
+                }
                 add(rest);
             } else if (bold && error == std::errc{} && number) {
                 auto rest = std::string_view(ptr, end);
@@ -182,9 +189,9 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
     auto first_emit = start;
     bool planner_ran = false;
     double planner_ms = 0.0;
+    std::uint64_t planner_cached_tokens = 0;
     const auto accumulate = [&](const GenerationStats& part) {
         stats.prefill_ms += part.prefill_ms;
-        stats.cached_tokens = std::max(stats.cached_tokens, part.cached_tokens);
         stats.cycles += part.cycles;
         stats.proposed += part.proposed;
         stats.accepted += part.accepted;
@@ -209,8 +216,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         }
         if (parent.cancelled()) return;
         if (!ticket->error().empty()) throw std::runtime_error(ticket->error());
-        if (outline) accumulate(ticket->stats());
-        else {
+        if (outline) {
+            planner_cached_tokens = ticket->stats().cached_tokens;
+            accumulate(ticket->stats());
+        } else {
             stats = ticket->stats();
             if (!stats.prompt_tokens) stats.prompt_tokens = request.prompt.size();
             stats.cached_tokens = std::min(stats.cached_tokens, stats.prompt_tokens);
@@ -224,7 +233,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
     const auto execute = [&] {
         const auto k = std::min(slots, kDefaultMaxSections);
         if (k < 2) return single(request, nullptr, "slots");
-        if (request.max_tokens < 4) return single(request, nullptr, "budget");
+        if (request.max_tokens < 2U * kMinSectionTokens + 1U) return single(request, nullptr, "budget");
         auto planner = request;
         const auto hint = tokenizer.encode("\nPlan the answer in the user's language. Return only a JSON array of 2 to " +
             std::to_string(k) + " independent section titles, or [] for a sequential task.\n", false);
@@ -232,9 +241,11 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         // Force greedy sampling for the planner so outline structure is deterministic.
         planner.sampling.temperature = 0.0;
         planner.sampling.top_p = 1.0;
-        // Cap planner tokens at min(128, max_tokens / 4) with a floor of 48 (bounded by caller cap and max_tokens / 2).
-        const auto scaled_cap = std::clamp<std::uint32_t>(request.max_tokens / 4U, 48U, 128U);
-        planner.max_tokens = std::min({planner_max_tokens, scaled_cap, request.max_tokens / 2U});
+        // Default planner budget (512) is capped at clamp(max_tokens / 4, 48, 128); explicit overrides apply up to max_tokens / 2.
+        const auto effective_cap = (planner_max_tokens == 512U)
+            ? std::clamp<std::uint32_t>(request.max_tokens / 4U, 48U, 128U)
+            : planner_max_tokens;
+        planner.max_tokens = std::min(effective_cap, request.max_tokens / 2U);
         if (!planner.max_tokens || planner.prompt.size() + planner.max_tokens > context)
             return single(request, nullptr, "planner_context");
         Ids outline;
@@ -275,6 +286,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         const auto budget = request.max_tokens - static_cast<std::uint32_t>(spent);
         const auto max_fit = budget / kMinSectionTokens;
         if (max_fit < 2) return single(request, nullptr, "budget");
+        const auto planned_count = titles.size();
         if (titles.size() > max_fit) titles.resize(max_fit);
         if (titles.size() > k) titles.resize(k);
 
@@ -361,12 +373,14 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 }
             }
         }
-        stats.cached_tokens = std::min(stats.cached_tokens, stats.prompt_tokens);
+        stats.cached_tokens = std::min(planner_cached_tokens, stats.prompt_tokens);
         const auto end = std::chrono::steady_clock::now();
         if (stats.generated_tokens)
             stats.decode_ms = std::chrono::duration<double, std::milli>(end - first_emit).count();
         const auto seconds = std::chrono::duration<double>(end - start).count();
         stats.engine_extra.emplace_back("skeleton_branches", std::to_string(count));
+        if (planned_count > count)
+            stats.engine_extra.emplace_back("skeleton_planned_branches", std::to_string(planned_count));
         stats.engine_extra.emplace_back("skeleton_planner_ms", std::to_string(planner_ms));
         stats.engine_extra.emplace_back("effective_wall_tps",
             std::to_string(seconds > 0 ? static_cast<double>(stats.generated_tokens) / seconds : 0.0));

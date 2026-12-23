@@ -2050,7 +2050,7 @@ struct ApiService::Impl {
             else if (job.embeds) reason = "embeds";
             else if (job.trace_emissions) reason = "trace";
             else if (job.prompt_tail) reason = "prompt_tail";
-            else if (max_tokens < 4 || (mode == SkeletonMode::automatic && max_tokens < 128)) reason = "budget";
+            else if (max_tokens < 2U * SkeletonOrchestrator::kMinSectionTokens + 1U) reason = "budget";
             else if (mode == SkeletonMode::automatic &&
                      !SkeletonOrchestrator::should_parallelize(mode, last_user_text(body), max_tokens)) reason = "classifier";
         }
