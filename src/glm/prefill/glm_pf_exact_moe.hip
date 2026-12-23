@@ -7,6 +7,7 @@
 #include "glm/moe/glm_trellis_device.hpp"
 #include "glm/common/glm_math.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/route_receipt.hpp"
 #include "glm/prefill/glm_pf_exact_x.hpp"
 #include "glm/prefill/glm_pf_input_rows.hpp"
 #include "glm/prefill/glm_pf_wmma_x.hpp"
@@ -660,6 +661,7 @@ void launch_grouped(Args a, unsigned grid_tiles, unsigned selected, const moe::E
 #if STRIX_GLM_PF_IU4_LIB
     if (q != nullptr && qs != nullptr && (q->replace || ((selected == 11 || selected == 14) && wmma_x::enabled()))) {  // IU4 layer
         wmma_x::moe_calls.fetch_add(1, std::memory_order_relaxed);
+        ::strix::route::launched(::strix::route::Product::moe, ::strix::route::Family::iu4, a.rows);
         launch_iu4(a, grid_tiles, shared, *q, *qs, stream);
         return;
     }
@@ -671,9 +673,18 @@ void launch_grouped(Args a, unsigned grid_tiles, unsigned selected, const moe::E
     else STRIX_HIP_LAUNCH(Rdna3Layout, strix::core::moe_i4::reference_input_kernel<I4ReferenceSchedule><<<dim3(H / 1024, grid_tiles, 2), 256, 0, stream>>>(I4ReferenceSchedule{{a.x,a.out,a},nullptr,nullptr}));
     ok(hipGetLastError(), "v3 gate/up input transform");
     // FAST glm-pf-wmma-x (STRIX_GLM_PF_WMMA=1): the X3 calls (V11 / V14) on the WMMA linears.
-    if ((selected == 11 || selected == 14) && wmma_x::enabled()) {
+    const bool wmma_on = wmma_x::enabled();
+    if ((selected == 11 || selected == 14) && wmma_on) {
         selected = 20;
         wmma_x::moe_calls.fetch_add(1, std::memory_order_relaxed);
+        ::strix::route::launched(::strix::route::Product::moe, ::strix::route::Family::f16_wmma, a.rows);
+    } else {
+        ::strix::route::launched(::strix::route::Product::moe, ::strix::route::Family::exact, a.rows);
+        if (::strix::route::enabled() && wmma_on)
+            ::strix::route::bypass(::strix::route::Product::moe, ::strix::route::Family::f16_wmma,
+                                   a.rows < x_auto_rows() ? ::strix::route::Reason::short_call
+                                                          : ::strix::route::Reason::wrong_route,
+                                   a.rows);
     }
     const bool epilogue = selected == 11 || selected == 14 || selected == 20;
     a.aux_act = epilogue && aux::enabled("STRIX_GLM_PF_AUX_ACT");
