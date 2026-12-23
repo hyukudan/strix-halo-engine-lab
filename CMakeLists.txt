@@ -2449,6 +2449,21 @@ target_compile_features(strix_serve_json PUBLIC cxx_std_20)
 strix_target_warnings(strix_serve_json)
 target_link_libraries(strix_core PUBLIC strix_serve_json)
 
+# GLM-5.4 (glm_loop) config model and validator (pure CPU, zero runtime dependencies).
+add_library(strix_glm_loop_config STATIC src/glm/glm_loop_config.cpp)
+target_include_directories(strix_glm_loop_config PUBLIC include)
+target_link_libraries(strix_glm_loop_config PUBLIC strix_serve_json)
+target_compile_features(strix_glm_loop_config PUBLIC cxx_std_20)
+strix_target_warnings(strix_glm_loop_config)
+if(BUILD_TESTING)
+    add_executable(strix-glm-loop-config-tests tests/glm_loop_config_tests.cpp)
+    target_link_libraries(strix-glm-loop-config-tests PRIVATE strix_glm_loop_config)
+    target_compile_features(strix-glm-loop-config-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-glm-loop-config-tests)
+    add_test(NAME strix-glm-loop-config-tests COMMAND strix-glm-loop-config-tests)
+    set_tests_properties(strix-glm-loop-config-tests PROPERTIES LABELS "cpu;glm")
+endif()
+
 # Shared hyper-connection host arithmetic used by both standalone and hybrid engines.
 add_library(strix_hc STATIC src/hc/hc_ref.cpp)
 target_include_directories(strix_hc PUBLIC include PRIVATE src)
