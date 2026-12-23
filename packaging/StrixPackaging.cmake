@@ -172,6 +172,10 @@ else()
     install(PROGRAMS "${_strix_pkg_src}/tools/bitcalc_cmp.py" DESTINATION "${CMAKE_INSTALL_BINDIR}"
         RENAME strix-bitcalc-cmp COMPONENT tools)
 endif()
+install(DIRECTORY "${_strix_pkg_src}/tools/bench/web/"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/strix/tools/bench/web" COMPONENT tools
+    FILES_MATCHING PATTERN "*.py" PATTERN "*.json"
+    PATTERN "__pycache__" EXCLUDE)
 install(FILES "${_strix_pkg_src}/README.md" "${_strix_pkg_src}/README.es.md"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/strix-docs" COMPONENT docs)
 # User documentation only: the coordination log and decision records stay in the repository.

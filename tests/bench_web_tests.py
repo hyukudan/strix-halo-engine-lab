@@ -30,6 +30,7 @@ if str(REPO_ROOT / "tools") not in sys.path:
 import serve_bench as sb  # noqa: E402
 from tools.bench.web import runner as web_runner  # noqa: E402
 from tools.bench.web import server as web_server  # noqa: E402
+from tools.bench.web import stats as web_stats  # noqa: E402
 from tools.bench.web import store as web_store  # noqa: E402
 
 
@@ -589,6 +590,121 @@ class BenchWebTests(unittest.TestCase):
         self.assertEqual(event["strix"]["decode_ms"], 200.0)
         self.assertEqual(self.fake.auth_headers[-1], "Bearer explicit-hook-key")
         self.assertNotIn("explicit-hook-key", json.dumps(event))
+
+
+class StatsTests(unittest.TestCase):
+    """Pure-stdlib paired ABBA statistics tests (PR-3)."""
+
+    def test_abba_order_exact(self) -> None:
+        self.assertEqual(web_stats.abba_order(0), [])
+        self.assertEqual(web_stats.abba_order(1), ["A", "B"])
+        self.assertEqual(web_stats.abba_order(2), ["A", "B", "B", "A"])
+        self.assertEqual(web_stats.abba_order(3), ["A", "B", "B", "A", "A", "B"])
+        self.assertEqual(web_stats.abba_order(4), ["A", "B", "B", "A", "A", "B", "B", "A"])
+        self.assertEqual(
+            web_stats.abba_order(6),
+            ["A", "B", "B", "A", "A", "B", "B", "A", "A", "B", "B", "A"],
+        )
+        self.assertEqual(web_stats.abba_order(2, "base", "cand"), ["base", "cand", "cand", "base"])
+        with self.assertRaises(ValueError):
+            web_stats.abba_order(-1)
+
+    def test_t_quantile_reference_values(self) -> None:
+        # Reference two-sided t_{0.975, df} values (SciPy / NIST).
+        refs = {
+            1: 12.7062047364,
+            2: 4.3026527299,
+            5: 2.5705818366,
+            10: 2.2281388520,
+            30: 2.0422724563,
+            60: 2.0002978211,
+            120: 1.9799304051,
+            1000: 1.9623390808,
+        }
+        for df, expected in refs.items():
+            self.assertAlmostEqual(web_stats.t_quantile(df, 0.05), expected, places=6)
+
+        # Analytic df=1 and df=2 at alpha=0.10 (two-sided 90% CI).
+        self.assertAlmostEqual(web_stats.t_quantile(1, 0.10), 6.3137515147, places=6)
+        self.assertAlmostEqual(web_stats.t_quantile(2, 0.10), 2.9199855804, places=6)
+
+        with self.assertRaises(ValueError):
+            web_stats.t_quantile(0, 0.05)
+        with self.assertRaises(ValueError):
+            web_stats.t_quantile(5, 0.0)
+        with self.assertRaises(ValueError):
+            web_stats.t_quantile(5, 1.0)
+
+    def test_ci95_against_reference_values(self) -> None:
+        # Construct 6 pairs with known exact log-ratios:
+        # d = [0.04, 0.05, 0.06, 0.04, 0.05, 0.06]
+        # mean = 0.05, sample variance = 4 * 0.01^2 / 5 = 0.00008, sd = sqrt(0.00008)
+        # se = sqrt(0.00008 / 6), df = 5, t_crit = 2.5705818366
+        import math
+
+        log_ds = [0.04, 0.05, 0.06, 0.04, 0.05, 0.06]
+        a_vals = [100.0] * len(log_ds)
+        b_vals = [100.0 * math.exp(d) for d in log_ds]
+
+        res = web_stats.paired_log_ratio_test(a_vals, b_vals)
+        expected_mean = 0.05
+        expected_sd = math.sqrt(0.00008)
+        expected_se = expected_sd / math.sqrt(6.0)
+        expected_t = 2.5705818366
+        expected_lo = math.exp(expected_mean - expected_t * expected_se)
+        expected_hi = math.exp(expected_mean + expected_t * expected_se)
+
+        self.assertEqual(res["n_pairs"], 6)
+        self.assertEqual(res["verdict"], "faster")
+        self.assertFalse(res["low_power"])
+        self.assertAlmostEqual(res["log_mean"], expected_mean, places=10)
+        self.assertAlmostEqual(res["log_sd"], expected_sd, places=10)
+        self.assertAlmostEqual(res["log_se"], expected_se, places=10)
+        self.assertAlmostEqual(res["t_crit"], expected_t, places=8)
+        self.assertAlmostEqual(res["ratio"], math.exp(expected_mean), places=10)
+        self.assertAlmostEqual(res["ci95_ratio"][0], expected_lo, places=8)
+        self.assertAlmostEqual(res["ci95_ratio"][1], expected_hi, places=8)
+        self.assertAlmostEqual(res["ci95_pct"][0], (expected_lo - 1.0) * 100.0, places=6)
+        self.assertAlmostEqual(res["ci95_pct"][1], (expected_hi - 1.0) * 100.0, places=6)
+
+    def test_synthetic_aa_noise_and_plus5pct_faster_and_insufficient(self) -> None:
+        # Synthetic A/A with symmetric zero-mean jitter -> "noise".
+        a_aa = [100.0, 100.4, 99.6, 100.2, 99.8, 100.1]
+        b_aa = [100.2, 99.9, 100.1, 99.7, 100.3, 99.9]
+        res_aa = web_stats.paired_log_ratio_test(a_aa, b_aa)
+        self.assertEqual(res_aa["verdict"], "noise")
+        self.assertFalse(res_aa["low_power"])
+        self.assertLessEqual(res_aa["ci95_ratio"][0], 1.0)
+        self.assertGreaterEqual(res_aa["ci95_ratio"][1], 1.0)
+
+        # +5% low-noise -> "faster" (higher_is_better=True) and "slower" (higher_is_better=False).
+        a_fast = [100.0, 100.2, 99.8, 100.1, 99.9, 100.0]
+        b_fast = [105.0, 105.3, 104.7, 105.1, 104.9, 105.2]
+        res_fast = web_stats.paired_log_ratio_test(a_fast, b_fast, higher_is_better=True)
+        self.assertEqual(res_fast["verdict"], "faster")
+        self.assertGreater(res_fast["ci95_ratio"][0], 1.0)
+        self.assertAlmostEqual(res_fast["pct_change"], 5.033, delta=0.1)
+
+        res_latency = web_stats.paired_log_ratio_test(a_fast, b_fast, higher_is_better=False)
+        self.assertEqual(res_latency["verdict"], "slower")
+
+        # -5% low-noise -> "slower" for throughput, "faster" for latency.
+        res_slow = web_stats.paired_log_ratio_test(b_fast, a_fast, higher_is_better=True)
+        self.assertEqual(res_slow["verdict"], "slower")
+        res_lat_fast = web_stats.paired_log_ratio_test(b_fast, a_fast, higher_is_better=False)
+        self.assertEqual(res_lat_fast["verdict"], "faster")
+
+        # 2 pairs -> "insufficient".
+        res_insuff = web_stats.paired_log_ratio_test([100.0, 100.0], [110.0, 110.0])
+        self.assertEqual(res_insuff["verdict"], "insufficient")
+        self.assertEqual(res_insuff["n_pairs"], 2)
+        self.assertIsNone(res_insuff["ci95_ratio"])
+        self.assertTrue(res_insuff["low_power"])
+
+        # 3 pairs -> minimum allowed (valid verdict, but low_power=True).
+        res_min = web_stats.paired_log_ratio_test([100.0, 100.1, 99.9], [105.0, 105.2, 104.8])
+        self.assertEqual(res_min["verdict"], "faster")
+        self.assertTrue(res_min["low_power"])
 
 
 if __name__ == "__main__":

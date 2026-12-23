@@ -1,4 +1,6 @@
 // Embedded web dashboard (GET /, GET /dashboard, GET /status) in ApiService and ReplicaProxy (host-only).
+#include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/dashboard_bench_js.hpp"
 #include "strix/serve/dashboard_html.hpp"
@@ -415,6 +417,91 @@ int main() try {
         check(id_doc.find("profile") && id_doc.find("profile")->as_string() == "turbo",
               "P0.2 profile inferred from execution_identity");
 
+        queue.shutdown();
+    }
+
+    // 6. GET /v1/effective-config: authenticated, combines envcfg::registered() and levers::published()
+    {
+        (void)strix::envcfg::flag("STRIX_TEST_EFFECTIVE_CFG_FLAG", true);
+        strix::levers::publish("STRIX_TEST_EFFECTIVE_CFG_LEVER", "1", strix::levers::Source::resolver);
+
+        GenerationQueue queue;
+        ApiConfig cfg;
+        cfg.model_id = "effective-cfg-model";
+        cfg.api_key = "top-secret-key";
+        ApiService api(cfg, tiny_tokenizer(), queue, 4096, false);
+
+        // Missing API key -> 401
+        {
+            HttpRequest req;
+            req.method = "GET";
+            req.path = "/v1/effective-config";
+            Sink sink;
+            api.handle(req, sink);
+            check(sink.status == 401, "effective-config rejects missing API key with 401");
+        }
+        // Wrong API key -> 401
+        {
+            HttpRequest req;
+            req.method = "GET";
+            req.path = "/v1/effective-config";
+            req.headers.emplace_back("authorization", "Bearer wrong-key");
+            Sink sink;
+            api.handle(req, sink);
+            check(sink.status == 401, "effective-config rejects wrong API key with 401");
+        }
+        // Valid Bearer API key -> 200 with combined envcfg + levers JSON
+        {
+            HttpRequest req;
+            req.method = "GET";
+            req.path = "/v1/effective-config";
+            req.headers.emplace_back("authorization", "Bearer top-secret-key");
+            Sink sink;
+            api.handle(req, sink);
+            check(sink.status == 200, "effective-config returns 200 with Bearer auth");
+            check(sink.content_type == "application/json", "effective-config returns application/json");
+            const auto doc = parse_json(sink.body);
+            check(doc.find("object") && doc.find("object")->as_string() == "strix.effective_config",
+                  "effective-config object field");
+            check(doc.find("version") && doc.find("version")->as_int() == 1,
+                  "effective-config version field");
+            const auto* env_obj = doc.find("env");
+            const auto* flag_row = env_obj ? env_obj->find("STRIX_TEST_EFFECTIVE_CFG_FLAG") : nullptr;
+            check(flag_row && flag_row->find("value") && flag_row->find("value")->as_string() == "1",
+                  "effective-config exposes registered envcfg flag");
+            const auto* levers_obj = doc.find("levers");
+            const auto* lever_row = levers_obj ? levers_obj->find("STRIX_TEST_EFFECTIVE_CFG_LEVER") : nullptr;
+            check(lever_row && lever_row->find("value") && lever_row->find("value")->as_string() == "1" &&
+                      lever_row->find("source") && lever_row->find("source")->as_string() == "resolver",
+                  "effective-config exposes published lever");
+            const auto* eff_obj = doc.find("effective");
+            check(eff_obj && eff_obj->find("STRIX_TEST_EFFECTIVE_CFG_FLAG") &&
+                      eff_obj->find("STRIX_TEST_EFFECTIVE_CFG_FLAG")->as_string() == "1" &&
+                      eff_obj->find("STRIX_TEST_EFFECTIVE_CFG_LEVER") &&
+                      eff_obj->find("STRIX_TEST_EFFECTIVE_CFG_LEVER")->as_string() == "1",
+                  "effective-config effective map combines envcfg and levers");
+        }
+        // Valid x-api-key header -> 200
+        {
+            HttpRequest req;
+            req.method = "GET";
+            req.path = "/v1/effective-config";
+            req.headers.emplace_back("x-api-key", "top-secret-key");
+            Sink sink;
+            api.handle(req, sink);
+            check(sink.status == 200, "effective-config accepts x-api-key header");
+        }
+        // POST -> 405
+        {
+            HttpRequest req;
+            req.method = "POST";
+            req.path = "/v1/effective-config";
+            req.headers.emplace_back("authorization", "Bearer top-secret-key");
+            req.body = "{}";
+            Sink sink;
+            api.handle(req, sink);
+            check(sink.status == 405, "effective-config rejects POST with 405");
+        }
         queue.shutdown();
     }
 
