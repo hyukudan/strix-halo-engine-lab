@@ -787,17 +787,26 @@ void test_plan_v2_code_html_stitch_and_retry() {
     auto u0 = queue.take(true).value();
     auto u1 = queue.take(true).value();
     check(u1.job.max_tokens > u0.job.max_tokens, "v2 CODE must apply weighted budgets");
-    // Return invalid code unit (leftover @@UNIT) for u0 -> must retry once WITHOUT "## " heading seed.
-    u0.job.on_tokens(tokenizer.encode("```css\n@@UNIT bad\n```", false));
+    const auto u0_prompt = tokenizer.decode(u0.job.prompt, false);
+    const auto u1_prompt = tokenizer.decode(u1.job.prompt, false);
+    check(u0_prompt.ends_with("Output only the complete code for this unit, starting immediately with no preamble and no reasoning.\n```\n"),
+          "v2 CODE branch prompt must end with seeded opening fence");
+    check(u1_prompt.ends_with("\n```\n"), "v2 CODE branch u1 prompt must end with seeded opening fence");
+    // Return invalid code unit (leftover @@UNIT) for u0 -> must retry once WITHOUT "## " heading seed,
+    // and keep the same seeded opening fence suffix.
+    u0.job.on_tokens(tokenizer.encode("@@UNIT bad\n```", false));
     queue.finish(u0, {});
     auto u0_retry = queue.take(true).value();
     check(!u0_retry.job.fork_frontier, "v2 CODE retry must clear fork_frontier");
     const auto u0_retry_prompt = tokenizer.decode(u0_retry.job.prompt, false);
     check(u0_retry_prompt.find("\n## ") == std::string::npos, "v2 CODE retry must not add '## ' heading seed");
-    u0_retry.job.on_tokens(tokenizer.encode("```css\nbody { margin: 0; }\n```", false));
+    check(u0_retry_prompt.ends_with("Output only the complete code for this unit, starting immediately with no preamble and no reasoning.\n```\n"),
+          "v2 CODE retry prompt must keep seeded opening fence");
+    std::this_thread::sleep_for(15ms);
+    u0_retry.job.on_tokens(tokenizer.encode("body { margin: 0; }\n```", false));
     queue.finish(u0_retry, {});
 
-    u1.job.on_tokens(tokenizer.encode("```html\n<script>console.log('hi');</script>\n```", false));
+    u1.job.on_tokens(tokenizer.encode("<script>console.log('hi');</script>\n```", false));
     queue.finish(u1, {});
     worker.join();
 
@@ -813,9 +822,72 @@ void test_plan_v2_code_html_stitch_and_retry() {
           "v2 CODE output must not contain @@UNIT/@@FILE markers");
     check(out.find("## ") == std::string::npos, "v2 CODE output must not contain '## ' heading seeds");
     check(out.find("```") == std::string::npos, "v2 CODE output must strip code fences");
+    check(parent.stats().decode_ms >= 10.0, "v2 CODE decode_ms must reflect branch execution loop, not emit time");
     check(extra_value(parent.stats(), "skeleton_plan_class") == "contract",
           "v2 CODE must record skeleton_plan_class=contract");
     check(extra_value(parent.stats(), "skeleton_branches") == "2", "expected 2 v2 CODE branches");
+}
+
+void test_plan_v2_code_unclosed_trailing_and_length() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'C'};
+    request.max_tokens = 1200;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    runner.mode = SkeletonMode::on;
+    runner.plan_v2 = true;
+    std::jthread worker([&] { runner.run(request, parent, "v2-code-edge"); });
+
+    auto plan = queue.take(true).value();
+    const std::string code_plan =
+        "CODE\n"
+        "@@FILE app.js\n"
+        "@@UNIT a|1|Helper A\n"
+        "@@UNIT b|1|Helper B\n"
+        "@@UNIT c|1|Helper C\n"
+        "END\n";
+    plan.job.on_tokens(tokenizer.encode(code_plan, false));
+    bool cancelled = false;
+    for (int i = 0; i < 200; ++i) {
+        if (plan.ticket->cancelled()) { cancelled = true; break; }
+        std::this_thread::sleep_for(2ms);
+    }
+    check(cancelled, "v2 CODE edge must cancel planner ticket on END");
+    queue.finish(plan, {});
+
+    auto u0 = queue.take(true).value();
+    auto u1 = queue.take(true).value();
+    auto u2 = queue.take(true).value();
+    // (a) valid code ending cleanly without a closing fence (finish == "stop").
+    u0.job.on_tokens(tokenizer.encode("function a() { return 1; }\n", false));
+    GenerationStats stop_stats;
+    stop_stats.finish = "stop";
+    queue.finish(u0, stop_stats);
+    // (b) valid code + closing fence + trailing prose sentence (finish == "stop").
+    u1.job.on_tokens(tokenizer.encode("function b() { return 2; }\n```\nHope this helps!\n", false));
+    queue.finish(u1, stop_stats);
+    // (c) budget-truncated partial code (finish == "length") must be kept without retry.
+    u2.job.on_tokens(tokenizer.encode("function c() {\n  const x = ", false));
+    GenerationStats len_stats;
+    len_stats.finish = "length";
+    queue.finish(u2, len_stats);
+
+    // None of the three should trigger a retry.
+    check(!queue.take(false).has_value(), "clean/trailing/length CODE units must not retry");
+    worker.join();
+
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    const auto out = tokenizer.decode(ids, true);
+    check(done && parent.error().empty(), "v2 CODE edge cases should succeed");
+    check(out.find("function a() { return 1; }") != std::string::npos, "missing unit a without closing fence");
+    check(out.find("function b() { return 2; }") != std::string::npos, "missing unit b before trailing prose");
+    check(out.find("Hope this helps!") == std::string::npos, "trailing prose after closing fence must be dropped");
+    check(out.find("function c() {") != std::string::npos, "length-truncated partial unit c must be kept");
+    check(out.find("```") == std::string::npos, "no fence markers should remain in stitched CODE output");
 }
 } // namespace
 
@@ -904,5 +976,6 @@ int main() {
     test_plan_v2_seq_early_cancel_fallback();
     test_plan_v2_list_weighted_and_exact_opening();
     test_plan_v2_code_html_stitch_and_retry();
+    test_plan_v2_code_unclosed_trailing_and_length();
     std::cout << "PASS skeleton\n";
 }

@@ -756,9 +756,31 @@ std::size_t merge_excess_units(
     return merged;
 }
 
+std::string_view strip_code_reasoning_prefix(std::string_view sv) {
+    // Strip any reasoning prefix ending in </think> or </thinking> (explicit or implicit-open).
+    std::size_t best_end = std::string_view::npos;
+    for (const std::string_view close_tag : {"</think>", "</thinking>"}) {
+        if (const auto pos = sv.rfind(close_tag); pos != std::string_view::npos) {
+            const std::size_t end = pos + close_tag.size();
+            if (best_end == std::string_view::npos || end > best_end) {
+                best_end = end;
+            }
+        }
+    }
+    if (best_end != std::string_view::npos) {
+        sv.remove_prefix(best_end);
+    }
+    return sv;
+}
+
+bool has_unclosed_think_tag(std::string_view sv) {
+    return sv.find("<think>") != std::string_view::npos ||
+           sv.find("<thinking>") != std::string_view::npos;
+}
+
 std::string strip_code_fence(std::string_view text) {
     const std::string normalized = normalize_newlines(text);
-    std::string_view sv = strip_leading_blank_lines(normalized);
+    std::string_view sv = strip_leading_blank_lines(strip_code_reasoning_prefix(normalized));
     while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
         sv.remove_suffix(1);
     }
@@ -798,11 +820,17 @@ std::string strip_code_fence(std::string_view text) {
 }
 
 bool validate_code_unit(std::string_view text, std::string& reason) {
-    if (has_unclosed_opening_fence(text)) {
+    const std::string normalized = normalize_newlines(text);
+    const std::string_view after_think = strip_code_reasoning_prefix(normalized);
+    if (has_unclosed_think_tag(after_think)) {
+        reason = "code unit contains unclosed thinking block";
+        return false;
+    }
+    if (has_unclosed_opening_fence(after_think)) {
         reason = "code unit has unclosed code fence";
         return false;
     }
-    const std::string stripped = strip_code_fence(text);
+    const std::string stripped = strip_code_fence(after_think);
     if (trim_ws(stripped).empty()) {
         reason = "code unit is empty after stripping fences";
         return false;

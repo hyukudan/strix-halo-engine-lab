@@ -241,6 +241,71 @@ std::string sanitize_preview(std::string_view text, std::size_t edge = 120) {
     return escape(text.substr(0, edge)) + " ... " + escape(text.substr(text.size() - edge));
 }
 
+bool is_markdown_file(std::string_view path) {
+    const auto slash = path.find_last_of("/\\");
+    const auto base = (slash == std::string_view::npos) ? path : path.substr(slash + 1);
+    const auto dot = base.find_last_of('.');
+    if (dot == std::string_view::npos || dot + 1 >= base.size()) return false;
+    const auto ext = base.substr(dot + 1);
+    return ext.size() == 2 &&
+           std::tolower(static_cast<unsigned char>(ext[0])) == 'm' &&
+           std::tolower(static_cast<unsigned char>(ext[1])) == 'd';
+}
+
+// Prepares a CODE branch body emitted after a seeded opening fence ("```\n"):
+// - strips any reasoning prefix ending in </think> or </thinking> (and optional opening ```lang line)
+// - for non-markdown files, cuts at the first line starting with ``` (dropping closing fence + trailing prose)
+// Never prepends "```\n" so valid bodies without a closing fence or truncated partial code are preserved.
+std::string prepare_seeded_code_body(std::string_view raw, bool is_markdown) {
+    std::string norm;
+    norm.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == '\n') continue;
+            norm.push_back('\n');
+        } else {
+            norm.push_back(raw[i]);
+        }
+    }
+    std::string_view sv = norm;
+    std::size_t best_end = std::string_view::npos;
+    for (const std::string_view close_tag : {"</think>", "</thinking>"}) {
+        if (const auto pos = sv.rfind(close_tag); pos != std::string_view::npos) {
+            const std::size_t end = pos + close_tag.size();
+            if (best_end == std::string_view::npos || end > best_end) best_end = end;
+        }
+    }
+    if (best_end != std::string_view::npos) {
+        sv.remove_prefix(best_end);
+        while (!sv.empty()) {
+            const auto nl = sv.find('\n');
+            const auto line = (nl == std::string_view::npos) ? sv : sv.substr(0, nl);
+            if (line.find_first_not_of(" \t") != std::string_view::npos) break;
+            if (nl == std::string_view::npos) { sv = {}; break; }
+            sv.remove_prefix(nl + 1);
+        }
+        if (sv.starts_with("```")) {
+            const auto nl = sv.find('\n');
+            sv = (nl == std::string_view::npos) ? std::string_view{} : sv.substr(nl + 1);
+        }
+    }
+    if (!is_markdown) {
+        std::size_t start = 0;
+        while (start < sv.size()) {
+            const auto nl = sv.find('\n', start);
+            const auto line = (nl == std::string_view::npos) ? sv.substr(start) : sv.substr(start, nl - start);
+            const auto first_non_hws = line.find_first_not_of(" \t");
+            if (first_non_hws != std::string_view::npos && line.substr(first_non_hws).starts_with("```")) {
+                sv = (start > 0 && sv[start - 1] == '\n') ? sv.substr(0, start - 1) : sv.substr(0, start);
+                break;
+            }
+            if (nl == std::string_view::npos) break;
+            start = nl + 1;
+        }
+    }
+    return std::string(sv);
+}
+
 void log_planner_fallback(std::string_view reason, std::string_view request_id,
                           std::size_t tokens, std::uint32_t cap,
                           bool has_reasoning_end, std::string_view text) {
@@ -385,10 +450,13 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         std::vector<std::uint32_t> unit_budgets;
         std::vector<std::string> suffix_texts;
         std::vector<std::string> retry_seeds;
+        std::vector<std::string> unit_files;
         std::string_view plan_class_name;
         bool is_contract = false;
 
         const auto planner_start = std::chrono::steady_clock::now();
+        auto planner_first_token = planner_start;
+        bool planner_saw_token = false;
         planner_ran = true;
 
         if (plan_v2) {
@@ -401,7 +469,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             try {
                 auto planner_job = planner;
                 if (planner_job.sampling.history)
-                    planner_job.sampling.history = planner_job.sampling.history->fresh(planner_job.max_tokens);
+                    planner_job.sampling.history = planner_job.sampling.history->fresh(
+                        std::min<std::uint32_t>(planner_job.max_tokens, 1024U));
                 if (published_history) *published_history = planner_job.sampling.history;
                 children.submit(queue, std::move(planner_job));
                 auto& ticket = children.tickets.back();
@@ -409,6 +478,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 while (!done && !parent.cancelled()) {
                     auto ids = ticket->wait(20ms, done);
                     if (ids.empty()) continue;
+                    if (!planner_saw_token) {
+                        planner_first_token = std::chrono::steady_clock::now();
+                        planner_saw_token = true;
+                    }
                     spent += ids.size();
                     const auto stop_it = std::find_if(ids.begin(), ids.end(), stop);
                     const bool hit_stop = (stop_it != ids.end());
@@ -508,6 +581,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                             break;
                         }
                     }
+                    unit_files.push_back(unit_file);
                     std::string s = "\nImplement ONLY unit " + u.id;
                     if (!unit_file.empty()) s += " in " + unit_file;
                     s += ": " + u.duty + ".\n";
@@ -515,7 +589,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         s += "Respect these decisions:\n";
                         for (const auto& dec : v2_plan.decisions) s += "- " + dec + "\n";
                     }
-                    s += "Emit ONLY that unit's code inside a single fenced code block. Do not include @@FILE, @@UNIT, or other units.\n";
+                    s += "Output only the complete code for this unit, starting immediately with no preamble and no reasoning.\n```\n";
                     suffix_texts.push_back(std::move(s));
                 } else {
                     titles.push_back(u.opening);
@@ -690,17 +764,17 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 ++active;
             }
         };
+        const auto branches_start = std::chrono::steady_clock::now();
         {
             std::vector<GenerationJob> initial_jobs;
             initial_jobs.reserve(initial_wave);
             for (std::size_t i = 0; i < initial_wave; ++i)
                 initial_jobs.push_back(branch_jobs[i]);
-            const auto submit_time = std::chrono::steady_clock::now();
             auto wave_tickets = queue.submit_group(std::move(initial_jobs));
             if (wave_tickets.empty()) return single(request, nullptr, "group_submit_failed");
             for (std::size_t i = 0; i < initial_wave; ++i) {
                 children.tickets[i] = std::move(wave_tickets[i]);
-                branch_start[i] = submit_time;
+                branch_start[i] = branches_start;
             }
         }
         if (!is_contract && !thought.empty() && !emit(thought)) return;
@@ -790,13 +864,27 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         unit_token_buffers[i].insert(unit_token_buffers[i].end(), ids.begin(), ids.end());
                     }
                     if (done) {
+                        const auto child = ticket->stats();
                         const auto raw_body = tokenizer.decode(unit_token_buffers[i], true);
+                        const bool is_md = i < unit_files.size() && is_markdown_file(unit_files[i]);
+                        const std::string prepared = prepare_seeded_code_body(raw_body, is_md);
                         std::string invalid_reason;
-                        const bool valid = !raw_body.empty() && validate_code_unit(raw_body, invalid_reason);
+                        const bool trivial_stub =
+                            branch_tokens[i] < 8 &&
+                            prepared.find_first_of("{}();=<>[]:") == std::string::npos;
+                        const bool structurally_valid =
+                            !prepared.empty() && !trivial_stub && validate_code_unit(prepared, invalid_reason);
+                        const bool has_unclosed_think =
+                            prepared.find("<think>") != std::string::npos ||
+                            prepared.find("<thinking>") != std::string::npos;
+                        const bool keep_partial =
+                            child.finish == "length" && !prepared.empty() && !has_unclosed_think &&
+                            prepared.find("@@FILE") == std::string::npos &&
+                            prepared.find("@@UNIT") == std::string::npos;
+                        const bool valid = structurally_valid || keep_partial;
                         if (!valid && !retried[i]) {
                             const auto elapsed_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - branch_start[i]).count();
-                            const auto child = ticket->stats();
                             if (retry_branch(i, true, raw_body.empty() ? "empty" : "invalid_code_unit",
                                              false, elapsed_ms, child.finish)) {
                                 unit_token_buffers[i].clear();
@@ -808,7 +896,6 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         if (!valid) unit_invalid[i] = true;
                         const auto finish_time = std::chrono::steady_clock::now();
                         branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
-                        const auto child = ticket->stats();
                         accumulate(child);
                         if (child.finish != "stop") stats.finish = child.finish;
                         stats.sampling = child.sampling;
@@ -855,8 +942,11 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (is_contract && !parent.cancelled()) {
             std::vector<std::string> unit_bodies(count);
             for (std::size_t i = 0; i < count; ++i) {
-                if (!unit_invalid[i])
-                    unit_bodies[i] = strip_code_fence(tokenizer.decode(unit_token_buffers[i], true));
+                if (!unit_invalid[i]) {
+                    const bool is_md = i < unit_files.size() && is_markdown_file(unit_files[i]);
+                    unit_bodies[i] = strip_code_fence(
+                        prepare_seeded_code_body(tokenizer.decode(unit_token_buffers[i], true), is_md));
+                }
             }
             const std::string stitched = stitch_contract_plan(v2_plan, unit_bodies);
             if (!thought.empty() && !emit(thought)) return;
@@ -865,8 +955,12 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         }
         stats.cached_tokens = std::min(planner_cached_tokens, stats.prompt_tokens);
         const auto end = std::chrono::steady_clock::now();
-        if (stats.generated_tokens)
-            stats.decode_ms = std::chrono::duration<double, std::milli>(end - first_emit).count();
+        if (stats.generated_tokens) {
+            const auto decode_start = is_contract
+                ? (planner_saw_token ? planner_first_token : planner_start)
+                : first_emit;
+            stats.decode_ms = std::chrono::duration<double, std::milli>(end - decode_start).count();
+        }
         const auto wall_ms = std::chrono::duration<double, std::milli>(end - start).count();
         const auto seconds = wall_ms / 1000.0;
         log_branches(plan.request_id, slots, planned_count, wall_ms, branch_tokens, branch_ms, retried, retry_err);
