@@ -646,7 +646,8 @@ inline bool measured_prefill_switches(const Effective& e, const EnvGet& env) {
 // the lane count are part of the receipt key. Structural admission does not impose the old 8K/single-lane ceiling;
 // automatic selection still needs a matching receipt. Explicit 1 can exercise unqualified regimes, and so can
 // --allow-pending of a lossy profile inside the benchmark band (stamped unqualified). 0 always wins.
-inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvGet& env, const PrefillWork& work) {
+inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvGet& env, const PrefillWork& work,
+                                bool has_kda = true) {
     if (!work.pair_ready || !ordinary_lossy_prefill(r, e) || !measured_prefill_switches(e, env) ||
         work.prompt < kPrefillMinPrompt || work.rows == 0U || work.lanes == 0U)
         return false;
@@ -655,8 +656,11 @@ inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvG
     using strix::profile::Status;
     const bool admitted = wmma->status == Status::set || wmma->status == Status::explicit_env ||
         (wmma->status == Status::unqualified && provisional_prefill_band(r, work));
+    // All-MLA models (0 KDA layers, e.g. GLM-5.4) pass has_kda=false so they do not silently drop to exact cores
+    // when kda_wmma is unset/0. GLM-5.3 defaults to has_kda=true (unchanged).
+    const bool kda_ok = !has_kda || product->find("kda_wmma")->value == "1";
     return admitted && wmma->value == "1" &&
-        product->find("mla_wmma")->value == "1" && product->find("kda_wmma")->value == "1" &&
+        product->find("mla_wmma")->value == "1" && kda_ok &&
         product->find("attn_wmma")->value == "1";
 }
 
