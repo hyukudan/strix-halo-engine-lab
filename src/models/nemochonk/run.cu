@@ -1470,6 +1470,8 @@ int main(int argc, char **argv) try {
                           << " accept_rate " << (mtp_drafted ? double(mtp_accepted) / double(mtp_drafted) : 0.0)
                           << " tok_per_round " << (mtp_rounds ? double(use_multislot ? multislot_total_gen : gen_n) / double(mtp_rounds) : 0.0) << "\n";
             }
+            if (const auto env_desc = strix::envcfg::describe(); !env_desc.empty())
+                std::cerr << env_desc;
         }
 #ifdef STRIX_ROW_EP2
         if (plink)
@@ -1694,6 +1696,8 @@ int main(int argc, char **argv) try {
                           << " accept_rate " << (mtp_drafted ? double(mtp_accepted) / double(mtp_drafted) : 0.0)
                           << " tok_per_round " << (mtp_rounds ? double(gen_n) / double(mtp_rounds) : 0.0) << "\n";
             }
+            if (const auto env_desc = strix::envcfg::describe(); !env_desc.empty())
+                std::cerr << env_desc;
         }
         if (digest)
             std::cerr << "hidden digest " << hdig << "\n";
@@ -2065,6 +2069,8 @@ int main(int argc, char **argv) try {
                   << (drafts.dynamic ? " dynamic" : " fixed") << " windows " << drafts.windows << " drafted "
                   << drafts.drafted << " accepted " << drafts.accepted << " refused " << drafts.refused
                   << " dropped " << drafts.dropped << "\n";
+        if (const auto env_desc = strix::envcfg::describe(); !env_desc.empty())
+            std::cerr << env_desc;
     }
     if (digest)
         std::cerr << "hidden digest " << model.digest << "\n";
