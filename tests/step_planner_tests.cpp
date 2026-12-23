@@ -43,11 +43,8 @@ struct SliceReference {
         const SliceSlot* prompt = nullptr;
         bool decoding = false;
         const auto ahead = [&](const SliceSlot& a, const SliceSlot& b) {
-            if (!short_rows) return a.order < b.order;
-            const bool sa = a.remaining <= short_rows, sb = b.remaining <= short_rows;
-            if (sa != sb) return sa;
-            if (!sa && a.remaining != b.remaining) return a.remaining < b.remaining;
-            return a.order < b.order;
+            const bool sa = short_rows && a.remaining <= short_rows, sb = short_rows && b.remaining <= short_rows;
+            return sa != sb ? sa : a.order < b.order;
         };
         for (const auto& s : slots) {
             if (s.prefilling && (!prompt || ahead(s, *prompt))) prompt = &s;
@@ -204,14 +201,23 @@ void starvation_tests() {
 void long_prompt_shortest_remaining_tests() {
     StepPlanner planner;
     StepLimits limits;
-    limits.prompt_order = PromptOrder::short_class;
+    limits.prompt_order = PromptOrder::short_class_srf;
     limits.short_first_rows = 2048U;
 
-    // (a) A 3K prompt overtakes a 100K prompt under shortest-remaining-first in the long class.
+    // Incumbent short_class remains FIFO within the long class (100K arrived first, runs first).
     const std::vector<StepLane> two_long{
         {0U, true, 100000U, 0U, 0U},
         {1U, true, 3000U, 1U, 0U},
     };
+    {
+        StepLimits fifo_limits = limits;
+        fifo_limits.prompt_order = PromptOrder::short_class;
+        const auto fifo_plan = planner.plan(two_long, fifo_limits);
+        check(fifo_plan.prompt.size() == 1U && fifo_plan.prompt[0].lane == 0U && fifo_plan.overtaken.empty(),
+              "short_class incumbent: long prompts stay FIFO");
+    }
+
+    // (a) A 3K prompt overtakes a 100K prompt under shortest-remaining-first in the long class.
     auto plan = planner.plan(two_long, limits);
     check(plan.prompt.size() == 1U && plan.prompt[0].lane == 1U,
           "long SRF: 3K prompt overtakes 100K prompt");
