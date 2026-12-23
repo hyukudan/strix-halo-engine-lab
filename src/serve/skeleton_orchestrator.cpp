@@ -734,13 +734,21 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
     GenerationStats stats;
     auto first_emit = start;
     bool planner_ran = false;
+    bool local_planner_ran = false;
     double planner_ms = 0.0;
     std::uint64_t planner_cached_tokens = 0;
+    std::uint64_t branch_cached_tokens = 0;
+    std::uint64_t branch_max_cached_tokens = 0;
     const auto accumulate = [&](const GenerationStats& part) {
         stats.prefill_ms += part.prefill_ms;
         stats.cycles += part.cycles;
         stats.proposed += part.proposed;
         stats.accepted += part.accepted;
+    };
+    const auto accumulate_branch = [&](const GenerationStats& part) {
+        accumulate(part);
+        branch_cached_tokens += part.cached_tokens;
+        branch_max_cached_tokens = std::max(branch_max_cached_tokens, part.cached_tokens);
     };
     const auto emit = [&](std::span<const std::uint32_t> ids) {
         if (!stats.generated_tokens) first_emit = std::chrono::steady_clock::now();
@@ -767,6 +775,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (parent.cancelled()) return;
         if (!ticket->error().empty()) throw std::runtime_error(ticket->error());
         if (outline) {
+            local_planner_ran = true;
             planner_cached_tokens = ticket->stats().cached_tokens;
             accumulate(ticket->stats());
         } else {
@@ -786,8 +795,11 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             : std::min<std::size_t>(max_sections, kMaxBudgetSections);
         if (slots < 2 || k < 2) return single(request, nullptr, "slots");
         if (request.max_tokens < 2U * kMinSectionTokens + 1U) return single(request, nullptr, "budget");
+        const auto shared_prefix = static_cast<std::uint32_t>(
+            std::min<std::size_t>(request.prompt.size(), std::numeric_limits<std::uint32_t>::max()));
         auto planner = request;
         planner.output.reset();
+        planner.stable_prefix = shared_prefix;
         const std::string v2_prompt = plan_v2
             ? build_v2_planner_prompt(k, mode != SkeletonMode::on, plan_class)
             : std::string{};
@@ -976,6 +988,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                     }
                     if (parent.cancelled()) return;
                     if (!early_stopped && !ticket->error().empty()) throw std::runtime_error(ticket->error());
+                    local_planner_ran = true;
                     planner_cached_tokens = ticket->stats().cached_tokens;
                     accumulate(ticket->stats());
                     children.tickets.clear();
@@ -1266,6 +1279,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         for (const auto& point : plan.points) {
             auto child = request;
             child.output.reset();
+            child.stable_prefix = shared_prefix;
             child.prompt = prefix;
             const auto suffix = point.suffix.tokens();
             child.prompt.insert(child.prompt.end(), suffix.begin(), suffix.end());
@@ -1414,7 +1428,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         retry_err[i] = true;
                         const auto finish_time = std::chrono::steady_clock::now();
                         branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
-                        accumulate(ticket->stats());
+                        accumulate_branch(ticket->stats());
                         if (!is_contract && !stream.push(i, {}, true)) return;
                         ticket.reset();
                         --active;
@@ -1498,7 +1512,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         }
                         const auto finish_time = std::chrono::steady_clock::now();
                         branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
-                        accumulate(child);
+                        accumulate_branch(child);
                         if (child.finish != "stop") stats.finish = child.finish;
                         stats.sampling = child.sampling;
                         ticket.reset();
@@ -1528,7 +1542,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         const auto finish_time = std::chrono::steady_clock::now();
                         branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
                         const auto child = ticket->stats();
-                        accumulate(child);
+                        accumulate_branch(child);
                         if (child.finish != "stop") stats.finish = child.finish;
                         stats.sampling = child.sampling;
                         ticket.reset();
@@ -1547,7 +1561,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             const auto stitched_ids = tokenizer.encode(stitched, false);
             if (!stitched_ids.empty() && !emit(stitched_ids)) return;
         }
-        stats.cached_tokens = std::min(planner_cached_tokens, stats.prompt_tokens);
+        const std::uint64_t request_cached_tokens = local_planner_ran
+            ? planner_cached_tokens
+            : branch_max_cached_tokens;
+        stats.cached_tokens = std::min(request_cached_tokens, stats.prompt_tokens);
         const auto end = std::chrono::steady_clock::now();
         if (stats.generated_tokens) {
             const auto decode_start = plan_v2
@@ -1564,6 +1581,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (planned_count > count)
             stats.engine_extra.emplace_back("skeleton_planned_branches", std::to_string(planned_count));
         stats.engine_extra.emplace_back("skeleton_planner_ms", std::to_string(planner_ms));
+        if (planner_cached_tokens > 0)
+            stats.engine_extra.emplace_back("skeleton_planner_cached_tokens", std::to_string(planner_cached_tokens));
+        if (branch_cached_tokens > 0)
+            stats.engine_extra.emplace_back("skeleton_branch_cached_tokens", std::to_string(branch_cached_tokens));
         stats.engine_extra.emplace_back("effective_wall_tps",
             std::to_string(seconds > 0 ? static_cast<double>(stats.generated_tokens) / seconds : 0.0));
     };

@@ -160,6 +160,10 @@ void cycle(unsigned k, bool cancel, unsigned cap = 512, unsigned req_max = 1200)
         // B10: cached_tokens uses planner's own cached_tokens (clamped to prompt_tokens), never children's restored prefix.
         check(stats.prefill_ms == (expected_branches + 1) * 2.5, "prefill_ms mismatch");
         check(stats.cached_tokens == 0, "cold planner must report cached_tokens == 0");
+        check(extra_value(stats, "skeleton_branch_cached_tokens") == std::to_string(expected_branches * 3U),
+              "cold planner must still report summed branch cached_tokens");
+        check(extra_value(stats, "skeleton_planner_cached_tokens").empty(),
+              "cold planner must omit zero skeleton_planner_cached_tokens");
         check(stats.cycles == (expected_branches + 1) * 4 && stats.proposed == (expected_branches + 1) * 6 && stats.accepted == (expected_branches + 1) * 5, "spec stats mismatch");
         check(stats.decode_ms > 0 && stats.decode_ms < part.decode_ms, "decode_ms mismatch");
         check(extra_value(stats, "skeleton_branches") == std::to_string(expected_branches), "skeleton_branches mismatch");
@@ -2281,6 +2285,197 @@ void test_family_context_and_output_isolation() {
     }
 }
 
+void test_stable_prefix_and_cached_tokens_aggregation() {
+    // 1. Local warm planner + warm branches: planner and branches all receive
+    //    stable_prefix == request.prompt.size(); parent stats keep planner hit
+    //    clamped to prompt_tokens while engine_extra aggregates branch cache hits.
+    {
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("System prompt + user question about two topics", false);
+        const auto expected_prefix = static_cast<std::uint32_t>(request.prompt.size());
+        request.stable_prefix = 6; // Smaller caller prefix must be promoted to full shared prompt boundary.
+        request.max_tokens = 1024;
+        request.stop_tokens = {0};
+
+        SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, ""};
+        runner.mode = SkeletonMode::on;
+        runner.plan_v2 = true;
+        runner.plan_class = PlanClassHint::code;
+
+        std::jthread worker([&] { runner.run(request, parent, "cache-local-warm"); });
+
+        auto plan = queue.take(true).value();
+        check(plan.job.stable_prefix == expected_prefix,
+              "planner must receive stable_prefix == request.prompt.size()");
+        const std::string code_plan =
+            "CODE\n"
+            "=Keep minimal.\n"
+            "@@FILE index.html\n"
+            "<html><style>\n"
+            "@@UNIT css|1|Styles\n"
+            "</style><script>\n"
+            "@@UNIT js|2|Script\n"
+            "</script></html>\n"
+            "END\n";
+        plan.job.on_tokens(tokenizer.encode(code_plan, false));
+        GenerationStats planner_stats;
+        planner_stats.prompt_tokens = plan.job.prompt.size();
+        planner_stats.cached_tokens = expected_prefix + 4; // Larger than request.prompt -> parent clamps to prompt_tokens.
+        planner_stats.finish = "stop";
+        queue.finish(plan, planner_stats);
+
+        auto b0 = queue.take(true).value();
+        auto b1 = queue.take(true).value();
+        check(b0.job.stable_prefix == expected_prefix,
+              "first CODE branch must receive stable_prefix == request.prompt.size()");
+        check(b1.job.stable_prefix == expected_prefix,
+              "second CODE branch must receive stable_prefix == request.prompt.size()");
+
+        b0.job.on_tokens(tokenizer.encode("console.log('ok');\n```", false));
+        GenerationStats b0_stats;
+        b0_stats.prompt_tokens = b0.job.prompt.size();
+        b0_stats.cached_tokens = 40;
+        b0_stats.finish = "stop";
+        queue.finish(b0, b0_stats);
+
+        b1.job.on_tokens(tokenizer.encode("body { color: #111; }\n```", false));
+        GenerationStats b1_stats;
+        b1_stats.prompt_tokens = b1.job.prompt.size();
+        b1_stats.cached_tokens = 55;
+        b1_stats.finish = "stop";
+        queue.finish(b1, b1_stats);
+
+        worker.join();
+        bool done = false;
+        (void)parent.wait(1ms, done);
+        check(done && parent.error().empty(), "warm local CODE plan must succeed");
+        const auto st = parent.stats();
+        check(st.cached_tokens == expected_prefix,
+              "parent cached_tokens must clamp warm planner hit to prompt_tokens");
+        check(extra_value(st, "skeleton_planner_cached_tokens") == std::to_string(expected_prefix + 4U),
+              "skeleton_planner_cached_tokens must record raw planner cache hit");
+        check(extra_value(st, "skeleton_branch_cached_tokens") == "95",
+              "skeleton_branch_cached_tokens must sum all completed branch cache hits");
+    }
+
+    // 2. Remote planner (no local planner job) + warm branches:
+    //    parent cached_tokens reflects branch cache hit (clamped to prompt_tokens)
+    //    and engine_extra sums branch cache hits; retry preserves stable_prefix.
+    {
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Build a minimal dashboard", false);
+        const auto expected_prefix = static_cast<std::uint32_t>(request.prompt.size());
+        request.max_tokens = 1024;
+        request.stop_tokens = {0};
+
+        SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, ""};
+        runner.mode = SkeletonMode::on;
+        runner.plan_v2 = true;
+        runner.plan_class = PlanClassHint::code;
+        runner.planner_url = "http://127.0.0.1:8080/v1/chat/completions";
+        runner.planner_model = "remote-planner";
+        runner.remote_planner = [&](std::string_view, std::string_view, std::string_view,
+                                    std::string_view, std::uint32_t) {
+            RemotePlanReply r;
+            r.ok = true;
+            r.tokens = 20;
+            r.elapsed_ms = 5.0;
+            r.content =
+                "CODE\n"
+                "=Minimal.\n"
+                "@@FILE app.html\n"
+                "<style>\n@@UNIT css|1|Styles\n</style>\n"
+                "<script>\n@@UNIT js|2|Logic\n</script>\n"
+                "END\n";
+            return r;
+        };
+
+        std::jthread worker([&] { runner.run(request, parent, "cache-remote-warm"); });
+
+        auto b0 = queue.take(true).value();
+        auto b1 = queue.take(true).value();
+        check(b0.job.stable_prefix == expected_prefix && b1.job.stable_prefix == expected_prefix,
+              "remote-planned branches must receive stable_prefix == request.prompt.size()");
+
+        // Transient error on b0 triggers retry; retried job must keep stable_prefix.
+        queue.finish(b0, {}, "transient");
+        auto b0_retry = queue.take(true).value();
+        check(b0_retry.job.stable_prefix == expected_prefix,
+              "retried branch must preserve stable_prefix == request.prompt.size()");
+
+        b0_retry.job.on_tokens(tokenizer.encode("const x = 1;\n```", false));
+        GenerationStats s0;
+        s0.cached_tokens = 18;
+        s0.finish = "stop";
+        queue.finish(b0_retry, s0);
+
+        b1.job.on_tokens(tokenizer.encode("body { margin: 0; }\n```", false));
+        GenerationStats s1;
+        s1.cached_tokens = 22;
+        s1.finish = "stop";
+        queue.finish(b1, s1);
+
+        worker.join();
+        bool done = false;
+        (void)parent.wait(1ms, done);
+        check(done && parent.error().empty(), "remote warm CODE plan must succeed");
+        const auto st = parent.stats();
+        check(st.cached_tokens == 22,
+              "remote-planned parent cached_tokens must reflect max branch hit clamped to prompt_tokens");
+        check(extra_value(st, "skeleton_branch_cached_tokens") == "40",
+              "remote-planned skeleton_branch_cached_tokens must sum completed branch hits");
+        check(extra_value(st, "skeleton_planner_cached_tokens").empty(),
+              "remote-planned request must omit skeleton_planner_cached_tokens");
+    }
+
+    // 3. Zero branch cache hits: backwards compatibility (cached_tokens == 0, extra omitted).
+    {
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare two concepts", false);
+        request.max_tokens = 512;
+        request.stop_tokens = {0};
+
+        SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+        std::jthread worker([&] { runner.run(request, parent, "cache-zero-compat"); });
+
+        auto plan = queue.take(true).value();
+        check(plan.job.stable_prefix == request.prompt.size(),
+              "v1 planner must receive stable_prefix == request.prompt.size()");
+        plan.job.on_tokens(tokenizer.encode(R"(["Alpha","Beta"])", false));
+        queue.finish(plan, {});
+
+        auto b0 = queue.take(true).value();
+        auto b1 = queue.take(true).value();
+        check(b0.job.stable_prefix == request.prompt.size() &&
+              b1.job.stable_prefix == request.prompt.size(),
+              "v1 branches must receive stable_prefix == request.prompt.size()");
+        b0.job.on_tokens(Ids{'A', 0});
+        queue.finish(b0, {});
+        b1.job.on_tokens(Ids{'B', 0});
+        queue.finish(b1, {});
+
+        worker.join();
+        bool done = false;
+        (void)parent.wait(1ms, done);
+        check(done && parent.error().empty(), "zero-cache v1 plan must succeed");
+        const auto st = parent.stats();
+        check(st.cached_tokens == 0, "zero-cache request must report cached_tokens == 0");
+        check(extra_value(st, "skeleton_branch_cached_tokens").empty(),
+              "zero branch cache hits must omit skeleton_branch_cached_tokens");
+        check(extra_value(st, "skeleton_planner_cached_tokens").empty(),
+              "zero planner cache hits must omit skeleton_planner_cached_tokens");
+    }
+}
+
 int main() {
     using S = SkeletonOrchestrator;
     check(S::parse_outline(R"({"points":[{"title":"a"},{"title":"b"}]})").size() == 2);
@@ -2378,5 +2573,6 @@ int main() {
     test_plan_class_verdict_trie_mismatch_and_clock();
     test_remote_planner_code_and_fallback();
     test_family_context_and_output_isolation();
+    test_stable_prefix_and_cached_tokens_aggregation();
     std::cout << "PASS skeleton\n";
 }
