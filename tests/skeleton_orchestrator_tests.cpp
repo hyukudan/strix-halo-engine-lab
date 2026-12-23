@@ -827,6 +827,68 @@ void test_plan_v2_code_html_stitch_and_retry() {
           "v2 CODE must record skeleton_plan_class=contract");
     check(extra_value(parent.stats(), "skeleton_branches") == "2", "expected 2 v2 CODE branches");
 }
+
+void test_plan_v2_code_unclosed_trailing_and_length() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'C'};
+    request.max_tokens = 1200;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    runner.mode = SkeletonMode::on;
+    runner.plan_v2 = true;
+    std::jthread worker([&] { runner.run(request, parent, "v2-code-edge"); });
+
+    auto plan = queue.take(true).value();
+    const std::string code_plan =
+        "CODE\n"
+        "@@FILE app.js\n"
+        "@@UNIT a|1|Helper A\n"
+        "@@UNIT b|1|Helper B\n"
+        "@@UNIT c|1|Helper C\n"
+        "END\n";
+    plan.job.on_tokens(tokenizer.encode(code_plan, false));
+    bool cancelled = false;
+    for (int i = 0; i < 200; ++i) {
+        if (plan.ticket->cancelled()) { cancelled = true; break; }
+        std::this_thread::sleep_for(2ms);
+    }
+    check(cancelled, "v2 CODE edge must cancel planner ticket on END");
+    queue.finish(plan, {});
+
+    auto u0 = queue.take(true).value();
+    auto u1 = queue.take(true).value();
+    auto u2 = queue.take(true).value();
+    // (a) valid code ending cleanly without a closing fence (finish == "stop").
+    u0.job.on_tokens(tokenizer.encode("function a() { return 1; }\n", false));
+    GenerationStats stop_stats;
+    stop_stats.finish = "stop";
+    queue.finish(u0, stop_stats);
+    // (b) valid code + closing fence + trailing prose sentence (finish == "stop").
+    u1.job.on_tokens(tokenizer.encode("function b() { return 2; }\n```\nHope this helps!\n", false));
+    queue.finish(u1, stop_stats);
+    // (c) budget-truncated partial code (finish == "length") must be kept without retry.
+    u2.job.on_tokens(tokenizer.encode("function c() {\n  const x = ", false));
+    GenerationStats len_stats;
+    len_stats.finish = "length";
+    queue.finish(u2, len_stats);
+
+    // None of the three should trigger a retry.
+    check(!queue.take(false).has_value(), "clean/trailing/length CODE units must not retry");
+    worker.join();
+
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    const auto out = tokenizer.decode(ids, true);
+    check(done && parent.error().empty(), "v2 CODE edge cases should succeed");
+    check(out.find("function a() { return 1; }") != std::string::npos, "missing unit a without closing fence");
+    check(out.find("function b() { return 2; }") != std::string::npos, "missing unit b before trailing prose");
+    check(out.find("Hope this helps!") == std::string::npos, "trailing prose after closing fence must be dropped");
+    check(out.find("function c() {") != std::string::npos, "length-truncated partial unit c must be kept");
+    check(out.find("```") == std::string::npos, "no fence markers should remain in stitched CODE output");
+}
 } // namespace
 
 int main() {
@@ -914,5 +976,6 @@ int main() {
     test_plan_v2_seq_early_cancel_fallback();
     test_plan_v2_list_weighted_and_exact_opening();
     test_plan_v2_code_html_stitch_and_retry();
+    test_plan_v2_code_unclosed_trailing_and_length();
     std::cout << "PASS skeleton\n";
 }
