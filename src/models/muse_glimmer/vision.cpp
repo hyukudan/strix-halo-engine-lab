@@ -6,6 +6,7 @@
 #ifdef MUSE_VISION_CUDA
 #include "strix/vision/encoder_cuda.hpp"
 #endif
+#include "strix/weight/admission.hpp"
 #include "strix/weight/formats/packed_four.hpp"
 #include "strix/weight/tensor_access.hpp"
 
@@ -99,7 +100,6 @@ struct RawTensorInfo {
 
 struct ShardHandle {
     std::ifstream file;
-    std::uint64_t data_offset = 0;
 };
 
 std::vector<std::uint8_t> read_raw(std::map<std::string, ShardHandle>& shards,
@@ -111,7 +111,7 @@ std::vector<std::uint8_t> read_raw(std::map<std::string, ShardHandle>& shards,
     auto& sh = shards.at(info.shard);
     const std::size_t nbytes = static_cast<std::size_t>(info.end - info.begin);
     std::vector<std::uint8_t> buf(nbytes);
-    sh.file.seekg(static_cast<std::streamoff>(sh.data_offset + info.begin), std::ios::beg);
+    sh.file.seekg(static_cast<std::streamoff>(info.begin), std::ios::beg);
     if (!sh.file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(nbytes)))
         throw std::runtime_error("Muse vision: short read for " + name);
     return buf;
@@ -241,32 +241,24 @@ std::map<std::string, RawTensorInfo> parse_shard_headers(
             std::filesystem::path(shard_name).extension() != ".safetensors")
             throw std::invalid_argument("Muse vision: invalid shard name " + shard_name);
         const auto path = directory / shard_name;
+        weight::TensorIndex st_index;
+        const auto status = weight::load_safetensors(path, st_index);
+        if (!status) throw std::runtime_error("Muse vision: " + status.detail + " in " + path.string());
         ShardHandle sh;
         sh.file.open(path, std::ios::binary);
         if (!sh.file) throw std::runtime_error("Muse vision: cannot open " + path.string());
-        std::uint64_t header_len = 0;
-        if (!sh.file.read(reinterpret_cast<char*>(&header_len), 8) || header_len == 0 || header_len > (64ULL << 20U))
-            throw std::runtime_error("Muse vision: invalid safetensors header in " + path.string());
-        std::string header_str(static_cast<std::size_t>(header_len), '\0');
-        if (!sh.file.read(header_str.data(), static_cast<std::streamsize>(header_len)))
-            throw std::runtime_error("Muse vision: truncated safetensors header in " + path.string());
-        sh.data_offset = 8ULL + header_len;
-        const auto hdr = serve::parse_json(header_str);
-        for (const auto& [k, v] : hdr.as_object()) {
-            if (k == "__metadata__" || !v.is_object()) continue;
-            if (!k.starts_with("model.vision_tower.") &&
-                !k.starts_with("model.vision_adapter.") &&
-                !k.starts_with("model.vision_projection.")) continue;
+        for (const auto& raw : st_index.tensors) {
+            if (!raw.name.starts_with("model.vision_tower.") &&
+                !raw.name.starts_with("model.vision_adapter.") &&
+                !raw.name.starts_with("model.vision_projection.")) continue;
             RawTensorInfo info;
             info.shard = shard_name;
-            info.dtype = req_field(v, "dtype").as_string();
-            for (const auto& d : req_field(v, "shape").as_array())
-                info.shape.push_back(static_cast<std::size_t>(d.as_double()));
-            const auto& offs = req_field(v, "data_offsets").as_array();
-            if (offs.size() != 2) throw std::runtime_error("Muse vision: bad data_offsets for " + k);
-            info.begin = static_cast<std::uint64_t>(offs[0].as_double());
-            info.end = static_cast<std::uint64_t>(offs[1].as_double());
-            out.emplace(k, std::move(info));
+            info.dtype = raw.wire_dtype;
+            info.shape.reserve(raw.extents.size());
+            for (const auto d : raw.extents) info.shape.push_back(static_cast<std::size_t>(d));
+            info.begin = raw.payload.range.offset;
+            info.end = info.begin + raw.payload.range.bytes;
+            out.emplace(raw.name, std::move(info));
         }
         shards.emplace(shard_name, std::move(sh));
     }
