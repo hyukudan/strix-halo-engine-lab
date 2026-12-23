@@ -433,6 +433,11 @@ int run(int argc, char** argv) {
             "STRIX_NANO_DENSE_IU4A4 is not supported by hip_nemochonk_nano_serve "
             "(HTTP worker does not call build_all_a4w4_dense); unset it or set STRIX_NANO_DENSE_IU4A4=0");
     }
+    if (gn::bf16_band128_enabled()) {
+        throw std::invalid_argument(
+            "STRIX_NANO_BF16_BAND128 is not supported by hip_nemochonk_nano_serve "
+            "(HTTP worker does not call pack_all_dense_bf16_band128); unset it or set STRIX_NANO_BF16_BAND128=0");
+    }
 
     const bool force_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
     runner.skip_indexer = !force_indexer && (opts.ctx <= set.cfg.idx_top_k);
@@ -535,6 +540,7 @@ int run(int argc, char** argv) {
            << ",skip_idx=" << (runner.skip_indexer ? 1 : 0)
            << ",hc_f16_out=" << (hc_f16_out ? 1 : 0)
            << ",wmma_decode=" << (gn::wmma_decode_enabled() ? 1 : 0)
+           << ",bf16_band128=" << (gn::bf16_band128_enabled() ? 1 : 0)
            << ",prefill_chunk=" << runner.prefill_chunk
            << ",ctx=" << opts.ctx
            << ",hipblas=" << (use_hipblas ? 1 : 0)
@@ -567,6 +573,7 @@ int run(int argc, char** argv) {
         status.set("skip_indexer", sv::Json(runner.skip_indexer));
         status.set("hc_f16_out", sv::Json(hc_f16_out));
         status.set("wmma_decode", sv::Json(gn::wmma_decode_enabled()));
+        status.set("bf16_band128", sv::Json(gn::bf16_band128_enabled()));
         status.set("hipblas", sv::Json(use_hipblas));
         status.set("dense_fmt", sv::Json(std::string(gn::dense_fmt_name(opts.dense_fmt))));
         status.set("head_fmt", sv::Json(std::string(gn::head_fmt_name(eff_head_fmt))));

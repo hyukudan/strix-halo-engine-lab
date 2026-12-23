@@ -14949,10 +14949,13 @@ inline int run_main(int argc, char **argv) {
         if (profile == "exact" && wmma_decode_enabled()) {
             throw std::invalid_argument("STRIX_NANO_WMMA_DECODE=1 is disallowed under --profile exact (FP16 activation rounding)");
         }
+        const bool band128_req = bf16_band128_enabled();
+        if (profile == "exact" && band128_req) {
+            throw std::invalid_argument("STRIX_NANO_BF16_BAND128=1 is disallowed under --profile exact (enqueue_tight_rows changes FP32 reduction order vs raw BF16)");
+        }
         if (dense_iu4a4_enabled() && dense_fmt != DenseFmt::IU4) {
             std::cerr << "WARNING: STRIX_NANO_DENSE_IU4A4 is enabled but --dense-fmt is not iu4; A4W4 dense tables will not be built\n";
         }
-        const bool band128_req = bf16_band128_enabled();
 #ifdef __HIPCC__
         const bool band128_active = band128_req && (dense_fmt == DenseFmt::BF16);
         if (band128_req && dense_fmt != DenseFmt::BF16) {
