@@ -180,7 +180,7 @@
 {"include/strix/weight/shard_integrity.hpp", 0x1ebaf2502105baa6ULL},
 {"models/minimax-m3.1-flash.toml", 0x8aa1ee789617f8ffULL},
 {"src/bp_codec.cpp", 0x6fec1b9e2b5f27deULL},
-{"src/cli/cli.cpp", 0x5665ccb60e343366ULL},
+{"src/cli/cli.cpp", 0x185997c32e56e78cULL},
 {"src/core/cycle_pack.hip", 0x354effa92b344488ULL},
 {"src/core/dense_linear.hpp", 0x1f1c0e5750200be7ULL},
 {"src/core/embed_splice.hip", 0x34b76decb7c7e51dULL},
