@@ -689,7 +689,7 @@ std::string build_v2_planner_prompt(std::size_t max_units, bool allow_seq) {
     out.append(" balanced\n");
     out.append("\"@@UNIT id|size|exact signatures and what it does\" lines (~80-160 lines / size 10-20 each;\n");
     out.append("split oversized modules so largest/smallest size ratio stays <= 2x).\n");
-    out.append("Keep outer wrapper/closing tags (e.g. <!DOCTYPE html>, </script></body></html>) in the file shell,\n");
+    out.append("Keep outer wrapper and closing tags in the file shell,\n");
     out.append("never inside a unit; each unit emits only its own slice.\n");
     out.append("size = expected length in hundreds of tokens. Finish with END.");
     return out;
