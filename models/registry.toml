@@ -80,6 +80,16 @@ defaults = ["src/glm/load/glm_rank_defaults.hpp"]
 apps = ["apps/glm_rank_main.cpp", "apps/glm_serve_main.cpp"]
 adapter = ["src/glm/load/glm_model_description.hpp"]
 
+# Pre-quant descriptive specification for GLM-5.4 (glm_loop). Inspection-only until checkpoint & engine land.
+[models.glm_5_4]
+name = "glm-5.4"
+description = "models/glm-5.4.toml"
+family = "glm_loop"
+select = "exact"
+defaults = ["models/glm-5.4.toml"]
+apps = ["tests/glm_loop_config_tests.cpp", "tests/glm54_rot_lut225_shape_tests.cpp"]
+adapter = ["include/strix/glm/glm_loop_config.hpp", "src/glm/glm_loop_config.cpp"]
+
 [models.minimax_m3_1_flash]
 name = "minimax-m3.1-flash"
 description = "models/minimax-m3.1-flash.toml"

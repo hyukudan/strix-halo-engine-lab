@@ -24,6 +24,7 @@ strix_register_model_family(KEY qwen DESCRIPTIONS qwen3_8_flash_next qwen4_35b_a
 # Description and isolated reference build only. No service or installed launcher.
 strix_register_model_family(KEY nemochonk INSPECTION_ONLY nemochonk_flash_422b nemochonk_nano_95b)
 strix_register_model_family(KEY muse_glimmer INSPECTION_ONLY muse_glimmer_15_30b)
+strix_register_model_family(KEY glm_loop INSPECTION_ONLY glm_5_4)
 # Dense serving remains a dedicated binary on each backend.
 strix_register_model_family(KEY qwen35 DESCRIPTIONS qwen3_8_27b
     HIP_PRODUCTS strix-hip-qwen35-serve CUDA_PRODUCTS strix-cuda-qwen35-serve)
