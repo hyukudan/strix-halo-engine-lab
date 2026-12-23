@@ -36,9 +36,9 @@ else()
     set(_strix_pkg_required strix-serve strix-skeleton-serve strix-inspect-gguf)
 endif()
 
-set(STRIX_PACKAGE_CORE_TARGETS strix-serve strix-router strix-skeleton-serve strix-memory-plan strix-model-describe
+set(STRIX_PACKAGE_CORE_TARGETS strix strix-serve strix-router strix-skeleton-serve strix-memory-plan strix-model-describe
     strix-qwen-chain-plan strix-deepseek41-expert-server)
-set(STRIX_PACKAGE_TOOLS_TARGETS strix strix-inspect-gguf strix-tokenize strix-model-manifest strix-deepseek41-inspect
+set(STRIX_PACKAGE_TOOLS_TARGETS strix-inspect-gguf strix-tokenize strix-model-manifest strix-deepseek41-inspect
     strix-deepseek41-model-describe strix-ds41-prepare-load strix-gemma4-tokenize strix-pack strix-lowbit-pack-plan strix-lowbit-calib-pack)
 # Launcher products and dedicated family entry points share one catalog.
 foreach(_backend HIP CUDA)
@@ -326,7 +326,7 @@ set(CPACK_COMPONENTS_ALL ${_strix_pkg_components})
 set(CPACK_THREADS 0)
 
 set(CPACK_COMPONENT_CORE_DISPLAY_NAME "Strix core")
-set(CPACK_COMPONENT_CORE_DESCRIPTION "Shared serve shell (strix-serve), skeleton health server, memory planner and model registry.")
+set(CPACK_COMPONENT_CORE_DESCRIPTION "Strix CLI (strix), shared serve shell (strix-serve), skeleton health server, memory planner and model registry.")
 set(CPACK_COMPONENT_TOOLS_DISPLAY_NAME "Strix tools")
 set(CPACK_COMPONENT_TOOLS_DESCRIPTION "GGUF inspection, tokenizer, model manifest and capture comparison tools.")
 set(CPACK_COMPONENT_DOCS_DISPLAY_NAME "Strix documentation")
