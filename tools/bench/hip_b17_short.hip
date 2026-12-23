@@ -1,4 +1,4 @@
-// Link with hip_ds41_formats.hip, hip_ds41_routes_fast.hip and hip_ds41_formats_mall_q2_nt.hip
+// Link with hip_ds41_formats.hip and hip_ds41_routes_fast.hip
 // (-ffunction-sections -Wl,--gc-sections). Argument: two consecutive native w1/w2/w3 units.
 // Append --bandwidth for a layer file with at least 288 consecutive units.
 #include <hip/hip_runtime.h>
