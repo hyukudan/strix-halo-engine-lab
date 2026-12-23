@@ -539,6 +539,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         stats.prompt_tokens = request.prompt.size();
         stats.finish = "stop";
         std::vector<bool> retried(count, false);
+        std::vector<bool> empty_retried(count, false);
         std::vector<bool> retry_err(count, false);
         std::vector<bool> emitted(count, false);
         const auto retry_branch = [&](std::size_t i, bool clear_frontier, std::string_view reason,
@@ -551,11 +552,12 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             }
             auto replacement = queue.submit(std::move(retry_job));
             if (!replacement) {
-                if (required || queue.draining()) throw QueueUnavailableError(queue.draining());
+                if (required) throw QueueUnavailableError(queue.draining());
                 return false;
             }
             log_branch_retry(plan.request_id, i, reason, elapsed_ms, finish);
             retried[i] = true;
+            if (clear_frontier) empty_retried[i] = true;
             children.tickets[i] = std::move(replacement);
             branch_start[i] = std::chrono::steady_clock::now();
             return true;
@@ -571,6 +573,18 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 waited = true;
                 if (parent.cancelled()) return;
                 if (done && !ticket->error().empty()) {
+                    if (empty_retried[i] && !emitted[i] && branch_tokens[i] == 0) {
+                        retry_err[i] = true;
+                        const auto finish_time = std::chrono::steady_clock::now();
+                        branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
+                        accumulate(ticket->stats());
+                        if (!stream.push(i, {}, true)) return;
+                        ticket.reset();
+                        --active;
+                        --left;
+                        try_refill();
+                        continue;
+                    }
                     if (!retried[i] && !emitted[i] && ids.empty()) {
                         const auto elapsed_ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - branch_start[i]).count();
