@@ -40,12 +40,14 @@
 
 #ifdef __HIPCC__
 #include <hip/hip_runtime.h>
+#include "core/dense_linear.hpp"
 #include "core/hip_screened_head.hpp"
 #include "core/iu4_onfly.hpp"
 #include "hip/core/attn_splitkv_hip.cuh"
 #include "hip/core/nano_slot_kernels_hip.cuh"
 #include "models/nemochonk/flash_w4a16.cuh"
 #include "models/nemochonk/nano_hip_pf.cuh"
+#include "strix/weight/formats/bf16_exponent_band.hpp"
 #ifdef STRIX_NANO_USE_HIPBLAS
 #include <hipblas/hipblas.h>
 #define STRIX_NANO_HAS_BLAS 1
@@ -306,7 +308,7 @@ __device__ __forceinline__ float mxfp4_soa_dot32_hip(const uint4 *__restrict__ c
 // ---------------------------------------------------------------------------
 // GGUF v3 parser (multi-shard, {F32, BF16, MXFP4} zero-repack)
 // ---------------------------------------------------------------------------
-enum class GgmlType : std::uint32_t { F32 = 0, F16 = 1, Q8_0 = 8, BF16 = 30, MXFP4 = 39, Q8_0_SOA = 140, IU4_G64_SOA = 141, MXFP4_SOA = 142 };
+enum class GgmlType : std::uint32_t { F32 = 0, F16 = 1, Q8_0 = 8, BF16 = 30, MXFP4 = 39, Q8_0_SOA = 140, IU4_G64_SOA = 141, MXFP4_SOA = 142, BF16_BAND128 = 143 };
 enum class DenseFmt : std::uint8_t { BF16 = 0, Q8_0 = 1, IU4 = 2 };
 
 inline DenseFmt parse_dense_fmt(const std::string &s) {
@@ -2221,6 +2223,52 @@ struct ResidentStore {
                   << (double(before) / double(1ULL << 30)) << " -> "
                   << (double(after) / double(1ULL << 30)) << " GiB ("
                   << (after > 0 ? double(before) / double(after) : 0.0) << "x smaller, zero disk repack)\n";
+    }
+    void pack_bf16_band128_tensor(const std::string &name, STRIX_GN_API(Stream_t) stream,
+                                  size_t &bytes_before, size_t &bytes_after,
+                                  size_t &escapes_total, unsigned &count) {
+        namespace band = strix::weight::bf16_band;
+        auto it = map.find(name);
+        if (it == map.end() || it->second.dtype != GgmlType::BF16 || !it->second.dev) return;
+        if (!it->second.info || it->second.info->dims.size() < 2) return;
+        for (size_t di = 2; di < it->second.info->dims.size(); ++di)
+            if (it->second.info->dims[di] != 1) return;
+        const size_t k = size_t(it->second.info->dims[0]);
+        const size_t rows = size_t(it->second.info->dims[1]);
+        if (rows == 0U || k == 0U || (rows % 16U) != 0U || (k % band::kSuperWeights) != 0U) return;
+        const size_t raw_bytes = rows * k * sizeof(std::uint16_t);
+        std::vector<std::uint16_t> h_bf16(rows * k);
+        gpu::check(hipMemcpyAsync(h_bf16.data(), it->second.dev->p, raw_bytes, hipMemcpyDeviceToHost, stream));
+        gpu::check(hipStreamSynchronize(stream));
+        auto image = band::pack_matrix(h_bf16, rows, k);
+        if (image.bytes.empty() || image.bytes.size() >= raw_bytes) return;
+        auto out = std::make_unique<gpu::Buffer<Byte>>(image.bytes.size());
+        gpu::check(hipMemcpyAsync(out->p, image.bytes.data(), image.bytes.size(), hipMemcpyHostToDevice, stream));
+        gpu::check(hipStreamSynchronize(stream));
+        bytes_before += raw_bytes;
+        bytes_after += image.bytes.size();
+        escapes_total += image.plan.escapes;
+        total_bytes = total_bytes - raw_bytes + image.bytes.size();
+        // Drop raw BF16 copy immediately once packed so VRAM strictly decreases.
+        it->second.dev = std::move(out);
+        it->second.dtype = GgmlType::BF16_BAND128;
+        ++count;
+    }
+    void pack_all_dense_bf16_band128(STRIX_GN_API(Stream_t) stream, const char *label) {
+        size_t before = 0, after = 0, escapes = 0;
+        unsigned count = 0;
+        std::vector<std::string> names;
+        names.reserve(map.size());
+        for (const auto &[nm, _] : map)
+            if (is_dense_proj_tensor(nm)) names.push_back(nm);
+        for (const auto &nm : names)
+            pack_bf16_band128_tensor(nm, stream, before, after, escapes, count);
+        std::cout << label << " dense pack -> bf16_band128: " << count << " tensors, "
+                  << std::fixed << std::setprecision(2)
+                  << (double(before) / double(1ULL << 30)) << " -> "
+                  << (double(after) / double(1ULL << 30)) << " GiB ("
+                  << (before > 0 ? 100.0 * double(before - after) / double(before) : 0.0)
+                  << "% saved, escapes=" << escapes << ")\n";
     }
     struct A4W4Weight {
         std::unique_ptr<gpu::Buffer<Byte>> codes;
@@ -9947,6 +9995,11 @@ inline bool wmma_decode_enabled() {
     return enabled;
 }
 
+inline bool bf16_band128_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_BF16_BAND128", false);
+    return enabled;
+}
+
 inline bool dense_iu4a4_enabled() {
     static const bool enabled = []() -> bool {
         const char *raw = strix::envcfg::text("STRIX_NANO_DENSE_IU4A4");
@@ -11205,6 +11258,28 @@ struct NanoRunner {
         if (type == GgmlType::IU4_G64_SOA) {
             dispatch_matmat_iu4_g64_soa_hip(
                 static_cast<const std::uint8_t *>(w), X, Y, T, k, rows, clamp, stream);
+            return;
+        }
+        if (type == GgmlType::BF16_BAND128) {
+            namespace dl = strix::core::dense_linear;
+            namespace wd = strix::core::weight_decode;
+            namespace band = strix::weight::bf16_band;
+            const dl::View view{static_cast<const std::uint8_t *>(w), k, rows, band::row_bytes(k)};
+            if (T <= 4U) {
+                gpu::check(dl::enqueue_tight_rows<wd::Format::bf16_band128>(view, X, Y, T, stream));
+            } else {
+                // Chunk at <= 4 rows per call to stay within the spill-free tile (dense_linear.hpp:219-230).
+                for (unsigned offset = 0U; offset < T; offset += 4U) {
+                    const unsigned chunk = std::min(4U, T - offset);
+                    gpu::check(dl::enqueue_tight_rows<wd::Format::bf16_band128>(
+                        view, X + size_t(offset) * k, Y + size_t(offset) * rows, chunk, stream));
+                }
+            }
+            if (clamp >= 0.f) {
+                const size_t n = size_t(T) * rows;
+                apply_sq_clamp_inplace_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                    Y, n, clamp);
+            }
             return;
         }
 #else
@@ -14937,9 +15012,24 @@ inline int run_main(int argc, char **argv) {
         if (profile == "exact" && wmma_decode_enabled()) {
             throw std::invalid_argument("STRIX_NANO_WMMA_DECODE=1 is disallowed under --profile exact (FP16 activation rounding)");
         }
+        const bool band128_req = bf16_band128_enabled();
+        if (profile == "exact" && band128_req) {
+            throw std::invalid_argument("STRIX_NANO_BF16_BAND128=1 is disallowed under --profile exact (enqueue_tight_rows changes FP32 reduction order vs raw BF16)");
+        }
         if (dense_iu4a4_enabled() && dense_fmt != DenseFmt::IU4) {
             std::cerr << "WARNING: STRIX_NANO_DENSE_IU4A4 is enabled but --dense-fmt is not iu4; A4W4 dense tables will not be built\n";
         }
+#ifdef __HIPCC__
+        const bool band128_active = band128_req && (dense_fmt == DenseFmt::BF16);
+        if (band128_req && dense_fmt != DenseFmt::BF16) {
+            std::cerr << "WARNING: STRIX_NANO_BF16_BAND128 is enabled but --dense-fmt is not bf16; band128 packing skipped\n";
+        }
+#else
+        const bool band128_active = false;
+        if (band128_req) {
+            std::cerr << "WARNING: STRIX_NANO_BF16_BAND128=1 requires a HIP backend; keeping raw BF16\n";
+        }
+#endif
 #ifdef __HIPCC__
         const bool hc_f16_out = NanoRunner::hc_f16_out_enabled();
 #else
@@ -14957,7 +15047,8 @@ inline int run_main(int argc, char **argv) {
                   << " split_kv=" << (runner.split_kv_enabled ? "on" : "off")
                   << " wmma_decode=" << (wmma_decode_enabled() ? "on" : "off")
                   << " hc_f16_out=" << (hc_f16_out ? "on" : "off")
-                  << " window_ring=" << (runner.window_ring_mode ? "on" : "off") << "\n";
+                  << " window_ring=" << (runner.window_ring_mode ? "on" : "off")
+                  << " bf16_band128=" << (band128_active ? "on" : "off") << "\n";
     }
     auto prompt = parse_ids(prompt_ids_str);
     if (prompt_fill > 0) {
@@ -15030,6 +15121,8 @@ inline int run_main(int argc, char **argv) {
         if (dense_iu4a4_enabled() && dense_fmt == DenseFmt::IU4) {
             runner.store.build_all_a4w4_dense(runner.stream, "Main");
         }
+    } else if (bf16_band128_enabled()) {
+        runner.store.pack_all_dense_bf16_band128(runner.stream, "Main");
     }
     const HeadFmt eff_head_fmt =
         (head_fmt == HeadFmt::Auto)
