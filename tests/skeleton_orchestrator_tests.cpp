@@ -277,6 +277,12 @@ void test_section_empty_retry_once() {
     queue.finish(b0, {});
     auto b0_retry = queue.take(true).value();
     check(!b0_retry.job.fork_frontier, "empty retry must run without sibling fork_frontier");
+    const auto seed = tokenizer.encode("\n## One\n", false);
+    check(b0_retry.job.prompt.size() == b0.job.prompt.size() + seed.size() &&
+          std::equal(seed.begin(), seed.end(), b0_retry.job.prompt.end() - seed.size()),
+          "empty retry prompt must end with heading seed");
+    check(b0_retry.job.max_tokens + seed.size() == b0.job.max_tokens,
+          "empty retry must subtract heading seed from max_tokens");
     b0_retry.job.on_tokens(Ids{'A', 0});
     queue.finish(b0_retry, {});
     b1.job.on_tokens(Ids{'B', 0});
@@ -284,7 +290,10 @@ void test_section_empty_retry_once() {
     worker.join();
     bool done = false;
     auto ids = parent.wait(1ms, done);
-    check(done && parent.error().empty() && ids == Ids{'A', 'B'}, "single empty retry should succeed");
+    auto expected = seed;
+    expected.push_back('A');
+    expected.push_back('B');
+    check(done && parent.error().empty() && ids == expected, "single empty retry should emit seeded heading before body");
 }
 
 void test_section_empty_retry_exhausted() {
@@ -305,13 +314,17 @@ void test_section_empty_retry_exhausted() {
     queue.finish(b0, {});
     auto b0_retry = queue.take(true).value();
     check(!b0_retry.job.fork_frontier, "empty retry must clear fork_frontier");
+    const auto seed = tokenizer.encode("\n## One\n", false);
+    check(b0_retry.job.prompt.size() == b0.job.prompt.size() + seed.size() &&
+          std::equal(seed.begin(), seed.end(), b0_retry.job.prompt.end() - seed.size()),
+          "exhausted empty retry prompt must end with heading seed");
     queue.finish(b0_retry, {});
     b1.job.on_tokens(Ids{'B', 0});
     queue.finish(b1, {});
     worker.join();
     bool done = false;
     auto ids = parent.wait(1ms, done);
-    check(done && parent.error().empty() && ids == Ids{'B'}, "exhausted empty retry must finish cleanly without looping");
+    check(done && parent.error().empty() && ids == Ids{'B'}, "exhausted empty retry must not emit orphan heading");
     check(!queue.take(false).has_value(), "empty retry must run at most once");
 }
 
@@ -361,13 +374,17 @@ void test_section_empty_retry_error() {
     queue.finish(b0, {});
     auto b0_retry = queue.take(true).value();
     check(!b0_retry.job.fork_frontier, "empty retry must run without sibling fork_frontier");
+    const auto seed = tokenizer.encode("\n## One\n", false);
+    check(b0_retry.job.prompt.size() == b0.job.prompt.size() + seed.size() &&
+          std::equal(seed.begin(), seed.end(), b0_retry.job.prompt.end() - seed.size()),
+          "errored empty retry prompt must end with heading seed");
     queue.finish(b0_retry, {}, "retry backend error");
     b1.job.on_tokens(Ids{'B', 0});
     queue.finish(b1, {});
     worker.join();
     bool done = false;
     auto ids = parent.wait(1ms, done);
-    check(done && parent.error().empty() && ids == Ids{'B'}, "errored empty retry must close empty without failing sibling");
+    check(done && parent.error().empty() && ids == Ids{'B'}, "errored empty retry must not emit orphan heading");
 }
 
 void test_overload_status() {

@@ -542,10 +542,24 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         std::vector<bool> empty_retried(count, false);
         std::vector<bool> retry_err(count, false);
         std::vector<bool> emitted(count, false);
+        std::vector<Ids> pending_seed(count);
         const auto retry_branch = [&](std::size_t i, bool clear_frontier, std::string_view reason,
                                       bool required, double elapsed_ms, std::string_view finish) -> bool {
             auto retry_job = branch_jobs[i];
-            if (clear_frontier) retry_job.fork_frontier.reset();
+            Ids seed;
+            if (clear_frontier) {
+                retry_job.fork_frontier.reset();
+                if (!titles[i].empty()) {
+                    auto candidate = tokenizer.encode("\n## " + titles[i] + "\n", false);
+                    if (!candidate.empty() &&
+                        retry_job.max_tokens > candidate.size() &&
+                        retry_job.prompt.size() + candidate.size() + retry_job.max_tokens <= context) {
+                        retry_job.prompt.insert(retry_job.prompt.end(), candidate.begin(), candidate.end());
+                        retry_job.max_tokens -= static_cast<std::uint32_t>(candidate.size());
+                        seed = std::move(candidate);
+                    }
+                }
+            }
             if (retry_job.sampling.history) {
                 retry_job.sampling.history = retry_job.sampling.history->fresh(retry_job.max_tokens);
                 if (!thought.empty()) retry_job.sampling.history->commit(thought.back());
@@ -557,7 +571,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             }
             log_branch_retry(plan.request_id, i, reason, elapsed_ms, finish);
             retried[i] = true;
-            if (clear_frontier) empty_retried[i] = true;
+            if (clear_frontier) {
+                empty_retried[i] = true;
+                pending_seed[i] = std::move(seed);
+            }
             children.tickets[i] = std::move(replacement);
             branch_start[i] = std::chrono::steady_clock::now();
             return true;
@@ -596,6 +613,11 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 }
                 ids.erase(std::find_if(ids.begin(), ids.end(), stop), ids.end());
                 if (!ids.empty()) {
+                    if (!pending_seed[i].empty()) {
+                        if (!stream.push(i, pending_seed[i], false)) return;
+                        branch_tokens[i] += pending_seed[i].size();
+                        pending_seed[i].clear();
+                    }
                     emitted[i] = true;
                     branch_tokens[i] += ids.size();
                 }
