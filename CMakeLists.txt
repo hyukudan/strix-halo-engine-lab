@@ -11706,6 +11706,12 @@ if(BUILD_TESTING)
     target_link_libraries(strix-pair-layer-pipeline-tests PRIVATE Threads::Threads)
     strix_target_warnings(strix-pair-layer-pipeline-tests)
     add_test(NAME strix-pair-layer-pipeline-tests COMMAND strix-pair-layer-pipeline-tests)
+    # Backend-neutral strix/stage-v1 stage-pipeline wire contract (strix/pair/stage_wire.hpp).
+    add_executable(strix-pair-stage-wire-tests tests/pair_stage_wire_tests.cpp)
+    target_include_directories(strix-pair-stage-wire-tests PRIVATE include)
+    target_compile_features(strix-pair-stage-wire-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-pair-stage-wire-tests)
+    add_test(NAME strix-pair-stage-wire-tests COMMAND strix-pair-stage-wire-tests)
     # Pair prefill + state relay to one decoder (strix/pair/first_token.hpp prefill_relay): tail windows == one-node chunks,
     # looped visit ranges compose, visit state regions, two in-process ranks (decoder state == one rank).
     add_executable(strix-pair-prefill-relay-tests tests/pair_prefill_relay_tests.cpp)
