@@ -15456,25 +15456,33 @@ inline int run_main(int argc, char **argv) {
     if (profile_prefill) runner.pf_prof.print();
     if (profile_decode && runner.dec_prof.steps > 0) runner.dec_prof.print();
     if (concurrency > 1U && generated.size() > 1) {
-        const size_t timed_total = (stats_step_gen > 0 && multislot_total_gen > stats_step_gen)
+        const size_t timed_total = (multislot_total_gen >= stats_step_gen)
                                        ? (multislot_total_gen - stats_step_gen)
-                                       : multislot_total_gen;
+                                       : 0U;
         const size_t per_slot = generated.size() - 1;
-        const double timed_per_slot = double(timed_total) / double(concurrency);
-        const double agg_tps = double(timed_total) / std::max(decode_s, 1e-9);
-        const double per_tps = timed_per_slot / std::max(decode_s, 1e-9);
         std::cout << "Decode (C=" << concurrency << (distinct_prompts ? " distinct" : "") << "): "
                   << multislot_total_gen << " tok ("
-                  << per_slot << " tok/slot) in " << decode_s << " s ("
-                  << agg_tps << " tok/s agg, " << per_tps << " tok/s/slot)"
-                  << " | slot_parity=" << (distinct_prompts ? "DISTINCT" : (multislot_parity_ok ? "EXACT" : "MISMATCH")) << "\n";
+                  << per_slot << " tok/slot) in " << decode_s << " s";
+        if (stats_step_gen > 0U) std::cout << " [excl. " << stats_step_gen << " stats tok]";
+        if (timed_total > 0U) {
+            const double timed_per_slot = double(timed_total) / double(concurrency);
+            const double agg_tps = double(timed_total) / std::max(decode_s, 1e-9);
+            const double per_tps = timed_per_slot / std::max(decode_s, 1e-9);
+            std::cout << " (" << agg_tps << " tok/s agg, " << per_tps << " tok/s/slot)";
+        } else {
+            std::cout << " (n/a tok/s agg, n/a tok/s/slot)";
+        }
+        std::cout << " | slot_parity=" << (distinct_prompts ? "DISTINCT" : (multislot_parity_ok ? "EXACT" : "MISMATCH")) << "\n";
     } else if (generated.size() > 1) {
         const size_t total_gen = generated.size() - 1;
-        const size_t timed_gen = (stats_step_gen > 0 && total_gen > stats_step_gen)
-                                     ? (total_gen - stats_step_gen)
-                                     : total_gen;
-        std::cout << "Decode: " << total_gen << " tok in " << decode_s << " s ("
-                  << (double(timed_gen) / std::max(decode_s, 1e-9)) << " tok/s)\n";
+        const size_t timed_gen = (total_gen >= stats_step_gen) ? (total_gen - stats_step_gen) : 0U;
+        std::cout << "Decode: " << total_gen << " tok in " << decode_s << " s";
+        if (stats_step_gen > 0U) std::cout << " [excl. " << stats_step_gen << " stats tok]";
+        if (timed_gen > 0U) {
+            std::cout << " (" << (double(timed_gen) / std::max(decode_s, 1e-9)) << " tok/s)\n";
+        } else {
+            std::cout << " (n/a tok/s)\n";
+        }
     }
     if (want_expert_stats && expert_stats_summary.layers > 0U) {
         std::cout << std::fixed << std::setprecision(1)
