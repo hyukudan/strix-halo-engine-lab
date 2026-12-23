@@ -32,11 +32,15 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <type_traits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace strix::core::hip_screened_head {
@@ -1054,9 +1058,127 @@ inline Device upload(const void* host, std::size_t bytes) {
 }
 }  // namespace resident_memory
 
-// The resident screen of one BF16 softcap head: device plane, per-row norms, scratch. Built once at load from the
-// resident weights (one device -> host copy of the live rows); engine-neutral. Device bytes: the plane
-// (rows * plane row_bytes, 0.53 x the BF16 head at 8 bits) + 8 B per row of norms + scratch_layout(rows, capacity).
+// Immutable device plane buffers (narrow codes + per-row residual/amplitude norms) shared across
+// ResidentScreen instances bound to the same device weight buffer, shape, dtype, and bit-width.
+// Per-instance scratch remains private to each ResidentScreen so concurrent slots/streams never alias.
+enum class ScreenedPlaneDtype : std::uint8_t {
+    bf16 = 0,
+    q8_0 = 1,
+    packed_int8 = 2,
+    packed_q6p32 = 3,
+    packed_q6p32_tiled = 4,
+};
+
+struct ScreenedPlaneKey {
+    int device = 0;
+    std::uintptr_t weights_ptr = 0;
+    std::uintptr_t scales_ptr = 0;
+    std::size_t row_bytes = 0;
+    unsigned rows = 0;
+    unsigned width = 0;
+    unsigned bits = 0;
+    ScreenedPlaneDtype dtype = ScreenedPlaneDtype::bf16;
+
+    bool operator<(const ScreenedPlaneKey& other) const noexcept {
+        return std::tie(device, weights_ptr, scales_ptr, row_bytes, rows, width, bits, dtype) <
+               std::tie(other.device, other.weights_ptr, other.scales_ptr, other.row_bytes,
+                        other.rows, other.width, other.bits, other.dtype);
+    }
+};
+
+struct ScreenedPlaneBuffers {
+    resident_memory::Device data;
+    resident_memory::Device residual;
+    resident_memory::Device amplitude;
+    PlaneView view{};
+    screened_head::Bound bound{};
+    std::size_t plane_bytes = 0;
+};
+
+// Weak-reference cache of immutable ScreenedPlaneBuffers: when the last ResidentScreen holding a
+// plane is destroyed, its VRAM is freed immediately and the cache entry expires automatically, so
+// a subsequent weight allocation reused at the same address never observes stale plane data.
+class ScreenedPlaneCache {
+public:
+    std::shared_ptr<const ScreenedPlaneBuffers> lookup(const ScreenedPlaneKey& key) {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = entries_.find(key);
+        if (it == entries_.end()) return {};
+        if (auto shared = it->second.lock()) return shared;
+        entries_.erase(it);
+        return {};
+    }
+
+    std::shared_ptr<const ScreenedPlaneBuffers> insert_or_get(const ScreenedPlaneKey& key,
+                                                              std::shared_ptr<const ScreenedPlaneBuffers> buffers) {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (it->second.expired()) it = entries_.erase(it);
+            else ++it;
+        }
+        const auto it = entries_.find(key);
+        if (it != entries_.end()) {
+            if (auto existing = it->second.lock()) return existing;
+        }
+        entries_[key] = buffers;
+        return buffers;
+    }
+
+    void evict(const void* device_weights) noexcept {
+        const auto addr = reinterpret_cast<std::uintptr_t>(device_weights);
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (it->second.expired() || it->first.weights_ptr == addr || it->first.scales_ptr == addr)
+                it = entries_.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    void clear() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        entries_.clear();
+    }
+
+private:
+    std::mutex mu_;
+    std::map<ScreenedPlaneKey, std::weak_ptr<const ScreenedPlaneBuffers>> entries_;
+};
+
+inline ScreenedPlaneCache& screened_plane_cache() {
+    static ScreenedPlaneCache cache;
+    return cache;
+}
+
+inline void evict_screened_plane(const void* device_weights) noexcept {
+    screened_plane_cache().evict(device_weights);
+}
+
+inline void clear_screened_plane_cache() noexcept {
+    screened_plane_cache().clear();
+}
+
+// On UMA (integrated == 1), avoid a redundant large host vector copy when the weight allocation is
+// already host-accessible (pinned/mapped host memory or managed memory). For raw hipMalloc device
+// pointers, return nullptr and keep the safe hipMemcpyAsync D2H path.
+inline const void* direct_host_view_if_uma(const void* device_ptr, int device) noexcept {
+    int integrated = 0;
+    if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device) != hipSuccess || integrated == 0)
+        return nullptr;
+    hipPointerAttribute_t attr{};
+    if (hipPointerGetAttributes(&attr, device_ptr) != hipSuccess) {
+        static_cast<void>(hipGetLastError());
+        return nullptr;
+    }
+    if (attr.type == hipMemoryTypeHost && attr.hostPointer != nullptr) return attr.hostPointer;
+    if (attr.isManaged) return device_ptr;
+    return nullptr;
+}
+
+// The resident screen of one BF16 softcap head: shared immutable device plane + per-row norms, and
+// per-instance scratch. Built once per unique weight buffer (cached via weak_ptr in ScreenedPlaneCache)
+// and shared across slots/windows; engine-neutral. Device bytes: the plane (rows * plane row_bytes,
+// 0.53 x the BF16 head at 8 bits) + 8 B per row of norms + scratch_layout(rows, capacity).
 // Plane width: screened_head_plan::plane_bits. On synthetic Gaussian rows the 4-bit bound keeps nearly every row (CPU
 // test: 1200 of 1200, peaked cos 0.15 1175 of 1500), but on the real inkling2 head (K 2304, 201024 rows, gfx1151) the
 // one-row 4-bit pass 2 runs 7.3 us vs 5.7 us at 8 bits (no capacity fallback) while pass 1 drops 2181 -> 1801 us.
@@ -1097,27 +1219,53 @@ public:
         if (width % 32U || q8_row_bytes < width / 32U * 34U ||
             q8_row_bytes > std::numeric_limits<std::size_t>::max() / rows) return;
         const std::size_t total = std::size_t{rows} * q8_row_bytes;
-        std::vector<std::uint8_t> host(total);
-        check(hipMemcpyAsync(host.data(), device_q8_data, total, hipMemcpyDefault, stream));
-        check(hipStreamSynchronize(stream));
+        int device = 0;
+        check(hipGetDevice(&device));
         if (const auto opt = tiered_head::resolve(); opt.enabled) {
+            const auto* direct = static_cast<const std::uint8_t*>(direct_host_view_if_uma(device_q8_data, device));
+            std::vector<std::uint8_t> host;
+            if (direct) {
+                check(hipStreamSynchronize(stream));
+            } else {
+                host.resize(total);
+                check(hipMemcpyAsync(host.data(), device_q8_data, total, hipMemcpyDefault, stream));
+                check(hipStreamSynchronize(stream));
+            }
+            const std::span<const std::uint8_t> view{direct ? direct : host.data(), total};
             tiered_ = tiered_head::Resident::build(
                 {rows, width, tiered_head::Format::q8_0, q8_row_bytes, order, softcap},
-                device_q8_data, host, max_lanes, stream, opt);
+                device_q8_data, view, max_lanes, stream, opt);
             if (tiered_) max_lanes_ = max_lanes;
             return;  // A declined plane leaves the caller on its exact native order.
         }
         if (order != tiered_head::Order::dense16) return;
-        const auto plan = screened_head_plan::plan_resident_q8(host.data(), q8_row_bytes, rows, width, bits);
-        host = {};
-        if (!plan.usable) return;
         HeadSpec head{};
         head.rows = rows;
         head.width = width;
         head.softcap = softcap;
         head.q8_data = device_q8_data;
         head.q8_row_bytes = q8_row_bytes;
-        build(plan, head, max_lanes);
+        const ScreenedPlaneKey key{device, reinterpret_cast<std::uintptr_t>(device_q8_data), 0U, q8_row_bytes,
+                                   rows, width, bits, ScreenedPlaneDtype::q8_0};
+        if (auto cached = screened_plane_cache().lookup(key)) {
+            bind_plane(std::move(cached), head, max_lanes, device);
+            return;
+        }
+        const auto* direct = static_cast<const std::uint8_t*>(direct_host_view_if_uma(device_q8_data, device));
+        std::vector<std::uint8_t> host;
+        if (direct) {
+            check(hipStreamSynchronize(stream));
+        } else {
+            host.resize(total);
+            check(hipMemcpyAsync(host.data(), device_q8_data, total, hipMemcpyDefault, stream));
+            check(hipStreamSynchronize(stream));
+        }
+        const auto plan = screened_head_plan::plan_resident_q8(
+            direct ? direct : host.data(), q8_row_bytes, rows, width, bits);
+        host = {};
+        if (!plan.usable) return;
+        auto buffers = screened_plane_cache().insert_or_get(key, upload_plane(plan, rows, width));
+        bind_plane(std::move(buffers), head, max_lanes, device);
     }
 
     ResidentScreen(candidates::View candidates, unsigned rows, unsigned width, float softcap,
@@ -1126,61 +1274,120 @@ public:
         if (!hip_screened_head::candidates::valid(candidates, width) ||
             !plan::shape_supported(candidates.data, rows, width, softcap, plan::kPackedPlaneBits) ||
             max_lanes == 0U || max_lanes > plan::kMaxLanes) return;
+        int device = 0;
+        check(hipGetDevice(&device));
+        const auto dtype = candidates.format == candidates::Format::int8_row
+                               ? ScreenedPlaneDtype::packed_int8
+                               : (candidates.tiled ? ScreenedPlaneDtype::packed_q6p32_tiled
+                                                   : ScreenedPlaneDtype::packed_q6p32);
+        const ScreenedPlaneKey key{device,
+                                   reinterpret_cast<std::uintptr_t>(candidates.data),
+                                   reinterpret_cast<std::uintptr_t>(candidates.scales),
+                                   candidates::row_bytes(candidates.format, width),
+                                   rows,
+                                   width,
+                                   plan::kPackedPlaneBits,
+                                   dtype};
+        const HeadSpec head{nullptr, rows, width, softcap, candidates};
+        if (auto cached = screened_plane_cache().lookup(key)) {
+            bind_plane(std::move(cached), head, max_lanes, device);
+            return;
+        }
         check(hipStreamSynchronize(stream));
         const auto built = plan::read_packed_resident(candidates, rows, width, [](void* dst, const void* src, std::size_t n) {
             check(hipMemcpy(dst, src, n, hipMemcpyDeviceToHost));
         });
-        build(built, {nullptr, rows, width, softcap, candidates}, max_lanes);
+        if (!built.usable) return;
+        auto buffers = screened_plane_cache().insert_or_get(key, upload_plane(built, rows, width));
+        bind_plane(std::move(buffers), head, max_lanes, device);
     }
 
-    [[nodiscard]] bool usable() const noexcept { return tiered_ || scratch_ != nullptr; }
+    [[nodiscard]] bool usable() const noexcept { return tiered_ || (plane_ != nullptr && scratch_ != nullptr); }
     [[nodiscard]] const tiered_head::Resident* tiered() const noexcept { return tiered_.get(); }
+    [[nodiscard]] const std::shared_ptr<const ScreenedPlaneBuffers>& plane_buffers() const noexcept { return plane_; }
     [[nodiscard]] std::size_t device_bytes() const noexcept {
-        return tiered_ ? tiered_->device_bytes() : plane_bytes_ + scratch_bytes_;
+        return tiered_ ? tiered_->device_bytes() : (plane_ ? plane_->plane_bytes : 0U) + scratch_bytes_;
     }
     [[nodiscard]] bool unimodal() const noexcept { return unimodal_.has_value(); }
-    [[nodiscard]] unsigned plane_bits() const noexcept { return view_.bits; }
+    [[nodiscard]] unsigned plane_bits() const noexcept { return plane_ ? plane_->view.bits : 0U; }
 
 private:
+    static std::shared_ptr<const ScreenedPlaneBuffers> upload_plane(const screened_head_plan::ResidentPlan& plan,
+                                                                    unsigned rows, unsigned width) {
+        const auto& plane = plan.plane;
+        auto buffers = std::make_shared<ScreenedPlaneBuffers>();
+        buffers->data = upload(plane.data.data(), plane.data.size());
+        buffers->residual = upload(plane.residual.data(), plane.residual.size() * sizeof(float));
+        buffers->amplitude = upload(plane.amplitude.data(), plane.amplitude.size() * sizeof(float));
+        buffers->view = screened_head_plan::make_view(plan, buffers->data.get(), buffers->residual.get(),
+                                                      buffers->amplitude.get(), rows, width, plane.layout.bits);
+        buffers->bound = plan.bound;
+        buffers->plane_bytes = plan.device_bytes() - plan.layout.bytes;
+        return buffers;
+    }
+
+    void bind_plane(std::shared_ptr<const ScreenedPlaneBuffers> plane, HeadSpec head, unsigned max_lanes, int device) {
+        if (!plane) return;
+        const std::size_t scratch_bytes =
+            max_lanes == 1U ? scratch_layout(head.rows, kCapacity).bytes
+                            : screened_head_plan::lanes_layout(head.rows, kCapacity, max_lanes).bytes;
+        scratch_ = allocate(scratch_bytes);
+        plane_ = std::move(plane);
+        scratch_bytes_ = scratch_bytes;
+        max_lanes_ = max_lanes;
+        shared_limit_ = hip_screened_head::shared_limit(device);
+        head_ = head;
+    }
+
     void build(const std::uint16_t* device_weights, unsigned rows, unsigned width, float softcap, hipStream_t stream,
                unsigned bits, unsigned max_lanes) {
         if (max_lanes == 0U || max_lanes > screened_head_plan::kMaxLanes) return;
-        std::vector<std::uint16_t> host(std::size_t{rows} * width);
-        check(hipMemcpyAsync(host.data(), device_weights, host.size() * sizeof(std::uint16_t), hipMemcpyDeviceToHost,
-                             stream));
-        check(hipStreamSynchronize(stream));
+        int device = 0;
+        check(hipGetDevice(&device));
+        const std::size_t count = std::size_t{rows} * width;
         if (const auto opt = tiered_head::resolve(); opt.enabled && !unimodal_) {
+            const auto* direct = static_cast<const std::uint16_t*>(direct_host_view_if_uma(device_weights, device));
+            std::vector<std::uint16_t> host;
+            if (direct) {
+                check(hipStreamSynchronize(stream));
+            } else {
+                host.resize(count);
+                check(hipMemcpyAsync(host.data(), device_weights, count * sizeof(std::uint16_t),
+                                     hipMemcpyDeviceToHost, stream));
+                check(hipStreamSynchronize(stream));
+            }
+            const auto* bytes_ptr = reinterpret_cast<const std::uint8_t*>(direct ? direct : host.data());
             tiered_ = tiered_head::Resident::build(
                 {rows, width, tiered_head::Format::bf16, 2U * width, tiered_head::bf16_order, softcap},
-                device_weights, {reinterpret_cast<const std::uint8_t*>(host.data()), host.size() * 2U},
+                device_weights, {bytes_ptr, count * sizeof(std::uint16_t)},
                 max_lanes, stream, opt);
             if (tiered_) max_lanes_ = max_lanes;
             return;
         }
-        const auto plan = screened_head_plan::plan_resident(host, rows, width, bits);
+        const HeadSpec head{device_weights, rows, width, softcap};
+        const ScreenedPlaneKey key{device, reinterpret_cast<std::uintptr_t>(device_weights), 0U,
+                                   std::size_t{width} * sizeof(std::uint16_t), rows, width, bits,
+                                   ScreenedPlaneDtype::bf16};
+        if (auto cached = screened_plane_cache().lookup(key)) {
+            bind_plane(std::move(cached), head, max_lanes, device);
+            return;
+        }
+        const auto* direct = static_cast<const std::uint16_t*>(direct_host_view_if_uma(device_weights, device));
+        std::vector<std::uint16_t> host;
+        if (direct) {
+            check(hipStreamSynchronize(stream));
+        } else {
+            host.resize(count);
+            check(hipMemcpyAsync(host.data(), device_weights, count * sizeof(std::uint16_t),
+                                 hipMemcpyDeviceToHost, stream));
+            check(hipStreamSynchronize(stream));
+        }
+        const auto plan = screened_head_plan::plan_resident(
+            std::span<const std::uint16_t>{direct ? direct : host.data(), count}, rows, width, bits);
         host = {};
         if (!plan.usable) return;
-        build(plan, {device_weights, rows, width, softcap}, max_lanes);
-    }
-
-    void build(const screened_head_plan::ResidentPlan& plan, HeadSpec head, unsigned max_lanes) {
-        if (!plan.usable) return;
-        const auto& plane = plan.plane;
-        data_ = upload(plane.data.data(), plane.data.size());
-        residual_ = upload(plane.residual.data(), plane.residual.size() * sizeof(float));
-        amplitude_ = upload(plane.amplitude.data(), plane.amplitude.size() * sizeof(float));
-        const std::size_t scratch_bytes =
-            max_lanes == 1U ? plan.layout.bytes : screened_head_plan::lanes_layout(head.rows, kCapacity, max_lanes).bytes;
-        scratch_ = allocate(scratch_bytes);
-        plane_bytes_ = plan.device_bytes() - plan.layout.bytes;
-        scratch_bytes_ = scratch_bytes;
-        max_lanes_ = max_lanes;
-        int device = 0;
-        check(hipGetDevice(&device));
-        shared_limit_ = hip_screened_head::shared_limit(device);
-        view_ = screened_head_plan::make_view(plan, data_.get(), residual_.get(), amplitude_.get(), head.rows, head.width, plane.layout.bits);
-        bound_ = plan.bound;
-        head_ = head;
+        auto buffers = screened_plane_cache().insert_or_get(key, upload_plane(plan, rows, width));
+        bind_plane(std::move(buffers), head, max_lanes, device);
     }
 
 public:
@@ -1190,7 +1397,8 @@ public:
     hipError_t enqueue(const float* x, HipGreedyRowsReply* device_reply, hipStream_t stream) const {
         if (!usable()) return hipErrorNotReady;
         if (tiered_) return enqueue_lanes(x, 1U, tiered_->image().shape.width, device_reply, stream);
-        return enqueue_screened_greedy(view_, bound_, head_, x, static_cast<std::uint8_t*>(scratch_.get()), kCapacity,
+        return enqueue_screened_greedy(plane_->view, plane_->bound, head_, x,
+                                       static_cast<std::uint8_t*>(scratch_.get()), kCapacity,
                                        device_reply, stream, Grids{}, unimodal_ ? &*unimodal_ : nullptr);
     }
 
@@ -1230,7 +1438,8 @@ public:
             return tiered_->greedy(x, lanes, x_stride, TieredReply{device_replies}, stream);
         }
         const unsigned per = screened_head_plan::pass1_lanes(head_.width, lanes, shared_limit_);
-        const screened_head_plan::Launch launch{view_, bound_, head_, x, static_cast<std::uint8_t*>(scratch_.get()),
+        const screened_head_plan::Launch launch{plane_->view, plane_->bound, head_, x,
+                                                static_cast<std::uint8_t*>(scratch_.get()),
                                                 kCapacity, lanes, x_stride, Grids{}, per == 0U ? 1U : per};
         return enqueue_screened_greedy_lanes(launch, device_replies, stream, unimodal_ ? &*unimodal_ : nullptr, batched);
     }
@@ -1251,11 +1460,9 @@ private:
     static Device allocate(std::size_t bytes) { return resident_memory::allocate(bytes); }
     static Device upload(const void* host, std::size_t bytes) { return resident_memory::upload(host, bytes); }
 
-    Device data_, residual_, amplitude_, scratch_;
-    PlaneView view_{};
-    screened_head::Bound bound_{};
+    std::shared_ptr<const ScreenedPlaneBuffers> plane_;
+    Device scratch_;
     HeadSpec head_{};
-    std::size_t plane_bytes_ = 0;
     std::size_t scratch_bytes_ = 0;
     std::size_t shared_limit_ = 0;
     unsigned max_lanes_ = 0;

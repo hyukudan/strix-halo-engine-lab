@@ -760,9 +760,10 @@ void HipEngine::Impl::load(const std::string& path) {
     }
     alloc0(&d_arg, opt.packed_rows * 4U);
     pick.init();
-    // Screened LM head: opt-in Q8_0 identity-transform binding for greedy decode (STRIX_QWEN_SCREENED_LM_HEAD=1 enables).
+    // Screened LM head: bit-exact (EXACT) Q8_0 identity-transform binding for greedy decode
+    // (default-on; STRIX_QWEN_SCREENED_LM_HEAD=0 or STRIX_SCREENED_HEAD=0 disables).
     if (own_end == cfg.layers && head.fmt == 8U && !tp.slots &&
-        env_flag_default_off("STRIX_QWEN_SCREENED_LM_HEAD") && core::screened_head_plan::enabled()) {
+        strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD", true) && core::screened_head_plan::enabled()) {
         const unsigned lanes = std::min(std::max(kMaxRows, opt.packed_rows), core::screened_head_plan::kMaxLanes);
         screen.emplace(head.data, head.row_bytes, V, H, 0.0F, stream, core::screened_head_plan::kQ8PlaneBits, lanes);
         if (screen->usable()) {
