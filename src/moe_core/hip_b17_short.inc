@@ -46,7 +46,7 @@ __device__ __forceinline__ void down_octet(const unsigned char* row, const signe
 
 // out[output(entry) * outputs + o] for the W outputs of each wave; Waves waves per block. Early: the first
 // group of every weight row is issued before the activations are staged.
-template <WeightFormat Format, unsigned MaxRows, unsigned W, unsigned Waves, bool Early, bool Tail = false, bool Octets = false>
+template <WeightFormat Format, unsigned MaxRows, unsigned W, unsigned Waves, bool Early, bool Tail = false, bool Octets = false, bool MallNt = false>
 __global__ __launch_bounds__(32U * Waves) void routes_product_kernel(RoutesProductView view, unsigned dense_rows,
                                                                             unsigned dense_experts) {
     extern __shared__ int4 staged[];
@@ -67,7 +67,7 @@ __global__ __launch_bounds__(32U * Waves) void routes_product_kernel(RoutesProdu
 #pragma unroll
     for (unsigned w = 0; w < W; ++w) rows[w] = base + static_cast<unsigned long long>(min(first + w, view.outputs - 1U)) * view.row_bytes;
     RawGroup<Format> first_groups[W];
-    if constexpr (Early) load_first<Format, W, Tail>(rows, view.width, first_groups);
+    if constexpr (Early) load_first<Format, W, Tail, MallNt>(rows, view.width, first_groups);
     // Entries are staged MaxRows at a time; an entry's result does not depend on the others.
     for (unsigned chunk = 0; chunk < range.count; chunk += MaxRows) {
         const EntryRange part{range.begin + chunk, min(MaxRows, range.count - chunk), range.expert};
@@ -78,7 +78,7 @@ __global__ __launch_bounds__(32U * Waves) void routes_product_kernel(RoutesProdu
         if constexpr (Octets) {
             static_assert(Format == WeightFormat::mxfp4 && W == 1 && !Early && !Tail);
             down_octet<MaxRows>(rows[0], lds_codes, lds_deltas, part.count, acc[0]);
-        } else accumulate_rows<Format, MaxRows, W, Tail>(rows, lds_codes, lds_deltas, part.count, view.width, grid, acc, first_groups,
+        } else accumulate_rows<Format, MaxRows, W, Tail, MallNt>(rows, lds_codes, lds_deltas, part.count, view.width, grid, acc, first_groups,
                                                   Early && chunk == 0U);
         if (threadIdx.x % lanes != 0U) continue;
 #pragma unroll

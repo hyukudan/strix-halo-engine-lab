@@ -9598,8 +9598,7 @@ if(BUILD_TESTING AND NOT STRIX_CUDA_DS41_ONLY)
     add_test(NAME strix-deepseek41-serve-observe-tests COMMAND strix-deepseek41-serve-observe-tests)
 endif()
 if(STRIX_ENABLE_HIP_RUNTIME)
-    # src/hip_ds41_formats_mall_q2_nt.hip: the non-temporal Q2_K instance selected at run time by STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT=1.
-    add_library(strix_ds41_hip STATIC src/hip_ds41_formats.hip src/hip_ds41_formats_mall_q2_nt.hip src/hip_ds41_routes_fast.hip
+    add_library(strix_ds41_hip STATIC src/hip_ds41_formats.hip src/hip_ds41_routes_fast.hip
         src/hip_ds41_expert_tp.hip)
     target_link_libraries(strix_ds41_hip PUBLIC strix_ds41_formats "${STRIX_HIP_RUNTIME_LIBRARY}")
     if(TARGET strix_tierstream AND NOT STRIX_ENABLE_CUDA_DS41)
