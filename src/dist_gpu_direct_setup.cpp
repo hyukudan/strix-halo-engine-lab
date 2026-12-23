@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <random>
 #include <sstream>
@@ -137,16 +138,45 @@ struct OpenedLink {
     sgu_query query{};
     std::string driver;
 };
+struct PreflightState {
+    static constexpr std::int64_t kUnchecked = std::numeric_limits<std::int64_t>::min();
+    std::atomic<bool> cached{false};
+    std::atomic<std::int64_t> last_check_ns{kUnchecked};
+};
+
 OpenedLink open_link(const Usb4LayoutStream& stream, const Usb4AutoOptions& options, const GpuDirectSetup& setup, std::uint64_t generation) {
     const std::string cfg = stream.configfs;
-    // The adapter runs this before and after every ioctl: the configfs mode is re-read at most every 100 ms
-    // (the descriptor's own identity is checked on every call by the adapter).
-    auto checked = std::make_shared<std::chrono::steady_clock::time_point>();
-    const auto preflight = [cfg, checked] {
-        const auto now = std::chrono::steady_clock::now();
-        if (now - *checked < std::chrono::milliseconds(100)) return;
-        if (usb4::read_text(cfg + "/gpu_direct") != "1") throw std::runtime_error("gpu-direct: " + cfg + " is no longer in gpu_direct mode");
-        *checked = now;
+    // ConfigFS gpu_direct is verified during setup (including EAGAIN open retries) and re-verified on unexpected
+    // ioctl errors or session recovery. Once setup completes, the real-time hot path skips opening/reading
+    // /sys/kernel/config/.../gpu_direct unless STRIX_DIST_GPU_PREFLIGHT_MS > 0 opts into periodic re-checks.
+    const std::uint64_t recheck_ms = envcfg::number<std::uint64_t>("STRIX_DIST_GPU_PREFLIGHT_MS", 0U, 0U, 60000U);
+    auto preflight_state = std::make_shared<PreflightState>();
+    const auto preflight = [cfg, preflight_state, recheck_ms] {
+        if (preflight_state->cached.load(std::memory_order_acquire)) {
+            if (recheck_ms == 0U) return;
+            const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+            const auto last_ns = preflight_state->last_check_ns.load(std::memory_order_relaxed);
+            if (last_ns != PreflightState::kUnchecked &&
+                now_ns - last_ns < static_cast<std::int64_t>(recheck_ms) * 1000000LL)
+                return;
+            if (usb4::read_text(cfg + "/gpu_direct") != "1") {
+                preflight_state->last_check_ns.store(PreflightState::kUnchecked, std::memory_order_relaxed);
+                preflight_state->cached.store(false, std::memory_order_release);
+                throw std::runtime_error("gpu-direct: " + cfg + " is no longer in gpu_direct mode");
+            }
+            preflight_state->last_check_ns.store(now_ns, std::memory_order_relaxed);
+            return;
+        }
+        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count();
+        const auto last_ns = preflight_state->last_check_ns.load(std::memory_order_relaxed);
+        if (last_ns != PreflightState::kUnchecked && now_ns - last_ns < 100000000LL) return;
+        if (usb4::read_text(cfg + "/gpu_direct") != "1")
+            throw std::runtime_error("gpu-direct: " + cfg + " is no longer in gpu_direct mode");
+        preflight_state->last_check_ns.store(now_ns, std::memory_order_relaxed);
     };
     // The open is non-blocking: a stream whose peer end is not ready yet answers EAGAIN at once (0019), so
     // retry for a bounded time; any other error fails.
@@ -180,6 +210,37 @@ OpenedLink open_link(const Usb4LayoutStream& stream, const Usb4AutoOptions& opti
     // The peer of this stream must be the host of its cable.
     const auto peer_id = parse_uuid(usb4::read_text(options.sysfs + "/" + stream.xdomain + "/unique_id"));
     if (!same_uuid(q.fence.peer_uuid, peer_id)) fail(stream.device + ": the stream's peer is not the host of cable " + stream.xdomain);
+    // Setup verified gpu_direct mode and opened/queried the stream: cache preflight on the real-time hot path.
+    // Unexpected ioctl errors (excluding EAGAIN/EINTR) and session recovery clear the cache so verify() re-reads ConfigFS.
+    preflight_state->cached.store(true, std::memory_order_release);
+    if (io.ioctl_owned) {
+        auto base_owned = std::move(io.ioctl_owned);
+        io.ioctl_owned = [base_owned = std::move(base_owned), preflight_state](unsigned long command, void* argument) {
+            const auto res = base_owned(command, argument);
+            if (res.result < 0 && res.error != EAGAIN && res.error != EINTR) {
+                preflight_state->last_check_ns.store(PreflightState::kUnchecked, std::memory_order_relaxed);
+                preflight_state->cached.store(false, std::memory_order_release);
+            }
+            return res;
+        };
+    }
+    if (io.ioctl_call) {
+        auto base_call = std::move(io.ioctl_call);
+        io.ioctl_call = [base_call = std::move(base_call), preflight_state](unsigned long command, void* argument) {
+            if (command == SGU_IOC_RECOVER) {
+                preflight_state->last_check_ns.store(PreflightState::kUnchecked, std::memory_order_relaxed);
+                preflight_state->cached.store(false, std::memory_order_release);
+            }
+            const auto res = base_call(command, argument);
+            if (res.result < 0 && res.error != EAGAIN && res.error != EINTR) {
+                preflight_state->last_check_ns.store(PreflightState::kUnchecked, std::memory_order_relaxed);
+                preflight_state->cached.store(false, std::memory_order_release);
+            } else if (command == SGU_IOC_ARM && res.result == 0 && res.error == 0) {
+                preflight_state->cached.store(true, std::memory_order_release);
+            }
+            return res;
+        };
+    }
     auto& link = out.link;
     link.name = stream.device;
     link.io = std::move(io);
@@ -305,7 +366,7 @@ Session agree_session(Transport& control, std::uint32_t rank, const GpuDirectSet
     // complete peer manifest before opening a single DMA-BUF.
     const std::string manifest = " ABI " + std::to_string(SGU_ABI_COOKIE) + " " + std::to_string(SGU_ABI_MAJOR) +
         "." + std::to_string(SGU_ABI_MINOR) + " depth " + std::to_string(setup.depth) +
-        " max " + std::to_string(setup.max_streams) + " route " + std::to_string(device_route_identity(configured_device_route())) +
+        " max " + std::to_string(setup.max_streams) + " route " + std::to_string(configured_device_route_identity()) +
         " " + policy.text() + " " + inventory;
     const auto floor = std::max(clock, peer_clock);
     if (!peer_clock || floor >= UINT64_MAX - 1U) fail("invalid peer clock or epoch exhausted");
@@ -349,7 +410,7 @@ Binding bind_rings(GpuDirectLinks& exchange, std::uint32_t rank, Transport& cont
     if (!count || count > gpu_direct_max_links || count != exchange.link_count() || rank > 1 || !nonce)
         fail("invalid HELLO session");
     if (!options.rates_mbps.empty() && options.rates_mbps.size() != count) fail("one rate required per ring");
-    const auto route = std::to_string(device_route_identity(configured_device_route()));
+    const auto route = std::to_string(configured_device_route_identity());
     agree(control, "HELLO " + std::to_string(nonce) + " " + std::to_string(count) + " route " + route +
                    " spread " + std::to_string(options.spread_cables) + " rates " + std::to_string(options.rates_mbps.size()));
     std::vector<std::string> hello;

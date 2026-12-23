@@ -34,6 +34,7 @@ std::vector<std::uint32_t> groups;
 std::string bad_hello;
 std::uint64_t last_epoch = 0;
 unsigned hello_count = 0;
+strix::transport::GpuQueueSyscall owned_ioctl_reply{0, 0};
 
 struct Control : Transport {
     std::string corrupt, response, flip;
@@ -353,6 +354,51 @@ void setup() {
         bad_hello = fault;
         refuses([&] { (void)open(2); });
     }
+    bad_hello.clear();
+    // Hot-path preflight caching (W2-10): verified once at setup, cached on the real-time hot path,
+    // and invalidated immediately on unexpected ioctl errors (excluding EAGAIN/EINTR) or SGU_IOC_RECOVER.
+    {
+        ::unsetenv("STRIX_DIST_GPU_PREFLIGHT_MS");
+        const auto cfg_file = root / "0-1.0/data0/gpu_direct";
+        std::ofstream(cfg_file) << '1';
+        owned_ioctl_reply = {0, 0};
+        auto live = open(1);
+        const auto& io = inspect(live).links.at(0).io;
+        // Flip ConfigFS off after setup: hot-path ioctl_owned and require_current must NOT re-read ConfigFS.
+        std::ofstream(cfg_file) << '0';
+        require(io.ioctl_owned(SGU_IOC_SUBMIT, nullptr).result == 0, "cached hot-path ioctl_owned must succeed");
+        io.require_current();
+        // EAGAIN / EINTR are normal non-blocking answers and must keep the hot-path cache warm.
+        owned_ioctl_reply = {-1, EAGAIN};
+        require(io.ioctl_owned(SGU_IOC_EVENT, nullptr).error == EAGAIN, "EAGAIN preserved");
+        io.require_current();
+        owned_ioctl_reply = {-1, EINTR};
+        require(io.ioctl_owned(SGU_IOC_EVENT, nullptr).error == EINTR, "EINTR preserved");
+        io.require_current();
+        // An unexpected ioctl error must invalidate the cache so the immediate verify() re-reads ConfigFS.
+        owned_ioctl_reply = {-1, EIO};
+        require(io.ioctl_owned(SGU_IOC_EVENT, nullptr).error == EIO, "EIO preserved");
+        refuses([&] { io.require_current(); });
+        // Restoring ConfigFS + SGU_IOC_RECOVER -> SGU_IOC_ARM re-verifies and re-caches.
+        std::ofstream(cfg_file) << '1';
+        owned_ioctl_reply = {0, 0};
+        require(io.ioctl_call(SGU_IOC_RECOVER, nullptr).result == 0, "RECOVER succeeds when gpu_direct=1");
+        require(io.ioctl_call(SGU_IOC_ARM, nullptr).result == 0, "ARM re-caches preflight");
+        std::ofstream(cfg_file) << '0';
+        require(io.ioctl_owned(SGU_IOC_SUBMIT, nullptr).result == 0, "re-cached after ARM");
+        // SGU_IOC_RECOVER must always re-read ConfigFS and fail when gpu_direct=0.
+        refuses([&] { (void)io.ioctl_call(SGU_IOC_RECOVER, nullptr); });
+        // Explicit STRIX_DIST_GPU_PREFLIGHT_MS>0 opts back into periodic ConfigFS re-reads.
+        std::ofstream(cfg_file) << '1';
+        ::setenv("STRIX_DIST_GPU_PREFLIGHT_MS", "1", 1);
+        auto periodic = open(1);
+        const auto& pio = inspect(periodic).links.at(0).io;
+        std::ofstream(cfg_file) << '0';
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        refuses([&] { (void)pio.ioctl_owned(SGU_IOC_SUBMIT, nullptr); });
+        ::unsetenv("STRIX_DIST_GPU_PREFLIGHT_MS");
+        std::ofstream(cfg_file) << '1';
+    }
     fs::remove_all(root);
 }
 } // namespace
@@ -368,7 +414,10 @@ namespace strix::transport {
 GpuQueueIo open_linux_gpu_queue(const std::string&, std::function<void()> preflight) {
     preflight();
     GpuQueueIo io;
-    io.ioctl_call = [](unsigned long cmd, void* arg) {
+    io.require_current = preflight;
+    io.ioctl_call = [preflight](unsigned long cmd, void* arg) {
+        preflight();
+        if (cmd == SGU_IOC_RECOVER || cmd == SGU_IOC_ARM) return GpuQueueSyscall{0, 0};
         require(cmd == SGU_IOC_QUERY, "unexpected ioctl");
         auto& q = *static_cast<sgu_query*>(arg);
         q.fence.abi_cookie = SGU_ABI_COOKIE;
@@ -378,6 +427,10 @@ GpuQueueIo open_linux_gpu_queue(const std::string&, std::function<void()> prefli
         q.ring_frames = 256;
         q.state = SGU_STATE_OPEN;
         return GpuQueueSyscall{0, 0};
+    };
+    io.ioctl_owned = [preflight](unsigned long, void*) {
+        preflight();
+        return owned_ioctl_reply;
     };
     return io;
 }

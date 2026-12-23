@@ -2743,26 +2743,25 @@ std::vector<Route> parse_routes(const std::string& text) {
 // Measures every candidate (host path, direct on 1..rings rings) at a grid of sizes, both ranks in the same order;
 // rank 0 picks the fastest p50 per size and both apply its table.
 void Communicator::configure_routes() {
-    const std::string mode(configured_device_route());
+    const char* raw_route = strix::envcfg::text("STRIX_DIST_ROUTE");
+    const std::string mode(resolve_device_route(raw_route ? std::string_view(raw_route) : std::string_view{}));
     const bool host_allowed = transport_->name().rfind("tcp", 0) != 0;
     if (mode == "table") {
         // The measured defaults (2026-10-21, poll kernel). With host streams (mixed layout, e.g. data0 host + data1
-        // gpu_direct): small messages on the host path, two rings up to 1 MB, above that the host path up to the host
-        // capacity (the host route follows grow()), the mixed route only beyond it. Without (every stream
-        // gpu_direct): one ring up to 32 KB, two up to 256 KB, every ring above.
-        // Why not the mixed route above 1 MB (2026-11-30, 2bq pair): idle it is the fastest (64 MB 3.39 GB/s against
-        // 2.67), but the large messages are prefill exchanges that overlap compute, and under GPU load the rings' DMA
-        // falls to ~1 GB/s while the host path keeps 1.92 GB/s (mix 35 %: 1.42). DS41 8K EXACT pair: 1062.7 tok/s
-        // with the mixed tail, 1153.5 / 1147.9 with the host tail (host transport 1146.5), same logits.
-        const auto all = std::to_string(direct_->rings());
-        if (host_allowed && max_bytes_ > 1048576U)
-            routes_ = parse_routes("65536:host,1048576:gpu:2," + std::to_string(max_bytes_) + ":host,inf:mix:" + all + ":35");
-        else if (host_allowed && max_bytes_ >= 65536U)
-            routes_ = parse_routes("65536:host,1048576:gpu:2,inf:mix:" + all + ":35");
-        else
-            enable_lockstep_gpu_routes();
+        // gpu_direct): small messages on the host path (up to STRIX_DIST_ROUTE_HOST_MAX_BYTES, default 65536; 0 routes
+        // decode <=64 KiB directly to GPU-direct), two rings up to 1 MB, above that STRIX_DIST_ROUTE_LARGE (default
+        // "host": host up to max_bytes_ following grow(), mixed beyond; "gpu": all rings GPU-direct, closing the 16 MiB
+        // prefill host hole; "mix": 35 % host + all rings). Without host streams (every stream gpu_direct): one ring up
+        // to 32 KB, two up to 256 KB, every ring above.
+        // Why the incumbent defaults keep host bands (2026-11-30, 2bq pair): idle mix is faster (64 MB 3.39 GB/s vs
+        // 2.67), but large prefill exchanges overlap compute where rings' DMA fell to ~1 GB/s while host kept 1.92 GB/s
+        // (DS41 8K EXACT pair: 1062.7 tok/s mix tail vs 1153.5 / 1147.9 host tail). Use STRIX_DIST_ROUTE=gpu_table or
+        // STRIX_DIST_ROUTE_HOST_MAX_BYTES=0 / STRIX_DIST_ROUTE_LARGE=gpu|mix for clean 2x Strix A/B.
+        const auto options = configured_default_route_table_options();
+        routes_ = parse_routes(build_default_route_table(host_allowed, max_bytes_, direct_->rings(), options));
         return;
     }
+    if (mode == "gpu_table") { enable_lockstep_gpu_routes(); return; }
     if (mode == "gpu") { routes_ = {Route{SIZE_MAX, true, 0}}; return; }
     if (mode == "host") {
         if (!host_allowed) throw std::invalid_argument("STRIX_DIST_ROUTE=host: the transport is only a control channel here");
