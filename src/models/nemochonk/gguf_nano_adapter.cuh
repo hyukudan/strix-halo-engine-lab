@@ -15301,10 +15301,15 @@ inline int run_main(int argc, char **argv) {
     double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     size_t free_b = 0, total_b = 0;
     gpu::check(STRIX_GN_API(MemGetInfo)(&free_b, &total_b));
+#ifdef __HIPCC__
+    const bool multislot_graph_ok = (concurrency <= 8U);
+#else
+    const bool multislot_graph_ok = true;
+#endif
     std::cout << std::fixed << std::setprecision(2) << "Loaded "
               << (double(runner.store.total_bytes) / double(1ULL << 30)) << " GiB in " << load_s
               << " s | chunk=" << runner.prefill_chunk
-              << " graph=" << (!use_graph ? "off" : (concurrency > 8U ? "off(c>8)" : "on"))
+              << " graph=" << (!use_graph ? "off" : (!multislot_graph_ok ? "off(c>8)" : "on"))
               << " concurrency=" << concurrency
               << " mtp=" << (runner.mtp_drafter ? "loaded" : "off")
               << " indexer=" << (runner.skip_indexer ? "skip(ctx<=2048)" : "append")
@@ -15597,11 +15602,11 @@ inline int run_main(int argc, char **argv) {
                 runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
                 runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
                 runner.prof_end_decode_step();
-            } else if (use_graph && concurrency <= 8U) {
-                // Only capture multislot_decode_graph for concurrency <= 8: wider batches (16/32/64)
-                // enter T > 8 / T >= 16 branches that can lazily allocate scratch buffers (e.g.
-                // pf.hip_x16_tmp / pf.hip_x16_act) or synchronize inside stream capture, matching
-                // the <= 8 guard in nano_cohort_backend.hpp.
+            } else if (use_graph && multislot_graph_ok) {
+                // On HIP, only capture multislot_decode_graph for concurrency <= 8: wider batches
+                // (16/32/64) enter T > 8 / T >= 16 branches that can lazily allocate scratch buffers
+                // (e.g. pf.hip_x16_tmp / pf.hip_x16_act) or synchronize inside stream capture,
+                // matching the <= 8 guard in nano_cohort_backend.hpp. CUDA pre-warms C >= 16.
                 runner.multislot_decode_graph.launch(runner.stream, [&]() {
                     runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
                     runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
