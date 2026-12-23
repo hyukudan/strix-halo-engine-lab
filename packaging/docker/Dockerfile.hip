@@ -57,6 +57,9 @@ COPY --from=builder /stage/etc/strix /etc/strix
 
 RUN echo "/opt/rocm/lib" > /etc/ld.so.conf.d/rocm.conf && ldconfig
 
+RUN useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin strix
+USER strix
+
 EXPOSE 8080
 ENTRYPOINT ["strix-serve"]
 CMD ["--help"]

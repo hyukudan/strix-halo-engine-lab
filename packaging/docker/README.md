@@ -21,3 +21,5 @@ docker run --rm --gpus all -p 8080:8080 -v /path/to/models:/models:ro strix:cuda
 
 Override target architectures at build time with `--build-arg HIP_ARCHS=gfx1151` or `--build-arg CUDA_ARCHS=120`.
 Run `docker run --rm --entrypoint strix strix:hip doctor` to check runtime detection inside the container.
+Both runtime stages drop privileges to the unprivileged `strix` system user (matching `packaging/linux/sysusers-strix.conf`).
+Static Dockerfile hygiene is checked by `tests/packaging/test_dockerfiles.py` and `.github/workflows/docker-lint.yml`.
