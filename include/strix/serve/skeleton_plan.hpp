@@ -66,6 +66,10 @@ private:
 
 std::string build_v2_planner_prompt(std::size_t max_units, bool allow_seq);
 
+std::string build_compact_code_contract(
+    const SkeletonPlan& plan,
+    std::size_t max_shell_bytes = 1536U);
+
 std::vector<std::uint32_t> split_weighted_budgets(
     const SkeletonPlan& plan,
     std::uint32_t total_budget,

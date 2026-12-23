@@ -18,6 +18,13 @@ std::string_view trim_hws(std::string_view sv) {
     return sv;
 }
 
+std::string_view trim_trailing_hws(std::string_view sv) {
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
 std::string_view trim_ws(std::string_view sv) {
     while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
         sv.remove_prefix(1);
@@ -154,6 +161,84 @@ bool iequals(std::string_view a, std::string_view b) {
         }
     }
     return true;
+}
+
+bool is_html_file(std::string_view path) {
+    const std::string_view ext = file_extension_lower(path);
+    return iequals(ext, "html") || iequals(ext, "htm");
+}
+
+std::size_t find_ascii_ci(std::string_view haystack, std::string_view lower_needle) {
+    if (lower_needle.empty() || lower_needle.size() > haystack.size()) {
+        return std::string_view::npos;
+    }
+    for (std::size_t i = 0; i + lower_needle.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (std::size_t j = 0; j < lower_needle.size(); ++j) {
+            if (static_cast<char>(std::tolower(static_cast<unsigned char>(haystack[i + j]))) != lower_needle[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+bool contains_ascii_ci(std::string_view haystack, std::string_view lower_needle) {
+    return find_ascii_ci(haystack, lower_needle) != std::string_view::npos;
+}
+
+bool ends_with_ascii_ci(std::string_view sv, std::string_view lower_suffix) {
+    if (lower_suffix.size() > sv.size()) {
+        return false;
+    }
+    const std::size_t off = sv.size() - lower_suffix.size();
+    for (std::size_t j = 0; j < lower_suffix.size(); ++j) {
+        if (static_cast<char>(std::tolower(static_cast<unsigned char>(sv[off + j]))) != lower_suffix[j]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string strip_premature_html_close(
+    std::string_view body,
+    bool later_closes_script,
+    bool later_closes_body,
+    bool later_closes_html,
+    bool& stripped_body,
+    bool& stripped_html) {
+    stripped_body = false;
+    stripped_html = false;
+    std::string_view sv = body;
+    const auto rtrim = [](std::string_view& s) {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) {
+            s.remove_suffix(1);
+        }
+    };
+    rtrim(sv);
+    bool changed = false;
+    if (ends_with_ascii_ci(sv, "</html>")) {
+        sv.remove_suffix(7);
+        stripped_html = true;
+        changed = true;
+        rtrim(sv);
+    }
+    if (ends_with_ascii_ci(sv, "</body>") && (stripped_html || later_closes_body || later_closes_html)) {
+        sv.remove_suffix(7);
+        stripped_body = true;
+        changed = true;
+        rtrim(sv);
+    }
+    if (ends_with_ascii_ci(sv, "</script>") && later_closes_script) {
+        sv.remove_suffix(9);
+        changed = true;
+        rtrim(sv);
+    }
+    return changed ? std::string(sv) : std::string(body);
 }
 
 std::string make_comment(std::string_view file, std::string_view text) {
@@ -561,6 +646,10 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
                 if (duty.empty()) {
                     return set_invalid("invalid @@UNIT: empty duty");
                 }
+                const std::size_t indent_len = raw_line.find_first_not_of(" \t");
+                std::string unit_indent = (indent_len == std::string_view::npos)
+                    ? std::string{}
+                    : std::string(raw_line.substr(0, indent_len));
                 flush_shell_text(plan_, current_file, pending_shell);
                 const std::size_t unit_index = plan_.units.size();
                 PlanUnit unit;
@@ -568,7 +657,7 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
                 unit.duty.assign(duty.data(), duty.size());
                 unit.size = size;
                 plan_.units.push_back(std::move(unit));
-                plan_.shell.push_back(ShellPiece{current_file, {}, unit_index});
+                plan_.shell.push_back(ShellPiece{current_file, std::move(unit_indent), unit_index});
                 continue;
             }
 
@@ -595,9 +684,133 @@ std::string build_v2_planner_prompt(std::size_t max_units, bool allow_seq) {
     out.append(std::to_string(k));
     out.append(" lines\n");
     out.append("\"size|first line of the part exactly as it should appear\", in the user's language.\n");
-    out.append("CODE: \"@@FILE path\", then the real file text, with each large piece replaced by\n");
-    out.append("\"@@UNIT id|size|exact signatures and what it does\". Keep the frame minimal.\n");
+    out.append("CODE: optional \"=decision\" lines, then \"@@FILE path\" and minimal file shell with 2 to ");
+    out.append(std::to_string(k));
+    out.append(" balanced\n");
+    out.append("\"@@UNIT id|size|exact signatures and what it does\" lines (~80-160 lines / size 10-20 each;\n");
+    out.append("split oversized modules so largest/smallest size ratio stays <= 2x).\n");
+    out.append("Keep outer wrapper/closing tags (e.g. <!DOCTYPE html>, </script></body></html>) in the file shell,\n");
+    out.append("never inside a unit; each unit emits only its own slice.\n");
     out.append("size = expected length in hundreds of tokens. Finish with END.");
+    return out;
+}
+
+std::string build_compact_code_contract(
+    const SkeletonPlan& plan,
+    std::size_t max_shell_bytes) {
+    std::string out;
+    out.append("Shared contract:\n");
+    if (!plan.decisions.empty()) {
+        out.append("Decisions:\n");
+        for (const auto& dec : plan.decisions) {
+            out.append("- ");
+            out.append(dec);
+            out.push_back('\n');
+        }
+    }
+
+    std::vector<std::string> unit_file(plan.units.size());
+    std::vector<std::string> files;
+    for (const auto& piece : plan.shell) {
+        if (piece.unit.has_value() && *piece.unit < unit_file.size() && unit_file[*piece.unit].empty()) {
+            unit_file[*piece.unit] = piece.file;
+        }
+        if (!piece.file.empty() &&
+            std::find(files.begin(), files.end(), piece.file) == files.end()) {
+            files.push_back(piece.file);
+        }
+    }
+    const bool multi_file = files.size() > 1;
+
+    std::string shell_summary;
+    std::size_t shell_bytes = 0;
+    bool shell_truncated = false;
+    std::string last_file;
+    const auto ensure_file_header = [&](const std::string& file) -> bool {
+        if (file.empty() || file == last_file) {
+            return true;
+        }
+        const std::string hdr = "File: " + file + "\n";
+        if (shell_bytes + hdr.size() > max_shell_bytes) {
+            shell_truncated = true;
+            return false;
+        }
+        shell_summary.append(hdr);
+        shell_bytes += hdr.size();
+        last_file = file;
+        return true;
+    };
+    for (const auto& piece : plan.shell) {
+        if (piece.unit.has_value()) {
+            if (!ensure_file_header(piece.file)) {
+                break;
+            }
+            const std::size_t idx = *piece.unit;
+            const std::string unit_id = (idx < plan.units.size())
+                ? plan.units[idx].id
+                : std::to_string(idx);
+            const std::string placeholder = piece.text + "[unit " + unit_id + " here]\n";
+            if (shell_bytes + placeholder.size() > max_shell_bytes) {
+                shell_truncated = true;
+                break;
+            }
+            shell_summary.append(placeholder);
+            shell_bytes += placeholder.size();
+            continue;
+        }
+        const auto lines = split_lines_with_eol(piece.text);
+        for (const auto& [raw_line, _] : lines) {
+            const std::string_view line = trim_trailing_hws(raw_line);
+            if (trim_hws(line).empty()) {
+                continue;
+            }
+            if (!ensure_file_header(piece.file)) {
+                break;
+            }
+            const std::size_t need = line.size() + 1;
+            if (shell_bytes + need > max_shell_bytes) {
+                shell_truncated = true;
+                break;
+            }
+            shell_summary.append(line.data(), line.size());
+            shell_summary.push_back('\n');
+            shell_bytes += need;
+        }
+        if (shell_truncated) {
+            break;
+        }
+    }
+    if (!shell_summary.empty()) {
+        out.append("Shell:\n");
+        out.append(shell_summary);
+        if (shell_truncated) {
+            out.append("...\n");
+        }
+    } else if (!files.empty()) {
+        out.append("Files:");
+        for (const auto& f : files) {
+            out.push_back(' ');
+            out.append(f);
+        }
+        out.push_back('\n');
+    }
+
+    if (!plan.units.empty()) {
+        out.append("Units:\n");
+        for (std::size_t i = 0; i < plan.units.size(); ++i) {
+            const auto& u = plan.units[i];
+            out.append("- ");
+            out.append(u.id);
+            if (multi_file && !unit_file[i].empty()) {
+                out.append(" (");
+                out.append(unit_file[i]);
+                out.push_back(')');
+            }
+            out.append(": ");
+            out.append(u.duty);
+            out.push_back('\n');
+        }
+    }
     return out;
 }
 
@@ -863,7 +1076,29 @@ std::string stitch_contract_plan(
     std::string out;
     std::string current_file;
     bool started = false;
-    for (const auto& piece : plan.shell) {
+    bool deferred_body = false;
+    bool deferred_html = false;
+    const auto flush_deferred_html = [&]() {
+        if (!deferred_body && !deferred_html) {
+            return;
+        }
+        if (!out.empty() && out.back() != '\n') {
+            out.push_back('\n');
+        }
+        if (deferred_body) {
+            out.append("</body>\n");
+        }
+        if (deferred_html) {
+            out.append("</html>\n");
+        }
+        deferred_body = false;
+        deferred_html = false;
+    };
+    for (std::size_t s = 0; s < plan.shell.size(); ++s) {
+        const auto& piece = plan.shell[s];
+        if (started && piece.file != current_file) {
+            flush_deferred_html();
+        }
         if (multi_file && (!started || piece.file != current_file)) {
             if (!out.empty()) {
                 if (out.back() != '\n') {
@@ -874,10 +1109,34 @@ std::string stitch_contract_plan(
             out.append(make_comment(piece.file, std::string("FILE: ") + piece.file));
             out.push_back('\n');
             current_file = piece.file;
+        } else if (!started) {
+            current_file = piece.file;
         }
         started = true;
 
         if (!piece.unit.has_value()) {
+            if (is_html_file(piece.file)) {
+                const bool text_has_body = contains_ascii_ci(piece.text, "</body>");
+                const std::size_t html_pos = find_ascii_ci(piece.text, "</html>");
+                if (text_has_body) {
+                    deferred_body = false;
+                }
+                if (html_pos != std::string_view::npos) {
+                    if (deferred_body) {
+                        out.append(piece.text, 0, html_pos);
+                        if (!out.empty() && out.back() != '\n') {
+                            out.push_back('\n');
+                        }
+                        out.append("</body>\n");
+                        out.append(piece.text, html_pos);
+                        deferred_body = false;
+                    } else {
+                        out.append(piece.text);
+                    }
+                    deferred_html = false;
+                    continue;
+                }
+            }
             out.append(piece.text);
             continue;
         }
@@ -890,6 +1149,60 @@ std::string stitch_contract_plan(
         if (idx < unit_bodies.size()) {
             body = strip_code_fence(unit_bodies[idx]);
         }
+        if (is_html_file(piece.file) && !trim_ws(body).empty()) {
+            bool has_later_in_file = false;
+            bool later_shell_has_script = false;
+            bool later_shell_has_html = false;
+            bool later_shell_has_body = false;
+            for (std::size_t t = s + 1; t < plan.shell.size() && plan.shell[t].file == piece.file; ++t) {
+                if (plan.shell[t].unit.has_value()) {
+                    has_later_in_file = true;
+                } else if (!trim_ws(plan.shell[t].text).empty()) {
+                    has_later_in_file = true;
+                    if (contains_ascii_ci(plan.shell[t].text, "</script>")) {
+                        later_shell_has_script = true;
+                    }
+                    if (contains_ascii_ci(plan.shell[t].text, "</html>")) {
+                        later_shell_has_html = true;
+                    }
+                    if (contains_ascii_ci(plan.shell[t].text, "</body>")) {
+                        later_shell_has_body = true;
+                    }
+                }
+            }
+            if (has_later_in_file) {
+                bool sb = false;
+                bool sh = false;
+                body = strip_premature_html_close(
+                    body, later_shell_has_script, later_shell_has_body, later_shell_has_html, sb, sh);
+                if (sh && !later_shell_has_html) {
+                    deferred_html = true;
+                }
+                if (sb && !later_shell_has_body) {
+                    deferred_body = true;
+                }
+            } else {
+                if (contains_ascii_ci(body, "</body>")) {
+                    deferred_body = false;
+                }
+                const std::size_t html_pos = find_ascii_ci(body, "</html>");
+                if (html_pos != std::string_view::npos) {
+                    if (deferred_body) {
+                        std::string fixed;
+                        fixed.reserve(body.size() + 9);
+                        fixed.append(body, 0, html_pos);
+                        if (!fixed.empty() && fixed.back() != '\n') {
+                            fixed.push_back('\n');
+                        }
+                        fixed.append("</body>\n");
+                        fixed.append(body, html_pos);
+                        body = std::move(fixed);
+                        deferred_body = false;
+                    }
+                    deferred_html = false;
+                }
+            }
+        }
         if (trim_ws(body).empty()) {
             out.append(make_comment(piece.file, "STRIX_MISSING_UNIT: " + unit_id));
             out.push_back('\n');
@@ -900,6 +1213,7 @@ std::string stitch_contract_plan(
             }
         }
     }
+    flush_deferred_html();
     return out;
 }
 
