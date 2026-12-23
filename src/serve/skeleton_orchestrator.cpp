@@ -1,4 +1,5 @@
 #include "strix/serve/skeleton_orchestrator.hpp"
+#include "strix/serve/skeleton_plan.hpp"
 #include "strix/session/parallel_job.hpp"
 #include "strix/token_sampling.hpp"
 
@@ -6,6 +7,7 @@
 #include <charconv>
 #include <cctype>
 #include <cstdio>
+#include <limits>
 #include <thread>
 
 namespace strix::serve {
@@ -351,112 +353,271 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (slots < 2 || k < 2) return single(request, nullptr, "slots");
         if (request.max_tokens < 2U * kMinSectionTokens + 1U) return single(request, nullptr, "budget");
         auto planner = request;
-        const std::string hint_text = "\nPlan the answer in the user's language" +
-            std::string(reasoning_end.empty() ? " without reasoning" : "") +
-            ". Return only a JSON array of 2 to " +
-            std::to_string(k) + " independent section titles" +
-            (mode == SkeletonMode::on ? "" : ", or [] for a sequential task") + ".\n";
+        const std::string hint_text = plan_v2
+            ? ("\n" + build_v2_planner_prompt(k, mode != SkeletonMode::on) + "\n")
+            : ("\nPlan the answer in the user's language" +
+               std::string(reasoning_end.empty() ? " without reasoning" : "") +
+               ". Return only a JSON array of 2 to " +
+               std::to_string(k) + " independent section titles" +
+               (mode == SkeletonMode::on ? "" : ", or [] for a sequential task") + ".\n");
         const auto hint = tokenizer.encode(hint_text, false);
         planner.prompt.insert(planner.prompt.end(), hint.begin(), hint.end());
         // Force greedy sampling for the planner so outline structure is deterministic.
         planner.sampling.temperature = 0.0;
         planner.sampling.top_p = 1.0;
-        // Default planner budget (512) is capped at clamp(max_tokens / 4, 48, 256); explicit overrides apply up to max_tokens / 2.
+        // Default planner budget (512): v1 clamps [48, 256]; v2 clamps [96, 1024] for CODE shells.
         const auto effective_cap = (planner_max_tokens == 512U)
-            ? std::clamp<std::uint32_t>(request.max_tokens / 4U, 48U, 256U)
+            ? std::clamp<std::uint32_t>(request.max_tokens / 4U, plan_v2 ? 96U : 48U, plan_v2 ? 1024U : 256U)
             : planner_max_tokens;
         planner.max_tokens = std::min(effective_cap, request.max_tokens / 2U);
         if (!planner.max_tokens || planner.prompt.size() + planner.max_tokens > context)
             return single(request, nullptr, "planner_context");
-        Ids outline;
-        const auto planner_start = std::chrono::steady_clock::now();
-        planner_ran = true;
-        try {
-            single(planner, &outline);
-        } catch (const QueueUnavailableError&) {
-            throw;
-        } catch (const std::exception&) {
-            planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
-            children.tickets.clear();
-            if (parent.cancelled()) return;
-            return single(request, nullptr, "planner_error");
-        }
-        planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
-        if (parent.cancelled()) return;
         const auto stop = [&](auto id) {
             return std::find(request.stop_tokens.begin(), request.stop_tokens.end(), id) != request.stop_tokens.end();
         };
-        const auto spent = outline.size();
-        if (spent == 0) return single(request, nullptr, "planner_empty");
-        if (!outline.empty() && stop(outline.back())) outline.pop_back();
+
+        Ids outline;
         Ids thought;
-        if (!reasoning_end.empty()) {
-            const auto marker = tokenizer.find(reasoning_end);
-            const auto it = std::find(outline.begin(), outline.end(), marker);
-            if (it == outline.end() || marker >= tokenizer.vocab_size()) {
+        std::size_t spent = 0;
+        std::size_t planned_count = 0;
+        SkeletonPlan v2_plan;
+        std::vector<std::string> titles;
+        std::vector<std::uint32_t> unit_budgets;
+        std::vector<std::string> suffix_texts;
+        std::vector<std::string> retry_seeds;
+        std::string_view plan_class_name;
+        bool is_contract = false;
+
+        const auto planner_start = std::chrono::steady_clock::now();
+        planner_ran = true;
+
+        if (plan_v2) {
+            PlanParser parser(false);
+            auto status = PlanParser::Status::more;
+            bool seen_reasoning_end = reasoning_end.empty();
+            const auto marker = reasoning_end.empty() ? std::numeric_limits<std::uint32_t>::max()
+                                                      : tokenizer.find(reasoning_end);
+            bool early_stopped = false;
+            try {
+                auto planner_job = planner;
+                if (planner_job.sampling.history)
+                    planner_job.sampling.history = planner_job.sampling.history->fresh(planner_job.max_tokens);
+                if (published_history) *published_history = planner_job.sampling.history;
+                children.submit(queue, std::move(planner_job));
+                auto& ticket = children.tickets.back();
+                bool done = false;
+                while (!done && !parent.cancelled()) {
+                    auto ids = ticket->wait(20ms, done);
+                    if (ids.empty()) continue;
+                    spent += ids.size();
+                    const auto stop_it = std::find_if(ids.begin(), ids.end(), stop);
+                    const bool hit_stop = (stop_it != ids.end());
+                    if (hit_stop) ids.erase(stop_it, ids.end());
+                    std::span<const std::uint32_t> feed_span;
+                    if (!seen_reasoning_end) {
+                        const auto it = (marker < tokenizer.vocab_size())
+                            ? std::find(ids.begin(), ids.end(), marker)
+                            : ids.end();
+                        if (it == ids.end()) {
+                            thought.insert(thought.end(), ids.begin(), ids.end());
+                        } else {
+                            thought.insert(thought.end(), ids.begin(), it + 1);
+                            seen_reasoning_end = true;
+                            feed_span = std::span<const std::uint32_t>(&*(it + 1),
+                                static_cast<std::size_t>(ids.end() - (it + 1)));
+                        }
+                    } else {
+                        feed_span = ids;
+                    }
+                    if (!feed_span.empty()) {
+                        outline.insert(outline.end(), feed_span.begin(), feed_span.end());
+                        const auto chunk = tokenizer.decode(feed_span, false);
+                        status = parser.feed(chunk);
+                        if (status == PlanParser::Status::sequential ||
+                            status == PlanParser::Status::complete ||
+                            status == PlanParser::Status::invalid) {
+                            early_stopped = true;
+                            ticket->cancel();
+                            break;
+                        }
+                    }
+                    if (hit_stop) break;
+                }
+                if (parent.cancelled()) return;
+                if (!early_stopped && !ticket->error().empty()) throw std::runtime_error(ticket->error());
+                planner_cached_tokens = ticket->stats().cached_tokens;
+                accumulate(ticket->stats());
+                children.tickets.clear();
+            } catch (const QueueUnavailableError&) {
+                throw;
+            } catch (const std::exception&) {
+                planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
+                children.tickets.clear();
+                if (parent.cancelled()) return;
+                return single(request, nullptr, "planner_error");
+            }
+            planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
+            if (parent.cancelled()) return;
+            if (spent == 0) return single(request, nullptr, "planner_empty");
+            if (!seen_reasoning_end) {
                 log_planner_fallback("planner_no_reasoning_end", request_id, spent, planner.max_tokens,
-                                     true, tokenizer.decode(outline, false));
+                                     true, tokenizer.decode(thought, false));
                 return single(request, nullptr, "planner_no_reasoning_end");
             }
-            thought.assign(outline.begin(), it + 1);
-            outline.erase(outline.begin(), it + 1);
-        }
-        if (outline.empty()) return single(request, nullptr, "planner_empty");
-        // Keep control tokens visible when checking for thinking tags so skip_control=true
-        // cannot silently erase <think>/</think> when reasoning_end is empty.
-        const auto raw_outline = tokenizer.decode(outline, false);
-        const bool raw_has_think = reasoning_end.empty() &&
-            (raw_outline.find("</think>") != std::string::npos ||
-             raw_outline.find("<think>") != std::string::npos ||
-             raw_outline.find("</thinking>") != std::string::npos ||
-             raw_outline.find("<thinking>") != std::string::npos);
-        std::string outline_text;
-        if (raw_has_think) {
-            std::size_t after_close = 0;
-            bool found_close_token = false;
-            for (const std::string_view close_tag : {"</think>", "</thinking>"}) {
-                const auto id = tokenizer.find(close_tag);
-                if (id >= tokenizer.vocab_size()) continue;
-                for (std::size_t i = outline.size(); i > 0; --i) {
-                    if (outline[i - 1] == id) {
-                        if (!found_close_token || i > after_close) {
-                            after_close = i;
-                            found_close_token = true;
+            if (outline.empty()) return single(request, nullptr, "planner_empty");
+            if (status == PlanParser::Status::more) status = parser.finish();
+            if (status == PlanParser::Status::sequential)
+                return single(request, nullptr, "planner_declined");
+            if (status != PlanParser::Status::complete) {
+                log_planner_fallback("planner_parse_failed", request_id, spent, planner.max_tokens,
+                                     !reasoning_end.empty(), parser.error());
+                return single(request, nullptr, "planner_parse_failed");
+            }
+            v2_plan = parser.plan();
+            if (spent + v2_plan.units.size() > request.max_tokens)
+                return single(request, nullptr, "budget");
+            const auto budget = request.max_tokens - static_cast<std::uint32_t>(spent);
+            if (budget / kMinSectionTokens < 2)
+                return single(request, nullptr, "budget");
+            planned_count = v2_plan.units.size();
+            merge_excess_units(v2_plan, budget, kMinSectionTokens);
+            if (v2_plan.units.size() < 2)
+                return single(request, nullptr, "budget");
+            unit_budgets = split_weighted_budgets(v2_plan, budget, kMinSectionTokens);
+            is_contract = (v2_plan.kind == PlanClass::contract);
+            plan_class_name = is_contract ? "contract" : "sections";
+            titles.reserve(v2_plan.units.size());
+            suffix_texts.reserve(v2_plan.units.size());
+            if (!is_contract) retry_seeds.reserve(v2_plan.units.size());
+            for (std::size_t i = 0; i < v2_plan.units.size(); ++i) {
+                const auto& u = v2_plan.units[i];
+                if (is_contract) {
+                    titles.push_back(u.id);
+                    std::string unit_file;
+                    for (const auto& piece : v2_plan.shell) {
+                        if (piece.unit.has_value() && *piece.unit == i) {
+                            unit_file = piece.file;
+                            break;
                         }
-                        break;
                     }
+                    std::string s = "\nImplement ONLY unit " + u.id;
+                    if (!unit_file.empty()) s += " in " + unit_file;
+                    s += ": " + u.duty + ".\n";
+                    if (!v2_plan.decisions.empty()) {
+                        s += "Respect these decisions:\n";
+                        for (const auto& dec : v2_plan.decisions) s += "- " + dec + "\n";
+                    }
+                    s += "Emit ONLY that unit's code inside a single fenced code block. Do not include @@FILE, @@UNIT, or other units.\n";
+                    suffix_texts.push_back(std::move(s));
+                } else {
+                    titles.push_back(u.opening);
+                    retry_seeds.push_back("\n" + u.opening + "\n");
+                    std::string s = "\nWrite only part " + std::to_string(i + 1) + " starting with:\n" +
+                        u.opening + "\n";
+                    if (!v2_plan.decisions.empty()) {
+                        s += "Respect these decisions:\n";
+                        for (const auto& dec : v2_plan.decisions) s += "- " + dec + "\n";
+                    }
+                    s += "Answer directly without further reasoning.\n";
+                    suffix_texts.push_back(std::move(s));
                 }
             }
-            if (found_close_token) {
-                const auto tail = std::span<const std::uint32_t>(outline).subspan(after_close);
-                const auto raw_tail = tokenizer.decode(tail, false);
-                const bool tail_unclosed =
-                    raw_tail.find("<think>") != std::string::npos ||
-                    raw_tail.find("<thinking>") != std::string::npos;
-                outline_text = tail_unclosed ? raw_tail : tokenizer.decode(tail, true);
-            } else {
-                outline_text = raw_outline;
-            }
         } else {
-            outline_text = tokenizer.decode(outline, true);
+            try {
+                single(planner, &outline);
+            } catch (const QueueUnavailableError&) {
+                throw;
+            } catch (const std::exception&) {
+                planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
+                children.tickets.clear();
+                if (parent.cancelled()) return;
+                return single(request, nullptr, "planner_error");
+            }
+            planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
+            if (parent.cancelled()) return;
+            spent = outline.size();
+            if (spent == 0) return single(request, nullptr, "planner_empty");
+            if (!outline.empty() && stop(outline.back())) outline.pop_back();
+            if (!reasoning_end.empty()) {
+                const auto marker = tokenizer.find(reasoning_end);
+                const auto it = std::find(outline.begin(), outline.end(), marker);
+                if (it == outline.end() || marker >= tokenizer.vocab_size()) {
+                    log_planner_fallback("planner_no_reasoning_end", request_id, spent, planner.max_tokens,
+                                         true, tokenizer.decode(outline, false));
+                    return single(request, nullptr, "planner_no_reasoning_end");
+                }
+                thought.assign(outline.begin(), it + 1);
+                outline.erase(outline.begin(), it + 1);
+            }
+            if (outline.empty()) return single(request, nullptr, "planner_empty");
+            // Keep control tokens visible when checking for thinking tags so skip_control=true
+            // cannot silently erase <think>/</think> when reasoning_end is empty.
+            const auto raw_outline = tokenizer.decode(outline, false);
+            const bool raw_has_think = reasoning_end.empty() &&
+                (raw_outline.find("</think>") != std::string::npos ||
+                 raw_outline.find("<think>") != std::string::npos ||
+                 raw_outline.find("</thinking>") != std::string::npos ||
+                 raw_outline.find("<thinking>") != std::string::npos);
+            std::string outline_text;
+            if (raw_has_think) {
+                std::size_t after_close = 0;
+                bool found_close_token = false;
+                for (const std::string_view close_tag : {"</think>", "</thinking>"}) {
+                    const auto id = tokenizer.find(close_tag);
+                    if (id >= tokenizer.vocab_size()) continue;
+                    for (std::size_t i = outline.size(); i > 0; --i) {
+                        if (outline[i - 1] == id) {
+                            if (!found_close_token || i > after_close) {
+                                after_close = i;
+                                found_close_token = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (found_close_token) {
+                    const auto tail = std::span<const std::uint32_t>(outline).subspan(after_close);
+                    const auto raw_tail = tokenizer.decode(tail, false);
+                    const bool tail_unclosed =
+                        raw_tail.find("<think>") != std::string::npos ||
+                        raw_tail.find("<thinking>") != std::string::npos;
+                    outline_text = tail_unclosed ? raw_tail : tokenizer.decode(tail, true);
+                } else {
+                    outline_text = raw_outline;
+                }
+            } else {
+                outline_text = tokenizer.decode(outline, true);
+            }
+            const auto parsed = parse_outline_detail(outline_text, k);
+            if (parsed.titles.empty()) {
+                const std::string_view reason = parsed.declined ? "planner_declined" : "planner_parse_failed";
+                log_planner_fallback(reason, request_id, spent, planner.max_tokens,
+                                     !reasoning_end.empty(), raw_outline);
+                return single(request, nullptr, reason);
+            }
+            titles = parsed.titles;
+            if (spent + titles.size() > request.max_tokens)
+                return single(request, nullptr, "budget");
+            const auto budget = request.max_tokens - static_cast<std::uint32_t>(spent);
+            const auto max_fit = budget / kMinSectionTokens;
+            if (max_fit < 2) return single(request, nullptr, "budget");
+            planned_count = titles.size();
+            if (titles.size() > max_fit) titles.resize(max_fit);
+            if (titles.size() > k) titles.resize(k);
+            const auto count = static_cast<std::uint32_t>(titles.size());
+            unit_budgets.reserve(count);
+            suffix_texts.reserve(count);
+            retry_seeds.reserve(count);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                auto id = std::to_string(i + 1);
+                unit_budgets.push_back(budget / count + (i < budget % count ? 1U : 0U));
+                suffix_texts.push_back("\nWrite only section " + id + " (" + titles[i] +
+                    "), starting with a newline and its heading. Answer directly without further reasoning.\n");
+                retry_seeds.push_back(titles[i].empty() ? std::string{} : ("\n## " + titles[i] + "\n"));
+            }
         }
-        const auto parsed = parse_outline_detail(outline_text, k);
-        if (parsed.titles.empty()) {
-            const std::string_view reason = parsed.declined ? "planner_declined" : "planner_parse_failed";
-            log_planner_fallback(reason, request_id, spent, planner.max_tokens,
-                                 !reasoning_end.empty(), raw_outline);
-            return single(request, nullptr, reason);
-        }
-        auto titles = parsed.titles;
-        if (spent + titles.size() > request.max_tokens)
-            return single(request, nullptr, "budget");
-        const auto budget = request.max_tokens - static_cast<std::uint32_t>(spent);
-        const auto max_fit = budget / kMinSectionTokens;
-        if (max_fit < 2) return single(request, nullptr, "budget");
-        const auto planned_count = titles.size();
-        if (titles.size() > max_fit) titles.resize(max_fit);
-        if (titles.size() > k) titles.resize(k);
 
+        const auto budget = request.max_tokens - static_cast<std::uint32_t>(spent);
         Ids prefix = std::move(planner.prompt);
         prefix.insert(prefix.end(), thought.begin(), thought.end());
         prefix.insert(prefix.end(), outline.begin(), outline.end());
@@ -467,9 +628,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         plan.policy = {budget, count};
         for (std::uint32_t i = 0; i < count; ++i) {
             auto id = std::to_string(i + 1);
-            auto suffix = tokenizer.encode("\nWrite only section " + id + " (" + titles[i] +
-                "), starting with a newline and its heading. Answer directly without further reasoning.\n", false);
-            const auto limit = budget / count + (i < budget % count ? 1U : 0U);
+            auto suffix = tokenizer.encode(suffix_texts[i], false);
+            const auto limit = unit_budgets[i];
             if (suffix.empty() || prefix.size() + suffix.size() + limit > context)
                 return single(request, nullptr, "section_context");
             plan.points.push_back({id, {titles[i], 1, limit, {}}, reference(suffix)});
@@ -534,8 +694,9 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 branch_start[i] = submit_time;
             }
         }
-        if (!thought.empty() && !emit(thought)) return;
+        if (!is_contract && !thought.empty() && !emit(thought)) return;
         OrderedBranchStreamer stream(count, emit);
+        std::vector<Ids> unit_token_buffers(is_contract ? count : 0);
         stats.prompt_tokens = request.prompt.size();
         stats.finish = "stop";
         std::vector<bool> retried(count, false);
@@ -549,8 +710,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             Ids seed;
             if (clear_frontier) {
                 retry_job.fork_frontier.reset();
-                if (!titles[i].empty()) {
-                    auto candidate = tokenizer.encode("\n## " + titles[i] + "\n", false);
+                if (!is_contract && i < retry_seeds.size() && !retry_seeds[i].empty()) {
+                    auto candidate = tokenizer.encode(retry_seeds[i], false);
                     if (!candidate.empty() &&
                         retry_job.max_tokens > candidate.size() &&
                         retry_job.prompt.size() + candidate.size() + retry_job.max_tokens <= context) {
@@ -595,7 +756,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         const auto finish_time = std::chrono::steady_clock::now();
                         branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
                         accumulate(ticket->stats());
-                        if (!stream.push(i, {}, true)) return;
+                        if (!is_contract && !stream.push(i, {}, true)) return;
                         ticket.reset();
                         --active;
                         --left;
@@ -612,38 +773,81 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                     throw std::runtime_error(ticket->error());
                 }
                 ids.erase(std::find_if(ids.begin(), ids.end(), stop), ids.end());
-                if (!ids.empty()) {
-                    if (!pending_seed[i].empty()) {
-                        if (!stream.push(i, pending_seed[i], false)) return;
-                        branch_tokens[i] += pending_seed[i].size();
-                        pending_seed[i].clear();
+                if (is_contract) {
+                    if (!ids.empty()) {
+                        emitted[i] = true;
+                        branch_tokens[i] += ids.size();
+                        unit_token_buffers[i].insert(unit_token_buffers[i].end(), ids.begin(), ids.end());
                     }
-                    emitted[i] = true;
-                    branch_tokens[i] += ids.size();
-                }
-                if (done && !emitted[i] && branch_tokens[i] == 0 && !retried[i]) {
-                    const auto elapsed_ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - branch_start[i]).count();
-                    const auto child = ticket->stats();
-                    if (retry_branch(i, true, "empty", false, elapsed_ms, child.finish))
-                        continue;
-                }
-                if (!stream.push(i, ids, done)) return;
-                if (done) {
-                    const auto finish_time = std::chrono::steady_clock::now();
-                    branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
-                    const auto child = ticket->stats();
-                    accumulate(child);
-                    if (child.finish != "stop") stats.finish = child.finish;
-                    stats.sampling = child.sampling;
-                    ticket.reset();
-                    --active;
-                    --left;
-                    try_refill();
+                    if (done) {
+                        const auto raw_body = tokenizer.decode(unit_token_buffers[i], true);
+                        std::string invalid_reason;
+                        const bool valid = !raw_body.empty() && validate_code_unit(raw_body, invalid_reason);
+                        if (!valid && !retried[i]) {
+                            const auto elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - branch_start[i]).count();
+                            const auto child = ticket->stats();
+                            unit_token_buffers[i].clear();
+                            branch_tokens[i] = 0;
+                            emitted[i] = false;
+                            if (retry_branch(i, true, raw_body.empty() ? "empty" : "invalid_code_unit",
+                                             false, elapsed_ms, child.finish))
+                                continue;
+                        }
+                        const auto finish_time = std::chrono::steady_clock::now();
+                        branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
+                        const auto child = ticket->stats();
+                        accumulate(child);
+                        if (child.finish != "stop") stats.finish = child.finish;
+                        stats.sampling = child.sampling;
+                        ticket.reset();
+                        --active;
+                        --left;
+                        try_refill();
+                    }
+                } else {
+                    if (!ids.empty()) {
+                        if (!pending_seed[i].empty()) {
+                            if (!stream.push(i, pending_seed[i], false)) return;
+                            branch_tokens[i] += pending_seed[i].size();
+                            pending_seed[i].clear();
+                        }
+                        emitted[i] = true;
+                        branch_tokens[i] += ids.size();
+                    }
+                    if (done && !emitted[i] && branch_tokens[i] == 0 && !retried[i]) {
+                        const auto elapsed_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - branch_start[i]).count();
+                        const auto child = ticket->stats();
+                        if (retry_branch(i, true, "empty", false, elapsed_ms, child.finish))
+                            continue;
+                    }
+                    if (!stream.push(i, ids, done)) return;
+                    if (done) {
+                        const auto finish_time = std::chrono::steady_clock::now();
+                        branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
+                        const auto child = ticket->stats();
+                        accumulate(child);
+                        if (child.finish != "stop") stats.finish = child.finish;
+                        stats.sampling = child.sampling;
+                        ticket.reset();
+                        --active;
+                        --left;
+                        try_refill();
+                    }
                 }
             }
             if (!waited && active == 0 && next_to_submit < count && !parent.cancelled())
                 std::this_thread::sleep_for(5ms);
+        }
+        if (is_contract && !parent.cancelled()) {
+            std::vector<std::string> unit_bodies(count);
+            for (std::size_t i = 0; i < count; ++i)
+                unit_bodies[i] = strip_code_fence(tokenizer.decode(unit_token_buffers[i], true));
+            const std::string stitched = stitch_contract_plan(v2_plan, unit_bodies);
+            if (!thought.empty() && !emit(thought)) return;
+            const auto stitched_ids = tokenizer.encode(stitched, false);
+            if (!stitched_ids.empty() && !emit(stitched_ids)) return;
         }
         stats.cached_tokens = std::min(planner_cached_tokens, stats.prompt_tokens);
         const auto end = std::chrono::steady_clock::now();
@@ -652,6 +856,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         const auto wall_ms = std::chrono::duration<double, std::milli>(end - start).count();
         const auto seconds = wall_ms / 1000.0;
         log_branches(plan.request_id, slots, planned_count, wall_ms, branch_tokens, branch_ms, retried, retry_err);
+        if (!plan_class_name.empty())
+            stats.engine_extra.emplace_back("skeleton_plan_class", std::string(plan_class_name));
         stats.engine_extra.emplace_back("skeleton_branches", std::to_string(count));
         if (planned_count > count)
             stats.engine_extra.emplace_back("skeleton_planned_branches", std::to_string(planned_count));

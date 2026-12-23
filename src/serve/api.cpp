@@ -783,6 +783,8 @@ struct ApiService::Impl {
             decision.set("reason", Json(reason));
             const auto planner_ms = find_extra("skeleton_planner_ms");
             if (!planner_ms.empty()) decision.set("planner_ms", Json(std::stod(planner_ms)));
+            const auto plan_class = find_extra("skeleton_plan_class");
+            if (!plan_class.empty()) decision.set("plan_class", Json(plan_class));
             out.set("skeleton", std::move(decision));
         }
         return out;
@@ -2021,6 +2023,7 @@ struct ApiService::Impl {
         if (api_request_scope) api_request_scope->attempted = true;
         std::shared_ptr<GenerationTicket> ticket;
         SkeletonMode mode = SkeletonMode::off;
+        bool plan_v2 = false;
         if (api_request_scope) {
             auto value = api_request_scope->request.header("x-strix-skeleton");
             const auto* options = body.find("strix");
@@ -2034,6 +2037,18 @@ struct ApiService::Impl {
             if (value == "on") mode = SkeletonMode::on;
             else if (value == "auto") mode = SkeletonMode::automatic;
             else if (!value.empty() && value != "off") throw ApiError(400, "invalid_request_error", "expected auto, on or off", "strix.skeleton");
+
+            auto plan_value = api_request_scope->request.header("x-strix-skeleton-plan");
+            const auto* plan_field = options ? options->find("plan") : nullptr;
+            if (plan_field) {
+                if (!plan_field->is_string() || plan_field->as_string().empty() ||
+                    (!plan_value.empty() && plan_value != plan_field->as_string()))
+                    throw ApiError(400, "invalid_request_error", "expected one consistent skeleton plan version", "strix.plan");
+                plan_value = plan_field->as_string();
+            }
+            if (plan_value == "v2") plan_v2 = true;
+            else if (!plan_value.empty() && plan_value != "v1")
+                throw ApiError(400, "invalid_request_error", "expected v1 or v2", "strix.plan");
         }
         // A stateful session, structured decoder or family parser owns a
         // single continuation. Preserve its original admission and output.
@@ -2060,6 +2075,7 @@ struct ApiService::Impl {
             SkeletonOrchestrator runner{queue, *tokenizer, ceiling, config.http_slots,
                                         thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard,
                                         config.planner_max_tokens, mode};
+            runner.plan_v2 = plan_v2;
             api_request_scope->skeleton_worker = std::jthread(
                 [runner, ticket, job = std::move(job), id = current_request_id] {
                     runner.run(job, *ticket, id);
@@ -2212,7 +2228,7 @@ struct ApiService::Impl {
             e.set("draft_sources", std::move(d)); // [shadow, scored, right rows, frame cycles, frame shadows]
         }
         for (const auto& [name, value] : o.stats.engine_extra) {
-            if (name == "skeleton_fallback_reason") e.set(name, Json(value));
+            if (name == "skeleton_fallback_reason" || name == "skeleton_plan_class") e.set(name, Json(value));
             else e.set(name, parse_json(value));
         }
         if (config.thinking_loop_guard || config.numeric_reasoning_effort || (o.constraint && o.constraint->thinking))
