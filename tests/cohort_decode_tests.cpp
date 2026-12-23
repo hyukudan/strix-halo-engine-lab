@@ -3273,6 +3273,198 @@ void test_sibling_frontier_checkpoint_home() {
     }
 }
 
+void test_burst_prefix_auto_non_ds41() {
+    struct ScopedBurstPrefixEnv {
+        std::optional<std::string> previous_;
+        explicit ScopedBurstPrefixEnv(const char* value) {
+            if (const char* prior = ::strix::levers::raw("STRIX_SERVE_BURST_PREFIX")) previous_ = prior;
+            set(value);
+        }
+        ~ScopedBurstPrefixEnv() { set(previous_ ? previous_->c_str() : nullptr); }
+        static void set(const char* value) {
+#ifdef _WIN32
+            _putenv_s("STRIX_SERVE_BURST_PREFIX", value ? value : "");
+#else
+            if (value) setenv("STRIX_SERVE_BURST_PREFIX", value, 1);
+            else unsetenv("STRIX_SERVE_BURST_PREFIX");
+#endif
+        }
+    };
+
+    struct LaneStateMockBackend final : FakeBackend {
+        bool supports_state = true;
+        std::uint64_t restore_align = 16U;
+        std::uint64_t prefill_rows = 0U;
+        LaneStateMockBackend(std::uint32_t lanes, std::uint32_t rows, std::uint32_t vocab,
+                             bool state_ok, std::uint64_t align)
+            : FakeBackend(lanes, rows, vocab), supports_state(state_ok), restore_align(align) {}
+        bool lane_state_supported() const override { return supports_state; }
+        std::uint64_t lane_restore_alignment() const override { return restore_align; }
+        void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> prompt, bool reset,
+                             const CohortPrefillScope& scope) override {
+            prefill_rows += prompt.size();
+            FakeBackend::prefill_request(lane, prompt, reset, scope);
+        }
+        std::vector<std::uint32_t> snapshot_ctx(std::uint32_t lane) const { return ctx_.at(lane); }
+        void restore_ctx(std::uint32_t lane, const std::vector<std::uint32_t>& rows) { ctx_[lane] = rows; }
+    };
+
+    struct MockCheckpointHome final : CohortLaneHome {
+        LaneStateMockBackend& backend;
+        bool checkpoints_on = true;
+        std::vector<std::uint32_t> checkpoint_prompt;
+        std::vector<std::uint32_t> checkpoint_ctx;
+        std::uint64_t restores = 0U;
+        MockCheckpointHome(LaneStateMockBackend& b, bool on) : backend(b), checkpoints_on(on) {}
+        bool supports_prompt_checkpoints() const noexcept override { return checkpoints_on; }
+        std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) override {
+            if (!checkpoints_on || checkpoint_prompt.empty() || !request.reuse ||
+                request.prompt.size() <= checkpoint_prompt.size())
+                return 0U;
+            if (!std::equal(checkpoint_prompt.begin(), checkpoint_prompt.end(), request.prompt.begin())) return 0U;
+            backend.restore_ctx(lane, checkpoint_ctx);
+            ++restores;
+            return checkpoint_prompt.size();
+        }
+        void prompt_read(std::uint32_t lane, const CohortRequest&,
+                         std::span<const std::uint32_t> committed) noexcept override {
+            if (!checkpoints_on || committed.empty()) return;
+            checkpoint_prompt.assign(committed.begin(), committed.end());
+            checkpoint_ctx = backend.snapshot_ctx(lane);
+        }
+        void retire(std::uint32_t, const CohortRequest&, std::span<const std::uint32_t>, bool) noexcept override {}
+    };
+
+    const std::uint32_t vocab = 23U;
+    // Shared prefix of 90 tokens + unique 10-token suffix = 100 tokens total.
+    // With alignment 16: aligned boundary = (90 / 16) * 16 = 80 (>= kDefaultBurstPrefixRows == 64).
+    const std::uint64_t shared_len = 90U;
+    const std::uint64_t suffix_len = 10U;
+    const std::uint64_t align = 16U;
+    const std::uint64_t expected_boundary = (shared_len / align) * align;  // 80
+
+    const auto make_burst = [&](std::uint32_t count) {
+        std::vector<CohortRequest> reqs;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            CohortRequest r;
+            r.id = i + 1U;
+            r.max_tokens = 6U;
+            for (std::uint64_t k = 0; k < shared_len; ++k) r.prompt.push_back(static_cast<std::uint32_t>((k * 7U + 3U) % vocab));
+            for (std::uint64_t k = 0; k < suffix_len; ++k)
+                r.prompt.push_back(static_cast<std::uint32_t>(((i + 1U) * 11U + k * 5U + 2U) % vocab));
+            reqs.push_back(std::move(r));
+        }
+        return reqs;
+    };
+
+    const auto solo_ids = [&](const CohortRequest& req) {
+        FakeBackend single(1, 8, vocab);
+        CohortConfig scfg;
+        scfg.context_draft = false;
+        scfg.prompt_slice = 256;
+        CohortDecoder solo(single, scfg);
+        solo.submit(req);
+        solo.run();
+        return solo.take_finished().at(0).ids;
+    };
+
+    // 1. C = 2..8: non-DS41 backend with lane_state_supported() == true auto-enables burst prefix sharing.
+    for (std::uint32_t c = 2U; c <= 8U; ++c) {
+        const auto reqs = make_burst(c);
+        std::vector<std::vector<std::uint32_t>> expected;
+        for (const auto& r : reqs) expected.push_back(solo_ids(r));
+
+        LaneStateMockBackend backend(c, std::max<std::uint32_t>(c, 8U), vocab, /*state_ok=*/true, align);
+        MockCheckpointHome home(backend, /*on=*/true);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 256;
+        cfg.lane_home = &home;
+        // Intentionally leave cfg.burst_prefix_rows == 0 and cfg.burst_prefix_align == 0 (auto-enabled).
+        CohortDecoder decoder(backend, cfg);
+        for (const auto& r : reqs) decoder.submit(r);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        const std::string tag = "burst prefix auto C=" + std::to_string(c);
+        check(results.size() == c, tag + ": all requests finish");
+        check(decoder.burst_prefix_waits() >= 1U, tag + ": siblings waited for leader");
+        check(decoder.burst_prefix_checkpoints() == 1U, tag + ": leader published one checkpoint");
+        check(home.restores == c - 1U, tag + ": C-1 siblings restored from checkpoint (" + std::to_string(home.restores) + ")");
+        // FakeBackend does not emit first token in prefill, so prefill reads prompt.size() - 1 rows for cold leader
+        // and (prompt.size() - 1 - expected_boundary) rows for each restored sibling.
+        const std::uint64_t cold_rows = shared_len + suffix_len - 1U;
+        const std::uint64_t expected_prefill = cold_rows + (c - 1U) * (cold_rows - expected_boundary);
+        check(backend.prefill_rows == expected_prefill,
+              tag + ": shared prefix prefilled once (" + std::to_string(backend.prefill_rows) + " vs " +
+                  std::to_string(expected_prefill) + ")");
+        std::uint32_t cold_lanes = 0U;
+        for (const auto& res : results) {
+            check(res.error.empty() && res.ids == expected.at(static_cast<std::size_t>(res.id - 1U)),
+                  tag + ": preserves solo ids for req " + std::to_string(res.id));
+            if (res.restored == 0U) ++cold_lanes;
+            else check(res.restored == expected_boundary, tag + ": restored aligned boundary");
+        }
+        check(cold_lanes == 1U, tag + ": exactly one cold leader");
+    }
+
+    // 2. Negative guard: backend without lane_state_supported() MUST NOT auto-enable burst prefix sharing.
+    {
+        const auto reqs = make_burst(4U);
+        LaneStateMockBackend backend(4U, 8U, vocab, /*state_ok=*/false, align);
+        MockCheckpointHome home(backend, /*on=*/true);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 256;
+        cfg.lane_home = &home;
+        CohortDecoder decoder(backend, cfg);
+        for (const auto& r : reqs) decoder.submit(r);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 4U, "burst prefix guard (!lane_state_supported): all finish");
+        check(decoder.burst_prefix_waits() == 0U && decoder.burst_prefix_checkpoints() == 0U && home.restores == 0U,
+              "burst prefix guard (!lane_state_supported): never enabled without capture/restore");
+        for (const auto& res : results)
+            check(res.error.empty() && res.restored == 0U && res.ids == solo_ids(reqs.at(static_cast<std::size_t>(res.id - 1U))),
+                  "burst prefix guard (!lane_state_supported): solo ids match");
+    }
+
+    // 3. Negative guard: home without supports_prompt_checkpoints() MUST NOT auto-enable burst prefix sharing.
+    {
+        const auto reqs = make_burst(4U);
+        LaneStateMockBackend backend(4U, 8U, vocab, /*state_ok=*/true, align);
+        MockCheckpointHome home(backend, /*on=*/false);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 256;
+        cfg.lane_home = &home;
+        CohortDecoder decoder(backend, cfg);
+        for (const auto& r : reqs) decoder.submit(r);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 4U && decoder.burst_prefix_waits() == 0U && decoder.burst_prefix_checkpoints() == 0U,
+              "burst prefix guard (!supports_prompt_checkpoints): never stalls without checkpoint home");
+    }
+
+    // 4. Env kill-switch STRIX_SERVE_BURST_PREFIX=0 disables auto burst prefix sharing.
+    {
+        ScopedBurstPrefixEnv off("0");
+        const auto reqs = make_burst(4U);
+        LaneStateMockBackend backend(4U, 8U, vocab, /*state_ok=*/true, align);
+        MockCheckpointHome home(backend, /*on=*/true);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 256;
+        cfg.lane_home = &home;
+        CohortDecoder decoder(backend, cfg);
+        for (const auto& r : reqs) decoder.submit(r);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 4U && decoder.burst_prefix_waits() == 0U && decoder.burst_prefix_checkpoints() == 0U &&
+                  home.restores == 0U,
+              "burst prefix guard (STRIX_SERVE_BURST_PREFIX=0): kill-switch disables sharing");
+    }
+}
+
 void test_burst_admission() {
     const std::uint32_t vocab = 23;
     std::vector<CohortRequest> burst;
@@ -5370,6 +5562,7 @@ int main(int argc, char** argv) {
     test_step_trace_changes_nothing();
     test_sibling_fork();
     test_sibling_frontier_checkpoint_home();
+    test_burst_prefix_auto_non_ds41();
     test_burst_admission();
     test_grouped_burst_before_decode();
     test_whole_burst_admission_long_prompts();

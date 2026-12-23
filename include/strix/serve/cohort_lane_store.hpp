@@ -124,6 +124,9 @@ public:
     void forget_resident(std::uint32_t lane) noexcept override;
     void prompt_read(std::uint32_t lane, const CohortRequest& request,
                      std::span<const std::uint32_t> committed) noexcept override;
+    [[nodiscard]] bool supports_prompt_checkpoints() const noexcept override {
+        return prompt_mode() && retention_.policy.store;
+    }
     void retire(std::uint32_t lane, const CohortRequest& request, std::span<const std::uint32_t> committed,
                 bool complete) noexcept override;
 
