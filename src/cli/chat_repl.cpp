@@ -51,22 +51,27 @@ std::optional<std::uint32_t> parse_u32(std::string_view token) {
 }
 
 std::optional<std::string> append_prompt_ids_tokens(std::string_view raw, std::vector<std::uint32_t>& out) {
-    if (trim_view(raw).empty()) {
+    const std::string_view trimmed = trim_view(raw);
+    if (trimmed.empty()) {
         return std::string("--prompt-ids requires at least one non-negative integer token id");
     }
     std::size_t pos = 0;
-    while (pos <= raw.size()) {
-        const std::size_t comma = raw.find(',', pos);
-        const std::string_view part = comma == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, comma - pos);
-        const std::string_view trimmed = trim_view(part);
-        auto id = parse_u32(trimmed);
+    while (pos < trimmed.size()) {
+        while (pos < trimmed.size() && (trimmed[pos] == ',' || std::isspace(static_cast<unsigned char>(trimmed[pos])))) ++pos;
+        if (pos >= trimmed.size()) break;
+        std::size_t end = pos;
+        while (end < trimmed.size() && trimmed[end] != ',' && !std::isspace(static_cast<unsigned char>(trimmed[end]))) ++end;
+        const std::string_view part = trimmed.substr(pos, end - pos);
+        auto id = parse_u32(part);
         if (!id.has_value()) {
             out.clear();
-            return std::string("invalid token id in --prompt-ids: '") + std::string(trimmed) + "'";
+            return std::string("invalid token id in --prompt-ids: '") + std::string(part) + "'";
         }
         out.push_back(*id);
-        if (comma == std::string_view::npos) break;
-        pos = comma + 1;
+        pos = end;
+    }
+    if (out.empty()) {
+        return std::string("--prompt-ids requires at least one non-negative integer token id");
     }
     return std::nullopt;
 }
@@ -381,7 +386,7 @@ RunInputClassification classify_run_input(const std::vector<std::string>& args) 
             result.mode = RunInputMode::prompt_ids;
             result.has_prompt_ids_flag = true;
             if (i + 1 >= args.size() || args[i + 1].starts_with('-')) {
-                result.error = "--prompt-ids requires a comma-separated list of token ids";
+                result.error = "--prompt-ids requires a comma- or space-separated list of token ids";
                 return result;
             }
             result.error = append_prompt_ids_tokens(args[i + 1], result.prompt_ids);

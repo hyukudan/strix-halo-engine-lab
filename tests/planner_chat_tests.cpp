@@ -292,6 +292,19 @@ void test_prompt_ids_separation_contract() {
     CHECK(ids_sep.prompt_ids.size() == 2);
     CHECK(ids_sep.prompt_ids[0] == 10 && ids_sep.prompt_ids[1] == 20);
 
+    // Space-separated and mixed comma/whitespace lists are accepted.
+    const auto ids_space = strix::cli::classify_run_input({"--prompt-ids", "1 2 3"});
+    CHECK(ids_space.mode == strix::cli::RunInputMode::prompt_ids);
+    CHECK(!ids_space.error.has_value());
+    CHECK(ids_space.prompt_ids.size() == 3);
+    CHECK(ids_space.prompt_ids[0] == 1 && ids_space.prompt_ids[1] == 2 && ids_space.prompt_ids[2] == 3);
+
+    const auto ids_mixed = strix::cli::classify_run_input({"--prompt-ids", "  1, 2, 3  "});
+    CHECK(ids_mixed.mode == strix::cli::RunInputMode::prompt_ids);
+    CHECK(!ids_mixed.error.has_value());
+    CHECK(ids_mixed.prompt_ids.size() == 3);
+    CHECK(ids_mixed.prompt_ids[0] == 1 && ids_mixed.prompt_ids[1] == 2 && ids_mixed.prompt_ids[2] == 3);
+
     // Invalid token ids must return an explicit error instead of silently dropping tokens.
     const auto bad_tok = strix::cli::classify_run_input({"--prompt-ids=1,foo,3"});
     CHECK(bad_tok.mode == strix::cli::RunInputMode::prompt_ids);
@@ -305,6 +318,10 @@ void test_prompt_ids_separation_contract() {
     const auto empty_eq = strix::cli::classify_run_input({"--prompt-ids="});
     CHECK(empty_eq.mode == strix::cli::RunInputMode::prompt_ids);
     CHECK(empty_eq.error.has_value());
+
+    const auto only_commas = strix::cli::classify_run_input({"--prompt-ids= , , "});
+    CHECK(only_commas.mode == strix::cli::RunInputMode::prompt_ids);
+    CHECK(only_commas.error.has_value());
 }
 
 void test_review_fixes_planner() {

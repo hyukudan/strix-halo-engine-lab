@@ -56,8 +56,7 @@ constexpr std::string_view usage =
     "             [--vision FILE] (image input: the model's projector file, passed to the engine as --vision FILE)\n"
     "             [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (serve also takes --host H, --port P and --prefix-cache-intermediate-limit N)\n"
-    "       strix serve MODEL (--pair|--cluster|--replicas) --replica URL ... (2..64) [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n"
-    "       strix update | rollback\n";
+    "       strix serve MODEL (--pair|--cluster|--replicas) --replica URL ... (2..64) [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n";
 
 using Route = model::LaunchRoute;
 
@@ -168,8 +167,6 @@ Request parse(const std::vector<std::string>& args) {
     else if (verb == "plan") r.verb = Verb::plan;
     else if (verb == "run") r.verb = Verb::run;
     else if (verb == "serve") r.verb = Verb::serve;
-    else if (verb == "update") r.verb = Verb::update;
-    else if (verb == "rollback") r.verb = Verb::rollback;
     else invalid("unknown command; see strix --help");
 
     const bool launch = r.verb == Verb::run || r.verb == Verb::serve;
@@ -205,7 +202,7 @@ Request parse(const std::vector<std::string>& args) {
             if (!r.support_filter.state) invalid("unknown support state");
         }
         else if (launch && arg == "--dry-run" && !r.dry_run) r.dry_run = true;
-        else if (launch && arg == "--print-effective-config" && !r.print_effective_config)
+        else if (launch && (arg == "--print-effective-config" || arg == "--print-config") && !r.print_effective_config)
             r.print_effective_config = true;
         else if (launch && arg == "--native-profile" && !r.native_profile) r.native_profile = true;
         else if (launch && arg == "--all-on" && !r.all_on) r.all_on = true;
@@ -613,8 +610,6 @@ int dispatch(const Request& req, const std::filesystem::path& bin, const std::fi
         out << (req.json ? support::json(rows, matrix.consumers) : support::markdown(rows, matrix.consumers));
         return 0;
     }
-    case Verb::update:
-    case Verb::rollback: out << "not available in this release\n"; return 2;
     case Verb::devices: {
         if (req.devices_init) {
             out << init_devices(req.devices) << '\n';
