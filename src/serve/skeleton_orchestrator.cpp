@@ -432,7 +432,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         planner.sampling.top_p = 1.0;
         // Default planner budget (512): v1 clamps [48, 256]; v2 clamps [96, 1024] for CODE shells.
         const auto effective_cap = (planner_max_tokens == 512U)
-            ? std::clamp<std::uint32_t>(request.max_tokens / 4U, plan_v2 ? 96U : 48U, plan_v2 ? 2048U : 256U)
+            ? std::clamp<std::uint32_t>(request.max_tokens / 4U, plan_v2 ? 96U : 48U, plan_v2 ? 4096U : 256U)
             : planner_max_tokens;
         planner.max_tokens = std::min(effective_cap, request.max_tokens / 2U);
         if (!planner.max_tokens || planner.prompt.size() + planner.max_tokens > context)
