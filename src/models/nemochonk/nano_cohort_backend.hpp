@@ -56,6 +56,7 @@ public:
           has_prefill_top_(slots, false),
           slot_tok_(slots, 0U),
           slot_pos_(slots, 0U),
+          slot_active_(slots, 0U),
           best_ids_(slots, 0U) {
         static_assert(sizeof(unsigned) == sizeof(std::uint32_t), "NanoRunner expects 32-bit token ids");
         if (slots_ < kMinSlots || slots_ > kMaxSlots) {
@@ -284,10 +285,18 @@ private:
 
         std::fill_n(slot_tok_.begin(), width, 0U);
         std::fill_n(slot_pos_.begin(), width, 0U);
+        std::fill_n(slot_active_.begin(), width, 0U);
         for (std::size_t i = 0; i < groups.size(); ++i) {
             const std::uint32_t lane = groups[i].lane;
+            slot_active_[lane] = 1U;
             slot_tok_[lane] = tokens[i];
             slot_pos_[lane] = pos_[lane];
+        }
+        for (unsigned s = 0U; s < width; ++s) {
+            if (!slot_active_[s] && pos_[s] != 0U) {
+                throw std::logic_error("NanoCohortBackend::verify_multislot: gap slot " + std::to_string(s) +
+                                       " has live pos=" + std::to_string(pos_[s]));
+            }
         }
 
         gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
@@ -297,7 +306,11 @@ private:
             runner_.d_pos_slots->p, slot_pos_.data(),
             width * sizeof(unsigned), STRIX_NANO_COHORT_API(MemcpyHostToDevice), runner_.stream));
 
-        if (runner_.use_graph && width == slots_) {
+        // Only replay multislot_decode_graph for full width <= 8: wider batches can trigger
+        // on-demand growth of pf.hip_x16_tmp / cublas.c_bf16 during prefill after capture,
+        // leaving stale device pointers inside the captured graph. Re-enable > 8 once those
+        // buffers are guaranteed non-growing.
+        if (runner_.use_graph && width == slots_ && slots_ <= 8U) {
             runner_.multislot_decode_graph.launch(runner_.stream, [&]() {
                 runner_.forward_multislot_device(width, runner_.d_pos_slots->p);
                 runner_.argmax_batch_device(runner_.pf.h_all->p, width);
@@ -334,6 +347,7 @@ private:
     std::vector<bool> has_prefill_top_;
     std::vector<unsigned> slot_tok_;
     std::vector<unsigned> slot_pos_;
+    std::vector<std::uint8_t> slot_active_;
     std::vector<unsigned> best_ids_;
     std::size_t last_group_count_ = 0U;
 };

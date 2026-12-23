@@ -355,6 +355,9 @@ ServeOptions parse_args(int argc, char** argv) {
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + opts.profile);
     }
+    if (opts.profile == "exact" && opts.slots > 8U) {
+        throw std::invalid_argument("--slots > 8 is disallowed under --profile exact (matching CLI T > 8 guard)");
+    }
 
     if (!opts.model_dir.empty()) {
         auto found = gn::discover_gguf_shards(opts.model_dir);
@@ -479,6 +482,10 @@ int run(int argc, char** argv) {
     }
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
     runner.ensure_prefill_scratch(runner.prefill_chunk);
+    if (opts.slots >= 2U) {
+        // Initialize multi-slot before init_screened_head so the screened head sizes for opts.slots.
+        runner.init_multislot(opts.slots, /*with_mtp=*/false);
+    }
     runner.init_screened_head(eff_screen_bits);
     const bool hc_f16_out = gn::NanoRunner::hc_f16_out_enabled();
 #else
@@ -486,11 +493,11 @@ int run(int argc, char** argv) {
     const unsigned eff_screen_bits = opts.screen_bits;
     apply_default_prefill_chunk(runner, opts.ctx, opts.prefill_chunk_set);
     runner.ensure_prefill_scratch(runner.prefill_chunk);
-    const bool hc_f16_out = false;
-#endif
     if (opts.slots >= 2U) {
         runner.init_multislot(opts.slots, /*with_mtp=*/false);
     }
+    const bool hc_f16_out = false;
+#endif
     gpu::check(STRIX_NANO_SERVE_API(DeviceSynchronize)());
 
 #ifdef STRIX_NANO_USE_HIPBLAS
