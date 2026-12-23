@@ -856,7 +856,7 @@ inline _Float16* scratch(hipStream_t stream, std::uint64_t halves) {
 // form 4 is faster for GDN in at T 2048/4096/8192 (-2.2 .. -4.1 %) but slower for QSA q|k|v at T 8192 (+2.4 / +2.7 %,
 // under study), so only the GDN input site declares 4.
 template <class Site> unsigned form(unsigned mode) {
-    const auto read = [](const char* name) { const char* v = std::getenv(name); const int n = v ? std::atoi(v) : -1; return n >= 0 && n <= 4 ? static_cast<unsigned>(n) : ~0U; };
+    const auto read = [](const char* name) { const char* v = ::strix::envcfg::lookup_unrecorded(name); const int n = v ? std::atoi(v) : -1; return n >= 0 && n <= 4 ? static_cast<unsigned>(n) : ~0U; };
     static const unsigned all = read("STRIX_QPF2K_DENSE_FORM"), pre = read("STRIX_QPF2K_DENSE_FORM_PRE");
     if (mode == kPre && pre != ~0U) return pre;
     if (all != ~0U) return all;

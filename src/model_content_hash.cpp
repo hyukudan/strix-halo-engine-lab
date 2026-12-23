@@ -2,6 +2,7 @@
 #include <atomic>
 #include "strix/model_content_hash.hpp"
 #include "cpu/core/isa.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
 #include <algorithm>
@@ -415,8 +416,8 @@ std::optional<HashCacheKey> hash_cache_key(const std::filesystem::path& path, [[
     if (setting && setting[0] == '0' && setting[1] == '\0') return std::nullopt;
     std::filesystem::path dir;
     if (setting && setting[0]) dir = setting;
-    else if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0]) dir = std::filesystem::path(xdg) / "strix-engine/file-sha256";
-    else if (const char* home = std::getenv("HOME"); home && home[0]) dir = std::filesystem::path(home) / ".cache/strix-engine/file-sha256";
+    else if (const char* xdg = strix::envcfg::lookup_unrecorded("XDG_CACHE_HOME"); xdg && xdg[0]) dir = std::filesystem::path(xdg) / "strix-engine/file-sha256";
+    else if (const char* home = strix::envcfg::lookup_unrecorded("HOME"); home && home[0]) dir = std::filesystem::path(home) / ".cache/strix-engine/file-sha256";
     else return std::nullopt;
     struct stat st {};
     if (expected) {

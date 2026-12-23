@@ -50,7 +50,7 @@ const strix::core::NullSite* dense_null_site(unsigned layers, unsigned width) {
     return site ? &*site : nullptr;
 }
 bool enabled(const char* name) {
-    const auto* p = std::getenv(name);
+    const auto* p = ::strix::envcfg::lookup_unrecorded(name);
     return !p || std::string_view(p) != "0";
 }
 // STRIX_G4_GRAPH_CACHE (read per pass): the decode graph cache is cleared at 32 graphs; =0 restores the previous

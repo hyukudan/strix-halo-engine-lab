@@ -40,6 +40,7 @@ static_assert(!::strix::moe_core::expert_gemm::has_body(::strix::moe_core::exper
 #include "mm_rtx_index.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"
 #include "strix/bp_codec.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/minimax_layercut.hpp"
 #include "strix/handoff_lanes.hpp"
 
@@ -165,8 +166,8 @@ struct Runner {
     cu::select::ScoreSequence* score_sequences_d = nullptr;
     cu::select::ScoreTile* score_tiles_d = nullptr;
     unsigned score_tile_count = 0;
-    bool attn_legacy = std::getenv("MM_RTX_ATTN_LEGACY") != nullptr;
-    bool no_tail = std::getenv("MM_RTX_NO_TAIL") != nullptr;  // A/B: 128-row tiles only (no 64-row tail core)
+    bool attn_legacy = ::strix::envcfg::lookup_unrecorded("MM_RTX_ATTN_LEGACY") != nullptr;
+    bool no_tail = ::strix::envcfg::lookup_unrecorded("MM_RTX_NO_TAIL") != nullptr;  // A/B: 128-row tiles only (no 64-row tail core)
     // Both job tables are used on the compute stream. Retire a half-ring
     // at a time, independently of any in-flight weight uploads.
     static constexpr std::uint32_t kJobRing = 8192;
@@ -732,7 +733,7 @@ int main(int argc, char** argv) {
         }
         if (!send_to.empty() && resident < 0) throw std::runtime_error("--send needs the timing mode (--resident N)");
         const auto t0 = Clock::now();
-        g_ph.on = std::getenv("MM_RTX_PROFILE") != nullptr;
+        g_ph.on = ::strix::envcfg::lookup_unrecorded("MM_RTX_PROFILE") != nullptr;
         hx::Pack pack(model, layer_cut ? cut_cfg.cut : 0);
         std::size_t rotary_positions = 0;
         for (const auto& p : prompts) rotary_positions = std::max(rotary_positions, p.tokens.size());
