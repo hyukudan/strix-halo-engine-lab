@@ -81,7 +81,7 @@ struct Fixture {
         shared.prefix_reuse=enabled;shared.conversation=enabled && conversation;pair.unaligned=pair.other.unaligned=shared.conversation;
         shared.prefix_identity={"loaded-weights","profile-tp2","prefill-v1",2};
         shared.policy.sched=ms::Sched::off;shared.policy.nest=false;shared.policy.lookup=false;
-        if(draft){pair.dd=&pair;shared.policy.dspark_mode=ml::ds::Mode::on;pair.taps=true;}
+        if(draft){pair.dd=&pair;pair.other.dd=&pair.other;shared.policy.dspark_mode=ml::ds::Mode::on;pair.taps=pair.other.taps=true;}
         lead=std::make_unique<ml::Lead<Pair,Pair,FakeClock>>(pair,pair,queue,shared,4096,draft,stop,
             service);
     }

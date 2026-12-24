@@ -138,11 +138,18 @@ struct CohortNative {
                std::vector<double>& probability) {
         const auto d = run.draft(slot, anchor, pos);
         tokens.assign(d.tokens.begin(), d.tokens.end());
-        probability.clear();  // the device block carries tokens only (greedy DSpark), as the cohort's propose_slot
+        if (d.has_confidence) {
+            probability.resize(d.confidence.size());
+            for (std::size_t i = 0; i < d.confidence.size(); ++i)
+                probability[i] = static_cast<double>(d.confidence[i]);
+        } else {
+            probability.clear();
+        }
     }
     void draft_batch(std::span<const sv::CohortProposal> lanes,
-                     std::span<std::array<std::uint32_t, ds::block>> tokens) {
-        run.draft_batch(lanes, tokens);
+                     std::span<std::array<std::uint32_t, ds::block>> tokens,
+                     std::span<std::vector<double>> probabilities) {
+        run.draft_batch(lanes, tokens, probabilities);
     }
     bool owns_draft_slots() const { return slot_draft; }
     void draft_owned_slots(std::span<const strix::spec::pair_round::SlotDraft> lanes,
@@ -170,6 +177,12 @@ struct CohortNative {
             throw std::invalid_argument("MiniMax cohort route: slot state size");
         run.eng.import_prefix(slot, rows, captured, bytes.data());
         run.install_resident(slot, rows);  // the next prefill of the slot may restart at `rows`
+    }
+    ds::ContextSnapshot export_draft_context(std::uint32_t slot) {
+        return run.export_draft_context(slot);
+    }
+    void import_draft_context(std::uint32_t slot, const ds::ContextSnapshot& snapshot, std::uint64_t frontier) {
+        run.import_draft_context(slot, snapshot, frontier);
     }
 };
 inline bool cohort_prefix_requested() {

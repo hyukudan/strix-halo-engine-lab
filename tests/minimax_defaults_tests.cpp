@@ -711,13 +711,17 @@ void test_single_slot_prefill() {
                                   : std::string_view(tier) == "fast" ? strix::xport::ExchangeFormat::bf16
                                                                      : strix::xport::ExchangeFormat::f32;
         const bool expect_pfx = std::string_view(tier) != "exact";
-        check(cfg.count(expect_pfx ? "serve.pfx_default=1" : "serve.pfx_default=0") && cfg.count("serve.dspark_long=0") &&
+        check(cfg.count(expect_pfx ? "serve.pfx_default=1" : "serve.pfx_default=0") && cfg.count("serve.dspark_long=1") &&
                   policy.exchange_fmt == expected_fmt && !policy.idx_wmma &&
                   cfg.count(std::string("prefill.fast_profile=") + (expect_pfx ? "mm-fast-pf-v2" : "off")),
-              "one-slot prefill selects PFX for packed fast/turbo wires and keeps communicator overlap on exact");
+              "one-slot prefill selects PFX for packed fast/turbo wires, keeps communicator overlap on exact, and enables long DSpark contexts");
         env["STRIX_MM_SERVE_PFX"] = "1";
         const auto module = lines(md::effective_config(one, lookup(env)));
-        check(module.count("serve.pfx_default=1") && module.count("serve.dspark_long=0"), "PFX opt-in alone");
+        check(module.count("serve.pfx_default=1") && module.count("serve.dspark_long=1"), "PFX opt-in keeps long DSpark contexts");
+        env["STRIX_MM_SERVE_DSPARK_LONG"] = "0";
+        const auto opted_out = lines(md::effective_config(one, lookup(env)));
+        check(opted_out.count("serve.dspark_long=0") && md::prefill_identity(lookup(env)) == before,
+              "STRIX_MM_SERVE_DSPARK_LONG=0 opts out and leaves the numerical profile intact");
         env["STRIX_MM_SERVE_DSPARK_LONG"] = "1";
         const auto streamed = lines(md::effective_config(one, lookup(env)));
         check(streamed.count("serve.dspark_long=1") && md::prefill_identity(lookup(env)) == before,
