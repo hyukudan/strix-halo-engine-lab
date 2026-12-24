@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/exec/gated_layer_map.hpp"
 #include "strix/exec/prefill_lookahead_policy.hpp"
 #include "strix/exec/gpu_rows.cuh"
 #ifdef __HIPCC__
@@ -393,6 +394,10 @@ class GatedBank {
             throw std::out_of_range("DG layer");
         return index;
     }
+    std::vector<int> gated_to_layer() const {
+        return ::strix::exec::build_gated_to_layer_map(
+            rows.size(), [&](unsigned layer) { return ts_dg_gated_index(ctx.get(), int(layer)); });
+    }
 
   public:
     template<class Planner>
@@ -600,10 +605,17 @@ class GatedBank {
             checked(ts_begin(c, rows.data(), int(rows.size())));
         }
         open = true;
-        checked(ts_dg_enqueue_begin(c, gate.stream));
-        checked(ts_dg_enqueue_export(c, g, reinterpret_cast<const int32_t *>(routes->p), routes->n, 0, gate.stream));
-        checked(ts_dg_enqueue_wait(c, g, gate.stream));
-        gate.join();
+        try {
+            checked(ts_dg_enqueue_begin(c, gate.stream));
+            checked(ts_dg_enqueue_export(c, g, reinterpret_cast<const int32_t *>(routes->p), routes->n, 0, gate.stream));
+            checked(ts_dg_enqueue_wait(c, g, gate.stream));
+            gate.join();
+        } catch (...) {
+            open = false;
+            (void)ts_end(c);
+            local.reset();
+            throw;
+        }
     }
     void stage(const unsigned *id, Byte *dst, Queue queue) {
         stage_unit<<<512, 256, 0, queue>>>(view, g, id, first, units, reinterpret_cast<uint4 *>(dst));
@@ -785,21 +797,13 @@ class GatedBank {
     }
     // Between tokens. Device units as layer * units + local unit, most recent first.
     std::vector<size_t> residents() {
-        std::vector<int> layer_of(rows.size(), -1);
-        for (unsigned layer = 0; layer < rows.size(); ++layer)
-            if (int index = ts_dg_gated_index(ctx.get(), int(layer)); index >= 0 && size_t(index) < rows.size())
-                layer_of[index] = int(layer);
+        const auto layer_of = gated_to_layer();
         std::vector<ts_dg_unit> keys(rows.size() * units);
         uint32_t n = 0;
         checked(ts_dg_residency(ctx.get(), keys.data(), uint32_t(keys.size()), &n));
-        std::vector<size_t> order;
-        for (uint32_t i = 0; i < n && i < keys.size(); ++i) {
-            auto key = keys[i];
-            if (key.gated >= 0 && size_t(key.gated) < layer_of.size() && layer_of[key.gated] >= 0 &&
-                uint32_t(key.unit) < units)
-                order.push_back(size_t(layer_of[key.gated]) * units + uint32_t(key.unit));
-        }
-        return order;
+        const uint32_t count = std::min<uint32_t>(n, uint32_t(keys.size()));
+        return ::strix::exec::map_gated_units_to_layers<size_t>(
+            std::span<const ts_dg_unit>(keys.data(), count), layer_of, units);
     }
     // Between tokens. One flag per (layer, local unit) that is on the device.
     std::vector<uint8_t> on_device() {
@@ -827,13 +831,15 @@ class GatedBank {
         ts_dg_stats stats{};
         checked(ts_stats_dg(ctx.get(), &stats));
         if (!save.empty()) {
+            const auto layer_of = gated_to_layer();
             std::vector<ts_dg_unit> keys(rows.size() * units);
             uint32_t n = 0;
             checked(ts_dg_seed_order(ctx.get(), keys.data(), keys.size(), &n));
-            seed.hot.clear();
+            const uint32_t count = std::min<uint32_t>(n, uint32_t(keys.size()));
+            using HotId = decltype(seed.hot)::value_type;
+            seed.hot = ::strix::exec::map_gated_units_to_layers<HotId>(
+                std::span<const ts_dg_unit>(keys.data(), count), layer_of, units);
             seed.counts.clear();
-            for (unsigned i = 0; i < n; ++i)
-                seed.hot.push_back(keys.at(i).gated * units + keys[i].unit);
             if (!seed.hot.empty() || !seed.pinned.empty())
                 write_residency_seed_atomic(save, seed);
         }

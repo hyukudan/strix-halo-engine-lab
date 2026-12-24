@@ -353,6 +353,34 @@ struct DecodeStats {
     std::uint64_t guesses = 0, hits = 0;  // first stage with guess/rewind: guessed rows run / rows sent without a redo
 };
 
+namespace detail {
+struct DecodeWire {
+    const DecodeOps& ops;
+    std::vector<std::byte> fp32_row;
+
+    explicit DecodeWire(const DecodeOps& o)
+        : ops(o), fp32_row(o.seam_format == SeamFormat::bf16_exact ? o.row_bytes : 0U) {}
+
+    void export_row(std::span<std::byte> dst) {
+        if (ops.seam_format == SeamFormat::bf16_exact) {
+            ops.export_row(fp32_row);
+            pack_seam_bf16_exact(fp32_row, dst);
+        } else {
+            ops.export_row(dst);
+        }
+    }
+
+    void import_row(std::span<const std::byte> src) {
+        if (ops.seam_format == SeamFormat::bf16_exact) {
+            unpack_seam_bf16_exact(src, fp32_row);
+            ops.import_row(fp32_row);
+        } else {
+            ops.import_row(src);
+        }
+    }
+};
+}  // namespace detail
+
 // Greedy decode of `count` ids, the first one being `first_token` (known on the last stage only: the head of the
 // prefill). `up` / `down`: links to the previous / next stage (null at the ends). A pure greedy run returns the same
 // ids on every stage. A sampling visitor on the embedding stage owns the published IDs for that run.
@@ -368,23 +396,7 @@ inline DecodeStats decode(const Placement& p, std::uint32_t first_token, std::ui
         throw std::invalid_argument("layer pipeline: exact BF16 decode seam requires FP32-aligned row_bytes");
     const std::size_t wire_bytes = seam_wire_bytes(ops.row_bytes, ops.seam_format);
     std::vector<std::byte> message(decode_header_bytes + wire_bytes);
-    std::vector<std::byte> fp32_row(ops.seam_format == SeamFormat::bf16_exact ? ops.row_bytes : 0U);
-    const auto export_wire = [&](std::span<std::byte> dst) {
-        if (ops.seam_format == SeamFormat::bf16_exact) {
-            ops.export_row(fp32_row);
-            pack_seam_bf16_exact(fp32_row, dst);
-        } else {
-            ops.export_row(dst);
-        }
-    };
-    const auto import_wire = [&](std::span<const std::byte> src) {
-        if (ops.seam_format == SeamFormat::bf16_exact) {
-            unpack_seam_bf16_exact(src, fp32_row);
-            ops.import_row(fp32_row);
-        } else {
-            ops.import_row(src);
-        }
-    };
+    detail::DecodeWire wire{ops};
     const auto relay = [&](std::uint32_t token, std::uint64_t step) {   // last -> ... -> first
         std::uint64_t words[4] = {token_magic, step, token, 0};
         if (down) {
@@ -425,7 +437,7 @@ inline DecodeStats decode(const Placement& p, std::uint32_t first_token, std::ui
         for (std::uint64_t step = 1; step < count; ++step) {
             if (!ready) {
                 ops.forward(token, false);
-                export_wire(std::span(message).subspan(decode_header_bytes));
+                wire.export_row(std::span(message).subspan(decode_header_bytes));
             }
             SeamCrc crc; crc.update(std::span<const std::byte>(message).subspan(decode_header_bytes));
             const std::uint64_t h[4] = {hidden_magic, step, wire_bytes, crc.value()};
@@ -435,7 +447,7 @@ inline DecodeStats decode(const Placement& p, std::uint32_t first_token, std::ui
             const bool guessed = step + 1U < count && ops.guess(token, g);
             if (guessed) {
                 ops.forward(g, false);
-                export_wire(std::span(spare).subspan(decode_header_bytes));
+                wire.export_row(std::span(spare).subspan(decode_header_bytes));
                 ++out.guesses;
             }
             token = relay(0U, step);
@@ -459,11 +471,11 @@ inline DecodeStats decode(const Placement& p, std::uint32_t first_token, std::ui
             SeamCrc crc; crc.update(std::span(message).subspan(decode_header_bytes));
             if (h[0] != hidden_magic || h[1] != step || h[2] != wire_bytes || h[3] != crc.value())
                 throw std::runtime_error("layer pipeline decode row mismatch (order, size or CRC)");
-            import_wire(std::span<const std::byte>(message).subspan(decode_header_bytes));
+            wire.import_row(std::span<const std::byte>(message).subspan(decode_header_bytes));
         }
         ops.forward(token, p.head());
         if (down) {
-            export_wire(std::span(message).subspan(decode_header_bytes));
+            wire.export_row(std::span(message).subspan(decode_header_bytes));
             SeamCrc crc; crc.update(std::span<const std::byte>(message).subspan(decode_header_bytes));
             const std::uint64_t h[4] = {hidden_magic, step, wire_bytes, crc.value()};
             std::memcpy(message.data(), h, sizeof h);
@@ -1114,27 +1126,13 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
     const bool wraps = map.virtual_stages() > 1U;
     if ((!up && (rank != 0U || wraps)) || (!down && (!head_rank || wraps)))
         throw std::invalid_argument("layer pipeline: missing interleaved decode link");
+    if (ops.visit_token || ops.allow_early_stop)
+        throw std::invalid_argument("layer pipeline: StageMap decode does not support visit_token or allow_early_stop");
     if (ops.seam_format == SeamFormat::bf16_exact && ops.row_bytes % sizeof(float) != 0U)
         throw std::invalid_argument("layer pipeline: exact BF16 decode seam requires FP32-aligned row_bytes");
     const std::size_t wire_bytes = seam_wire_bytes(ops.row_bytes, ops.seam_format);
     std::vector<std::byte> message(decode_header_bytes + wire_bytes);
-    std::vector<std::byte> fp32_row(ops.seam_format == SeamFormat::bf16_exact ? ops.row_bytes : 0U);
-    const auto export_wire = [&](std::span<std::byte> dst) {
-        if (ops.seam_format == SeamFormat::bf16_exact) {
-            ops.export_row(fp32_row);
-            pack_seam_bf16_exact(fp32_row, dst);
-        } else {
-            ops.export_row(dst);
-        }
-    };
-    const auto import_wire = [&](std::span<const std::byte> src) {
-        if (ops.seam_format == SeamFormat::bf16_exact) {
-            unpack_seam_bf16_exact(src, fp32_row);
-            ops.import_row(fp32_row);
-        } else {
-            ops.import_row(src);
-        }
-    };
+    detail::DecodeWire wire{ops};
     const auto relay = [&](std::uint32_t token, std::uint64_t step) {
         std::uint64_t words[4] = {token_magic, step, token, 0};
         if (!head_rank) {
@@ -1164,14 +1162,14 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
                 SeamCrc crc; crc.update(std::span(message).subspan(decode_header_bytes));
                 if (h[0] != hidden_magic || h[1] != step * stages + s - 1U || h[2] != wire_bytes || h[3] != crc.value())
                     throw std::runtime_error("layer pipeline decode row mismatch (order, size or CRC)");
-                import_wire(std::span<const std::byte>(message).subspan(decode_header_bytes));
+                wire.import_row(std::span<const std::byte>(message).subspan(decode_header_bytes));
             }
             if (s != 0U || !ready)
                 ops.range(token, map.cuts[s].layer, map.cuts[s + 1U].layer, s + 1U == stages);
             if (s + 1U < stages) {
                 auto row = std::span(message).subspan(decode_header_bytes);
                 if (s == 0U && ready) std::ranges::copy(guessed_row, row.begin());
-                else export_wire(row);
+                else wire.export_row(row);
                 SeamCrc crc; crc.update(std::span<const std::byte>(message).subspan(decode_header_bytes));
                 const std::uint64_t h[4] = {hidden_magic, step * stages + s, wire_bytes, crc.value()};
                 std::memcpy(message.data(), h, sizeof h);
@@ -1182,7 +1180,7 @@ inline DecodeStats decode(const StageMap& map, unsigned rank, std::uint32_t firs
         const bool guessed = can_guess && step + 1U < count && ops.guess(token, guess);
         if (guessed) {
             ops.range(guess, map.cuts[0].layer, map.cuts[1].layer, false);
-            export_wire(guessed_row);
+            wire.export_row(guessed_row);
             ++out.guesses;
         }
         token = relay(head_rank ? ops.top() : 0U, step);

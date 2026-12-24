@@ -13,7 +13,9 @@
 #include "strix/weight_pack.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <cstring>
 #include <filesystem>
 #include <iterator>
 #include <limits>
@@ -389,8 +391,7 @@ Status PackMatrixSource::bind(const PackCheckpoint& checkpoint, const RawTensor&
         result.encoding = mxfp4 ? Encoding::mxfp4 : e8m0_blocks ? Encoding::fp8_block32 : Encoding::fp8_block;
         result.scales = scale->payload;
         result.scale_dtype = (result.encoding == Encoding::fp8_block) ? fp8_scale_dtype : int4_g128::ScaleDtype::none;
-    } else if (tensor.wire_dtype != "BF16" && !(tensor.wire_dtype.empty() && tensor.wire_type == kGgmlBf16)) {
-        // GGUF BF16 (index_gguf leaves wire_dtype empty) is the same little-endian payload as a safetensors BF16 matrix.
+    } else if (tensor.wire_dtype != "BF16") {
         return {Error::unknown_format, tensor.name + ": expected BF16, MXFP4, block E4M3, INT4 g128, or GGUF Q8_0 / BF16"};
     }
     out = std::move(result);

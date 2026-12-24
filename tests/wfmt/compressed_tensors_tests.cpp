@@ -483,6 +483,42 @@ void test_error_rejections() {
         CT_CHECK(m_ignored.ignored && m_ignored.scheme == w::CompressedQuantScheme::unquantized,
                  "fallback regex match after mutation");
     }
+
+    // re: targets and ignore rules anchor at the start (match_continuous), so mid-name matches are rejected.
+    {
+        const char* json = R"json({
+          "quant_method": "compressed-tensors",
+          "config_groups": {
+            "g": {
+              "format": "pack-quantized",
+              "weights": {"num_bits": 4, "type": "int", "strategy": "group", "group_size": 128, "symmetric": true, "dynamic": false},
+              "targets": ["re:model\\.layers\\.\\d+\\.mlp\\.gate_proj$"]
+            }
+          }
+        })json";
+        w::CompressedTensorsConfig anchored_cfg;
+        const auto st = w::parse_compressed_tensors_config(json, anchored_cfg);
+        CT_CHECK(bool(st), "anchored regex config parse failed: %s", st.detail.c_str());
+
+        const auto head_match = w::classify_compressed_module(anchored_cfg, "model.layers.0.mlp.gate_proj");
+        CT_CHECK(head_match.scheme == w::CompressedQuantScheme::int4_g128_pack_quantized,
+                 "anchored re: target must match from start");
+
+        const auto mid_match = w::classify_compressed_module(anchored_cfg, "prefix.model.layers.0.mlp.gate_proj");
+        CT_CHECK(mid_match.scheme == w::CompressedQuantScheme::unquantized,
+                 "anchored re: target must not match mid-name (cached path)");
+
+        // Exercise uncached fallback path with a mutated ignore pattern as well.
+        anchored_cfg.ignore.push_back("re:layers\\.0\\.mlp\\.gate_proj$");
+        const auto mid_ignore = w::classify_compressed_module(anchored_cfg, "model.layers.0.mlp.gate_proj");
+        CT_CHECK(!mid_ignore.ignored && mid_ignore.scheme == w::CompressedQuantScheme::int4_g128_pack_quantized,
+                 "anchored re: ignore must not match mid-name (fallback path)");
+
+        anchored_cfg.ignore.push_back("re:model\\.layers\\.0\\.mlp\\.gate_proj$");
+        const auto start_ignore = w::classify_compressed_module(anchored_cfg, "model.layers.0.mlp.gate_proj");
+        CT_CHECK(start_ignore.ignored && start_ignore.scheme == w::CompressedQuantScheme::unquantized,
+                 "anchored re: ignore must match from start (fallback path)");
+    }
 }
 
 }  // namespace
