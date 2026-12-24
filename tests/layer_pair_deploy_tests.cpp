@@ -74,6 +74,7 @@ void hy4(const char* fixture) {
     std::vector<strix::hy4::hipbind::TensorSize> sizes;
     for (const auto& t : owned) sizes.push_back({t.name, t.bytes});
     const auto inv = strix::hy4::hipbind::deploy_inventory(c, sizes, 2048, 8);
+    check(inv.seam_row_bytes == 24576U, "hy4 seam_row_bytes matches exact BF16 wire (24,576 B)");
     std::uint64_t trunk = 0;
     for (const auto w : inv.layer_weights) trunk += w;
     check(trunk > (89ULL << 30) && trunk < (91ULL << 30), "hy4 trunk is the pack's ~89.7 GiB");

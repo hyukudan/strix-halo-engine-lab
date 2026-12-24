@@ -13,6 +13,7 @@
 // list (shared pool / score scan / G6 select / sparse flash List). Below 2048 the list is the causal prefix.
 #include "hy4/ref/hy4_host_ref.hpp"
 #include "strix/pair/gather_fn.hpp"
+#include "strix/pair/layer_pipeline.hpp"
 #include "strix/session/slot_book.hpp"
 #include "strix/weight/rot_lut_family.hpp"
 
@@ -115,8 +116,10 @@ public:
     // from seam_rows(); a stage without the head leaves its output rows there. head (head stage, last window): returns
     // the last row's logits, else an empty vector. Same work and order as prefill(): bitwise the one-node prefill.
     const std::vector<float>& prefill_window(std::span<const std::uint32_t> tokens, std::uint32_t start, bool head);
-    [[nodiscard]] void* seam_rows() const noexcept;        // device [prompt_rows][4][hidden] FP32 (BF16 values); null on a whole-model rank
-    [[nodiscard]] std::size_t seam_row_bytes() const noexcept;  // 4 x hidden x 4 B: one seam row = one decode state
+    [[nodiscard]] void* seam_rows() const noexcept;        // device [prompt_rows][4][hidden] BF16 (or FP32 if STRIX_HY4_SEAM_BF16=0); null on a whole-model rank
+    [[nodiscard]] std::size_t seam_row_bytes() const noexcept;       // wire bytes per seam row: 4 x hidden x 2 B (BF16 exact) or x 4 B (FP32)
+    [[nodiscard]] std::size_t seam_fp32_row_bytes() const noexcept;  // FP32 host state row bytes: 4 x hidden x 4 B
+    [[nodiscard]] strix::pair::layers::SeamFormat seam_format() const noexcept;
     // ---- pair prime on a whole-model rank: the stages of a StageMap as layer ranges of THIS forward, then the state
     // re-laid out for the TP decode (strix/pair/relayout.hpp), KV in place. Prompt from position 0 after reset():
     //   window_rows(P): rows the one-node prompt plan runs as windows (the stage pipeline runs exactly these windows;

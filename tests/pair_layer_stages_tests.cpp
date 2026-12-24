@@ -482,6 +482,50 @@ int main() {
         expect(refused([&](const StageStep& s, const layers::StageSeamPort& port) { good(s, port); port.load(none); }, false),
                "step form: a second load (or one on stage 0) refused");
     }
+    {   // Interleaved StageMap exact BF16 seam: prefill_local + stage_validator + StageMap decode
+        const auto map = StageMap::parse("0,3,6,9,12", L);
+        const auto prompt = make_prompt(15U, 19U);
+        const auto ws = layers::windows(prompt.size(), 4U);
+        auto round_bf16 = [](float x) {
+            std::uint32_t b = 0;
+            std::memcpy(&b, &x, 4);
+            b &= 0xFFFF0000U;
+            std::memcpy(&x, &b, 4);
+            return x;
+        };
+        auto run_local = [&](layers::SeamFormat fmt) {
+            std::vector<bool> all(m.layers, true);
+            Toy t(m, all, 4U);
+            layers::StageOps ops;
+            ops.seam_format = fmt;
+            ops.row_bytes = layers::seam_wire_bytes(H * sizeof(float), fmt);
+            ops.range = [&](std::span<const std::uint32_t> tok, const layers::Window& w, std::uint32_t a, std::uint32_t b, bool head) {
+                t.range(a, b, tok.data(), w.rows, head);
+                if (b < m.layers)
+                    for (std::size_t i = 0; i < std::size_t{w.rows} * H; ++i) t.x[i] = round_bf16(t.x[i]);
+            };
+            ops.seam = layers::host_seam_io(
+                [&](std::size_t) { return std::as_writable_bytes(std::span<float>(t.x)); }, fmt);
+            (void)layers::prefill_local(map, ws, prompt, 99U, ops);
+            return t.logits;
+        };
+        const auto lg_fp32 = run_local(layers::SeamFormat::fp32);
+        const auto lg_bf16 = run_local(layers::SeamFormat::bf16_exact);
+        expect(lg_bf16.size() == lg_fp32.size() &&
+                   std::memcmp(lg_bf16.data(), lg_fp32.data(), lg_fp32.size() * sizeof(float)) == 0,
+               "stage map bf16_exact prefill_local logits bitwise == fp32");
+        const auto v_bf16 = layers::stage_validator(99U, map, 4U, H * sizeof(std::uint16_t), layers::SeamFormat::bf16_exact);
+        PipeHeader h{};
+        h[layers::w_magic] = layers::seam_magic;
+        h[1] = 0U; h[43] = 0U; h[layers::w_cut] = map.cuts[1].wire(); h[layers::w_identity] = 99U;
+        h[layers::w_rows] = 4U; h[layers::w_bytes] = 4U * H * sizeof(std::uint16_t);
+        h[layers::w_format] = static_cast<std::uint64_t>(layers::SeamFormat::fp32);
+        bool refused = false;
+        try { (void)v_bf16(h, 0U); } catch (const std::runtime_error&) { refused = true; }
+        expect(refused, "stage_validator refuses mismatched seam format word");
+        h[layers::w_format] = static_cast<std::uint64_t>(layers::SeamFormat::bf16_exact);
+        expect(v_bf16(h, 0U) == 4U * H * sizeof(std::uint16_t), "stage_validator accepts matching bf16_exact format word");
+    }
     if (failures == 0) std::printf("PASS pair layer stages (4 maps x 5 prompt/width cases, separate and muxed links, range and inline-seam step forms, one-node local frames + identity + refusals)\n");
     return failures == 0 ? 0 : 1;
 }
