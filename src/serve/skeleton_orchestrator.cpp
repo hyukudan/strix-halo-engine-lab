@@ -1676,7 +1676,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         const std::size_t tail_threshold = count > kTailRegimeThreshold ? kTailRegimeThreshold : 1U;
         std::optional<std::chrono::steady_clock::time_point> tail_enter_time;
         const auto check_tail_enter = [&](std::chrono::steady_clock::time_point now) {
-            if (!tail_enter_time && count > 1 && next_to_submit == count && active > 0 && active <= tail_threshold)
+            if (!tail_enter_time && count > 1 && next_to_submit == submit_order.size() && active > 0 && active <= tail_threshold)
                 tail_enter_time = now;
         };
         for (auto left = count; left && !parent.cancelled();) {

@@ -100,11 +100,14 @@ enum Record : std::uint32_t {
     // best-effort peer generation discard (abandoned save or corrupt root cleanup):
     // handle == 1: remove single generation dir at path (directory + "/gen-" + generation) and parent if empty
     // handle == 0: remove all gen-* subdirs inside path (directory) and path if empty
-    kRecLaneDiscard = 16
+    kRecLaneDiscard = 16,
+    // lane fork: src, dst, rows lo, rows hi
+    kRecLaneFork = 17
 };
 constexpr std::uint32_t kReqFirst = 1U, kReqFinal = 2U, kReqAttached = 4U, kReqPrompt = 8U, kReqCheckpoint = 16U;
 constexpr std::size_t kReqHeadWords = 5U;
-constexpr std::uint32_t kLaneCaptureWords = 6U, kLaneRestoreWords = 5U, kLaneDropWords = 2U, kLaneBudgetWords = 2U;
+constexpr std::uint32_t kLaneCaptureWords = 6U, kLaneRestoreWords = 5U, kLaneDropWords = 2U, kLaneBudgetWords = 2U,
+                        kLaneForkWords = 4U;
 
 using Block = std::array<std::uint32_t, kReplicaBlockWords>;
 
@@ -346,6 +349,30 @@ std::uint32_t ReplicatedCohort::sample_row(std::uint32_t lane, std::uint32_t row
     if (options_.collective_reads && !local_only() && !(options_.window_scores_on_lead && selected_commit_pending()))
         send(kOpSampleRow, lane, row, sample_words(sampler, position));
     return local_.sample_row(lane, row, sampler, position);
+}
+bool ReplicatedCohort::supports_lane_fork() const { return local_.supports_lane_fork(); }
+bool ReplicatedCohort::fork_lane_from(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) {
+    check_open();
+    if (local_only()) return local_.fork_lane_from(src, dst, rows);
+    if (!local_.fork_lane_from(src, dst, rows)) return false;  // nothing sent: both ranks' dst lanes untouched
+    const std::uint32_t head[kLaneForkWords] = {src, dst, lo(rows), hi(rows)};
+    defer(kRecLaneFork, head, {});
+    // Rank 1 forks its dst lane now and reports any refusal in the next block (two-flush handshake
+    // matching restore_lane so both ranks agree before the next forward).
+    peer_refused_ = false;
+    send(kOpFlush, 0U, 0U, {});
+    send(kOpFlush, 0U, 0U, {});
+    if (!peer_refused_) return true;
+    // Rank 1 declined the fork (its dst lane is untouched). Reset rank 0's dst lane cleanly
+    // (release + rebind, replayed on rank 1) so both ranks fall back to cold prefill in lockstep.
+    peer_refused_ = false;
+    Bind bound;
+    if (dst < binds_.size()) bound = binds_[dst];
+    release(dst);
+    if (bound.bound) bind_lane(dst, bound.request_id, bound.traits);
+    if (bound.sampler) bind_sampler(dst, bound.sampler);
+    if (bound.score_selection) bind_score_selection(dst);
+    return false;
 }
 // A window's rows in one native call. Without collective_reads the base contract stands (no window call: the rows are
 // decided one sample_row each). With collective_reads the call is offered only to a binding that asked for it
@@ -1301,6 +1328,10 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     if (kind == kRecLaneDiscard && join(records[at + 2U], records[at + 3U]) > 1U)
                         throw pair::ProtocolError("cohort replica: bad lane discard mode");
                     at += 2U + n;
+                } else if (kind == kRecLaneFork) {
+                    if (records[at + 1U] != kLaneForkWords)
+                        throw pair::ProtocolError("cohort replica: bad lane fork record");
+                    at += 2U + kLaneForkWords;
                 } else throw pair::ProtocolError("cohort replica: unknown record");
                 if (at > records.size()) throw pair::ProtocolError("cohort replica: truncated commit record");
             }
@@ -1567,6 +1598,16 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                         throw pair::ProtocolError("cohort replica: drop of an unknown lane state");
                     }
                     at += 2U + kLaneDropWords;
+                } else if (records[at] == kRecLaneFork) {
+                    const auto r = records.subspan(at + 2U, kLaneForkWords);
+                    try {
+                        if (!local.fork_lane_from(r[0], r[1], join(r[2], r[3]))) lane_refused = true;
+                    } catch (const std::bad_alloc&) {
+                        lane_refused = true;
+                    } catch (const DeviceAllocationError&) {
+                        lane_refused = true;
+                    }
+                    at += 2U + kLaneForkWords;
                 } else {
                     local.release(records[at + 1U]);
                     at += 2U;

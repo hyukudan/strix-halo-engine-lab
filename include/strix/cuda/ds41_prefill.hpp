@@ -156,7 +156,8 @@ struct CudaPrefillOptions {
     WeightReadOptions weight_read;
     unsigned io_threads = 8;                        // expert file reads (8 MB pieces)
     unsigned engram_threads = 64;                   // Engram row reads (queue depth of the random 4 KiB reads)
-    std::uint32_t engram_cache_mb = 0;              // decode steps: Engram records kept in RAM by file offset (0 = off)
+    std::uint32_t engram_cache_mb = 0;              // decode steps: Engram records kept in RAM by file offset (0 = off unless engram_cache_auto)
+    bool engram_cache_auto = false;                 // dynamic free-RAM sizing via strix::engram::default_payload_cache_budget() when engram_cache_mb == 0
     std::uint32_t head_rows = 1;                     // logits of the last head_rows rows (quality gate: KL over positions)
     bool stream_hashes = false;                     // FNV of the last row's stream after each layer
     // Timing (events, no host synchronisation). timing: per-layer device times (begin, attention end, MoE begin, end)

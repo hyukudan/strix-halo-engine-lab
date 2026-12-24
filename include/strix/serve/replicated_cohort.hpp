@@ -176,6 +176,10 @@ public:
     std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row) override;
     std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                              std::uint64_t position) override;
+    // GPU/local lane fork: forwarded to `local_` and replicated to rank 1 via kRecLaneFork with
+    // refusal rollback (identical to restore_lane) so TP2 ranks never diverge.
+    [[nodiscard]] bool supports_lane_fork() const override;
+    [[nodiscard]] bool fork_lane_from(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) override;
     void commit(std::span<const std::uint32_t> accept) override;
     [[nodiscard]] bool selected_commit_pending() const override { return local_.selected_commit_pending(); }
     [[nodiscard]] bool aborts_verify_lanes() const override {

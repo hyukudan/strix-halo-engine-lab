@@ -2471,6 +2471,8 @@ void test_dynamic_slot_draft_gate() {
             for (std::size_t i = 0; i < ewm.size(); ++i) {
                 states[i].ewma = ewm[i];
                 states[i].observations = g.warmup_samples + 5U;
+                states[i].device_draft.ewma = ewm[i];
+                states[i].device_draft.observations = g.warmup_samples + 5U;
             }
             return states;
         };
@@ -2485,7 +2487,8 @@ void test_dynamic_slot_draft_gate() {
             auto st = make_states(std::vector<double>(8U, 0.50));
             std::vector<std::uint32_t> rooms(8U, 1U);
             std::vector<std::uint8_t> reprobes(8U, 0U);
-            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes);
+            std::vector<sv::SlotDraftSource> sources(8U, sv::SlotDraftSource::device_draft);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes, sources);
             check(res.admitted == 0U && res.gated == 8U && res.reprobes == 0U,
                   "C8 all-prose gates all 8 slots to plain");
             check(std::ranges::all_of(rooms, [](auto r) { return r == 0U; }), "C8 all-prose rooms are 0");
@@ -2496,7 +2499,8 @@ void test_dynamic_slot_draft_gate() {
             auto st = make_states({0.90, 0.45, 0.90, 0.45, 0.90, 0.45, 0.90, 0.45});
             std::vector<std::uint32_t> rooms(8U, 1U);
             std::vector<std::uint8_t> reprobes(8U, 0U);
-            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes);
+            std::vector<sv::SlotDraftSource> sources(8U, sv::SlotDraftSource::device_draft);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes, sources);
             check(res.admitted == 4U && res.gated == 4U && res.reprobes == 0U,
                   "C8 mixed admits only the 4 high-acceptance slots");
             for (std::size_t i = 0; i < 8U; ++i)
@@ -2508,7 +2512,8 @@ void test_dynamic_slot_draft_gate() {
             auto st = make_states(std::vector<double>(8U, 0.90));
             std::vector<std::uint32_t> rooms(8U, 1U);
             std::vector<std::uint8_t> reprobes(8U, 0U);
-            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes);
+            std::vector<sv::SlotDraftSource> sources(8U, sv::SlotDraftSource::device_draft);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes, sources);
             check(res.admitted == 8U && res.gated == 0U, "C8 all-code admits all 8 slots");
         }
 
@@ -2517,7 +2522,8 @@ void test_dynamic_slot_draft_gate() {
             auto st = make_states({0.85, 0.40, 0.85, 0.40});
             std::vector<std::uint32_t> rooms(4U, 3U);
             std::vector<std::uint8_t> reprobes(4U, 0U);
-            const auto res = gate.apply(g, 4U, rooms, ptrs(st), price4, reprobes);
+            std::vector<sv::SlotDraftSource> sources(4U, sv::SlotDraftSource::device_draft);
+            const auto res = gate.apply(g, 4U, rooms, ptrs(st), price4, reprobes, sources);
             check(res.admitted == 2U && res.gated == 2U, "C4 mixed admits only the 2 high-acceptance slots");
             check(rooms[0] == 3U && rooms[1] == 0U && rooms[2] == 3U && rooms[3] == 0U,
                   "C4 mixed preserves depth on admitted slots and zeros gated slots");
@@ -2530,7 +2536,8 @@ void test_dynamic_slot_draft_gate() {
             auto st = make_states(std::vector<double>(8U, 0.50));
             std::vector<std::uint32_t> rooms(8U, 1U);
             std::vector<std::uint8_t> reprobes(8U, 0U);
-            const auto res = gate.apply(g, 8U, rooms, ptrs(st), live_price, reprobes);
+            std::vector<sv::SlotDraftSource> sources(8U, sv::SlotDraftSource::device_draft);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), live_price, reprobes, sources);
             check(res.admitted == 8U && res.gated == 0U,
                   "live measured low marginal row cost admits slots when route overlap makes drafting profitable");
         }
@@ -2541,7 +2548,8 @@ void test_dynamic_slot_draft_gate() {
             for (auto& s : st) s.gated_rounds = g.reprobe_interval;
             std::vector<std::uint32_t> rooms(8U, 1U);
             std::vector<std::uint8_t> reprobes(8U, 0U);
-            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes);
+            std::vector<sv::SlotDraftSource> sources(8U, sv::SlotDraftSource::device_draft);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes, sources);
             check(res.reprobes == 1U && res.gated == 7U && reprobes[0] == 1U && rooms[0] == 1U,
                   "periodic re-probe admits at most one due gated lane per round");
             // On a re-probe hit, next_reprobe shortens for rapid prose->code recovery.
@@ -2584,7 +2592,6 @@ void test_dynamic_slot_draft_gate() {
 
     const auto run_c8 = [&](std::uint32_t high_mask, bool gate_on, bool exact_sched) {
         ControlledDraftOps ops(8U, high_mask);
-        if (gate_on) ops.row_limit = 12U;
         auto cfg = draft_config(1U);
         cfg.context_draft = false;
         cfg.dynamic_draft_gate = gate_on;
@@ -3094,6 +3101,105 @@ void test_ds41_fork_slot() {
             check(r.error.empty() && r.ids == solo(prompt, 6U),
                   "ds41 fork_slot e2e: sibling output matches exact solo IDs");
             if (r.id == 11U) check(r.restored == shared.size(), "ds41 fork_slot e2e: sibling reports restored frontier");
+        }
+    }
+
+    // 5. End-to-end ReplicatedCohort + follow_cohort forwards supports_lane_fork() and replicates fork_lane_from().
+    {
+        const ScopedEnv gpu_on("STRIX_DS41_GPU_FORK_SLOT", "1");
+        auto [lead, follow] = host_pair();
+        ForkOps ops0(4U), ops1(4U);
+        auto cfg0 = config(4U, 0U);
+        auto cfg1 = cfg0;
+        cfg1.rank = 1U;
+        auto local = ds::make_ds41_cohort(ops0, cfg0);
+        auto remote = ds::make_ds41_cohort(ops1, cfg1);
+        const auto rep_opts0 = ds::ds41_cohort_replica(cfg0, 0U, *lead, "ds41-host");
+        const auto rep_opts1 = ds::ds41_cohort_replica(cfg1, 0U, *follow, "ds41-host");
+        sv::ReplicatedCohort pair(*local, *lead, rep_opts0);
+        auto replica = std::async(std::launch::async, [&] { return sv::follow_cohort(*remote, *follow, rep_opts1); });
+        try {
+            check(pair.supports_lane_fork(), "replicated ds41 fork_slot: ReplicatedCohort advertises supports_lane_fork");
+            auto sched = ds::ds41_cohort_scheduling(cfg0);
+            CohortDecoder decoder(pair, sched);
+            const auto shared = prompt_of(16U, 6U);
+            const auto frontier = std::make_shared<const std::size_t>(shared.size());
+            Rows p0 = shared, p1 = shared;
+            p0.insert(p0.end(), {1U, 2U, 3U});
+            p1.insert(p1.end(), {4U, 5U, 6U});
+            auto r0 = request(20U, p0, 6U);
+            auto r1 = request(21U, p1, 6U);
+            r0.fork_frontier = frontier;
+            r1.fork_frontier = frontier;
+            decoder.submit(r0);
+            decoder.submit(r1);
+            decoder.run();
+            const auto results = decoder.take_finished();
+            pair.close();
+            (void)replica.get();
+            check(results.size() == 2U, "replicated ds41 fork_slot: both siblings finished");
+            check(ops0.forks == 1U && ops1.forks == 1U && ops0.captures == 0U && ops1.captures == 0U &&
+                      ops0.restores == 0U && ops1.restores == 0U,
+                  "replicated ds41 fork_slot: both ranks forked via GPU D2D without capture/restore");
+            for (const auto& r : results) {
+                const auto& prompt = (r.id == 20U) ? p0 : p1;
+                check(r.error.empty() && r.ids == solo(prompt, 6U),
+                      "replicated ds41 fork_slot: sibling output matches exact solo IDs");
+                if (r.id == 21U) check(r.restored == shared.size(), "replicated ds41 fork_slot: sibling reports restored frontier");
+            }
+        } catch (...) {
+            pair.close();
+            (void)replica.get();
+            throw;
+        }
+    }
+
+    // 6. ReplicatedCohort peer fork refusal: rank 1 declines -> rank 0 rolls back dst cleanly and both fall back to cold prefill.
+    {
+        const ScopedEnv gpu_on("STRIX_DS41_GPU_FORK_SLOT", "1");
+        auto [lead, follow] = host_pair();
+        ForkOps ops0(4U), ops1(4U);
+        ops1.refuse_fork = true;
+        auto cfg0 = config(4U, 0U);
+        auto cfg1 = cfg0;
+        cfg1.rank = 1U;
+        auto local = ds::make_ds41_cohort(ops0, cfg0);
+        auto remote = ds::make_ds41_cohort(ops1, cfg1);
+        const auto rep_opts0 = ds::ds41_cohort_replica(cfg0, 0U, *lead, "ds41-host");
+        const auto rep_opts1 = ds::ds41_cohort_replica(cfg1, 0U, *follow, "ds41-host");
+        sv::ReplicatedCohort pair(*local, *lead, rep_opts0);
+        auto replica = std::async(std::launch::async, [&] { return sv::follow_cohort(*remote, *follow, rep_opts1); });
+        try {
+            auto sched = ds::ds41_cohort_scheduling(cfg0);
+            CohortDecoder decoder(pair, sched);
+            const auto shared = prompt_of(16U, 7U);
+            const auto frontier = std::make_shared<const std::size_t>(shared.size());
+            Rows p0 = shared, p1 = shared;
+            p0.insert(p0.end(), {7U, 8U, 9U});
+            p1.insert(p1.end(), {10U, 11U, 12U});
+            auto r0 = request(30U, p0, 6U);
+            auto r1 = request(31U, p1, 6U);
+            r0.fork_frontier = frontier;
+            r1.fork_frontier = frontier;
+            decoder.submit(r0);
+            decoder.submit(r1);
+            decoder.run();
+            const auto results = decoder.take_finished();
+            pair.close();
+            (void)replica.get();
+            check(results.size() == 2U, "replicated ds41 fork_slot peer refusal: both siblings finished");
+            check(ops0.forks == 1U && ops1.forks == 0U,
+                  "replicated ds41 fork_slot peer refusal: rank 0 attempted fork and rank 1 declined");
+            for (const auto& r : results) {
+                const auto& prompt = (r.id == 30U) ? p0 : p1;
+                check(r.error.empty() && r.ids == solo(prompt, 6U),
+                      "replicated ds41 fork_slot peer refusal: cold-prefill fallback matches exact solo IDs");
+                if (r.id == 31U) check(r.restored == 0U, "replicated ds41 fork_slot peer refusal: sibling reports 0 restored");
+            }
+        } catch (...) {
+            pair.close();
+            (void)replica.get();
+            throw;
         }
     }
 }
