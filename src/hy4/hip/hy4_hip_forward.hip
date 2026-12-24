@@ -649,10 +649,13 @@ struct Forward::Impl {
         Iu4Copies() = default;
         Iu4Copies(const Iu4Copies&) = delete;
         Iu4Copies& operator=(const Iu4Copies&) = delete;
-        ~Iu4Copies() {
+        void clear() noexcept {
             for (const auto& [source, copy] : copies)
                 strix::q6p::iu4::unregister_tensor(source, static_cast<const unsigned char*>(copy.get()));
+            copies.clear();
+            sources.clear();
         }
+        ~Iu4Copies() { clear(); }
     } iu4;
     // FAST decode_q6 (strix/profiles/hy4.hpp): lossy 6-bit copies of the admitted Q8_0 classes, made at load by the shared
     // q6p::requantize_q8_0_q6p32 and registered in the shared q6p registry. Every q8_rows launch of at most 8 rows (decode
@@ -665,14 +668,17 @@ struct Forward::Impl {
         Q6Copies() = default;
         Q6Copies(const Q6Copies&) = delete;
         Q6Copies& operator=(const Q6Copies&) = delete;
-        ~Q6Copies() {
+        void clear() noexcept {
             if (copies.empty()) return;
             static_cast<void>(hipDeviceSynchronize());
             for (const auto& [source, copy] : copies) {
                 strix::q6p::unregister_tensor(source, static_cast<const unsigned char*>(copy));
                 static_cast<void>(hipFree(copy));
             }
+            copies.clear();
+            sources.clear();
         }
+        ~Q6Copies() { clear(); }
     } q6;
     std::vector<std::filesystem::path> part_paths;  // GGUF parts or normalized HF checkpoint dir (sidecar discovery)
     strix::hy4::TensorSourceKind source_kind = strix::hy4::TensorSourceKind::gguf;
@@ -4331,11 +4337,15 @@ struct Forward::Impl {
             nx.q4.reset();
             slot_images.clear();
             mrope.free_all();
+            q6.clear();
+            iu4.clear();
             mem.clear();
             (void)hipStreamDestroy(s);
             s = nullptr;
         } else {
             mrope.free_all();
+            q6.clear();
+            iu4.clear();
             mem.clear();
         }
         engram_ready.reset();
