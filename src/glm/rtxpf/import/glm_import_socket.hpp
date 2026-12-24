@@ -102,13 +102,15 @@ inline void validate(const Begin& got, const Begin& expected) {
             "unknown import producer");
 }
 // One authenticated transaction, one connection. ACK 0 = accepted/staged, 1 = locally sealed.
-// No ACK implies rejection. A local seal is NOT permission to decode: peer barriers follow.
+// Begin (op 1) and commit (op 3) are acknowledged (0 / 1); data frames (op 2) stream without per-frame
+// stop-and-wait ACKs unless per_frame_ack is true. No ACK implies rejection. A local seal is NOT permission
+// to decode: peer barriers follow.
 // Optional: `listening` runs once the endpoint is bound (the sender may connect from then on); `cancel` makes the wait
 // for the connection and the packet loop give up (checked every 100 ms / every packet). The listener closes at accept,
 // so the next receive can bind the endpoint while this transfer still runs.
 inline std::unique_ptr<Staging> receive(const std::string& endpoint, const Bytes& key, const Begin& expected,
                                         const std::atomic<bool>* cancel = nullptr, const std::function<void()>& listening = {},
-                                        unsigned transfer_seconds = 900) {
+                                        unsigned transfer_seconds = 900, bool per_frame_ack = false) {
 #ifdef _WIN32
     WSADATA wsa{};
     require(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "WSAStartup");
@@ -214,9 +216,11 @@ inline std::unique_ptr<Staging> receive(const std::string& endpoint, const Bytes
             else
                 require(false, "unknown import operation");
         }
-        Bytes ack{staged->committed ? std::byte{1} : std::byte{0}};
-        io(client.fd, ack, true, cancel, transfer_deadline);
-        ++wire;
+        if (op == 1 || staged->committed || per_frame_ack) {
+            Bytes ack{staged->committed ? std::byte{1} : std::byte{0}};
+            io(client.fd, ack, true, cancel, transfer_deadline);
+            ++wire;
+        }
         if (staged->committed) {
             staged->wire_bytes = wire;
             return staged;

@@ -11,8 +11,9 @@ int main(int argc,char** argv){try{
     if(const char* v=std::getenv("GLM_TEST_WIRE_VERSION"))b.version=unsigned(std::stoul(v)); // 2 = DSA once, 3/4 = index tail
     // Wire timing at a real frontier (kit scripts/bench/handoff/glm_wire_versions.sh): P rows, prompt N = P + 1.
     if(const char* p=std::getenv("GLM_TEST_FRONTIER")){b.frontier=std::stoull(p);b.total=b.frontier+1;}
+    const bool per_frame_ack=std::getenv("GLM_TEST_PER_FRAME_ACK")&&std::string(std::getenv("GLM_TEST_PER_FRAME_ACK"))=="1";
     const auto t0=std::chrono::steady_clock::now();
-    Sender sender(argv[1],wire::read_key(argv[2]),b);std::string mode=argv[5];
+    Sender sender(argv[1],wire::read_key(argv[2]),b,per_frame_ack);std::string mode=argv[5];
     if(mode=="abort"){sender.abort();return 0;}
     // Raw packets past the sender's own checks: a DSA frame (layer 3, id 2) as the first frame, or a commit before any frame.
     if(mode=="extra_dsa"){wire::Bytes payload(static_cast<std::size_t>(b.frontier*1024),std::byte{7});
