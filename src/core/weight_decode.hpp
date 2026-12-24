@@ -19,6 +19,7 @@
 //         Every load is a 4-byte aligned word (the row pitch, 196 and all field offsets are multiples of 4).
 #include "strix/weight/decoder_format.hpp"
 #include "strix/weight/formats/bf16_exponent_band.hpp"
+#include "strix/weight/formats/int4_g128.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/host_lowbit.hpp"
 
@@ -205,6 +206,29 @@ template <bool Streaming, HalfScale Scale> struct Chunk<Format::mxfp4_b32, Strea
         return weight::scalar_float::e2m1(code) * s;
     }
 };
+template <bool Streaming, HalfScale Scale> struct Chunk<Format::int4_g128, Streaming, Scale> {
+    unsigned lo, hi;  // 2 little-endian uint32 words = 16 offset-8 signed 4-bit nibbles
+    float s;
+    STRIX_WEIGHT_CHUNK_DEVICE Chunk() = default;
+    // A 16-chunk never crosses a 128-group; the 68-byte block stride keeps scale and nibble words 4-byte aligned.
+    STRIX_WEIGHT_CHUNK_DEVICE Chunk(const std::uint8_t* row, unsigned i) {
+        const std::uint8_t* p = row + std::size_t(i / weight::int4_g128::kGroupSize) * weight::int4_g128::kRowBlockBytes;
+        const std::uint8_t* q = p + 4U + (i % weight::int4_g128::kGroupSize) / 2U;
+#if defined(__HIPCC__) || defined(__HIP__)
+        __builtin_memcpy(&s, p, sizeof(s));
+        __builtin_memcpy(&lo, q, sizeof(lo));
+        __builtin_memcpy(&hi, q + 4U, sizeof(hi));
+#else
+        std::memcpy(&s, p, sizeof(s));
+        std::memcpy(&lo, q, sizeof(lo));
+        std::memcpy(&hi, q + 4U, sizeof(hi));
+#endif
+    }
+    STRIX_WEIGHT_CHUNK_DEVICE float at(unsigned e) const {
+        const unsigned word = e < 8U ? lo : hi;
+        return static_cast<float>(weight::int4_g128::decode_nibble(word, e & 7U)) * s;
+    }
+};
 
 // The 4-byte word at a 4-byte aligned superblock offset (low-bit planes).
 STRIX_WEIGHT_CHUNK_INLINE unsigned load_word(const std::uint8_t* p) {
@@ -353,6 +377,7 @@ inline constexpr std::size_t row_bytes(Format f, std::size_t inputs) {
            : f == Format::q8_0      ? (inputs / 32U) * 34U
            : f == Format::e4m3_b128 ? (inputs / 128U) * 132U
            : f == Format::mxfp4_b32 ? (inputs / 32U) * 17U
+           : f == Format::int4_g128 ? weight::int4_g128::row_block_bytes(inputs)
            : f == Format::sp2_b32 ? sp2_row_bytes(inputs)
            : f == Format::bf16_band128 ? weight::bf16_band::row_bytes(inputs)
            : f == Format::q4_g64    ? std::size_t(weight::Q4G64Storage::row_bytes(inputs))

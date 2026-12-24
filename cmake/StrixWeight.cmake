@@ -35,6 +35,7 @@ add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/weight/adapters/vision.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/adapters/hy4.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/adapters/hy4_dfly.cpp
+    ${STRIX_WEIGHT_ROOT}/src/weight/adapters/hy4_hf.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/adapters/nemotron_h.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/tensor_map.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/resolve.cpp

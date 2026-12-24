@@ -18,6 +18,7 @@ enum class DecoderFormat : std::uint8_t {
     w8_group32, q8_0_tiled_16x32_a8, nvfp4_tile, affine4,
     bf16_band128,  // lossless exponent-banded BF16 rows (src/core/weight_decode.hpp)
     h32_iq4_nl,    // IQ4_NL with the H32 lane layout (src/hip_moe_experts_launcher.hip)
+    int4_g128,     // compressed-tensors symmetric INT4 group-128 row blocks (68 B/128 weights, FP32 scale + 64B nibbles)
     none, unsupported, key_count,
     // Source aliases for the same storage layouts.
     exl3_mul1 = exl3_transport, iu4 = iu4_g64, q8 = q8_0, w6_group32 = q6p32,

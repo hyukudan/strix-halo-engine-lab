@@ -1,10 +1,15 @@
 #include "strix/weight/compressed_tensors.hpp"
 
 #include "strix/serve/json.hpp"
+#include "strix/weight/formats/fp8_block.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
+#include "strix/weight/pack_source.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <regex>
@@ -29,9 +34,24 @@ namespace {
 
 constexpr std::size_t kMaxConfigBytes = 1024U * 1024U;
 constexpr std::size_t kMaxConfigValues = 65536U;
-constexpr std::uint64_t kInt4PackFactor = 8U;
-constexpr std::uint64_t kInt4GroupSize = 128U;
+constexpr std::uint64_t kInt4PackFactor = int4_g128::kPackFactor;
+constexpr std::uint64_t kInt4GroupSize = int4_g128::kGroupSize;
 constexpr std::uint64_t kFp8BlockSize = 128U;
+
+struct CompressedLookup {
+    const TensorIndex* index = nullptr;
+    const PackCheckpoint* checkpoint = nullptr;
+
+    [[nodiscard]] const RawTensor* find(std::string_view name) const {
+        if (checkpoint != nullptr) return checkpoint->find(name);
+        if (index != nullptr) {
+            for (const auto& t : index->tensors) {
+                if (t.name == name) return &t;
+            }
+        }
+        return nullptr;
+    }
+};
 
 bool is_reserved_group_key(std::string_view key) {
     return key == "weights" || key == "input_activations" || key == "output_activations" ||
@@ -237,23 +257,410 @@ bool pattern_matches(std::string_view pattern,
     return pattern == module_name;
 }
 
-const RawTensor* find_tensor(const TensorIndex& index, std::string_view name) {
-    for (const auto& t : index.tensors) {
-        if (t.name == name) return &t;
-    }
-    return nullptr;
+CompressedScaleDtype parse_float_scale_dtype(std::string_view dtype) noexcept {
+    if (dtype == "F32") return CompressedScaleDtype::f32;
+    if (dtype == "BF16") return CompressedScaleDtype::bf16;
+    if (dtype == "F16") return CompressedScaleDtype::f16;
+    return CompressedScaleDtype::none;
 }
 
-bool is_float_scale_dtype(std::string_view dtype) {
-    return dtype == "F32" || dtype == "BF16" || dtype == "F16";
+bool is_float_scale_dtype(std::string_view dtype) noexcept {
+    return parse_float_scale_dtype(dtype) != CompressedScaleDtype::none;
 }
 
-bool is_fp8_e4m3_dtype(std::string_view dtype) {
+bool is_fp8_e4m3_dtype(std::string_view dtype) noexcept {
     return dtype == "F8_E4M3" || dtype == "F8_E4M3FN";
 }
 
-bool has_rank2_shape(const RawTensor& t, std::uint64_t r, std::uint64_t c) {
+bool has_rank2_shape(const RawTensor& t, std::uint64_t r, std::uint64_t c) noexcept {
     return !t.opaque() && t.shape.rank == 2U && t.shape.dims[0] == r && t.shape.dims[1] == c;
+}
+
+bool has_rank3_shape(const RawTensor& t, std::uint64_t d0, std::uint64_t d1, std::uint64_t d2) noexcept {
+    return !t.opaque() && t.shape.rank == 3U && t.shape.dims[0] == d0 && t.shape.dims[1] == d1 &&
+           t.shape.dims[2] == d2;
+}
+
+std::string_view expert_projection_stem(CompressedExpertProjection projection) noexcept {
+    switch (projection) {
+    case CompressedExpertProjection::gate_proj: return "gate_proj";
+    case CompressedExpertProjection::up_proj: return "up_proj";
+    case CompressedExpertProjection::gate_up_proj: return "gate_up_proj";
+    case CompressedExpertProjection::down_proj: return "down_proj";
+    }
+    return {};
+}
+
+// Resolves direct vs `_inv` companion scale tensor names, rejecting simultaneous presence as ambiguous.
+Status resolve_scale_pair(const CompressedLookup& lookup,
+                          std::string_view ctx,
+                          const std::string& direct_name,
+                          const std::string& inv_name,
+                          const RawTensor*& scale_out,
+                          CompressedScaleKind& kind_out,
+                          std::string& name_out) {
+    const auto* direct = lookup.find(direct_name);
+    const auto* inv = lookup.find(inv_name);
+    if (direct && inv) {
+        return {Error::malformed,
+                std::string(ctx) + ": ambiguous scale tensors (both " + direct_name + " and " + inv_name + " present)"};
+    }
+    if (direct) {
+        scale_out = direct;
+        kind_out = CompressedScaleKind::weight_scale;
+        name_out = direct_name;
+        return {Error::ok, {}};
+    }
+    if (inv) {
+        scale_out = inv;
+        kind_out = CompressedScaleKind::weight_scale_inv;
+        name_out = inv_name;
+        return {Error::ok, {}};
+    }
+    scale_out = nullptr;
+    kind_out = CompressedScaleKind::none;
+    name_out.clear();
+    return {Error::malformed, std::string(ctx) + ": missing scale tensor (" + direct_name + " or " + inv_name + ")"};
+}
+
+Status validate_module_impl(const CompressedTensorsConfig& config,
+                            const CompressedLookup& lookup,
+                            std::string_view module_name,
+                            std::uint64_t expected_rows,
+                            std::uint64_t expected_cols,
+                            CompressedModuleValidation* out,
+                            CompressedFp8MatrixView* fp8_view,
+                            CompressedInt4MatrixView* int4_view) {
+    if (out != nullptr) *out = {};
+    if (fp8_view != nullptr) *fp8_view = {};
+    if (int4_view != nullptr) *int4_view = {};
+    if (expected_rows == 0U || expected_cols == 0U)
+        return {Error::unsupported_shape, "compressed-tensors: empty expected matrix shape"};
+
+    const auto match = classify_compressed_module(config, module_name);
+    const std::string prefix(module_name);
+
+    if (lookup.find(prefix + ".weight_g_idx") != nullptr) {
+        return {Error::unsupported_arithmetic,
+                prefix + ": weight_g_idx (activation ordering) is unsupported"};
+    }
+
+    if (match.scheme == CompressedQuantScheme::int4_g128_pack_quantized) {
+        if (expected_cols % kInt4GroupSize != 0U) {
+            return {Error::unsupported_shape,
+                    prefix + ": INT4 group-128 requires columns divisible by 128"};
+        }
+        const auto* packed = lookup.find(prefix + ".weight_packed");
+        const auto* shape = lookup.find(prefix + ".weight_shape");
+        if (lookup.find(prefix + ".weight_zero_point") != nullptr) {
+            return {Error::unsupported_arithmetic,
+                    prefix + ": symmetric INT4 pack-quantized forbids weight_zero_point"};
+        }
+        if (!packed || packed->wire_dtype != "I32" ||
+            !has_rank2_shape(*packed, expected_rows, expected_cols / kInt4PackFactor)) {
+            return {Error::malformed,
+                    prefix + ": missing or malformed I32 weight_packed [rows, cols/8]"};
+        }
+        const RawTensor* scale = nullptr;
+        CompressedScaleKind scale_kind = CompressedScaleKind::none;
+        std::string scale_name;
+        if (auto s = resolve_scale_pair(lookup, prefix, prefix + ".weight_scale", prefix + ".weight_scale_inv",
+                                        scale, scale_kind, scale_name);
+            !s) {
+            return s;
+        }
+        const auto scale_dtype = parse_float_scale_dtype(scale->wire_dtype);
+        if (scale_dtype == CompressedScaleDtype::none ||
+            !has_rank2_shape(*scale, expected_rows, expected_cols / kInt4GroupSize)) {
+            return {Error::malformed,
+                    prefix + ": missing or malformed " + scale_name + " [rows, cols/128]"};
+        }
+        if (!shape || shape->wire_dtype != "I64" || shape->opaque() || shape->shape.rank != 1U ||
+            shape->shape.dims[0] != 2U || shape->payload.range.bytes != 16U) {
+            return {Error::malformed, prefix + ": missing or malformed I64[2] weight_shape"};
+        }
+        if (shape->payload.source) {
+            std::array<Byte, 16> raw{};
+            if (auto s = read_slice(shape->payload, raw); !s) return s;
+            std::int64_t dims[2]{};
+            std::memcpy(dims, raw.data(), sizeof(dims));
+            if (dims[0] < 0 || dims[1] < 0 || static_cast<std::uint64_t>(dims[0]) != expected_rows ||
+                static_cast<std::uint64_t>(dims[1]) != expected_cols) {
+                return {Error::malformed, prefix + ": weight_shape values disagree with expected shape"};
+            }
+        }
+        if (out != nullptr) {
+            out->scheme = match.scheme;
+            out->scale_kind = scale_kind;
+            out->scale_dtype = scale_dtype;
+            out->expert_layout = CompressedExpertLayout::per_expert_2d;
+            out->scale_tensor_name = scale_name;
+        }
+        if (int4_view != nullptr) {
+            int4_view->rows = static_cast<std::size_t>(expected_rows);
+            int4_view->cols = static_cast<std::size_t>(expected_cols);
+            int4_view->codes = packed->payload;
+            int4_view->scales = scale->payload;
+            int4_view->scale_kind = scale_kind;
+            int4_view->scale_dtype = scale_dtype;
+            int4_view->packed_name = prefix + ".weight_packed";
+            int4_view->scale_name = scale_name;
+            int4_view->has_weight_shape = true;
+        }
+        return {Error::ok, {}};
+    }
+
+    if (match.scheme == CompressedQuantScheme::fp8_b128x128_block) {
+        const auto* weight = lookup.find(prefix + ".weight");
+        if (!weight || !is_fp8_e4m3_dtype(weight->wire_dtype) ||
+            !has_rank2_shape(*weight, expected_rows, expected_cols)) {
+            return {Error::malformed, prefix + ": missing or malformed F8_E4M3 weight [rows, cols]"};
+        }
+        const RawTensor* scale = nullptr;
+        CompressedScaleKind scale_kind = CompressedScaleKind::none;
+        std::string scale_name;
+        if (auto s = resolve_scale_pair(lookup, prefix, prefix + ".weight_scale", prefix + ".weight_scale_inv",
+                                        scale, scale_kind, scale_name);
+            !s) {
+            return s;
+        }
+        const std::uint64_t scale_rows = (expected_rows + kFp8BlockSize - 1U) / kFp8BlockSize;
+        const std::uint64_t scale_cols = (expected_cols + kFp8BlockSize - 1U) / kFp8BlockSize;
+        const auto scale_dtype = parse_float_scale_dtype(scale->wire_dtype);
+        if (scale_dtype == CompressedScaleDtype::none ||
+            !has_rank2_shape(*scale, scale_rows, scale_cols)) {
+            return {Error::malformed,
+                    prefix + ": missing or malformed FP8 128x128 block scale (" + scale_name +
+                        ") [ceil(rows/128), ceil(cols/128)]"};
+        }
+        if (out != nullptr) {
+            out->scheme = match.scheme;
+            out->scale_kind = scale_kind;
+            out->scale_dtype = scale_dtype;
+            out->expert_layout = CompressedExpertLayout::none;
+            out->scale_tensor_name = scale_name;
+        }
+        if (fp8_view != nullptr) {
+            fp8_view->rows = static_cast<std::size_t>(expected_rows);
+            fp8_view->cols = static_cast<std::size_t>(expected_cols);
+            fp8_view->codes = weight->payload;
+            fp8_view->scales = scale->payload;
+            fp8_view->scale_kind = scale_kind;
+            fp8_view->scale_dtype = scale_dtype;
+            fp8_view->weight_name = prefix + ".weight";
+            fp8_view->scale_name = scale_name;
+        }
+        return {Error::ok, {}};
+    }
+
+    const auto* weight = lookup.find(prefix + ".weight");
+    if (!weight || !is_float_scale_dtype(weight->wire_dtype) ||
+        !has_rank2_shape(*weight, expected_rows, expected_cols)) {
+        return {Error::malformed, prefix + ": missing or malformed unquantized BF16/F16/F32 weight"};
+    }
+    if (out != nullptr) {
+        out->scheme = CompressedQuantScheme::unquantized;
+        out->scale_kind = CompressedScaleKind::none;
+        out->scale_dtype = CompressedScaleDtype::none;
+        out->expert_layout = CompressedExpertLayout::none;
+        out->scale_tensor_name.clear();
+    }
+    return {Error::ok, {}};
+}
+
+Status validate_expert_bank_impl(const CompressedTensorsConfig& config,
+                                 const CompressedLookup& lookup,
+                                 std::string_view experts_prefix,
+                                 CompressedExpertProjection projection,
+                                 std::uint64_t expected_experts,
+                                 std::uint64_t expected_rows,
+                                 std::uint64_t expected_cols,
+                                 CompressedModuleValidation* out,
+                                 CompressedInt4ExpertBankView* bank_view) {
+    if (out != nullptr) *out = {};
+    if (bank_view != nullptr) *bank_view = {};
+    if (expected_experts == 0U || expected_rows == 0U || expected_cols == 0U) {
+        return {Error::unsupported_shape, "compressed-tensors expert bank: empty expected dimensions"};
+    }
+
+    const std::string prefix(experts_prefix);
+    const std::string_view stem = expert_projection_stem(projection);
+    const auto match = classify_compressed_expert_bank(config, experts_prefix, projection);
+    if (projection == CompressedExpertProjection::gate_up_proj) {
+        const auto m_gate = classify_compressed_module(config, prefix + ".0.gate_proj");
+        const auto m_up = classify_compressed_module(config, prefix + ".0.up_proj");
+        if (m_gate.scheme != m_up.scheme || m_gate.ignored != m_up.ignored) {
+            return {Error::malformed,
+                    prefix + ": fused gate_up_proj requires gate_proj and up_proj to share one quant scheme"};
+        }
+    }
+
+    // 1. Check fused rank-3 bank first: `<prefix>.<stem>_packed` + `<prefix>.<stem>_scale` (or `_scale_inv`).
+    const std::string fused_packed_name = prefix + "." + std::string(stem) + "_packed";
+    const std::string fused_scale_name = prefix + "." + std::string(stem) + "_scale";
+    const std::string fused_scale_inv_name = prefix + "." + std::string(stem) + "_scale_inv";
+    const std::string fused_zp_name = prefix + "." + std::string(stem) + "_zero_point";
+    const std::string fused_gidx_name = prefix + "." + std::string(stem) + "_g_idx";
+    const std::string fused_shape_name = prefix + "." + std::string(stem) + "_shape";
+    const std::string fused_weight_name = prefix + "." + std::string(stem);
+
+    if (lookup.find(fused_gidx_name) != nullptr) {
+        return {Error::unsupported_arithmetic, fused_gidx_name + ": activation ordering is unsupported"};
+    }
+    if (const auto* fused_packed = lookup.find(fused_packed_name); fused_packed != nullptr) {
+        if (match.scheme != CompressedQuantScheme::int4_g128_pack_quantized) {
+            return {Error::malformed,
+                    fused_packed_name + ": packed INT4 bank found on a module not classified as INT4 g128"};
+        }
+        if (expected_cols % kInt4GroupSize != 0U) {
+            return {Error::unsupported_shape,
+                    fused_packed_name + ": INT4 group-128 requires columns divisible by 128"};
+        }
+        if (projection == CompressedExpertProjection::gate_up_proj && (expected_rows % 2U) != 0U) {
+            return {Error::unsupported_shape,
+                    fused_packed_name + ": fused gate_up_proj rows must be even (2 * intermediate)"};
+        }
+        if (lookup.find(fused_zp_name) != nullptr) {
+            return {Error::unsupported_arithmetic,
+                    fused_zp_name + ": symmetric INT4 expert bank forbids zero_point"};
+        }
+        if (fused_packed->wire_dtype != "I32" ||
+            !has_rank3_shape(*fused_packed, expected_experts, expected_rows, expected_cols / kInt4PackFactor)) {
+            return {Error::malformed,
+                    fused_packed_name + ": expected I32 [experts, rows, cols/8]"};
+        }
+        const RawTensor* scale = nullptr;
+        CompressedScaleKind scale_kind = CompressedScaleKind::none;
+        std::string scale_name;
+        if (auto s = resolve_scale_pair(lookup, prefix + "." + std::string(stem),
+                                        fused_scale_name, fused_scale_inv_name, scale, scale_kind, scale_name);
+            !s) {
+            return s;
+        }
+        const auto scale_dtype = parse_float_scale_dtype(scale->wire_dtype);
+        if (scale_dtype == CompressedScaleDtype::none ||
+            !has_rank3_shape(*scale, expected_experts, expected_rows, expected_cols / kInt4GroupSize)) {
+            return {Error::malformed,
+                    scale_name + ": expected BF16/F16/F32 [experts, rows, cols/128]"};
+        }
+        // Optional `_shape` tensor: if present, validate its payload matches [experts, rows, cols] or [rows, cols].
+        if (const auto* shape = lookup.find(fused_shape_name); shape != nullptr) {
+            if (shape->wire_dtype != "I64" || shape->opaque() || shape->shape.rank != 1U ||
+                (shape->shape.dims[0] != 2U && shape->shape.dims[0] != 3U)) {
+                return {Error::malformed, fused_shape_name + ": expected I64[2] or I64[3]"};
+            }
+            if (shape->payload.source) {
+                std::vector<Byte> raw(static_cast<std::size_t>(shape->payload.range.bytes));
+                if (auto s = read_slice(shape->payload, raw); !s) return s;
+                std::int64_t dims[3]{};
+                std::memcpy(dims, raw.data(), raw.size());
+                const bool ok2 = shape->shape.dims[0] == 2U && dims[0] >= 0 && dims[1] >= 0 &&
+                                 static_cast<std::uint64_t>(dims[0]) == expected_rows &&
+                                 static_cast<std::uint64_t>(dims[1]) == expected_cols;
+                const bool ok3 = shape->shape.dims[0] == 3U && dims[0] >= 0 && dims[1] >= 0 && dims[2] >= 0 &&
+                                 static_cast<std::uint64_t>(dims[0]) == expected_experts &&
+                                 static_cast<std::uint64_t>(dims[1]) == expected_rows &&
+                                 static_cast<std::uint64_t>(dims[2]) == expected_cols;
+                if (!ok2 && !ok3) {
+                    return {Error::malformed, fused_shape_name + ": shape payload disagrees with expected bank shape"};
+                }
+            }
+        }
+        if (out != nullptr) {
+            out->scheme = CompressedQuantScheme::int4_g128_pack_quantized;
+            out->scale_kind = scale_kind;
+            out->scale_dtype = scale_dtype;
+            out->expert_layout = CompressedExpertLayout::fused_bank_3d;
+            out->scale_tensor_name = scale_name;
+        }
+        if (bank_view != nullptr) {
+            bank_view->experts = static_cast<std::size_t>(expected_experts);
+            bank_view->rows = static_cast<std::size_t>(expected_rows);
+            bank_view->cols = static_cast<std::size_t>(expected_cols);
+            bank_view->codes = fused_packed->payload;
+            bank_view->scales = scale->payload;
+            bank_view->scale_kind = scale_kind;
+            bank_view->scale_dtype = scale_dtype;
+            bank_view->packed_name = fused_packed_name;
+            bank_view->scale_name = scale_name;
+            bank_view->fused_gate_up = (projection == CompressedExpertProjection::gate_up_proj);
+        }
+        return {Error::ok, {}};
+    }
+
+    // 2. Unquantized fused rank-3 bank (e.g., ignored layer 42 MTP experts if stored fused as BF16/F16/F32).
+    if (const auto* fused_w = lookup.find(fused_weight_name); fused_w != nullptr) {
+        if (match.scheme != CompressedQuantScheme::unquantized) {
+            return {Error::malformed,
+                    fused_weight_name + ": unquantized fused expert bank disagrees with quantized config"};
+        }
+        if (!is_float_scale_dtype(fused_w->wire_dtype) ||
+            !has_rank3_shape(*fused_w, expected_experts, expected_rows, expected_cols)) {
+            return {Error::malformed, fused_weight_name + ": expected BF16/F16/F32 [experts, rows, cols]"};
+        }
+        if (out != nullptr) {
+            out->scheme = CompressedQuantScheme::unquantized;
+            out->scale_kind = CompressedScaleKind::none;
+            out->scale_dtype = CompressedScaleDtype::none;
+            out->expert_layout = CompressedExpertLayout::fused_bank_3d;
+            out->scale_tensor_name.clear();
+        }
+        return {Error::ok, {}};
+    }
+
+    // 3. Per-expert rank-2 layout: `<prefix>.{e}.{gate_proj,up_proj,down_proj}.*`.
+    if (bank_view != nullptr) {
+        return {Error::unsupported_shape,
+                fused_packed_name + ": fused rank-3 bank absent (use bind_compressed_int4_matrix for per-expert 2D layout)"};
+    }
+
+    CompressedModuleValidation first_val{};
+    for (std::uint64_t e = 0; e < expected_experts; ++e) {
+        const std::string ep = prefix + "." + std::to_string(e) + ".";
+        if (projection == CompressedExpertProjection::gate_up_proj) {
+            if ((expected_rows % 2U) != 0U) {
+                return {Error::unsupported_shape,
+                        prefix + ": gate_up_proj rows must be even for per-expert gate_proj + up_proj"};
+            }
+            const std::uint64_t half_rows = expected_rows / 2U;
+            CompressedModuleValidation vg{}, vu{};
+            if (auto s = validate_module_impl(config, lookup, ep + "gate_proj", half_rows, expected_cols,
+                                              &vg, nullptr, nullptr);
+                !s) {
+                return s;
+            }
+            if (auto s = validate_module_impl(config, lookup, ep + "up_proj", half_rows, expected_cols,
+                                              &vu, nullptr, nullptr);
+                !s) {
+                return s;
+            }
+            if (vg.scheme != vu.scheme || vg.scale_kind != vu.scale_kind || vg.scale_dtype != vu.scale_dtype) {
+                return {Error::malformed, ep + ": gate_proj and up_proj quantization metadata disagree"};
+            }
+            if (e == 0U) first_val = vg;
+            else if (vg.scheme != first_val.scheme || vg.scale_kind != first_val.scale_kind ||
+                     vg.scale_dtype != first_val.scale_dtype) {
+                return {Error::malformed, ep + ": per-expert quantization metadata disagrees with expert 0"};
+            }
+        } else {
+            CompressedModuleValidation ve{};
+            if (auto s = validate_module_impl(config, lookup, ep + std::string(stem), expected_rows, expected_cols,
+                                              &ve, nullptr, nullptr);
+                !s) {
+                return s;
+            }
+            if (e == 0U) first_val = ve;
+            else if (ve.scheme != first_val.scheme || ve.scale_kind != first_val.scale_kind ||
+                     ve.scale_dtype != first_val.scale_dtype) {
+                return {Error::malformed, ep + ": per-expert quantization metadata disagrees with expert 0"};
+            }
+        }
+    }
+    if (out != nullptr) {
+        *out = first_val;
+        out->expert_layout = CompressedExpertLayout::per_expert_2d;
+    }
+    return {Error::ok, {}};
 }
 
 }  // namespace
@@ -351,109 +758,301 @@ CompressedModuleMatch classify_compressed_module(const CompressedTensorsConfig& 
     return {CompressedQuantScheme::unquantized, {}, false};
 }
 
+CompressedModuleMatch classify_compressed_expert_bank(const CompressedTensorsConfig& config,
+                                                      std::string_view experts_prefix,
+                                                      CompressedExpertProjection projection) {
+    const std::string base(experts_prefix);
+    if (projection == CompressedExpertProjection::gate_up_proj) {
+        const auto gate = classify_compressed_module(config, base + ".0.gate_proj");
+        const auto up = classify_compressed_module(config, base + ".0.up_proj");
+        if (gate.ignored || up.ignored) {
+            return {CompressedQuantScheme::unquantized, {}, gate.ignored && up.ignored};
+        }
+        if (gate.scheme == up.scheme && gate.group_name == up.group_name) {
+            return gate;
+        }
+        return {CompressedQuantScheme::unquantized, {}, false};
+    }
+    return classify_compressed_module(config, base + ".0." + std::string(expert_projection_stem(projection)));
+}
+
 Status validate_compressed_module_tensors(const CompressedTensorsConfig& config,
                                           const TensorIndex& index,
                                           std::string_view module_name,
                                           std::uint64_t expected_rows,
                                           std::uint64_t expected_cols,
                                           CompressedModuleValidation* out) {
-    if (out != nullptr) *out = {};
-    if (expected_rows == 0U || expected_cols == 0U)
-        return {Error::unsupported_shape, "compressed-tensors: empty expected matrix shape"};
+    return validate_module_impl(config, CompressedLookup{&index, nullptr}, module_name, expected_rows, expected_cols,
+                                out, nullptr, nullptr);
+}
 
-    const auto match = classify_compressed_module(config, module_name);
-    const std::string prefix(module_name);
+Status validate_compressed_module_tensors(const CompressedTensorsConfig& config,
+                                          const PackCheckpoint& checkpoint,
+                                          std::string_view module_name,
+                                          std::uint64_t expected_rows,
+                                          std::uint64_t expected_cols,
+                                          CompressedModuleValidation* out) {
+    return validate_module_impl(config, CompressedLookup{nullptr, &checkpoint}, module_name, expected_rows, expected_cols,
+                                out, nullptr, nullptr);
+}
 
-    if (find_tensor(index, prefix + ".weight_g_idx") != nullptr) {
-        return {Error::unsupported_arithmetic,
-                prefix + ": weight_g_idx (activation ordering) is unsupported"};
-    }
+Status validate_compressed_expert_bank(const CompressedTensorsConfig& config,
+                                       const TensorIndex& index,
+                                       std::string_view experts_prefix,
+                                       CompressedExpertProjection projection,
+                                       std::uint64_t expected_experts,
+                                       std::uint64_t expected_rows,
+                                       std::uint64_t expected_cols,
+                                       CompressedModuleValidation* out) {
+    return validate_expert_bank_impl(config, CompressedLookup{&index, nullptr}, experts_prefix, projection,
+                                     expected_experts, expected_rows, expected_cols, out, nullptr);
+}
 
-    if (match.scheme == CompressedQuantScheme::int4_g128_pack_quantized) {
-        if (expected_cols % kInt4GroupSize != 0U) {
-            return {Error::unsupported_shape,
-                    prefix + ": INT4 group-128 requires columns divisible by 128"};
-        }
-        const auto* packed = find_tensor(index, prefix + ".weight_packed");
-        const auto* scale = find_tensor(index, prefix + ".weight_scale");
-        const auto* shape = find_tensor(index, prefix + ".weight_shape");
-        if (find_tensor(index, prefix + ".weight_zero_point") != nullptr) {
-            return {Error::unsupported_arithmetic,
-                    prefix + ": symmetric INT4 pack-quantized forbids weight_zero_point"};
-        }
-        if (!packed || packed->wire_dtype != "I32" ||
-            !has_rank2_shape(*packed, expected_rows, expected_cols / kInt4PackFactor)) {
-            return {Error::malformed,
-                    prefix + ": missing or malformed I32 weight_packed [rows, cols/8]"};
-        }
-        if (!scale || !is_float_scale_dtype(scale->wire_dtype) ||
-            !has_rank2_shape(*scale, expected_rows, expected_cols / kInt4GroupSize)) {
-            return {Error::malformed,
-                    prefix + ": missing or malformed weight_scale [rows, cols/128]"};
-        }
-        if (!shape || shape->wire_dtype != "I64" || shape->opaque() || shape->shape.rank != 1U ||
-            shape->shape.dims[0] != 2U || shape->payload.range.bytes != 16U) {
-            return {Error::malformed, prefix + ": missing or malformed I64[2] weight_shape"};
-        }
-        if (shape->payload.source) {
-            std::array<Byte, 16> raw{};
-            if (auto s = read_slice(shape->payload, raw); !s) return s;
-            std::int64_t dims[2]{};
-            std::memcpy(dims, raw.data(), sizeof(dims));
-            if (dims[0] < 0 || dims[1] < 0 || static_cast<std::uint64_t>(dims[0]) != expected_rows ||
-                static_cast<std::uint64_t>(dims[1]) != expected_cols) {
-                return {Error::malformed, prefix + ": weight_shape values disagree with expected shape"};
-            }
-        }
-        if (out != nullptr) {
-            out->scheme = match.scheme;
-            out->scale_kind = CompressedScaleKind::weight_scale;
-            out->scale_tensor_name = prefix + ".weight_scale";
-        }
-        return {Error::ok, {}};
-    }
+Status validate_compressed_expert_bank(const CompressedTensorsConfig& config,
+                                       const PackCheckpoint& checkpoint,
+                                       std::string_view experts_prefix,
+                                       CompressedExpertProjection projection,
+                                       std::uint64_t expected_experts,
+                                       std::uint64_t expected_rows,
+                                       std::uint64_t expected_cols,
+                                       CompressedModuleValidation* out) {
+    return validate_expert_bank_impl(config, CompressedLookup{nullptr, &checkpoint}, experts_prefix, projection,
+                                     expected_experts, expected_rows, expected_cols, out, nullptr);
+}
 
-    if (match.scheme == CompressedQuantScheme::fp8_b128x128_block) {
-        const auto* weight = find_tensor(index, prefix + ".weight");
-        if (!weight || !is_fp8_e4m3_dtype(weight->wire_dtype) ||
-            !has_rank2_shape(*weight, expected_rows, expected_cols)) {
-            return {Error::malformed, prefix + ": missing or malformed F8_E4M3 weight [rows, cols]"};
-        }
-        const auto* direct_scale = find_tensor(index, prefix + ".weight_scale");
-        const auto* inv_scale = find_tensor(index, prefix + ".weight_scale_inv");
-        if (direct_scale && inv_scale) {
-            return {Error::malformed,
-                    prefix + ": ambiguous FP8 block scale (both weight_scale and weight_scale_inv present)"};
-        }
-        const bool is_inv = (direct_scale == nullptr && inv_scale != nullptr);
-        const auto* scale = is_inv ? inv_scale : direct_scale;
-        const std::uint64_t scale_rows = (expected_rows + kFp8BlockSize - 1U) / kFp8BlockSize;
-        const std::uint64_t scale_cols = (expected_cols + kFp8BlockSize - 1U) / kFp8BlockSize;
-        if (!scale || !is_float_scale_dtype(scale->wire_dtype) ||
-            !has_rank2_shape(*scale, scale_rows, scale_cols)) {
-            return {Error::malformed,
-                    prefix + ": missing or malformed FP8 128x128 block scale (" +
-                        (is_inv ? "weight_scale_inv" : "weight_scale") +
-                        ") [ceil(rows/128), ceil(cols/128)]"};
-        }
-        if (out != nullptr) {
-            out->scheme = match.scheme;
-            out->scale_kind = is_inv ? CompressedScaleKind::weight_scale_inv : CompressedScaleKind::weight_scale;
-            out->scale_tensor_name = is_inv ? (prefix + ".weight_scale_inv") : (prefix + ".weight_scale");
-        }
-        return {Error::ok, {}};
+Status CompressedInt4ExpertBankView::expert_row_window(std::size_t expert,
+                                                       std::size_t first_row,
+                                                       std::size_t row_count,
+                                                       CompressedInt4MatrixView& out) const {
+    out = {};
+    const std::size_t s_elem = int4_g128::scale_dtype_bytes(scale_dtype);
+    if (experts == 0U || rows == 0U || cols == 0U || cols % kInt4GroupSize != 0U || s_elem == 0U) {
+        return {Error::unsupported_shape, "INT4 expert bank view is uninitialized or invalid"};
     }
+    if (expert >= experts || row_count == 0U || first_row > rows || row_count > rows - first_row) {
+        return {Error::unsupported_shape, "INT4 expert bank row window out of bounds"};
+    }
+    const std::uint64_t code_row_bytes = (cols / kInt4PackFactor) * 4U;
+    const std::uint64_t scale_row_bytes = (cols / kInt4GroupSize) * s_elem;
+    const std::uint64_t code_expert_bytes = std::uint64_t{rows} * code_row_bytes;
+    const std::uint64_t scale_expert_bytes = std::uint64_t{rows} * scale_row_bytes;
 
-    const auto* weight = find_tensor(index, prefix + ".weight");
-    if (!weight || !is_float_scale_dtype(weight->wire_dtype) ||
-        !has_rank2_shape(*weight, expected_rows, expected_cols)) {
-        return {Error::malformed, prefix + ": missing or malformed unquantized BF16/F16/F32 weight"};
+    Slice c_sub{}, s_sub{};
+    if (auto st = subslice(codes, {expert * code_expert_bytes + first_row * code_row_bytes,
+                                   row_count * code_row_bytes}, c_sub);
+        !st) {
+        return st;
     }
-    if (out != nullptr) {
-        out->scheme = CompressedQuantScheme::unquantized;
-        out->scale_kind = CompressedScaleKind::none;
-        out->scale_tensor_name.clear();
+    if (auto st = subslice(scales, {expert * scale_expert_bytes + first_row * scale_row_bytes,
+                                    row_count * scale_row_bytes}, s_sub);
+        !st) {
+        return st;
     }
+    out.rows = row_count;
+    out.cols = cols;
+    out.codes = std::move(c_sub);
+    out.scales = std::move(s_sub);
+    out.scale_kind = scale_kind;
+    out.scale_dtype = scale_dtype;
+    out.packed_name = packed_name + "#" + std::to_string(expert);
+    out.scale_name = scale_name + "#" + std::to_string(expert);
+    out.has_weight_shape = false;
+    return {Error::ok, {}};
+}
+
+Status CompressedInt4ExpertBankView::expert_slice(std::size_t expert, CompressedInt4MatrixView& out) const {
+    return expert_row_window(expert, 0U, rows, out);
+}
+
+Status bind_compressed_fp8_matrix(const CompressedTensorsConfig& config,
+                                  const TensorIndex& index,
+                                  std::string_view module_name,
+                                  std::uint64_t expected_rows,
+                                  std::uint64_t expected_cols,
+                                  CompressedFp8MatrixView& out) {
+    CompressedModuleValidation val{};
+    if (auto s = validate_module_impl(config, CompressedLookup{&index, nullptr}, module_name, expected_rows, expected_cols,
+                                      &val, &out, nullptr);
+        !s) {
+        return s;
+    }
+    if (val.scheme != CompressedQuantScheme::fp8_b128x128_block) {
+        out = {};
+        return {Error::unknown_format, std::string(module_name) + ": module is not FP8 128x128 block-quantized"};
+    }
+    return {Error::ok, {}};
+}
+
+Status bind_compressed_fp8_matrix(const CompressedTensorsConfig& config,
+                                  const PackCheckpoint& checkpoint,
+                                  std::string_view module_name,
+                                  std::uint64_t expected_rows,
+                                  std::uint64_t expected_cols,
+                                  CompressedFp8MatrixView& out) {
+    CompressedModuleValidation val{};
+    if (auto s = validate_module_impl(config, CompressedLookup{nullptr, &checkpoint}, module_name, expected_rows,
+                                      expected_cols, &val, &out, nullptr);
+        !s) {
+        return s;
+    }
+    if (val.scheme != CompressedQuantScheme::fp8_b128x128_block) {
+        out = {};
+        return {Error::unknown_format, std::string(module_name) + ": module is not FP8 128x128 block-quantized"};
+    }
+    return {Error::ok, {}};
+}
+
+Status bind_compressed_int4_matrix(const CompressedTensorsConfig& config,
+                                   const TensorIndex& index,
+                                   std::string_view module_name,
+                                   std::uint64_t expected_rows,
+                                   std::uint64_t expected_cols,
+                                   CompressedInt4MatrixView& out) {
+    CompressedModuleValidation val{};
+    if (auto s = validate_module_impl(config, CompressedLookup{&index, nullptr}, module_name, expected_rows, expected_cols,
+                                      &val, nullptr, &out);
+        !s) {
+        return s;
+    }
+    if (val.scheme != CompressedQuantScheme::int4_g128_pack_quantized) {
+        out = {};
+        return {Error::unknown_format, std::string(module_name) + ": module is not INT4 g128 pack-quantized"};
+    }
+    return {Error::ok, {}};
+}
+
+Status bind_compressed_int4_matrix(const CompressedTensorsConfig& config,
+                                   const PackCheckpoint& checkpoint,
+                                   std::string_view module_name,
+                                   std::uint64_t expected_rows,
+                                   std::uint64_t expected_cols,
+                                   CompressedInt4MatrixView& out) {
+    CompressedModuleValidation val{};
+    if (auto s = validate_module_impl(config, CompressedLookup{nullptr, &checkpoint}, module_name, expected_rows,
+                                      expected_cols, &val, nullptr, &out);
+        !s) {
+        return s;
+    }
+    if (val.scheme != CompressedQuantScheme::int4_g128_pack_quantized) {
+        out = {};
+        return {Error::unknown_format, std::string(module_name) + ": module is not INT4 g128 pack-quantized"};
+    }
+    return {Error::ok, {}};
+}
+
+Status bind_compressed_int4_expert_bank(const CompressedTensorsConfig& config,
+                                        const TensorIndex& index,
+                                        std::string_view experts_prefix,
+                                        CompressedExpertProjection projection,
+                                        std::uint64_t expected_experts,
+                                        std::uint64_t expected_rows,
+                                        std::uint64_t expected_cols,
+                                        CompressedInt4ExpertBankView& out) {
+    return validate_expert_bank_impl(config, CompressedLookup{&index, nullptr}, experts_prefix, projection,
+                                     expected_experts, expected_rows, expected_cols, nullptr, &out);
+}
+
+Status bind_compressed_int4_expert_bank(const CompressedTensorsConfig& config,
+                                        const PackCheckpoint& checkpoint,
+                                        std::string_view experts_prefix,
+                                        CompressedExpertProjection projection,
+                                        std::uint64_t expected_experts,
+                                        std::uint64_t expected_rows,
+                                        std::uint64_t expected_cols,
+                                        CompressedInt4ExpertBankView& out) {
+    return validate_expert_bank_impl(config, CompressedLookup{nullptr, &checkpoint}, experts_prefix, projection,
+                                     expected_experts, expected_rows, expected_cols, nullptr, &out);
+}
+
+Status decode_compressed_fp8_matrix(const CompressedFp8MatrixView& view, std::vector<float>& out) {
+    using Block = BlockScaledE4M3<128, 128, float>;
+    const std::size_t s_elem = int4_g128::scale_dtype_bytes(view.scale_dtype);
+    constexpr auto limit = std::numeric_limits<std::size_t>::max() / sizeof(float);
+    if (view.rows == 0U || view.cols == 0U || view.cols > limit || view.rows > limit / view.cols || s_elem == 0U) {
+        return {Error::unsupported_shape, "decode_compressed_fp8_matrix: invalid geometry or scale dtype"};
+    }
+    const std::size_t count = view.rows * view.cols;
+    const std::size_t s_rows = Block::scale_rows(view.rows);
+    const std::size_t s_cols = Block::scale_columns(view.cols);
+    const std::size_t s_count = s_rows * s_cols;
+    if (view.codes.range.bytes != count || view.scales.range.bytes != s_count * s_elem) {
+        return {Error::malformed, "decode_compressed_fp8_matrix: payload sizes disagree with geometry"};
+    }
+    std::vector<std::uint8_t> codes(count);
+    std::vector<std::uint8_t> scale_raw(s_count * s_elem);
+    if (auto s = read_slice(view.codes, std::as_writable_bytes(std::span(codes))); !s) return s;
+    if (auto s = read_slice(view.scales, std::as_writable_bytes(std::span(scale_raw))); !s) return s;
+    for (const auto c : codes) {
+        if (scalar_float::e4m3_is_nan(c)) {
+            return {Error::malformed, "decode_compressed_fp8_matrix: FP8 code must be finite E4M3"};
+        }
+    }
+    std::vector<float> scales(s_count);
+    for (std::size_t i = 0; i < s_count; ++i) {
+        const float sv = int4_g128::decode_scale(scale_raw.data() + i * s_elem, view.scale_dtype);
+        if (!int4_g128::is_finite_f32(sv)) {
+            return {Error::malformed, "decode_compressed_fp8_matrix: FP8 block scale must be finite"};
+        }
+        scales[i] = sv;
+    }
+    std::vector<float> matrix(count);
+    const Block fp8(codes, scales, view.rows, view.cols);
+    for (std::size_t r = 0; r < view.rows; ++r) {
+        fp8.decode_row(r, std::span(matrix).subspan(r * view.cols, view.cols));
+    }
+    out = std::move(matrix);
+    return {Error::ok, {}};
+}
+
+Status decode_compressed_int4_row(const CompressedInt4MatrixView& view, std::size_t row, std::span<float> out) {
+    const std::size_t s_elem = int4_g128::scale_dtype_bytes(view.scale_dtype);
+    if (view.rows == 0U || view.cols == 0U || view.cols % kInt4GroupSize != 0U || s_elem == 0U ||
+        row >= view.rows || out.size() != view.cols) {
+        return {Error::unsupported_shape, "decode_compressed_int4_row: invalid geometry or row index"};
+    }
+    const std::size_t code_row_bytes = (view.cols / kInt4PackFactor) * 4U;
+    const std::size_t scale_row_bytes = (view.cols / kInt4GroupSize) * s_elem;
+    Slice c_row{}, s_row{};
+    if (auto st = subslice(view.codes, {row * code_row_bytes, code_row_bytes}, c_row); !st) return st;
+    if (auto st = subslice(view.scales, {row * scale_row_bytes, scale_row_bytes}, s_row); !st) return st;
+    std::vector<std::uint8_t> packed(code_row_bytes);
+    std::vector<std::uint8_t> scales(scale_row_bytes);
+    if (auto st = read_slice(c_row, std::as_writable_bytes(std::span(packed))); !st) return st;
+    if (auto st = read_slice(s_row, std::as_writable_bytes(std::span(scales))); !st) return st;
+    if (!int4_g128::unpack_wire_row(packed, scales, view.scale_dtype, view.cols, out)) {
+        return {Error::malformed, "decode_compressed_int4_row: malformed payload or non-finite scale"};
+    }
+    return {Error::ok, {}};
+}
+
+Status decode_compressed_int4_matrix(const CompressedInt4MatrixView& view, std::vector<float>& out) {
+    const std::size_t s_elem = int4_g128::scale_dtype_bytes(view.scale_dtype);
+    constexpr auto limit = std::numeric_limits<std::size_t>::max() / sizeof(float);
+    if (view.rows == 0U || view.cols == 0U || view.cols % kInt4GroupSize != 0U || s_elem == 0U ||
+        view.cols > limit || view.rows > limit / view.cols) {
+        return {Error::unsupported_shape, "decode_compressed_int4_matrix: invalid geometry or scale dtype"};
+    }
+    const std::size_t code_row_bytes = (view.cols / kInt4PackFactor) * 4U;
+    const std::size_t scale_row_bytes = (view.cols / kInt4GroupSize) * s_elem;
+    if (view.codes.range.bytes != view.rows * code_row_bytes ||
+        view.scales.range.bytes != view.rows * scale_row_bytes) {
+        return {Error::malformed, "decode_compressed_int4_matrix: payload sizes disagree with geometry"};
+    }
+    std::vector<std::uint8_t> packed(static_cast<std::size_t>(view.codes.range.bytes));
+    std::vector<std::uint8_t> scales(static_cast<std::size_t>(view.scales.range.bytes));
+    if (auto st = read_slice(view.codes, std::as_writable_bytes(std::span(packed))); !st) return st;
+    if (auto st = read_slice(view.scales, std::as_writable_bytes(std::span(scales))); !st) return st;
+    std::vector<float> matrix(view.rows * view.cols);
+    for (std::size_t r = 0; r < view.rows; ++r) {
+        if (!int4_g128::unpack_wire_row(
+                std::span(packed).subspan(r * code_row_bytes, code_row_bytes),
+                std::span(scales).subspan(r * scale_row_bytes, scale_row_bytes),
+                view.scale_dtype, view.cols,
+                std::span(matrix).subspan(r * view.cols, view.cols))) {
+            return {Error::malformed, "decode_compressed_int4_matrix: non-finite scale at row " + std::to_string(r)};
+        }
+    }
+    out = std::move(matrix);
     return {Error::ok, {}};
 }
 
@@ -471,8 +1070,7 @@ Status unpack_int4_g128_row(std::span<const std::int32_t> packed_row,
         const std::uint32_t word = static_cast<std::uint32_t>(packed_row[col / kInt4PackFactor]);
         const float scale = scale_row[col / kInt4GroupSize];
         for (std::size_t j = 0; j < kInt4PackFactor; ++j) {
-            const int signed_q = static_cast<int>((word >> (4U * j)) & 0xFU) - 8;
-            out[col + j] = static_cast<float>(signed_q) * scale;
+            out[col + j] = static_cast<float>(int4_g128::decode_nibble(word, static_cast<unsigned>(j))) * scale;
         }
     }
     return {Error::ok, {}};
