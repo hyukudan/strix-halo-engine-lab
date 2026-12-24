@@ -5,11 +5,17 @@
 //
 // Home: shared CUDA core (src/cuda/core); model-agnostic.
 
+#include "strix/head_argmax.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
 namespace strix::cuda::core::block_chain {
+
+inline constexpr std::uint32_t kFullLogitCorrMaxBlocks = 256U;
+
+enum class LogitCorrWeightFormat : std::uint8_t { bf16 = 0, q8_0 = 1, int4_g128 = 2 };
 
 // Fuses slots 0..slots-1 (slots <= 3) in one launch:
 //   x[slot * hidden + col] = round_to_bf16(x[slot * hidden + col] + round_to_bf16(gate[slot][col] * eh0[col]))
@@ -28,5 +34,17 @@ cudaError_t enqueue_logit_correction_combine_bf16(const float* base_logits_row, 
 cudaError_t enqueue_concat_scaled_bf16(const float* y, const float* lc_lat, float slot_scale,
                                        std::uint32_t hidden, std::uint32_t lc_rank, float* out,
                                        cudaStream_t stream = nullptr);
+
+// Full-vocab fused logit correction + greedy argmax (exact CUDA counterpart to block_chain_hip.hpp):
+//   argmax_{i < vocab} (base_logits_row[i] + slot_scale * round_to_bf16(dot(lc_out[i], lc_lat)))
+// Supports int4_g128 (68 B/group, lc_rank % 128 == 0), q8_0 (34 B/block, lc_rank % 32 == 0), and bf16.
+// Writes winning token ID to `*out_token` (suitable as device input to embedding_rows for the next slot)
+// and sets `*out_status` (optional) to 0 if all scores were finite, or 1 if any non-finite / empty score occurred.
+// `partials` must hold at least `kFullLogitCorrMaxBlocks` elements of `strix::head_argmax::Pick`.
+cudaError_t enqueue_full_vocab_lc_argmax(const float* base_logits_row, const std::uint8_t* lc_out,
+                                         LogitCorrWeightFormat format, const float* lc_lat, float slot_scale,
+                                         std::uint32_t vocab, std::uint32_t lc_rank,
+                                         ::strix::head_argmax::Pick* partials, std::uint32_t* out_token,
+                                         std::uint32_t* out_status = nullptr, cudaStream_t stream = nullptr);
 
 }  // namespace strix::cuda::core::block_chain

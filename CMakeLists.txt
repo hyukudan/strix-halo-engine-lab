@@ -12510,11 +12510,12 @@ if((STRIX_ENABLE_CUDA_HY4 OR STRIX_ENABLE_CUDA_RUNTIME OR STRIX_ENABLE_CUDA OR S
     endif()
 
     if(TARGET strix_cuda_core_kernels)
+        include(cmake/StrixSpec.cmake)
         add_library(strix_hy4_cuda_forward STATIC
             src/cuda/models/hy4/hy4_cuda_forward.cu)
         target_include_directories(strix_hy4_cuda_forward PUBLIC include PRIVATE src)
         target_link_libraries(strix_hy4_cuda_forward PUBLIC
-            strix_hy4_cuda_loader strix_cuda_core_kernels CUDA::cudart)
+            strix_hy4_cuda_loader strix_cuda_core_kernels strix_spec CUDA::cudart)
         target_compile_features(strix_hy4_cuda_forward PUBLIC cxx_std_20 cuda_std_20)
         target_compile_options(strix_hy4_cuda_forward PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
@@ -12527,7 +12528,7 @@ if((STRIX_ENABLE_CUDA_HY4 OR STRIX_ENABLE_CUDA_RUNTIME OR STRIX_ENABLE_CUDA OR S
         endif()
 
         add_executable(strix-hy4-cuda-rank apps/cuda_hy4_rank_main.cu)
-        target_link_libraries(strix-hy4-cuda-rank PRIVATE strix_hy4_cuda_forward strix_hy4_ref)
+        target_link_libraries(strix-hy4-cuda-rank PRIVATE strix_hy4_cuda_forward strix_hy4_ref strix_spec)
         target_include_directories(strix-hy4-cuda-rank PRIVATE include src)
         target_compile_features(strix-hy4-cuda-rank PRIVATE cxx_std_20 cuda_std_20)
         target_compile_options(strix-hy4-cuda-rank PRIVATE

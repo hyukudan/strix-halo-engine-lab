@@ -424,7 +424,8 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
     float* __restrict__ split_m, float* __restrict__ split_l, float* __restrict__ split_o,
     const std::uint32_t* __restrict__ sparse_lists, const std::uint32_t* __restrict__ sparse_counts,
     std::uint32_t list_stride, std::uint32_t heads, std::uint32_t pos0,
-    std::uint32_t window, std::uint32_t ring_mask, std::uint32_t num_splits, float scale) {
+    std::uint32_t window, std::uint32_t ring_mask, std::uint32_t num_splits, float scale,
+    bool shared_sparse_list) {
     __shared__ __align__(16) std::uint16_t s_kv[kMlaTileK][kMlaRow];
     const std::uint32_t wib = threadIdx.x >> 5U;
     const std::uint32_t lane = threadIdx.x & 31U;
@@ -433,9 +434,15 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
     const std::uint32_t r = blockIdx.z;
 
     std::uint32_t total_kv = 0U;
+    std::uint32_t base_sparse_cnt = 0U;
     std::uint32_t win_begin = 0U;
     if (sparse_lists != nullptr) {
-        total_kv = sparse_counts[r];
+        if (shared_sparse_list) {
+            base_sparse_cnt = sparse_counts[0];
+            total_kv = base_sparse_cnt + r + 1U;
+        } else {
+            total_kv = sparse_counts[r];
+        }
     } else if (window != 0U) {
         const std::uint32_t pos = pos0 + r;
         win_begin = (pos + 1U > window) ? (pos + 1U - window) : 0U;
@@ -444,7 +451,10 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
         total_kv = pos0 + r + 1U;
     }
 
-    const std::uint32_t chunk = (total_kv + num_splits - 1U) / num_splits;
+    constexpr std::uint32_t kMlaSplitChunk = 64U;
+    const std::uint32_t chunk = (num_splits == 1U)
+        ? total_kv
+        : ((total_kv <= num_splits * kMlaSplitChunk) ? kMlaSplitChunk : ((total_kv + num_splits - 1U) / num_splits));
     const std::uint32_t t_begin = sp * chunk;
     const std::uint32_t t_end = (t_begin + chunk < total_kv) ? (t_begin + chunk) : total_kv;
 
@@ -479,7 +489,9 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
 
     float m = -1e38F;
     float l = 0.0F;
-    const std::uint32_t* row_list = sparse_lists ? (sparse_lists + static_cast<std::size_t>(r) * list_stride) : nullptr;
+    const std::uint32_t* row_list =
+        sparse_lists ? (shared_sparse_list ? sparse_lists : (sparse_lists + static_cast<std::size_t>(r) * list_stride))
+                     : nullptr;
 
     // 576 uint16 = 72 uint4 per row.
     constexpr unsigned kU4PerRow = kMlaRow / 8U;  // 72
@@ -492,7 +504,11 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
             const std::uint32_t t = t0 + ti;
             std::uint32_t slot = t;
             if (row_list != nullptr) {
-                slot = row_list[t];
+                if (shared_sparse_list && t >= base_sparse_cnt) {
+                    slot = pos0 + (t - base_sparse_cnt);
+                } else {
+                    slot = row_list[t];
+                }
             } else if (window != 0U) {
                 slot = (win_begin + t) & ring_mask;
             }
@@ -534,14 +550,14 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
 
     if (num_splits == 1U) {
         const float sink = sinks[h];
-        const float m_fin = (sink > m) ? sink : m;
+        const float m_fin = (l > 0.0F && m > sink) ? m : sink;
         const float alpha = (l > 0.0F) ? ::strix::numeric::declared_exp(m - m_fin) : 0.0F;
-        const float l_fin = l * alpha + ::strix::numeric::declared_exp(sink - m_fin);
-        const float inv_l = alpha / l_fin;
+        const float l_fin = ::strix::numeric::declared_exp(sink - m_fin) + l * alpha;
+        const float inv_l = 1.0F / l_fin;
         float* dst = out + (static_cast<std::size_t>(r) * heads + h) * kMlaLat;
 #pragma unroll
         for (unsigned i = 0U; i < 16U; ++i) {
-            dst[lane + i * 32U] = oreg[i] * inv_l;
+            dst[lane + i * 32U] = __fmaf_rn(oreg[i], alpha, 0.0F) * inv_l;
         }
     } else {
         const std::size_t sp_idx = (static_cast<std::size_t>(r) * heads + h) * num_splits + sp;
@@ -1102,22 +1118,23 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
     }
     std::uint32_t max_kv = p.pos0 + p.rows;
     if (p.sparse_lists != nullptr) {
-        max_kv = p.list_stride;
+        max_kv = p.shared_sparse_list ? (p.list_stride + p.rows) : p.list_stride;
     } else if (p.window != 0U) {
         max_kv = std::min(max_kv, p.window);
     }
 
+    constexpr std::uint32_t kMlaSplitChunk = 64U;
     std::uint32_t num_splits = 1U;
-    if (p.rows <= 4U && max_kv >= 128U && p.split_m && p.split_l && p.split_o && p.max_splits > 1U) {
+    if (p.rows <= 8U && max_kv > kMlaSplitChunk && p.split_m && p.split_l && p.split_o && p.max_splits > 1U) {
         const std::uint32_t cap = std::min<std::uint32_t>(p.max_splits, 64U);
-        num_splits = std::clamp((max_kv + 63U) / 64U, 1U, cap);
+        num_splits = std::clamp((max_kv + kMlaSplitChunk - 1U) / kMlaSplitChunk, 1U, cap);
     }
 
     const dim3 split_grid((p.heads + kMlaHeadsPerCta - 1U) / kMlaHeadsPerCta, num_splits, p.rows);
     mla_attn_split_kernel<<<split_grid, kMlaHeadsPerCta * 32U, 0, stream>>>(
         p.qt, p.latent, p.sinks, p.out, p.split_m, p.split_l, p.split_o,
         p.sparse_lists, p.sparse_counts, p.list_stride, p.heads, p.pos0,
-        p.window, p.ring_mask, num_splits, p.scale);
+        p.window, p.ring_mask, num_splits, p.scale, p.shared_sparse_list);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
 
     if (num_splits > 1U) {

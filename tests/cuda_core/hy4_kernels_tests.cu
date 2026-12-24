@@ -828,6 +828,133 @@ void test_dfly2_block_chain_parity(std::mt19937& rng) {
 
     std::cout << "[PASS] DFly2 block_chain (hidden=3072,lc_rank=128): fuse_diffs=" << pf.bit_diffs
               << " lc_diffs=" << pl.bit_diffs << " cat_diffs=" << pc.bit_diffs << "\n";
+
+    // Full-vocab fused logit correction + greedy argmax parity across int4_g128, q8_0, bf16 (plus non-finite & ties).
+    {
+        constexpr std::uint32_t V = 4111U;  // non-multiple of 16 to stress half-warp mask safety!
+        constexpr std::uint32_t R = 128U;
+        const float slot_scale = 0.625F;
+        std::vector<float> base(V), lat(R);
+        for (float& v : base) v = nd(rng) * 2.0F;
+        for (float& v : lat) v = strix::numeric::round_to_bf16(nd(rng));
+
+        // 1. int4_g128 (with sub-FP16 scales)
+        const auto lc_i4 = make_g128_blocks(V, R, rng, true);
+        std::uint32_t ref_tok_i4 = 0U;
+        float best_i4 = -std::numeric_limits<float>::infinity();
+        const std::size_t i4_stride = g128::row_block_bytes(R);
+        for (std::uint32_t row = 0U; row < V; ++row) {
+            const std::uint8_t* blk = lc_i4.data() + std::size_t{row} * i4_stride;
+            float scale = 0.0F;
+            std::memcpy(&scale, blk, 4U);
+            float acc = 0.0F;
+            for (std::uint32_t w = 0U; w < 16U; ++w) {
+                const std::uint32_t word = g128::read_u32_le(blk + 4U + w * 4U);
+                float gsum = 0.0F;
+                for (unsigned j = 0U; j < 8U; ++j) {
+                    gsum += static_cast<float>(g128::decode_nibble(word, j)) * lat[w * 8U + j];
+                }
+                acc += gsum * scale;
+            }
+            const float score = base[row] + slot_scale * strix::numeric::round_to_bf16(acc);
+            if (score > best_i4) { best_i4 = score; ref_tok_i4 = row; }
+        }
+        DevBuf d_base(V * 4ULL), d_lat2(R * 4ULL), d_lci4(lc_i4.size()),
+            d_part(cuda_bc::kFullLogitCorrMaxBlocks * sizeof(strix::head_argmax::Pick)),
+            d_tok(4ULL), d_stat(4ULL);
+        d_base.upload(base.data(), d_base.bytes);
+        d_lat2.upload(lat.data(), d_lat2.bytes);
+        d_lci4.upload(lc_i4.data(), d_lci4.bytes);
+        ck(cuda_bc::enqueue_full_vocab_lc_argmax(d_base.as<float>(), d_lci4.as<std::uint8_t>(),
+                                                 cuda_bc::LogitCorrWeightFormat::int4_g128, d_lat2.as<float>(),
+                                                 slot_scale, V, R, d_part.as<strix::head_argmax::Pick>(),
+                                                 d_tok.as<std::uint32_t>(), d_stat.as<std::uint32_t>()),
+           "full_vocab_lc_argmax int4_g128");
+        ck(cudaDeviceSynchronize(), "full_vocab_lc_argmax i4 sync");
+        const auto got_tok_i4 = d_tok.download<std::uint32_t>(1)[0];
+        const auto got_stat_i4 = d_stat.download<std::uint32_t>(1)[0];
+        expect(got_stat_i4 == 0U && got_tok_i4 == ref_tok_i4,
+               "full_vocab_lc_argmax int4_g128 mismatch: got=" + std::to_string(got_tok_i4) +
+                   " ref=" + std::to_string(ref_tok_i4));
+
+        // 2. bf16 (with planted tie -> lowest index must win!)
+        std::vector<std::uint16_t> lc_bf16(std::size_t{V} * R);
+        for (auto& h : lc_bf16) h = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.25F);
+        // Plant identical top score at rows 17 and 1029.
+        std::vector<float> base_tie = base;
+        base_tie[17] = 100.0F;
+        base_tie[1029] = 100.0F;
+        for (std::uint32_t c = 0U; c < R; ++c) {
+            lc_bf16[17U * R + c] = 0U;
+            lc_bf16[1029U * R + c] = 0U;
+        }
+        DevBuf d_btie(V * 4ULL), d_lcbf(lc_bf16.size() * 2ULL);
+        d_btie.upload(base_tie.data(), d_btie.bytes);
+        d_lcbf.upload(lc_bf16.data(), d_lcbf.bytes);
+        ck(cuda_bc::enqueue_full_vocab_lc_argmax(d_btie.as<float>(), d_lcbf.as<std::uint8_t>(),
+                                                 cuda_bc::LogitCorrWeightFormat::bf16, d_lat2.as<float>(),
+                                                 slot_scale, V, R, d_part.as<strix::head_argmax::Pick>(),
+                                                 d_tok.as<std::uint32_t>(), d_stat.as<std::uint32_t>()),
+           "full_vocab_lc_argmax bf16 tie");
+        ck(cudaDeviceSynchronize(), "full_vocab_lc_argmax bf16 sync");
+        expect(d_stat.download<std::uint32_t>(1)[0] == 0U && d_tok.download<std::uint32_t>(1)[0] == 17U,
+               "full_vocab_lc_argmax bf16 tie-break lowest index failed");
+
+        // 3. q8_0 + non-finite detection
+        std::vector<std::uint8_t> lc_q8(std::size_t{V} * (R / 32U) * 34U);
+        std::uniform_int_distribution<int> qdist(-127, 127);
+        for (std::uint32_t row = 0U; row < V; ++row) {
+            for (std::uint32_t b = 0U; b < R / 32U; ++b) {
+                std::uint8_t* bp = lc_q8.data() + (std::size_t{row} * (R / 32U) + b) * 34U;
+                std::uint16_t d_bits = 0U;
+                strix::weight::ieee_half::encode_finite(0.015F, d_bits);
+                bp[0] = static_cast<std::uint8_t>(d_bits & 0xFFU);
+                bp[1] = static_cast<std::uint8_t>(d_bits >> 8U);
+                for (std::uint32_t j = 0U; j < 32U; ++j)
+                    bp[2U + j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(qdist(rng)));
+            }
+        }
+        std::uint32_t ref_tok_q8 = 0U;
+        float best_q8 = -std::numeric_limits<float>::infinity();
+        for (std::uint32_t row = 0U; row < V; ++row) {
+            float acc = 0.0F;
+            for (std::uint32_t b = 0U; b < R / 32U; ++b) {
+                const std::uint8_t* bp = lc_q8.data() + (std::size_t{row} * (R / 32U) + b) * 34U;
+                const std::uint16_t db = static_cast<std::uint16_t>(bp[0]) | (static_cast<std::uint16_t>(bp[1]) << 8U);
+                const float d = strix::weight::ieee_half::decode(db);
+                float gsum = 0.0F;
+                for (std::uint32_t j = 0U; j < 32U; ++j)
+                    gsum += static_cast<float>(static_cast<std::int8_t>(bp[2U + j])) * lat[b * 32U + j];
+                acc += gsum * d;
+            }
+            const float score = base[row] + slot_scale * strix::numeric::round_to_bf16(acc);
+            if (score > best_q8) { best_q8 = score; ref_tok_q8 = row; }
+        }
+        DevBuf d_lcq8(lc_q8.size());
+        d_lcq8.upload(lc_q8.data(), d_lcq8.bytes);
+        ck(cuda_bc::enqueue_full_vocab_lc_argmax(d_base.as<float>(), d_lcq8.as<std::uint8_t>(),
+                                                 cuda_bc::LogitCorrWeightFormat::q8_0, d_lat2.as<float>(),
+                                                 slot_scale, V, R, d_part.as<strix::head_argmax::Pick>(),
+                                                 d_tok.as<std::uint32_t>(), d_stat.as<std::uint32_t>()),
+           "full_vocab_lc_argmax q8_0");
+        ck(cudaDeviceSynchronize(), "full_vocab_lc_argmax q8 sync");
+        expect(d_stat.download<std::uint32_t>(1)[0] == 0U && d_tok.download<std::uint32_t>(1)[0] == ref_tok_q8,
+               "full_vocab_lc_argmax q8_0 mismatch");
+
+        // Plant NaN -> status must be 1!
+        base_tie[2000] = std::numeric_limits<float>::quiet_NaN();
+        d_btie.upload(base_tie.data(), d_btie.bytes);
+        ck(cuda_bc::enqueue_full_vocab_lc_argmax(d_btie.as<float>(), d_lcbf.as<std::uint8_t>(),
+                                                 cuda_bc::LogitCorrWeightFormat::bf16, d_lat2.as<float>(),
+                                                 slot_scale, V, R, d_part.as<strix::head_argmax::Pick>(),
+                                                 d_tok.as<std::uint32_t>(), d_stat.as<std::uint32_t>()),
+           "full_vocab_lc_argmax nan");
+        ck(cudaDeviceSynchronize(), "full_vocab_lc_argmax nan sync");
+        expect(d_stat.download<std::uint32_t>(1)[0] == 1U, "full_vocab_lc_argmax NaN status must be 1");
+
+        std::cout << "[PASS] DFly2 full_vocab_lc_argmax (V=" << V << ",R=" << R
+                  << "): int4_g128=" << got_tok_i4 << " q8_0=" << ref_tok_q8 << " bf16_tie=17 nan_stat=1\n";
+    }
 }
 
 // ============================================================================================================

@@ -12,6 +12,7 @@
 //       * dense/dense.cu, dense_mma.cu (BF16 LM head, BF16 routers, MMA1 Tensor Core Q8_0/BF16 prefill, argmax)
 
 #include "cuda/models/hy4/hy4_cuda_loader.hpp"
+#include "strix/spec/block/block_parallel.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +35,8 @@ struct ForwardOptions {
     std::optional<std::uint64_t> engram_cache_bytes;
     bool timing = false;
     bool q8_prefill_mma1 = true;          // Use Tensor Core MMA1 for Q8_0 linears when rows >= 9
+    bool enable_cuda_graphs = true;       // Segmented CUDA Graphs for R=1..8 decode/verify & DFly2 block steps
+    bool dfly_lm_head_mma1 = false;       // Use BF16 MMA1 for DFly2 base LM head (default FP32: faster & exact for k<=7)
 };
 
 struct StepTimingMs {
@@ -73,12 +76,16 @@ public:
     // Advances the sequence by one token and returns the greedy argmax token ID (no logits D2H copy).
     std::uint32_t step_greedy(std::uint32_t token);
 
+    // Rolls back the most recent single-token step/step_greedy (used by spec::probe_verify_step).
+    void rewind();
+
     // Runs a multi-row verify/batch pass of R tokens (1 <= R <= min(max_chunk_rows, 16)) at positions [pos .. pos + R - 1].
     // Uses R=1 decode, R=2..8 verify expert union, or R=9..16 grouped prefill automatically.
     // Note: does NOT advance pos_ until commit_rows(k) is called (allowing speculative rollback).
     void forward_rows(std::span<const std::uint32_t> tokens, bool fetch_logits = false);
     [[nodiscard]] std::span<const std::uint32_t> rows_greedy() const noexcept;
     [[nodiscard]] const std::vector<float>& rows_logits() const noexcept;
+    [[nodiscard]] const float* rows_hidden() const noexcept;
     void commit_rows(std::uint32_t accepted);
 
     // Prefills an arbitrary prompt in chunks of up to `chunk_rows` (0 = options.max_chunk_rows),
@@ -87,6 +94,19 @@ public:
     std::uint32_t prefill(std::span<const std::uint32_t> prompt,
                           std::uint32_t chunk_rows = 0U,
                           bool fetch_last_logits = false);
+
+    // ---- DFly2 v4.1 Parallel Block Drafter interface ----
+    [[nodiscard]] bool has_dfly() const noexcept;
+    [[nodiscard]] bool dfly_confidence() const noexcept;
+    [[nodiscard]] ::strix::spec::BlockPolicy dfly_policy() const;
+    [[nodiscard]] bool dfly_room(std::uint64_t p, std::uint32_t R) const noexcept;
+    void dfly_hidden(const float* device_row, std::uint32_t position);
+    void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uint32_t* out,
+                    float* confidence = nullptr, std::span<const std::uint32_t> prefix = {});
+    [[nodiscard]] std::uint64_t dfly_blocks() const noexcept;
+    [[nodiscard]] double dfly_ms() const noexcept;
+    void reset_dfly_stats() noexcept;
+    [[nodiscard]] std::string dfly_summary_line() const;
 
     [[nodiscard]] const std::vector<float>& last_logits() const noexcept;
     [[nodiscard]] const Config& config() const noexcept;

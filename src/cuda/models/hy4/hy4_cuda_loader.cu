@@ -2,6 +2,7 @@
 
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/group_indexer.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/hy4/presets.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/confined_file.hpp"
@@ -274,7 +275,9 @@ void read_file_exact_ref(const std::filesystem::path& file, std::uint64_t offset
 
 dfly::Geometry resolve_dfly_geometry(const std::filesystem::path& shard,
                                      const std::filesystem::path& checkpoint_path,
-                                     const Config& trunk_config) {
+                                     const Config& trunk_config,
+                                     bool& shared_base_head) {
+    shared_base_head = false;
     auto shard_geo = dfly::Geometry::from_shard(shard);
     // Merge only dfly_* keys actually present in config.json (preserving v4.1 defaults detected from the shard).
     std::filesystem::path cfg_path;
@@ -311,6 +314,13 @@ dfly::Geometry resolve_dfly_geometry(const std::filesystem::path& shard,
                          root.find("speculative_config")->find("num_speculative_tokens") != nullptr);
                     if (has_block_key && cfg_geo.block != 0U) {
                         shard_geo.block = cfg_geo.block;
+                    }
+                    // P1-2: Honor shared base lm_head provenance (-394.4 MB VRAM & 100% head alignment with base model).
+                    if (shard_geo.has_own_lm_head &&
+                        ::strix::envcfg::flag("STRIX_HY4_DFLY_SHARE_BASE_HEAD", true) &&
+                        (!cfg_geo.has_own_lm_head || cfg_geo.lm_head_from_base)) {
+                        shard_geo.has_own_lm_head = false;
+                        shared_base_head = true;
                     }
                 }
             }
@@ -704,8 +714,10 @@ void Hy4CudaForwardScaffold::bind_dfly_views() {
     if (d.geometry.has_logit_correction) {
         d.lc_hnorm = req("dfly.lc_hnorm");
         d.lc_enorm = req("dfly.lc_enorm");
-        d.lc_gate = req("dfly.lc_gate");
-        d.lc_up = req("dfly.lc_up");
+        d.lc_gate_h = req("dfly.lc_gate_h");
+        d.lc_gate_e = req("dfly.lc_gate_e");
+        d.lc_up_h = req("dfly.lc_up_h");
+        d.lc_up_e = req("dfly.lc_up_e");
         d.lc_down = req("dfly.lc_down");
         d.lc_out = req("dfly.lc_out");
         d.lc_slot_scale = req("dfly.lc_slot_scale");
@@ -901,27 +913,83 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
     }
     if (options.load_dfly && !dfly_path.empty()) {
         const auto t_dp0 = std::chrono::steady_clock::now();
-        const auto geo = resolve_dfly_geometry(dfly_path, options.checkpoint_path, out->config_);
+        bool shared_base_head = false;
+        const auto geo = resolve_dfly_geometry(dfly_path, options.checkpoint_path, out->config_, shared_base_head);
         const std::uint32_t first_block = out->config_.layers + 1U;
+        const bool use_lc = !geo.has_hidden_correction && geo.has_logit_correction;
+        const bool full_lc = use_lc && ::strix::envcfg::flag("STRIX_HY4_DFLY_FULL_LC", true);
+        const bool native_lc_int4 = full_lc && options.dfly_format == dfly::PackFormat::q8_0;
         auto weights = dfly::shard_weights(dfly_path);
-        const auto pack = dfly::build_pack(geo, *weights, first_block, options.dfly_format, options.dfly_confidence);
+        auto pack = dfly::build_pack(geo, *weights, first_block, options.dfly_format, options.dfly_confidence,
+                                     native_lc_int4);
         weights.reset();  // Drop decoded FP32 host shard cache immediately before H2D upload.
+
+        // Split [lc_gate; lc_up] [2*H, lc_ff] into hidden-half (*_h) and embed-half (*_e) [H, lc_ff]
+        // so W_h @ lc_hnorm(y) is batched once across all k slots while W_e stays L2-resident on Blackwell.
+        std::vector<dfly::PackTensor> upload_tensors;
+        upload_tensors.reserve(pack.tensors.size() + 2U);
+        for (auto& pt : pack.tensors) {
+            if (use_lc && (pt.name == "dfly.lc_gate" || pt.name == "dfly.lc_up")) {
+                if (pt.dims.size() != 2U || pt.dims[0] != 2ULL * geo.hidden || pt.dims[1] != geo.lc_ff) {
+                    throw std::runtime_error("hy4 cuda loader: unexpected shape for " + pt.name);
+                }
+                const std::uint64_t full_row = pt.bytes.size() / geo.lc_ff;
+                if ((full_row & 1ULL) != 0ULL || full_row * geo.lc_ff != pt.bytes.size()) {
+                    throw std::runtime_error("hy4 cuda loader: misaligned half-row bytes for " + pt.name);
+                }
+                const std::uint64_t half_row = full_row / 2ULL;
+                const std::size_t half_bytes = static_cast<std::size_t>(half_row * geo.lc_ff);
+                dfly::PackTensor th{pt.name + "_h", pt.ggml_type, {geo.hidden, geo.lc_ff},
+                                    std::vector<std::uint8_t>(half_bytes)};
+                dfly::PackTensor te{pt.name + "_e", pt.ggml_type, {geo.hidden, geo.lc_ff},
+                                    std::vector<std::uint8_t>(half_bytes)};
+                for (std::uint64_t r = 0; r < geo.lc_ff; ++r) {
+                    const std::uint8_t* src = pt.bytes.data() + r * full_row;
+                    std::memcpy(th.bytes.data() + r * half_row, src, static_cast<std::size_t>(half_row));
+                    std::memcpy(te.bytes.data() + r * half_row, src + half_row, static_cast<std::size_t>(half_row));
+                }
+                upload_tensors.push_back(std::move(th));
+                upload_tensors.push_back(std::move(te));
+                continue;
+            }
+            upload_tensors.push_back(std::move(pt));
+        }
+
         const auto t_dp1 = std::chrono::steady_clock::now();
         sum.dfly_pack_seconds = std::chrono::duration<double>(t_dp1 - t_dp0).count();
 
         std::vector<std::uint64_t> dfly_sizes;
-        dfly_sizes.reserve(pack.tensors.size());
-        for (const auto& pt : pack.tensors) dfly_sizes.push_back(pt.bytes.size());
+        dfly_sizes.reserve(upload_tensors.size());
+        for (const auto& pt : upload_tensors) dfly_sizes.push_back(pt.bytes.size());
         const auto dfly_res = out->dfly_arena_.plan(dfly_sizes, options.max_slab_bytes, 256ULL);
         out->dfly_arena_.commit();
         sum.dfly_requested_bytes = out->dfly_arena_.requested_bytes();
         sum.dfly_allocated_bytes = out->dfly_arena_.allocated_bytes();
         sum.dfly_slabs = out->dfly_arena_.slab_count();
 
+        Hy4CudaDflyWeights dw{};
+        dw.shard_path = dfly_path;
+        dw.geometry = geo;
+        dw.format = options.dfly_format;
+        dw.first_block = first_block;
+        dw.has_confidence = options.dfly_confidence;
+        dw.shared_base_head = shared_base_head;
+        dw.full_lc = full_lc;
+
         const auto t_du0 = std::chrono::steady_clock::now();
         PinnedUploadRing ring(options.staging_bytes_per_thread);
-        for (std::size_t i = 0; i < pack.tensors.size(); ++i) {
-            const auto& pt = pack.tensors[i];
+        for (std::size_t i = 0; i < upload_tensors.size(); ++i) {
+            const auto& pt = upload_tensors[i];
+            if (options.dfly_confidence && pt.name == "dfly.confidence.bias" && pt.bytes.size() == sizeof(float)) {
+                std::memcpy(&dw.confidence_bias, pt.bytes.data(), sizeof(float));
+            }
+            if (use_lc && pt.name == "dfly.lc_slot_scale") {
+                if (pt.bytes.size() != std::size_t{geo.lc_slots} * sizeof(float)) {
+                    throw std::runtime_error("hy4 cuda loader: dfly.lc_slot_scale byte size mismatch");
+                }
+                dw.lc_slot_scale_host.resize(geo.lc_slots);
+                std::memcpy(dw.lc_slot_scale_host.data(), pt.bytes.data(), pt.bytes.size());
+            }
             void* dst = out->dfly_arena_.resolve(dfly_res[i]);
             if (!pt.bytes.empty()) {
                 ring.upload(static_cast<std::uint8_t*>(dst), pt.bytes);
@@ -930,6 +998,7 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
             if (pt.ggml_type == dfly::kGgmlF32) enc = TensorEncoding::f32;
             else if (pt.ggml_type == dfly::kGgmlBf16) enc = TensorEncoding::bf16;
             else if (pt.ggml_type == dfly::kGgmlQ8_0) enc = TensorEncoding::q8_0;
+            else if (pt.ggml_type == dfly::kGgmlInt4G128) enc = TensorEncoding::int4_g128;
             out->tensors_.emplace(pt.name, DeviceTensor{pt.name, dst, enc, pt.ggml_type, pt.dims, pt.bytes.size()});
             sum.dfly.bytes += pt.bytes.size();
             ++sum.dfly.tensors;
@@ -938,15 +1007,6 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
         const auto t_du1 = std::chrono::steady_clock::now();
         sum.dfly_upload_seconds = std::chrono::duration<double>(t_du1 - t_du0).count();
 
-        Hy4CudaDflyWeights dw{};
-        dw.shard_path = dfly_path;
-        dw.geometry = geo;
-        dw.format = options.dfly_format;
-        dw.first_block = first_block;
-        dw.has_confidence = options.dfly_confidence;
-        if (options.dfly_confidence && pack.has("dfly.confidence.bias")) {
-            std::memcpy(&dw.confidence_bias, pack.at("dfly.confidence.bias").bytes.data(), sizeof(float));
-        }
         out->dfly_ = std::move(dw);
         out->bind_dfly_views();
 
