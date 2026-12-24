@@ -129,6 +129,8 @@ public:
             std::fprintf(stderr, "qwen HIP cohort lagged_commit requested=1 effective=%u reason=%s\n",
                          config.lagged_commit ? 1U : 0U, reason ? reason : "admitted");
         }
+        // Device drafts own each lane's window proposals (forward_round requires verify rows to be a prefix of
+        // st.drafts); per-slot n-gram/frame/context/block drafters live inside HipMtpGreedyRuntime, not CohortDecoder.
         config.context_draft = false;
         config.max_draft = drafts ? kOwnerRows - 1U : 0U;
         if (drafts)

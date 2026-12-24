@@ -107,10 +107,17 @@ LoopResult run_loop(const std::vector<std::uint32_t>& prompt, const std::vector<
 
 void edit_copy_tests() {
     const std::vector<std::uint32_t> history{1, 2, 10, 7, 10, 8, 9, 1, 2, 11, 7, 11, 8, 6, 1, 2, 12};
+    // Default config enables edit-copy scanning on ordinary lookup misses.
+    sp::ContextProposer default_proposer;
+    default_proposer.commit(history);
+    const auto default_proposal = default_proposer.propose({}, 8);
+    SP_CHECK(default_proposal.tokens == (std::vector<std::uint32_t>{7, 12, 8}),
+             "default ContextProposer enables edit-copy fallback");
+
     sp::ProposerConfig config{{64, 16}, 2, 0};
     sp::ContextProposer plain(config);
     plain.commit(history);
-    SP_CHECK(plain.propose({}, 8).tokens.empty(), "unconfigured edit copy is off");
+    SP_CHECK(plain.propose({}, 8).tokens.empty(), "explicit edit_copy_scan=0 disables edit copy");
 
     config.edit_copy_scan = 32;
     sp::ContextProposer edit(config);

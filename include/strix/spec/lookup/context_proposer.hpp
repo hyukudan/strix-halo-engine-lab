@@ -28,7 +28,7 @@ inline constexpr std::uint32_t lookup_buckets = 6;  // fresh: match 2-3, 4-7, 8-
 struct ProposerConfig {
     strix::lookup::IndexConfig index{1U << 17, 64};  // 128K tokens: prompt + output of every suite task
     std::uint32_t min_match = 2;                     // shortest fresh match proposed
-    std::uint32_t edit_copy_scan = 0;                // committed history to search on an ordinary lookup miss
+    std::uint32_t edit_copy_scan = 256;              // committed history to search on an ordinary lookup miss (0 disables)
     SamConfig dual_sam{};
     bool counter_continuation = true;                // constant-step numeric/periodic counter fallback on lookup miss
 };
