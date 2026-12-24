@@ -2346,14 +2346,28 @@ struct Forward::Impl {
     }
 
     // Shared HC mix + collapse + RMSNorm (core/hc_collapse_rms.hpp when fused_hc and hidden == S.hidden; bit-identical
-    // to enqueue_mixes + enqueue_collapse + rmsnorm_kernel<NormTraits, 256>). Cuts 2 launches per site (168 per pass
-    // across 42 layers + 2 at the head). Graph-capture safe.
+    // to enqueue_mixes + enqueue_collapse + rmsnorm_kernel<NormTraits, 256>, or rmsnorm_fused_kernel with ops/a8
+    // NormStore when emit is active). Cuts 2 launches per site (168 per pass across 42 layers + 2 at the head).
+    // Graph-capture safe.
     template <hcs::Spec S, class M>
     void hc_mix_collapse_norm(const float* stream, const float* fn, const float* base, const float* scale,
                               const float* gain, unsigned rows, M* mix_out, float* part_buf, float* tmp_u,
-                              float* out, const char* tag) {
+                              float* out, const char* tag, A8Slot* emit = nullptr) {
         a8_drop(out);
+        const bool emit_a8 =
+            emit != nullptr && pf_a8_producer && c.hidden % 32U == 0U && c.hidden <= emit->a8.pitch && rows <= rmax;
         if (fused_hc && c.hidden == S.hidden) {
+            if (emit_a8) {
+                const strix::ops::a8::NormStore st{emit->a8, S.hidden};
+                check(hcc::enqueue_mix_collapse_rms<S, S.store, NormTraits, S.hidden>(
+                          stream, fn, base, scale, rows, 1U, c.hc_eps, c.rms_eps, gain, c.rms_eps, mix_out, part_buf,
+                          out, s, st),
+                      tag);
+                emit->x = out;
+                emit->rows = rows;
+                emit->width = c.hidden;
+                return;
+            }
             check(hcc::enqueue_mix_collapse_rms<S, S.store, NormTraits, S.hidden>(
                       stream, fn, base, scale, rows, 1U, c.hc_eps, c.rms_eps, gain, c.rms_eps, mix_out, part_buf,
                       out, s),
@@ -2364,8 +2378,8 @@ struct Forward::Impl {
                                     part_buf, s),
               tag);
         check(hcc::enqueue_collapse<S>(stream, mix_out, rows, c.hidden, tmp_u, s), tag);
-        if (rows == 1U) norm(tmp_u, gain, c.hidden, c.rms_eps, out);
-        else norm_rows(tmp_u, gain, c.hidden, rows, out);
+        if (rows == 1U && !emit_a8) norm(tmp_u, gain, c.hidden, c.rms_eps, out);
+        else norm_rows(tmp_u, gain, c.hidden, rows, out, emit);
     }
 
     // one hyper-connection site without the host-side buffer swap (graph-capture safe: caller swaps x0/x1 outside).
@@ -2928,18 +2942,10 @@ struct Forward::Impl {
     template <class Sub>
     void site_rows(std::uint32_t l, const char* prefix, const char* norm_name, std::uint32_t R, Sub&& sub) {
         const std::string p(prefix);
-        if (!pf_a8_producer) {
-            hc_mix_collapse_norm<kSub>(pr.x0, t(blk(l, (p + "_fn.weight").c_str())).f(),
-                                       t(blk(l, (p + "_base.weight").c_str())).f(),
-                                       t(blk(l, (p + "_scale.weight").c_str())).f(), t(blk(l, norm_name)).f(), R,
-                                       pr.mix, pr.partial, pr.u, pr.xn, "hc site rows");
-        } else {
-            check(hcc::enqueue_mixes<kSub>(pr.x0, t(blk(l, (p + "_fn.weight").c_str())).f(), t(blk(l, (p + "_base.weight").c_str())).f(),
-                                           t(blk(l, (p + "_scale.weight").c_str())).f(), R, c.hidden, 1U, c.hc_eps, c.rms_eps, pr.mix, pr.partial, s),
-                  "hc mixes rows");
-            check(hcc::enqueue_collapse<kSub>(pr.x0, pr.mix, R, c.hidden, pr.u, s), "hc collapse rows");
-            norm_rows(pr.u, t(blk(l, norm_name)).f(), c.hidden, R, pr.xn, &a8_xn);
-        }
+        hc_mix_collapse_norm<kSub>(pr.x0, t(blk(l, (p + "_fn.weight").c_str())).f(),
+                                   t(blk(l, (p + "_base.weight").c_str())).f(),
+                                   t(blk(l, (p + "_scale.weight").c_str())).f(), t(blk(l, norm_name)).f(), R,
+                                   pr.mix, pr.partial, pr.u, pr.xn, "hc site rows", &a8_xn);
         sub();
         check(hcc::enqueue_expand<kSub>(hcc::SubSum{pr.f, nullptr, nullptr}, pr.x0, pr.mix, R, c.hidden, pr.x1, s), "hc expand rows");
         std::swap(pr.x0, pr.x1);
