@@ -11,6 +11,7 @@
 #include "strix/a8_row_pitch.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/deploy/layer_pair.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/attn/group_indexer.hpp"
 #include "strix/hy4/presets.hpp"
 #include "strix/hy4/tp_layout.hpp"
@@ -300,7 +301,10 @@ struct TensorSize { std::string_view name; std::uint64_t bytes = 0; };
     inv.layer_state = [c, rows](std::uint32_t layer, std::uint32_t context) {
         return layer_caches(c, layer, context, rows).bytes();
     };
-    inv.seam_row_bytes = 16ULL * c.hidden; // Forward::seam_row_bytes: 4 x hidden x FP32
+    const auto seam_fmt = strix::envcfg::flag("STRIX_HY4_SEAM_BF16", true)
+                              ? strix::pair::layers::SeamFormat::bf16_exact
+                              : strix::pair::layers::SeamFormat::fp32;
+    inv.seam_row_bytes = strix::pair::layers::seam_wire_bytes(16ULL * c.hidden, seam_fmt); // Forward::seam_row_bytes: 4 x hidden x BF16 (24,576 B)
     inv.prefill_rows = prompt_rows;
     // tp2: Forward::allocate_tp (MoE slot pair, verify-pass rows and ids, bf16 wire) + the gather's two slots of its
     // capacity (strix-hy4-rank: 2 MiB with speculation).

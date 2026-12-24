@@ -423,7 +423,7 @@ public:
         if (logits.size() != vocab() || picks.empty()) throw std::logic_error("hy4 pair: prompt piece logits");
         picks.back() = static_cast<std::uint32_t>(std::ranges::max_element(logits) - logits.begin());
     }
-    std::size_t hidden_row_bytes() const { return forward_.seam_row_bytes(); }
+    std::size_t hidden_row_bytes() const { return forward_.seam_fp32_row_bytes(); }
     void export_hidden(float* out, std::uint32_t rows) { forward_.export_slot_hidden(out, rows); }
     void import_hidden(const float* in, std::uint32_t rows) { forward_.import_slot_hidden(in, rows); }
     void read_slot_logits(std::uint32_t row, std::span<float> out) {

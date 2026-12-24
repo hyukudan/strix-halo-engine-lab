@@ -416,7 +416,15 @@ struct Forward::Impl {
         }
     } q6;
     std::vector<std::filesystem::path> part_paths;  // the GGUF parts (decode_iu4: one pack beside each)
-    float* seam = nullptr;  // [rmax][4][hidden] X rows of a layer-pipeline window (stage of a layer split only)
+    bool seam_bf16 = strix::envcfg::flag("STRIX_HY4_SEAM_BF16", true);  // exact BF16 layer-pipeline seam (24,576 B/row)
+    void* seam = nullptr;  // [rmax][4][hidden] BF16 (or FP32 when !seam_bf16) X rows of a layer-pipeline window (stage of a layer split only)
+    [[nodiscard]] std::size_t seam_fp32_row_bytes() const noexcept { return 4U * std::size_t{c.hidden} * sizeof(float); }
+    [[nodiscard]] std::size_t seam_wire_row_bytes() const noexcept {
+        return strix::pair::layers::seam_wire_bytes(seam_fp32_row_bytes(), seam_format());
+    }
+    [[nodiscard]] strix::pair::layers::SeamFormat seam_format() const noexcept {
+        return seam_bf16 ? strix::pair::layers::SeamFormat::bf16_exact : strix::pair::layers::SeamFormat::fp32;
+    }
     struct PromptRows {
         float *x0 = nullptr, *x1 = nullptr, *u = nullptr, *xn = nullptr, *f = nullptr, *partial = nullptr;
         hcc::MixRow<kSub>* mix = nullptr;
@@ -734,7 +742,10 @@ struct Forward::Impl {
         const auto layout = prompt_attention_layout(c, first, last, rmax, pf_mha);
         const std::size_t absorbed = R * layout.absorbed_heads;
         pr.x0 = alloc<float>(R * 4U * h); pr.x1 = alloc<float>(R * 4U * h);
-        if (first != 0U || last != c.layers) seam = alloc<float>(R * 4U * h);  // a stage of a layer split
+        if (first != 0U || last != c.layers) {
+            seam = seam_bf16 ? static_cast<void*>(alloc<std::uint16_t>(R * 4U * h))
+                             : static_cast<void*>(alloc<float>(R * 4U * h));  // a stage of a layer split
+        }
         pr.u = alloc<float>(R * h); pr.xn = alloc<float>(R * h); pr.f = alloc<float>(R * h);
         pr.partial = alloc<float>(std::max(hcc::mix_partial_floats<kSub>(rmax, c.hidden), hcc::mix_partial_floats<kHead>(1, c.hidden)));
         pr.mix = alloc<hcc::MixRow<kSub>>(R);
@@ -2764,7 +2775,14 @@ struct Forward::Impl {
             launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, four, pr.x0, c.hidden, s);
             glu::launch_epilogue<glu::Round::bf16>(pr.x0, nullptr, n * R, n * R, pr.x0, s);
         } else if (!resident) {  // X rows of the previous stage (layer pipeline seam); resident: already in pr.x0
-            check(hipMemcpyAsync(pr.x0, seam, n * R * 4U, hipMemcpyDeviceToDevice, s), "seam rows in");
+            if (seam_bf16) {
+                const std::size_t total = n * R;
+                const std::size_t half = total / 2U;
+                check(xbw::enqueue_place({static_cast<const std::uint16_t*>(seam), half, 0U, half, half, 1U, pr.x0, total}, s),
+                      "seam rows in (bf16)");
+            } else {
+                check(hipMemcpyAsync(pr.x0, seam, n * R * 4U, hipMemcpyDeviceToDevice, s), "seam rows in");
+            }
         }
         sync_time(times.embed, mark);
         for (std::uint32_t l = first; l < last; ++l) {
@@ -2786,8 +2804,13 @@ struct Forward::Impl {
             sync_time(times.ffn, mark);
         }
         std::uint32_t bad = 0;
-        if (last != c.layers && !resident)  // X rows for the next stage (layer pipeline seam)
-            check(hipMemcpyAsync(seam, pr.x0, n * R * 4U, hipMemcpyDeviceToDevice, s), "seam rows out");
+        if (last != c.layers && !resident) {  // X rows for the next stage (layer pipeline seam)
+            if (seam_bf16) {
+                check(xbw::enqueue_pack(pr.x0, static_cast<std::uint16_t*>(seam), n * R, flag, s), "seam rows out (bf16)");
+            } else {
+                check(hipMemcpyAsync(seam, pr.x0, n * R * 4U, hipMemcpyDeviceToDevice, s), "seam rows out");
+            }
+        }
         if (head) {
             const float* xl = pr.x0 + std::size_t{R - 1U} * n;
             hc_mix_collapse_norm<kHead>(xl, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
@@ -2809,6 +2832,8 @@ struct Forward::Impl {
                                          std::to_string(mask) + " at window row " + std::to_string(row));
             }
         }
+        if (bad & bf16_wire::kInexactFlag)
+            throw std::runtime_error("hy4 hip forward: a layer-pipeline seam value is not a bfloat16 (exact wire refused)");
         if (bad) throw std::runtime_error("hy4 hip forward: non-finite value in a cache / operand row (prompt window)");
     }
 
@@ -2830,15 +2855,33 @@ struct Forward::Impl {
         if (pos + prompt.size() > context) throw std::runtime_error("hy4 hip forward: context full");
         const auto plan = prompt_plan(pos, static_cast<std::uint32_t>(prompt.size()), rmax);
         const std::size_t n = 4U * std::size_t{c.hidden};
-        std::vector<float> state, rows_host;
+        const std::size_t wire_row_bytes = seam_wire_row_bytes();
+        std::vector<float> state;
+        std::vector<std::byte> wire_row, rows_wire;
         if (takes) state.resize(n);
+        if (seam_bf16 && (takes || gives)) wire_row.resize(wire_row_bytes);
         const std::vector<float>* out = &empty;
         std::size_t i = 0;
         auto unit_step = [&](std::uint32_t id) {  // one position; its X row crosses the cut by the hand
-            if (takes) hand->receive(std::as_writable_bytes(std::span(state)));
+            if (takes) {
+                if (seam_bf16) {
+                    hand->receive(wire_row);
+                    strix::pair::layers::unpack_seam_bf16_exact(wire_row, std::span<float>(state));
+                } else {
+                    hand->receive(std::as_writable_bytes(std::span(state)));
+                }
+            }
             out = &step(id, state);
-            if (gives) hand->send(std::as_bytes(std::span(state)));
-            else prompt_hidden_step();
+            if (gives) {
+                if (seam_bf16) {
+                    strix::pair::layers::pack_seam_bf16_exact(std::span<const float>(state), wire_row);
+                    hand->send(wire_row);
+                } else {
+                    hand->send(std::as_bytes(std::span(state)));
+                }
+            } else {
+                prompt_hidden_step();
+            }
         };
         for (std::uint32_t k = 0; k < plan.lead; ++k) unit_step(prompt[i++]);
         const auto start = std::chrono::steady_clock::now();
@@ -2874,19 +2917,19 @@ struct Forward::Impl {
             }
             times = {};
             const bool head = !gives && wi + 1U == plan.windows.size() && plan.tail == 0U;
-            const std::size_t bytes = n * win.rows * 4U;
+            const std::size_t bytes = wire_row_bytes * win.rows;
             if (takes) {  // the window's X rows from the previous range into the seam (prefill_window reads them there)
-                rows_host.resize(n * win.rows);
-                hand->receive(std::as_writable_bytes(std::span(rows_host)));
-                check(hipMemcpyAsync(seam, rows_host.data(), bytes, hipMemcpyHostToDevice, s), "range rows in");
+                rows_wire.resize(bytes);
+                hand->receive(rows_wire);
+                check(hipMemcpyAsync(seam, rows_wire.data(), bytes, hipMemcpyHostToDevice, s), "range rows in");
             }
             const auto tw0 = std::chrono::steady_clock::now();
             prefill_window(win.p0, win.rows, head, false, false, next_engram);
             const auto tw1 = std::chrono::steady_clock::now();
             if (gives) {  // prefill_window left the window's X rows in the seam (synchronised at its end)
-                rows_host.resize(n * win.rows);
-                check(hipMemcpy(rows_host.data(), seam, bytes, hipMemcpyDeviceToHost), "range rows out");
-                hand->send(std::as_bytes(std::span(rows_host)));
+                rows_wire.resize(bytes);
+                check(hipMemcpy(rows_wire.data(), seam, bytes, hipMemcpyDeviceToHost), "range rows out");
+                hand->send(rows_wire);
             } else {
                 prompt_hidden_rows(win.p0, win.rows, true, i < prompt.size() ? &prompt[i] : nullptr);
             }
@@ -2931,15 +2974,32 @@ struct Forward::Impl {
             if (last_rows) out = &logits;
         }
         std::vector<float> state(n);
+        std::vector<std::byte> wire(seam_bf16 ? bf16_wire::wire_bytes(n) : 0U);
         for (std::uint32_t k = 0; k < plan.tail; ++k, ++i) {
             if (first != 0U) {
-                check(hipMemcpyAsync(state.data(), seam + i * n, n * 4U, hipMemcpyDeviceToHost, s), "seam row in");
-                check(hipStreamSynchronize(s), "seam row sync");
+                if (seam_bf16) {
+                    check(hipMemcpyAsync(wire.data(), static_cast<const std::uint16_t*>(seam) + i * n, wire.size(),
+                                         hipMemcpyDeviceToHost, s), "seam row in (bf16)");
+                    check(hipStreamSynchronize(s), "seam row sync");
+                    strix::pair::layers::unpack_seam_bf16_exact(wire, std::span<float>(state));
+                } else {
+                    check(hipMemcpyAsync(state.data(), static_cast<const float*>(seam) + i * n, n * 4U,
+                                         hipMemcpyDeviceToHost, s), "seam row in");
+                    check(hipStreamSynchronize(s), "seam row sync");
+                }
             }
             out = &step(win[i], state);
             if (last != c.layers) {
-                check(hipMemcpyAsync(seam + i * n, state.data(), n * 4U, hipMemcpyHostToDevice, s), "seam row out");
-                check(hipStreamSynchronize(s), "seam row sync");
+                if (seam_bf16) {
+                    strix::pair::layers::pack_seam_bf16_exact(std::span<const float>(state), wire);
+                    check(hipMemcpyAsync(static_cast<std::uint16_t*>(seam) + i * n, wire.data(), wire.size(),
+                                         hipMemcpyHostToDevice, s), "seam row out (bf16)");
+                    check(hipStreamSynchronize(s), "seam row sync");
+                } else {
+                    check(hipMemcpyAsync(static_cast<float*>(seam) + i * n, state.data(), n * 4U,
+                                         hipMemcpyHostToDevice, s), "seam row out");
+                    check(hipStreamSynchronize(s), "seam row sync");
+                }
             }
         }
         return head ? *out : empty;
@@ -3471,8 +3531,12 @@ struct Forward::Impl {
         if (plan.lead != 0U || n + plan.tail != count) throw std::logic_error("hy4 hip forward: prompt plan from position 0");
         return n;
     }
-    float* range_seam() {
-        if (!seam) seam = alloc<float>(std::size_t{rmax} * 4U * c.hidden);
+    void* range_seam() {
+        if (!seam) {
+            const std::size_t elems = std::size_t{rmax} * 4U * c.hidden;
+            seam = seam_bf16 ? static_cast<void*>(alloc<std::uint16_t>(elems))
+                             : static_cast<void*>(alloc<float>(elems));
+        }
         return seam;
     }
     // Window [start, start + R) of layers [a, b) (one stage of a StageMap) with this rank's caches: the stage form's
@@ -3735,12 +3799,12 @@ void Forward::forward_slot_prompt(const session::SlotRows& piece, const std::uin
 void Forward::export_slot_hidden(float* host, std::uint32_t rows) const {
     const auto& m = *impl_;
     if (m.last == m.c.layers || rows == 0U || rows > m.vr.max) throw std::invalid_argument("invalid Hy4 slot seam export");
-    check(hipMemcpy(host, m.vr.x0, rows * seam_row_bytes(), hipMemcpyDeviceToHost), "Hy4 slot seam export");
+    check(hipMemcpy(host, m.vr.x0, rows * seam_fp32_row_bytes(), hipMemcpyDeviceToHost), "Hy4 slot seam export");
 }
 void Forward::import_slot_hidden(const float* host, std::uint32_t rows) const {
     const auto& m = *impl_;
     if (m.first == 0U || rows == 0U || rows > m.vr.max) throw std::invalid_argument("invalid Hy4 slot seam import");
-    check(hipMemcpyAsync(m.vr.x0, host, rows * seam_row_bytes(), hipMemcpyHostToDevice, m.s), "Hy4 slot seam import");
+    check(hipMemcpyAsync(m.vr.x0, host, rows * seam_fp32_row_bytes(), hipMemcpyHostToDevice, m.s), "Hy4 slot seam import");
 }
 std::size_t Forward::slot_state_bytes(std::uint32_t rows) const {
     std::size_t bytes = std::size_t{rows} * sizeof(std::uint32_t);
@@ -4019,7 +4083,9 @@ const std::vector<float>& Forward::prompt_tail(std::span<const std::uint32_t> to
     }
     return *out;
 }
-std::size_t Forward::seam_row_bytes() const noexcept { return 4U * std::size_t{impl_->c.hidden} * sizeof(float); }
+std::size_t Forward::seam_row_bytes() const noexcept { return impl_->seam_wire_row_bytes(); }
+std::size_t Forward::seam_fp32_row_bytes() const noexcept { return impl_->seam_fp32_row_bytes(); }
+strix::pair::layers::SeamFormat Forward::seam_format() const noexcept { return impl_->seam_format(); }
 void* Forward::stream_handle() const noexcept { return impl_->s; }
 void Forward::sync() { check(hipStreamSynchronize(impl_->s), "forward sync"); }
 void Forward::reset() noexcept {

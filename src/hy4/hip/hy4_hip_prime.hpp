@@ -162,8 +162,10 @@ inline Prime prime_stages(Forward& f, const std::vector<std::uint32_t>& prompt, 
     const auto chunks = layers::windows(Pw, W);
     const auto map = strix::pair::default_stage_map(f.config().layers, chunks.size());
     layers::check_stage_map(map, rank, true);
+    const auto seam_format = f.seam_format();
     const std::uint64_t identity = layers::fnv(
-        layers::fnv(14695981039346656037ULL, "hy4-prime|" + sp.pack + "|" + map.text() + "|" + std::to_string(W)),
+        layers::fnv(14695981039346656037ULL, "hy4-prime|" + sp.pack + "|" + map.text() + "|" + std::to_string(W) +
+                                                 (seam_format == layers::SeamFormat::bf16_exact ? "|bf16" : "|fp32")),
         std::span<const std::uint32_t>(prompt));
     // which ranks draft (their teacher pass needs the head rank's rows); doubles as the start barrier of the pipes
     std::array<std::uint64_t, 2> mine{identity, mtp ? 1ULL : 0ULL}, peer{};
@@ -187,6 +189,7 @@ inline Prime prime_stages(Forward& f, const std::vector<std::uint32_t>& prompt, 
         layers::StageOps ops;
         const std::size_t row_bytes = f.seam_row_bytes();
         ops.row_bytes = row_bytes;
+        ops.seam_format = seam_format;
         ops.range = [&](std::span<const std::uint32_t> tok, const layers::Window& w, std::uint32_t a, std::uint32_t b, bool head) {
             const auto& l = f.range_window(tok, w.start, a, b, head && no_tail);
             if (head && no_tail) logits = l;
@@ -202,7 +205,7 @@ inline Prime prime_stages(Forward& f, const std::vector<std::uint32_t>& prompt, 
                                          [&mux] { mux.abort("hy4 stage prime pipe stopped"); }};
         };
         strix::pair::PipeOptions po;
-        po.validate = layers::stage_validator(identity, map, W, row_bytes);
+        po.validate = layers::stage_validator(identity, map, W, row_bytes, seam_format);
         po.profile_label = "hy4-stage-prime";
         po.delivery_verified = delivery_verified;  // negotiated, both ranks the same
         auto pipes = std::make_unique<strix::pair::StagePipes>(

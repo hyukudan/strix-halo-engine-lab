@@ -291,8 +291,11 @@ int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint3
               << ms_since(t_load) / 1000.0 << "\n" << std::flush;
     auto link = strix::pair::open_link(rank, "HY4", port);
     strix::dist::Transport* t = link.get();
-    agree_hy4_pair(*t, rank, vote, profile, model, o, prompt, gen, repeat, cut, pipe_guess ? 1U : 0U);
+    const auto seam_format = fwd.seam_format();
+    agree_hy4_pair(*t, rank, vote, profile, model, o, prompt, gen, repeat, cut,
+                   (pipe_guess ? 1U : 0U) | (seam_format == layers::SeamFormat::bf16_exact ? 4U : 0U));
     const std::size_t row_bytes = fwd.seam_row_bytes();
+    const std::size_t fp32_row_bytes = fwd.seam_fp32_row_bytes();
     auto stream = static_cast<hipStream_t>(fwd.stream_handle());
     const std::uint32_t W = o.prompt_rows;
     const std::uint64_t identity = layers::fnv(
@@ -302,7 +305,7 @@ int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint3
     const auto count = layers::windows(prompt.size(), W).size();
     const auto make_pipe = [&](unsigned role) {
         strix::pair::PipeOptions po;
-        po.validate = layers::validator(identity, count, cut, W, row_bytes);
+        po.validate = layers::validator(identity, count, cut, W, row_bytes, seam_format);
         po.profile_label = "hy4-pair-profile";
         po.delivery_verified = strix::pair::agreed_delivery_verified(*t);  // no second host CRC when both links verify
         return std::make_unique<strix::pair::Pipe>(
@@ -323,6 +326,7 @@ int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint3
     std::vector<float> head_logits;
     layers::StageOps ops;
     ops.row_bytes = row_bytes;
+    ops.seam_format = seam_format;
     ops.forward = [&](std::span<const std::uint32_t> tok, const layers::Window& w, bool head) {
         const auto& l = fwd.prefill_window(tok, w.start, head);
         if (head) head_logits = l;
@@ -378,10 +382,11 @@ int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint3
                       << " ms min " << rtt.front() << " max " << rtt.back() << "\n";
         }
     }
-    std::vector<float> state(row_bytes / sizeof(float));
+    std::vector<float> state(fp32_row_bytes / sizeof(float));
     std::uint32_t next = 0;
     layers::DecodeOps d;
-    d.row_bytes = row_bytes;
+    d.row_bytes = fp32_row_bytes;
+    d.seam_format = seam_format;
     std::vector<double> fms;  // decode counter: this stage's forward (enqueue to its own sync) per token
     d.forward = [&](std::uint32_t tok, bool head) {
         const auto f0 = clock::now();
@@ -390,10 +395,10 @@ int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint3
         fms.push_back(ms_since(f0));
     };
     d.top = [&] { return next; };
-    d.export_row = [&](std::span<std::byte> b) { std::memcpy(b.data(), state.data(), row_bytes); };
+    d.export_row = [&](std::span<std::byte> b) { std::memcpy(b.data(), state.data(), fp32_row_bytes); };
     d.import_row = [&](std::span<const std::byte> b) {
-        state.resize(row_bytes / sizeof(float));
-        std::memcpy(state.data(), b.data(), row_bytes);
+        state.resize(fp32_row_bytes / sizeof(float));
+        std::memcpy(state.data(), b.data(), fp32_row_bytes);
     };
     // --pipe-guess copy: pipelined speculation on stage 0 (layer_pipeline.hpp DecodeOps::guess / rewind) with the shared
     // copy proposer over prompt + confirmed ids; a miss rewinds the guessed row (Forward::rewind). Bits unchanged.
@@ -481,9 +486,12 @@ int run_pair_stages(strix::hy4::hipbind::ForwardOptions o, const std::vector<std
     };
     auto link = strix::pair::open_link(rank, "HY4", port);
     strix::dist::Transport* t = link.get();
+    const auto seam_format = own.front().fwd->seam_format();
     agree_hy4_pair(*t, rank, vote, profile, model, o, prompt, gen, repeat,
-                   layers::fnv(14695981039346656037ULL, map.text()), 2U | (pipe_guess ? 1U : 0U));
+                   layers::fnv(14695981039346656037ULL, map.text()),
+                   2U | (pipe_guess ? 1U : 0U) | (seam_format == layers::SeamFormat::bf16_exact ? 4U : 0U));
     const std::size_t row_bytes = own.front().fwd->seam_row_bytes();
+    const std::size_t fp32_row_bytes = own.front().fwd->seam_fp32_row_bytes();
     const std::uint32_t W = o.prompt_rows;
     const std::uint64_t identity = layers::fnv(
         layers::fnv(14695981039346656037ULL, "hy4|" + std::to_string(std::filesystem::file_size(o.parts.front())) + "|" +
@@ -508,6 +516,7 @@ int run_pair_stages(strix::hy4::hipbind::ForwardOptions o, const std::vector<std
     std::vector<float> head_logits;
     layers::StageOps ops;
     ops.row_bytes = row_bytes;
+    ops.seam_format = seam_format;
     ops.range = [&](std::span<const std::uint32_t> tok, const layers::Window& w, std::uint32_t a, std::uint32_t b, bool head) {
         auto& st = by_range(a, b);
         cur = &st;
@@ -541,7 +550,7 @@ int run_pair_stages(strix::hy4::hipbind::ForwardOptions o, const std::vector<std
                                          [&mux] { mux.abort("hy4 stage pipe stopped"); }};
         };
         strix::pair::PipeOptions po;
-        po.validate = layers::stage_validator(identity, map, W, row_bytes);
+        po.validate = layers::stage_validator(identity, map, W, row_bytes, seam_format);
         po.profile_label = "hy4-stage-profile";
         po.delivery_verified = delivery_verified;  // negotiated, both ranks the same
         auto pipes = std::make_unique<strix::pair::StagePipes>(
@@ -581,20 +590,21 @@ int run_pair_stages(strix::hy4::hipbind::ForwardOptions o, const std::vector<std
         }
     }
     // Greedy decode over the same map on the raw link: the row visits the 2v stages, the head rank relays the token.
-    std::vector<float> state(row_bytes / sizeof(float));
+    std::vector<float> state(fp32_row_bytes / sizeof(float));
     std::uint32_t next = 0;
     layers::DecodeOps d;
-    d.row_bytes = row_bytes;
+    d.row_bytes = fp32_row_bytes;
+    d.seam_format = seam_format;
     d.range = [&](std::uint32_t tok, std::uint32_t a, std::uint32_t b, bool head) {
         auto& st = by_range(a, b);
         if (head) next = st.fwd->step_greedy(tok, state);
         else (void)st.fwd->step(tok, state);
     };
     d.top = [&] { return next; };
-    d.export_row = [&](std::span<std::byte> b) { std::memcpy(b.data(), state.data(), row_bytes); };
+    d.export_row = [&](std::span<std::byte> b) { std::memcpy(b.data(), state.data(), fp32_row_bytes); };
     d.import_row = [&](std::span<const std::byte> b) {
-        state.resize(row_bytes / sizeof(float));
-        std::memcpy(state.data(), b.data(), row_bytes);
+        state.resize(fp32_row_bytes / sizeof(float));
+        std::memcpy(state.data(), b.data(), fp32_row_bytes);
     };
     strix::spec::ContextProposer proposer;
     strix::spec::Proposal proposal;

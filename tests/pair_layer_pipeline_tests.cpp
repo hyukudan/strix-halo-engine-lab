@@ -695,6 +695,160 @@ int main() {
                    std::string::npos,
                "tail header with a damaged length refused before allocation: got '" + got + "'");
     }
+    // Exact BF16 layer-pipeline seam (strix/pair/bf16_wire.hpp): when residual values are BF16-rounded, prefill + decode
+    // (including pipelined speculation and interleaved StageMap) cut seam wire bytes in half and keep bitwise-identical
+    // logits and decoded IDs; non-BF16 values and mismatched seam formats are refused fail-closed.
+    {
+        auto round_bf16 = [](float x) {
+            std::uint32_t b = 0;
+            std::memcpy(&b, &x, 4);
+            b &= 0xFFFF0000U;
+            std::memcpy(&x, &b, 4);
+            return x;
+        };
+        auto run_bf16_case = [&](bool round_residuals, layers::SeamFormat format, bool use_guess,
+                                 std::uint64_t& prefill_wire_bytes, std::uint64_t& decode_wire_bytes,
+                                 std::vector<float>& out_logits, std::vector<float>& out_dec_logits,
+                                 std::vector<std::uint32_t>& out_ids, std::string& out_error) {
+            const std::vector<std::uint32_t> cuts{0, 2, 5};
+            const unsigned stages = 2U;
+            const std::vector<std::uint32_t> prompt{1, 4, 2, 9, 0, 7, 3, 5, 6, 8, 2};
+            const unsigned width = 4U, gen = 6U;
+            const std::size_t fp32_row_bytes = H * sizeof(float);
+            const std::size_t wire_row_bytes = layers::seam_wire_bytes(fp32_row_bytes, format);
+            const auto count = layers::windows(prompt.size(), width).size();
+            Channel link;
+            std::atomic<std::uint64_t> pf_bytes{0}, dec_bytes{0};
+            std::string errs[2];
+            std::vector<std::thread> threads;
+            for (unsigned s = 0; s < stages; ++s) {
+                threads.emplace_back([&, s] {
+                    try {
+                        layers::Placement p{cuts, s};
+                        Toy t(m, cuts[s], cuts[s + 1U], width);
+                        const auto run_range = [&](const std::uint32_t* tok, unsigned rows, bool head) {
+                            t.range(p.first(), p.last(), tok, rows, head);
+                            if (round_residuals && !p.head()) {
+                                for (std::size_t i = 0; i < std::size_t{rows} * H; ++i) t.x[i] = round_bf16(t.x[i]);
+                            }
+                        };
+                        PipeOptions po;
+                        po.validate = layers::validator(77U, count, cuts[1], width, wire_row_bytes, format);
+                        std::unique_ptr<Pipe> pipe;
+                        if (s == 1U) {
+                            pipe = std::make_unique<Pipe>(1U, count, [&](std::span<const std::byte> b) { link.send(1, b); },
+                                [&](std::span<std::byte> b) { link.receive(0, b); }, [&] { link.close(); }, po);
+                        } else {
+                            pipe = std::make_unique<Pipe>(0U, count, [&](std::span<const std::byte> b) {
+                                pf_bytes.fetch_add(b.size());
+                                link.send(0, b);
+                            }, [&](std::span<std::byte> b) { link.receive(1, b); }, [&] { link.close(); }, po);
+                        }
+                        layers::StageOps ops;
+                        ops.row_bytes = wire_row_bytes;
+                        ops.seam_format = format;
+                        ops.forward = [&](std::span<const std::uint32_t> tok, const layers::Window& w, bool head) {
+                            run_range(tok.data(), w.rows, head);
+                        };
+                        ops.seam = layers::host_seam_io(
+                            [&](std::size_t) { return std::as_writable_bytes(std::span<float>(t.x)); }, format);
+                        ops.fence = [] {};
+                        (void)layers::prefill(p, prompt, width, 77U, p.embeds() ? nullptr : pipe.get(),
+                                              p.head() ? nullptr : pipe.get(), ops);
+                        pipe.reset();
+                        if (p.head()) out_logits = t.logits;
+                        layers::Link lk;
+                        if (s == 0U) {
+                            lk.send = [&](std::span<const std::byte> b) { dec_bytes.fetch_add(b.size()); link.send(0, b); };
+                            lk.receive = [&](std::span<std::byte> b) { link.receive(1, b); };
+                        } else {
+                            lk.send = [&](std::span<const std::byte> b) { link.send(1, b); };
+                            lk.receive = [&](std::span<std::byte> b) { link.receive(0, b); };
+                        }
+                        layers::DecodeOps d;
+                        d.row_bytes = fp32_row_bytes;
+                        d.seam_format = format;
+                        std::vector<float> snap_rec, snap_hist;
+                        unsigned snap_committed = 0;
+                        d.forward = [&](std::uint32_t tok, bool head) {
+                            snap_rec = t.rec; snap_hist = t.hist; snap_committed = t.committed;
+                            run_range(&tok, 1U, head);
+                        };
+                        d.top = [&] { return t.top(); };
+                        d.export_row = [&](std::span<std::byte> b) { std::memcpy(b.data(), t.x.data(), fp32_row_bytes); };
+                        d.import_row = [&](std::span<const std::byte> b) { std::memcpy(t.x.data(), b.data(), fp32_row_bytes); };
+                        if (s == 0U && use_guess) {
+                            d.guess = [](std::uint32_t last, std::uint32_t& next) { next = (last + 1U) % V; return true; };
+                            d.rewind = [&] { t.rec = snap_rec; t.hist = snap_hist; t.committed = snap_committed; };
+                        }
+                        const auto dec = layers::decode(p, p.head() ? t.top() : 0U, gen,
+                                                        s == 1U ? &lk : nullptr, s == 0U ? &lk : nullptr, d);
+                        if (p.head()) {
+                            out_ids = dec.ids;
+                            out_dec_logits = t.logits;
+                        }
+                    } catch (const std::exception& e) {
+                        errs[s] = e.what();
+                        link.close();
+                    }
+                });
+            }
+            for (auto& th : threads) th.join();
+            prefill_wire_bytes = pf_bytes.load();
+            decode_wire_bytes = dec_bytes.load();
+            out_error = !errs[0].empty() ? errs[0] : errs[1];
+        };
+
+        std::uint64_t pf_fp32 = 0, dec_fp32 = 0, pf_bf16 = 0, dec_bf16 = 0, pf_g = 0, dec_g = 0;
+        std::vector<float> lg_fp32, d_lg_fp32, lg_bf16, d_lg_bf16, lg_g, d_lg_g;
+        std::vector<std::uint32_t> ids_fp32, ids_bf16, ids_g;
+        std::string err_fp32, err_bf16, err_g;
+
+        run_bf16_case(true, layers::SeamFormat::fp32, false, pf_fp32, dec_fp32, lg_fp32, d_lg_fp32, ids_fp32, err_fp32);
+        run_bf16_case(true, layers::SeamFormat::bf16_exact, false, pf_bf16, dec_bf16, lg_bf16, d_lg_bf16, ids_bf16, err_bf16);
+        run_bf16_case(true, layers::SeamFormat::bf16_exact, true, pf_g, dec_g, lg_g, d_lg_g, ids_g, err_g);
+
+        expect(err_fp32.empty(), "bf16 seam baseline fp32 ok: " + err_fp32);
+        expect(err_bf16.empty(), "bf16 seam exact ok: " + err_bf16);
+        expect(err_g.empty(), "bf16 seam exact + guess ok: " + err_g);
+        expect(lg_bf16.size() == lg_fp32.size() &&
+                   std::memcmp(lg_bf16.data(), lg_fp32.data(), lg_fp32.size() * sizeof(float)) == 0,
+               "bf16 exact seam prefill logits bitwise equal to fp32");
+        expect(d_lg_bf16.size() == d_lg_fp32.size() &&
+                   std::memcmp(d_lg_bf16.data(), d_lg_fp32.data(), d_lg_fp32.size() * sizeof(float)) == 0,
+               "bf16 exact seam decode logits bitwise equal to fp32");
+        expect(ids_bf16 == ids_fp32, "bf16 exact seam decoded ids equal to fp32");
+        expect(ids_g == ids_fp32 && d_lg_g.size() == d_lg_fp32.size() &&
+                   std::memcmp(d_lg_g.data(), d_lg_fp32.data(), d_lg_fp32.size() * sizeof(float)) == 0,
+               "bf16 exact seam with pipelined speculation bitwise equal to fp32");
+        // Prefill payload shrinks by 11 rows * (32 - 16) = 176 B; decode payload shrinks by 5 steps * (32 - 16) = 80 B.
+        expect(pf_fp32 - pf_bf16 == 11U * (H * sizeof(float) / 2U), "bf16 exact seam cuts prefill payload bytes in half");
+        expect(dec_fp32 - dec_bf16 == 5U * (H * sizeof(float) / 2U), "bf16 exact seam cuts decode payload bytes in half");
+
+        // Fail-closed: non-BF16 FP32 residuals must be refused.
+        std::uint64_t pf_bad = 0, dec_bad = 0;
+        std::vector<float> lg_bad, d_lg_bad;
+        std::vector<std::uint32_t> ids_bad;
+        std::string err_bad;
+        run_bf16_case(false, layers::SeamFormat::bf16_exact, false, pf_bad, dec_bad, lg_bad, d_lg_bad, ids_bad, err_bad);
+        expect(err_bad.find("not a bfloat16") != std::string::npos,
+               "bf16 exact seam refuses non-BF16 FP32 residual: got '" + err_bad + "'");
+
+        // Validator refuses mismatched seam format even when bytes match.
+        {
+            const auto check_bf16 = layers::validator(77U, 1U, 2U, 4U, 16U, layers::SeamFormat::bf16_exact);
+            PipeHeader h{};
+            h[layers::w_magic] = layers::seam_magic;
+            h[1] = 0U; h[41] = 1U; h[layers::w_cut] = 2U; h[layers::w_identity] = 77U;
+            h[layers::w_rows] = 2U; h[layers::w_bytes] = 32U;
+            h[layers::w_format] = static_cast<std::uint64_t>(layers::SeamFormat::fp32);
+            bool refused = false;
+            try { (void)check_bf16(h, 0U); } catch (const std::runtime_error&) { refused = true; }
+            expect(refused, "validator refuses mismatched seam format word");
+            h[layers::w_format] = static_cast<std::uint64_t>(layers::SeamFormat::bf16_exact);
+            expect(check_bf16(h, 0U) == 32U, "validator accepts matching bf16_exact seam format word");
+        }
+    }
     // stage/cut validation
     bool threw = false;
     try { layers::Placement{{0, 3, 3, 7}, 0}.check(); } catch (const std::invalid_argument&) { threw = true; }
