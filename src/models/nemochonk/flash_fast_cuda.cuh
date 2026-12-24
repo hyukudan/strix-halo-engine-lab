@@ -31,8 +31,6 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <thrust/execution_policy.h>
-#include <thrust/sort.h>
 
 #include <algorithm>
 #include <array>
@@ -3051,7 +3049,7 @@ class FlashFastCudaRunner {
                                   d_x_bf16_.ptr, CUDA_R_16BF, int(W.cols),
                                   &beta,
                                   Y, CUDA_R_32F, int(W.rows),
-                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                      "cublasGemmEx(BF16->F32)");
         if (clamp >= 0.0f) {
             const std::size_t y_n = std::size_t(T) * W.rows;
@@ -3374,7 +3372,7 @@ class FlashFastCudaRunner {
                                       d_exp_x_bf16_.ptr, CUDA_R_16BF, int(kLatent),
                                       &beta,
                                       d_exp_y_f32_.ptr, CUDA_R_32F, int(kHidden),
-                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                          "cublasGemmEx(MoE W1 BF16)");
 
             // Fused clamp_relu2 F32 -> BF16 [n_rows, kHidden]
@@ -3395,7 +3393,7 @@ class FlashFastCudaRunner {
                                       d_exp_x_bf16_.ptr, CUDA_R_16BF, int(kHidden),
                                       &beta,
                                       d_exp_y_f32_.ptr, CUDA_R_32F, int(kLatent),
-                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                          "cublasGemmEx(MoE W2 BF16)");
 
             // Scatter into deterministic slot buffer [T * kTopK, kLatent]
@@ -4109,7 +4107,7 @@ class FlashFastCudaRunner {
         gpu::check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
         cublas_check(cublasCreate(&cublas_), "cublasCreate");
         cublas_check(cublasSetStream(cublas_, stream_), "cublasSetStream");
-        cublas_check(cublasSetMathMode(cublas_, CUBLAS_TENSOR_OP_MATH), "cublasSetMathMode");
+        cublas_check(cublasSetMathMode(cublas_, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
         dense_iu4_ = resolve_iu4("STRIX_F422_DENSE_FMT", dense_fmt, false);
         const bool head_inherited = (head_fmt.empty() || head_fmt == "auto") &&
                                     !(strix::envcfg::lookup_unrecorded("STRIX_F422_HEAD_FMT") && *strix::envcfg::lookup_unrecorded("STRIX_F422_HEAD_FMT"));

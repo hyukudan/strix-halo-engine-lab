@@ -1,5 +1,6 @@
 #pragma once
 #include <cublasLt.h>
+#include <cuda_runtime.h>
 #include <stdexcept>
 #include <cuda_bf16.h>
 #include <map>
@@ -30,7 +31,9 @@ public:
         if (op) cublasLtMatmulDescDestroy(op);
         if (handle) cublasLtDestroy(handle);
     }
-    void prepare(unsigned n,unsigned k,unsigned rows,const void* ws,const void* xs,size_t bytes,unsigned stride=0) {
+    void prepare(unsigned n,unsigned k,unsigned rows,const void* ws,const void* xs,size_t bytes,unsigned stride=0,
+                 const void* tune_w=nullptr,const void* tune_x=nullptr,void* tune_y=nullptr,void* tune_work=nullptr,
+                 cudaStream_t stream=nullptr) {
         if (handle) throw std::logic_error("FP4 plan already initialized");
         check(cublasLtCreate(&handle));
         check(cublasLtMatmulDescCreate(&op,CUBLAS_COMPUTE_32F,CUDA_R_32F));
@@ -50,9 +53,70 @@ public:
         check(cublasLtMatrixLayoutCreate(&y,CUDA_R_16BF,n,rows,stride?stride:n));
         check(cublasLtMatmulPreferenceCreate(&pref));
         check(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,&bytes,sizeof(bytes)));
+        constexpr int kMaxAlgos=16;
+        cublasLtMatmulHeuristicResult_t results[kMaxAlgos]{};
         int found=0;
-        check(cublasLtMatmulAlgoGetHeuristic(handle,op,w,x,y,y,pref,1,&choice,&found));
-        if (!found) throw std::runtime_error("No packed TN algorithm");
+        check(cublasLtMatmulAlgoGetHeuristic(handle,op,w,x,y,y,pref,kMaxAlgos,results,&found));
+        int valid_count=0;
+        int first_valid=-1;
+        for (int i=0;i<found;++i) {
+            if (results[i].state==CUBLAS_STATUS_SUCCESS && results[i].workspaceSize<=bytes) {
+                if (first_valid<0) first_valid=i;
+                ++valid_count;
+            }
+        }
+        if (first_valid<0) throw std::runtime_error("No packed TN algorithm");
+        choice=results[first_valid];
+        if (valid_count>1 && tune_w && tune_x && tune_y && tune_work) {
+            cudaStreamCaptureStatus cap_status=cudaStreamCaptureStatusNone;
+            const cudaError_t cap_err=cudaStreamIsCapturing(stream,&cap_status);
+            if (cap_err!=cudaSuccess) (void)cudaGetLastError();
+            if (cap_err==cudaSuccess && cap_status==cudaStreamCaptureStatusNone) {
+                cudaEvent_t ev0{}, ev1{};
+                if (cudaEventCreate(&ev0)==cudaSuccess && cudaEventCreate(&ev1)==cudaSuccess) {
+                    float best_ms=1e30F;
+                    const float alpha=1.F, beta=0.F;
+                    for (int i=0;i<found;++i) {
+                        if (results[i].state!=CUBLAS_STATUS_SUCCESS || results[i].workspaceSize>bytes) continue;
+                        if (cublasLtMatmul(handle,op,&alpha,tune_w,w,tune_x,x,&beta,
+                                           tune_y,y,tune_y,y,&results[i].algo,tune_work,
+                                           results[i].workspaceSize,stream)!=CUBLAS_STATUS_SUCCESS) {
+                            (void)cudaGetLastError();
+                            continue;
+                        }
+                        if (cudaEventRecord(ev0,stream)!=cudaSuccess) {
+                            (void)cudaGetLastError();
+                            continue;
+                        }
+                        bool ok=true;
+                        for (int r=0;r<3;++r) {
+                            if (cublasLtMatmul(handle,op,&alpha,tune_w,w,tune_x,x,&beta,
+                                               tune_y,y,tune_y,y,&results[i].algo,tune_work,
+                                               results[i].workspaceSize,stream)!=CUBLAS_STATUS_SUCCESS) {
+                                (void)cudaGetLastError();
+                                ok=false;
+                                break;
+                            }
+                        }
+                        if (!ok) continue;
+                        if (cudaEventRecord(ev1,stream)!=cudaSuccess ||
+                            cudaEventSynchronize(ev1)!=cudaSuccess) {
+                            (void)cudaGetLastError();
+                            continue;
+                        }
+                        float ms=1e30F;
+                        if (cudaEventElapsedTime(&ms,ev0,ev1)==cudaSuccess && ms<best_ms) {
+                            best_ms=ms;
+                            choice=results[i];
+                        }
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
+                if (ev1) (void)cudaEventDestroy(ev1);
+                if (ev0) (void)cudaEventDestroy(ev0);
+            }
+        }
     }
     void bind_weight_scales(const void* ptr) {
         check(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,&ptr,sizeof(ptr)));
@@ -124,7 +188,6 @@ public:
             unsigned stripe=n;
             while (size_t(stripe)*k>elements || n%stripe) stripe-=128;
             plan.stripe=stripe;
-            plan.lt.prepare(stripe,k,rows,nullptr,nullptr,budget,n);
             in=std::max(in,size_t(rows)*k);
             out=std::max(out,size_t(rows)*n);
         }
@@ -133,6 +196,20 @@ public:
         weights=static_cast<__nv_bfloat16*>(work)+budget/sizeof(__nv_bfloat16);
         input=weights+elements;
         output=input+in;
+        try {
+            cudaStreamCaptureStatus cap_status=cudaStreamCaptureStatusNone;
+            const bool can_tune=(cudaStreamIsCapturing(nullptr,&cap_status)==cudaSuccess &&
+                                 cap_status==cudaStreamCaptureStatusNone);
+            if (!can_tune) (void)cudaGetLastError();
+            if (can_tune) (void)cudaMemset(weights,0,(elements+in)*sizeof(__nv_bfloat16));
+            for (auto& [shape,plan]:plans)
+                plan.lt.prepare(plan.stripe,shape.second,rows,nullptr,nullptr,budget,shape.first,
+                                can_tune?weights:nullptr,can_tune?input:nullptr,
+                                can_tune?output:nullptr,can_tune?work:nullptr);
+        } catch (...) {
+            cudaFree(work);
+            throw;
+        }
     }
     ~FractionalLtRows() { cudaFree(work); }
     bool project(const unsigned* codes,const void* scales,const __half* offsets,const float* src,float* dst,
@@ -172,26 +249,51 @@ public:
     FourLtRows(const FourLtRows&)=delete;
     FourLtRows& operator=(const FourLtRows&)=delete;
     FourLtRows(unsigned count,std::initializer_list<Shape> shapes) : rows(count) {
-        size_t nw=0,nx=0,ny=0;
+        size_t nw=0,nx=0,ny=0,w_bytes=0,x_bytes=0;
         for (auto [n,k]:shapes) {
             if (!n || !k || !rows || n%128 || k%64 || rows%128)
                 throw std::invalid_argument("FP4 tile extent");
             nw=std::max(nw,size_t(n)*k/64);
             nx=std::max(nx,size_t(rows)*k/64);
             ny=std::max(ny,size_t(n)*rows);
+            w_bytes=std::max(w_bytes,size_t(n)*k/2);
+            x_bytes=std::max(x_bytes,size_t(rows)*k/2);
         }
         auto status=cudaMalloc(&work,budget+(nw+nx)*sizeof(unsigned)+ny*sizeof(__nv_bfloat16));
         if (status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
         ws=static_cast<unsigned*>(work)+budget/sizeof(unsigned);
         xs=ws+nw;
         bf=reinterpret_cast<__nv_bfloat16*>(xs+nx);
+        void* tune_buf=nullptr;
+        const size_t w_aligned=(w_bytes+255ULL)&~255ULL;
+        const size_t tune_bytes=w_aligned+x_bytes;
         try {
+            cudaStreamCaptureStatus cap_status=cudaStreamCaptureStatusNone;
+            const bool can_tune=(cudaStreamIsCapturing(nullptr,&cap_status)==cudaSuccess &&
+                                 cap_status==cudaStreamCaptureStatusNone);
+            if (!can_tune) (void)cudaGetLastError();
+            if (can_tune && tune_bytes>0) {
+                if (cudaMalloc(&tune_buf,tune_bytes)==cudaSuccess) {
+                    (void)cudaMemset(tune_buf,0,tune_bytes);
+                    (void)cudaMemset(ws,0x38,nw*sizeof(unsigned));
+                    (void)cudaMemset(xs,0x38,nx*sizeof(unsigned));
+                } else {
+                    tune_buf=nullptr;
+                    (void)cudaGetLastError();
+                }
+            }
+            const void* tune_w=tune_buf;
+            const void* tune_x=tune_buf ? static_cast<const unsigned char*>(tune_buf)+w_aligned : nullptr;
             for (auto shape:shapes)
-                plans[shape].prepare(shape.first,shape.second,rows,ws,xs,budget);
+                plans[shape].prepare(shape.first,shape.second,rows,ws,xs,budget,0,
+                                     tune_w,tune_x,tune_buf?static_cast<void*>(bf):nullptr,
+                                     tune_buf?work:nullptr);
         } catch (...) {
+            if (tune_buf) cudaFree(tune_buf);
             cudaFree(work);
             throw;
         }
+        if (tune_buf) cudaFree(tune_buf);
     }
     ~FourLtRows() {
         for (auto& shape:tiled)
