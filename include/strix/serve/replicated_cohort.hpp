@@ -258,6 +258,7 @@ public:
     [[nodiscard]] session::RankState load_lane_state(const std::string& file) override;
     [[nodiscard]] std::vector<std::string> lane_state_local_files(const std::string& file) const override;
     void prune_lane_state_generations(const std::string& directory, std::string_view keep_generation) override;
+    void discard_lane_state_generation(const std::string& directory, std::string_view generation) override;
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override;
     [[nodiscard]] std::uint32_t prompt_route_class(std::uint64_t rows) const override;
     void prefill_group(std::span<const CohortPrompt> members) override;

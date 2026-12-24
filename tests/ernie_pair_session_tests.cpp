@@ -8,10 +8,12 @@
 #include "strix/exec/route_counters.hpp"
 #include "strix/pair/gather_link.hpp"
 #include "strix/pair/lane_overlap.hpp"
+#include "strix/pair/wire_mode.hpp"
 #include "strix/serve/logit_transform_selection.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <condition_variable>
 #include <cstring>
@@ -2554,8 +2556,11 @@ void tp_direct_route_and_device_prefill() {
     };
     struct DeviceMemLink {
         MemLink inner;
+        bool agreed_crc_elided = false;
         int bind_calls = 0;
         int piece_calls = 0;
+        [[nodiscard]] bool verifies_delivery() const noexcept { return inner.verifies_delivery(); }
+        [[nodiscard]] bool crc_elided() const noexcept { return agreed_crc_elided; }
         void send(std::span<const std::byte> d) { inner.send(d); }
         void receive(std::span<std::byte> d) { inner.receive(d); }
         void bind_staging(strix::pair::PipeStaging&) { ++bind_calls; }
@@ -2564,8 +2569,6 @@ void tp_direct_route_and_device_prefill() {
             return false;  // fall back to send/receive after recording the hook
         }
     };
-    auto ab = std::make_shared<Channel>(), ba = std::make_shared<Channel>();
-    DeviceMemLink link0{MemLink{ab, ba}}, link1{MemLink{ba, ab}};
     const std::vector<std::uint32_t> prompt{1U, 2U, 3U, 4U};
     const auto make_ops = [](unsigned rank) {
         strix::pair::layers::StageOps ops;
@@ -2578,17 +2581,58 @@ void tp_direct_route_and_device_prefill() {
         return ops;
     };
     const auto id = pr::prompt_identity(prompt, 4U);
-    std::thread follower([&] {
+    {
+        auto ab = std::make_shared<Channel>(), ba = std::make_shared<Channel>();
+        DeviceMemLink link0{MemLink{ab, ba}}, link1{MemLink{ba, ab}};
+        std::thread follower([&] {
+            (void)strix::pair::layers::prefill_two_stage(
+                pr::placement(1U), prompt, 4U, id, link1, make_ops(1U), {},
+                [] { return std::make_shared<HostStaging>(4U * 64U); });
+        });
         (void)strix::pair::layers::prefill_two_stage(
-            pr::placement(1U), prompt, 4U, id, link1, make_ops(1U), {},
+            pr::placement(0U), prompt, 4U, id, link0, make_ops(0U), {},
             [] { return std::make_shared<HostStaging>(4U * 64U); });
-    });
-    (void)strix::pair::layers::prefill_two_stage(
-        pr::placement(0U), prompt, 4U, id, link0, make_ops(0U), {},
-        [] { return std::make_shared<HostStaging>(4U * 64U); });
-    follower.join();
-    check(link0.bind_calls > 0 && link1.bind_calls > 0 && link0.piece_calls > 0 && link1.piece_calls > 0,
-          "prefill_two_stage binds staging and invokes piece() on device-capable links");
+        follower.join();
+        check(link0.bind_calls > 0 && link1.bind_calls > 0 && link0.piece_calls > 0 && link1.piece_calls > 0,
+              "prefill_two_stage binds staging and invokes piece() on device-capable links");
+    }
+    // E1: prefill_two_stage honors agreed crc_elided() over local verifies_delivery() (e.g. usb4gpu with
+    // STRIX_PAIR_LINK_DEVICE_CRC=0 on either rank keeps seam CRC even when the host link verifies delivery).
+    for (const bool device_crc_peer : {false, true}) {
+        const auto agreed = strix::pair::agreed_link(
+            strix::pair::TransferMode::one_way, true, true, true, device_crc_peer);
+        check(agreed.crc_elided == device_crc_peer, "agreed_link elides seam CRC only when device CRC is agreed");
+        auto ab = std::make_shared<Channel>(), ba = std::make_shared<Channel>();
+        DeviceMemLink link0{MemLink{ab, ba, true}, agreed.crc_elided};
+        DeviceMemLink link1{MemLink{ba, ab, true}, agreed.crc_elided};
+        std::atomic<int> crc_calls0{0}, crc_calls1{0};
+        const auto make_crc = [](std::atomic<int>& counter) {
+            return [&counter](std::span<const std::byte> data) -> std::uint32_t {
+                ++counter;
+                std::uint32_t h = 0x811c9dc5U;
+                for (const auto b : data) h = (h ^ static_cast<std::uint8_t>(b)) * 16777619U;
+                return h;
+            };
+        };
+        std::thread follower([&] {
+            (void)strix::pair::layers::prefill_two_stage(
+                pr::placement(1U), prompt, 4U, id, link1, make_ops(1U), {},
+                [] { return std::make_shared<HostStaging>(4U * 64U); },
+                "test prefill stopped", 0U, make_crc(crc_calls1));
+        });
+        (void)strix::pair::layers::prefill_two_stage(
+            pr::placement(0U), prompt, 4U, id, link0, make_ops(0U), {},
+            [] { return std::make_shared<HostStaging>(4U * 64U); },
+            "test prefill stopped", 0U, make_crc(crc_calls0));
+        follower.join();
+        if (device_crc_peer) {
+            check(crc_calls0.load() == 0 && crc_calls1.load() == 0,
+                  "prefill_two_stage elides seam CRC when crc_elided() is agreed true");
+        } else {
+            check(crc_calls0.load() > 0 && crc_calls1.load() > 0,
+                  "prefill_two_stage keeps seam CRC when crc_elided() is false despite verifies_delivery()==true");
+        }
+    }
 }
 
 }  // namespace

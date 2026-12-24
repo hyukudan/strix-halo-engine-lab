@@ -267,6 +267,10 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
     try {
         restored = store_.restore_prompt_prefix(handle, hit->state, rows);
     } catch (const std::exception& ex) {
+        if (loaded_from_disk) {
+            if (!disk_root_hash.empty()) disk_root_repair_.insert(disk_root_hash);
+            cache_.purge_prefixes(hit->state.tokens, retention_.identity);
+        }
         // the lease is poisoned and the backend lane unusable: the request fails, retire releases both
         ++stats_.restore_failed;
         throw std::runtime_error(std::string("cohort lane restore failed: ") + ex.what());
@@ -672,15 +676,28 @@ void save_generation_files(CohortBackend& backend, const session::PrefixSnapshot
     // Everything below writes inside the new generation directory. The published manifest and the generation it
     // names are untouched until the manifest replacement, so a failure here costs only this directory.
     struct Abandon {
+        CohortBackend& backend;
+        const std::string& root_dir;
+        const std::string& generation;
         const std::string& dir;
         bool armed = true;
+        bool peer_saved = false;
         ~Abandon() {
+            if (!armed) return;
             std::error_code ec;
-            if (armed) fs::remove_all(fs::path(dir), ec);
+            fs::remove_all(fs::path(dir), ec);
+            if (peer_saved) {
+                try {
+                    backend.discard_lane_state_generation(root_dir, generation);
+                } catch (...) {
+                    // Best-effort peer cleanup while abandoning a failed save.
+                }
+            }
         }
-    } abandon{generation_dir};
+    } abandon{backend, directory, manifest.generation, generation_dir};
     io::create_directories(generation_dir, true);
     backend.save_lane_state(snap.state.ranks.front(), generation_dir + "/" + std::string(kLaneName));
+    abandon.peer_saved = true;
     for (auto& name : lane_file_names(backend, generation_dir)) {
         const auto path = generation_dir + "/" + name;
         manifest.files.push_back(digest_file(path, std::move(name)));
@@ -900,6 +917,11 @@ std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::load_disk_root(
                 if (unchanged) {
                     std::error_code ec;
                     fs::remove_all(fs::path(entry_dir), ec);
+                    try {
+                        backend_.discard_lane_state_generation(entry_dir, {});
+                    } catch (...) {
+                        // Best-effort peer cleanup: rank 0 already removed the corrupt root directory.
+                    }
                 }
             } catch (...) {}
             return {};

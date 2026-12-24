@@ -783,7 +783,10 @@ int run(int argc, char** argv) {
             return tp_run(settings, chats, generate, plan, std::move(opened), sampling_policy);
         }
         link = std::make_unique<strix::pair::DeviceLink>(rank, 0x45524E50ULL /* "ERNP" */, std::move(opened), "ernie-pair");
-        (void)link->agree_link();
+        const auto agreed = link->agree_link();
+        std::fprintf(stderr, "ernie-pair link agreed: transfer=%s device_crc=%d crc_elided=%d\n",
+                     strix::pair::transfer_mode_name(static_cast<std::uint64_t>(agreed.transfer)),
+                     agreed.device_crc ? 1 : 0, agreed.crc_elided ? 1 : 0);
     }
 
     // Probes of the native rank: host trace per layer, seam digest of the prompt rows.
