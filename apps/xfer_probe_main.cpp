@@ -1,6 +1,7 @@
 // strix-xfer-probe: link utilisation of the shared state hand-off transport (strix::handoff), no GPU.
 //   receiver: strix-xfer-probe listen PORT [--bind ADDR] [--decode-threads N] [--sessions N]
-//   sender:   strix-xfer-probe send HOST:PORT[@BIND] [--sizes 64K,1M,16M] [--streams 1,2,4] [--codecs identity,bp-v1]
+//   sender:   strix-xfer-probe send HOST:PORT[@BIND][,HOST2:PORT2[@BIND2]...] [--fanout slice|broadcast]
+//             [--sizes 64K,1M,16M] [--streams 1,2,4] [--codecs identity,bp-v1]
 //             [--total 256M] [--data random|bf16|fp32|zeros|file:PATH] [--width 1|2|4] [--encode-threads N]
 //             [--line-mbps 1000] [--repeat N] [--encode-batch N] [--quit]
 //             [--schedule FILE [--data4 SRC]]  pieces released at their ready time (scripts/bench/xfer/schedule.py)
@@ -13,6 +14,7 @@
 // its own counters, so one sender line carries both ends.
 #include "strix/bp_codec.hpp"
 #include "strix/handoff.hpp"
+#include "strix/handoff_lanes.hpp"
 #include "strix/handoff_policy.hpp"
 
 #include <algorithm>
@@ -257,10 +259,12 @@ int run_schedule(const handoff::Endpoint& to, const std::string& file, const std
 }
 
 int run_send(int argc, char** argv) {
-    if (argc < 3) throw std::invalid_argument("send HOST:PORT");
-    const auto to = handoff::parse_path_map(argv[2]).at(0);
+    if (argc < 3) throw std::invalid_argument("send HOST:PORT[,HOST2:PORT2...]");
+    const auto endpoints = handoff::parse_path_map(argv[2]);
+    const auto& to = endpoints.at(0);
     std::vector<std::string> sizes{"1M"}, streams{"1"}, codecs{"identity"};
     std::string data = "bf16";
+    std::string fanout = "slice";
     std::uint64_t total = 256ULL << 20;
     std::uint32_t width = 0;
     unsigned enc_threads = 8, repeat = 1;
@@ -284,11 +288,72 @@ int run_send(int argc, char** argv) {
         else if (a == "--schedule") schedule = v;
         else if (a == "--data4") data4 = v;
         else if (a == "--encode-batch") g_encode_batch = static_cast<unsigned>(std::stoul(v));
+        else if (a == "--fanout") {
+            if (v != "slice" && v != "broadcast") throw std::invalid_argument("--fanout must be slice or broadcast");
+            fanout = v;
+        }
         else throw std::invalid_argument("unknown option " + a);
     }
     std::uint64_t session_id = static_cast<std::uint64_t>(Clock::now().time_since_epoch().count());
     if (!schedule.empty()) return run_schedule(to, schedule, data, data4, streams, codecs, enc_threads, line_mbps, repeat, session_id, quit);
     const auto bytes = make_data(data, total, width);
+    if (endpoints.size() > 1) {
+        for (unsigned rep = 0; rep < repeat; ++rep)
+            for (const auto& sz : sizes)
+                for (const auto& ns : streams)
+                    for (const auto& cs : codecs) {
+                        const std::uint64_t piece = std::max<std::uint64_t>(1, parse_bytes(sz));
+                        handoff::LaneGroupOptions opt;
+                        opt.sender.codec = parse_codec(cs);
+                        opt.sender.streams = static_cast<unsigned>(std::stoul(ns));
+                        opt.sender.encode_threads = enc_threads;
+                        opt.sender.encode_batch = g_encode_batch;
+                        opt.lanes = handoff::Lanes::Options::dual_lane();
+                        handoff::Hello hello;
+                        hello.session = ++session_id;
+                        hello.model = "xfer-probe/v1";
+                        const double c0 = cpu_seconds();
+                        const auto t0 = Clock::now();
+                        handoff::LaneGroup group(endpoints, hello, opt);
+                        std::uint64_t n = 0;
+                        for (std::uint64_t off = 0; off < total; off += piece, ++n) {
+                            const bp_codec::Region r{bytes.data() + off, static_cast<std::size_t>(std::min(piece, total - off)), width};
+                            const handoff::PieceHeader hdr{1, static_cast<std::uint32_t>(n), 0, off, r.bytes};
+                            if (fanout == "broadcast") group.broadcast(hdr, {r});
+                            else group.submit_slice(static_cast<unsigned>(n % endpoints.size()), hdr, {r});
+                        }
+                        const auto replies = group.finish();
+                        const double wall = std::chrono::duration<double>(Clock::now() - t0).count();
+                        const double cpu = cpu_seconds() - c0;
+                        const auto st = group.stats();
+                        const double plain_mbs = static_cast<double>(st.total_plain_bytes) / wall / 1e6;
+                        const double wire_mbs = static_cast<double>(st.total_wire_bytes) / wall / 1e6;
+                        const double gb = std::max(1e-9, static_cast<double>(st.total_plain_bytes) / 1e9);
+                        std::printf("{\"lanes\":%zu,\"fanout\":\"%s\",\"data\":\"%s\",\"piece\":%llu,\"pieces\":%llu,\"streams\":%s,\"codec\":\"%s\","
+                                    "\"plain_bytes\":%llu,\"wire_bytes\":%llu,\"ratio\":%.4f,\"wall_s\":%.4f,\"plain_MBps\":%.1f,\"wire_MBps\":%.1f,"
+                                    "\"line_pct\":%.1f,\"send_cpu_s_per_GB\":%.3f,\"recv\":[",
+                            endpoints.size(), fanout.c_str(), data.c_str(), static_cast<unsigned long long>(piece),
+                            static_cast<unsigned long long>(st.total_pieces), ns.c_str(),
+                            st.per_lane[0].codec == handoff::Codec::bp_v1 ? "bp-v1" : "identity",
+                            static_cast<unsigned long long>(st.total_plain_bytes), static_cast<unsigned long long>(st.total_wire_bytes),
+                            static_cast<double>(st.total_plain_bytes) / static_cast<double>(std::max<std::uint64_t>(1, st.total_wire_bytes)),
+                            wall, plain_mbs, wire_mbs, 100.0 * wire_mbs * 8.0 / line_mbps, cpu / gb);
+                        for (std::size_t k = 0; k < replies.size(); ++k) {
+                            const auto& rp = replies[k].payload;
+                            std::printf("%s%s", k ? "," : "", rp.empty() ? "{}" : std::string(rp.begin(), rp.end()).c_str());
+                        }
+                        std::printf("]}\n");
+                        std::fflush(stdout);
+                    }
+        if (quit) {
+            handoff::Hello hello;
+            hello.session = ++session_id;
+            hello.model = "xfer-probe/quit";
+            handoff::LaneGroup group(endpoints, hello);
+            (void)group.finish();
+        }
+        return 0;
+    }
     for (unsigned rep = 0; rep < repeat; ++rep)
         for (const auto& sz : sizes)
             for (const auto& ns : streams)
