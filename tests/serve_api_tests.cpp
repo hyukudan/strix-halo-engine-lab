@@ -2368,6 +2368,58 @@ int main(int argc, char** argv) try {
                 }
                 check(threw, "invalid https:// STRIX_PLANNER_URL throws std::invalid_argument at startup");
             }
+            // SoT v2 scale-up plumbing (Carbon Item #5): strix.max_units bounds + STRIX_SOT_MAX_SECTIONS / MAX_SHELL_BYTES.
+            {
+                const ScopedEnv clear_sec("STRIX_SOT_MAX_SECTIONS", nullptr);
+                const ScopedEnv clear_shell("STRIX_SOT_MAX_SHELL_BYTES", nullptr);
+                ApiService scale_api(config, tokenizer, queue, engine.context_tokens(), false);
+                for (const char* bad_body : {
+                         R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":0}})",
+                         R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":1}})",
+                         R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":33}})",
+                         R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":-2}})",
+                         R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":"16"}})",
+                         R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":16.5}})",
+                     }) {
+                    const auto r = post_local(scale_api, bad_body);
+                    check(r.status == 400 && r.body.find("strix.max_units") != std::string::npos,
+                          "invalid strix.max_units must return 400 naming strix.max_units");
+                }
+                check(post_local(scale_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":null}})").status == 200,
+                    "null strix.max_units accepted");
+                check(post_local(scale_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":24}})").status == 200,
+                    "strix.max_units=24 accepted");
+                check(post_local(scale_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","max_units":32}})").status == 200,
+                    "strix.max_units=32 accepted");
+            }
+            {
+                const ScopedEnv env_sec("STRIX_SOT_MAX_SECTIONS", "24");
+                const ScopedEnv env_shell("STRIX_SOT_MAX_SHELL_BYTES", "4096");
+                ApiService ok_env_api(config, tokenizer, queue, engine.context_tokens(), false);
+                check(post_local(ok_env_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4})").status == 200,
+                    "valid STRIX_SOT_MAX_SECTIONS + STRIX_SOT_MAX_SHELL_BYTES accepted at startup");
+            }
+            for (const auto& [env_name, bad_val] : std::vector<std::pair<const char*, const char*>>{
+                     {"STRIX_SOT_MAX_SECTIONS", "1"},
+                     {"STRIX_SOT_MAX_SECTIONS", "33"},
+                     {"STRIX_SOT_MAX_SHELL_BYTES", "64"},
+                     {"STRIX_SOT_MAX_SHELL_BYTES", "999999"},
+                 }) {
+                const ScopedEnv clear_sec("STRIX_SOT_MAX_SECTIONS", nullptr);
+                const ScopedEnv clear_shell("STRIX_SOT_MAX_SHELL_BYTES", nullptr);
+                const ScopedEnv bad_env(env_name, bad_val);
+                bool threw = false;
+                try {
+                    ApiService bad_env_api(config, tokenizer, queue, engine.context_tokens(), false);
+                } catch (const std::invalid_argument&) {
+                    threw = true;
+                }
+                check(threw, "out-of-range STRIX_SOT_MAX_SECTIONS / STRIX_SOT_MAX_SHELL_BYTES throws at startup");
+            }
         }
         // A terminal receipt parse throws inside ApiService after SSE headers. The API must let the server close
         // the connection, rather than swallowing the exception and answering a pipelined request inside the SSE.

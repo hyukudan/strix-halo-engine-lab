@@ -127,6 +127,8 @@ struct ApiConfig {
     std::string model_id = "qwen3.8-flash-next";
     std::uint32_t default_max_tokens = 4096;
     std::uint32_t planner_max_tokens = 512;
+    std::uint32_t skeleton_max_sections = 0; // 0 = auto (STRIX_SOT_MAX_SECTIONS or SkeletonOrchestrator::kDefaultMaxSections)
+    std::size_t skeleton_max_shell_bytes = 0; // 0 = auto (STRIX_SOT_MAX_SHELL_BYTES or scaled from kDefaultMaxShellBytes)
     // Remote skeleton planner SSRF guard: per-request strix.planner_url is restricted to loopback
     // http:// endpoints unless allow_remote_planner is true (or STRIX_ALLOW_REMOTE_PLANNER=1)
     // or the URL matches configured planner_url (or STRIX_PLANNER_URL).

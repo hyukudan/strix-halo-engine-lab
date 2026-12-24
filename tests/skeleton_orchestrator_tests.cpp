@@ -1,9 +1,11 @@
+#include "strix/env_flags.hpp"
 #include "strix/serve/skeleton_orchestrator.hpp"
 #include "strix/token_sampling.hpp"
 #include "../src/serve/thinking_loop_guard.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -2484,6 +2486,161 @@ void test_stable_prefix_and_cached_tokens_aggregation() {
     }
 }
 
+void test_sot_v2_scale_up_plumbing() {
+    struct ScopedEnv {
+        std::string name;
+        bool had = false;
+        std::string prev;
+        static void assign(const char* k, const char* v) {
+#ifdef _WIN32
+            ::_putenv_s(k, v ? v : "");
+#else
+            if (v) ::setenv(k, v, 1);
+            else ::unsetenv(k);
+#endif
+        }
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* cur = strix::envcfg::lookup_unrecorded(k)) {
+                had = true;
+                prev = cur;
+            }
+            assign(k, v);
+        }
+        ~ScopedEnv() { assign(name.c_str(), had ? prev.c_str() : nullptr); }
+    };
+
+    // 1. Default max sections and STRIX_SOT_MAX_SECTIONS env var bounds.
+    {
+        const ScopedEnv clear("STRIX_SOT_MAX_SECTIONS", nullptr);
+        check(SkeletonOrchestrator::configured_default_max_sections() == SkeletonOrchestrator::kDefaultMaxSections,
+              "default max sections should be kDefaultMaxSections (8) when unset");
+    }
+    {
+        const ScopedEnv set24("STRIX_SOT_MAX_SECTIONS", "24");
+        check(SkeletonOrchestrator::configured_default_max_sections() == 24U,
+              "STRIX_SOT_MAX_SECTIONS=24 should resolve to 24");
+    }
+    {
+        const ScopedEnv set32("STRIX_SOT_MAX_SECTIONS", "32");
+        check(SkeletonOrchestrator::configured_default_max_sections() == 32U,
+              "STRIX_SOT_MAX_SECTIONS=32 should resolve to 32");
+    }
+    for (const char* bad : {"1", "33", "abc"}) {
+        const ScopedEnv bad_env("STRIX_SOT_MAX_SECTIONS", bad);
+        bool threw = false;
+        try {
+            (void)SkeletonOrchestrator::configured_default_max_sections();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "invalid STRIX_SOT_MAX_SECTIONS should throw");
+    }
+
+    // 2. End-to-end auto scale-up via STRIX_SOT_MAX_SECTIONS=24 with slots=32.
+    {
+        const ScopedEnv set24("STRIX_SOT_MAX_SECTIONS", "24");
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'Q'};
+        request.max_tokens = 8192;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 32768, 32, ""};
+        runner.plan_v2 = true;
+        runner.mode = SkeletonMode::on;
+        runner.plan_class = PlanClassHint::list;
+        std::jthread worker([&] { runner.run(request, parent, "scale-24"); });
+        auto plan = queue.take(true).value();
+        const std::string prompt_text = tokenizer.decode(plan.job.prompt, false);
+        check(prompt_text.find("2 to 24 lines") != std::string::npos,
+              "STRIX_SOT_MAX_SECTIONS=24 should propagate 24 to v2 LIST planner prompt");
+        std::string outline = "LIST\n";
+        for (int i = 0; i < 24; ++i) {
+            outline += "1|Part " + std::to_string(i + 1) + "\n";
+        }
+        outline += "END\n";
+        plan.job.on_tokens(tokenizer.encode(outline, false));
+        queue.finish(plan, {});
+        for (int i = 0; i < 24; ++i) {
+            auto branch = queue.take(true).value();
+            branch.job.on_tokens(tokenizer.encode("X", false));
+            queue.finish(branch, {});
+        }
+        bool done = false;
+        Ids out;
+        while (!done) {
+            auto ids = parent.wait(100ms, done);
+            out.insert(out.end(), ids.begin(), ids.end());
+        }
+        worker.join();
+        check(parent.error().empty() && out.size() == 24U,
+              "24-unit auto scale-up should emit all 24 branches");
+    }
+
+    // 3. resolve_max_shell_bytes auto-scaling and explicit / env overrides.
+    {
+        const ScopedEnv clear("STRIX_SOT_MAX_SHELL_BYTES", nullptr);
+        check(SkeletonOrchestrator::resolve_max_shell_bytes(0, 4) == kDefaultMaxShellBytes,
+              "<=8 units auto max_shell_bytes should stay kDefaultMaxShellBytes (1536)");
+        check(SkeletonOrchestrator::resolve_max_shell_bytes(0, 16) == 4096U,
+              "16 units auto max_shell_bytes should scale to 4096");
+        check(SkeletonOrchestrator::resolve_max_shell_bytes(0, 32) == 8192U,
+              "32 units auto max_shell_bytes should scale to 8192");
+        check(SkeletonOrchestrator::resolve_max_shell_bytes(0, 128) == kMaxShellBytesCap,
+              "auto max_shell_bytes should cap at kMaxShellBytesCap");
+        check(SkeletonOrchestrator::resolve_max_shell_bytes(6000, 4) == 6000U,
+              "explicit max_shell_bytes should override default");
+        check(SkeletonOrchestrator::resolve_max_shell_bytes(999999, 4) == kMaxShellBytesCap,
+              "explicit max_shell_bytes should clamp at kMaxShellBytesCap");
+    }
+    {
+        const ScopedEnv set_shell("STRIX_SOT_MAX_SHELL_BYTES", "4096");
+        check(SkeletonOrchestrator::resolve_max_shell_bytes(0, 4) == 4096U,
+              "STRIX_SOT_MAX_SHELL_BYTES=4096 should override auto");
+    }
+
+    // 4. End-to-end CODE contract preserves >1536B shell when runner.max_shell_bytes=4096.
+    {
+        const ScopedEnv clear("STRIX_SOT_MAX_SHELL_BYTES", nullptr);
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = {'Q'};
+        request.max_tokens = 4096;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 16384, 4, ""};
+        runner.plan_v2 = true;
+        runner.mode = SkeletonMode::on;
+        runner.plan_class = PlanClassHint::code;
+        runner.max_shell_bytes = 4096;
+        std::jthread worker([&] { runner.run(request, parent, "shell-4096"); });
+        auto plan = queue.take(true).value();
+        std::string large_shell = "CODE\n@@FILE app.js\n";
+        for (int i = 0; i < 40; ++i) {
+            large_shell += "const CONST_LINE_" + std::to_string(i) + " = '0123456789abcdef0123456789abcdef';\n";
+        }
+        large_shell += "const TAIL_MARKER = 42;\n";
+        large_shell += "@@UNIT u1|4|fn1()\n@@UNIT u2|4|fn2()\nEND\n";
+        plan.job.on_tokens(tokenizer.encode(large_shell, false));
+        queue.finish(plan, {});
+        auto b0 = queue.take(true).value();
+        auto b1 = queue.take(true).value();
+        const std::string p0 = tokenizer.decode(b0.job.prompt, false);
+        check(p0.find("const TAIL_MARKER = 42;") != std::string::npos,
+              "configured max_shell_bytes=4096 should preserve shell beyond 1536 bytes");
+        b0.job.on_tokens(tokenizer.encode("function fn1() { return 1; }\n```", false));
+        b1.job.on_tokens(tokenizer.encode("function fn2() { return 2; }\n```", false));
+        queue.finish(b0, {});
+        queue.finish(b1, {});
+        bool done = false;
+        while (!done) (void)parent.wait(100ms, done);
+        worker.join();
+        check(parent.error().empty(), "large-shell CODE run should succeed");
+    }
+}
+
 int main() {
     using S = SkeletonOrchestrator;
     check(S::parse_outline(R"({"points":[{"title":"a"},{"title":"b"}]})").size() == 2);
@@ -2582,5 +2739,6 @@ int main() {
     test_remote_planner_code_and_fallback();
     test_family_context_and_output_isolation();
     test_stable_prefix_and_cached_tokens_aggregation();
+    test_sot_v2_scale_up_plumbing();
     std::cout << "PASS skeleton\n";
 }

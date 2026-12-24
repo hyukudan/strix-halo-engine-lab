@@ -75,9 +75,13 @@ std::string build_v2_planner_prompt(
     bool allow_seq,
     PlanClassHint hint = PlanClassHint::auto_select);
 
+inline constexpr std::size_t kDefaultMaxShellBytes = 1536U;
+inline constexpr std::size_t kMinMaxShellBytes = 256U;
+inline constexpr std::size_t kMaxShellBytesCap = 16384U;
+
 std::string build_compact_code_contract(
     const SkeletonPlan& plan,
-    std::size_t max_shell_bytes = 1536U);
+    std::size_t max_shell_bytes = kDefaultMaxShellBytes);
 
 std::vector<std::uint32_t> split_weighted_budgets(
     const SkeletonPlan& plan,

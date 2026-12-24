@@ -1046,6 +1046,32 @@ struct ApiService::Impl {
                 throw std::invalid_argument("invalid planner_url (STRIX_PLANNER_URL): " + err);
             }
         }
+        if (config.skeleton_max_sections == 0U) {
+            config.skeleton_max_sections = envcfg::number<std::uint32_t>(
+                "STRIX_SOT_MAX_SECTIONS", 0U, 0U, SkeletonOrchestrator::kMaxAutoSections);
+            if (config.skeleton_max_sections == 1U) {
+                throw std::invalid_argument("STRIX_SOT_MAX_SECTIONS must be 0 (auto) or in [2, " +
+                                            std::to_string(SkeletonOrchestrator::kMaxAutoSections) + "]");
+            }
+        } else if (config.skeleton_max_sections < 2U ||
+                   config.skeleton_max_sections > SkeletonOrchestrator::kMaxAutoSections) {
+            throw std::invalid_argument("skeleton_max_sections must be 0 (auto) or in [2, " +
+                                        std::to_string(SkeletonOrchestrator::kMaxAutoSections) + "]");
+        }
+        if (config.skeleton_max_shell_bytes == 0U) {
+            config.skeleton_max_shell_bytes = envcfg::number<std::size_t>(
+                "STRIX_SOT_MAX_SHELL_BYTES", 0U, 0U, kMaxShellBytesCap);
+            if (config.skeleton_max_shell_bytes > 0U && config.skeleton_max_shell_bytes < kMinMaxShellBytes) {
+                throw std::invalid_argument("STRIX_SOT_MAX_SHELL_BYTES must be 0 (auto) or in [" +
+                                            std::to_string(kMinMaxShellBytes) + ", " +
+                                            std::to_string(kMaxShellBytesCap) + "]");
+            }
+        } else if (config.skeleton_max_shell_bytes < kMinMaxShellBytes ||
+                   config.skeleton_max_shell_bytes > kMaxShellBytesCap) {
+            throw std::invalid_argument("skeleton_max_shell_bytes must be 0 (auto) or in [" +
+                                        std::to_string(kMinMaxShellBytes) + ", " +
+                                        std::to_string(kMaxShellBytesCap) + "]");
+        }
         if (!config.prefix_intermediate_limit) config.prefix_intermediate_limit = prefix_intermediate_limit();
         if (config.prefix_mark_block && config.prefix_intermediate_limit.value_or(0)) (void)prefix_replay_tail();
         build_media();
@@ -2051,6 +2077,7 @@ struct ApiService::Impl {
         PlanClassHint plan_class = PlanClassHint::auto_select;
         std::string planner_url;
         std::string planner_model;
+        std::size_t max_units = 0;
         if (api_request_scope) {
             auto value = api_request_scope->request.header("x-strix-skeleton");
             const auto* options = body.find("strix");
@@ -2111,6 +2138,18 @@ struct ApiService::Impl {
                     throw ApiError(400, "invalid_request_error", "expected non-empty string", "strix.planner_model");
                 planner_model = planner_model_field->as_string();
             }
+
+            const auto* max_units_field = options ? options->find("max_units") : nullptr;
+            if (max_units_field && !max_units_field->is_null()) {
+                const auto parsed = unsigned_integer(
+                    *max_units_field, "strix.max_units", SkeletonOrchestrator::kMaxRequestUnits);
+                if (parsed < 2U) {
+                    throw ApiError(400, "invalid_request_error",
+                        "expected integer in [2, " + std::to_string(SkeletonOrchestrator::kMaxRequestUnits) + "]",
+                        "strix.max_units");
+                }
+                max_units = static_cast<std::size_t>(parsed);
+            }
         }
         // A stateful session, structured decoder or family parser owns a
         // single continuation. Preserve its original admission and output.
@@ -2135,10 +2174,15 @@ struct ApiService::Impl {
             ticket = std::make_shared<GenerationTicket>();
             if (job.output) ticket->attach_output(job.output);
             const auto ceiling = request_context_ceiling ? std::min(context_tokens, request_context_ceiling) : context_tokens;
+            const std::size_t effective_max_sections = max_units != 0U
+                ? max_units
+                : (config.skeleton_max_sections != 0U
+                    ? std::min<std::size_t>(config.http_slots, config.skeleton_max_sections)
+                    : 0U);
             SkeletonOrchestrator runner{queue, *tokenizer, ceiling, config.http_slots,
                                         thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard,
-                                        config.planner_max_tokens, mode, 0, plan_v2, engine_samples, plan_class,
-                                        std::move(planner_url), std::move(planner_model), {}};
+                                        config.planner_max_tokens, mode, effective_max_sections, plan_v2, engine_samples, plan_class,
+                                        std::move(planner_url), std::move(planner_model), {}, config.skeleton_max_shell_bytes};
             if (!runner.remote_planner && !runner.planner_url.empty()) {
                 runner.remote_planner = [](std::string_view url, std::string_view model,
                                            std::string_view user_prompt, std::string_view planner_prompt,
