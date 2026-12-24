@@ -1728,7 +1728,7 @@ public:
             session::RankState state;
             try {
                 state = decoder_->capture_slot_state(src, rows, LaneStatePurpose::prompt);
-            } catch (const std::invalid_argument&) {
+            } catch (const std::exception&) {
                 return false;
             }
             if (!state.owner) return false;

@@ -383,7 +383,7 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::query(std::uint64
         }
     }
     if (best == entries_.end()) return {};
-    if (touch) touch_locked(best->second);
+    if (touch) touch_locked(best->second, true);
     return best->second.checkpoint;
 }
 std::uint64_t PrefixStateCache::retained_charge(std::uint64_t scope) const noexcept {
@@ -428,8 +428,22 @@ bool PrefixStateCache::retention_room(const PrefixEntryPolicy& p, std::uint64_t 
     std::lock_guard lock(mutex_);
     return retention_room_locked(p, n, replacement, keep);
 }
+namespace {
+template <class Entries>
+std::size_t unscoped_entry_count(const Entries& entries) noexcept {
+    std::size_t count = 0;
+    for (const auto& [d, e] : entries) {
+        (void)d;
+        if (!e.checkpoint->retention.scope) ++count;
+    }
+    return count;
+}
+} // namespace
+
 bool PrefixStateCache::reclaim_one_locked(std::optional<std::uint64_t> scope, std::string_view protected_name,
     std::vector<std::string>* victims) {
+    auto chosen = entries_.end();
+    long double best_score = -1.0L;
     for (const auto& d : lru_) {
         auto i = entries_.find(d);
         const auto& c = *i->second.checkpoint;
@@ -440,14 +454,27 @@ bool PrefixStateCache::reclaim_one_locked(std::optional<std::uint64_t> scope, st
         // Generic lookups may be evicted: their lease stays charged in the ledger.
         if ((c.retention.pin_leases || (!c.retention.scope && payload_pool_)) &&
             i->second.checkpoint.use_count() != 1) continue;
-        const auto owner = c.retention.scope;
-        if (victims) victims->push_back(c.name);
-        erase_locked(d, true);
-        ++stats_.evicted; ++stats_.evictions_space;
-        if (owner) ++scope_evictions_.at(owner);
-        return true;
+        if (policy_.retention != PrefixCacheRetention::fair || c.retention.fifo) {
+            chosen = i;
+            break;
+        }
+        const auto weight = std::max<std::uint64_t>(c.charge ? c.charge : checkpoint_host_bytes(c), 1U);
+        const auto age = 1U + (epoch_ >= i->second.epoch ? epoch_ - i->second.epoch : 0U);
+        const auto score = static_cast<long double>(weight) * static_cast<long double>(age) /
+            static_cast<long double>(1U + i->second.reuse);
+        if (chosen == entries_.end() || score > best_score) {
+            chosen = i;
+            best_score = score;
+        }
     }
-    return false;
+    if (chosen == entries_.end()) return false;
+    const auto d = chosen->first;
+    const auto owner = chosen->second.checkpoint->retention.scope;
+    if (victims) victims->push_back(chosen->second.checkpoint->name);
+    erase_locked(d, true);
+    ++stats_.evicted; ++stats_.evictions_space;
+    if (owner) ++scope_evictions_.at(owner);
+    return true;
 }
 std::size_t PrefixStateCache::remove(std::uint64_t scope, const EntryPredicate& predicate, bool unleased_only) noexcept {
     std::lock_guard lock(mutex_);
@@ -857,7 +884,7 @@ PrefixStateCache::Reservation PrefixStateCache::reserve(std::uint64_t bytes, con
         const auto* candidate = policy_.retention == PrefixCacheRetention::fair || (incoming && incoming->intermediate_mark)
             ? incoming : nullptr;
         evict_to_budget_locked(bytes,candidate,payloads,metadata,protected_name);
-        if ((!incoming || policy_.retention != PrefixCacheRetention::fair || entries_.size() < 256) &&
+        if ((!incoming || policy_.retention != PrefixCacheRetention::fair || unscoped_entry_count(entries_) < 256) &&
             retained_bytes_locked() <= policy_.host_byte_budget - bytes && physical_fits()) {
             std::lock_guard ledger_lock(ledger_->mutex);
             if (allocation_guard_) {
@@ -1252,7 +1279,8 @@ void PrefixStateCache::evict_to_budget_locked(std::uint64_t reserve, const Prefi
             (metadata>metadata_allowance_ || metadata_bytes_>metadata_allowance_-metadata || !payload_pool_->can_allocate(payloads));
         const bool pressure = reserve > policy_.host_byte_budget ||
             retained_bytes_locked() > policy_.host_byte_budget - reserve || physical_pressure;
-        const bool entry_pressure = policy_.retention == PrefixCacheRetention::fair && entries_.size() + (incoming ? 1U : 0U) > 256;
+        const bool entry_pressure = policy_.retention == PrefixCacheRetention::fair &&
+            unscoped_entry_count(entries_) + (incoming && !incoming->retention.scope ? 1U : 0U) > 256;
         if (!pressure && !entry_pressure) break;
         if (intermediate_marks_) {
             const auto mark = std::find_if(lru_.begin(), lru_.end(), [&](const auto& digest) {
@@ -1392,20 +1420,35 @@ void PrefixStateCache::evict_to_budget_locked(std::uint64_t reserve, const Prefi
                 }
             }
         }
-        if (mixed && policy_.retention == PrefixCacheRetention::fair) {
+        if (mixed && policy_.retention == PrefixCacheRetention::fair && pressure) {
             auto generic = entries_.end();
+            long double generic_score = -1.0L;
             for (const auto& d : lru_) {
                 auto i = entries_.find(d);
                 const auto& c = *i->second.checkpoint;
-                if (c.retention.scope && !c.chain_retention && !i->second.protected_entry && !i->second.queue_refs &&
-                    (!c.retention.pin_leases || i->second.checkpoint.use_count() == 1) &&
-                    (protected_name.empty() || c.name != protected_name)) {
-                    generic = i; break;
+                if (!c.retention.scope || c.chain_retention || i->second.protected_entry || i->second.queue_refs ||
+                    (c.retention.pin_leases && i->second.checkpoint.use_count() != 1) ||
+                    (!protected_name.empty() && c.name == protected_name))
+                    continue;
+                const auto weight = std::max<std::uint64_t>(c.charge, 1U);
+                const auto age = 1U + (epoch_ >= i->second.epoch ? epoch_ - i->second.epoch : 0U);
+                if (c.retention.fifo) {
+                    generic = i;
+                    generic_score = static_cast<long double>(weight) * static_cast<long double>(age);
+                    break;
+                }
+                const auto score = static_cast<long double>(weight) * static_cast<long double>(age) /
+                    static_cast<long double>(1U + i->second.reuse);
+                if (generic == entries_.end() || score > generic_score) {
+                    generic = i;
+                    generic_score = score;
                 }
             }
             // Keep inherited fair/certificate/group ranking inside its domain;
-            // arbitrate that candidate against generic FIFO/LRU by global age.
-            if (generic != entries_.end() && (best < 0 || generic->second.epoch < victim->second.epoch)) {
+            // arbitrate that candidate against scoped fair/FIFO candidate.
+            if (generic != entries_.end() &&
+                (best < 0 || (victim_rank == 0U &&
+                    (generic_score > best || (generic_score == best && generic->second.epoch < victim->second.epoch))))) {
                 const auto d = generic->first;
                 ++scope_evictions_.at(generic->second.checkpoint->retention.scope);
                 erase_locked(d); ++stats_.evicted; ++stats_.evictions_space;
@@ -1457,7 +1500,7 @@ bool PrefixStateCache::insert(std::shared_ptr<const PrefixCacheCheckpoint> check
         }
         evict_to_budget_locked(need, checkpoint->intermediate_mark ||
             (!policy_.legacy && policy_.retention == PrefixCacheRetention::fair) ? checkpoint.get() : nullptr);
-        if ((!policy_.legacy && policy_.retention == PrefixCacheRetention::fair && entries_.size() >= 256) ||
+        if ((!policy_.legacy && policy_.retention == PrefixCacheRetention::fair && unscoped_entry_count(entries_) >= 256) ||
             retained_bytes_locked() > policy_.host_byte_budget - need) {
             ++stats_.budget_skips; ++stats_.rejected_over_budget; return false;
         }
@@ -1706,7 +1749,7 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
                             auto promoted=std::const_pointer_cast<PrefixCacheCheckpoint>(loaded);
                             if (conversation.size()<=128) promoted->conversation=conversation;
                             evict_to_budget_locked(need, policy_.retention == PrefixCacheRetention::fair ? promoted.get() : nullptr);
-                            if ((policy_.retention != PrefixCacheRetention::fair || entries_.size()<256) &&
+                            if ((policy_.retention != PrefixCacheRetention::fair || unscoped_entry_count(entries_) < 256) &&
                                 retained_bytes_locked() <= policy_.host_byte_budget - need) {
                                 add_locked(promoted);
                                 auto& entry = entries_.at(promoted->digest);
@@ -2111,7 +2154,7 @@ bool PrefixStateCache::admit_capture(const PrefixCacheCheckpoint& checkpoint) {
     if (need <= policy_.host_byte_budget) {
         evict_to_budget_locked(need, policy_.retention == PrefixCacheRetention::fair ? &checkpoint : nullptr);
         const auto remaining = incremental_bytes_locked(checkpoint);
-        const bool directory_fits = policy_.retention == PrefixCacheRetention::lru || entries_.size() < 256;
+        const bool directory_fits = policy_.retention == PrefixCacheRetention::lru || unscoped_entry_count(entries_) < 256;
         if (directory_fits && remaining <= policy_.host_byte_budget &&
             retained_bytes_locked() <= policy_.host_byte_budget - remaining) return true;
     }

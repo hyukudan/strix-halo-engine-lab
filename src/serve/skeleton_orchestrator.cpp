@@ -799,7 +799,9 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             std::min<std::size_t>(request.prompt.size(), std::numeric_limits<std::uint32_t>::max()));
         auto planner = request;
         planner.output.reset();
-        planner.stable_prefix = shared_prefix;
+        // Preserve caller's cross-request stable_prefix (system+tools) for disk-root reuse;
+        // checkpoint the full user prompt only as an intra-request RAM-only ephemeral prefix.
+        planner.ephemeral_prefix = shared_prefix;
         const std::string v2_prompt = plan_v2
             ? build_v2_planner_prompt(k, mode != SkeletonMode::on, plan_class)
             : std::string{};
@@ -1279,7 +1281,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         for (const auto& point : plan.points) {
             auto child = request;
             child.output.reset();
-            child.stable_prefix = shared_prefix;
+            child.ephemeral_prefix = shared_prefix;
             child.prompt = prefix;
             const auto suffix = point.suffix.tokens();
             child.prompt.insert(child.prompt.end(), suffix.begin(), suffix.end());

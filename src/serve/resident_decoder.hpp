@@ -703,6 +703,8 @@ public:
 
     [[nodiscard]] bool supports_fork_slot() const {
         return layout_.paged() && layout_.kv_form() == kv::Form::bf16 &&
+            layout_.host_kv_elements_per_plane() == 0U &&
+            paged_kv_block_rows() == attn::kv_grouped_rows::prefix_page_rows &&
             (!(lowbit_timing_ || calibrated_decode_) || supports_decode_independent_prompt_kv());
     }
 

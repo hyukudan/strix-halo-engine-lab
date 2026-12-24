@@ -93,7 +93,7 @@ struct Policy {
   // Some physical cache contracts charge only resident state, excluding the
   // host token index. Defaults preserve the existing total-byte accounting.
   bool charge_token_bytes = true;
-  // Explicit default-OFF. Requires finite nonzero max_bytes and LRU. The same
+  // Explicit default-OFF. Requires finite nonzero max_bytes and LRU or fair eviction. The same
   // RAM/entry budget covers ordinary entries and protected completed turns.
   // Legacy sole-oversize and token-charge exemptions cannot bypass this bound.
   bool completed_turns = false;

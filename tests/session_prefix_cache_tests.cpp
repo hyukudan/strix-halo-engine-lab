@@ -151,6 +151,53 @@ void test_fair_eviction_policy_selection() {
     rejected = true;
   }
   require(rejected, "invalid STRIX_PREFIX_CACHE_FAIR_EVICT rejected strictly");
+
+  // Scoped PrefixCache under EvictionPolicy::fair:
+  // 1) Frequently reused hot entry survives over cold one-shot scans (unlike pure LRU).
+  set_env(nullptr);
+  {
+    const Identity id{"model", "profile", "state-v1", 2};
+    Policy p{true, true, false, 3, 100000, EvictionPolicy::fair};
+    PrefixCache fair_cache(p);
+    require(fair_cache.admit(make({1, 2}, 100)), "admit hot root");
+    for (int i = 0; i < 6; ++i) {
+      std::uint32_t probe[]{1, 2, 99};
+      require(bool(fair_cache.lookup(probe, id)), "hot root lookup increments reuse");
+    }
+    // Admit two cold one-shot entries so the hot root becomes the oldest (LRU front).
+    require(fair_cache.admit(make({3, 4}, 100)) && fair_cache.admit(make({5, 6}, 100)), "fill cache with cold entries");
+    // Admit a fourth entry: LRU would evict hot root {1,2}, fair must evict cold {3,4} instead!
+    require(fair_cache.admit(make({7, 8}, 100)), "admit fourth entry under fair pressure");
+    std::uint32_t hot_probe[]{1, 2, 99};
+    std::uint32_t cold_probe[]{3, 4, 99};
+    require(bool(fair_cache.lookup(hot_probe, id)), "fair eviction preserves frequently-reused scoped entry");
+    require(!fair_cache.lookup(cold_probe, id), "fair eviction evicts cold one-shot scoped entry");
+  }
+
+  // 2) Scoped PrefixCache under EvictionPolicy::fair is NOT limited by the unscoped 256-entry cap.
+  {
+    Policy p{true, true, false, 300, 10ULL << 20, EvictionPolicy::fair};
+    PrefixCache large_fair(p);
+    for (std::uint32_t i = 0; i < 270U; ++i) {
+      require(large_fair.admit(make({1000U + i}, 16)), "admit >256 scoped entries under fair policy");
+    }
+    require(large_fair.size() == 270U, "scoped fair cache respects policy.max_entries beyond 256");
+  }
+
+  // 3) EvictionPolicy::fair supports completed_turns (turns_enabled() == true).
+  {
+    Policy tp;
+    tp.completed_turns = true;
+    tp.max_entries = 4;
+    tp.max_bytes = 65536;
+    tp.eviction = EvictionPolicy::fair;
+    PrefixCache fair_turns(tp);
+    require(fair_turns.turns_enabled(), "EvictionPolicy::fair enables completed turns");
+
+    Policy fifo_tp = tp;
+    fifo_tp.eviction = EvictionPolicy::fifo;
+    require(!PrefixCache(fifo_tp).turns_enabled(), "EvictionPolicy::fifo still disables completed turns");
+  }
 }
 
 void test_find_longest_prefix_positional_kv() {

@@ -80,7 +80,8 @@ bool PrefixCache::can_admit_prompt(const Identity& id, std::uint64_t tokens, std
 
 bool PrefixCache::turns_enabled() const noexcept {
   return policy_.enabled && policy_.completed_turns && policy_.max_entries &&
-      policy_.max_bytes && policy_.max_bytes != UINT64_MAX && policy_.eviction == EvictionPolicy::lru;
+      policy_.max_bytes && policy_.max_bytes != UINT64_MAX &&
+      (policy_.eviction == EvictionPolicy::lru || policy_.eviction == EvictionPolicy::fair);
 }
 
 PrefixCacheAllocator make_page_locked_allocator(std::shared_ptr<PageLockedHostPool> pool) {

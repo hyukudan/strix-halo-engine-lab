@@ -1386,6 +1386,154 @@ void test_disk_root_persistence() {
               "disk root swapped identity: rejected before backend load");
     }
 
+    // 3c. Transient I/O failure or in-progress directory without manifest must NOT delete entry_dir.
+    {
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+        LaneBackend be_io(2);
+        be_io.alignment = 4U;
+        CohortRetention ret = retention(false);
+        ret.disk_root_dir = dir;
+        CohortLaneStore home_io(be_io, ret);
+        CohortRequest req = request(1U, prompt_b, 4U);
+        req.stable_prefix = 8U;
+        req.retain = false;
+
+        session::checkpoint_io::faults().fail = session::checkpoint_io::Operation::read;
+        check(home_io.admit(0U, req) == 0U, "disk root transient IO fault: admit misses cleanly");
+        session::checkpoint_io::faults() = {};
+        check(fs::exists(saved_root_dir), "disk root transient IO fault: valid directory preserved");
+        check(home_io.stats().disk_roots_rejected == 0U, "disk root transient IO fault: not counted as corrupt");
+
+        // Subsequent load without fault still succeeds from the preserved directory.
+        check(home_io.admit(0U, req) == 8U, "disk root after transient IO fault: reload succeeds");
+        check(home_io.stats().disk_roots_loaded == 1U, "disk root after transient IO fault: loaded once");
+
+        // Simulated in-progress directory (no manifest yet) must not be deleted on load.
+        const auto wip_base = (fs::temp_directory_path() / "strix-cohort-disk-root-wip-test").string();
+        fs::remove_all(wip_base);
+        const Rows wip_prompt = {71U, 72U, 73U, 74U, 75U, 76U, 77U, 78U, 79U, 80U};
+        auto wip_hooks = make_hooks("fake-model");
+        wip_hooks.retention.disk_root_dir = wip_base;
+        LaneBackend be_wip_save(2);
+        be_wip_save.alignment = 4U;
+        GenerationQueue q_wip;
+        CohortSession s_wip(q_wip, be_wip_save, cfg, wip_hooks);
+        GenerationJob j_wip;
+        j_wip.prompt = wip_prompt;
+        j_wip.stable_prefix = 8U;
+        j_wip.max_tokens = 2;
+        auto t_wip = q_wip.submit(j_wip);
+        drain_owner(s_wip.runtime(), q_wip);
+        (void)finished(t_wip, error);
+        fs::path wip_dir;
+        for (const auto& entry : fs::directory_iterator(wip_base)) {
+            if (entry.is_directory() && entry.path().filename().string().rfind("root-", 0) == 0U) {
+                wip_dir = entry.path();
+                break;
+            }
+        }
+        check(!wip_dir.empty(), "disk root wip: root directory created");
+        fs::remove(wip_dir / "manifest");
+        LaneBackend be_wip_load(2);
+        be_wip_load.alignment = 4U;
+        CohortRetention ret_wip = retention(false);
+        ret_wip.disk_root_dir = wip_base;
+        CohortLaneStore home_wip(be_wip_load, ret_wip);
+        CohortRequest wip_req = request(2U, wip_prompt, 4U);
+        wip_req.stable_prefix = 8U;
+        wip_req.retain = false;
+        check(home_wip.admit(0U, wip_req) == 0U, "disk root wip: missing manifest misses cleanly");
+        check(fs::exists(wip_dir), "disk root wip: missing manifest does not delete in-progress directory");
+        check(home_wip.stats().disk_roots_rejected == 0U, "disk root wip: missing manifest not counted as corrupt");
+        fs::remove_all(wip_base);
+    }
+
+    // 3d. prompt_leaf_replay (key != nullptr) must NOT reload unscoped disk roots on every request.
+    {
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+        LaneBackend be_leaf(2);
+        be_leaf.alignment = 4U;
+        CohortRetention ret = retention(false);
+        ret.disk_root_dir = dir;
+        CohortLaneStore home_leaf(be_leaf, ret);
+        CohortRequest req = request(1U, prompt_b, 4U);
+        req.stable_prefix = 8U;
+        session::PromptLeafKey leaf_key;
+        leaf_key.scope = "scope-a";
+        leaf_key.template_id = "rendered-ids-v1";
+        leaf_key.topology = "tp1";
+        leaf_key.producer = "fixed-prompt-v1";
+        leaf_key.generation = 1U;
+        leaf_key.vocabulary = 32U;
+        std::shared_ptr<const session::PromptLeaf> leaf;
+        check(home_leaf.admit_with_leaf(0U, req, leaf_key, leaf) == 0U && !leaf,
+              "disk root leaf replay: unscoped disk root is not loaded for leaf-scoped lookup");
+        check(be_leaf.loads == 0 && home_leaf.stats().disk_roots_loaded == 0U,
+              "disk root leaf replay: zero disk loads");
+    }
+
+    // 3e. burst_prefix_align > lane_restore_alignment still saves & reloads disk root consistently,
+    //     and ephemeral_prefix checkpoints in RAM without persisting a disk root.
+    {
+        const auto align_dir = (fs::temp_directory_path() / "strix-cohort-disk-root-align-test").string();
+        fs::remove_all(align_dir);
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+        CohortConfig cfg_align = cfg;
+        cfg_align.burst_prefix_rows = 64U;
+        cfg_align.burst_prefix_align = 64U;
+        auto make_align_hooks = [&] {
+            CohortSessionHooks hooks;
+            hooks.retention = retention(false);
+            hooks.retention.identity.model = "align-model";
+            hooks.retention.disk_root_dir = align_dir;
+            return hooks;
+        };
+        LaneBackend be_a1(2);
+        be_a1.alignment = 1U;
+        GenerationQueue q_a1;
+        CohortSession s_a1(q_a1, be_a1, cfg_align, make_align_hooks());
+        GenerationJob j_a1;
+        j_a1.prompt = prompt_a;
+        j_a1.stable_prefix = 8U;
+        j_a1.ephemeral_prefix = 12U;
+        j_a1.max_tokens = 4;
+        auto t_a1 = q_a1.submit(j_a1);
+        drain_owner(s_a1.runtime(), q_a1);
+        check(finished(t_a1, error) == solo(prompt_a, 4) && error.empty(),
+              "disk root burst_prefix_align: cold run == solo");
+        check(s_a1.lane_store()->stats().disk_roots_saved == 1U && be_a1.saves == 1,
+              "disk root burst_prefix_align: saved stable_prefix=8 despite burst_prefix_align=64 and skipped ephemeral_prefix");
+
+        // Follow-up in same instance diverging at token index 12 hits ephemeral_prefix=12 in RAM!
+        Rows prompt_eph = prompt_a;
+        prompt_eph[12] = 999U;
+        GenerationJob j_eph;
+        j_eph.prompt = prompt_eph;
+        j_eph.stable_prefix = 8U;
+        j_eph.max_tokens = 4;
+        auto t_eph = q_a1.submit(j_eph);
+        drain_owner(s_a1.runtime(), q_a1);
+        check(finished(t_eph, error) == solo(prompt_eph, 4) && error.empty() && t_eph->stats().cached_tokens == 12U,
+              "ephemeral_prefix: follow-up hits RAM checkpoint at 12 rows");
+
+        // Fresh instance reloads ONLY the 8-token disk root (ephemeral_prefix=12 was never persisted to disk).
+        LaneBackend be_a2(2);
+        be_a2.alignment = 1U;
+        GenerationQueue q_a2;
+        CohortSession s_a2(q_a2, be_a2, cfg_align, make_align_hooks());
+        GenerationJob j_a2;
+        j_a2.prompt = prompt_b;
+        j_a2.stable_prefix = 8U;
+        j_a2.max_tokens = 4;
+        auto t_a2 = q_a2.submit(j_a2);
+        drain_owner(s_a2.runtime(), q_a2);
+        check(finished(t_a2, error) == solo(prompt_b, 4) && error.empty() && t_a2->stats().cached_tokens == 8U,
+              "disk root burst_prefix_align: fresh instance reloads 8-row disk root");
+        check(s_a2.lane_store()->stats().disk_roots_loaded == 1U,
+              "disk root burst_prefix_align: loaded once from disk");
+        fs::remove_all(align_dir);
+    }
+
     // 4. Corrupted lane bytes are rejected fail-closed without crash and corrupt dir is deleted.
     {
         ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
@@ -1412,6 +1560,77 @@ void test_disk_root_persistence() {
     fs::remove_all(dir);
 }
 
+void test_aligned_capture_with_stable_prefix() {
+    // 1. aligned_capture_boundary uses prompt_rows = prompt.size() - (whole ? 0 : 1).
+    {
+        LaneBackend be(2);
+        be.alignment = 4U;
+        CohortLaneStore home(be, retention(false));
+
+        // !whole: prompt.size()==12 -> prompt_rows==11 -> aligned boundary is 8 (not 0!).
+        CohortRequest r12 = request(1U, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 4U);
+        check(home.aligned_capture_boundary(r12, 0U) == 8U,
+              "aligned_capture_boundary(!whole): prompt.size()==12 aligns prompt_rows=11 to 8");
+
+        // !whole: prompt.size()==13 -> prompt_rows==12 (already aligned) -> boundary is 0 (no double capture).
+        CohortRequest r13 = request(2U, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, 4U);
+        check(home.aligned_capture_boundary(r13, 0U) == 0U,
+              "aligned_capture_boundary(!whole): prompt.size()==13 has prompt_rows=12 aligned, returns 0");
+    }
+
+    // 2. Chat with stable_prefix=8 and unaligned prompt (14 tokens, prompt_rows=13, align=4)
+    //    captures BOTH the 8-token system root AND the 12-token aligned prompt boundary.
+    {
+        LaneBackend be(2);
+        be.alignment = 4U;
+        GenerationQueue queue;
+        CohortConfig cfg = config(nullptr);
+        cfg.prompt_share = 0.0;
+        CohortSessionHooks hooks;
+        hooks.retention = retention(false);
+        CohortSession sess(queue, be, cfg, hooks);
+
+        const Rows sys = {1, 2, 3, 4, 5, 6, 7, 8};
+        Rows turn1 = sys;
+        for (std::uint32_t t : {10U, 11U, 12U, 13U, 14U, 15U}) turn1.push_back(t);  // 14 tokens, prompt_rows=13
+
+        GenerationJob j1;
+        j1.prompt = turn1;
+        j1.stable_prefix = 8U;
+        j1.max_tokens = 4;
+        auto t1 = queue.submit(j1);
+        drain_owner(sess.runtime(), queue);
+        std::string error;
+        check(finished(t1, error) == solo(turn1, 4) && error.empty(), "stable+aligned: turn1 == solo");
+        check(sess.lane_store()->stats().checkpoints == 2U,
+              "stable+aligned: turn1 captured both stable_prefix=8 and aligned boundary=12");
+
+        // Follow-up turn extending turn1 hits the 12-token aligned checkpoint!
+        Rows turn2 = turn1;
+        turn2.insert(turn2.end(), {16U, 17U, 18U});
+        GenerationJob j2;
+        j2.prompt = turn2;
+        j2.stable_prefix = 8U;
+        j2.max_tokens = 4;
+        auto t2 = queue.submit(j2);
+        drain_owner(sess.runtime(), queue);
+        check(finished(t2, error) == solo(turn2, 4) && error.empty() && t2->stats().cached_tokens == 12U,
+              "stable+aligned: turn2 restores 12-row aligned boundary");
+
+        // Different chat with same system prompt hits the 8-token stable_prefix root!
+        Rows other = sys;
+        for (std::uint32_t t : {50U, 51U, 52U, 53U}) other.push_back(t);
+        GenerationJob j3;
+        j3.prompt = other;
+        j3.stable_prefix = 8U;
+        j3.max_tokens = 4;
+        auto t3 = queue.submit(j3);
+        drain_owner(sess.runtime(), queue);
+        check(finished(t3, error) == solo(other, 4) && error.empty() && t3->stats().cached_tokens == 8U,
+              "stable+aligned: other chat restores 8-row system prompt root");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1434,6 +1653,7 @@ int main() {
         test_stable_prefix_root_checkpoint();
         test_conversation_lane_cache_stats();
         test_disk_root_persistence();
+        test_aligned_capture_with_stable_prefix();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: unexpected exception: " << ex.what() << '\n';
         return 1;
