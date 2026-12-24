@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include "verified_manifest.hpp"
 #include "disk_queue.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/glm_tier_order.hpp"
 namespace strix::glm::rtxpf {
 using strix::cuda::core::trellis_ops::r2_all;
 using strix::cuda::core::trellis_ops::r2_dense;
@@ -67,6 +69,7 @@ struct DecodeOptions {
     bool routes_prefill=false;
     std::string tier_policy="auto";      // boundary victims: lru | scored | auto (SCORED_AUTO, the DS default)
     bool tier_policy_cli=false;
+    bool tier_policy_profile=false;
     bool tier_predict=false;             // overlapped next-layer prefetch (ss_dg_enqueue_predict), off by default
     // dg_flush_ready: the library flushes its demand stream after each layer's ready
     // signal, so WDDM submits the ready write at once instead of batching it behind
@@ -155,6 +158,41 @@ inline unsigned disk_bounce_readers(const DecodeOptions& d){return d.tier_disk_q
 // or fewer than two staging buffers), and the queue an open passes from the readers its plan billed
 // (0 = the library's auto, which never exceeds them: auto_disk_queue_bound for these read locations).
 inline unsigned disk_auto_readers(const DecodeOptions& d){const unsigned q=auto_disk_queue_bound(d.weight_dirs,d.tier_staging);return (d.tier_disk_queue&&d.tier_disk_queue!=disk_queue_regime)||q<2?0:q;}
+inline strix::tier::TierPolicy resolve_glm_tier_policy(const DecodeOptions& d){
+    strix::tier::TierPolicy defaults{};
+    defaults.evict=strix::tier::parse_evict(d.tier_policy);
+    defaults.landing_ttl=d.tier_landing_ttl;
+    defaults.disk_queue=std::nullopt;
+    strix::tier::Overrides platform_defaults{};
+    if(d.tier_policy_profile||(!d.tier_policy_cli&&d.tier_policy!="auto"))
+        platform_defaults.evict=strix::tier::parse_evict(d.tier_policy);
+    strix::tier::Overrides ov{};
+    if(d.tier_policy_cli)ov.evict=strix::tier::parse_evict(d.tier_policy);
+    if(d.tier_landing_ttl_cli)ov.landing_ttl=d.tier_landing_ttl;
+    if(d.tier_disk_queue_cli){
+        ov.disk_queue=d.tier_disk_queue?std::optional<unsigned>(d.tier_disk_queue):std::nullopt;
+    }
+    return strix::glm::tier_policy(ov,defaults,platform_defaults);
+}
+inline DecodeOptions with_resolved_disk_queue(const DecodeOptions& d,const strix::tier::TierPolicy& pol){
+    DecodeOptions out=d;
+    if(pol.disk_queue.has_value()){
+        out.tier_disk_queue=*pol.disk_queue;
+    }else if(d.tier_disk_queue_cli){
+        out.tier_disk_queue=0;
+    }else if(const char* env_dq=::strix::envcfg::text("STRIX_TIERSTREAM_DISK_QUEUE");env_dq&&env_dq[0]!='\0'){
+        out.tier_disk_queue=0;
+    }
+    return out;
+}
+inline const char* disk_queue_policy_source(const DecodeOptions& requested,const DecodeOptions& effective){
+    if(requested.tier_disk_queue_cli)return "explicit-cli";
+    if(effective.tier_disk_queue!=disk_queue_regime){
+        const char* env_dq=::strix::envcfg::text("STRIX_TIERSTREAM_DISK_QUEUE");
+        return (env_dq&&env_dq[0]!='\0')?"explicit-env":"model-toml";
+    }
+    return "default: regime";
+}
 using StateSink=std::function<void(unsigned rank,unsigned layer,unsigned component,std::span<const std::byte>)>;
 // Constructor is the first device work. The service validates the UUID and all
 // host arguments before constructing it. No CPU emulation hides a CUDA failure.

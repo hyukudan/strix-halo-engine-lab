@@ -57,7 +57,7 @@ foreach(kind receiver sender shards policy verified_io source_inventory decode_h
   add_executable(glm_native_${kind} "${REPO}/tests/glm_native/${kind}.cpp")
   target_link_libraries(glm_native_${kind} PRIVATE glm_host_hash glm_json ws2_32)
 endforeach()
-target_link_libraries(glm_native_decode_host PRIVATE glm_rtx_profile)
+target_link_libraries(glm_native_decode_host PRIVATE glm_rtx_profile glm_tier_policy)
 add_test(NAME producer_policy COMMAND glm_native_policy)
 add_test(NAME producer_verified_io COMMAND glm_native_verified_io "${CMAKE_BINARY_DIR}")
 add_test(NAME producer_receiver_host COMMAND glm_native_receiver)

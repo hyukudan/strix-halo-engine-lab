@@ -172,6 +172,46 @@ float parse_env_prob(const char* name, const char* raw) {
         throw std::invalid_argument(std::string(name) + "=" + std::string(raw) + ": must be in [0.0, 1.0]");
     return static_cast<float>(x);
 }
+void apply_overrides(TierPolicy& p, const Overrides& overrides) {
+    if (overrides.evict) p.evict = *overrides.evict;
+    if (overrides.seed) p.seed = *overrides.seed;
+    if (overrides.landings_per_lookahead) {
+        check_range(*overrides.landings_per_lookahead, 0U, 4096U, "landings_per_lookahead");
+        p.landings_per_lookahead = *overrides.landings_per_lookahead;
+    }
+    if (overrides.landing_ttl) {
+        check_range(*overrides.landing_ttl, 0U, 1024U, "landing_ttl");
+        p.landing_ttl = *overrides.landing_ttl;
+    }
+    if (overrides.disk_queue) {
+        if (*overrides.disk_queue) check_range(**overrides.disk_queue, 1U, 64U, "disk_queue");
+        p.disk_queue = *overrides.disk_queue;
+    }
+    if (overrides.clean_copies) {
+        check_range(*overrides.clean_copies, 0U, 4096U, "clean_copies");
+        p.clean_copies = *overrides.clean_copies;
+    }
+    if (overrides.bank_keep) {
+        check_range(*overrides.bank_keep, 0U, 2U, "bank_keep");
+        p.bank_keep = *overrides.bank_keep;
+    }
+    if (overrides.wb_defer) p.wb_defer = *overrides.wb_defer;
+    if (overrides.wb_stream) p.wb_stream = *overrides.wb_stream;
+    if (overrides.winpf.enable) p.winpf.enable = *overrides.winpf.enable;
+    if (overrides.winpf.prior) {
+        if (overrides.winpf.prior->empty())
+            throw std::invalid_argument("tierstream.policy.winpf.prior must not be empty");
+        p.winpf.prior = *overrides.winpf.prior;
+    }
+    if (overrides.winpf.prior_layers) {
+        check_range(*overrides.winpf.prior_layers, 0U, 64U, "winpf.prior_layers");
+        p.winpf.prior_layers = *overrides.winpf.prior_layers;
+    }
+    if (overrides.winpf.prior_pmin) {
+        check_prob(*overrides.winpf.prior_pmin, "winpf.prior_pmin");
+        p.winpf.prior_pmin = *overrides.winpf.prior_pmin;
+    }
+}
 } // namespace
 
 Evict parse_evict(std::string_view text) {
@@ -233,7 +273,7 @@ std::string describe(const TierPolicy& policy) {
 }
 
 TierPolicy resolve(const model_description::ModelDescription& model, const Overrides& overrides,
-                   const TierPolicy& defaults) {
+                   const TierPolicy& defaults, const Overrides& platform_defaults) {
     TierPolicy p = defaults;
 
     // 1. Validate defaults.
@@ -302,7 +342,10 @@ TierPolicy resolve(const model_description::ModelDescription& model, const Overr
         }
     }
 
-    // 3. Apply environment overrides via strix::envcfg (never raw getenv).
+    // 3. Apply platform / runtime recipe defaults (override TOML baseline; overridden by env and CLI).
+    apply_overrides(p, platform_defaults);
+
+    // 4. Apply environment overrides via strix::envcfg (never raw getenv).
     if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_EVICT"); v && v[0] != '\0')
         p.evict = parse_evict(v);
     if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_SEED"); v && v[0] != '\0')
@@ -330,45 +373,8 @@ TierPolicy resolve(const model_description::ModelDescription& model, const Overr
     if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_WINPF_PRIOR_PMIN"); v && v[0] != '\0')
         p.winpf.prior_pmin = parse_env_prob("STRIX_TIERSTREAM_WINPF_PRIOR_PMIN", v);
 
-    // 4. Apply CLI overrides (highest precedence).
-    if (overrides.evict) p.evict = *overrides.evict;
-    if (overrides.seed) p.seed = *overrides.seed;
-    if (overrides.landings_per_lookahead) {
-        check_range(*overrides.landings_per_lookahead, 0U, 4096U, "landings_per_lookahead");
-        p.landings_per_lookahead = *overrides.landings_per_lookahead;
-    }
-    if (overrides.landing_ttl) {
-        check_range(*overrides.landing_ttl, 0U, 1024U, "landing_ttl");
-        p.landing_ttl = *overrides.landing_ttl;
-    }
-    if (overrides.disk_queue) {
-        if (*overrides.disk_queue) check_range(**overrides.disk_queue, 1U, 64U, "disk_queue");
-        p.disk_queue = *overrides.disk_queue;
-    }
-    if (overrides.clean_copies) {
-        check_range(*overrides.clean_copies, 0U, 4096U, "clean_copies");
-        p.clean_copies = *overrides.clean_copies;
-    }
-    if (overrides.bank_keep) {
-        check_range(*overrides.bank_keep, 0U, 2U, "bank_keep");
-        p.bank_keep = *overrides.bank_keep;
-    }
-    if (overrides.wb_defer) p.wb_defer = *overrides.wb_defer;
-    if (overrides.wb_stream) p.wb_stream = *overrides.wb_stream;
-    if (overrides.winpf.enable) p.winpf.enable = *overrides.winpf.enable;
-    if (overrides.winpf.prior) {
-        if (overrides.winpf.prior->empty())
-            throw std::invalid_argument("tierstream.policy.winpf.prior must not be empty");
-        p.winpf.prior = *overrides.winpf.prior;
-    }
-    if (overrides.winpf.prior_layers) {
-        check_range(*overrides.winpf.prior_layers, 0U, 64U, "winpf.prior_layers");
-        p.winpf.prior_layers = *overrides.winpf.prior_layers;
-    }
-    if (overrides.winpf.prior_pmin) {
-        check_prob(*overrides.winpf.prior_pmin, "winpf.prior_pmin");
-        p.winpf.prior_pmin = *overrides.winpf.prior_pmin;
-    }
+    // 5. Apply CLI overrides (highest precedence).
+    apply_overrides(p, overrides);
 
     return p;
 }

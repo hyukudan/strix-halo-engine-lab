@@ -1857,12 +1857,12 @@ int main(int argc, char **argv) try {
                 model.ts_slot_offset = ragged_layers;
                 const size_t effective_vram =
                     vram ? (size_t(vram * gib) > compact_bytes ? size_t(vram * gib) - compact_bytes : state + 1) : 0;
-                strix::tier::TierPolicy policy_defaults{};
+                strix::tier::Overrides platform_defaults{};
 #ifdef __HIPCC__
-                policy_defaults.bank_keep = 0;
-                policy_defaults.disk_queue = 8U;
+                platform_defaults.bank_keep = 0U;
+                platform_defaults.disk_queue = std::optional<unsigned>(8U);
 #endif
-                const auto tier_policy = strix::nemochonk::tier_policy(policy_overrides, policy_defaults);
+                const auto tier_policy = strix::nemochonk::tier_policy(policy_overrides, {}, platform_defaults);
                 options.policy = tier_policy;
                 options.rows = serial ? 1 : 1 + depth;
                 options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
@@ -1891,12 +1891,12 @@ int main(int argc, char **argv) try {
             }
 #endif
             paths.push_back(descriptor(experts));
-            strix::tier::TierPolicy policy_defaults{};
+            strix::tier::Overrides platform_defaults{};
 #ifdef __HIPCC__
-            policy_defaults.bank_keep = 0;
-            policy_defaults.disk_queue = 8U;
+            platform_defaults.bank_keep = 0U;
+            platform_defaults.disk_queue = std::optional<unsigned>(8U);
 #endif
-            const auto tier_policy = strix::nemochonk::tier_policy(policy_overrides, policy_defaults);
+            const auto tier_policy = strix::nemochonk::tier_policy(policy_overrides, {}, platform_defaults);
             options.policy = tier_policy;
             options.rows = serial ? 1 : 1 + depth;
             options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);

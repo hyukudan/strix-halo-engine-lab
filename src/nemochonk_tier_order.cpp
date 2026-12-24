@@ -12,7 +12,8 @@ const tier::Profile& tier_profile() {
     static const auto data = tier::profile(tier_model_description());
     return data;
 }
-tier::TierPolicy tier_policy(const tier::Overrides& overrides, const tier::TierPolicy& defaults) {
-    return tier::resolve(tier_model_description(), overrides, defaults);
+tier::TierPolicy tier_policy(const tier::Overrides& overrides, const tier::TierPolicy& defaults,
+                             const tier::Overrides& platform_defaults) {
+    return tier::resolve(tier_model_description(), overrides, defaults, platform_defaults);
 }
 } // namespace strix::nemochonk

@@ -88,10 +88,10 @@ std::optional<unsigned> parse_disk_queue(std::string_view text);
 std::string describe(const TierPolicy& policy);
 
 // Resolve [tierstream.policy] and [tierstream.policy.winpf] with precedence:
-//   defaults < TOML < env (STRIX_TIERSTREAM_*, via strix::envcfg) < CLI (overrides).
+//   defaults < TOML < platform_defaults < env (STRIX_TIERSTREAM_*, via strix::envcfg) < CLI (overrides).
 // Rejects unknown keys and out-of-range values with std::invalid_argument.
 TierPolicy resolve(const model_description::ModelDescription& model, const Overrides& overrides = {},
-                   const TierPolicy& defaults = {});
+                   const TierPolicy& defaults = {}, const Overrides& platform_defaults = {});
 
 #if __has_include(<tierstream/ts.h>)
 inline void apply(const TierPolicy& policy, ts_options& opt) {
