@@ -921,11 +921,10 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
 template <class Sub>
 void enqueue_vrows_site(std::uint32_t l, const char* prefix, const char* norm_name, std::uint32_t R, Sub&& sub) {
     const std::string p(prefix);
-    check(hcc::enqueue_mixes<kSub>(vr.x0, t(blk(l, (p + "_fn.weight").c_str())).f(), t(blk(l, (p + "_base.weight").c_str())).f(),
-                                   t(blk(l, (p + "_scale.weight").c_str())).f(), R, c.hidden, 1U, c.hc_eps, c.rms_eps, vr.mix, vr.partial, s),
-          "hc mixes verify rows");
-    check(hcc::enqueue_collapse<kSub>(vr.x0, vr.mix, R, c.hidden, vr.u, s), "hc collapse verify rows");
-    norm_rows(vr.u, t(blk(l, norm_name)).f(), c.hidden, R, vr.xn);
+    hc_mix_collapse_norm<kSub>(vr.x0, t(blk(l, (p + "_fn.weight").c_str())).f(),
+                               t(blk(l, (p + "_base.weight").c_str())).f(),
+                               t(blk(l, (p + "_scale.weight").c_str())).f(), t(blk(l, norm_name)).f(), R, vr.mix,
+                               vr.partial, vr.u, vr.xn, "hc site verify rows");
     sub();
     check(hcc::enqueue_expand<kSub>(hcc::SubSum{vr.f, nullptr, nullptr}, vr.x0, vr.mix, R, c.hidden, vr.x1, s), "hc expand verify rows");
 }
@@ -1020,11 +1019,9 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, std
         pos = vr.p0 + R;
     if (last == c.layers) {
         run_vrows_stage(programs, last - first, [&] {
-            check(hcc::enqueue_mixes<kHead>(vr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), R,
-                                            c.hidden, 1U, c.hc_eps, c.rms_eps, vr.mixh, vr.partial, s),
-                  "head mixes verify rows");
-            check(hcc::enqueue_collapse<kHead>(vr.x0, vr.mixh, R, c.hidden, vr.u, s), "head collapse verify rows");
-            norm_rows(vr.u, t("output_norm.weight").f(), c.hidden, R, vr.xn);
+            hc_mix_collapse_norm<kHead>(vr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
+                                        t("output_hc_scale.weight").f(), t("output_norm.weight").f(), R, vr.mixh,
+                                        vr.partial, vr.u, vr.xn, "head site verify rows");
             linear_vrows("output.weight", vr.xn, c.hidden, c.vocab, R, vr.logits, false);
             enqueue_vrows_greedy(R, vr.device_replies);
         });
