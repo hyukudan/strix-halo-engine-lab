@@ -25,10 +25,11 @@ class DirectRowFetcher;
 
 namespace strix::engram {
 
-// Location of one Engram layer table in the model file.
+// Location of one Engram layer table in a model file.
 struct Table {
     std::uint64_t file_offset = 0;  // absolute offset of row 0
     std::uint64_t rows = 0;
+    std::filesystem::path file = {};  // optional per-table file; empty uses the reader's primary file
 };
 struct RowRequest {
     std::uint32_t table = 0;
@@ -60,11 +61,13 @@ struct ReaderOptions {
 class RowReader {
 public:
     RowReader(const std::filesystem::path& file, std::vector<Table> tables, const ReaderOptions& options);
+    RowReader(std::vector<Table> tables, const ReaderOptions& options);
     ~RowReader();
     RowReader(const RowReader&) = delete;
     RowReader& operator=(const RowReader&) = delete;
     void read(std::span<const RowRequest> requests, std::span<std::uint8_t> out);
     [[nodiscard]] std::uint32_t row_bytes() const noexcept { return row_bytes_; }
+    [[nodiscard]] std::size_t table_count() const noexcept { return tables_.size(); }
     [[nodiscard]] bool direct_io() const noexcept { return direct_; }
     [[nodiscard]] bool ring_io() const;  // effective backend, serialized with reads
     [[nodiscard]] std::size_t worker_threads() const;  // spawned fallback worker threads (0 while io_uring is active)
@@ -72,19 +75,20 @@ public:
     [[nodiscard]] ReaderStats stats() const;
 
 private:
+    struct OpenFile;
     struct PayloadCache;
+    void init(const std::filesystem::path* default_file, const ReaderOptions& options);
     void ensure_workers();
     void worker();
     void read_one(const RowRequest& request, std::uint8_t* out, std::uint8_t* page);
     std::uint64_t offset_of(const RowRequest& r) const { return tables_[r.table].file_offset + r.row * row_bytes_; }
-    int fd_ = -1;
+    std::vector<std::unique_ptr<OpenFile>> files_;
+    std::vector<std::uint32_t> table_file_;
     bool direct_ = false;
     unsigned thread_count_ = 0;
     std::uint32_t row_bytes_ = 0;
-    std::uint64_t file_bytes_ = 0;
     std::vector<Table> tables_;
     std::vector<std::thread> threads_;
-    std::unique_ptr<core::DirectRowFetcher> fetcher_;
     std::unique_ptr<PayloadCache> cache_;
     mutable std::mutex read_mutex_;  // serializes callers and statistics, including async reader clients
     mutable std::mutex mutex_;

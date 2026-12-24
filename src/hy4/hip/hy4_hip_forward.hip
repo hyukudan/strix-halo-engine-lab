@@ -48,6 +48,8 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/hc/hc_contract.hpp"
 #include "strix/hy4/presets.hpp"
+#include "strix/hy4/tensor_source.hpp"
+#include "strix/weight/formats/int4_g128.hpp"
 #include "moe_core/grouped_iu4_g64.hpp"
 #include "moe_core/grouped_iu4a4_gguf_steps.hpp"
 #include "strix/model_data/hy4_flash.hpp"
@@ -128,8 +130,10 @@ void check(hipError_t e, const char* what) { strix::hip_check_prefixed("hy4 hip 
 
 constexpr std::uint32_t kTypeBf16 = 30U;  // GGML_TYPE_BF16 (the next-token block's storage)
 
-// Row bytes of a GGUF tensor type from the shared format table (strix/gguf_reader.hpp tensor_type_geometry).
+// Row bytes of a GGUF tensor type from the shared format table (strix/gguf_reader.hpp tensor_type_geometry),
+// or native INT4 g128 68 B/group row-blocks (kTensorTypeInt4G128).
 std::uint64_t row_bytes(std::uint32_t type, std::uint64_t width) {
+    if (type == strix::hy4::kTensorTypeInt4G128) return strix::weight::int4_g128::row_block_bytes(width);
     const auto g = strix::gguf::tensor_type_geometry(type);
     if (!g || g->block_elements == 0U) throw std::invalid_argument("hy4 hip forward: row bytes of GGUF type " + std::to_string(type));
     return width / g->block_elements * g->block_bytes;
@@ -219,11 +223,31 @@ struct Forward::Impl {
         std::uint32_t status[8 * 64];             // A8 probe / down status words (16-byte slots: [layer][probe, down][4])
     };
     Staging* stage = nullptr;
-    std::uint8_t* engram_stage = nullptr;  // pinned: Engram n-gram rows, one slot of heads x engram_dim per Engram ordinal
+    std::uint8_t* engram_stage = nullptr;  // pinned: Engram n-gram rows, one slot of heads x engram_raw_row_bytes() per Engram ordinal
     std::uint32_t* dstatus_all = nullptr;  // device status words [layers][2][4] (A8 views are 16-byte aligned), zeroed once per step
+    strix::engram::RowFormat engram_row_format{96U, strix::engram::RowScale::none};
     std::unique_ptr<strix::engram::RowReader> engram_reader;
     std::vector<std::uint64_t> engram_row_ids;
     std::vector<strix::engram::RowRequest> engram_row_requests;
+
+    [[nodiscard]] std::size_t engram_raw_row_bytes() const noexcept {
+        return engram_row_format.bytes() != 0U ? static_cast<std::size_t>(engram_row_format.bytes()) : std::size_t{c.engram_dim};
+    }
+    void fill_engram_requests(std::span<const std::uint32_t> toks, std::uint32_t q, std::uint32_t ordinal,
+                              std::vector<std::uint64_t>& row_ids, std::vector<strix::engram::RowRequest>& req) const {
+        const bool multi = engram_reader && engram_reader->table_count() > 1U;
+        if (multi) engram_hash->at_local(toks, q, ordinal, row_ids);
+        else engram_hash->at(toks, q, ordinal, row_ids);
+        const std::uint32_t table = multi ? ordinal : 0U;
+        for (const auto r : row_ids) req.push_back({table, r});
+    }
+    void enqueue_engram_head_rms(const strix::engram::RowPrepView& pv) {
+        if (engram_row_format.scale == strix::engram::RowScale::bf16) {
+            strix::engram::hip::enqueue_row_prep<strix::engram::RowPrepForm::head_rms_bf16, strix::engram::RowScale::bf16, 96U>(pv, s);
+        } else {
+            strix::engram::hip::enqueue_row_prep<strix::engram::RowPrepForm::head_rms_bf16, strix::engram::RowScale::none, 96U>(pv, s);
+        }
+    }
 
     // caches (bf16 rows) per layer; rope tables
     std::vector<std::uint16_t*> latent;
@@ -749,82 +773,116 @@ struct Forward::Impl {
     [[nodiscard]] bool indexed_of(std::uint32_t l) const { return l < c.layers ? c.indexed[l] != 0U : l == c.layers ? c.nextn_indexed != 0U : true; }
     [[nodiscard]] bool dense_of(std::uint32_t l) const { return l < c.layers && c.dense[l] != 0U; }
 
-    void load(const std::vector<std::filesystem::path>& parts) {
+    void load(const strix::hy4::TensorSource& source) {
         const auto t0 = std::chrono::steady_clock::now();
-        part_paths = parts;
+        const auto src_parts = source.part_paths();
+        part_paths.assign(src_parts.begin(), src_parts.end());
+        report.source_identity = source.identity_tag();
         for (const auto l : c.engram_layers)
             if (l >= first && l < last) engram_w1[l] = alloc<float>(5U * std::size_t{c.hidden});
-        const bool compact_router = !pf_router_wmma && strix::envcfg::flag("STRIX_HY4_ROUTER_BF16", true, strix::EnvFlagMatch::exact);
-        std::size_t compacted = 0, declined = 0;
-        std::uint64_t saved_bytes = 0;
-        std::vector<std::unique_ptr<strix::core::HipRangeWeightLoader>> loaders;
-        for (const auto& part : parts) {
-            const auto info = gguf::read_file(part);
-            auto loader = std::make_unique<strix::core::HipRangeWeightLoader>(part.string());
-            std::optional<strix::core::FileWeightSource> router_source;
-            for (const auto& ti : info.tensors) {
-                if (ti.name == "per_layer_token_embd.weight") {  // the Engram table stays in host pages: read by row
-                    engram_reader = std::make_unique<strix::engram::RowReader>(
-                        part, std::vector<strix::engram::Table>{{ti.absolute_offset, ti.dimensions.at(1)}},
-                        strix::engram::ReaderOptions{
-                            .row_bytes = static_cast<std::uint32_t>(ti.dimensions.at(0)),
-                            .payload_cache_bytes = strix::engram::default_payload_cache_budget()});
-                    continue;
-                }
-                if (!wanted(ti.name)) continue;
-                if (compact_router && !loader->options().hash && ti.ggml_type == 0U &&
-                    ti.name.ends_with(".ffn_gate_inp.weight") && ti.dimensions.size() == 2U &&
-                    ti.dimensions[0] == c.hidden && ti.dimensions[1] == c.experts &&
-                    ti.byte_size / 4U == std::uint64_t{c.hidden} * c.experts && ti.byte_size % 4U == 0U) {
-                    if (!router_source) router_source.emplace(part.string(), false);
-                    std::vector<std::uint8_t> source(static_cast<std::size_t>(ti.byte_size));
+
+        // Bind Engram table(s): 1 flat 96 B/row E4M3 table for GGUF, or 4 shard 192 B/row BF16 tables for PackCheckpoint.
+        const auto& et = source.engram_tables();
+        if (!et.empty()) {
+            engram_row_format = et.row_format;
+            const strix::engram::ReaderOptions ro{
+                .row_bytes = et.row_format.bytes(),
+                .payload_cache_bytes = strix::engram::default_payload_cache_budget()};
+            if (et.tables.size() == 1U) {
+                engram_reader = std::make_unique<strix::engram::RowReader>(et.tables.front().file, et.tables, ro);
+            } else {
+                engram_reader = std::make_unique<strix::engram::RowReader>(et.tables, ro);
+            }
+        }
+
+        const auto alloc_dst_for = [&](const std::string& name, std::uint64_t byte_size) -> std::uint8_t* {
+            const auto dot = name.find(".engram_");
+            if (dot != std::string::npos && (name.ends_with("engram_hc_scale.weight") || name.ends_with("engram_pre_gamma.weight"))) {
+                const auto layer = static_cast<std::uint32_t>(std::stoul(name.substr(4, dot - 4)));
+                float* w1 = engram_w1.at(layer);
+                return reinterpret_cast<std::uint8_t*>(name.ends_with("hc_scale.weight") ? w1 : w1 + 4U * std::size_t{c.hidden});
+            }
+            return alloc<std::uint8_t>(byte_size);
+        };
+
+        if (source.kind() == strix::hy4::TensorSourceKind::gguf) {
+            const bool compact_router = !pf_router_wmma && strix::envcfg::flag("STRIX_HY4_ROUTER_BF16", true, strix::EnvFlagMatch::exact);
+            std::size_t compacted = 0, declined = 0;
+            std::uint64_t saved_bytes = 0;
+            std::vector<std::unique_ptr<strix::core::HipRangeWeightLoader>> loaders;
+            loaders.reserve(part_paths.size());
+            std::vector<std::optional<strix::core::FileWeightSource>> router_sources(part_paths.size());
+            for (const auto& part : part_paths) {
+                loaders.push_back(std::make_unique<strix::core::HipRangeWeightLoader>(part.string()));
+            }
+            for (const auto& desc : source.tensors()) {
+                if (!wanted(desc.name)) continue;
+                const auto loc = source.gguf_location(desc.name);
+                if (!loc) throw std::runtime_error("hy4 hip forward: missing GGUF location for " + desc.name);
+                auto& loader = loaders.at(loc->part_index);
+                if (compact_router && !loader->options().hash && desc.ggml_type == 0U &&
+                    desc.name.ends_with(".ffn_gate_inp.weight") && desc.dims.size() == 2U &&
+                    desc.dims[0] == c.hidden && desc.dims[1] == c.experts &&
+                    desc.byte_size / 4U == std::uint64_t{c.hidden} * c.experts && desc.byte_size % 4U == 0U) {
+                    auto& rs = router_sources.at(loc->part_index);
+                    if (!rs) rs.emplace(loc->part_path.string(), false);
+                    std::vector<std::uint8_t> raw(static_cast<std::size_t>(desc.byte_size));
                     std::uint64_t done = 0;
-                    while (done < ti.byte_size) {
-                        const auto n = router_source->read(ti.absolute_offset + done, ti.byte_size - done, source.data() + done);
-                        if (n == 0U) throw std::runtime_error("hy4 hip forward: short read of " + ti.name);
+                    while (done < desc.byte_size) {
+                        const auto n = rs->read(loc->absolute_offset + done, desc.byte_size - done, raw.data() + done);
+                        if (n == 0U) throw std::runtime_error("hy4 hip forward: short read of " + desc.name);
                         done += n;
                     }
-                    const auto bytes = std::as_bytes(std::span(source));
+                    const auto bytes = std::as_bytes(std::span(raw));
                     if (strix::weight::bf16_storage_exact(bytes)) {
-                        std::vector<std::uint16_t> image(source.size() / 4U);
+                        std::vector<std::uint16_t> image(raw.size() / 4U);
                         strix::weight::copy_bf16_storage(bytes, image);
                         const auto storage_bytes = std::as_bytes(std::span(image)).size();
                         auto* device = alloc<std::uint8_t>(storage_bytes);
                         check(hipMemcpy(device, image.data(), storage_bytes, hipMemcpyHostToDevice), "compact router upload");
-                        w[ti.name] = Tensor{device, 30U, ti.dimensions, storage_bytes};
-                        report.bytes += ti.byte_size;
+                        w[desc.name] = Tensor{device, 30U, desc.dims, storage_bytes};
+                        report.bytes += desc.byte_size;
                         ++report.tensors;
                         ++compacted;
-                        saved_bytes += ti.byte_size - storage_bytes;
+                        saved_bytes += desc.byte_size - storage_bytes;
                         continue;
                     }
                     ++declined;
                 }
-                std::uint8_t* dst = nullptr;
-                const auto dot = ti.name.find(".engram_");
-                if (dot != std::string::npos && (ti.name.ends_with("engram_hc_scale.weight") || ti.name.ends_with("engram_pre_gamma.weight"))) {
-                    const auto layer = static_cast<std::uint32_t>(std::stoul(ti.name.substr(4, dot - 4)));
-                    float* w1 = engram_w1.at(layer);
-                    dst = reinterpret_cast<std::uint8_t*>(ti.name.ends_with("hc_scale.weight") ? w1 : w1 + 4U * std::size_t{c.hidden});
-                } else {
-                    dst = alloc<std::uint8_t>(ti.byte_size);
-                }
-                loader->load(ti.absolute_offset, ti.byte_size, dst);
-                w[ti.name] = Tensor{dst, ti.ggml_type, ti.dimensions, ti.byte_size};
-                report.bytes += ti.byte_size;
+                std::uint8_t* dst = alloc_dst_for(desc.name, desc.byte_size);
+                loader->load(loc->absolute_offset, desc.byte_size, dst);
+                w[desc.name] = Tensor{dst, desc.ggml_type, desc.dims, desc.byte_size};
+                report.bytes += desc.byte_size;
                 ++report.tensors;
             }
-            loaders.push_back(std::move(loader));
-        }
-        for (auto& l : loaders) {
-            l->ready();
-            report.queue_line += strix::core::weight_load_line(l->stats(), l->peak_pinned_bytes(), l->options()) + "\n";
+            for (auto& l : loaders) {
+                l->ready();
+                report.queue_line += strix::core::weight_load_line(l->stats(), l->peak_pinned_bytes(), l->options()) + "\n";
+            }
+            if (compact_router) {
+                report.queue_line += "router bf16 compacted=" + std::to_string(compacted) + " declined=" + std::to_string(declined) +
+                                     " saved_device_bytes=" + std::to_string(saved_bytes) + "\n";
+            }
+        } else {
+            // Streaming PackCheckpoint loader: bounded host chunks uploaded directly to device memory.
+            for (const auto& desc : source.tensors()) {
+                if (!wanted(desc.name)) continue;
+                std::uint8_t* dst = alloc_dst_for(desc.name, desc.byte_size);
+                source.stream_tensor(desc.name, [&](std::uint64_t offset, std::span<const std::uint8_t> chunk) {
+                    if (!chunk.empty()) {
+                        check(hipMemcpy(dst + offset, chunk.data(), chunk.size(), hipMemcpyHostToDevice),
+                              "pack tensor stream upload");
+                    }
+                });
+                w[desc.name] = Tensor{dst, desc.ggml_type, desc.dims, desc.byte_size};
+                report.bytes += desc.byte_size;
+                ++report.tensors;
+            }
+            if (!report.source_identity.empty()) {
+                report.queue_line += "tensor_source=" + report.source_identity + "\n";
+            }
         }
         report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        if (compact_router) {
-            report.queue_line += "router bf16 compacted=" + std::to_string(compacted) + " declined=" + std::to_string(declined) +
-                                 " saved_device_bytes=" + std::to_string(saved_bytes) + "\n";
-        }
         bool engram_here = false;
         for (const auto l : c.engram_layers) engram_here = engram_here || (l >= first && l < last);
         if (engram_here && !engram_reader) throw std::runtime_error("hy4 hip forward: the pack has no Engram table");
@@ -851,7 +909,7 @@ struct Forward::Impl {
         acc = alloc<float>(c.latent); routed = alloc<float>(h); shared = alloc<float>(h);
         flag = alloc<std::uint32_t>(1); dpos = alloc<std::uint32_t>(4); list_n = alloc<std::uint32_t>(1);
         iota = alloc<std::uint32_t>(context + 1U);  // + 1: the batched prompt's causal list lengths t + 1 read iota + p0 + 1
-        erows = alloc<std::uint8_t>(std::size_t{c.engram_heads()} * c.engram_dim);
+        erows = alloc<std::uint8_t>(std::size_t{c.engram_heads()} * engram_raw_row_bytes());
         e = alloc<float>(std::size_t{c.engram_heads()} * c.engram_dim); kvout = alloc<float>(5U * h);
         if (last == c.layers) {
             logits_d = alloc<float>(c.vocab);
@@ -871,7 +929,7 @@ struct Forward::Impl {
         void* st = nullptr;
         check(hipHostMalloc(&st, sizeof(Staging), hipHostMallocDefault), "decode staging");
         stage = static_cast<Staging*>(st);
-        const std::size_t engram_slot = std::size_t{c.engram_heads()} * c.engram_dim;
+        const std::size_t engram_slot = std::size_t{c.engram_heads()} * engram_raw_row_bytes();
         void* es = nullptr;
         check(hipHostMalloc(&es, std::max<std::size_t>(1U, c.engram_layers.size()) * engram_slot, hipHostMallocDefault), "engram staging");
         engram_stage = static_cast<std::uint8_t*>(es);
@@ -1001,7 +1059,7 @@ struct Forward::Impl {
         pr.iq = alloc<float>(R * kIdxHeads * kIdxDim); pr.hwraw = alloc<float>(R * kIdxHeads);
         pr.skeys = alloc<std::uint32_t>(R * group_cap); pr.hist0 = alloc<std::uint32_t>(R * 256U);
         pr.ilist = alloc<std::uint32_t>(R * kIndexListStride); pr.list_n = alloc<std::uint32_t>(R);
-        pr.erows = alloc<std::uint8_t>(R * eh); pr.gate_off = alloc<std::uint8_t>(R);
+        pr.erows = alloc<std::uint8_t>(R * std::size_t{c.engram_heads()} * engram_raw_row_bytes()); pr.gate_off = alloc<std::uint8_t>(R);
         pr.e = alloc<float>(R * eh); pr.kvout = alloc<float>(R * 5U * h);
         pr.swa_ring = strix::attn::cache_rows::window_ring(c.window, rmax);
         pr.swa_latent = alloc<std::uint16_t>(std::size_t{pr.swa_ring} * row);
@@ -1986,25 +2044,25 @@ struct Forward::Impl {
         auto& rows = engram_row_ids;
         auto& req = engram_row_requests;
         rows.resize(c.engram_heads());
-        engram_hash->at(tokens, q, ordinal, rows);
         req.clear();
-        for (const auto r : rows) req.push_back({0U, r});
+        fill_engram_requests(tokens, q, ordinal, rows, req);
         // pinned slot of this Engram ordinal: the copy never waits for the stream, so the host read overlaps the GPU's work
-        const std::size_t slot = std::size_t{c.engram_heads()} * c.engram_dim, bytes = rows.size() * c.engram_dim;
+        const std::size_t rb = engram_raw_row_bytes();
+        const std::size_t slot = std::size_t{c.engram_heads()} * rb, bytes = rows.size() * rb;
         if (bytes > slot) throw std::runtime_error("hy4 hip forward: Engram rows exceed the staging slot");
         const std::span<std::uint8_t> host(engram_stage + std::size_t{ordinal} * slot, bytes);
         engram_reader->read(req, host);
         check(hipMemcpyAsync(erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram rows upload");
         strix::engram::RowPrepView pv;
         pv.form = strix::engram::RowPrepForm::head_rms_bf16;
-        pv.fmt = strix::engram::RowFormat{96U, strix::engram::RowScale::none};
+        pv.fmt = engram_row_format;
         pv.rows = erows;
         pv.row_count = rows.size();
         pv.out = e;
         pv.norm_weight = t(blk(l, "engram_lookup_norm.weight")).f();
         pv.heads = c.engram_heads();
         pv.eps = c.engram_norm_eps;
-        strix::engram::hip::enqueue_row_prep<strix::engram::RowPrepForm::head_rms_bf16, strix::engram::RowScale::none, 96U>(pv, s);
+        enqueue_engram_head_rms(pv);
         const auto width = c.engram_heads() * c.engram_dim;
         linear(blk(l, "engram_kv.weight"), e, width, 5U * c.hidden, kvout, true, t(blk(l, "engram_kv_b.weight")).f());
         strix::engram::InjectView iv;
@@ -2571,8 +2629,7 @@ struct Forward::Impl {
             const auto q = p0 + r;
             const std::uint32_t n = std::min<std::uint32_t>(q, c.ngram - 1U) + 1U;
             for (std::uint32_t k = 0; k < n; ++k) tail[k] = tok(q + 1U - n + k);
-            engram_hash->at(std::span<const std::uint32_t>(tail.data(), n), n - 1U, ordinal, rows);
-            for (const auto x : rows) req.push_back({0U, x});
+            fill_engram_requests(std::span<const std::uint32_t>(tail.data(), n), n - 1U, ordinal, rows, req);
         }
         return req;
     }
@@ -2615,19 +2672,19 @@ struct Forward::Impl {
             throw std::logic_error("hy4 hip forward: Engram rows of the window were not queued");
         const auto host = win->second.reads.wait(ordinal);
         const std::size_t row_count = std::size_t{R} * heads;
-        if (host.size() != row_count * c.engram_dim) throw std::logic_error("hy4 hip forward: Engram read-ahead block size");
+        if (host.size() != row_count * engram_raw_row_bytes()) throw std::logic_error("hy4 hip forward: Engram read-ahead block size");
         // the block stays allocated until this window is erased after stream synchronization
         check(hipMemcpyAsync(pr.erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram rows upload");
         strix::engram::RowPrepView pv;
         pv.form = strix::engram::RowPrepForm::head_rms_bf16;
-        pv.fmt = strix::engram::RowFormat{96U, strix::engram::RowScale::none};
+        pv.fmt = engram_row_format;
         pv.rows = pr.erows;
         pv.row_count = row_count;
         pv.out = pr.e;
         pv.norm_weight = t(blk(l, "engram_lookup_norm.weight")).f();
         pv.heads = heads;
         pv.eps = c.engram_norm_eps;
-        strix::engram::hip::enqueue_row_prep<strix::engram::RowPrepForm::head_rms_bf16, strix::engram::RowScale::none, 96U>(pv, s);
+        enqueue_engram_head_rms(pv);
         const auto width = heads * c.engram_dim;
         linear_rows(blk(l, "engram_kv.weight"), pr.e, width, 5U * c.hidden, R, pr.kvout, true, t(blk(l, "engram_kv_b.weight")).f());
         if (any_off) check(hipMemcpyAsync(pr.gate_off, off.data(), R, hipMemcpyHostToDevice, s), "engram gate-off upload");
@@ -4033,7 +4090,8 @@ struct Forward::Impl {
 
 Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (o.parts.empty()) throw std::invalid_argument("hy4 hip forward: no pack parts");
-    const auto full = Config::from_gguf(o.parts.front());
+    const auto source = strix::hy4::open_hy4_tensor_source(o.parts);
+    const auto& full = source->config();
     impl_->c = o.depth == 0U ? full : full.truncated(o.depth);
     if (!impl_->c.engram_layers.empty()) impl_->engram_hash.emplace(impl_->c);
     impl_->first = o.first;
@@ -4063,7 +4121,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (o.nextn && (impl_->first != 0U || impl_->last != impl_->c.layers || impl_->c.nextn != 1U))
         throw std::invalid_argument("hy4 hip forward: the next-token block needs a whole-model rank of a pack that carries it");
     check(hipStreamCreateWithFlags(&impl_->s, hipStreamNonBlocking), "stream");
-    impl_->load(o.parts);
+    impl_->load(*source);
     impl_->compact_nextn_experts();
     impl_->allocate();
     impl_->build_rot_lut();
@@ -4555,10 +4613,9 @@ Forward::ExecState Forward::exec_state() const {
                         std::span<std::uint8_t> rows) {
         if (!m->engram_hash || !m->engram_reader) throw std::logic_error("hy4 exec state: no Engram table");
         std::vector<std::uint64_t> ids(m->c.engram_heads());
-        m->engram_hash->at(tokens, position, ordinal, ids);
         std::vector<strix::engram::RowRequest> req;
-        for (const auto r : ids) req.push_back({0U, r});
-        if (ids.size() * m->c.engram_dim != rows.size()) throw std::invalid_argument("hy4 exec state: Engram rows size");
+        m->fill_engram_requests(tokens, position, ordinal, ids, req);
+        if (ids.size() * m->engram_raw_row_bytes() != rows.size()) throw std::invalid_argument("hy4 exec state: Engram rows size");
         m->engram_reader->read(req, rows);
     };
     e.weight = [m](const std::string& name) {

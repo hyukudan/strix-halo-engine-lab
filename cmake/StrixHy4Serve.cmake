@@ -5,7 +5,7 @@ if(TARGET strix_serve AND TARGET strix-weight AND TARGET strix_session_runtime A
    AND NOT TARGET strix_hy4_session_service)
     add_library(strix_hy4_session_service STATIC "${_strix_session_root}/src/hy4/serve/session_service.cpp")
     target_include_directories(strix_hy4_session_service PUBLIC "${_strix_session_root}/src")
-    target_link_libraries(strix_hy4_session_service PUBLIC strix_session_runtime strix_cohort_session strix_serve strix_core strix-weight strix_model_preset strix_device)
+    target_link_libraries(strix_hy4_session_service PUBLIC strix_session_runtime strix_cohort_session strix_serve strix_core strix-weight strix_hy4_hf_assets strix_model_preset strix_device)
     if(TARGET strix_hy4_vision AND TARGET strix_vision_api_media)
         target_link_libraries(strix_hy4_session_service PUBLIC strix_hy4_vision strix_vision_api_media)
         if(TARGET strix_vision_gguf)

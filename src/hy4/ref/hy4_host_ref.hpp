@@ -115,6 +115,8 @@ public:
     [[nodiscard]] std::uint32_t columns() const noexcept { return hasher_.columns(); }
     // rows.size() == columns(); flat-table rows (per_layer_token_embd.weight row ids).
     void at(std::span<const std::uint32_t> tokens, std::uint32_t q, std::uint32_t ordinal, std::span<std::uint64_t> rows) const;
+    // rows.size() == columns(); layer-local rows (for multi-table Engram readers where table == ordinal).
+    void at_local(std::span<const std::uint32_t> tokens, std::uint32_t q, std::uint32_t ordinal, std::span<std::uint64_t> rows) const;
 
 private:
     engram::Hasher hasher_;

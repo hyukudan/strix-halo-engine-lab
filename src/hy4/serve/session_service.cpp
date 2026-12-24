@@ -1,4 +1,6 @@
 #include "hy4/serve/session_service.hpp"
+
+#include "strix/hy4/hf_assets.hpp"
 #include "strix/serve/cli_options.hpp"
 #include "strix/serve/model_service.hpp"
 #include "strix/weight/gguf_metadata.hpp"
@@ -272,6 +274,26 @@ Options parse_options(std::span<const std::string> arguments) {
 
 PackFacts read_pack_facts(const Options& options) {
     if (options.gguf.empty()) return {};
+    if (::strix::hy4::is_hf_checkpoint_path(options.gguf)) {
+        const auto hf = ::strix::hy4::load_hf_checkpoint_assets(options.gguf);
+        PackFacts facts;
+        facts.dialect = hf.chat_dialect;
+        facts.dialect_from_pack = true;
+        if (hf.eos_token_id != sv::hy4_stop_tokens[0]) {
+            throw std::invalid_argument(options.gguf + ": eos_token_id differs from the template's " +
+                                        std::to_string(sv::hy4_stop_tokens[0]));
+        }
+        facts.context_length = hf.context_length;
+        facts.next_token_block = hf.num_nextn_predict_layers > 0U;
+        if (hf.temperature) { facts.card_temperature = *hf.temperature; facts.card_from_pack = true; }
+        if (hf.top_p) { facts.card_top_p = *hf.top_p; facts.card_from_pack = true; }
+        if (hf.top_k) { facts.card_top_k = *hf.top_k; facts.card_from_pack = true; }
+        if (options.ctx_given && facts.context_length && options.ctx > facts.context_length) {
+            throw std::invalid_argument("--ctx " + std::to_string(options.ctx) + " exceeds the pack's context_length " +
+                                        std::to_string(facts.context_length));
+        }
+        return facts;
+    }
     return pack_facts(options, gguf::read_file(options.gguf));
 }
 

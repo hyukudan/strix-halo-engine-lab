@@ -27,6 +27,7 @@ struct EngramPackMeta {
     std::uint32_t pad_token_id = 0;
     std::vector<std::int32_t> token_map;
     std::uint32_t lookup_table_size = kLookupTableSize;
+    engram::RowScale row_scale = engram::RowScale::none;
 };
 
 // Throws std::invalid_argument on an inconsistent pack (negative map entry or multiplier, head offsets that are

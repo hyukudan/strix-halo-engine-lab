@@ -2955,6 +2955,22 @@ if(STRIX_SERVE_HOST_PCH)
         <string> <string_view> <unordered_map> <utility> <vector>)
 endif()
 
+# Hy4 / Hy4.1 runtime TensorSource (GGUF + streaming PackCheckpoint) and HF checkpoint asset helpers.
+add_library(strix_hy4_hf_assets STATIC src/hy4/hf_assets.cpp)
+target_include_directories(strix_hy4_hf_assets PUBLIC include src)
+target_compile_features(strix_hy4_hf_assets PUBLIC cxx_std_20)
+target_link_libraries(strix_hy4_hf_assets PUBLIC strix_serve strix-weight)
+strix_target_warnings(strix_hy4_hf_assets)
+
+add_library(strix_hy4_source STATIC src/hy4/tensor_source.cpp)
+target_include_directories(strix_hy4_source PUBLIC include src)
+target_compile_features(strix_hy4_source PUBLIC cxx_std_20)
+target_link_libraries(strix_hy4_source PUBLIC strix_hy4_ref strix-weight strix_engram strix_serve_json)
+if(NOT MSVC)
+    target_compile_options(strix_hy4_source PRIVATE -fno-fast-math -ffp-contract=off)
+endif()
+strix_target_warnings(strix_hy4_source)
+
 if(BUILD_TESTING AND TARGET strix_inkling2_mini_checkpoint)
     add_executable(inkling2-mini-tokenizer-test tests/inkling2/mini_tokenizer_test.cpp)
     target_include_directories(inkling2-mini-tokenizer-test PRIVATE src)
@@ -4036,6 +4052,15 @@ if(BUILD_TESTING)
     target_link_libraries(strix-hy4-host-ref-tests PRIVATE strix_hy4_ref)
     strix_target_warnings(strix-hy4-host-ref-tests)
     add_test(NAME strix-hy4-host-ref-tests COMMAND strix-hy4-host-ref-tests ${STRIX_HY4_GGUF})
+    # Hy4 PR-C runtime TensorSource (GGUF byte identity + streaming PackCheckpoint 68B g128 + transforms + 4-table BF16 Engram + HF assets).
+    add_executable(strix-hy4-tensor-source-tests tests/hy4_tensor_source_tests.cpp)
+    target_link_libraries(strix-hy4-tensor-source-tests PRIVATE strix_hy4_source strix_hy4_hf_assets strix_core)
+    if(MSVC)
+        target_compile_options(strix-hy4-tensor-source-tests PRIVATE /utf-8)
+    endif()
+    strix_target_warnings(strix-hy4-tensor-source-tests)
+    add_test(NAME strix-hy4-tensor-source-tests COMMAND strix-hy4-tensor-source-tests)
+    set_tests_properties(strix-hy4-tensor-source-tests PROPERTIES LABELS "cpu;hy4;weight")
     # DFly2 drafter host reference: synthetic tiny drafter + target view (causal prefix, KV share, slot-0 hidden, switches).
     add_executable(strix-hy4-dfly-ref-tests tests/hy4_dfly_ref_tests.cpp)
     target_link_libraries(strix-hy4-dfly-ref-tests PRIVATE strix_hy4_dfly_ref)
@@ -12154,7 +12179,7 @@ if(STRIX_FAMILY_HY4)
     target_include_directories(strix_hy4_hip PUBLIC include src "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_options(strix_hy4_hip PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off
         -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-    target_link_libraries(strix_hy4_hip PUBLIC strix_hy4_ref strix_hip_runtime strix_hip_rot_lut strix_q4k_a8_hip_probe strix_engram strix_ds41_hip)
+    target_link_libraries(strix_hy4_hip PUBLIC strix_hy4_ref strix_hy4_source strix_hip_runtime strix_hip_rot_lut strix_q4k_a8_hip_probe strix_engram strix_ds41_hip)
     target_link_libraries(strix_hy4_hip PRIVATE strix_state_cache strix_tiled_core)  # state image files; head Q8_0 transcode
     target_link_libraries(strix_hy4_hip PRIVATE strix_hy4_dfly_ref strix_spec strix_hip_token_sampling)  # DFly2 drafter pack (host) + its block preset
     target_link_libraries(strix_hy4_hip PRIVATE strix-weight)  # decode_q6 ":gptq": calibration moments (calib provenance)
