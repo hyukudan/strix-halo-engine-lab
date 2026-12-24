@@ -127,6 +127,10 @@ struct ApiConfig {
     std::string model_id = "qwen3.8-flash-next";
     std::uint32_t default_max_tokens = 4096;
     std::uint32_t planner_max_tokens = 512;
+    // Remote skeleton planner SSRF guard: per-request strix.planner_url is restricted to loopback
+    // http:// endpoints unless allow_remote_planner is true or the URL matches configured planner_url.
+    bool allow_remote_planner = false;
+    std::string planner_url;
     std::uint32_t http_slots = 0; // resolved capacity; zero leaves engine-specific headers unset
     bool thinking_loop_guard = false;  // greedy and sampled thinking requests
     std::string reasoning_closure_suffix = thinking_answer_separator;

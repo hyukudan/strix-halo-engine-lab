@@ -5,12 +5,26 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <optional>
 #include <regex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace strix::weight {
+
+struct CompiledPatternEntry {
+    std::string raw;
+    std::optional<std::regex> regex;
+};
+
+struct CompressedTensorsConfig::CompiledPatterns {
+    std::vector<CompiledPatternEntry> ignore;
+    std::vector<std::vector<CompiledPatternEntry>> group_targets;
+};
+
 namespace {
 
 constexpr std::size_t kMaxConfigBytes = 1024U * 1024U;
@@ -34,6 +48,21 @@ Status parse_u32(const serve::Json& j, std::string_view ctx, std::uint32_t& out)
     } catch (const std::exception& e) {
         return {Error::malformed, std::string(ctx) + ": " + e.what()};
     }
+}
+
+Status validate_no_actorder(const serve::Json* field, std::string_view ctx) {
+    if (!field || field->is_null()) return {Error::ok, {}};
+    if (field->is_bool()) {
+        if (!field->as_bool()) return {Error::ok, {}};
+        return {Error::unsupported_arithmetic, std::string(ctx) + ": activation ordering (actorder) is unsupported"};
+    }
+    if (field->is_string()) {
+        const auto& v = field->as_string();
+        if (v.empty() || v == "none") return {Error::ok, {}};
+        return {Error::unsupported_arithmetic,
+                std::string(ctx) + ": unsupported activation ordering actorder='" + v + "'"};
+    }
+    return {Error::malformed, std::string(ctx) + ": expected null, boolean, or string"};
 }
 
 Status parse_quant_args(const serve::Json& obj, std::string_view ctx, CompressedQuantArgs& out) {
@@ -73,15 +102,17 @@ Status parse_quant_args(const serve::Json& obj, std::string_view ctx, Compressed
         if (!dyn->is_bool()) return {Error::malformed, std::string(ctx) + ".dynamic: expected boolean"};
         out.dynamic = dyn->as_bool();
     }
+    if (auto s = validate_no_actorder(obj.find("actorder"), std::string(ctx) + ".actorder"); !s) return s;
     return {Error::ok, {}};
 }
 
-Status validate_pattern(std::string_view pattern, std::string_view ctx) {
+Status compile_pattern(std::string_view pattern, std::string_view ctx, CompiledPatternEntry& out) {
     if (pattern.empty()) return {Error::malformed, std::string(ctx) + ": empty target/ignore pattern"};
+    out.raw = std::string(pattern);
+    out.regex.reset();
     if (pattern.starts_with("re:")) {
         try {
-            const std::regex compiled(std::string(pattern.substr(3)), std::regex::ECMAScript);
-            (void)compiled;
+            out.regex.emplace(std::string(pattern.substr(3)), std::regex::ECMAScript);
         } catch (const std::regex_error& e) {
             return {Error::malformed, std::string(ctx) + ": invalid regex '" + std::string(pattern) + "': " + e.what()};
         }
@@ -125,8 +156,11 @@ Status classify_group_scheme(const CompressedConfigGroup& group, CompressedQuant
 Status parse_group_recursive(const std::string& name,
                              const serve::Json& obj,
                              std::string_view default_format,
-                             std::vector<CompressedConfigGroup>& out) {
+                             std::vector<CompressedConfigGroup>& out,
+                             std::vector<std::vector<CompiledPatternEntry>>& compiled_targets) {
     if (!obj.is_object()) return {Error::malformed, "config_groups." + name + ": expected object"};
+
+    if (auto s = validate_no_actorder(obj.find("actorder"), "config_groups." + name + ".actorder"); !s) return s;
 
     CompressedConfigGroup group;
     group.name = name;
@@ -160,29 +194,40 @@ Status parse_group_recursive(const std::string& name,
     const auto* targets = obj.find("targets");
     if (!targets || !targets->is_array() || targets->as_array().empty())
         return {Error::malformed, "config_groups." + name + ": targets must be a non-empty string array"};
+    std::vector<CompiledPatternEntry> group_compiled;
+    group_compiled.reserve(targets->as_array().size());
     for (const auto& entry : targets->as_array()) {
         if (!entry.is_string())
             return {Error::malformed, "config_groups." + name + ".targets: expected string"};
-        if (auto s = validate_pattern(entry.as_string(), "config_groups." + name + ".targets"); !s) return s;
+        CompiledPatternEntry compiled;
+        if (auto s = compile_pattern(entry.as_string(), "config_groups." + name + ".targets", compiled); !s) return s;
         group.targets.push_back(entry.as_string());
+        group_compiled.push_back(std::move(compiled));
     }
 
     if (auto s = classify_group_scheme(group, group.scheme); !s) return s;
     out.push_back(std::move(group));
+    compiled_targets.push_back(std::move(group_compiled));
 
     // Some real checkpoints (including tencent/Hy4.1-flash-INT4) nest sub-groups inside a parent group
     // object (e.g. draft_fp8_block_dfly.dfly_private_lm_head and draft_fp8_block_dfly.dfly_lc_proj).
     for (const auto& [key, val] : obj.as_object()) {
         if (is_reserved_group_key(key)) continue;
         if (val.is_object() && val.find("weights") != nullptr) {
-            if (auto s = parse_group_recursive(name + "." + key, val, default_format, out); !s) return s;
+            if (auto s = parse_group_recursive(name + "." + key, val, default_format, out, compiled_targets); !s)
+                return s;
         }
     }
     return {Error::ok, {}};
 }
 
-bool pattern_matches(std::string_view pattern, std::string_view module_name) {
+bool pattern_matches(std::string_view pattern,
+                     const CompiledPatternEntry* cached,
+                     std::string_view module_name) {
     if (pattern.starts_with("re:")) {
+        if (cached && cached->raw == pattern && cached->regex.has_value()) {
+            return std::regex_search(module_name.begin(), module_name.end(), *cached->regex);
+        }
         const std::regex re(std::string(pattern.substr(3)), std::regex::ECMAScript);
         return std::regex_search(module_name.begin(), module_name.end(), re);
     }
@@ -248,22 +293,29 @@ Status parse_compressed_tensors_config(std::string_view config_json, CompressedT
         if (const auto* kv = qc->find("kv_cache_scheme"); kv && !kv->is_null()) {
             return {Error::unsupported_arithmetic, "compressed-tensors: kv_cache_scheme is unsupported"};
         }
+        if (auto s = validate_no_actorder(qc->find("actorder"), "quantization_config.actorder"); !s) return s;
 
+        auto compiled = std::make_shared<CompressedTensorsConfig::CompiledPatterns>();
         const auto* groups = qc->find("config_groups");
         if (!groups || !groups->is_object() || groups->as_object().empty())
             return {Error::malformed, "quantization_config.config_groups: expected non-empty object"};
         for (const auto& [name, obj] : groups->as_object()) {
-            if (auto s = parse_group_recursive(name, obj, out.format, out.groups); !s) return s;
+            if (auto s = parse_group_recursive(name, obj, out.format, out.groups, compiled->group_targets); !s)
+                return s;
         }
 
         if (const auto* ignore = qc->find("ignore"); ignore && !ignore->is_null()) {
             if (!ignore->is_array()) return {Error::malformed, "quantization_config.ignore: expected array"};
+            compiled->ignore.reserve(ignore->as_array().size());
             for (const auto& entry : ignore->as_array()) {
                 if (!entry.is_string()) return {Error::malformed, "quantization_config.ignore: expected string"};
-                if (auto s = validate_pattern(entry.as_string(), "quantization_config.ignore"); !s) return s;
+                CompiledPatternEntry pat;
+                if (auto s = compile_pattern(entry.as_string(), "quantization_config.ignore", pat); !s) return s;
                 out.ignore.push_back(entry.as_string());
+                compiled->ignore.push_back(std::move(pat));
             }
         }
+        out.compiled_patterns = std::move(compiled);
 
         return {Error::ok, {}};
     } catch (const std::exception& e) {
@@ -273,14 +325,22 @@ Status parse_compressed_tensors_config(std::string_view config_json, CompressedT
 
 CompressedModuleMatch classify_compressed_module(const CompressedTensorsConfig& config,
                                                  std::string_view module_name) {
-    for (const auto& pat : config.ignore) {
-        if (pattern_matches(pat, module_name)) {
+    const auto* compiled = config.compiled_patterns.get();
+    for (std::size_t i = 0; i < config.ignore.size(); ++i) {
+        const CompiledPatternEntry* cached =
+            (compiled && i < compiled->ignore.size()) ? &compiled->ignore[i] : nullptr;
+        if (pattern_matches(config.ignore[i], cached, module_name)) {
             return {CompressedQuantScheme::unquantized, {}, true};
         }
     }
-    for (const auto& group : config.groups) {
-        for (const auto& pat : group.targets) {
-            if (pattern_matches(pat, module_name)) {
+    for (std::size_t g = 0; g < config.groups.size(); ++g) {
+        const auto& group = config.groups[g];
+        const auto* group_cached =
+            (compiled && g < compiled->group_targets.size()) ? &compiled->group_targets[g] : nullptr;
+        for (std::size_t t = 0; t < group.targets.size(); ++t) {
+            const CompiledPatternEntry* cached =
+                (group_cached && t < group_cached->size()) ? &(*group_cached)[t] : nullptr;
+            if (pattern_matches(group.targets[t], cached, module_name)) {
                 return {group.scheme, group.name, false};
             }
         }
@@ -298,6 +358,11 @@ Status validate_compressed_module_tensors(const CompressedTensorsConfig& config,
 
     const auto match = classify_compressed_module(config, module_name);
     const std::string prefix(module_name);
+
+    if (find_tensor(index, prefix + ".weight_g_idx") != nullptr) {
+        return {Error::unsupported_arithmetic,
+                prefix + ": weight_g_idx (activation ordering) is unsupported"};
+    }
 
     if (match.scheme == CompressedQuantScheme::int4_g128_pack_quantized) {
         if (expected_cols % kInt4GroupSize != 0U) {

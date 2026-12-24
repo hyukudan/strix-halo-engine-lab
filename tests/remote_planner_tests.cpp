@@ -78,6 +78,55 @@ void test_is_safe_planner_url() {
     check(!is_safe_planner_url("http://127.0.0.1:8080/a*b"), "reject glob");
 }
 
+void test_loopback_and_api_planner_url_validation() {
+    // Loopback URLs accepted by is_loopback_planner_url
+    check(is_loopback_planner_url("http://127.0.0.1:8080/v1/chat/completions"), "127.0.0.1 loopback");
+    check(is_loopback_planner_url("http://127.255.0.1:8080/v1/chat/completions"), "127.x.y.z loopback");
+    check(is_loopback_planner_url("http://localhost:8080/v1/chat/completions"), "localhost loopback");
+    check(is_loopback_planner_url("http://LOCALHOST:8080/v1/chat/completions"), "LOCALHOST loopback");
+    check(is_loopback_planner_url("http://[::1]:8080/v1/chat/completions"), "IPv6 ::1 loopback");
+    check(is_loopback_planner_url("http://[0:0:0:0:0:0:0:1]:8080/v1/chat/completions"), "IPv6 full ::1 loopback");
+
+    // Non-loopback / SSRF / ambiguous tricks rejected by is_loopback_planner_url
+    check(!is_loopback_planner_url("http://192.168.1.50:8080/v1/chat/completions"), "LAN IP not loopback");
+    check(!is_loopback_planner_url("http://169.254.169.254/latest/meta-data"), "link-local metadata not loopback");
+    check(!is_loopback_planner_url("http://0.0.0.0:8080/v1/chat/completions"), "0.0.0.0 not loopback");
+    check(!is_loopback_planner_url("http://127.1:8080/v1/chat/completions"), "short IPv4 not loopback");
+    check(!is_loopback_planner_url("http://0177.0.0.1:8080/v1/chat/completions"), "octal IPv4 not loopback");
+    check(!is_loopback_planner_url("http://127.0.0.01:8080/v1/chat/completions"), "leading zero octet not loopback");
+    check(!is_loopback_planner_url("http://127.0.0.1.evil.com:8080/v1"), "spoofed IPv4 suffix not loopback");
+    check(!is_loopback_planner_url("http://localhost.evil.com:8080/v1"), "spoofed localhost suffix not loopback");
+    check(!is_loopback_planner_url("http://[fe80::1]:8080/v1"), "IPv6 link-local not loopback");
+
+    // validate_api_planner_url: loopback http:// allowed by default
+    check(validate_api_planner_url("http://127.0.0.1:8080/v1/chat/completions").empty(), "loopback http valid");
+    check(validate_api_planner_url("http://localhost:11434/v1/chat/completions").empty(), "localhost http valid");
+    check(validate_api_planner_url("http://[::1]:8080/v1/chat/completions").empty(), "ipv6 loopback http valid");
+
+    // Reject https:// explicitly (even on loopback or with allow_remote=true)
+    {
+        const std::string err = validate_api_planner_url("https://127.0.0.1:8443/v1/chat/completions", true);
+        check(!err.empty() && err.find("https://") != std::string::npos, "reject https:// with explicit message");
+    }
+
+    // Reject invalid schemes / unsafe chars / bad ports
+    check(!validate_api_planner_url("file:///etc/passwd", true).empty(), "reject file://");
+    check(!validate_api_planner_url("http://127.0.0.1:99999/v1/chat/completions", true).empty(), "reject port > 65535");
+    check(!validate_api_planner_url("http://127.0.0.1:0/v1/chat/completions", true).empty(), "reject port 0");
+    check(!validate_api_planner_url("http://127.0.0.1:8080/v1;id", true).empty(), "reject shell metachar");
+
+    // SSRF guard: non-loopback rejected unless allow_remote or matching configured_planner_url
+    {
+        const std::string lan = "http://192.168.1.50:8080/v1/chat/completions";
+        const std::string err = validate_api_planner_url(lan, false, {});
+        check(!err.empty() && err.find("loopback") != std::string::npos, "non-loopback rejected without opt-in");
+        check(validate_api_planner_url(lan, true, {}).empty(), "non-loopback allowed with allow_remote=true");
+        check(validate_api_planner_url(lan, false, lan).empty(), "non-loopback allowed when matching configured URL");
+        check(!validate_api_planner_url(lan, false, "http://192.168.1.99:8080/v1/chat/completions").empty(),
+              "non-loopback rejected when configured URL differs");
+    }
+}
+
 void test_build_request_json() {
     RemotePlannerConfig cfg;
     cfg.url = "http://192.168.1.50:8080/v1/chat/completions";
@@ -459,6 +508,7 @@ void test_default_inprocess_http_transport() {
 
 int main() {
     test_is_safe_planner_url();
+    test_loopback_and_api_planner_url_validation();
     test_build_request_json();
     test_parse_response();
     test_call_remote_planner_mock();

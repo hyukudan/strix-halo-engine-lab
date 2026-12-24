@@ -544,16 +544,21 @@ struct HipMtpRuntime::Impl {
         } catch(...) {failure();throw;}
     }
     // Enqueues step k; false when the chain has no step left.
-    bool chain_launch_step(bool recording=false) {
+    bool chain_launch_step(bool recording=false, bool use_device_frontier=false) {
         if(cs.stop || cs.k>=cs.requested) return false;
         try {
             void* stream=owner->stream();
             const auto* hidden=cs.hidden;
             const bool device_draft=cs.device_draft;
             const auto k=cs.k;
+            const bool device_frontier=recording && use_device_frontier && fixed_frontier_device!=nullptr;
             {
                 auto c=context(next_source+k);c.halt=step_halt();
-                if(recording && fixed_frontier_device) c.device_position=&fixed_frontier_device->positions[k];
+                if(device_frontier) {
+                    require(k<FixedChainFrontier::kMaxPositions,
+                        "MTP fixed-chain frontier position index out of range");
+                    c.device_position=&fixed_frontier_device->positions[k];
+                }
                 if(k && k<=cs.lookup_prefix.size()) launch_hip_mtp_embedding(c,cs.lookup_prefix[k-1U],stream);
                 else if(k) launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
                 else if(device_seed.packet) {
@@ -561,7 +566,7 @@ struct HipMtpRuntime::Impl {
                     const std::uint32_t* token=nullptr;
                     launch_hip_mtp_embedding_rows({&c,1U},{&token,1U},{&checkpoint.pending,1U},stream);
                 } else if(device_seed.input) launch_hip_mtp_embedding_device(c,device_seed.input.get(),stream);
-                else if(recording && fixed_frontier_device) launch_hip_mtp_embedding_device(c,&fixed_frontier_device->token0,stream);
+                else if(device_frontier) launch_hip_mtp_embedding_device(c,&fixed_frontier_device->token0,stream);
                 else launch_hip_mtp_embedding(c,checkpoint.pending,stream);
                 auto input=fusion();input.halt=c.halt;
                 if(!forms.fusion) launch_hip_mtp_input_fusion(input,stream);
@@ -689,13 +694,13 @@ struct HipMtpRuntime::Impl {
     void enqueue_resident_fixed_chain() {
         require(active && cs.policy.fixed() && !batch_stream && cs.k==0U,
             "MTP fixed-chain graph requires an unlaunched resident draft");
-        const auto work=[&](bool recording) {
-            while(chain_launch_step(recording) && chain_after_step()) {}
+        const auto work=[&](bool recording, bool device_frontier) {
+            while(chain_launch_step(recording, device_frontier) && chain_after_step()) {}
         };
         // A paired selector owns a separate four-phase replay. Its exchange
         // is submitted from the host once per actual proposal, never nested.
         if(!spec::mtp_window_graph_enabled() || owner->qsa_pool() || draft->paired_selector()) {
-            work(false);
+            work(false, false);
             return;
         }
         const auto view=owner->view(HipMtpBuffer::wide_current);
@@ -725,7 +730,7 @@ struct HipMtpRuntime::Impl {
             cs.k=cs.depth;
             return;
         case spec::MtpWindowGraphAction::capture:
-            if(fixed_graph.record(key,frontier,stream,[&]{work(true);})) {
+            if(fixed_graph.record(key,frontier,stream,[&]{work(true, use_device_frontier);})) {
                 fixed_graph.launch(stream);
                 return;
             }
@@ -734,7 +739,7 @@ struct HipMtpRuntime::Impl {
         case spec::MtpWindowGraphAction::eager:
             break;
         }
-        work(false);
+        work(false, false);
     }
 
     std::shared_ptr<std::uint32_t> joined_status;
