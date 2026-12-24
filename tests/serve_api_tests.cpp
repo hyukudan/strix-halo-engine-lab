@@ -2112,6 +2112,12 @@ int main(int argc, char** argv) try {
     ApiService thinking_off_api(thinking_config, tokenizer, queue, engine.context_tokens(), false);
     thinking_config.default_thinking = true;
     ApiService thinking_on_api(thinking_config, tokenizer, queue, engine.context_tokens(), false);
+    auto allow_remote_planner_config = config;
+    allow_remote_planner_config.allow_remote_planner = true;
+    ApiService allow_remote_planner_api(allow_remote_planner_config, tokenizer, queue, engine.context_tokens(), false);
+    auto configured_planner_config = config;
+    configured_planner_config.planner_url = "http://192.168.1.50:8080/v1/chat/completions";
+    ApiService configured_planner_api(configured_planner_config, tokenizer, queue, engine.context_tokens(), false);
     HttpServerConfig http_config;
     http_config.port = 0;
     HttpServer server(http_config, [&](const HttpRequest& r, HttpResponseWriter& w) {
@@ -2136,6 +2142,8 @@ int main(int argc, char** argv) try {
         else if (mode == "default-policy") default_policy_api.handle(r, w);
         else if (mode == "fixed-seed") fixed_seed_api.handle(r, w);
         else if (mode == "server-seed") server_seed_api.handle(r, w);
+        else if (mode == "allow-remote-planner") allow_remote_planner_api.handle(r, w);
+        else if (mode == "configured-planner") configured_planner_api.handle(r, w);
         else if (mode == "throw-utf8") throw std::runtime_error("handler failed: caf\xc3\xa9\x01!");
         else if (mode == "throw-bad-utf8") throw std::runtime_error("handler failed: \xff\xc3(\xe2\x82 end");
         else api.handle(r, w);
@@ -2176,6 +2184,46 @@ int main(int argc, char** argv) try {
               "conflicting skeleton modes");
         check(http(port, "POST", path_chat, R"({"messages":[{"role":"user","content":"hi"}],"strix":{"skeleton":"bad"}})",
                    auth).status == 400, "invalid skeleton mode");
+        // Remote planner URL validation (P1-5): reject https://, invalid URLs, and non-loopback SSRF with 400.
+        {
+            const auto https_reply = http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":512,"strix":{"skeleton":"on","planner_url":"https://127.0.0.1:8443/v1/chat/completions"}})",
+                auth);
+            check(https_reply.status == 400 && https_reply.body.find("https://") != std::string::npos &&
+                  https_reply.body.find("strix.planner_url") != std::string::npos,
+                  "https:// planner_url rejected with 400");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"strix":{"skeleton":"on","planner_url":"file:///etc/passwd"}})",
+                auth).status == 400, "non-http planner_url rejected with 400");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"strix":{"skeleton":"on","planner_url":"http://127.0.0.1:99999/v1/chat/completions"}})",
+                auth).status == 400, "out-of-range port planner_url rejected with 400");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"strix":{"skeleton":"on","planner_url":"http://169.254.169.254/latest/meta-data"}})",
+                auth).status == 400, "metadata IP planner_url rejected by SSRF guard");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"strix":{"skeleton":"on","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})",
+                auth).status == 400, "non-loopback planner_url rejected without server opt-in");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://127.0.0.1:8080/v1/chat/completions"}})",
+                auth).status == 200, "loopback http:// planner_url accepted");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})",
+                auth + "X-Test-Config: allow-remote-planner\r\n").status == 200,
+                "non-loopback planner_url accepted with allow_remote_planner");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"https://192.168.1.50:8443/v1/chat/completions"}})",
+                auth + "X-Test-Config: allow-remote-planner\r\n").status == 400,
+                "https:// planner_url still rejected even with allow_remote_planner");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})",
+                auth + "X-Test-Config: configured-planner\r\n").status == 200,
+                "matching configured planner_url accepted");
+            check(http(port, "POST", path_chat,
+                R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.99:8080/v1/chat/completions"}})",
+                auth + "X-Test-Config: configured-planner\r\n").status == 400,
+                "non-matching remote planner_url rejected even when server has configured planner_url");
+        }
         // A terminal receipt parse throws inside ApiService after SSE headers. The API must let the server close
         // the connection, rather than swallowing the exception and answering a pipelined request inside the SSE.
         for (const auto* path : {"/v1/completions", "/v1/chat/completions", "/v1/messages"}) {

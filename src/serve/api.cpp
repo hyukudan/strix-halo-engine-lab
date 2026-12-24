@@ -2078,6 +2078,16 @@ struct ApiService::Impl {
                 if (!planner_url_field->is_string() || planner_url_field->as_string().empty())
                     throw ApiError(400, "invalid_request_error", "expected non-empty string", "strix.planner_url");
                 planner_url = planner_url_field->as_string();
+                if (const auto err = validate_api_planner_url(planner_url, config.allow_remote_planner, config.planner_url);
+                    !err.empty()) {
+                    throw ApiError(400, "invalid_request_error", err, "strix.planner_url");
+                }
+            } else if (mode != SkeletonMode::off && !config.planner_url.empty()) {
+                planner_url = config.planner_url;
+                if (const auto err = validate_api_planner_url(planner_url, /*allow_remote=*/true, config.planner_url);
+                    !err.empty()) {
+                    throw ApiError(500, "server_error", "misconfigured server planner_url: " + err);
+                }
             }
 
             const auto* planner_model_field = options ? options->find("planner_model") : nullptr;

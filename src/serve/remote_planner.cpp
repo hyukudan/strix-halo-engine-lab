@@ -224,6 +224,97 @@ bool is_safe_planner_url(std::string_view url) noexcept {
     return true;
 }
 
+namespace {
+
+bool is_loopback_ipv4(std::string_view host) noexcept {
+    std::size_t pos = 0;
+    for (int octet_idx = 0; octet_idx < 4; ++octet_idx) {
+        if (pos >= host.size()) return false;
+        const std::size_t dot = host.find('.', pos);
+        if ((octet_idx < 3 && dot == std::string_view::npos) ||
+            (octet_idx == 3 && dot != std::string_view::npos)) {
+            return false;
+        }
+        const std::string_view part = dot == std::string_view::npos
+            ? host.substr(pos)
+            : host.substr(pos, dot - pos);
+        if (part.empty() || part.size() > 3) return false;
+        // Reject leading zeros (e.g. octal forms like 0177.0.0.1).
+        if (part.size() > 1 && part.front() == '0') return false;
+        std::uint32_t val = 0;
+        for (char c : part) {
+            if (c < '0' || c > '9') return false;
+            val = val * 10u + static_cast<std::uint32_t>(c - '0');
+        }
+        if (val > 255u) return false;
+        if (octet_idx == 0 && val != 127u) return false;
+        pos = dot == std::string_view::npos ? host.size() : dot + 1;
+    }
+    return true;
+}
+
+bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool is_loopback_planner_url(std::string_view url) noexcept {
+    if (!is_safe_planner_url(url)) return false;
+    const std::string_view rest = url.starts_with("https://") ? url.substr(8) : url.substr(7);
+    const std::size_t auth_end = rest.find_first_of("/?#");
+    const std::string_view authority = auth_end == std::string_view::npos ? rest : rest.substr(0, auth_end);
+    if (authority.empty()) return false;
+
+    if (authority.front() == '[') {
+        const std::size_t close_bracket = authority.find(']');
+        if (close_bracket == std::string_view::npos || close_bracket <= 1) return false;
+        const std::string_view host = authority.substr(1, close_bracket - 1);
+        return host == "::1" || host == "0:0:0:0:0:0:0:1";
+    }
+
+    const std::size_t colon = authority.find(':');
+    const std::string_view host = colon == std::string_view::npos ? authority : authority.substr(0, colon);
+    return ascii_iequals(host, "localhost") || is_loopback_ipv4(host);
+}
+
+std::string validate_api_planner_url(
+    std::string_view url,
+    bool allow_remote,
+    std::string_view configured_planner_url) {
+    if (url.empty()) {
+        return "expected non-empty string";
+    }
+    if (url.starts_with("https://")) {
+        return "remote planner default HTTP client does not support https:// (TLS); use an http:// endpoint";
+    }
+    if (!is_safe_planner_url(url)) {
+        return "invalid or unsafe planner_url; expected a valid http:// URL";
+    }
+    std::string host;
+    std::uint16_t port = 0;
+    std::string target;
+    std::string parse_err;
+    if (!parse_planner_http_url(url, host, port, target, parse_err)) {
+        return parse_err;
+    }
+    if (!allow_remote &&
+        (configured_planner_url.empty() || url != configured_planner_url) &&
+        !is_loopback_planner_url(url)) {
+        return "non-loopback planner_url requires explicit server-side opt-in "
+               "(allow_remote_planner) or a matching configured planner_url";
+    }
+    return {};
+}
+
 std::string build_remote_planner_request_json(
     const RemotePlannerConfig& cfg,
     std::string_view user_prompt,

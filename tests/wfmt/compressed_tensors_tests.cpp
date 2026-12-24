@@ -349,6 +349,17 @@ void test_synthetic_tensor_validation(const w::CompressedTensorsConfig& cfg) {
     CT_CHECK(!bool(w::validate_compressed_module_tensors(cfg, bad_zp, moe, 64, 256)),
              "must reject weight_zero_point on symmetric INT4");
 
+    // Reject weight_g_idx (activation ordering) on INT4
+    const auto bad_gidx = index_synthetic({
+        {moe + ".weight_packed", "I32", {64, 32}, {}},
+        {moe + ".weight_scale", "BF16", {64, 2}, {}},
+        {moe + ".weight_shape", "I64", {2}, i64_pair_bytes(64, 256)},
+        {moe + ".weight_g_idx", "I32", {256}, {}},
+    });
+    const auto gidx_st = w::validate_compressed_module_tensors(cfg, bad_gidx, moe, 64, 256);
+    CT_CHECK(!bool(gidx_st) && gidx_st.code == w::Error::unsupported_arithmetic,
+             "must reject weight_g_idx with unsupported_arithmetic");
+
     // Reject wrong FP8 scale grid
     const auto bad_fp8_scale = index_synthetic({
         {attn + ".weight", "F8_E4M3", {256, 384}, {}},
@@ -409,12 +420,42 @@ void test_error_rejections() {
          R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false},"output_activations":{"num_bits":8,"type":"float","strategy":"tensor"},"targets":["re:.*"]}}})"},
         {"invalid target regex",
          R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false},"targets":["re:[unclosed"]}}})"},
+        {"unsupported actorder group",
+         R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false,"actorder":"group"},"targets":["re:.*"]}}})"},
+        {"unsupported actorder static",
+         R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false,"actorder":"static"},"targets":["re:.*"]}}})"},
+        {"unsupported actorder weight",
+         R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false,"actorder":"weight"},"targets":["re:.*"]}}})"},
+        {"unsupported actorder true",
+         R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false,"actorder":true},"targets":["re:.*"]}}})"},
+        {"malformed actorder integer",
+         R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false,"actorder":1},"targets":["re:.*"]}}})"},
+        {"unsupported top-level actorder",
+         R"({"quant_method":"compressed-tensors","actorder":"group","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false},"targets":["re:.*"]}}})"},
     };
 
     for (const auto& [label, json] : bad_cases) {
         w::CompressedTensorsConfig out;
         const auto st = w::parse_compressed_tensors_config(json, out);
         CT_CHECK(!bool(st), "expected rejection for %s", label);
+    }
+
+    // Explicit disabled actorder spellings (null, false, "none") remain accepted.
+    for (const char* actorder_val : {"null", "false", R"("none")"}) {
+        const std::string json =
+            std::string(R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false,"actorder":)") +
+            actorder_val + R"(},"targets":["re:.*\\.gate_proj$"]}}})";
+        w::CompressedTensorsConfig out;
+        const auto st = w::parse_compressed_tensors_config(json, out);
+        CT_CHECK(bool(st), "expected acceptance for actorder=%s: %s", actorder_val, st.detail.c_str());
+        CT_CHECK(out.compiled_patterns != nullptr, "expected compiled_patterns cache populated");
+        const auto m = w::classify_compressed_module(out, "model.layers.0.mlp.gate_proj");
+        CT_CHECK(m.scheme == w::CompressedQuantScheme::int4_g128_pack_quantized, "cached regex match");
+        // Verify mutation safety if a caller modifies ignore after parsing.
+        out.ignore.push_back("re:.*\\.gate_proj$");
+        const auto m_ignored = w::classify_compressed_module(out, "model.layers.0.mlp.gate_proj");
+        CT_CHECK(m_ignored.ignored && m_ignored.scheme == w::CompressedQuantScheme::unquantized,
+                 "fallback regex match after mutation");
     }
 }
 

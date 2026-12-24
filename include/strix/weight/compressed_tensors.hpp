@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -38,11 +39,15 @@ struct CompressedConfigGroup {
 };
 
 struct CompressedTensorsConfig {
+    struct CompiledPatterns;
+
     std::string quant_method;
     std::string format;
     std::string quantization_status;
     std::vector<CompressedConfigGroup> groups;
     std::vector<std::string> ignore;
+    // Precompiled regex cache populated by parse_compressed_tensors_config().
+    std::shared_ptr<const CompiledPatterns> compiled_patterns;
 };
 
 struct CompressedModuleMatch {

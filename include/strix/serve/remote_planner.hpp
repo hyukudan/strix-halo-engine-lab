@@ -33,6 +33,19 @@ using HttpPostFn = std::function<bool(
 // and contains no whitespace, control characters, or shell metacharacters.
 [[nodiscard]] bool is_safe_planner_url(std::string_view url) noexcept;
 
+// Returns true if url uses http:// or https:// with an explicit loopback host
+// (localhost, canonical IPv4 127.0.0.0/8, or IPv6 [::1] / [0:0:0:0:0:0:0:1]).
+[[nodiscard]] bool is_loopback_planner_url(std::string_view url) noexcept;
+
+// Validates a planner_url for the built-in in-process HTTP client used by ApiService.
+// Rejects https:// (TLS unsupported), unsafe/malformed URLs, invalid ports, and
+// non-loopback hosts unless allow_remote is true or url matches configured_planner_url.
+// Returns an empty string when valid, or an error description suitable for HTTP 400.
+[[nodiscard]] std::string validate_api_planner_url(
+    std::string_view url,
+    bool allow_remote = false,
+    std::string_view configured_planner_url = {});
+
 // Builds an OpenAI-compatible /v1/chat/completions JSON request body for the remote planner.
 [[nodiscard]] std::string build_remote_planner_request_json(
     const RemotePlannerConfig& cfg,
