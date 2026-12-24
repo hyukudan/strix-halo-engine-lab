@@ -3,6 +3,7 @@
 // (src/hy4/serve/session_service.cpp): the model only declares its speculative capability; the shared default
 // resolver (strix/session/speculation_default.hpp) decides. Host-only.
 #include "strix/model_data/hy4_1_flash.hpp"
+#include "strix/model_data/hy4_1_flash_int4.hpp"
 #include "strix/model_data/hy4_flash.hpp"
 #include "strix/model_description.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
@@ -31,6 +32,10 @@ struct BlockDrafterPolicy {
 };
 
 [[nodiscard]] inline BlockDrafterPolicy block_drafter_policy(std::string_view model_name) {
+    if (model_name == ::strix::model_data::hy4_1_flash_int4::name || model_name == "hy4_1_flash_int4") {
+        namespace v41_int4 = ::strix::model_data::hy4_1_flash_int4::drafter::policy;
+        return {v41_int4::block, std::string(v41_int4::block_sidecar)};
+    }
     if (model_name == ::strix::model_data::hy4_1_flash::name || model_name == "hy4_1_flash") {
         namespace v41 = ::strix::model_data::hy4_1_flash::drafter::policy;
         return {v41::block, std::string(v41::block_sidecar)};

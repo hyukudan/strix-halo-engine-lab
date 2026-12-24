@@ -198,7 +198,7 @@ public:
         forward_.reset();
         const double best = spec::probe_verify_step(forward_, 0U).value();
         forward_.reset();
-        rows::seed_spec_options(prices_, best, 2U, trip_ms, gathers);
+        rows::seed_spec_options(prices_, best, 2U, trip_ms, gathers, {}, forward_.has_int4_experts());
         return best;
     }
 
@@ -285,7 +285,7 @@ private:
             step_ms = spec::probe_verify_step(forward_, anchor).value();
             if (cached_solo_step_ms_ != nullptr) *cached_solo_step_ms_ = step_ms;
         }
-        rows::seed_spec_options(prices_, step_ms, 1U);
+        rows::seed_spec_options(prices_, step_ms, 1U, 0.0, 0U, {}, forward_.has_int4_experts());
     }
 
     hb::Forward& forward_;

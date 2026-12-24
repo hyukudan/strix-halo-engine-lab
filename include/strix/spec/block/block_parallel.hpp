@@ -221,6 +221,9 @@ template <class Forward>
 // absorbed K_b / V_b, BF16 head, F32 router), selected K/V per row, one routed expert of one layer (Q4_K gate + up
 // 1536 x 1536 each, Q6_K down 1536 x 1536 = 4.59 MB), 512 experts top 16 on 41 MoE layers.
 [[nodiscard]] MoeVerifyBytes hy4_verify_bytes();
+// HY4.1-flash-INT4 target, one node: native 68 B/group symmetric int4_g128 routed experts
+// (3 x 1536 x 1536 x 68/128 = 3.76 MB per expert) + Q8_0 decode head.
+[[nodiscard]] MoeVerifyBytes hy4_int4_verify_bytes();
 
 // Verify cost of a routed-MoE target in the terms a pass actually spends (any backend, any topology):
 //   ms(R) = fixed_ms + trips x trip_ms + per_row_ms x R + per_expert_ms x reads(R)

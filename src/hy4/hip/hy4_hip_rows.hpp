@@ -58,6 +58,7 @@ inline constexpr std::uint32_t kMaxServeSlots = 64;
 // Seeds of the speculative decode (the record route, strix-hy4-rows --mtp): the verify-pass byte model's bandwidth (GB/s)
 // and the chain's stated confidence, the host oracle's prose conditionals P(run >= k) .714 .452 .197 .133 .034 .017.
 inline constexpr double kVerifySeedGbps = 207.0;
+inline constexpr double kVerifySeedInt4Gbps = 265.0;
 inline constexpr std::array<double, 6> kChainSurvival{0.714, 0.633, 0.436, 0.675, 0.256, 0.5};
 // DFly2 block arm seeds (estimated for the Q8_0 drafter and FAST head, refined online):
 // flush = one block pass (embedding, 5 draft layers, the head over the rows), step = one hidden-correction slot.
@@ -765,13 +766,16 @@ inline std::vector<double> parse_verify_seeds(const std::string& text) {
 }
 
 inline void seed_spec_options(SpecOptions& options, double plain_ms, std::uint32_t ranks = 1U, double trip_ms = 0.0,
-                              std::uint32_t gathers = 0U, std::span<const double> measured = {}) {
+                              std::uint32_t gathers = 0U, std::span<const double> measured = {},
+                              bool int4_experts = false) {
     options.chain_survival.assign(kChainSurvival.begin(), kChainSurvival.end());
     if (!measured.empty()) {
         options.verify_ms.assign(measured.begin(), measured.end());
         return;
     }
-    const auto cost = spec::moe_verify_cost(spec::hy4_verify_bytes(), plain_ms, kVerifySeedGbps, ranks, trip_ms, gathers);
+    const auto bytes = int4_experts ? spec::hy4_int4_verify_bytes() : spec::hy4_verify_bytes();
+    const double gbps = int4_experts ? kVerifySeedInt4Gbps : kVerifySeedGbps;
+    const auto cost = spec::moe_verify_cost(bytes, plain_ms, gbps, ranks, trip_ms, gathers);
     options.verify_ms.clear();
     for (std::uint32_t r = 1; r <= options.max_rows; ++r) options.verify_ms.push_back(spec::seed_ms(cost, r));
 }
@@ -1003,6 +1007,7 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
     res.chain_calls = f.dfly_blocks() - blocks0;
     res.chain_drafts = ch.passes();
     res.chain_ms = f.dfly_ms() - ms0;
+    res.verify_ms = target.verify_ms();
     return res;
 }
 

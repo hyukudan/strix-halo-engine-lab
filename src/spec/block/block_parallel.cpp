@@ -324,6 +324,21 @@ MoeVerifyBytes hy4_verify_bytes() {
     return m;
 }
 
+MoeVerifyBytes hy4_int4_verify_bytes() {
+    // Official Hy4.1-flash INT4 checkpoint: native 68 B/group symmetric int4_g128 gate + up + down experts
+    // (3 x 1536 x 1536 x 68/128 = 3.76 MB per expert) + Q8_0 Linears + Q8_0 decode head (0.39 GB).
+    constexpr double elems = 1536.0 * 1536.0;
+    constexpr double expert_bytes = 3.0 * elems * 68.0 / 128.0;
+    MoeVerifyBytes m;
+    m.per_row_gb = 0.046;
+    m.fixed_gb = 7.20 - m.per_row_gb;
+    m.expert_gb = expert_bytes * 1e-9;
+    m.experts = 512U;
+    m.top_k = 16U;
+    m.moe_layers = 41U;
+    return m;
+}
+
 double expected_emitted(double alpha, std::uint32_t rows) {
     double e = 0.0, a = 1.0;
     for (std::uint32_t i = 0; i < rows; ++i) {

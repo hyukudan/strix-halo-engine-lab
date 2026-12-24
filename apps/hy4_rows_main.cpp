@@ -340,10 +340,12 @@ int main(int argc, char** argv) {
         bool union_ab = false;  // bench: rows check + strict ABAB verify timing, expert union off / on (one load)
         std::vector<double> verify_ms;
         double gbps = hb::rows::kVerifySeedGbps;
+        bool gbps_explicit = false;
         bool mtp = false, mtp_copy = true;
         std::vector<double> chain_ms, survival, dfly_ms;
         std::uint32_t dfly_block = 0, dfly_reps = 1;
         std::string arms_text = "mtp,dfly";  // sel only when named (the selector is opt-in)
+        bool arms_explicit = false;
         std::string taps_dir;
         std::uint32_t taps_gen = 128, depth = 6;
         // tensor-parallel pair (Forward::enable_tp on both ranks, each holding the whole pack): rank 0 drafts and decides,
@@ -369,7 +371,7 @@ int main(int argc, char** argv) {
             else if (a == "--spec" && more) spec_n = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             else if (a == "--max-rows" && more) max_rows = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             else if (a == "--verify-ms" && more) verify_ms = read_list(argv[++i]);
-            else if (a == "--gbps" && more) gbps = std::stod(argv[++i]);
+            else if (a == "--gbps" && more) { gbps = std::stod(argv[++i]); gbps_explicit = true; }
             else if (a == "--union-ab") union_ab = true;
             else if (a == "--mtp") mtp = true;
             else if (a == "--dfly" && more) o.dfly = argv[++i];
@@ -377,7 +379,7 @@ int main(int argc, char** argv) {
             else if (a == "--dfly-block" && more) dfly_block = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             else if (a == "--dfly-reps" && more) dfly_reps = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             else if (a == "--dfly-ms" && more) dfly_ms = read_list(argv[++i]);
-            else if (a == "--arms" && more) arms_text = argv[++i];
+            else if (a == "--arms" && more) { arms_text = argv[++i]; arms_explicit = true; }
             else if (a == "--head-q8" && more) o.head_q8 = std::stoul(argv[++i]) != 0UL;
             else if (a == "--tp-rank" && more) tp_rank = static_cast<int>(std::stoul(argv[++i]));
             else if (a == "--tp-transport" && more) tp_spec = argv[++i];
@@ -406,8 +408,9 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("usage: strix-hy4-rows PART.gguf... --ids-file F | --content L=F ... [...]");
         const auto& prompt = contents.front().second;
         if (mtp && o.prompt_rows == 0U) throw std::invalid_argument("--mtp needs --prompt-rows");
-        if (!o.dfly.empty() && (!mtp || !taps_dir.empty() || dfly_reps == 0U))
-            throw std::invalid_argument("--dfly needs --mtp (the prompt rows' hidden workspace), not --mtp-taps; --dfly-reps >= 1");
+        if (!o.dfly.empty() && (o.prompt_rows == 0U || !taps_dir.empty() || dfly_reps == 0U))
+            throw std::invalid_argument("--dfly needs --prompt-rows (the prompt rows' hidden workspace), not --mtp-taps; --dfly-reps >= 1");
+        if (!o.dfly.empty() && !mtp && !arms_explicit) arms_text = "dfly";
         if (!dfly_ms.empty() && dfly_ms.size() != 2U) throw std::invalid_argument("--dfly-ms STEP,FLUSH");
         if (!taps_dir.empty() && !mtp) throw std::invalid_argument("--mtp-taps needs --mtp");
         if (!chain_ms.empty() && chain_ms.size() != 2U) throw std::invalid_argument("--chain-ms STEP,FLUSH");
@@ -553,10 +556,14 @@ int main(int argc, char** argv) {
             while (!rest.empty()) {
                 const auto comma = rest.find(',');
                 const auto t = rest.substr(0, comma);
-                if (t == "mtp") round.push_back(kMtp);
-                else if (t == "dfly") round.push_back(kDfly);
-                else if (t == "sel") round.push_back(kSel);
-                else throw std::invalid_argument("--arms takes mtp, dfly and sel");
+                if (t == "mtp") {
+                    if (!mtp) throw std::invalid_argument("--arms mtp requires --mtp");
+                    round.push_back(kMtp);
+                } else if (t == "dfly") round.push_back(kDfly);
+                else if (t == "sel") {
+                    if (!mtp) throw std::invalid_argument("--arms sel requires --mtp");
+                    round.push_back(kSel);
+                } else throw std::invalid_argument("--arms takes mtp, dfly and sel");
                 if (comma == std::string_view::npos) break;
                 rest.remove_prefix(comma + 1U);
             }
@@ -580,8 +587,13 @@ int main(int argc, char** argv) {
             if (!verify_ms.empty()) so.verify_ms = verify_ms;
             // tensor-parallel: each rank reads half the bytes and pays the gathers (the one-node seed exceeds the pair's
             // plain wall and was refused): the seed rule strix-hy4-rank calls
-            else if (tpg) hb::rows::seed_spec_options(so, step_ms, 2U, tp_trip_ms, f.tp_gathers_per_step());
-            else so.verify_ms = strix::spec::moe_verify_seed_ms(strix::spec::hy4_verify_bytes(), step_ms, gbps, max_rows);
+            else if (tpg) hb::rows::seed_spec_options(so, step_ms, 2U, tp_trip_ms, f.tp_gathers_per_step(), {}, f.has_int4_experts());
+            else {
+                const bool int4_exps = f.has_int4_experts();
+                const auto vbytes = int4_exps ? strix::spec::hy4_int4_verify_bytes() : strix::spec::hy4_verify_bytes();
+                const double seed_gbps = (!gbps_explicit && int4_exps) ? hb::rows::kVerifySeedInt4Gbps : gbps;
+                so.verify_ms = strix::spec::moe_verify_seed_ms(vbytes, step_ms, seed_gbps, max_rows);
+            }
             std::uint64_t plain_fnv = 1469598103934665603ULL;  // the plain ids (compared across one node / pair runs)
             for (const auto id : plain) plain_fnv = (plain_fnv ^ id) * 1099511628211ULL;
             // tensor-parallel drafter (both ranks; STRIX_HY4_TP_DRAFT=0: rank 0 alone, one-node block): both ranks must agree
@@ -689,7 +701,7 @@ int main(int argc, char** argv) {
                             static_cast<unsigned long long>(res.chain_drafts), static_cast<unsigned long long>(res.chain_reads), res.chain_ms,
                             res.chain_drafts ? res.chain_ms / static_cast<double>(res.chain_drafts) : 0.0, so.copy ? "+copy+hybrid" : "only",
                             so.chain_step_ms, so.chain_flush_ms, so.draft_tp ? " block tp" : (tp_rank == 0 ? " block rank 0" : ""));
-            if (mtp && !dfly_arm) {  // where a pass's wall goes: verify passes, drafters (flush + chain, DFly2 blocks), the rest
+            if ((mtp && !dfly_arm) || dsrc) {  // where a pass's wall goes: verify passes, drafters (flush + chain, DFly2 blocks), the rest
                 const double draft = res.chain_ms + res.dfly_ms;
                 const double passes = static_cast<double>(std::max<std::size_t>(res.steps.size(), 1U));
                 std::printf("WALL %s total %.1f ms verify %.1f draft %.1f other %.1f (per pass %.2f / %.2f / %.2f)\n", label.c_str(), res.wall_ms,

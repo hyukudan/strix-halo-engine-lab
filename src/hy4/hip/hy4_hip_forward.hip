@@ -4415,6 +4415,11 @@ Forward::~Forward() {
 }
 const float* Forward::rows_hidden() const noexcept { return impl_->vr.xn; }
 bool Forward::has_nextn() const noexcept { return impl_->nx.on; }
+bool Forward::has_int4_experts() const noexcept {
+    for (const auto& [name, tensor] : impl_->w)
+        if (tensor.type == strix::hy4::kTensorTypeInt4G128) return true;
+    return false;
+}
 bool Forward::has_dfly() const noexcept { return impl_->df.on; }
 const spec::BlockPolicy& Forward::dfly_policy() const noexcept { return impl_->df.policy; }
 void Forward::dfly_hidden(const float* device_row, std::uint32_t position) {
