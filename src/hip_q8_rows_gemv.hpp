@@ -2307,15 +2307,18 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
             return;
         }
     }
-    // Verify windows of 6 and 7 rows, FP32 inputs from kPaddedMinWidth up: the 8-row VOPD kernel over PaddedRows (the
-    // last row read again for the missing rows, never stored); it also replaces the stepped kernel there.
+    // Verify windows of 3, 5, 6 and 7 rows, FP32 inputs from kPaddedMinWidth up: the 4- or 8-row VOPD kernel over
+    // PaddedRows (the last row read again for the missing rows, never stored); it also replaces the stepped kernel there.
     // STRIX_Q8_ROWS_VOPD=0 disables this with the 4/8-row path.
-    if constexpr (fused_fma_of<Site>() && sizeof(typename Site::Input) == 4U && (Site::rows == 6U || Site::rows == 7U)) {
+    if constexpr (fused_fma_of<Site>() && sizeof(typename Site::Input) == 4U &&
+                  (Site::rows == 3U || Site::rows == 5U || Site::rows == 6U || Site::rows == 7U)) {
         if (!a8 && narrow_vopd() != 0U && site.width >= std::max(kPaddedMinWidth, narrow_fp32_min_width())) {
-            PaddedRows<Site, 8U> padded{};
+            constexpr unsigned P = Site::rows < 4U ? 4U : 8U;
+            constexpr unsigned waves = P / 4U;
+            PaddedRows<Site, P> padded{};
             static_cast<Site&>(padded) = lossy ? q6 : site;
-            if (lossy) start(project_wide_rows_coef_kernel<PaddedRows<Site, 8U>, 4U, 4U, 4U, true, true>, (site.outputs + 3U) / 4U, 64U, 0U, padded);
-            else start(project_wide_rows_coef_kernel<PaddedRows<Site, 8U>, 4U, 4U, 4U, true>, (site.outputs + 3U) / 4U, 64U, 0U, padded);
+            if (lossy) start(project_wide_rows_coef_kernel<PaddedRows<Site, P>, 4U, 4U, 4U, true, true>, (site.outputs + 3U) / 4U, 32U * waves, 0U, padded);
+            else start(project_wide_rows_coef_kernel<PaddedRows<Site, P>, 4U, 4U, 4U, true>, (site.outputs + 3U) / 4U, 32U * waves, 0U, padded);
             return;
         }
     }

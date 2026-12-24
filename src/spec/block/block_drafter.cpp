@@ -91,15 +91,20 @@ void BlockDrafter::set_row_rule(const RowRule& rule) {
 double BlockDrafter::chain_ms(std::uint32_t steps) const {
     steps = std::clamp<std::uint32_t>(steps, 1, chain_steps_cap);
     if (steps <= config_.fixed_chain_ms.size()) return config_.fixed_chain_ms[steps - 1U];
-    if (config_.fixed_costs && !chain_seeded_)
+    const bool frozen_chain =
+        config_.fixed_costs && (!config_.learn_chain_costs || config_.frozen_prices || !config_.fixed_chain_ms.empty());
+    if (frozen_chain && !chain_seeded_)
         return config_.chain_seed_flush_ms + config_.chain_seed_step_ms * double(steps - 1);
     if (chain_w_[steps] > 0.0) return chain_ms_[steps];
+    // Parallel block drafters have flush >> step (flat block cost + tiny per-slot chain cost); extrapolate additively
+    // from the first measured depth rather than scaling proportionally like a serial MTP chain.
+    const bool additive = step_learned_ || config_.chain_seed_flush_ms > config_.chain_seed_step_ms;
     for (std::uint32_t j = steps - 1; j >= 1; --j)
-        if (chain_w_[j] > 0.0)  // no measured slope yet: proportional to the nearest measured depth
-            return step_learned_ ? chain_ms_[j] + step_ms_ * double(steps - j) : chain_ms_[j] * double(steps) / double(j);
+        if (chain_w_[j] > 0.0)
+            return additive ? chain_ms_[j] + step_ms_ * double(steps - j) : chain_ms_[j] * double(steps) / double(j);
     for (std::uint32_t j = steps + 1; j <= chain_steps_cap; ++j)
         if (chain_w_[j] > 0.0)
-            return step_learned_ ? std::max(step_ms_, chain_ms_[j] - step_ms_ * double(j - steps)) : chain_ms_[j] * double(steps) / double(j);
+            return additive ? std::max(step_ms_, chain_ms_[j] - step_ms_ * double(j - steps)) : chain_ms_[j] * double(steps) / double(j);
     return config_.chain_seed_flush_ms + step_ms_ * double(steps - 1);
 }
 
@@ -108,7 +113,10 @@ void BlockDrafter::learn_chain_ms(std::uint32_t steps, double ms) {
     if (!(ms > 0.0) || !std::isfinite(ms)) return;
     const bool warm = wall_n_[steps]++ > 0U;
     if (warm) warm_sum_[steps] += ms;
-    if (!config_.fixed_costs && (warm || !arbiter_.config().regime_acceptance)) fold_chain_ms(steps, ms);
+    const bool learn_chain = !config_.fixed_costs ||
+        (config_.learn_chain_costs && !config_.frozen_prices && config_.fixed_chain_ms.empty());
+    const bool skip_cold = arbiter_.config().regime_acceptance || (config_.fixed_costs && config_.learn_chain_costs);
+    if (learn_chain && (warm || !skip_cold)) fold_chain_ms(steps, ms);
 }
 
 void BlockDrafter::seed_chain_ms(std::uint32_t steps, double ms) {
@@ -133,7 +141,7 @@ void BlockDrafter::fold_chain_ms(std::uint32_t steps, double ms) {
         else if (hi <= chain_steps_cap && chain_w_[hi] > 0.0) o = hi;
         if (o) {
             const double s = (ms - chain_ms_[o]) / (double(steps) - double(o));
-            if (s > 0.01 || arbiter_.config().regime_acceptance) {
+            if (s > 0.01 || arbiter_.config().regime_acceptance || config_.learn_chain_costs) {
                 const double slope = std::max(s, 0.0);
                 step_ms_ = step_learned_ ? 0.5 * step_ms_ + 0.5 * slope : slope;
                 step_learned_ = true;

@@ -28,19 +28,31 @@ struct Dfly {
     float *g = nullptr, *up = nullptr, *act = nullptr;                // [rows][max(ff, h, lc_ff)]
     float *e = nullptr, *hc = nullptr;                                // [h] E(prev), v4.0 corrected row
     float *lc_lat = nullptr, *conf_in = nullptr;                      // v4.1 [lc_rank], [hidden + lc_rank]
+    float *lc_gh = nullptr, *lc_uh = nullptr;                         // v4.1 [max_k][lc_ff] precomputed W_h @ lc_hnorm(y)
     std::vector<float> lc_slot_scale;                                 // v4.1 [lc_slots] per-slot logit correction scales
     std::uint16_t* cand_rows = nullptr;                               // [cand][gather_width] BF16 gathered candidate rows
     const std::uint8_t* rank_head = nullptr;                          // Q8_0 head the uncorrected ranking reads
     float* scores = nullptr;                                          // [cand]
-    PinnedRows logits_pin, scores_pin, ids_pin, picks_pin;
+    PinnedRows logits_pin, scores_pin, ids_pin, picks_pin, anchor_pin;
     PinnedRows confidence_pin;
     float *confidence_device = nullptr, *confidence_host = nullptr;
     float confidence_bias = 0.0F;
     std::uint32_t *ids_device = nullptr, *ids_host = nullptr;
+    std::uint32_t *anchor_device = nullptr, *anchor_host = nullptr;
     HipGreedyRowsReply *picks_device = nullptr, *picks_host = nullptr;
     strix::argmax::Partial* lc_partials = nullptr;                    // v4.1 full-vocab LC argmax block partials
     float *logits_host = nullptr, *scores_host = nullptr;             // [max_k][vocab], [cand]
     std::vector<std::uint32_t> cand_ids;
+    struct DflyGraphKey {
+        std::uint32_t k = 0;
+        std::uint32_t n = 0;
+        bool confidence = false;
+        bool operator==(const DflyGraphKey&) const = default;
+    };
+    using DflyGraphs = strix::serve::ForwardGraphs<DflyGraphKey, 32U>;
+    std::optional<DflyGraphs> graphs;
+    std::vector<std::pair<const void*, void*>> q6_copies;
+    std::vector<std::pair<const void*, std::shared_ptr<const void>>> iu4_copies;
     std::uint64_t bytes = 0, blocks = 0;
     double ms = 0.0;
 } df;
@@ -176,11 +188,92 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
             df.lc_slot_scale.resize(df.traits.lc_slots);
             std::memcpy(df.lc_slot_scale.data(), ss.bytes.data(), ss.bytes.size());
         }
+        const bool dfly_q6 = format == "q8" && strix::q6p::kernels_enabled() &&
+                             strix::envcfg::flag("STRIX_HY4_DFLY_Q6", true);
+        const int dfly_iu4_mode = format == "q8" ? strix::envcfg::integer("STRIX_HY4_DFLY_IU4", 2) : 0;
+        int dfly_hip_dev = 0;
+        if (dfly_iu4_mode > 0) check(hipGetDevice(&dfly_hip_dev), "dfly iu4 device");
+        const auto register_dfly_iu4 = [&](const std::string& name, const std::uint8_t* dev_src,
+                                           std::uint32_t rows, std::uint32_t cols) -> bool {
+            if (dfly_iu4_mode <= 0 || cols % 64U != 0U ||
+                !strix::core::iu4_rows::supports_groups(cols / 64U))
+                return false;
+            if (name == "dfly.lm_head" && dfly_iu4_mode < 2) return false;
+            const auto bytes = strix::core::onfly::copy_bytes(rows, cols);
+            void* d_iu4 = nullptr;
+            check(hipMalloc(&d_iu4, bytes), "dfly iu4 copy allocation");
+            auto lease = strix::lowbit_iu4::device_copy_backing(d_iu4, dfly_hip_dev);
+            auto* base = static_cast<std::uint8_t*>(d_iu4);
+            check(strix::core::convert_q8_0_iu4(
+                      dev_src, static_cast<int>(cols), static_cast<int>(rows), base,
+                      reinterpret_cast<std::uint16_t*>(base + strix::core::onfly::packed_bytes(
+                                                                  strix::core::onfly::padded_outputs(rows), cols)),
+                      s, strix::core::iu4_scale_rule_mse),
+                  "dfly iu4 copy");
+            strix::q6p::iu4::register_tensor(dev_src, {base, rows, cols, lease});
+            df.iu4_copies.emplace_back(dev_src, std::move(lease));
+            iu4.sources.insert(dev_src);
+            return true;
+        };
+        const auto register_dfly_q6 = [&](const std::uint8_t* dev_src, const std::uint8_t* host_q8,
+                                          std::uint32_t rows, std::uint32_t cols) {
+            if (!dfly_q6 || cols % 32U != 0U) return;
+            std::vector<unsigned char> copy(strix::q6p::q6p32_bytes(rows, cols));
+            static_cast<void>(strix::q6p::requantize_q8_0_q6p32(host_q8, rows, cols, copy.data()));
+            void* dq6 = nullptr;
+            check(hipMalloc(&dq6, copy.size()), "dfly q6 copy allocation");
+            df.q6_copies.emplace_back(dev_src, dq6);
+            check(hipMemcpy(dq6, copy.data(), copy.size(), hipMemcpyHostToDevice), "dfly q6 copy upload");
+            strix::q6p::register_tensor(dev_src, {static_cast<const unsigned char*>(dq6), rows, cols,
+                                                  strix::q6p::Kind::q6p32, true, true});
+            q6.sources.insert(dev_src);
+        };
+        const auto lowbit_admits_dfly = [](const std::string& name) -> bool {
+            if (name == "dfly.lc_out") return false;
+            if (name.ends_with(".attn_k_b.weight") || name.ends_with(".attn_v_b.weight")) return false;
+            return true;
+        };
         for (const auto& pt : pack.tensors) {
+            if (use_lc && (pt.name == "dfly.lc_gate" || pt.name == "dfly.lc_up")) {
+                if (pt.dims.size() != 2U || pt.dims[0] != 2U * c.hidden || pt.dims[1] != df.traits.lc_ff)
+                    throw std::runtime_error("hy4 hip forward: unexpected shape for " + pt.name);
+                const std::uint64_t half_row = row_bytes(pt.ggml_type, c.hidden);
+                const std::uint64_t full_row = row_bytes(pt.ggml_type, 2U * c.hidden);
+                if (full_row != 2U * half_row || pt.bytes.size() != full_row * df.traits.lc_ff)
+                    throw std::runtime_error("hy4 hip forward: misaligned half-row bytes for " + pt.name);
+                const std::size_t half_bytes = static_cast<std::size_t>(half_row * df.traits.lc_ff);
+                std::vector<std::uint8_t> h_host(half_bytes), e_host(half_bytes);
+                for (std::uint64_t row_i = 0; row_i < df.traits.lc_ff; ++row_i) {
+                    const std::uint8_t* src = pt.bytes.data() + row_i * full_row;
+                    std::memcpy(h_host.data() + row_i * half_row, src, half_row);
+                    std::memcpy(e_host.data() + row_i * half_row, src + half_row, half_row);
+                }
+                auto* dh = alloc<std::uint8_t>(half_bytes);
+                auto* de = alloc<std::uint8_t>(half_bytes);
+                check(hipMemcpy(dh, h_host.data(), half_bytes, hipMemcpyHostToDevice), "dfly lc_h weights upload");
+                check(hipMemcpy(de, e_host.data(), half_bytes, hipMemcpyHostToDevice), "dfly lc_e weights upload");
+                const std::vector<std::uint64_t> half_dims{c.hidden, df.traits.lc_ff};
+                w[pt.name + "_h"] = Tensor{dh, pt.ggml_type, half_dims, half_bytes};
+                w[pt.name + "_e"] = Tensor{de, pt.ggml_type, half_dims, half_bytes};
+                if (pt.ggml_type == 8U) {
+                    if (!register_dfly_iu4(pt.name + "_h", dh, df.traits.lc_ff, c.hidden))
+                        register_dfly_q6(dh, h_host.data(), df.traits.lc_ff, c.hidden);
+                    if (!register_dfly_iu4(pt.name + "_e", de, df.traits.lc_ff, c.hidden))
+                        register_dfly_q6(de, e_host.data(), df.traits.lc_ff, c.hidden);
+                }
+                continue;
+            }
             auto* d = alloc<std::uint8_t>(pt.bytes.size());
             check(hipMemcpy(d, pt.bytes.data(), pt.bytes.size(), hipMemcpyHostToDevice), "dfly weights upload");
             w[pt.name] = Tensor{d, pt.ggml_type, pt.dims, pt.bytes.size()};
+            if (pt.ggml_type == 8U && pt.dims.size() == 2U && lowbit_admits_dfly(pt.name)) {
+                const auto rows_n = static_cast<std::uint32_t>(pt.dims[1]);
+                const auto cols_k = static_cast<std::uint32_t>(pt.dims[0]);
+                if (!register_dfly_iu4(pt.name, d, rows_n, cols_k))
+                    register_dfly_q6(d, pt.bytes.data(), rows_n, cols_k);
+            }
         }
+        if (!df.iu4_copies.empty()) check(hipStreamSynchronize(s), "dfly iu4 copies sync");
         df.bytes = pack.total_bytes();
     }
     // the blocks' per-layer entries: latent rows alias the KV-share layer's cache (no own cache, no indexer keys)
@@ -210,6 +303,8 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     df.e = alloc<float>(h);
     if (use_lc) {
         df.lc_lat = alloc<float>(df.traits.lc_rank);
+        df.lc_gh = alloc<float>(max_k * df.traits.lc_ff);
+        df.lc_uh = alloc<float>(max_k * df.traits.lc_ff);
         if (df.confidence && df.traits.confidence_with_lc)
             df.conf_in = alloc<float>(bc::confidence_width(df.traits));
     } else {
@@ -230,6 +325,10 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
             const auto id_count = max_k * eff_cand;
             df.ids_device = alloc<std::uint32_t>(id_count);
         }
+        if (df.device_chain) {
+            df.anchor_device = alloc<std::uint32_t>(1U);
+            df.anchor_host = static_cast<std::uint32_t*>(df.anchor_pin.get(sizeof(std::uint32_t), hipHostMallocDefault));
+        }
         df.picks_device = alloc<HipGreedyRowsReply>(max_k);
         df.picks_host = static_cast<HipGreedyRowsReply*>(
             df.picks_pin.get(max_k * sizeof(HipGreedyRowsReply), hipHostMallocDefault));
@@ -237,6 +336,7 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         df.logits_host = static_cast<float*>(df.logits_pin.get(max_k * std::size_t{c.vocab} * sizeof(float), hipHostMallocDefault));
         df.scores_host = static_cast<float*>(df.scores_pin.get(std::size_t{eff_cand} * sizeof(float), hipHostMallocDefault));
     }
+    if (vrows_graphs) df.graphs.emplace(3U * std::size_t{df.layers} + 1U);
     // The uncorrected ranking only chooses the candidate shortlist (and supplies base logits for v4.1 logit correction):
     // it reads a Q8_0 head, the FAST decode copy when present, else a drafter-only copy (shared transcode, ggml Q8_0 rule).
     // Drafter numerics change acceptance only, so EXACT keeps its BF16 decode head and still drafts from the Q8_0 copy.
@@ -371,51 +471,110 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
     } else {
         glu::launch_epilogue<glu::Round::bf16>(df.x, df.eh, h, h, df.x, s);
     }
-    for (std::uint32_t i = 0; i < df.layers; ++i) {
-        const std::uint32_t l = df.first + i;
-        norm_rows(df.x, t(blk(l, "attn_norm.weight")).f(), h, R, vr.xn);
-        attention_vrows(l, R);                                                    // vr.xn -> vr.f (post_proj_norm)
-        glu::launch_epilogue<glu::Round::bf16>(df.x, vr.f, nh, nh, df.x, s);     // x = bf(x + attn)
+    const auto* img = slot_image(bound);
+    const bool has_image = img && p < img->override_until;
+    Dfly::DflyGraphs::Programs* df_programs =
+        (df.graphs && df.device_chain && !has_image) ? df.graphs->programs({k, n, confidence != nullptr}) : nullptr;
+    const auto run_df_stage = [&](std::size_t stage_index, auto&& work) {
+        if (!df_programs) work();
+        else df.graphs->run(df_programs, stage_index, s, work);
+    };
+    const auto run_df_ffn = [&](std::uint32_t l) {
         norm_rows(df.x, t(blk(l, "ffn_norm.weight")).f(), h, R, vr.xn);
-        if (!q8_vrows_glu(l, "ffn_gate.weight", "ffn_up.weight", df.ff, 0U, df.ff, R, df.act)) {
+        const bool vopd_ffn_group = (R >= 3U || !q6.sources.empty()) && try_linear_group_vrows(vr.xn, h, R, {
+            {blk(l, "ffn_gate.weight"), df.ff, {0U, df.ff}, df.g},
+            {blk(l, "ffn_up.weight"), df.ff, {0U, df.ff}, df.up},
+        });
+        if (vopd_ffn_group) {
+            glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(df.g, df.up, std::size_t{R} * df.ff, glu::no_clamp, df.act, s);
+        } else if (!q8_vrows_glu(l, "ffn_gate.weight", "ffn_up.weight", df.ff, 0U, df.ff, R, df.act)) {
             linear_vrows(blk(l, "ffn_gate.weight"), vr.xn, h, df.ff, R, df.g);
             linear_vrows(blk(l, "ffn_up.weight"), vr.xn, h, df.ff, R, df.up);
             glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(df.g, df.up, std::size_t{R} * df.ff, glu::no_clamp, df.act, s);
         }
         linear_vrows(blk(l, "ffn_down.weight"), df.act, df.ff, h, R, vr.f);     // dense SwiGLU, no post-FFN norm
         glu::launch_epilogue<glu::Round::bf16>(df.x, vr.f, nh, nh, df.x, s);     // x = bf(x + ffn)
+    };
+    for (std::uint32_t i = 0; i < df.layers; ++i) {
+        const std::uint32_t l = df.first + i;
+        if (!df_programs || vr.ng > 1U) {
+            norm_rows(df.x, t(blk(l, "attn_norm.weight")).f(), h, R, vr.xn);
+            attention_vrows(l, R);                                                    // vr.xn -> vr.f (post_proj_norm)
+            glu::launch_epilogue<glu::Round::bf16>(df.x, vr.f, nh, nh, df.x, s);     // x = bf(x + attn)
+            run_df_stage(3U * std::size_t{i} + 2U, [&] { run_df_ffn(l); });
+            continue;
+        }
+        // Graphed draft layer: split only around the position-dependent RoPE/cache-store (3 launches) and Flash
+        // attention (1 launch), capturing pre-RoPE, K_b/qt prep, and post-Flash+FFN into persistent HIP graphs.
+        namespace rp = strix::ops::rope;
+        namespace dcr = strix::attn_core::cache_rows;
+        const std::uint32_t H = 32U, qk = c.qk_head(), kl = c.kv_lora, rope = c.qk_rope, vd = c.v_head, row = kl + rope;
+        const std::size_t qrow = std::size_t{H} * qk, orow = std::size_t{H} * vd, frow = std::size_t{H} * row, lrow = std::size_t{H} * kl;
+        run_df_stage(3U * std::size_t{i} + 0U, [&] {
+            norm_rows(df.x, t(blk(l, "attn_norm.weight")).f(), h, R, vr.xn);
+            const GroupPart gate_part{blk(l, "attn_gate.weight"), H * vd, {0U, orow}, vr.gate};
+            const GroupPart qa_part{blk(l, "attn_q_a.weight"), c.q_lora, {0U, c.q_lora}, vr.qa};
+            const GroupPart kv_part{blk(l, "attn_kv_a_mqa.weight"), row, {0U, row}, vr.ckv};
+            if (!try_linear_group_vrows(vr.xn, h, R, {gate_part, qa_part, kv_part})) {
+                linear_vrows(blk(l, "attn_gate.weight"), vr.xn, h, H * vd, R, vr.gate);
+                linear_vrows(blk(l, "attn_q_a.weight"), vr.xn, h, c.q_lora, R, vr.qa);
+                linear_vrows(blk(l, "attn_kv_a_mqa.weight"), vr.xn, h, row, R, vr.ckv);
+            }
+            norm_rows(vr.qa, t(blk(l, "attn_q_a_norm.weight")).f(), c.q_lora, R, vr.qa);
+            linear_vrows(blk(l, "attn_q_b.weight"), vr.qa, c.q_lora, H * qk, R, vr.qv);
+            const float* kvn = t(blk(l, "attn_kv_a_norm.weight")).f();
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(strix::ops::norm::rmsnorm_strided_kernel<NormTraits, 256>),
+                                 dim3(R), dim3(256), 0, s, vr.ckv, std::size_t{row}, kvn, 0, kl, c.rms_eps, vr.ckv, std::size_t{row});
+            check(hipGetLastError(), "dfly kv rmsnorm launch");
+        });
+        const std::uint32_t* positions = iota + vr.p0;
+        rp::launch<rp::Round::bf16>({vr.qv, R, H, H * qk, qk, c.qk_nope, rope / 2U, cos_idx, sin_idx, positions, false}, s);
+        rp::launch<rp::Round::bf16>({vr.ckv, R, 1U, row, row, kl, rope / 2U, cos_idx, sin_idx, positions, false}, s);
+        check(dcr::store_rows({vr.ckv, row, positions, 0U, R, latent_rows[l], latent[l], flag}, s), "dfly latent store");
+        run_df_stage(3U * std::size_t{i} + 1U, [&] {
+            const auto& kb = t(blk(l, "attn_k_b.weight"));
+            if (kb.type == 8U) absorb_vrows(kb.p, H, c.qk_nope, kl, vr.qv, qk, qrow, vr.qfull, row, frow, R);
+            else {
+                const auto kb_head = row_bytes(kb.type, c.qk_nope) * kl;
+                for (std::uint32_t r = 0; r < R; ++r)
+                    linear_groups(kb.p, kb.type, kb_head, H, nullptr, H, vr.qv + r * qrow, qk, c.qk_nope, kl, vr.qfull + r * frow, row);
+            }
+            check(hipMemcpy2DAsync(vr.qfull + kl, row * 4U, vr.qv + c.qk_nope, qk * 4U, rope * 4U, std::size_t{H} * R,
+                                   hipMemcpyDeviceToDevice, s), "dfly q rope copy rows");
+            check(dcr::store_rows({vr.qfull, row, nullptr, 0U, H * R, {row, 0U}, vr.qt, flag}, s), "dfly query operand images");
+        });
+        const float* sinks = t(blk(l, "attn_sinks.weight")).f();
+        if (!gi::dense(preset::indexer, vr.p0 - 1U)) {
+            const auto offset = dfly_selection(i, vr.p0 - 1U);
+            const auto& history = df.history[bound];
+            DsaDraftPolicy::Args a{latent[l], history.lists + offset * kIndexListStride, history.counts + offset,
+                                   0U, vr.p0, 0U, 0U, vr.qt, sinks, vr.olat};
+            strix::attn_core::sparse::launch_flash_rows<DsaDraftPolicy, 32U>(a, R * DsaSpec::kGroups, s, kIndexListStride + R);
+        } else {
+            DsaPolicy::Args a{latent[l], iota, iota + vr.p0 + 1U, 0U, 0U, 0U, 0U, vr.qt, sinks, vr.olat};
+            strix::attn_core::sparse::launch_flash_rows<DsaPolicy, 32U>(a, R * DsaSpec::kGroups, s, vr.p0 + R);
+        }
+        check(hipGetLastError(), "dfly flash rows launch");
+        run_df_stage(3U * std::size_t{i} + 2U, [&] {
+            const auto& vb = t(blk(l, "attn_v_b.weight"));
+            if (vb.type == 8U) absorb_vrows(vb.p, H, kl, vd, vr.olat, kl, lrow, vr.o, vd, orow, R);
+            else {
+                const auto vb_head = row_bytes(vb.type, kl) * vd;
+                for (std::uint32_t r = 0; r < R; ++r)
+                    linear_groups(vb.p, vb.type, vb_head, H, nullptr, H, vr.olat + r * lrow, kl, kl, vd, vr.o + r * orow, vd);
+            }
+            glu::launch_epilogue<glu::Round::bf16>(vr.o, nullptr, H * vd, R * orow, vr.o, s);
+            glu::launch_sigmoid_gate<glu::DeclaredExp, glu::Round::bf16>(vr.o, vr.gate, R * orow, vr.o, s);
+            linear_vrows(blk(l, "attn_output.weight"), vr.o, H * vd, h, R, vr.f);
+            norm_rows(vr.f, t(blk(l, "post_attention_norm.weight")).f(), h, R, vr.f);
+            glu::launch_epilogue<glu::Round::bf16>(df.x, vr.f, nh, nh, df.x, s);
+            run_df_ffn(l);
+        });
     }
     // Proposal rows: n .. n + k - 1 (v4.1 sample_from_anchor) or n + 1 .. n + k (v4.0).
     const std::size_t row0_off = std::size_t{bc::proposal_row_offset(df.traits) + n} * h;
-    norm_rows(df.x + row0_off, t("dfly.final_norm").f(), h, k, df.y);
-    if (k >= 2U) linear_vrows_w(df.rank_head, 8U, df.y, h, c.vocab, k, vr.logits, false, nullptr);  // base logits once
-    else {  // one row: the dense rows entry (the q8 rows form starts at 2 rows)
-        HipDenseRowsView v;
-        v.x = df.y;
-        v.input = HipActivationStorage::fp32;
-        v.weights = df.rank_head;
-        v.ggml_type = 8U;
-        v.width = h;
-        v.outputs = c.vocab;
-        v.out = vr.logits;
-        launch_hip_dense_rows(v, s);
-    }
     const bool use_full_lc = logit_corr && df.full_lc;
     const std::uint32_t eff_cand = bc::effective_candidates(df.traits);
-    if (!use_full_lc) {
-        if (df.device_chain) {
-            // Select top-K candidates per slot directly on GPU (eliminates D2H logits copy, mid-block sync, and CPU heap).
-            strix::core::enqueue_topk_candidates_f32(vr.logits, k, c.vocab, eff_cand, df.ids_device, s);
-            check(hipGetLastError(), "dfly device topk candidates");
-        } else {
-            check(hipMemcpyAsync(df.logits_host, vr.logits, std::size_t{k} * c.vocab * sizeof(float), hipMemcpyDeviceToHost, s), "dfly logits");
-            check(hipStreamSynchronize(s), "dfly logits sync");
-        }
-    }
-    // Per-slot autoregressive correction chain driven by df.traits:
-    //   - hidden_residual (v4.0): y_j' = bf(y_j + C(y_j, E(prev))), gather full LM head [cand][h], score head . y_j'
-    //   - logit_low_rank (v4.1, full_lc): fused full-vocab argmax_i(base[i] + slot_scale[j] * bf(lc_out[i] . r_j))
-    //   - logit_low_rank (v4.1, rollback STRIX_HY4_DFLY_FULL_LC=0): cand=256 gather + combine + indexed greedy
     const HipEmbeddingTable gather_table = use_full_lc
         ? HipEmbeddingTable{}
         : (logit_corr
@@ -440,107 +599,166 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
     const std::uint32_t gwidth = bc::gather_width(df.traits);
     const HipEmbeddingTable embeddings{te.p, te.type, c.hidden, c.vocab};
     std::uint32_t prev = n != 0U ? prefix[n - 1U] : anchor;
-    for (std::uint32_t j = 0; j < k; ++j) {
-        const float* yj = df.y + std::size_t{j} * h;
-        if (df.device_chain && j != 0U)
-            launch_hip_embedding_device_row(embeddings, HipActivationStorage::fp32, &df.picks_device[j - 1U].token, df.e, s);
-        else
-            launch_hip_embedding_rows(embeddings, HipActivationStorage::fp32, std::span<const std::uint32_t>(&prev, 1),
-                                      df.e, c.hidden, s);
-        glu::launch_epilogue<glu::Round::bf16>(df.e, nullptr, h, h, df.e, s);
-        if (j == 0U) splice_image_embeddings_range(slot_image(bound), &prev, p + n, 1U, 1U, df.e);
-
-        const float* score_vec = nullptr;
-        float slot_scale = 1.0F;
-        if (logit_corr) {
-            slot_scale = df.lc_slot_scale.at(j);
-            norm(yj, t("dfly.lc_hnorm").f(), h, c.rms_eps, df.cat);
-            norm(df.e, t("dfly.lc_enorm").f(), h, c.rms_eps, df.cat + h);
-            linear("dfly.lc_gate", df.cat, 2U * h, df.traits.lc_ff, df.g);
-            linear("dfly.lc_up", df.cat, 2U * h, df.traits.lc_ff, df.up);
-            glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(df.g, df.up, df.traits.lc_ff, glu::no_clamp, df.act, s);
-            linear("dfly.lc_down", df.act, df.traits.lc_ff, df.traits.lc_rank, df.lc_lat);
-            score_vec = df.lc_lat;
-            if (confidence) {
-                if (df.traits.confidence_with_lc) {
-                    bc::launch_concat_scaled_bf16(yj, df.lc_lat, slot_scale, h, df.traits.lc_rank, df.conf_in, s);
-                    check(hipGetLastError(), "dfly confidence concat launch");
-                    linear("dfly.confidence.weight", df.conf_in, bc::confidence_width(df.traits), 1U,
-                           df.confidence_device + j, false);
-                } else {
-                    linear("dfly.confidence.weight", yj, h, 1U, df.confidence_device + j, false);
-                }
+    if (df.device_chain && !has_image) {
+        *df.anchor_host = prev;
+        check(hipMemcpyAsync(df.anchor_device, df.anchor_host, sizeof(std::uint32_t), hipMemcpyHostToDevice, s),
+              "dfly anchor upload");
+    }
+    const auto run_post_trunk_and_chain = [&] {
+        norm_rows(df.x + row0_off, t("dfly.final_norm").f(), h, k, df.y);
+        linear_vrows_w(df.rank_head, 8U, df.y, h, c.vocab, k, vr.logits, false, nullptr);  // base logits once (1..k rows)
+        if (!use_full_lc) {
+            if (df.device_chain) {
+                // Select top-K candidates per slot directly on GPU (eliminates D2H logits copy, mid-block sync, and CPU heap).
+                strix::core::enqueue_topk_candidates_f32(vr.logits, k, c.vocab, eff_cand, df.ids_device, s);
+                check(hipGetLastError(), "dfly device topk candidates");
+            } else {
+                check(hipMemcpyAsync(df.logits_host, vr.logits, std::size_t{k} * c.vocab * sizeof(float), hipMemcpyDeviceToHost, s), "dfly logits");
+                check(hipStreamSynchronize(s), "dfly logits sync");
             }
-        } else {
-            norm(yj, t("dfly.hc_hnorm").f(), h, c.rms_eps, df.cat);
-            norm(df.e, t("dfly.hc_enorm").f(), h, c.rms_eps, df.cat + h);
-            linear("dfly.hc_gate", df.cat, 2U * h, h, df.g);
-            linear("dfly.hc_up", df.cat, 2U * h, h, df.up);
-            glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(df.g, df.up, h, glu::no_clamp, df.act, s);
-            linear("dfly.hc_down", df.act, h, h, df.hc);
-            glu::launch_epilogue<glu::Round::bf16>(df.hc, yj, h, h, df.hc, s);       // y_j' = bf(y_j + C)
-            score_vec = df.hc;
-            if (confidence) linear("dfly.confidence.weight", df.hc, h, 1U, df.confidence_device + j, false);
         }
+        // Precompute the hidden-half projections W_h @ lc_hnorm(y_0..y_{k-1}) ONCE for all k slots in FP32, so the
+        // per-slot autoregressive loop only streams the embedding half W_e (resident in the 32 MB MALL).
+        const Tensor* lc_ge = nullptr;
+        const Tensor* lc_ue = nullptr;
+        if (logit_corr) {
+            norm_rows(df.y, t("dfly.lc_hnorm").f(), h, k, vr.xn);
+            const auto& lc_gh_w = t("dfly.lc_gate_h");
+            const auto& lc_uh_w = t("dfly.lc_up_h");
+            lc_ge = &t("dfly.lc_gate_e");
+            lc_ue = &t("dfly.lc_up_e");
+            if (lc_gh_w.type == 8U && lc_uh_w.type == 8U && h % 32U == 0U && df.traits.lc_ff % 4U == 0U &&
+                iu4.sources.count(lc_gh_w.p) == 0U && iu4.sources.count(lc_uh_w.p) == 0U) {
+                const std::array<strix::q8_rows::LinearGroupSegment, 2> segs{{
+                    {lc_gh_w.p, df.traits.lc_ff, df.lc_gh, df.traits.lc_ff, nullptr, false},
+                    {lc_uh_w.p, df.traits.lc_ff, df.lc_uh, df.traits.lc_ff, nullptr, false},
+                }};
+                strix::q8_rows::launch_linear_group_rows_f32(segs, h, vr.xn, k, s);
+                check(hipGetLastError(), "dfly lc hidden-half group launch");
+            } else {
+                linear_vrows("dfly.lc_gate_h", vr.xn, h, df.traits.lc_ff, k, df.lc_gh, false);
+                linear_vrows("dfly.lc_up_h", vr.xn, h, df.traits.lc_ff, k, df.lc_uh, false);
+            }
+        }
+        // Per-slot autoregressive correction chain driven by df.traits:
+        //   - hidden_residual (v4.0): y_j' = bf(y_j + C(y_j, E(prev))), gather full LM head [cand][h], score head . y_j'
+        //   - logit_low_rank (v4.1, full_lc): fused full-vocab argmax_i(base[i] + slot_scale[j] * bf(lc_out[i] . r_j))
+        //   - logit_low_rank (v4.1, rollback STRIX_HY4_DFLY_FULL_LC=0): cand=256 gather + combine + indexed greedy
+        for (std::uint32_t j = 0; j < k; ++j) {
+            const float* yj = df.y + std::size_t{j} * h;
+            if (df.device_chain && (j != 0U || !has_image)) {
+                const std::uint32_t* tok_dev = j == 0U ? df.anchor_device : &df.picks_device[j - 1U].token;
+                launch_hip_embedding_device_row(embeddings, HipActivationStorage::fp32, tok_dev, df.e, s);
+            } else {
+                launch_hip_embedding_rows(embeddings, HipActivationStorage::fp32, std::span<const std::uint32_t>(&prev, 1),
+                                          df.e, c.hidden, s);
+            }
+            glu::launch_epilogue<glu::Round::bf16>(df.e, nullptr, h, h, df.e, s);
+            if (j == 0U && has_image) splice_image_embeddings_range(img, &prev, p + n, 1U, 1U, df.e);
 
-        if (use_full_lc) {
-            bc::launch_full_vocab_logit_correction_argmax(
-                vr.logits + std::size_t{j} * c.vocab, lc_out_tensor->p, lc_out_fmt, df.lc_lat, slot_scale, c.vocab,
-                df.traits.lc_rank, df.lc_partials, df.picks_device + j, s);
-            check(hipGetLastError(), "dfly full-vocab logit correction argmax");
-            if (confidence && j + 1U == k)
-                check(hipMemcpyAsync(df.confidence_host, df.confidence_device, std::size_t{k} * sizeof(float),
-                                     hipMemcpyDeviceToHost, s), "dfly confidence");
-            if (df.device_chain) continue;
-            check(hipMemcpyAsync(df.picks_host + j, df.picks_device + j, sizeof(HipGreedyRowsReply),
-                                 hipMemcpyDeviceToHost, s), "dfly full-lc pick");
-            check(hipStreamSynchronize(s), "dfly full-lc pick sync");
-            if (df.picks_host[j].status != 0U) throw std::runtime_error("hy4 dfly: non-finite full-vocab LC scores");
-            prev = df.picks_host[j].token;
-            out[j] = prev;
-            continue;
-        }
-
-        const auto offset = std::size_t{j} * eff_cand;
-        if (df.device_chain) {
-            launch_hip_embedding_device_rows(gather_table, HipActivationStorage::bf16, df.ids_device + offset, eff_cand,
-                                             df.cand_rows, gwidth, s);
-        } else {
-            const std::span<const float> base_row(df.logits_host + std::size_t{j} * c.vocab, c.vocab);
-            bc::select_top_candidates(base_row, eff_cand, df.cand_ids);
-            launch_hip_embedding_rows(gather_table, HipActivationStorage::bf16, df.cand_ids, df.cand_rows, gwidth, s);
-        }
-        HipDenseRowsView v;
-        v.x = score_vec;
-        v.input = HipActivationStorage::fp32;
-        v.weights = df.cand_rows;
-        v.ggml_type = 30U;
-        v.width = gwidth;
-        v.outputs = eff_cand;
-        v.out = df.scores;
-        launch_hip_dense_rows(v, s);
-        if (confidence && j + 1U == k)
-            check(hipMemcpyAsync(df.confidence_host, df.confidence_device, std::size_t{k} * sizeof(float),
-                                 hipMemcpyDeviceToHost, s), "dfly confidence");
-        if (df.device_chain) {
+            const float* score_vec = nullptr;
+            float slot_scale = 1.0F;
             if (logit_corr) {
-                bc::launch_logit_correction_combine_bf16(vr.logits + std::size_t{j} * c.vocab, df.ids_device + offset,
-                                                         df.scores, slot_scale, c.vocab, eff_cand, df.scores, s);
-                check(hipGetLastError(), "dfly logit correction combine");
+                slot_scale = df.lc_slot_scale.at(j);
+                norm(df.e, t("dfly.lc_enorm").f(), h, c.rms_eps, df.cat);
+                const float* gh_bias = df.lc_gh + std::size_t{j} * df.traits.lc_ff;
+                const float* uh_bias = df.lc_uh + std::size_t{j} * df.traits.lc_ff;
+                if (lc_ge->type == 8U && lc_ue->type == 8U && h % 32U == 0U && df.traits.lc_ff % 4U == 0U && store_epilogue &&
+                    iu4.sources.count(lc_ge->p) == 0U && iu4.sources.count(lc_ue->p) == 0U) {
+                    const std::array<strix::q8_rows::LinearGroupSegment, 2> segs{{
+                        {lc_ge->p, df.traits.lc_ff, df.g, df.traits.lc_ff, gh_bias, true},
+                        {lc_ue->p, df.traits.lc_ff, df.up, df.traits.lc_ff, uh_bias, true},
+                    }};
+                    strix::q8_rows::launch_linear_group_rows_f32(segs, h, df.cat, 1U, s);
+                    check(hipGetLastError(), "dfly lc embed-half group launch");
+                } else {
+                    linear("dfly.lc_gate_e", df.cat, h, df.traits.lc_ff, df.g, true, gh_bias);
+                    linear("dfly.lc_up_e", df.cat, h, df.traits.lc_ff, df.up, true, uh_bias);
+                }
+                glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(df.g, df.up, df.traits.lc_ff, glu::no_clamp, df.act, s);
+                linear("dfly.lc_down", df.act, df.traits.lc_ff, df.traits.lc_rank, df.lc_lat);
+                score_vec = df.lc_lat;
+                if (confidence) {
+                    if (df.traits.confidence_with_lc) {
+                        bc::launch_concat_scaled_bf16(yj, df.lc_lat, slot_scale, h, df.traits.lc_rank, df.conf_in, s);
+                        check(hipGetLastError(), "dfly confidence concat launch");
+                        linear("dfly.confidence.weight", df.conf_in, bc::confidence_width(df.traits), 1U,
+                               df.confidence_device + j, false);
+                    } else {
+                        linear("dfly.confidence.weight", yj, h, 1U, df.confidence_device + j, false);
+                    }
+                }
+            } else {
+                norm(yj, t("dfly.hc_hnorm").f(), h, c.rms_eps, df.cat);
+                norm(df.e, t("dfly.hc_enorm").f(), h, c.rms_eps, df.cat + h);
+                linear("dfly.hc_gate", df.cat, 2U * h, h, df.g);
+                linear("dfly.hc_up", df.cat, 2U * h, h, df.up);
+                glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(df.g, df.up, h, glu::no_clamp, df.act, s);
+                linear("dfly.hc_down", df.act, h, h, df.hc);
+                glu::launch_epilogue<glu::Round::bf16>(df.hc, yj, h, h, df.hc, s);       // y_j' = bf(y_j + C)
+                score_vec = df.hc;
+                if (confidence) linear("dfly.confidence.weight", df.hc, h, 1U, df.confidence_device + j, false);
             }
-            enqueue_hip_indexed_greedy(df.scores, df.ids_device + offset, eff_cand, df.picks_device + j, s);
-            continue;
+
+            if (use_full_lc) {
+                bc::launch_full_vocab_logit_correction_argmax(
+                    vr.logits + std::size_t{j} * c.vocab, lc_out_tensor->p, lc_out_fmt, df.lc_lat, slot_scale, c.vocab,
+                    df.traits.lc_rank, df.lc_partials, df.picks_device + j, s);
+                check(hipGetLastError(), "dfly full-vocab logit correction argmax");
+                if (df.device_chain) continue;
+                check(hipMemcpyAsync(df.picks_host + j, df.picks_device + j, sizeof(HipGreedyRowsReply),
+                                     hipMemcpyDeviceToHost, s), "dfly full-lc pick");
+                check(hipStreamSynchronize(s), "dfly full-lc pick sync");
+                if (df.picks_host[j].status != 0U) throw std::runtime_error("hy4 dfly: non-finite full-vocab LC scores");
+                prev = df.picks_host[j].token;
+                out[j] = prev;
+                continue;
+            }
+
+            const auto offset = std::size_t{j} * eff_cand;
+            if (df.device_chain) {
+                launch_hip_embedding_device_rows(gather_table, HipActivationStorage::bf16, df.ids_device + offset, eff_cand,
+                                                 df.cand_rows, gwidth, s);
+            } else {
+                const std::span<const float> base_row(df.logits_host + std::size_t{j} * c.vocab, c.vocab);
+                bc::select_top_candidates(base_row, eff_cand, df.cand_ids);
+                launch_hip_embedding_rows(gather_table, HipActivationStorage::bf16, df.cand_ids, df.cand_rows, gwidth, s);
+            }
+            HipDenseRowsView v;
+            v.x = score_vec;
+            v.input = HipActivationStorage::fp32;
+            v.weights = df.cand_rows;
+            v.ggml_type = 30U;
+            v.width = gwidth;
+            v.outputs = eff_cand;
+            v.out = df.scores;
+            launch_hip_dense_rows(v, s);
+            if (df.device_chain) {
+                if (logit_corr) {
+                    bc::launch_logit_correction_combine_bf16(vr.logits + std::size_t{j} * c.vocab, df.ids_device + offset,
+                                                             df.scores, slot_scale, c.vocab, eff_cand, df.scores, s);
+                    check(hipGetLastError(), "dfly logit correction combine");
+                }
+                enqueue_hip_indexed_greedy(df.scores, df.ids_device + offset, eff_cand, df.picks_device + j, s);
+                continue;
+            }
+            check(hipMemcpyAsync(df.scores_host, df.scores, std::size_t{eff_cand} * sizeof(float), hipMemcpyDeviceToHost, s), "dfly scores");
+            check(hipStreamSynchronize(s), "dfly scores sync");
+            if (logit_corr) {
+                const std::span<const float> base_row(df.logits_host + std::size_t{j} * c.vocab, c.vocab);
+                prev = bc::pick_logit_corrected_candidate(df.cand_ids, base_row, std::span<const float>(df.scores_host, eff_cand),
+                                                          slot_scale);
+            } else {
+                prev = bc::pick_best_candidate(df.cand_ids, std::span<const float>(df.scores_host, eff_cand));
+            }
+            out[j] = prev;
         }
-        check(hipMemcpyAsync(df.scores_host, df.scores, std::size_t{eff_cand} * sizeof(float), hipMemcpyDeviceToHost, s), "dfly scores");
-        check(hipStreamSynchronize(s), "dfly scores sync");
-        if (logit_corr) {
-            const std::span<const float> base_row(df.logits_host + std::size_t{j} * c.vocab, c.vocab);
-            prev = bc::pick_logit_corrected_candidate(df.cand_ids, base_row, std::span<const float>(df.scores_host, eff_cand),
-                                                      slot_scale);
-        } else {
-            prev = bc::pick_best_candidate(df.cand_ids, std::span<const float>(df.scores_host, eff_cand));
-        }
-        out[j] = prev;
+    };
+    run_df_stage(3U * std::size_t{df.layers}, run_post_trunk_and_chain);
+    if (confidence) {
+        check(hipMemcpyAsync(df.confidence_host, df.confidence_device, std::size_t{k} * sizeof(float),
+                             hipMemcpyDeviceToHost, s), "dfly confidence");
+        if (!df.device_chain) check(hipStreamSynchronize(s), "dfly confidence sync");
     }
     if (df.device_chain) {
         check(hipMemcpyAsync(df.picks_host, df.picks_device, std::size_t{k} * sizeof(HipGreedyRowsReply),
