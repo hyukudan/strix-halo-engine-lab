@@ -16,7 +16,7 @@ namespace drafter {
 inline constexpr std::string_view kind = "model";
 namespace policy {
 inline constexpr bool block = true;
-inline constexpr bool block_confidence = false;
+inline constexpr bool block_confidence = true;
 inline constexpr bool block_device_chain = true;
 inline constexpr std::int64_t block_first_min_context = 0;
 inline constexpr double block_flush_ms = 0x1p+3 /* 8 */;

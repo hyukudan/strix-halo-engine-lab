@@ -135,6 +135,7 @@ Removal candidates, not proven dead.
 - `STRIX_HIP_SP4_SINGLE_WAVE`
 - `STRIX_HY4_DFLY_CONFIDENCE`
 - `STRIX_HY4_DFLY_DEVICE_CHAIN`
+- `STRIX_HY4_DFLY_SHARE_BASE_HEAD`
 - `STRIX_HY4_PROMPT_KV_WIDE`
 - `STRIX_HY4_Q8_ATTN_GROUP`
 - `STRIX_HY4_VERIFY_COMBINE_FUSE`
@@ -1418,7 +1419,10 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_DFLY_CONFIDENCE` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_DEVICE_CHAIN` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_FIRST` | flag | on | unclassified | `models/hy4-flash.toml` |
+| `STRIX_HY4_DFLY_FULL_LC` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_HY4_DFLY_SHARE_BASE_HEAD` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_SPARSE` | flag | site | unclassified | `models/hy4-flash.toml` |
+| `STRIX_HY4_ENGRAM_ASYNC` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_FUSED_HC` | text | site | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_INT4_G128_FP32_REF` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_MOE_ROUTE_BF16` | text | site | profile | `docs/optimizations.json` |

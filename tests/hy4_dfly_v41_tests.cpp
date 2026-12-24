@@ -343,8 +343,32 @@ void config_json_and_index_tests() {
     const auto gc_no_anchor = dfly::Geometry::from_config_json(tmp);
     std::filesystem::remove(tmp);
     check(!gc_no_anchor.sample_from_anchor && gc_no_anchor.block == 8U && gc_no_anchor.lc_slots == 7U &&
-              gc_no_anchor.has_own_lm_head,
+              gc_no_anchor.has_own_lm_head && !gc_no_anchor.lm_head_from_base,
           "Geometry::from_config_json keeps block=8 when dfly_sample_from_anchor=false and parses dfly_has_own_lm_head");
+
+    {
+        std::ofstream out(tmp);
+        out << R"({
+  "dfly_has_own_lm_head": true,
+  "dfly_lm_head_provenance": {"source": "base", "algorithm": "rtn-v1", "mode": "fp8"}
+})";
+    }
+    const auto gc_base_prov = dfly::Geometry::from_config_json(tmp);
+    std::filesystem::remove(tmp);
+    check(gc_base_prov.has_own_lm_head && gc_base_prov.lm_head_from_base,
+          "Geometry::from_config_json parses dfly_lm_head_provenance.source == base");
+
+    {
+        std::ofstream out(tmp);
+        out << R"({
+  "dfly_has_own_lm_head": true,
+  "dfly_own_lm_head": false
+})";
+    }
+    const auto gc_own_false = dfly::Geometry::from_config_json(tmp);
+    std::filesystem::remove(tmp);
+    check(!gc_own_false.has_own_lm_head,
+          "Geometry::from_config_json honors dfly_own_lm_head=false");
 }
 
 struct ShardTensorSpec {
@@ -537,6 +561,27 @@ void quantized_shard_tests() {
               pack_q8.at("dfly.lm_head").dims == std::vector<std::uint64_t>{128U, 128U} &&
               pack_q8.at("dfly.lc_out").ggml_type == dfly::kGgmlQ8_0,
           "build_pack(q8_0) re-encodes FP8 + INT4 g128 + dfly.lm_head to Q8_0");
+
+    const auto pack_int4_lc = dfly::build_pack(gs, *sw, 43U, dfly::PackFormat::q8_0, true, /*lc_out_native_int4=*/true);
+    {
+        const auto& lc = pack_int4_lc.at("dfly.lc_out");
+        const std::size_t row_bytes = strix::weight::int4_g128::row_block_bytes(gs.lc_rank);
+        bool ok = lc.ggml_type == dfly::kGgmlInt4G128 &&
+                  lc.dims == std::vector<std::uint64_t>{gs.lc_rank, gs.vocab} &&
+                  lc.bytes.size() == std::size_t{gs.vocab} * row_bytes;
+        if (ok) {
+            const auto& want = expected.at("logit_correction.out_proj.weight");
+            std::vector<float> decoded(gs.lc_rank);
+            for (std::uint32_t r = 0; r < gs.vocab && ok; ++r) {
+                ok = strix::weight::int4_g128::decode_row_blocks(
+                         std::span<const std::uint8_t>(lc.bytes.data() + std::size_t{r} * row_bytes, row_bytes),
+                         gs.lc_rank, decoded) &&
+                     std::memcmp(decoded.data(), want.data() + std::size_t{r} * gs.lc_rank,
+                                 std::size_t{gs.lc_rank} * sizeof(float)) == 0;
+            }
+        }
+        check(ok, "build_pack(q8_0, lc_out_native_int4=true) preserves bit-exact 68B/g int4_g128 dfly.lc_out");
+    }
 
     // Host reference draft() uses shard's own lm_head instead of target.logits()
     auto gs_draft = gs;

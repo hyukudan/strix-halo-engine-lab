@@ -171,6 +171,58 @@ public:
         throw std::runtime_error("dfly shard: missing tensor " + full);
     }
     Vec row(const std::string&, std::uint64_t) override { throw std::logic_error("dfly shard: row() unused"); }
+    bool pack_int4_g128(const std::string& name, std::vector<std::uint8_t>& out,
+                        std::uint64_t& rows_out, std::uint64_t& cols_out) override {
+        const std::string full = kPrefix + name;
+        if (!full.ends_with(".weight")) return false;
+        const std::string module = full.substr(0, full.size() - 7U);
+        const auto* packed = find(module + ".weight_packed");
+        if (packed == nullptr || find(full) != nullptr) return false;
+        if (find(module + ".weight_g_idx") != nullptr || find(module + ".weight_zero_point") != nullptr) return false;
+        if (packed->wire_dtype != "I32" || packed->extents.size() != 2U || packed->extents[0] == 0U ||
+            packed->extents[1] == 0U)
+            return false;
+        const std::uint64_t rows = packed->extents[0];
+        const std::uint64_t packed_cols = packed->extents[1];
+        if (packed_cols > std::numeric_limits<std::uint64_t>::max() / weight::int4_g128::kPackFactor) return false;
+        const std::uint64_t cols = packed_cols * weight::int4_g128::kPackFactor;
+        if (cols % weight::int4_g128::kGroupSize != 0U) return false;
+        weight::CompressedScaleKind scale_kind = weight::CompressedScaleKind::none;
+        weight::CompressedScaleDtype scale_dtype = weight::CompressedScaleDtype::none;
+        const auto* scale =
+            resolve_scale(module + ".weight_scale", module + ".weight_scale_inv", full, scale_kind, scale_dtype);
+        if (scale_kind != weight::CompressedScaleKind::weight_scale) return false;
+        const std::uint64_t groups = cols / weight::int4_g128::kGroupSize;
+        if (scale->extents.size() != 2U || scale->extents[0] != rows || scale->extents[1] != groups) return false;
+        const std::size_t code_row_bytes = static_cast<std::size_t>(groups * weight::int4_g128::kCodeBytesPerGroup);
+        const std::size_t scale_row_bytes =
+            static_cast<std::size_t>(groups * weight::int4_g128::scale_dtype_bytes(scale_dtype));
+        if (packed->payload.range.bytes != rows * code_row_bytes ||
+            scale->payload.range.bytes != rows * scale_row_bytes)
+            return false;
+        if (packed->payload.range.offset > file_.storage->size() ||
+            packed->payload.range.bytes > file_.storage->size() - packed->payload.range.offset ||
+            scale->payload.range.offset > file_.storage->size() ||
+            scale->payload.range.bytes > file_.storage->size() - scale->payload.range.offset)
+            return false;
+        const std::size_t dst_row_bytes = weight::int4_g128::row_block_bytes(static_cast<std::size_t>(cols));
+        std::vector<std::uint8_t> packed_buf(static_cast<std::size_t>(rows) * dst_row_bytes);
+        const auto* p_base = reinterpret_cast<const std::uint8_t*>(file_.storage->data() + packed->payload.range.offset);
+        const auto* s_base = reinterpret_cast<const std::uint8_t*>(file_.storage->data() + scale->payload.range.offset);
+        for (std::uint64_t r = 0; r < rows; ++r) {
+            if (!weight::int4_g128::pack_row_blocks_from_wire(
+                    std::span<const std::uint8_t>(p_base + r * code_row_bytes, code_row_bytes),
+                    std::span<const std::uint8_t>(s_base + r * scale_row_bytes, scale_row_bytes), scale_dtype,
+                    static_cast<std::size_t>(cols),
+                    std::span<std::uint8_t>(packed_buf.data() + r * dst_row_bytes, dst_row_bytes))) {
+                return false;
+            }
+        }
+        out = std::move(packed_buf);
+        rows_out = rows;
+        cols_out = cols;
+        return true;
+    }
 
 private:
     const weight::RawTensor* find(std::string_view name) const {
@@ -558,6 +610,11 @@ Geometry Geometry::from_config_json(const std::filesystem::path& config_path) {
     }
     flag(root, "dfly_confidence_head_with_lc", g.confidence_with_lc);
     flag(root, "dfly_has_own_lm_head", g.has_own_lm_head);
+    flag(root, "dfly_own_lm_head", g.has_own_lm_head);
+    if (const auto* prov = root.find("dfly_lm_head_provenance"); prov && prov->is_object()) {
+        if (const auto* src = prov->find("source"); src && src->is_string() && src->as_string() == "base")
+            g.lm_head_from_base = true;
+    }
     return g;
 }
 

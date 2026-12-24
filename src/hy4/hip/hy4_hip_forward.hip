@@ -249,11 +249,11 @@ struct Forward::Impl {
     // so default_payload_cache_budget() observes real post-KV free memory and preserves >= 16 GiB headroom.
     void ensure_engram_reader() const {
         if (engram_reader || engram_tables_desc.empty()) return;
-        const strix::engram::ReaderOptions ro{
-            .row_bytes = engram_tables_desc.row_format.bytes(),
-            .payload_cache_bytes = strix::engram::default_payload_cache_budget(),
-            .cache_i8_bf16 = engram_use_i8_cache,
-            .disk_row_scale = engram_tables_desc.row_format.scale};
+        strix::engram::ReaderOptions ro;
+        ro.row_bytes = engram_tables_desc.row_format.bytes();
+        ro.payload_cache_bytes = strix::engram::default_payload_cache_budget();
+        ro.cache_i8_bf16 = engram_use_i8_cache;
+        ro.disk_row_scale = engram_tables_desc.row_format.scale;
         if (engram_tables_desc.tables.size() == 1U) {
             engram_reader = std::make_unique<strix::engram::RowReader>(
                 engram_tables_desc.tables.front().file, engram_tables_desc.tables, ro);
@@ -2381,7 +2381,7 @@ struct Forward::Impl {
             check(hipMemcpyAsync(list_n, &stage->list_n[l], 4, hipMemcpyHostToDevice, s), "list length");
             dsa(iota, list_n, context, keys);
         } else if (idx) {
-            const auto [list, count] = index_select(l, static_cast<bool>(nx.sink));
+            const auto [list, count] = index_select(l, static_cast<bool>(nx.sink) || df.on);
             dsa(list, count, kIndexListStride, index_list_tokens(pos));
         } else {
             const auto ring = latent_rows[l].ring;
@@ -3030,7 +3030,7 @@ struct Forward::Impl {
                 }
                 if (nd < R) {
                     index_select_rows(l, p0 + nd, R - nd, nd);
-                    if (nx.sink) dfly_capture_prompt_tail(l, p0 + R - 1U, R - nd - 1U);
+                    if (nx.sink || df.on) dfly_capture_prompt_tail(l, p0 + R - 1U, R - nd - 1U);
                     DsaPolicy::Args a{latent[l], pr.ilist, pr.list_n, kIndexListStride, 0U, 0U, 0U, pr.qt + std::size_t{nd} * H * row, sinks,
                                       pr.olat + std::size_t{nd} * H * kl};
                     strix::attn_core::sparse::launch_flash_rows<DsaPolicy, 32U>(a, (R - nd) * DsaSpec::kGroups, s, kIndexListStride);
@@ -4589,7 +4589,7 @@ const float* Forward::rows_hidden() const noexcept { return impl_->vr.xn; }
 bool Forward::has_nextn() const noexcept { return impl_->nx.on; }
 bool Forward::has_int4_experts() const noexcept {
     for (const auto& [name, tensor] : impl_->w)
-        if (tensor.type == strix::hy4::kTensorTypeInt4G128) return true;
+        if (tensor.type == strix::hy4::kTensorTypeInt4G128 && name.starts_with("blk.")) return true;
     return false;
 }
 bool Forward::has_dfly() const noexcept { return impl_->df.on; }
