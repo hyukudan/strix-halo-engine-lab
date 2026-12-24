@@ -86,6 +86,8 @@ KernelBinding bind(const HipBindContext& ctx, const Inkling2BindState& st, const
     k.identity = stage.entry ? std::string(stage.entry->identity) : "hip-native-" + stage.stage;
     k.exact_identity = k.identity + "/inkling2/" + stage.stage;
     k.predicted.launches = rq.launch.kernels;  // a group launch: the kernels its stages declare
+    // Inkling2StepCalls reads host HipStepHost and performs host pick readback per step.
+    k.capturable = false;
     return k;
 }
 

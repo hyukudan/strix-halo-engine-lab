@@ -44,21 +44,22 @@ auto key_fields(const KernelKey& key) noexcept {
 
 template <OperandClass Act>
 double peak_tops(const device::Peaks& peaks) {
-    if constexpr (Act == OperandClass::f32_fma) return peaks.fp32;
-    if constexpr (Act == OperandClass::bf16_mma) return peaks.bf16;
-    if constexpr (Act == OperandClass::f16_mma) return peaks.fp16;
-    if constexpr (Act == OperandClass::fp8_mma) return peaks.fp8;
-    if constexpr (Act == OperandClass::fp4_mma) return peaks.fp4;
-    if constexpr (Act == OperandClass::a8_imma || Act == OperandClass::a4_imma) return peaks.int8;
-    // The profile's tensor INT8 rate does not price scalar DP4A.
-    return 0; // Populate when admitting an operand class with a matching device fact.
+    return operand_peak_tops(Act, peaks, /*dp4a_from_fp32=*/false);
 }
 
 // An optimistic roofline estimate, in microseconds. Missing required profile
 // facts yield infinity. Launch overhead and utilization need calibration.
-double roof_time(double work, double rate, double units) {
+double roof_time(double work, double rate, double units) noexcept {
     if (work == 0) return 0;
     return rate > 0 && std::isfinite(rate) ? work / rate / units : std::numeric_limits<double>::infinity();
+}
+
+double sanitize_efficiency(double value) noexcept {
+    return (std::isfinite(value) && value > 0.0) ? std::min(value, 1.0) : 1.0;
+}
+
+double sanitize_overhead_us(double value) noexcept {
+    return (std::isfinite(value) && value > 0.0) ? value : 0.0;
 }
 
 template <OperandClass Act>
@@ -66,13 +67,13 @@ EntryCost estimate(const LaunchSite& site, const device::Profile& profile) {
     const auto bytes = static_cast<double>(site.weight_bytes) + static_cast<double>(site.state_bytes);
     const double memory = roof_time(bytes, profile.memory_gbytes_ps, 1e3);
     const double compute = roof_time(2.0 * static_cast<double>(site.macs), peak_tops<Act>(profile.peaks), 1e6);
-    return {std::max(memory, compute), site.weight_bytes, site.state_bytes, site.macs, site.launches};
+    return {std::max(memory, compute), site.weight_bytes, site.state_bytes, site.macs, site.launches, site.bytes_written};
 }
 
 void workspace(const LaunchSite& site, WorkspaceNeed& need) { need = site.scratch; }
 
 EntryCost unpriced_single_launch(const LaunchSite& site, const device::Profile&) {
-    return {std::numeric_limits<double>::infinity(), site.weight_bytes, site.state_bytes, site.macs, 1U};
+    return {std::numeric_limits<double>::infinity(), site.weight_bytes, site.state_bytes, site.macs, 1U, site.bytes_written};
 }
 
 void no_workspace(const LaunchSite&, WorkspaceNeed& need) { need = {}; }
@@ -1181,6 +1182,101 @@ const Catalog& Catalog::builtin(Backend backend) {
     }
     }
     throw std::invalid_argument("unknown catalogue backend");
+}
+
+double operand_peak_tops(OperandClass act, const device::Peaks& peaks, bool dp4a_from_fp32) noexcept {
+    switch (act) {
+    case OperandClass::f32_fma: return peaks.fp32;
+    case OperandClass::f16_mma:
+    case OperandClass::f16_hilo: return peaks.fp16;
+    case OperandClass::bf16_mma: return peaks.bf16;
+    case OperandClass::fp8_mma: return peaks.fp8;
+    case OperandClass::fp4_mma: return peaks.fp4;
+    case OperandClass::a8_imma: return peaks.int8;
+    case OperandClass::a4_imma:
+        if (peaks.fp4 > 0.0) return peaks.fp4;
+        return peaks.int8 > 0.0 ? 2.0 * peaks.int8 : 0.0;
+    case OperandClass::i8_dp4a:
+        return (dp4a_from_fp32 && peaks.fp32 > 0.0) ? 4.0 * peaks.fp32 : 0.0;
+    }
+    return 0.0;
+}
+
+EntryCost calibrated_cost(const KernelEntry& entry, const LaunchSite& site, const device::Profile& profile,
+                          const CostCalibration& calibration) noexcept {
+    EntryCost raw = entry.cost ? entry.cost(site, profile)
+                               : EntryCost{std::numeric_limits<double>::infinity(), site.weight_bytes,
+                                           site.state_bytes, site.macs, site.launches, site.bytes_written};
+    const std::uint32_t launches = raw.launches > 0U ? raw.launches : (site.launches > 0U ? site.launches : 1U);
+    const std::uint64_t bytes_written = std::max(raw.bytes_written, site.bytes_written);
+    raw.launches = launches;
+    raw.bytes_written = bytes_written;
+
+    const double launch_us = sanitize_overhead_us(calibration.launch_overhead_us) * static_cast<double>(launches);
+    const double bw_eff = sanitize_efficiency(calibration.bandwidth_efficiency);
+    const double comp_eff = sanitize_efficiency(calibration.compute_efficiency);
+    const double total_bytes = static_cast<double>(raw.weight_bytes) + static_cast<double>(raw.state_bytes) +
+                               static_cast<double>(bytes_written);
+    const double cal_mem = roof_time(total_bytes, profile.memory_gbytes_ps * bw_eff, 1e3);
+    const double peak = operand_peak_tops(entry.key.act, profile.peaks, calibration.price_dp4a_from_fp32);
+    const double cal_comp = roof_time(2.0 * static_cast<double>(raw.macs), peak * comp_eff, 1e6);
+
+    if (!std::isfinite(raw.us)) {
+        if (!calibration.price_unpriced_fallback) return raw;
+        const double body = std::max(cal_mem, cal_comp);
+        raw.us = std::isfinite(body) ? (body + launch_us) : std::numeric_limits<double>::infinity();
+        return raw;
+    }
+
+    // Detect whether entry.cost returned the pure uncalibrated roofline estimate.
+    // If so, re-evaluate with bytes_written and BW/compute efficiency; otherwise preserve custom entry timing.
+    const double raw_bytes = static_cast<double>(raw.weight_bytes) + static_cast<double>(raw.state_bytes);
+    const double uncal_mem = roof_time(raw_bytes, profile.memory_gbytes_ps, 1e3);
+    const double uncal_comp =
+        roof_time(2.0 * static_cast<double>(raw.macs), operand_peak_tops(entry.key.act, profile.peaks, false), 1e6);
+    const double uncal_roof = std::max(uncal_mem, uncal_comp);
+    if (raw.us == uncal_roof) {
+        const double body = std::max(cal_mem, cal_comp);
+        raw.us = std::isfinite(body) ? (body + launch_us) : std::numeric_limits<double>::infinity();
+    } else {
+        raw.us += launch_us;
+    }
+    return raw;
+}
+
+device::Profile default_arch_profile(device::ArchMask arch) noexcept {
+    using device::ArchMask;
+    device::Profile p{};
+    const auto has = [&](ArchMask mask) noexcept { return (arch & mask) != ArchMask::none; };
+    if (has(ArchMask::gfx1150 | ArchMask::gfx1151 | ArchMask::gfx1152 | ArchMask::gfx1153)) {
+        p.memory_gbytes_ps = 243.0;
+        p.peaks = {.fp32 = 29.7, .fp16 = 59.4, .bf16 = 59.4, .fp8 = 0.0, .fp4 = 0.0, .int8 = 59.4};
+        p.units = 40U;
+        p.unified = true;
+    } else if (has(ArchMask::gfx1200 | ArchMask::gfx1201)) {
+        p.memory_gbytes_ps = 640.0;
+        p.peaks = {.fp32 = 48.7, .fp16 = 195.0, .bf16 = 195.0, .fp8 = 389.0, .fp4 = 0.0, .int8 = 389.0};
+        p.units = 64U;
+    } else if (has(ArchMask::gfx942 | ArchMask::gfx950)) {
+        p.memory_gbytes_ps = 5300.0;
+        p.peaks = {.fp32 = 163.4, .fp16 = 1307.0, .bf16 = 1307.0, .fp8 = 2614.0, .fp4 = 5229.0, .int8 = 2614.0};
+        p.units = 304U;
+    } else if (has(ArchMask::sm89)) {
+        p.memory_gbytes_ps = 1008.0;
+        p.peaks = {.fp32 = 82.6, .fp16 = 330.3, .bf16 = 165.2, .fp8 = 660.6, .fp4 = 0.0, .int8 = 660.6};
+        p.units = 128U;
+    } else if (has(ArchMask::sm121)) {
+        p.memory_gbytes_ps = 273.0;
+        p.peaks = {.fp32 = 31.25, .fp16 = 125.0, .bf16 = 125.0, .fp8 = 250.0, .fp4 = 500.0, .int8 = 250.0};
+        p.units = 48U;
+        p.unified = true;
+    } else {
+        // Blackwell (sm_120) / Ultra / Rubin default.
+        p.memory_gbytes_ps = 1792.0;
+        p.peaks = {.fp32 = 125.0, .fp16 = 500.0, .bf16 = 500.0, .fp8 = 1000.0, .fp4 = 2000.0, .int8 = 1000.0};
+        p.units = 188U;
+    }
+    return p;
 }
 
 } // namespace strix::exec

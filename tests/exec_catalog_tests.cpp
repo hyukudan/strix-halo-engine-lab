@@ -451,6 +451,76 @@ void check_add() {
     }
 }
 
+void check_calibrated_cost_and_profiles() {
+    using enum OperandClass;
+    using device::ArchMask;
+
+    // 1. operand_peak_tops covers a4_imma (2x int8 on RDNA 3.5 when fp4 == 0, fp4 on Blackwell),
+    //    f16_hilo (fp16), and i8_dp4a (4x fp32 when enabled, 0 when disabled).
+    const auto halo = default_arch_profile(ArchMask::gfx1151);
+    require(halo.memory_gbytes_ps == 243.0 && halo.unified && halo.peaks.fp32 == 29.7 && halo.peaks.int8 == 59.4,
+            "gfx1151 default arch profile mismatch");
+    require(operand_peak_tops(a8_imma, halo.peaks) == 59.4, "gfx1151 a8_imma peak mismatch");
+    require(std::abs(operand_peak_tops(a4_imma, halo.peaks) - 118.8) < 1e-9,
+            "gfx1151 a4_imma must reflect 2x int8 (118.8 TOPS) IU4 WMMA ceiling");
+    require(operand_peak_tops(f16_hilo, halo.peaks) == 59.4, "f16_hilo must use fp16 peak");
+    require(operand_peak_tops(i8_dp4a, halo.peaks, false) == 0.0 &&
+                std::abs(operand_peak_tops(i8_dp4a, halo.peaks, true) - 4.0 * 29.7) < 1e-9,
+            "i8_dp4a peak must honor dp4a_from_fp32");
+
+    const auto bw = default_arch_profile(ArchMask::sm120);
+    require(bw.memory_gbytes_ps == 1792.0 && bw.peaks.fp4 == 2000.0 &&
+                operand_peak_tops(a4_imma, bw.peaks) == 2000.0 &&
+                operand_peak_tops(fp4_mma, bw.peaks) == 2000.0,
+            "sm120 default arch profile and fp4/a4 peak mismatch");
+    require(default_arch_profile(ArchMask::gfx1201).memory_gbytes_ps == 640.0 &&
+                default_arch_profile(ArchMask::sm89).memory_gbytes_ps == 1008.0 &&
+                default_arch_profile(ArchMask::sm121).unified,
+            "sibling default arch profiles mismatch");
+
+    // 2. calibrated_cost prices unpriced_single_launch entries via operand roofline fallback,
+    //    applies launch overhead, efficiency scaling, and bytes_written.
+    const auto& cuda = Catalog::builtin(Backend::cuda);
+    const KernelKey f32_group{graph::Op::linear, "r1.bf16_image.group", weight::kBf16WeightStorage, f32_fma, RowsClass::r1};
+    const KernelKey mma_group{graph::Op::linear, "r1.bf16_image.group", weight::kBf16WeightStorage, bf16_mma, RowsClass::r1};
+    const auto f32_found = cuda.find(f32_group, ArchMask::sm120);
+    const auto mma_found = cuda.find(mma_group, ArchMask::sm120);
+    require(f32_found.size() == 1 && mma_found.size() == 1, "expected both r1.bf16_image.group CUDA entries");
+
+    LaunchSite site{};
+    site.macs = 500ULL * 1000000ULL; // 1 GFLOP
+    require(std::isinf(f32_found.front()->cost(site, bw).us) && std::isinf(mma_found.front()->cost(site, bw).us),
+            "raw unpriced_single_launch entries stay +inf for legacy callers");
+    const auto f32_cal = calibrated_cost(*f32_found.front(), site, bw);
+    const auto mma_cal = calibrated_cost(*mma_found.front(), site, bw);
+    require(std::abs(f32_cal.us - 8.0) < 1e-9 && std::abs(mma_cal.us - 2.0) < 1e-9,
+            "calibrated_cost must price unpriced entries with matching operand peak (8us f32 vs 2us bf16)");
+
+    CostCalibration disabled{};
+    disabled.price_unpriced_fallback = false;
+    require(std::isinf(calibrated_cost(*mma_found.front(), site, bw, disabled).us),
+            "disabling price_unpriced_fallback must preserve +inf");
+
+    // Launch overhead, efficiency, and bytes_written on a roofline-priced entry.
+    const KernelKey rows_key{graph::Op::linear, "rows", weight::kBf16WeightStorage, f32_fma, RowsClass::r1};
+    const auto rows_found = cuda.find(rows_key, ArchMask::sm120);
+    require(rows_found.size() == 1, "expected CUDA dense rows entry");
+    LaunchSite rw_site{};
+    rw_site.weight_bytes = 500U;
+    rw_site.state_bytes = 250U;
+    rw_site.bytes_written = 250U; // total 1000 bytes
+    rw_site.launches = 2U;
+    device::Profile unit{};
+    unit.memory_gbytes_ps = 1.0; // 1000 bytes / 1 GB/s = 1.0 us
+    unit.peaks.fp32 = 1.0;
+    CostCalibration cal{};
+    cal.launch_overhead_us = 3.0;
+    cal.bandwidth_efficiency = 0.5; // effective 0.5 GB/s -> 2.0 us memory + 2 * 3.0 us launch = 8.0 us
+    const auto rw_cost = calibrated_cost(*rows_found.front(), rw_site, unit, cal);
+    require(std::abs(rw_cost.us - 8.0) < 1e-9 && rw_cost.bytes_written == 250U && rw_cost.launches == 2U,
+            "calibrated_cost must include launch_overhead_us, bandwidth_efficiency, and bytes_written");
+}
+
 } // namespace
 
 int main() {
@@ -478,6 +548,7 @@ int main() {
             require(!bind_hip_serial_stage(binding, 1U, nullptr), "stage admitted without a launcher");
         }
         check_launchsite_cost_scratch();
+        check_calibrated_cost_and_profiles();
         check_add();
         check_operation_capabilities();
         require(Catalog::builtin(Backend::cpu).size() == 0 && Catalog::builtin(Backend::sycl).size() == 0,

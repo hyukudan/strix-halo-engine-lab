@@ -105,6 +105,18 @@ struct LaunchSite {
     std::uint64_t bytes_written = 0;
 };
 
+// Calibration inputs for roofline kernel cost estimation:
+//   cost_us = launch_overhead_us * launches +
+//             max((weight_bytes + state_bytes + bytes_written) / (BW * bandwidth_efficiency),
+//                 2 * macs / (operand_peak_tops * compute_efficiency)).
+struct CostCalibration {
+    double launch_overhead_us = 0.0;     // Per-launch host/command-processor overhead in microseconds.
+    double bandwidth_efficiency = 1.0;   // Effective fraction of profile.memory_gbytes_ps in (0, 1].
+    double compute_efficiency = 1.0;     // Effective fraction of operand peak TOPS in (0, 1].
+    bool price_unpriced_fallback = true; // Price unpriced (+inf) entries via roofline fallback.
+    bool price_dp4a_from_fp32 = true;    // Estimate scalar i8_dp4a at 4x fp32 peak when fp32 is present.
+};
+
 struct LauncherRef {
     std::string_view symbol, source, mode;
     std::uint32_t max_rows; // Can be smaller than the top of a rows class.
@@ -178,5 +190,22 @@ private:
 // native launcher data is retained by the existing model/runtime owner.
 [[nodiscard]] const ExecutionLauncher* bind_hip_serial_stage(
     const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher);
+
+// Dense peak TFLOPS / TOPS for an operand class from a device profile.
+// a4_imma uses peaks.fp4 when stated, else 2x peaks.int8 (e.g. RDNA 3.5 IU4 WMMA).
+// When dp4a_from_fp32 is true, i8_dp4a is priced at 4x peaks.fp32 (4 INT8 MACs per FP32 SIMT cycle).
+[[nodiscard]] double operand_peak_tops(OperandClass act, const device::Peaks& peaks,
+                                       bool dp4a_from_fp32 = false) noexcept;
+
+// Calibrated roofline estimate for a catalog entry. Preserves custom finite entry costs,
+// applies launch overhead and BW/compute efficiency to roofline estimates, accounts for
+// bytes_written, and optionally prices unpriced (+inf) entries using the operand roofline.
+[[nodiscard]] EntryCost calibrated_cost(const KernelEntry& entry, const LaunchSite& site,
+                                        const device::Profile& profile,
+                                        const CostCalibration& calibration = {}) noexcept;
+
+// Default hardware-calibrated device profile for an architecture mask when no explicit
+// device::Profile is supplied by the caller.
+[[nodiscard]] device::Profile default_arch_profile(device::ArchMask arch) noexcept;
 
 } // namespace strix::exec
