@@ -324,9 +324,11 @@ class QwenHttpService final : public serve::SessionService {
 public:
     QwenHttpService(const Options& options, serve::ApiService& api, serve::SessionRuntime& runtime,
         bool state_import, std::size_t slots, std::function<bool()> engine_failed,
-        std::function<void(const serve::HttpServerConfig&, std::uint16_t)> on_listening = {})
+        std::function<void(const serve::HttpServerConfig&, std::uint16_t)> on_listening = {},
+        std::function<void(const serve::HttpServerConfig&)> on_configure = {})
         : options_(options), api_(api), runtime_(runtime), state_import_(state_import), slots_(slots),
-          engine_failed_(std::move(engine_failed)), on_listening_(std::move(on_listening)) {}
+          engine_failed_(std::move(engine_failed)), on_listening_(std::move(on_listening)),
+          on_configure_(std::move(on_configure)) {}
 
     serve::SessionRuntime& runtime() override { return runtime_; }
     void handle(const serve::HttpRequest& request, serve::HttpResponseWriter& writer) override {
@@ -336,8 +338,14 @@ public:
         if (options_.supplied_options.contains("--http-bind")) config.bind_address = options_.http_bind;
         if (options_.supplied_options.contains("--http-port")) config.port = static_cast<std::uint16_t>(options_.http_port);
         config.max_connections = options_.http_max_connections;
-        // Import chunks of up to 256 MiB only on the opt-in route.
-        if (state_import_) config.max_body_bytes = std::max<std::uint64_t>(config.max_body_bytes, 256ULL << 20U);
+        // Import chunks of up to 256 MiB only on the opt-in route; reserve connection slots so saturated
+        // client traffic cannot starve state-import callbacks.
+        if (state_import_) {
+            config.max_body_bytes = std::max<std::uint64_t>(config.max_body_bytes, 256ULL << 20U);
+            config.reserved_connections = std::max(config.reserved_connections, 4U);
+            config.reserved_route_prefix = "/admin/rtx-import";
+        }
+        if (on_configure_) on_configure_(config);
     }
     void listening(const serve::HttpServerConfig& config, std::uint16_t port) override {
         if (on_listening_) on_listening_(config, port);
@@ -365,6 +373,7 @@ private:
     std::size_t slots_;
     std::function<bool()> engine_failed_;
     std::function<void(const serve::HttpServerConfig&, std::uint16_t)> on_listening_;
+    std::function<void(const serve::HttpServerConfig&)> on_configure_;
 };
 
 // Wires opt-in --rtx-prefill offload into ApiConfig::prepare_job (strictly OFF when options.rtx_prefill_url is empty).
@@ -387,8 +396,10 @@ inline std::shared_ptr<serve::RtxPrefillClient> bind_qwen_rtx_prefill(const Opti
         if (prev) prev(req, body, job);
         if (job.embeds || !job.session_id.empty() || job.constraint || (job.client_gone && job.client_gone())) return;
         if (job.prompt.size() < client->min_tokens()) return;
-        // Skip if an external caller already parked a state for this prompt.
+        // Skip if an external caller already parked a state for this prompt, or if parked capacity is full
+        // (never trigger an offload whose commit would evict another request's unclaimed parked state).
         if (rtx_import->parked_prefix_length(job.prompt) > 0U) return;
+        if (rtx_import->parked_count() + rtx_import->in_flight_count() >= rtx_import->max_parked()) return;
         const std::uint64_t cached = probe ? probe(job.prompt) : 0U;
         const std::uint64_t uncached = job.prompt.size() > cached ? job.prompt.size() - cached : 0U;
         if (uncached < client->min_tokens()) return;
@@ -705,6 +716,9 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         QwenHttpService service(options, api, owner.runtime(), bool(rtx_import), 0, [&] { return engine.failed(); },
             [rtx_prefill](const serve::HttpServerConfig& bound, std::uint16_t port) {
                 if (rtx_prefill) rtx_prefill->set_default_handoff_origin(bound.bind_address, port, "/admin/rtx-import");
+            },
+            [rtx_prefill](const serve::HttpServerConfig& bound) {
+                if (rtx_prefill) rtx_prefill->validate_handoff_for_bind(bound.bind_address, "/admin/rtx-import");
             });
         run_http_service(options, service, before_listen, scoped);
     };
@@ -970,6 +984,9 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     QwenHttpService service(options, api, session.runtime(), bool(rtx_import), runner.slots(), [&] { return failed.load(); },
         [rtx_prefill](const serve::HttpServerConfig& bound, std::uint16_t port) {
             if (rtx_prefill) rtx_prefill->set_default_handoff_origin(bound.bind_address, port, "/admin/rtx-import");
+        },
+        [rtx_prefill](const serve::HttpServerConfig& bound) {
+            if (rtx_prefill) rtx_prefill->validate_handoff_for_bind(bound.bind_address, "/admin/rtx-import");
         });
     const std::string regime_map = qwen::format_cohort_regime_summary(regimes);
     std::fprintf(stderr, "http serve route: cohort (shared multi-request decoder; --serve-route %s, wide_verify=%s, "
@@ -1268,6 +1285,9 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         QwenHttpService service(options, api, owner.runtime(), bool(rtx_import), runner.slots(), [&] { return failed.load(); },
             [rtx_prefill](const serve::HttpServerConfig& bound, std::uint16_t port) {
                 if (rtx_prefill) rtx_prefill->set_default_handoff_origin(bound.bind_address, port, "/admin/rtx-import");
+            },
+            [rtx_prefill](const serve::HttpServerConfig& bound) {
+                if (rtx_prefill) rtx_prefill->validate_handoff_for_bind(bound.bind_address, "/admin/rtx-import");
             });
         run_http_service(options, service, before_listen, scoped);
     };

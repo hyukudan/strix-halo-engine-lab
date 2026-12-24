@@ -50,6 +50,11 @@ struct HttpServerConfig {
     std::uint64_t max_inflight_body_bytes = 256ULL << 20U;
     std::uint64_t max_header_bytes = 64ULL << 10U;
     unsigned max_connections = 64;
+    // Extra connection slots reserved exclusively for requests whose path starts with reserved_route_prefix
+    // (e.g. "/admin/import-state" or "/admin/rtx-import"), so client traffic saturating max_connections
+    // cannot starve internal state-import callbacks. 0 = disabled.
+    unsigned reserved_connections = 0;
+    std::string reserved_route_prefix;
     int idle_timeout_seconds = 300;     // waiting for the next request on a kept-alive connection
     // A started request must deliver its headers within this many seconds, and its body within that plus one second
     // per MiB (>= 1 MiB/s); a late request gets 408 and the connection closes. 0 = no request deadline.

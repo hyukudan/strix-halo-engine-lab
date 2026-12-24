@@ -5203,9 +5203,22 @@ static int run_decode_entry(
             tiled.cache = prefix_state ? prefix_state.get() : rtx_state_session.get();
             tiled.cache_tails = prefix_state && prefix_cache_unit(options) < options.known_prefix_prefill_rows;
             tiled.ladder_tail_rows = options.known_prefix_ladder_tail_rows;
-            if (options.rtx_state_import)
+            if (options.rtx_state_import) {
+                unsigned default_parked = 1U;
+                unsigned max_parked_limit = 8U;
+                if (!options.rtx_prefill_url.empty()) {
+                    const std::uint64_t slots = options.http_batch ? options.http_batch : 1U;
+                    const std::uint64_t queue_bound = std::min<std::uint64_t>(
+                        options.http_max_queue, std::max<std::uint64_t>(slots, options.http_max_connections));
+                    const std::uint64_t want = std::clamp<std::uint64_t>(slots + queue_bound, 2U, 256U);
+                    default_parked = static_cast<unsigned>(want);
+                    max_parked_limit = std::max<unsigned>(256U, default_parked);
+                }
+                const unsigned parked_cap = strix::env_number<unsigned>(
+                    "STRIX_RTX_IMPORT_PARKED", default_parked, 1U, max_parked_limit);
                 tiled.rtx_import = std::make_shared<strix::RtxStateImportRegistry>(strix::decode_cli::hip_pinned_prefix_buffer, 2,
-                    options.rtx_state_import_decode_threads, strix::env_number<unsigned>("STRIX_RTX_IMPORT_PARKED", 1U, 1U, 8U));
+                    options.rtx_state_import_decode_threads, parked_cap);
+            }
             tiled.reset_state = [&] {
                 check_hip(hipDeviceSynchronize(), "tiled MTP prompt reset fence");
                 if(prefix_state) prefix_state->before_target_reset();

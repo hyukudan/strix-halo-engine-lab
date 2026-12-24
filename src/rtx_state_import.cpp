@@ -527,6 +527,34 @@ std::uint64_t RtxStateImportRegistry::parked_prefix_length(std::span<const std::
     return best;
 }
 
+std::size_t RtxStateImportRegistry::parked_count() const {
+    const std::lock_guard lock(mutex_);
+    return parked_.size();
+}
+
+std::size_t RtxStateImportRegistry::in_flight_count() const {
+    const std::lock_guard lock(mutex_);
+    return in_flight_.size();
+}
+
+void RtxStateImportRegistry::record_cached_producer(RtxStateProducer producer, std::uint64_t local_rows) {
+    if (!producer.numerical || !producer.reduction || !producer.state_update) return;
+    const RtxCachedProducerKey key{producer, local_rows};
+    const std::lock_guard lock(mutex_);
+    if (const auto it = std::find(cached_producers_.begin(), cached_producers_.end(), key); it != cached_producers_.end()) {
+        std::rotate(cached_producers_.begin(), it, it + 1);
+        return;
+    }
+    constexpr std::size_t kMaxTrackedProducers = 64U;
+    if (cached_producers_.size() >= kMaxTrackedProducers) cached_producers_.pop_back();
+    cached_producers_.insert(cached_producers_.begin(), key);
+}
+
+std::vector<RtxCachedProducerKey> RtxStateImportRegistry::known_cached_producers() const {
+    const std::lock_guard lock(mutex_);
+    return cached_producers_;
+}
+
 std::vector<RtxStateStatusEntry> RtxStateImportRegistry::status() const {
     const std::lock_guard lock(mutex_);
     std::vector<RtxStateStatusEntry> out;
