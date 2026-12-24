@@ -217,14 +217,24 @@ __global__ __launch_bounds__((RowGeometry<P, T>::kThreads)) void flash_rows_kern
     // Pf (pipelined loads, same operands and order = bitwise): the list positions of block b + 2 and the gathered
     // rows of block b + 1 are issued during block b, so the gather never waits on the position load and, when the
     // value row is the key row (MLA latent), the QK key loads of block b + 1 find the lines already near the CU.
-    U4 gv[G::kGPass][4];
+    // Narrow live ranges when a half-head block (e.g. H=16, D=512, T=32 -> kGPass=4, 64 VGPRs for gv) would
+    // otherwise spill under pipelined loads: keep only the gather positions (gp/gq) live across QK/softmax/PV and
+    // roll V^T gathers one pass (16 VGPRs) at a time after QK (reusing cache lines QK just touched). Bit-identical.
+    constexpr bool kRollGather = Pf && !PolicySameKV<P> && (G::kGPass > 2U);
+    [[maybe_unused]] U4 gv[kRollGather ? 1U : G::kGPass][4];
+    [[maybe_unused]] unsigned gp[kRollGather ? 4U : 1U];
     unsigned gq[4], kp[G::kNt], kq[G::kNt];  // gather positions of block b + 1; QK positions of blocks b, b + 1
     const auto gather = [&](unsigned j0) {
 #pragma unroll
         for (unsigned i = 0; i < 4; ++i) {
-            const std::uint16_t* vr = P::value_row(a, r, P::key(a, r, mask::list_clamp(j0 + 4U * gt + i, n)));
+            const unsigned pos = P::key(a, r, mask::list_clamp(j0 + 4U * gt + i, n));
+            if constexpr (kRollGather) {
+                gp[i] = pos;
+            } else {
+                const std::uint16_t* vr = P::value_row(a, r, pos);
 #pragma unroll
-            for (unsigned p = 0; p < G::kGPass; ++p) gv[p][i] = *reinterpret_cast<const U4*>(vr + 8U * (gd + p * G::kDg));
+                for (unsigned p = 0; p < G::kGPass; ++p) gv[p][i] = *reinterpret_cast<const U4*>(vr + 8U * (gd + p * G::kDg));
+            }
         }
     };
     const auto positions = [&](unsigned j0) {  // clamped: in bounds past the last block
@@ -273,15 +283,33 @@ __global__ __launch_bounds__((RowGeometry<P, T>::kThreads)) void flash_rows_kern
         }
         if constexpr (PolicySameKV<P>) __syncthreads();
         // V^T stores: dim row 8 (gd + p kDg) + k, keys 4 gt .. 4 gt + 3
+        if constexpr (kRollGather) {
+            __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-        for (unsigned p = 0; p < G::kGPass; ++p) tile::store_vt4x8<G::kPitch>(lds + G::kVt, gv[p], 8U * (gd + p * G::kDg), gt);
+            for (unsigned p = 0; p < G::kGPass; ++p) {
+                U4 vrow[4];
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i)
+                    vrow[i] = *reinterpret_cast<const U4*>(P::value_row(a, r, gp[i]) + 8U * (gd + p * G::kDg));
+                tile::store_vt4x8<G::kPitch>(lds + G::kVt, vrow, 8U * (gd + p * G::kDg), gt);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        } else {
+#pragma unroll
+            for (unsigned p = 0; p < G::kGPass; ++p) tile::store_vt4x8<G::kPitch>(lds + G::kVt, gv[p], 8U * (gd + p * G::kDg), gt);
+        }
         if constexpr (Pf) {
             if (b + 1U < blocks) {  // uniform: rows of block b + 1 from the positions loaded last block, then b + 2's
+                if constexpr (kRollGather) {
 #pragma unroll
-                for (unsigned i = 0; i < 4; ++i) {
-                    const std::uint16_t* vr = P::value_row(a, r, gq[i]);
+                    for (unsigned i = 0; i < 4; ++i) gp[i] = gq[i];
+                } else {
 #pragma unroll
-                    for (unsigned p = 0; p < G::kGPass; ++p) gv[p][i] = *reinterpret_cast<const U4*>(vr + 8U * (gd + p * G::kDg));
+                    for (unsigned i = 0; i < 4; ++i) {
+                        const std::uint16_t* vr = P::value_row(a, r, gq[i]);
+#pragma unroll
+                        for (unsigned p = 0; p < G::kGPass; ++p) gv[p][i] = *reinterpret_cast<const U4*>(vr + 8U * (gd + p * G::kDg));
+                    }
                 }
 #pragma unroll
                 for (unsigned tt = 0; tt < G::kNt; ++tt) kp[tt] = kq[tt];
