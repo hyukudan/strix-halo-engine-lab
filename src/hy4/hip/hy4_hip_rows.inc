@@ -648,21 +648,34 @@ void expert_row(std::uint32_t l, const float* z_r, const std::uint32_t* ids_r, f
     const auto dev = [](const void* p, std::uint64_t bytes) { return a8::DeviceBytes{reinterpret_cast<std::uintptr_t>(p), bytes}; };
     const std::uint32_t nk = kslots != 0U ? kslots : c.top_k;  // a TP rank's share: its top_k / 2 slots
     const std::uint64_t K = nk, I = c.expert_ff, L = c.latent;
+    const a8::WeightOperand gate_op = weight_operand_of(wg.type);
+    const a8::WeightOperand up_op = weight_operand_of(wu.type);
+    const a8::WeightOperand down_op = weight_operand_of(wd.type);
+    if (int4_g128_fp32_ref && gate_op == a8::WeightOperand::int4_g128 &&
+        up_op == a8::WeightOperand::int4_g128 && down_op == a8::WeightOperand::int4_g128) {
+        const a8::Int4G128Fp32RefShape rs{c.latent, c.expert_ff, c.experts, nk, 1U};
+        const a8::Int4G128Fp32RefBindings rb{z_r, wg.p, wu.p, wd.p, ids_r, nullptr, pout, raw_r, nullptr, ps};
+        a8::enqueue_int4_g128_fp32_reference(rs, a8::InputKind::fp32, c.swiglu_limit, rb, s);
+        return;
+    }
     a8::Request rq;
     rq.enabled = true;
-    rq.approved_numerical_identity = a8::numerical_identity_for_gate_type(wg.type);
+    rq.approved_numerical_identity = a8::numerical_identity_for_gate(gate_op);
     rq.input = a8::InputKind::fp32;
     rq.shape = {c.latent, c.expert_ff, c.experts, nk, 1U};
-    rq.gate_type = wg.type;
-    rq.up_type = wu.type;
+    rq.gate_type = a8::ggml_type_of(gate_op);
+    rq.up_type = a8::ggml_type_of(up_op);
+    rq.gate_operand = gate_op;
+    rq.up_operand = up_op;
     a8::Bindings b{dev(z_r, L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(ids_r, K * 4U), dev(pcodes, L),
                    dev(pdeltas, L / 32U * 4U), dev(psums, L / 32U * 4U), dev(ps, 4U), dev(pout, K * 2U * I * 4U)};
     a8::enqueue_probe(rq, b, s);
     a8::DownRequest dq;
     dq.enabled = true;
-    dq.approved_numerical_identity = a8::down_numerical_identity(wd.type);
+    dq.approved_numerical_identity = a8::down_numerical_identity(down_op);
     dq.shape = {c.latent, c.expert_ff, c.experts, nk};
-    dq.weight_type = wd.type;
+    dq.weight_type = a8::ggml_type_of(down_op);
+    dq.weight_operand = down_op;
     dq.swiglu_limit = c.swiglu_limit;
     a8::DownBindings db{dev(pout, K * 2U * I * 4U), dev(wd.p, wd.bytes), dev(ids_r, K * 4U), dev(dcodes, K * I),
                         dev(ddeltas, K * I / 32U * 4U), dev(dsums, K * I / 32U * 4U), dev(raw_r, K * L * 4U), dev(ds, 4U), {0U, 0U}};
@@ -670,15 +683,19 @@ void expert_row(std::uint32_t l, const float* z_r, const std::uint32_t* ids_r, f
     a8::enqueue_down_rawdots(dq, db, s);
 }
 
-// The window's routed experts in the shared union rows form: every distinct expert of the R rows is read once (Q4_K gate / up,
-// K-quant down) and the rows that chose it are computed with their own A8 codes: raw[r][K][latent] bitwise == expert_row(r)
-// for every r (tests/hip_moe_a8_union_tests.hip); 5 launches per layer instead of 5 x R.
+// The window's routed experts in the shared union rows form: every distinct expert of the R rows is read once (Q4_K / int4_g128
+// gate / up, K-quant / int4_g128 down) and the rows that chose it are computed with their own A8 codes: raw[r][K][latent]
+// bitwise == expert_row(r) for every r (tests/hip_moe_a8_union_tests.hip, tests/hip_moe_int4_g128_tests.hip);
+// 5 launches per layer instead of 5 x R.
 void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* row_ids = nullptr, std::uint32_t kslots = 0U,
                        float* raw_out = nullptr, const float* input = nullptr) {
     // A TP share passes its own ids. The compact plan covers the entire forward.
     const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
     const auto& wu = t(blk(l, "ffn_up_exps.weight"));
     const auto& wd = t(blk(l, "ffn_down_exps.weight"));
+    const a8::WeightOperand gate_op = weight_operand_of(wg.type);
+    const a8::WeightOperand up_op = weight_operand_of(wu.type);
+    const a8::WeightOperand down_op = weight_operand_of(wd.type);
     std::uint32_t* const ps = dstatus_all + 8U * std::size_t{l};
     std::uint32_t* const ds = ps + 4;
     const auto dev = [](const void* p, std::uint64_t bytes) { return a8::DeviceBytes{reinterpret_cast<std::uintptr_t>(p), bytes}; };
@@ -692,19 +709,22 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
                                           : strix::moe::expert_union::plan_bytes);
     a8::Request rq;
     rq.enabled = true;
-    rq.approved_numerical_identity = a8::numerical_identity_for_gate_type(wg.type);
+    rq.approved_numerical_identity = a8::numerical_identity_for_gate(gate_op);
     rq.input = a8::InputKind::fp32;
     rq.shape = {c.latent, c.expert_ff, c.experts, nk, R};
-    rq.gate_type = wg.type;
-    rq.up_type = wu.type;
+    rq.gate_type = a8::ggml_type_of(gate_op);
+    rq.up_type = a8::ggml_type_of(up_op);
+    rq.gate_operand = gate_op;
+    rq.up_operand = up_op;
     a8::Bindings b{dev(input ? input : vr.z, n * L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(sid, n * K * 4U), dev(vr.ucodes, n * L),
                    dev(vr.udeltas, n * (L / 32U) * 4U), dev(vr.usums, n * (L / 32U) * 4U), dev(ps, 4U), dev(vr.upout, n * K * 2U * I * 4U)};
     a8::enqueue_probe_union(rq, b, plan, s, layout);
     a8::DownRequest dq;
     dq.enabled = true;
-    dq.approved_numerical_identity = a8::down_numerical_identity(wd.type);
+    dq.approved_numerical_identity = a8::down_numerical_identity(down_op);
     dq.shape = {c.latent, c.expert_ff, c.experts, nk};
-    dq.weight_type = wd.type;
+    dq.weight_type = a8::ggml_type_of(down_op);
+    dq.weight_operand = down_op;
     dq.swiglu_limit = c.swiglu_limit;
     a8::DownBindings db{dev(vr.upout, n * K * 2U * I * 4U), dev(wd.p, wd.bytes), dev(sid, n * K * 4U), dev(vr.udcodes, n * K * I),
                         dev(vr.uddeltas, n * K * (I / 32U) * 4U), dev(vr.udsums, n * K * (I / 32U) * 4U),
@@ -789,15 +809,24 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
         const bool shared_fused = q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, 0U, c.shared_ff,
                                                R, vr.act, "ffn_routed_down.weight", c.latent, vr.z);
         if (!shared_fused) linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
-        const bool kquant_down = t(blk(l, "ffn_down_exps.weight")).type == 12U || t(blk(l, "ffn_down_exps.weight")).type == 14U;
         const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
+        const auto& wu = t(blk(l, "ffn_up_exps.weight"));
+        const auto& wd = t(blk(l, "ffn_down_exps.weight"));
+        const a8::WeightOperand gate_op = weight_operand_of(wg.type);
+        const a8::WeightOperand up_op = weight_operand_of(wu.type);
+        const a8::WeightOperand down_op = weight_operand_of(wd.type);
+        const bool union_gate_ok =
+            (gate_op == a8::WeightOperand::q4_k || gate_op == a8::WeightOperand::int4_g128) && up_op == gate_op;
+        const bool union_down_ok = down_op == a8::WeightOperand::q4_k || down_op == a8::WeightOperand::q6_k ||
+                                   down_op == a8::WeightOperand::int4_g128;
+        const bool use_fp32_ref = int4_g128_fp32_ref && gate_op == a8::WeightOperand::int4_g128 &&
+                                  up_op == a8::WeightOperand::int4_g128 && down_op == a8::WeightOperand::int4_g128;
         if (rot_moe_active(l))
             experts_rot_lut(l, R, vr.z, vr.ids, vr.rawdots);
         else if (wg.type == kTypeBf16 || wg.type == 8U)  // next-token block (BF16 or compact Q8_0)
             for (std::uint32_t r = 0; r < R; ++r)
-                experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), t(blk(l, "ffn_down_exps.weight")), vr.z + r * L, vr.ids + r * K,
-                              vr.rawdots + r * K * L);
-        else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down) {
+                experts_dense(wg, wu, wd, vr.z + r * L, vr.ids + r * K, vr.rawdots + r * K * L);
+        else if (!use_fp32_ref && vr.expert_union && R > 1U && union_gate_ok && union_down_ok) {
             const auto width = strix::moe_core::expert_batch_decode::selected() ? R : strix::moe::expert_union::max_rows;
             for (std::uint32_t base = 0; base < R; base += width) {
                 const auto at = std::size_t{base};
@@ -1019,13 +1048,22 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
                                                R, mine + raw_n, "ffn_routed_down.weight", c.latent, vr.z);
         if (!shared_fused) linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
         const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
+        const auto& wu = t(blk(l, "ffn_up_exps.weight"));
         const auto& wdt = t(blk(l, "ffn_down_exps.weight"));
-        const bool kquant_down = wdt.type == 12U || wdt.type == 14U;
+        const a8::WeightOperand gate_op = weight_operand_of(wg.type);
+        const a8::WeightOperand up_op = weight_operand_of(wu.type);
+        const a8::WeightOperand down_op = weight_operand_of(wdt.type);
+        const bool union_gate_ok =
+            (gate_op == a8::WeightOperand::q4_k || gate_op == a8::WeightOperand::int4_g128) && up_op == gate_op;
+        const bool union_down_ok = down_op == a8::WeightOperand::q4_k || down_op == a8::WeightOperand::q6_k ||
+                                   down_op == a8::WeightOperand::int4_g128;
+        const bool use_fp32_ref = int4_g128_fp32_ref && gate_op == a8::WeightOperand::int4_g128 &&
+                                  up_op == a8::WeightOperand::int4_g128 && down_op == a8::WeightOperand::int4_g128;
         check(hipMemcpy2DAsync(tp.tids, Ks * 4U, vr.ids + m.slot_first, K * 4U, Ks * 4U, R, hipMemcpyDeviceToDevice, s), "tp slot ids");
         if (wg.type == kTypeBf16 || wg.type == 8U)  // next-token block (BF16 or compact Q8_0)
             for (std::uint32_t r = 0; r < R; ++r)
-                experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), wdt, vr.z + r * L, tp.tids + r * Ks, mine + std::size_t{r} * Ks * L, Ks);
-        else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down) {
+                experts_dense(wg, wu, wdt, vr.z + r * L, tp.tids + r * Ks, mine + std::size_t{r} * Ks * L, Ks);
+        else if (!use_fp32_ref && vr.expert_union && R > 1U && union_gate_ok && union_down_ok) {
             const auto width = strix::moe_core::expert_batch_decode::selected() ? R : strix::moe::expert_union::max_rows;
             for (std::uint32_t base = 0; base < R; base += width) {
                 const auto at = std::size_t{base};

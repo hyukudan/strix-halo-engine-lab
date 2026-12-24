@@ -1453,6 +1453,13 @@ Config load_hy4_hf_config(const std::filesystem::path& checkpoint_path) {
     return parse_hf_config_with_checkpoint(resolve_checkpoint_dir(checkpoint_path), checkpoint, hf_cfg, lm_prefix);
 }
 
+Config load_hy4_config(const std::filesystem::path& checkpoint_path) {
+    if (!is_gguf_path(checkpoint_path)) {
+        return load_hy4_hf_config(checkpoint_path);
+    }
+    return Config::from_gguf(checkpoint_path);
+}
+
 std::unique_ptr<TensorSource> open_gguf_tensor_source(std::span<const std::filesystem::path> parts) {
     return std::make_unique<GgufTensorSource>(parts);
 }

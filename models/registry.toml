@@ -150,6 +150,20 @@ defaults = ["src/hy4/serve/session_service.cpp"]
 apps = ["apps/strix_serve_main.cpp", "apps/hy4_rank_main.cpp"]
 adapter = ["src/hy4/serve/session_service.hpp", "src/weight/adapters/hy4.cpp"]
 
+# Official Hy4.1-flash INT4 HF checkpoint (native 68 B/group int4_g128 experts + 4-table BF16 Engram).
+# Explicitly selected by id/name so "--model hy4" continues resolving to hy4-flash above.
+[models.hy4_1_flash_int4]
+name = "hy4.1-flash-int4"
+description = "models/hy4.1-flash-int4.toml"
+family = "hy4_flash"
+cmake = ""
+select = "exact"
+profile_tag = "hy4"
+allow_pending_env = ""
+defaults = ["src/hy4/serve/session_service.cpp"]
+apps = ["apps/strix_serve_main.cpp", "apps/hy4_rank_main.cpp"]
+adapter = ["src/hy4/serve/session_service.hpp", "src/weight/adapters/hy4_hf.cpp", "src/hy4/tensor_source.cpp"]
+
 [models.inkling2_mini]
 name = "inkling2-mini"
 description = "models/inkling2-mini.toml"
