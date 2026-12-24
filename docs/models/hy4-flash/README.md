@@ -155,7 +155,8 @@ node B: strix-hy4-rank PART1.gguf PART2.gguf --tp-rank 1 --tp-rates 217,217 --id
 ```
 
 Attention is split by heads, o_proj, the layer-0 FFN, the shared expert and the head by rows, the routed experts by
-slot (8 + 8 of the 16); 128 all-gathers per token on the shared pair gather link (`--tp-transport`, default
+slot (8 + 8 of the 16); 128 all-gathers per token (`3,854,336 B/rank` in TP2; `include/strix/hy4/placement.hpp`
+aligned with runtime `strix::hy4::tp::step_count`) on the shared pair gather link (`--tp-transport`, default
 `usb4auto`) join the shares. Every split output is a whole result of the same kernel and the joins are
 concatenations, so the ids equal one node. At start-up both ranks measure the link and the shared split planner prints
 `tp placement:`; it refuses the pair when the pair is predicted slower (`--tp-force` runs it anyway, `--tp-trip-us`
@@ -166,6 +167,9 @@ when its cost rule admits it. `--prefill-route one` prefills independently on ea
 Both routes enter the same TP decode with each rank's cache and the drafter input in
 place. Expanded sliding attention reads the retained BF16 rows on the current owner and packs the
 latent once for both K and V. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).
+On `strix-hy4-rank`, `--stage-map` with `--stage-world W` also supports `world=3` local stage-map
+emulation via `prime_stages_local` (`src/hy4/hip/hy4_hip_prime.hpp`); multi-node `--stage-map`
+requires `--stage-world 2`, and TP3 remains disallowed.
 
 Before the first collective the two ranks exchange their placement decision (the form and a hash of the measured
 receipt reference) and both refuse at start-up when they differ, for example when only one rank was given the
@@ -175,7 +179,7 @@ deployment receipt.
 
 | Placement | Native server options | Request capacity |
 |---|---|---|
-| One node | `--ctx N` | One slot by default. `--slots N` requests more. |
+| One node | `--ctx N`, optional `--vision PATH` | One slot by default. `--slots N` requests more. |
 | Layer pair | `--pair-cut L --rank R --transport usb4auto` | `--slots N` from 2 to 8. Rank 0 serves HTTP. |
 | Tensor pair | `--tp2 --rank R --transport usb4auto` | One slot. Rank 0 serves HTTP. |
 
@@ -196,6 +200,11 @@ the verify rows. Before, a context beyond the band (the pack's `context_length` 
 those cells for every request. EXACT, an explicit `--prompt-rows`, several slots, the layer pair and the
 tensor pair keep their resolution. `STRIX_HY4_SERVE_PROMPT_BAND=0` restores the resolution at the longest
 admitted prompt. Startup prints the band when it applies.
+
+On one node, `--vision PATH` (checkpoint dir, safetensors shard, or GGUF mmproj; refused with `--pair-cut` or `--tp2`)
+binds served vision through `make_vision_stack_from_path` (`src/hy4/serve/hy4_serve_vision.hpp`) and `bind_api`
+(`src/hy4/serve/session_service.cpp`), wiring all 8 embedding sites, all 12 RoPE sites, and `[12, 10, 10]` split-table
+M-RoPE (`include/strix/vision/mrope.hpp`); text-only prompts stay bit-identical.
 
 On one node, DFly2 discovery and `--dfly FILE|beside|off` also apply with multiple slots.
 While one request is active the selector can use that slot's DFly2 arm. Each slot shares its own
@@ -218,6 +227,9 @@ drafter state with the shared lane home) and on the layer pair; the tensor pair 
 them by name.
 
 On a tensor pair, pass `--tp2 --rank 0|1 --transport usb4auto` on both ranks with the same tier word.
+Set `STRIX_HY4_TP_DEVICE_EXCHANGE=1` (default `false`) for opt-in `DeviceExchange` A/B with `--transport usb4gpu`;
+startup output and `/v1/effective-config` report the real `gather_route` (`include/strix/pair/gather_link.hpp`,
+`src/hy4/serve/hip_session.cpp`).
 It serves one slot. `--prefill-route auto|one|stages|ring` (also `STRIX_HY4_TP_PREFILL_ROUTE`) selects
 the TP2 served prompt route, including context-parallel window-ring prefill (`include/strix/pair/window_ring.hpp`)
 with cooperative cancellation (`auto` uses `ring` when the prompt has at least two full windows of
@@ -358,17 +370,24 @@ accept it; only its header is read.
 `models/hy4.1-flash.toml` (compiled into `include/strix/model_data/hy4_1_flash.hpp` and registered
 in `models/registry.toml`) binds Hy4.1-flash onto the same Hy4 family stack:
 
-- **Shared vision config**: both `models/hy4-flash.toml` and `models/hy4.1-flash.toml` declare
+- **Shared vision & served multimodal**: both `models/hy4-flash.toml` and `models/hy4.1-flash.toml` declare
   `[vision]` on the shared Hy4 vision stack (`src/hy4/vision/hy4_vision.hpp`,
-  `src/hy4/serve/hy4_serve_vision.hpp`).
-- **`compressed-tensors` weights**: `include/strix/weight/compressed_tensors.hpp` and
-  `src/weight/compressed_tensors.cpp` parse and validate `compressed-tensors` INT4 g128 and FP8
-  128×128 layouts, distinguishing `.weight_scale` from `.weight_scale_inv` (block dequant
-  multiplier; ambiguous presence of both is rejected).
+  `src/hy4/serve/hy4_serve_vision.hpp`). One-node serving accepts `--vision PATH` via
+  `make_vision_stack_from_path` and `bind_api`, wiring 8 embedding sites, 12 RoPE sites, and
+  `[12, 10, 10]` split-table M-RoPE (`include/strix/vision/mrope.hpp`) with bit-identical text-only execution.
+- **`compressed-tensors` INT4 g128 & HF map**: `include/strix/weight/compressed_tensors.hpp`,
+  `src/weight/compressed_tensors.cpp`, `include/strix/weight/formats/int4_g128.hpp`, and
+  `src/moe_core/grouped_int4_g128.hpp` implement the INT4 g128 codec and expert reference,
+  supporting fused rank-3 `experts.gate_up_proj_packed`/`down_proj_packed` plus per-expert rank-2
+  layouts and FP8 128×128 BF16/F16/F32 scales (distinguishing `.weight_scale` from `.weight_scale_inv`,
+  rejecting ambiguous presence of both). The HF map (`include/strix/weight/hy4_hf_map.hpp`,
+  `src/weight/adapters/hy4_hf.cpp`) is verified read-only on 109 real `Hy4.1-flash-INT4` shards
+  (1,556 tensors, 0 errors; `tests/wfmt/hy4_int4_pr9_tests.cpp`).
 - **DFly2 v4.1**: `include/strix/weight/hy4_dfly_map.hpp`, `src/weight/adapters/hy4_dfly.cpp`,
   `src/hy4/ref/hy4_dfly_ref.cpp`, and the shared `block_chain` core
   (`include/strix/spec/block/block_chain.hpp`, `src/spec/block/block_chain.cpp`,
-  `src/spec/block/block_chain_hip.hpp`, wired into HIP in `src/hy4/hip/hy4_hip_dfly.inc`) support
+  `src/spec/block/block_chain_hip.hpp` — with aliasing `__restrict__` UB dropped alongside GCC 15
+  `-Werror=shadow` test fixes — wired into HIP in `src/hy4/hip/hy4_hip_dfly.inc`) support
   DFly2 v4.1 (`sample_from_anchor=true`, `block=7`, official sidecar
   `official/model-00132-of-00132.safetensors` with 91 BF16 tensors).
 

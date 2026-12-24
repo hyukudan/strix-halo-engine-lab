@@ -131,4 +131,7 @@ state owner, with one prediction line to compare with a receipt. The backend-neu
 contract (`include/strix/pair/stage_wire.hpp`) defines stage hand-off framing, and `include/strix/pair/expert_dispatch.hpp`
 generalizes expert-parallel dispatch to N ranks (up to `kMaxEpRanks = 8`). Two ranks keep every estimate, hash and
 receipt line bit for bit. These are host predictions: the transports, the collectives and every engine binder
-still run two ranks, so no launcher selects a form over more than two nodes yet.
+still run two ranks, so no launcher selects a form over more than two nodes yet. For Hy4, `strix-hy4-rank`
+exposes `--stage-world W` (`world=3` local stage-map emulation via `prime_stages_local` in
+`src/hy4/hip/hy4_hip_prime.hpp`; TP3 remains disallowed), and TP2 serving supports opt-in
+`STRIX_HY4_TP_DEVICE_EXCHANGE=1` with `--transport usb4gpu` reporting the real `gather_route`.
