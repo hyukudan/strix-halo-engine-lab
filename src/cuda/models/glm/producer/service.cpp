@@ -269,7 +269,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
     const auto prof=rp::resolve(rp::App::decode_service,profile_inputs);
     auto use=[&](const char* lever)->const rp::Entry*{auto* e=prof.find(lever);return e&&(e->status==rp::Status::profile||e->status==rp::Status::unqualified)?e:nullptr;};
     if(auto* e=use("expert_tier"))dopts.expert_tier=e->value;
-    if(auto* e=use("eviction_policy"))dopts.tier_policy=e->value;
+    if(auto* e=use("eviction_policy")){dopts.tier_policy=e->value;dopts.tier_policy_profile=true;}
     if(auto* e=use("spare_share"))dopts.tier_spare_permille=unsigned(std::stoul(e->value)*10);
     if(auto* e=use("row_tile"))tile=e->value=="auto"?0u:unsigned(std::stoul(e->value));
     if(auto* e=use("cuda_graphs"))graphs=e->value!="off";
@@ -300,16 +300,20 @@ int main(int argc,char** argv){p::install_crash_report();try{
     if(auto* e=prof.find("predicted_prefetch");e&&(e->status==rp::Status::pending||e->status==rp::Status::profile||e->status==rp::Status::unqualified))dopts.tier_predict=e->value=="1";
     // After every profile-derived value: self-speculation exports two rows per layer through the tierstream cache.
     w::require(!dopts.spec_lookup||dopts.mtp_spec,"--spec-lookup drafts for the self-speculation verify (--mtp-self-spec 1)");
+    // Resolve [tierstream.policy] (models/glm-5.3-flash.toml < profile < STRIX_TIERSTREAM_* env < CLI) before validation & config reporting.
+    const auto resolved_tier_policy=p::resolve_glm_tier_policy(dopts);
+    const auto eff_dopts=p::with_resolved_disk_queue(dopts,resolved_tier_policy);
+    const std::string resolved_evict(strix::tier::to_string(resolved_tier_policy.evict));
     // Landing (tierstream dg_landing_*): the sub-options need the blocks, and the landing reads run on the read pool.
     w::require(dopts.tier_landing_blocks||(!dopts.tier_landing_max_queued&&!dopts.tier_landing_ttl&&!dopts.tier_landing_chunk),"--tier-landing-max-queued / -ttl / -chunk need --tier-landing-blocks N > 0");
-    w::require(!dopts.tier_landing_blocks||(dopts.expert_tier=="tierstream"&&dopts.tier_disk_queue!=p::disk_queue_regime&&(dopts.tier_disk_queue>1||disk_auto_readers(dopts)>1)),"--tier-landing-blocks needs the tierstream cache and explicit --tier-disk-queue > 1 (or auto with --tier-staging >= 2)");
+    w::require(!dopts.tier_landing_blocks||(dopts.expert_tier=="tierstream"&&eff_dopts.tier_disk_queue!=p::disk_queue_regime&&(eff_dopts.tier_disk_queue>1||p::disk_auto_readers(eff_dopts)>1)),"--tier-landing-blocks needs the tierstream cache and explicit --tier-disk-queue > 1 (or auto with --tier-staging >= 2)");
     w::require(!dopts.mtp_spec||(dopts.routes_out.empty()&&dopts.expert_tier=="tierstream"),
                "--mtp-self-spec: tierstream expert tier only, not with --routes-out (it records one row per layer)");
     if(auto* e=use("prefill_tile_large");e&&e->status==rp::Status::unqualified){auto* rt=prof.find("row_tile");if(!rt||rt->status!=rp::Status::explicit_cli)tile=std::min(8192u,capacity/32*32);}
     auto effective=[&](std::string_view lever)->std::string{
         if(lever=="expert_tier")return dopts.expert_tier;
         if(lever=="placement")return "residency "+(dopts.expert_residency.empty()?std::string("<unit-file>.residency"):dopts.expert_residency)+(dopts.expert_routes.empty()?std::string():", routes "+dopts.expert_routes)+", round-robin fallback";
-        if(lever=="eviction_policy")return dopts.tier_policy;
+        if(lever=="eviction_policy")return resolved_evict;
         if(lever=="spare_share")return dopts.tier_spare_permille?std::to_string(dopts.tier_spare_permille)+" permille (min "+std::to_string(dopts.tier_spare_slots)+" slots)":std::to_string(dopts.tier_spare_slots)+" slots (exact)";
         if(lever=="row_tile")return tile?std::to_string(tile):std::string("auto (planner rule)");
         if(lever=="cuda_graphs")return graphs?"on":"off";
@@ -340,8 +344,8 @@ int main(int argc,char** argv){p::install_crash_report();try{
             std::cout<<r.dump()<<"\n"<<std::flush;}
         return 0;}
     if(print_effective){auto pj=strix::serve::parse_json(profile_json);pj.set("cuda_module_loading",module_loading);
-        auto dq=Json::object();dq.set("requested",p::disk_queue_requested(dopts.tier_disk_queue));
-        dq.set("source",dopts.tier_disk_queue==p::disk_queue_regime?"default: regime":"explicit-cli");
+        auto dq=Json::object();dq.set("requested",p::disk_queue_requested(eff_dopts.tier_disk_queue));
+        dq.set("source",p::disk_queue_policy_source(dopts,eff_dopts));
         dq.set("resolution","pending plan-time resolution");pj.set("disk_queue_policy",dq);
         std::cout<<pj.dump()<<"\n"<<std::flush;return 0;}
     for(const auto& line:prof.notices())std::cerr<<line<<"\n";

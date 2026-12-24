@@ -1396,12 +1396,63 @@ void request_tests(){
     std::string many=",\"stop_token_ids\":[";for(int i=0;i<65;++i)many+=(i?",":"")+std::to_string(i);many+="]";check(rejects_code([&]{parse_generate(body(many),16);})==400,"stop list bound");
     check(rejects_code([&]{parse_generate(strix::serve::parse_json("[1,2]"),16);})==400,"non-object body");
 }
+void glm_tier_policy_tests(){
+    struct ScopedEnv {
+        std::string name;
+        explicit ScopedEnv(std::string k,const char* v):name(std::move(k)){(void)_putenv_s(name.c_str(),v?v:"");}
+        ~ScopedEnv(){(void)_putenv_s(name.c_str(),"");}
+    };
+    // 1. Default unset -> regime, TOML evict=auto.
+    {
+        DecodeOptions d;
+        const auto pol=resolve_glm_tier_policy(d);
+        const auto eff=with_resolved_disk_queue(d,pol);
+        check(pol.evict==strix::tier::Evict::auto_&&!pol.disk_queue.has_value(),"default glm policy matches TOML");
+        check(eff.tier_disk_queue==disk_queue_regime&&std::string(disk_queue_policy_source(d,eff))=="default: regime","default glm disk_queue stays regime");
+    }
+    // 2. Profile choice (tier_policy_profile=true) is not clobbered by models/glm-5.3-flash.toml.
+    {
+        DecodeOptions d;d.tier_policy="scored";d.tier_policy_profile=true;
+        const auto pol=resolve_glm_tier_policy(d);
+        check(pol.evict==strix::tier::Evict::scored,"profile evict choice survives TOML");
+        ScopedEnv e_evict("STRIX_TIERSTREAM_EVICT","lru");
+        const auto pol_env=resolve_glm_tier_policy(d);
+        check(pol_env.evict==strix::tier::Evict::lru,"env evict overrides profile choice");
+        d.tier_policy="scored";d.tier_policy_cli=true;
+        const auto pol_cli=resolve_glm_tier_policy(d);
+        check(pol_cli.evict==strix::tier::Evict::scored,"CLI evict overrides env");
+    }
+    // 3. STRIX_TIERSTREAM_DISK_QUEUE=8 enables --tier-landing-blocks and reports explicit-env.
+    {
+        ScopedEnv e_dq("STRIX_TIERSTREAM_DISK_QUEUE","8");
+        DecodeOptions d;d.tier_landing_blocks=16;
+        const auto pol=resolve_glm_tier_policy(d);
+        const auto eff=with_resolved_disk_queue(d,pol);
+        check(pol.disk_queue==std::optional<unsigned>(8U)&&eff.tier_disk_queue==8U,"env numeric disk_queue resolved");
+        check(std::string(disk_queue_policy_source(d,eff))=="explicit-env","env disk_queue source reported");
+        check(eff.tier_disk_queue!=disk_queue_regime&&(eff.tier_disk_queue>1||disk_auto_readers(eff)>1),"env disk_queue=8 satisfies landing-blocks gate");
+        d.tier_disk_queue_cli=true;d.tier_disk_queue=0;
+        const auto pol_cli=resolve_glm_tier_policy(d);
+        const auto eff_cli=with_resolved_disk_queue(d,pol_cli);
+        check(!pol_cli.disk_queue.has_value()&&eff_cli.tier_disk_queue==0U&&std::string(disk_queue_policy_source(d,eff_cli))=="explicit-cli","CLI auto disk_queue overrides env");
+    }
+    // 4. STRIX_TIERSTREAM_DISK_QUEUE=auto resolves to explicit auto (0) and satisfies landing-blocks gate.
+    {
+        ScopedEnv e_dq("STRIX_TIERSTREAM_DISK_QUEUE","auto");
+        DecodeOptions d;d.tier_landing_blocks=16;
+        const auto pol=resolve_glm_tier_policy(d);
+        const auto eff=with_resolved_disk_queue(d,pol);
+        check(!pol.disk_queue.has_value()&&eff.tier_disk_queue==0U,"env auto disk_queue resolved to 0");
+        check(std::string(disk_queue_policy_source(d,eff))=="explicit-env","env auto disk_queue source reported");
+        check(eff.tier_disk_queue!=disk_queue_regime&&disk_auto_readers(eff)>1,"env disk_queue=auto satisfies landing-blocks gate");
+    }
+}
 int main(int argc,char** argv){try{
     if(argc<2||argc>3)throw std::runtime_error("usage: decode_host BUILD_DIR [RECEIPT_ARTIFACT]");
     dsa_short_skip_tests();session_tests();kda_schedule_tests();head_tests();catalog_tests();extent_tests(argv[1]);slot_tests();
 #ifdef GLM_TIERSTREAM_LIBRARY
     tier_budget_tests();
 #endif
-    tier_mapping_tests();prefill_cache_tests();step_plan_tests();decode_timeline_tests();c1_schedule_tests();slot_census_tests();planned_residents_tests();mtp_tile_tests();prefill_tile_selection_tests();prefill_spares_tests();host_commit_tests();placement_tests();profile_tests();unit_file_tests(argv[1]);binding_tests(argv[1]);encoding_tests(argv[1]);lifetime_tests(argv[1]);receipt_tests(argc>2?std::filesystem::path(argv[2]):std::filesystem::path());request_tests();
+    tier_mapping_tests();prefill_cache_tests();step_plan_tests();decode_timeline_tests();c1_schedule_tests();slot_census_tests();planned_residents_tests();mtp_tile_tests();prefill_tile_selection_tests();prefill_spares_tests();host_commit_tests();placement_tests();profile_tests();glm_tier_policy_tests();unit_file_tests(argv[1]);binding_tests(argv[1]);encoding_tests(argv[1]);lifetime_tests(argv[1]);receipt_tests(argc>2?std::filesystem::path(argv[2]):std::filesystem::path());request_tests();
     std::cout<<"PASS "<<checks<<" decode host checks: session/frontier, state bytes, KDA open-block replay model, DSA pools, argmax, expert catalog/units, cross-shard reads, guarded slots, generate requests\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

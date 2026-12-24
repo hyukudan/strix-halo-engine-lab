@@ -481,15 +481,60 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         }
     }
     if (o.dg_landing_blocks) o.dg_landing_max_queued = ::strix::ds41::landing_readers(4);
+    if (options.weight_dirs) o.weight_dirs = options.weight_dirs->c_str();
     // EP2 fills the aperture up to its margin. The open also bills the
     // reader pool against that same aperture. Keep the original cap and
     // remove those slots from the end of the weighted resident prefix.
     // The single-rank recipe already reserves reset and reader buffers.
     const bool decode_lru = transient && totals.n_disk &&
                             ::strix::env_flag_default_off("STRIX_DS41_DECODE_LRU");
+    ::strix::tier::Overrides recipe_defaults{};
+    recipe_defaults.evict = ::strix::tier::Evict::scored;
+    recipe_defaults.clean_copies = o.dg_inclusive_blocks;
+#ifdef TS_DG_BANK_KEEP
+    recipe_defaults.bank_keep = o.dg_bank_keep;
+#endif
+#ifdef TS_DG_DISK_QUEUE
+    const bool had_disk_queue_zero = (o.dg_disk_queue == 0U);
+    if (o.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO || o.dg_disk_queue == 0U) {
+        recipe_defaults.disk_queue = std::optional<unsigned>(std::nullopt);
+    } else {
+        recipe_defaults.disk_queue = std::optional<unsigned>(o.dg_disk_queue);
+    }
+#endif
+#ifdef TS_DG_LANDING
+    if (o.dg_landing_blocks) recipe_defaults.landing_ttl = o.dg_landing_ttl;
+#endif
+    // Transient prompt holds leave the decode working set intact. Admit
+    // first touches immediately when optimizing for a repeated turn.
+    ::strix::tier::Overrides overrides{};
+    if (decode_lru) overrides.evict = ::strix::tier::Evict::lru;
+    const auto ds41_policy = ::strix::ds41::tier_policy(overrides, {}, recipe_defaults);
+    ::strix::tier::apply(ds41_policy, o);
+#ifdef TS_DG_DISK_QUEUE
+    if (!totals.n_disk && had_disk_queue_zero && !ds41_policy.disk_queue.has_value())
+        o.dg_disk_queue = 0U;
+#endif
+    if (decode_lru) {
+        o.score_hysteresis = 0;
+        s.budget_drafts = true;
+        std::fprintf(stderr, "native experts: decode LRU admission\n");
+    }
     if (totals.n_disk) {
         constexpr std::uint64_t stride = (3 * matrix + 4095) / 4096 * 4096;
-        const auto reserve = native_buffer_slots(slice.world, stride, o.dg_landing_blocks, o.dg_disk_queue);
+        unsigned billed_queue = o.dg_disk_queue;
+#ifdef TS_DG_DISK_QUEUE_AUTO
+        if (billed_queue == TS_DG_DISK_QUEUE_AUTO) {
+            ts_budget_in qin;
+            ts_budget_in_defaults(&qin);
+            if (ts_budget_in_dg_library(&qin, d, &o) == TS_OK && qin.dg_disk_queue > 0U) {
+                billed_queue = qin.dg_disk_queue;
+            } else {
+                billed_queue = 24U;
+            }
+        }
+#endif
+        const auto reserve = native_buffer_slots(slice.world, stride, o.dg_landing_blocks, billed_queue);
         // Keep the already billed global pool even for fully seeded layers.
         if (transient)
             o.dg_spare_slots = std::min<unsigned>(layers * b.dynamic_slots_per_layer,
@@ -510,7 +555,6 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     std::fprintf(stderr, "native experts: available=%zu MiB device=%zu MiB deferred=%zu MiB resident=%llu disk=%llu\n",
                  (free + deferred) >> 20, device_free >> 20, deferred >> 20, static_cast<unsigned long long>(totals.n_resident),
                  static_cast<unsigned long long>(totals.n_disk));
-    if (options.weight_dirs) o.weight_dirs = options.weight_dirs->c_str();
     if (options.max_pinned_gib) {
         ts_budget_in in;
         ts_budget_in_defaults(&in);
@@ -523,33 +567,6 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     }
     std::vector<ts_dg_unit> initial;
     for (auto k : hot) initial.push_back({static_cast<int>(k/slice.count), static_cast<int>(k%slice.count)});
-    ::strix::tier::TierPolicy recipe_defaults{};
-    recipe_defaults.evict = ::strix::tier::Evict::scored;
-    recipe_defaults.clean_copies = o.dg_inclusive_blocks;
-#ifdef TS_DG_BANK_KEEP
-    recipe_defaults.bank_keep = o.dg_bank_keep;
-#endif
-#ifdef TS_DG_DISK_QUEUE
-    if (o.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO || o.dg_disk_queue == 0U) {
-        recipe_defaults.disk_queue = std::nullopt;
-    } else {
-        recipe_defaults.disk_queue = o.dg_disk_queue;
-    }
-#endif
-#ifdef TS_DG_LANDING
-    if (o.dg_landing_blocks) recipe_defaults.landing_ttl = o.dg_landing_ttl;
-#endif
-    // Transient prompt holds leave the decode working set intact. Admit
-    // first touches immediately when optimizing for a repeated turn.
-    ::strix::tier::Overrides overrides{};
-    if (decode_lru) overrides.evict = ::strix::tier::Evict::lru;
-    const auto ds41_policy = ::strix::ds41::tier_policy(overrides, recipe_defaults);
-    ::strix::tier::apply(ds41_policy, o);
-    if (decode_lru) {
-        o.score_hysteresis = 0;
-        s.budget_drafts = true;
-        std::fprintf(stderr, "native experts: decode LRU admission\n");
-    }
     o.dg_seed = initial.data();
     o.dg_seed_n = static_cast<unsigned>(initial.size());
     const unsigned holds = s.prompt_experts ? 0U : 2U * slice.count;

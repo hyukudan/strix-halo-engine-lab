@@ -480,38 +480,84 @@ prior_pmin = 0.8
             rejects([&] { (void)validate_hint_prior(dup, desc); });
         }
 
-        // 8. Model-level defaults < TOML < env < CLI precedence (NemoChonk HIP defaults, DS41, GLM).
+        // 8. Full precedence: defaults < TOML < platform_defaults < env < CLI (NemoChonk HIP, DS41 HIP, GLM profile).
         {
-            TierPolicy hip_defaults{};
-            hip_defaults.bank_keep = 0U;
-            hip_defaults.disk_queue = 8U;
-            // TOML overrides hip_defaults (nemochonk TOML has bank_keep=2, disk_queue="auto")
-            const auto nc_toml = strix::nemochonk::tier_policy({}, hip_defaults);
-            require(nc_toml.bank_keep == 2U && !nc_toml.disk_queue.has_value());
+            // Invalid platform_defaults must be rejected just like CLI overrides.
+            rejects([] {
+                Overrides bad_plat;
+                bad_plat.bank_keep = 3U;
+                (void)strix::nemochonk::tier_policy({}, {}, bad_plat);
+            });
+            rejects([] {
+                Overrides bad_plat;
+                bad_plat.disk_queue = std::optional<unsigned>(0U);
+                (void)strix::ds41::tier_policy({}, {}, bad_plat);
+            });
 
-            // Env overrides TOML across NemoChonk, DS41, and GLM
-            ScopedEnv e_evict("STRIX_TIERSTREAM_EVICT", "lru");
-            ScopedEnv e_bk("STRIX_TIERSTREAM_BANK_KEEP", "1");
-            ScopedEnv e_dq("STRIX_TIERSTREAM_DISK_QUEUE", "12");
-            ScopedEnv e_ttl("STRIX_TIERSTREAM_LANDING_TTL", "7");
-            ScopedEnv e_cc("STRIX_TIERSTREAM_CLEAN_COPIES", "4");
-            const auto nc_env = strix::nemochonk::tier_policy({}, hip_defaults);
-            require(nc_env.evict == Evict::lru && nc_env.bank_keep == 1U &&
-                    nc_env.disk_queue == std::optional<unsigned>(12U));
-            const auto ds_env = strix::ds41::tier_policy({}, hip_defaults);
-            require(ds_env.evict == Evict::lru && ds_env.bank_keep == 1U &&
-                    ds_env.disk_queue == std::optional<unsigned>(12U) &&
-                    ds_env.landing_ttl == 7U && ds_env.clean_copies == 4U);
-            const auto glm_env = strix::glm::tier_policy({}, hip_defaults);
-            require(glm_env.evict == Evict::lru && glm_env.disk_queue == std::optional<unsigned>(12U) &&
-                    glm_env.landing_ttl == 7U);
+            // NemoChonk HIP platform_defaults override TOML baseline (bank_keep=2, disk_queue="auto")
+            // while unmentioned fields inherit from models/nemochonk_flash_422b.toml.
+            Overrides nc_hip_plat{};
+            nc_hip_plat.bank_keep = 0U;
+            nc_hip_plat.disk_queue = std::optional<unsigned>(8U);
+            const auto nc_hip = strix::nemochonk::tier_policy({}, {}, nc_hip_plat);
+            require(nc_hip.bank_keep == 0U && nc_hip.disk_queue == std::optional<unsigned>(8U));
+            require(nc_hip.evict == Evict::scored && nc_hip.landings_per_lookahead == 16U &&
+                    nc_hip.landing_ttl == 4U && nc_hip.winpf.prior_layers == 4U);
 
-            // Explicit CLI overrides env, leaving unmentioned fields at env
-            Overrides cli{};
-            cli.evict = Evict::scored;
-            const auto glm_cli = strix::glm::tier_policy(cli, hip_defaults);
-            require(glm_cli.evict == Evict::scored && glm_cli.disk_queue == std::optional<unsigned>(12U) &&
-                    glm_cli.landing_ttl == 7U);
+            // DS41 HIP recipe platform_defaults override TOML baseline (evict="auto", disk_queue="auto",
+            // bank_keep=2, clean_copies=0, landing_ttl=4) while unmentioned fields inherit from TOML.
+            Overrides ds_hip_plat{};
+            ds_hip_plat.evict = Evict::scored;
+            ds_hip_plat.clean_copies = 2U;
+            ds_hip_plat.bank_keep = 1U;
+            ds_hip_plat.disk_queue = std::optional<unsigned>(4U);
+            ds_hip_plat.landing_ttl = 5U;
+            const auto ds_hip = strix::ds41::tier_policy({}, {}, ds_hip_plat);
+            require(ds_hip.evict == Evict::scored && ds_hip.clean_copies == 2U && ds_hip.bank_keep == 1U &&
+                    ds_hip.disk_queue == std::optional<unsigned>(4U) && ds_hip.landing_ttl == 5U);
+            require(ds_hip.seed == SeedMode::auto_ && ds_hip.landings_per_lookahead == 32U &&
+                    ds_hip.winpf.prior_layers == 5U);
+
+            // GLM profile platform_defaults override models/glm-5.3-flash.toml (evict="auto").
+            Overrides glm_prof_plat{};
+            glm_prof_plat.evict = Evict::scored;
+            const auto glm_prof = strix::glm::tier_policy({}, {}, glm_prof_plat);
+            require(glm_prof.evict == Evict::scored && !glm_prof.disk_queue.has_value() &&
+                    glm_prof.bank_keep == 0U);
+
+            // Env overrides platform_defaults and TOML across NemoChonk, DS41, and GLM.
+            {
+                ScopedEnv e_evict("STRIX_TIERSTREAM_EVICT", "lru");
+                ScopedEnv e_bk("STRIX_TIERSTREAM_BANK_KEEP", "1");
+                ScopedEnv e_dq("STRIX_TIERSTREAM_DISK_QUEUE", "12");
+                ScopedEnv e_ttl("STRIX_TIERSTREAM_LANDING_TTL", "7");
+                ScopedEnv e_cc("STRIX_TIERSTREAM_CLEAN_COPIES", "4");
+                const auto nc_env = strix::nemochonk::tier_policy({}, {}, nc_hip_plat);
+                require(nc_env.evict == Evict::lru && nc_env.bank_keep == 1U &&
+                        nc_env.disk_queue == std::optional<unsigned>(12U));
+                const auto ds_env = strix::ds41::tier_policy({}, {}, ds_hip_plat);
+                require(ds_env.evict == Evict::lru && ds_env.bank_keep == 1U &&
+                        ds_env.disk_queue == std::optional<unsigned>(12U) &&
+                        ds_env.landing_ttl == 7U && ds_env.clean_copies == 4U);
+                const auto glm_env = strix::glm::tier_policy({}, {}, glm_prof_plat);
+                require(glm_env.evict == Evict::lru && glm_env.disk_queue == std::optional<unsigned>(12U) &&
+                        glm_env.landing_ttl == 7U);
+
+                // Explicit CLI overrides env and platform_defaults, leaving unmentioned fields at env.
+                Overrides cli{};
+                cli.evict = Evict::scored;
+                cli.disk_queue = std::optional<unsigned>(std::nullopt); // explicit auto
+                const auto glm_cli = strix::glm::tier_policy(cli, {}, glm_prof_plat);
+                require(glm_cli.evict == Evict::scored && !glm_cli.disk_queue.has_value() &&
+                        glm_cli.landing_ttl == 7U);
+            }
+
+            // Explicit env "auto" overrides numeric platform_defaults.disk_queue.
+            {
+                ScopedEnv e_dq_auto("STRIX_TIERSTREAM_DISK_QUEUE", "auto");
+                const auto nc_env_auto = strix::nemochonk::tier_policy({}, {}, nc_hip_plat);
+                require(nc_env_auto.bank_keep == 0U && !nc_env_auto.disk_queue.has_value());
+            }
         }
 
         fs::remove_all(tmp_dir, ec);

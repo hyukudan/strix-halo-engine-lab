@@ -4325,6 +4325,12 @@ class FlashFastCudaRunner {
 #endif
         const char *inelig_reason = nullptr;
         bool can_graph = cuda_graphs_enabled_;
+#ifdef STRIX_ROW_TIERSTREAM
+        if (can_graph && hint_prior_recorder_ != nullptr) {
+            can_graph = false;
+            inelig_reason = "hint-prior capture active";
+        }
+#endif
         if (can_graph && has_ts_bank && !use_ts_1pass) {
             can_graph = false;
             inelig_reason = "STRIX_F422_TS_1PASS is disabled";

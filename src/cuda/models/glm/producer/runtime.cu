@@ -59,30 +59,6 @@ using namespace strix::cuda::core::hc_serial;
 using strix::serve::Json;
 void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 void need(bool b,const char* s){if(!b)throw std::runtime_error(s);}
-strix::tier::TierPolicy resolve_glm_tier_policy(const DecodeOptions& d){
-    strix::tier::TierPolicy defaults{};
-    defaults.evict=strix::tier::parse_evict(d.tier_policy);
-    defaults.landing_ttl=d.tier_landing_ttl;
-    defaults.disk_queue=std::nullopt;
-    strix::tier::Overrides ov{};
-    if(d.tier_policy_cli)ov.evict=strix::tier::parse_evict(d.tier_policy);
-    if(d.tier_landing_ttl_cli)ov.landing_ttl=d.tier_landing_ttl;
-    if(d.tier_disk_queue_cli){
-        ov.disk_queue=d.tier_disk_queue?std::optional<unsigned>(d.tier_disk_queue):std::nullopt;
-    }
-    return strix::glm::tier_policy(ov,defaults);
-}
-DecodeOptions with_resolved_disk_queue(const DecodeOptions& d,const strix::tier::TierPolicy& pol){
-    DecodeOptions out=d;
-    if(pol.disk_queue.has_value()){
-        out.tier_disk_queue=*pol.disk_queue;
-    }else if(d.tier_disk_queue_cli){
-        out.tier_disk_queue=0;
-    }else if(const char* env_dq=::strix::envcfg::text("STRIX_TIERSTREAM_DISK_QUEUE");env_dq&&env_dq[0]!='\0'){
-        out.tier_disk_queue=0;
-    }
-    return out;
-}
 __device__ float bf16_to_float(U16 v){return __uint_as_float(U32(v)<<16);}
 __device__ float sigmoid(float x){return 1.f/(1.f+declared_exp(-x));}
 __device__ U32 ordered(float v){U32 bits=__float_as_uint(v);if((bits&0x7fffffffu)==0)bits=0;return bits&0x80000000u?~bits:bits^0x80000000u;}

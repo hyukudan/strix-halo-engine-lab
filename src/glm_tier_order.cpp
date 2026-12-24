@@ -8,7 +8,8 @@ const model_description::ModelDescription& tier_model_description() {
     );
     return model;
 }
-tier::TierPolicy tier_policy(const tier::Overrides& overrides, const tier::TierPolicy& defaults) {
-    return tier::resolve(tier_model_description(), overrides, defaults);
+tier::TierPolicy tier_policy(const tier::Overrides& overrides, const tier::TierPolicy& defaults,
+                             const tier::Overrides& platform_defaults) {
+    return tier::resolve(tier_model_description(), overrides, defaults, platform_defaults);
 }
 } // namespace strix::glm
