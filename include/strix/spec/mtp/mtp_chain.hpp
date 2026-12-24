@@ -174,6 +174,34 @@ public:
         gap_.clear();
         last_rows_ = 0;
     }
+    // Restore a lane whose engine MTP KV already holds positions [0, position).
+    void restore_position(std::uint32_t position) {
+        reset();
+        mtp_pos_ = position;
+    }
+    // Flush queued rows strictly before `target_pos` into the engine's MTP KV
+    // without disturbing later queued rows or changing draft semantics on a live lane.
+    void flush_kv_through(std::uint32_t target_pos) {
+        settle_prompt();
+        if (target_pos <= mtp_pos_ || next_.empty()) return;
+        const auto n = std::min<std::uint32_t>(target_pos - mtp_pos_, static_cast<std::uint32_t>(next_.size()));
+        if (n == 0U) return;
+        flush(false, false, 0U, n);
+        if (n == next_.size()) {
+            next_.clear();
+            return;
+        }
+        const auto remaining = static_cast<std::uint32_t>(next_.size()) - n;
+        if (remaining <= n) {
+            // [0, remaining) and [n, n + remaining) are disjoint in ring_.
+            Dev::copy(e_, ring_, ring_ + std::size_t(n) * hid_, std::size_t(remaining) * hid_);
+            next_.erase(next_.begin(), next_.begin() + n);
+        } else {
+            // Flush the tail with outputs=true so d1_ / carry_ remain valid on the live lane.
+            flush(false, true, n, static_cast<std::uint32_t>(next_.size()));
+            next_.clear();
+        }
+    }
     // The last verify pass (rows of [anchor, drafts...]); accept() needs its hidden rows.
     void observe_verify(const Rows& o, std::uint32_t rows) {
         last_ = o;

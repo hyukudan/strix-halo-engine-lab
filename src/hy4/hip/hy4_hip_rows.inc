@@ -1128,7 +1128,7 @@ const float* slot_prompt(const std::uint32_t* toks, std::uint32_t n) {
     const std::uint32_t p_start = pos;
     const std::size_t h = c.hidden;
     if (keep && n > slot_prefill_cap) throw std::invalid_argument("hy4 hip forward: prompt piece above the slot prefill cap");
-    const bool use_windows = rmax != 0U && (prompt_window_band == 0U || n <= prompt_window_band);
+    const bool use_windows = rmax != 0U && (prompt_window_band == 0U || p_start + n <= prompt_window_band);
     if (use_windows) {
         auto saved = std::move(nx.sink);
         struct Restore {

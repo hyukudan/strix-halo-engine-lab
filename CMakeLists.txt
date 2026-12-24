@@ -4071,7 +4071,7 @@ if(BUILD_TESTING)
     # Hy4 slot binding over a synthetic forward, with the shared MTP and cohort schedulers.
     add_executable(strix-hy4-slot-engine-tests tests/hy4_slot_engine_tests.cpp)
     target_include_directories(strix-hy4-slot-engine-tests PRIVATE src)
-    target_link_libraries(strix-hy4-slot-engine-tests PRIVATE strix_spec strix_serve)
+    target_link_libraries(strix-hy4-slot-engine-tests PRIVATE strix_spec strix_serve strix_cohort_session)
     strix_target_warnings(strix-hy4-slot-engine-tests)
     add_test(NAME strix-hy4-slot-engine-tests COMMAND strix-hy4-slot-engine-tests)
     # Rows tile of the head-family dense kernel: tile map and tree map (bits of the single-row reduction).

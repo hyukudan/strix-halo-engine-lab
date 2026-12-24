@@ -718,6 +718,92 @@ void lane_state_gating_with_drafts() {
              "restore_lane succeeds when drafts are off");
 }
 
+void lane_state_with_mtp_drafts_over_512() {
+    struct MtpStatefulEngine : SlotEngine {
+        std::vector<std::vector<std::uint32_t>> mtp_kv;
+        std::uint32_t slot_prompt_rows() const { return 1024U; }
+        void configure_slots(std::uint32_t n) {
+            SlotEngine::configure_slots(n);
+            mtp_kv.assign(n, {});
+        }
+        void reset_slot(std::uint32_t slot) {
+            SlotEngine::reset_slot(slot);
+            mtp_kv.at(slot).clear();
+        }
+        void forward_slots(std::span<const se::SlotRows> groups, std::span<const std::uint32_t> tokens, std::uint32_t eager,
+                           std::span<std::uint32_t> top) {
+            const auto limit = eager != groups.size() ? 0U : groups.size() == 1U ? slot_prompt_rows() : 64U;
+            const auto& plan = book.plan(groups, limit);
+            SB_CHECK(book.planned_rows() == tokens.size() && top.size() == tokens.size(), "forward covers the tokens");
+            book.discard();
+            hid.assign(tokens.size() * kH, 0.0F);
+            for (const auto& g : plan)
+                for (std::uint32_t r = 0; r < g.rows; ++r) {
+                    const std::uint32_t row = g.row0 + r;
+                    hid[row * kH] = trunk_hid(tokens[row], g.pos0 + r);
+                    top[row] = trunk_pick(tokens[row], g.pos0 + r);
+                }
+            book.finish_eager(eager);
+        }
+        MtpOut mtp_forward(const std::uint32_t* next, const float* hidden, std::uint32_t rows,
+                           std::uint32_t pos0, bool want_top) {
+            auto& kv = mtp_kv.at(selected);
+            SB_CHECK(kv.size() >= pos0, "MTP KV must hold all positions before pos0=%u (got %zu)", pos0, kv.size());
+            if (kv.size() < std::size_t{pos0} + rows) kv.resize(std::size_t{pos0} + rows, 0U);
+            for (std::uint32_t r = 0; r < rows; ++r) kv[pos0 + r] = next[r];
+            return SlotEngine::mtp_forward(next, hidden, rows, pos0, want_top);
+        }
+        bool slot_state_includes_mtp() const noexcept { return true; }
+        void read_f32(const float* src, std::size_t n, float* dst) { std::memcpy(dst, src, n * sizeof(float)); }
+        void write_f32(float* dst, const float* src, std::size_t n) { std::memcpy(dst, src, n * sizeof(float)); }
+        struct Saved {
+            std::uint32_t rows = 0;
+            std::vector<std::uint32_t> mtp_kv;
+        };
+        strix::session::RankState capture_slot(std::uint32_t lane, std::uint32_t rows) {
+            SB_CHECK(book.committed(lane) == rows, "capture rows match committed slot");
+            auto s = std::make_shared<Saved>();
+            s->rows = rows;
+            s->mtp_kv = mtp_kv.at(lane);
+            return {s, sizeof(std::uint32_t) + s->mtp_kv.size() * sizeof(std::uint32_t)};
+        }
+        bool restore_slot(std::uint32_t lane, const strix::session::RankState& state, std::uint32_t rows) {
+            const auto* s = static_cast<const Saved*>(state.owner.get());
+            if (!s || s->rows != rows) return false;
+            reset_slot(lane);
+            mtp_kv.at(lane) = s->mtp_kv;
+            book.set_committed(lane, rows);
+            return true;
+        }
+    };
+    MtpStatefulEngine engine;
+    using Drafts = sv::SlotMtpDrafts<MtpStatefulEngine, Dev>;
+    sv::PackedSlotCohort<MtpStatefulEngine, Drafts> cohort(engine, 2, 16, 1024, Drafts::Declared{16, kArms});
+    cohort.set_prompt_passes({1024, 1, false});
+    SB_CHECK(cohort.device_drafts() && cohort.lane_state_supported() && cohort.decode_rows_reusable(),
+             "MTP draft-state-capable engine enables lane state while drafts are active");
+
+    std::vector<std::uint32_t> prefix(580U);
+    for (std::uint32_t i = 0; i < prefix.size(); ++i) prefix[i] = 10U + (i % 500U);
+    cohort.prefill(0U, prefix, true);
+    const auto state = cohort.capture_lane(0U, prefix.size(), sv::CohortBackend::LaneStatePurpose::prompt);
+    SB_CHECK(state.owner != nullptr && engine.mtp_kv[0].size() == prefix.size() - 1U,
+             "capture flushed MTP KV past 512-row ring boundary");
+    cohort.release(0U);
+
+    SB_CHECK(cohort.restore_lane(1U, state, prefix.size()), "restore_lane installs target + MTP state into lane 1");
+    std::vector<std::uint32_t> suffix{77U, 88U, 99U};
+    cohort.prefill(1U, suffix, false);
+    const auto anchor = cohort.prefill_top(1U);
+    auto* drafter = cohort.lane_chain_drafter(1U, anchor, prefix.size() + suffix.size());
+    SB_CHECK(drafter != nullptr, "restored lane has active MTP drafter");
+    std::vector<std::uint32_t> drafts;
+    drafter->draft({}, 3U, drafts);
+    SB_CHECK(drafts.size() == 3U && engine.mtp_kv[1].size() >= prefix.size() + suffix.size(),
+             "restored + continued lane drafts cleanly with contiguous MTP KV > 512");
+    cohort.release(1U);
+}
+
 }  // namespace
 
 int main() {
@@ -735,5 +821,6 @@ int main() {
     wide_packed_ids_equal_solo(true);
     packed_policy_windows();
     lane_state_gating_with_drafts();
+    lane_state_with_mtp_drafts_over_512();
     return 0;
 }

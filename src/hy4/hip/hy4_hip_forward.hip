@@ -3613,12 +3613,35 @@ struct Forward::Impl {
         }
         return pieces;
     }
+    [[nodiscard]] std::array<CachePiece, 3> nextn_cache_pieces(std::uint32_t positions, bool sealed = false) const {
+        if (!nx.on) return {};
+        if (positions > context) throw std::invalid_argument("hy4 hip forward: cache positions beyond the context");
+        const std::uint32_t L = c.layers;
+        Config cx = c;
+        cx.heads.push_back(c.nextn_heads);
+        cx.indexed.push_back(c.nextn_indexed);
+        cx.dense.push_back(0U);
+        const auto lc = layer_caches(cx, L, context, rows::cache_rows(rmax, vr.max));
+        const auto rows_of = [positions](std::uint64_t n) { return static_cast<std::size_t>(std::min<std::uint64_t>(positions, n)); };
+        const std::uint64_t lat_cap = latent_rows[L].ring == 0U ? std::uint64_t{context} : std::uint64_t{latent_rows[L].ring};
+        std::array<CachePiece, 3> pieces{};
+        pieces[0] = {latent[L], rows_of(lat_cap) * latent_rows[L].width};
+        if (c.nextn_indexed != 0U) {
+            pieces[1] = {tkeys[L], rows_of(tk_rows[L].ring) * tk_rows[L].width};
+            const std::uint64_t groups = (std::uint64_t{positions} + (sealed ? 0U : c.index_ratio - 1U)) / c.index_ratio;
+            pieces[2] = {gkeys[L], static_cast<std::size_t>(std::min<std::uint64_t>(groups, lc.group_rows)) * lc.group_keys.width};
+        }
+        return pieces;
+    }
     template <class Copy>
     void slot_state_pieces(std::uint32_t positions, Copy&& copy) const {
-        if (positions > context || nx.on || df.on)
-            throw std::invalid_argument("hy4 slot state requires a target-only frontier within context");
+        if (positions > context)
+            throw std::invalid_argument("hy4 slot state requires a frontier within context");
         for (std::uint32_t l = first; l < last; ++l)
             for (const auto& region : cache_pieces(l, positions, true))
+                if (region.elements != 0U) copy(region.base, region.elements * sizeof(std::uint16_t));
+        if (nx.on)
+            for (const auto& region : nextn_cache_pieces(positions, true))
                 if (region.elements != 0U) copy(region.base, region.elements * sizeof(std::uint16_t));
     }
 
@@ -3638,6 +3661,89 @@ struct Forward::Impl {
 
 #include "hy4/hip/hy4_hip_rows.inc"  // verify rows (hy4_rows): forward_rows / commit_rows over the step's helpers
 #include "hy4/hip/hy4_hip_dfly.inc"  // DFly2 block drafter: draft layers as target DSA blocks over the shared latent caches
+
+    [[nodiscard]] bool dfly_state_has_selection(std::uint32_t positions) const noexcept {
+        return df.on && df.selection_slots != 0U && positions != 0U && !gi::dense(preset::indexer, positions - 1U);
+    }
+    [[nodiscard]] std::size_t dfly_state_bytes(std::uint32_t positions) const noexcept {
+        if (!df.on) return 0U;
+        std::size_t bytes = sizeof(std::uint32_t) + std::size_t{c.hidden} * sizeof(float);
+        if (dfly_state_has_selection(positions))
+            bytes += std::size_t{df.layers} *
+                     (sizeof(std::uint32_t) + std::size_t{kIndexListStride} * sizeof(std::uint32_t) + sizeof(std::uint32_t));
+        return bytes;
+    }
+    void validate_dfly_state(std::uint32_t positions, const std::byte* in) const {
+        if (!df.on) return;
+        std::uint32_t pred = ~0U;
+        std::memcpy(&pred, in, sizeof(pred));
+        if (pred != ~0U && pred >= positions)
+            throw std::invalid_argument("invalid DFly2 predecessor in Hy4 slot state");
+        in += sizeof(pred) + std::size_t{c.hidden} * sizeof(float);
+        if (dfly_state_has_selection(positions)) {
+            const std::size_t entry_tail = std::size_t{kIndexListStride} * sizeof(std::uint32_t) + sizeof(std::uint32_t);
+            for (std::uint32_t i = 0; i < df.layers; ++i) {
+                std::uint32_t sel = ~0U;
+                std::memcpy(&sel, in, sizeof(sel));
+                if (sel != ~0U && sel >= positions)
+                    throw std::invalid_argument("invalid DFly2 selection in Hy4 slot state");
+                in += sizeof(sel) + entry_tail;
+            }
+        }
+    }
+    void export_dfly_state(std::uint32_t positions, std::byte*& out) const {
+        if (!df.on) return;
+        const auto& history = df.history[bound];
+        std::memcpy(out, &history.predecessor, sizeof(history.predecessor));
+        out += sizeof(history.predecessor);
+        const std::size_t hbytes = std::size_t{c.hidden} * sizeof(float);
+        check(hipMemcpyAsync(out, history.hidden, hbytes, hipMemcpyDeviceToHost, s), "Hy4 dfly hidden export");
+        out += hbytes;
+        if (dfly_state_has_selection(positions)) {
+            const std::uint32_t slot = (positions - 1U) % df.selection_slots;
+            const std::size_t lbytes = std::size_t{kIndexListStride} * sizeof(std::uint32_t);
+            for (std::uint32_t i = 0; i < df.layers; ++i) {
+                const std::size_t row = std::size_t{i} * df.selection_slots + slot;
+                const std::uint32_t sel = history.selected[row];
+                std::memcpy(out, &sel, sizeof(sel));
+                out += sizeof(sel);
+                check(hipMemcpyAsync(out, history.lists + row * kIndexListStride, lbytes, hipMemcpyDeviceToHost, s),
+                      "Hy4 dfly list export");
+                out += lbytes;
+                check(hipMemcpyAsync(out, history.counts + row, sizeof(std::uint32_t), hipMemcpyDeviceToHost, s),
+                      "Hy4 dfly count export");
+                out += sizeof(std::uint32_t);
+            }
+        }
+    }
+    void import_dfly_state(std::uint32_t positions, const std::byte*& in) {
+        if (!df.on) return;
+        auto& history = df.history[bound];
+        std::uint32_t pred = ~0U;
+        std::memcpy(&pred, in, sizeof(pred));
+        in += sizeof(pred);
+        const std::size_t hbytes = std::size_t{c.hidden} * sizeof(float);
+        check(hipMemcpyAsync(history.hidden, in, hbytes, hipMemcpyHostToDevice, s), "Hy4 dfly hidden restore");
+        in += hbytes;
+        history.predecessor = pred;
+        if (dfly_state_has_selection(positions)) {
+            const std::uint32_t slot = (positions - 1U) % df.selection_slots;
+            const std::size_t lbytes = std::size_t{kIndexListStride} * sizeof(std::uint32_t);
+            for (std::uint32_t i = 0; i < df.layers; ++i) {
+                const std::size_t row = std::size_t{i} * df.selection_slots + slot;
+                std::uint32_t sel = ~0U;
+                std::memcpy(&sel, in, sizeof(sel));
+                in += sizeof(sel);
+                check(hipMemcpyAsync(history.lists + row * kIndexListStride, in, lbytes, hipMemcpyHostToDevice, s),
+                      "Hy4 dfly list restore");
+                in += lbytes;
+                check(hipMemcpyAsync(history.counts + row, in, sizeof(std::uint32_t), hipMemcpyHostToDevice, s),
+                      "Hy4 dfly count restore");
+                in += sizeof(std::uint32_t);
+                history.selected[row] = sel;
+            }
+        }
+    }
 };
 
 Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
@@ -3742,9 +3848,27 @@ void Forward::import_slot_hidden(const float* host, std::uint32_t rows) const {
     if (m.first == 0U || rows == 0U || rows > m.vr.max) throw std::invalid_argument("invalid Hy4 slot seam import");
     check(hipMemcpyAsync(m.vr.x0, host, rows * seam_row_bytes(), hipMemcpyHostToDevice, m.s), "Hy4 slot seam import");
 }
+std::string Forward::slot_state_layout() const {
+    const auto& m = *impl_;
+    return "hy4-slot-state/v1 layers=" + std::to_string(m.c.layers) +
+           " first=" + std::to_string(m.first) + " last=" + std::to_string(m.last) +
+           " context=" + std::to_string(m.context) +
+           " launch_rows=" + std::to_string(m.state_launch_rows) +
+           " vr=" + std::to_string(m.vr.max) +
+           " hidden=" + std::to_string(m.c.hidden) +
+           " vocab=" + std::to_string(m.c.vocab) +
+           " window=" + std::to_string(m.c.window) +
+           " nx=" + std::to_string(m.nx.on ? 1U : 0U) +
+           " nx_idx=" + std::to_string(m.c.nextn_indexed) +
+           " df=" + std::to_string(m.df.on ? 1U : 0U) +
+           " df_layers=" + std::to_string(m.df.layers) +
+           " df_sparse=" + std::to_string(m.df.sparse ? 1U : 0U) +
+           " df_slots=" + std::to_string(m.df.selection_slots);
+}
 std::size_t Forward::slot_state_bytes(std::uint32_t rows) const {
     std::size_t bytes = std::size_t{rows} * sizeof(std::uint32_t);
     impl_->slot_state_pieces(rows, [&](const void*, std::size_t n) { bytes += n; });
+    bytes += impl_->dfly_state_bytes(rows);
     return bytes;
 }
 void Forward::export_slot_state(std::uint32_t lane, std::uint32_t rows, std::span<std::byte> state) {
@@ -3760,6 +3884,7 @@ void Forward::export_slot_state(std::uint32_t lane, std::uint32_t rows, std::spa
         check(hipMemcpyAsync(out, src, bytes, hipMemcpyDeviceToHost, m.s), "Hy4 slot state export");
         out += bytes;
     });
+    m.export_dfly_state(rows, out);
     sync();
 }
 void Forward::import_slot_state(std::uint32_t lane, std::uint32_t rows, std::span<const std::byte> state) {
@@ -3771,12 +3896,16 @@ void Forward::import_slot_state(std::uint32_t lane, std::uint32_t rows, std::spa
     if (rows != 0U) std::memcpy(ids.data(), state.data(), id_bytes);
     if (std::ranges::any_of(ids, [&](auto id) { return id >= m.c.vocab; }))
         throw std::invalid_argument("invalid token ID in Hy4 slot state");
+    std::size_t cache_bytes = 0;
+    m.slot_state_pieces(rows, [&](const void*, std::size_t bytes) { cache_bytes += bytes; });
+    m.validate_dfly_state(rows, state.data() + id_bytes + cache_bytes);
     m.reset_slot(lane);
     const auto* in = state.data() + id_bytes;
     m.slot_state_pieces(rows, [&](void* dst, std::size_t bytes) {
         check(hipMemcpyAsync(dst, in, bytes, hipMemcpyHostToDevice, m.s), "Hy4 slot state restore");
         in += bytes;
     });
+    m.import_dfly_state(rows, in);
     sync();
     m.tokens = std::move(ids);
     m.pos = rows;
@@ -3951,6 +4080,10 @@ void Forward::read_ids(const std::uint32_t* device, std::uint32_t n, std::uint32
 void Forward::read_f32(const float* device, std::size_t floats, float* host) {
     check(hipMemcpyAsync(host, device, floats * sizeof(float), hipMemcpyDeviceToHost, impl_->s), "f32 read");
     check(hipStreamSynchronize(impl_->s), "f32 read sync");
+}
+void Forward::write_f32(float* device, const float* host, std::size_t floats) {
+    check(hipMemcpyAsync(device, host, floats * sizeof(float), hipMemcpyHostToDevice, impl_->s), "f32 write");
+    check(hipStreamSynchronize(impl_->s), "f32 write sync");
 }
 const Config& Forward::config() const noexcept { return impl_->c; }
 const LoadReport& Forward::load_report() const noexcept { return impl_->report; }

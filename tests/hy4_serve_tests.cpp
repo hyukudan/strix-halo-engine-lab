@@ -383,15 +383,33 @@ void option_tests() {
         env::set_env("STRIX_HY4_TP_SERVE_SPEC", saved_tp);
         env::set_env(strix::session::speculation_environment, saved_mtp);
     }
-    // One node: no lane retention binding; the refusal names the flag.
+    // One node: lane retention (--prefix-cache-mb / --sessions) is supported; pair flags stay refused by name.
     const auto refusal = [](std::vector<std::string> a) -> std::string {
         try { (void)h::parse_options(a); } catch (const std::invalid_argument& error) { return error.what(); }
         return {};
     };
-    check(refusal({"--prefix-cache-mb", "64"}).find("--prefix-cache-mb") != std::string::npos &&
-              refusal({"--sessions"}).find("layer pair only") != std::string::npos &&
+    {
+        const auto one_cache = h::parse_options(std::vector<std::string>{"--prefix-cache-mb", "64"});
+        check(one_cache.prefix_cache_mb == 64U && !one_cache.sessions && one_cache.slots == 1U,
+              "one-node --prefix-cache-mb accepted with 1 slot");
+        const auto one_sessions = h::parse_options(std::vector<std::string>{"--slots", "4", "--prefix-cache-mb", "128", "--sessions"});
+        check(one_sessions.prefix_cache_mb == 128U && one_sessions.sessions && one_sessions.slots == 4U,
+              "one-node --prefix-cache-mb --sessions accepted with multiple slots");
+        const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};
+        const auto cfg_cache = h::effective_config(one_cache, facts);
+        const auto* vals = cfg_cache.find("values");
+        check(vals && vals->find("prefix_cache_mb") && vals->find("prefix_cache_mb")->find("value")->as_int() == 64 &&
+                  vals->find("prefix_cache_mb")->find("origin")->as_string() == "cli" &&
+                  vals->find("sessions") && !vals->find("sessions")->find("value")->as_bool(),
+              "one-node effective_config reports prefix_cache_mb and sessions");
+        const auto cfg_plain = h::effective_config(h::parse_options(std::vector<std::string>{}), facts);
+        check(cfg_plain.find("values")->find("prefix_cache_mb") == nullptr,
+              "one-node effective_config omits prefix_cache_mb when retention is off");
+    }
+    check(refusal({"--sessions"}).find("--sessions requires --prefix-cache-mb") != std::string::npos &&
+              refusal({"--prefix-cache-mb", "0", "--sessions"}).find("--sessions requires --prefix-cache-mb") != std::string::npos &&
               refusal({"--rank", "0"}).find("pair flags require") != std::string::npos,
-          "one-node retention and pair flags are refused by name");
+          "one-node --sessions without budget and pair flags are refused by name");
     // Slots above one: pf_mha is supported directly on each slot's latent ring, so no pf_mha decline is emitted.
     {
         const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};
@@ -1712,6 +1730,201 @@ void lane_ring_prefill_and_cancel_tests() {
               "tp ring serve: request 5 sampled ring prefill matches serial fixed-seed sampler");
     }
 }
+class FakeRetainingBackend final : public sv::CohortBackend {
+public:
+    static constexpr std::uint32_t kVocab = 256U, kCtx = 2048U;
+    explicit FakeRetainingBackend(std::uint32_t lanes) : lanes_(lanes), hist_(lanes), scores_(kVocab, 0.0F) {}
+    std::uint32_t lanes() const override { return lanes_; }
+    std::uint32_t rows_per_forward() const override { return 8U; }
+    std::uint32_t max_positions() const override { return kCtx; }
+    bool prefill_emits_first() const override { return true; }
+    bool supports_final_logits() const override { return true; }
+    bool lane_state_supported() const override { return true; }
+    bool decode_rows_reusable() const override { return true; }
+    std::uint32_t prefill_top(std::uint32_t lane) override { return top_of(hist_.at(lane)); }
+    std::span<const float> read_final_logits(std::uint32_t lane) override {
+        std::ranges::fill(scores_, 0.0F);
+        scores_[top_of(hist_.at(lane))] = 4.0F;
+        return scores_;
+    }
+    void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+        auto& h = hist_.at(lane);
+        if (first) h.clear();
+        h.insert(h.end(), tokens.begin(), tokens.end());
+        prefill_tokens += tokens.size();
+    }
+    void verify(std::span<const sv::CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        pending_.assign(groups.begin(), groups.end());
+        saved_.clear();
+        std::size_t off = 0;
+        for (const auto& g : groups) {
+            auto& h = hist_.at(g.lane);
+            saved_.push_back(h.size());
+            for (std::uint32_t r = 0; r < g.rows; ++r) {
+                h.push_back(tokens[off]);
+                top[off] = top_of(h);
+                ++off;
+            }
+        }
+    }
+    void commit(std::span<const std::uint32_t> keep) override {
+        for (std::size_t i = 0; i < pending_.size(); ++i)
+            hist_.at(pending_[i].lane).resize(saved_[i] + keep[i]);
+        pending_.clear();
+        saved_.clear();
+    }
+    void release(std::uint32_t lane) override { hist_.at(lane).clear(); }
+    strix::session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose) override {
+        const auto& h = hist_.at(lane);
+        if (h.size() != rows) throw std::invalid_argument("fake capture frontier mismatch");
+        auto snap = std::make_shared<std::vector<std::uint32_t>>(h);
+        ++captures;
+        return {snap, snap->size() * sizeof(std::uint32_t)};
+    }
+    bool restore_lane(std::uint32_t lane, const strix::session::RankState& state, std::uint64_t rows) override {
+        const auto* snap = static_cast<const std::vector<std::uint32_t>*>(state.owner.get());
+        if (!snap || snap->size() != rows) return false;
+        hist_.at(lane) = *snap;
+        ++restores;
+        restored_rows += rows;
+        return true;
+    }
+    static std::uint32_t top_of(const std::vector<std::uint32_t>& h) {
+        std::uint64_t x = 1469598103934665603ULL;
+        for (const auto t : h) x = (x ^ t) * 1099511628211ULL;
+        return static_cast<std::uint32_t>('a' + (x % 26U));
+    }
+    std::uint64_t prefill_tokens = 0, captures = 0, restores = 0, restored_rows = 0;
+private:
+    std::uint32_t lanes_;
+    std::vector<std::vector<std::uint32_t>> hist_;
+    std::vector<sv::CohortGroup> pending_;
+    std::vector<std::size_t> saved_;
+    std::vector<float> scores_;
+};
+
+void one_node_retention_service_tests() {
+    auto backend = std::make_shared<FakeRetainingBackend>(2U);
+    sv::ServiceFactories factories;
+    h::install_session_service(factories, [backend](const h::Options& opts, const h::PackFacts&) {
+        h::SessionAssets assets;
+        assets.tokenizer = std::make_shared<ByteTokenizer>();
+        assets.owner = backend;
+        assets.cohort = backend.get();
+        assets.cohort_config.prompt_slice = FakeRetainingBackend::kCtx;
+        assets.cohort_config.context_draft = false;
+        assets.cohort_config.max_draft = 0U;
+        assets.context_tokens = FakeRetainingBackend::kCtx;
+        assets.vocab = FakeRetainingBackend::kVocab;
+        if (opts.prefix_cache_mb != 0U) {
+            assets.retention.identity = {"test-model", "test-profile", "hy4-fake-slots-v1", 1U};
+            assets.retention.policy.max_entries = 16U;
+            assets.retention.policy.max_bytes = std::uint64_t{opts.prefix_cache_mb} << 20U;
+            assets.retention_topology = "one-node";
+            if (opts.sessions)
+                assets.max_session_state_bytes = std::uint64_t{FakeRetainingBackend::kCtx} * sizeof(std::uint32_t);
+        }
+        return assets;
+    });
+
+    const auto root = std::filesystem::temp_directory_path() / "strix-hy4-ret-svc";
+    std::error_code ignored;
+    std::filesystem::create_directories(root, ignored);
+    const auto pack_path = root / "dummy.gguf";
+    {
+        std::vector<std::uint8_t> g;
+        auto put = [&](const void* p, std::size_t n) {
+            const auto* b = static_cast<const std::uint8_t*>(p);
+            g.insert(g.end(), b, b + n);
+        };
+        auto put_u32 = [&](std::uint32_t v) { put(&v, 4); };
+        auto put_u64 = [&](std::uint64_t v) { put(&v, 8); };
+        auto put_str = [&](std::string_view s) { put_u64(s.size()); put(s.data(), s.size()); };
+        put("GGUF", 4);
+        put_u32(3U);
+        put_u64(0U);
+        put_u64(2U);
+        put_str("general.architecture"); put_u32(8U); put_str(h::kArchitecture);
+        put_str("tokenizer.chat_template"); put_u32(8U); put_str("set HYTK = 'opensource' reasoning_effort not in ['high']");
+        g.resize((g.size() + 31U) & ~std::size_t{31U}, 0U);
+        std::ofstream f(pack_path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(g.data()), static_cast<std::streamsize>(g.size()));
+    }
+
+    sv::ServiceSelection sel;
+    sel.model.id = "hy4_flash";
+    sel.model.name = "hy4-flash";
+    sel.arguments = {"--gguf", pack_path.string(), "--slots", "2", "--prefix-cache-mb", "16", "--sessions"};
+    const auto* factory = factories.find(h::kFamily);
+    check(factory != nullptr, "hy4_flash factory installed");
+    if (!factory) return;
+    factory->validate(sel);
+    auto service = factory->create(sel);
+    std::thread owner([&] { service->runtime().run(); });
+
+    const auto post_completion = [&](const std::string& prompt, std::uint32_t max_tokens,
+                                     const std::string& session_id = {}) {
+        sv::Json body = sv::Json::object();
+        body.set("model", sv::Json("hy4-flash"));
+        body.set("prompt", sv::Json(prompt));
+        body.set("max_tokens", sv::Json(std::uint64_t{max_tokens}));
+        body.set("temperature", sv::Json(0.0));
+        if (!session_id.empty()) body.set("session_id", sv::Json(session_id));
+        sv::HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/completions";
+        req.body = body.dump();
+        Capture out;
+        service->handle(req, out);
+        check(out.status == 200, "one-node retention HTTP status 200 (got " + std::to_string(out.status) + ": " + out.body + ")");
+        const auto json = sv::parse_json(out.body);
+        const auto* choices = json.find("choices");
+        if (!choices || choices->size() == 0U) return std::string{};
+        const auto* text = choices->as_array()[0].find("text");
+        return text ? text->as_string() : std::string{};
+    };
+
+    // Prompt > 512 tokens: 600-token prefix, then 600 + 80 token continuation!
+    std::string prefix(600U, 'A');
+    for (std::size_t i = 0; i < prefix.size(); ++i) prefix[i] = static_cast<char>('A' + (i % 26U));
+    std::string extended = prefix;
+    for (std::size_t i = 0; i < 80U; ++i) extended.push_back(static_cast<char>('0' + (i % 10U)));
+
+    const auto out1 = post_completion(prefix, 6U);
+    const auto prefill_after_1 = backend->prefill_tokens;
+    const auto out2 = post_completion(extended, 6U);
+    const auto prefill_delta_2 = backend->prefill_tokens - prefill_after_1;
+
+    // Cold reference for `extended`.
+    std::vector<std::uint32_t> ref_hist;
+    for (const char c : extended) ref_hist.push_back(static_cast<unsigned char>(c));
+    std::string expected_out2;
+    for (std::uint32_t i = 0; i < 6U; ++i) {
+        const auto next = FakeRetainingBackend::top_of(ref_hist);
+        expected_out2.push_back(static_cast<char>(next));
+        ref_hist.push_back(next);
+    }
+    check(out1.size() == 6U && out2 == expected_out2,
+          "one-node retention service: restored + continued (>512 tokens) matches full prompt");
+    check(backend->captures >= 1U && backend->restores >= 1U && backend->restored_rows >= 600U && prefill_delta_2 == 80U,
+          "one-node retention service: restored 600-token prefix and prefilled only the 80-token suffix");
+
+    // Named session turn persistence: turn 1 + turn 2 sharing the completed turn state.
+    const auto restores_before_sess = backend->restores;
+    const auto turn1 = post_completion(prefix, 4U, "conv-hy4-1");
+    std::string turn2_prompt = prefix + turn1 + "followup-msg";
+    const auto prefill_before_t2 = backend->prefill_tokens;
+    const auto turn2 = post_completion(turn2_prompt, 4U, "conv-hy4-1");
+    const auto prefill_delta_t2 = backend->prefill_tokens - prefill_before_t2;
+    check(backend->restores > restores_before_sess && prefill_delta_t2 < turn2_prompt.size() && turn2.size() == 4U,
+          "one-node retention service: named session (--sessions) restored completed turn");
+
+    service->runtime().shutdown();
+    owner.join();
+    std::filesystem::remove_all(root, ignored);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1732,6 +1945,7 @@ int main(int argc, char** argv) {
         lane_lockstep_tests();
         lane_prefill_failure_tests();
         lane_ring_prefill_and_cancel_tests();
+        one_node_retention_service_tests();
         std::filesystem::remove_all(root, ignored);
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';
