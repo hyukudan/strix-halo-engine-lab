@@ -51,8 +51,6 @@
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <thrust/execution_policy.h>
-#include <thrust/sort.h>
 #include <vector>
 
 namespace strix::nemochonk::flash_fast {

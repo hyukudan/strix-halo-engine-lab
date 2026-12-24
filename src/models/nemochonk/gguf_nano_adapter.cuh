@@ -2994,7 +2994,7 @@ struct CublasCtx {
         cublasStatus_t st = cublasGemmEx(
             handle, CUBLAS_OP_T, CUBLAS_OP_N, int(rows), int(M), int(k), &alpha, W_bf16, CUDA_R_16BF, int(k),
             X_bf16, CUDA_R_16BF, int(k), &beta, Y_f32, CUDA_R_32F, int(rows), CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            CUBLAS_GEMM_DEFAULT);
         if (st != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("cublasGemmEx(BF16) failed: " + std::to_string(int(st)));
     }
@@ -3005,7 +3005,7 @@ struct CublasCtx {
         cublasStatus_t st = cublasGemmEx(
             moe_handles[sidx], CUBLAS_OP_T, CUBLAS_OP_N, int(rows), int(M), int(k), &alpha, W_bf16, CUDA_R_16BF, int(k),
             X_bf16, CUDA_R_16BF, int(k), &beta, Y_f32, CUDA_R_32F, int(rows), CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            CUBLAS_GEMM_DEFAULT);
         if (st != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("cublasGemmEx(BF16-moe) failed: " + std::to_string(int(st)));
     }
@@ -3028,7 +3028,7 @@ struct CublasCtx {
         cublasStatus_t st = cublasGemmEx(
             handle, CUBLAS_OP_T, CUBLAS_OP_N, int(rows), int(M), int(k), &alpha, W_f32, CUDA_R_32F, int(k),
             X_f32, CUDA_R_32F, int(k), &beta, Y_f32, CUDA_R_32F, int(rows), CUBLAS_COMPUTE_32F_FAST_TF32,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            CUBLAS_GEMM_DEFAULT);
         if (st != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("cublasGemmEx(F32/TF32) failed: " + std::to_string(int(st)));
     }

@@ -195,7 +195,7 @@ void cublas_bf16_gemm_f32(cublasHandle_t cublas, const __nv_bfloat16* a_bf16,
         a_bf16, CUDA_R_16BF, static_cast<int>(K),
         &beta,
         c_f32, CUDA_R_32F, static_cast<int>(N),
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 }
 
 // Helper: Row-major FP8/NVFP4 weight projection via cuBLASLt FP8 Tensor Cores (output unscaled by weight row_scale).
