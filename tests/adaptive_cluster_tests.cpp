@@ -582,6 +582,93 @@ void affinity() {
             "pair ignored prefix cost");
 }
 
+void session_prefix_pricing() {
+    auto p = policy();
+    auto states = workers();
+    ReplicaRouter router(2, options(p));
+    const std::string history(256, 'h');
+    auto turn1 = job(8192, 32);
+    turn1.session_key = "sess-long";
+    turn1.prompt_bytes = history;
+    const auto holder = router.place(turn1, states);
+    require(holder < 2, "initial session placement");
+    router.first_token(holder, turn1);
+    router.finished(holder, turn1, {true});
+
+    // Make both workers busy with an active decoding lane (spare slots remain).
+    const auto decode = job(100, 32);
+    for (unsigned r = 0; r < 2; ++r) {
+        const auto placed = router.place(decode, states);
+        require(placed < 2, "busy decode placement");
+        router.first_token(placed, decode);
+    }
+    require(router.inflight(holder) == 1, "holder not busy");
+
+    // Follow-up on the same session with a cached long history and prefix_credit > 0 must be priced
+    // with its matched prefix fraction rather than treated as a cold prompt that triggers deferral.
+    const std::string followup_prompt = history + "tail";
+    auto followup = job(8192, 32);
+    followup.session_key = "sess-long";
+    followup.prompt_bytes = followup_prompt;
+    AdmissionDrain drain;
+    require(router.place(followup, states, 0, &drain) == holder && router.last_reason() == RouteReason::session,
+            "cached session follow-up refused on busy holder");
+    require(drain.requested == 0 && router.cluster_counters().prefill_deferrals == 0,
+            "cached session follow-up triggered drain/deferral");
+    const auto last = router.cluster_counters().last;
+    require(last.prefix_saved_ms > 0 && last.uncached_tokens < p.long_prefill_tokens &&
+            std::isfinite(last.marginal_ms), "session hit priced as cold prompt");
+    router.finished(holder, followup);
+
+    // An unmatched long prompt on the same busy session holder is still deferred.
+    const std::string cold_prompt(256, 'z');
+    auto cold = job(8192, 32);
+    cold.session_key = "sess-long";
+    cold.prompt_bytes = cold_prompt;
+    require(router.place(cold, states, 0, &drain) == kNoReplica && router.last_reason() == RouteReason::saturated &&
+            drain.requested == (1ULL << holder) && router.cluster_counters().prefill_deferrals == 1,
+            "cold session follow-up bypassed unprotected prefill deferral");
+
+    // With prefix_credit == 0, even a matching session prefix gets no credit and is deferred on a busy holder.
+    auto no_credit = policy();
+    no_credit.prefix_credit = 0;
+    ReplicaRouter uncredited(2, options(no_credit));
+    const auto h0 = uncredited.place(turn1, states);
+    uncredited.finished(h0, turn1);
+    for (unsigned r = 0; r < 2; ++r) {
+        const auto placed = uncredited.place(decode, states);
+        uncredited.first_token(placed, decode);
+    }
+    require(uncredited.place(followup, states, 0, &drain) == kNoReplica && drain.requested == (1ULL << h0),
+            "zero prefix_credit granted session prefix savings");
+
+    // Joint/split decisions at C1 also observe session prefix savings.
+    auto paired_states = workers(true);
+    ReplicaRouter paired(2, options(p));
+    require(paired.place(turn1, paired_states) == 0, "warm paired session leader");
+    paired.finished(0, turn1);
+    require(paired.place(followup, paired_states) == 0 && paired.last_reason() == RouteReason::session &&
+            paired.cluster_counters().last.mode == Mode::local_single &&
+            paired.cluster_counters().last.prefix_saved_ms > 0,
+            "paired decision ignored session prefix savings");
+
+    // Without a cluster policy, session placement is unchanged.
+    ReplicaRouterOptions plain;
+    plain.work = WorkPolicy::priced;
+    plain.slot_cap = plain.idle_peer_guard = true;
+    plain.block_bytes = 16;
+    ReplicaRouter no_policy(2, plain);
+    const auto np_holder = no_policy.place(turn1, states);
+    no_policy.finished(np_holder, turn1);
+    for (unsigned r = 0; r < 2; ++r) {
+        const auto placed = no_policy.place(decode, states);
+        no_policy.first_token(placed, decode);
+    }
+    require(no_policy.place(followup, states, 0, &drain) == np_holder &&
+            no_policy.last_reason() == RouteReason::session && drain.requested == 0,
+            "no-policy session placement changed");
+}
+
 void protect_decode() {
     using namespace std::chrono_literals;
     const auto decode = job();
@@ -717,6 +804,7 @@ int main() try {
     ownership_sweep();
     burst_crossover();
     affinity();
+    session_prefix_pricing();
     protect_decode();
     simulation();
     std::cout << "adaptive cluster tests passed\n";
