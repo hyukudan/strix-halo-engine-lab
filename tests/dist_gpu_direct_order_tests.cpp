@@ -333,6 +333,7 @@ void failures() {
 void replay() {
     ::setenv("STRIX_DIST_GPU_LAZY_TX", "1", 1);
     ::setenv("STRIX_DIST_GPU_GAP_PREPOST", "0", 1);
+    ::setenv("STRIX_DIST_GPU_FUSED_PAIR", "0", 1);
     StubStream stream;
     {
         Script cached;
@@ -394,13 +395,14 @@ void replay() {
     require(script.queries == 2 && direct->stats().exchanges == 18 && script.flag() == 18, "eager after replay");
     require(!graph->prepare_replay(round, messages), "a recording was replayed on another ring phase");
     require(script.last_fused_limit == 0U, "fused pair off passed nonzero limit");
+    ::unsetenv("STRIX_DIST_GPU_FUSED_PAIR");
 }
 
 void fused_limit_occupancy() {
     StubStream stream;
     static std::uint64_t data[1024];
+    ::unsetenv("STRIX_DIST_GPU_FUSED_PAIR");
     for (const unsigned per_mp : {8U, 0U}) {
-        ::setenv("STRIX_DIST_GPU_FUSED_PAIR", "1", 1);
         Script script;
         script.depth = 4;
         script.coherent = true;
@@ -411,15 +413,30 @@ void fused_limit_occupancy() {
         DeviceReplay::Round round;
         graph->begin_replay(round, 1U);
         graph->record_exchange(round, data, data, sizeof data, 1U, {1, 0, 2, 0}, {});
-        // Stub hipDeviceAttributeMultiprocessorCount returns 40.
+        // Default-on fused pair multiplies stub hipDeviceAttributeMultiprocessorCount (40) by active blocks.
         require(script.last_fused_limit == 40U * per_mp, "fused limit did not multiply multiprocessors by active blocks");
-        ::unsetenv("STRIX_DIST_GPU_FUSED_PAIR");
     }
+    ::setenv("STRIX_DIST_GPU_FUSED_PAIR", "0", 1);
+    {
+        Script script;
+        script.depth = 4;
+        script.coherent = true;
+        script.fused_blocks_per_mp = 8U;
+        auto direct = script.open(1);
+        auto* graph = direct->replay(&stream);
+        require(graph != nullptr, "replay binding for fused limit off");
+        DeviceReplay::Round round;
+        graph->begin_replay(round, 1U);
+        graph->record_exchange(round, data, data, sizeof data, 1U, {1, 0, 2, 0}, {});
+        require(script.last_fused_limit == 0U, "explicit STRIX_DIST_GPU_FUSED_PAIR=0 did not disable fusion");
+    }
+    ::unsetenv("STRIX_DIST_GPU_FUSED_PAIR");
 }
 
 void dummy_failure_does_not_leak_dmabuf() {
     ::setenv("STRIX_DIST_GPU_LAZY_TX", "1", 1);
     ::setenv("STRIX_DIST_GPU_GAP_PREPOST", "0", 1);
+    ::setenv("STRIX_DIST_GPU_FUSED_PAIR", "0", 1);
     Script script;
     {
         auto direct = script.open(1, 50ms);
@@ -446,6 +463,7 @@ void dummy_failure_does_not_leak_dmabuf() {
 void warmup_collective() {
     ::setenv("STRIX_DIST_GPU_LAZY_TX", "1", 1);
     ::setenv("STRIX_DIST_GPU_GAP_PREPOST", "0", 1);
+    ::setenv("STRIX_DIST_GPU_FUSED_PAIR", "0", 1);
     Script script;
     auto direct = script.open(2);
     direct->warmup();

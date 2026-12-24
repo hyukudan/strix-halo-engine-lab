@@ -11,10 +11,10 @@
         check(hipGetDevice(&device), "replay device");
         check(hipDeviceGetAttribute(&khz, hipDeviceAttributeClockRate, device), "replay clock");
         if (khz <= 0) return nullptr;
-        // STRIX_DIST_GPU_FUSED_PAIR=1: a pair with nothing between its scatter and gather records one launch when
-        // its grid fits the device's co-resident workgroup capacity (multiprocessors * active blocks per multiprocessor).
-        // Same words, checksums and headers; off = two launches.
-        if (strix::envcfg::flag("STRIX_DIST_GPU_FUSED_PAIR", false)) {
+        // STRIX_DIST_GPU_FUSED_PAIR (default on; 0 disables): a pair with nothing between its scatter and gather records
+        // one launch when its grid fits the device's co-resident workgroup capacity (multiprocessors * active blocks per
+        // multiprocessor). Same words, checksums and headers; off = two launches.
+        if (strix::envcfg::flag("STRIX_DIST_GPU_FUSED_PAIR", true)) {
             int units = 0;
             check(hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device), "replay compute units");
             const unsigned per_mp = units > 0 ? direct_replay_fused_blocks_per_mp() : 0U;

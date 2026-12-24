@@ -337,8 +337,8 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_ROW_SPLIT_PIPELINE` | flag | on | exact | `docs/optimizations.json` |
 | `STRIX_CUDA_ROW_WEIGHT_FUSE_A16` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_ROW_WEIGHT_REUSE` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_CUDA_SCREENED_HEAD_PDL` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_CUDA_SCREENED_HEAD_PDL` | flag | on | exact | **UNDOCUMENTED** |
+| `STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS` | flag | on | exact | **UNDOCUMENTED** |
 | `STRIX_CUDA_W6_POST_SCALE` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_CUDA_WEIGHT_READAHEAD` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_CYCLE_LOG` | text | site | diagnostic | `docs/engine/speculative/mtp-cost-tables.md` |
@@ -405,7 +405,7 @@ Removal candidates, not proven dead.
 | `STRIX_DIST_GPU_CHUNK_OVERLAP` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_GPU_DEBUG` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DIST_GPU_EVENT_WITNESS` | number | site | unclassified | `docs/engine/transport/communicator.md` |
-| `STRIX_DIST_GPU_FUSED_PAIR` | flag | off | exact | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_GPU_FUSED_PAIR` | flag | on | exact | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_GAP_PREPOST` | number | site | exact | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_LAZY_TX` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_PREPOST` | flag | on | unclassified | `docs/engine/transport/communicator.md` |

@@ -269,6 +269,9 @@ SITE_TIERS = {
     "STRIX_DIST_GPU_CABLE_SHARES": "exact",
     # Replay launch structure only: one fused scatter+gather launch, same words, checksums and headers.
     "STRIX_DIST_GPU_FUSED_PAIR": "exact",
+    # CUDA screened head stage PDL and single-group streaming weight loads: bit-exact schedule/cache-policy flags.
+    "STRIX_CUDA_SCREENED_HEAD_PDL": "exact",
+    "STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS": "exact",
     "STRIX_DIST_LOCKSTEP_CHANNEL_BYTES": "exact",
     # docs/engine/scheduling/multi-request-cohort.md: opt-in cohort forms. The singleton batch and the one-pass head
     # keep every operand, expression and order; the A8 head and the WMMA HC step change bits.
