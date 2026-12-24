@@ -31,6 +31,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -1111,18 +1112,56 @@ __host__ __device__ __forceinline__ unsigned iu4_h2_smem_bytes(unsigned bm, unsi
     return (b <= 65536U) ? unsigned(b) : 0U;
 }
 
+struct CudaDynSmemKey {
+    int device_id;
+    const void *fn;
+    bool operator==(const CudaDynSmemKey &other) const noexcept {
+        return device_id == other.device_id && fn == other.fn;
+    }
+};
+
+struct CudaDynSmemKeyHash {
+    std::size_t operator()(const CudaDynSmemKey &k) const noexcept {
+        const std::size_t h1 = std::hash<int>{}(k.device_id);
+        const std::size_t h2 = std::hash<const void *>{}(k.fn);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
+    }
+};
+
+struct CudaDynSmemCache {
+    std::mutex mu;
+    std::unordered_map<CudaDynSmemKey, unsigned, CudaDynSmemKeyHash> configured;
+};
+
+inline CudaDynSmemCache &cuda_dyn_smem_cache() {
+    static CudaDynSmemCache cache;
+    return cache;
+}
+
+inline std::unordered_map<CudaDynSmemKey, unsigned, CudaDynSmemKeyHash> &cuda_dyn_smem_tls_cache() {
+    static thread_local std::unordered_map<CudaDynSmemKey, unsigned, CudaDynSmemKeyHash> tls;
+    return tls;
+}
+
 template <typename KernelFn>
 inline void ensure_cuda_dyn_smem(KernelFn fn, unsigned bytes) {
-    if (bytes > 49152U) {
-        static std::unordered_map<const void *, unsigned> configured_map;
-        const void *key = reinterpret_cast<const void *>(fn);
-        unsigned &configured = configured_map[key];
-        if (bytes > configured) {
-            const int need = int((bytes + 4095U) & ~4095U);
-            gpu::check(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, need));
-            configured = unsigned(need);
-        }
+    if (bytes <= 49152U) return;
+    int device_id = 0;
+    gpu::check(cudaGetDevice(&device_id));
+    const CudaDynSmemKey key{device_id, reinterpret_cast<const void *>(fn)};
+    auto &tls = cuda_dyn_smem_tls_cache();
+    if (const auto it = tls.find(key); it != tls.end() && bytes <= it->second) {
+        return;
     }
+    auto &shared = cuda_dyn_smem_cache();
+    std::lock_guard<std::mutex> lock(shared.mu);
+    unsigned &configured = shared.configured[key];
+    if (bytes > configured) {
+        const int need = int((bytes + 4095U) & ~4095U);
+        gpu::check(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, need));
+        configured = unsigned(need);
+    }
+    tls[key] = configured;
 }
 
 template <int BM>
