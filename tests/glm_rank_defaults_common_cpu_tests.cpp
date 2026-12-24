@@ -811,6 +811,60 @@ void test_prefill_wire_seqpar_route() {
     CHECK(rd::prefill_seqpar_decline(2, "comm", false, "gemv", 8192, "auto") == nullptr);
     CHECK(std::string_view(rd::prefill_seqpar_decline(2, "comm", false, "gemv", 8192, "0")).starts_with("disabled"));
     CHECK(std::string_view(rd::prefill_seqpar_decline(1, "comm", false, "gemv", 8192, "auto")) == "requires TP2");
+    CHECK(std::string_view(rd::prefill_seqpar_decline(2, "comm", false, "gemv", 8192, "auto", true)) == "direct DeviceExchange");
+    CHECK(rd::prefill_seqpar_decline(2, "comm", false, "gemv", 8192, "1", true) == nullptr);
+    // Direct DeviceExchange x {fast, turbo}: profile-selected pf_wire_bf16 and turbo decode wire decline cleanly to
+    // FP32, while explicit STRIX_GLM_PF_WIRE_BF16=1 is refused unless STRIX_GLM_PF_SEQPAR=1 forces seqpar, and
+    // explicit --decode-xch xfer keeps Xfer decode routing.
+    for (const char* tier : {"fast", "turbo"}) {
+        auto req = rd::scan({"--profile", tier, "--prefill", "gemv"});
+        req.direct_available = true;
+        const auto declined = rd::resolve(req, lookup(Env{}));
+        CHECK(!declined.wire_bf16_on && !declined.wire_bf16_profile && declined.wire_bf16_source == "route-declined");
+        CHECK(declined.product && declined.product->find("pf_wire_bf16")->value == "0");
+        CHECK(declined.decode_xch.value == "comm" && declined.decode_xch.source == "direct");
+        CHECK(!declined.decode_wire.packed());
+        bool recorded = false;
+        for (const auto& row : declined.product->declines())
+            recorded |= row.lever == "pf_wire_bf16" && row.reason.find("direct DeviceExchange") != std::string::npos;
+        CHECK(recorded);
+        const auto text = rd::print(declined);
+        CHECK(text.find("effective prefill-wire=fp32 (route-declined)") != std::string::npos);
+        CHECK(text.find("effective pf-seqpar=declined (requested auto; direct DeviceExchange)") != std::string::npos);
+        // Explicit STRIX_GLM_PF_WIRE_BF16=1 is still refused under direct unless seqpar is forced.
+        bool refused = false;
+        try { (void)rd::resolve(req, lookup(Env{{"STRIX_GLM_PF_WIRE_BF16", "1"}})); }
+        catch (const std::invalid_argument& e) {
+            refused = std::string(e.what()).find("direct DeviceExchange") != std::string::npos;
+        }
+        CHECK(refused);
+        // Explicit STRIX_GLM_PF_SEQPAR=1 restores pf_wire_bf16 under direct.
+        const auto forced_seqpar = rd::resolve(req, lookup(Env{{"STRIX_GLM_PF_SEQPAR", "1"}}));
+        CHECK(forced_seqpar.wire_bf16_on && forced_seqpar.wire_bf16_profile);
+        // Explicit --decode-xch xfer is honored under direct (and keeps turbo i8b64 decode wire).
+        auto xfer_req = rd::scan({"--profile", tier, "--prefill", "gemv", "--decode-xch", "xfer"});
+        xfer_req.direct_available = true;
+        const auto xfer_eff = rd::resolve(xfer_req, lookup(Env{}));
+        CHECK(xfer_eff.decode_xch.value == "xfer" && xfer_eff.decode_xch.source == "explicit");
+        CHECK(xfer_eff.decode_wire.packed() == (std::string_view(tier) == "turbo"));
+
+        // Post-transport reconciliation (apply_direct_route): declines profile-selected wires after open_pair(),
+        // exporting STRIX_GLM_PF_WIRE_BF16=0, while leaving explicit switches armed.
+        auto live = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(Env{}));
+        CHECK(live.wire_bf16_on && live.wire_bf16_profile);
+        std::map<std::string, std::string> overwritten;
+        rd::apply_direct_route(live, true, [&](const char* k, const char* v) { overwritten[k] = v; }, lookup(Env{}));
+        CHECK(!live.wire_bf16_on && !live.wire_bf16_profile && live.wire_bf16_source == "route-declined");
+        CHECK(overwritten["STRIX_GLM_PF_WIRE_BF16"] == "0");
+        CHECK(live.decode_xch.value == "comm" && !live.decode_wire.packed());
+        auto live_explicit = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}),
+                                         lookup(Env{{"STRIX_GLM_PF_WIRE_BF16", "1"}, {"STRIX_GLM_XPORT_FMT", "bf16"}}));
+        overwritten.clear();
+        rd::apply_direct_route(live_explicit, true, [&](const char* k, const char* v) { overwritten[k] = v; },
+                               lookup(Env{{"STRIX_GLM_PF_WIRE_BF16", "1"}, {"STRIX_GLM_XPORT_FMT", "bf16"}}));
+        CHECK(live_explicit.wire_bf16_on && !overwritten.contains("STRIX_GLM_PF_WIRE_BF16"));
+        CHECK(live_explicit.decode_wire.packed());
+    }
     const auto on = rd::resolve(rd::scan({"--profile", "fast", "--prefill", "gemv"}), lookup(Env{}));
     CHECK(on.wire_bf16_on && on.wire_bf16_qualification == "fast-gate-v2-pass");
     const auto exact = rd::resolve(rd::scan({"--profile", "exact", "--prefill", "gemv"}), lookup(Env{}));

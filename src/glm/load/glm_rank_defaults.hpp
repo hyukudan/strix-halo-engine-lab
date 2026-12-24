@@ -201,6 +201,9 @@ struct Request {
     // scope of the pair rows (pf_wire_bf16). Empty (no device bound: inspection, host checks): the adapter resolves
     // for the measured pair device.
     std::string startup_device{};
+    // True when a direct DeviceExchange (usb4gpu / RDMA GPU-direct) is open on the communicator: auto seqpar and
+    // default Xfer decode decline in favor of DeviceExchange unless explicitly forced.
+    bool direct_available = false;
 };
 
 inline Request scan(std::vector<std::string> args) {
@@ -326,6 +329,7 @@ inline constexpr std::string_view kHcWmmaIdentity = "glm-pf-hc-proj-f16-v1";
 struct Effective {
     std::optional<strix::profile::Resolution> product;
     bool baseline = false;
+    bool direct_available = false;
     // BF16 prefill wire (glm-pf-wire-bf16-v1): the FAST / TURBO default of the pair, or an explicit
     // STRIX_GLM_PF_WIRE_BF16=1 on the same route. wire_bf16_profile: the tier selected it (apply_env then exports
     // the switch for the exchange). wire_bf16_source is the
@@ -670,13 +674,14 @@ inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvG
 // predicate, and the engine refuses STRIX_GLM_PF_WIRE_BF16=1 when it does not install the exchange.
 [[nodiscard]] inline const char* prefill_seqpar_decline(std::uint32_t world, std::string_view xch, bool kv_shard_any,
                                                         std::string_view prefill, unsigned max_rows,
-                                                        std::string_view seqpar) noexcept {
+                                                        std::string_view seqpar, bool direct_available = false) noexcept {
     if (seqpar == "0") return "disabled (STRIX_GLM_PF_SEQPAR=0)";
     if (world != 2) return "requires TP2";
     if (xch != "comm") return "external exchange";
     if (kv_shard_any) return "kv-shard policy";
     if (prefill != "gemv") return "prefill path does not support pipeline";
     if (max_rows < 2) return "max_rows < 2";
+    if (direct_available && seqpar != "1") return "direct DeviceExchange";
     return nullptr;
 }
 
@@ -690,6 +695,7 @@ inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvG
 inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& facts = {}, const PrefillWork& work = {}) {
     Effective e;
     e.baseline = baseline_requested(r, env);
+    e.direct_available = r.direct_available;
     e.product = resolve_product(r, env, e.baseline);
     const char* src_b = e.baseline ? "baseline" : "default";
     // identity: STRIX_GLM_IDENTITY overrides --identity (engine rule)
@@ -744,9 +750,11 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     } else {
         e.prefill_units = {"1", "default"};
     }
-    // decode Xfer exchange: STRIX_GLM_DECODE_XCH overrides --decode-xch (engine rule)
+    // decode Xfer exchange: STRIX_GLM_DECODE_XCH overrides --decode-xch (engine rule); under direct DeviceExchange
+    // default to comm so decode routes through DeviceExchange unless explicitly forced.
     if (const char* v = env("STRIX_GLM_DECODE_XCH")) e.decode_xch = {v, "explicit"};
     else if (r.decode_xch) e.decode_xch = {*r.decode_xch, "explicit"};
+    else if (r.direct_available) e.decode_xch = {"comm", "direct"};
     else e.decode_xch = {e.baseline ? "comm" : "xfer", src_b};
     {   // glm_split_frame: LNKS2 prediction (crossover 4 rows), ABAB pending; --baseline is the old path (off) unless explicit
         static constexpr auto kSplitRow = strix::xport::split_frame_decl("glm_split_frame", 4, "LNKS2 prediction, ABAB pending");
@@ -856,7 +864,7 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     if (e.kv_shard || e.kv_shard_auto) {
         if (e.mtp.value != "0" || e.spec.value != "0" || e.prefill == "ref" || r.xch == "xfer")
             throw std::invalid_argument("STRIX_GLM_KV_SHARD: draft requires --mtp 0 --mtp-spec 0 --spec 0, chunked prefill and internal transport");
-        if (e.kv_shard && e.decode_xch.source != "explicit")
+        if (e.kv_shard && e.decode_xch.source != "explicit" && !r.direct_available)
             e.decode_xch = {"xfer", "kv-shard-draft"};  // device 11-08: Xfer TP is faster under sharding (8K 41.8 vs 43.9 ms/token with comm)
     }
     (void)strix::profile::pair_collective_mode(kOwnerNorm, e.env.at(kOwnerNorm.env).value, true);
@@ -873,7 +881,7 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     // gemv prefill: elsewhere the tier default declines to the FP32 messages, and an explicit 1 is refused. EXACT, 0
     // and --baseline keep FP32.
     const char* seqpar_decline = prefill_seqpar_decline(r.world, e.xch, e.kv_shard || e.kv_shard_auto, e.prefill,
-        static_cast<unsigned>(std::stoul(e.max_rows.value)), e.env.at("STRIX_GLM_PF_SEQPAR").value);
+        static_cast<unsigned>(std::stoul(e.max_rows.value)), e.env.at("STRIX_GLM_PF_SEQPAR").value, r.direct_available);
     const bool wire_route = !e.baseline && seqpar_decline == nullptr;
     const std::string wire_device = r.startup_device.empty() ? std::string(kWireStartupDevice) : r.startup_device;
     const char* wire_qualification = r.world == 2 && wire_device == kWireStartupDevice ? "fast-gate-v2-pass" : "unmeasured-device";
@@ -1024,6 +1032,61 @@ inline void apply_env(const Effective& e, const std::function<void(const char*, 
     });
 }
 
+// Post-transport reconciliation when open_pair() opened a direct DeviceExchange: profile-selected packed prefill/decode
+// wires and pair-run-ahead that require SeqparExchange or XferExchange decline cleanly to FP32 / off with recorded
+// declines, while explicitly requested switches stay armed so Engine::Impl still refuses them.
+inline void apply_direct_route(Effective& e, bool direct_available,
+                               const std::function<void(const char*, const char*)>& setenv_overwrite,
+                               const EnvGet& env = process_env()) {
+    if (!direct_available) return;
+    e.direct_available = true;
+    const auto& seqpar = e.env.at("STRIX_GLM_PF_SEQPAR").value;
+    if (seqpar != "1" && e.wire_bf16_profile) {
+        setenv_overwrite("STRIX_GLM_PF_WIRE_BF16", "0");
+        e.wire_bf16_on = false;
+        e.wire_bf16_profile = false;
+        e.wire_bf16_source = "route-declined";
+        e.wire_bf16_qualification = "none";
+        const std::string reason =
+            "route: the BF16 wire needs the unsharded TP2 sequence-parallel gemv prefill (direct DeviceExchange)";
+        if (e.product) {
+            for (auto& entry : e.product->entries) {
+                if (entry.lever->name != "pf_wire_bf16") continue;
+                entry.value = std::string(entry.lever->builtin);
+                entry.status = strix::profile::Status::builtin;
+                entry.target.clear();
+                entry.reason = reason;
+                entry.ladder.clear();
+                entry.ladder_lowered = false;
+            }
+        }
+        (void)strix::profile::record_decline(
+            {"pf_wire_bf16", "1", "0", strix::profile::DeclineOrigin::conflict, {}, reason}, std::cerr);
+    }
+    if (e.decode_xch.source != "explicit") {
+        e.decode_xch = {"comm", "direct"};
+        const char* const raw_fmt = env("STRIX_GLM_XPORT_FMT");
+        const bool fmt_set = raw_fmt != nullptr && *raw_fmt != '\0';
+        const char* const raw_i8 = env(strix::xport::kInt8WireEnv);
+        const bool i8_on = raw_i8 != nullptr && std::string_view(raw_i8) == "1";
+        if (e.decode_wire.packed() && !fmt_set && !i8_on) {
+            const std::string requested(e.decode_wire.name());
+            const std::string reason = "direct DeviceExchange routes decode without XferExchange";
+            e.decode_wire = {};
+            e.decode_wire.reason = "declined: " + reason;
+            (void)strix::profile::record_decline(
+                {"decode_wire", requested, "f32", strix::profile::DeclineOrigin::conflict, {}, reason}, std::cerr);
+        }
+        if (e.pair_run_ahead.on) {
+            const std::string reason = "direct DeviceExchange routes decode without XferExchange";
+            e.pair_run_ahead.on = false;
+            e.pair_run_ahead.reason = "declined: " + reason;
+            (void)strix::profile::record_decline(
+                {"pair_run_ahead", "1", "0", strix::profile::DeclineOrigin::conflict, {}, reason}, std::cerr);
+        }
+    }
+}
+
 inline std::string mtp_decode_line(const Effective& e) {
     if (e.mtp_spec.value != "1")
         return "effective mtp-decode=plain" +
@@ -1076,7 +1139,7 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
     s += "effective prefill=" + e.prefill + " (requested " + e.prefill_requested.value + ", " + e.prefill_requested.source + ")\n";
     const auto& seqpar = e.env.at("STRIX_GLM_PF_SEQPAR").value;
     const char* seqpar_decline = prefill_seqpar_decline(e.world, e.xch, e.kv_shard || e.kv_shard_auto, e.prefill,
-        static_cast<unsigned>(std::stoul(e.max_rows.value)), "auto");
+        static_cast<unsigned>(std::stoul(e.max_rows.value)), seqpar == "1" ? "1" : "auto", e.direct_available);
     const std::string seqpar_reason = seqpar_decline != nullptr ? seqpar_decline : "eligible; channel admission and rank vote pending";
     s += "effective pf-seqpar=" + std::string(seqpar == "0" ? "off" : seqpar == "1" ? "on" :
         seqpar_reason == "eligible; channel admission and rank vote pending" ? "on" : "declined") +

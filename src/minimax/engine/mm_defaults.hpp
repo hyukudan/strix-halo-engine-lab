@@ -68,7 +68,7 @@ using Lookup = profile::Lookup;
 // Communicator::device_exchange(); explicit STRIX_MM_XFER=on|load|off overrides.
 enum class DecodeExchange { off, loaded, active };
 DecodeExchange decode_exchange(const Lookup& env, bool direct_available = false);
-xport::ExchangeFormat decode_wire_format(const Lookup& env);  // decode_wire(env).format
+xport::ExchangeFormat decode_wire_format(const Lookup& env, bool direct_available = false);  // decode_wire(env, direct_available).format
 std::string_view decode_exchange_name(DecodeExchange mode);
 
 bool baseline(const Lookup& env);                 // STRIX_MM_BASELINE set and not 0
@@ -127,21 +127,29 @@ inline constexpr std::string_view kDecodeWireIdentity = "minimax-decode-xjoin-bf
 inline constexpr std::string_view kDecodeWireInt8Identity = "minimax-decode-xjoin-i8b64-maxabs-v1";
 // The one resolution of the decode wire (startup check, engine binding, effective config). Throws
 // std::invalid_argument for a value other than 0 / 1 and for an explicit 1 outside FAST / TURBO or under a baseline.
-strix::xport::PairWire decode_wire(const Lookup& env);
+// When direct_available is true and the decode exchanger is off by default, profile-selected packed wires decline to f32
+// while explicitly requested ones stay armed so the engine refuses them.
+strix::xport::PairWire decode_wire(const Lookup& env, bool direct_available = false);
 // The one request for the prefill wire format: the engine switch when it is set, else STRIX_TP2_EXCHANGE_FMT (nullptr:
 // neither is set). Throws std::invalid_argument for a value the binding does not run, a tier or a baseline that does
 // not admit it, and when the two switches name different formats.
-const char* prefill_wire_request(const Lookup& env);
+// When direct_available is true and PFX is not explicitly enabled, profile-selected packed wires decline to nullptr (f32)
+// while explicitly requested ones stay armed so the engine refuses them.
+const char* prefill_wire_request(const Lookup& env, bool direct_available = false);
 // Static execution guards, also used by the engine receipt after runtime control changes.
 const char* msa_flash_decline_reason(bool rework, bool fused, unsigned layers);
-PrefillPolicy prefill_policy(const Lookup& env);
+PrefillPolicy prefill_policy(const Lookup& env, bool direct_available = false);
 // Reference estimate using the shared pair rule and 8K FAST costs, extrapolated to rows. Assumes +41.6 GB/node
 // for whole stage layers and 31 GB free; neither is a runtime measurement or pipeline qualification.
 // Execution stays TP2: slices are fixed at load (engine.hip:89-91,1120-1131), with no pipeline implementation.
 // The returned choice is diagnostic only and must never select the execution route.
 strix::pair::PipelineChoice pair_pipeline_choice(std::uint64_t rows);
 const profile::Engine& profile_engine();                 // tag "minimax-pair", table profile_table
-profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned> rank = {});
+profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned> rank = {}, bool direct_available = false);
+// Post-transport reconciliation when a direct DeviceExchange is open: decline profile-selected packed decode/prefill
+// wires to f32 (exporting their FP32 values and recording declines) when their exchange module is inactive. Explicitly
+// requested packed wires are left untouched so Engine::agree_pair() still refuses them.
+void decline_direct_profile_wires(bool direct_available, bool decode_xfer_active, bool prefill_pfx_active);
 ::strix::session::kv_precision::Resolution rank_kv_resolution(const ::strix::session::kv_precision::Request& request, const Lookup& env);
 // Product profile (default|fast|quality|turbo) and TURBO weight toggle of strix-minimax-rank and strix-minimax-serve:
 // print_or_apply() takes '--profile NAME' (a product name) and --turbo-weights / --turbo-weight-bits /

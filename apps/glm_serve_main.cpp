@@ -1536,6 +1536,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         if (id != "r1" && id != "r1b" && id != "r1b-all") throw std::invalid_argument("--identity r1|r1b|r1b-all");
         opt.identity = id == "r1" ? ge::IdentityMode::kR1 : id == "r1b" ? ge::IdentityMode::kR1b : ge::IdentityMode::kR1bAll;
         opt.decode_xfer = eff.decode_xch.value == "xfer";
+        opt.decode_xfer_explicit = eff.decode_xch.source == "explicit";
         opt.split_frame_mode = static_cast<unsigned>(eff.split_policy.mode);
         opt.split_frame_crossover = static_cast<unsigned>(eff.split_policy.crossover);
         opt.decode_wire_format = static_cast<std::uint32_t>(eff.decode_wire.format);
@@ -1560,6 +1561,14 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             (void)::setenv("STRIX_DIST_USB4_TIMEOUT_MS", "600000", 0);
             (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "600000", 0);
             auto opened = strix::dist::open_pair(transport_spec, opt.rank);
+            if (opened.direct != nullptr) {
+                rd::apply_direct_route(eff, true, [](const char* k, const char* v) { (void)strix::levers::publish_and_export(k, v); });
+                opt.decode_xfer = eff.decode_xch.value == "xfer";
+                opt.decode_xfer_explicit = eff.decode_xch.source == "explicit";
+                opt.decode_wire_format = static_cast<std::uint32_t>(eff.decode_wire.format);
+                opt.decode_wire_identity = eff.decode_wire.identity;
+                opt.pair_run_ahead = eff.pair_run_ahead.on;
+            }
             pair_link_desc = opened.link_layout.describe();
             pair_link = rd::prefill_link(opened.link_layout);
             turbo_prefill_device = rd::ordinary_lossy_prefill(request, eff) && rd::measured_prefill_pair(opened.link_layout);

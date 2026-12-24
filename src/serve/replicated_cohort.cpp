@@ -1397,9 +1397,19 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                             lane_save_failed = true;
                         } else {
                             // The home writes every saved turn into a new directory it created on rank 0's disk: this
-                            // rank's share goes under the same path on its own disk. A disk error here reports failure
-                            // back to rank 0 (which aborts manifest publication) without stopping the pair.
-                            const auto parent = std::filesystem::path(file).parent_path();
+                            // rank's share goes under the same path on its own disk. A disk or host allocation error
+                            // here reports failure back to rank 0 (which aborts manifest publication) without stopping
+                            // the pair.
+                            const std::filesystem::path file_path(file);
+                            const auto parent = file_path.parent_path();
+                            const auto fail_save = [&](const char* what) {
+                                std::fprintf(stderr, "cohort replica: rank 1 save_lane_state failed (%s): %s\n",
+                                             file.c_str(), what);
+                                std::error_code ec;
+                                std::filesystem::remove(file_path, ec);
+                                if (!parent.empty()) std::filesystem::remove(parent, ec);  // only if empty
+                                lane_save_failed = true;
+                            };
                             try {
                                 if (!parent.empty()) session::checkpoint_io::create_directories(parent, true);
                                 local.save_lane_state(it->second.state, file);
@@ -1409,12 +1419,9 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                             } catch (const DeviceAllocationError&) {
                                 throw;
                             } catch (const std::runtime_error& e) {
-                                std::fprintf(stderr, "cohort replica: rank 1 save_lane_state failed (%s): %s\n",
-                                             file.c_str(), e.what());
-                                std::error_code ec;
-                                std::filesystem::remove(std::filesystem::path(file), ec);
-                                if (!parent.empty()) std::filesystem::remove(parent, ec);  // only if empty
-                                lane_save_failed = true;
+                                fail_save(e.what());
+                            } catch (const std::bad_alloc& e) {
+                                fail_save(e.what());
                             }
                         }
                     } else {
@@ -1422,6 +1429,12 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                             throw pair::ProtocolError("cohort replica: lane state handle reused");
                         session::RankState loaded;
                         bool loaded_ok = false;
+                        const auto fail_load = [&](const char* what) {
+                            std::fprintf(stderr, "cohort replica: rank 1 load_lane_state failed (%s): %s\n",
+                                         file.c_str(), what);
+                            give_up(handle);
+                            lane_load_failed = true;
+                        };
                         try {
                             loaded = local.load_lane_state(file);
                             loaded_ok = true;
@@ -1430,10 +1443,9 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                         } catch (const DeviceAllocationError&) {
                             throw;
                         } catch (const std::runtime_error& e) {
-                            std::fprintf(stderr, "cohort replica: rank 1 load_lane_state failed (%s): %s\n",
-                                         file.c_str(), e.what());
-                            give_up(handle);
-                            lane_load_failed = true;
+                            fail_load(e.what());
+                        } catch (const std::bad_alloc& e) {
+                            fail_load(e.what());
                         }
                         if (loaded_ok) {
                             const std::uint64_t loaded_bytes = loaded.bytes;

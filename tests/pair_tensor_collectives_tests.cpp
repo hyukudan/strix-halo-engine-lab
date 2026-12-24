@@ -245,6 +245,14 @@ void policy() {
     check(!strix::glm::resolve_decode_xfer(true, true, nullptr), "GLM direct DeviceExchange defaults decode to comm");
     check(!strix::glm::resolve_decode_xfer(true, true, "comm"), "GLM direct DeviceExchange explicit comm");
     check(strix::glm::resolve_decode_xfer(true, true, "xfer"), "GLM direct DeviceExchange explicit xfer override");
+    check(strix::glm::resolve_decode_xfer(true, true, nullptr, true),
+          "GLM direct DeviceExchange honors explicit CLI --decode-xch xfer");
+    check(!strix::glm::resolve_decode_xfer(false, true, nullptr, true),
+          "GLM direct DeviceExchange honors explicit CLI --decode-xch comm");
+    check(!strix::glm::resolve_decode_xfer(true, true, "comm", true),
+          "GLM direct DeviceExchange env STRIX_GLM_DECODE_XCH=comm overrides explicit CLI");
+    check(strix::glm::resolve_decode_xfer(false, true, "xfer", true),
+          "GLM direct DeviceExchange env STRIX_GLM_DECODE_XCH=xfer overrides explicit CLI");
     rejects([&] { (void)strix::glm::resolve_decode_xfer(true, true, "bogus"); });
 
     check(strix::glm::admit_seqpar_prefill(Mode::automatic, true, false, "ineligible"),
