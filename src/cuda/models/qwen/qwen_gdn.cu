@@ -62,6 +62,15 @@ void check_aligned(const Rows& rows) {
     if (rows.stride % 4U || reinterpret_cast<std::uintptr_t>(rows.qkv) % 16U)
         throw std::invalid_argument("qwen_gdn: qkv rows must be 16-byte aligned");
 }
+// 0 f32 | 1 f16 window/prefill | 2 f16 per-row | 3 bf16 window/prefill | 4 bf16 per-row (round_each_row is meaningless for f32: same code)
+unsigned state_mode(const Tuning& tuning) {
+    switch (tuning.state_type) {
+    case RecurrentStateType::f32: return 0;
+    case RecurrentStateType::f16: return tuning.round_each_row ? 2U : 1U;
+    case RecurrentStateType::bf16: return tuning.round_each_row ? 4U : 3U;
+    }
+    throw std::invalid_argument("qwen_gdn: unknown recurrent state type");
+}
 // recurrence_dec_kernel launch: the recurrence blocks plus (raw_qkv != nullptr) the conv rollback blocks
 void launch_recurrence_dec(const Rows& rows, std::uint32_t count, DevRef<float> state_in, DevRef<float> state_out,
     const float* raw_qkv, const std::uint16_t* before, std::uint16_t* conv_state, const amdmath::Tables& t, cudaStream_t stream,
@@ -70,12 +79,21 @@ void launch_recurrence_dec(const Rows& rows, std::uint32_t count, DevRef<float> 
         const unsigned rec = kValueHeads * (kHeadDim / 32U), extra = raw_qkv ? (kConvWidth + 32U * g - 1U) / (32U * g) : 0U;
         kernel<<<rec + extra, 32U * g, 0, stream>>>(rows, count, state_in, state_out, t, raw_qkv, before, conv_state);
     };
-    switch (tuning.lanes) {
-    case 2: go(recurrence_dec_kernel<2>, 2); break;
-    case 4: go(recurrence_dec_kernel<4>, 4); break;
-    case 8: go(recurrence_dec_kernel<8>, 8); break;
-    case 16: go(recurrence_dec_kernel<16>, 16); break;
-    default: throw std::invalid_argument("qwen_gdn: lanes must be 2, 4, 8 or 16");
+    const auto lanes = [&](auto select) {
+        switch (tuning.lanes) {
+        case 2: go(select(std::integral_constant<unsigned, 2>{}), 2); break;
+        case 4: go(select(std::integral_constant<unsigned, 4>{}), 4); break;
+        case 8: go(select(std::integral_constant<unsigned, 8>{}), 8); break;
+        case 16: go(select(std::integral_constant<unsigned, 16>{}), 16); break;
+        default: throw std::invalid_argument("qwen_gdn: lanes must be 2, 4, 8 or 16");
+        }
+    };
+    switch (state_mode(tuning)) {
+    case 0: lanes([](auto g) { return recurrence_dec_kernel<decltype(g)::value, RecurrentStateType::f32, false>; }); break;
+    case 1: lanes([](auto g) { return recurrence_dec_kernel<decltype(g)::value, RecurrentStateType::f16, false>; }); break;
+    case 2: lanes([](auto g) { return recurrence_dec_kernel<decltype(g)::value, RecurrentStateType::f16, true>; }); break;
+    case 3: lanes([](auto g) { return recurrence_dec_kernel<decltype(g)::value, RecurrentStateType::bf16, false>; }); break;
+    default: lanes([](auto g) { return recurrence_dec_kernel<decltype(g)::value, RecurrentStateType::bf16, true>; }); break;
     }
     check(cudaGetLastError(), "recurrence decode launch");
 }
@@ -169,15 +187,6 @@ void launch_recurrence_split(const Rows& rows, std::uint32_t count, const float*
 }
 
 namespace {
-// 0 f32 | 1 f16 prefill | 2 f16 per-row | 3 bf16 prefill | 4 bf16 per-row (round_each_row is meaningless for f32: same code)
-unsigned state_mode(const Tuning& tuning) {
-    switch (tuning.state_type) {
-    case RecurrentStateType::f32: return 0;
-    case RecurrentStateType::f16: return tuning.round_each_row ? 2U : 1U;
-    case RecurrentStateType::bf16: return tuning.round_each_row ? 4U : 3U;
-    }
-    throw std::invalid_argument("qwen_gdn: unknown recurrent state type");
-}
 void launch_recurrence_ref(const Rows& rows, std::uint32_t count, DevRef<float> state_in, DevRef<float> state_out, void* scratch,
     const amdmath::Tables& t, cudaStream_t stream, Tuning tuning) {
     check_rows(rows);
@@ -213,9 +222,7 @@ void launch_recurrence_ref(const Rows& rows, std::uint32_t count, DevRef<float> 
 void launch_commit_replay(const Rows& rows, std::uint32_t keep, const float* state_in, float* state_out, const float* raw_qkv,
     const std::uint16_t* conv_before, std::uint16_t* conv_state, void* scratch, const amdmath::Tables& t, cudaStream_t stream,
     Tuning tuning) {
-    // PROVISIONAL decline for 16-bit state: fused staging reads/writes f32 state directly
-    // through recurrence_dec_kernel (src/cuda/models/qwen/qwen_gdn.cu:554); use the typed split path.
-    if (decode_fused_enabled() && keep && tuning.state_type == RecurrentStateType::f32) {
+    if (decode_fused_enabled() && keep) {
         check_rows(rows);
         check_aligned(rows);
         launch_recurrence_dec(rows, keep, DevRef<float>{const_cast<float*>(state_in)}, DevRef<float>{state_out}, raw_qkv, conv_before,
@@ -505,7 +512,7 @@ void launch_chunk(const Rows& rows, std::uint32_t count, const float* state_in, 
 void launch_core_split(const std::uint16_t* input, std::uint64_t input_stride, const Rows& rows, std::uint32_t count,
     std::uint16_t* conv_state, const float* state_in, float* state_out, float* raw_qkv, void* scratch, const Weights& w,
     const amdmath::Tables& t, cudaStream_t stream, const A8Out* a8, Tuning tuning) {
-    if (count >= 1 && count <= 8 && decode_fused_enabled() && tuning.state_type == RecurrentStateType::f32) {
+    if (count >= 1 && count <= 8 && decode_fused_enabled()) {
         check_rows(rows);
         check_aligned(rows);
         launch_decode_core(input, input_stride, rows, count, DevRef<std::uint16_t>{conv_state}, DevRef<float>{const_cast<float*>(state_in)},
@@ -684,7 +691,7 @@ void launch_core_multi(const std::uint16_t* input, std::uint64_t input_stride, c
 void launch_core_split_ref(const std::uint16_t* input, std::uint64_t input_stride, const Rows& rows, std::uint32_t count,
     DevRef<std::uint16_t> conv_state, DevRef<float> state_in, DevRef<float> state_out, float* raw_qkv, void* scratch,
     const Weights& w, const amdmath::Tables& t, cudaStream_t stream, const A8Out* a8, Tuning tuning) {
-    if (count >= 1 && count <= 8 && decode_fused_enabled() && tuning.state_type == RecurrentStateType::f32) {
+    if (count >= 1 && count <= 8 && decode_fused_enabled()) {
         check_rows(rows);
         check_aligned(rows);
         launch_decode_core(input, input_stride, rows, count, conv_state, state_in, state_out, raw_qkv, w, t, stream, tuning);
