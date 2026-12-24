@@ -15,6 +15,8 @@
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -28,6 +30,23 @@ using Socket = int;
 inline constexpr Socket bad_socket = -1;
 inline void close_socket(Socket s) { close(s); }
 #endif
+inline constexpr int kSocketBufferBytes = 8 << 20;  // 8 MiB SO_RCVBUF / SO_SNDBUF (best effort)
+inline void quickack(Socket fd) noexcept {
+#if defined(__linux__) && defined(TCP_QUICKACK)
+    const int one = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+inline void tune_socket(Socket fd) noexcept {
+    const int one = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+    const int buf = kSocketBufferBytes;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf), sizeof(buf));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf), sizeof(buf));
+    quickack(fd);
+}
 struct SocketOwner {
     Socket fd = bad_socket;
     ~SocketOwner() {
@@ -65,6 +84,7 @@ inline void io(Socket fd, std::span<std::byte> b, bool write, const std::atomic<
         require(rc > 0, "import socket disconnected/timeout");
         b = b.subspan(static_cast<std::size_t>(rc));
     }
+    if (!write) quickack(fd);
 }
 inline Bytes read_key(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -109,6 +129,7 @@ inline std::unique_ptr<Staging> receive(const std::string& endpoint, const Bytes
     SocketOwner listener;
     listener.fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
     require(listener.fd != bad_socket, "import socket");
+    tune_socket(listener.fd);
 #ifndef _WIN32
     {  // a previous transfer on this endpoint may still hold it in TIME_WAIT
         const int one = 1;
@@ -135,6 +156,7 @@ inline std::unique_ptr<Staging> receive(const std::string& endpoint, const Bytes
     require(client.fd != bad_socket, "import accept");
     close_socket(listener.fd);
     listener.fd = bad_socket;
+    tune_socket(client.fd);
 #ifdef _WIN32
     DWORD timeout = 120000;
 #else

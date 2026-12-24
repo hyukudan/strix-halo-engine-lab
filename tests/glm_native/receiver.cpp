@@ -339,6 +339,23 @@ void units() {
     auto k2 = k;
     k2.bytes[31] ^= 1;
     check(secure_equal(k, k) && !secure_equal(k, k2));
+    {
+#ifdef _WIN32
+        WSADATA wsa{};
+        check(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        struct WsaCleanup {
+            ~WsaCleanup() { WSACleanup(); }
+        } wsa_cleanup;
+#endif
+        SocketOwner probe;
+        probe.fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        check(probe.fd != bad_socket);
+        tune_socket(probe.fd);
+        int nodelay = 0;
+        socklen_t len = sizeof(nodelay);
+        check(::getsockopt(probe.fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<char*>(&nodelay), &len) == 0);
+        check(nodelay != 0);
+    }
     std::cout << "PASS " << checks << " CPU checks\n";
 }
 }  // namespace

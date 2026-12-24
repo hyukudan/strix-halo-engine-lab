@@ -520,6 +520,8 @@ dist::StreamTuning pipeline_tuning() {
     dist::StreamTuning t;
     t.label = "pipeline";
     t.busy = dist::StreamBusy::recv_spin;
+    t.large_buffers = true;
+    t.quickack_after_read = true;
     return t;
 }
 // the shared socket's errors are this wire's errors (callers catch pipe::WireError)
