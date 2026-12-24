@@ -2112,20 +2112,16 @@ struct ApiService::Impl {
             const auto ceiling = request_context_ceiling ? std::min(context_tokens, request_context_ceiling) : context_tokens;
             SkeletonOrchestrator runner{queue, *tokenizer, ceiling, config.http_slots,
                                         thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard,
-                                        config.planner_max_tokens, mode};
-            runner.plan_v2 = plan_v2;
-            runner.plan_class = plan_class;
-            runner.engine_samples = engine_samples;
-            runner.planner_url = std::move(planner_url);
-            runner.planner_model = std::move(planner_model);
+                                        config.planner_max_tokens, mode, 0, plan_v2, engine_samples, plan_class,
+                                        std::move(planner_url), std::move(planner_model), {}};
             if (!runner.remote_planner && !runner.planner_url.empty()) {
                 runner.remote_planner = [](std::string_view url, std::string_view model,
                                            std::string_view user_prompt, std::string_view planner_prompt,
-                                           std::uint32_t max_tokens) -> RemotePlanReply {
+                                           std::uint32_t sot_max_tokens) -> RemotePlanReply {
                     RemotePlannerConfig cfg;
                     cfg.url = std::string(url);
                     cfg.model = std::string(model);
-                    cfg.max_tokens = max_tokens;
+                    cfg.max_tokens = sot_max_tokens;
                     auto res = strix::serve::call_remote_planner(cfg, user_prompt, planner_prompt);
                     return RemotePlanReply{res.ok, std::move(res.content), std::move(res.error),
                                            res.completion_tokens, res.elapsed_ms};

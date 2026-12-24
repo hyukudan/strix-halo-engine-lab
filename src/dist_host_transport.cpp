@@ -400,9 +400,6 @@ bool usb4_integrity_wanted() {
 // collective with a seal (Communicator::Pipeline). Both ranks must set it the same: the USB4 pairing refuses a
 // mismatch by name, and the first chunk does where there was no pairing.
 bool single_crc_wanted() { return strix::envcfg::flag("STRIX_DIST_SINGLE_CRC", true); }
-// STRIX_DIST_HOST_PIPELINED (default 1 since the two-node device receipt; =0: every chunk is an acknowledged
-// exchange, the earlier default).
-bool host_pipelined_wanted() { return strix::envcfg::flag("STRIX_DIST_HOST_PIPELINED", true); }
 constexpr const char* single_crc_mismatch = "the ranks disagree on the single-CRC contract (STRIX_DIST_SINGLE_CRC must match on both ranks)";
 
 link::Options usb4_link_options(std::chrono::milliseconds timeout) {
