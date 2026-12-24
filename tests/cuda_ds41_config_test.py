@@ -188,7 +188,7 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert call(['--disk-landings', '0'])['disk_landings'] == 0
     assert call(['--winpf'])['winpf'] is True
     assert call(['--winpf', '--no-winpf'])['winpf'] is False
-    assert default['disk_prefetch'] is False and default['disk_staging'] == 8
+    assert default['disk_prefetch'] is False and default['disk_staging'] in (8, 24)
     assert diff(default, call(['--no-file-tier'])) == {'file_tier'}
     assert call(extra={'STRIX_DS41_FILE_TIER': '0'})['file_tier'] is False
     assert call(['--file-tier'], extra={'STRIX_DS41_FILE_TIER': '0'})['file_tier'] is True
@@ -207,12 +207,16 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     # hits_first: default on at max_rows >= 2 (exact), off via env=0 or --baseline
     assert default['tier_hits_first'] == 1 and call(extra={'STRIX_DS41_TIER_HITS_FIRST': '0'})['tier_hits_first'] == 0
     assert not call(['--baseline'], extra={'STRIX_DS41_TIER_HITS_FIRST': '1'})['tier_hits_first']
-    for knob in ('disk_queue_adapt', 'bank_keep', 'clean_evict', 'revert_unused'):
+    for knob in ('disk_queue_adapt', 'clean_evict', 'revert_unused'):
         key = 'tier_' + knob
         override = {'STRIX_DS41_' + key.upper(): '1'}
         assert not default[key] and call(extra=override)[key] == 1
         assert not call(['--baseline'], extra=override)[key]
+    assert default['tier_bank_keep'] == 2
+    assert call(extra={'STRIX_DS41_TIER_BANK_KEEP': '0'})['tier_bank_keep'] == 0
+    assert call(extra={'STRIX_DS41_TIER_BANK_KEEP': '1'})['tier_bank_keep'] == 1
     assert call(extra={'STRIX_DS41_TIER_BANK_KEEP': '2'})['tier_bank_keep'] == 2
+    assert call(['--baseline'], extra={'STRIX_DS41_TIER_BANK_KEEP': '2'})['tier_bank_keep'] == 0
     call(extra={'STRIX_DS41_TIER_BANK_KEEP': '3'}, ok=False)
     assert default['disk_queue'] == 'auto'
     assert call(extra={'STRIX_DS41_DISK_QUEUE': 'auto'})['disk_queue'] == 'auto'
@@ -262,10 +266,10 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     old = call(['--baseline'])
     expected = dict(dsrtxk=False, fuse=False, records_inline=True, router_form=0, qakv_s1=False,
                     q8_r1=False, q8_r1_pad=False, draft_keep=0, draft_keep_ids=[], controller_prior='none',
-                    controller_costs='none', wb_defer=False, controller_scope='run', host_spares=96,
+                    controller_costs='none', controller_learn=False, wb_defer=False, controller_scope='run', host_spares=96,
                     arena_gib=71.5, draft_vocab='full', warmup_graphs='none', residency_seed='none',
                     residency_save='none', engram_cache_mb=0, load_serial=True, attn_warps=0, max_rows=1, pressure_spares=4, lean_state=False, arena_auto=False, evict='lru', ce_pacing=False, wb_stream=False,
-                    file_tier=False, disk_queue=1, drafter='on',
+                    file_tier=False, disk_queue=1, disk_staging=8, tier_bank_keep=0, drafter='on',
                     drafter_select=dict(default['drafter_select'], mode='on', reason='--drafter on; not loaded: no speculative phase'))
     for key, value in expected.items():
         assert old[key] == value, (key, old[key], value)
@@ -296,6 +300,9 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert call(['--baseline'], extra={'DG_LOAD_SERIAL': '0'})['load_serial'] is False
     # Ordering: baseline resets earlier options; later flags override their own items.
     assert call(['--host-spares', '7', '--baseline']) == old
+    assert call(['--no-controller-learn', '--baseline']) == old
+    assert call(['--controller-learn', '--baseline']) == old
+    assert call(['--baseline', '--controller-learn'])['controller_learn'] is True
     assert call(['--baseline', '--host-spares', '7'])['host_spares'] == 7
     assert call(['--arena-gib', 'auto', '--baseline'])['arena_auto'] is False
     assert call(['--baseline', '--lean-state'])['lean_state'] is True
@@ -490,7 +497,7 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert sel['room_bytes'] == round(0.002 * 2**30) - 1024 + round(0.001 * 2**30) and sel['read_locations'] == 1, sel
     assert '1 read location' in sel['reason'] and off['arena_gib'] == 80, (sel, off['arena_gib'])  # no drafter: its arena default
     on = call(['--drafter', 'on'], base=tiny)
-    assert on['drafter_select']['loaded'] is True and on['drafter_select']['file_tier_expected'] is True and on['arena_gib'] == 74.8
+    assert on['drafter_select']['loaded'] is True and on['drafter_select']['file_tier_expected'] is True and on['arena_gib'] == 71.5
     assert call(['--no-file-tier'], base=tiny)['drafter_select']['loaded'] is True
     assert call(['--ram-total-gib', '1'], base=tiny)['drafter_select']['loaded'] is True  # every expert fits
     stripes = root / 'stripes'

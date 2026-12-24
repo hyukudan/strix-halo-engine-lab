@@ -42,7 +42,7 @@ constexpr Lever kTable[] = {
      .source = "daf741e7: controller windows, built-in survival prior, seeded costs, chat scope (committed tokens = greedy)", .identity = {{{"on", "v1"}, {"off", "v1"}}}},
     {.name = "draft_keep", .options = {{{"--draft-keep", "*"}}},
      .value = {"on", "on", "on"}, .builtin = "on", .ready = all, .runnable = all, .kind = Kind::exact, .apps = replica,
-     .source = "daf741e7: drafter keep-64 experts per stage (drafts only; committed tokens = greedy)", .identity = {{{"on", "v1"}, {"off", "v1"}}}},
+     .source = "auto: full drafter experts when VRAM permits, else keep-64 per stage (drafts only; committed tokens = greedy)", .identity = {{{"on", "v1"}, {"off", "v1"}}}},
     {.name = "draft_vocab_auto", .options = {{{"--draft-vocab", "*"}}},
      .value = {"on", "on", "on"}, .builtin = "on", .ready = all, .runnable = all, .kind = Kind::exact, .apps = replica,
      .source = "daf741e7: drafter vocabulary auto directory (STRIX_DS41_DRAFT_VOCAB / beside --draft), else full", .identity = {{{"on", "v1"}, {"off", "v1"}}}},

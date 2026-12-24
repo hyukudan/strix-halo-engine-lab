@@ -14,6 +14,7 @@ struct CudaBatchForward final : ::strix::serve::CohortBackend {
     using Group = ::strix::serve::CohortGroup;
     using Ids = std::span<const unsigned>;
     unsigned slots = 1, context = 4096, rows = 8, chunk = 512;
+    bool no_spec = false;
     std::function<unsigned(unsigned, Ids, bool, Ids, bool)> ingest;
     std::function<unsigned(unsigned, Ids)> lookup;
     std::function<void(unsigned)> reset;
@@ -37,8 +38,8 @@ struct CudaBatchForward final : ::strix::serve::CohortBackend {
     void bind_cache_conversation(unsigned lane, std::string_view, bool retain) override { store.at(lane) = retain; }
     bool may_restore_prefix() const override { return bool(lookup); }
     std::uint64_t restore(unsigned lane, Ids prompt) override { return lookup ? lookup(lane, prompt) : 0U; }
-    bool device_drafts() const override { return bool(draft); }
-    bool proposes_in_round() const override { return bool(draft_batch); }
+    bool device_drafts() const override;
+    bool proposes_in_round() const override;
     void propose_round(std::span<const ::strix::serve::CohortProposal>) override;
     void propose(unsigned, unsigned, std::vector<unsigned>&, std::vector<double>&) override;
     ::strix::spec::ChainDrafter* lane_chain_drafter(unsigned, unsigned, std::uint64_t) override;

@@ -13,7 +13,7 @@ template<class Prefill, class Verify, class Listen, class CommitSpec = std::null
 void serve_cuda(ds41::cuda::CudaPrefill& p, ds41::cuda::CudaDrafter* drafter, ds41::cuda::CudaStepIo& io,
                 unsigned user_slots, unsigned context, unsigned batch_rows, unsigned chunk, unsigned prefix_mb,
                 float* hidden_cap, unsigned hidden, bool mapped, Prefill prefill, Verify verify, Listen listen,
-                CommitSpec commit_spec = nullptr) {
+                CommitSpec commit_spec = nullptr, bool no_spec = false) {
     using namespace ::strix::ds41::cuda;
     using Bridge = CudaBatchForward;
     Bridge bridge;
@@ -21,13 +21,14 @@ void serve_cuda(ds41::cuda::CudaPrefill& p, ds41::cuda::CudaDrafter* drafter, ds
     bridge.context = context;
     bridge.rows = batch_rows;
     bridge.chunk = chunk;
+    bridge.no_spec = no_spec;
     using Ids = Bridge::Ids;
     std::vector<DecodeSlice> layout;
     std::vector<unsigned> target;
-    if (drafter) bridge.draft_batch = [drafter](std::span<const Bridge::DraftRequest> requests) {
+    if (drafter && !no_spec) bridge.draft_batch = [drafter](std::span<const Bridge::DraftRequest> requests) {
         return drafter->draft_batch(requests);
     };
-    if (drafter) bridge.draft = [&](unsigned lane, unsigned anchor, unsigned room,
+    if (drafter && !no_spec) bridge.draft = [&](unsigned lane, unsigned anchor, unsigned room,
                                    std::vector<unsigned>& tokens, std::vector<double>& probability) {
         drafter->load_slot(lane);
         const auto draft = drafter->draft(anchor, false, nullptr, room);

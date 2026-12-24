@@ -3205,35 +3205,66 @@ void test_ds41_fork_slot() {
 }
 
 // DS41-3: Ds41LaneDraft::Slot must not bind a static uncalibrated row prior (draft_ms = 0, priced_binding_ = false),
-// which would block ParallelBlockDrafter::price_verify() from learning the live Arbiter verify curve and draft_ms.
+// and LaneSpeculator::Chain must forward price_verify() so ParallelBlockDrafter prices drafts against the live Arbiter.
 void test_ds41_lane_draft_live_price_verify() {
-    DraftOps ops(1U, 0U, 1U);
-    auto cfg = draft_config(1U);
-    cfg.slots = 1U;
-    cfg.context_draft = true;
-    auto backend = ds::make_ds41_cohort(ops, cfg);
-    auto scheduling = ds::ds41_cohort_scheduling(cfg);
-    // Steep uncalibrated static prior (would discard moderate-confidence drafts if bound with draft_ms = 0).
-    scheduling.prior = {10.0, 0.0, 40.0};
-    ds::Ds41LaneDraft lane_draft(*backend, scheduling);
+    struct ConfigurableDraftOps : DraftOps {
+        explicit ConfigurableDraftOps(float conf) : DraftOps(1U, 0U, 1U), confidence_logit(conf) {}
+        float confidence_logit;
+        dsp::Draft draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t position, std::uint32_t room) {
+            auto d = DraftOps::draft(slot, anchor, position, room);
+            d.confidence.fill(confidence_logit);
+            return d;
+        }
+    };
+
     const auto prompt = prompt_of(8U, 5U);
-    backend->prefill(0U, prompt, true);
-    const auto first = backend->prefill_top(0U);
-    const auto arms = lane_draft.chain_arms(0U, first, prompt.size());
-    check(arms.size() == 2U && arms[0].name == "dspark" && arms[1].name == "lookup" && arms[0].chain != nullptr,
-          "Ds41LaneDraft exposes dspark + lookup arms when context_draft is enabled");
-    auto* chain = arms[0].chain;
-    strix::spec::BlockConfig bcfg;
-    lane_draft.tune(bcfg);
-    bcfg.chain_seed_flush_ms = 2.0;
-    strix::spec::BlockDrafter drafter(bcfg, chain);
-    // Seed a flat live verify curve in the Arbiter (10.0 + 0.5*(R-1)), simulating a fast GPU.
-    for (std::uint32_t r = 1U; r <= dsp::block_size + 1U; ++r)
-        drafter.seed_verify_ms(r, 10.0 + 0.5 * static_cast<double>(r - 1U));
-    drafter.commit(prompt);
-    const auto block = drafter.next({.remaining = 32U, .max_rows = dsp::block_size + 1U, .context = prompt.size()});
-    check(block.source == strix::spec::Source::model && !block.drafts.empty(),
-          "Ds41LaneDraft uses live Arbiter verify curve + draft_ms instead of discarding block via stale static prior");
+    // 1. Flat verify curve + high confidence: LaneSpeculator runs dspark through LaneSpeculator::Chain and emits drafts.
+    {
+        ConfigurableDraftOps ops(4.0F);
+        auto cfg = draft_config(1U);
+        cfg.slots = 1U;
+        cfg.context_draft = true;
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto scheduling = ds::ds41_cohort_scheduling(cfg);
+        scheduling.prior = {.fixed_ms = 10.0, .row_ms = 0.5, .lane_ms = 0.0};  // flat live verify curve (10.5, 11.0, ...)
+        backend->bind_lanes(std::make_unique<ds::Ds41LaneDraft>(*backend, scheduling));
+        backend->prefill(0U, prompt, true);
+        const auto first = backend->prefill_top(0U);
+        std::vector<std::uint32_t> stream(prompt.begin(), prompt.end());
+        stream.push_back(first);
+
+        sv::LaneSpeculator spec(*backend, 0U, scheduling.lane_speculation, dsp::block_size + 1U);
+        spec.start(first, stream);
+        check(spec.chained(), "LaneSpeculator attaches Ds41LaneDraft arms");
+        std::vector<std::uint32_t> emitted;
+        const auto record = spec.step(emitted, {.remaining = 32U, .max_rows = dsp::block_size + 1U, .context = prompt.size()});
+        check(record.source == strix::spec::Source::model && record.proposed > 0U && !emitted.empty(),
+              "LaneSpeculator keeps high-confidence DSpark drafts under flat verify curve");
+    }
+
+    // 2. Steep verify curve + low confidence: LaneSpeculator::Chain must forward price_verify() to ParallelBlockDrafter
+    // so the live Arbiter verify curve trims unprofitable low-confidence drafts down to 0.
+    {
+        ConfigurableDraftOps ops(-3.0F);
+        auto cfg = draft_config(1U);
+        cfg.slots = 1U;
+        cfg.context_draft = true;
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto scheduling = ds::ds41_cohort_scheduling(cfg);
+        scheduling.prior = {.fixed_ms = 10.0, .row_ms = 2.0, .lane_ms = 0.0};  // verify curve (12, 14, ...) so BlockDrafter drafts, then price_verify trims low-confidence drafts
+        backend->bind_lanes(std::make_unique<ds::Ds41LaneDraft>(*backend, scheduling));
+        backend->prefill(0U, prompt, true);
+        const auto first = backend->prefill_top(0U);
+        std::vector<std::uint32_t> stream(prompt.begin(), prompt.end());
+        stream.push_back(first);
+
+        sv::LaneSpeculator spec(*backend, 0U, scheduling.lane_speculation, dsp::block_size + 1U);
+        spec.start(first, stream);
+        std::vector<std::uint32_t> emitted;
+        const auto record = spec.step(emitted, {.remaining = 32U, .max_rows = dsp::block_size + 1U, .context = prompt.size()});
+        check(ops.draft_calls == 1U && record.proposed == 0U && !emitted.empty(),
+              "LaneSpeculator::Chain forwards price_verify() so ParallelBlockDrafter trims low-confidence drafts");
+    }
 }
 
 }  // namespace

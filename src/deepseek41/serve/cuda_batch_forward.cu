@@ -80,6 +80,14 @@ void CudaBatchForward::seed_lane_speculation(spec::BlockDrafter& drafter) const 
     if (lanes_binding) lanes_binding->seed(drafter);
 }
 
+bool CudaBatchForward::device_drafts() const {
+    return !no_spec && !::strix::session::speculation_environment_requested_off() && bool(draft);
+}
+
+bool CudaBatchForward::proposes_in_round() const {
+    return device_drafts() && bool(draft_batch);
+}
+
 void CudaBatchForward::unpack(const Draft& result, unsigned room, std::vector<unsigned>& tokens,
                               std::vector<double>& probability) {
     tokens.assign(result.tokens.begin() + 1, result.tokens.begin() + 1 + room);
@@ -145,21 +153,22 @@ void CudaBatchForward::commit(Ids accepted) {
 void CudaBatchForward::run(common::GenerationQueue& queue, const std::function<void()>& ready) {
     if (!slots || slots > pending.size() || slots > rows || rows > 32 || !chunk)
         throw std::invalid_argument("invalid CUDA batch geometry");
-    const bool no_spec = ::strix::session::speculation_environment_requested_off();
+    const bool spec_off = no_spec || ::strix::session::speculation_environment_requested_off();
+    const bool model_draft = !spec_off && bool(draft);
     CohortDecoderConfig binding;
     binding.slots = slots;
     binding.capacity = context;
     binding.row_limit = rows;
     binding.window_rows = std::min(rows, dspark::block_size + 1U);
-    binding.context_draft = !no_spec && ::strix::envcfg::flag("STRIX_DS41_LOOKUP", true);
-    binding.max_draft = (draft || binding.context_draft) ? binding.window_rows - 1U : 0U;
-    binding.draft_ranks = draft ? 1U : 0U;
-    binding.price_mixed_rows = binding.dynamic_draft_gate = bool(draft);
+    binding.context_draft = !spec_off && ::strix::envcfg::flag("STRIX_DS41_LOOKUP", true);
+    binding.max_draft = (model_draft || binding.context_draft) ? binding.window_rows - 1U : 0U;
+    binding.draft_ranks = model_draft ? 1U : 0U;
+    binding.price_mixed_rows = binding.dynamic_draft_gate = model_draft;
     auto config = ds41_cohort_scheduling(binding);
     config.prompt_slice = chunk;
     config.prompt_group = common::burst_policy(common::PrefillGroupPolicy::from_process_env(), slots, rows);
-    config.balance_verify_windows = bool(draft_batch);
-    if (draft) lanes_binding = std::make_shared<Ds41LaneDraft>(*this, config);
+    config.balance_verify_windows = model_draft && bool(draft_batch);
+    lanes_binding = model_draft ? std::make_shared<Ds41LaneDraft>(*this, config) : nullptr;
     common::CohortDecoder decoder(*this, config);
     if (ready) ready();
     struct Request {

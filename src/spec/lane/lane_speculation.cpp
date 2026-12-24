@@ -380,8 +380,16 @@ void LaneSpeculator::Chain::accept(std::span<const std::uint32_t> emitted) {
     if (engine_) engine_->accept(emitted);
 }
 
+bool LaneSpeculator::Chain::defer_draft() noexcept {
+    return engine_ ? engine_->defer_draft() : false;
+}
+
 std::uint32_t LaneSpeculator::Chain::max_extension(std::uint32_t prefix, std::uint32_t chain_max_k) const noexcept {
     return engine_ ? engine_->max_extension(prefix, chain_max_k) : chain_max_k;
+}
+
+void LaneSpeculator::Chain::price_verify(const spec::Arbiter& arbiter, std::uint64_t context, double draft_ms) {
+    if (engine_) engine_->price_verify(arbiter, context, draft_ms);
 }
 
 std::span<const std::uint32_t> LaneSpeculator::Chain::runner_ups() const {

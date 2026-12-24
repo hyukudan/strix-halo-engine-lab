@@ -35,6 +35,7 @@
 // Refreshed cohort_lane_store.cpp receipt after non-blocking load_disk_root DirectoryLock fix; no MiniMax selector changed.
 // Refreshed 16 receipts and added src/moe_core/grouped_int4_g128.hpp (Hy4 INT4 g128 reference, not selected by MiniMax) after Hy4/CUDA/TierStream/cache/review3/opt-in DeviceExchange routing merges through 8b98c933e1; no MiniMax arithmetic selector changed.
 // Refreshed context_proposer.hpp receipt after enabling default edit_copy_scan=256 (lookup-miss fallback, STRIX_SPEC_EDIT_COPY_SCAN=0 disables); no MiniMax selector changed.
+// Refreshed lane_speculation.{hpp,cpp} receipts after forwarding ChainDrafter::price_verify and defer_draft in LaneSpeculator::Chain; no MiniMax selector changed.
 {"CMakeLists.txt", 0x197c3a3ad180be4bULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x48b9ac8bc98fb9d2ULL},
@@ -168,7 +169,7 @@
 {"include/strix/spec/dspark/markov_cand_plan.hpp", 0x66e948c7349b364eULL},
 {"include/strix/spec/dspark/output_split.hpp", 0x404c6e36a0ca8a2fULL},
 {"include/strix/spec/lane/draft_width.hpp", 0xba3e41fef31164d5ULL},
-{"include/strix/spec/lane/lane_speculation.hpp", 0x530fbd6d6c352de4ULL},
+{"include/strix/spec/lane/lane_speculation.hpp", 0x07a1c62a0c12f143ULL},
 {"include/strix/spec/lane/propose_round.hpp", 0xf4db5d16ac994c9dULL},
 {"include/strix/spec/lane/round_depth.hpp", 0x6701db39791e1f16ULL},
 {"include/strix/spec/lookup/consensus_copy.hpp", 0x291d8a5b42c5d8bdULL},
@@ -485,7 +486,7 @@
 {"src/spec/dspark/device/markov_cand_kernels.hpp", 0x8c3faad3af275dadULL},
 {"src/spec/dspark/device/tap_mean_device.hpp", 0x0858e4fda4d679e5ULL},
 {"src/spec/dspark/markov_wave_dot.hpp", 0x55962e59a77a5378ULL},
-{"src/spec/lane/lane_speculation.cpp", 0x64f7e82755133568ULL},
+{"src/spec/lane/lane_speculation.cpp", 0xdce579aca6c29a67ULL},
 {"src/spec/lookup/consensus_copy.cpp", 0xaa5a927452d7ca27ULL},
 {"src/spec/lookup/context_proposer.cpp", 0x3d9a1957770d61caULL},
 {"src/spec/lookup/index.cpp", 0xd5e68149d12b60c8ULL},

@@ -1,7 +1,9 @@
 #include "strix/deepseek41/serve/cuda_batch_forward.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/cohort_burst_scheduler.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
+#include <cstdlib>
 #include <iostream>
 #include <thread>
 
@@ -141,6 +143,87 @@ static void test_lookup_and_chain_arms() {
         q.shutdown();
         worker.join();
         check(saw_arms && ticket->error().empty());
+
+        // 3. Re-running the same bridge with no_spec = true clears stale lanes_binding and disables BOTH DSpark and lookup.
+        unsigned draft_calls = 0;
+        b.no_spec = true;
+        b.draft = [&](unsigned, unsigned anchor, unsigned room, auto& ids, auto& probs) {
+            ++draft_calls;
+            for (unsigned j = 1; j <= room; ++j) { ids.push_back(anchor + j); probs.push_back(0.95); }
+        };
+        check(!b.device_drafts() && !b.proposes_in_round());
+        bool cleared_arms = false;
+        sv::GenerationQueue q2;
+        sv::GenerationJob job2;
+        const std::vector<unsigned> pattern = {10, 11, 12, 13, 14, 15, 16, 17};
+        for (unsigned rep = 0; rep < 3; ++rep) job2.prompt.insert(job2.prompt.end(), pattern.begin(), pattern.end());
+        job2.max_tokens = 12;
+        auto ticket2 = q2.submit(std::move(job2));
+        std::thread worker2([&] {
+            b.run(q2, [&] { cleared_arms = b.lane_chain_arms(0U, 5U, 8U).empty(); });
+        });
+        bool done2 = false;
+        while (!done2) (void)ticket2->wait(std::chrono::seconds(2), done2);
+        q2.shutdown();
+        worker2.join();
+        check(cleared_arms && draft_calls == 0U && ticket2->stats().proposed == 0U && ticket2->error().empty());
+    }
+    // 4. STRIX_MTP=0 disables BOTH DSpark and lookup even when draft is bound and no_spec == false.
+    {
+        struct ScopedMtpOff {
+            std::string prev;
+            bool had_prev = false;
+            ScopedMtpOff() {
+                if (const char* v = strix::envcfg::lookup_unrecorded("STRIX_MTP")) {
+                    had_prev = true;
+                    prev = v;
+                }
+#ifdef _WIN32
+                _putenv_s("STRIX_MTP", "0");
+#else
+                setenv("STRIX_MTP", "0", 1);
+#endif
+            }
+            ~ScopedMtpOff() {
+#ifdef _WIN32
+                _putenv_s("STRIX_MTP", had_prev ? prev.c_str() : "");
+#else
+                if (had_prev) setenv("STRIX_MTP", prev.c_str(), 1);
+                else unsetenv("STRIX_MTP");
+#endif
+            }
+        } mtp_off;
+
+        Bridge b;
+        b.slots = 1;
+        b.rows = 6;
+        b.chunk = 8;
+        unsigned next = 0, draft_calls = 0;
+        b.ingest = [&](unsigned, Bridge::Ids ids, bool, Bridge::Ids, bool) { return next = ids.back() + 1U; };
+        b.forward = [&](std::span<const Bridge::Group> groups, Bridge::Ids ids, std::span<unsigned> top) {
+            for (unsigned j = 0; j < groups[0].rows; ++j) top[j] = ids[j] + 1U;
+        };
+        b.keep = [&](Bridge::Ids kept) { next += kept[0]; };
+        b.draft = [&](unsigned, unsigned anchor, unsigned room, auto& ids, auto& probs) {
+            ++draft_calls;
+            for (unsigned j = 1; j <= room; ++j) { ids.push_back(anchor + j); probs.push_back(0.95); }
+        };
+        check(!b.device_drafts() && !b.proposes_in_round());
+        bool no_arms = false;
+        sv::GenerationQueue q;
+        sv::GenerationJob job;
+        const std::vector<unsigned> pattern = {10, 11, 12, 13, 14, 15, 16, 17};
+        for (unsigned rep = 0; rep < 3; ++rep) job.prompt.insert(job.prompt.end(), pattern.begin(), pattern.end());
+        job.max_tokens = 12;
+        auto ticket = q.submit(std::move(job));
+        std::thread worker([&] {
+            b.run(q, [&] { no_arms = b.lane_chain_arms(0U, 5U, 8U).empty(); });
+        });
+        bool done = false;
+        while (!done) (void)ticket->wait(std::chrono::seconds(2), done);
+        q.shutdown();
+        worker.join();
+        check(no_arms && draft_calls == 0U && ticket->stats().proposed == 0U && ticket->error().empty());
     }
 }
 
