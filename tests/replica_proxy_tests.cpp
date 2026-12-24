@@ -139,6 +139,7 @@ struct FakeReplica {
     std::atomic<bool> draining{false};
     std::atomic<bool> legacy{false};  // an older worker build: ignores the expectation headers, never names itself
     std::atomic<const char*> worker_id{nullptr};
+    std::atomic<const char*> model{nullptr};
     std::atomic<const char*> execution{nullptr};
     std::atomic<const char*> api_key{nullptr};  // set: requests without "Bearer <key>" get 401 before the worker guard
     std::atomic<int> slots_total{4};
@@ -214,8 +215,10 @@ struct FakeReplica {
         }
         if (q.method == "GET" && q.path == "/api/status") {
             const auto* id = worker_id.load();
+            const auto* mdl = model.load();
             r.send(200, "application/json", std::string("{\"state\":\"") + (draining ? "draining" : "ready")
                 + (id ? std::string("\",\"worker_instance_id\":\"") + id : "")
+                + (mdl ? std::string("\",\"model\":\"") + mdl : "")
                 + (execution.load() ? std::string("\",\"execution_identity\":\"") + execution.load() : "")
                 + "\",\"capacity\":{\"slots_total\":" + std::to_string(slots_total.load())
                 + ",\"slots_busy\":" + std::to_string(busy.load())
@@ -899,6 +902,127 @@ ReplicaProxyConfig opted_in(const FakeReplica& a, const FakeReplica& b) {
     config.slot_cap = true;
     config.estimator_warmup_samples = 0;
     return config;
+}
+
+// Opt-in heterogeneous routing (--allow-heterogeneous): default remains fail-closed on differing execution_identity;
+// when opted in, differing execution_identity (e.g. CUDA + HIP) is admitted with matching model + distinct worker
+// instances, X-Strix-Expect-Execution is omitted while X-Strix-Expect-Worker stays pinned, and WorkPolicy::priced
+// measures and routes across both replicas.
+void heterogeneous_admission() {
+    FakeReplica rtx("RTX"), strix("STRIX");
+    rtx.worker_id = "rtx-1";
+    strix.worker_id = "strix-1";
+    rtx.model = "qwen3.8";
+    strix.model = "qwen3.8";
+    rtx.execution = "strix-worker-v1|qwen3.8|cuda-pack|exact|backend=cuda-a8";
+    strix.execution = "strix-worker-v1|qwen3.8|hip-pack|exact|backend=hip";
+
+    ReplicaProxyConfig default_cfg = opted_in(rtx, strix);
+    require(!default_cfg.allow_heterogeneous, "allow_heterogeneous defaults strictly to false");
+    refuses_admission([&] { ReplicaProxy(default_cfg).admit_distinct_workers(); }, "execution_identity differs",
+        "default refuses differing execution_identity");
+
+    // Incompatible with adaptive cluster lockstep.
+    {
+        ReplicaProxyConfig bad = default_cfg;
+        bad.allow_heterogeneous = true;
+        ClusterPolicy policy;
+        policy.execution_identity = "fixture";
+        policy.curve = {{10, 12}, {7, 11}};
+        policy.prefill_ms_per_ktok = 100;
+        policy.long_prefill_tokens = 4096;
+        bad.cluster = policy;
+        refuses_admission([&] { (void)ReplicaProxy(bad); }, "adaptive cluster",
+            "allow_heterogeneous refuses adaptive cluster");
+    }
+
+    // Mismatched or missing model is refused when any worker publishes model.
+    ReplicaProxyConfig hetero = default_cfg;
+    hetero.allow_heterogeneous = true;
+    strix.model = "deepseek-v4.1";
+    refuses_admission([&] { ReplicaProxy(hetero).admit_distinct_workers(); }, "model differs",
+        "heterogeneous refuses mismatched model");
+    strix.model = nullptr;
+    refuses_admission([&] { ReplicaProxy(hetero).admit_distinct_workers(); }, "did not report model",
+        "heterogeneous refuses missing model when peer publishes it");
+    strix.model = "qwen3.8";
+
+    // Matching model + distinct worker_instance_id + differing execution_identity is admitted.
+    ReplicaProxy proxy(hetero);
+    proxy.admit_distinct_workers();
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy, "heterogeneous replicas admitted");
+    auto st = proxy.status();
+    require(st.find("allow_heterogeneous")->as_bool(), "status reports allow_heterogeneous=true");
+    require(!st.find("execution_identity"), "heterogeneous omits single top-level execution_identity");
+    require(st.find("model")->as_string() == "qwen3.8", "status reports admitted model");
+    require(st.find("replicas")->as_array()[0].find("execution_identity")->as_string() == rtx.execution.load() &&
+            st.find("replicas")->as_array()[1].find("execution_identity")->as_string() == strix.execution.load(),
+            "per-replica execution_identity preserved in status");
+
+    // WorkPolicy::priced measures both heterogeneous replicas and routes cleanly without X-Strix-Expect-Execution
+    // refusing them, while still pinning X-Strix-Expect-Worker.
+    rtx.prefill_ms = 2;
+    rtx.pace_ms = 2;
+    rtx.paced_events = 6;
+    strix.prefill_ms = 40;
+    strix.pace_ms = 25;
+    strix.paced_events = 6;
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+    // Warm both replicas cleanly (no hold skewing EWMA): first lands on RTX (replica 0), then with RTX busy
+    // the second lands on Strix (replica 1).
+    {
+        const std::string prompt_a = "{\"prompt\":\"" + std::string(2048, 'a') + "\",\"max_tokens\":32,\"stream\":true}";
+        std::string body_rtx;
+        const auto first = http_fetch(to(front.port, "POST", "/v1/completions", prompt_a), body_rtx);
+        require(first.ok && first.head.status == 200 && body_rtx.ends_with(kDone) &&
+                first.head.header("x-strix-replica") == "0", "first heterogeneous SSE succeeded on RTX");
+
+        rtx.busy = rtx.slots_total.load();
+        proxy.refresh();
+        const std::string prompt_b = "{\"prompt\":\"" + std::string(2048, 'b') + "\",\"max_tokens\":32,\"stream\":true}";
+        std::string body_strix;
+        const auto second = http_fetch(to(front.port, "POST", "/v1/completions", prompt_b), body_strix);
+        require(second.ok && second.head.status == 200 && body_strix.ends_with(kDone) &&
+                second.head.header("x-strix-replica") == "1", "second heterogeneous SSE succeeded on Strix");
+        require(rtx.refusals == 0 && strix.refusals == 0, "no execution_identity refusal on heterogeneous dispatch");
+
+        rtx.busy = 0;
+        proxy.refresh();
+    }
+    st = proxy.status();
+    const double rtx_ms = number(st.find("replicas")->as_array()[0], "ewma_ms_per_token");
+    const double strix_ms = number(st.find("replicas")->as_array()[1], "ewma_ms_per_token");
+    require(rtx_ms > 0.0 && strix_ms > 0.0 && rtx_ms < strix_ms,
+        "priced estimator distinguishes faster RTX from slower Strix");
+
+    // Next fresh-prompt request should prefer the faster RTX replica by live priced cost.
+    {
+        const std::string fresh = "{\"prompt\":\"" + std::string(2048, 'z') + "\",\"max_tokens\":64,\"stream\":true}";
+        std::string body;
+        const auto res = http_fetch(to(front.port, "POST", "/v1/completions", fresh), body);
+        require(res.ok && res.head.status == 200 && res.head.header("x-strix-replica") == "0",
+            "priced routing prefers faster heterogeneous replica");
+    }
+
+    // Per-replica X-Strix-Expect-Worker pinning still quarantines a replaced worker instance at dispatch time.
+    rtx.worker_id = "rtx-restarted";
+    {
+        const std::string fresh2 = "{\"prompt\":\"" + std::string(2048, 'q') + "\",\"max_tokens\":16,\"stream\":true}";
+        std::string body;
+        const auto res = http_fetch(to(front.port, "POST", "/v1/completions", fresh2), body);
+        require(res.ok && res.head.status == 200 && res.head.header("x-strix-replica") == "1",
+            "replaced heterogeneous worker refused by X-Strix-Expect-Worker and failed over to peer");
+        require(rtx.refusals == 1 && !proxy.states()[0].healthy, "replaced worker quarantined");
+    }
+
+    // On refresh, a replacement serving a different model is refused; restoring model makes it healthy again.
+    rtx.model = "other-model";
+    proxy.refresh();
+    require(!proxy.states()[0].healthy && proxy.states()[1].healthy,
+        "heterogeneous replacement with different model is not routable");
+    rtx.model = "qwen3.8";
+    proxy.refresh();
+    require(proxy.states()[0].healthy, "heterogeneous replacement with admitted model is routable");
 }
 
 // Pre-receipt discipline: a router started without policy switches runs the incumbent placement.
@@ -1724,7 +1848,8 @@ int main(int argc, char** argv) {
             selected != "legacy-worker" && selected != "auth-error" && selected != "live-estimators" &&
             selected != "slot-cap-queue" && selected != "published-kv" && selected != "incumbent-defaults" &&
             selected != "sse-token-events" && selected != "prefill-comments" && selected != "queue-order" &&
-            selected != "session-fanout" && selected != "preset-kv" && selected != "adaptive"))
+            selected != "session-fanout" && selected != "preset-kv" && selected != "adaptive" &&
+            selected != "heterogeneous-admission"))
             throw std::invalid_argument("unknown replica proxy test selector");
         if (selected.empty() || selected == "scoped-alias") scoped_alias();
         if (selected.empty() || selected == "scoped-uri") scoped_uri();
@@ -1736,6 +1861,7 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "unpinned-replacement") unpinned_affinity_invalidation(AffinityFailure::replacement);
         if (selected.empty() || selected == "unpinned-response") unpinned_affinity_invalidation(AffinityFailure::response);
         if (selected.empty() || selected == "execution-admission") execution_admission();
+        if (selected.empty() || selected == "heterogeneous-admission") heterogeneous_admission();
         if (selected.empty() || selected == "adaptive") adaptive_dispatch();
         if (selected.empty() || selected == "dispatch-admission") dispatch_admission();
         if (selected.empty() || selected == "legacy-worker") legacy_worker_not_relayed();

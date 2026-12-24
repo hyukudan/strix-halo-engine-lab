@@ -26,6 +26,7 @@ struct ReplicaState {
     bool healthy = false;
     double ewma_ms_per_token = 0; // 0 = unknown
     std::string worker_instance_id{}; // empty for a legacy status response
+    std::string model_id{};           // published "model" in status; empty if not published
     // Pack, tier, numerical and lever identity of the worker's execution; empty for a worker that does not publish it.
     // Two replicas with different values can return different tokens for the same request.
     std::string execution_identity{};

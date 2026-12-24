@@ -46,6 +46,7 @@ inline constexpr Option kOptions[] = {
     {"--preset", true, true},
     {"--adaptive-cluster", true, true},
     {"--placement", true, true},
+    {"--allow-heterogeneous", false, true},
     // Placement policies (each has an on and an off switch).
     {"--work-aware", false, true},
     {"--work-aware=tokens", false, true},

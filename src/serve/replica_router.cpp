@@ -960,6 +960,8 @@ std::optional<ReplicaState> replica_state_from_status(std::string_view status_js
     out.context_tokens = json_u64(status.find("context_tokens"));
     const Json* instance = status.find("worker_instance_id");
     if (instance && instance->is_string()) out.worker_instance_id = instance->as_string();
+    const Json* model = status.find("model");
+    if (model && model->is_string()) out.model_id = model->as_string();
     const Json* execution = status.find("execution_identity");
     if (execution && execution->is_string()) out.execution_identity = execution->as_string();
     if (adaptive && status.find("cluster_status") && !status.find("cluster")) return std::nullopt;
