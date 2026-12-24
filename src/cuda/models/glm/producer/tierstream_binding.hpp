@@ -9,7 +9,9 @@
 // descriptor bind in the runtime), enqueue_end after the last gated layer,
 // ts_dg_end_rows(1). Victims: VRAM -> pinned RAM -> drop (file-homed units).
 #include "expert_tier.hpp"
+#include "strix/tier/runtime_tier_plan.hpp"
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 namespace strix::glm::rtxpf::producer {
@@ -52,6 +54,8 @@ struct TierOpenConfig {
     std::uint32_t landing_blocks=0,landing_max_queued=0,landing_ttl=0;
     // ss_options.dg_landing_chunk (SS_DG_LANDING_YIELD): 0 = 4 MiB chunks, 0xFFFFFFFF = whole landing reads.
     std::uint32_t landing_chunk=0;
+    // Optional resolved TierPolicy from models/glm-5.3-flash.toml (applied via strix::tier::apply).
+    std::optional<strix::tier::TierPolicy> tier_policy;
 };
 // The tierstream commit this build compiled (CMake pin / snapshot STAMP), for health.
 const char* tierstream_commit();

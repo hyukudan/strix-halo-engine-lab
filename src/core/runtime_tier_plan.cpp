@@ -1,8 +1,10 @@
+#include "strix/env_flags.hpp"
 #include "strix/model_description.hpp"
 #include "strix/tier/runtime_tier_plan.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <numeric>
 #include <sstream>
@@ -106,6 +108,269 @@ bool Options::parse_flag(std::string_view flag, const std::string& value) {
     } else
         return false;
     return true;
+}
+
+namespace {
+unsigned policy_uint(const Value& v, std::string_view key, unsigned lo, unsigned hi) {
+    if (!std::holds_alternative<std::int64_t>(v.data))
+        throw std::invalid_argument("tierstream.policy." + std::string(key) + " must be an integer");
+    const auto x = std::get<std::int64_t>(v.data);
+    if (x < static_cast<std::int64_t>(lo) || x > static_cast<std::int64_t>(hi))
+        throw std::invalid_argument("tierstream.policy." + std::string(key) + " out of range");
+    return static_cast<unsigned>(x);
+}
+
+bool policy_bool(const Value& v, std::string_view key) {
+    if (!std::holds_alternative<bool>(v.data))
+        throw std::invalid_argument("tierstream.policy." + std::string(key) + " must be a boolean");
+    return std::get<bool>(v.data);
+}
+
+const std::string& policy_string(const Value& v, std::string_view key) {
+    if (!std::holds_alternative<std::string>(v.data))
+        throw std::invalid_argument("tierstream.policy." + std::string(key) + " must be a string");
+    return std::get<std::string>(v.data);
+}
+
+float policy_prob(const Value& v, std::string_view key) {
+    double x = 0.0;
+    if (std::holds_alternative<double>(v.data))
+        x = std::get<double>(v.data);
+    else if (std::holds_alternative<std::int64_t>(v.data))
+        x = static_cast<double>(std::get<std::int64_t>(v.data));
+    else
+        throw std::invalid_argument("tierstream.policy." + std::string(key) + " must be a number");
+    if (!std::isfinite(x) || x < 0.0 || x > 1.0)
+        throw std::invalid_argument("tierstream.policy." + std::string(key) + " must be in [0.0, 1.0]");
+    return static_cast<float>(x);
+}
+
+void check_range(unsigned v, unsigned lo, unsigned hi, std::string_view key) {
+    if (v < lo || v > hi)
+        throw std::invalid_argument("tierstream.policy." + std::string(key) + " out of range");
+}
+
+void check_prob(float v, std::string_view key) {
+    if (!std::isfinite(v) || v < 0.0f || v > 1.0f)
+        throw std::invalid_argument("tierstream.policy." + std::string(key) + " must be in [0.0, 1.0]");
+}
+
+unsigned parse_env_uint(const char* name, std::string_view raw, unsigned lo, unsigned hi) {
+    unsigned x{};
+    const auto* end = raw.data() + raw.size();
+    const auto res = std::from_chars(raw.data(), end, x);
+    if (res.ec != std::errc{} || res.ptr != end || x < lo || x > hi)
+        throw std::invalid_argument(std::string(name) + "=" + std::string(raw) + ": out of range [" +
+                                    std::to_string(lo) + ", " + std::to_string(hi) + "]");
+    return x;
+}
+
+float parse_env_prob(const char* name, const char* raw) {
+    char* end = nullptr;
+    const double x = std::strtod(raw, &end);
+    if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.0 || x > 1.0)
+        throw std::invalid_argument(std::string(name) + "=" + std::string(raw) + ": must be in [0.0, 1.0]");
+    return static_cast<float>(x);
+}
+} // namespace
+
+Evict parse_evict(std::string_view text) {
+    if (text == "lru") return Evict::lru;
+    if (text == "scored") return Evict::scored;
+    if (text == "auto") return Evict::auto_;
+    throw std::invalid_argument("invalid tierstream.policy.evict: " + std::string(text));
+}
+
+std::string_view to_string(Evict evict) noexcept {
+    switch (evict) {
+    case Evict::lru: return "lru";
+    case Evict::scored: return "scored";
+    case Evict::auto_: return "auto";
+    }
+    return "scored";
+}
+
+SeedMode parse_seed_mode(std::string_view text) {
+    if (text == "none") return SeedMode::none;
+    if (text == "auto") return SeedMode::auto_;
+    throw std::invalid_argument("invalid tierstream.policy.seed: " + std::string(text));
+}
+
+std::string_view to_string(SeedMode seed) noexcept {
+    switch (seed) {
+    case SeedMode::none: return "none";
+    case SeedMode::auto_: return "auto";
+    }
+    return "none";
+}
+
+std::optional<unsigned> parse_disk_queue(std::string_view text) {
+    if (text == "auto") return std::nullopt;
+    unsigned x{};
+    const auto* end = text.data() + text.size();
+    const auto res = std::from_chars(text.data(), end, x);
+    if (res.ec != std::errc{} || res.ptr != end || x < 1U || x > 64U)
+        throw std::invalid_argument("invalid tierstream.policy.disk_queue: " + std::string(text));
+    return x;
+}
+
+std::string describe(const TierPolicy& policy) {
+    std::ostringstream out;
+    out << "evict=" << to_string(policy.evict)
+        << " seed=" << to_string(policy.seed)
+        << " landings_per_lookahead=" << policy.landings_per_lookahead
+        << " landing_ttl=" << policy.landing_ttl
+        << " disk_queue=" << (policy.disk_queue ? std::to_string(*policy.disk_queue) : std::string("auto"))
+        << " clean_copies=" << policy.clean_copies
+        << " bank_keep=" << policy.bank_keep
+        << " wb_defer=" << (policy.wb_defer ? "true" : "false")
+        << " wb_stream=" << (policy.wb_stream ? "true" : "false")
+        << " winpf.enable=" << (policy.winpf.enable ? "true" : "false")
+        << " winpf.prior=" << policy.winpf.prior
+        << " winpf.prior_layers=" << policy.winpf.prior_layers
+        << " winpf.prior_pmin=" << policy.winpf.prior_pmin;
+    return out.str();
+}
+
+TierPolicy resolve(const model_description::ModelDescription& model, const Overrides& overrides,
+                   const TierPolicy& defaults) {
+    TierPolicy p = defaults;
+
+    // 1. Validate defaults.
+    check_range(p.landings_per_lookahead, 0U, 4096U, "landings_per_lookahead");
+    check_range(p.landing_ttl, 0U, 1024U, "landing_ttl");
+    check_range(p.clean_copies, 0U, 4096U, "clean_copies");
+    check_range(p.bank_keep, 0U, 2U, "bank_keep");
+    if (p.disk_queue) check_range(*p.disk_queue, 1U, 64U, "disk_queue");
+    check_range(p.winpf.prior_layers, 0U, 64U, "winpf.prior_layers");
+    check_prob(p.winpf.prior_pmin, "winpf.prior_pmin");
+
+    // 2. Apply TOML [tierstream.policy] and [tierstream.policy.winpf].
+    if (const auto* policy_val = model.find("tierstream.policy")) {
+        if (!std::holds_alternative<Value::Table>(policy_val->data))
+            throw std::invalid_argument("tierstream.policy must be a table");
+        for (const auto& [key, val] : std::get<Value::Table>(policy_val->data)) {
+            if (key == "evict") {
+                p.evict = parse_evict(policy_string(val, "evict"));
+            } else if (key == "seed") {
+                p.seed = parse_seed_mode(policy_string(val, "seed"));
+            } else if (key == "landings_per_lookahead") {
+                p.landings_per_lookahead = policy_uint(val, "landings_per_lookahead", 0U, 4096U);
+            } else if (key == "landing_ttl") {
+                p.landing_ttl = policy_uint(val, "landing_ttl", 0U, 1024U);
+            } else if (key == "disk_queue") {
+                if (std::holds_alternative<std::string>(val.data)) {
+                    const auto& s = std::get<std::string>(val.data);
+                    if (s != "auto")
+                        throw std::invalid_argument("tierstream.policy.disk_queue string must be \"auto\"");
+                    p.disk_queue = std::nullopt;
+                } else if (std::holds_alternative<std::int64_t>(val.data)) {
+                    p.disk_queue = policy_uint(val, "disk_queue", 1U, 64U);
+                } else {
+                    throw std::invalid_argument("tierstream.policy.disk_queue must be \"auto\" or integer 1..64");
+                }
+            } else if (key == "clean_copies") {
+                p.clean_copies = policy_uint(val, "clean_copies", 0U, 4096U);
+            } else if (key == "bank_keep") {
+                p.bank_keep = policy_uint(val, "bank_keep", 0U, 2U);
+            } else if (key == "wb_defer") {
+                p.wb_defer = policy_bool(val, "wb_defer");
+            } else if (key == "wb_stream") {
+                p.wb_stream = policy_bool(val, "wb_stream");
+            } else if (key == "winpf") {
+                if (!std::holds_alternative<Value::Table>(val.data))
+                    throw std::invalid_argument("tierstream.policy.winpf must be a table");
+                for (const auto& [wkey, wval] : std::get<Value::Table>(val.data)) {
+                    if (wkey == "enable") {
+                        p.winpf.enable = policy_bool(wval, "winpf.enable");
+                    } else if (wkey == "prior") {
+                        const auto& s = policy_string(wval, "winpf.prior");
+                        if (s.empty())
+                            throw std::invalid_argument("tierstream.policy.winpf.prior must not be empty");
+                        p.winpf.prior = s;
+                    } else if (wkey == "prior_layers") {
+                        p.winpf.prior_layers = policy_uint(wval, "winpf.prior_layers", 0U, 64U);
+                    } else if (wkey == "prior_pmin") {
+                        p.winpf.prior_pmin = policy_prob(wval, "winpf.prior_pmin");
+                    } else {
+                        throw std::invalid_argument("unknown tierstream.policy.winpf key: " + wkey);
+                    }
+                }
+            } else {
+                throw std::invalid_argument("unknown tierstream.policy key: " + key);
+            }
+        }
+    }
+
+    // 3. Apply environment overrides via strix::envcfg (never raw getenv).
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_EVICT"); v && v[0] != '\0')
+        p.evict = parse_evict(v);
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_SEED"); v && v[0] != '\0')
+        p.seed = parse_seed_mode(v);
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_LANDINGS_PER_LOOKAHEAD"); v && v[0] != '\0')
+        p.landings_per_lookahead = parse_env_uint("STRIX_TIERSTREAM_LANDINGS_PER_LOOKAHEAD", v, 0U, 4096U);
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_LANDING_TTL"); v && v[0] != '\0')
+        p.landing_ttl = parse_env_uint("STRIX_TIERSTREAM_LANDING_TTL", v, 0U, 1024U);
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_DISK_QUEUE"); v && v[0] != '\0')
+        p.disk_queue = parse_disk_queue(v);
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_CLEAN_COPIES"); v && v[0] != '\0')
+        p.clean_copies = parse_env_uint("STRIX_TIERSTREAM_CLEAN_COPIES", v, 0U, 4096U);
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_BANK_KEEP"); v && v[0] != '\0')
+        p.bank_keep = parse_env_uint("STRIX_TIERSTREAM_BANK_KEEP", v, 0U, 2U);
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_WB_DEFER"); v && v[0] != '\0')
+        p.wb_defer = strix::envcfg::parse_strict_flag("STRIX_TIERSTREAM_WB_DEFER", v, p.wb_defer);
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_WB_STREAM"); v && v[0] != '\0')
+        p.wb_stream = strix::envcfg::parse_strict_flag("STRIX_TIERSTREAM_WB_STREAM", v, p.wb_stream);
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_WINPF_ENABLE"); v && v[0] != '\0')
+        p.winpf.enable = strix::envcfg::parse_strict_flag("STRIX_TIERSTREAM_WINPF_ENABLE", v, p.winpf.enable);
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_WINPF_PRIOR"); v && v[0] != '\0')
+        p.winpf.prior = v;
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_WINPF_PRIOR_LAYERS"); v && v[0] != '\0')
+        p.winpf.prior_layers = parse_env_uint("STRIX_TIERSTREAM_WINPF_PRIOR_LAYERS", v, 0U, 64U);
+    if (const char* v = strix::envcfg::text("STRIX_TIERSTREAM_WINPF_PRIOR_PMIN"); v && v[0] != '\0')
+        p.winpf.prior_pmin = parse_env_prob("STRIX_TIERSTREAM_WINPF_PRIOR_PMIN", v);
+
+    // 4. Apply CLI overrides (highest precedence).
+    if (overrides.evict) p.evict = *overrides.evict;
+    if (overrides.seed) p.seed = *overrides.seed;
+    if (overrides.landings_per_lookahead) {
+        check_range(*overrides.landings_per_lookahead, 0U, 4096U, "landings_per_lookahead");
+        p.landings_per_lookahead = *overrides.landings_per_lookahead;
+    }
+    if (overrides.landing_ttl) {
+        check_range(*overrides.landing_ttl, 0U, 1024U, "landing_ttl");
+        p.landing_ttl = *overrides.landing_ttl;
+    }
+    if (overrides.disk_queue) {
+        if (*overrides.disk_queue) check_range(**overrides.disk_queue, 1U, 64U, "disk_queue");
+        p.disk_queue = *overrides.disk_queue;
+    }
+    if (overrides.clean_copies) {
+        check_range(*overrides.clean_copies, 0U, 4096U, "clean_copies");
+        p.clean_copies = *overrides.clean_copies;
+    }
+    if (overrides.bank_keep) {
+        check_range(*overrides.bank_keep, 0U, 2U, "bank_keep");
+        p.bank_keep = *overrides.bank_keep;
+    }
+    if (overrides.wb_defer) p.wb_defer = *overrides.wb_defer;
+    if (overrides.wb_stream) p.wb_stream = *overrides.wb_stream;
+    if (overrides.winpf.enable) p.winpf.enable = *overrides.winpf.enable;
+    if (overrides.winpf.prior) {
+        if (overrides.winpf.prior->empty())
+            throw std::invalid_argument("tierstream.policy.winpf.prior must not be empty");
+        p.winpf.prior = *overrides.winpf.prior;
+    }
+    if (overrides.winpf.prior_layers) {
+        check_range(*overrides.winpf.prior_layers, 0U, 64U, "winpf.prior_layers");
+        p.winpf.prior_layers = *overrides.winpf.prior_layers;
+    }
+    if (overrides.winpf.prior_pmin) {
+        check_prob(*overrides.winpf.prior_pmin, "winpf.prior_pmin");
+        p.winpf.prior_pmin = *overrides.winpf.prior_pmin;
+    }
+
+    return p;
 }
 
 Profile profile(const model_description::ModelDescription& model) {

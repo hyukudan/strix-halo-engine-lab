@@ -45,7 +45,19 @@ void configure(const TierOpenConfig& c,Handles& h,ts_budget& b,ts_options& o){
     // The device-gated context charges its own arena, tables, pinned blocks and
     // staging to GLM's ledger by name (no whole-device sample at open).
     if(c.ledger)o.budget=static_cast<ts_budget_ledger*>(c.ledger->raw());
-    expert_need(c.policy>=0&&c.policy<=2,"tier policy");o.policy=c.policy==0?TS_POLICY_LRU:c.policy==1?TS_POLICY_SCORED:TS_POLICY_SCORED_AUTO;
+    if(c.tier_policy){
+        strix::tier::apply(*c.tier_policy,o);
+        if(!p.three_tier){
+#ifdef TS_DG_DISK_QUEUE
+            o.dg_disk_queue=0;
+#endif
+        } else {
+            o.dg_disk_queue=c.disk_queue?c.disk_queue:TS_DG_DISK_QUEUE_AUTO;
+        }
+        if(c.landing_blocks)o.dg_landing_ttl=c.landing_ttl;
+    } else {
+        expert_need(c.policy>=0&&c.policy<=2,"tier policy");o.policy=c.policy==0?TS_POLICY_LRU:c.policy==1?TS_POLICY_SCORED:TS_POLICY_SCORED_AUTO;
+    }
     if(!c.seed.empty()){h.seed.reserve(c.seed.size());for(auto k:c.seed){expert_need(k<c.tiers.size(),"seed key out of range");h.seed.push_back({std::int32_t(k/c.expected_units),std::int32_t(k%c.expected_units)});}
         // The device slots go to the first distinct seed entries: they must be the tier array's residents.
         for(std::size_t i=0;i<c.seed.size()&&i<p.resident;++i)expert_need(c.tiers[c.seed[i]]==TS_TIER_RESIDENT,"seed head != resident tier keys");

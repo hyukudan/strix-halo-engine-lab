@@ -21,6 +21,7 @@
 #include "policy.hpp"
 #include "state_slices.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/glm_tier_order.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/model_data/glm_5_3_flash.hpp"
 #include "strix/spec/arm_selector.hpp"
@@ -949,6 +950,15 @@ struct Runtime::Impl {
         cfg.weight_dirs=dopt.weight_dirs;cfg.drive_readers=dopt.drive_readers;cfg.disk_queue=resolved_disk_queue(dopt.tier_disk_queue,b.disk_readers);cfg.clean_evict=dopt.tier_clean_evict;
         // Landing options as one group, only when the plan kept the blocks (a file tier): none on a two-tier plan.
         if(b.landing_blocks){cfg.landing_blocks=std::uint32_t(b.landing_blocks);cfg.landing_max_queued=dopt.tier_landing_max_queued;cfg.landing_ttl=dopt.tier_landing_ttl;cfg.landing_chunk=dopt.tier_landing_chunk;}
+        {
+            strix::tier::Overrides ov{};
+            ov.evict=strix::tier::parse_evict(dopt.tier_policy);
+            if(b.landing_blocks)ov.landing_ttl=dopt.tier_landing_ttl;
+            if(b.three_tier){
+                ov.disk_queue=cfg.disk_queue?std::optional<unsigned>(cfg.disk_queue):std::nullopt;
+            }
+            cfg.tier_policy=strix::glm::tier_policy(ov);
+        }
         // The source path is the bound native path as lossless UTF-8 (tierstream decodes UTF-8);
         // the library opens it through held ancestor handles and requires the authenticated identity.
         BoundCache<UnitBinding> owned(std::move(unit_binding),[&](UnitBinding& u){cfg.descriptor_json=tierstream_descriptor(c,u.bound->utf8(),model_hash).dump();
@@ -978,6 +988,7 @@ struct Runtime::Impl {
          tier_plan.set("disk_queue",diag.find("disk_queue_resolved")?std::uint64_t(diag.find("disk_queue_resolved")->as_int()):std::uint64_t(b.three_tier?cfg.disk_queue:0));
          if(diag.find("disk_locations"))tier_plan.set("disk_locations",std::uint64_t(diag.find("disk_locations")->as_int()));}
         tier_plan.set("restore_decode_residency",dopt.restore_decode_residency?"on: the open placement is made resident again after every prefill through the cache":"off");
+        if(cfg.tier_policy)tier_plan.set("policy_resolved",strix::tier::describe(*cfg.tier_policy));
         tier_plan.set("unit_file_authenticated",unit_auth_how);tier_plan.set("unit_file_binding",binding_text);tier_plan.set("unit_file_bound_path",bound_path);tier_plan.set("unit_file_hash_ms",unit_hash_ms);tier_plan.set("reference_compare",reference_tier!=nullptr);tier_plan.set("unit_stride",stride);tier_plan.set("resident_units",b.resident);tier_plan.set("pinned_units",b.pinned);tier_plan.set("file_units",b.disk);
         tier_plan.set("arena_slots",b.slots+b.ring);tier_plan.set("spare_slots",b.spare_slots);tier_plan.set("host_spares",b.host_spares);tier_plan.set("disk_staging",b.staging);tier_plan.set("three_tier",b.three_tier);
         tier_plan.set("vram_bytes",(b.slots+b.ring)*stride);tier_plan.set("ram_bytes",b.host_bytes(stride));tier_plan.set("device_budget_bytes",dev);tier_plan.set("host_budget_bytes",host);

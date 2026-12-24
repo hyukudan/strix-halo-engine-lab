@@ -797,6 +797,7 @@ int main(int argc, char **argv) try {
     }
 #ifdef STRIX_ROW_TIERSTREAM
     gpu::TierOptions options;
+    strix::tier::Overrides policy_overrides;
 #endif
     [[maybe_unused]] bool hit_graphs = false;
     int pair_rank = -1;
@@ -944,9 +945,11 @@ int main(int argc, char **argv) try {
             options.seed = value;
         else if (arg == "--residency-save")
             options.save = value;
-        else if (arg == "--tier-clean-copies")
+        else if (arg == "--tier-clean-copies") {
             // Device experts that may keep a clean host copy. 0 keeps the tiers disjoint.
             options.clean_copies = int(number(value, 0, 4096));
+            policy_overrides.clean_copies = unsigned(options.clean_copies);
+        }
 #endif
 #ifdef STRIX_ROW_EP2
         else if (arg == "--ep2-rank") {
@@ -1570,8 +1573,10 @@ int main(int argc, char **argv) try {
             const size_t fixed_vram = already_loaded_vram + state;
             const size_t ts_vram = total_vram_budget > fixed_vram ? (total_vram_budget - fixed_vram) : 0;
             const size_t ts_ram = total_ram_budget > 2 * gib ? (total_ram_budget - 2 * gib) : 0;
+            const auto tier_policy = strix::nemochonk::tier_policy(policy_overrides);
+            options.policy = tier_policy;
             options.rows = serial ? 1 : 1 + depth;
-            options.landings = 16 * unsigned(ahead);
+            options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
             options.explicit_ram = (ram != 0);
             options.single_pass_tokens = fast_model.ts_1pass_enabled();
             if (stats) {
@@ -1580,7 +1585,8 @@ int main(int argc, char **argv) try {
                           << " GiB ragged=" << double(fast_ragged ? fast_ragged->total_compact_bytes : 0ULL) / double(gib)
                           << " GiB ts_vram=" << double(ts_vram) / double(gib)
                           << " GiB ts_ram=" << double(ts_ram) / double(gib)
-                          << " GiB ts_layers=" << remaining_ts_layers << "\n";
+                          << " GiB ts_layers=" << remaining_ts_layers
+                          << " policy=(" << strix::tier::describe(tier_policy) << ")\n";
             }
             ts_bank = open_bank(ts_desc_path, options, unsigned(remaining_ts_layers),
                                 ts_vram, ts_ram, 0, 1, 1, ts_slot_offset);
@@ -1793,8 +1799,14 @@ int main(int argc, char **argv) try {
                 model.ts_slot_offset = ragged_layers;
                 const size_t effective_vram =
                     vram ? (size_t(vram * gib) > compact_bytes ? size_t(vram * gib) - compact_bytes : state + 1) : 0;
+                auto tier_policy = strix::nemochonk::tier_policy(policy_overrides);
+#ifdef __HIPCC__
+                if (!policy_overrides.bank_keep) tier_policy.bank_keep = 0;
+                if (!policy_overrides.disk_queue) tier_policy.disk_queue = 8;
+#endif
+                options.policy = tier_policy;
                 options.rows = serial ? 1 : 1 + depth;
-                options.landings = 16 * unsigned(ahead);
+                options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
                 split = gpu::split_tiers(effective_vram, size_t(ram * gib), state, 2 * gib, model.trunk(),
                                          unsigned(paths.size()), options);
                 device = split.projection_cache;
@@ -1818,8 +1830,14 @@ int main(int argc, char **argv) try {
             }
 #endif
             paths.push_back(descriptor(experts));
+            auto tier_policy = strix::nemochonk::tier_policy(policy_overrides);
+#ifdef __HIPCC__
+            if (!policy_overrides.bank_keep) tier_policy.bank_keep = 0;
+            if (!policy_overrides.disk_queue) tier_policy.disk_queue = 8;
+#endif
+            options.policy = tier_policy;
             options.rows = serial ? 1 : 1 + depth;
-            options.landings = 16 * unsigned(ahead);
+            options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
             // The projection cache is sized from the checkpoint. A trunk smaller
             // than its share leaves the difference to the expert arena.
             split = gpu::split_tiers(size_t(vram * gib), size_t(ram * gib), state, 2 * gib, model.trunk(),

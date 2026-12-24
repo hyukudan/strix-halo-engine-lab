@@ -238,3 +238,20 @@ layer_weights = [
     100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
     100, 100, 100, 100, 100, 100, 100, 100, 115, 115,
 ]
+
+[tierstream.policy]
+evict = "auto"
+seed = "auto"
+landings_per_lookahead = 32
+landing_ttl = 4
+disk_queue = "auto"
+clean_copies = 0
+bank_keep = 2
+wb_defer = true
+wb_stream = true
+
+[tierstream.policy.winpf]
+enable = false
+prior = "none"
+prior_layers = 5
+prior_pmin = 0.7
