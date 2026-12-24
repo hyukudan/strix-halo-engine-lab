@@ -554,13 +554,29 @@ PrefillStats prefill_two_stage(const Placement& p, std::span<const std::uint32_t
     // A link that checks every delivered byte itself (usb4 integrity, in-process): no second host piece CRC.
     if constexpr (requires { link.verifies_delivery(); })
         options.delivery_verified = options.delivery_verified || link.verifies_delivery();
+    auto bound_staging = std::move(staging);
+    if constexpr (requires(Transport& l, PipeStaging& s) { l.bind_staging(s); }) {
+        if (bound_staging) {
+            bound_staging = [&link, make = std::move(bound_staging)] {
+                auto s = make();
+                if (s) link.bind_staging(*s);
+                return s;
+            };
+        }
+    }
+    Pipe::TransferPiece transfer_piece;
+    if constexpr (requires(Transport& l, PipeStaging& s, std::size_t o, std::size_t b) { l.piece(true, s, o, b); }) {
+        transfer_piece = [&link](bool sending, PipeStaging& s, std::size_t o, std::size_t b) {
+            return link.piece(sending, s, o, b);
+        };
+    }
     const auto pipe = std::make_unique<Pipe>(
         p.stage, count, [&link](std::span<const std::byte> d) { link.send(d); },
         [&link](std::span<std::byte> d) { link.receive(d); },
         [&link, abort_reason] {
             if constexpr (requires { link.abort(std::string{}); }) link.abort(abort_reason);
         },
-        std::move(options), std::move(staging), std::move(checksum));
+        std::move(options), std::move(bound_staging), std::move(checksum), std::move(transfer_piece));
     return prefill(p, prompt, width, identity, p.embeds() ? nullptr : pipe.get(), p.head() ? nullptr : pipe.get(), ops,
                    tail_rows);
 }

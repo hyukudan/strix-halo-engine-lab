@@ -381,6 +381,15 @@ using ::strix::pair::resolve_rank_layout;
     return ::strix::pair::prompt_program_word(identity);
 }
 
+// Default STRIX_TP_CHANNEL is on for host-only transports and off when a direct DeviceExchange (usb4gpu) is open,
+// so opting into usb4gpu routes via DeviceExchange without requiring STRIX_TP_CHANNEL=0, while explicit 1/0 overrides.
+[[nodiscard]] inline bool tp_channel_requested(bool direct_available, const char* raw) noexcept {
+    return envcfg::parse_flag(raw, !direct_available);
+}
+[[nodiscard]] inline bool tp_channel_requested(bool direct_available) {
+    return envcfg::flag("STRIX_TP_CHANNEL", !direct_available);
+}
+
 template <class Link>
 RankOptions agree_rank_layout(Link& link, unsigned rank, const RankOptions& options) {
     constexpr std::uint32_t kNativeRankProtocol = 0x45525031U;  // ERNIE rank startup v1
