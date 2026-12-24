@@ -28,6 +28,8 @@ namespace strix::session::state_image {
 
 inline constexpr char kMagic[8] = {'S', 'T', 'X', 'S', 'T', 'I', 'M', '1'};
 inline constexpr std::uint32_t kVersion = 1;
+inline constexpr std::uint64_t kFnvOffset = 0xcbf29ce484222325ULL;
+inline constexpr std::uint64_t kFnvPrime = 0x100000001b3ULL;
 
 struct Region {
     std::string name;
@@ -41,10 +43,10 @@ struct Image {
     std::vector<Region> regions;         // device buffers in the adapter's order
 };
 
-inline std::uint64_t fnv64(std::span<const std::byte> bytes, std::uint64_t h = 0xcbf29ce484222325ULL) noexcept {
+inline std::uint64_t fnv64(std::span<const std::byte> bytes, std::uint64_t h = kFnvOffset) noexcept {
     for (const std::byte b : bytes) {
         h ^= static_cast<std::uint64_t>(std::to_integer<unsigned>(b));
-        h *= 0x100000001b3ULL;
+        h *= kFnvPrime;
     }
     return h;
 }
@@ -96,7 +98,7 @@ private:
 };
 }  // namespace detail
 
-inline std::vector<std::byte> encode(const Image& image) {
+inline std::vector<std::byte> encode(const Image& image, std::uint64_t* out_whole_fnv = nullptr) {
     std::size_t total = 8 + 8 + 8 + image.layout.size() + 16 + 4 * image.tokens.size() + 8 + 8;
     for (const auto& r : image.regions) total += 24 + r.name.size() + r.bytes.size();
     std::vector<std::byte> out;
@@ -128,46 +130,195 @@ inline std::vector<std::byte> encode(const Image& image) {
             bytes = bytes.subspan(part.size());
         }
     }
+    const auto trailer_pos = out.size();
     detail::put_u64(out, root);
+    if (out_whole_fnv) *out_whole_fnv = fnv64(std::span(out).subspan(trailer_pos), root);
+    return out;
+}
+
+// Bit-identical to encode() for a single-region image with position=0 and no tokens,
+// without an intermediate copy into Region::bytes.
+inline std::vector<std::byte> encode_single_region(std::string_view layout, std::string_view region_name,
+                                                   std::span<const std::byte> region_bytes,
+                                                   std::uint64_t* out_whole_fnv = nullptr) {
+    const std::size_t total =
+        8U + 8U + 8U + layout.size() + 16U + 8U + 24U + region_name.size() + region_bytes.size() + 8U;
+    std::vector<std::byte> out;
+    out.reserve(total);
+    detail::put_raw(out, kMagic, 8);
+    detail::put_u32(out, kVersion);
+    detail::put_u32(out, 0);
+    detail::put_u64(out, layout.size());
+    detail::put_raw(out, layout.data(), layout.size());
+    detail::put_u64(out, 0U);
+    detail::put_u64(out, 0U);
+    detail::put_u64(out, 1U);
+    auto root = fnv64(out);
+    const auto header = out.size();
+    detail::put_u64(out, region_name.size());
+    detail::put_raw(out, region_name.data(), region_name.size());
+    detail::put_u64(out, region_bytes.size());
+    detail::put_u64(out, fnv64(region_bytes));
+    root = fnv64(std::span(out).subspan(header), root);
+    std::span<const std::byte> bytes = region_bytes;
+    while (!bytes.empty()) {
+        const auto part = bytes.first(std::min<std::size_t>(bytes.size(), 64U * 1024U));
+        detail::put_raw(out, part.data(), part.size());
+        root = fnv64(part, root);
+        bytes = bytes.subspan(part.size());
+    }
+    const auto trailer_pos = out.size();
+    detail::put_u64(out, root);
+    if (out_whole_fnv) *out_whole_fnv = fnv64(std::span(out).subspan(trailer_pos), root);
     return out;
 }
 
 // expected_layout: the live forward's key; an image of any other layout is refused (rings sized for other rows, another
 // context or rank range would be read at the wrong offsets).
-inline Image decode(std::span<const std::byte> data, std::string_view expected_layout) {
+inline Image decode(std::span<const std::byte> data, std::string_view expected_layout,
+                    std::uint64_t* out_whole_fnv = nullptr) {
     if (data.size() < 8 + 8 + 8) throw std::runtime_error("state image: shorter than its header");
     const auto body = data.first(data.size() - 8);
-    detail::Reader tail(data.subspan(data.size() - 8));
-    if (tail.u64("trailer") != fnv64(body)) throw std::runtime_error("state image: checksum mismatch (corrupt or truncated file)");
+    const auto tail_bytes = data.subspan(data.size() - 8);
+    detail::Reader tail(tail_bytes);
+    const auto expected_trailer = tail.u64("trailer");
+    const auto rethrow_with_trailer_check = [&](const std::runtime_error& ex) -> void {
+        if (fnv64(body) != expected_trailer)
+            throw std::runtime_error("state image: checksum mismatch (corrupt or truncated file)");
+        throw ex;
+    };
     detail::Reader r(body);
-    if (std::memcmp(r.take(8, "magic").data(), kMagic, 8) != 0) throw std::runtime_error("state image: not a strix-state-image");
-    if (const auto v = r.u32("version"); v != kVersion)
-        throw std::runtime_error("state image: version " + std::to_string(v) + ", this build reads " + std::to_string(kVersion));
-    (void)r.u32("reserved");
+    std::uint64_t root = kFnvOffset;
+    std::size_t hashed_up_to = 0;
+    const auto hash_parsed = [&] {
+        if (r.at() > hashed_up_to) {
+            root = fnv64(body.subspan(hashed_up_to, r.at() - hashed_up_to), root);
+            hashed_up_to = r.at();
+        }
+    };
     Image image;
-    const auto lb = r.take(r.u64("layout size"), "layout");
-    image.layout.assign(reinterpret_cast<const char*>(lb.data()), lb.size());
-    if (image.layout != expected_layout)
-        throw std::runtime_error("state image: layout '" + image.layout + "' is not this forward's '" + std::string(expected_layout) + "'");
-    image.position = r.u64("position");
-    const auto count = r.u64("token count");
-    if (count > r.left() / 4U) throw std::runtime_error("state image: token count past the end");
-    image.tokens.resize(static_cast<std::size_t>(count));
-    for (auto& t : image.tokens) t = r.u32("token");
-    const auto regions = r.u64("region count");
-    if (regions > r.left() / 24U) throw std::runtime_error("state image: region count past the end");
-    image.regions.resize(static_cast<std::size_t>(regions));
-    for (auto& reg : image.regions) {
+    try {
+        if (std::memcmp(r.take(8, "magic").data(), kMagic, 8) != 0)
+            throw std::runtime_error("state image: not a strix-state-image");
+        if (const auto v = r.u32("version"); v != kVersion)
+            throw std::runtime_error("state image: version " + std::to_string(v) + ", this build reads " + std::to_string(kVersion));
+        (void)r.u32("reserved");
+        const auto lb = r.take(r.u64("layout size"), "layout");
+        image.layout.assign(reinterpret_cast<const char*>(lb.data()), lb.size());
+        if (image.layout != expected_layout)
+            throw std::runtime_error("state image: layout '" + image.layout + "' is not this forward's '" + std::string(expected_layout) + "'");
+        image.position = r.u64("position");
+        const auto count = r.u64("token count");
+        if (count > r.left() / 4U) throw std::runtime_error("state image: token count past the end");
+        image.tokens.resize(static_cast<std::size_t>(count));
+        for (auto& t : image.tokens) t = r.u32("token");
+        const auto regions = r.u64("region count");
+        if (regions > r.left() / 24U) throw std::runtime_error("state image: region count past the end");
+        image.regions.resize(static_cast<std::size_t>(regions));
+        for (auto& reg : image.regions) {
+            const auto nb = r.take(r.u64("region name size"), "region name");
+            reg.name.assign(reinterpret_cast<const char*>(nb.data()), nb.size());
+            const auto n = r.u64("region size");
+            const auto sum = r.u64("region checksum");
+            hash_parsed();
+            const auto bytes = r.take(n, "region bytes");
+            reg.bytes.resize(bytes.size());
+            std::uint64_t reg_h = kFnvOffset;
+            auto* dst = reg.bytes.data();
+            const auto* src = bytes.data();
+            for (std::size_t i = 0; i < bytes.size(); ++i) {
+                const auto b = src[i];
+                const auto v = static_cast<std::uint64_t>(std::to_integer<unsigned>(b));
+                root = (root ^ v) * kFnvPrime;
+                reg_h = (reg_h ^ v) * kFnvPrime;
+                dst[i] = b;
+            }
+            hashed_up_to = r.at();
+            if (reg_h != sum) throw std::runtime_error("state image: region " + reg.name + " checksum mismatch");
+        }
+        if (r.left() != 0) throw std::runtime_error("state image: trailing bytes after the last region");
+    } catch (const std::runtime_error& ex) {
+        rethrow_with_trailer_check(ex);
+    }
+    hash_parsed();
+    if (root != expected_trailer)
+        throw std::runtime_error("state image: checksum mismatch (corrupt or truncated file)");
+    if (out_whole_fnv) *out_whole_fnv = fnv64(tail_bytes, root);
+    return image;
+}
+
+// Single-pass fused decode + body/region checksum verification directly into std::vector<std::uint8_t>
+// for a single-region state image (eliminates redundant FNV passes and intermediate Region::bytes copy).
+inline std::vector<std::uint8_t> decode_single_region_u8(std::span<const std::byte> data,
+                                                         std::string_view expected_layout,
+                                                         std::string_view expected_region_name,
+                                                         std::uint64_t* out_whole_fnv = nullptr) {
+    if (data.size() < 8 + 8 + 8) throw std::runtime_error("state image: shorter than its header");
+    const auto body = data.first(data.size() - 8);
+    const auto tail_bytes = data.subspan(data.size() - 8);
+    detail::Reader tail(tail_bytes);
+    const auto expected_trailer = tail.u64("trailer");
+    const auto rethrow_with_trailer_check = [&](const std::runtime_error& ex) -> void {
+        if (fnv64(body) != expected_trailer)
+            throw std::runtime_error("state image: checksum mismatch (corrupt or truncated file)");
+        throw ex;
+    };
+    detail::Reader r(body);
+    std::uint64_t root = kFnvOffset;
+    std::size_t hashed_up_to = 0;
+    const auto hash_parsed = [&] {
+        if (r.at() > hashed_up_to) {
+            root = fnv64(body.subspan(hashed_up_to, r.at() - hashed_up_to), root);
+            hashed_up_to = r.at();
+        }
+    };
+    std::vector<std::uint8_t> out;
+    try {
+        if (std::memcmp(r.take(8, "magic").data(), kMagic, 8) != 0)
+            throw std::runtime_error("state image: not a strix-state-image");
+        if (const auto v = r.u32("version"); v != kVersion)
+            throw std::runtime_error("state image: version " + std::to_string(v) + ", this build reads " + std::to_string(kVersion));
+        (void)r.u32("reserved");
+        const auto lb = r.take(r.u64("layout size"), "layout");
+        const std::string_view layout(reinterpret_cast<const char*>(lb.data()), lb.size());
+        if (layout != expected_layout)
+            throw std::runtime_error("state image: layout '" + std::string(layout) + "' is not this forward's '" + std::string(expected_layout) + "'");
+        (void)r.u64("position");
+        const auto count = r.u64("token count");
+        if (count > r.left() / 4U) throw std::runtime_error("state image: token count past the end");
+        (void)r.take(count * 4U, "token");
+        const auto regions = r.u64("region count");
+        if (regions > r.left() / 24U) throw std::runtime_error("state image: region count past the end");
+        if (regions != 1U) throw std::runtime_error("lane state file: not one lane region");
         const auto nb = r.take(r.u64("region name size"), "region name");
-        reg.name.assign(reinterpret_cast<const char*>(nb.data()), nb.size());
+        const std::string_view reg_name(reinterpret_cast<const char*>(nb.data()), nb.size());
+        if (reg_name != expected_region_name) throw std::runtime_error("lane state file: not one lane region");
         const auto n = r.u64("region size");
         const auto sum = r.u64("region checksum");
+        hash_parsed();
         const auto bytes = r.take(n, "region bytes");
-        if (fnv64(bytes) != sum) throw std::runtime_error("state image: region " + reg.name + " checksum mismatch");
-        reg.bytes.assign(bytes.begin(), bytes.end());
+        out.resize(bytes.size());
+        std::uint64_t reg_h = kFnvOffset;
+        auto* dst = out.data();
+        const auto* src = bytes.data();
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            const auto v = static_cast<std::uint8_t>(std::to_integer<unsigned>(src[i]));
+            const auto w = static_cast<std::uint64_t>(v);
+            root = (root ^ w) * kFnvPrime;
+            reg_h = (reg_h ^ w) * kFnvPrime;
+            dst[i] = v;
+        }
+        hashed_up_to = r.at();
+        if (reg_h != sum) throw std::runtime_error("state image: region " + std::string(reg_name) + " checksum mismatch");
+        if (r.left() != 0) throw std::runtime_error("state image: trailing bytes after the last region");
+    } catch (const std::runtime_error& ex) {
+        rethrow_with_trailer_check(ex);
     }
-    if (r.left() != 0) throw std::runtime_error("state image: trailing bytes after the last region");
-    return image;
+    hash_parsed();
+    if (root != expected_trailer)
+        throw std::runtime_error("state image: checksum mismatch (corrupt or truncated file)");
+    if (out_whole_fnv) *out_whole_fnv = fnv64(tail_bytes, root);
+    return out;
 }
 
 inline Image load(const std::filesystem::path& file, std::string_view expected_layout) {

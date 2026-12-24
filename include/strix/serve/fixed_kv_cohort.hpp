@@ -1796,6 +1796,9 @@ public:
         if constexpr (kLaneFiles) return decoder_->slot_state_supported();
         else return false;
     }
+    [[nodiscard]] bool lane_state_files_async_safe() const override {
+        return lane_state_files();
+    }
     void save_lane_state(const session::RankState& state, const std::string& file) override {
         if constexpr (kLaneFiles) {
             const auto bytes = decoder_->encode_slot_state(state);
@@ -1804,9 +1807,33 @@ public:
             CohortBackend::save_lane_state(state, file);
         }
     }
+    [[nodiscard]] std::optional<std::vector<LaneStateFileDigest>> save_lane_state_digested(
+        const session::RankState& state, const std::string& file) override {
+        if constexpr (kLaneFiles) {
+            const auto bytes = decoder_->encode_slot_state(state);
+            const auto d = lane_state_file::write_digested(file, decoder_->slot_state_layout(), bytes);
+            return std::vector<LaneStateFileDigest>{{file, d.bytes, d.fnv}};
+        } else {
+            return CohortBackend::save_lane_state_digested(state, file);
+        }
+    }
     [[nodiscard]] session::RankState load_lane_state(const std::string& file) override {
         if constexpr (kLaneFiles) return decoder_->decode_slot_state(lane_state_file::read(file, decoder_->slot_state_layout()));
         else return CohortBackend::load_lane_state(file);
+    }
+    [[nodiscard]] bool load_lane_state_verified(
+        const std::string& file, std::span<const LaneStateFileDigest> expected,
+        session::RankState& out) override {
+        if constexpr (kLaneFiles) {
+            if (expected.size() == 1U && expected.front().path == file) {
+                out = decoder_->decode_slot_state(lane_state_file::read_verified(
+                    file, decoder_->slot_state_layout(), expected.front().bytes, expected.front().fnv));
+                return true;
+            }
+            return false;
+        } else {
+            return CohortBackend::load_lane_state_verified(file, expected, out);
+        }
     }
     [[nodiscard]] std::uint64_t lane_prefill_rows(const session::RankState& state) const override {
         if constexpr (requires(const Decoder& d) { { d.slot_prefill_rows(state) } -> std::same_as<std::uint64_t>; })

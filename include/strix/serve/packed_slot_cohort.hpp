@@ -452,9 +452,23 @@ public:
         if constexpr (kEngineLaneFiles) return lane_state_active();
         return false;
     }
+    [[nodiscard]] bool lane_state_files_async_safe() const override {
+        return lane_state_files();
+    }
     void save_lane_state(const session::RankState& state, const std::string& file) override {
         if constexpr (kEngineLaneFiles) {
             if (lane_state_active()) {
+                (void)save_lane_state_digested(state, file);
+                return;
+            }
+        }
+        CohortBackend::save_lane_state(state, file);
+    }
+    [[nodiscard]] std::optional<std::vector<LaneStateFileDigest>> save_lane_state_digested(
+        const session::RankState& state, const std::string& file) override {
+        if constexpr (kEngineLaneFiles) {
+            if (lane_state_active()) {
+                lane_state_file::FileDigest d{};
                 if constexpr (kDraftsLaneState) {
                     const auto* payload = static_cast<const PackedLaneState*>(state.owner.get());
                     if (!payload) throw std::invalid_argument("packed cohort: empty lane state");
@@ -476,53 +490,36 @@ public:
                     put(&tail_floats, sizeof(tail_floats));
                     put(eng.data(), eng.size());
                     if (tail_floats != 0U) put(payload->draft.tail.data(), std::size_t{tail_floats} * sizeof(float));
-                    lane_state_file::write(file, lane_file_layout(), out);
+                    d = lane_state_file::write_digested(file, lane_file_layout(), out);
                 } else {
-                    lane_state_file::write(file, lane_file_layout(), engine_.encode_slot_state(state));
+                    d = lane_state_file::write_digested(file, lane_file_layout(), engine_.encode_slot_state(state));
                 }
-                return;
+                return std::vector<LaneStateFileDigest>{{file, d.bytes, d.fnv}};
             }
         }
-        CohortBackend::save_lane_state(state, file);
+        return CohortBackend::save_lane_state_digested(state, file);
     }
     session::RankState load_lane_state(const std::string& file) override {
         if constexpr (kEngineLaneFiles) {
             if (lane_state_active()) {
                 const auto raw = lane_state_file::read(file, lane_file_layout());
-                if constexpr (kDraftsLaneState) {
-                    const std::size_t header = sizeof(std::uint64_t) + 3U * sizeof(std::uint32_t);
-                    if (raw.size() < header) throw std::runtime_error("packed cohort: truncated lane state file");
-                    std::size_t at = 0;
-                    const auto take = [&](void* dst, std::size_t n) {
-                        std::memcpy(dst, raw.data() + at, n);
-                        at += n;
-                    };
-                    std::uint64_t eng_bytes = 0;
-                    std::uint32_t active = 0, mtp_pos = 0, tail_floats = 0;
-                    take(&eng_bytes, sizeof(eng_bytes));
-                    take(&active, sizeof(active));
-                    take(&mtp_pos, sizeof(mtp_pos));
-                    take(&tail_floats, sizeof(tail_floats));
-                    const std::uint64_t tail_bytes = std::uint64_t{tail_floats} * sizeof(float);
-                    if (active > 1U || eng_bytes > raw.size() - header || tail_bytes != raw.size() - header - eng_bytes)
-                        throw std::runtime_error("packed cohort: corrupt lane state file");
-                    auto eng = engine_.decode_slot_state(std::span<const std::uint8_t>(raw.data() + at, static_cast<std::size_t>(eng_bytes)));
-                    at += static_cast<std::size_t>(eng_bytes);
-                    typename Drafts::DraftSnapshot draft;
-                    draft.active = active != 0U;
-                    draft.mtp_pos = mtp_pos;
-                    draft.tail.resize(tail_floats);
-                    if (tail_floats != 0U) std::memcpy(draft.tail.data(), raw.data() + at, static_cast<std::size_t>(tail_bytes));
-                    const std::uint64_t extra = draft.active ? sizeof(std::uint32_t) + tail_bytes : 0U;
-                    auto payload = std::make_shared<PackedLaneState>(PackedLaneState{std::move(eng), std::move(draft)});
-                    const auto bytes = payload->engine.bytes + extra;
-                    return {std::move(payload), bytes};
-                } else {
-                    return engine_.decode_slot_state(raw);
-                }
+                return decode_packed_lane_raw(raw);
             }
         }
         return CohortBackend::load_lane_state(file);
+    }
+    [[nodiscard]] bool load_lane_state_verified(
+        const std::string& file, std::span<const LaneStateFileDigest> expected,
+        session::RankState& out) override {
+        if constexpr (kEngineLaneFiles) {
+            if (lane_state_active() && expected.size() == 1U && expected.front().path == file) {
+                const auto raw = lane_state_file::read_verified(
+                    file, lane_file_layout(), expected.front().bytes, expected.front().fnv);
+                out = decode_packed_lane_raw(raw);
+                return true;
+            }
+        }
+        return CohortBackend::load_lane_state_verified(file, expected, out);
     }
 
     void release(std::uint32_t lane) override {
@@ -533,6 +530,44 @@ public:
     }
 
 private:
+    session::RankState decode_packed_lane_raw(const std::vector<std::uint8_t>& raw) {
+        if constexpr (kEngineLaneFiles) {
+            if constexpr (kDraftsLaneState) {
+                const std::size_t header = sizeof(std::uint64_t) + 3U * sizeof(std::uint32_t);
+                if (raw.size() < header) throw std::runtime_error("packed cohort: truncated lane state file");
+                std::size_t at = 0;
+                const auto take = [&](void* dst, std::size_t n) {
+                    std::memcpy(dst, raw.data() + at, n);
+                    at += n;
+                };
+                std::uint64_t eng_bytes = 0;
+                std::uint32_t active = 0, mtp_pos = 0, tail_floats = 0;
+                take(&eng_bytes, sizeof(eng_bytes));
+                take(&active, sizeof(active));
+                take(&mtp_pos, sizeof(mtp_pos));
+                take(&tail_floats, sizeof(tail_floats));
+                const std::uint64_t tail_bytes = std::uint64_t{tail_floats} * sizeof(float);
+                if (active > 1U || eng_bytes > raw.size() - header || tail_bytes != raw.size() - header - eng_bytes)
+                    throw std::runtime_error("packed cohort: corrupt lane state file");
+                auto eng = engine_.decode_slot_state(
+                    std::span<const std::uint8_t>(raw.data() + at, static_cast<std::size_t>(eng_bytes)));
+                at += static_cast<std::size_t>(eng_bytes);
+                typename Drafts::DraftSnapshot draft;
+                draft.active = active != 0U;
+                draft.mtp_pos = mtp_pos;
+                draft.tail.resize(tail_floats);
+                if (tail_floats != 0U) std::memcpy(draft.tail.data(), raw.data() + at, static_cast<std::size_t>(tail_bytes));
+                const std::uint64_t extra = draft.active ? sizeof(std::uint32_t) + tail_bytes : 0U;
+                auto payload = std::make_shared<PackedLaneState>(PackedLaneState{std::move(eng), std::move(draft)});
+                const auto bytes = payload->engine.bytes + extra;
+                return {std::move(payload), bytes};
+            } else {
+                return engine_.decode_slot_state(raw);
+            }
+        }
+        throw std::logic_error("packed cohort: lane state files unavailable");
+    }
+
     static constexpr auto kAbsent = std::numeric_limits<std::uint32_t>::max();
     Engine& engine_;
     std::uint32_t slots_, row_limit_, context_;
