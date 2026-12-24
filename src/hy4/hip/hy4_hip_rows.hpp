@@ -17,6 +17,7 @@
 #include "strix/profile/decline.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/selector/chain_arm.hpp"
+#include "strix/spec/block/block_chain.hpp"
 #include "strix/spec/block_parallel.hpp"
 #include "strix/spec/cost/miss_budget_controller.hpp"
 #include "strix/spec/lookup/suffix_tail.hpp"
@@ -476,12 +477,21 @@ private:
 // ---- DFly2 block drafter: the shared ParallelBlockDrafter (strix/spec/block_parallel.hpp, preset hy4_dfly2) over
 // Forward::dfly_block. Fwd additionally: dfly_block(anchor, pos, k, out) (synchronises), dfly_hidden(device row, predecessor position),
 // rows_hidden(), set_prompt_hidden(sink), position(). The drafter changes which rows are verified, never an emitted id.
+template <class Fwd>
+[[nodiscard]] inline spec::BlockPolicy resolve_dfly_policy(const Fwd& f) {
+    if constexpr (requires { f.dfly_policy(); }) return f.dfly_policy();
+    else return spec::hy4_dfly2();
+}
+
 template <class Fwd, bool Slotted = false>
 class DflyForward final : public spec::BlockForward {
 public:
     explicit DflyForward(Fwd& f, std::uint32_t slot = 0U) : f_(f), slot_(slot) {}
     void forward(const spec::BlockRequest& req, std::vector<std::uint32_t>& proposals, std::vector<float>& confidence) override {
-        if (req.prefix != 0U || req.ids.size() != std::size_t{req.k} + 1U) throw std::logic_error("hy4 dfly: block rows (no prefix rows)");
+        const auto policy = resolve_dfly_policy(f_);
+        const std::size_t expected_rows = req.k == 0U ? 0U : std::size_t{spec::rows_needed(policy, 0U, req.k)};
+        if (req.prefix != 0U || req.k == 0U || req.ids.size() != expected_rows)
+            throw std::logic_error("hy4 dfly: block rows (no prefix rows)");
         proposals.resize(req.k);
         if constexpr (Slotted) f_.bind_slot(slot_);
         if (f_.dfly_confidence()) confidence.resize(req.k);
@@ -492,8 +502,12 @@ public:
     void accept(std::span<const std::uint32_t> emitted) override {
         if (emitted.empty()) throw std::logic_error("hy4 dfly: accept without emitted ids");
         // Packed commit already retained this lane's final accepted row, including when a different arm ran.
-        if constexpr (!Slotted)
-            f_.dfly_hidden(f_.rows_hidden() + (emitted.size() - 1U) * std::size_t{f_.config().hidden}, f_.position() - 1U);
+        if constexpr (!Slotted) {
+            if constexpr (requires { f_.dfly_hidden(f_.rows_hidden(), f_.position()); })
+                f_.dfly_hidden(f_.rows_hidden() + (emitted.size() - 1U) * std::size_t{f_.config().hidden}, f_.position() - 1U);
+            else
+                throw std::logic_error("hy4 dfly: non-slotted forward requires dfly_hidden/rows_hidden/position");
+        }
     }
 
 private:
@@ -501,26 +515,33 @@ private:
     std::uint32_t slot_;
 };
 
+template <class Fwd>
+[[nodiscard]] inline spec::BlockPolicy dfly_policy_for(const Fwd& f, std::uint32_t block = 0U) {
+    return spec::block_chain::override_block_policy(resolve_dfly_policy(f), block, kMaxVerifyRows);
+}
+
 // The DFly2 drafter of one sequence: the prompt pass hands it the last prompt row's hidden (Forward::set_prompt_hidden,
 // rows in prompt order), finish_prompt(anchor) starts the block drafter at the anchor's position.
 template <class Fwd>
 class DflySource final : public PromptFeed {
 public:
-    DflySource(Fwd& f, std::uint32_t block) : f_(f), policy_(policy(block)), fwd_(f), drafter_(policy_, fwd_) {}
-    ~DflySource() override { f_.set_prompt_hidden({}); }
+    DflySource(Fwd& f, std::uint32_t block) : f_(f), policy_(dfly_policy_for(f, block)), fwd_(f), drafter_(policy_, fwd_) {}
+    ~DflySource() override {
+        if constexpr (requires { f_.set_prompt_hidden({}); }) f_.set_prompt_hidden({});
+    }
     DflySource(const DflySource&) = delete;
     DflySource& operator=(const DflySource&) = delete;
-    // hy4_dfly2() with `block` rows (0: the preset's); the verify rows bound it (block <= kMaxVerifyRows).
+    // Preset v4.0 policy with `block` rows (0: the preset's); kept for callers without a bound Forward.
     [[nodiscard]] static spec::BlockPolicy policy(std::uint32_t block) {
-        auto p = spec::hy4_dfly2();
-        if (block != 0U) p.block = block;
-        if (p.block > kMaxVerifyRows) throw std::invalid_argument("hy4 dfly: block rows above the verify rows");
-        spec::validate(p);
-        return p;
+        return spec::block_chain::override_block_policy(spec::hy4_dfly2(), block, kMaxVerifyRows);
     }
     void install(std::span<const std::uint32_t> prompt) override {
-        prepare(prompt);
-        f_.set_prompt_hidden([this](const float* rows, std::uint32_t p0, std::uint32_t n) { feed(rows, p0, n); });
+        if constexpr (requires { f_.set_prompt_hidden({}); f_.position(); f_.dfly_hidden(nullptr, 0U); }) {
+            prepare(prompt);
+            f_.set_prompt_hidden([this](const float* rows, std::uint32_t p0, std::uint32_t n) { feed(rows, p0, n); });
+        } else {
+            throw std::logic_error("hy4 dfly: DflySource requires prompt-hidden forward");
+        }
     }
     void prepare(std::span<const std::uint32_t> prompt) {
         if (prompt.empty()) throw std::invalid_argument("hy4 dfly: prompt is empty");
@@ -534,7 +555,7 @@ public:
         if (fed_ == size_) f_.dfly_hidden(rows + std::size_t{n - 1U} * f_.config().hidden, p0 + n - 1U);
     }
     void finish_prompt(std::uint32_t anchor) override {
-        f_.set_prompt_hidden({});
+        if constexpr (requires { f_.set_prompt_hidden({}); }) f_.set_prompt_hidden({});
         if (fed_ != size_) throw std::logic_error("hy4 dfly: prompt rows not all fed by prefill");
         drafter_.start(anchor, std::uint64_t{base_} + size_);
     }
@@ -635,7 +656,7 @@ public:
         const auto R = static_cast<std::uint32_t>(tokens.size());
         if (g.size() < R) throw std::logic_error("hy4 rows: verify greedy rows");
         greedy.assign(g.begin(), g.begin() + R);
-        if constexpr (requires { f_.rows_hidden(); })
+        if constexpr (requires { f_.rows_hidden(); f_.free_f32(nullptr); })
             if (chain_) chain_->observe_verify(typename MtpEngine<Fwd>::Rows{nullptr, nullptr, f_.rows_hidden()}, R);
     }
     std::span<const float> logits(std::uint32_t row) {
@@ -828,8 +849,9 @@ inline spec::ChainArm block_arm(spec::ChainDrafter& chain, const spec::BlockPoli
                                const SpecOptions& options, spec::ArmSelector::Available room, bool with_mtp, bool pair = false) {
     const double gate = !with_mtp ? 0.0 : pair ? kDflyProbeMinTokensPair : kDflyProbeMinTokens;
     spec::ChainArm arm{&chain, "dfly", gate, draft_data::block_wins_ties};
-    arm.available = [room = std::move(room), block = policy.block](std::uint64_t position, std::uint32_t width) {
-        return room(position, std::min(width, block));
+    arm.available = [room = std::move(room), policy](std::uint64_t position, std::uint32_t width) {
+        const std::uint32_t draft_rows = spec::block_chain::arm_draft_rows(policy, width);
+        return draft_rows != 0U && room(position, draft_rows);
     };
     arm.tune = [options, policy](spec::BlockConfig& c) {
         tune_drafter(c, options);
