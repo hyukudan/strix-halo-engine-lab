@@ -31,9 +31,9 @@ __global__ void fuse_slots_bf16_kernel(float* __restrict__ x, const float* __res
 //   out_scores[q] = base_logits_row[cand_ids[q]] + slot_scale * round_to_bf16(raw_deltas[q])
 __global__ void logit_correction_combine_bf16_kernel(const float* __restrict__ base_logits_row,
                                                      const std::uint32_t* __restrict__ cand_ids,
-                                                     const float* __restrict__ raw_deltas, float slot_scale,
+                                                     const float* raw_deltas, float slot_scale,
                                                      std::uint32_t vocab, std::uint32_t cand,
-                                                     float* __restrict__ out_scores) {
+                                                     float* out_scores) {
     const std::uint32_t q = blockIdx.x * blockDim.x + threadIdx.x;
     if (q >= cand) return;
     const std::uint32_t id = cand_ids[q];

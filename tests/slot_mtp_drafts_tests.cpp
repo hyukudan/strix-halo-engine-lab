@@ -777,8 +777,8 @@ void lane_state_with_mtp_drafts_over_512() {
         }
     };
     MtpStatefulEngine engine;
-    using Drafts = sv::SlotMtpDrafts<MtpStatefulEngine, Dev>;
-    sv::PackedSlotCohort<MtpStatefulEngine, Drafts> cohort(engine, 2, 16, 1024, Drafts::Declared{16, kArms});
+    using MtpDrafts = sv::SlotMtpDrafts<MtpStatefulEngine, Dev>;
+    sv::PackedSlotCohort<MtpStatefulEngine, MtpDrafts> cohort(engine, 2, 16, 1024, MtpDrafts::Declared{16, kArms});
     cohort.set_prompt_passes({1024, 1, false});
     SB_CHECK(cohort.device_drafts() && cohort.lane_state_supported() && cohort.decode_rows_reusable(),
              "MTP draft-state-capable engine enables lane state while drafts are active");

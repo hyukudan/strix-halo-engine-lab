@@ -712,11 +712,11 @@ int main() {
                                  std::vector<std::uint32_t>& out_ids, std::string& out_error) {
             const std::vector<std::uint32_t> cuts{0, 2, 5};
             const unsigned stages = 2U;
-            const std::vector<std::uint32_t> prompt{1, 4, 2, 9, 0, 7, 3, 5, 6, 8, 2};
-            const unsigned width = 4U, gen = 6U;
+            const std::vector<std::uint32_t> bf16_prompt{1, 4, 2, 9, 0, 7, 3, 5, 6, 8, 2};
+            const unsigned bf16_width = 4U, bf16_gen = 6U;
             const std::size_t fp32_row_bytes = H * sizeof(float);
             const std::size_t wire_row_bytes = layers::seam_wire_bytes(fp32_row_bytes, format);
-            const auto count = layers::windows(prompt.size(), width).size();
+            const auto count = layers::windows(bf16_prompt.size(), bf16_width).size();
             Channel link;
             std::atomic<std::uint64_t> pf_bytes{0}, dec_bytes{0};
             std::string errs[2];
@@ -725,7 +725,7 @@ int main() {
                 threads.emplace_back([&, s] {
                     try {
                         layers::Placement p{cuts, s};
-                        Toy t(m, cuts[s], cuts[s + 1U], width);
+                        Toy t(m, cuts[s], cuts[s + 1U], bf16_width);
                         const auto run_range = [&](const std::uint32_t* tok, unsigned rows, bool head) {
                             t.range(p.first(), p.last(), tok, rows, head);
                             if (round_residuals && !p.head()) {
@@ -733,7 +733,7 @@ int main() {
                             }
                         };
                         PipeOptions po;
-                        po.validate = layers::validator(77U, count, cuts[1], width, wire_row_bytes, format);
+                        po.validate = layers::validator(77U, count, cuts[1], bf16_width, wire_row_bytes, format);
                         std::unique_ptr<Pipe> pipe;
                         if (s == 1U) {
                             pipe = std::make_unique<Pipe>(1U, count, [&](std::span<const std::byte> b) { link.send(1, b); },
@@ -753,7 +753,7 @@ int main() {
                         ops.seam = layers::host_seam_io(
                             [&](std::size_t) { return std::as_writable_bytes(std::span<float>(t.x)); }, format);
                         ops.fence = [] {};
-                        (void)layers::prefill(p, prompt, width, 77U, p.embeds() ? nullptr : pipe.get(),
+                        (void)layers::prefill(p, bf16_prompt, bf16_width, 77U, p.embeds() ? nullptr : pipe.get(),
                                               p.head() ? nullptr : pipe.get(), ops);
                         pipe.reset();
                         if (p.head()) out_logits = t.logits;
@@ -781,7 +781,7 @@ int main() {
                             d.guess = [](std::uint32_t last, std::uint32_t& next) { next = (last + 1U) % V; return true; };
                             d.rewind = [&] { t.rec = snap_rec; t.hist = snap_hist; t.committed = snap_committed; };
                         }
-                        const auto dec = layers::decode(p, p.head() ? t.top() : 0U, gen,
+                        const auto dec = layers::decode(p, p.head() ? t.top() : 0U, bf16_gen,
                                                         s == 1U ? &lk : nullptr, s == 0U ? &lk : nullptr, d);
                         if (p.head()) {
                             out_ids = dec.ids;
