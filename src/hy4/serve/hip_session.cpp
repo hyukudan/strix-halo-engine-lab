@@ -695,13 +695,18 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     const bool enabled = decode.speculation.enabled;
     native.nextn = decode.load_mtp();
     const bool drafts_here = decode.drafts_here;
+    const auto block_policy = options.block_drafter_policy_enabled
+        ? ::strix::hy4::BlockDrafterPolicy{*options.block_drafter_policy_enabled, options.block_drafter_policy_sidecar}
+        : ::strix::hy4::block_drafter_policy(options.model_id);
     const auto drafter = resolve_block_drafter(
         drafts_here ? options.dfly : "off", native.parts.front(), enabled,
-        block_drafter_policy(options.model_id));
-    if (drafts_here && options.dfly == "beside" && !drafter.enabled())
-        throw std::invalid_argument("--dfly beside needs speculation and a DFly2 shard beside the pack");
+        block_policy);
     if (!enabled && !options.dfly.empty() && options.dfly != "off")
         throw std::invalid_argument("--dfly needs speculative decode");
+    if (drafts_here && options.dfly == "beside" && !drafter.enabled())
+        throw std::invalid_argument(block_policy.block
+            ? "--dfly beside needs a DFly2 shard beside the pack"
+            : "--dfly beside is disabled by this model's drafter policy (block=false)");
     native.dfly = drafter.path;
     if (options.tensor_pair) {
         sv::report_serial_prefill_group(sv::PrefillGroupPolicy::from_process_env(), options.slots,

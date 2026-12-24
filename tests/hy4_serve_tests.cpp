@@ -423,6 +423,10 @@ void shell_tests(const std::filesystem::path& root) {
               "hy4.1-flash block=false suppresses beside discovery");
         check(hy::resolve_block_drafter("named", checkpoint, true, v41_policy).path == "named",
               "hy4.1-flash explicit DFly2 path still passed to loader for validation");
+        const auto desc_policy = hy::block_drafter_policy(strix::model_description::parse(
+            "name = \"custom-alias\"\n[drafter.policy]\nblock = false\nblock_sidecar = \"custom/shard.safetensors\"\n"));
+        check(!desc_policy.block && desc_policy.block_sidecar == "custom/shard.safetensors",
+              "block_drafter_policy reads [drafter.policy] directly from ModelDescription");
     }
     {
         const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};
@@ -470,6 +474,16 @@ void shell_tests(const std::filesystem::path& root) {
     check(override41.code == 0 &&
               override41.out.find("\"model_id\":{\"value\":\"custom-hy41\",\"origin\":\"cli\"}") != std::string::npos,
           "model-id override hy4.1-flash: " + override41.out + override41.error);
+    {
+        // Even with --model-id overridden to an arbitrary alias and a v4.0 sidecar beside the pack,
+        // the registry-derived hy4.1-flash policy (block=false) suppresses auto DFly2 discovery.
+        auto opt = h::parse_options(std::vector<std::string>{"--gguf", checkpoint.string(), "--model-id", "otro"});
+        opt.block_drafter_policy_enabled = false;
+        opt.block_drafter_policy_sidecar = "official/model-00132-of-00132.safetensors";
+        const auto cfg = h::effective_config(opt, h::PackFacts{.context_length = 4096U, .next_token_block = true});
+        check(cfg.find("speculation")->find("block_source")->as_string() == "not-requested",
+              "registry-derived block=false policy ignores --model-id alias");
+    }
     const auto family = invoke({"serve", "--registry-root", r, "--model", "hy4_flash", "--family-inspect", "--", "--max-tokens", "512"}, factories);
     check(family.code == 0 && family.out.find("models/hy4-flash.toml") != std::string::npos &&
               family.out.find("\"max_tokens\":{\"value\":512,\"origin\":\"cli\"}") != std::string::npos &&

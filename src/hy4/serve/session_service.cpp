@@ -364,9 +364,12 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
         (options.mixed_rounds.price_rows && resolved->resolution.profile != ::strix::profile::Name::standard));
     speculation.set("shared_row_cost", sv::Json(price));
     speculation.set("verify_round_rows", sv::Json(std::uint64_t{decode.verify_rows}));
+    const auto block_policy = options.block_drafter_policy_enabled
+        ? ::strix::hy4::BlockDrafterPolicy{*options.block_drafter_policy_enabled, options.block_drafter_policy_sidecar}
+        : ::strix::hy4::block_drafter_policy(options.model_id);
     const auto block = ::strix::hy4::resolve_block_drafter(
         options.pair_cut != 0U || !decode.drafts_here ? "off" : options.dfly, options.gguf, decision.enabled,
-        ::strix::hy4::block_drafter_policy(options.model_id));
+        block_policy);
     speculation.set("mtp", sv::Json(decode.mtp));
     speculation.set("lookup", sv::Json(decision.enabled && draft_data::lookup));
     if (hipbind::rows::suffix_tail_enabled()) speculation.set("suffix_tail", sv::Json(true));
@@ -474,6 +477,10 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
     auto f = binding.factory([](const sv::ServiceSelection& s, Prepared& p) {
         p.options = parse_options(s.arguments);
         if (!p.options.model_id_given && !s.model.name.empty()) p.options.model_id = s.model.name;
+        const auto bp = ::strix::hy4::block_drafter_policy(
+            s.description, !s.model.name.empty() ? std::string_view(s.model.name) : std::string_view(s.model.id));
+        p.options.block_drafter_policy_enabled = bp.block;
+        p.options.block_drafter_policy_sidecar = bp.block_sidecar;
         p.pack = read_pack_facts(p.options);
     }, usage, [](const Prepared& p) { return effective_config(p.options, p.pack); });
     f.create = [loader = std::move(loader)](const sv::ServiceSelection& s) -> std::unique_ptr<sv::SessionService> {

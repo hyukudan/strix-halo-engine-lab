@@ -70,8 +70,8 @@ CompressedModuleMatch classify_compressed_module(const CompressedTensorsConfig& 
 
 enum class CompressedScaleKind : std::uint8_t {
     none = 0,
-    weight_scale,      // direct dequant scale
-    weight_scale_inv,  // inverse scale (distinct from weight_scale)
+    weight_scale,      // dequant multiplier stored as *.weight_scale
+    weight_scale_inv,  // dequant multiplier stored as *.weight_scale_inv (FP8 block-scale naming; multiply, do not divide)
 };
 
 struct CompressedModuleValidation {

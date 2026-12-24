@@ -40,6 +40,7 @@ struct Geometry {
     bool attn_causal = true;
     bool attn_post_proj_norm = true;
     bool fuse012 = false;               // dfly_mtp_fusion == "fuse012" (mtp_fusion.gate, gate1, gate2)
+    bool sample_from_anchor = false;    // dfly_sample_from_anchor: row 0 proposes token p+1 (run lc_slots rows)
     bool has_hidden_correction = true;  // dfly_enable_hidden_correction (optional in v4.1)
     bool has_logit_correction = false;  // dfly_enable_logit_correction (v4.1)
     std::uint32_t lc_ff = 0;            // dfly_logit_correction_intermediate_size (3072 in v4.1)
@@ -52,7 +53,7 @@ struct Geometry {
     [[nodiscard]] std::uint32_t confidence_width() const { return hidden + (confidence_with_lc ? lc_rank : 0U); }
     [[nodiscard]] bool is_v41() const { return fuse012 || has_logit_correction; }
     [[nodiscard]] static Geometry official();      // Hy4-flash DFly2 v4.0 (block=6, slot0, hidden_correction)
-    [[nodiscard]] static Geometry official_v41();  // Hy4.1-flash DFly2 v4.1 (block=8, fuse012, logit_correction)
+    [[nodiscard]] static Geometry official_v41();  // Hy4.1-flash DFly2 v4.1 (block=7, sample_from_anchor, fuse012, logit_correction)
     [[nodiscard]] static Geometry tiny();          // test geometry (v4.0)
     [[nodiscard]] static Geometry tiny_v41();      // test geometry (v4.1)
     // Header-only detection from a safetensors TensorIndex or shard file (reads header only, never mutates weights).
@@ -74,9 +75,9 @@ enum class FusionForm : std::uint8_t { eh, e_plus_gate, sigmoid_mix };      // x
 // chain (the publisher's v4.0 serving contract): after final_norm, slot j >= 1 reads y_j' = y_j + C(E(prev_j), y_j) with
 // prev_1 = the anchor and prev_j = the slot j-1 pick, pick_j = argmax head(y_j') (over the `candidates` best ids of
 // head(y_j) when candidates > 0), confidence_j on y_j'. C(e, h) = down(silu(gate z) * up z), z = cat(hidden_norm(h), embed_norm(e)).
-// logit_chain (DFly2 v4.1): after final_norm, slot j >= 1 computes r_j = lc_down(silu(lc_gate z) * lc_up z) of rank lc_rank,
-// adds slot_scale[j - 1] * lc_out(r_j) to base logits (full vocab or top-K candidates), and feeds [y_j, r_j] to confidence_head
-// when confidence_with_lc is set.
+// logit_chain (DFly2 v4.1): after final_norm, proposal slot s (row j = s when sample_from_anchor, else j = s + 1)
+// computes r_s = lc_down(silu(lc_gate z) * lc_up z) of rank lc_rank, adds slot_scale[s] * lc_out(r_s) to base logits
+// (full vocab or top-K candidates), and feeds [y_j, slot_scale[s] * r_s] to confidence_head when confidence_with_lc is set.
 enum class Correction : std::uint8_t { off, hidden_residual, mask_residual, slot0_residual, output_residual, chain, logit_chain };
 enum class Mask : std::uint8_t { causal, bidirectional };                   // block rows among themselves
 struct Variant {

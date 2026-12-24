@@ -944,9 +944,15 @@ int run(int argc, char** argv) {
                          (o.prompt_rows != 0U || prompt_vrows != 0U);
     if (!dfly_arm.empty() && dfly_arm != "sel" && dfly_arm != "only") throw std::invalid_argument("--dfly-arm sel|only");
     const bool dfly_drafts = spec_on && tp_rank != 1;
-    const auto dfly_file = strix::hy4::resolve_block_drafter(dfly_text, o.parts.front(), dfly_drafts);
+    const auto dfly_policy = (!pair_model.empty() &&
+                              (pair_model != STRIX_HY4_MODEL_DESCRIPTION || std::filesystem::exists(pair_model)))
+        ? strix::hy4::block_drafter_policy(strix::model_description::load(pair_model))
+        : strix::hy4::BlockDrafterPolicy{};
+    const auto dfly_file = strix::hy4::resolve_block_drafter(dfly_text, o.parts.front(), dfly_drafts, dfly_policy);
     if (dfly_drafts && !dfly_file.enabled() && (dfly_arm == "only" || dfly_text == "beside"))
-        throw std::invalid_argument("DFly2 requested without a sidecar beside the pack");
+        throw std::invalid_argument(dfly_policy.block
+            ? "DFly2 requested without a sidecar beside the pack"
+            : "DFly2 automatic/beside discovery is disabled by this model's drafter policy (block=false)");
     o.dfly = dfly_file.path;
     if (dfly_drafts)
         std::cout << strix::spec::drafter_receipt("hy4-dfly", dfly_file) << '\n';

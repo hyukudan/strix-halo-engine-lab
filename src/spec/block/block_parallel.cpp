@@ -75,7 +75,8 @@ BlockPolicy hy4_dfly2() {
 
 BlockPolicy hy4_dfly2_v41() {
     BlockPolicy p = hy4_dfly2();
-    p.block = 8U;                  // dfly_block_size = 8 (7 speculative tokens + anchor)
+    p.block = 7U;                  // dfly_sample_from_anchor = true: 7 rows (anchor + 6 masks), 7 proposals
+    p.anchor_proposes = true;      // row 0 proposes token p+1 (matching 7 logit_correction slots)
     p.mask = BlockMask::causal;    // dfly_attn_causal = true
     p.fusion = Fusion::fuse012;    // dfly_mtp_fusion = "fuse012", dfly_use_mtp_fuse012 = true
     p.correction = false;          // dfly_enable_hidden_correction = false

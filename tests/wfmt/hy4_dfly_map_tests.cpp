@@ -1,7 +1,7 @@
 // Hy4-flash / Hy4.1-flash DFly2 naming map (include/strix/weight/hy4_dfly_map.hpp) on the shared tensor_map checker,
-// through the shared safetensors index: synthetic shards for v4.0 (87 tensors), v4.1 (91 tensors), and v4.1 + optional
-// hidden_correction (96 tensors) are each claimed once with no error; wrong shapes, missing tensors, and foreign tensors
-// are reported. With a path argument, the real official shard header (v4.0 or v4.1) is auto-detected and checked.
+// through the shared safetensors index: synthetic shards for v4.0 (87 tensors) and v4.1 (91 tensors) are each claimed once
+// with no error; wrong shapes, missing tensors, incoherent confidence widths, and foreign tensors are reported. With a path
+// argument, the real official shard header (v4.0 or v4.1) is auto-detected and checked.
 #include "strix/weight/hy4_dfly_map.hpp"
 #include "strix/weight/source.hpp"
 
@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
         DM_CHECK(r.ok() && r.claims.size() == 91 && n == 91, "clean v4.1 shard: %s", r.ok() ? "claims" : r.errors[0].c_str());
         DM_CHECK(info.version == tmap::Hy4DflyVersion::v4_1 && info.fuse012 && !info.has_hidden_correction &&
                  info.has_logit_correction && info.confidence_with_lc && info.attn_post_proj_norm &&
-                 info.block_size == 8 && info.lc_rank == 4 && info.lc_ff == 8 && info.lc_slots == 7 &&
+                 info.block_size == 7 && info.lc_rank == 4 && info.lc_ff == 8 && info.lc_slots == 7 &&
                  info.vocab == 32 && info.confidence_in == 12,
                  "v4.1 inspection flags");
         DM_CHECK(tmap::hy4_dfly2_table_for(info).size() == tmap::hy4_dfly2_v41_table().size(), "v4.1 table dispatch");
@@ -136,26 +136,25 @@ int main(int argc, char** argv) {
             if (t.name == "model.dfly_layers.logit_correction.down_proj.weight") t.shape[0] += 1;
         DM_CHECK(!check_bytes(write_shard(bad), tmap::hy4_dfly2_v41_table(), m).ok(), "wrong lc down_proj shape must be reported");
 
-        // Wrong confidence_head width must be reported
+        // Wrong confidence_head width must be reported by tensor_map checker
         bad = ts;
         for (auto& t : bad)
             if (t.name == "model.dfly_layers.confidence_head.proj.weight") t.shape[1] = 8;
         DM_CHECK(!check_bytes(write_shard(bad), tmap::hy4_dfly2_v41_table(), m).ok(), "wrong v4.1 confidence width must be reported");
-    }
 
-    // 3. DFly2 v4.1 with optional hidden_correction.* also present (96 tensors)
-    {
-        const auto m = small_v41_model();
-        auto ts = expand_table(tmap::hy4_dfly2_v41_with_hc_table(), m);
-        DM_CHECK(ts.size() == 96, "v4.1+hc table expands to %zu tensors (expected 96)", ts.size());
-        std::size_t n = 0;
-        tmap::Hy4DflyInspection info;
-        auto r = check_bytes(write_shard(ts), tmap::hy4_dfly2_v41_with_hc_table(), m, &n, &info);
-        DM_CHECK(r.ok() && r.claims.size() == 96 && n == 96, "clean v4.1+hc shard: %s", r.ok() ? "claims" : r.errors[0].c_str());
-        DM_CHECK(info.version == tmap::Hy4DflyVersion::v4_1 && info.fuse012 && info.has_hidden_correction &&
-                 info.has_logit_correction && info.block_size == 8,
-                 "v4.1+hc inspection flags");
-        DM_CHECK(tmap::hy4_dfly2_table_for(info).size() == tmap::hy4_dfly2_v41_with_hc_table().size(), "v4.1+hc table dispatch");
+        // Incoherent confidence_head width (neither hidden nor hidden + lc_rank) must be rejected by inspect_hy4_dfly2
+        bad = ts;
+        for (auto& t : bad)
+            if (t.name == "model.dfly_layers.confidence_head.proj.weight") t.shape[1] = 10;
+        {
+            w::TensorIndex bad_idx;
+            const auto st = w::index_safetensors(w::memory_source(write_shard(bad)), bad_idx);
+            DM_CHECK(bool(st), "index incoherent confidence shard");
+            tmap::Hy4DflyInspection bad_info;
+            std::string err;
+            DM_CHECK(!tmap::inspect_hy4_dfly2(bad_idx, bad_info, err),
+                     "inspect_hy4_dfly2 must reject incoherent confidence width");
+        }
     }
 
     if (argc > 1) {  // official shard (v4.0 or v4.1): header only is read (index_safetensors), at full geometry
@@ -174,7 +173,7 @@ int main(int argc, char** argv) {
         const auto model = info.version == tmap::Hy4DflyVersion::v4_1 ? tmap::hy4_dfly2_v41_model() : tmap::hy4_dfly2_model();
         const auto real = tmap::check(infos, table, model);
         for (std::size_t i = 0; i < real.errors.size() && i < 8; ++i) std::fprintf(stderr, "  %s\n", real.errors[i].c_str());
-        const std::size_t expected = info.version == tmap::Hy4DflyVersion::v4_1 ? (info.has_hidden_correction ? 96U : 91U) : 87U;
+        const std::size_t expected = info.version == tmap::Hy4DflyVersion::v4_1 ? 91U : 87U;
         DM_CHECK(real.ok() && infos.size() == expected, "official shard: %zu tensors (expected %zu), %zu errors",
                  infos.size(), expected, real.errors.size());
         std::printf("official DFly2 %s shard: %zu tensors claimed, block=%u, fuse012=%d, hc=%d, lc=%d (rank=%u ff=%u slots=%u), conf_w=%u\n",
