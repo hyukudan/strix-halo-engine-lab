@@ -687,6 +687,53 @@ void test_uring_idle_workers_and_step_worker() {
     std::filesystem::remove(path);
 }
 
+void test_multi_shard_row_reader() {
+    constexpr std::size_t kShards = 4;
+    constexpr std::size_t kRowBytes = 192;  // Hy4.1-flash BF16 row geometry
+    std::array<std::vector<std::uint8_t>, kShards> blobs;
+    std::array<std::filesystem::path, kShards> paths;
+    std::vector<strix::engram::Table> tables;
+    Lcg g{913};
+    for (std::size_t s = 0; s < kShards; ++s) {
+        blobs[s].resize(4096U * 8U + 19U);
+        for (auto& b : blobs[s]) b = static_cast<std::uint8_t>(g.next());
+        const std::string name = "strix_engram_shard_" + std::to_string(s) + ".bin";
+        paths[s] = write_file(name.c_str(), blobs[s]);
+        tables.push_back({128U + s * 64U, 120U, paths[s]});
+    }
+    for (bool direct : {true, false}) {
+        strix::engram::ReaderOptions opt;
+        opt.row_bytes = kRowBytes;
+        opt.threads = 4U;
+        opt.direct_io = direct;
+        opt.ring_io = direct;
+        opt.ring_depth = 64U;
+        opt.payload_cache_bytes = direct ? (32U << 10U) : 0U;
+        strix::engram::RowReader reader(tables, opt);
+        if (reader.ring_io()) expect(reader.worker_threads() == 0U, "multi-shard ring spawns zero fallback workers");
+        std::vector<strix::engram::RowRequest> req;
+        for (std::uint32_t s = 0; s < kShards; ++s) {
+            // Include same-page neighbors, page-crossing rows, and duplicates across all 4 shards.
+            req.push_back({s, 0U});
+            req.push_back({s, 1U});
+            req.push_back({s, 20U});
+            req.push_back({s, 21U});
+            req.push_back({s, 119U});
+            req.push_back({s, 20U});
+        }
+        std::vector<std::uint8_t> out(req.size() * kRowBytes);
+        reader.read(req, out);
+        bool same = true;
+        for (std::size_t i = 0; i < req.size(); ++i) {
+            const auto& r = req[i];
+            const auto off = tables[r.table].file_offset + r.row * kRowBytes;
+            same = same && std::memcmp(out.data() + i * kRowBytes, blobs[r.table].data() + off, kRowBytes) == 0;
+        }
+        expect(same, direct ? "4-shard multi-FD reader (direct+ring)" : "4-shard multi-FD reader (plain)");
+    }
+    for (const auto& p : paths) std::filesystem::remove(p);
+}
+
 } // namespace
 
 int main() {
@@ -699,6 +746,7 @@ int main() {
     test_reader_96();
     test_read_ahead();
     test_uring_idle_workers_and_step_worker();
+    test_multi_shard_row_reader();
     if (failures == 0) std::printf("engram core tests: PASS\n");
     return failures == 0 ? 0 : 1;
 }

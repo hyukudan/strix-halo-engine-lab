@@ -76,6 +76,7 @@ public:
 
 private:
     struct OpenFile;
+    struct RingState;
     struct PayloadCache;
     void init(const std::filesystem::path* default_file, const ReaderOptions& options);
     void ensure_workers();
@@ -83,6 +84,7 @@ private:
     void read_one(const RowRequest& request, std::uint8_t* out, std::uint8_t* page);
     std::uint64_t offset_of(const RowRequest& r) const { return tables_[r.table].file_offset + r.row * row_bytes_; }
     std::vector<std::unique_ptr<OpenFile>> files_;
+    std::unique_ptr<RingState> ring_;
     std::vector<std::uint32_t> table_file_;
     bool direct_ = false;
     unsigned thread_count_ = 0;

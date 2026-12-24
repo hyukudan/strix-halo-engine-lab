@@ -247,6 +247,55 @@ void exercise(FileReader& single, FileReader& reader, const std::vector<std::uin
         check(seen == std::vector<std::size_t>({0, 1, 2, 3}), "staged callbacks in order");
         check(a == b, "staged equality");
     }
+    // n <= 1024 page dedup & pooled-event / ring reuse: same page, duplicate, right-upgrade (p0 -> p0+p1),
+    // left-upgrade (p1 -> p0+p1), and cross-stage shared pages across repeated calls.
+    {
+        const std::vector<std::uint64_t> dedup_offs = {
+            8192 + 100,    // page 2 (1-page)
+            8192 + 600,    // page 2 (same page dedup)
+            8192 + 4000,   // page 2->3 (upgrades page 2 to 8K)
+            12288 + 500,   // page 3 (covered by upgraded 8K)
+            24576 + 200,   // page 6 (1-page)
+            20480 + 4000,  // page 5->6 (left-upgrades page 6 to [5,7))
+            20480 + 100,   // page 5 (covered by left-upgraded 8K)
+            8192 + 100,    // stage 1 duplicate of stage 0 record
+            24576 + 700,   // stage 1 same page as stage 0 record
+            data.size() - 264,  // EOF partial page
+        };
+        const std::vector<std::size_t> dedup_ends = {5, dedup_offs.size()};
+        std::vector<std::uint8_t> out_dedup(dedup_offs.size() * 264);
+        const auto before_reads = single.stats().reads;
+        for (unsigned iter = 0; iter < 8U; ++iter) {
+            std::vector<std::size_t> stages;
+            single.read_records_queued_staged(dedup_offs, 264, out_dedup.data(), dedup_ends, [&](std::size_t s) {
+                for (std::size_t i = s ? dedup_ends[s - 1U] : 0U; i < dedup_ends[s]; ++i)
+                    check(std::memcmp(out_dedup.data() + i * 264, data.data() + dedup_offs[i], 264) == 0,
+                          "dedup staged record oracle");
+                stages.push_back(s);
+            });
+            check(stages == std::vector<std::size_t>({0, 1}), "dedup staged callbacks");
+        }
+        // Each iteration has 10 records on only 3 distinct 4K/8K spans -> exact 3 reads/iter on Win32 & Linux io_uring!
+        const auto delta_reads = single.stats().reads - before_reads;
+#ifdef _WIN32
+        check(delta_reads == 8U * 3U, "Win32 small-batch 4K page dedup exact read count");
+#else
+        if (single.uring_io()) check(delta_reads == 8U * 3U, "Linux io_uring small-batch 4K page dedup exact read count");
+#endif
+        // Callback exception stops later stages, drains outstanding I/O, and keeps reader healthy.
+        bool cb_threw = false;
+        std::vector<std::size_t> cb_seen;
+        try {
+            single.read_records_queued_staged(dedup_offs, 264, out_dedup.data(), dedup_ends, [&](std::size_t s) {
+                cb_seen.push_back(s);
+                if (s == 0U) throw std::runtime_error("stop after stage 0");
+            });
+        } catch (const std::runtime_error&) { cb_threw = true; }
+        check(cb_threw && cb_seen == std::vector<std::size_t>({0}), "staged callback exception stops later stages");
+        single.read_records_queued(dedup_offs, 264, out_dedup.data());
+        for (std::size_t i = 0; i < dedup_offs.size(); ++i)
+            check(std::memcmp(out_dedup.data() + i * 264, data.data() + dedup_offs[i], 264) == 0, "recovery after callback throw");
+    }
     bool threw = false;
     try {
         const std::size_t bad[2] = {4, 2};
