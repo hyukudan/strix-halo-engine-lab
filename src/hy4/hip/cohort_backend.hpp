@@ -105,7 +105,7 @@ class CohortDrafts : public ::strix::serve::SlotMtpDrafts<Engine, spec::EngineCh
     struct Block {
         rows::DflyForward<Fwd, true> forward;
         spec::ParallelBlockDrafter chain;
-        Block(Fwd& f, std::uint32_t lane) : forward(f, lane), chain(rows::DflySource<Fwd>::policy(0U), forward) {}
+        Block(Fwd& f, std::uint32_t lane) : forward(f, lane), chain(rows::dfly_policy_for(f), forward) {}
     };
 public:
     CohortDrafts(Engine& engine, std::uint32_t lanes, typename Base::Declared declared)

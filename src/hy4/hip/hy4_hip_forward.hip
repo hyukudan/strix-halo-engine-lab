@@ -4447,6 +4447,11 @@ void* Forward::stream_handle() const noexcept { return impl_->s; }
 void Forward::sync() { check(hipStreamSynchronize(impl_->s), "forward sync"); }
 void Forward::reset() noexcept {
     impl_->nx.deferred_prompt_kv_rows = 0;
+    if (impl_->df.on && impl_->bound < impl_->df.history.size()) {
+        auto& history = impl_->df.history[impl_->bound];
+        history.predecessor = ~0U;
+        std::ranges::fill(history.selected, ~0U);
+    }
     impl_->pos = 0;
     impl_->tokens.clear();
     impl_->res_start = Impl::kNoResident;
