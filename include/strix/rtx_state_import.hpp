@@ -225,6 +225,8 @@ public:
     // The longest parked prefix that leaves a prompt row to run. A one-shot is removed atomically;
     // a kept image may be used concurrently by multiple consumers.
     [[nodiscard]] std::shared_ptr<const RtxStateStaging> take(std::span<const std::uint32_t> prompt);
+    // Read-only probe: the longest parked prefix length (< prompt.size()) matching prompt, or 0.
+    [[nodiscard]] std::uint64_t parked_prefix_length(std::span<const std::uint32_t> prompt) const;
     [[nodiscard]] std::vector<RtxStateStatusEntry> status() const;
     [[nodiscard]] RtxStateRegistryStats stats() const;
     // The shared decoder pool of encoded chunks (thread-safe; several connections may decode at once).

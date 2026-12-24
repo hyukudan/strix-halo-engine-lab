@@ -83,7 +83,7 @@ struct PrefixStateCacheRequestStats {
     std::uint64_t captured_fixed_bytes = 0, restored_bytes = 0;
     double lookup_ms = 0.0, restore_ms = 0.0, capture_ms = 0.0;
     // --rtx-state-import: this request started from an imported state (docs/rtx-state-import.md).
-    bool rtx_import = false, rtx_sha_ok = false;
+    bool rtx_import = false, rtx_sha_ok = false, rtx_cached = false, rtx_cache_hit = false;
     std::uint64_t rtx_position = 0, rtx_bytes = 0, rtx_chunks = 0, rtx_local_rows = 0, rtx_local_bytes = 0;
     double rtx_restore_ms = 0.0, rtx_verify_ms = 0.0;
     std::string rtx_id, rtx_manifest_sha256;
@@ -905,9 +905,29 @@ public:
     }
     [[nodiscard]] std::uint64_t cached_boundary(std::span<const std::uint32_t> prompt) const {
         if(!store_ || prompt.empty()) return 0;
-        const auto digests=prefix_cache_block_digests(active_identity(),prompt,block_rows_,(prompt.size()-1U)/block_rows_);
-        for(auto k=digests.size();k>0;--k) if(store_->contains(digests[k-1U])) return k*block_rows_;
-        return 0;
+        std::uint64_t best = 0;
+        const auto probe = [&](const ModelContentIdentity& id) {
+            const auto digests=prefix_cache_block_digests(id,prompt,block_rows_,(prompt.size()-1U)/block_rows_);
+            for(auto k=digests.size();k>0;--k)
+                if(store_->contains(digests[k-1U])) { best = std::max(best, k*block_rows_); break; }
+        };
+        probe(active_identity());
+        if (rtx_registry_ && !request_identity_) probe(rtx_import_cache_identity());
+        return best;
+    }
+    // Thread-safe probe for HTTP pre-admission offload (--rtx-prefill): longest prefix already cached
+    // under the RTX import cache identity (or base identity on legacy stores), without touching request state.
+    [[nodiscard]] std::uint64_t rtx_cached_prefix_tokens(std::span<const std::uint32_t> prompt) const {
+        if (!store_ || !block_rows_ || prompt.size() < 2U) return 0;
+        std::uint64_t best = 0;
+        const auto probe = [&](const ModelContentIdentity& id) {
+            const auto digests = prefix_cache_block_digests(id, prompt, block_rows_, (prompt.size() - 1U) / block_rows_);
+            for (auto k = digests.size(); k > 0; --k)
+                if (store_->contains(digests[k - 1U])) { best = std::max(best, k * block_rows_); break; }
+        };
+        if (rtx_registry_) probe(rtx_import_cache_identity());
+        if (store_->policy().legacy) probe(identity_);
+        return best;
     }
     [[nodiscard]] bool joining_allowed() const {
         static const bool lookup=strix::envcfg::flag("STRIX_PREFIX_CACHE_LOOKUP", true);
@@ -1053,6 +1073,10 @@ public:
         if (!store_) return 0;
         // STRIX_PREFIX_CACHE_LOOKUP=0: capture only (diagnostic; every request prefills from position 0).
         static const bool lookup = strix::envcfg::flag("STRIX_PREFIX_CACHE_LOOKUP", true);
+        if (rtx_registry_ && !defer && !request_identity_ && !serial_path_ && prompt.size() >= 2U && lookup) {
+            if (const auto cached_rtx = try_restore_cached_rtx_state(session, prompt, reset_target))
+                return cached_rtx;
+        }
         if(serial_path_ && (!plan_enabled_ || block_rows_!=plan_.rows)) {
             certificate_decline(PrefixCertificateDecline::serial_plan_unsupported);return 0;
         }
@@ -1816,18 +1840,19 @@ private:
         // checkpoint of prompt[0, q); the import adds the rows [q, p) and the fixed state of position p.
         const auto q = state.request().local_rows;
         std::uint64_t local_bytes = 0;
+        std::shared_ptr<const PrefixCacheCheckpoint> local_checkpoint;
         if (q) {
             if (!store_) throw std::runtime_error("rtx state import with local_rows needs the prefix state cache (--prefix-cache-host-bytes)");
-            const auto checkpoint = store_->find_longest(identity_, state.request().tokens, block_rows_, q, retain_);
-            if (!checkpoint || checkpoint->position != q)
+            local_checkpoint = store_->find_longest(identity_, state.request().tokens, block_rows_, q, retain_);
+            if (!local_checkpoint || local_checkpoint->position != q)
                 throw std::runtime_error("rtx state import local_rows " + std::to_string(q) + ": this node holds no checkpoint of prompt[0, " +
                     std::to_string(q) + ")");
-            const auto meta = restore_checkpoint(session, *checkpoint);
+            const auto meta = restore_checkpoint(session, *local_checkpoint);
             if (meta.position != q || meta.committed_tokens != q) {
                 session.health = SerialSessionHealth::poisoned;
                 throw std::runtime_error("rtx state import local checkpoint facts differ");
             }
-            for (const auto& segment : checkpoint->segments) local_bytes += segment->payload.bytes;
+            for (const auto& segment : local_checkpoint->segments) local_bytes += segment->payload.bytes;
             generations = meta.state;
             generations.valid = generations.valid | rtx_facts_->valid_union;
             for (std::size_t f = 0; f < generations.generations.size(); ++f) {
@@ -1894,7 +1919,178 @@ private:
         request_->rtx_verify_ms = state.commit_ms();
         request_->rtx_id = state.id();
         request_->rtx_manifest_sha256 = model_content_identity_hex(state.manifest_sha256());
+        commit_rtx_state_to_cache(session, state, local_checkpoint);
         return p;
+    }
+
+    // Domain-separated cache identity for externally imported RTX states: never collides with
+    // locally-produced HIP checkpoints (identity_ / plan_identity_), and is queried only when
+    // --rtx-state-import (rtx_registry_) is enabled.
+    [[nodiscard]] ModelContentIdentity rtx_import_cache_identity() const {
+        std::vector<std::byte> frame;
+        const auto& base = request_base_identity();
+        frame.reserve(base.bytes.size() + 40U);
+        for (const auto b : base.bytes) frame.push_back(static_cast<std::byte>(b));
+        const auto put = [&](std::uint64_t v) {
+            for (unsigned k = 0; k < 8U; ++k) frame.push_back(static_cast<std::byte>((v >> (k * 8U)) & 255U));
+        };
+        put(0x525458494d504331ULL);  // "RTXMPC1"
+        put(layout_.layout_identity);
+        put(rtx_fresh_execution_);
+        put(rtx_fresh_compatibility_);
+        put(block_rows_);
+        return sha256_bytes(frame);
+    }
+
+    // Best-effort insertion of an eligible committed RTX import into store_ under rtx_import_cache_identity().
+    // Copies directly from host pinned staging (+ local_checkpoint segments when cooperative) without GPU D2H.
+    // Never fails the request on budget/headroom/allocation refusal.
+    void commit_rtx_state_to_cache(const SerialSessionContext& session, const RtxStateStaging& state,
+        const std::shared_ptr<const PrefixCacheCheckpoint>& local_checkpoint) noexcept {
+        if (!store_ || !retain_ || policy_selection_ || !block_rows_ || !state.committed()) return;
+        const auto p = state.position();
+        const auto q = state.request().local_rows;
+        if (p < block_rows_ || (p % block_rows_) != 0 || state.request().tokens.size() != p) return;
+        if (session.health != SerialSessionHealth::ready || session.arithmetic_lineage.tainted ||
+            !arithmetic_lineage_valid(session.arithmetic_lineage, p)) return;
+        const std::uint64_t local_blocks = q / block_rows_;
+        if (q && (q >= p || (q % block_rows_) != 0 || !local_checkpoint ||
+                  local_checkpoint->segments.size() != local_blocks)) return;
+        try {
+            const auto start = std::chrono::steady_clock::now();
+            const auto cache_id = rtx_import_cache_identity();
+            const auto blocks = p / block_rows_;
+            const auto digests = prefix_cache_block_digests(cache_id, state.request().tokens, block_rows_, blocks);
+            if (digests.size() != blocks) return;
+            if (store_->contains(digests.back())) {
+                request_->rtx_cached = true;
+                return;
+            }
+            auto checkpoint = std::make_shared<PrefixCacheCheckpoint>();
+            checkpoint->conversation = conversation_;
+            checkpoint->identity = cache_id;
+            checkpoint->digest = digests.back();
+            checkpoint->position = p;
+            checkpoint->block_rows = block_rows_;
+            checkpoint->metadata = encode_metadata(session);
+            checkpoint->fixed.bytes = fixed_bytes_;
+            std::vector<std::shared_ptr<PrefixCacheSegment>> pending;
+            for (std::uint64_t k = 0; k < blocks; ++k) {
+                if (auto retained = store_->find_segment(digests[k])) {
+                    checkpoint->segments.push_back(std::move(retained));
+                    continue;
+                }
+                auto segment = std::make_shared<PrefixCacheSegment>();
+                segment->identity = cache_id;
+                segment->digest = digests[k];
+                segment->parent = k ? digests[k - 1U] : cache_id;
+                segment->block_index = k;
+                segment->block_rows = block_rows_;
+                segment->tokens.assign(
+                    state.request().tokens.begin() + static_cast<std::ptrdiff_t>(k * block_rows_),
+                    state.request().tokens.begin() + static_cast<std::ptrdiff_t>((k + 1U) * block_rows_));
+                segment->payload.bytes = segment_bytes(k);
+                checkpoint->segments.push_back(segment);
+                pending.push_back(std::move(segment));
+            }
+            PrefixStateCache::Reservation reservation{};
+            if (!store_->policy().legacy) {
+                auto credits = store_->reserve(store_->incremental_bytes(*checkpoint), checkpoint.get());
+                if (!credits) {
+                    capture_decline(PrefixCertificateDecline::prefix_capture_budget);
+                    return;
+                }
+                reservation = std::move(credits);
+            }
+            std::uint64_t captured_bytes = 0;
+            for (const auto& segment : pending) {
+                const auto k = segment->block_index;
+                segment->payload = store_->allocate(segment->payload.bytes, reservation, true);
+                if (q && k < local_blocks) {
+                    const auto& src = local_checkpoint->segments[static_cast<std::size_t>(k)]->payload;
+                    if (src.bytes != segment->payload.bytes || (src.bytes && !src.data)) return;
+                    if (src.bytes) std::memcpy(segment->payload.data.get(), src.data.get(), static_cast<std::size_t>(src.bytes));
+                } else {
+                    std::uint64_t offset = 0;
+                    for (std::size_t c = 0; c < rows_.size(); ++c) {
+                        const auto& row = rows_[c];
+                        const auto bytes = row.bytes * row_count(row, k);
+                        if (bytes) {
+                            const auto comp = state.component(c);
+                            const auto src_offset = row_first(row, k) * row.bytes;
+                            if (src_offset + bytes > comp.size()) return;
+                            std::memcpy(segment->payload.data.get() + offset, comp.data() + src_offset,
+                                static_cast<std::size_t>(bytes));
+                        }
+                        offset += bytes;
+                    }
+                }
+                captured_bytes += segment->payload.bytes;
+            }
+            checkpoint->fixed = store_->allocate(fixed_bytes_, reservation);
+            if (fixed_bytes_) {
+                const auto blob = state.fixed_blob();
+                if (blob.size() != fixed_bytes_) return;
+                std::memcpy(checkpoint->fixed.data.get(), blob.data(), static_cast<std::size_t>(fixed_bytes_));
+            }
+            if (store_->insert(std::move(checkpoint), &reservation)) {
+                request_->captured_segment_bytes += captured_bytes;
+                request_->captured_fixed_bytes += fixed_bytes_;
+                ++request_->captured_checkpoints;
+                request_->capture_ms += ms(start);
+                request_->rtx_cached = true;
+            } else {
+                capture_decline(PrefixCertificateDecline::prefix_capture_budget);
+            }
+        } catch (const PrefixCacheHeadroomRefusal&) {
+            capture_decline(PrefixCertificateDecline::prefix_capture_headroom);
+        } catch (const PrefixCacheAllocationFailure&) {
+            capture_decline(PrefixCertificateDecline::prefix_capture_allocation_failed);
+        } catch (const std::bad_alloc&) {
+            capture_decline(PrefixCertificateDecline::prefix_capture_allocation_failed);
+        } catch (...) {
+            // Opportunistic caching of an already-restored import must never fail the live request.
+        }
+    }
+
+    // Turn 2+ cache hit for a previously imported RTX state stored under rtx_import_cache_identity().
+    std::uint64_t try_restore_cached_rtx_state(SerialSessionContext& session, std::span<const std::uint32_t> prompt,
+        const std::function<void()>& reset_target) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto cache_id = rtx_import_cache_identity();
+        const auto limit = prompt.size() - 1U;
+        std::shared_ptr<const PrefixCacheCheckpoint> checkpoint;
+        try {
+            checkpoint = store_->find_longest(cache_id, prompt, block_rows_, limit, retain_, conversation_);
+        } catch (const PrefixCacheFatalError&) {
+            throw;
+        } catch (const std::exception&) {
+            return 0;
+        }
+        if (!checkpoint) return 0;
+        request_->lookup_ms = ms(start);
+        const auto restore_start = std::chrono::steady_clock::now();
+        std::optional<Metadata> meta;
+        bool target_written = false;
+        std::uint64_t position = 0;
+        const auto restored = restore_prefix_or_recompute([&] {
+            meta.emplace(restore_checkpoint(session, *checkpoint));
+            target_written = true;
+            if (restore_hook_) restore_hook_(meta->position);
+            position = restore_finish(session, std::move(*meta));
+        }, [&] {
+            restore_rollback(session, reset_target, meta, target_written);
+        });
+        request_->restore_ms = ms(restore_start);
+        if (!restored) return 0;
+        imported_ = true;
+        request_->rtx_import = true;
+        request_->rtx_cache_hit = true;
+        request_->rtx_sha_ok = true;
+        request_->rtx_position = position;
+        request_->rtx_bytes = request_->restored_bytes;
+        request_->rtx_restore_ms = request_->restore_ms;
+        return position;
     }
 
     struct Row { std::uintptr_t address = 0; std::uint64_t bytes = 0; std::uint32_t shift = 0; std::string id; };

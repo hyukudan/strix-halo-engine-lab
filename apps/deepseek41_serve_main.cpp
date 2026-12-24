@@ -196,6 +196,7 @@
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/native_loop_service.hpp"
+#include "strix/serve/rtx_prefill_client.hpp"
 #include "deepseek41/serve_entry.hpp"
 
 #include <algorithm>
@@ -291,6 +292,9 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::uint32_t import_timeout_ms = 300000;  // receiver deadline from enqueue to commit
     bool pair_import_commit = true;  // rank 0 selects the protocol in the import command
     std::uint32_t import_frames_port = 0;  // --import-frames PORT: the same imports as strix::handoff sessions (0: off)
+    std::string rtx_prefill_url;           // --rtx-prefill URL: opt-in automatic RTX prefill offload (empty: off)
+    std::string rtx_prefill_handoff;       // --rtx-prefill-handoff URL: explicit local /admin/import-state callback URL
+    std::uint32_t rtx_prefill_min_tokens = 2048;  // --rtx-prefill-min-tokens N
     unsigned connect_timeout = 60, peer_timeout = 60;
     bool tp = true, engram_direct = true, describe = false, describe_parts = false;
     bool device_prefill = true;                      // --prefill-path device (default since P15; rows = the batch steps)
@@ -3304,6 +3308,25 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         return r.owner.valid() ? runtime.inspect(r.owner) : runtime.inspect(r.pending);
     };
     // DS41 request ownership binding ends.
+    std::shared_ptr<serve::RtxPrefillClient> rtx_prefill;
+    if (!a.rtx_prefill_url.empty()) {
+        serve::RtxPrefillOffloadConfig rcfg;
+        rcfg.url = a.rtx_prefill_url;
+        rcfg.min_tokens = a.rtx_prefill_min_tokens;
+        rcfg.handoff_url = a.rtx_prefill_handoff;
+        rcfg.handoff_api_key = config.api_key;
+        rtx_prefill = std::make_shared<serve::RtxPrefillClient>(std::move(rcfg));
+        auto prev = std::move(config.prepare_job);
+        config.prepare_job = [prev = std::move(prev), rtx_prefill](
+                                 const serve::HttpRequest& req, const serve::Json& body, serve::GenerationJob& job) {
+            if (prev) prev(req, body, job);
+            // DS41 imported state carries a greedy token only; skip sampled, vision, session, cancelled or short requests.
+            if (job.embeds || !job.session_id.empty() || job.sampling.temperature != 0.0 || job.sampling.history ||
+                (job.client_gone && job.client_gone())) return;
+            if (job.prompt.size() < rtx_prefill->min_tokens()) return;
+            (void)rtx_prefill->try_prefill(job.prompt, job.prompt.size(), job.max_tokens);
+        };
+    }
     serve::ApiService api(config, tokenizer, queue, a.context, engine_samples);
     // The listener config of the family's own binary; strix-serve applies its own and then configure below.
     serve::HttpServerConfig http;
@@ -3338,6 +3361,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         c.max_connections = a.max_connections;
     };
     http_bindings.listening = [&](const serve::HttpServerConfig& bound, std::uint16_t port) {
+        if (rtx_prefill) rtx_prefill->set_default_handoff_origin(bound.bind_address, port, "/admin/import-state");
         if (a.import_frames_port != 0U) {
             frames = std::make_unique<strix::deepseek41::pieces::FramesImportListener>(
                 static_cast<std::uint16_t>(a.import_frames_port),
@@ -5343,9 +5367,10 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
                   std::uint32_t rank, const serve::ServiceFactory::ServeScoped* scoped = nullptr,
                   std::optional<serve::CohortReplicaOwner> owner = std::nullopt) {
     namespace dsv = strix::deepseek41::serve;
-    if (!a.device_prefill || !a.vision.empty() || !a.hetero_listen.empty() || a.import_frames_port != 0U || a.session_explicit)
+    if (!a.device_prefill || !a.vision.empty() || !a.hetero_listen.empty() || a.import_frames_port != 0U ||
+        !a.rtx_prefill_url.empty() || a.session_explicit)
         throw std::invalid_argument("--serve-route cohort serves text requests on the device prefill path: no --vision, "
-                                    "--hetero-listen, --import-frames or session options on this route");
+                                    "--hetero-listen, --import-frames, --rtx-prefill or session options on this route");
     const auto draft_ranks = a.cohort_lane_spec ? a.dspark_ranks : 0U;
     const auto route = serve::decode_route_name(a.decode_route);
     if (draft_ranks != 0U) dog.pause(true);
@@ -6112,6 +6137,18 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
                 throw std::invalid_argument("--import-timeout-ms expects 1..300000");
         }
         else if (s == "--import-frames") a.import_frames_port = u32();
+        else if (s == "--rtx-prefill") {
+            const auto url = next();
+            (void)serve::parse_http_url(url);
+            a.rtx_prefill_url = url;
+        } else if (s == "--rtx-prefill-handoff") {
+            const auto url = next();
+            (void)serve::parse_http_url(url);
+            a.rtx_prefill_handoff = url;
+        } else if (s == "--rtx-prefill-min-tokens") {
+            a.rtx_prefill_min_tokens = u32();
+            if (a.rtx_prefill_min_tokens == 0U) throw std::invalid_argument("--rtx-prefill-min-tokens must be positive");
+        }
         else if (s == "--connect-timeout") a.connect_timeout = static_cast<unsigned>(std::stoul(next()));
         else if (s == "--peer-timeout") a.peer_timeout = static_cast<unsigned>(std::stoul(next()));
         else if (s == "--describe-json") a.describe_parts = true;
@@ -6336,6 +6373,8 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (a.prefix_disk_mb != 0U && a.prefix_dir.empty()) throw std::invalid_argument("--prefix-cache-disk-mb needs --prefix-cache-dir");
     if (a.cohort() && (!a.prefix_dir.empty() || a.prefix_disk_mb != 0U))
         throw std::invalid_argument("--prefix-cache-dir and --prefix-cache-disk-mb require --serve-route native");
+    if (!a.hetero_listen.empty() && !a.rtx_prefill_url.empty())
+        throw std::invalid_argument("--rtx-prefill cannot be combined with --hetero-listen");
     if (!a.hetero_listen.empty() && a.hetero_token.empty()) throw std::invalid_argument("--hetero-listen needs --hetero-token-file");
     if (!a.hetero_listen.empty() && a.prefix_cache_mb != 0U)
         throw std::invalid_argument("--hetero-listen does not take the prefix cache (the pair does not keep layers [0, cut) of a split request)");
