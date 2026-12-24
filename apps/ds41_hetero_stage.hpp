@@ -56,6 +56,7 @@ struct StageOptions {
     std::chrono::seconds connect_wait{600};
     std::chrono::seconds timeout{120};  // every wait for a FRONT answer
     bool local = false;          // --hetero-local: the FRONT half on this forward
+    bool stream_bf16 = false;    // opt-in BF16 seam packing (or STRIX_DS41_PIPE_STREAM_BF16=1)
     std::string engine = "strix-deepseek41-batch";
 };
 
@@ -75,6 +76,8 @@ public:
         const auto& cfg = fwd_.model().config;
         geo_ = pipe::boundary_geometry(cfg);
         if (o_.cut == 0U || o_.cut >= cfg.num_hidden_layers) throw std::invalid_argument("--hetero-cut must be in [1, layers)");
+        allow_stream_bf16_ = o_.stream_bf16 || pipe::stream_bf16_enabled();
+        stream_bf16_ = o_.local && allow_stream_bf16_;
     }
     Stage(const Stage&) = delete;
     Stage& operator=(const Stage&) = delete;
@@ -84,12 +87,18 @@ public:
     // step, so no rank sits in a device exchange past the transport's no-progress limit; it ends with rank 0's verdict.
     void connect() {
         if (o_.local) return;
-        const auto beat = [&](std::uint32_t status) {  // 0 waiting, 1 connected, 2 failed (rank 1 gets rank 0's)
+        const auto beat = [&](std::uint32_t status) {  // 0 waiting, 1 connected, 2 failed (rank 1 gets rank 0's + negotiated flags)
             if (o_.world != 2U) return status;
             std::array<std::byte, 64> out{}, in{};
+            std::uint32_t negotiated = stream_bf16_ ? pipe::kFlagStreamBf16 : 0U;
             std::memcpy(out.data(), &status, 4);
+            std::memcpy(out.data() + 4, &negotiated, 4);
             exchange_(out, in);
-            if (o_.rank == 1U) std::memcpy(&status, in.data(), 4);
+            if (o_.rank == 1U) {
+                std::memcpy(&status, in.data(), 4);
+                std::memcpy(&negotiated, in.data() + 4, 4);
+                if (status == 1U) stream_bf16_ = (negotiated & pipe::kFlagStreamBf16) != 0U;
+            }
             return status;
         };
         if (o_.rank != 0U) {
@@ -144,11 +153,16 @@ private:
         else if (mh.slots < o_.slots) ack.status = 5, ack.message = "the FRONT holds " + std::to_string(mh.slots) + " slots, " + std::to_string(o_.slots) + " needed";
         else if (auto why = pipe::refuse_stage_declaration(h.numeric_identity, ack.numeric_identity); !why.empty())
             ack.status = pipe::kStatusNumericIdentity, ack.message = std::move(why);
-        conn_->send(pipe::MsgType::hello_ack, first.header.request, pipe::encode(ack));
-        std::printf("hetero: FRONT %s backend %s (%s), %u slots x %u rows, max positions %u: %s\n", conn_->peer().c_str(), h.backend.c_str(),
-                    h.numeric_identity.c_str(), mh.slots, mh.max_rows, h.max_positions, ack.status == 0U ? "accepted" : ack.message.c_str());
+        const bool front_wants_bf16 = (first.header.flags & pipe::kFlagStreamBf16) != 0U;
+        const bool use_bf16 = ack.status == 0U && allow_stream_bf16_ && front_wants_bf16;
+        const std::uint32_t ack_flags = use_bf16 ? pipe::kFlagStreamBf16 : 0U;
+        conn_->send(pipe::MsgType::hello_ack, first.header.request, pipe::encode(ack), ack_flags);
+        std::printf("hetero: FRONT %s backend %s (%s), %u slots x %u rows, max positions %u, stream %s: %s\n", conn_->peer().c_str(), h.backend.c_str(),
+                    h.numeric_identity.c_str(), mh.slots, mh.max_rows, h.max_positions, use_bf16 ? "bf16" : "fp32",
+                    ack.status == 0U ? "accepted" : ack.message.c_str());
         std::fflush(stdout);
         if (ack.status != 0U) throw std::runtime_error("hetero: FRONT refused: " + ack.message);
+        stream_bf16_ = use_bf16;
         front_rows_ = mh.max_rows;
         front_positions_ = h.max_positions;
         conn_->set_busy_poll(true);
@@ -206,6 +220,7 @@ public:
             payloads_.clear();
             for (const auto& b : front) {
                 pipe::StepMsg sm;
+                sm.flags = stream_bf16_ ? pipe::kStepStreamBf16 : 0U;
                 sm.boundary = b;
                 payloads_.push_back(pipe::encode(sm));
             }
@@ -243,6 +258,8 @@ public:
         boundaries_.clear();
         for (const auto& p : payloads_) {
             auto sm = pipe::decode_step(p, geo_, BatchForward::max_rows, true);
+            if (!stream_bf16_ && (sm.flags & pipe::kStepStreamBf16) != 0U)
+                throw pipe::WireError("hetero: received BF16 stream without kFlagStreamBf16 negotiation");
             boundaries_.push_back(std::move(sm.boundary));
         }
         const auto t1 = std::chrono::steady_clock::now();
@@ -273,6 +290,7 @@ public:
     [[nodiscard]] const StageStats& stats() const noexcept { return stats_; }
     [[nodiscard]] std::uint32_t cut() const noexcept { return o_.cut; }
     [[nodiscard]] bool local() const noexcept { return o_.local; }
+    [[nodiscard]] bool stream_bf16() const noexcept { return stream_bf16_; }
 
 private:
     struct Segment {
@@ -358,6 +376,7 @@ private:
     std::map<std::uint32_t, std::uint32_t> commits_;
     std::uint64_t next_request_ = 2;
     std::uint32_t front_rows_ = 0, front_positions_ = 0;
+    bool allow_stream_bf16_ = false, stream_bf16_ = false;
     std::uint64_t bytes_in_ = 0;
     std::vector<std::vector<std::uint8_t>> payloads_;
     std::vector<pipe::Boundary> boundaries_;

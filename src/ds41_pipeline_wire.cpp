@@ -1,6 +1,9 @@
 #include "strix/ds41_pipeline_wire.hpp"
 
 #include "strix/dist/frame_checksum.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/pair/bf16_wire.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -213,10 +216,10 @@ BoundaryPlan plan_boundary(const std::vector<deepseek41::LayerAttributes>& layer
     return p;
 }
 
-StepBytes step_bytes(const BoundaryPlan& plan, const BoundaryGeometry& g, std::uint32_t position, std::uint32_t rows) {
+StepBytes step_bytes(const BoundaryPlan& plan, const BoundaryGeometry& g, std::uint32_t position, std::uint32_t rows, bool stream_bf16) {
     StepBytes b;
     b.tokens = std::uint64_t{rows} * 4U;
-    b.stream = g.stream_bytes_per_row() * rows;
+    b.stream = g.stream_bytes_per_row(stream_bf16) * rows;
     b.mix = std::uint64_t{rows} * g.mix_floats() * 4U;
     constexpr std::uint64_t section_header = 16U;
     b.framing = kHeaderBytes + 24U + section_header;  // step fields + the mix section
@@ -349,6 +352,36 @@ HelloAck decode_hello_ack(std::span<const std::uint8_t> p) {
     return m;
 }
 
+bool stream_bf16_enabled() {
+    return envcfg::flag("STRIX_DS41_PIPE_STREAM_BF16", false, EnvFlagMatch::exact);
+}
+
+void pack_stream_bf16(std::span<const float> src, std::span<std::uint8_t> dst, bool require_exact) {
+    if (dst.size() != pair::bf16_wire::wire_bytes(src.size()))
+        throw WireError("stream bf16 pack: size mismatch");
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        std::uint16_t h = 0;
+        if (require_exact) {
+            bool exact = true;
+            h = pair::bf16_wire::encode(src[i], exact);
+            if (!exact) throw WireError("stream bf16 pack: non-BF16 FP32 residual at index " + std::to_string(i));
+        } else {
+            h = weight::scalar_float::bf16_encode(src[i]);
+        }
+        dst[2U * i] = static_cast<std::uint8_t>(h & 0xffU);
+        dst[2U * i + 1U] = static_cast<std::uint8_t>(h >> 8U);
+    }
+}
+
+void unpack_stream_bf16(std::span<const std::uint8_t> src, std::span<float> dst) {
+    if (src.size() != pair::bf16_wire::wire_bytes(dst.size()))
+        throw WireError("stream bf16 unpack: size mismatch");
+    for (std::size_t i = 0; i < dst.size(); ++i) {
+        const auto h = static_cast<std::uint16_t>(std::uint16_t{src[2U * i]} | (std::uint16_t{src[2U * i + 1U]} << 8U));
+        dst[i] = pair::bf16_wire::decode(h);
+    }
+}
+
 std::vector<std::uint8_t> encode(const StepMsg& m) {
     const auto& b = m.boundary;
     Writer w;
@@ -356,9 +389,17 @@ std::vector<std::uint8_t> encode(const StepMsg& m) {
     w.put(b.position);
     w.put(b.rows);
     w.put(static_cast<std::uint32_t>(b.sections.size()));
-    w.put(static_cast<std::uint64_t>(b.stream.size()));
+    const auto* stream_ptr = b.stream_data();
+    const std::size_t stream_n = b.stream_floats();
+    w.put(static_cast<std::uint64_t>(stream_n));
     w.u32s(b.tokens);
-    w.floats(b.stream);
+    if ((m.flags & kStepStreamBf16) != 0U) {
+        std::vector<std::uint8_t> packed(pair::bf16_wire::wire_bytes(stream_n));
+        pack_stream_bf16({stream_ptr, stream_n}, packed, false);
+        w.bytes(packed);
+    } else {
+        w.floats({stream_ptr, stream_n});
+    }
     for (const auto& s : b.sections) {
         w.put(static_cast<std::uint16_t>(s.kind));
         w.put(static_cast<std::uint16_t>(s.layer));
@@ -383,7 +424,11 @@ StepMsg decode_step(std::span<const std::uint8_t> p, const BoundaryGeometry& g, 
     const auto stream = r.get<std::uint64_t>();
     if (stream != std::uint64_t{b.rows} * g.hc * g.hidden) r.fail("stream size");
     b.tokens = r.u32s(b.rows);
-    if (view_stream) {
+    if ((m.flags & kStepStreamBf16) != 0U) {
+        const auto bytes = r.bytes(pair::bf16_wire::wire_bytes(static_cast<std::size_t>(stream)));
+        b.stream.resize(static_cast<std::size_t>(stream));
+        unpack_stream_bf16(bytes, b.stream);
+    } else if (view_stream) {
         const auto bytes = r.bytes(stream * 4U);
         b.stream_view = reinterpret_cast<const float*>(bytes.data());  // the payload's FP32 bytes (little-endian host)
         b.stream_view_floats = static_cast<std::size_t>(stream);
