@@ -290,7 +290,8 @@ void select_vrows(std::uint32_t l, std::uint32_t row0, std::uint32_t a, std::uin
     }
     const std::uint32_t* const tpos = vrows_positions() + i0;
     linear_vrows(blk(l, "indexer.attn_q_b.weight"), vr.qa + std::size_t{i0} * c.q_lora, c.q_lora, kIdxHeads * kIdxDim, m, vr.iq);
-    rp::launch<rp::Round::bf16>({vr.iq, m, kIdxHeads, kIdxHeads * kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cos_idx, sin_idx, tpos, false}, s);
+    const auto [cs_idx, sn_idx] = rope_tables_for_slot(bound, true, vrow_position(i0), vrow_position(i0) + m);
+    rp::launch<rp::Round::bf16>({vr.iq, m, kIdxHeads, kIdxHeads * kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cs_idx, sn_idx, tpos, false}, s);
     linear_vrows(blk(l, "indexer.proj.weight"), vr.xn + std::size_t{i0} * c.hidden, c.hidden, kIdxHeads, m, vr.hwraw, false);
     check(hipMemsetAsync(vr.hist0, 0, std::size_t{m} * 256U * sizeof(std::uint32_t), s), "score histogram verify rows clear");
     const unsigned P = vrows_score_groups(vrow_position(i0), m);
@@ -384,11 +385,13 @@ void index_groups_vrows(std::uint32_t l, GroupKeyWindow groups) {
     constexpr std::uint64_t bf16_square = std::uint64_t{kIdxDim} * kIdxDim * sizeof(std::uint16_t);
     const auto* ape = tensor_of(l, "indexer_compressor_ape.weight", 0U, std::uint64_t{kIdxRatio} * kIdxDim * sizeof(float)).f();
     const auto* nw = tensor_of(l, "indexer_compressor_norm.weight", 0U, std::uint64_t{kIdxDim} * sizeof(float)).f();
+    const auto [cs_idx, sn_idx] = rope_tables_for_slot(
+        bound, true, groups.first * kIdxRatio, (groups.first + groups.count - 1U) * kIdxRatio + 1U);
     const auto enqueue = [&](auto weights) {
         const PoolViewOf<decltype(weights)> view{tkeys[l], tk_rows[l].ring, iota + groups.first, weights, vr.group_output};
         check(publish_group_keys<strix::hip::arch::LaunchRequirement::Rdna3Layout>(
                   view, groups.count, vr.group_positions + groups.first, kIdxDim / 2U, kIdxDim / 4U,
-                  cos_idx, sin_idx, gkeys[l], flag, s), "verify index groups publish");
+                  cs_idx, sn_idx, gkeys[l], flag, s), "verify index groups publish");
     };
     if (t(blk(l, "indexer_compressor_value.weight")).type == kTypeBf16) {
         const auto& wv = tensor_of(l, "indexer_compressor_value.weight", kTypeBf16, bf16_square);
@@ -416,7 +419,24 @@ void cache_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> latent[l] (+ t
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(strix::ops::norm::rmsnorm_strided_kernel<NormTraits, 256>), dim3(R), dim3(256), 0, s,
                          vr.ckv, std::size_t{row}, kvn, 0, kl, c.rms_eps, vr.ckv, std::size_t{row});
     check(hipGetLastError(), "rmsnorm verify rows launch");
-    rp::launch<rp::Round::bf16>({vr.ckv, R, 1U, row, row, kl, rope / 2U, idx ? cos_idx : cos_swa, idx ? sin_idx : sin_swa, positions, false}, s);
+    if (vr.ng > 1U) {
+        bool any_mrope = false;
+        for (const auto& g : vr.grp) {
+            const auto* img = slot_image(g.slot);
+            if (img && g.pos0 < img->override_until) { any_mrope = true; break; }
+        }
+        if (!any_mrope) {
+            rp::launch<rp::Round::bf16>({vr.ckv, R, 1U, row, row, kl, rope / 2U, idx ? cos_idx : cos_swa, idx ? sin_idx : sin_swa, positions, false}, s);
+        } else {
+            for_groups(R, [&](std::uint32_t row0, std::uint32_t n, std::uint32_t p0) {
+                const auto [cs, sn] = rope_tables_for_slot(bound, idx, p0, p0 + n);
+                rp::launch<rp::Round::bf16>({vr.ckv + std::size_t{row0} * row, n, 1U, row, row, kl, rope / 2U, cs, sn, iota + p0, false}, s);
+            });
+        }
+    } else {
+        const auto [cs, sn] = rope_tables_for_slot(bound, idx, vr.p0, vr.p0 + R);
+        rp::launch<rp::Round::bf16>({vr.ckv, R, 1U, row, row, kl, rope / 2U, cs, sn, positions, false}, s);
+    }
     // each group's rows into its slot's caches (one group: the incumbent single store over the R rows)
     for_groups(R, [&](std::uint32_t row0, std::uint32_t n, std::uint32_t p0) {
         check(dcr::store_rows({vr.ckv + std::size_t{row0} * row, row, iota + p0, 0U, n, latent_rows[l], latent[l], flag}, s),
@@ -470,9 +490,26 @@ void attention_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
     linear_vrows(blk(l, "attn_q_a.weight"), vr.xn, h, c.q_lora, R, vr.qa);
     norm_rows(vr.qa, t(blk(l, "attn_q_a_norm.weight")).f(), c.q_lora, R, vr.qa);
     linear_vrows(blk(l, "attn_q_b.weight"), vr.qa, c.q_lora, H * qk, R, vr.qv);
-    const float* cs = idx ? cos_idx : cos_swa;
-    const float* sn = idx ? sin_idx : sin_swa;
-    rp::launch<rp::Round::bf16>({vr.qv, R, H, H * qk, qk, c.qk_nope, rope / 2U, cs, sn, positions, false}, s);
+    if (vr.ng > 1U) {
+        bool any_mrope = false;
+        for (const auto& g : vr.grp) {
+            const auto* img = slot_image(g.slot);
+            if (img && g.pos0 < img->override_until) { any_mrope = true; break; }
+        }
+        if (!any_mrope) {
+            const float* cs = idx ? cos_idx : cos_swa;
+            const float* sn = idx ? sin_idx : sin_swa;
+            rp::launch<rp::Round::bf16>({vr.qv, R, H, H * qk, qk, c.qk_nope, rope / 2U, cs, sn, positions, false}, s);
+        } else {
+            for_groups(R, [&](std::uint32_t row0, std::uint32_t n, std::uint32_t p0) {
+                const auto [cs, sn] = rope_tables_for_slot(bound, idx, p0, p0 + n);
+                rp::launch<rp::Round::bf16>({vr.qv + std::size_t{row0} * qrow, n, H, H * qk, qk, c.qk_nope, rope / 2U, cs, sn, iota + p0, false}, s);
+            });
+        }
+    } else {
+        const auto [cs, sn] = rope_tables_for_slot(bound, idx, vr.p0, vr.p0 + R);
+        rp::launch<rp::Round::bf16>({vr.qv, R, H, H * qk, qk, c.qk_nope, rope / 2U, cs, sn, positions, false}, s);
+    }
     cache_vrows(l, R);
     const auto& kb = t(blk(l, "attn_k_b.weight"));
     if (kb.type == 8U) absorb_vrows(kb.p, H, c.qk_nope, kl, vr.qv, qk, qrow, vr.qfull, row, frow, R);
@@ -783,8 +820,7 @@ void attention_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, t
     linear_vrows(blk(l, "attn_q_a.weight"), vr.xn, h, c.q_lora, R, vr.qa);
     norm_rows(vr.qa, t(blk(l, "attn_q_a_norm.weight")).f(), c.q_lora, R, vr.qa);
     linear_vrows_range(blk(l, "attn_q_b.weight"), vr.qa, c.q_lora, H * qk, {std::size_t{h0} * qk, qs}, R, vr.qv);
-    const float* cs = idx ? cos_idx : cos_swa;
-    const float* sn = idx ? sin_idx : sin_swa;
+    const auto [cs, sn] = rope_tables_for_slot(bound, idx, vr.p0, vr.p0 + R);
     rp::launch<rp::Round::bf16>({vr.qv, R, Hs, Hs * qk, qk, c.qk_nope, rope / 2U, cs, sn, positions, false}, s);
     cache_vrows(l, R);
     const auto& kb = t(blk(l, "attn_k_b.weight"));
@@ -989,12 +1025,29 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         for (std::size_t i = 0; i < four.size(); ++i) four[i] = toks[i / 4U];
         launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, four, vr.x0, c.hidden, s);
         glu::launch_epilogue<glu::Round::bf16>(vr.x0, nullptr, n * R, n * R, vr.x0, s);  // the BF16 embedding module's output
+        if (vr.ng > 1U) {
+            for (const auto& g : vr.grp)
+                splice_image_embeddings_range(slot_image(g.slot), toks + g.row0, g.pos0, g.rows, 4U,
+                                              vr.x0 + std::size_t{g.row0} * n);
+        } else {
+            splice_image_embeddings_range(slot_image(bound), toks, vr.p0, R, 4U, vr.x0);
+        }
     }
     // Attention binds positions, cache slots, and position-dependent tiles.
     // Keep those launches and Engram uploads on the stream between captured
     // FFN stages. The TP path also contains host-driven joins.
+    bool vrows_has_image = false;
+    if (vr.ng > 1U) {
+        for (const auto& g : vr.grp) {
+            const auto* img = slot_image(g.slot);
+            if (img && g.pos0 < img->override_until) { vrows_has_image = true; break; }
+        }
+    } else {
+        const auto* img = slot_image(bound);
+        vrows_has_image = img && vr.p0 < img->override_until;
+    }
     VrowsGraphs::Programs* programs = nullptr;
-    if (vrows_graphs && tp.world == 1U && !strix::moe_core::route_tap_active()) {
+    if (vrows_graphs && tp.world == 1U && !strix::moe_core::route_tap_active() && !vrows_has_image) {
         using strix::exec::WidthGraphKind;
         // FFN and output use flat rows independent of vr.ng (group partition). Keying without vr.ng avoids
         // multi-slot LRU thrashing across varying active lane counts with the same physical row width R.
@@ -1176,6 +1229,7 @@ void configure_slots(std::uint32_t n, std::uint32_t prefill_cap) {
     book.configure(n, context, vr.max);
     book.set_committed(0U, pos);
     seqs.resize(n);
+    slot_images.resize(n);
     slot_cache_bytes = 0;
     auto own = [this](std::uint16_t* p) -> std::uint16_t* {
         if (p == nullptr) return nullptr;
@@ -1224,6 +1278,7 @@ void reset_slot(std::uint32_t slot) {
     pos = 0U;
     tokens.clear();
     res_start = kNoResident;
+    clear_slot_image(slot);
 }
 
 const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t n, const std::uint32_t* toks,

@@ -55,6 +55,7 @@
 #include "strix/profiles/hy4.hpp"
 #include "strix/q6p_registry.hpp"
 #include "strix/numeric/f16_bits.hpp"
+#include "strix/vision/mrope.hpp"
 #include "strix/weight/calib_moments.hpp"
 #include "strix/weight/host_lowbit_gptq.hpp"
 
@@ -228,6 +229,205 @@ struct Forward::Impl {
     std::vector<std::uint16_t*> latent;
     std::vector<strix::attn::cache_rows::Rows> latent_rows;
     float *cos_idx = nullptr, *sin_idx = nullptr, *cos_swa = nullptr, *sin_swa = nullptr;
+    // Multimodal per-slot image rows & KV-aligned M-RoPE table overrides (null / unallocated on text-only paths).
+    struct SlotImage {
+        struct Span {
+            std::uint64_t first = 0;
+            std::uint32_t count = 0;
+            std::uint64_t row = 0;
+        };
+        std::uint64_t generation = 0;
+        std::uint32_t native_from = 0;
+        std::uint32_t override_until = 0;
+        std::uint32_t token = 0;
+        std::uint32_t row_count = 0;
+        std::vector<Span> spans;
+        std::uint16_t* rows = nullptr;  // device BF16 [row_count][hidden]
+        std::vector<float> cos_idx, sin_idx, cos_swa, sin_swa;  // host [override_until][32]
+        SlotImage() = default;
+        SlotImage(const SlotImage&) = delete;
+        SlotImage& operator=(const SlotImage&) = delete;
+        ~SlotImage() {
+            if (rows) (void)hipFree(rows);
+        }
+    };
+    struct MropeTables {
+        float *cos_idx = nullptr, *sin_idx = nullptr, *cos_swa = nullptr, *sin_swa = nullptr;
+        std::uint32_t capacity = 0;
+        std::uint32_t dirty = 0;
+        std::uint64_t loaded_gen = 0;
+        void free_all() noexcept {
+            if (cos_idx) (void)hipFree(cos_idx);
+            if (sin_idx) (void)hipFree(sin_idx);
+            if (cos_swa) (void)hipFree(cos_swa);
+            if (sin_swa) (void)hipFree(sin_swa);
+            cos_idx = sin_idx = cos_swa = sin_swa = nullptr;
+            capacity = dirty = 0;
+            loaded_gen = 0;
+        }
+    } mrope;
+    std::vector<std::shared_ptr<SlotImage>> slot_images;
+    std::uint64_t next_image_gen = 1;
+
+    [[nodiscard]] const SlotImage* slot_image(std::uint32_t slot) const noexcept {
+        return slot < slot_images.size() ? slot_images[slot].get() : nullptr;
+    }
+    void clear_slot_image(std::uint32_t slot) {
+        if (slot >= slot_images.size() || !slot_images[slot]) return;
+        if (s) check(hipStreamSynchronize(s), "slot image clear sync");
+        if (mrope.loaded_gen == slot_images[slot]->generation) mrope.loaded_gen = 0;
+        slot_images[slot].reset();
+    }
+    void bind_slot_image(std::uint32_t slot, const strix::vision::ImagePromptPlan& plan,
+                         const std::array<std::uint8_t, 32>& axis) {
+        const std::uint32_t slots_avail = seqs.empty() ? 1U : static_cast<std::uint32_t>(seqs.size());
+        if (slot >= slots_avail) throw std::out_of_range("hy4 hip forward: slot image slot out of range");
+        if (slot_images.size() < slots_avail) slot_images.resize(slots_avail);
+        clear_slot_image(slot);
+        if (plan.empty()) return;
+        if (plan.width != c.hidden || plan.token >= c.vocab)
+            throw std::invalid_argument("hy4 hip forward: image plan width or token disagrees with model");
+        if (c.qk_rope != 64U)
+            throw std::invalid_argument("hy4 hip forward: M-RoPE binding expects qk_rope == 64");
+        for (unsigned j = 0; j < 32U; ++j)
+            if (axis[j] > 2U) throw std::invalid_argument("hy4 hip forward: M-RoPE axis out of range");
+        const std::uint64_t native_from = plan.native_from();
+        const std::uint64_t until = std::min<std::uint64_t>(plan.override_until(kIdxRatio), context);
+        if (native_from > context || until > context)
+            throw std::invalid_argument("hy4 hip forward: image prompt exceeds forward context");
+        if (plan.positions.size() < until)
+            throw std::invalid_argument("hy4 hip forward: image plan lacks KV-aligned M-RoPE positions");
+        const std::size_t total_rows = plan.rows.size() / plan.width;
+        if (total_rows == 0U || plan.rows.size() != total_rows * plan.width)
+            throw std::invalid_argument("hy4 hip forward: invalid image row buffer");
+        for (const auto& sp : plan.spans)
+            if (sp.first + sp.count > native_from || sp.row + sp.count > total_rows)
+                throw std::invalid_argument("hy4 hip forward: image span out of bounds");
+
+        std::uint64_t max_coord = 0;
+        for (std::uint64_t p = 0; p < until; ++p) {
+            for (const auto v : plan.positions[static_cast<std::size_t>(p)]) {
+                if (v < 0 || static_cast<std::uint64_t>(v) >= context)
+                    throw std::invalid_argument("hy4 hip forward: M-RoPE position outside forward context");
+                max_coord = std::max<std::uint64_t>(max_coord, static_cast<std::uint64_t>(v));
+            }
+        }
+        auto img = std::make_shared<SlotImage>();
+        img->generation = next_image_gen++;
+        img->native_from = static_cast<std::uint32_t>(native_from);
+        img->override_until = static_cast<std::uint32_t>(until);
+        img->token = plan.token;
+        img->row_count = static_cast<std::uint32_t>(total_rows);
+        img->spans.reserve(plan.spans.size());
+        for (const auto& sp : plan.spans) img->spans.push_back({sp.first, sp.count, sp.row});
+
+        const std::uint32_t pairs = c.qk_rope / 2U;
+        const auto native_extent = static_cast<std::uint32_t>(max_coord + 1U);
+        const std::span<const std::array<std::int64_t, 3>> pos_span(plan.positions.data(), img->override_until);
+        const auto gather_pair = [&](float theta, std::vector<float>& out_cos, std::vector<float>& out_sin) {
+            std::vector<float> nc(std::size_t{native_extent} * pairs), ns(std::size_t{native_extent} * pairs);
+            strix::ops::rope::build_native_table(theta, pairs, 0U, native_extent, strix::ops::rope::Round::bf16,
+                                                 nc.data(), ns.data());
+            out_cos.resize(std::size_t{img->override_until} * pairs);
+            out_sin.resize(std::size_t{img->override_until} * pairs);
+            strix::vision::mrope_gather_split_rows<32>(nc, ns, pos_span, axis, out_cos, out_sin);
+        };
+        gather_pair(c.rope_theta_indexed, img->cos_idx, img->sin_idx);
+        gather_pair(c.rope_theta_sliding, img->cos_swa, img->sin_swa);
+
+        const std::size_t row_bytes = plan.rows.size() * sizeof(std::uint16_t);
+        check(hipMalloc(&img->rows, row_bytes), "hy4 slot image rows alloc");
+        check(hipMemcpyAsync(img->rows, plan.rows.data(), row_bytes, hipMemcpyHostToDevice, s),
+              "hy4 slot image rows upload");
+        check(hipStreamSynchronize(s), "hy4 slot image upload sync");
+        slot_images[slot] = std::move(img);
+    }
+    void ensure_mrope_loaded(const SlotImage& img, std::uint32_t min_rows) {
+        const std::uint32_t pairs = c.qk_rope / 2U;
+        const std::uint32_t want = std::min(context, std::max(img.override_until, min_rows));
+        if (want > mrope.capacity) {
+            check(hipStreamSynchronize(s), "mrope grow sync");
+            mrope.free_all();
+            const std::uint32_t cap = std::min(context, std::max(want, std::min(context, 4096U)));
+            const std::size_t bytes = std::size_t{cap} * pairs * sizeof(float);
+            check(hipMalloc(&mrope.cos_idx, bytes), "mrope cos_idx alloc");
+            check(hipMalloc(&mrope.sin_idx, bytes), "mrope sin_idx alloc");
+            check(hipMalloc(&mrope.cos_swa, bytes), "mrope cos_swa alloc");
+            check(hipMalloc(&mrope.sin_swa, bytes), "mrope sin_swa alloc");
+            check(hipMemcpyAsync(mrope.cos_idx, cos_idx, bytes, hipMemcpyDeviceToDevice, s), "mrope cos_idx init");
+            check(hipMemcpyAsync(mrope.sin_idx, sin_idx, bytes, hipMemcpyDeviceToDevice, s), "mrope sin_idx init");
+            check(hipMemcpyAsync(mrope.cos_swa, cos_swa, bytes, hipMemcpyDeviceToDevice, s), "mrope cos_swa init");
+            check(hipMemcpyAsync(mrope.sin_swa, sin_swa, bytes, hipMemcpyDeviceToDevice, s), "mrope sin_swa init");
+            mrope.capacity = cap;
+            mrope.dirty = 0;
+            mrope.loaded_gen = 0;
+        }
+        if (mrope.loaded_gen == img.generation) return;
+        if (mrope.dirty > img.override_until) {
+            const std::size_t off = std::size_t{img.override_until} * pairs;
+            const std::size_t bytes = std::size_t{mrope.dirty - img.override_until} * pairs * sizeof(float);
+            check(hipMemcpyAsync(mrope.cos_idx + off, cos_idx + off, bytes, hipMemcpyDeviceToDevice, s), "mrope cos_idx restore");
+            check(hipMemcpyAsync(mrope.sin_idx + off, sin_idx + off, bytes, hipMemcpyDeviceToDevice, s), "mrope sin_idx restore");
+            check(hipMemcpyAsync(mrope.cos_swa + off, cos_swa + off, bytes, hipMemcpyDeviceToDevice, s), "mrope cos_swa restore");
+            check(hipMemcpyAsync(mrope.sin_swa + off, sin_swa + off, bytes, hipMemcpyDeviceToDevice, s), "mrope sin_swa restore");
+        }
+        if (img.override_until != 0U) {
+            const std::size_t bytes = std::size_t{img.override_until} * pairs * sizeof(float);
+            check(hipMemcpyAsync(mrope.cos_idx, img.cos_idx.data(), bytes, hipMemcpyHostToDevice, s), "mrope cos_idx upload");
+            check(hipMemcpyAsync(mrope.sin_idx, img.sin_idx.data(), bytes, hipMemcpyHostToDevice, s), "mrope sin_idx upload");
+            check(hipMemcpyAsync(mrope.cos_swa, img.cos_swa.data(), bytes, hipMemcpyHostToDevice, s), "mrope cos_swa upload");
+            check(hipMemcpyAsync(mrope.sin_swa, img.sin_swa.data(), bytes, hipMemcpyHostToDevice, s), "mrope sin_swa upload");
+        }
+        mrope.dirty = img.override_until;
+        mrope.loaded_gen = img.generation;
+    }
+    [[nodiscard]] std::pair<const float*, const float*> rope_tables_for_slot(std::uint32_t slot, bool idx,
+                                                                             std::uint32_t first_pos,
+                                                                             std::uint32_t end_pos) {
+        const auto* img = slot_image(slot);
+        if (!img || first_pos >= img->override_until) {
+            return idx ? std::pair<const float*, const float*>{cos_idx, sin_idx}
+                       : std::pair<const float*, const float*>{cos_swa, sin_swa};
+        }
+        ensure_mrope_loaded(*img, std::max(img->override_until, end_pos));
+        return idx ? std::pair<const float*, const float*>{mrope.cos_idx, mrope.sin_idx}
+                   : std::pair<const float*, const float*>{mrope.cos_swa, mrope.sin_swa};
+    }
+    [[nodiscard]] static std::optional<std::uint32_t> find_image_row(const SlotImage& img,
+                                                                     std::uint32_t position) noexcept {
+        for (const auto& sp : img.spans) {
+            if (position >= sp.first && position - sp.first < sp.count)
+                return static_cast<std::uint32_t>(sp.row + (position - sp.first));
+        }
+        return std::nullopt;
+    }
+    // Overwrites any rows whose position lies in `img->spans` with the slot's BF16 image rows widened to FP32
+    // via the shared launch_hip_embedding_rows (zero new device kernels; no-op when img == nullptr).
+    void splice_image_embeddings_range(const SlotImage* img, const std::uint32_t* toks, std::uint32_t pos0,
+                                       std::uint32_t count, std::uint32_t copies, float* dst) {
+        if (!img || count == 0U || pos0 >= img->native_from) return;
+        const HipEmbeddingTable img_table{img->rows, kTypeBf16, c.hidden, img->row_count};
+        std::vector<std::uint32_t> run;
+        for (std::uint32_t r = 0; r < count;) {
+            const auto row = find_image_row(*img, pos0 + r);
+            if (!row) {
+                ++r;
+                continue;
+            }
+            const std::uint32_t r0 = r;
+            run.clear();
+            while (r < count) {
+                const auto cur = find_image_row(*img, pos0 + r);
+                if (!cur) break;
+                if (toks && toks[r] != img->token)
+                    throw std::invalid_argument("hy4 hip forward: replaced image position does not carry image token");
+                for (std::uint32_t k = 0; k < copies; ++k) run.push_back(*cur);
+                ++r;
+            }
+            launch_hip_embedding_rows(img_table, HipActivationStorage::fp32, run,
+                                      dst + std::size_t{r0} * copies * c.hidden, c.hidden, s);
+        }
+    }
     // indexer (indexed layers, hy4_hip_plan layer_caches): token-key ring, group-key cache by group; shared scratch
     std::vector<std::uint16_t*> tkeys, gkeys;
     std::vector<strix::attn::cache_rows::Rows> tk_rows;
@@ -1864,7 +2064,9 @@ struct Forward::Impl {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(strix::attn_core::group_pool::pool_groups_kernel<PoolView>), dim3(1), dim3(kIdxDim), 0, s, v);
         }
         check(hipGetLastError(), "group pool launch");
-        rp::launch<rp::Round::bf16>({pooled, 1U, 1U, kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cos_idx, sin_idx, dpos + 1, false}, s);
+        const auto [cs_idx, sn_idx] = rope_tables_for_slot(bound, true, pos / kIdxRatio * kIdxRatio,
+                                                           pos / kIdxRatio * kIdxRatio + 1U);
+        rp::launch<rp::Round::bf16>({pooled, 1U, 1U, kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cs_idx, sn_idx, dpos + 1, false}, s);
         check(dcr::store_rows({pooled, kIdxDim, dpos + 2, 0U, 1U, {kIdxDim, 0U}, gkeys[l], flag}, s), "group key store");
     }
 
@@ -1876,7 +2078,8 @@ struct Forward::Impl {
         namespace rp = strix::ops::rope;
         namespace gs = strix::attn_core::group_scan;
         linear(blk(l, "indexer.attn_q_b.weight"), qa, c.q_lora, kIdxHeads * kIdxDim, iq);
-        rp::launch<rp::Round::bf16>({iq, 1U, kIdxHeads, kIdxHeads * kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cos_idx, sin_idx, dpos, false}, s);
+        const auto [cs_idx, sn_idx] = rope_tables_for_slot(bound, true, pos, pos + 1U);
+        rp::launch<rp::Round::bf16>({iq, 1U, kIdxHeads, kIdxHeads * kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cs_idx, sn_idx, dpos, false}, s);
         linear(blk(l, "indexer.proj.weight"), xn, c.hidden, kIdxHeads, hwraw, false);
         check(hipMemsetAsync(hist0, 0, 256U * sizeof(std::uint32_t), s), "score histogram clear");
         const unsigned P = gi::visible_groups(preset::indexer, pos);
@@ -1927,8 +2130,7 @@ struct Forward::Impl {
         }
         norm(qa, t(blk(l, "attn_q_a_norm.weight")).f(), c.q_lora, c.rms_eps, qa);
         linear_rows(blk(l, "attn_q_b.weight"), qa, c.q_lora, H * qk, {std::size_t{h0} * qk, std::size_t{Hs} * qk}, qv);
-        const float* cs = idx ? cos_idx : cos_swa;
-        const float* sn = idx ? sin_idx : sin_swa;
+        const auto [cs, sn] = rope_tables_for_slot(bound, idx, pos, pos + 1U);
         strix::ops::rope::launch<strix::ops::rope::Round::bf16>(
             {qv + std::size_t{h0} * qk, 1U, Hs, H * qk, qk, c.qk_nope, rope / 2U, cs, sn, dpos, false}, s);
         if (!grouped) linear(blk(l, "attn_kv_a_mqa.weight"), xn, c.hidden, row, ckv);
@@ -2460,7 +2662,8 @@ struct Forward::Impl {
         }
         if (ng == 0U) return;
         check(hipGetLastError(), "group pool rows launch");
-        rp::launch<rp::Round::bf16>({pr.pooled, ng, 1U, kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cos_idx, sin_idx, pr.iota4 + g0, false}, s);
+        const auto [cs_idx, sn_idx] = rope_tables_for_slot(bound, true, g0 * kIdxRatio, (g0 + ng - 1U) * kIdxRatio + 1U);
+        rp::launch<rp::Round::bf16>({pr.pooled, ng, 1U, kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cs_idx, sn_idx, pr.iota4 + g0, false}, s);
         check(dcr::store_rows({pr.pooled, kIdxDim, iota + g0, 0U, ng, {kIdxDim, 0U}, gkeys[l], flag}, s), "group key rows store");
     }
 
@@ -2470,7 +2673,8 @@ struct Forward::Impl {
         namespace rp = strix::ops::rope;
         namespace gs = strix::attn_core::group_scan;
         linear_rows(blk(l, "indexer.attn_q_b.weight"), pr.qa + std::size_t{a} * c.q_lora, c.q_lora, kIdxHeads * kIdxDim, n, pr.iq);
-        rp::launch<rp::Round::bf16>({pr.iq, n, kIdxHeads, kIdxHeads * kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cos_idx, sin_idx, iota + p, false},
+        const auto [cs_idx, sn_idx] = rope_tables_for_slot(bound, true, p, p + n);
+        rp::launch<rp::Round::bf16>({pr.iq, n, kIdxHeads, kIdxHeads * kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cs_idx, sn_idx, iota + p, false},
                                     s);
         linear_rows(blk(l, "indexer.proj.weight"), pr.xn + std::size_t{a} * c.hidden, c.hidden, kIdxHeads, n, pr.hwraw, false);
         check(hipMemsetAsync(pr.hist0, 0, std::size_t{n} * 256U * sizeof(std::uint32_t), s), "score histogram rows clear");
@@ -2519,8 +2723,7 @@ struct Forward::Impl {
         linear_rows(blk(l, "attn_q_a.weight"), pr.xn, c.hidden, c.q_lora, R, pr.qa);
         norm_rows(pr.qa, t(blk(l, "attn_q_a_norm.weight")).f(), c.q_lora, R, pr.qa, &a8_qa);
         linear_rows(blk(l, "attn_q_b.weight"), pr.qa, c.q_lora, H * qk, R, pr.qv);
-        const float* cs = idx ? cos_idx : cos_swa;
-        const float* sn = idx ? sin_idx : sin_swa;
+        const auto [cs, sn] = rope_tables_for_slot(bound, idx, p0, p0 + R);
         rp::launch<rp::Round::bf16>({pr.qv, R, H, H * qk, qk, c.qk_nope, rope / 2U, cs, sn, pp, false}, s);
         linear_rows(blk(l, "attn_kv_a_mqa.weight"), pr.xn, c.hidden, row, R, pr.ckv);
         // the latent 512 of each 576-wide row normalised (the norm reads rows of n): gather, norm, scatter back
@@ -2775,6 +2978,7 @@ struct Forward::Impl {
             for (std::size_t i = 0; i < four.size(); ++i) four[i] = tokens[p0 + i / 4U];
             launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, four, pr.x0, c.hidden, s);
             glu::launch_epilogue<glu::Round::bf16>(pr.x0, nullptr, n * R, n * R, pr.x0, s);
+            splice_image_embeddings_range(slot_image(bound), tokens.data() + p0, p0, R, 4U, pr.x0);
         } else if (!resident) {  // X rows of the previous stage (layer pipeline seam); resident: already in pr.x0
             if (seam_bf16) {
                 const std::size_t total = n * R;
@@ -3023,13 +3227,16 @@ struct Forward::Impl {
             const std::array<std::uint32_t, 4> four{token, token, token, token};
             launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, four, x0, c.hidden, s);
             glu::launch_epilogue<glu::Round::bf16>(x0, nullptr, n, n, x0, s);  // the BF16 embedding module's output
+            splice_image_embeddings_range(slot_image(bound), &token, pos, 1U, 4U, x0);
         } else {
             if (state.size() != n) throw std::invalid_argument("hy4 hip forward: state size");
             check(hipMemcpyAsync(x0, state.data(), n * 4U, hipMemcpyHostToDevice, s), "state upload");
         }
         sync_time(times.embed, mark);
         VrowsGraphs::Programs* programs = nullptr;
-        if (vrows_graphs && tp.world == 1U && !timing && !strix::moe_core::route_tap_active()) {
+        const auto* step_img = slot_image(bound);
+        if (vrows_graphs && tp.world == 1U && !timing && !strix::moe_core::route_tap_active() &&
+            (!step_img || pos >= step_img->override_until)) {
             using strix::exec::WidthGraphKind;
             programs = vrows_graphs->programs({{WidthGraphKind::decode, 1U, greedy ? 1U : 2U}, x0, false});
         }
@@ -3191,6 +3398,7 @@ struct Forward::Impl {
         const auto& te = t("token_embd.weight");
         launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32,
                                   std::span<const std::uint32_t>(toks + off, rows_n), nx.xr, c.hidden, s);
+        splice_image_embeddings_range(slot_image(bound), toks + off, vr.p0 + 1U, rows_n, 1U, nx.xr);
         nextn_loaded_rows(rows_n, off, kv_only, [&](std::uint32_t r) { return hid + (off + r) * h; });
         std::fill(nx.top + off, nx.top + off + rows_n, 0U);
     }
@@ -3277,9 +3485,12 @@ struct Forward::Impl {
                 std::copy(words.begin(), words.end(), vr.pos_host + 4U * r);
                 if (row.dev_id)
                     launch_hip_embedding_device_row(table, HipActivationStorage::fp32, row.dev_id, nx.xr + r * h, s);
-                else
+                else {
                     launch_hip_embedding_rows(table, HipActivationStorage::fp32, std::span(&row.host_id, 1U),
                                               nx.xr + r * h, h, s);
+                    splice_image_embeddings_range(slot_image(row.slot), &row.host_id, row.pos + 1U, 1U, 1U,
+                                                  nx.xr + r * h);
+                }
             }
             check(hipMemcpyAsync(vr.dpos, vr.pos_host, 16U * count, hipMemcpyHostToDevice, s), "MTP round positions");
             if (vr.ng > 1U)
@@ -3370,6 +3581,7 @@ struct Forward::Impl {
                 const std::array<std::uint32_t, 1> one{toks[r]};
                 launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, one, nx.x, c.hidden, s);
                 glu::launch_epilogue<glu::Round::bf16>(nx.x, nullptr, h, h, nx.x, s);  // e: BF16 values
+                splice_image_embeddings_range(slot_image(bound), &toks[r], p + 1U, 1U, 1U, nx.x);
                 norm(nx.x, t(blk(L, "nextn.enorm.weight")).f(), c.hidden, c.rms_eps, nx.cat);
                 norm(hid + r * h, t(blk(L, "nextn.hnorm.weight")).f(), c.hidden, c.rms_eps, nx.cat + h);
                 linear(blk(L, "nextn.eh_proj.weight"), nx.cat, 2U * c.hidden, c.hidden, nx.x);
@@ -3509,6 +3721,7 @@ struct Forward::Impl {
         const auto& te = t("token_embd.weight");
         launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, succ, nx.we, c.hidden, s);
         glu::launch_epilogue<glu::Round::bf16>(nx.we, nullptr, nh, nh, nx.we, s);  // e: BF16 values
+        splice_image_embeddings_range(slot_image(bound), succ.data(), p0 + 1U, n, 1U, nx.we);
         norm_rows(nx.we, t(blk(L, "nextn.enorm.weight")).f(), c.hidden, n, nx.we);
         norm_rows(nx.ph, t(blk(L, "nextn.hnorm.weight")).f(), c.hidden, n, nx.pu);
         check(hipMemcpy2DAsync(nx.wcat, 2U * h * 4U, nx.we, h * 4U, h * 4U, n, hipMemcpyDeviceToDevice, s), "next-token prompt e rows");
@@ -3517,7 +3730,8 @@ struct Forward::Impl {
         norm_rows(nx.we, t(blk(L, "attn_norm.weight")).f(), c.hidden, n, pr.xn);
         linear_rows(blk(L, "attn_kv_a_mqa.weight"), pr.xn, c.hidden, row, n, pr.ckv);
         norm_rows_strided(pr.ckv, row, t(blk(L, "attn_kv_a_norm.weight")).f(), kl, n);
-        rp::launch<rp::Round::bf16>({pr.ckv, n, 1U, row, row, kl, rope / 2U, idx ? cos_idx : cos_swa, idx ? sin_idx : sin_swa, iota + p0, false}, s);
+        const auto [cs, sn] = rope_tables_for_slot(bound, idx, p0, p0 + n);
+        rp::launch<rp::Round::bf16>({pr.ckv, n, 1U, row, row, kl, rope / 2U, cs, sn, iota + p0, false}, s);
         check(dcr::store_rows({pr.ckv, row, iota + p0, 0U, n, latent_rows[L], latent[L], flag}, s), "next-token prompt latent rows store");
         if (idx) index_keys_rows(L, p0, n);
     }
@@ -3889,6 +4103,12 @@ std::uint32_t Forward::slot_count() const noexcept { return static_cast<std::uin
 std::uint64_t Forward::slot_bytes() const noexcept { return impl_->slot_cache_bytes; }
 std::uint32_t Forward::slot_committed(std::uint32_t slot) const { return impl_->book.committed(slot); }
 void Forward::reset_slot(std::uint32_t slot) { impl_->reset_slot(slot); }
+void Forward::bind_slot_image(std::uint32_t slot, const strix::vision::ImagePromptPlan& plan,
+                              const std::array<std::uint8_t, 32>& axis) {
+    impl_->bind_slot_image(slot, plan, axis);
+}
+void Forward::clear_slot_image(std::uint32_t slot) { impl_->clear_slot_image(slot); }
+bool Forward::has_slot_image(std::uint32_t slot) const noexcept { return impl_->slot_image(slot) != nullptr; }
 void Forward::bind_slot(std::uint32_t slot) {
     if (impl_->seqs.empty()) throw std::logic_error("hy4 hip forward: configure_slots first");
     impl_->bind_slot(slot);
@@ -4063,6 +4283,8 @@ Forward::~Forward() {
         impl_->screened_head.reset();
         impl_->nx.q8.reset();  // the draft heads synchronise their stream (s) on destruction
         impl_->nx.q4.reset();
+        impl_->slot_images.clear();
+        impl_->mrope.free_all();
         (void)hipStreamDestroy(impl_->s);
     }
     if (impl_ && impl_->greedy_reply) (void)hipHostFree(impl_->greedy_reply);

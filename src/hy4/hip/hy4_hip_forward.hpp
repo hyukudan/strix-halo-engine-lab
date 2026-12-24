@@ -16,8 +16,10 @@
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/session/slot_book.hpp"
 #include "strix/spec/block/block_parallel.hpp"
+#include "strix/vision/image_prompt.hpp"
 #include "strix/weight/rot_lut_family.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -222,6 +224,14 @@ public:
     [[nodiscard]] std::uint32_t slot_committed(std::uint32_t slot) const;
     void reset_slot(std::uint32_t slot);
     void bind_slot(std::uint32_t slot);
+    // Multimodal image prompt binding for a slot (0 for single-slot Forward, 0..slot_count()-1 for multi-slot):
+    // uploads the BF16 image rows and builds KV-aligned M-RoPE cos/sin prefixes for [0, plan.override_until(4))
+    // (attention Q/K and indexer Q/group-keys). An empty plan clears any prior binding. Text-only slots stay null
+    // and execute the bit-identical native embedding and 1D RoPE paths.
+    void bind_slot_image(std::uint32_t slot, const strix::vision::ImagePromptPlan& plan,
+                         const std::array<std::uint8_t, 32>& axis);
+    void clear_slot_image(std::uint32_t slot);
+    [[nodiscard]] bool has_slot_image(std::uint32_t slot) const noexcept;
     const float* forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens,
                                std::uint32_t eager);
     // Layer split with prompt_rows > 0 (prompt_windows()): a lone prompt piece on its slot runs the batched prompt over

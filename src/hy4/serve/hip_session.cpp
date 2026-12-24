@@ -7,6 +7,12 @@
 #include "hy4/hy4_rot_lut.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "hy4/serve/lane_request.hpp"
+#ifdef STRIX_HY4_SERVE_VISION
+#include "hy4/serve/hy4_serve_vision.hpp"
+#ifdef STRIX_HY4_SERVE_VISION_HIP
+#include "strix/vision/hip_tower.hpp"
+#endif
+#endif
 #include "strix/profile/split_phase_cost.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/serve/co_forward_policy.hpp"
@@ -34,6 +40,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace strix::hy4::serve {
@@ -304,12 +311,25 @@ class Engine final : public sv::GenerationEngine {
     std::string block_source_;
     std::uint64_t window_band_;
     double cached_solo_step_ms_ = 0.0;
+#ifdef STRIX_HY4_SERVE_VISION
+    std::optional<PromptEmbeds> vision_embeds_;
+    std::array<std::uint8_t, 32> mrope_axis_{};
+#endif
 
 public:
     Engine(hb::ForwardOptions options, bool speculation, std::string block_source,
-           std::uint64_t window_band = ::strix::hy4::profile::kNoPromptBound)
+           std::uint64_t window_band = ::strix::hy4::profile::kNoPromptBound
+#ifdef STRIX_HY4_SERVE_VISION
+           , std::optional<VisionConfig> vision_config = std::nullopt
+#endif
+           )
         : options_(std::move(options)), forward_(options_), speculation_(speculation),
-          block_source_(std::move(block_source)), window_band_(window_band) {}
+          block_source_(std::move(block_source)), window_band_(window_band)
+#ifdef STRIX_HY4_SERVE_VISION
+          , vision_embeds_(vision_config ? std::optional<PromptEmbeds>(*vision_config) : std::nullopt)
+          , mrope_axis_(vision_config ? ::strix::hy4::mrope_axis(*vision_config) : std::array<std::uint8_t, 32>{})
+#endif
+    {}
 
     std::uint64_t context_tokens() const override { return options_.context; }
     bool supports_sampling() const override { return kSerialSamples; }
@@ -317,6 +337,9 @@ public:
     bool supports_sampled_transforms() const override { return kSerialSamples; }
     bool supports_thinking_budget() const override { return true; }
     bool supports_sampled_thinking_budget() const override { return kSerialSamples; }
+#ifdef STRIX_HY4_SERVE_VISION
+    bool supports_embed_rows() const override { return vision_embeds_.has_value(); }
+#endif
     std::vector<std::string> constraint_execution_routes() const override { return {"serial-host"}; }
 
     sv::GenerationStats generate(sv::GenerationJob& job) override {
@@ -340,6 +363,26 @@ public:
 
         sv::CohortRequest request;
         sv::bind_cohort_generation(job, request);
+        struct SlotImageGuard {
+            hb::Forward& fwd;
+            bool bound = false;
+            ~SlotImageGuard() {
+                if (bound) try { fwd.clear_slot_image(0U); } catch (...) {}
+            }
+        } image_guard{forward_, false};
+        if (job.embeds) {
+#ifdef STRIX_HY4_SERVE_VISION
+            if (!vision_embeds_) throw std::invalid_argument("hy4_flash requires --vision for image prompts");
+            auto plan = vision_embeds_->plan(job.prompt, job.embeds, options_.context);
+            if (!plan.empty()) {
+                forward_.bind_slot_image(0U, plan, mrope_axis_);
+                image_guard.bound = true;
+            }
+            request.prompt = std::move(plan.tokens);
+#else
+            throw std::invalid_argument("hy4_flash built without vision serving support");
+#endif
+        }
         request.sampler_options.acceptance = SampledAcceptance::coupled;
         std::shared_ptr<sv::LogitTransformSelection> transform_selection;
         if (const auto* spec = job.constraint.get(); spec != nullptr) {
@@ -386,6 +429,20 @@ struct SlotService {
     hb::ForwardOptions options;
     hb::Forward forward;
     hb::HipCohortBackend backend;
+#ifdef STRIX_HY4_SERVE_VISION
+    struct ImagePlanEntry {
+        std::uint64_t request_id = 0;
+        strix::vision::ImagePromptPlan plan;
+    };
+    struct ImageState {
+        PromptEmbeds embeds;
+        std::array<std::uint8_t, 32> axis{};
+        std::unordered_map<const strix::session::EmbedTable*, ImagePlanEntry> plans;
+        std::unordered_map<std::uint64_t, const strix::session::EmbedTable*> by_request;
+        explicit ImageState(const VisionConfig& cfg) : embeds(cfg), axis(::strix::hy4::mrope_axis(cfg)) {}
+    };
+    std::unique_ptr<ImageState> image_state;
+#endif
     SlotService(hb::ForwardOptions o, std::uint32_t lanes, std::uint32_t prefill_rows, bool group_prompts)
         : options(std::move(o)), forward(options), backend(forward, lanes, prefill_rows, group_prompts, options.wide_cohort) {}
 };
@@ -798,6 +855,40 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
                                              ::strix::hy4::rot_lut_route(native.rot_lut.get()));
     }
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
+#ifdef STRIX_HY4_SERVE_VISION
+    std::shared_ptr<VisionStack> vision_stack;
+    if (!options.vision.empty()) {
+        vision::TowerRequest tower_req;
+#ifdef STRIX_HY4_SERVE_VISION_HIP
+        tower_req.device_linked = true;
+#endif
+        tower_req.reference_tier = exact;
+        tower_req.cpu = vision::tower_cpu_from_env();
+        vision::DeviceTowerFactory device_factory;
+#ifdef STRIX_HY4_SERVE_VISION_HIP
+        device_factory = &vision::make_hip_tower;
+#endif
+        const sv::media::Limits media_limits;
+        vision::DecodeLimits decode_limits;
+        decode_limits.max_bytes = media_limits.max_image_bytes;
+        decode_limits.max_pixels = media_limits.max_pixels;
+        vision_stack = make_vision_stack_from_path(
+            options.vision, [tok = tokenizer](const std::string& text) { return tok->encode(text, true); },
+            decode_limits, tower_req, device_factory, VisionRecipe{}, pack.dialect.suffix);
+        std::cerr << "hy4 serve vision on (" << vision_stack->encoder->arithmetic() << " tower: "
+                  << vision_stack->tower.reason << ")\n";
+        execution_identity += "|vision=" + vision_stack->bridge->identity();
+    }
+    const auto attach_vision = [&](SessionAssets& assets) {
+        if (!vision_stack) return;
+        assets.vision_adapter = std::shared_ptr<sv::ApiMediaAdapter>(vision_stack, vision_stack->bridge.get());
+        assets.vision_arithmetic = vision_stack->encoder->arithmetic();
+        assets.vision_on_epoch = [](std::uint64_t) {};
+    };
+#else
+    if (!options.vision.empty())
+        throw std::invalid_argument("--vision: built without Hy4 vision serving libraries");
+#endif
     if (options.slots > 1U || options.prefix_cache_mb != 0U) {
         native.wide_cohort = decode.wide_cohort;
         // a whole prompt is one piece (the lone serve's Forward::prefill over the same windows: ids equal per lane)
@@ -813,6 +904,44 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         assets.tokenizer = std::move(tokenizer);
         assets.execution_identity = execution_identity;
         assets.cohort = &slots->backend.cohort();
+#ifdef STRIX_HY4_SERVE_VISION
+        if (vision_stack) {
+            attach_vision(assets);
+            slots->image_state = std::make_unique<SlotService::ImageState>(vision_stack->model);
+            auto* state = slots->image_state.get();
+            const std::uint64_t max_pos = slots->options.context;
+            assets.prepare_embeds = [state, max_pos](const sv::GenerationJob& job, sv::CohortRequest& request) {
+                if (!job.embeds) return;
+                auto plan = state->embeds.plan(job.prompt, job.embeds, max_pos);
+                request.embeds = job.embeds;
+                request.prompt = plan.tokens;
+                state->plans[job.embeds.get()] = {request.id, std::move(plan)};
+                state->by_request[request.id] = job.embeds.get();
+            };
+            assets.withdraw_embeds = [state](std::uint64_t request_id) {
+                const auto it = state->by_request.find(request_id);
+                if (it == state->by_request.end()) return;
+                state->plans.erase(it->second);
+                state->by_request.erase(it);
+            };
+            slots->backend.cohort().set_embed_binder(
+                [fwd = &slots->forward, state](std::uint32_t slot,
+                                               const std::shared_ptr<const strix::session::EmbedTable>& table) {
+                    if (!table) {
+                        fwd->clear_slot_image(slot);
+                        return;
+                    }
+                    const auto it = state->plans.find(table.get());
+                    if (it == state->plans.end()) {
+                        fwd->clear_slot_image(slot);
+                        return;
+                    }
+                    fwd->bind_slot_image(slot, it->second.plan, state->axis);
+                    state->by_request.erase(it->second.request_id);
+                    state->plans.erase(it);
+                });
+        }
+#endif
         assets.cohort_config.context_draft = enabled && draft_data::lookup;
         assets.cohort_config.lane_speculation.enabled = enabled;
         // round (one rows pass for every lane) or lanes (each lane's own speculator step) per live count, measured
@@ -860,8 +989,15 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     SessionAssets assets;
     assets.tokenizer = std::move(tokenizer);
     assets.execution_identity = std::move(execution_identity);
+#ifdef STRIX_HY4_SERVE_VISION
+    attach_vision(assets);
+    assets.engine = std::make_unique<Engine>(
+        std::move(native), enabled, std::string(spec::drafter_source_name(drafter.source)), window_band,
+        vision_stack ? std::optional<VisionConfig>(vision_stack->model) : std::nullopt);
+#else
     assets.engine = std::make_unique<Engine>(std::move(native), enabled, std::string(spec::drafter_source_name(drafter.source)),
                                              window_band);
+#endif
     return assets;
 }
 } // namespace strix::hy4::serve

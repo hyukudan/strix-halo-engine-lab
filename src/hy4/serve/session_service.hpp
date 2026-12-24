@@ -33,6 +33,7 @@ struct Options {
     ::strix::profile::Inputs profile;         // same profile and explicit lever inputs as the native rank
     ::strix::session::kv_precision::Resolution kv;
     std::string gguf;                       // --gguf PATH: first part of the pack (tokenizer, chat template, weights)
+    std::string vision;                     // --vision PATH: checkpoint dir (config.json + safetensors), shard or GGUF mmproj
     std::string prompt_u32;                 // one greedy request through the selected serving backend
     std::uint64_t ctx = 0;                  // --ctx N: context cap; 0 = the pack's context_length
     std::optional<std::uint32_t> prompt_rows;
@@ -113,8 +114,11 @@ inline constexpr bool kSerialSamples = true;
 // The effective values, each with its origin, plus every lever where serving differs from the CLI and why.
 [[nodiscard]] sv::Json effective_config(const Options& options, const PackFacts& pack);
 
-// Fills the family hooks of the shared HTTP layer (renderer, parser, tool marker, stop, thinking, sampling policy).
-void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pack);
+// Fills the family hooks of the shared HTTP layer (renderer, parser, tool marker, stop, thinking, sampling policy,
+// and optional served vision adapter). When vision_adapter is null, ApiConfig::vision and capabilities are unchanged.
+void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pack,
+              std::shared_ptr<sv::ApiMediaAdapter> vision_adapter = {}, std::string vision_arithmetic = {},
+              std::function<void(std::uint64_t)> vision_on_epoch = {});
 
 [[nodiscard]] const char* usage();
 // prompt_slice: the verify rows (kMaxVerifyRows) or, with the pair's prompt windows, the context (a whole prompt is one
@@ -138,6 +142,12 @@ struct SessionAssets {
     std::string retention_topology;
     // Replica router admission (serve::worker_execution_identity text); empty = the loader publishes none.
     std::string execution_identity;
+    // Served vision (--vision PATH, one-node only). Null/empty when vision is off (text-only path unchanged).
+    std::shared_ptr<sv::ApiMediaAdapter> vision_adapter;
+    std::string vision_arithmetic;
+    std::function<void(std::uint64_t)> vision_on_epoch;
+    std::function<void(const sv::GenerationJob&, sv::CohortRequest&)> prepare_embeds;
+    std::function<void(std::uint64_t)> withdraw_embeds;
 };
 using SessionAssetLoader = std::function<SessionAssets(const Options&, const PackFacts&)>;
 [[nodiscard]] sv::Json placement_config(const model_description::ModelDescription&, const md::Query&);

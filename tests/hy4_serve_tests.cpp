@@ -5,6 +5,9 @@
 // the CLI render); a tool-call round trip through the bound renderer and parser; GGUF family admission.
 #include "hy4/hy4_speculation.hpp"
 #include "hy4/serve/session_service.hpp"
+#ifdef STRIX_HY4_SERVE_VISION
+#include "hy4/serve/hy4_serve_vision.hpp"
+#endif
 #include "strix/hy4/profile_options.hpp"
 #include "strix/env_arms.hpp"
 #include "strix/gguf_reader.hpp"
@@ -28,6 +31,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -445,6 +449,26 @@ void option_tests() {
               refusal({"--prefix-cache-mb", "0", "--sessions"}).find("--sessions requires --prefix-cache-mb") != std::string::npos &&
               refusal({"--rank", "0"}).find("pair flags require") != std::string::npos,
           "one-node --sessions without budget and pair flags are refused by name");
+    // --vision: accepted on one node, refused when empty or with --pair-cut / --tp2; omitted keeps text effective_config identical.
+    {
+        const auto vis = h::parse_options(std::vector<std::string>{"--vision", "path/to/vit"});
+        check(vis.vision == "path/to/vit", "--vision PATH parsed");
+        check(refusal({"--vision"}).find("missing") != std::string::npos || refused({"--vision"}), "--vision missing value refused");
+        check(refusal({"--vision", ""}).find("--vision") != std::string::npos, "--vision empty value refused");
+        check(refusal({"--vision", "v", "--tp2", "--rank", "0"}).find("--vision requires one-node") != std::string::npos,
+              "--vision refused with --tp2");
+        check(refusal({"--vision", "v", "--pair-cut", "21", "--rank", "0", "--slots", "2"}).find("--vision requires one-node") != std::string::npos,
+              "--vision refused with --pair-cut");
+        const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};
+        const auto cfg_vis = h::effective_config(vis, facts);
+        const auto* v_entry = cfg_vis.find("values")->find("vision");
+        check(v_entry && v_entry->find("value")->as_string() == "path/to/vit" &&
+                  v_entry->find("origin")->as_string() == "cli",
+              "effective_config records --vision when set");
+        const auto cfg_text = h::effective_config(h::parse_options(std::vector<std::string>{}), facts);
+        check(cfg_text.find("values")->find("vision") == nullptr,
+              "effective_config omits vision key when --vision is unset (text-only unchanged)");
+    }
     // Slots above one: pf_mha is supported directly on each slot's latent ring, so no pf_mha decline is emitted.
     {
         const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};
@@ -1960,6 +1984,329 @@ void one_node_retention_service_tests() {
     std::filesystem::remove_all(root, ignored);
 }
 
+#ifdef STRIX_HY4_SERVE_VISION
+std::string base64_encode(std::string_view in) {
+    static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2U) / 3U) * 4U);
+    for (std::size_t i = 0; i < in.size(); i += 3U) {
+        const std::uint32_t a = static_cast<unsigned char>(in[i]);
+        const std::uint32_t b = i + 1U < in.size() ? static_cast<unsigned char>(in[i + 1U]) : 0U;
+        const std::uint32_t c = i + 2U < in.size() ? static_cast<unsigned char>(in[i + 2U]) : 0U;
+        const std::uint32_t t = (a << 16U) | (b << 8U) | c;
+        out.push_back(kTab[(t >> 18U) & 63U]);
+        out.push_back(kTab[(t >> 12U) & 63U]);
+        out.push_back(i + 1U < in.size() ? kTab[(t >> 6U) & 63U] : '=');
+        out.push_back(i + 2U < in.size() ? kTab[t & 63U] : '=');
+    }
+    return out;
+}
+
+void served_vision_bind_api_tests() {
+    struct TinyVitSource final : strix::vision::WeightSource {
+        struct Entry { std::vector<float> data; std::size_t rows = 0, cols = 0; };
+        std::map<std::string, Entry, std::less<>> map;
+        void add(const std::string& name, std::size_t rows, std::size_t cols, float base) {
+            Entry e{std::vector<float>(rows * cols, base), rows, cols};
+            map.emplace(name, std::move(e));
+        }
+        bool has(std::string_view name) const override { return map.find(name) != map.end(); }
+        strix::vision::Tensor tensor(std::string_view name) override {
+            auto it = map.find(name);
+            if (it == map.end()) throw std::out_of_range(std::string(name));
+            return {it->second.data.data(), strix::vision::Tensor::Type::f32, it->second.rows, it->second.cols};
+        }
+    };
+
+    strix::hy4::VisionConfig vcfg;
+    vcfg.layers = 1; vcfg.width = 16; vcfg.heads = 2; vcfg.kv_heads = 2; vcfg.mlp_width = 32;
+    vcfg.out_hidden = 24; vcfg.text_hidden = 24; vcfg.vocab_size = 120832;
+    vcfg.patch = 4; vcfg.merge = 2; vcfg.min_image_size = 8; vcfg.max_image_size = 16;
+    vcfg.max_image_tokens = 4; vcfg.default_pos_grid = 4;
+
+    auto src = std::make_unique<TinyVitSource>();
+    const std::size_t W = vcfg.width, M = vcfg.mlp_width, MD = vcfg.merged_width(), O = vcfg.out_hidden, H = 32;
+    src->add("vit.embeddings.patch_embedding.weight", W, 3U * 16U, 0.04F);
+    src->add("vit.embeddings.patch_embedding.bias", W, 1, 0.0F);
+    src->add("vit.embeddings.position_embedding.weight", 16U, W, 0.01F);
+    src->add("vit.layers.0.input_layernorm.weight", W, 1, 1.0F);
+    src->add("vit.layers.0.input_layernorm.bias", W, 1, 0.0F);
+    src->add("vit.layers.0.post_attention_layernorm.weight", W, 1, 1.0F);
+    src->add("vit.layers.0.post_attention_layernorm.bias", W, 1, 0.0F);
+    for (const char* qkv : {"q_proj", "k_proj", "v_proj", "o_proj"}) {
+        src->add(std::string("vit.layers.0.self_attn.") + qkv + ".weight", W, W, 0.02F);
+        src->add(std::string("vit.layers.0.self_attn.") + qkv + ".bias", W, 1, 0.0F);
+    }
+    src->add("vit.layers.0.mlp.dense_h_to_4h.weight", M, W, 0.02F);
+    src->add("vit.layers.0.mlp.dense_h_to_4h.bias", M, 1, 0.0F);
+    src->add("vit.layers.0.mlp.dense_4h_to_h.weight", W, M, 0.02F);
+    src->add("vit.layers.0.mlp.dense_4h_to_h.bias", W, 1, 0.0F);
+    src->add("vit.perceive.norm.weight", MD, 1, 1.0F);
+    src->add("vit.perceive.proj.0.weight", H, MD, 0.03F);
+    src->add("vit.perceive.proj.0.bias", H, 1, 0.0F);
+    src->add("vit.perceive.proj.2.weight", O, H, 0.03F);
+    src->add("vit.perceive.proj.2.bias", O, 1, 0.0F);
+    src->add("vit.perceive.image_newline", O, 1, 0.1F);
+
+    // Tokenizer that recognizes the 3 Hy4 image special tokens plus byte tokens for ASCII/UTF-8 text.
+    struct VisionByteTokenizer final : sv::ApiTokenizer {
+        std::vector<std::uint32_t> encode(std::string_view text, bool) const override {
+            struct Tok { std::string_view s; std::uint32_t id; };
+            const Tok specials[] = {
+                {h::kImageStartText, strix::hy4::kImageStartToken},
+                {h::kImageText, strix::hy4::kImageToken},
+                {h::kImageEndText, strix::hy4::kImageEndToken},
+            };
+            std::vector<std::uint32_t> ids;
+            for (std::size_t i = 0; i < text.size();) {
+                bool matched = false;
+                for (const auto& sp : specials) {
+                    if (text.substr(i).starts_with(sp.s)) {
+                        ids.push_back(sp.id);
+                        i += sp.s.size();
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) ids.push_back(static_cast<unsigned char>(text[i++]));
+            }
+            return ids;
+        }
+        std::string decode(std::span<const std::uint32_t> ids, bool = false) const override {
+            std::string out;
+            for (auto id : ids) {
+                if (id < 256U) out.push_back(static_cast<char>(id));
+            }
+            return out;
+        }
+        std::string token_bytes(std::uint32_t id) const override {
+            return id < 256U ? std::string(1U, static_cast<char>(id)) : std::string{};
+        }
+        std::size_t vocab_size() const override { return 120832U; }
+        std::uint32_t find(std::string_view) const override { return 0U; }
+    };
+
+    auto tok = std::make_shared<VisionByteTokenizer>();
+    auto stack = h::make_vision_stack(
+        vcfg, std::move(src), std::string(64, 'v'),
+        [tok](const std::string& s) { return tok->encode(s, true); }, {});
+    check(stack && stack->bridge, "vision stack created for bind_api test");
+
+    // Read PNG fixture and build data URL.
+    const std::filesystem::path fixture = std::filesystem::path(STRIX_VISION_FIXTURE_DIR) / "rgb_noise.png";
+    std::ifstream pin(fixture, std::ios::binary);
+    const std::string png_bytes((std::istreambuf_iterator<char>(pin)), std::istreambuf_iterator<char>());
+    check(!png_bytes.empty(), "vision PNG fixture readable");
+    const std::string data_url = "data:image/png;base64," + base64_encode(png_bytes);
+
+    // Mock GenerationEngine capturing job.prompt & job.embeds and validating PromptEmbeds resolution.
+    struct VisionInspectEngine final : sv::GenerationEngine {
+        h::PromptEmbeds pe;
+        std::uint64_t seen_image_jobs = 0, seen_text_jobs = 0;
+        std::vector<std::uint32_t> last_text_prompt;
+        std::size_t last_image_rows = 0;
+        std::size_t last_mrope_until = 0;
+        explicit VisionInspectEngine(const strix::hy4::VisionConfig& c) : pe(c) {}
+        std::uint64_t context_tokens() const override { return 4096U; }
+        bool supports_embed_rows() const override { return true; }
+        sv::GenerationStats generate(sv::GenerationJob& job) override {
+            if (job.embeds) {
+                ++seen_image_jobs;
+                const auto plan = pe.plan(job.prompt, job.embeds, context_tokens());
+                if (plan.empty() || plan.spans.size() != 1U)
+                    throw std::logic_error("expected single image span in planned prompt");
+                last_image_rows = plan.image_rows();
+                last_mrope_until = static_cast<std::size_t>(plan.override_until(4U));
+            } else {
+                ++seen_text_jobs;
+                if (h::PromptEmbeds::holds_virtual_ids(job.prompt))
+                    throw std::logic_error("text-only job carried virtual embed id");
+                last_text_prompt = job.prompt;
+            }
+            sv::GenerationStats st;
+            st.prompt_tokens = job.prompt.size();
+            if (job.on_admitted) job.on_admitted();
+            for (const char c : std::string("</think:opensource>ok")) {
+                const std::uint32_t id = static_cast<unsigned char>(c);
+                if (!job.on_tokens(std::span(&id, 1))) break;
+                ++st.generated_tokens;
+            }
+            st.finish = "stop";
+            return st;
+        }
+    };
+
+    const auto opts = h::parse_options(std::vector<std::string>{"--vision", "synthetic"});
+    h::PackFacts facts;
+    sv::ApiConfig api_cfg;
+    h::bind_api(api_cfg, opts, facts, stack->bridge, stack->encoder->arithmetic());
+    check(api_cfg.vision.adapters.size() == 1U, "bind_api installs vision adapter");
+
+    auto eng_owned = std::make_unique<VisionInspectEngine>(vcfg);
+    auto* eng = eng_owned.get();
+    sv::SerialSessionService service(api_cfg, tok, std::move(eng_owned));
+    std::jthread owner([&](std::stop_token stop) {
+        const std::stop_callback shutdown(stop, [&] { service.runtime().shutdown(); });
+        service.runtime().run();
+    });
+
+    const auto call = [&](const std::string& path, const std::string& body, int want = 200) {
+        sv::HttpRequest req;
+        req.method = body.empty() ? "GET" : "POST";
+        req.target = req.path = path;
+        req.headers.emplace_back("content-type", "application/json");
+        req.body = body;
+        Capture cap;
+        service.handle(req, cap);
+        check(cap.status == want, path + " expected HTTP " + std::to_string(want) + " got " +
+                  std::to_string(cap.status) + ": " + cap.body.substr(0, 256));
+        return cap.body;
+    };
+
+    // 1. /v1/capabilities advertises vision + media.
+    const auto caps = sv::parse_json(call("/v1/capabilities", ""));
+    check(caps.find("vision") && caps.find("vision")->find("enabled")->as_bool() &&
+              caps.find("vision")->find("arithmetic")->as_string() == "vision-ref-f32",
+          "capabilities advertise Hy4 vision arithmetic");
+
+    // 2. Multimodal /v1/chat/completions with base64 PNG image_url part.
+    const std::string mm_body =
+        R"({"model":"hy4-flash","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":")" +
+        data_url + R"("}},{"type":"text","text":"Describe."}]}]})";
+    const auto mm_resp = sv::parse_json(call("/v1/chat/completions", mm_body));
+    check(eng->seen_image_jobs == 1U && eng->last_image_rows > 0U && eng->last_mrope_until >= eng->last_image_rows,
+          "multimodal chat completion resolved image rows and M-RoPE override boundary");
+    check(mm_resp.find("choices")->as_array()[0].find("message")->find("content")->as_string() == "ok",
+          "multimodal chat completion returned assistant reply");
+
+    // 3. Text-only /v1/chat/completions on the SAME vision-enabled service produces identical tokens to non-vision.
+    const std::string txt_body = R"({"model":"hy4-flash","messages":[{"role":"user","content":"Hello"}]})";
+    (void)call("/v1/chat/completions", txt_body);
+    check(eng->seen_text_jobs == 1U, "text-only request bypassed embed path on vision service");
+    sv::ApiConfig plain_cfg;
+    h::bind_api(plain_cfg, h::parse_options({}), facts);
+    sv::GenerationQueue plain_q;
+    sv::ApiService plain_api(plain_cfg, sv::ApiTokenizerBinding(tok), plain_q, 4096U, false);
+    const auto plain_prompt = plain_api.prepare_chat_prompt(sv::parse_json(txt_body));
+    check(eng->last_text_prompt == plain_prompt.tokens,
+          "text-only prompt tokens on vision-enabled service are bit-identical to non-vision service");
+
+    // 4. CohortService multimodal + text-only round trip via install_session_service (validates hooks.embed_rows,
+    //    hooks.validate accepting virtual IDs when job.embeds is set, prepare_embeds, and bind_lane_embeds).
+    {
+        constexpr std::uint32_t kCohortVocab = 120832U;
+        constexpr std::uint32_t kCohortCtx = 4096U;
+        struct VisionFakeCohort final : sv::CohortBackend {
+            enum : std::uint32_t { kVocab = 120832U, kCtx = 4096U };
+            std::uint64_t image_binds = 0, text_binds = 0;
+            std::vector<std::uint32_t> last_prompt;
+            std::vector<float> scores = std::vector<float>(kVocab, 0.0F);
+            std::uint32_t lanes() const override { return 2U; }
+            std::uint32_t rows_per_forward() const override { return 8U; }
+            std::uint32_t max_positions() const override { return kCtx; }
+            bool prefill_emits_first() const override { return true; }
+            bool supports_final_logits() const override { return true; }
+            bool supports_embed_rows() const override { return true; }
+            void bind_lane_embeds(std::uint32_t, std::shared_ptr<const strix::session::EmbedTable> table) override {
+                if (table) ++image_binds;
+                else ++text_binds;
+            }
+            std::uint32_t prefill_top(std::uint32_t) override { return sv::hy4_stop_tokens[0]; }
+            std::span<const float> read_final_logits(std::uint32_t) override {
+                scores[sv::hy4_stop_tokens[0]] = 5.0F;
+                return scores;
+            }
+            void prefill(std::uint32_t, std::span<const std::uint32_t> tokens, bool first) override {
+                if (first) last_prompt.assign(tokens.begin(), tokens.end());
+                else last_prompt.insert(last_prompt.end(), tokens.begin(), tokens.end());
+            }
+            void verify(std::span<const sv::CohortGroup>, std::span<const std::uint32_t>,
+                        std::span<std::uint32_t> top) override {
+                std::ranges::fill(top, sv::hy4_stop_tokens[0]);
+            }
+            void commit(std::span<const std::uint32_t>) override {}
+            void release(std::uint32_t) override {}
+        };
+        auto cohort_backend = std::make_shared<VisionFakeCohort>();
+        std::uint64_t prepared_images = 0;
+        sv::ServiceFactories factories;
+        h::install_session_service(factories, [&](const h::Options&, const h::PackFacts&) {
+            h::SessionAssets assets;
+            assets.tokenizer = tok;
+            assets.owner = cohort_backend;
+            assets.cohort = cohort_backend.get();
+            assets.cohort_config.prompt_slice = kCohortCtx;
+            assets.cohort_config.context_draft = false;
+            assets.cohort_config.max_draft = 0U;
+            assets.context_tokens = kCohortCtx;
+            assets.vocab = kCohortVocab;
+            assets.vision_adapter = stack->bridge;
+            assets.vision_arithmetic = stack->encoder->arithmetic();
+            assets.prepare_embeds = [pe = h::PromptEmbeds(vcfg), &prepared_images](
+                                        const sv::GenerationJob& job, sv::CohortRequest& req) {
+                if (!job.embeds) return;
+                auto plan = pe.plan(job.prompt, job.embeds, kCohortCtx);
+                req.embeds = job.embeds;
+                req.prompt = std::move(plan.tokens);
+                ++prepared_images;
+            };
+            return assets;
+        });
+
+        const auto croot = std::filesystem::temp_directory_path() / "strix-hy4-vis-cohort-svc";
+        std::error_code ec;
+        std::filesystem::create_directories(croot, ec);
+        const auto pack_path = croot / "dummy.gguf";
+        {
+            std::vector<std::uint8_t> g;
+            auto put = [&](const void* p, std::size_t n) {
+                const auto* b = static_cast<const std::uint8_t*>(p);
+                g.insert(g.end(), b, b + n);
+            };
+            auto put_u32 = [&](std::uint32_t v) { put(&v, 4); };
+            auto put_u64 = [&](std::uint64_t v) { put(&v, 8); };
+            auto put_str = [&](std::string_view s) { put_u64(s.size()); put(s.data(), s.size()); };
+            put("GGUF", 4); put_u32(3U); put_u64(0U); put_u64(2U);
+            put_str("general.architecture"); put_u32(8U); put_str(h::kArchitecture);
+            put_str("tokenizer.chat_template"); put_u32(8U); put_str("set HYTK = ':opensource' reasoning_effort not in ['high']");
+            g.resize((g.size() + 31U) & ~std::size_t{31U}, 0U);
+            std::ofstream f(pack_path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(g.data()), static_cast<std::streamsize>(g.size()));
+        }
+        sv::ServiceSelection sel;
+        sel.model.id = "hy4_flash";
+        sel.model.name = "hy4-flash";
+        sel.arguments = {"--gguf", pack_path.string(), "--slots", "2", "--max-tokens", "64", "--vision", "synthetic"};
+        const auto* factory = factories.find(h::kFamily);
+        factory->validate(sel);
+        auto csvc = factory->create(sel);
+        std::thread cowner([&] { csvc->runtime().run(); });
+        const auto ccall = [&](const std::string& path, const std::string& body) {
+            sv::HttpRequest req;
+            req.method = body.empty() ? "GET" : "POST";
+            req.target = req.path = path;
+            req.headers.emplace_back("content-type", "application/json");
+            req.body = body;
+            Capture cap;
+            csvc->handle(req, cap);
+            check(cap.status == 200, "cohort vision " + path + " expected HTTP 200 got " +
+                      std::to_string(cap.status) + ": " + cap.body.substr(0, 256));
+            return cap.body;
+        };
+        (void)ccall("/v1/chat/completions", mm_body);
+        check(prepared_images == 1U && cohort_backend->image_binds == 1U &&
+                  !h::PromptEmbeds::holds_virtual_ids(cohort_backend->last_prompt),
+              "CohortService vision request resolved virtual IDs to vocab IDs and bound lane embeds");
+        (void)ccall("/v1/chat/completions", txt_body);
+        check(cohort_backend->text_binds >= 1U && cohort_backend->last_prompt == plain_prompt.tokens,
+              "CohortService text-only request after image request keeps bit-identical prompt tokens");
+        csvc->runtime().shutdown();
+        cowner.join();
+        std::filesystem::remove_all(croot, ec);
+    }
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1981,6 +2328,9 @@ int main(int argc, char** argv) {
         lane_prefill_failure_tests();
         lane_ring_prefill_and_cancel_tests();
         one_node_retention_service_tests();
+#ifdef STRIX_HY4_SERVE_VISION
+        served_vision_bind_api_tests();
+#endif
         std::filesystem::remove_all(root, ignored);
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';

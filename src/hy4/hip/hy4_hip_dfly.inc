@@ -295,6 +295,7 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
     launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, std::span<const std::uint32_t>(block.data(), R),
                               df.x, c.hidden, s);
     glu::launch_epilogue<glu::Round::bf16>(df.x, nullptr, nh, nh, df.x, s);  // e: BF16 values
+    splice_image_embeddings_range(slot_image(bound), &anchor, p, 1U, 1U, df.x);
     // Input fusion: eh0 = eh_proj(cat(enorm(e0), hnorm(h))).
     // v4.0 (slot0): gate was folded into eh_proj rows at pack time -> x0 = bf(x0 + eh0).
     // v4.1 (fuse012): eh_proj is unfolded -> x_s = bf(x_s + bf(gate_s * eh0)) for s = 0 .. min(R, 3) - 1.
@@ -370,6 +371,7 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
             launch_hip_embedding_rows(embeddings, HipActivationStorage::fp32, std::span<const std::uint32_t>(&prev, 1),
                                       df.e, c.hidden, s);
         glu::launch_epilogue<glu::Round::bf16>(df.e, nullptr, h, h, df.e, s);
+        if (j == 0U) splice_image_embeddings_range(slot_image(bound), &prev, p, 1U, 1U, df.e);
 
         const float* score_vec = nullptr;
         float slot_scale = 1.0F;

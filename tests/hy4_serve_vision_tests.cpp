@@ -52,7 +52,7 @@ std::string read_bytes(const std::filesystem::path& p) {
 
 }  // namespace
 
-int main() {
+int main() try {
     strix::hy4::VisionConfig cfg;
     cfg.layers = 1;
     cfg.width = 16;
@@ -183,10 +183,66 @@ int main() {
         CHECK(full_pe.binding().multi_axis);
     }
 
+    // Verify make_vision_stack_from_path opens a safetensors directory (config.json + model.safetensors) cleanly.
+    {
+        const auto dir = std::filesystem::temp_directory_path() / "strix-hy4-vision-path-test";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+
+        // Write minimal valid config.json matching tiny cfg.
+        {
+            std::ofstream out(dir / "config.json", std::ios::binary);
+            out << R"({"model_type":"hy_v4_flash","image_start_token_id":120118,"image_end_token_id":120119,"image_token_id":120120,"image_newline_token_id":120121,)"
+                << R"("vision_config":{"model_type":"hy_v4_flash","num_hidden_layers":1,"hidden_size":16,"num_attention_heads":2,"intermediate_size":32,"out_hidden_size":24,"text_hidden_size":24,"patch_size":4,"spatial_merge_size":2,"min_image_size":8,"max_image_size":16,"img_max_token_num":4},)"
+                << R"("text_config":{"hidden_size":24,"vocab_size":120832,"qk_rope_head_dim":64,"rope_parameters":{"sliding_attention":{"mrope_interleaved":true,"mrope_section":[12,10,10]}}}})";
+        }
+        // Write valid safetensors shard containing all vit.* tensors of tiny cfg in F32.
+        {
+            const auto specs = strix::hy4::vision_tensor_specs(cfg, 4U, 32U, false);
+            std::string hdr = "{";
+            std::vector<float> payload;
+            std::size_t byte_off = 0;
+            for (std::size_t i = 0; i < specs.size(); ++i) {
+                const auto& s = specs[i];
+                std::size_t elems = 1U;
+                for (auto d : s.extents) elems *= static_cast<std::size_t>(d);
+                const std::size_t bytes = elems * sizeof(float);
+                if (i) hdr += ",";
+                hdr += "\"" + s.name + "\":{\"dtype\":\"F32\",\"shape\":[";
+                for (std::size_t j = 0; j < s.extents.size(); ++j) {
+                    if (j) hdr += ",";
+                    hdr += std::to_string(s.extents[j]);
+                }
+                hdr += "],\"data_offsets\":[" + std::to_string(byte_off) + "," + std::to_string(byte_off + bytes) + "]}";
+                byte_off += bytes;
+                for (std::size_t k = 0; k < elems; ++k)
+                    payload.push_back(0.02F + 0.001F * static_cast<float>(k % 7U));
+            }
+            hdr += "}";
+            const std::uint64_t hdr_len = hdr.size();
+            std::ofstream out(dir / "model.safetensors", std::ios::binary);
+            out.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+            out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+            out.write(reinterpret_cast<const char*>(payload.data()),
+                      static_cast<std::streamsize>(payload.size() * sizeof(float)));
+        }
+
+        auto disk_stack = strix::hy4::serve::make_vision_stack_from_path(dir, tok, {});
+        CHECK(disk_stack && disk_stack->bridge);
+        CHECK(disk_stack->model.layers == 1U && disk_stack->model.out_hidden == 24U);
+        const auto dspan = disk_stack->bridge->encode(item, 64U);
+        CHECK(!dspan.cache_hit && dspan.lease && !dspan.layout.empty());
+        std::filesystem::remove_all(dir, ec);
+    }
+
     if (failures == 0) {
         std::cout << "hy4-serve-vision tests PASS\n";
         return 0;
     }
     std::cerr << "hy4-serve-vision tests FAILED (" << failures << ")\n";
+    return 1;
+} catch (const std::exception& e) {
+    std::cerr << "hy4-serve-vision tests EXCEPTION: " << e.what() << '\n';
     return 1;
 }
