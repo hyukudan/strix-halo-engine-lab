@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -133,6 +135,30 @@ void invalid_values(Head head) {
     expect(plan::launch_fault_name(static_cast<plan::LaunchFault>(200U)) == "unknown", "out-of-range fault name");
 }
 
+void env_switches_not_frozen() {
+    const auto set_env = [](const char* key, const char* value) {
+#ifdef _WIN32
+        return _putenv_s(key, value ? value : "") == 0;
+#else
+        return (value ? ::setenv(key, value, 1) : ::unsetenv(key)) == 0;
+#endif
+    };
+    const auto check_toggle = [&](const char* key, bool (*reader)(), const char* label) {
+        const char* prev = strix::envcfg::lookup_unrecorded(key);
+        const bool had_prev = prev != nullptr;
+        const std::string saved = had_prev ? std::string(prev) : std::string();
+        expect(set_env(key, "1"), label, 1U);
+        expect(reader(), label, 2U);
+        expect(set_env(key, "0"), label, 3U);
+        expect(!reader(), label, 4U);
+        expect(set_env(key, nullptr), label, 5U);
+        expect(reader(), label, 6U);
+        expect(set_env(key, had_prev ? saved.c_str() : nullptr), label, 7U);
+    };
+    check_toggle("STRIX_SCREENED_HEAD", &plan::enabled, "STRIX_SCREENED_HEAD runtime mutation");
+    check_toggle("STRIX_HEAD_RESCORE", &plan::rescore_enabled, "STRIX_HEAD_RESCORE runtime mutation");
+}
+
 }  // namespace
 
 int main() {
@@ -149,6 +175,7 @@ int main() {
         lane_limits(head);
         invalid_values(head);
     }
+    env_switches_not_frozen();
     if (failures != 0) {
         std::fprintf(stderr, "screened head launch plan: %d failure(s)\n", failures);
         return 1;
