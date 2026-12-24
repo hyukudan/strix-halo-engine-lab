@@ -1145,8 +1145,17 @@ cudaError_t enqueue_indexer_score_select(const IndexerSelectParams& p, cudaStrea
     if (!p.group_keys || !p.iq || !p.hw || !p.score_keys || !p.lists || !p.counts || p.group_cap == 0U) {
         return cudaErrorInvalidValue;
     }
-    const std::uint32_t max_own = (p.pos0 + p.rows - 1U) / p.ratio;
-    if (max_own > p.group_cap) return cudaErrorInvalidValue;
+    if (p.ratio == 0U || p.ratio > 256U || p.pick_groups == 0U) {
+        return cudaErrorInvalidValue;
+    }
+    const std::uint64_t required_stride = (static_cast<std::uint64_t>(p.pick_groups) + 1ULL) * p.ratio;
+    if (static_cast<std::uint64_t>(p.list_stride) < required_stride) {
+        return cudaErrorInvalidValue;
+    }
+    const std::uint64_t last_pos = static_cast<std::uint64_t>(p.pos0) + (p.rows - 1U);
+    const std::uint64_t max_own64 = last_pos / p.ratio;
+    if (max_own64 > p.group_cap) return cudaErrorInvalidValue;
+    const auto max_own = static_cast<std::uint32_t>(max_own64);
     if (max_own > 0U) {
         const dim3 score_grid((max_own + 127U) / 128U, p.rows);
         indexer_score_kernel<<<score_grid, 128U, 0, stream>>>(

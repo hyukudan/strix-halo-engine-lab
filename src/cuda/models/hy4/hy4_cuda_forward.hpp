@@ -73,8 +73,8 @@ public:
     // Advances the sequence by one token and returns the greedy argmax token ID (no logits D2H copy).
     std::uint32_t step_greedy(std::uint32_t token);
 
-    // Runs a multi-row verify/batch pass of R tokens (1 <= R <= max_chunk_rows) at positions [pos .. pos + R - 1].
-    // Uses R=1 decode, R=2..8 verify expert union, or R=9..128 grouped prefill automatically.
+    // Runs a multi-row verify/batch pass of R tokens (1 <= R <= min(max_chunk_rows, 16)) at positions [pos .. pos + R - 1].
+    // Uses R=1 decode, R=2..8 verify expert union, or R=9..16 grouped prefill automatically.
     // Note: does NOT advance pos_ until commit_rows(k) is called (allowing speculative rollback).
     void forward_rows(std::span<const std::uint32_t> tokens, bool fetch_logits = false);
     [[nodiscard]] std::span<const std::uint32_t> rows_greedy() const noexcept;
