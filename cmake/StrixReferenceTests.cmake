@@ -140,8 +140,9 @@ if(STRIX_NEMOCHONK_GPU)
             add_library(strix_nemochonk_tier_plan STATIC
                 src/model_description.cpp
                 src/core/runtime_tier_plan.cpp
+                src/core/hint_prior.cpp
                 src/nemochonk_tier_order.cpp)
-            target_include_directories(strix_nemochonk_tier_plan PUBLIC include "${STRIX_TIERSTREAM_DIR}/include" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+            target_include_directories(strix_nemochonk_tier_plan PUBLIC include "${STRIX_TIERSTREAM_DIR}/include" PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
             target_compile_features(strix_nemochonk_tier_plan PUBLIC cxx_std_20)
             set(_nc_tier_lib strix_nemochonk_tier_plan)
         else()
@@ -173,6 +174,9 @@ if(STRIX_NEMOCHONK_GPU)
         add_test(NAME nemochonk_epoch_scale_test COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_tiers.py" $<TARGET_FILE:nemochonk_gpu> --epoch-scale)
         set_tests_properties(nemochonk_epoch_scale_test PROPERTIES ENVIRONMENT "DG_HOTPIN=1" RUN_SERIAL TRUE)
+        add_test(NAME nemochonk_pr3_seed_prior_test COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_tiers.py" $<TARGET_FILE:nemochonk_gpu> --pr3)
+        set_tests_properties(nemochonk_pr3_seed_prior_test PROPERTIES ENVIRONMENT "DG_HOTPIN=1" RUN_SERIAL TRUE)
         add_executable(glm_disk_queue_auto_test tests/glm_disk_queue_auto_tests.cpp)
         target_compile_features(glm_disk_queue_auto_test PRIVATE cxx_std_20)
         target_include_directories(glm_disk_queue_auto_test PRIVATE src "${STRIX_TIERSTREAM_DIR}/include")

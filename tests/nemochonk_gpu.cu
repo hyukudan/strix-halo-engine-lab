@@ -970,6 +970,181 @@ void epoch_scale_test(const std::string &path) {
     if (!(freq_1pass < freq_broken))
         throw std::runtime_error("scale=1 did not decay faster than misconfigured scale=N in 1-pass mode");
 }
+// PR-3 GPU verification:
+// 1. seed = "auto" with atomic write + SHA & geometry validation (cold -> warm -> corrupt/mismatch fallback).
+// 2. winpf strictly OFF by default; hint_window is a no-op until winpf.enable = true.
+// 3. TSHPRIO1 capture -> real ts_open accepts valid prior, rejects altered checksum & mismatched descriptor.
+void pr3_seed_prior_test(const std::string &path) {
+    namespace fs = std::filesystem;
+    TierRow row(path);
+    const std::string auto_seed = path + ".residency";
+    const std::string prior_path = path + ".tshprio1";
+    const std::string bad_sha_prior = path + ".bad_sha.tshprio1";
+    const std::string bad_desc_prior = path + ".bad_desc.tshprio1";
+    std::error_code ec;
+    fs::remove(auto_seed, ec);
+
+    // 1a. Cold start with seed = "auto": no file yet -> cold start, atomic write on finish().
+    tier::HintPriorDescriptor hp_desc;
+    {
+        TierOptions opts;
+        opts.pinned = 2 * gib;
+        opts.seed = "auto";
+        opts.policy = nc::tier_policy();
+        // Verify default policy keeps winpf strictly OFF.
+        if (opts.policy->winpf.enable)
+            throw std::runtime_error("default NemoChonk TierPolicy must keep winpf.enable == false");
+        GatedSite site(unit, 512);
+        site.banks.push_back(nc::open_bank(path, opts, 1, 3 * gib, 3 * gib));
+        auto &bank = *site.banks.front();
+        if (bank.auto_seed_loaded())
+            throw std::runtime_error("cold auto-seed unexpectedly reported loaded");
+        if (bank.winpf_enabled())
+            throw std::runtime_error("winpf must be OFF by default");
+        const int32_t sym = 42;
+        if (bank.hint_window(&sym, nullptr, 1U))
+            throw std::runtime_error("hint_window must be a no-op while winpf is disabled");
+        hp_desc = bank.hint_prior_descriptor();
+        if (row.mix(GatedRow{site, 0}) != row.ref || bank.finish() != 0)
+            throw std::runtime_error("auto-seed cold pass parity or D2H");
+    }
+    if (!fs::exists(auto_seed))
+        throw std::runtime_error("seed=auto did not atomically write residency file");
+    for (const auto &entry : fs::directory_iterator(fs::path(auto_seed).parent_path())) {
+        if (entry.path().filename().string().find(".tmp.") != std::string::npos)
+            throw std::runtime_error("leftover temporary file after atomic seed write");
+    }
+
+    // 1b. Warm start with seed = "auto": validates SHA + geometry and loads seed.
+    {
+        TierOptions opts;
+        opts.pinned = 2 * gib;
+        opts.seed = "auto";
+        GatedSite site(unit, 512);
+        site.banks.push_back(nc::open_bank(path, opts, 1, 3 * gib, 3 * gib));
+        auto &bank = *site.banks.front();
+        if (!bank.auto_seed_loaded())
+            throw std::runtime_error("warm auto-seed failed to load valid seed");
+        if (row.mix(GatedRow{site, 0}) != row.ref || bank.finish() != 0)
+            throw std::runtime_error("auto-seed warm pass parity or D2H");
+    }
+
+    // 1c. Bad SHA in auto-seed file: rejected gracefully (cold fallback) + overwritten atomically.
+    {
+        std::string text;
+        {
+            std::ifstream in(auto_seed);
+            text.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        const auto pos = text.find("sha256=");
+        if (pos == std::string::npos || pos + 7 >= text.size())
+            throw std::runtime_error("missing sha256 header in written auto-seed");
+        text[pos + 7] = (text[pos + 7] == '0') ? '1' : '0';
+        tier::atomic_write_file(auto_seed, text);
+
+        TierOptions opts;
+        opts.pinned = 2 * gib;
+        opts.seed = "auto";
+        GatedSite site(unit, 512);
+        site.banks.push_back(nc::open_bank(path, opts, 1, 3 * gib, 3 * gib));
+        auto &bank = *site.banks.front();
+        if (bank.auto_seed_loaded())
+            throw std::runtime_error("auto-seed accepted corrupted SHA-256");
+        if (row.mix(GatedRow{site, 0}) != row.ref || bank.finish() != 0)
+            throw std::runtime_error("auto-seed bad-SHA fallback parity");
+    }
+
+    // 1d. Bad geometry in auto-seed file: rejected gracefully (cold fallback).
+    {
+        std::string text;
+        {
+            std::ifstream in(auto_seed);
+            text.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        const auto pos = text.find("experts=512");
+        if (pos == std::string::npos)
+            throw std::runtime_error("missing experts=512 header in written auto-seed");
+        text.replace(pos, 11, "experts=256");
+        tier::atomic_write_file(auto_seed, text);
+
+        TierOptions opts;
+        opts.pinned = 2 * gib;
+        opts.seed = "auto";
+        GatedSite site(unit, 512);
+        site.banks.push_back(nc::open_bank(path, opts, 1, 3 * gib, 3 * gib));
+        if (site.banks.front()->auto_seed_loaded())
+            throw std::runtime_error("auto-seed accepted mismatched geometry");
+        site.banks.front()->finish();
+    }
+
+    // 2. Capture (token, layer, experts) -> TSHPRIO1 and test real ts_open accept/reject + winpf.
+    tier::HintPriorRecorder recorder(1U, {512U});
+    const std::uint32_t sample_experts[] = {511U, 456U, 401U, 346U, 291U, 236U, 181U, 126U, 71U, 16U};
+    recorder.record(42, 0U, sample_experts);
+    recorder.record(42, 0U, sample_experts);
+    recorder.write_atomic(prior_path, hp_desc, 10U, "strix/gpu-pr3-test");
+
+    // 2a. Valid TSHPRIO1 + winpf.enable = true: ts_open accepts, hint_window works, output bit-exact.
+    {
+        TierOptions opts;
+        opts.pinned = 2 * gib;
+        opts.prior_path = prior_path;
+        auto pol = nc::tier_policy();
+        pol.winpf.enable = true;
+        pol.winpf.prior = prior_path;
+        pol.winpf.prior_layers = 1U;
+        pol.winpf.prior_pmin = 0.5f;
+        opts.policy = pol;
+        GatedSite site(unit, 512);
+        site.banks.push_back(nc::open_bank(path, opts, 1, 3 * gib, 3 * gib));
+        auto &bank = *site.banks.front();
+        if (!bank.winpf_enabled())
+            throw std::runtime_error("winpf did not enable when policy.winpf.enable == true");
+        const int32_t sym = 42;
+        if (!bank.hint_window(&sym, nullptr, 1U))
+            throw std::runtime_error("hint_window returned false when winpf enabled");
+        if (row.mix(GatedRow{site, 0}) != row.ref || bank.finish() != 0)
+            throw std::runtime_error("winpf+prior pass parity or D2H");
+    }
+
+    // 2b. Altered checksum in TSHPRIO1: real ts_open must reject.
+    {
+        auto bytes = recorder.encode(hp_desc, 10U, "strix/gpu-pr3-test");
+        bytes.back() ^= 0xFFU;
+        tier::atomic_write_file(bad_sha_prior, bytes);
+        TierOptions opts;
+        opts.pinned = 2 * gib;
+        opts.prior_path = bad_sha_prior;
+        bool rejected = false;
+        try {
+            (void)nc::open_bank(path, opts, 1, 3 * gib, 3 * gib);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        if (!rejected)
+            throw std::runtime_error("ts_open accepted TSHPRIO1 with altered checksum");
+    }
+
+    // 2c. Mismatched descriptor identity in TSHPRIO1: real ts_open must reject.
+    {
+        auto wrong_desc = hp_desc;
+        wrong_desc.gated_layers[0].parts[0].offset += 4096ULL;
+        recorder.write_atomic(bad_desc_prior, wrong_desc, 10U, "strix/gpu-pr3-test");
+        TierOptions opts;
+        opts.pinned = 2 * gib;
+        opts.prior_path = bad_desc_prior;
+        bool rejected = false;
+        try {
+            (void)nc::open_bank(path, opts, 1, 3 * gib, 3 * gib);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        if (!rejected)
+            throw std::runtime_error("ts_open accepted TSHPRIO1 for a different descriptor");
+    }
+
+    std::cout << "PR-3 auto-seed (atomic + SHA/geometry validation) and TSHPRIO1 (ts_open accept/reject + winpf off-by-default) passed\n";
+}
 #endif
 int main(int argc, char **argv) {
 #ifdef STRIX_ROW_TIERSTREAM
@@ -995,6 +1170,8 @@ int main(int argc, char **argv) {
             return ragged_weights_test(), 0;
         if (argc == 3 && test == "epoch-scale")
             return epoch_scale_test(argv[2]), 0;
+        if (argc == 3 && test == "pr3-seed-prior")
+            return pr3_seed_prior_test(argv[2]), 0;
     } catch (const std::exception &e) {
         std::cerr << e.what() << "\n";
         return 1;

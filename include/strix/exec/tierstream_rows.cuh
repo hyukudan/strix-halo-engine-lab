@@ -6,13 +6,17 @@
 #endif
 #include "core/sha256.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/tier/hint_prior.hpp"
 #include "strix/tier/runtime_tier_plan.hpp"
 #include <tierstream/recipes/moe_tiers.hpp>
 #include <tierstream/residency_seed.hpp>
 #include <array>
 #include <chrono>
+#include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <functional>
+#include <sstream>
 #include <utility>
 #ifdef _WIN32
 #include <windows.h>
@@ -83,6 +87,28 @@ constexpr bool has_ts_dg_window_hint() noexcept {
     };
 }
 
+template<class Context>
+constexpr bool has_ts_dg_winpf_set() noexcept {
+    return requires(Context *ctx, ts_dg_winpf_params *params) {
+        ts_dg_winpf_defaults(params);
+        ts_dg_winpf_set(ctx, params);
+    };
+}
+
+inline uint64_t parse_hex_u64(const std::string &hex) {
+    if (hex.size() != 16U)
+        throw std::invalid_argument("descriptor hash entry must be 16 hex chars");
+    uint64_t value = 0;
+    for (char c : hex) {
+        value <<= 4U;
+        if (c >= '0' && c <= '9') value |= uint64_t(c - '0');
+        else if (c >= 'a' && c <= 'f') value |= uint64_t(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') value |= uint64_t(c - 'A' + 10);
+        else throw std::invalid_argument("descriptor hash entry contains non-hex character");
+    }
+    return value;
+}
+
 // Automatically configures TierStream decode heat epoch scaling when linked
 // against a TierStream ABI exposing ts_dg_set_epoch_scale(ctx, layers),
 // preventing per-layer heat over-decay (e.g. 36x on a 36-layer model).
@@ -117,8 +143,95 @@ inline constexpr uint32_t resolve_epoch_scale(uint32_t gated_layers, bool single
     return single_pass_tokens ? 1U : gated_layers;
 }
 
+// Build HintPriorDescriptor from a parsed strix-stream/desc-v1 JSON document.
+// Matches TierStream's gated-layer selection and identity fields.
+inline tier::HintPriorDescriptor hint_prior_descriptor_from_json(const serve::Json &doc) {
+    tier::HintPriorDescriptor out;
+    const auto *layers_val = doc.find("layers");
+    if (!layers_val)
+        return out;
+    for (const auto &lj : layers_val->as_array()) {
+        const auto *kind = lj.find("kind");
+        const auto *n_units = lj.find("n_units");
+        const auto *parts_val = lj.find("parts");
+        if (!kind || kind->as_string() != "moe" || !n_units || n_units->as_int() <= 0 || !parts_val ||
+            parts_val->as_array().empty())
+            continue;
+        tier::HintPriorLayer layer;
+        if (const auto *idx = lj.find("index"))
+            layer.index = uint32_t(idx->as_int());
+        layer.n_units = uint32_t(n_units->as_int());
+        if (const auto *ub = lj.find("unit_bytes"))
+            layer.unit_bytes = uint64_t(ub->as_int());
+        uint64_t sum = 0;
+        for (const auto &pj : parts_val->as_array()) {
+            tier::HintPriorPart part;
+            if (const auto *off = pj.find("offset")) part.offset = uint64_t(off->as_int());
+            if (const auto *b = pj.find("bytes")) part.bytes = uint64_t(b->as_int());
+            if (const auto *st = pj.find("stride")) part.stride = uint64_t(st->as_int());
+            else part.stride = part.bytes;
+            sum += part.bytes;
+            layer.parts.push_back(part);
+        }
+        if (layer.unit_bytes == 0)
+            layer.unit_bytes = sum;
+        if (const auto *hashes = lj.find("hash")) {
+            for (const auto &hj : hashes->as_array())
+                layer.hash.push_back(detail::parse_hex_u64(hj.as_string()));
+        }
+        out.gated_layers.push_back(std::move(layer));
+    }
+    return out;
+}
+
+// Load and validate an auto-seed file against the descriptor SHA-256 and
+// per-layer unit geometry. Returns true when a valid seed was loaded; returns
+// false (leaving `out` with its expected sha256/units and empty rankings) when
+// the file does not exist or fails SHA/geometry/format validation.
+inline bool load_auto_residency_seed(const std::string &path, const std::string &sha256,
+                                     const std::vector<uint32_t> &units, tierstream::ResidencySeed &out,
+                                     std::string *reason = nullptr) {
+    out.sha256 = sha256;
+    out.units = units;
+    out.pinned.clear();
+    out.hot.clear();
+    out.counts.clear();
+    if (path.empty())
+        return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec)
+        return false;
+    try {
+        std::ifstream in(path);
+        if (!in) {
+            if (reason) *reason = "cannot open auto seed " + path;
+            return false;
+        }
+        out = tierstream::read_residency_seed(in, sha256, units);
+        return true;
+    } catch (const std::exception &e) {
+        out.sha256 = sha256;
+        out.units = units;
+        out.pinned.clear();
+        out.hot.clear();
+        out.counts.clear();
+        if (reason) *reason = e.what();
+        return false;
+    }
+}
+
+// Atomically write a tierstream::ResidencySeed via temp file + atomic replace.
+inline void write_residency_seed_atomic(const std::string &path, const tierstream::ResidencySeed &seed) {
+    std::ostringstream oss;
+    tierstream::write_residency_seed(oss, seed);
+    tier::atomic_write_file(path, oss.str());
+}
+
 struct TierOptions {
     std::string dirs, seed, save;
+    // Optional explicit auto-seed file path (e.g. persistent path when opening a
+    // temporary compacted descriptor). Empty defaults to `<desc_path>.residency`.
+    std::string auto_seed_path;
     // Optional tierstream/hint-prior-v1 and scored-eviction profile files.
     // Empty defaults preserve exact legacy behavior for existing callers.
     std::string prior_path, score_profile_path;
@@ -131,6 +244,9 @@ struct TierOptions {
     // True for 1-token-per-pass callers (epoch_scale = 1); false for legacy
     // 1-token-per-layer callers (epoch_scale = gated_layers).
     bool single_pass_tokens = false;
+    // Model top_k per row for ts_dg_winpf_set when policy->winpf.enable is true.
+    // Strictly unused while winpf.enable == false (default).
+    uint32_t winpf_top_k = 0;
     // Optional resolved TierPolicy and per-layer weights from TOML.
     // Empty defaults preserve exact legacy behavior for existing callers.
     std::optional<tier::TierPolicy> policy;
@@ -250,9 +366,12 @@ class GatedBank {
     std::unique_ptr<ts_ctx, decltype(&ts_close)> ctx{nullptr, ts_close};
     ts_dg_device_view view{};
     tierstream::ResidencySeed seed;
+    tier::HintPriorDescriptor prior_desc_;
     std::string save, dirs;
     unsigned first, units;
     uint32_t gated_layers_ = 0, epoch_scale_ = 0;
+    bool auto_seed_loaded_ = false;
+    bool winpf_enabled_ = false;
     std::vector<uint32_t> rows;
     std::unique_ptr<Buffer<unsigned>> local;
     int g = -1;
@@ -286,18 +405,41 @@ class GatedBank {
         if (!file)
             throw std::runtime_error("cannot read " + path);
         auto doc = serve::parse_json(text);
-        if (slice_units(doc, start, count)) {
+        const bool sliced = slice_units(doc, start, count);
+        prior_desc_ = hint_prior_descriptor_from_json(doc);
+        if (sliced) {
             text = doc.dump();
             checked(ts_desc_from_json(text.data(), text.size(), &d));
         } else
             checked(ts_desc_from_file(path.c_str(), &d));
         desc.reset(d);
         rows.resize(ts_desc_n_layers(d));
-        seed.sha256 = core::sha256_file_hex(path);
+        seed.sha256 = sliced ? core::sha256_hex(text.data(), text.size()) : core::sha256_file_hex(path);
         seed.units.assign(rows.size(), units);
-        if (!options.seed.empty()) {
+
+        const bool want_auto_seed =
+            options.seed == "auto" ||
+            (options.seed.empty() && options.policy && options.policy->seed == tier::SeedMode::auto_);
+        const bool want_auto_save =
+            options.save == "auto" || (options.save.empty() && want_auto_seed);
+        const std::string auto_path =
+            !options.auto_seed_path.empty() ? options.auto_seed_path : (path + ".residency");
+
+        if (want_auto_seed) {
+            std::string reason;
+            auto_seed_loaded_ = load_auto_residency_seed(auto_path, seed.sha256, seed.units, seed, &reason);
+            if (!auto_seed_loaded_ && !reason.empty())
+                std::fprintf(stderr, "residency: auto seed %s rejected (%s); cold start\n",
+                             auto_path.c_str(), reason.c_str());
+        } else if (!options.seed.empty() && options.seed != "none") {
             std::ifstream in(options.seed);
             seed = tierstream::read_residency_seed(in, seed.sha256, seed.units);
+        }
+
+        if (want_auto_save) {
+            save = auto_path;
+        } else if (options.save == "none") {
+            save.clear();
         }
         ts_budget budget{};
         ts_options opt{};
@@ -345,8 +487,13 @@ class GatedBank {
                 opt.dg_disk_queue = 8;
         }
         std::string prior_bytes, score_profile_bytes;
-        if (!options.prior_path.empty()) {
-            prior_bytes = detail::read_binary_file(options.prior_path);
+        std::string effective_prior_path = options.prior_path;
+        if (effective_prior_path.empty() && options.policy && options.policy->winpf.enable &&
+            !options.policy->winpf.prior.empty() && options.policy->winpf.prior != "none") {
+            effective_prior_path = options.policy->winpf.prior;
+        }
+        if (!effective_prior_path.empty() && effective_prior_path != "none") {
+            prior_bytes = detail::read_binary_file(effective_prior_path);
             opt.dg_prior = prior_bytes.data();
             opt.dg_prior_len = uint64_t(prior_bytes.size());
         }
@@ -363,6 +510,10 @@ class GatedBank {
             if (ts_dg_gated_index(c, int(layer)) >= 0)
                 ++gated_layers_;
         (void)set_epoch_scale(resolve_epoch_scale(gated_layers_, options.single_pass_tokens));
+        // Window prefetch (winpf) is strictly OFF by default; only enabled when
+        // explicitly opted into via TierPolicy::winpf.enable == true.
+        if (options.policy && options.policy->winpf.enable)
+            (void)set_winpf(options.policy->winpf, options.winpf_top_k);
         checked(ts_dg_get_device_view(c, &view));
         if (view.n_parts != 1 || view.parts[0].bytes != bytes || bytes % sizeof(uint4))
             throw std::runtime_error("invalid DG unit");
@@ -381,6 +532,35 @@ class GatedBank {
     unsigned unit_count() const noexcept { return units; }
     uint32_t gated_layer_count() const noexcept { return gated_layers_; }
     uint32_t epoch_scale() const noexcept { return epoch_scale_; }
+    bool auto_seed_loaded() const noexcept { return auto_seed_loaded_; }
+    bool winpf_enabled() const noexcept { return winpf_enabled_; }
+    const tier::HintPriorDescriptor &hint_prior_descriptor() const noexcept { return prior_desc_; }
+    // Between tokens. Configure TierStream window prefetch (strictly OFF by default).
+    bool set_winpf(const tier::WinpfPolicy &policy, uint32_t top_k) {
+        if (!ctx)
+            return false;
+        if (open)
+            throw std::logic_error("GatedBank::set_winpf called inside an open token");
+        if (policy.enable && (top_k < 1U || top_k > 64U))
+            throw std::invalid_argument("GatedBank::set_winpf requires top_k in [1, 64] when enabled");
+        if constexpr (!detail::has_ts_dg_winpf_set<ts_ctx>()) {
+            (void)policy;
+            (void)top_k;
+            winpf_enabled_ = false;
+            return false;
+        } else {
+            ts_dg_winpf_params params{};
+            ts_dg_winpf_defaults(&params);
+            params.enable = policy.enable ? 1U : 0U;
+            params.prior_layers = policy.prior_layers;
+            params.prior_pmin = policy.prior_pmin;
+            if (policy.enable)
+                params.top_k = top_k;
+            checked(ts_dg_winpf_set(ctx.get(), &params));
+            winpf_enabled_ = policy.enable;
+            return true;
+        }
+    }
     bool set_epoch_scale(uint32_t scale) {
         if (!ctx || !scale)
             return false;
@@ -583,11 +763,13 @@ class GatedBank {
     }
     // Between tokens (after ts_end, before ts_begin). Forward next-window
     // symbol hints and optional per-row weights [0, 1] to TierStream's window
-    // prefetcher when supported by the linked ABI. Returns false when no hint
-    // was issued (empty input or older ABI lacking ts_dg_window_hint).
+    // prefetcher when winpf is explicitly enabled and supported by the linked
+    // ABI. Strictly a no-op returning false while winpf is disabled (default).
     bool hint_window(const int32_t *symbols, const float *weights, uint32_t count) {
-        if (!ctx || !symbols || !count)
+        if (!ctx || !winpf_enabled_ || !symbols || !count)
             return false;
+        if (open)
+            throw std::logic_error("GatedBank::hint_window called inside an open token");
         if constexpr (!detail::has_ts_dg_window_hint<ts_ctx>()) {
             (void)weights;
             return false;
@@ -652,11 +834,8 @@ class GatedBank {
             seed.counts.clear();
             for (unsigned i = 0; i < n; ++i)
                 seed.hot.push_back(keys.at(i).gated * units + keys[i].unit);
-            std::ofstream out;
-            out.exceptions(std::ios::failbit | std::ios::badbit);
-            out.open(save);
-            tierstream::write_residency_seed(out, seed);
-            out.close();
+            if (!seed.hot.empty() || !seed.pinned.empty())
+                write_residency_seed_atomic(save, seed);
         }
         return stats.expert_d2h_bytes;
     }

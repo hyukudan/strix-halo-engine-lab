@@ -2800,6 +2800,8 @@ class FlashFastCudaRunner {
     // Expert backends (non-owning, owned by caller/Runner)
 #ifdef STRIX_ROW_TIERSTREAM
     gpu::GatedBank *ts_bank_ = nullptr;
+    tier::HintPriorRecorder *hint_prior_recorder_ = nullptr;
+    std::vector<unsigned> h_capture_routes_;
     ts_dg_device_view ts_view_{};
     bool ts_1pass_enabled_ = true; // default on; override with STRIX_F422_TS_1PASS=0
     bool ts_t1_overlap_enabled_ = true; // default on; override with STRIX_F422_TS_T1_OVERLAP=0
@@ -3935,6 +3937,10 @@ class FlashFastCudaRunner {
                     !(ragged_ && ragged_->is_compacted(L.moe->slot)))
                     ++ts_trunk_moe;
             if (ts_trunk_moe > 0U) {
+                if (ts_bank_->winpf_enabled()) {
+                    const int32_t sym = static_cast<int32_t>(ids[0]);
+                    (void)ts_bank_->hint_window(&sym, nullptr, 1U);
+                }
                 ts_bank_->begin_pass(stream_, ts_trunk_moe);
                 ts_1pass_open_ = true;
                 ts_pass_guard.bank = ts_bank_;
@@ -3972,6 +3978,19 @@ class FlashFastCudaRunner {
                     route_batch_kernel<<<T, 32, 0, stream_>>>(
                         d_logits_.ptr, L.moe->router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, T);
                     prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+                    if (hint_prior_recorder_ && ts_slot < hint_prior_recorder_->prior_layers()) {
+                        const std::size_t n_routes = std::size_t(T) * kTopK;
+                        h_capture_routes_.resize(n_routes);
+                        gpu::check(cudaMemcpyAsync(h_capture_routes_.data(), d_route_ids_.ptr,
+                                                   n_routes * sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
+                        gpu::check(cudaStreamSynchronize(stream_));
+                        for (unsigned t = 0; t < T; ++t) {
+                            hint_prior_recorder_->record(
+                                static_cast<std::int32_t>(ids[t]), ts_slot,
+                                std::span<const std::uint32_t>(h_capture_routes_.data() + std::size_t(t) * kTopK,
+                                                               kTopK));
+                        }
+                    }
                     if (T == 1U) {
                         ts_bank_->export_layer(
                             ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(kTopK), stream_);
@@ -4201,6 +4220,9 @@ class FlashFastCudaRunner {
             (void)bank->set_single_pass_tokens(ts_1pass_enabled_);
             gpu::checked(ts_dg_get_device_view(bank->context(), &ts_view_));
         }
+    }
+    void set_hint_prior_recorder(tier::HintPriorRecorder *recorder) noexcept {
+        hint_prior_recorder_ = recorder;
     }
 #endif
 

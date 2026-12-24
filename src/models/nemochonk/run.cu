@@ -798,6 +798,7 @@ int main(int argc, char **argv) try {
 #ifdef STRIX_ROW_TIERSTREAM
     gpu::TierOptions options;
     strix::tier::Overrides policy_overrides;
+    std::string capture_hint_prior_path;
 #endif
     [[maybe_unused]] bool hit_graphs = false;
     int pair_rank = -1;
@@ -895,11 +896,17 @@ int main(int argc, char **argv) try {
             dynamic = arg == "--mtp-dynamic";
             continue;
         }
-#if defined(STRIX_ROW_TIERSTREAM) && defined(__HIPCC__)
+#if defined(STRIX_ROW_TIERSTREAM)
+        if (arg == "--winpf-enable") {
+            policy_overrides.winpf.enable = true;
+            continue;
+        }
+#ifdef __HIPCC__
         if (arg == "--hip-hit-graphs") {
             hit_graphs = true;
             continue;
         }
+#endif
 #endif
         if (++i == argc)
             throw std::runtime_error("missing value");
@@ -941,10 +948,17 @@ int main(int argc, char **argv) try {
             options.dirs = value;
         else if (arg == "--max-pinned-gib")
             options.pinned = uint64_t(budget(value) * recipe::GiB);
-        else if (arg == "--residency-seed")
+        else if (arg == "--residency-seed") {
             options.seed = value;
-        else if (arg == "--residency-save")
+            if (value == "auto") policy_overrides.seed = strix::tier::SeedMode::auto_;
+            else if (value == "none") policy_overrides.seed = strix::tier::SeedMode::none;
+        } else if (arg == "--residency-save")
             options.save = value;
+        else if (arg == "--winpf-prior") {
+            options.prior_path = value;
+            policy_overrides.winpf.prior = value;
+        } else if (arg == "--capture-hint-prior")
+            capture_hint_prior_path = value;
         else if (arg == "--tier-clean-copies") {
             // Device experts that may keep a clean host copy. 0 keeps the tiers disjoint.
             options.clean_copies = int(number(value, 0, 4096));
@@ -1579,6 +1593,8 @@ int main(int argc, char **argv) try {
             options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
             options.explicit_ram = (ram != 0);
             options.single_pass_tokens = fast_model.ts_1pass_enabled();
+            if (options.auto_seed_path.empty())
+                options.auto_seed_path = strix::nemochonk::auto_seed_file(desc_path, ts_slot_offset);
             if (stats) {
                 std::cerr << "flash_fast_cuda budgets: dense=" << fast_model.dense_gib()
                           << " GiB head=" << fast_model.head_gib()
@@ -1595,6 +1611,22 @@ int main(int argc, char **argv) try {
                 std::filesystem::remove(temp_desc_path, ec);
             }
             fast_model.set_tierstream_bank(ts_bank.get());
+        }
+
+        std::unique_ptr<strix::tier::HintPriorRecorder> hint_recorder;
+        if (ts_bank && !capture_hint_prior_path.empty()) {
+            const auto &hp_desc = ts_bank->hint_prior_descriptor();
+            const uint32_t cap_layers = std::min<uint32_t>(
+                options.policy ? std::max<uint32_t>(1U, options.policy->winpf.prior_layers) : 4U,
+                uint32_t(hp_desc.gated_layers.size()));
+            std::vector<uint32_t> layer_units;
+            layer_units.reserve(hp_desc.gated_layers.size());
+            for (const auto &gl : hp_desc.gated_layers)
+                layer_units.push_back(gl.n_units);
+            if (cap_layers > 0U) {
+                hint_recorder = std::make_unique<strix::tier::HintPriorRecorder>(cap_layers, std::move(layer_units));
+                fast_model.set_hint_prior_recorder(hint_recorder.get());
+            }
         }
 
         const double load_sec = std::chrono::duration<double>(FastClock::now() - load_t0).count();
@@ -1676,6 +1708,15 @@ int main(int argc, char **argv) try {
         const unsigned gen_n = output.size() > 1 ? unsigned(output.size() - 1) : 0U;
 
         if (ts_bank) {
+            if (hint_recorder && !capture_hint_prior_path.empty()) {
+                hint_recorder->write_atomic(capture_hint_prior_path, ts_bank->hint_prior_descriptor(),
+                                            recipe::top_k, "strix/nemochonk-hint-prior-v1");
+                if (stats) {
+                    std::cerr << "hint-prior captured: path=" << capture_hint_prior_path
+                              << " symbols=" << hint_recorder->symbol_count()
+                              << " observations=" << hint_recorder->observation_count() << "\n";
+                }
+            }
             if (stats) {
                 auto c = ts_bank->counts();
                 std::cerr << "TierStream tiers device " << c.device << " host " << c.host << " file " << c.file
@@ -1807,6 +1848,8 @@ int main(int argc, char **argv) try {
                 options.policy = tier_policy;
                 options.rows = serial ? 1 : 1 + depth;
                 options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
+                if (options.auto_seed_path.empty())
+                    options.auto_seed_path = strix::nemochonk::auto_seed_file(full_desc_path, ragged_layers);
                 split = gpu::split_tiers(effective_vram, size_t(ram * gib), state, 2 * gib, model.trunk(),
                                          unsigned(paths.size()), options);
                 device = split.projection_cache;
