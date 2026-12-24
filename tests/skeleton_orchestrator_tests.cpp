@@ -2730,6 +2730,326 @@ void test_sot_v2_tail_anti_collapse() {
     }
 }
 
+void test_sot_v2_planner_latency_cut() {
+    struct ScopedEnv {
+        std::string name;
+        bool had = false;
+        std::string prev;
+        static void assign(const char* k, const char* v) {
+#ifdef _WIN32
+            ::_putenv_s(k, v ? v : "");
+#else
+            if (v) ::setenv(k, v, 1);
+            else ::unsetenv(k);
+#endif
+        }
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* cur = strix::envcfg::lookup_unrecorded(k)) {
+                had = true;
+                prev = cur;
+            }
+            assign(k, v);
+        }
+        ~ScopedEnv() { assign(name.c_str(), had ? prev.c_str() : nullptr); }
+    };
+
+    // 1. Invalid env var values fail loudly.
+    {
+        const ScopedEnv bad_think("STRIX_SOT_PLANNER_THINK_MAX_TOKENS", "5000");
+        const ScopedEnv clear_stream("STRIX_SOT_STREAM_DISPATCH", nullptr);
+        GenerationQueue queue;
+        ControlThinkTokenizer tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare A and B", false);
+        request.max_tokens = 1024;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, "</think>"};
+        runner.plan_v2 = true;
+        runner.mode = SkeletonMode::on;
+        runner.run(request, parent, "bad-think-cap");
+        check(!parent.error().empty(), "out-of-range STRIX_SOT_PLANNER_THINK_MAX_TOKENS must fail");
+    }
+    {
+        const ScopedEnv clear_think("STRIX_SOT_PLANNER_THINK_MAX_TOKENS", nullptr);
+        const ScopedEnv bad_stream("STRIX_SOT_STREAM_DISPATCH", "maybe");
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare A and B", false);
+        request.max_tokens = 1024;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+        runner.plan_v2 = true;
+        runner.mode = SkeletonMode::on;
+        runner.run(request, parent, "bad-stream-flag");
+        check(!parent.error().empty(), "invalid STRIX_SOT_STREAM_DISPATCH must fail");
+    }
+
+    // 2. STRIX_SOT_PLANNER_THINK_MAX_TOKENS=0: pre-closes thinking in planner prompt,
+    // engages VerdictTrieHistory immediately on token 0, emits </think> before content,
+    // and keeps LIST branch prefix identical to planner_job.prompt + outline.
+    {
+        const ScopedEnv no_think("STRIX_SOT_PLANNER_THINK_MAX_TOKENS", "0");
+        const ScopedEnv no_stream("STRIX_SOT_STREAM_DISPATCH", nullptr);
+        GenerationQueue queue;
+        ControlThinkTokenizer tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare A and B", false);
+        request.max_tokens = 1024;
+        request.stop_tokens = {0};
+        auto metrics = std::make_shared<LoopMetrics>();
+        request.sampling.history = std::make_shared<ThinkingLoopGuard>(
+            ControlThinkTokenizer::kClose, 256U, metrics);
+        std::shared_ptr<strix::SamplingHistory> published;
+        SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, "</think>", &published};
+        runner.plan_v2 = true;
+        runner.mode = SkeletonMode::on;
+        runner.plan_class = PlanClassHint::list;
+
+        std::jthread worker([&] { runner.run(request, parent, "planner-think-off"); });
+        auto plan = queue.take(true).value();
+        check(!plan.job.prompt.empty() && plan.job.prompt.back() == ControlThinkTokenizer::kClose,
+              "think_max=0 must seed reasoning_end token at end of planner prompt");
+        check(plan.job.sampling.history != nullptr, "think_max=0 must still attach VerdictTrieHistory");
+        // Token 0 patch must immediately guide toward "\nLIST\n" (force '\n') without awaiting </think>.
+        const auto p0 = plan.job.sampling.history->patch();
+        check(p0.force == static_cast<std::uint32_t>('\n'),
+              "think_max=0 VerdictTrieHistory must activate immediately on token 0");
+        const std::string outline = "\nLIST\n1|Alpha\n1|Beta\nEND\n";
+        const auto outline_ids = tokenizer.encode(outline, false);
+        plan.job.on_tokens(outline_ids);
+        queue.finish(plan, {});
+
+        auto b0 = queue.take(true).value();
+        auto b1 = queue.take(true).value();
+        // LIST shared prefix must start with planner_job.prompt + outline_ids (exact KV prefix match).
+        Ids expected_prefix = plan.job.prompt;
+        expected_prefix.insert(expected_prefix.end(), outline_ids.begin(), outline_ids.end());
+        check(b0.job.fork_frontier && *b0.job.fork_frontier == expected_prefix.size() &&
+                  b0.job.prompt.size() > expected_prefix.size() &&
+                  std::equal(expected_prefix.begin(), expected_prefix.end(), b0.job.prompt.begin()),
+              "think_max=0 LIST branch prefix must match planner_job.prompt + outline");
+        b0.job.on_tokens(tokenizer.encode("A-body", false));
+        b1.job.on_tokens(tokenizer.encode("B-body", false));
+        queue.finish(b0, {});
+        queue.finish(b1, {});
+        worker.join();
+        bool done = false;
+        const auto out = parent.wait(1ms, done);
+        check(done && parent.error().empty(), "think_max=0 run must succeed");
+        check(!out.empty() && out.front() == ControlThinkTokenizer::kClose,
+              "think_max=0 must emit reasoning_end marker before branch output");
+        const auto emitted_text = tokenizer.decode(out, true);
+        check(emitted_text == "A-bodyB-body", "think_max=0 emitted content mismatch");
+        check(extra_value(parent.stats(), "skeleton_early_dispatched").empty(),
+              "stream_dispatch unset must not report skeleton_early_dispatched");
+    }
+
+    // 3. STRIX_SOT_PLANNER_THINK_MAX_TOKENS=3: forces reasoning_end after 3 thinking tokens,
+    // preserves state across preview(), and then enters VerdictTrieHistory.
+    {
+        const ScopedEnv cap_think("STRIX_SOT_PLANNER_THINK_MAX_TOKENS", "3");
+        const ScopedEnv no_stream("STRIX_SOT_STREAM_DISPATCH", nullptr);
+        GenerationQueue queue;
+        ControlThinkTokenizer tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare A and B", false);
+        request.max_tokens = 1024;
+        request.stop_tokens = {0};
+        // Intentionally leave request.sampling.history null to verify cap works standalone too.
+        SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, "</think>"};
+        runner.plan_v2 = true;
+        runner.mode = SkeletonMode::on;
+        runner.plan_class = PlanClassHint::list;
+
+        std::jthread worker([&] { runner.run(request, parent, "planner-think-cap3"); });
+        auto plan = queue.take(true).value();
+        check(!plan.job.prompt.empty() && plan.job.prompt.back() != ControlThinkTokenizer::kClose,
+              "think_max=3 must not pre-close reasoning in prompt");
+        auto hist = plan.job.sampling.history;
+        check(hist != nullptr, "think_max=3 must install VerdictTrieHistory");
+        for (int i = 0; i < 3; ++i) {
+            check(hist->patch().force == UINT32_MAX, "think_max=3 must not force before cap");
+            hist->commit(static_cast<std::uint32_t>('a' + i));
+        }
+        check(hist->patch().force == ControlThinkTokenizer::kClose,
+              "think_max=3 must force reasoning_end exactly at cap");
+        // preview() must preserve think_cap_ and think_tokens_.
+        auto pv = hist->preview();
+        check(pv && pv->patch().force == ControlThinkTokenizer::kClose,
+              "think_max=3 preview() must preserve forced close state");
+        hist->commit(ControlThinkTokenizer::kClose);
+        check(hist->patch().force == static_cast<std::uint32_t>('\n'),
+              "after forced close, VerdictTrieHistory must guide verdict token");
+
+        Ids plan_out = {'a', 'b', 'c', ControlThinkTokenizer::kClose};
+        const auto rest = tokenizer.encode("\nLIST\n1|One\n1|Two\nEND\n", false);
+        plan_out.insert(plan_out.end(), rest.begin(), rest.end());
+        plan.job.on_tokens(plan_out);
+        queue.finish(plan, {});
+
+        auto b0 = queue.take(true).value();
+        auto b1 = queue.take(true).value();
+        b0.job.on_tokens(tokenizer.encode("1", false));
+        b1.job.on_tokens(tokenizer.encode("2", false));
+        queue.finish(b0, {});
+        queue.finish(b1, {});
+        worker.join();
+        check(parent.error().empty(), "think_max=3 run must succeed");
+    }
+
+    // 4. STRIX_SOT_STREAM_DISPATCH=1: dispatches LIST branches before END while reserving 1 slot
+    // for the active planner, keeps total budgets within request.max_tokens, and streams in order.
+    {
+        const ScopedEnv clear_think("STRIX_SOT_PLANNER_THINK_MAX_TOKENS", nullptr);
+        const ScopedEnv stream_on("STRIX_SOT_STREAM_DISPATCH", "1");
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare 3 systems", false);
+        request.max_tokens = 1024;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 4096, 3, ""};
+        runner.plan_v2 = true;
+        runner.mode = SkeletonMode::on;
+        runner.plan_class = PlanClassHint::list;
+
+        std::jthread worker([&] { runner.run(request, parent, "stream-dispatch-ok"); });
+        auto plan = queue.take(true).value();
+        // Stream header + decision + unit 0 WITHOUT END.
+        plan.job.on_tokens(tokenizer.encode("LIST\n=Stay concise\n1|Part 1\n", false));
+        // Branch 0 must arrive in the queue BEFORE END is emitted!
+        auto b0 = queue.take(true).value();
+        const std::string b0_prompt = tokenizer.decode(b0.job.prompt, false);
+        check(b0_prompt.find("Part 1") != std::string::npos &&
+                  b0_prompt.find("Stay concise") != std::string::npos,
+              "early-dispatched branch 0 must carry opening and decisions");
+        // Stream unit 1 and unit 2 WITHOUT END. With slots=3, max early inflight = slots - 1 = 2.
+        plan.job.on_tokens(tokenizer.encode("1|Part 2\n1|Part 3\n", false));
+        auto b1 = queue.take(true).value();
+        check(tokenizer.decode(b1.job.prompt, false).find("Part 2") != std::string::npos,
+              "early-dispatched branch 1 must arrive before END");
+        // Give orchestrator a moment and verify branch 2 was NOT dispatched before END (planner holds slot 3).
+        std::this_thread::sleep_for(25ms);
+        check(!queue.take(false).has_value(),
+              "stream dispatch must reserve 1 slot for the running planner (max slots-1 early)");
+        // Early branches can already finish generating while planner is still running!
+        b1.job.on_tokens(tokenizer.encode("[B1]", false));
+        queue.finish(b1, {});
+        b0.job.on_tokens(tokenizer.encode("[B0]", false));
+        queue.finish(b0, {});
+        // Now planner emits END.
+        plan.job.on_tokens(tokenizer.encode("END\n", false));
+        queue.finish(plan, {});
+
+        // Branch 2 is dispatched post-END.
+        auto b2 = queue.take(true).value();
+        check(tokenizer.decode(b2.job.prompt, false).find("Part 3") != std::string::npos,
+              "remaining branch 2 must be dispatched after END");
+        const std::size_t spent = std::string("LIST\n=Stay concise\n1|Part 1\n1|Part 2\n1|Part 3\nEND\n").size();
+        check(b0.job.max_tokens + b1.job.max_tokens + b2.job.max_tokens <= request.max_tokens - spent,
+              "early + post-END branch budgets must never exceed remaining request budget");
+        b2.job.on_tokens(tokenizer.encode("[B2]", false));
+        queue.finish(b2, {});
+
+        worker.join();
+        bool done = false;
+        const auto out = parent.wait(1ms, done);
+        check(done && parent.error().empty(), "stream-dispatched run must succeed");
+        check(tokenizer.decode(out, false) == "[B0][B1][B2]",
+              "stream-dispatched branches must still emit in strict index order");
+        check(extra_value(parent.stats(), "skeleton_early_dispatched") == "2",
+              "expected skeleton_early_dispatched=2");
+    }
+
+    // 5. STRIX_SOT_STREAM_DISPATCH=1 fallback safety: if planner fails after early-dispatching
+    // branch 0, branch 0 is cancelled cleanly and single() fallback runs with zero leaked output.
+    {
+        const ScopedEnv clear_think("STRIX_SOT_PLANNER_THINK_MAX_TOKENS", nullptr);
+        const ScopedEnv stream_on("STRIX_SOT_STREAM_DISPATCH", "1");
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare two items", false);
+        request.max_tokens = 1024;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+        runner.plan_v2 = true;
+        runner.mode = SkeletonMode::on;
+        runner.plan_class = PlanClassHint::list;
+
+        std::jthread worker([&] { runner.run(request, parent, "stream-dispatch-fallback"); });
+        auto plan = queue.take(true).value();
+        plan.job.on_tokens(tokenizer.encode("LIST\n1|Alpha\n", false));
+        auto b0 = queue.take(true).value();
+        // Planner now emits invalid line (missing '|').
+        plan.job.on_tokens(tokenizer.encode("broken line without separator\n", false));
+        queue.finish(plan, {});
+
+        // Fallback single() job arrives; early branch 0 must have been cancelled.
+        auto fallback = queue.take(true).value();
+        check(b0.ticket->cancelled(), "early branch must be cancelled on planner parse failure");
+        queue.finish(b0, {});
+        check(fallback.job.prompt == request.prompt && !fallback.job.fork_frontier,
+              "fallback must run original raw prompt");
+        fallback.job.on_tokens(tokenizer.encode("FALLBACK", false));
+        queue.finish(fallback, {});
+
+        worker.join();
+        bool done = false;
+        const auto out = parent.wait(1ms, done);
+        check(done && parent.error().empty() && tokenizer.decode(out, false) == "FALLBACK",
+              "fallback output must not contain leaked early branch tokens");
+        check(extra_value(parent.stats(), "skeleton_fallback_reason") == "planner_parse_failed",
+              "expected planner_parse_failed fallback reason");
+    }
+
+    // 6. STRIX_SOT_STREAM_DISPATCH=1 with CODE plan: must NOT early-dispatch before END so all
+    // CODE units see the complete shared contract.
+    {
+        const ScopedEnv clear_think("STRIX_SOT_PLANNER_THINK_MAX_TOKENS", nullptr);
+        const ScopedEnv stream_on("STRIX_SOT_STREAM_DISPATCH", "1");
+        GenerationQueue queue;
+        Bytes tokenizer;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Write app.js", false);
+        request.max_tokens = 2048;
+        request.stop_tokens = {0};
+        SkeletonOrchestrator runner{queue, tokenizer, 8192, 4, ""};
+        runner.plan_v2 = true;
+        runner.mode = SkeletonMode::on;
+        runner.plan_class = PlanClassHint::code;
+
+        std::jthread worker([&] { runner.run(request, parent, "stream-dispatch-code-safe"); });
+        auto plan = queue.take(true).value();
+        plan.job.on_tokens(tokenizer.encode("CODE\n@@FILE app.js\n@@UNIT u1|1|fn1()\n", false));
+        std::this_thread::sleep_for(25ms);
+        check(!queue.take(false).has_value(),
+              "CODE plan must NOT early-dispatch before END");
+        plan.job.on_tokens(tokenizer.encode("@@UNIT u2|1|fn2()\nEND\n", false));
+        queue.finish(plan, {});
+
+        auto b0 = queue.take(true).value();
+        auto b1 = queue.take(true).value();
+        check(tokenizer.decode(b0.job.prompt, false).find("fn2()") != std::string::npos,
+              "CODE branch 0 must see complete shared contract including u2");
+        b0.job.on_tokens(tokenizer.encode("function fn1() { return 1; }\n```", false));
+        b1.job.on_tokens(tokenizer.encode("function fn2() { return 2; }\n```", false));
+        queue.finish(b0, {});
+        queue.finish(b1, {});
+        worker.join();
+        check(parent.error().empty() && extra_value(parent.stats(), "skeleton_early_dispatched").empty(),
+              "CODE plan must complete cleanly with zero early dispatches");
+    }
+}
+
 int main() {
     using S = SkeletonOrchestrator;
     check(S::parse_outline(R"({"points":[{"title":"a"},{"title":"b"}]})").size() == 2);
@@ -2830,5 +3150,6 @@ int main() {
     test_stable_prefix_and_cached_tokens_aggregation();
     test_sot_v2_scale_up_plumbing();
     test_sot_v2_tail_anti_collapse();
+    test_sot_v2_planner_latency_cut();
     std::cout << "PASS skeleton\n";
 }

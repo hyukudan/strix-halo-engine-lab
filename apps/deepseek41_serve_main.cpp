@@ -5476,6 +5476,15 @@ struct CohortEngineOps {
         d1_nonreusable.at(slot) = false;
         return true;
     }
+    bool fork_slot(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) {
+        if (src == dst || d1_nonreusable.at(src)) return false;
+        if (fwd.position(src) != rows || hist.at(src).size() != rows || fwd.capacity(dst) <= rows) return false;
+        fwd.copy_slot(src, dst);
+        hist.at(dst) = hist.at(src);
+        d1_prefix.at(dst) = d1_prefix.at(src);
+        d1_nonreusable.at(dst) = false;
+        return true;
+    }
 };
 
 void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Watchdog& dog, const PrefillFactory& make_prefill,

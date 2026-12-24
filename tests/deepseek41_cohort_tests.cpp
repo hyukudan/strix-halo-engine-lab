@@ -2934,6 +2934,170 @@ void test_ds41_lookup_limits_and_batched_proposals() {
     }
 }
 
+void test_ds41_fork_slot() {
+    struct ScopedEnv {
+        std::string name;
+        bool had = false;
+        std::string prev;
+        static void assign(const char* k, const char* v) {
+#ifdef _WIN32
+            ::_putenv_s(k, v ? v : "");
+#else
+            if (v) ::setenv(k, v, 1);
+            else ::unsetenv(k);
+#endif
+        }
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* cur = strix::envcfg::lookup_unrecorded(k)) {
+                had = true;
+                prev = cur;
+            }
+            assign(k, v);
+        }
+        ~ScopedEnv() { assign(name.c_str(), had ? prev.c_str() : nullptr); }
+    };
+
+    struct ForkOps : FakeOps {
+        using FakeOps::FakeOps;
+        std::uint64_t forks = 0;
+        bool refuse_fork = false;
+        bool throw_fork = false;
+
+        bool fork_slot(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) {
+            check(reserved.at(dst) && ctx[dst].empty(), "ops.fork_slot: dst must be freshly reserved");
+            if (throw_fork) throw std::runtime_error("device fork failure");
+            if (refuse_fork || src == dst || !reserved.at(src) || ctx[src].size() != rows) return false;
+            ctx[dst] = ctx[src];
+            ++forks;
+            return true;
+        }
+    };
+
+    // 1. Ops without fork_slot: FixedKvCohort::fork_slot falls back to capture+restore and enforces all guards.
+    {
+        const ScopedEnv clear_gpu("STRIX_DS41_GPU_FORK_SLOT", nullptr);
+        FakeOps ops(4U);
+        auto cfg = config(4U, 7U);
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        check(backend->supports_lane_fork(), "ds41 fork_slot: advertises supports_lane_fork");
+        const auto prefix = prompt_of(16U, 3U);
+        const auto suffix = prompt_of(5U, 9U);
+        Rows full = prefix;
+        full.insert(full.end(), suffix.begin(), suffix.end());
+        backend->prefill(0U, prefix, true);
+        check(!backend->fork_slot(0U, 0U, prefix.size()), "ds41 fork_slot: self-fork refused");
+        check(!backend->fork_slot(0U, 1U, 0U), "ds41 fork_slot: zero rows refused");
+        check(!backend->fork_slot(0U, 1U, prefix.size() - 1U), "ds41 fork_slot: non-position frontier refused");
+        check(!backend->fork_slot(2U, 1U, prefix.size()), "ds41 fork_slot: unusable src refused");
+        check(backend->fork_slot(0U, 1U, prefix.size()) && ops.captures == 1U && ops.restores == 1U,
+              "ds41 fork_slot: ops without fork_slot uses capture+restore fallback");
+        backend->prefill(1U, suffix, false);
+        check(ops.ctx[1U] == full, "ds41 fork_slot: fallback continuation matches full prompt context");
+        // After a decode row with max_draft > 0, prompt-incompatible state must fail closed.
+        ds::Ds41CohortDecoder<FakeOps> raw_dec(ops, cfg);
+        const auto first = raw_dec.prefill_slot_first(2U, prefix, true);
+        Rows out(1U);
+        raw_dec.decode_slots({2U}, std::span<const std::uint32_t>(&first, 1U), out);
+        check(!raw_dec.fork_slot(2U, 3U, prefix.size() + 1U),
+              "ds41 fork_slot: speculative reply state refused");
+    }
+
+    // 2. Ops with fork_slot: default OFF preserves capture+restore parity; opt-in STRIX_DS41_GPU_FORK_SLOT=1
+    // uses direct ops.fork_slot with zero capture/restore round-trip.
+    {
+        const ScopedEnv default_off("STRIX_DS41_GPU_FORK_SLOT", nullptr);
+        ForkOps ops(4U);
+        auto cfg = config(4U, 0U);
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        const auto prefix = prompt_of(12U, 4U);
+        backend->prefill(0U, prefix, true);
+        check(backend->fork_slot(0U, 1U, prefix.size()) && ops.forks == 0U && ops.captures == 1U && ops.restores == 1U,
+              "ds41 fork_slot: default OFF preserves capture+restore path");
+    }
+    {
+        const ScopedEnv gpu_on("STRIX_DS41_GPU_FORK_SLOT", "1");
+        ForkOps ops(4U);
+        auto cfg = config(4U, 0U);
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        const auto prefix = prompt_of(12U, 5U);
+        const auto tail = prompt_of(4U, 8U);
+        Rows full = prefix;
+        full.insert(full.end(), tail.begin(), tail.end());
+        backend->prefill(0U, prefix, true);
+        check(backend->fork_slot(0U, 1U, prefix.size()) && ops.forks == 1U && ops.captures == 0U && ops.restores == 0U,
+              "ds41 fork_slot: STRIX_DS41_GPU_FORK_SLOT=1 uses direct ops.fork_slot without capture/restore");
+        backend->prefill(1U, tail, false);
+        check(ops.ctx[1U] == full, "ds41 fork_slot: GPU fork continuation matches full prompt context");
+        // Refused ops.fork_slot leaves dst fresh at pos 0 (usable for cold prefill).
+        ops.refuse_fork = true;
+        check(!backend->fork_slot(0U, 2U, prefix.size()), "ds41 fork_slot: refused ops.fork_slot fails closed");
+        backend->prefill(2U, full, true);
+        check(ops.ctx[2U] == full, "ds41 fork_slot: slot remains cold-prefillable after refused GPU fork");
+        // Throwing ops.fork_slot propagates and marks dst unusable until re-reserved.
+        ops.refuse_fork = false;
+        ops.throw_fork = true;
+        bool threw = false;
+        try {
+            (void)backend->fork_slot(0U, 3U, prefix.size());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "ds41 fork_slot: throwing ops.fork_slot propagates");
+        ops.throw_fork = false;
+        backend->prefill(3U, full, true);
+        check(ops.ctx[3U] == full, "ds41 fork_slot: slot recovers on next fresh prefill after throwing GPU fork");
+    }
+
+    // 3. Invalid STRIX_DS41_GPU_FORK_SLOT throws std::invalid_argument loudly.
+    {
+        const ScopedEnv bad_flag("STRIX_DS41_GPU_FORK_SLOT", "bogus");
+        ForkOps ops(2U);
+        auto cfg = config(2U, 0U);
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        const auto prefix = prompt_of(8U, 1U);
+        backend->prefill(0U, prefix, true);
+        bool threw = false;
+        try {
+            (void)backend->fork_slot(0U, 1U, prefix.size());
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "ds41 fork_slot: invalid STRIX_DS41_GPU_FORK_SLOT throws");
+    }
+
+    // 4. End-to-end CohortDecoder sibling fork_frontier with STRIX_DS41_GPU_FORK_SLOT=1.
+    {
+        const ScopedEnv gpu_on("STRIX_DS41_GPU_FORK_SLOT", "1");
+        ForkOps ops(4U);
+        auto cfg = config(4U, 0U);
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto sched = ds::ds41_cohort_scheduling(cfg);
+        CohortDecoder decoder(*backend, sched);
+        const auto shared = prompt_of(16U, 6U);
+        const auto frontier = std::make_shared<const std::size_t>(shared.size());
+        Rows p0 = shared, p1 = shared;
+        p0.insert(p0.end(), {1U, 2U, 3U});
+        p1.insert(p1.end(), {4U, 5U, 6U});
+        auto r0 = request(10U, p0, 6U);
+        auto r1 = request(11U, p1, 6U);
+        r0.fork_frontier = frontier;
+        r1.fork_frontier = frontier;
+        decoder.submit(r0);
+        decoder.submit(r1);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 2U, "ds41 fork_slot e2e: both siblings finished");
+        check(ops.forks == 1U && ops.captures == 0U && ops.restores == 0U,
+              "ds41 fork_slot e2e: sibling forked via GPU D2D without capture/restore");
+        for (const auto& r : results) {
+            const auto& prompt = (r.id == 10U) ? p0 : p1;
+            check(r.error.empty() && r.ids == solo(prompt, 6U),
+                  "ds41 fork_slot e2e: sibling output matches exact solo IDs");
+            if (r.id == 11U) check(r.restored == shared.size(), "ds41 fork_slot e2e: sibling reports restored frontier");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2963,6 +3127,7 @@ int main() {
     test_burst_prefix(false);
     test_group_preserves_prefix_checkpoint();
     test_capture_position();
+    test_ds41_fork_slot();
     test_prefix_producers();
     test_live_decode_route();
     test_speculative_prefix_producer();
