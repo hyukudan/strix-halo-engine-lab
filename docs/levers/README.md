@@ -492,9 +492,11 @@ Removal candidates, not proven dead.
 | `STRIX_DISPATCH_KEEPALIVE_US` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DIST_ASYNC_START` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DIST_CHECK_ON_CALLER` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_DIST_COLLECTIVE_TOPOLOGY` | text | site | exact | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_CRC_DEFER` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DIST_CRC_PARALLEL` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DIST_GPU_AWAKE_CPUS` | text | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_GPU_BATCH_STEP` | flag | on | exact | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_BLOCK_WAIT` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_CABLE_SHARES` | flag | off | exact | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_CHUNK_OVERLAP` | flag | on | unclassified | **UNDOCUMENTED** |

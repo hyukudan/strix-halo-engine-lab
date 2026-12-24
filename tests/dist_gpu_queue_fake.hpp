@@ -40,6 +40,8 @@ struct FakeSide {
     std::deque<sgu_event> events;
     std::uint64_t generation = 0;
     bool silent = false; // a peer that never delivers (models a stalled or dead rank)
+    bool support_batch_step = false; // opt-in SGU_CAP_BATCH_STEP / SGU_IOC_STEP emulation
+    unsigned step_submit_eagain = 0; // inject EAGAIN on next N SGU_STEP_OP_SUBMIT entries inside SGU_IOC_STEP
 
     FakeSide& other() { return *wire->side[1 - rank]; }
     static std::uint32_t frames_of(const sgu_prepare& p) { return static_cast<std::uint32_t>((p.payload_bytes + 4095U) / 4096U) + 1U; }
@@ -121,7 +123,8 @@ struct FakeSide {
             auto& c = *static_cast<sgu_queue_config*>(argument);
             queue_depth = c.depth;
             c.maximum_depth = SGU_MAX_QUEUE_DEPTH;
-            c.features = SGU_CAP_MULTI_OP | SGU_CAP_NONBLOCK_SUBMIT | SGU_CAP_SESSION_RECOVERY | SGU_CAP_TERMINAL_HEADER;
+            c.features = SGU_CAP_MULTI_OP | SGU_CAP_NONBLOCK_SUBMIT | SGU_CAP_SESSION_RECOVERY | SGU_CAP_TERMINAL_HEADER |
+                         (support_batch_step ? SGU_CAP_BATCH_STEP : 0U);
             return ok;
         }
         case SGU_IOC_IMPORT: {
@@ -161,6 +164,49 @@ struct FakeSide {
         }
         case SGU_IOC_RETIRE: {
             ops.erase(static_cast<sgu_action*>(argument)->handle);
+            return ok;
+        }
+        case SGU_IOC_STEP: {
+            if (!support_batch_step) return {-1, ENOTTY};
+            auto& step = *static_cast<sgu_step*>(argument);
+            if (!step.count || step.count > SGU_STEP_MAX_OPS || step.flags || step.reserved) return {-1, EINVAL};
+            step.completed = 0;
+            for (std::uint32_t k = 0; k < step.count; ++k) {
+                auto& entry = step.ops[k];
+                if (entry.op == SGU_STEP_OP_RETIRE) {
+                    if (ops.erase(entry.handle) != 1U) return {-1, EINVAL};
+                    ++step.completed;
+                } else if (entry.op == SGU_STEP_OP_PREPARE_SLOT) {
+                    if (entry.flags != SGU_PREPARE_TERMINAL_HEADER || entry.terminal_bytes != SGU_TERMINAL_HEADER_BYTES)
+                        return {-1, EINVAL};
+                    sgu_prepare_slot p{};
+                    p.slot = entry.slot;
+                    p.operation.fence = step.fence;
+                    p.operation.handle = entry.handle;
+                    p.operation.sequence = entry.sequence;
+                    p.operation.pool_offset = entry.pool_offset;
+                    p.operation.payload_bytes = entry.payload_bytes;
+                    p.operation.terminal_bytes = entry.terminal_bytes;
+                    p.operation.direction = entry.direction;
+                    p.operation.flags = entry.flags;
+                    ops[entry.handle].prep = p;
+                    ++step.completed;
+                } else if (entry.op == SGU_STEP_OP_SUBMIT) {
+                    if (step_submit_eagain) {
+                        --step_submit_eagain;
+                        return {-1, EAGAIN};
+                    }
+                    auto it = ops.find(entry.handle);
+                    if (it == ops.end()) return {-1, EINVAL};
+                    it->second.submitted = true;
+                    entry.queued_frames = frames_of(it->second.prep.operation);
+                    deliver(*this, other());
+                    deliver(other(), *this);
+                    ++step.completed;
+                } else {
+                    return {-1, EINVAL};
+                }
+            }
             return ok;
         }
         default:

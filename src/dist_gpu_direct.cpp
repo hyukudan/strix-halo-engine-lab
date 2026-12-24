@@ -82,6 +82,9 @@ struct ProgressPolicy {
     bool prepost = envcfg::flag("STRIX_DIST_GPU_PREPOST", true);
     bool gap = envcfg::number<unsigned>("STRIX_DIST_GPU_GAP_PREPOST", 0, 0, 1) != 0;
     bool lazy_tx = envcfg::flag("STRIX_DIST_GPU_LAZY_TX", true);
+    // STRIX_DIST_GPU_BATCH_STEP (default on; 0 disables): coalesce per-link RETIRE / PREPARE_SLOT / SUBMIT
+    // transitions into one SGU_IOC_STEP syscall when the kernel driver advertises SGU_CAP_BATCH_STEP.
+    bool batch_step = envcfg::flag("STRIX_DIST_GPU_BATCH_STEP", true);
     GpuDirectScatterFence fence = scatter_fence();
 
     ProgressPolicy() {
@@ -870,11 +873,12 @@ private:
             check(hipStreamSynchronize(boot_stream()), "bootstrap TX copy");
             untracked_ = false;
             const auto seq = link.take_sequence();
-            rx.push_back(link.queue->prepare(SGU_DIRECTION_RX, 0, seq, bytes, terminal_));
-            retry([&] { return link.queue->submit(rx.back()); }, link, "RX SUBMIT", deadline);
-            tx.push_back(link.queue->prepare(SGU_DIRECTION_TX, 0, seq, bytes, terminal_));
-            link.queue->gpu_produced(tx.back());
-            retry([&] { return link.queue->submit(tx.back()); }, link, "TX SUBMIT", deadline);
+            transport::GpuQueueStepBatch batch;
+            batch.push_prepare_submit(SGU_DIRECTION_RX, 0, seq, bytes, terminal_);
+            batch.push_prepare_submit(SGU_DIRECTION_TX, 0, seq, bytes, terminal_, true);
+            const auto step = run_step(link, batch, "BOOTSTRAP SUBMIT", deadline);
+            rx.push_back(step.operations[0]);
+            tx.push_back(step.operations[1]);
         }
         std::vector<bool> rx_done(which.size(), false), tx_done(which.size(), false);
         for (std::size_t left = 2U * which.size(); left;) {
@@ -1075,6 +1079,27 @@ private:
     }
     using Deadline = std::chrono::steady_clock::time_point;
 
+    transport::GpuQueueStepResult run_step(Link& link, const transport::GpuQueueStepBatch& batch,
+                                           const char* what, Deadline deadline,
+                                           std::uint64_t* batched_counter = nullptr) {
+        check_cancelled();
+        const auto res = link.queue->execute_step(
+            batch,
+            [&] {
+                check_cancelled();
+                { std::lock_guard lock(stats_mutex_); ++stats_.eagain_retries; }
+                if (std::chrono::steady_clock::now() > deadline)
+                    throw std::runtime_error("gpu-direct: " + link.name + ": " + what + " kept returning EAGAIN");
+                relax();
+            },
+            policy_.batch_step);
+        if (res.used_batch_ioctl) {
+            if (batched_counter) ++(*batched_counter);
+            else { std::lock_guard lock(stats_mutex_); ++stats_.batched_steps; }
+        }
+        return res;
+    }
+
     // A replay has no per-slot consumer event and leaves recv_pending_ to the
     // posting thread. Its worker has witnessed scatter k-1 on the same ordered
     // stream, so gather k-2 (and k+1-depth for depth >= 3) has retired. Entry
@@ -1095,9 +1120,11 @@ private:
         }
         if (!replay) recv_pending_[slot] = false;
     }
-    void prepost_next(const Exchange& x, Deadline deadline) {
+    void prepost_next(const Exchange& x, Deadline deadline, std::uint64_t* batched = nullptr) {
         const auto next_slot = static_cast<std::uint32_t>((x.index + 1U) % depth_);
-        retire_rx(next_slot, deadline, x.replay);
+        const bool need_retire = x.replay || recv_pending_[next_slot];
+        if (!x.replay && need_retire)
+            spin_event(recv_done_[next_slot], "the consumer copy of an RX slot", deadline);
         Prepost p;
         p.valid = true;
         p.index = x.index + 1U;
@@ -1105,10 +1132,23 @@ private:
         for (std::size_t j = 0; j < x.next.used; ++j) {
             auto& link = links_[j];
             p.ring_sequence[j] = link.take_sequence();
-            const auto op = link.queue->prepare(SGU_DIRECTION_RX, next_slot, p.ring_sequence[j], x.next.wire[j].second, terminal_);
-            link.rx_ops[next_slot] = op;
-            retry([&] { return link.queue->submit(op); }, link, "RX SUBMIT (next)", deadline);
+            transport::GpuQueueStepBatch batch;
+            if (auto& old = link.rx_ops[next_slot]; old && need_retire) {
+                link.queue->gpu_consumed(*old);
+                batch.push_retire(*old);
+            }
+            batch.push_prepare_submit(SGU_DIRECTION_RX, next_slot, p.ring_sequence[j], x.next.wire[j].second, terminal_);
+            const auto step = run_step(link, batch, "RX SUBMIT (next)", deadline, batched);
+            link.rx_ops[next_slot] = step.operations[0];
         }
+        for (std::size_t j = x.next.used; j < links_.size(); ++j) {
+            if (auto& old = links_[j].rx_ops[next_slot]; old && need_retire) {
+                links_[j].queue->gpu_consumed(*old);
+                links_[j].queue->retire(*old);
+                old.reset();
+            }
+        }
+        if (!x.replay) recv_pending_[next_slot] = false;
         prepost_ = p;
     }
     static void retire_tx(Link& link, std::uint32_t slot) {
@@ -1132,22 +1172,24 @@ private:
     }
     void transfer(const Exchange& x) {
         const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
+        std::uint64_t batched = 0;
         check_cancelled();
         trace("transfer: begin", x.sequence);
         // RX first (same sequence and size as the peer's TX), then TX once the producer copy is complete.
         if (x.rx && !x.preposted)
             for (std::size_t j = 0; j < x.used; ++j) {
                 auto& link = links_[j];
-                const auto op = link.queue->prepare(SGU_DIRECTION_RX, x.slot, x.ring_sequence[j], x.wire[j].second, terminal_);
-                link.rx_ops[x.slot] = op;
-                retry([&] { return link.queue->submit(op); }, link, "RX SUBMIT", deadline);
+                transport::GpuQueueStepBatch batch;
+                batch.push_prepare_submit(SGU_DIRECTION_RX, x.slot, x.ring_sequence[j], x.wire[j].second, terminal_);
+                const auto step = run_step(link, batch, "RX SUBMIT", deadline, &batched);
+                link.rx_ops[x.slot] = step.operations[0];
             }
         trace("transfer: RX submitted", x.sequence);
         // The gap policy moves only independent next-slot work. Always
         // witness the current cached scatter, even on a hit or the last TX.
         // A replay posts the next RX during compute, before waiting for
         // this producer, without a HIP call.
-        if (x.has_next && (policy_.gap || x.replay)) prepost_next(x, deadline);
+        if (x.has_next && (policy_.gap || x.replay)) prepost_next(x, deadline, &batched);
         if (const auto lead = policy_.lead_us; lead > 0) {
             const auto start = std::chrono::steady_clock::now();
             const auto elapsed = [&] {
@@ -1180,13 +1222,59 @@ private:
             trace("transfer: producer copy complete", x.sequence);
         }
         const auto t_witness = std::chrono::steady_clock::now();
-        if (x.has_next && !policy_.gap && !x.replay) prepost_next(x, deadline);
-        for (std::size_t j = 0; x.tx && j < x.used; ++j) {
-            auto& link = links_[j];
-            const auto op = link.queue->prepare(SGU_DIRECTION_TX, x.slot, x.ring_sequence[j], x.wire[j].second, terminal_);
-            link.tx_ops[x.slot] = op;
-            link.queue->gpu_produced(op);
-            retry([&] { return link.queue->submit(op); }, link, "TX SUBMIT", deadline);
+        const bool late_prepost = x.has_next && !policy_.gap && !x.replay;
+        const bool fuse_prepost_tx = late_prepost && x.tx && policy_.batch_step &&
+            std::any_of(links_.begin(), links_.end(), [](const Link& l) { return l.queue->batch_step_supported(); });
+        if (fuse_prepost_tx) {
+            const auto next_slot = static_cast<std::uint32_t>((x.index + 1U) % depth_);
+            const bool need_retire = recv_pending_[next_slot];
+            if (need_retire)
+                spin_event(recv_done_[next_slot], "the consumer copy of an RX slot", deadline);
+            Prepost p;
+            p.valid = true;
+            p.index = x.index + 1U;
+            p.geometry = x.next;
+            const std::size_t active = std::max(x.next.used, x.used);
+            for (std::size_t j = 0; j < active; ++j) {
+                auto& link = links_[j];
+                transport::GpuQueueStepBatch batch;
+                if (auto& old = link.rx_ops[next_slot]; old && need_retire) {
+                    link.queue->gpu_consumed(*old);
+                    batch.push_retire(*old);
+                }
+                const bool post_rx = j < x.next.used;
+                const bool post_tx = j < x.used;
+                if (post_rx) {
+                    p.ring_sequence[j] = link.take_sequence();
+                    batch.push_prepare_submit(SGU_DIRECTION_RX, next_slot, p.ring_sequence[j], x.next.wire[j].second, terminal_);
+                }
+                if (post_tx) {
+                    batch.push_prepare_submit(SGU_DIRECTION_TX, x.slot, x.ring_sequence[j], x.wire[j].second, terminal_, true);
+                }
+                const auto step = run_step(link, batch, "PREPOST+TX SUBMIT", deadline, &batched);
+                std::uint32_t out_idx = 0;
+                if (post_rx) link.rx_ops[next_slot] = step.operations[out_idx++];
+                else if (need_retire) link.rx_ops[next_slot].reset();
+                if (post_tx) link.tx_ops[x.slot] = step.operations[out_idx++];
+            }
+            for (std::size_t j = active; j < links_.size(); ++j) {
+                if (auto& old = links_[j].rx_ops[next_slot]; old && need_retire) {
+                    links_[j].queue->gpu_consumed(*old);
+                    links_[j].queue->retire(*old);
+                    old.reset();
+                }
+            }
+            recv_pending_[next_slot] = false;
+            prepost_ = p;
+        } else {
+            if (late_prepost) prepost_next(x, deadline, &batched);
+            for (std::size_t j = 0; x.tx && j < x.used; ++j) {
+                auto& link = links_[j];
+                transport::GpuQueueStepBatch batch;
+                batch.push_prepare_submit(SGU_DIRECTION_TX, x.slot, x.ring_sequence[j], x.wire[j].second, terminal_, true);
+                const auto step = run_step(link, batch, "TX SUBMIT", deadline, &batched);
+                link.tx_ops[x.slot] = step.operations[0];
+            }
         }
         trace("transfer: TX submitted", x.sequence);
         if (trace_) times_.submitted = trace_wall_ns();
@@ -1216,8 +1304,24 @@ private:
             trace("transfer: RX complete, flag written", x.sequence);
             for (std::size_t j = 0; j < x.used; ++j) {
                 landed[j] = false;
-                for (auto mask = deferred[j]; mask; mask &= mask - 1U)
-                    retire_tx(links_[j], static_cast<std::uint32_t>(std::countr_zero(mask)));
+                auto mask = deferred[j];
+                if (!mask) continue;
+                auto& link = links_[j];
+                if (std::popcount(mask) >= 2 && policy_.batch_step && link.queue->batch_step_supported()) {
+                    transport::GpuQueueStepBatch batch;
+                    for (auto m = mask; m; m &= m - 1U) {
+                        const auto s = static_cast<std::uint32_t>(std::countr_zero(m));
+                        auto& op = link.tx_ops[s];
+                        link.queue->tx_dma_complete(*op);
+                        batch.push_retire(*op);
+                    }
+                    (void)run_step(link, batch, "TX RETIRE", deadline, &batched);
+                    for (auto m = mask; m; m &= m - 1U)
+                        link.tx_ops[static_cast<std::uint32_t>(std::countr_zero(m))].reset();
+                } else {
+                    for (; mask; mask &= mask - 1U)
+                        retire_tx(link, static_cast<std::uint32_t>(std::countr_zero(mask)));
+                }
             }
         } else if (policy_.lazy_tx) {
             // A one-way send has no waiter to release. Take at most one
@@ -1243,6 +1347,7 @@ private:
         if (x.rx) stats_.rx_wait += std::chrono::duration<double>(t_flag - t_submitted).count();
         stats_.completion_wait += std::chrono::duration<double>(t_done - t_submitted).count();
         if ((x.replay || !policy_.lazy_tx) && x.tx && x.rx) stats_.tx_tail += std::chrono::duration<double>(t_done - t_flag).count();
+        stats_.batched_steps += batched;
     }
     // No speculative EVENT on an idle link. Poll once per pending link per
     // sweep, retaining unrelated RX completions for their own exchange.

@@ -225,6 +225,9 @@ GpuQueueTerminal LinuxGpuQueue::terminal() const noexcept { return impl_->expect
 std::uint32_t LinuxGpuQueue::required_terminal_bytes() const noexcept {
     return impl_->expected.terminal == GpuQueueTerminal::kernel_header ? SGU_TERMINAL_HEADER_BYTES : 0U;
 }
+bool LinuxGpuQueue::batch_step_supported() const noexcept {
+    return (impl_->capabilities & SGU_CAP_BATCH_STEP) != 0U;
+}
 std::uint64_t LinuxGpuQueue::terminal_offset(std::uint32_t slot) const {
     if (slot >= depth()) throw std::invalid_argument("GPU queue terminal slot is out of range");
     return static_cast<std::uint64_t>(impl_->expected.ring_frames - depth() + slot) * SGU_FRAME_BYTES;
@@ -321,6 +324,191 @@ bool LinuxGpuQueue::submit(const GpuQueueOperation& operation) {
             value.direction != operation.direction || value.result || value.reserved || value.queued_frames != entry.frames)
             malformed("GPU queue SUBMIT acknowledgment is foreign or incomplete");
         entry.submitted = true; i.submitted_sequence[operation.direction] = operation.sequence; return true;
+    } catch (...) { i.failed = true; throw; }
+}
+GpuQueueStepResult LinuxGpuQueue::execute_step(const GpuQueueStepBatch& batch,
+    const std::function<void()>& on_eagain, bool allow_batch_ioctl) {
+    GpuQueueStepResult result{};
+    if (!batch.count) return result;
+    if (batch.count > SGU_STEP_MAX_OPS || batch.ioctl_ops > SGU_STEP_MAX_OPS)
+        throw std::invalid_argument("GPU queue STEP batch exceeds SGU_STEP_MAX_OPS");
+    auto& i = *impl_;
+    if (!allow_batch_ioctl || !batch_step_supported() || batch.ioctl_ops <= 1U) {
+        for (std::uint32_t idx = 0; idx < batch.count; ++idx) {
+            const auto& item = batch.items[idx];
+            if (item.kind == GpuQueueStepItem::Kind::retire) {
+                retire(item.retire_op);
+            } else {
+                if (item.direction == SGU_DIRECTION_TX && !item.gpu_produced)
+                    throw std::logic_error("GPU queue TX lacks producer release");
+                const auto op = prepare(item.direction, item.slot, item.sequence, item.payload_bytes, item.terminal_bytes);
+                if (item.direction == SGU_DIRECTION_TX) gpu_produced(op);
+                while (!submit(op)) {
+                    if (on_eagain) on_eagain();
+                    else throw std::system_error(EAGAIN, std::generic_category(), "GPU queue SUBMIT");
+                }
+                result.operations[result.prepared_count++] = op;
+            }
+        }
+        return result;
+    }
+
+    i.hot();
+    if (!i.imported || !i.armed || i.stopped)
+        throw std::logic_error("GPU queue STEP requires an armed import");
+
+    // Simulate slot ownership and sequence monotonicity upfront so invalid batches
+    // never mutate userspace state or reach the kernel.
+    std::array<std::array<bool, SGU_MAX_QUEUE_DEPTH>, 2> busy{};
+    for (std::uint32_t d = 0; d < 2U; ++d)
+        for (std::uint32_t s = 0; s < depth(); ++s)
+            busy[d][s] = i.operations[d][s].has_value();
+    std::array<std::uint64_t, 2> next_prep_seq = i.prepared_sequence;
+    std::array<std::uint64_t, 2> next_sub_seq = i.submitted_sequence;
+    std::uint64_t next_handle = i.last_handle;
+    const std::uint64_t prep_flags =
+        i.expected.terminal == GpuQueueTerminal::kernel_header ? SGU_PREPARE_TERMINAL_HEADER : 0ULL;
+
+    struct PlannedOp {
+        sgu_step_op wire{};
+        GpuQueueOperation op{};
+        std::uint32_t frames = 0;
+        bool produced = false;
+    };
+    std::array<PlannedOp, SGU_STEP_MAX_OPS> planned{};
+    std::uint32_t op_count = 0;
+    for (std::uint32_t idx = 0; idx < batch.count; ++idx) {
+        const auto& item = batch.items[idx];
+        if (item.kind == GpuQueueStepItem::Kind::retire) {
+            const auto& op = item.retire_op;
+            const auto& ent = i.entry(op);
+            if (!ent.complete || !ent.consumed || !busy[op.direction][op.slot])
+                throw std::logic_error("GPU queue STEP RETIRE requires controller and consumer ownership completion");
+            if (op_count >= SGU_STEP_MAX_OPS)
+                throw std::invalid_argument("GPU queue STEP batch exceeds SGU_STEP_MAX_OPS");
+            auto& p = planned[op_count++];
+            p.wire.op = SGU_STEP_OP_RETIRE;
+            p.wire.direction = op.direction;
+            p.wire.slot = op.slot;
+            p.wire.handle = op.handle;
+            p.wire.sequence = op.sequence;
+            p.op = op;
+            busy[op.direction][op.slot] = false;
+        } else {
+            if (item.direction > 1U || item.slot >= depth() || !item.payload_bytes ||
+                item.payload_bytes > i.capacity || !item.terminal_bytes ||
+                item.terminal_bytes > SGU_FRAME_BYTES ||
+                (required_terminal_bytes() && item.terminal_bytes != required_terminal_bytes()) ||
+                !item.sequence || item.sequence <= next_prep_seq[item.direction] ||
+                item.sequence <= next_sub_seq[item.direction] || busy[item.direction][item.slot] ||
+                next_handle == UINT64_MAX)
+                throw std::invalid_argument("GPU queue STEP PREPARE_SLOT violates geometry, ownership or monotonic identity");
+            if (item.direction == SGU_DIRECTION_TX && !item.gpu_produced)
+                throw std::logic_error("GPU queue TX lacks producer release");
+            for (const auto& other : i.operations[item.direction])
+                if (other && !other->submitted && other->operation.sequence < item.sequence)
+                    throw std::logic_error("GPU queue STEP SUBMIT would strand an earlier prepared sequence");
+            if (op_count + 2U > SGU_STEP_MAX_OPS)
+                throw std::invalid_argument("GPU queue STEP batch exceeds SGU_STEP_MAX_OPS");
+            const GpuQueueOperation op{i.fence.connection_epoch, i.fence.import_generation, ++next_handle,
+                item.sequence, item.payload_bytes, static_cast<std::uint64_t>(item.slot) * i.capacity,
+                item.direction, item.slot, item.terminal_bytes};
+            const auto frames = static_cast<std::uint32_t>((item.payload_bytes + SGU_FRAME_BYTES - 1U) / SGU_FRAME_BYTES) + 1U;
+            auto& prep = planned[op_count++];
+            prep.wire.op = SGU_STEP_OP_PREPARE_SLOT;
+            prep.wire.direction = op.direction;
+            prep.wire.slot = op.slot;
+            prep.wire.terminal_bytes = op.terminal_bytes;
+            prep.wire.handle = op.handle;
+            prep.wire.sequence = op.sequence;
+            prep.wire.pool_offset = op.pool_offset;
+            prep.wire.payload_bytes = op.payload_bytes;
+            prep.wire.flags = prep_flags;
+            prep.op = op;
+            prep.frames = frames;
+            prep.produced = item.gpu_produced;
+
+            auto& sub = planned[op_count++];
+            sub.wire.op = SGU_STEP_OP_SUBMIT;
+            sub.wire.direction = op.direction;
+            sub.wire.slot = op.slot;
+            sub.wire.handle = op.handle;
+            sub.wire.sequence = op.sequence;
+            sub.op = op;
+            sub.frames = frames;
+            sub.produced = item.gpu_produced;
+
+            next_prep_seq[item.direction] = item.sequence;
+            next_sub_seq[item.direction] = item.sequence;
+            busy[item.direction][item.slot] = true;
+            result.operations[result.prepared_count++] = op;
+        }
+    }
+
+    auto commit_op = [&](const PlannedOp& p) {
+        if (p.wire.op == SGU_STEP_OP_RETIRE) {
+            i.operations[p.op.direction][p.op.slot].reset();
+        } else if (p.wire.op == SGU_STEP_OP_PREPARE_SLOT) {
+            auto& ent = i.operations[p.op.direction][p.op.slot];
+            ent.emplace();
+            ent->operation = p.op;
+            ent->frames = p.frames;
+            ent->produced = p.produced;
+            i.prepared_sequence[p.op.direction] = p.op.sequence;
+        } else if (p.wire.op == SGU_STEP_OP_SUBMIT) {
+            auto& ent = i.operations[p.op.direction][p.op.slot];
+            ent->submitted = true;
+            i.submitted_sequence[p.op.direction] = p.op.sequence;
+        }
+    };
+
+    i.last_handle = next_handle;
+    std::uint32_t cursor = 0;
+    try {
+        while (cursor < op_count) {
+            const std::uint32_t remaining = op_count - cursor;
+            sgu_step req{};
+            req.fence = i.fence;
+            req.count = remaining;
+            for (std::uint32_t k = 0; k < remaining; ++k) req.ops[k] = planned[cursor + k].wire;
+            const auto call = i.hot_raw(SGU_IOC_STEP, &req);
+            const bool eagain = call.result < 0 && call.error == EAGAIN;
+            if (!eagain && (call.result != 0 || call.error != 0))
+                throw std::system_error(call.error ? call.error : EIO, std::generic_category(), "GPU queue STEP");
+            if (!equal_fence(req.fence, i.fence) || req.count != remaining || req.flags || req.reserved ||
+                (eagain ? req.completed >= remaining : req.completed != remaining))
+                malformed("GPU queue STEP reply header or completed count is invalid");
+            if (eagain && planned[cursor + req.completed].wire.op != SGU_STEP_OP_SUBMIT)
+                malformed("GPU queue STEP returned EAGAIN on a non-SUBMIT entry");
+            for (std::uint32_t k = 0; k < SGU_STEP_MAX_OPS; ++k) {
+                const auto& got = req.ops[k];
+                if (k >= remaining) {
+                    const sgu_step_op zero{};
+                    if (std::memcmp(&got, &zero, sizeof(zero)) != 0)
+                        malformed("GPU queue STEP unused entries are nonzero");
+                    continue;
+                }
+                const auto& expect = planned[cursor + k];
+                const bool done = k < req.completed;
+                const std::uint32_t expect_frames =
+                    done && expect.wire.op == SGU_STEP_OP_SUBMIT ? expect.frames : 0U;
+                if (got.op != expect.wire.op || got.direction != expect.wire.direction ||
+                    got.slot != expect.wire.slot || got.terminal_bytes != expect.wire.terminal_bytes ||
+                    got.handle != expect.wire.handle || got.sequence != expect.wire.sequence ||
+                    got.pool_offset != expect.wire.pool_offset || got.payload_bytes != expect.wire.payload_bytes ||
+                    got.flags != expect.wire.flags || got.result || got.reserved ||
+                    got.queued_frames != expect_frames)
+                    malformed("GPU queue STEP entry acknowledgment is foreign or incomplete");
+            }
+            for (std::uint32_t k = 0; k < req.completed; ++k) commit_op(planned[cursor + k]);
+            cursor += req.completed;
+            result.used_batch_ioctl = true;
+            if (eagain) {
+                if (on_eagain) on_eagain();
+                else throw std::system_error(EAGAIN, std::generic_category(), "GPU queue STEP SUBMIT");
+            }
+        }
+        return result;
     } catch (...) { i.failed = true; throw; }
 }
 std::optional<GpuQueueCompletion> LinuxGpuQueue::poll() {
