@@ -218,7 +218,8 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
         const auto limit = draft_depth_for_lanes(config_.arbiter.max_draft_by_live, params.live_lanes,
                                                  params.remaining - 1U);
         const std::uint32_t by_block = config_.max_block - 1 > n ? config_.max_block - 1 - n : 0U;
-        const std::uint32_t room = std::min({config_.chain_max_k, by_block, limit > n ? limit - n : 0U,
+        const std::uint32_t ext_cap = use_chain ? chain_->max_extension(n, config_.chain_max_k) : 0U;
+        const std::uint32_t room = std::min({ext_cap, by_block, limit > n ? limit - n : 0U,
                                              max_rows - 1 > n ? max_rows - 1 - n : 0U});
         if (config_.hybrid && use_chain && room > 0) {
             double full = 1.0;
@@ -254,7 +255,8 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
             const auto limit = draft_depth_for_lanes(config_.arbiter.max_draft_by_live, params.live_lanes,
                                                      params.remaining - 1U);
             const std::uint32_t by_block = config_.max_block - 1U > n ? config_.max_block - 1U - n : 0U;
-            const std::uint32_t room = std::min({config_.chain_max_k, by_block, limit > n ? limit - n : 0U,
+            const std::uint32_t ext_cap = chain_->max_extension(n, config_.chain_max_k);
+            const std::uint32_t room = std::min({ext_cap, by_block, limit > n ? limit - n : 0U,
                                                  max_rows - 1U > n ? max_rows - 1U - n : 0U});
             if (room > 0U) {
                 const std::uint32_t bucket = std::min(proposal_.bucket(), lookup_buckets - 1U);

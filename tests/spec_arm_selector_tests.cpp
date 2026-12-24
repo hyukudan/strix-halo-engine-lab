@@ -1381,6 +1381,28 @@ static void test_greedy_arm_competition() {
              "frozen prices must still respond to acceptance");
 }
 
+void test_conditional_fallback_not_retired_while_base_unavailable() {
+    bool primary_ok = true;
+    sp::ArmSelector selector;  // default retire_after = 2, exit_after = 3
+    const auto primary = selector.add("primary", 0.0, [&](std::uint64_t, std::uint32_t) { return primary_ok; });
+    const auto fallback = selector.add("fallback", 0.0, [&](std::uint64_t, std::uint32_t) { return !primary_ok; });
+    AS_CHECK(primary == 0U && fallback == 1U && selector.base() == 0U, "primary is default base");
+    const std::uint32_t one[] = {7U}, four[] = {7U, 8U, 9U, 10U};
+    for (std::uint32_t i = 0; i < 4U; ++i) {
+        AS_CHECK(selector.begin_pass(i, 8U) == primary, "primary runs when available");
+        selector.end_pass(primary, four, 20.0);
+    }
+    primary_ok = false;
+    for (std::uint32_t i = 0; i < 10U; ++i) {
+        AS_CHECK(selector.begin_pass(10U + i, 8U) == fallback, "fallback serves while primary is unavailable");
+        selector.end_pass(fallback, one, 20.0);
+    }
+    AS_CHECK(!selector.retired(fallback) && selector.retirements() == 0U,
+             "fallback must not be retired when base arm is unavailable");
+    primary_ok = true;
+    AS_CHECK(selector.begin_pass(25U, 8U) == primary, "control returns to primary once available again");
+}
+
 int main() {
     {
         sp::ArmSelector selector;
@@ -1421,6 +1443,7 @@ int main() {
     test_batched_arms();
     test_fast_exit();
     test_retirement();
+    test_conditional_fallback_not_retired_while_base_unavailable();
     test_retired_follow();
     test_probe_drafts();
     test_timed_pass_prices_idle_follow();

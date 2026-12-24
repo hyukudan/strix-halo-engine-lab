@@ -168,6 +168,186 @@ void prefix_tests() {  // hybrid extension: copy tokens fill the leading rows, t
     bool threw = false;
     try { strict.draft(pre, 3, out); } catch (const std::invalid_argument&) { threw = true; }
     BP_CHECK(threw, "a no-prefix policy rejects a prefix");
+    BP_CHECK(strict.max_extension(2U, 5U) == 0U && strict.max_extension(0U, 5U) == 5U,
+             "max_extension returns 0 for prefix on no-prefix policy without throwing");
+}
+
+// BlockDrafter::plan() with block = 5 < max_rows - 1 = 7 must cap hybrid extension room by
+// ParallelBlockDrafter::max_extension() so it never overrides a winning 5-token draft with
+// copy = 5, chain_depth = 2 clamped to k = 0, and never pollutes learn_chain_ms().
+void test_plan_caps_hybrid_room_by_block_capacity() {
+    sp::BlockPolicy policy = sp::hy4_dfly2_v41();
+    policy.block = 5U;          // max_drafts(policy, 0) == 5, max_drafts(policy, 5) == 0, max_drafts(policy, 3) == 2
+    policy.anchor_proposes = true;
+    policy.prefix_in_block = true;
+    BP_CHECK(sp::max_drafts(policy, 0U) == 5U && sp::max_drafts(policy, 5U) == 0U && sp::max_drafts(policy, 3U) == 2U,
+             "5-row block policy capacity");
+
+    struct CountingForward final : sp::BlockForward {
+        std::uint64_t calls = 0;
+        void forward(const sp::BlockRequest& req, std::vector<std::uint32_t>& proposals,
+                     std::vector<float>&) override {
+            ++calls;
+            proposals.assign(req.k, 77U);
+        }
+        void accept(std::span<const std::uint32_t>) override {}
+    };
+
+    const auto warm_lookup = [](sp::BlockDrafter& d, const std::vector<std::uint32_t>& match_prefix,
+                                const std::vector<std::uint32_t>& body, std::uint32_t passes,
+                                std::uint32_t accept_n, std::uint32_t& sep) {
+        // Seed one occurrence, then repeat match_prefix + plan + observe so Arbiter::track_lookup
+        // learns real per-depth evidence across depths 1..body.size().
+        d.commit(match_prefix);
+        d.commit(body);
+        d.commit(std::array<std::uint32_t, 1>{sep++});
+        sp::StepParams p;
+        p.remaining = 32U;
+        p.max_rows = 8U;
+        for (std::uint32_t i = 0; i < passes; ++i) {
+            d.commit(match_prefix);
+            p.context = 64U + i * 16U;
+            auto plan = d.plan(p);
+            std::vector<std::uint32_t> emitted;
+            for (std::uint32_t j = 0; j < accept_n && j < body.size(); ++j) emitted.push_back(body[j]);
+            emitted.push_back(sep++);
+            d.observe(plan.block, std::min<std::uint32_t>(accept_n, static_cast<std::uint32_t>(plan.block.drafts.size())),
+                      50.0 + 4.0 * double(plan.block.drafts.size()), emitted, p.context);
+        }
+    };
+    const auto warm_model = [](sp::BlockDrafter& d, std::uint32_t k, std::uint32_t passes, std::uint32_t accepted) {
+        sp::Block b;
+        b.source = sp::Source::model;
+        b.ext = k;
+        b.drafts.assign(k, 42U);
+        b.decision = sp::Decision{sp::Source::model, k, k + 1U, false, double(k + 1U), 51.0 + 4.0 * double(k), false};
+        std::vector<std::uint32_t> emitted(accepted + 1U, 42U);
+        if (accepted < k) emitted.back() = 99U;
+        for (std::uint32_t i = 0; i < passes; ++i) d.observe(b, accepted, 50.0 + 4.0 * double(k), emitted, 16U + i);
+    };
+
+    // Case A: Model wins with k = 5 while lookup also has a proven 5-token match (max_rows - 1 = 7 > block = 5).
+    // Without the max_extension cap, plan() priced room = 7 - 5 = 2 and overrode the winning 5-token
+    // model draft with copy = 5, chain_depth = 2 (which then clamped to k = 0 in ParallelBlockDrafter::draft).
+    {
+        CountingForward fwd;
+        sp::ParallelBlockDrafter pbd(policy, fwd);
+        pbd.start(10U, 100U);
+        double clk = 1.0;
+        sp::BlockConfig base;
+        base.max_block = 8U;
+        base.arbiter.windows = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+        base.copy = true;
+        base.hybrid = true;
+        base.fixed_costs = true;
+        base.arbiter.min_lookup_evidence = 0.0;
+        base.arbiter.min_model_passes = 0U;
+        base.arbiter.model_prior = {100.0, 1.0};
+        base.arbiter.lookup_prior = {1.0, 1.0};
+        base.clock_ms = [&] { clk += 0.5; return clk; };
+        auto cfg = sp::parallel_block_config(policy, 0.5, base, 0.0);
+        BP_CHECK(cfg.chain_max_k == 5U && cfg.hybrid, "parallel_block_config keeps hybrid and chain_max_k=5");
+        sp::BlockDrafter drafter(cfg, &pbd);
+        for (std::uint32_t r = 1U; r <= 8U; ++r) drafter.seed_verify_ms(r, 50.0 + 4.0 * double(r - 1U));
+        const std::vector<std::uint32_t> prefix{1U, 2U, 10U};
+        const std::vector<std::uint32_t> body{11U, 12U, 13U, 14U, 15U};
+        std::uint32_t sep = 500U;
+        warm_lookup(drafter, prefix, body, 6U, 5U, sep);
+        warm_lookup(drafter, prefix, body, 3U, 3U, sep);
+        warm_model(drafter, 5U, 12U, 5U);
+        // Trigger a fresh 5-token lookup proposal ([11..15]) after [1, 2, 10].
+        drafter.commit(prefix);
+        sp::StepParams params;
+        params.remaining = 32U;
+        params.max_rows = 8U;  // max_rows - 1 = 7 > block = 5
+        params.context = 256U;
+        const auto plan = drafter.plan(params);
+        const auto& lk = drafter.arbiter().last_arms()[std::size_t(sp::Source::lookup)];
+        BP_CHECK(lk.k == 5U && drafter.arbiter().last_arm_scores()[std::size_t(sp::Source::lookup)] > 0.0,
+                 "lookup arm priced at k=5 alongside winning model (got lk.k=%u)", lk.k);
+        BP_CHECK(plan.block.decision.source == sp::Source::model && plan.block.decision.k == 5U,
+                 "arbiter selects winning 5-token model draft (got source=%d k=%u)",
+                 int(plan.block.decision.source), plan.block.decision.k);
+        BP_CHECK(plan.block.source == sp::Source::model && plan.block.copy == 0U && plan.chain_depth == 5U,
+                 "plan must NOT override winning 5-token model draft with copy=5 chain_depth=2 (got source=%d copy=%u depth=%u)",
+                 int(plan.block.source), plan.block.copy, plan.chain_depth);
+    }
+
+    // Case B: Lookup wins with k = 5 (max_rows - 1 = 7 > block = 5).
+    // plan() must keep chain_depth == 0 so ParallelBlockDrafter::draft is never invoked for k = 0 and
+    // learn_chain_ms() is never polluted at steps = 7.
+    {
+        CountingForward fwd;
+        sp::ParallelBlockDrafter pbd(policy, fwd);
+        pbd.start(10U, 100U);
+        double clk = 1.0;
+        sp::BlockConfig base;
+        base.max_block = 8U;
+        base.arbiter.windows = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+        base.copy = true;
+        base.hybrid = true;
+        base.fixed_costs = false;
+        base.arbiter.min_lookup_evidence = 0.0;
+        base.arbiter.min_model_passes = 0U;
+        base.arbiter.lookup_prior = {1.0, 1.0};
+        base.arbiter.model_prior = {90.0, 10.0};
+        base.clock_ms = [&] { clk += 0.5; return clk; };
+        auto cfg = sp::parallel_block_config(policy, 1.0, base, 0.0);
+        sp::BlockDrafter drafter(cfg, &pbd);
+        for (std::uint32_t r = 1U; r <= 8U; ++r) drafter.seed_verify_ms(r, 50.0 + 4.0 * double(r - 1U));
+        const std::vector<std::uint32_t> prefix{1U, 2U, 10U};
+        const std::vector<std::uint32_t> body{11U, 12U, 13U, 14U, 15U};
+        std::uint32_t sep = 600U;
+        warm_lookup(drafter, prefix, body, 10U, 5U, sep);
+        warm_model(drafter, 5U, 6U, 4U);
+        drafter.commit(prefix);
+        sp::StepParams params;
+        params.remaining = 32U;
+        params.max_rows = 8U;
+        params.context = 256U;
+        auto plan = drafter.plan(params);
+        BP_CHECK(plan.block.source == sp::Source::lookup && plan.block.copy == 5U && plan.chain_depth == 0U,
+                 "lookup k=5 with block=5 must have chain_depth=0 (got source=%d copy=%u depth=%u)",
+                 int(plan.block.source), plan.block.copy, plan.chain_depth);
+        const auto block = drafter.run(std::move(plan), params, nullptr);
+        BP_CHECK(block.source == sp::Source::lookup && block.copy == 5U && block.ext == 0U && fwd.calls == 0U,
+                 "no phantom draft call when block capacity is exhausted");
+        BP_CHECK(drafter.measured_chain_ms(7U).samples == 0U, "learn_chain_ms not polluted at phantom depth 7");
+    }
+
+    // Case C: Lookup proposes n = 3 tokens with block = 5, max_rows = 8 -> room capped to 2 (not 7 - 3 = 4).
+    {
+        CountingForward fwd;
+        sp::ParallelBlockDrafter pbd(policy, fwd);
+        pbd.start(10U, 100U);
+        sp::BlockConfig base;
+        base.max_block = 8U;
+        base.arbiter.windows = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+        base.copy = true;
+        base.hybrid = true;
+        base.fixed_costs = true;
+        base.arbiter.min_lookup_evidence = 0.0;
+        base.arbiter.min_model_passes = 0U;
+        base.arbiter.lookup_prior = {1.0, 1.0};
+        base.arbiter.model_prior = {9.0, 1.0};
+        auto cfg = sp::parallel_block_config(policy, 1.0, base, 0.0);
+        sp::BlockDrafter drafter(cfg, &pbd);
+        for (std::uint32_t r = 1U; r <= 8U; ++r) drafter.seed_verify_ms(r, 50.0 + 4.0 * double(r - 1U));
+        const std::vector<std::uint32_t> prefix{1U, 2U, 10U};
+        const std::vector<std::uint32_t> body{11U, 12U, 13U};
+        std::uint32_t sep = 700U;
+        warm_lookup(drafter, prefix, body, 10U, 3U, sep);
+        warm_model(drafter, 5U, 10U, 2U);
+        drafter.commit(prefix);
+        sp::StepParams params;
+        params.remaining = 32U;
+        params.max_rows = 8U;
+        params.context = 256U;
+        const auto plan = drafter.plan(params);
+        BP_CHECK(plan.block.copy == 3U && plan.chain_depth == 2U,
+                 "n=3 with block=5 caps extension to 2 (got copy=%u depth=%u)", plan.block.copy, plan.chain_depth);
+    }
+    std::printf("plan hybrid room cap by ParallelBlockDrafter capacity PASS\n");
 }
 
 struct Stats { std::uint64_t steps = 0, model = 0, hybrid = 0, forwards = 0, proposals = 0; };
@@ -989,6 +1169,7 @@ int main() {
     bundled_markov_verify();
     cost_tests();
     prefix_tests();
+    test_plan_caps_hybrid_room_by_block_capacity();
     pricing_tests();
     inkling_price_tests();
     test_plain_skip_ids();

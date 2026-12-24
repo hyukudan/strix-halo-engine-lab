@@ -112,6 +112,10 @@ public:
     // 1node-reach golden ran 33.0 vs 35.3 tok/s best with it, the device receipt decides). One-shot: a draft without a price for that
     // call is not trimmed. An explicit bind_row_prior keeps its own prices and ignores this.
     [[nodiscard]] bool defer_draft() noexcept override { return row_cfg_.plain_skip && plain_skip_.defer(); }
+    [[nodiscard]] std::uint32_t max_extension(std::uint32_t prefix, std::uint32_t chain_max_k) const noexcept override {
+        if (prefix > 0U && !policy_.prefix_in_block) return 0U;
+        return std::min(chain_max_k, max_drafts(policy_, prefix));
+    }
     void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override;
     [[nodiscard]] const BlockPolicy& policy() const { return policy_; }
     [[nodiscard]] std::uint64_t passes() const { return passes_; }
