@@ -759,12 +759,12 @@ struct HipEngine::Impl {
 
     void gdn_slots(const Layer& y, std::size_t gi, GdnProjections operands, std::span<const SlotGroup> packed, unsigned eager);
 
-    // One-launch slot walking (STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH, default off = one attention launch pair per group): the
-    // groups' K/V sit behind one position space of the shared slot caches, group g at positions [g << shift, ...). Rows
-    // keep the operations of their lone group launch. Not applicable (per-group launches run) past kRowMapRows rows /
+    // One-launch slot walking (STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH, default on; =0 restores one attention launch pair per
+    // group): the groups' K/V sit behind one position space of the shared slot caches, group g at positions [g << shift, ...).
+    // Rows keep the operations of their lone group launch. Not applicable (per-group launches run) past kRowMapRows rows /
     // groups, for a repeated slot, or when groups << shift would not fit a 32-bit position.
     static bool attn_one_launch() {
-        static const bool on = strix::envcfg::flag("STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH", false);
+        static const bool on = strix::envcfg::flag("STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH", true);
         return on;
     }
     // Position-space shift of the group ranges: 1 << shift >= capacity; false when `groups` ranges do not fit 32 bits.
