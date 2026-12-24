@@ -37,8 +37,8 @@ strix::deepseek41::TargetModel real_geometry() {
         strix::ManifestTensor t;
         t.name = e.name;
         t.dimensions = e.dimensions;
-        t.ggml_type = e.ggml_type;
-        const auto g = strix::gguf::tensor_type_geometry(e.ggml_type).value();
+        t.ggml_type = canonical_type(e.type_mask);
+        const auto g = strix::gguf::tensor_type_geometry(t.ggml_type).value();
         std::uint64_t size = e.dimensions[0] / g.block_elements * g.block_bytes;
         for (std::size_t i = 1; i < e.dimensions.size(); ++i) size *= e.dimensions[i];
         t.byte_size = size;

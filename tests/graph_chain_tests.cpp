@@ -234,7 +234,7 @@ void incumbent_checks(const char* qwen_model) {
         strix::ManifestTensor tensor;
         tensor.name = expected.name;
         tensor.dimensions = expected.dimensions;
-        tensor.ggml_type = expected.ggml_type;
+        tensor.ggml_type = ds::canonical_type(expected.type_mask);
         tensor.role = expected.role;
         tensor.residency = expected.residency;
         model.manifest.tensors.push_back(std::move(tensor));

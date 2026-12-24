@@ -6,6 +6,7 @@
 #include "strix/model_runtime_binding.hpp"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -114,19 +115,33 @@ struct DraftModel {
     ModelManifest manifest;
 };
 
+// Admitted wire storage types as a bit set over GGML type IDs < 64 (matching strix::weight::tensor_map).
+[[nodiscard]] constexpr std::uint64_t type_bit(std::uint32_t ggml_type) noexcept {
+    return ggml_type < 64U ? (std::uint64_t{1} << ggml_type) : 0ULL;
+}
+[[nodiscard]] constexpr bool allows_type(std::uint64_t type_mask, std::uint32_t ggml_type) noexcept {
+    return (type_mask & type_bit(ggml_type)) != 0ULL;
+}
+[[nodiscard]] constexpr std::uint32_t canonical_type(std::uint64_t type_mask) noexcept {
+    return type_mask == 0ULL ? 0U : static_cast<std::uint32_t>(std::countr_zero(type_mask));
+}
+
 struct ExpectedTensor {
     std::string name;
     std::vector<std::uint64_t> dimensions;
-    std::uint32_t ggml_type = 0;
+    std::uint64_t type_mask = 0;
     TensorRole role = TensorRole::unknown;
     ResidencyPolicy residency = ResidencyPolicy::resident;
     std::int32_t layer = -1;
 };
 
 [[nodiscard]] std::vector<LayerAttributes> layer_attributes(const Config& config);
-// The exact inventory of the admitted files: names, shapes (GGUF order) and storage types.
+// The exact inventory of the admitted files: names, shapes (GGUF order) and allowed storage-type masks.
 [[nodiscard]] std::vector<ExpectedTensor> expected_target_tensors(const Config& config);
 [[nodiscard]] std::vector<ExpectedTensor> expected_draft_tensors(const Config& config);
+// Validates a GGUF tensor inventory against an explicit expected-tensor list (names, dimensions, type_mask).
+[[nodiscard]] ModelManifest validate_manifest(const gguf::FileInfo& info, const std::vector<ExpectedTensor>& expected,
+                                              const std::string& architecture);
 
 // Full structural validation (metadata cross-checks, Engram contract, inventory: no missing, extra or
 // mismatched tensor). Throws std::invalid_argument naming the first violation.
