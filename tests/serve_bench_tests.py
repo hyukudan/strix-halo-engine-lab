@@ -854,5 +854,117 @@ class HttpSecurity(unittest.TestCase):
             self.assertEqual(err_explicit.getvalue(), "")
 
 
+class CohortRegimeCostsEmitter(unittest.TestCase):
+    @staticmethod
+    def _report(bursts):
+        return dict(schema=sb.SCHEMA, bursts=bursts)
+
+    @staticmethod
+    def _burst(width, window_ms, emitted, *, max_tokens=128, active_lanes=None, cycles=10,
+               ids=None, failed=0):
+        return dict(
+            concurrency=width,
+            max_tokens=max_tokens,
+            steady=dict(
+                active_lanes=width if active_lanes is None else active_lanes,
+                cycles=cycles,
+                emitted=emitted,
+                window_ms=window_ms,
+                aggregate_tok_s=(emitted * 1000.0 / window_ms) if window_ms else None,
+            ),
+            client=dict(
+                failed=failed,
+                ids_sha256=[f"hash_{width}"] * width if ids is None else ids,
+            ),
+        )
+
+    def test_abba_median_and_exact_identity_gate(self):
+        # ABBA replicates: C=8 candidate wins (median 800000 ns vs 1000000 ns), C=16 tie,
+        # C=32 identity mismatch (excluded fail-closed on exact tier), C=64 partial lanes (excluded).
+        inc1 = self._report([
+            self._burst(8, 100.0, 100),      # 1_000_000 ns/tok
+            self._burst(16, 90.0, 100),      # 900_000 ns/tok
+            self._burst(32, 100.0, 100),     # 1_000_000 ns/tok
+            self._burst(64, 100.0, 100, active_lanes=32),
+        ])
+        inc2 = self._report([
+            self._burst(8, 102.0, 100),      # 1_020_000 ns/tok -> median 1_010_000
+            self._burst(16, 90.0, 100),      # 900_000 ns/tok
+            self._burst(32, 100.0, 100),
+            self._burst(64, 100.0, 100, active_lanes=32),
+        ])
+        cand1 = self._report([
+            self._burst(8, 80.0, 100),       # 800_000 ns/tok
+            self._burst(16, 90.0, 100),      # 900_000 ns/tok (tie)
+            self._burst(32, 70.0, 100, ids=["mismatch"] * 32),
+            self._burst(64, 70.0, 100, active_lanes=32),
+        ])
+        cand2 = self._report([
+            self._burst(8, 84.0, 100),       # 840_000 ns/tok -> median 820_000
+            self._burst(16, 90.0, 100),
+            self._burst(32, 70.0, 100, ids=["mismatch"] * 32),
+            self._burst(64, 70.0, 100, active_lanes=32),
+        ])
+        out = sb.emit_cohort_regime_costs(
+            [inc1, inc2], [cand1, cand2],
+            tier="exact", model="qwen4-35b-a3b", gpu_arch="gfx1151", commit="8b98c933e1",
+        )
+        self.assertEqual(out["schema"], sb.COHORT_REGIME_COSTS_SCHEMA)
+        self.assertEqual(out["tier"], "exact")
+        self.assertEqual(out["commit"], "8b98c933e1")
+        self.assertEqual(out["incumbent_arms"], 2)
+        self.assertEqual(out["candidate_arms"], 2)
+        self.assertEqual(out["costs"], "exact/8:1010000:820000,exact/16:900000:900000")
+        self.assertIn("commit=8b98c933e1", out["cpp_seed_comment"])
+        self.assertIn("gpu_arch=gfx1151", out["cpp_seed_comment"])
+        by_w = {row["width"]: row for row in out["widths"]}
+        self.assertEqual(by_w[8]["winner"], "candidate")
+        self.assertTrue(by_w[8]["admitted"])
+        self.assertEqual(by_w[16]["winner"], "incumbent")
+        self.assertTrue(by_w[16]["admitted"])
+        self.assertFalse(by_w[32]["admitted"])
+        self.assertEqual(by_w[32]["reason"], "exact_identity_different")
+        self.assertFalse(by_w[64]["admitted"])
+        self.assertEqual(by_w[64]["reason"], "missing_valid_samples")
+
+        # Fast tier does not require exact token-ID identity, so C=32 is admitted.
+        fast = sb.emit_cohort_regime_costs(
+            [inc1], [cand1], tier="fast", model="qwen4-35b-a3b", gpu_arch="gfx1151", commit="8b98c933e1")
+        self.assertEqual(fast["costs"], "fast/8:1000000:800000,fast/16:900000:900000,fast/32:1000000:700000")
+
+    def test_mixed_max_tokens_rejected(self):
+        inc = self._report([self._burst(8, 100.0, 100, max_tokens=128)])
+        cand = self._report([self._burst(8, 80.0, 100, max_tokens=256)])
+        with self.assertRaises(ValueError):
+            sb.emit_cohort_regime_costs([inc], [cand], tier="exact")
+
+    def test_cli_emit_cohort_regime_costs_writes_json(self):
+        inc = self._report([self._burst(8, 100.0, 100), self._burst(64, 120.0, 100)])
+        cand = self._report([self._burst(8, 80.0, 100), self._burst(64, 90.0, 100)])
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
+            inc_path = Path(temp) / "inc.json"
+            cand_path = Path(temp) / "cand.json"
+            out_path = Path(temp) / "costs.json"
+            inc_path.write_text(json.dumps(inc), encoding="utf-8")
+            cand_path.write_text(json.dumps(cand), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = sb.main([
+                    "--emit-cohort-regime-costs",
+                    "--tier", "turbo",
+                    "--model", "qwen4-35b-a3b",
+                    "--gpu-arch", "gfx1151",
+                    "--commit", "deadbeef01",
+                    "--incumbent", str(inc_path),
+                    "--candidate", str(cand_path),
+                    "--out", str(out_path),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("STRIX_SERVE_COHORT_REGIME_COSTS=turbo/8:1000000:800000,turbo/64:1200000:900000", buf.getvalue())
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["schema"], sb.COHORT_REGIME_COSTS_SCHEMA)
+            self.assertEqual(saved["costs"], "turbo/8:1000000:800000,turbo/64:1200000:900000")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

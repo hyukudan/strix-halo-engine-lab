@@ -1929,6 +1929,13 @@ public:
     }
     [[nodiscard]] std::uint64_t vocabulary() const noexcept { return model_.vocab_size; }
     [[nodiscard]] std::string_view model_name() const noexcept { return model_.name; }
+    [[nodiscard]] std::string gpu_arch() const {
+        int device = 0;
+        hipDeviceProp_t props{};
+        if (hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&props, device) == hipSuccess)
+            return props.gcnArchName;
+        return {};
+    }
     // Queue protection over the prefix store every slot shares (slot 0's session supplies the lookup identity
     // and block rows). Resolved at each call: the automatic cache attaches only after the late fit, and a
     // declined or absent cache makes both calls no-ops. The HTTP owner binds it; default OFF (envcfg lever).

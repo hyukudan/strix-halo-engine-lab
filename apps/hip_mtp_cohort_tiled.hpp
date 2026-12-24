@@ -75,7 +75,7 @@ inline MtpDecodeBatchServe make_cohort_tiled_run(const Options& options, const M
             runner.admit(std::move(request));
         };
         double prompts_ms = 0.0; // lockstep with interleaved admission: from admission to the end of the last prompt
-        const auto verify = HipMtpCohortBackend::resolve_verify_policy(options, runner.model_name());
+        const auto verify = HipMtpCohortBackend::resolve_verify_policy(options, runner.model_name(), runner.gpu_arch());
         const auto initial_regime = verify.regimes.select(static_cast<unsigned>(prompts.size()));
         const bool shared_decoder = !options.baseline && lockstep && !mtp_sampling(m) &&
             (initial_regime != serve::CohortRegime::incumbent || verify.incumbent_trial || verify.wide_verify);

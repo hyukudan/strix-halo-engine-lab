@@ -22,6 +22,7 @@
 #include "strix/known_window_cohort.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/profiles/qwen.hpp"
+#include "strix/qwen/cohort_regime_seeds.hpp"
 #include "strix/spec/draft/adaptive_draft.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 
@@ -88,10 +89,12 @@ public:
         bool speculation_floor = false;  // serve::CohortConfig::speculation_floor (qwen::profile::served_speculation_floor)
         std::uint32_t fixed_depth_rows = 0U;  // serve::CohortConfig::fixed_depth_rows (qwen::profile::served_fixed_depth_rows)
         std::string_view mode = "off";
+        std::string_view costs_source = "off";
         serve::CohortRegimes regimes;
     };
 
-    [[nodiscard]] static VerifyPolicy resolve_verify_policy(const Options& options, std::string_view model_name) {
+    [[nodiscard]] static VerifyPolicy resolve_verify_policy(const Options& options, std::string_view model_name,
+                                                            std::string_view gpu_arch = {}) {
         const bool qwen4 = model_name == model_data::qwen4_35b_a3b::name;
         const auto tier = options.product_profile.profile;
         const char* setting = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES");
@@ -104,10 +107,16 @@ public:
             qwen4 ? model_data::qwen4_35b_a3b::drafter::policy::fixed_depth_rows::hip : 0, options.baseline, tier);
         out.incumbent_trial = qwen4 && setting && std::string_view(setting) == "off";
         if (options.baseline || !qwen4 || tier == profile::Name::quality) return out;
-        out.mode = setting ? setting : "auto";
-        const char* costs = out.mode == "auto" ? strix::envcfg::text("STRIX_SERVE_COHORT_REGIME_COSTS") : nullptr;
-        out.regimes = serve::CohortRegimes::resolve(setting ? std::string_view(setting) : std::string_view{},
-                                                  costs ? costs : "", tier);
+        const std::string_view mode_env = setting ? std::string_view(setting) : std::string_view{};
+        const char* costs = (mode_env.empty() || mode_env == "auto")
+            ? strix::envcfg::text("STRIX_SERVE_COHORT_REGIME_COSTS")
+            : nullptr;
+        const auto resolved = qwen::resolve_cohort_regimes(
+            options.baseline, model_name, tier, mode_env,
+            costs ? std::string_view(costs) : std::string_view{}, gpu_arch);
+        out.mode = resolved.mode;
+        out.costs_source = resolved.costs_source;
+        out.regimes = resolved.regimes;
         return out;
     }
 

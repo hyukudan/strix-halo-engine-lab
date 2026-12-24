@@ -19,6 +19,7 @@
 #include "strix/qwen_onfly_i4.hpp"
 #include "strix/decode_iu4_pack.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/qwen/cohort_regime_seeds.hpp"
 #include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
@@ -178,6 +179,7 @@ struct EffectiveConfig {
     QwenRouterBf16Reservation router_bf16_reservation;
     RotaryIdentity rotary_identity;
     std::shared_ptr<const strix::weight::FamilyPlans> weight_plans{};
+    qwen::CohortRegimeResolution cohort_regimes{};
 };
 // Inspection knows resolved arithmetic, not an executed workload or its assets.
 // Native qualification callers may attach their actual compiled lineage.
@@ -243,7 +245,7 @@ inline Environment requested_prefill_environment(Get get, moe::Expansion expansi
             "STRIX_MTP_CONTROLLER", "STRIX_MTP_DRAFT_HEAD_IU4", "STRIX_MTP_SERVE_WIDE",
             "STRIX_PREFIX_BATCH_CERT", "STRIX_BATCH_CACHE_SOLO", "STRIX_QWEN_YARN_MTP", "STRIX_QWEN_YARN_HOST_RESERVE", "STRIX_PLE_ROLLING_CAP_BYTES", "STRIX_PLE_ROLLING", "STRIX_PLE_ROLLING_POSITIONS", "STRIX_PREFIX_CACHE", "STRIX_PREFIX_CACHE_RETENTION",
             "STRIX_PREFIX_CACHE_INFLIGHT", "STRIX_PREFIX_CACHE_DISK", "STRIX_PREFIX_CACHE_DURABLE", "STRIX_PREFIX_FAIR_RECLAIM_IDLE",
-            "STRIX_SERVE_PREFILL", "STRIX_SERVE_ROUTE", "STRIX_SERVE_PREFILL_ORG", "STRIX_SERVE_T16K", "STRIX_SERVE_FP16_MTP", "STRIX_PLE_WARM", "STRIX_PLE_SERVE_RESERVE", "STRIX_PLE_REWARM", "STRIX_BATCH_PROMPT_SMALL", "STRIX_QPF2K_MOE_ROUTE_BF16",
+            "STRIX_SERVE_PREFILL", "STRIX_SERVE_ROUTE", "STRIX_SERVE_PREFILL_ORG", "STRIX_SERVE_T16K", "STRIX_SERVE_FP16_MTP", "STRIX_SERVE_COHORT_REGIMES", "STRIX_SERVE_COHORT_REGIME_COSTS", "STRIX_PLE_WARM", "STRIX_PLE_SERVE_RESERVE", "STRIX_PLE_REWARM", "STRIX_BATCH_PROMPT_SMALL", "STRIX_QPF2K_MOE_ROUTE_BF16",
             "STRIX_QPF2K_HC_RECOMPUTE_NORM", "STRIX_INTPREFILL_MOE_TUNE", "STRIX_QPF2K_MOE", "STRIX_QPF2K_MOE_SMALL", "STRIX_QPF2K_QSA_BUDGET", "STRIX_QPF2K_MOE_DIRECT_B",
             // Admission inputs of initialize_prefill_config (the shared pending admission and the union cap row).
             "STRIX_QWEN_PROFILE_ALLOW_PENDING", "STRIX_QPF2K_QSA_UNION_CAP"})
@@ -3317,6 +3319,17 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
             env_is(result.environment, "STRIX_PREFIX_CACHE_ROW_CLASS", "0"), qwen_row_class_grid);
         result.sources["--prefix-cache-block-rows"] = OptionSource::automatic;
     }
+    {
+        const auto mode_it = result.environment.find("STRIX_SERVE_COHORT_REGIMES");
+        const auto costs_it = result.environment.find("STRIX_SERVE_COHORT_REGIME_COSTS");
+        const std::string_view mode_env = mode_it == result.environment.end()
+            ? std::string_view{} : std::string_view(mode_it->second);
+        const std::string_view costs_env = costs_it == result.environment.end()
+            ? std::string_view{} : std::string_view(costs_it->second);
+        result.cohort_regimes = qwen::resolve_cohort_regimes(
+            o.baseline || env_is(result.environment, "STRIX_BASELINE", "1"),
+            model.name, o.product_profile.profile, mode_env, costs_env, hip::arch::Tuning::value.name);
+    }
     return result;
 }
 // Only the initial cgroup namespace and a hierarchy-root mount expose all ancestors.
@@ -3937,6 +3950,14 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         std::strtoul(config.environment.at("STRIX_QPF2K_HC_LOWBAND").c_str(), nullptr, 0) : 0U);
     out << ",\"hc_lowband_route\":\"exact-fp16-output-only\"";
     out << ",\"index_batch\":" << (index_batch ? "true" : "false");
+    if (config.environment.contains("STRIX_SERVE_COHORT_REGIMES") ||
+        config.environment.contains("STRIX_SERVE_COHORT_REGIME_COSTS") ||
+        config.cohort_regimes.regimes.enabled()) {
+        out << ",\"cohort_regimes\":{\"mode\":" << serve::Json(std::string(config.cohort_regimes.mode)).dump()
+            << ",\"costs_source\":" << serve::Json(std::string(config.cohort_regimes.costs_source)).dump()
+            << ",\"selected\":" << (config.cohort_regimes.regimes.enabled() ? "true" : "false")
+            << ",\"map\":" << serve::Json(qwen::format_cohort_regime_summary(config.cohort_regimes.regimes)).dump() << '}';
+    }
     out << ",\"early_setup\":" << (o.early_setup ? "true" : "false")
         << ",\"eager_code_load\":" << (o.eager_code_load ? "true" : "false")
         << ",\"hip_enable_deferred_loading\":";
