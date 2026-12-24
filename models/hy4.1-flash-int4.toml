@@ -29,6 +29,12 @@ levers = "exact"
 levers = "fast"
 
 [presets.turbo]
+# Native TURBO column (include/strix/profiles/hy4.hpp): nests FAST (prompt_rows=4096, head_q8=1, pf_mha=1) and
+# enables decode_q6 (hy4-q6-attn-shexp-latent-v1: Q6P32 copies of the 12 attention + shared expert + latent Q8_0
+# linears transcoded by PackTensorSource; -1.265 GiB/tok decode read bandwidth, +10.9% ABBA decode tok/s on gfx1151
+# ROCm 10.2, route-replayed prose+code KL 0.0190, cos 0.9976, top-1 97.7%). One node / layer pair only (TP declines).
+# decode_iu4 (STRIX_HY4_DECODE_IU4=attn_gate) remains pending/opt-in: it requires an offline calibrated strix.q4_g64
+# pack (strix-lowbit-calib-pack) which does not exist yet for hy4.1-flash-int4.
 levers = "turbo"
 
 [drafter]

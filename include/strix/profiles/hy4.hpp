@@ -11,7 +11,8 @@
 // --prompt-rows, stamped "unqualified"). The layer split (pair cut, windows crossing as FP32 rows) changes no bit and is
 // not a profile lever; on the pair, when no width is given, the width and the interleaved stage map per prompt length
 // come from the shared planner over the measured pair cost (src/hy4/hip/hy4_hip_plan.hpp pair_stage_plan; the resolver
-// stamps the width). TURBO inherits FAST while no higher cell has evidence. Host-only.
+// stamps the width). TURBO nests FAST and adds the qualified lossy 6-bit Q6P32 decode projection copies (decode_q6) on
+// gfx1151 one node / layer pair; decode_iu4 stays opt-in until an offline calibrated pack exists. Host-only.
 #include "strix/decode_iu4_pack.hpp"
 #include "strix/engine_profile.hpp"
 #include "strix/lowprec/iu4_route.hpp"
@@ -28,6 +29,10 @@
 
 namespace strix::hy4::profile {
 namespace sp = ::strix::profile;
+
+inline constexpr std::string_view kTurboDecodeQ6Set =
+    "attn_gate+attn_output+attn_q_a+attn_q_b+attn_kv_a_mqa+indexer.attn_k+indexer.attn_q_b+ffn_gate_shexp+"
+    "ffn_up_shexp+ffn_down_shexp+ffn_routed_up+ffn_routed_down";
 
 inline constexpr sp::Lever table[] = {
     {.name = "prompt_rows", .env = "", .option = "--prompt-rows", .value = {"", "4096", "", ""}, .builtin = "0",
@@ -54,31 +59,32 @@ inline constexpr sp::Lever table[] = {
                "see `qualified`",
      .provisional = {false, false, false, false}, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     // TURBO decode weights: the calibrated IU4 g64 copies of these Q8_0 projection classes (one pack beside each GGUF
-    // part that holds one, decode_iu4_pack), read by the shared q8_rows IU4 rows (decode step and verify rows; prompt
-    // windows keep Q8_0). The pack names the tensors (the rest keep Q8_0): attn_gate of the 28 layers with the lowest
-    // held-out output error; attn_q_b at 4 bits breaks the prose windows of the TURBO bar on its own, and
-    // indexer.attn_q_b only scores past 512 visible groups (8,192 tokens), out of reach of a short calibration capture.
-    // One node or layer split (the tensor-parallel row shares take no copy: refused). Until the TURBO bar receipt and a
-    // timing row admit the cell, it runs only when named explicitly (STRIX_HY4_DECODE_IU4=CLASSES).
+    // part or normalized HF checkpoint dir, decode_iu4_pack), read by the shared q8_rows IU4 rows (decode step and
+    // verify rows; prompt windows keep Q8_0). Requires an offline calibrated strix.q4_g64 pack (strix-lowbit-calib-pack),
+    // which does not exist yet for hy4.1-flash-int4 (and LowbitPack currently verifies single-file GGUF digests).
+    // One node or layer split (the tensor-parallel row shares take no copy: refused). Stays pending/opt-in until a
+    // calibrated pack, TURBO gate receipt, and timing row admit the cell (STRIX_HY4_DECODE_IU4=CLASSES).
     {.name = "decode_iu4", .env = "STRIX_HY4_DECODE_IU4", .option = "", .value = {"", "", "", "attn_gate"},
      .builtin = "off", .kind = sp::Kind::pack,
      .target = "calibrated IU4 attn_gate copies (strix-lowbit-calib-pack strix.q4_g64)", .off = "off",
-     .source = "shared q8_rows IU4 rows over the pack beside each part (decode_iu4_pack); TURBO bar pending",
+     .source = "shared q8_rows IU4 rows over offline calibrated pack (decode_iu4_pack); no calibrated pack for hy4.1-flash-int4 yet",
      .omit_builtin_fingerprint = true, .identity = {{{"off", "v1"}, {"attn_gate", "hy4-iu4-attn-gate-v1"}}}},
-    // FAST decode weights: lossy 6-bit copies (shared q6p::requantize_q8_0_q6p32, Q6P32 26 B per 32 weights vs Q8_0 34 B)
-    // of these Q8_0 classes, made at load, read by the shared q8_rows Q6P32 rows (decode step, drafter and verify rows,
-    // <= 8 rows; prompt windows keep Q8_0). Sets: attention gate + output (-0.91 GB per pass), all attention (-1.25 GB),
-    // + shared expert and latent (-1.49 GB). One node or layer split (tensor-parallel row shares: refused). Until the FAST
-    // gate v2 receipt and a timing row admit a cell, it runs only when named explicitly (STRIX_HY4_DECODE_Q6=CLASSES).
-    {.name = "decode_q6", .env = "STRIX_HY4_DECODE_Q6", .option = "", .value = {"", "", "", ""}, .builtin = "off",
-     .kind = sp::Kind::pack, .target = "lossy 6-bit Q6P32 copies of the attention Q8_0 projections", .off = "off",
-     .source = "shared q6p::requantize_q8_0_q6p32 at load + shared q8_rows Q6P32 rows; FAST gate v2 pending",
+    // TURBO decode weights: lossy 6-bit copies (shared q6p::requantize_q8_0_q6p32, Q6P32 26 B per 32 weights vs Q8_0 34 B)
+    // of these Q8_0 classes, made at load (also works on PackTensorSource transcoded Q8_0 linears), read by the shared
+    // q8_rows Q6P32 rows (decode step, drafter and verify rows, <= 8 rows; prompt windows keep Q8_0). Sets on
+    // Hy4.1-flash-INT4 42L: attn_gate+attn_output (-0.844 GiB/tok), attn (-1.039 GiB/tok), attn+shexp+latent (-1.265 GiB/tok,
+    // keeps the attention input group fused and wins decode throughput +11.9%), hy4-q6-d-v1 (-1.227 GiB/tok). One node or
+    // layer split (tensor-parallel row shares: declined in resolver / refused in enable_tp). FAST/EXACT stay off.
+    {.name = "decode_q6", .env = "STRIX_HY4_DECODE_Q6", .option = "", .value = {"", "", "", kTurboDecodeQ6Set},
+     .builtin = "off", .kind = sp::Kind::pack, .ready = {false, false, false, false},
+     .runnable = {false, false, false, true},
+     .target = "lossy 6-bit Q6P32 copies of attention + shared expert + latent Q8_0 projections (hy4-q6-attn-shexp-latent-v1)",
+     .off = "off",
+     .source = "shared q6p::requantize_q8_0_q6p32 at load + shared q8_rows Q6P32 rows; TURBO qualified on gfx1151 (see qualified & measured)",
      .omit_builtin_fingerprint = true,
      .identity = {{{"off", "v1"}, {"attn_gate+attn_output", "hy4-q6-attn-go-v1"},
                    {"attn_gate+attn_output+attn_q_a+attn_q_b+attn_kv_a_mqa+indexer.attn_k+indexer.attn_q_b", "hy4-q6-attn-v1"},
-                   {"attn_gate+attn_output+attn_q_a+attn_q_b+attn_kv_a_mqa+indexer.attn_k+indexer.attn_q_b+ffn_gate_shexp+"
-                    "ffn_up_shexp+ffn_down_shexp+ffn_routed_up+ffn_routed_down",
-                    "hy4-q6-attn-shexp-latent-v1"},
+                   {kTurboDecodeQ6Set, "hy4-q6-attn-shexp-latent-v1"},
                    // hy4_strata: set C without attn_q_a (8.5x the output error per tensor of its siblings, 33 MB of
                    // the 1.49 GB) and without the indexer classes (the context-1024 gate windows never select, so
                    // they are ungated); ":gptq" = the calibrated coder (decode_q6_set below).
@@ -116,10 +122,16 @@ inline constexpr sp::Lever table[] = {
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "router-f16-wmma-v1"}}}, .omit_builtin_ladder = true},
 };
 
-// decode_iu4 data: the pack of a GGUF part is the part's path + this suffix; a tensor's class is the name between
-// "blk.N." and ".weight". set_admits: '+'-separated classes ("" admits none).
+// decode_iu4 data: the pack of a GGUF part (or normalized HF checkpoint dir) is the part's path + this suffix; a
+// tensor's class is the name between "blk.N." and ".weight". set_admits: '+'-separated classes ("" admits none).
 inline constexpr std::string_view decode_iu4_pack_suffix = ::strix::lowbit::kDecodeIu4PackSuffix;
-[[nodiscard]] inline std::string decode_iu4_pack(std::string_view part) { return ::strix::lowbit::decode_iu4_pack_path(part); }
+[[nodiscard]] inline std::string_view sidecar_base_path(std::string_view part) noexcept {
+    while (part.size() > 1U && (part.back() == '/' || part.back() == '\\')) part.remove_suffix(1U);
+    return part;
+}
+[[nodiscard]] inline std::string decode_iu4_pack(std::string_view part) {
+    return ::strix::lowbit::decode_iu4_pack_path(sidecar_base_path(part));
+}
 [[nodiscard]] inline std::string_view decode_iu4_class(std::string_view name) {
     if (!name.starts_with("blk.") || !name.ends_with(".weight")) return {};
     const auto dot = name.find('.', 4U);
@@ -157,7 +169,7 @@ struct DecodeQ6Set {
     return {value.substr(0, colon), true};
 }
 [[nodiscard]] inline std::string decode_q6_moments(std::string_view part, unsigned layer) {
-    return std::string(part) + std::string(decode_q6_calib_suffix) + "/fit.L" + std::to_string(layer) + ".moments";
+    return std::string(sidecar_base_path(part)) + std::string(decode_q6_calib_suffix) + "/fit.L" + std::to_string(layer) + ".moments";
 }
 
 // Regime of a run, known before the forward loads. An unknown device resolves every FAST cell to pending.
@@ -287,6 +299,16 @@ inline constexpr Qualified qualified[] = {
      "prefill 8K 669.7 -> 693.1 tok/s (rows 2048)"}},
     {Device::gfx1151, Topology::pair, {"pf_mha", "1", 0, 32568,
      "same layer-local sliding attention numerics as one node (the layer split changes no bit)"}},
+    // TURBO decode_q6 (hy4-q6-attn-shexp-latent-v1): Q6P32 copies of the 12 attention + shared expert + latent Q8_0
+    // classes (439 tensors on Hy4.1-flash-INT4 42L, 5.375 -> 4.110 GiB, -1.265 GiB/tok read bandwidth). Decode-only
+    // (prompt windows keep Q8_0, so no prompt bound); layer-local, so the layer split computes the same bits as one node.
+    {Device::gfx1151, Topology::one_node, {"decode_q6", kTurboDecodeQ6Set, 0, kNoPromptBound,
+     "Hy4.1-flash-INT4 42L gfx1151 ROCm 10.2 route-replayed parity (128 decode rows: 64 prose + 64 code vs FAST, "
+     "1-ULP free null KL 0.319): pooled KL 0.01898 (prose 0.01214, code 0.02582; TURBO limit <= 0.12), cos 0.9976, "
+     "top-1 0.9766 (prose 64/64, code 61/64; TURBO limit >= 0.85), dNLL +0.0239 (TURBO limit <= 0.06); "
+     "ABBA E2E decode 53.25 -> 48.00 ms/tok (18.78 -> 20.83 tok/s, x1.109, -1.265 GiB/tok read)"}},
+    {Device::gfx1151, Topology::pair, {"decode_q6", kTurboDecodeQ6Set, 0, kNoPromptBound,
+     "same layer-local Q6P32 decode projection numerics as one node (the layer split changes no bit)"}},
 };
 
 // Incumbent grants: the FAST cells main selected from a quality row before the ladder rule, frozen as data at the prompt
@@ -334,9 +356,23 @@ struct Measured {
     Topology topology;
     sp::LadderRow timing;
 };
-// The warm A/B did not resolve the observed variation and lacks a complete device key and logits/state proof.
-// Keep the 4096 FAST schedule until a receipt qualifies the alternate width.
-inline constexpr std::span<const Measured> measured{};
+// Startup-scoped measured TURBO timing rows (resident Q6P32 decode copies on gfx1151 HIP).
+// The 2048 vs 4096 prefill width warm A/B remains unregistered (unresolved variation).
+inline constexpr Measured measured_rows[] = {
+    {Topology::one_node, {.lever = "decode_q6", .value = kTurboDecodeQ6Set, .tier = sp::Name::turbo,
+                          .phase = sp::Phase::decode, .device = "gfx1151",
+                          .speedup = 1.109, .noise = 0.03,
+                          .receipt = "Hy4.1-flash-INT4 42L gfx1151 ROCm 10.2 plain greedy decode (63 steady steps, prompt 256, "
+                                     "alternated E2E T1/F1/T2 + A1): FAST 53.25 ms/tok (18.78 tok/s) -> TURBO decode_q6 "
+                                     "attn+shexp+latent 48.00 ms/tok (20.83 tok/s, x1.109, -1.265 GiB/tok read)",
+                          .identity = "hy4-q6-attn-shexp-latent-v1", .startup_backends = "hip"}},
+    {Topology::pair, {.lever = "decode_q6", .value = kTurboDecodeQ6Set, .tier = sp::Name::turbo,
+                      .phase = sp::Phase::decode, .device = "gfx1151",
+                      .speedup = 1.109, .noise = 0.03,
+                      .receipt = "same per-layer Q6P32 decode read reduction (-1.265 GiB/tok) across layer-split stages",
+                      .identity = "hy4-q6-attn-shexp-latent-v1", .startup_backends = "hip"}},
+};
+inline constexpr std::span<const Measured> measured{measured_rows};
 
 // Whether a run spells the promotion key: a sealed promotion row of the registered timing rows (`measured`), or
 // `request` (STRIX_PROMOTION_KEY) = "1". Only then the run reads its promotion scope (the pack content identity).
@@ -384,10 +420,16 @@ struct Resolved {
         if (row.topology == regime.topology && !row.timing.incumbent)
             out->ladder.push_back(row.timing);
     constexpr auto fast = static_cast<unsigned>(sp::Name::fast);
+    constexpr auto turbo = static_cast<unsigned>(sp::Name::turbo);
     for (const auto& lever : table) {
         sp::Lever row = lever;
         const auto nominal = lever.value[fast];
         row.ready[fast] = qualification(lever.name, nominal, regime, rows) != nullptr;
+        const auto nominal_turbo = lever.value[turbo];
+        if (!nominal_turbo.empty()) {
+            const bool tp_blocked = regime.tensor_split && (lever.name == "decode_q6" || lever.name == "decode_iu4");
+            row.ready[turbo] = !tp_blocked && qualification(lever.name, nominal_turbo, regime, rows) != nullptr;
+        }
         if (lever.kind != sp::Kind::exact)
             for (const auto& grant : grants)
                 if (!grant.identity.empty() &&
@@ -416,6 +458,8 @@ struct Resolved {
     scoped.regime = {sp::Phase::prefill, regime.prompt_tokens, 1,
                      regime.device == Device::unknown ? std::string_view{} : device_name(regime.device), regime.execution};
     scoped.regime.promotion_execution = regime.promotion_execution;
+    scoped.regime.backend = "hip";
+    scoped.regime.startup_device = regime.device == Device::unknown ? std::string_view{} : device_name(regime.device);
     out->resolution = sp::resolve(out->engine, scoped);
     const auto tier = out->resolution.profile;
     const auto& prompt_f16 = out->resolution.find("prompt_q8_f16")->value;
@@ -454,6 +498,10 @@ struct Resolved {
     out->resolution.entries.pop_back();
     for (auto& entry : out->resolution.entries) {
         if (entry.status != sp::Status::pending && entry.status != sp::Status::unqualified) continue;
+        if (regime.tensor_split && (entry.lever->name == "decode_q6" || entry.lever->name == "decode_iu4")) {
+            entry.reason = "tensor-parallel rows unbound (one node / layer split only)";
+            continue;
+        }
         std::string where;
         for (const auto& q : rows)
             if (q.gate.lever == entry.lever->name)

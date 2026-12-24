@@ -470,7 +470,15 @@ int main() try {
             const auto turbo = hy::resolve(regime, in);
             for (const auto& entry : fast->resolution.entries) {
                 const auto* selected = turbo->find(entry.lever->name);
-                require(selected != nullptr && selected->value == entry.value, "Hy4 TURBO inherits FAST");
+                if (entry.lever->name == "decode_q6") {
+                    const bool qualified_q6 = regime.device == hy::Device::gfx1151 && !regime.tensor_split;
+                    require(selected != nullptr &&
+                                (qualified_q6 ? (selected->value == hy::kTurboDecodeQ6Set && selected->status == Status::set)
+                                              : (selected->value == "off" && selected->status == Status::pending)),
+                            "Hy4 TURBO decode_q6 promotes only on qualified gfx1151 non-TP regimes");
+                } else {
+                    require(selected != nullptr && selected->value == entry.value, "Hy4 TURBO nests FAST");
+                }
             }
             in.allow_pending = true;
             const auto allow_pending = hy::resolve(regime, in);
@@ -479,6 +487,20 @@ int main() try {
                     "Hy4 TURBO IU4 stays off and pending even with --allow-pending");
             in.allow_pending = false;
         }
+        {
+            hy::Regime tp{hy::Device::gfx1151, hy::Topology::one_node, 8192};
+            tp.tensor_split = true;
+            in.profile = Name::turbo;
+            const auto tp_res = hy::resolve(tp, in);
+            const auto* q6 = tp_res->find("decode_q6");
+            require(q6 != nullptr && q6->value == "off" && q6->status == Status::pending,
+                    "Hy4 TURBO declines decode_q6 on tensor-parallel ranks");
+        }
+        require(hy::decode_iu4_pack("/models/hy4.1-flash-int4/") == "/models/hy4.1-flash-int4.decode-iu4.lowbit-pack" &&
+                    hy::decode_iu4_pack("/models/hy4.1-flash-int4") == "/models/hy4.1-flash-int4.decode-iu4.lowbit-pack" &&
+                    hy::decode_q6_moments("/models/hy4.1-flash-int4/", 3U) ==
+                        "/models/hy4.1-flash-int4.decode-q6-calib/fit.L3.moments",
+                "Hy4 sidecar path discovery strips trailing directory separators");
         require(hy::decode_iu4_class("blk.12.attn_gate.weight") == "attn_gate" &&
                     hy::decode_iu4_class("blk.3.indexer.attn_q_b.weight") == "indexer.attn_q_b" &&
                     hy::decode_iu4_class("output.weight").empty() && hy::decode_iu4_class("blk.x.attn_gate.weight").empty() &&

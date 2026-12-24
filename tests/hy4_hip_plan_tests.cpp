@@ -476,6 +476,27 @@ void check_profile_regime() {
     CHECK(head(g, one, 1U << 20) == "1/profile");
     CHECK(head(g, hp::Topology::pair, 32768) == "1/profile");
     CHECK(head(hp::Device::unknown, one, 17) == "0/pending");
+    // decode_q6: TURBO promotes kTurboDecodeQ6Set on gfx1151 one node & pair (non-TP); FAST/EXACT stay off; unknown device & TP pending.
+    const auto q6 = [](hp::Device d, hp::Topology t, const char* tier, bool tp = false) {
+        sp::Inputs in;
+        in.env = [](const char*) -> const char* { return nullptr; };
+        std::vector<std::string> args{"--profile", tier};
+        sp::take_options(hp::engine(), args, in);
+        hp::Regime r;
+        r.device = d;
+        r.topology = t;
+        r.prompt_tokens = 256;
+        r.tensor_split = tp;
+        const auto res = hp::resolve(r, in);
+        const auto* e = res->find("decode_q6");
+        return e == nullptr ? std::string("missing") : e->value + "/" + sp::status_name(e->status);
+    };
+    CHECK(q6(g, one, "fast") == "off/builtin");
+    CHECK(q6(g, one, "exact") == "off/builtin");
+    CHECK(q6(g, one, "turbo") == std::string(hp::kTurboDecodeQ6Set) + "/profile");
+    CHECK(q6(g, hp::Topology::pair, "turbo") == std::string(hp::kTurboDecodeQ6Set) + "/profile");
+    CHECK(q6(g, one, "turbo", true) == "off/pending");
+    CHECK(q6(hp::Device::unknown, one, "turbo") == "off/pending");
 }
 
 // pf_mha (environment lever STRIX_HY4_PF_MHA): fast sets it, and strix::profile::apply exports it, exactly where a
