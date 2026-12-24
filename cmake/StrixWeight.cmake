@@ -2,6 +2,7 @@ include_guard(GLOBAL)
 get_filename_component(STRIX_WEIGHT_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/weight/block_draft.cpp
+    ${STRIX_WEIGHT_ROOT}/src/weight/compressed_tensors.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/host_q8.cpp
     ${STRIX_WEIGHT_ROOT}/src/core/strixpack_cpu.cpp
     ${STRIX_WEIGHT_ROOT}/src/core/rot_lut_pair.cpp
