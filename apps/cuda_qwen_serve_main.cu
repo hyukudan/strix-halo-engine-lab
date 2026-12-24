@@ -667,14 +667,25 @@ public:
     }
     void committed(const sp::BlockCycle& cycle) {
         proposer_->committed(cycle);
-        try { publish_status_snapshot(); } catch (...) {}
+        if (status_wanted_.load(std::memory_order_relaxed) &&
+            status_wanted_.exchange(false, std::memory_order_relaxed)) {
+            try { publish_status_snapshot(); } catch (...) {}
+        }
     }
     void abandoned() noexcept {
         proposer_->abandoned();
+        status_wanted_.store(false, std::memory_order_relaxed);
         try { publish_status_snapshot(); } catch (...) {}
     }
     [[nodiscard]] std::uint32_t max_block() const noexcept { return max_block_; }
     [[nodiscard]] std::string status_json() const {
+        status_wanted_.store(true, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        return status_snapshot_;
+    }
+    [[nodiscard]] std::string finish_status_json() {
+        status_wanted_.store(false, std::memory_order_relaxed);
+        try { publish_status_snapshot(); } catch (...) {}
         std::lock_guard<std::mutex> lock(status_mutex_);
         return status_snapshot_;
     }
@@ -694,6 +705,7 @@ private:
     std::unique_ptr<sp::dflash::PostMixDrafter> drafter_;
     std::shared_ptr<sp::BlockProposer> proposer_;
     sp::BlockProposal proposal_;
+    mutable std::atomic<bool> status_wanted_{false};
     mutable std::mutex status_mutex_;
     std::string status_snapshot_;
 };
@@ -712,6 +724,7 @@ public:
     void abandoned() noexcept {}
     [[nodiscard]] std::uint32_t max_block() const noexcept { return 1U; }
     [[nodiscard]] std::string status_json() const { return "{\"enabled\":false}"; }
+    [[nodiscard]] std::string finish_status_json() { return "{\"enabled\":false}"; }
 };
 #endif
 
@@ -983,7 +996,7 @@ public:
             extra += ",\"speculation_selector\":" + serve::Json(sp::selector_receipt(*speculator->selector())).dump();
         extra += ",\"prefix_cached\":" + std::to_string(st.cached_tokens) + ",\"prefix_restore_ms\":" + std::to_string(prefix_restore_ms)
             + ",\"prefix_capture_ms\":" + std::to_string(prefix_capture_ms) + ",\"draft_chain\":" + e_.draft_stats();
-        if (use_dflash) extra += ",\"dflash\":" + dflash_->status_json();
+        if (use_dflash) extra += ",\"dflash\":" + dflash_->finish_status_json();
         extra += "}";
         st.engine_extra.emplace_back("rtx", extra);
         if (selection) st.constraint = selection->verdict(st.finish, (mtp || use_dflash) ? "mtp-host" : "serial-host");
@@ -1894,7 +1907,7 @@ private:
     void finish(Slot& s, const std::string& error, const char* why) {
         auto& st = s.st;
         st.finish = why;
-        if (s.selection) st.constraint = s.selection->verdict(why, mtp_ ? "mtp-host" : "serial-host");
+        if (s.selection) st.constraint = s.selection->verdict(why, (mtp_ || (dflash_ && dflash_owner_ == &s)) ? "mtp-host" : "serial-host");
         s.stream.selection = nullptr;
         s.transaction.reset();
         s.selection.reset();
@@ -1929,7 +1942,7 @@ private:
             + ",\"prefix_capture_ms\":" + std::to_string(s.prefix_capture_ms) + ",\"prefix_join\":" + std::to_string(s.join_boundary)
             + ",\"grouped_prefill_chunks\":" + std::to_string(s.grouped_chunks)
             + ",\"prefill_overtakes\":" + std::to_string(s.overtakes) + ",\"draft_chain\":" + e_.draft_stats();
-        if (dflash_ && dflash_owner_ == &s) extra += ",\"dflash\":" + dflash_->status_json();
+        if (dflash_ && dflash_owner_ == &s) extra += ",\"dflash\":" + dflash_->finish_status_json();
         extra += "}";
         st.engine_extra.emplace_back("rtx", extra);
         if (dflash_owner_ == &s) {

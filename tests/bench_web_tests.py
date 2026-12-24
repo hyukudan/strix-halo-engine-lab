@@ -1094,6 +1094,74 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(res_min["verdict"], "faster")
         self.assertTrue(res_min["low_power"])
 
+    def test_summarize_ab_and_two_arm_run_populates_ab(self) -> None:
+        arms = [{"name": "base"}, {"name": "fast"}]
+        samples = []
+        for p in range(4):
+            samples.append({
+                "arm": "base", "workload": "short", "c": 1, "pass": p, "lane": 0, "turn": 0,
+                "warmup": False, "valid": True, "ids_sha256": f"hash-{p}",
+                "decode_tok_s": 100.0 + (p % 2) * 0.2, "tpot_ms": 10.0 - (p % 2) * 0.02,
+            })
+            samples.append({
+                "arm": "fast", "workload": "short", "c": 1, "pass": p, "lane": 0, "turn": 0,
+                "warmup": False, "valid": True, "ids_sha256": f"hash-{p}",
+                "decode_tok_s": 120.0 + (p % 2) * 0.2, "tpot_ms": 8.33 - (p % 2) * 0.02,
+            })
+        ab = web_runner.summarize_ab(samples, arms)
+        by_metric = {row["metric"]: row for row in ab}
+        self.assertEqual(set(by_metric.keys()), {"decode_tok_s", "tpot_ms"})
+        self.assertEqual(by_metric["decode_tok_s"]["verdict"], "faster")
+        self.assertEqual(by_metric["tpot_ms"]["verdict"], "faster")
+        self.assertEqual(by_metric["decode_tok_s"]["ids"], "exact")
+        self.assertEqual(by_metric["decode_tok_s"]["n_pairs"], 4)
+        self.assertIsInstance(by_metric["decode_tok_s"]["ci95"], list)
+        self.assertGreater(by_metric["decode_tok_s"]["delta_pct"], 15.0)
+        self.assertLess(by_metric["tpot_ms"]["delta_pct"], -10.0)
+
+        # Single-arm runs return empty ab list.
+        self.assertEqual(web_runner.summarize_ab(samples, [{"name": "base"}]), [])
+
+        # End-to-end 2-arm runner execution populates run_doc["ab"].
+        srv_a = FakeSSEServer()
+        srv_b = FakeSSEServer()
+        srv_a.decode_ms = 200.0
+        srv_b.decode_ms = 100.0
+        srv_a.start()
+        srv_b.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = web_store.RunStore(Path(tmp))
+                runner = web_runner.BenchRunner(store, default_target_url=srv_a.url)
+                started = runner.start_run({
+                    "arms": [
+                        {"name": "A", "url": srv_a.url, "model": "m"},
+                        {"name": "B", "url": srv_b.url, "model": "m"},
+                    ],
+                    "workloads": ["code"],
+                    "max_tokens": 64,
+                    "passes": 3,
+                    "warmup": 0,
+                    "concurrency": [1],
+                })
+                run_id = started["id"]
+                job = runner.get_job(run_id)
+                self.assertIsNotNone(job)
+                assert job is not None
+                job.done_event.wait(timeout=15)
+                doc = store.read_run(run_id)
+                self.assertEqual(doc["status"], "done")
+                ab_rows = doc.get("ab") or []
+                self.assertTrue(ab_rows)
+                dec = next(r for r in ab_rows if r["metric"] == "decode_tok_s")
+                self.assertEqual(dec["n_pairs"], 3)
+                self.assertEqual(dec["verdict"], "faster")
+                self.assertEqual(dec["ids"], "exact")
+                self.assertAlmostEqual(dec["delta_pct"], 100.0, delta=1.0)
+        finally:
+            srv_a.stop()
+            srv_b.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

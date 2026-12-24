@@ -32,10 +32,18 @@ if _TOOLS_DIR not in sys.path:
 import serve_bench as sb  # noqa: E402
 
 from . import SCHEMA  # noqa: E402
+from .stats import paired_log_ratio_test  # noqa: E402
 from .store import RunStore, sanitize_secrets  # noqa: E402
 
 DEFAULT_SUITE_PATH = Path(__file__).resolve().parent / "suite_core_v1.json"
 METRIC_NAMES = ("prefill_tok_s", "decode_tok_s", "effective_tok_s", "tpot_ms", "ttft_ms")
+METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
+    "prefill_tok_s": True,
+    "decode_tok_s": True,
+    "effective_tok_s": True,
+    "tpot_ms": False,
+    "ttft_ms": False,
+}
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_MAX_RETAINED_JOBS = 16
 
@@ -312,6 +320,94 @@ def summarize_samples(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "p95": p95,
             })
     return summary
+
+
+def summarize_ab(samples: list[dict[str, Any]], arms: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compute paired A/B log-ratio statistics across the first two arms using stats.py."""
+    if len(arms) < 2:
+        return []
+    arm_a = str(arms[0].get("name", "A"))
+    arm_b = str(arms[1].get("name", "B"))
+    if not arm_a or not arm_b or arm_a == arm_b:
+        return []
+
+    by_bucket: dict[tuple[str, int], dict[str, dict[tuple[int, int, int], dict[str, Any]]]] = {}
+    for sample in samples:
+        if sample.get("warmup") or not sample.get("valid"):
+            continue
+        arm_name = str(sample.get("arm", ""))
+        if arm_name != arm_a and arm_name != arm_b:
+            continue
+        bucket_key = (str(sample.get("workload", "")), int(sample.get("c", 1)))
+        pair_key = (
+            int(sample.get("pass", 0)),
+            int(sample.get("lane", 0)),
+            int(sample.get("turn", 0)),
+        )
+        by_bucket.setdefault(bucket_key, {arm_a: {}, arm_b: {}})[arm_name][pair_key] = sample
+
+    ab_rows: list[dict[str, Any]] = []
+    for (workload, c), arm_map in sorted(by_bucket.items()):
+        a_map = arm_map[arm_a]
+        b_map = arm_map[arm_b]
+        common_keys = sorted(a_map.keys() & b_map.keys())
+        if not common_keys:
+            continue
+
+        compared_ids = 0
+        mismatched_ids = False
+        for key in common_keys:
+            id_a = a_map[key].get("ids_sha256")
+            id_b = b_map[key].get("ids_sha256")
+            if isinstance(id_a, str) and id_a and isinstance(id_b, str) and id_b:
+                compared_ids += 1
+                if id_a != id_b:
+                    mismatched_ids = True
+        ids_status = "unavailable" if compared_ids == 0 else ("mismatch" if mismatched_ids else "exact")
+
+        for metric in METRIC_NAMES:
+            a_vals = [a_map[k].get(metric) for k in common_keys]
+            b_vals = [b_map[k].get(metric) for k in common_keys]
+            res = paired_log_ratio_test(
+                a_vals,
+                b_vals,
+                higher_is_better=METRIC_HIGHER_IS_BETTER.get(metric, True),
+            )
+            if res["n_pairs"] == 0:
+                continue
+            valid_a: list[float] = []
+            valid_b: list[float] = []
+            for av, bv in zip(a_vals, b_vals):
+                if (
+                    isinstance(av, (int, float))
+                    and not isinstance(av, bool)
+                    and math.isfinite(av)
+                    and av > 0.0
+                    and isinstance(bv, (int, float))
+                    and not isinstance(bv, bool)
+                    and math.isfinite(bv)
+                    and bv > 0.0
+                ):
+                    valid_a.append(float(av))
+                    valid_b.append(float(bv))
+            ab_rows.append({
+                "arm_a": arm_a,
+                "arm_b": arm_b,
+                "workload": workload,
+                "c": c,
+                "metric": metric,
+                "n_pairs": res["n_pairs"],
+                "a": percentile(valid_a, 0.50),
+                "b": percentile(valid_b, 0.50),
+                "ratio": res["ratio"],
+                "delta_pct": res["pct_change"],
+                "ci95": res["ci95_pct"],
+                "ci95_ratio": res["ci95_ratio"],
+                "verdict": res["verdict"],
+                "low_power": res["low_power"],
+                "ids": ids_status,
+            })
+    return ab_rows
 
 
 def _client_info() -> dict[str, Any]:
@@ -1076,6 +1172,7 @@ class BenchRunner:
             run_doc["status"] = status
             run_doc["finished_at"] = _now_iso()
             run_doc["summary"] = summarize_samples(all_samples)
+            run_doc["ab"] = summarize_ab(all_samples, run_doc.get("arms") or [])
             try:
                 self.store.write_run(run_id, run_doc)
             except Exception:
@@ -1085,6 +1182,7 @@ class BenchRunner:
                 "status": status,
                 "samples": len(all_samples),
                 "summary": run_doc["summary"],
+                "ab": run_doc["ab"],
             })
             job.finish()
             with self._lock:
