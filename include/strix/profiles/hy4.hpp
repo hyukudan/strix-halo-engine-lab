@@ -103,7 +103,10 @@ inline constexpr sp::Lever table[] = {
     {.name = "moe_route_bf16", .env = "STRIX_HY4_MOE_ROUTE_BF16", .option = "", .value = {"", "1", "", ""},
      .builtin = "0", .kind = sp::Kind::bit_changing, .ready = {true, false, true, false},
      .runnable = {false, true, false, true}, .target = "compact MoE slot image", .off = "0",
-     .source = "K-quant down BF16 store and ordered combine; quality and timing pending",
+     .source = "K-quant down BF16 store and ordered combine (GGUF quality/timing pending); on native int4_g128 "
+               "(hy4.1-flash-int4, form 71) bit-exact (fnv64 identical, max_d=0, KL=0) and +3.1%..+3.5% faster on "
+               "gfx1151 ROCm 10.2 (1K: 551.3->570.4 base / 574.0->592.4 MHA; 2K: 631.4->650.8 tok/s MHA, 2x less "
+               "rawdots UMA) -> default ON for int4_g128 in hy4_hip_forward with STRIX_HY4_MOE_ROUTE_BF16=0 rollback",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "moe-route-bf16-rne-v1"}}},
      .omit_builtin_ladder = true},
     {.name = "pf_store_epilogue", .env = "STRIX_HY4_PF_STORE_EPILOGUE", .option = "", .value = {}, .builtin = "1",
@@ -111,14 +114,20 @@ inline constexpr sp::Lever table[] = {
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .env_flag_match = EnvFlagMatch::first_character},
     {.name = "prompt_q8_f16", .env = "STRIX_HY4_PROMPT_Q8_F16", .option = "", .value = {}, .builtin = "0",
      .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
-     .source = "Explicit tiled Q8_0 FP16-operand projections in prompt windows (one node, layer pair stages); quality and timing pending",
+     .source = "Explicit tiled Q8_0 FP16-operand projections in prompt windows (one node, layer pair stages); "
+               "hy4.1-flash-int4 gfx1151 R=1024 measured slower (-3.8% clean, 551.3->530.9 tok/s, cos=0.99844) vs "
+               "q8a8_rows + pf_a8_producer -> kept opt-in OFF",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "q8-prompt-f16-v1"}}}, .omit_builtin_ladder = true},
-    // FAST router-f16-wmma-v1: the prompt windows' MoE router logits (FP32 ffn_gate_inp, 512 x 3072) on the shared dense
-    // FP16 WMMA core (moe_core/router_f16_wmma.hpp) instead of the exact FP32 dense rows chains; overflow rows recompute
-    // on the exact chain form. Selection, bias and weights unchanged. Explicit opt-in until its gate and timing receipt.
+    // FAST router-f16-wmma-v1: the prompt windows' MoE router logits (FP32 or BF16 ffn_gate_inp, 512 x 3072) on the
+    // shared dense FP16 WMMA core (moe_core/router_f16_wmma.hpp) instead of the exact dense rows chains; overflow rows
+    // recompute on the exact chain form. Selection, bias and weights unchanged. Explicit opt-in for FAST/TURBO until
+    // full multi-window gate v2 receipt (hy4.1-flash-int4 gfx1151 41/41 BF16 layers: +1.53% at R=1024 592.4->601.4
+    // tok/s, +0.58% at R=2048 650.8->654.5 tok/s over MHA+BF16, cos=0.9976..0.9984, KL<=1.1e-5, top-1 match, 123 MiB).
     {.name = "pf_router_wmma", .env = "STRIX_HY4_PF_ROUTER_WMMA", .option = "", .value = {}, .builtin = "0",
      .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
-     .source = "Explicit MoE router logits of prompt windows on the shared FP16 WMMA core; quality and timing pending",
+     .source = "Explicit MoE router logits (FP32/BF16) of prompt windows on the shared FP16 WMMA core; "
+               "hy4.1-flash-int4 gfx1151 FAST/TURBO opt-in (+0.58%..+1.53% over MHA+BF16, cos=0.9976..0.9984, top-1 "
+               "match; full gate v2 pending)",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "router-f16-wmma-v1"}}}, .omit_builtin_ladder = true},
 };
 

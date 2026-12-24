@@ -1036,6 +1036,24 @@ struct Forward::Impl {
     }
 
     // Batched prompt workspaces ([rmax][...]) and the 256-wide attn_k_b images (hy4_hip_plan kKbPadInput).
+    [[nodiscard]] bool has_int4_g128_experts() const noexcept {
+        bool any = false;
+        for (std::uint32_t l = first; l < last; ++l) {
+            if (c.dense[l]) continue;
+            if (rot_moe_active(l)) return false;
+            const auto itg = w.find(blk(l, "ffn_gate_exps.weight"));
+            const auto itu = w.find(blk(l, "ffn_up_exps.weight"));
+            const auto itd = w.find(blk(l, "ffn_down_exps.weight"));
+            if (itg == w.end() || itu == w.end() || itd == w.end()) return false;
+            if (itg->second.p == nullptr || itu->second.p == nullptr || itd->second.p == nullptr) return false;
+            if (itg->second.type != strix::hy4::kTensorTypeInt4G128 ||
+                itu->second.type != strix::hy4::kTensorTypeInt4G128 ||
+                itd->second.type != strix::hy4::kTensorTypeInt4G128)
+                return false;
+            any = true;
+        }
+        return any;
+    }
     void allocate_prompt(bool compact_dots) {
         const std::size_t R = rmax, h = c.hidden, H = 64U, row = c.kv_lora + c.qk_rope, K = c.top_k, I = c.expert_ff, L = c.latent;
         const std::size_t eh = std::size_t{c.engram_heads()} * c.engram_dim;
@@ -1541,8 +1559,8 @@ struct Forward::Impl {
                                  " saved_GiB=" + std::to_string(static_cast<double>(src_bytes - dst_bytes) / 1073741824.0) + "\n";
         }
     }
-    // pf_router_wmma: one FP16 image per FP32 router of this rank (shared moe_core::router_f16_wmma::convert_weights, RNE).
-    // A router that is not FP32 [hidden][experts] (STRIX_HY4_ROUTER_BF16 compacts it) keeps the exact rows path, by name.
+    // pf_router_wmma: one FP16 image per FP32/BF16 router of this rank (shared moe_core::router_f16_wmma::convert_weights, RNE).
+    // A router that is not FP32 or BF16 [hidden][experts] keeps the exact rows path, by name.
     // A matrix with a weight whose FP16 image overflows is declined too (contract load guard): its layer keeps the exact path.
     void build_router_wmma() {
         namespace rw = strix::moe_core::router_f16_wmma;
@@ -1551,7 +1569,7 @@ struct Forward::Impl {
         auto* overflow = alloc<unsigned>(1U);
         for (const auto& [name, tw] : w) {
             if (!name.ends_with(".ffn_gate_inp.weight")) continue;
-            if (tw.type != 0U || tw.dims.size() != 2U || tw.dims[0] != c.hidden || tw.dims[1] != c.experts ||
+            if ((tw.type != 0U && tw.type != kTypeBf16) || tw.dims.size() != 2U || tw.dims[0] != c.hidden || tw.dims[1] != c.experts ||
                 !rw::supported(rmax, c.hidden, c.experts)) {
                 ++declined;
                 continue;
@@ -1559,7 +1577,10 @@ struct Forward::Impl {
             const std::size_t n = std::size_t{c.hidden} * c.experts;
             auto* d = alloc<std::uint16_t>(n);
             check(hipMemsetAsync(overflow, 0, sizeof(unsigned), s), "router f16 overflow clear");
-            rw::hip::convert_weights(tw.f(), d, n, overflow, s);
+            if (tw.type == kTypeBf16)
+                rw::hip::convert_weights(reinterpret_cast<const std::uint16_t*>(tw.p), d, n, overflow, s);
+            else
+                rw::hip::convert_weights(tw.f(), d, n, overflow, s);
             check(hipGetLastError(), "router f16 convert launch");
             unsigned overflowed = 0;
             check(hipMemcpyAsync(&overflowed, overflow, sizeof(unsigned), hipMemcpyDeviceToHost, s), "router f16 overflow read");
@@ -1582,7 +1603,11 @@ struct Forward::Impl {
         const auto it = router_w16.find(name);
         if (it == router_w16.end()) return false;
         a8_drop(y);
-        strix::moe_core::router_f16_wmma::hip::logits(pr.xn, it->second, t(name).f(), y, R, c.hidden, c.experts, router_flags, s);
+        const auto& tw = t(name);
+        if (tw.type == kTypeBf16)
+            strix::moe_core::router_f16_wmma::hip::logits(pr.xn, it->second, reinterpret_cast<const std::uint16_t*>(tw.p), y, R, c.hidden, c.experts, router_flags, s);
+        else
+            strix::moe_core::router_f16_wmma::hip::logits(pr.xn, it->second, tw.f(), y, R, c.hidden, c.experts, router_flags, s);
         return true;
     }
     void build_iu4() {
@@ -4399,7 +4424,20 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->build_iu4();
     impl_->build_q6();
     impl_->build_screened_head();
-    if (impl_->rmax) impl_->allocate_prompt(o.moe_route_bf16 && !impl_->int4_g128_fp32_ref);
+    // Native int4_g128 grouped prefill (form 71: down_prefill_wmma_int4_g128<Compact=true> + enqueue_combine_compact_bf16)
+    // is bit-exact against FP32 rawdots (pf_store_epilogue=1), +3.1% to +3.5% faster on gfx1151 (1K: 574.0 -> 592.4 tok/s,
+    // 2K: 631.4 -> 650.8 tok/s with pf_mha=1), and halves rawdots UMA. Default ON for all-int4_g128 checkpoints unless
+    // STRIX_HY4_MOE_ROUTE_BF16=0 rolls it back.
+    const bool compact_dots_int4 = impl_->has_int4_g128_experts() &&
+        strix::envcfg::flag("STRIX_HY4_MOE_ROUTE_BF16", true);
+    const bool compact_dots = (o.moe_route_bf16 || compact_dots_int4) && !impl_->int4_g128_fp32_ref;
+    if (impl_->rmax) {
+        impl_->allocate_prompt(compact_dots);
+        if (compact_dots && compact_dots_int4 && !o.moe_route_bf16) {
+            impl_->report.queue_line +=
+                "prompt moe_route_bf16=1 (int4_g128 bit-exact default; STRIX_HY4_MOE_ROUTE_BF16=0 to disable)\n";
+        }
+    }
     if (impl_->rmax) impl_->build_router_wmma();
     if (impl_->rmax && impl_->pf_w4a4) impl_->build_w4a4();
     if (impl_->vr.max) impl_->allocate_verify();
