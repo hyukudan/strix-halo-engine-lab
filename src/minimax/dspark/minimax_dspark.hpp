@@ -225,21 +225,30 @@ inline constexpr std::size_t kContextSnapshotWireBytes =
     2U * kContextSnapshotKvElements * sizeof(std::uint16_t) +
     static_cast<std::size_t>(window) * sizeof(std::int64_t);
 
+// Returns true iff `src` has valid snapshot geometry and holds every required DSpark context position
+// in [max(0, frontier - context_keys), frontier).
+[[nodiscard]] inline bool context_snapshot_covers(
+    const ContextSnapshot& src, std::uint64_t frontier) noexcept {
+    if (src.k.size() != kContextSnapshotKvElements ||
+        src.v.size() != kContextSnapshotKvElements ||
+        src.positions.size() != window)
+        return false;
+    const std::uint64_t first = frontier > context_keys ? frontier - context_keys : 0U;
+    for (std::uint64_t p = first; p < frontier; ++p) {
+        if (src.positions[p % window] != static_cast<std::int64_t>(p))
+            return false;
+    }
+    return true;
+}
+
 // Validates that `src` contains every required DSpark context position for `frontier`
 // ([max(0, frontier - context_keys), frontier)) and returns a canonical snapshot trimmed to `frontier`
 // (positions >= frontier or outside the window cleared to -1 with zero K/V).
 // Returns std::nullopt if geometry is invalid or any required position is missing.
 [[nodiscard]] inline std::optional<ContextSnapshot> trim_context_snapshot(
     const ContextSnapshot& src, std::uint64_t frontier) {
-    if (src.k.size() != kContextSnapshotKvElements ||
-        src.v.size() != kContextSnapshotKvElements ||
-        src.positions.size() != window)
-        return std::nullopt;
+    if (!context_snapshot_covers(src, frontier)) return std::nullopt;
     const std::uint64_t first = frontier > context_keys ? frontier - context_keys : 0U;
-    for (std::uint64_t p = first; p < frontier; ++p) {
-        if (src.positions[p % window] != static_cast<std::int64_t>(p))
-            return std::nullopt;
-    }
     ContextSnapshot out = src;
     for (std::uint32_t slot_p = 0; slot_p < window; ++slot_p) {
         const std::int64_t v = out.positions[slot_p];

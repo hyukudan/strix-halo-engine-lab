@@ -1598,43 +1598,120 @@ void confidence_population() {
         check(tokens.size() == 5U && probability.empty(),
               "confidence rollback: empty probabilities when STRIX_MM_SERVE_DSPARK_CONFIDENCE=0");
     }
+    {
+        const ScopedEnv conf_unset("STRIX_MM_SERVE_DSPARK_CONFIDENCE", nullptr);
+        {
+            const ScopedEnv base_mm("STRIX_MM_BASELINE", "1");
+            const ScopedEnv base_global("STRIX_BASELINE", nullptr);
+            check(!ms::dspark_confidence_enabled(),
+                  "confidence baseline: STRIX_MM_BASELINE=1 disables dspark_confidence_enabled()");
+        }
+        {
+            const ScopedEnv base_mm("STRIX_MM_BASELINE", nullptr);
+            const ScopedEnv base_global("STRIX_BASELINE", "1");
+            check(!ms::dspark_confidence_enabled(),
+                  "confidence baseline: STRIX_BASELINE=1 disables dspark_confidence_enabled()");
+        }
+        {
+            const ScopedEnv base_mm("STRIX_MM_BASELINE", "1");
+            const ScopedEnv conf_on("STRIX_MM_SERVE_DSPARK_CONFIDENCE", "1");
+            check(ms::dspark_confidence_enabled(),
+                  "confidence baseline: explicit STRIX_MM_SERVE_DSPARK_CONFIDENCE=1 overrides baseline");
+        }
+    }
 }
 
 void prefix_hit_draft_context_restore() {
     struct DraftContextEngine : FakeEngine {
         using FakeEngine::FakeEngine;
         std::vector<ds::ContextSnapshot> rings;
+        std::vector<std::pair<std::uint64_t, std::optional<ds::ContextSnapshot>>> prefill_boundaries;
         std::vector<std::uint64_t> imported_frontiers;
         std::uint64_t export_calls = 0;
+        std::uint64_t reuse_rows = 0;
+        std::uint64_t restored_contexts = 0;
 
-        void init_rings() {
+        void init_rings(std::uint64_t reuse = 0U) {
+            reuse_rows = reuse;
+            restored_contexts = 0U;
             rings.assign(slots(), ds::ContextSnapshot{
                 std::vector<std::uint16_t>(ds::kContextSnapshotKvElements, 0U),
                 std::vector<std::uint16_t>(ds::kContextSnapshotKvElements, 0U),
                 std::vector<std::int64_t>(ds::window, -1)});
+            prefill_boundaries.assign(slots(), {0U, std::nullopt});
+        }
+        void retire(std::uint64_t mask) {
+            restored_contexts &= ~mask;
+            for (std::uint32_t s = 0; s < prefill_boundaries.size(); ++s)
+                if ((mask >> s) & 1U) prefill_boundaries[s] = {0U, std::nullopt};
+            FakeEngine::retire(mask);
         }
         std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context) {
+            const bool has_restored = ((restored_contexts >> slot) & 1U) != 0U;
+            restored_contexts &= ~(std::uint64_t{1} << slot);
+            if (pos0 > 0U && context && !has_restored)
+                throw std::runtime_error("fake prefill: stale/unqualified resident frontier");
             const auto next = FakeEngine::prefill(slot, tokens, pos0, context);
+            const std::uint64_t total = pos0 + tokens.size();
+            const std::uint64_t aligned_rows = reuse_rows ? (total - total % reuse_rows) : 0U;
+            if (!(context && has_restored && aligned_rows > 0U && pos0 == aligned_rows &&
+                  prefill_boundaries.at(slot).first == aligned_rows && prefill_boundaries.at(slot).second))
+                prefill_boundaries.at(slot) = {0U, std::nullopt};
             if (context) {
                 auto& r = rings.at(slot);
                 for (std::size_t i = 0; i < tokens.size(); ++i) {
                     const std::uint64_t p = pos0 + i;
                     const std::size_t slot_p = p % ds::window;
                     r.positions[slot_p] = static_cast<std::int64_t>(p);
-                    r.k[slot_p * ds::kv_width] = static_cast<std::uint16_t>(tokens[i] + 100U);
-                    r.v[slot_p * ds::kv_width] = static_cast<std::uint16_t>(tokens[i] + 200U);
+                    r.k[slot_p * ds::kv_width] = static_cast<std::uint16_t>((tokens[i] + 100U) & 0xFFFFU);
+                    r.v[slot_p * ds::kv_width] = static_cast<std::uint16_t>((tokens[i] + 200U) & 0xFFFFU);
+                    if (aligned_rows > 0U && p + 1U == aligned_rows) {
+                        if (auto trimmed = ds::trim_context_snapshot(r, aligned_rows))
+                            prefill_boundaries.at(slot) = {aligned_rows, std::move(*trimmed)};
+                    }
                 }
             }
             return next;
         }
-        ds::ContextSnapshot export_draft_context(std::uint32_t slot) {
+        std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint64_t append) {
+            auto next = FakeEngine::step(rows, append);
+            if (append != 0U) {
+                for (std::size_t first = 0; first < rows.size();) {
+                    auto end = first + 1U;
+                    const auto s = rows[first].slot;
+                    while (end < rows.size() && rows[end].slot == s) ++end;
+                    if ((append >> s) & 1U) {
+                        std::size_t keep = 1U;
+                        while (first + keep < end && rows[first + keep].token == next[first + keep - 1U]) ++keep;
+                        auto& r = rings.at(s);
+                        for (std::size_t k = 0; k < keep; ++k) {
+                            const std::uint64_t p = rows[first + k].pos;
+                            const std::size_t slot_p = p % ds::window;
+                            r.positions[slot_p] = static_cast<std::int64_t>(p);
+                            r.k[slot_p * ds::kv_width] = static_cast<std::uint16_t>((rows[first + k].token + 100U) & 0xFFFFU);
+                            r.v[slot_p * ds::kv_width] = static_cast<std::uint16_t>((rows[first + k].token + 200U) & 0xFFFFU);
+                        }
+                    }
+                    first = end;
+                }
+            }
+            return next;
+        }
+        ds::ContextSnapshot export_draft_context(std::uint32_t slot, std::uint64_t requested_rows = 0U) {
             ++export_calls;
+            if (requested_rows > 0U && slot < prefill_boundaries.size() &&
+                prefill_boundaries[slot].second && prefill_boundaries[slot].first >= requested_rows) {
+                if (auto trimmed = ds::trim_context_snapshot(*prefill_boundaries[slot].second, requested_rows))
+                    return std::move(*trimmed);
+            }
             return rings.at(slot);
         }
         void import_draft_context(std::uint32_t slot, const ds::ContextSnapshot& snap, std::uint64_t frontier) {
             auto verified = ds::trim_context_snapshot(snap, frontier);
             if (!verified) throw std::invalid_argument("fake import_draft_context: invalid snapshot");
-            rings.at(slot) = std::move(*verified);
+            rings.at(slot) = *verified;
+            prefill_boundaries.at(slot) = {frontier, std::move(*verified)};
+            restored_contexts |= (std::uint64_t{1} << slot);
             imported_frontiers.push_back(frontier);
         }
     };
@@ -1664,7 +1741,7 @@ void prefix_hit_draft_context_restore() {
     {
         DraftContextEngine engine(0, false, nullptr, 256, 2);
         engine.has_drafter = true;
-        engine.init_rings();
+        engine.init_rings(8U);
         auto options = opts(256, false, 2U);
         options.reuse_rows = 8U;
         mc::Decoder<DraftContextEngine> decoder(engine, options);
@@ -1723,6 +1800,139 @@ void prefix_hit_draft_context_restore() {
         check(decoder.restore_slot_state(1U, plain_state, 8U), "plain SlotImage restores cleanly for yielding request");
         (void)decoder.prefill_slot_first(1U, std::span(p2).subspan(8U), false);
         check(!decoder.context(1U), "plain SlotImage without draft context decodes without DSpark");
+        decoder.release_slot(1U);
+
+        // 5. [P2-A] restore_slot retires active context before import_draft_context, and release_slot clears
+        //    restored_contexts when a restored slot is abandoned before prefill.
+        decoder.bind_slot(0U, 6U, yielding1);
+        (void)decoder.prefill_slot_first(0U, p1, true);
+        decoder.capture_slot(0U, p1);
+        // Do NOT release_slot(0U): slot 0 still has context_[0] == true when restore_slot runs.
+        decoder.bind_slot(0U, 7U, yielding2);
+        check(decoder.restore_slot(0U, p2) == 8U && ((engine.restored_contexts & 1U) != 0U),
+              "restore_slot retires live context before import_draft_context so restored_contexts stays set");
+        (void)decoder.prefill_slot_first(0U, std::span(p2).subspan(8U), false);
+        check(decoder.context(0U) && ((engine.restored_contexts & 1U) == 0U),
+              "prefill after active-slot restore_slot succeeds with DSpark enabled");
+        decoder.capture_slot(0U, p2);
+        decoder.release_slot(0U);
+
+        decoder.bind_slot(0U, 8U, yielding2);
+        check(decoder.restore_slot(0U, p2) == 8U && ((engine.restored_contexts & 1U) != 0U),
+              "restore_slot sets restored_contexts before prefill");
+        decoder.release_slot(0U);
+        check((engine.restored_contexts & 1U) == 0U,
+              "release_slot retires restored_contexts when slot is released before prefill");
+    }
+
+    // 3. [P1-A] 4096-entry DSpark ring wrap (reuse_rows == dspark::window == 4096, p1.size() >= 4200,
+    //    and post-decode capture_slot at frontier >= 4250) + [P1-B] match_prefix coverage check.
+    {
+        constexpr std::uint64_t kCap = 12288U;
+        constexpr std::uint64_t kReuse = ds::window;  // 4096
+        DraftContextEngine engine(0, false, nullptr, kCap, 2);
+        engine.has_drafter = true;
+        engine.int4_threshold = kCap + 1U;
+        engine.init_rings(kReuse);
+        auto options = opts(kCap, false, 2U);
+        options.reuse_rows = kReuse;
+        mc::Decoder<DraftContextEngine> decoder(engine, options);
+        decoder.allocate_slots(2U);
+
+        std::vector<std::uint32_t> p1(4200U);
+        for (std::size_t i = 0; i < p1.size(); ++i) p1[i] = static_cast<std::uint32_t>((i % 13U) + 1U);
+        std::vector<std::uint32_t> p2(p1.begin(), p1.begin() + static_cast<std::ptrdiff_t>(kReuse));
+        for (std::size_t i = 0; i < 120U; ++i) p2.push_back(static_cast<std::uint32_t>(((i + 7U) % 13U) + 1U));
+
+        const std::uint32_t non_yielding1[] = {1U, 0U, static_cast<std::uint32_t>(p1.size())};
+        const std::uint32_t non_yielding2[] = {1U, 0U, static_cast<std::uint32_t>(p2.size())};
+        decoder.bind_slot(0U, 10U, non_yielding1);
+        std::uint32_t tok = decoder.prefill_slot_first(0U, p1, true);
+        check(decoder.context(0U) && decoder.frontier(0U) == 4200U,
+              "4096-wrap: cold prefill of 4200 tokens opens DSpark context");
+        // Confirm the live ring really wrapped positions [0..103] with [4096..4199].
+        check(engine.rings[0].positions[0] == 4096 && engine.rings[0].positions[103] == 4199 &&
+                  !ds::trim_context_snapshot(engine.rings[0], kReuse).has_value(),
+              "4096-wrap: live ring wrapped past 4096 boundary before capture_slot_state");
+
+        // capture_slot_state at 4096 must serve from the stashed prefill-boundary snapshot!
+        const auto wrapped_state = decoder.capture_slot_state(0U, kReuse, sv::CohortBackend::LaneStatePurpose::prompt);
+        const auto wrapped_encoded = decoder.encode_slot_state(wrapped_state);
+        const auto wrapped_reloaded = decoder.decode_slot_state(wrapped_encoded);
+
+        decoder.bind_slot(1U, 11U, non_yielding2);
+        check(decoder.restore_slot_state(1U, wrapped_reloaded, kReuse),
+              "4096-wrap: SlotImage restores DSpark context at 4096 despite live ring wrap");
+        (void)decoder.prefill_slot_first(1U, std::span(p2).subspan(kReuse), false);
+        check(decoder.context(1U) && decoder.frontier(1U) == p2.size() &&
+                  engine.rings[1].positions[4095] == 4095 &&
+                  engine.rings[1].positions[119] == 4215 &&
+                  engine.rings[1].k[4095 * ds::kv_width] == static_cast<std::uint16_t>(p1[4095] + 100U) &&
+                  engine.rings[1].k[119 * ds::kv_width] == static_cast<std::uint16_t>(p2[4215] + 100U),
+              "4096-wrap: restored slot 1 keeps DSpark and merges [1..4095] + suffix [4096..4215]");
+        decoder.release_slot(1U);
+
+        // Advance slot 0 via 60 decode steps so frontier >= 4250 and the live ring wraps further.
+        std::vector<std::uint32_t> committed = p1;
+        const std::vector<std::uint32_t> slot0_vec{0U};
+        for (std::uint32_t step = 0; step < 60U; ++step) {
+            std::uint32_t next_tok = 0U;
+            decoder.decode_slots(slot0_vec, std::span(&tok, 1U), std::span(&next_tok, 1U));
+            committed.push_back(tok);
+            tok = next_tok;
+        }
+        check(decoder.frontier(0U) == 4260U && engine.rings[0].positions[4259U % ds::window] == 4259,
+              "4096-wrap: post-decode frontier >= 4250 wraps live ring further");
+
+        // Named-turn post-decode capture_slot_state (rows = 4260, written = 4200, aligned = 4096) also preserves DSpark.
+        const auto turn_state = decoder.capture_slot_state(0U, decoder.frontier(0U),
+                                                           sv::CohortBackend::LaneStatePurpose::resume);
+        const auto turn_reloaded = decoder.decode_slot_state(decoder.encode_slot_state(turn_state));
+        decoder.bind_slot(1U, 12U, non_yielding2);
+        check(decoder.restore_slot_state(1U, turn_reloaded, kReuse),
+              "4096-wrap: post-decode named-turn SlotImage preserves DSpark at 4096");
+        decoder.release_slot(1U);
+
+        // Post-decode capture_slot at frontier >= 4250 must stash the 4096 boundary snapshot!
+        decoder.capture_slot(0U, committed);
+        decoder.release_slot(0U);
+
+        decoder.bind_slot(0U, 13U, non_yielding2);
+        check(decoder.restore_slot(0U, p2) == kReuse,
+              "4096-wrap: post-decode capture_slot restores 4096 rows for non-yielding request");
+        (void)decoder.prefill_slot_first(0U, std::span(p2).subspan(kReuse), false);
+        check(decoder.context(0U) && decoder.frontier(0U) == p2.size(),
+              "4096-wrap: post-decode resident restore preserves DSpark after suffix prefill");
+        std::vector<std::uint32_t> drafts;
+        std::vector<double> probs;
+        decoder.propose_slot(0U, 7U, drafts, probs);
+        check(!drafts.empty(), "4096-wrap: post-decode resident restored slot actively drafts");
+        decoder.release_slot(0U);
+
+        // [P1-B] match_prefix must check coverage for matched_n, not just .has_value().
+        // Prefill an 8250-token prompt so the boundary snapshot is at 8192 (covering [4097..8191]).
+        // A non-yielding request matching only 4096 rows needs [1..4095] (uncovered!) -> must return 0U!
+        std::vector<std::uint32_t> p_long(8250U);
+        for (std::size_t i = 0; i < p_long.size(); ++i) p_long[i] = static_cast<std::uint32_t>((i % 13U) + 1U);
+        const std::uint32_t non_yielding_long[] = {1U, 0U, static_cast<std::uint32_t>(p_long.size())};
+        decoder.bind_slot(0U, 14U, non_yielding_long);
+        (void)decoder.prefill_slot_first(0U, p_long, true);
+        decoder.capture_slot(0U, p_long);
+        decoder.release_slot(0U);
+
+        // p2 shares [0..4095] with p_long and diverges at 4096 -> matched_n = 4096, uncovered by 8192 snapshot.
+        const std::uint32_t yielding2_long[] = {1U, 1U, static_cast<std::uint32_t>(p2.size())};
+        check(decoder.resident_prefix_rows(0U, p2, non_yielding2) == 0U,
+              "match_prefix: non-yielding request returns 0U when resident snapshot does not cover matched_n=4096");
+        check(decoder.resident_prefix_rows(0U, p2, yielding2_long) == kReuse,
+              "match_prefix: yielding request still matches 4096 when resident snapshot does not cover it");
+        decoder.bind_slot(0U, 15U, non_yielding2);
+        check(decoder.restore_slot(0U, p2) == 0U,
+              "restore_slot: non-yielding request declines uncovered prefix to cold-prefill with DSpark");
+        (void)decoder.prefill_slot_first(0U, p2, true);
+        check(decoder.context(0U) && decoder.frontier(0U) == p2.size(),
+              "match_prefix: non-yielding request cold-prefills with DSpark enabled");
+        decoder.release_slot(0U);
     }
 }
 
