@@ -32,6 +32,7 @@
 #include "strix/option_value.hpp"
 #include "strix/serve/sampling_cli.hpp"
 #include "strix/weight_pack.hpp"
+#include "strix/engram/row_reader.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/pair/handshake_hip.hpp"
@@ -1077,7 +1078,9 @@ int run(int argc, char** argv) {
             (!verify_seeds.empty() ? 1024U : 0U) |
             (hr::tp_verify_split_head_enabled() ? 4096U : 0U) |
             (hr::tp_engram_shard_enabled() ? 8192U : 0U) |
-            (strix::envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true) ? 16384U : 0U);  // both ranks agree on verify split head, engram TP shard, and pricing probe bypass
+            (strix::envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true) ? 16384U : 0U) |
+            (strix::engram::cache_i8_bf16_enabled() ? 32768U : 0U) |
+            (timing ? 65536U : 0U);  // both ranks agree on verify split head, engram TP shard, async/i8 format, timing, and pricing probe bypass
         const auto route_agreement = md::phase_route_fingerprint(prefill_route, phase_cost_text);
         agree_hy4_pair(*opened.host, static_cast<std::uint32_t>(tp_rank), pair_vote, profile.fingerprint(), pair_model_identity, o, prompt,
                        gen, repeat, route_agreement, flags, tp_trip_us, tp_rates, teacher);
