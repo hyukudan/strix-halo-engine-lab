@@ -410,6 +410,21 @@ void shell_tests(const std::filesystem::path& root) {
     check(hy::resolve_block_drafter("named", checkpoint, true).path == "named", "DFly2 explicit file wins");
     check(!hy::resolve_block_drafter({}, checkpoint, false).enabled(), "master opt-out skips discovery");
     {
+        const auto v41_policy = hy::block_drafter_policy("hy4.1-flash");
+        check(!v41_policy.block && v41_policy.block_sidecar == "official/model-00132-of-00132.safetensors",
+              "hy4.1-flash block policy disables auto DFly2 and points to v4.1 shard");
+        const auto v41_file = root / v41_policy.block_sidecar;
+        std::filesystem::create_directories(v41_file.parent_path());
+        write(v41_file, "v4.1 discovery fixture");
+        check(!hy::resolve_block_drafter({}, checkpoint, true, v41_policy).enabled() &&
+                  hy::resolve_block_drafter({}, checkpoint, true, v41_policy).source == DrafterSource::not_requested,
+              "hy4.1-flash block=false suppresses auto DFly2 discovery");
+        check(!hy::resolve_block_drafter("beside", checkpoint, true, v41_policy).enabled(),
+              "hy4.1-flash block=false suppresses beside discovery");
+        check(hy::resolve_block_drafter("named", checkpoint, true, v41_policy).path == "named",
+              "hy4.1-flash explicit DFly2 path still passed to loader for validation");
+    }
+    {
         const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};
         auto slots = h::parse_options(std::vector<std::string>{"--gguf", checkpoint.string(), "--slots", "4", "--profile", "fast"});
         const auto mixed = h::effective_config(slots, facts);

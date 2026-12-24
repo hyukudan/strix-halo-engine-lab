@@ -40,7 +40,7 @@ lookup = true
 mtp = true
 # Disabled until DFly2 v4.1 fuse012 / logit_correction is implemented in src/hy4/.
 block = false
-block_sidecar = "official/model-00148-of-00148.safetensors"
+block_sidecar = "official/model-00132-of-00132.safetensors"
 block_probe_min_tokens = 2.5
 # Pair (TP2) gate of the block arm: there the bundled head verifies R3 windows at ~63 ms
 # and a DFly2 R8 pass costs ~80 ms, so the block arm ties only at >= 4.0 tokens per

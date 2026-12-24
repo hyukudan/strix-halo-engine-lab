@@ -318,17 +318,45 @@ void test_synthetic_tensor_validation(const w::CompressedTensorsConfig& cfg) {
         {l0_attn + ".weight", "BF16", {128, 128}, {}},
     });
 
-    CT_CHECK(bool(w::validate_compressed_module_tensors(cfg, idx, moe, 64, 256)), "valid moe int4");
-    CT_CHECK(bool(w::validate_compressed_module_tensors(cfg, idx, attn, 256, 384)), "valid attn fp8");
+    w::CompressedModuleValidation val_moe, val_attn, val_l0;
+    CT_CHECK(bool(w::validate_compressed_module_tensors(cfg, idx, moe, 64, 256, &val_moe)), "valid moe int4");
+    CT_CHECK(val_moe.scheme == w::CompressedQuantScheme::int4_g128_pack_quantized &&
+                 val_moe.scale_kind == w::CompressedScaleKind::weight_scale &&
+                 val_moe.scale_tensor_name == moe + ".weight_scale",
+             "moe int4 validation metadata");
+    CT_CHECK(bool(w::validate_compressed_module_tensors(cfg, idx, attn, 256, 384, &val_attn)), "valid attn fp8");
+    CT_CHECK(val_attn.scheme == w::CompressedQuantScheme::fp8_b128x128_block &&
+                 val_attn.scale_kind == w::CompressedScaleKind::weight_scale &&
+                 val_attn.scale_tensor_name == attn + ".weight_scale",
+             "attn fp8 direct weight_scale metadata");
     CT_CHECK(bool(w::validate_compressed_module_tensors(cfg, idx, dfly_lc, 128, 128)), "valid dfly lc int4");
-    CT_CHECK(bool(w::validate_compressed_module_tensors(cfg, idx, l0_attn, 128, 128)), "valid l0 bf16");
+    CT_CHECK(bool(w::validate_compressed_module_tensors(cfg, idx, l0_attn, 128, 128, &val_l0)), "valid l0 bf16");
+    CT_CHECK(val_l0.scheme == w::CompressedQuantScheme::unquantized &&
+                 val_l0.scale_kind == w::CompressedScaleKind::none && val_l0.scale_tensor_name.empty(),
+             "unquantized validation metadata");
 
     // FP8 non-multiple-of-128 dims with weight_scale_inv
     const auto idx_inv = index_synthetic({
         {attn + ".weight", "F8_E4M3FN", {130, 260}, {}},
         {attn + ".weight_scale_inv", "F32", {2, 3}, {}},
     });
-    CT_CHECK(bool(w::validate_compressed_module_tensors(cfg, idx_inv, attn, 130, 260)), "valid fp8 scale_inv ceil");
+    w::CompressedModuleValidation val_inv;
+    CT_CHECK(bool(w::validate_compressed_module_tensors(cfg, idx_inv, attn, 130, 260, &val_inv)),
+             "valid fp8 scale_inv ceil");
+    CT_CHECK(val_inv.scheme == w::CompressedQuantScheme::fp8_b128x128_block &&
+                 val_inv.scale_kind == w::CompressedScaleKind::weight_scale_inv &&
+                 val_inv.scale_tensor_name == attn + ".weight_scale_inv",
+             "attn fp8 inverted weight_scale_inv metadata");
+
+    // Reject ambiguous FP8 module carrying both weight_scale and weight_scale_inv
+    const auto bad_fp8_both = index_synthetic({
+        {attn + ".weight", "F8_E4M3", {256, 384}, {}},
+        {attn + ".weight_scale", "F32", {2, 3}, {}},
+        {attn + ".weight_scale_inv", "F32", {2, 3}, {}},
+    });
+    const auto both_st = w::validate_compressed_module_tensors(cfg, bad_fp8_both, attn, 256, 384);
+    CT_CHECK(!bool(both_st) && both_st.code == w::Error::malformed,
+             "must reject ambiguous weight_scale + weight_scale_inv");
 
     // Reject wrong weight_shape payload
     const auto bad_shape = index_synthetic({

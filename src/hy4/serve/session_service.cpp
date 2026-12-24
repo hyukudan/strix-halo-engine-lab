@@ -365,7 +365,8 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     speculation.set("shared_row_cost", sv::Json(price));
     speculation.set("verify_round_rows", sv::Json(std::uint64_t{decode.verify_rows}));
     const auto block = ::strix::hy4::resolve_block_drafter(
-        options.pair_cut != 0U || !decode.drafts_here ? "off" : options.dfly, options.gguf, decision.enabled);
+        options.pair_cut != 0U || !decode.drafts_here ? "off" : options.dfly, options.gguf, decision.enabled,
+        ::strix::hy4::block_drafter_policy(options.model_id));
     speculation.set("mtp", sv::Json(decode.mtp));
     speculation.set("lookup", sv::Json(decision.enabled && draft_data::lookup));
     if (hipbind::rows::suffix_tail_enabled()) speculation.set("suffix_tail", sv::Json(true));

@@ -68,7 +68,7 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         throw std::runtime_error(
             "hy4 hip forward: DFly2 v4.1 shard detected (block=" + std::to_string(geo.block) +
             (geo.fuse012 ? ", fuse012" : "") + (geo.has_logit_correction ? ", logit_correction" : "") +
-            "); HIP device forward of fuse012 / logit_correction requires the follow-up runtime wiring");
+            "); HIP device forward of fuse012 / logit_correction is not yet supported (use --dfly off for MTP)");
     }
     const auto policy = spec::hy4_dfly2();
     if (geo.hidden != c.hidden || geo.heads != 32U || geo.kv_lora != c.kv_lora || geo.nope != c.qk_nope || geo.rope != c.qk_rope ||

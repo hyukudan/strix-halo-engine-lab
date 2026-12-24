@@ -278,14 +278,17 @@ void test_hy41_model_data_contract() {
     CHECK(strix::hy4::vision_tensor_specs(cfg).size() == 441U);
 }
 
-void test_official_config() {
-    check_official_checkpoint("hy4-flash", "D:/models/hy4-flash-official/config.json",
-                              "D:/models/hy4-flash-official/model.safetensors.index.json");
-    const std::filesystem::path hy41_cfg = std::filesystem::exists("D:/models/hy4.1-flash-official/config.json")
-                                               ? std::filesystem::path("D:/models/hy4.1-flash-official/config.json")
-                                               : std::filesystem::path("D:/models/hy4.1-flash-int4/config.json");
-    check_official_checkpoint("hy4.1-flash", hy41_cfg,
-                              "D:/models/hy4.1-flash-official/model.safetensors.index.json");
+void test_official_config(int argc, char** argv) {
+    if (argc <= 1) {
+        std::cout << "skip official config check (pass checkpoint dir or config.json on CLI)\n";
+        return;
+    }
+    for (int i = 1; i < argc; ++i) {
+        const std::filesystem::path arg(argv[i]);
+        const std::filesystem::path cfg_path = std::filesystem::is_directory(arg) ? (arg / "config.json") : arg;
+        const std::filesystem::path idx_path = cfg_path.parent_path() / "model.safetensors.index.json";
+        check_official_checkpoint(argv[i], cfg_path, idx_path);
+    }
 }
 
 void test_refusals() {
@@ -500,9 +503,9 @@ void test_highres_size_table() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     test_hy41_model_data_contract();
-    test_official_config();
+    test_official_config(argc, argv);
     test_refusals();
     test_synthetic_tower(false, true);
     test_synthetic_tower(true, false);

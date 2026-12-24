@@ -166,11 +166,12 @@ public:
         if (!dfly_) return {};
         const auto block_prices = rows::block_options(prices_);
         dfly_->price_confidence(block_prices.verify_ms, block_prices.chain_flush_ms);
+        const bool pair = role_ != Role::solo;
         auto block = rows::block_arm(dfly_->chain(), dfly_->chain().policy(), block_prices,
             [this](std::uint64_t position, std::uint32_t width) { return forward_.dfly_room(position, width); },
-            mtp_.has_value());
+            mtp_.has_value(), pair);
         if (mtp_) {
-            auto arms = rows::ordered_arms({&mtp_->chain(), "mtp"}, std::move(block), prompt_tokens_, false);
+            auto arms = rows::ordered_arms({&mtp_->chain(), "mtp"}, std::move(block), prompt_tokens_, pair);
             return {std::move(arms[0]), std::move(arms[1])};
         }
         return {block, rows::block_lookup_fallback(block)};
@@ -695,7 +696,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.nextn = decode.load_mtp();
     const bool drafts_here = decode.drafts_here;
     const auto drafter = resolve_block_drafter(
-        drafts_here ? options.dfly : "off", native.parts.front(), enabled);
+        drafts_here ? options.dfly : "off", native.parts.front(), enabled,
+        block_drafter_policy(options.model_id));
     if (drafts_here && options.dfly == "beside" && !drafter.enabled())
         throw std::invalid_argument("--dfly beside needs speculation and a DFly2 shard beside the pack");
     if (!enabled && !options.dfly.empty() && options.dfly != "off")

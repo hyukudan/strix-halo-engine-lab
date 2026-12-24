@@ -68,13 +68,28 @@ Status parse_compressed_tensors_config(std::string_view config_json, CompressedT
 CompressedModuleMatch classify_compressed_module(const CompressedTensorsConfig& config,
                                                  std::string_view module_name);
 
+enum class CompressedScaleKind : std::uint8_t {
+    none = 0,
+    weight_scale,      // direct dequant scale
+    weight_scale_inv,  // inverse scale (distinct from weight_scale)
+};
+
+struct CompressedModuleValidation {
+    CompressedQuantScheme scheme = CompressedQuantScheme::unquantized;
+    CompressedScaleKind scale_kind = CompressedScaleKind::none;
+    std::string scale_tensor_name;
+};
+
 // Validates that a safetensors TensorIndex carries the exact companion tensors, dtypes, and shapes
 // required for `module_name` under `config` at logical shape [expected_rows, expected_cols].
+// When `out` is non-null, records the resolved scheme and whether `.weight_scale` or `.weight_scale_inv`
+// was found (ambiguous presence of both is rejected as malformed).
 Status validate_compressed_module_tensors(const CompressedTensorsConfig& config,
                                           const TensorIndex& index,
                                           std::string_view module_name,
                                           std::uint64_t expected_rows,
-                                          std::uint64_t expected_cols);
+                                          std::uint64_t expected_cols,
+                                          CompressedModuleValidation* out = nullptr);
 
 // Unpacks one row of symmetric INT4 group-128 pack-quantized weights (8 nibbles per int32,
 // signed value = nibble - 8) and applies per-128-column scales.

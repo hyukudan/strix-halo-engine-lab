@@ -1179,18 +1179,21 @@ struct Forward::Impl {
         }
     }
     // Drafter-only compaction of blk.<layers> (blk.42) MTP routed experts: existing Q4_K_M packs ship blk.42 experts
-    // unquantized in BF16 (6.97 GiB). Transcode BF16 -> Q4_0 (~1.97 GiB, -5.00 GiB UMA) or Q8_0 (~3.71 GiB) at load
-    // and free the BF16 source immediately. Pre-quantized checkpoints (Q4_K/Q6_K/Q8_0/Q4_0) are left untouched.
-    // Target tokens are unaffected (MTP is strictly a drafter verified by the target). Governed switch: STRIX_HY4_MTP_COMPACT.
+    // unquantized in BF16 (6.97 GiB). Transcode BF16 -> Q8_0 (~3.71 GiB) at load and free the BF16 source immediately.
+    // Pre-quantized checkpoints (Q4_K/Q6_K/Q8_0) are left untouched. Q4_0 is rejected because HIP dense rows only
+    // supports F32/F16/BF16/Q8_0 weights. Target tokens are unaffected (MTP is strictly a drafter verified by the target).
+    // Governed switch: STRIX_HY4_MTP_COMPACT.
     void compact_nextn_experts() {
         if (!nx.on) return;
         const char* raw = strix::envcfg::text("STRIX_HY4_MTP_COMPACT");
         const std::string_view mode = (raw != nullptr && *raw != '\0') ? std::string_view(raw) : std::string_view("q8_0");
         if (mode == "off" || mode == "0" || mode == "bf16") return;
-        const std::uint32_t dst_type = (mode == "q8_0" || mode == "q8") ? 8U
-                                     : (mode == "q4_0" || mode == "q4" || mode == "1") ? 2U : 0U;
+        if (mode == "q4_0" || mode == "q4")
+            throw std::invalid_argument(
+                "STRIX_HY4_MTP_COMPACT=q4_0 is unsupported (HIP dense rows supports BF16 and Q8_0 only; use q8_0 or off)");
+        const std::uint32_t dst_type = (mode == "q8_0" || mode == "q8" || mode == "1") ? 8U : 0U;
         if (dst_type == 0U)
-            throw std::invalid_argument("STRIX_HY4_MTP_COMPACT expects q4_0, q8_0 or off, got: " + std::string(mode));
+            throw std::invalid_argument("STRIX_HY4_MTP_COMPACT expects q8_0 or off, got: " + std::string(mode));
         const std::uint32_t L = c.layers;
         std::uint64_t src_bytes = 0, dst_bytes = 0;
         std::size_t converted = 0;
@@ -1204,14 +1207,9 @@ struct Forward::Impl {
             if (K % 32U != 0U || rows_total > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) continue;
             const std::size_t out_bytes = row_bytes(dst_type, K) * rows_total;
             auto* d = alloc<std::uint8_t>(out_bytes);
-            if (dst_type == 2U)
-                check(strix::core::convert_bf16_q4_0(reinterpret_cast<const std::uint16_t*>(tw.p),
-                                                     static_cast<int>(K), static_cast<int>(rows_total), d, s),
-                      "mtp compact q4_0 convert");
-            else
-                check(strix::core::convert_bf16_q8_0(reinterpret_cast<const std::uint16_t*>(tw.p),
-                                                     static_cast<int>(K), static_cast<int>(rows_total), d, s),
-                      "mtp compact q8_0 convert");
+            check(strix::core::convert_bf16_q8_0(reinterpret_cast<const std::uint16_t*>(tw.p),
+                                                 static_cast<int>(K), static_cast<int>(rows_total), d, s),
+                  "mtp compact q8_0 convert");
             check(hipStreamSynchronize(s), "mtp compact sync");
             it->second = Tensor{d, dst_type, tw.dims, out_bytes};
             (void)free_device(tw.p);
