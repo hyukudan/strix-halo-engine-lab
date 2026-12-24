@@ -73,6 +73,16 @@ BlockPolicy hy4_dfly2() {
     return p;
 }
 
+BlockPolicy hy4_dfly2_v41() {
+    BlockPolicy p = hy4_dfly2();
+    p.block = 8U;                  // dfly_block_size = 8 (7 speculative tokens + anchor)
+    p.mask = BlockMask::causal;    // dfly_attn_causal = true
+    p.fusion = Fusion::fuse012;    // dfly_mtp_fusion = "fuse012", dfly_use_mtp_fuse012 = true
+    p.correction = false;          // dfly_enable_hidden_correction = false
+    p.logit_correction = true;     // dfly_enable_logit_correction = true (rank 128, ff 3072, 7 slots)
+    return p;
+}
+
 BlockPolicy ds41_dspark() {
     BlockPolicy p;
     p.block = 5U;            // last committed token + 4 noise tokens

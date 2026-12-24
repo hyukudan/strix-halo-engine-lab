@@ -35,7 +35,7 @@ namespace strix::spec {
 
 enum class KvSource : std::uint8_t { own_ring, target_share };
 enum class BlockMask : std::uint8_t { bidirectional, causal };
-enum class Fusion : std::uint8_t { none, slot0, every_row };  // where the target hidden enters the block rows
+enum class Fusion : std::uint8_t { none, slot0, fuse012, every_row };  // where the target hidden enters the block rows
 
 inline constexpr std::size_t max_draft_layers = 8;
 
@@ -48,6 +48,7 @@ struct BlockPolicy {
     BlockMask mask = BlockMask::bidirectional;
     Fusion fusion = Fusion::none;
     bool correction = false;          // hidden_correction chain: slot j corrected by E(prev pick) after final_norm (DFly2)
+    bool logit_correction = false;    // logit_correction chain: low-rank per-slot logit delta after final_norm (DFly2 v4.1)
     bool anchor_proposes = false;
     bool prefix_in_block = false;     // known tokens may replace the leading fill rows (hybrid extension)
     std::uint32_t draft_layers = 0;
@@ -73,6 +74,7 @@ void block_ids(const BlockPolicy& p, std::uint32_t anchor, std::span<const std::
 // Presets (policy as data). Sources: hy4/web/config.json + README (DFly2); include/strix/ds41_dspark.hpp:3-23, :66
 // (DSpark); src/gemma4/dflash/dflash.hpp:3-20 (DFlash). Binding owners re-check their row rule on their fixture.
 [[nodiscard]] BlockPolicy hy4_dfly2();
+[[nodiscard]] BlockPolicy hy4_dfly2_v41();
 [[nodiscard]] BlockPolicy ds41_dspark();
 [[nodiscard]] BlockPolicy g4_dflash();
 

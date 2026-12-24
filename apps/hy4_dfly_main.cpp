@@ -253,8 +253,8 @@ int accept(int argc, char** argv) {
             while (std::getline(in, v, ';')) variants.push_back(v);
         }
     }
-    auto g = strix::hy4::dfly::Geometry::official();
-    if (block >= 2U) g.block = block;  // the old pack has no per-slot table: the block length is a serving choice
+    auto g = strix::hy4::dfly::Geometry::from_shard(shard);
+    if (block >= 2U) g.block = block;  // override block length when explicitly requested
     auto w = strix::hy4::dfly::shard_weights(shard);
     const auto head = read_head(std::filesystem::path(dirs.front()) / "head.bf16");
     const auto table_path = std::filesystem::path(dirs.front()) / "embed_table.bf16";
