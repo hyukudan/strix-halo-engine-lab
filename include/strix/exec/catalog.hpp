@@ -22,7 +22,7 @@ namespace strix::device {
 
 struct Capabilities;
 
-enum class ArchMask : std::uint8_t {
+enum class ArchMask : std::uint32_t {
     none = 0,
     sm120 = 1U << 0U,
     gfx1151 = 1U << 1U,
@@ -31,14 +31,21 @@ enum class ArchMask : std::uint8_t {
     gfx1150 = 1U << 4U,
     gfx1152 = 1U << 5U,
     gfx1153 = 1U << 6U,
+    gfx1200 = 1U << 7U,
+    gfx1201 = 1U << 8U,
+    gfx942 = 1U << 9U,
+    gfx950 = 1U << 10U,
+    sm100 = 1U << 11U,
+    sm103 = 1U << 12U,
+    sm130 = 1U << 13U,
 };
 
 constexpr ArchMask operator|(ArchMask lhs, ArchMask rhs) noexcept {
-    return static_cast<ArchMask>(static_cast<unsigned>(lhs) | static_cast<unsigned>(rhs));
+    return static_cast<ArchMask>(static_cast<std::uint32_t>(lhs) | static_cast<std::uint32_t>(rhs));
 }
 
 constexpr ArchMask operator&(ArchMask lhs, ArchMask rhs) noexcept {
-    return static_cast<ArchMask>(static_cast<unsigned>(lhs) & static_cast<unsigned>(rhs));
+    return static_cast<ArchMask>(static_cast<std::uint32_t>(lhs) & static_cast<std::uint32_t>(rhs));
 }
 
 [[nodiscard]] ArchMask arch_mask(std::string_view arch) noexcept;

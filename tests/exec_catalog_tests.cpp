@@ -269,6 +269,61 @@ void check_target_images() {
     require(device::arch_mask("gfx1150") == ArchMask::gfx1150 && device::arch_mask("gfx1152") == ArchMask::gfx1152 &&
             device::arch_mask("gfx1153") == ArchMask::gfx1153 && device::arch_mask("gfx1159") == ArchMask::none,
             "known and unknown RDNA targets");
+    require(device::arch_mask("gfx1200") == ArchMask::gfx1200 && device::arch_mask("gfx1201") == ArchMask::gfx1201 &&
+            device::arch_mask("gfx1200:xnack-") == ArchMask::gfx1200 &&
+            device::arch_mask("gfx942") == ArchMask::gfx942 && device::arch_mask("gfx950") == ArchMask::gfx950 &&
+            device::arch_mask("gfx950:sramecc+") == ArchMask::gfx950 &&
+            device::arch_mask("sm_100") == ArchMask::sm100 && device::arch_mask("sm_100a") == ArchMask::sm100 &&
+            device::arch_mask("sm_103") == ArchMask::sm103 && device::arch_mask("sm_103a") == ArchMask::sm103 &&
+            device::arch_mask("sm_130") == ArchMask::sm130 && device::arch_mask("sm_130a") == ArchMask::sm130,
+            "future HIP and CUDA target names");
+
+    // Future architectures match entries registered for their ArchMask (without borrowing gfx1151/sm120 entries).
+    Catalog future;
+    auto entry_gfx1200 = first;
+    entry_gfx1200.arch = ArchMask::gfx1200;
+    entry_gfx1200.identity = "hip-gfx1200-future-v1";
+    auto entry_gfx950 = first;
+    entry_gfx950.arch = ArchMask::gfx950;
+    entry_gfx950.identity = "hip-gfx950-future-v1";
+    auto entry_sm100 = entries.front();
+    entry_sm100.arch = ArchMask::sm100;
+    entry_sm100.identity = "cuda-sm100-future-v1";
+    auto entry_sm103 = entries.front();
+    entry_sm103.arch = ArchMask::sm103;
+    entry_sm103.identity = "cuda-sm103-future-v1";
+    auto entry_sm130 = entries.front();
+    entry_sm130.arch = ArchMask::sm130;
+    entry_sm130.identity = "cuda-sm130-future-v1";
+    const std::array future_hip{entry_gfx1200, entry_gfx950};
+    const std::array future_cuda{entry_sm100, entry_sm103, entry_sm130};
+    future.add(future_hip);
+    future.add(future_cuda);
+
+    Capabilities rdna4{};
+    rdna4.hip_arch = "gfx1200";
+    rdna4.wave_size = 32;
+    require(future.find(first.key, rdna4).size() == 1 && future.find(first.key, rdna4).front()->arch == ArchMask::gfx1200,
+            "gfx1200 capability lookup");
+    require(hip.find(first.key, rdna4).empty(), "gfx1200 must not borrow gfx1151 builtin entry");
+    rdna4.wave_size = 64;
+    require(future.find(first.key, rdna4).empty(), "gfx1200 requires wave32");
+
+    Capabilities cdna4{};
+    cdna4.hip_arch = "gfx950:sramecc+";
+    cdna4.wave_size = 64;
+    require(future.find(first.key, cdna4).size() == 1 && future.find(first.key, cdna4).front()->arch == ArchMask::gfx950,
+            "gfx950 capability lookup");
+    cdna4.wave_size = 32;
+    require(future.find(first.key, cdna4).empty(), "gfx950 requires wave64");
+
+    require(future.find(entries.front().key, Capabilities{10, 0}).size() == 1 &&
+            future.find(entries.front().key, Capabilities{10, 0}).front()->arch == ArchMask::sm100 &&
+            future.find(entries.front().key, Capabilities{10, 3}).size() == 1 &&
+            future.find(entries.front().key, Capabilities{10, 3}).front()->arch == ArchMask::sm103 &&
+            future.find(entries.front().key, Capabilities{13, 0}).size() == 1 &&
+            future.find(entries.front().key, Capabilities{13, 0}).front()->arch == ArchMask::sm130,
+            "sm_100/sm_103/sm_130 capability lookup");
 }
 
 void check_launchsite_cost_scratch() {

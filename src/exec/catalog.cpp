@@ -17,11 +17,18 @@ ArchMask arch_mask(std::string_view arch) noexcept {
     if (arch == "sm_120" || arch == "sm_120a") return ArchMask::sm120;
     if (arch == "sm_121" || arch == "sm_121a") return ArchMask::sm121;
     if (arch == "sm_89") return ArchMask::sm89;
+    if (arch == "sm_100" || arch == "sm_100a") return ArchMask::sm100;
+    if (arch == "sm_103" || arch == "sm_103a") return ArchMask::sm103;
+    if (arch == "sm_130" || arch == "sm_130a") return ArchMask::sm130;
     arch = hip::arch::base_name(arch);
     if (arch == "gfx1150") return ArchMask::gfx1150;
     if (arch == "gfx1151") return ArchMask::gfx1151;
     if (arch == "gfx1152") return ArchMask::gfx1152;
     if (arch == "gfx1153") return ArchMask::gfx1153;
+    if (arch == "gfx1200") return ArchMask::gfx1200;
+    if (arch == "gfx1201") return ArchMask::gfx1201;
+    if (arch == "gfx942") return ArchMask::gfx942;
+    if (arch == "gfx950") return ArchMask::gfx950;
     return ArchMask::none;
 }
 
@@ -41,6 +48,8 @@ double peak_tops(const device::Peaks& peaks) {
     if constexpr (Act == OperandClass::bf16_mma) return peaks.bf16;
     if constexpr (Act == OperandClass::f16_mma) return peaks.fp16;
     if constexpr (Act == OperandClass::fp8_mma) return peaks.fp8;
+    if constexpr (Act == OperandClass::fp4_mma) return peaks.fp4;
+    if constexpr (Act == OperandClass::a8_imma || Act == OperandClass::a4_imma) return peaks.int8;
     // The profile's tensor INT8 rate does not price scalar DP4A.
     return 0; // Populate when admitting an operand class with a matching device fact.
 }
@@ -1121,15 +1130,22 @@ std::span<const KernelEntry* const> Catalog::find(const KernelKey& key, device::
 std::span<const KernelEntry* const> Catalog::find(const KernelKey& key, const device::Capabilities& caps) const {
     using device::ArchMask;
     if (!caps.hip_arch.empty()) {
-        if (caps.major || caps.minor || caps.module ||
-            !hip::arch::launch_refusal(caps.hip_arch, caps.wave_size, hip::arch::LaunchRequirement::Rdna3Layout).empty())
+        if (caps.major || caps.minor || caps.module) return {};
+        const ArchMask arch = device::arch_mask(caps.hip_arch);
+        const auto family = hip::arch::family_from_name(caps.hip_arch);
+        const unsigned expected_wave =
+            (family == hip::arch::Family::Cdna3 || family == hip::arch::Family::Cdna4) ? 64U : 32U;
+        if (arch == ArchMask::none || family == hip::arch::Family::Unknown || caps.wave_size != expected_wave)
             return {};
-        return find(key, device::arch_mask(caps.hip_arch));
+        return find(key, arch);
     }
     ArchMask arch = ArchMask::none;
     if (caps.major == 8 && caps.minor == 9) arch = ArchMask::sm89;
+    if (caps.major == 10 && caps.minor == 0) arch = ArchMask::sm100;
+    if (caps.major == 10 && caps.minor == 3) arch = ArchMask::sm103;
     if (caps.major == 12 && caps.minor == 0) arch = ArchMask::sm120;
     if (caps.major == 12 && caps.minor == 1) arch = ArchMask::sm121;
+    if (caps.major == 13 && caps.minor == 0) arch = ArchMask::sm130;
     const auto found = find(key, arch);
     if (found.empty() || !caps.module) return found;
     const auto feature = found.front()->launcher->feature;

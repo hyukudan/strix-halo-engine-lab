@@ -48,10 +48,20 @@ struct Lowering {
     [[nodiscard]] bool complete() const noexcept { return missing.empty(); }
 };
 
+struct LowerOptions {
+    const device::Profile* profile = nullptr; // optional device profile for cost comparison; null uses an arch default
+    bool allow_bit_changing = false;          // false: prefer bitwise-exact entries over bit-changing entries
+};
+
 [[nodiscard]] std::span<const LowerRule> lowering_rules(Backend) noexcept;
 // The catalogue weight format id of a declared operand format ({"", 0} for none).
 [[nodiscard]] weight::FormatId format_id(graph::Format) noexcept;
+// Selects the lowest-cost eligible catalogue entry across operand classes for (op, form, weight, rows, arch).
+[[nodiscard]] const KernelEntry* select_kernel(const Catalog&, device::ArchMask, graph::Op, FormId,
+                                               weight::FormatId, RowsClass, KernelKey& key,
+                                               const LaunchSite& site = {}, LowerOptions options = {});
 // Resolves every stage of every graph of the declaration at the given rows class (decode: r1).
-[[nodiscard]] Lowering lower(const graph::ModelDecl&, Backend, device::ArchMask, RowsClass rows = RowsClass::r1);
+[[nodiscard]] Lowering lower(const graph::ModelDecl&, Backend, device::ArchMask, RowsClass rows = RowsClass::r1,
+                             LowerOptions options = {});
 
 } // namespace strix::exec
