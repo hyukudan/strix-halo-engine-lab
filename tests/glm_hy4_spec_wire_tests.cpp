@@ -4,8 +4,11 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -15,6 +18,35 @@ using Ids = std::vector<std::uint32_t>;
 void check(bool ok, const char* msg) {
     if (!ok) throw std::runtime_error(msg);
 }
+
+struct ScopedEnvVar {
+    std::string name;
+    std::optional<std::string> old;
+    explicit ScopedEnvVar(std::string n) : name(std::move(n)) {
+        if (const char* v = std::getenv(name.c_str())) old = v;
+    }
+    void set(const char* v) const {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), v ? v : "");
+#else
+        if (v) setenv(name.c_str(), v, 1);
+        else unsetenv(name.c_str());
+#endif
+    }
+    ~ScopedEnvVar() { set(old ? old->c_str() : nullptr); }
+};
+
+class FixedChainDrafter final : public strix::spec::ChainDrafter {
+public:
+    explicit FixedChainDrafter(Ids ids) : ids_(std::move(ids)) {}
+    void draft(std::span<const std::uint32_t>, std::uint32_t k, std::vector<std::uint32_t>& out) override {
+        const std::size_t n = std::min<std::size_t>(k, ids_.size());
+        out.assign(ids_.begin(), ids_.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+    void accept(std::span<const std::uint32_t>) override {}
+private:
+    Ids ids_;
+};
 
 void test_glm_suffix_tail_adapter() {
     using strix::glm::serve::extend_glm_suffix_tail;
@@ -65,13 +97,22 @@ void test_glm_suffix_tail_adapter() {
 
 void test_hy4_suffix_tail_adapter() {
     using strix::hy4::hipbind::rows::extend_hy4_suffix_tail;
-    // Default flags must be off when env vars are unset.
-    check(!strix::hy4::hipbind::rows::suffix_tail_enabled(), "Hy4 suffix_tail default must be off");
-    check(!strix::hy4::hipbind::rows::miss_budget_enabled(), "Hy4 miss_budget default must be off");
+    // PR-4: Hy4 suffix_tail defaults ON (rollback: STRIX_SPEC_SUFFIX_TAIL=0); miss_budget remains off.
+    {
+        ScopedEnvVar guard("STRIX_SPEC_SUFFIX_TAIL");
+        guard.set(nullptr);
+        check(strix::hy4::hipbind::rows::suffix_tail_enabled(), "Hy4 suffix_tail default must be on");
+        check(!strix::hy4::hipbind::rows::miss_budget_enabled(), "Hy4 miss_budget default must be off");
 
-    strix::hy4::hipbind::rows::SpecOptions opts;
-    check(!opts.suffix_tail, "Hy4 SpecOptions::suffix_tail default must be off");
-    check(!opts.miss_budget, "Hy4 SpecOptions::miss_budget default must be off");
+        strix::hy4::hipbind::rows::SpecOptions opts;
+        check(opts.suffix_tail, "Hy4 SpecOptions::suffix_tail default must be on");
+        check(!opts.miss_budget, "Hy4 SpecOptions::miss_budget default must be off");
+
+        guard.set("0");
+        check(!strix::hy4::hipbind::rows::suffix_tail_enabled(), "STRIX_SPEC_SUFFIX_TAIL=0 must roll back Hy4 suffix_tail");
+        strix::hy4::hipbind::rows::SpecOptions off_opts;
+        check(!off_opts.suffix_tail, "Hy4 SpecOptions::suffix_tail must respect rollback flag");
+    }
 
     // 1. Non-matching text -> 0 wasted suffix drafts.
     {
@@ -104,6 +145,64 @@ void test_hy4_suffix_tail_adapter() {
         const unsigned added_wide = extend_hy4_suffix_tail(sam, wide, 64U, flat_ms, 0.5, 2.0, 0.5);
         check(wide.size() + 1U <= strix::spec::kSpecMaxVerifyRows, "Hy4 must respect kSpecMaxVerifyRows");
         check(added_wide == 4U, "Hy4 wide bound should append all 4 matching tokens");
+    }
+
+    // 3. End-to-end BlockDrafter wiring via tune_drafter (extends neural chain on repeated code/JSON context,
+    //    adds 0 on novel prose, and adds 0 when rolled back via suffix_tail=false).
+    {
+        const Ids repeated{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 99,
+                           10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 98,
+                           10, 11, 12, 13, 14, 15};
+        strix::hy4::hipbind::rows::SpecOptions o;
+        o.copy = false;
+        o.max_rows = 8U;
+        o.verify_ms = {10.0, 10.2, 10.4, 10.6, 10.8, 11.0, 11.2, 11.4};
+        o.chain_step_ms = 0.5;
+        o.chain_flush_ms = 0.5;
+        o.suffix_tail = true;
+
+        strix::spec::BlockConfig cfg_on;
+        cfg_on.max_block = o.max_rows;
+        strix::hy4::hipbind::rows::tune_drafter(cfg_on, o);
+        cfg_on.fixed_model_depth = 2U;
+        FixedChainDrafter chain_on({16U, 17U});
+        strix::spec::BlockDrafter drafter_on(cfg_on, &chain_on);
+        strix::hy4::hipbind::rows::seed_drafter(drafter_on, o, std::array<double, 6>{0.9, 0.9, 0.5, 0.5, 0.5, 0.5});
+        drafter_on.commit(repeated);
+        const auto blk_on = drafter_on.next({.remaining = 32U, .max_rows = 8U, .context = repeated.size()});
+        check(blk_on.ext == 2U && blk_on.suffix_tail >= 4U && blk_on.drafts.size() == blk_on.ext + blk_on.suffix_tail,
+              "BlockDrafter with suffix_tail=true must append free suffix-copy tokens after neural chain");
+        check(blk_on.drafts[0] == 16U && blk_on.drafts[1] == 17U &&
+                  blk_on.drafts[2] == 18U && blk_on.drafts[3] == 19U,
+              "BlockDrafter suffix-tail appended wrong continuation tokens");
+
+        // Rollback: suffix_tail = false must not append any suffix-tail drafts.
+        o.suffix_tail = false;
+        strix::spec::BlockConfig cfg_off;
+        cfg_off.max_block = o.max_rows;
+        strix::hy4::hipbind::rows::tune_drafter(cfg_off, o);
+        cfg_off.fixed_model_depth = 2U;
+        FixedChainDrafter chain_off({16U, 17U});
+        strix::spec::BlockDrafter drafter_off(cfg_off, &chain_off);
+        strix::hy4::hipbind::rows::seed_drafter(drafter_off, o, std::array<double, 6>{0.9, 0.9, 0.5, 0.5, 0.5, 0.5});
+        drafter_off.commit(repeated);
+        const auto blk_off = drafter_off.next({.remaining = 32U, .max_rows = 8U, .context = repeated.size()});
+        check(blk_off.ext == 2U && blk_off.suffix_tail == 0U && blk_off.drafts.size() == 2U,
+              "BlockDrafter with suffix_tail=false must add zero suffix-tail drafts");
+
+        // Novel prose: suffix_tail = true adds 0 drafts when nothing matches.
+        o.suffix_tail = true;
+        strix::spec::BlockConfig cfg_novel;
+        cfg_novel.max_block = o.max_rows;
+        strix::hy4::hipbind::rows::tune_drafter(cfg_novel, o);
+        cfg_novel.fixed_model_depth = 2U;
+        FixedChainDrafter chain_novel({501U, 502U});
+        strix::spec::BlockDrafter drafter_novel(cfg_novel, &chain_novel);
+        strix::hy4::hipbind::rows::seed_drafter(drafter_novel, o, std::array<double, 6>{0.9, 0.9, 0.5, 0.5, 0.5, 0.5});
+        drafter_novel.commit(repeated);
+        const auto blk_novel = drafter_novel.next({.remaining = 32U, .max_rows = 8U, .context = repeated.size()});
+        check(blk_novel.ext == 2U && blk_novel.suffix_tail == 0U && blk_novel.drafts.size() == 2U,
+              "BlockDrafter suffix_tail on novel text must add zero wasted drafts");
     }
 }
 

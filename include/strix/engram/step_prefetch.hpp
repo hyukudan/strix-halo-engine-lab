@@ -50,6 +50,7 @@ public:
         std::array<std::uint32_t, 8> tail{};  // tokens [pos - ngram_len + 1 .. pos]
         std::uint32_t ord_begin = 0;
         std::uint32_t ord_count = 0;
+        std::uint32_t ord_step = 1;  // 1 = contiguous local ordinals; 2 = TP2 parity-sharded ({0,2} or {1,3})
         bool operator==(const BonusKey&) const = default;
     };
 

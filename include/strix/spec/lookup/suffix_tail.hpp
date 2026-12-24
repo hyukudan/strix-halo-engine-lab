@@ -41,24 +41,32 @@ template<class Draft>
     auto rows = static_cast<unsigned>(chain.size()) + 1U;
     if (rows >= cap) return 0;
     const auto limit = std::min({cap - rows, policy.max_tail, kSamMaxDraft});
-    std::vector<std::uint32_t> extra;
-    extra.reserve(chain.size() + limit);
-    for (const auto& draft : chain) {
-        if constexpr (std::is_same_v<Draft, TokenDraft>) extra.push_back(draft.token);
-        else extra.push_back(draft);
+    std::array<std::uint32_t, 32> prefix_stack{};
+    std::vector<std::uint32_t> prefix_heap;
+    std::span<const std::uint32_t> prefix;
+    if constexpr (std::is_same_v<Draft, std::uint32_t>) {
+        prefix = std::span<const std::uint32_t>(chain);
+    } else if (chain.size() <= prefix_stack.size()) {
+        for (std::size_t i = 0; i < chain.size(); ++i) prefix_stack[i] = chain[i].token;
+        prefix = std::span<const std::uint32_t>(prefix_stack.data(), chain.size());
+    } else {
+        prefix_heap.reserve(chain.size());
+        for (const auto& draft : chain) prefix_heap.push_back(draft.token);
+        prefix = prefix_heap;
     }
-    const auto copy = sam.propose(limit, extra);
+    DualSam::ProbeState probe{};
+    const auto copy = sam.begin_probe(limit, prefix, probe);
     if (!copy.count || !copy.hit_count || copy.match_len < policy.min_match) return 0;
 
     double survival = policy.survival, expected = policy.expected;
     const bool wide = copy.match_len >= policy.wide_match && copy.hit_count >= 2;
     unsigned added = 0;
     for (auto token : copy.ids()) {
-        extra.push_back(token);
         // In the winning index each occurrence of anchor + copied prefix
         // maps to one anchor occurrence. Losing even one vote (including
         // truncation at the index boundary) forbids a wide continuation.
-        const auto next = sam.propose(1, extra);
+        // Advance (gen, stat) cursors incrementally in O(1)/token (bit-identical to sam.propose(1, extra)).
+        const auto next = sam.advance_probe(probe, token);
         const auto votes = next.source == copy.source && next.match_len == copy.match_len + added + 1U
                          ? next.hit_count : 0U;
         if (added && votes != copy.hit_count) break;

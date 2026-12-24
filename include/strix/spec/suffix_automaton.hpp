@@ -74,6 +74,24 @@ public:
     // tokens. A generation overlap can repeat the observed period.
     [[nodiscard]] SamProposal propose(std::uint32_t gamma = kSamMaxDraft,
                                       std::span<const std::uint32_t> extra = {}) const noexcept;
+    // Incremental suffix-cursor state for O(1)/token probe extension (bit-identical to repeated propose(1, extra)).
+    // Valid only while the DualSam is not mutated (append/commit/rewind) between begin_probe and advance_probe.
+    struct ProbeState {
+        std::uint32_t gen_state = 0;
+        std::uint32_t gen_length = 0;
+        std::uint32_t prompt_state = 0;
+        std::uint32_t prompt_length = 0;
+        bool has_extra = false;
+    };
+    struct ProbeMatch {
+        SamSource source = SamSource::none;
+        std::uint32_t match_len = 0;
+        std::uint32_t hit_count = 0;
+        std::uint64_t source_end = 0;
+    };
+    [[nodiscard]] SamProposal begin_probe(std::uint32_t gamma, std::span<const std::uint32_t> extra,
+                                          ProbeState& state) const noexcept;
+    [[nodiscard]] ProbeMatch advance_probe(ProbeState& state, std::uint32_t token) const noexcept;
     [[nodiscard]] std::size_t prompt_bytes() const noexcept;
     [[nodiscard]] std::size_t generation_bytes() const noexcept;
     [[nodiscard]] std::size_t prompt_states() const noexcept;

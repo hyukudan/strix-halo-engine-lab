@@ -190,6 +190,15 @@ struct BlockConfig {
     // A matched-workload comparison can pin the model proposal depth per request.
     // Zero retains the process policy and ordinary price-based selection.
     std::uint32_t fixed_model_depth = 0;
+    // Post-chain DualSam suffix-tail extension: extends neural chain drafts within max_block
+    // using O(1) incremental DualSam cursor lookups, priced by the Arbiter's verify curve.
+    // Exactness: proposals never alter target selections. Off by default; enabled by Hy4 tune_drafter.
+    struct SuffixTailConfig {
+        bool enabled = false;
+        std::uint32_t min_match = 3U;
+        std::uint32_t wide_match = 8U;
+        double prior = 1.0;
+    } suffix_tail{};
 };
 
 struct StepParams {
@@ -217,6 +226,7 @@ struct Block {
     Source source = Source::serial;
     std::uint32_t copy = 0;             // leading drafts from the copy source
     std::uint32_t ext = 0;              // trailing drafts from the chain (hybrid: after the copy span)
+    std::uint32_t suffix_tail = 0;      // trailing free suffix-copy drafts appended after the chain
     std::uint32_t bucket = 0;           // copy proposal bucket
     Decision decision{};
     double draft_ms = 0.0;
@@ -263,9 +273,7 @@ public:
     explicit BlockDrafter(BlockConfig config = {}, ChainDrafter* chain = nullptr);
     void set_row_rule(const RowRule& rule);
     // Emitted stream tokens in order, once each (prompt first; the anchor is part of the stream).
-    void commit(std::span<const std::uint32_t> tokens, const SamPromptPtr& shared_prompt = {}) {
-        if (proposer_) proposer_->commit(tokens, shared_prompt);
-    }
+    void commit(std::span<const std::uint32_t> tokens, const SamPromptPtr& shared_prompt = {});
     [[nodiscard]] SamMode sam_mode() const noexcept { return config_.proposer.dual_sam.mode; }
     [[nodiscard]] const SamPromptPtr& sam_prompt() const noexcept {
         return proposer_ ? proposer_->sam_prompt() : config_.proposer.dual_sam.prefix;
@@ -347,6 +355,7 @@ private:
     BlockConfig config_;
     ChainDrafter* chain_;
     std::optional<ContextProposer> proposer_;
+    std::optional<DualSam> suffix_sam_;
     Arbiter arbiter_;
     DraftAcceptance adaptive_acceptance_;
     bool sampled_ = false;

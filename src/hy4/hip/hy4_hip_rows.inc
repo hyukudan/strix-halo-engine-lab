@@ -348,20 +348,10 @@ void select_vrows(std::uint32_t l, std::uint32_t row0, std::uint32_t a, std::uin
 
 [[nodiscard]] strix::engram::StepPrefetch::Scope start_vrows_engram_async(std::uint32_t R, bool& preloaded) {
     preloaded = false;
+    tp_engram_ex.reset();
     if (!engram_async || c.engram_layers.empty()) {
         cancel_bonus_engram();
         if (engram_reader) engram_reader->discard_speculative();
-        return {};
-    }
-    const auto [ord_begin, ord_count] = local_engram_ordinal_range();
-    if (ord_count == 0U) {
-        cancel_bonus_engram();
-        if (engram_reader) engram_reader->discard_speculative();
-        return {};
-    }
-    ensure_engram_reader();
-    if (!engram_reader) {
-        cancel_bonus_engram();
         return {};
     }
     const std::uint32_t saved_slot = bound;
@@ -379,6 +369,25 @@ void select_vrows(std::uint32_t l, std::uint32_t row0, std::uint32_t a, std::uin
 
     const bool window = R >= 2U && verify_window && !any_pad;
     const bool use_window_buf = window && vr.engram_window_host != nullptr;
+    const auto shard = (!any_pad && (R == 1U || use_window_buf)) ? tp_engram_shard_plan() : htp::EngramShardPlan{};
+    std::uint32_t ord_begin = 0U, ord_count = 0U, ord_step = 1U;
+    if (shard.active) {
+        ord_begin = shard.local_ordinals.front();
+        ord_count = static_cast<std::uint32_t>(shard.local_ordinals.size());
+        ord_step = 2U;
+    } else {
+        std::tie(ord_begin, ord_count) = local_engram_ordinal_range();
+    }
+    if (ord_count == 0U) {
+        cancel_bonus_engram();
+        if (engram_reader) engram_reader->discard_speculative();
+        return {};
+    }
+    ensure_engram_reader();
+    if (!engram_reader) {
+        cancel_bonus_engram();
+        return {};
+    }
     const std::uint32_t eheads = c.engram_heads();
     const std::size_t rb = engram_raw_row_bytes();
     const std::size_t bytes = std::size_t{eheads} * rb;
@@ -393,18 +402,28 @@ void select_vrows(std::uint32_t l, std::uint32_t row0, std::uint32_t a, std::uin
     if (any_pad) plan.row_active = active;
     plan.ordinals.reserve(ord_count);
     for (std::uint32_t k = 0; k < ord_count; ++k) {
-        const std::uint32_t ord = ord_begin + k;
+        const std::uint32_t ord = ord_begin + k * ord_step;
         if (use_window_buf) {
-            plan.ordinals.push_back({ord, vr.engram_window_host + std::size_t{ord} * vr.max * bytes, bytes});
+            std::uint8_t* const dst = vr.engram_window_host + std::size_t{ord} * vr.max * bytes;
+            plan.ordinals.push_back({ord, dst, bytes});
+            if (shard.active) tp_engram_ex.local_host[ord] = dst;
         } else {
-            plan.ordinals.push_back({ord, vr.engram_host + std::size_t{ord} * bytes, vr.engram_row_bytes});
+            std::uint8_t* const dst = vr.engram_host + std::size_t{ord} * bytes;
+            plan.ordinals.push_back({ord, dst, vr.engram_row_bytes});
+            if (shard.active) tp_engram_ex.local_host[ord] = dst;
         }
+    }
+    if (shard.active) {
+        tp_engram_ex.active = true;
+        tp_engram_ex.rows = R;
+        tp_engram_ex.ord_bytes = std::size_t{R} * bytes;
+        tp_engram_ex.plan = shard;
     }
 
     bool bonus_hit = false;
     if (vr.ng == 1U && active[0] != 0U) {
         const auto key = make_engram_bonus_key(
-            vr.p0, std::span<const std::uint32_t>(tokens.data(), vr.p0), tokens[vr.p0], ord_begin, ord_count);
+            vr.p0, std::span<const std::uint32_t>(tokens.data(), vr.p0), tokens[vr.p0], ord_begin, ord_count, ord_step);
         bonus_hit = engram_prefetch.consume_bonus(key, plan.ordinals, bytes, engram_reader.get());
     } else {
         cancel_bonus_engram();
@@ -435,7 +454,7 @@ void select_vrows(std::uint32_t l, std::uint32_t row0, std::uint32_t a, std::uin
             if (r < plan.row_begin || active[r] == 0U) continue;
             fill_engram_requests(tokens, p0 + i, ord_begin, row_ids, plan.stage1_requests);
             for (std::uint32_t k = 1U; k < ord_count; ++k)
-                fill_engram_requests(tokens, p0 + i, ord_begin + k, row_ids, plan.stage2_requests);
+                fill_engram_requests(tokens, p0 + i, ord_begin + k * ord_step, row_ids, plan.stage2_requests);
         }
     });
     if (vr.ng > 1U) bind_slot(saved_slot);
@@ -450,7 +469,8 @@ void select_vrows(std::uint32_t l, std::uint32_t row0, std::uint32_t a, std::uin
 
 void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R,
                   bool preloaded = false, std::uint64_t wait_seq = 0U) {
-    if (preloaded && wait_seq != 0U) engram_ready->wait_on_stream(s, wait_seq);
+    const bool remote_ready = tp_engram_ex.active && (tp_engram_ex.exchanged_mask & (1U << ordinal)) != 0U;
+    if (!remote_ready && preloaded && wait_seq != 0U) engram_ready->wait_on_stream(s, wait_seq);
     const std::size_t n = 4U * std::size_t{c.hidden};
     // The window form needs every group's rows free of the pad id (each group reads its own slot's token history).
     bool window = R >= 2U && verify_window;
@@ -468,40 +488,45 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R,
     }
     const std::uint32_t eheads = c.engram_heads();
     const std::size_t bytes = std::size_t{eheads} * engram_raw_row_bytes();
-    auto& row_ids = engram_row_ids;
-    row_ids.resize(eheads);
-    const auto request_row = [&](std::uint32_t position, auto& requests) {
-        fill_engram_requests(tokens, position, ordinal, row_ids, requests);
-    };
-    if (vr.engram_window_host != nullptr) {
-        const std::span<std::uint8_t> host(vr.engram_window_host + std::size_t{ordinal} * vr.max * bytes,
-                                           std::size_t{R} * bytes);
-        if (!preloaded) {
-            read_engram_window_speculative(*engram_reader, engram_row_requests, std::size_t{R} * eheads, host, eheads, [&](auto& requests) {
-                for_groups(R, [&](std::uint32_t, std::uint32_t nr, std::uint32_t p0) {
-                    for (std::uint32_t r = 0; r < nr; ++r) request_row(p0 + r, requests);
+    const std::uint8_t* rows_dev = vr.erows;
+    if (remote_ready) {
+        rows_dev = tp.engram_remote + std::size_t{ordinal} * tp.engram_remote_stride;
+    } else {
+        auto& row_ids = engram_row_ids;
+        row_ids.resize(eheads);
+        const auto request_row = [&](std::uint32_t position, auto& requests) {
+            fill_engram_requests(tokens, position, ordinal, row_ids, requests);
+        };
+        if (vr.engram_window_host != nullptr) {
+            const std::span<std::uint8_t> host(vr.engram_window_host + std::size_t{ordinal} * vr.max * bytes,
+                                               std::size_t{R} * bytes);
+            if (!preloaded) {
+                read_engram_window_speculative(*engram_reader, engram_row_requests, std::size_t{R} * eheads, host, eheads, [&](auto& requests) {
+                    for_groups(R, [&](std::uint32_t, std::uint32_t nr, std::uint32_t p0) {
+                        for (std::uint32_t r = 0; r < nr; ++r) request_row(p0 + r, requests);
+                    });
                 });
+            }
+            check(hipMemcpyAsync(vr.erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify window upload");
+        } else {
+            for_groups(R, [&](std::uint32_t row0, std::uint32_t nr, std::uint32_t p0) {
+                for (std::uint32_t r = row0; r < row0 + nr; ++r) {
+                    const std::span<std::uint8_t> host(vr.engram_host + r * vr.engram_row_bytes + std::size_t{ordinal} * bytes, bytes);
+                    if (!preloaded) {
+                        auto& req = engram_row_requests;
+                        req.clear();
+                        request_row(p0 + (r - row0), req);
+                        engram_reader->read_speculative(req, host, eheads, r);
+                    }
+                    check(hipMemcpyAsync(vr.erows + r * bytes, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify rows upload");
+                }
             });
         }
-        check(hipMemcpyAsync(vr.erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify window upload");
-    } else {
-        for_groups(R, [&](std::uint32_t row0, std::uint32_t nr, std::uint32_t p0) {
-            for (std::uint32_t r = row0; r < row0 + nr; ++r) {
-                const std::span<std::uint8_t> host(vr.engram_host + r * vr.engram_row_bytes + std::size_t{ordinal} * bytes, bytes);
-                if (!preloaded) {
-                    auto& req = engram_row_requests;
-                    req.clear();
-                    request_row(p0 + (r - row0), req);
-                    engram_reader->read_speculative(req, host, eheads, r);
-                }
-                check(hipMemcpyAsync(vr.erows + r * bytes, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify rows upload");
-            }
-        });
     }
     strix::engram::RowPrepView pv;
     pv.form = strix::engram::RowPrepForm::head_rms_bf16;
     pv.fmt = engram_row_format;
-    pv.rows = vr.erows;
+    pv.rows = rows_dev;
     pv.row_count = std::size_t{R} * eheads;
     pv.out = vr.e;
     pv.norm_weight = t(blk(l, "engram_lookup_norm.weight")).f();
@@ -981,6 +1006,8 @@ float* tp_rows_mine(std::size_t slot_floats) const {
 // epilogues), so with tp.bf16 this rank's slot crosses as high halves (tp_join's wire; a word that is not a bfloat16
 // raises the flag and the pass refuses) and the place widens them back: the FP32 words of the FP32 swap.
 void tp_rows_swap(std::size_t slot_floats, std::size_t next_slot_floats = 0U) {
+    tp.rows_piggy_buf = nullptr;
+    tp.rows_piggy_stride = 0U;
     if (slot_floats > tp.rows_slot) throw std::logic_error("hy4 hip forward: tp verify rows join larger than its slot");
     float* const base = tp.rows + std::size_t{tp.flip} * 2U * tp.rows_slot;
     const std::size_t next_bytes = next_slot_floats ? tp_join_bytes(next_slot_floats) : 0U;
@@ -1005,9 +1032,78 @@ void tp_rows_swap(std::size_t slot_floats, std::size_t next_slot_floats = 0U) {
     strix::xport::tp_join_exec::swap(tp.gather, s, tp.rows_wire, bf16_wire::wire_bytes(slot_floats),
                                      bf16_wire::wire_bytes(slot_floats), tp.calls, next_bytes);
 }
+// Same as tp_rows_swap, but piggybacks this rank's local Engram ordinal on L0/L10 FFN joins (0 extra RTTs).
+void tp_rows_swap_layer(std::size_t slot_floats, std::uint32_t layer, std::size_t next_slot_floats = 0U) {
+    const int pair = tp_engram_ex.active ? htp::engram_exchange_pair_at_layer(tp_engram_ex.plan, layer) : -1;
+    if (pair < 0) {
+        tp_rows_swap(slot_floats, next_slot_floats);
+        return;
+    }
+    if (slot_floats > tp.rows_slot) throw std::logic_error("hy4 hip forward: tp verify rows join larger than its slot");
+    const std::uint32_t local_ord = htp::engram_local_ordinal_for_pair(static_cast<std::uint32_t>(pair), tp.rank);
+    const std::uint32_t peer_ord = htp::engram_peer_ordinal_for_pair(static_cast<std::uint32_t>(pair), tp.rank);
+    if (tp_engram_ex.job != nullptr) {
+        if (const auto wseq = tp_engram_ex.job->wait_seq(local_ord); wseq != 0U) {
+            engram_ready->wait_on_stream(s, wseq);
+            tp_engram_ex.waited_mask |= (1U << local_ord);
+        }
+    }
+    float* const base = tp.rows + std::size_t{tp.flip} * 2U * tp.rows_slot;
+    const std::size_t mine = std::size_t{tp.rank} * slot_floats;
+    const auto layout = htp::make_piggyback_layout(tp_join_bytes(slot_floats), tp_engram_ex.ord_bytes);
+    std::uint8_t* const pbuf = tp_engram_wire_next(layout.slot_bytes);
+    std::uint8_t* const slot_mine = pbuf + std::size_t{tp.rank} * layout.slot_bytes;
+    std::uint8_t* const slot_peer = pbuf + std::size_t{1U - tp.rank} * layout.slot_bytes;
+    if (tp.int8_wire) {
+        namespace xiw = strix::xport::int8_g256_wire;
+        check(xiw::enqueue_pack(base + mine, reinterpret_cast<std::uint32_t*>(slot_mine), slot_floats, s),
+              "tp verify rows engram piggyback int8 pack");
+    } else if (tp.bf16) {
+        check(xbw::enqueue_pack(base + mine, reinterpret_cast<std::uint16_t*>(slot_mine), slot_floats, flag, s),
+              "tp verify rows engram piggyback bf16 pack");
+    } else {
+        check(hipMemcpyAsync(slot_mine, base + mine, layout.payload_bytes, hipMemcpyDeviceToDevice, s),
+              "tp verify rows engram piggyback f32 pack");
+    }
+    check(hipMemcpyAsync(slot_mine + layout.engram_offset, tp_engram_ex.local_host[local_ord], layout.engram_bytes,
+                         hipMemcpyHostToDevice, s),
+          "tp verify rows engram piggyback upload");
+    const std::size_t next_bytes = next_slot_floats ? tp_join_bytes(next_slot_floats) : 0U;
+    strix::xport::tp_join_exec::swap(tp.gather, s, pbuf, layout.slot_bytes, layout.slot_bytes, tp.calls, next_bytes);
+    check(hipMemcpyAsync(tp.engram_remote + std::size_t{peer_ord} * tp.engram_remote_stride,
+                         slot_peer + layout.engram_offset, layout.engram_bytes, hipMemcpyDeviceToDevice, s),
+          "tp verify rows engram piggyback store peer");
+    tp_engram_ex.exchanged_mask |= (1U << peer_ord);
+    tp.rows_piggy_buf = pbuf;
+    tp.rows_piggy_stride = layout.slot_bytes;
+}
 // slot q's rows [R][count] at element `at` (row pitch `pitch`) of the swapped buffer -> full[R][n] columns q count ..
 void tp_rows_place(float* full, std::size_t cols, std::uint32_t R, std::size_t count, std::size_t slot_floats, std::size_t at,
                    std::size_t pitch) {
+    if (tp.rows_piggy_buf != nullptr) {
+        if (tp.int8_wire) {
+            namespace xiw = strix::xport::int8_g256_wire;
+            check(xiw::enqueue_place({reinterpret_cast<const std::uint32_t*>(tp.rows_piggy_buf), tp.rows_piggy_stride / 4U,
+                                      xiw::contract::groups(slot_floats), at, pitch, count, R, full, cols},
+                                     s),
+                  "tp verify rows engram piggyback int8 widen");
+            return;
+        }
+        if (tp.bf16) {
+            check(xbw::enqueue_place({reinterpret_cast<const std::uint16_t*>(tp.rows_piggy_buf), tp.rows_piggy_stride / 2U,
+                                      at, pitch, count, R, full, cols},
+                                     s),
+                  "tp verify rows engram piggyback bf16 widen");
+            return;
+        }
+        const float* const base = reinterpret_cast<const float*>(tp.rows_piggy_buf) + at;
+        const std::size_t stride_f = tp.rows_piggy_stride / 4U;
+        for (std::size_t q = 0; q < 2U; ++q)
+            check(hipMemcpy2DAsync(full + q * count, cols * 4U, base + q * stride_f, pitch * 4U, count * 4U, R,
+                                   hipMemcpyDeviceToDevice, s),
+                  "tp verify rows engram piggyback f32 place");
+        return;
+    }
     if (tp.int8_wire) {
         namespace xiw = strix::xport::int8_g256_wire;
         check(xiw::enqueue_place({tp.rows_wire_i8, xiw::contract::wire_words(slot_floats), xiw::contract::groups(slot_floats),
@@ -1024,7 +1120,11 @@ void tp_rows_place(float* full, std::size_t cols, std::uint32_t R, std::size_t c
         check(hipMemcpy2DAsync(full + q * count, cols * 4U, base + q * slot_floats, pitch * 4U, count * 4U, R, hipMemcpyDeviceToDevice, s),
               "tp verify rows join");
 }
-void tp_rows_next() noexcept { tp.flip ^= 1U; }  // the other buffer for the next join
+void tp_rows_next() noexcept {
+    tp.rows_piggy_buf = nullptr;
+    tp.rows_piggy_stride = 0U;
+    tp.flip ^= 1U;
+}  // the other buffer for the next join
 
 void attention_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this rank's heads
     namespace rp = strix::ops::rope;
@@ -1137,7 +1237,7 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
         const std::size_t sf = std::size_t{R} * hr.count;
         float* const fm = tp_rows_mine(sf);
         linear_vrows_range(blk(l, "ffn_down.weight"), vr.act, c.dense_ff, h, hr, R, fm);
-        tp_rows_swap(sf);
+        tp_rows_swap_layer(sf, l);
         tp_rows_place(vr.f, h, R, hr.count, sf, 0U, hr.count);
         tp_rows_next();
     } else {
@@ -1189,7 +1289,7 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
             linear_vrows_range(blk(l, "ffn_up_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.up);
             glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, std::size_t{R} * sr.count, glu::no_clamp, mine + raw_n, s);
         }
-        tp_rows_swap(sa);
+        tp_rows_swap_layer(sa, l);
         tp_rows_place(vr.rawdots, K * L, R, std::size_t{Ks} * L, sa, 0U, std::size_t{Ks} * L);  // 16 slot rows per row, slot order
         tp_rows_place(vr.act, c.shared_ff, R, sr.count, sa, raw_n, sr.count);
         tp_rows_next();
@@ -1263,8 +1363,10 @@ void enqueue_vrows_greedy(std::uint32_t count_rows, strix::HipGreedyRowsReply* o
 // row's sequence position moves past its rows.
 void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, bool need_device_logits,
                std::chrono::steady_clock::time_point start) {
+    TpEngramExchangeGuard engram_ex_guard(tp_engram_ex);
     bool vrows_engram_preloaded = false;
     auto vrows_engram_job = start_vrows_engram_async(R, vrows_engram_preloaded);
+    if (tp_engram_ex.active) tp_engram_ex.job = &vrows_engram_job;
     check(hipMemsetAsync(dstatus_all, 0, 8U * c.layers * 4U, s), "expert status clear");
     const std::size_t n = 4U * std::size_t{c.hidden};
     if (first == 0U) {
@@ -1305,7 +1407,7 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
         if (found != c.engram_layers.end()) {
             const auto ordinal = static_cast<std::uint32_t>(found - c.engram_layers.begin());
-            engram_vrows(l, ordinal, R, vrows_engram_preloaded, vrows_engram_job.wait_seq(ordinal));
+            engram_vrows(l, ordinal, R, vrows_engram_preloaded, engram_wait_seq(vrows_engram_job, ordinal));
         }
         enqueue_vrows_site(l, "hc_attn", "attn_norm.weight", R, [&] {
             if (tp.world == 2U) attention_vrows_tp(l, R);
