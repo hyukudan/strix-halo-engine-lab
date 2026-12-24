@@ -1505,6 +1505,11 @@ struct CohortConfig {
 inline constexpr std::uint32_t kLaneSpecRegimeMaxLive = 4;
 // The widest live cohort that drafts: STRIX_SERVE_LANE_SPEC_MAX_LIVE (the A/B switch, 1..4096) or the regime.
 [[nodiscard]] std::uint32_t lane_spec_regime_max_live();
+// Optional ceiling on live lanes that may run zero-cost lookup/copy drafting above the paid lane-spec regime
+// (STRIX_SERVE_LOOKUP_MAX_LIVE, 0..4096; 0 = disabled / conservative default). When > regime max_live and
+// context_draft is enabled, apply_lane_spec_regime keeps paid device drafting capped at the regime ceiling
+// (device_draft_max_live) while keeping free lookup drafting open up to lookup_draft_max_live (e.g. C=5..32).
+[[nodiscard]] std::uint32_t lookup_draft_max_live(std::uint32_t configured = 0U);
 // An engine's lane-speculation switch with the regime default: unset = drafts_available, otherwise the explicit flag.
 [[nodiscard]] bool lane_spec_switch(const char* setting, bool drafts_available);
 // True when the switch is unset (empty counts as unset): the engine runs the regime default, not an explicit arm.

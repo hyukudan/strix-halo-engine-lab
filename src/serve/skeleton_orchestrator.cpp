@@ -49,6 +49,14 @@ std::uint32_t SkeletonOrchestrator::configured_default_max_sections() {
     return configured;
 }
 
+std::uint32_t SkeletonOrchestrator::configured_contract_headroom_pct() {
+    return envcfg::number<std::uint32_t>(
+        "STRIX_SOT_CONTRACT_HEADROOM_PCT",
+        kDefaultContractHeadroomPct,
+        kMinContractHeadroomPct,
+        kMaxContractHeadroomPct);
+}
+
 std::size_t SkeletonOrchestrator::resolve_max_shell_bytes(std::size_t configured, std::size_t unit_count) {
     if (configured > 0U) {
         return std::clamp<std::size_t>(configured, kMinMaxShellBytes, kMaxShellBytesCap);
@@ -726,7 +734,7 @@ void log_branch_retry(std::string_view request_id, std::size_t branch,
 }
 
 void log_branches(std::string_view request_id, std::uint32_t slots,
-                  std::size_t planned, double wall_ms,
+                  std::size_t planned, double wall_ms, double tail_ms,
                   const std::vector<std::size_t>& tokens,
                   const std::vector<double>& ms,
                   const std::vector<bool>& retried,
@@ -749,6 +757,11 @@ void log_branches(std::string_view request_id, std::uint32_t slots,
         if (tokens[i] == 0) append_idx(zero_list, i);
     }
     std::string extra;
+    if (tail_ms > 0.0) {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), " tail_ms=%.1f", tail_ms);
+        extra += buf;
+    }
     if (!retry_list.empty()) extra += " retry=" + retry_list;
     if (!err_list.empty()) extra += " err=" + err_list;
     if (!zero_list.empty()) extra += " zero=" + zero_list;
@@ -1286,6 +1299,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             ? tokenizer.encode("\n```\n", false)
             : Ids{};
         const Ids fence_plain = is_contract ? tokenizer.encode("```\n", false) : Ids{};
+        const std::uint32_t contract_headroom_pct = is_contract ? configured_contract_headroom_pct() : kDefaultContractHeadroomPct;
         for (std::uint32_t i = 0; i < count; ++i) {
             auto id = std::to_string(i + 1);
             auto suffix = tokenizer.encode(suffix_texts[i], false);
@@ -1302,7 +1316,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 return single(request, nullptr, "section_context");
             if (is_contract) {
                 const std::uint64_t avail = context - prefix.size() - suffix.size();
-                const std::uint64_t boosted = static_cast<std::uint64_t>(limit) * 2U;
+                const std::uint64_t boosted =
+                    (static_cast<std::uint64_t>(limit) * contract_headroom_pct + 99U) / 100U;
                 limit = static_cast<std::uint32_t>(std::min<std::uint64_t>({boosted, budget, avail}));
             }
             plan.points.push_back({id, {titles[i], 1, limit, {}}, reference(suffix)});
@@ -1449,9 +1464,17 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             branch_start[i] = std::chrono::steady_clock::now();
             return true;
         };
+        static constexpr std::size_t kTailRegimeThreshold = 4;
+        const std::size_t tail_threshold = count > kTailRegimeThreshold ? kTailRegimeThreshold : 1U;
+        std::optional<std::chrono::steady_clock::time_point> tail_enter_time;
+        const auto check_tail_enter = [&](std::chrono::steady_clock::time_point now) {
+            if (!tail_enter_time && count > 1 && next_to_submit == count && active > 0 && active <= tail_threshold)
+                tail_enter_time = now;
+        };
         for (auto left = count; left && !parent.cancelled();) {
             bool waited = false;
             try_refill();
+            check_tail_enter(std::chrono::steady_clock::now());
             for (std::size_t i = 0; i < count; ++i) {
                 auto& ticket = children.tickets[i];
                 if (!ticket) continue;
@@ -1470,6 +1493,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         --active;
                         --left;
                         try_refill();
+                        check_tail_enter(finish_time);
                         continue;
                     }
                     if (!retried[i] && !emitted[i] && ids.empty()) {
@@ -1555,6 +1579,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         --active;
                         --left;
                         try_refill();
+                        check_tail_enter(finish_time);
                     }
                 } else {
                     if (!ids.empty()) {
@@ -1585,6 +1610,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         --active;
                         --left;
                         try_refill();
+                        check_tail_enter(finish_time);
                     }
                 }
             }
@@ -1609,14 +1635,19 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             stats.decode_ms = std::chrono::duration<double, std::milli>(end - decode_start).count();
         }
         const auto wall_ms = std::chrono::duration<double, std::milli>(end - start).count();
+        const double tail_ms = tail_enter_time
+            ? std::chrono::duration<double, std::milli>(end - *tail_enter_time).count()
+            : 0.0;
         const auto seconds = wall_ms / 1000.0;
-        log_branches(plan.request_id, slots, planned_count, wall_ms, branch_tokens, branch_ms, retried, retry_err);
+        log_branches(plan.request_id, slots, planned_count, wall_ms, tail_ms, branch_tokens, branch_ms, retried, retry_err);
         if (!plan_class_name.empty())
             stats.engine_extra.emplace_back("skeleton_plan_class", std::string(plan_class_name));
         stats.engine_extra.emplace_back("skeleton_branches", std::to_string(count));
         if (planned_count > count)
             stats.engine_extra.emplace_back("skeleton_planned_branches", std::to_string(planned_count));
         stats.engine_extra.emplace_back("skeleton_planner_ms", std::to_string(planner_ms));
+        if (tail_ms > 0.0)
+            stats.engine_extra.emplace_back("skeleton_tail_ms", std::to_string(tail_ms));
         if (planner_cached_tokens > 0)
             stats.engine_extra.emplace_back("skeleton_planner_cached_tokens", std::to_string(planner_cached_tokens));
         if (branch_cached_tokens > 0)

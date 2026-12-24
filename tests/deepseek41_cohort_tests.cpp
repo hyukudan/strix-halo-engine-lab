@@ -2854,6 +2854,55 @@ void test_ds41_lookup_limits_and_batched_proposals() {
               "dynamic_draft_gate=true removes trailing zero cap for free lookup");
     }
 
+    // 1b. Opt-in hybrid lookup via STRIX_SERVE_LOOKUP_MAX_LIVE (dynamic_draft_gate=false) and
+    //     configurable lane-spec regime ceiling via STRIX_SERVE_LANE_SPEC_MAX_LIVE.
+    {
+        struct ScopedDs41Env {
+            const char* name;
+            explicit ScopedDs41Env(const char* n, const char* v) : name(n) { set(v); }
+            ~ScopedDs41Env() { set(nullptr); }
+            void set(const char* v) const {
+#ifdef _WIN32
+                _putenv_s(name, v ? v : "");
+#else
+                if (v) setenv(name, v, 1);
+                else unsetenv(name);
+#endif
+            }
+        };
+        {
+            const ScopedDs41Env env_lookup("STRIX_SERVE_LOOKUP_MAX_LIVE", "24");
+            auto cfg = draft_config(2U);
+            cfg.slots = 32U;
+            cfg.row_limit = 32U;
+            cfg.draft_live = sv::kLaneSpecRegimeMaxLive;
+            cfg.context_draft = true;
+            cfg.dynamic_draft_gate = false;
+            const auto sched = ds::ds41_cohort_scheduling(cfg);
+            check(!sched.slot_draft_gate.enabled,
+                  "STRIX_SERVE_LOOKUP_MAX_LIVE with dynamic_draft_gate=false keeps slot_draft_gate off");
+            check(sched.device_draft_max_live == sv::kLaneSpecRegimeMaxLive,
+                  "STRIX_SERVE_LOOKUP_MAX_LIVE keeps paid DSpark capped at regime (4)");
+            check(sched.max_draft_by_live.size() == 25U && sched.max_draft_by_live[23U] >= 1U &&
+                  sched.max_draft_by_live.back() == 0U,
+                  "STRIX_SERVE_LOOKUP_MAX_LIVE=24 opens free lookup for C=5..24 with trailing 0");
+        }
+        {
+            const ScopedDs41Env env_regime("STRIX_SERVE_LANE_SPEC_MAX_LIVE", "8");
+            auto cfg = draft_config(2U);
+            cfg.slots = 32U;
+            cfg.row_limit = 32U;
+            cfg.draft_live = 0U;
+            cfg.context_draft = true;
+            cfg.dynamic_draft_gate = true;
+            const auto sched = ds::ds41_cohort_scheduling(cfg);
+            check(sched.device_draft_max_live == 8U,
+                  "dynamic_draft_gate=true respects STRIX_SERVE_LANE_SPEC_MAX_LIVE=8");
+            check(sched.slot_draft_gate.busy_lanes == 9U,
+                  "dynamic_draft_gate=true derives busy_lanes from configurable device_draft_max_live");
+        }
+    }
+
     // 2. propose_slots splits >16 lanes into batches of up to 16 preserving exact lane order and parity.
     {
         constexpr std::uint32_t lanes = 20U;
