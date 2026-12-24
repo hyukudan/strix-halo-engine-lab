@@ -72,7 +72,7 @@ inline constexpr unsigned pass1_tile_limit = 2U;
 // The explicit graph executor owns its edge types. Only eager submission and
 // stream capture can opt these stages into the runtime's programmatic edges.
 inline bool stage_pdl_requested() {
-    static const bool enabled = envcfg::flag("STRIX_CUDA_SCREENED_HEAD_PDL", false, EnvFlagMatch::exact);
+    static const bool enabled = envcfg::flag("STRIX_CUDA_SCREENED_HEAD_PDL", true, EnvFlagMatch::exact);
     return enabled && serve::resident_tail_overlap_enabled();
 }
 
@@ -81,7 +81,7 @@ inline bool stage_pdl_enabled() {
 }
 
 inline bool stage_stream_weights_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS", false, EnvFlagMatch::exact);
+    static const bool enabled = envcfg::flag("STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS", true, EnvFlagMatch::exact);
     return enabled;
 }
 
