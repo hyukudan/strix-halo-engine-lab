@@ -44,12 +44,31 @@ const CSS=`
 if(!document.getElementById('strix-bench-css')){
  const st=document.createElement('style');st.id='strix-bench-css';st.textContent=CSS;document.head.appendChild(st);
 }
+function parseLoopbackHost(raw){
+ const t=String(raw||'').trim();
+ if(!t)return null;
+ let c=t;
+ if(!/^[a-z][a-z0-9+.-]*:\/\//i.test(c))c=PROTO+c.replace(/^\/+/,'');
+ let u;
+ try{u=new URL(c);}catch(_){return null;}
+ if(u.protocol!=='http:'&&u.protocol!=='https:')return null;
+ if(u.username||u.password||u.search||u.hash)return null;
+ if(u.pathname&&u.pathname!=='/')return null;
+ const hn=u.hostname.toLowerCase();
+ if(hn!=='127.0.0.1'&&hn!=='localhost'&&hn!=='[::1]'&&hn!=='::1')return null;
+ const host=hn==='::1'?'[::1]':hn;
+ return u.port?(host+':'+u.port):host;
+}
+function cleanHost(raw){
+ return parseLoopbackHost(raw)||DEF_HOST;
+}
 const S={
  view:'run',
- host:sessionStorage.getItem('strix_bench_host')||DEF_HOST,
+ host:cleanHost(sessionStorage.getItem('strix_bench_host')),
  token:sessionStorage.getItem('strix_bench_token')||'',
  status:'idle',
  err:'',
+ hashErr:'',
  suites:[],
  arms:[],
  runs:[],
@@ -65,23 +84,34 @@ const S={
  filter:'',
  form:{suite:'core',workloads:['code','prose','summary','json'],passes:10,warmup:2,concurrency:[1,4,8],arms:[],name:'',tags:''}
 };
-function cleanHost(raw){
- const s=String(raw||'').trim().replace(/^[a-z]+:/i,'').replace(/^\/+/,'').replace(/\/.*$/,'');
- return s||DEF_HOST;
-}
 function readHash(){
  const h=location.hash.replace(/^#/,'');if(!h)return;
  const p=new URLSearchParams(h);
  let changed=false;
- if(p.has('bench_token')){
-  S.token=p.get('bench_token')||'';
-  sessionStorage.setItem('strix_bench_token',S.token);
-  p.delete('bench_token');changed=true;
- }
+ const tokKey=p.has('bench_token')?'bench_token':(p.has('token')?'token':null);
+ const prevHost=S.host;
  if(p.has('bench_host')||p.has('bench_url')){
-  S.host=cleanHost(p.get('bench_host')||p.get('bench_url'));
-  sessionStorage.setItem('strix_bench_host',S.host);
+  const parsedHost=parseLoopbackHost(p.get('bench_host')||p.get('bench_url'));
+  if(parsedHost){
+   S.host=parsedHost;
+   sessionStorage.setItem('strix_bench_host',S.host);
+   if(S.host!==prevHost&&!tokKey){
+    S.token='';
+    sessionStorage.removeItem('strix_bench_token');
+   }
+  }else{
+   S.hashErr='Rejected non-loopback bench_host (only 127.0.0.1, localhost, [::1] allowed).';
+   if(!tokKey){
+    S.token='';
+    sessionStorage.removeItem('strix_bench_token');
+   }
+  }
   p.delete('bench_host');p.delete('bench_url');changed=true;
+ }
+ if(tokKey){
+  S.token=(p.get(tokKey)||'').trim();
+  sessionStorage.setItem('strix_bench_token',S.token);
+  p.delete('bench_token');p.delete('token');changed=true;
  }
  if(changed&&history.replaceState){
   const rest=p.toString();
@@ -93,7 +123,6 @@ function authHeaders(extra){
  const h=Object.assign({},extra||{});
  if(S.token.trim()){
   h['Authorization']='Bearer '+S.token.trim();
-  h['X-Bench-Token']=S.token.trim();
  }
  return h;
 }
@@ -113,17 +142,17 @@ async function api(path,opts){
 function setBusy(b){if(D.setBenchBusy)D.setBenchBusy(!!b);}
 function rootEl(){return document.getElementById('vb');}
 function renderOffline(){
- const cmd='python tools/bench/web/server.py --port 8099';
+ const cmd='python -m tools.bench.web.server --port 8099';
  return `<div class="c">
  <h3>Benchmark Sidecar Offline</h3>
  <p class="s">The local benchmark sidecar at <span class="m">${E(cleanHost(S.host))}</span> is unreachable${S.err?' ('+E(S.err)+')':''}.</p>
- <p class="s">Start the loopback sidecar in a terminal, then paste the printed session token above (or open the URL it prints):</p>
+ <p class="s">Start the loopback sidecar in a terminal, then paste the printed session token above (or open the dashboard URL it prints):</p>
  <pre class="bn-pre">${E(cmd)}</pre>
  <p class="s">For remote servers, forward both the model port and sidecar port over SSH loopback tunnels. Session tokens are stored only in <span class="m">sessionStorage</span>.</p>
  </div>`;
 }
 async function connectAndLoad(){
- S.err='';S.status='connecting';render();
+ const notice=S.hashErr||'';S.hashErr='';S.err=notice;S.status='connecting';render();
  try{
   const [su,rl]=await Promise.all([api('/v1/bench/suites'),api('/v1/bench/runs').catch(()=>({runs:[]}))]);
   S.status='ok';
@@ -136,7 +165,8 @@ async function connectAndLoad(){
   if(!S.cmpB&&S.runs[1])S.cmpB=S.runs[1].id;
  }catch(e){
   if(S.status!=='auth')S.status='offline';
-  S.err=e.message||'unreachable';
+  const msg=e.message||'unreachable';
+  S.err=notice?(notice+' '+msg):msg;
  }
  render();
 }
@@ -476,15 +506,13 @@ function buildCompareDelta(a,b,metric){
  if(a&&a.id===b?.id&&Array.isArray(a.ab)&&a.ab.length)return a.ab;
  const sa=(a?.summary||[]).filter(r=>r.metric===metric);
  const sb=(b?.summary||[]).filter(r=>r.metric===metric);
- const higher=(METRICS.find(m=>m[0]===metric)||[,,true])[2];
  const out=[];
  for(const ra of sa){
-  const rb=sb.find(x=>x.workload===ra.workload&&+x.c===+ra.c);
+  const rb=sb.find(x=>x.workload===ra.workload&&+x.c===+ra.c&&(x.arm||'')===(ra.arm||''))
+   ||sb.find(x=>x.workload===ra.workload&&+x.c===+ra.c);
   if(!rb||!ra.median)continue;
   const pct=((+rb.median-+ra.median)/Math.abs(+ra.median))*100;
-  const better=higher?pct>1:pct<-1;
-  const worse=higher?pct<-1:pct>1;
-  out.push({workload:ra.workload,c:ra.c,metric,delta_pct:pct,ci95:null,ids:'unavailable',verdict:better?'faster':worse?'slower':'noise',a:ra.median,b:rb.median,p95a:ra.p95,p95b:rb.p95});
+  out.push({workload:ra.workload,c:ra.c,metric,delta_pct:pct,ci95:null,ids:'unavailable',verdict:'raw delta',a:ra.median,b:rb.median,p95a:ra.p95,p95b:rb.p95});
  }
  return out;
 }
@@ -531,7 +559,13 @@ async function downloadExport(id,fmt){
 function bindEvents(el){
  const on=(id,ev,fn)=>{const n=document.getElementById(id);if(n)n.addEventListener(ev,fn);};
  on('bn-conn','click',()=>{
-  S.host=cleanHost(document.getElementById('bn-host')?.value);
+  const parsedHost=parseLoopbackHost(document.getElementById('bn-host')?.value);
+  if(!parsedHost){
+   S.err='Host must be loopback (127.0.0.1, localhost, or [::1]).';
+   render();
+   return;
+  }
+  S.host=parsedHost;
   S.token=(document.getElementById('bn-tok')?.value||'').trim();
   sessionStorage.setItem('strix_bench_host',S.host);
   sessionStorage.setItem('strix_bench_token',S.token);
@@ -630,7 +664,7 @@ function render(){
  bindEvents(el);
 }
 readHash();
-window.__strixBench={onShow(){if(S.status==='idle')connectAndLoad();else render();},connect:connectAndLoad};
+window.__strixBench={onShow(){if(S.status==='idle')connectAndLoad();else render();},connect:connectAndLoad,parseLoopbackHost};
 connectAndLoad();
 })();
 )STRIX_BENCH";

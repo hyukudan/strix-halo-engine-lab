@@ -195,6 +195,7 @@ def _http_request(
     host: str | None = None,
     origin: str | None = None,
     body: dict | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     headers: dict[str, str] = {}
@@ -206,6 +207,8 @@ def _http_request(
         headers["Origin"] = origin
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
+    if extra_headers:
+        headers.update(extra_headers)
     payload = None
     if body is not None:
         payload = json.dumps(body).encode("utf-8")
@@ -565,11 +568,241 @@ class BenchWebTests(unittest.TestCase):
         run_ids = [r["id"] for r in json.loads(list_data)["runs"]]
         self.assertIn(run_id, run_ids)
 
-        # DELETE removes the run.
+        # DELETE removes the run and prevents SSE replay from in-memory job cache.
         status_del, _, _ = _http_request(self.port, "DELETE", f"/v1/bench/runs/{run_id}", token=self.token)
         self.assertEqual(status_del, 200)
         status_after, _, _ = _http_request(self.port, "GET", f"/v1/bench/runs/{run_id}", token=self.token)
         self.assertEqual(status_after, 404)
+        status_ev_after, _, _ = _http_request(
+            self.port, "GET", f"/v1/bench/runs/{run_id}/events", token=self.token
+        )
+        self.assertEqual(status_ev_after, 404)
+        self.assertIsNone(self.server.runner.get_job(run_id))
+
+    def test_cors_preflight_and_startup_url_alignment(self) -> None:
+        # Loopback preflight OPTIONS succeeds with Authorization & Content-Type allowed.
+        status, headers, _ = _http_request(
+            self.port,
+            "OPTIONS",
+            "/v1/bench/run",
+            origin="http://127.0.0.1:8080",
+            extra_headers={
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Authorization, Content-Type",
+            },
+        )
+        self.assertEqual(status, 204)
+        self.assertEqual(headers.get("access-control-allow-origin"), "http://127.0.0.1:8080")
+        allow_hdrs = {h.strip().lower() for h in headers.get("access-control-allow-headers", "").split(",")}
+        self.assertIn("authorization", allow_hdrs)
+        self.assertIn("content-type", allow_hdrs)
+        allow_methods = {m.strip().upper() for m in headers.get("access-control-allow-methods", "").split(",")}
+        self.assertTrue({"GET", "POST", "PATCH", "DELETE", "OPTIONS"}.issubset(allow_methods))
+        self.assertEqual(headers.get("vary"), "Origin")
+
+        # Non-loopback preflight OPTIONS is rejected with 403 and no CORS headers.
+        status_bad, headers_bad, _ = _http_request(
+            self.port,
+            "OPTIONS",
+            "/v1/bench/run",
+            origin="https://evil.example",
+            extra_headers={"Access-Control-Request-Method": "POST"},
+        )
+        self.assertEqual(status_bad, 403)
+        self.assertNotIn("access-control-allow-origin", headers_bad)
+
+        # Startup URLs align with dashboard #bench&bench_token=...&bench_host=...
+        sidecar_url, dash_url = web_server.format_startup_urls(
+            "127.0.0.1", 8099, "http://127.0.0.1:8080/", "tok_abc123"
+        )
+        self.assertEqual(sidecar_url, "http://127.0.0.1:8099")
+        self.assertEqual(
+            dash_url,
+            "http://127.0.0.1:8080/dashboard#bench&bench_token=tok_abc123&bench_host=127.0.0.1:8099",
+        )
+        sidecar_v6, dash_v6 = web_server.format_startup_urls("::1", 8099, "http://[::1]:8080", "tok_v6")
+        self.assertEqual(sidecar_v6, "http://[::1]:8099")
+        self.assertIn("bench_host=[::1]:8099", dash_v6)
+
+    def test_ssrf_url_validation_and_api_key_non_leakage(self) -> None:
+        # Disallowed schemes and non-loopback targets must be rejected with HTTP 400.
+        bad_urls = [
+            "file:///etc/passwd",
+            "file://localhost/etc/passwd",
+            "ftp://127.0.0.1:21/file",
+            "gopher://127.0.0.1:70/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://evil.example:8080",
+            "https://evil.example",
+            "http://127.0.0.1@evil.example:8080",
+            "http://localhost.evil.example:8080",
+            "http://127.0.0.1:8080?leak=1",
+            "http://127.0.0.1:8080#frag",
+            "not-a-url",
+        ]
+        for bad_url in bad_urls:
+            status, _, data = _http_request(
+                self.port,
+                "POST",
+                "/v1/bench/run",
+                token=self.token,
+                body={
+                    "workloads": ["code"],
+                    "passes": 1,
+                    "concurrency": [1],
+                    "arms": [{"name": "A", "url": bad_url}],
+                },
+            )
+            self.assertEqual(status, 400, f"expected 400 for {bad_url!r}, got {status}: {data!r}")
+
+        # OPENAI_API_KEY must NEVER be forwarded (neither by serve_bench nor by runner).
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-openai-secret"}, clear=False):
+            os.environ.pop("STRIX_API_KEY", None)
+            self.assertIsNone(sb._resolve_api_key(None, url="http://127.0.0.1:8080/v1/chat/completions"))
+            self.assertEqual(self.server.runner._resolve_arm_api_key(self.fake.url), "")
+
+        # STRIX_API_KEY must NOT be forwarded by serve_bench to non-loopback URLs.
+        with mock.patch.dict(os.environ, {"STRIX_API_KEY": "sk-strix-secret"}, clear=False):
+            self.assertEqual(
+                sb._resolve_api_key(None, url="http://127.0.0.1:8080/v1/chat/completions"),
+                "sk-strix-secret",
+            )
+            self.assertIsNone(sb._resolve_api_key(None, url="http://10.0.0.5:8080/v1/chat/completions"))
+
+            # Runner must NOT leak STRIX_API_KEY to a different loopback server != default_target_url.
+            other_fake = FakeSSEServer()
+            other_fake.start()
+            try:
+                status, _, data = _http_request(
+                    self.port,
+                    "POST",
+                    "/v1/bench/run",
+                    token=self.token,
+                    body={
+                        "workloads": ["code"],
+                        "passes": 1,
+                        "concurrency": [1],
+                        "max_tokens": 64,
+                        "arms": [{"name": "B", "url": other_fake.url}],
+                    },
+                )
+                self.assertEqual(status, 202)
+                detail = self._wait_run_done(json.loads(data)["id"])
+                self.assertEqual(detail["status"], "done")
+                self.assertTrue(other_fake.requests)
+                self.assertTrue(all(h is None for h in other_fake.auth_headers))
+            finally:
+                other_fake.stop()
+
+            # Non-loopback default_target_url never gets env STRIX_API_KEY unless explicitly opted in.
+            remote_runner_default = web_runner.BenchRunner(
+                self.server.store,
+                default_target_url="http://10.0.0.5:8080",
+            )
+            self.assertEqual(remote_runner_default._resolve_arm_api_key("http://10.0.0.5:8080"), "")
+
+            remote_runner_optin = web_runner.BenchRunner(
+                self.server.store,
+                default_target_url="http://10.0.0.5:8080",
+                allow_env_api_key_non_loopback=True,
+            )
+            self.assertEqual(
+                remote_runner_optin._resolve_arm_api_key("http://10.0.0.5:8080"),
+                "sk-strix-secret",
+            )
+
+    def test_active_job_cleanup_on_start_failure_and_jobs_pruning(self) -> None:
+        # 1. If store.create_run fails after reserving _active_job, runner must roll back cleanly.
+        with mock.patch.object(self.server.store, "create_run", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.server.runner.start_run({"workloads": ["code"], "passes": 1, "concurrency": [1]})
+        self.assertIsNone(self.server.runner.active_run_id())
+        self.assertEqual(len(self.server.runner._jobs), 0)
+
+        # 2. If worker thread launch fails, runner must also roll back cleanly (no 409 deadlock).
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("thread limit")):
+            with self.assertRaises(RuntimeError):
+                self.server.runner.start_run({"workloads": ["code"], "passes": 1, "concurrency": [1]})
+        self.assertIsNone(self.server.runner.active_run_id())
+        self.assertEqual(len(self.server.runner._jobs), 0)
+
+        # Subsequent HTTP run must succeed with 202 (not 409).
+        self.server.runner._max_retained_jobs = 2
+        run_ids: list[str] = []
+        for _ in range(4):
+            status, _, data = _http_request(
+                self.port,
+                "POST",
+                "/v1/bench/run",
+                token=self.token,
+                body={"workloads": ["code"], "passes": 1, "concurrency": [1], "max_tokens": 64},
+            )
+            self.assertEqual(status, 202)
+            rid = json.loads(data)["id"]
+            self._wait_run_done(rid)
+            run_ids.append(rid)
+
+        # In-memory _jobs cache must stay pruned to max_retained_jobs.
+        self.assertLessEqual(len(self.server.runner._jobs), 2)
+        self.assertIsNone(self.server.runner.get_job(run_ids[0]))
+        self.assertIsNotNone(self.server.runner.get_job(run_ids[-1]))
+
+    def test_write_label_lock_and_ab_identical_prompts_and_ttft_metric(self) -> None:
+        # 1. A/B arms must receive identical prompts (nonce independent of arm name) and ttft_ms in summary.
+        self.assertIn("ttft_ms", web_runner.METRIC_NAMES)
+        status, _, data = _http_request(
+            self.port,
+            "POST",
+            "/v1/bench/run",
+            token=self.token,
+            body={
+                "workloads": ["code"],
+                "passes": 1,
+                "concurrency": [1],
+                "max_tokens": 64,
+                "seed": 42,
+                "arms": [
+                    {"name": "A", "url": self.fake.url},
+                    {"name": "B", "url": self.fake.url},
+                ],
+            },
+        )
+        self.assertEqual(status, 202)
+        run_id = json.loads(data)["id"]
+        detail = self._wait_run_done(run_id)
+        self.assertEqual(detail["status"], "done")
+        self.assertEqual(len(detail["samples"]), 2)
+        self.assertEqual(detail["samples"][0]["prompt_sha256"], detail["samples"][1]["prompt_sha256"])
+        self.assertEqual(self.fake.requests[0]["messages"], self.fake.requests[1]["messages"])
+        summary_metrics = {row["metric"] for row in detail["summary"]}
+        self.assertIn("ttft_ms", summary_metrics)
+
+        # 2. Concurrent write_label calls on distinct fields must serialize cleanly without data loss.
+        errors: list[Exception] = []
+        barrier = threading.Barrier(3)
+
+        def patch_field(payload: dict) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for _ in range(10):
+                    self.server.store.write_label(run_id, payload)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=patch_field, args=({"name": "final-name"},)),
+            threading.Thread(target=patch_field, args=({"tags": ["t1", "t2"]},)),
+            threading.Thread(target=patch_field, args=({"notes": "final-notes"},)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+        self.assertEqual(errors, [])
+        final_label = self.server.store.read_label(run_id)
+        self.assertEqual(final_label["name"], "final-name")
+        self.assertEqual(final_label["tags"], ["t1", "t2"])
+        self.assertEqual(final_label["notes"], "final-notes")
 
     def test_serve_bench_hooks_cancel_and_receipt(self) -> None:
         lines = [b"data: first\n", b"data: second\n", b"data: third\n"]

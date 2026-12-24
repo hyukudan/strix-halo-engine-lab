@@ -90,8 +90,23 @@ void verify_bench_js_reply(const Sink& s, const std::string& label) {
           label + ": zero external URLs / CDN references");
     check(s.body.find("sessionStorage") != std::string::npos && s.body.find("localStorage") == std::string::npos,
           label + ": persists token only in sessionStorage");
-    check(s.body.find("python tools/bench/web/server.py") != std::string::npos,
-          label + ": shows sidecar launch instructions when offline");
+    check(s.body.find("python -m tools.bench.web.server --port 8099") != std::string::npos &&
+          s.body.find("python tools/bench/web/server.py") == std::string::npos,
+          label + ": shows module launch instructions when offline");
+    check(s.body.find("X-Bench-Token") == std::string::npos &&
+          s.body.find("h['Authorization']='Bearer '") != std::string::npos,
+          label + ": uses Authorization Bearer consistently without X-Bench-Token");
+    check(s.body.find("bench_token") != std::string::npos && s.body.find("p.has('token')") != std::string::npos,
+          label + ": accepts aligned bench_token and token URL fragments");
+    check(s.body.find("parseLoopbackHost") != std::string::npos &&
+          s.body.find("127.0.0.1") != std::string::npos &&
+          s.body.find("localhost") != std::string::npos &&
+          s.body.find("[::1]") != std::string::npos &&
+          s.body.find("sessionStorage.removeItem('strix_bench_token')") != std::string::npos,
+          label + ": restricts bench_host to loopback and clears token on host change/rejection");
+    check(s.body.find("verdict:'raw delta'") != std::string::npos &&
+          s.body.find("verdict:better?") == std::string::npos,
+          label + ": labels unpaired compare delta as raw delta without fabricated verdict");
     check(s.body.find("n < 100") != std::string::npos, label + ": handles null p95 as n < 100");
     check(s.body.find("setBenchBusy") != std::string::npos, label + ": pauses dashboard polling while active");
     check(s.body.find("svgBarIqr") != std::string::npos && s.body.find("svgScatter") != std::string::npos &&

@@ -17,7 +17,7 @@ import queue
 import secrets
 import sys
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import SERVICE_NAME
 from .runner import BenchRunner, RunConflictError, SuiteError
@@ -338,8 +338,10 @@ class BenchRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.CONFLICT, {"error": "cannot delete an active run"})
                 return
             if not self.server.store.delete_run(run_id):
+                self.server.runner.forget_job(run_id)
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "run not found"})
                 return
+            self.server.runner.forget_job(run_id)
             self._send_json(HTTPStatus.OK, {"deleted": run_id})
             return
 
@@ -353,6 +355,9 @@ class BenchRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_sse_events(self, run_id: str) -> None:
         job = self.server.runner.get_job(run_id)
+        if job is not None and job.done_event.is_set() and not self.server.store.exists(run_id):
+            self.server.runner.forget_job(run_id)
+            job = None
         if job is None:
             detail = self.server.store.get_run_detail(run_id)
             if detail is None:
@@ -411,6 +416,15 @@ class BenchRequestHandler(BaseHTTPRequestHandler):
         self.close_connection = True
 
 
+def format_startup_urls(bound_host: str, bound_port: int, target_url: str, token: str) -> tuple[str, str]:
+    """Return (sidecar_url, dashboard_url) with aligned #bench&bench_token=...&bench_host=... fragment."""
+    host_port = f"[{bound_host}]:{bound_port}" if ":" in bound_host else f"{bound_host}:{bound_port}"
+    sidecar_url = f"http://{host_port}"
+    tok_q = quote(token, safe="-_~.")
+    dashboard_url = f"{target_url.rstrip('/')}/dashboard#bench&bench_token={tok_q}&bench_host={host_port}"
+    return sidecar_url, dashboard_url
+
+
 def create_server(
     *,
     host: str = "127.0.0.1",
@@ -420,12 +434,22 @@ def create_server(
     target_url: str = "http://127.0.0.1:8080",
     token: str | None = None,
     allowed_origins: set[str] | None = None,
+    allowed_targets: list[str] | set[str] | tuple[str, ...] | None = None,
+    allow_env_api_key_non_loopback: bool = False,
+    max_retained_jobs: int = 16,
 ) -> BenchHTTPServer:
     if host.lower() not in LOOPBACK_HOSTS:
         raise ValueError(f"refusing to bind non-loopback host: {host}")
     session_token = token or secrets.token_urlsafe(24)
     store = RunStore(runs_dir=runs_dir)
-    runner = BenchRunner(store, suite_path=suite_path, default_target_url=target_url)
+    runner = BenchRunner(
+        store,
+        suite_path=suite_path,
+        default_target_url=target_url,
+        allowed_targets=allowed_targets,
+        allow_env_api_key_non_loopback=allow_env_api_key_non_loopback,
+        max_retained_jobs=max_retained_jobs,
+    )
     return BenchHTTPServer(
         (host, port),
         store=store,
@@ -442,6 +466,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--runs-dir", default=None, help="override run storage directory")
     p.add_argument("--suite", default=None, help="override suite JSON path")
     p.add_argument("--target-url", default="http://127.0.0.1:8080", help="default inference server URL")
+    p.add_argument(
+        "--allow-target",
+        action="append",
+        default=[],
+        help="allowlist an additional non-loopback target URL (repeatable)",
+    )
+    p.add_argument(
+        "--allow-env-api-key-remote",
+        action="store_true",
+        default=False,
+        help="opt-in to forwarding STRIX_API_KEY to a non-loopback --target-url",
+    )
     p.add_argument("--token", default=None, help="explicit session token (default: random)")
     return p
 
@@ -455,9 +491,13 @@ def main(argv: list[str] | None = None) -> int:
         suite_path=args.suite,
         target_url=args.target_url,
         token=args.token,
+        allowed_targets=args.allow_target,
+        allow_env_api_key_non_loopback=args.allow_env_api_key_remote,
     )
     bound_host, bound_port = server.server_address[:2]
-    print(f"{SERVICE_NAME} listening on http://{bound_host}:{bound_port}/#token={server.token}", flush=True)
+    sidecar_url, dashboard_url = format_startup_urls(bound_host, bound_port, args.target_url, server.token)
+    print(f"{SERVICE_NAME} listening on {sidecar_url}", flush=True)
+    print(f"dashboard URL: {dashboard_url}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
