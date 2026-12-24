@@ -43,6 +43,67 @@ void check_expert_union_switch() {
     strix::env_arms::set_env(key, saved);
 }
 
+void check_tp_verify_split_head_switch() {
+    const char* key = "STRIX_HY4_TP_VERIFY_SPLIT_HEAD";
+    const char* raw = strix::envcfg::text(key);
+    const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+    strix::env_arms::set_env(key, std::nullopt);
+    CHECK(hb::rows::tp_verify_split_head_enabled());
+    strix::env_arms::set_env(key, "0");
+    CHECK(!hb::rows::tp_verify_split_head_enabled());
+    strix::env_arms::set_env(key, "1");
+    CHECK(hb::rows::tp_verify_split_head_enabled());
+    strix::env_arms::set_env(key, saved);
+}
+
+void check_rows_target_device_logits() {
+    struct ThreeArgForward {
+        struct Cfg { std::uint32_t vocab = 8; } cfg;
+        std::vector<std::uint32_t> greedy;
+        std::vector<float> dev_logits;
+        bool last_host_logits = true;
+        bool last_device_logits = true;
+        const Cfg& config() const { return cfg; }
+        void forward_rows(std::span<const std::uint32_t> toks, bool host_logits, bool device_logits = false) {
+            last_host_logits = host_logits;
+            last_device_logits = device_logits;
+            greedy.assign(toks.size(), 3U);
+            dev_logits.assign(toks.size() * cfg.vocab, 0.0F);
+            for (std::size_t r = 0; r < toks.size(); ++r) dev_logits[r * cfg.vocab + 3U] = 10.0F;
+        }
+        std::span<const std::uint32_t> rows_greedy() const { return greedy; }
+        const float* rows_logits_device() const { return dev_logits.data(); }
+        void read_f32(const float* src, std::size_t n, float* dst) const {
+            if (!last_host_logits && !last_device_logits)
+                throw std::logic_error("read_f32 called without full logits");
+            std::copy_n(src, n, dst);
+        }
+        void commit_rows(std::uint32_t) {}
+    } f;
+    hb::rows::RowsTarget<ThreeArgForward> target(f);
+    std::vector<std::uint32_t> out;
+    const std::array<std::uint32_t, 3> toks{1U, 2U, 3U};
+    // Greedy verify: neither host nor device full logits requested (TP2 split head engages).
+    target.verify(toks, out);
+    CHECK(!f.last_host_logits && !f.last_device_logits);
+    CHECK(out.size() == 3U && out[0] == 3U);
+    // Served score-reading verify: full device logits requested without host D2H copy.
+    target.verify_rows(toks, out, false, true);
+    CHECK(!f.last_host_logits && f.last_device_logits);
+    CHECK(target.logits(0U).size() == 8U);
+    // Explicit host logits request.
+    target.verify_rows(toks, out, true);
+    CHECK(f.last_host_logits && !f.last_device_logits);
+    // Sampled row rule: requests full device logits so logits() / sample_verify_rows read valid scores.
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 0.7F;
+    policy.seed = 42U;
+    target.set_row_rule(strix::spec::RowRule(policy, 1U));
+    target.verify(toks, out);
+    CHECK(!f.last_host_logits && f.last_device_logits);
+    std::printf("rows target device_logits: greedy=(0,0), served_scores=(0,1), host=(1,0), sampled=(0,1) PASS\n");
+}
+
 void check_rings(const strix::hy4::Config& c, const char* name) {
     const std::uint32_t context = 8192;
     std::uint32_t clobbered = 0;
@@ -464,6 +525,8 @@ int main(int argc, char** argv) {
         check_rings(wide, "window 512");
         if (argc > 1 && std::filesystem::exists(argv[1])) check_rings(strix::hy4::Config::from_gguf(argv[1]), "pack");
         check_expert_union_switch();
+        check_tp_verify_split_head_switch();
+        check_rows_target_device_logits();
         check_words();
         check_window_groups();
         check_nextn_rows(wide, "window 512");

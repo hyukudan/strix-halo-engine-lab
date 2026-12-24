@@ -312,7 +312,7 @@ struct Forward::Impl {
         std::uint32_t rank = 0, world = 1;
         Forward::TpGather gather;
         float* moe = nullptr;  // [2][slot] MoE gather buffer (tp::moe layout)
-        float* pick = nullptr;  // [2][2] 8 B per-rank split-argmax gather buffer ({best_val, best_idx})
+        float* pick = nullptr;  // [2][2 * max(1, verify_rows)] 8 B/row per-rank split-argmax gather buffer
         std::uint64_t calls = 0;
         // verify rows under TP (hy4_hip_rows.inc *_vrows_tp): two [2][rows_slot] swap buffers used alternately (a join's
         // slots are placed before the buffer is swapped again), this rank's routed slot ids of every row [verify_rows][top_k / 2]
@@ -329,6 +329,8 @@ struct Forward::Impl {
         bool int8_wire = false;
         strix::pair::WireRing<std::uint32_t> wire_i8;
         std::uint32_t* rows_wire_i8 = nullptr;
+        // Split TP2 verify head for greedy passes (STRIX_HY4_TP_VERIFY_SPLIT_HEAD, default on; both ranks must agree).
+        bool verify_split_head = true;
     } tp;
     // The one-node form inside a TP rank for a scope: prefill (each rank runs the whole prompt) and the next-token block
     // (the drafter, rank 0 only). Both ranks hold the whole pack; no gather runs in the scope.
@@ -1736,7 +1738,7 @@ struct Forward::Impl {
     void allocate_tp() {
         const std::size_t m = htp::moe(0U, c.top_k, c.latent, c.shared_ff).slot;
         if (tp.moe == nullptr) tp.moe = alloc<float>(2U * m);
-        if (tp.pick == nullptr) tp.pick = alloc<float>(4U);
+        if (tp.pick == nullptr) tp.pick = alloc<float>(4U * std::max<std::size_t>(1U, vr.max));
         if (vr.max != 0U && tp.rows == nullptr) {  // the largest join of a verify pass, per rank: o, f, dense act, MoE slot
             tp.rows_slot = std::size_t{vr.max} * std::max({std::size_t{32U} * c.v_head, std::size_t{c.hidden} / 2U,
                                                              std::size_t{c.dense_ff} / 2U, m});
@@ -3658,12 +3660,16 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (impl_->nx.on) impl_->allocate_nextn(o.wide_cohort);
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);
 }
-void Forward::forward_rows(std::span<const std::uint32_t> tokens, bool logits) { impl_->forward_rows(tokens, logits); }
+void Forward::forward_rows(std::span<const std::uint32_t> tokens, bool logits, bool device_logits) {
+    impl_->forward_rows(tokens, logits, device_logits);
+}
 const float* Forward::rows_logits_device() const noexcept { return impl_->vr.logits; }
 bool Forward::sample_verify_rows(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,
                                  std::span<std::uint32_t> ids) {
     if (!device_token_sampling_enabled(sampler.policy())) return false;
     const auto& vr = impl_->vr;
+    if (!vr.logits_full)
+        throw std::logic_error("hy4 hip forward: sample_verify_rows requires full device logits");
     if (!has_head() || ids.empty() || row >= vr.rows || ids.size() > vr.rows - row ||
         ids.size() > device_sample_max_rows)
         throw std::invalid_argument("invalid Hy4 sample rows");
@@ -3803,6 +3809,7 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather) {
     im.tp.calls = 0;
     // both ranks must agree (the wire halves the message: a disagreement fails at the first gather's size check)
     im.tp.bf16 = strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true);
+    im.tp.verify_split_head = rows::tp_verify_split_head_enabled();
 }
 std::uint32_t Forward::tp_gathers_per_step() const noexcept {
     return impl_->tp.world == 2U ? htp::step_count(htp::dims_of(impl_->c)).gathers : 0U;
