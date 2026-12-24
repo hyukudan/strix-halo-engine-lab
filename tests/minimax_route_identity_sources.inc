@@ -34,6 +34,7 @@
 // Refreshed 11 receipts after cache P1 fixes (disk-root DirectoryLock + typed corruption, glm-align/stable_prefix/ephemeral_prefix, fork_slot catch, fair scoped eviction) and Hy4.1 CMake/builtin entries; no MiniMax selector changed.
 // Refreshed cohort_lane_store.cpp receipt after non-blocking load_disk_root DirectoryLock fix; no MiniMax selector changed.
 // Refreshed 16 receipts and added src/moe_core/grouped_int4_g128.hpp (Hy4 INT4 g128 reference, not selected by MiniMax) after Hy4/CUDA/TierStream/cache/review3/opt-in DeviceExchange routing merges through 8b98c933e1; no MiniMax arithmetic selector changed.
+// Refreshed context_proposer.hpp receipt after enabling default edit_copy_scan=256 (lookup-miss fallback, STRIX_SPEC_EDIT_COPY_SCAN=0 disables); no MiniMax selector changed.
 {"CMakeLists.txt", 0x197c3a3ad180be4bULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x48b9ac8bc98fb9d2ULL},
@@ -171,7 +172,7 @@
 {"include/strix/spec/lane/propose_round.hpp", 0xf4db5d16ac994c9dULL},
 {"include/strix/spec/lane/round_depth.hpp", 0x6701db39791e1f16ULL},
 {"include/strix/spec/lookup/consensus_copy.hpp", 0x291d8a5b42c5d8bdULL},
-{"include/strix/spec/lookup/context_proposer.hpp", 0xf9a3f70fa471b649ULL},
+{"include/strix/spec/lookup/context_proposer.hpp", 0x68106a8ceae57caaULL},
 {"include/strix/spec/lookup/index.hpp", 0xecec998731ce76e5ULL},
 {"include/strix/spec/selector/arm_selector.hpp", 0x817ba358893d1f7bULL},
 {"include/strix/spec/selector/block_setup.hpp", 0xa1123311c6048799ULL},

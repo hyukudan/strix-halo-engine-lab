@@ -605,7 +605,7 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         if(i.suffix) i.suffix->append(pending);
         const bool compete=i.selector && i.mtp->draft_head() && !multi_lane && (cost_model || sampler);
         const bool can_block=i.block && !full_chain && i.window && depth &&
-            (!sampler || (!multi_lane && !sampler->coupled() && sampler->policy().temperature>0)) &&
+            (!sampler || (!sampler->coupled() && sampler->policy().temperature>0)) &&
             i.block->sampling(sampler?sampler->policy().temperature:0.0,
                 sampler?speculation_rng_detail::identity_key(sampler->rng_identity()):0U,compete);
         if(can_block && compete)
@@ -628,7 +628,7 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
                     for(std::size_t r=0;r<n;++r)
                         i.lookup_drafts.push_back(i.mtp->block_draft(i.ds.position+1U+r,b.tokens[r],b.q[r]));
                 }
-                const auto suffix_limit=(i.window && i.window->supports_chained_verify())
+                const auto suffix_limit=(!multi_lane && i.window && i.window->supports_chained_verify())
                     ? spec::compute_suffix_tail_draft_limit(depth,spec::spec_suffix_max_rows(),budget,remaining)
                     : depth;
                 i.extend_block(suffix_limit,static_cast<bool>(sampler));

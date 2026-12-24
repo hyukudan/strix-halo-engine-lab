@@ -968,8 +968,10 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
         // Rows past the active prefix are padding (outside the expert union) and never decided; the decisions are
         // positional (first + row), as the single-request verify's.
         const auto active=active_rows(q);
+        const bool fixed_sample=i.block_bound && sampler && !sampler->coupled() && i.prefix;
         if(sampler) p.capture->set_row_selection(i.sampled_selection(sampler,session.next_position+1U,p.capture->source_stream(),
-            active,std::min(active,q.budget),q.drafts,q.eos));
+            active,fixed_sample?std::min({active,q.budget,static_cast<std::uint32_t>(q.drafts.size()+1U)}):std::min(active,q.budget),
+            fixed_sample?q.drafts.first(std::min<std::size_t>(active-1U,q.drafts.size())):q.drafts,q.eos));
         p.greedy=!sampler && !q.transaction;
         p.pending=pending;
         if(p.greedy && !batch_candidate)
