@@ -3339,12 +3339,19 @@ void test_burst_prefix_auto_non_ds41() {
     struct LaneStateMockBackend final : FakeBackend {
         bool supports_state = true;
         std::uint64_t restore_align = 16U;
+        bool cuttable_pieces = false;
         std::uint64_t prefill_rows = 0U;
         LaneStateMockBackend(std::uint32_t lanes, std::uint32_t rows, std::uint32_t vocab,
                              bool state_ok, std::uint64_t align)
             : FakeBackend(lanes, rows, vocab), supports_state(state_ok), restore_align(align) {}
         bool lane_state_supported() const override { return supports_state; }
         std::uint64_t lane_restore_alignment() const override { return restore_align; }
+        PromptPieceRule prompt_piece_rule() const override {
+            return cuttable_pieces ? PromptPieceRule{4U, 4U} : PromptPieceRule{};
+        }
+        std::uint64_t prompt_call_chunk(std::uint64_t rows) const override {
+            return cuttable_pieces ? std::min<std::uint64_t>(rows, 32U) : FakeBackend::prompt_call_chunk(rows);
+        }
         void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> prompt, bool reset,
                              const CohortPrefillScope& scope) override {
             prefill_rows += prompt.size();
@@ -3507,6 +3514,166 @@ void test_burst_prefix_auto_non_ds41() {
         check(results.size() == 4U && decoder.burst_prefix_waits() == 0U && decoder.burst_prefix_checkpoints() == 0U &&
                   home.restores == 0U,
               "burst prefix guard (STRIX_SERVE_BURST_PREFIX=0): kill-switch disables sharing");
+    }
+
+    // 5. Cold system-prompt root (stable_prefix) + burst sharing together:
+    //    alignments 1 and 16, C = 2..8, unbounded and bounded slices, plus 4-mark queue depth
+    //    (stable_prefix + ephemeral_prefix + burst boundary + aligned_capture_boundary).
+    {
+        struct MockRootCheckpointHome final : CohortLaneHome {
+            LaneStateMockBackend& backend;
+            bool emit_aligned_boundary = true;
+            std::vector<std::pair<std::vector<std::uint32_t>, std::vector<std::uint32_t>>> entries;
+            std::vector<std::uint64_t> captured_lengths;
+            std::uint64_t restores = 0U;
+            MockRootCheckpointHome(LaneStateMockBackend& b, bool aligned_on)
+                : backend(b), emit_aligned_boundary(aligned_on) {}
+            bool supports_prompt_checkpoints() const noexcept override { return true; }
+            bool supports_root_checkpoint() const noexcept override { return true; }
+            std::uint64_t aligned_capture_boundary(const CohortRequest& request,
+                                                   std::uint64_t prompt_start) const noexcept override {
+                if (!emit_aligned_boundary || !request.retain || request.turn || request.prompt_scores) return 0U;
+                const std::uint64_t suffix = backend.prefill_emits_first() ? 0U : 1U;
+                if (request.prompt.size() <= suffix) return 0U;
+                const std::uint64_t prompt_rows = request.prompt.size() - suffix;
+                const std::uint64_t a = std::max<std::uint64_t>(backend.lane_restore_alignment(), 1U);
+                if (a <= 1U || prompt_rows % a == 0U) return 0U;
+                const std::uint64_t rows = (prompt_rows / a) * a;
+                return rows > prompt_start ? rows : 0U;
+            }
+            std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) override {
+                if (!request.reuse) return 0U;
+                std::size_t best_idx = entries.size();
+                std::size_t best_len = 0U;
+                for (std::size_t i = 0U; i < entries.size(); ++i) {
+                    const auto& key = entries[i].first;
+                    if (key.size() <= best_len || key.size() >= request.prompt.size()) continue;
+                    if (std::equal(key.begin(), key.end(), request.prompt.begin())) {
+                        best_len = key.size();
+                        best_idx = i;
+                    }
+                }
+                if (best_idx == entries.size()) return 0U;
+                backend.restore_ctx(lane, entries[best_idx].second);
+                ++restores;
+                return best_len;
+            }
+            void prompt_read(std::uint32_t lane, const CohortRequest&,
+                             std::span<const std::uint32_t> committed) noexcept override {
+                if (committed.empty()) return;
+                captured_lengths.push_back(committed.size());
+                std::vector<std::uint32_t> key(committed.begin(), committed.end());
+                auto snap = backend.snapshot_ctx(lane);
+                for (auto& entry : entries) {
+                    if (entry.first == key) {
+                        entry.second = std::move(snap);
+                        return;
+                    }
+                }
+                entries.emplace_back(std::move(key), std::move(snap));
+            }
+            void retire(std::uint32_t, const CohortRequest&, std::span<const std::uint32_t>, bool) noexcept override {}
+        };
+
+        const auto has_mark = [](const std::vector<std::uint64_t>& marks, std::uint64_t target) {
+            return std::ranges::find(marks, target) != marks.end();
+        };
+
+        const std::uint64_t root_len = 32U;
+        const std::uint64_t cold_rows = shared_len + suffix_len - 1U;
+        for (const std::uint64_t test_align : {std::uint64_t{1U}, std::uint64_t{16U}}) {
+            const std::uint64_t want_boundary = (shared_len / test_align) * test_align;
+            for (const bool bounded : {false, true}) {
+                for (std::uint32_t c = 2U; c <= 8U; ++c) {
+                    auto reqs = make_burst(c);
+                    for (auto& r : reqs) r.stable_prefix = static_cast<std::uint32_t>(root_len);
+                    std::vector<std::vector<std::uint32_t>> expected;
+                    for (const auto& r : reqs) expected.push_back(solo_ids(r));
+
+                    LaneStateMockBackend backend(c, std::max<std::uint32_t>(c, 8U), vocab, /*state_ok=*/true,
+                                                 test_align);
+                    backend.cuttable_pieces = bounded;
+                    MockRootCheckpointHome home(backend, /*aligned_on=*/true);
+                    CohortConfig cfg;
+                    cfg.context_draft = false;
+                    cfg.prompt_slice = bounded ? 32U : 256U;
+                    cfg.prompt_slice_decoding = bounded ? 16U : 0U;
+                    cfg.lane_home = &home;
+                    CohortDecoder decoder(backend, cfg);
+                    for (const auto& r : reqs) decoder.submit(r);
+                    decoder.run();
+                    const auto results = decoder.take_finished();
+                    const std::string tag = "burst+root align=" + std::to_string(test_align) +
+                                            (bounded ? " bounded" : " unbounded") + " C=" + std::to_string(c);
+                    check(results.size() == c, tag + ": all requests finish");
+                    check(decoder.burst_prefix_waits() >= 1U, tag + ": followers waited for leader");
+                    check(home.restores == c - 1U,
+                          tag + ": C-1 followers restored (" + std::to_string(home.restores) + ")");
+                    check(has_mark(home.captured_lengths, root_len), tag + ": captured stable_prefix root mark");
+                    check(has_mark(home.captured_lengths, want_boundary), tag + ": captured deeper burst boundary");
+                    const std::uint64_t expected_prefill = cold_rows + (c - 1U) * (cold_rows - want_boundary);
+                    check(backend.prefill_rows == expected_prefill,
+                          tag + ": prefill rows saved at burst boundary (" + std::to_string(backend.prefill_rows) +
+                              " vs " + std::to_string(expected_prefill) + ")");
+                    std::uint32_t cold_lanes = 0U;
+                    for (const auto& res : results) {
+                        check(res.error.empty() && res.ids == expected.at(static_cast<std::size_t>(res.id - 1U)),
+                              tag + ": preserves solo ids for req " + std::to_string(res.id));
+                        if (res.restored == 0U) ++cold_lanes;
+                        else check(res.restored == want_boundary,
+                                   tag + ": follower restored burst boundary (" + std::to_string(res.restored) +
+                                       " vs " + std::to_string(want_boundary) + ")");
+                    }
+                    check(cold_lanes == 1U, tag + ": exactly one cold leader");
+                }
+            }
+        }
+
+        // 4-mark queue depth check: stable_prefix (32) + ephemeral_prefix (48) + burst boundary (80) +
+        // aligned_capture_boundary (96) must all survive in share_at + share_next[3].
+        for (const bool bounded : {false, true}) {
+            const std::uint32_t c = 4U;
+            const std::uint64_t eph_len = 48U;
+            const std::uint64_t want_boundary = (shared_len / align) * align;  // 80
+            const std::uint64_t aligned_end = (cold_rows / align) * align;     // 96
+            auto reqs = make_burst(c);
+            for (auto& r : reqs) {
+                r.stable_prefix = static_cast<std::uint32_t>(root_len);
+                r.ephemeral_prefix = static_cast<std::uint32_t>(eph_len);
+            }
+            std::vector<std::vector<std::uint32_t>> expected;
+            for (const auto& r : reqs) expected.push_back(solo_ids(r));
+
+            LaneStateMockBackend backend(c, 8U, vocab, /*state_ok=*/true, align);
+            backend.cuttable_pieces = bounded;
+            MockRootCheckpointHome home(backend, /*aligned_on=*/true);
+            CohortConfig cfg;
+            cfg.context_draft = false;
+            cfg.prompt_slice = bounded ? 32U : 256U;
+            cfg.prompt_slice_decoding = bounded ? 16U : 0U;
+            cfg.lane_home = &home;
+            CohortDecoder decoder(backend, cfg);
+            for (const auto& r : reqs) decoder.submit(r);
+            decoder.run();
+            const auto results = decoder.take_finished();
+            const std::string tag = std::string("burst+root+ephemeral+aligned ") + (bounded ? "bounded" : "unbounded");
+            check(results.size() == c, tag + ": all requests finish");
+            check(has_mark(home.captured_lengths, root_len), tag + ": captured stable_prefix (32)");
+            check(has_mark(home.captured_lengths, eph_len), tag + ": captured ephemeral_prefix (48)");
+            check(has_mark(home.captured_lengths, want_boundary), tag + ": captured burst boundary (80)");
+            check(has_mark(home.captured_lengths, aligned_end), tag + ": captured aligned boundary (96)");
+            const std::uint64_t expected_prefill = cold_rows + (c - 1U) * (cold_rows - want_boundary);
+            check(backend.prefill_rows == expected_prefill,
+                  tag + ": prefill rows saved (" + std::to_string(backend.prefill_rows) + " vs " +
+                      std::to_string(expected_prefill) + ")");
+            for (const auto& res : results) {
+                check(res.error.empty() && res.ids == expected.at(static_cast<std::size_t>(res.id - 1U)),
+                      tag + ": preserves solo ids for req " + std::to_string(res.id));
+                if (res.restored != 0U)
+                    check(res.restored == want_boundary,
+                          tag + ": follower restored burst boundary (" + std::to_string(res.restored) + ")");
+            }
+        }
     }
 }
 

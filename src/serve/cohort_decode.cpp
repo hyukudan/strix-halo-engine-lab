@@ -579,8 +579,8 @@ struct CohortDecoder::Lane {
     bool home_read = false;           // the shared KV home saw the lane's prompt boundary (CohortLaneHome::prompt_read)
     // CohortConfig::burst_prefix_rows / stable_prefix / ephemeral_prefix / aligned_capture_boundary:
     // the next shared boundary a waiting request or follow-up restores (0 = none), whether the lane reached it,
-    // and up to two strictly later queued interior marks (so system-prompt roots, ephemeral boundaries, and
-    // aligned prompt boundaries never suppress one another).
+    // and up to three strictly later queued interior marks (so system-prompt roots, ephemeral boundaries,
+    // burst boundaries, and aligned prompt boundaries never suppress one another).
     std::uint64_t share_at = 0;
     bool share_done = false;
     bool share_aligned = false;
@@ -588,7 +588,7 @@ struct CohortDecoder::Lane {
         std::uint64_t at = 0;
         bool aligned = false;
     };
-    std::array<ShareMark, 2> share_next{};
+    std::array<ShareMark, 3> share_next{};
     std::uint8_t share_next_count = 0;
     void enqueue_share_mark(std::uint64_t at, bool aligned) noexcept {
         if (at == 0U) return;
@@ -2294,6 +2294,9 @@ bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
             l.share_at = boundary;
             l.share_aligned = false;
             if (prev_aligned > boundary) l.enqueue_share_mark(prev_aligned, true);
+        } else if (boundary > l.share_at && l.prompt_read <= boundary &&
+                   (config_.prompt_slice_decoding == 0U || l.prompt_read <= l.prompt_start)) {
+            l.enqueue_share_mark(boundary, false);
         }
         if (boundary >= l.share_at) return true;  // its checkpoint at share_at matches this prompt
     }
