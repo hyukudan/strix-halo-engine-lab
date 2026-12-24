@@ -117,6 +117,9 @@ public:
 // Parses a Hy4 Config from a HuggingFace checkpoint directory (config.json + Engram lookup_table tensor).
 [[nodiscard]] Config load_hy4_hf_config(const std::filesystem::path& checkpoint_path);
 
+// Auto-dispatches Config loading from either a GGUF file or a HuggingFace PackCheckpoint path.
+[[nodiscard]] Config load_hy4_config(const std::filesystem::path& checkpoint_path);
+
 // Opens a GGUF TensorSource from one or more split GGUF part paths.
 [[nodiscard]] std::unique_ptr<TensorSource> open_gguf_tensor_source(std::span<const std::filesystem::path> parts);
 

@@ -2,7 +2,7 @@
 # Entries still describe installed commands and inspection-only builds.
 strix_register_model_family(KEY inkling2 DESCRIPTIONS inkling2_mini INSPECTION_ONLY inkling2_small
     SERVICE strix_inkling2_mini_serve_engine ENGINE_KEY inkling2 ADAPTER strix::inkling2::serve_engine)
-strix_register_model_family(KEY hy4_flash DESCRIPTIONS hy4_flash hy4_1_flash
+strix_register_model_family(KEY hy4_flash DESCRIPTIONS hy4_flash hy4_1_flash hy4_1_flash_int4
     SERVICE strix_hy4_session_service ADAPTER strix::hy4::serve)
 strix_register_model_family(KEY ernie DESCRIPTIONS ernie_5_5_flash_preview
     SERVICE strix_ernie_session_service ADAPTER strix::ernie::serve_engine HIP_PRODUCTS strix-ernie-rank)

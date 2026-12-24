@@ -24,6 +24,8 @@
 #include "device/hip_cost_identity.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/hy4/hf_assets.hpp"
+#include "strix/hy4/tensor_source.hpp"
 #include "strix/hy4/tp_layout.hpp"
 #include "strix/hy4/placement_policy.hpp"
 #include "strix/hy4/profile_options.hpp"
@@ -254,7 +256,7 @@ int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint3
         std::cout << "pair window rows " << o.prompt_rows << " (from --window-costs, " << prompt.size() << " tokens)" << '\n';
     }
     if (o.prompt_rows == 0U) throw std::invalid_argument("the pair runs the prompt in windows: --prompt-rows R");
-    const auto full = strix::hy4::Config::from_gguf(o.parts.front());
+    const auto full = strix::hy4::load_hy4_config(o.parts.front());
     const std::uint32_t depth = o.depth != 0U ? o.depth : full.layers;
     const auto rank_devices = strix::plan::rank_devices(strix::device::resolved_process_topology());
     const auto legacy_cut = strix::hy4::hipbind::pair_cut(depth);
@@ -447,7 +449,7 @@ int run_pair_stages(strix::hy4::hipbind::ForwardOptions o, const std::vector<std
     const auto ms_since = [](clock::time_point t) { return std::chrono::duration<double, std::milli>(clock::now() - t).count(); };
     const unsigned rank = strix::pair::env_rank("HY4");
     if (o.prompt_rows == 0U) throw std::invalid_argument("the pair runs the prompt in windows: --prompt-rows R");
-    const auto full = strix::hy4::Config::from_gguf(o.parts.front());
+    const auto full = strix::hy4::load_hy4_config(o.parts.front());
     const std::uint32_t depth = o.depth != 0U ? o.depth : full.layers;
     const auto map = strix::pair::StageMap::parse(map_text, depth);
     layers::check_stage_map(map, rank, true);
@@ -764,7 +766,7 @@ int run(int argc, char** argv) {
     if (samples && (tp_rank >= 0 || strix::envcfg::text("HY4_RANK") || !deploy_file.empty() ||
                     !teacher.empty() || gref.on))
         throw std::invalid_argument("Hy4 CLI sampling requires single-rank generation without teacher or reference capture");
-    if (o.parts.size() == 1U) {
+    if (o.parts.size() == 1U && !strix::hy4::is_hf_checkpoint_path(o.parts.front())) {
         const auto parts = strix::weight_pack::gguf_parts(o.parts.front().string());
         o.parts.assign(parts.begin(), parts.end());
     }
@@ -797,7 +799,7 @@ int run(int argc, char** argv) {
     auto spec_run = strix::hy4::speculation_run_from_arguments(
         args, strix::envcfg::text(strix::session::speculation_environment), {!teacher.empty(), !dump_path.empty()});
     if (!o.parts.empty() && (!print_config || deployment || (layer_pair && !pair_receipt.empty())))
-        spec_run.block_in_pack = strix::hy4::Config::from_gguf(o.parts.front()).nextn > 0U;
+        spec_run.block_in_pack = strix::hy4::load_hy4_config(o.parts.front()).nextn > 0U;
     spec_run.whole_model = o.depth == 0U;
     const bool spec_room = prompt.size() + gen + hr::kMaxVerifyRows <= o.context;
     std::optional<strix::serve::Json> placement_config;
@@ -850,7 +852,7 @@ int run(int argc, char** argv) {
     if (layer_pair && !rows_explicit) {
         std::uint32_t picked = strix::hy4::hipbind::pair_window_rows(prompt.size(), window_costs);
         if (picked == 0U && stage_route && !o.parts.empty() && !prompt.empty()) {
-            const std::uint32_t depth = o.depth != 0U ? o.depth : strix::hy4::Config::from_gguf(o.parts.front()).layers;
+            const std::uint32_t depth = o.depth != 0U ? o.depth : strix::hy4::load_hy4_config(o.parts.front()).layers;
             picked = strix::hy4::hipbind::pair_stage_plan(prompt.size(), depth).choice.chunk;
         }
         if (picked != 0U && picked != o.prompt_rows) {
@@ -867,7 +869,12 @@ int run(int argc, char** argv) {
         dfly_arm.empty() && (dfly_text.empty() || dfly_text == "off") &&
         (o.verify_rows == 0U || o.verify_rows == hr::kMaxVerifyRows);
     const std::string device_product = keyed_route ? strix::device::hip_cost_device_identity() : std::string{};
-    const std::string pack_name = keyed_route ? o.parts.front().filename().string() : std::string{};
+    const std::string pack_name = keyed_route ? [&] {
+        auto p = o.parts.front().lexically_normal();
+        auto name = p.filename().string();
+        if (name.empty()) name = p.parent_path().filename().string();
+        return name;
+    }() : std::string{};
     const bool mtp_decode = strix::hy4::speculation(spec_run).enabled && gen > 1U && spec_room;
     const hp::RankExecution rank_run{device_product, pack_name, static_cast<std::uint32_t>(prompt.size()), o.context, gen,
                                      std::max(repeat, 1U), mtp_decode ? "mtp" : "plain"};
@@ -893,7 +900,7 @@ int run(int argc, char** argv) {
         // Inspection without a rank can still request an explicit pair inventory.
         if (profile.profile == strix::profile::Name::turbo)
             throw std::invalid_argument("--deploy: Hy4 TURBO iu4 images are not in the pair census");
-        const auto cfg = strix::hy4::Config::from_gguf(o.parts.front());
+        const auto cfg = strix::hy4::load_hy4_config(o.parts.front());
         std::vector<strix::gguf::FileInfo> infos;
         for (const auto& part : o.parts) infos.push_back(strix::gguf::read_file(part));
         std::vector<strix::hy4::hipbind::TensorSize> sizes;
@@ -989,7 +996,7 @@ int run(int argc, char** argv) {
     const auto rank_devices = strix::plan::rank_devices(strix::device::resolved_process_topology());
     if (layer_pair && stage_route && o.prompt_rows != 0U &&
         !strix::plan::asymmetric_bandwidth(rank_devices) && !strix::plan::asymmetric_capacity(rank_devices)) {
-        const std::uint32_t depth = o.depth != 0U ? o.depth : strix::hy4::Config::from_gguf(o.parts.front()).layers;
+        const std::uint32_t depth = o.depth != 0U ? o.depth : strix::hy4::load_hy4_config(o.parts.front()).layers;
         const auto plan = strix::hy4::hipbind::pair_stage_plan(prompt.size(), depth, o.prompt_rows);
         std::cout << "pair plan rows " << o.prompt_rows << " map " << plan.map.text() << " (" << plan.choice.reason << ")\n";
         if (plan.map.virtual_stages() > 1U) stage_map = plan.map.text();

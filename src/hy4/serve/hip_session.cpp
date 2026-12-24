@@ -1,6 +1,7 @@
 #include "hy4/serve/session_service.hpp"
 
 #include "strix/hy4/hf_assets.hpp"
+#include "strix/hy4/tensor_source.hpp"
 
 #include "hy4/hip/cohort_backend.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
@@ -534,7 +535,7 @@ std::string router_identity(const Options& options, const ModelContentIdentity& 
 SessionAssets load_pair_service(const Options& options, const PackFacts& pack, hb::ForwardOptions native,
                                 std::uint64_t profile, std::uint32_t prompt_rows) {
     const auto rank = options.pair_rank.value();
-    const auto layers = Config::from_gguf(native.parts.front()).layers;
+    const auto layers = load_hy4_config(native.parts.front()).layers;
     if (options.pair_cut >= layers) throw std::invalid_argument("--pair-cut must leave Hy4 layers on both ranks");
     native.first = rank == 0U ? 0U : options.pair_cut;
     native.last = rank == 0U ? options.pair_cut : layers;

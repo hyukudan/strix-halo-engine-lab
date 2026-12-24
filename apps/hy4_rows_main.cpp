@@ -363,6 +363,7 @@ int main(int argc, char** argv) {
                 contents.emplace_back(v.substr(0, eq), strix::cli::read_digit_run_ids(v.substr(eq + 1U)));
             }
             else if (a == "--context" && more) o.context = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            else if (a == "--layers" && more) o.depth = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             else if (a == "--prompt-rows" && more) o.prompt_rows = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             else if (a == "--reps" && more) reps = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             else if (a == "--spec" && more) spec_n = static_cast<std::uint32_t>(std::stoul(argv[++i]));

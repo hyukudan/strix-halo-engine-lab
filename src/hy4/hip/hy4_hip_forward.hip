@@ -84,6 +84,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/session/state_image.hpp"
 #include "strix/hip_moe_a8_down.hpp"
+#include "strix/hip_moe_int4_g128_ref.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/hip_ds41_formats.hpp"
@@ -139,6 +140,12 @@ std::uint64_t row_bytes(std::uint32_t type, std::uint64_t width) {
     return width / g->block_elements * g->block_bytes;
 }
 
+// Resolves a Hy4 tensor storage tag (GGML type id or kTensorTypeInt4G128) into a shared MoE WeightOperand.
+[[nodiscard]] constexpr a8::WeightOperand weight_operand_of(std::uint32_t type) noexcept {
+    if (type == strix::hy4::kTensorTypeInt4G128) return a8::WeightOperand::int4_g128;
+    return a8::operand_from_ggml_type(type);
+}
+
 struct DevMem {
     void* p = nullptr;
     DevMem() = default;
@@ -184,6 +191,8 @@ struct Forward::Impl {
     // across 42 layers + 2 for the head); 0/false = separate launches.
     bool fused_hc = strix::envcfg::strict_flag("STRIX_HY4_FUSED_HC", true);
     bool pf_trace = strix::envcfg::flag("STRIX_HY4_PF_TRACE", false);
+    // Opt-in slow FP32 BASE reference for native int4_g128 routed experts (Chunk<int4_g128>, per-layer verification).
+    bool int4_g128_fp32_ref = strix::envcfg::strict_flag("STRIX_HY4_INT4_G128_FP32_REF", false);
 
     std::vector<DevMem> mem;  // every allocation (weights, caches, workspace)
     std::map<std::string, Tensor> w;
@@ -2350,28 +2359,41 @@ struct Forward::Impl {
             } else if (wg.type == kTypeBf16 || wg.type == 8U) {  // next-token block (BF16 or compact Q8_0)
                 experts_dense(wg, wu, wd, z, sid, raw, static_cast<std::uint32_t>(K));  // a TP rank: its 8 slots into its tp::moe slot
             } else {
-                const std::uint64_t I = c.expert_ff;
-                a8::Request rq;
-                rq.enabled = true;
-                rq.approved_numerical_identity = a8::numerical_identity_for_gate_type(wg.type);
-                rq.input = a8::InputKind::fp32;
-                rq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
-                rq.gate_type = wg.type;
-                rq.up_type = wu.type;
-                a8::Bindings b{dev(z, L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(sid, K * 4U), dev(pcodes, L),
-                               dev(pdeltas, L / 32U * 4U), dev(psums, L / 32U * 4U), dev(ps, 4U), dev(pout, K * 2U * I * 4U)};
-                a8::enqueue_probe(rq, b, s);
-                a8::DownRequest dq;
-                dq.enabled = true;
-                dq.approved_numerical_identity = a8::down_numerical_identity(wd.type);
-                dq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K)};
-                dq.weight_type = wd.type;
-                dq.swiglu_limit = c.swiglu_limit;
-                a8::DownBindings db{dev(pout, K * 2U * I * 4U), dev(wd.p, wd.bytes), dev(sid, K * 4U), dev(dcodes, K * I),
-                                    dev(ddeltas, K * I / 32U * 4U), dev(dsums, K * I / 32U * 4U), dev(raw, K * L * 4U),
-                                    dev(ds, 4U), {0U, 0U}};
-                a8::enqueue_down_activation_quantize(dq, db, s);
-                a8::enqueue_down_rawdots(dq, db, s);
+                const a8::WeightOperand gate_op = weight_operand_of(wg.type);
+                const a8::WeightOperand up_op = weight_operand_of(wu.type);
+                const a8::WeightOperand down_op = weight_operand_of(wd.type);
+                if (int4_g128_fp32_ref && gate_op == a8::WeightOperand::int4_g128 &&
+                    up_op == a8::WeightOperand::int4_g128 && down_op == a8::WeightOperand::int4_g128) {
+                    const a8::Int4G128Fp32RefShape rs{c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
+                    const a8::Int4G128Fp32RefBindings rb{z, wg.p, wu.p, wd.p, sid, nullptr, pout, raw, nullptr, ps};
+                    a8::enqueue_int4_g128_fp32_reference(rs, a8::InputKind::fp32, c.swiglu_limit, rb, s);
+                } else {
+                    const std::uint64_t I = c.expert_ff;
+                    a8::Request rq;
+                    rq.enabled = true;
+                    rq.approved_numerical_identity = a8::numerical_identity_for_gate(gate_op);
+                    rq.input = a8::InputKind::fp32;
+                    rq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
+                    rq.gate_type = a8::ggml_type_of(gate_op);
+                    rq.up_type = a8::ggml_type_of(up_op);
+                    rq.gate_operand = gate_op;
+                    rq.up_operand = up_op;
+                    a8::Bindings b{dev(z, L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(sid, K * 4U), dev(pcodes, L),
+                                   dev(pdeltas, L / 32U * 4U), dev(psums, L / 32U * 4U), dev(ps, 4U), dev(pout, K * 2U * I * 4U)};
+                    a8::enqueue_probe(rq, b, s);
+                    a8::DownRequest dq;
+                    dq.enabled = true;
+                    dq.approved_numerical_identity = a8::down_numerical_identity(down_op);
+                    dq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K)};
+                    dq.weight_type = a8::ggml_type_of(down_op);
+                    dq.weight_operand = down_op;
+                    dq.swiglu_limit = c.swiglu_limit;
+                    a8::DownBindings db{dev(pout, K * 2U * I * 4U), dev(wd.p, wd.bytes), dev(sid, K * 4U), dev(dcodes, K * I),
+                                        dev(ddeltas, K * I / 32U * 4U), dev(dsums, K * I / 32U * 4U), dev(raw, K * L * 4U),
+                                        dev(ds, 4U), {0U, 0U}};
+                    a8::enqueue_down_activation_quantize(dq, db, s);
+                    a8::enqueue_down_rawdots(dq, db, s);
+                }
             }
             // each expert's down Linear output is its bf16 rounding: read so by the combine (decode_fuse, one launch fewer;
             // under tensor parallelism the peer's slots arrive unrounded and are rounded on the same read) or stored here.
@@ -2884,20 +2906,41 @@ struct Forward::Impl {
         check(hipGetLastError(), "attention rows launch");
     }
 
-    // Routed experts of the window on the shared grouped FP16 prefill core (known_rows::enqueue_prefill form 3, K-quant
-    // envelope): raw slot dots pr.rawdots [R][top_k][latent].
-    void experts_rows(std::uint32_t l, std::uint32_t R) {
+    // Routed experts of the window on the shared grouped prefill core (known_rows::enqueue_prefill via WeightOperand:
+    // K-quant FP16/A8 envelope or native int4_g128 A8 iu8 WMMA form 71): raw slot dots pr.rawdots [R][top_k][latent].
+    // Returns true when each raw slot dot has already been rounded to BF16 by the down kernel's store epilogue.
+    bool experts_rows(std::uint32_t l, std::uint32_t R) {
         namespace kr = strix::moe_q4k_a8::known_rows;
         const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
         const auto& wu = t(blk(l, "ffn_up_exps.weight"));
         const auto& wd = t(blk(l, "ffn_down_exps.weight"));
+        const a8::WeightOperand gate_op = weight_operand_of(wg.type);
+        const a8::WeightOperand up_op = weight_operand_of(wu.type);
+        const a8::WeightOperand down_op = weight_operand_of(wd.type);
+        const bool is_int4_g128 = gate_op == a8::WeightOperand::int4_g128 &&
+                                  up_op == a8::WeightOperand::int4_g128 &&
+                                  down_op == a8::WeightOperand::int4_g128;
+        if (int4_g128_fp32_ref && is_int4_g128) {
+            if (pr.compact_dots != nullptr)
+                throw std::logic_error("hy4 hip forward: STRIX_HY4_INT4_G128_FP32_REF does not support compact BF16 rawdots");
+            check(hipMemsetAsync(pr.status, 0, std::size_t{R} * sizeof(*pr.status), s), "int4_g128 ref status clear");
+            const a8::Int4G128Fp32RefShape rs{c.latent, c.expert_ff, c.experts, c.top_k, R};
+            const a8::Int4G128Fp32RefBindings rb{pr.zb, wg.p, wu.p, wd.p, pr.ids, nullptr, pr.hout, pr.rawdots, nullptr, pr.status};
+            a8::enqueue_int4_g128_fp32_reference(rs, a8::InputKind::bf16, c.swiglu_limit, rb, s);
+            strix::core::enqueue_first_nonzero_u32(pr.status, R, pr.layer_fault + l, s);
+            check(hipGetLastError(), "int4_g128 ref prefill status fold launch");
+            return false;
+        }
         const std::uint64_t K = c.top_k, I = c.expert_ff, L = c.latent;
         a8::Request rq;
         rq.enabled = true;
+        rq.approved_numerical_identity = a8::numerical_identity_for_gate(gate_op);
         rq.input = a8::InputKind::bf16;
         rq.shape = {c.latent, c.expert_ff, c.experts, c.top_k, R};
-        rq.gate_type = wg.type;
-        rq.up_type = wu.type;
+        rq.gate_type = a8::ggml_type_of(gate_op);
+        rq.up_type = a8::ggml_type_of(up_op);
+        rq.gate_operand = gate_op;
+        rq.up_operand = up_op;
         rq.swiglu_limit = c.swiglu_limit;
         kr::PrefillRows v;
         v.input = {pr.zb, L * 2U};
@@ -2924,26 +2967,38 @@ struct Forward::Impl {
         // Integer W4A4 rot body on the layers the a4_policy keeps at A4 (the plain form 3; the raw slot dots and the combine
         // stay this model's). The route check admits the call (rows, top-k, stored down type; BF16-compact dots decline).
         const strix::moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr;
-        if (pf_w4a4 && l < w4a4_layers.size() && w4a4_layers[l] && !v.route_bf16 &&
+        if (!is_int4_g128 && pf_w4a4 && l < w4a4_layers.size() && w4a4_layers[l] && !v.route_bf16 &&
             kr::prefill_w4a4_route(rq, R, wd.type, 3, w4a4_layers[l]->down_a4))
             w4a4 = &*w4a4_layers[l];
-        const bool use_a8 = pf_expert_a8 && !w4a4 &&
-            a8::kquant_gate_a8_supported(c.latent, c.expert_ff, c.experts, c.top_k, R, wg.type, wu.type, wd.type);
-        if (use_a8) {
+        int form = 3;
+        if (is_int4_g128) {
             static const bool witness = [] {
-                std::fprintf(stderr, "hy4 routed prefill active: %s\n", a8::kquant_gate_a8_identity.data());
+                std::fprintf(stderr, "hy4 routed prefill active: %s\n", a8::int4_g128_prefill_a8_identity.data());
                 return true;
             }();
             (void)witness;
+            form = a8::int4_g128_a8_prefill_form;
+        } else {
+            const bool use_a8 = pf_expert_a8 && !w4a4 &&
+                a8::kquant_gate_a8_supported(c.latent, c.expert_ff, c.experts, c.top_k, R, rq.gate_type, rq.up_type,
+                                             a8::ggml_type_of(down_op));
+            if (use_a8) {
+                static const bool witness = [] {
+                    std::fprintf(stderr, "hy4 routed prefill active: %s\n", a8::kquant_gate_a8_identity.data());
+                    return true;
+                }();
+                (void)witness;
+            }
+            form = use_a8 ? a8::kquant_gate_a8_form : 3;
         }
-        const int form = use_a8 ? a8::kquant_gate_a8_form : 3;
-        const auto clear = a8::raw_slot_clear_words(c.latent, wg.type, wu.type, wd.type, form, w4a4 != nullptr);
-        kr::enqueue_prefill(rq, v, R, clear, wg.p, wu.p, wd.type, wd.p, s, form, {}, w4a4);
+        const auto clear = a8::raw_slot_clear_words(c.latent, rq.gate_type, rq.up_type, a8::ggml_type_of(down_op), form, w4a4 != nullptr);
+        kr::enqueue_prefill(rq, v, R, clear, wg.p, wu.p, down_op, wd.p, s, form, {}, w4a4);
         check(hipGetLastError(), "grouped expert prefill launch");
         // Fold per-row expert status on device into pr.layer_fault[l]; checked once at the end of prefill_window
         // instead of stalling the GPU with 41 hipStreamSynchronize calls per window.
         strix::core::enqueue_first_nonzero_u32(pr.status, R, pr.layer_fault + l, s);
         check(hipGetLastError(), "expert rows status fold launch");
+        return v.rawdots_bf16;
     }
 
     void ffn_rows(std::uint32_t l, std::uint32_t R) {  // pr.xn -> pr.f
@@ -2973,11 +3028,11 @@ struct Forward::Impl {
                 }
             } else {
                 check(dcr::store_rows({pr.z, L, nullptr, 0U, R, {c.latent, 0U}, pr.zb, flag}, s), "expert input rows (bf16)");
-                experts_rows(l, R);
+                const bool rounded_in_down = experts_rows(l, R);
                 if (pr.compact_dots) {
                     strix::moe_core::enqueue_combine_compact_bf16(pr.rw, pr.compact_dots, pr.acc, R, c.top_k, c.latent, s);
                 } else {
-                    if (!pf_store_epilogue)
+                    if (!rounded_in_down)
                         glu::launch_epilogue<glu::Round::bf16>(pr.rawdots, nullptr, L, R * K * L, pr.rawdots, s);
                     strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
                         pr.rw, pr.rawdots, nullptr, pr.acc, R, s);
@@ -4129,7 +4184,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->build_iu4();
     impl_->build_q6();
     impl_->build_screened_head();
-    if (impl_->rmax) impl_->allocate_prompt(o.moe_route_bf16);
+    if (impl_->rmax) impl_->allocate_prompt(o.moe_route_bf16 && !impl_->int4_g128_fp32_ref);
     if (impl_->rmax) impl_->build_router_wmma();
     if (impl_->rmax && impl_->pf_w4a4) impl_->build_w4a4();
     if (impl_->vr.max) impl_->allocate_verify();
