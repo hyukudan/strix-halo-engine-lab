@@ -344,6 +344,11 @@ void setup() {
         refuses([&] { (void)open(2); });
     }
     require(warmup_count == warmups_before_faults, "failed setup must not invoke warmup");
+    peer.corrupt = "warmup ";
+    peer.response = "warmup mismatch";
+    refuses([&] { (void)open(2); });
+    refuses([&] { (void)all(2); });
+    require(warmup_count == warmups_before_faults + 2U, "post-warmup agreement must run after warmup() and refuse peer mismatch");
     peer.corrupt = "4 ";
     for (const auto* record : {"-1 1", "18446744073709551615 1", "4 0 x", "4 1 data0 data0 data1 data1 extra"}) {
         peer.response = record;

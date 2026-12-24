@@ -595,13 +595,57 @@ def _is_loopback_url(url):
     return (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 30x redirects so Authorization headers can never be forwarded across hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"redirect refused ({msg})",
+            headers,
+            None,
+        )
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+# Never follow 30x redirects or consult HTTP_PROXY/HTTPS_PROXY env vars so loopback
+# Bearer tokens and target allowlists cannot be bypassed.
+_HTTP_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def _open_url(request, timeout):
+    return _HTTP_OPENER.open(request, timeout=timeout)
+
+
 def _resolve_api_key(api_key=None, url=None):
     """Return explicit api_key or STRIX_API_KEY (loopback targets only); never OPENAI_API_KEY."""
     if api_key is not None:
         return api_key or None
+    env_key = os.environ.get("STRIX_API_KEY") or None
     if url is not None and not _is_loopback_url(url):
+        if env_key:
+            parsed = urllib.parse.urlparse(url.strip())
+            target = parsed.netloc or url
+            print(
+                f"serve_bench WARNING: ignoring STRIX_API_KEY for non-loopback target {target!r}; "
+                "pass api_key explicitly (or --api-key) to authenticate remote targets",
+                file=sys.stderr,
+            )
         return None
-    return os.environ.get("STRIX_API_KEY") or None
+    return env_key
 
 
 def sse_data(response, *, is_cancelled=None):
@@ -628,7 +672,7 @@ def stream_request(url, body, timeout, clock=time.perf_counter, *, on_content=No
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open_url(request, timeout=timeout) as response:
             if on_open is not None:
                 on_open(response)
             for key, header in (("replica", "X-Strix-Replica"), ("cluster_mode", "X-Strix-Cluster-Mode")):
@@ -715,7 +759,7 @@ def stream_request(url, body, timeout, clock=time.perf_counter, *, on_content=No
     return event
 
 
-def run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout, offsets_ms=(0.0,)):
+def run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout, offsets_ms=(0.0,), *, api_key=None):
     """Release requests at offsets from one barrier; return results in request order."""
     events = [None] * concurrency
     origin = 0.0
@@ -738,7 +782,7 @@ def run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout, offse
         remaining = origin + offset / 1000 - time.perf_counter()
         if remaining > 0:
             time.sleep(remaining)
-        events[index] = stream_request(url, body, timeout)
+        events[index] = stream_request(url, body, timeout, api_key=api_key)
         events[index].update(planned_offset_ms=offset, prompt_index=prompt_index)
 
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(concurrency)]
@@ -749,15 +793,17 @@ def run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout, offse
     return events
 
 
-def run_campaign(url, prompts, concurrency, count, max_tokens, chat, extra, timeout, mode, rate, offsets_ms=(0.0,)):
+def run_campaign(url, prompts, concurrency, count, max_tokens, chat, extra, timeout, mode, rate, offsets_ms=(0.0,),
+                 *, api_key=None):
     if mode == "burst":
-        return run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout, offsets_ms)
+        return run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout, offsets_ms, api_key=api_key)
     if mode == "offline":
-        return run_burst(url, prompts, count, max_tokens, chat, extra, timeout, offsets_ms)
+        return run_burst(url, prompts, count, max_tokens, chat, extra, timeout, offsets_ms, api_key=api_key)
 
     def send(index):
         prompt_index = index % len(prompts)
-        event = stream_request(url, request_body(prompts[prompt_index], max_tokens, chat, extra), timeout)
+        event = stream_request(url, request_body(prompts[prompt_index], max_tokens, chat, extra), timeout,
+                               api_key=api_key)
         event["prompt_index"] = prompt_index
         if mode == "open":
             event["planned_offset_ms"] = 1000 * index / rate
@@ -785,7 +831,7 @@ def get_status(base, path, timeout=30, api_key=None):
         if token:
             headers["Authorization"] = f"Bearer {token}"
         request = urllib.request.Request(target, headers=headers)
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open_url(request, timeout=timeout) as response:
             return json.loads(response.read())
     except (urllib.error.URLError, OSError, ValueError):
         return None
@@ -934,6 +980,7 @@ def build_parser():
     p.add_argument("--status-path", help="status route that carries the cycle ledger and the slot count")
     p.add_argument("--slots", type=int, help="server slot count (default: slots_total of the status route)")
     p.add_argument("--body-extra", default="{}", help="JSON object merged into every request body")
+    p.add_argument("--api-key", default=None, help="explicit Bearer token for authenticated/remote targets (overrides STRIX_API_KEY)")
     p.add_argument("--timeout", type=float, default=1800.0, help="per-request timeout in seconds")
     p.add_argument("--settle", type=float, default=0.5, help="seconds to wait after a burst before reading the log")
     p.add_argument("--out", help="write the full result as JSON")
@@ -990,21 +1037,22 @@ def main(argv=None):
         for max_tokens in args.max_tokens:
             for concurrency in regimes:
                 if args.warmup:
-                    warm_requests = run_burst(url, prompts, args.warmup, max_tokens, args.chat, extra, args.timeout)
+                    warm_requests = run_burst(url, prompts, args.warmup, max_tokens, args.chat, extra, args.timeout,
+                                              api_key=args.api_key)
                     if any(event["error"] for event in warm_requests):
                         raise SystemExit("warmup request failed")
                     time.sleep(max(args.settle, 0.0))
-                status = get_status(base, args.status_path) if args.status_path else None
+                status = get_status(base, args.status_path, api_key=args.api_key) if args.status_path else None
                 slots = args.slots or find_key(status, "slots_total")
                 limiting = find_key(status, "slot_limit") or find_key(status, "limiting_term")
                 offset = file_size(args.log) if args.log else 0
                 events = run_campaign(url, prompts, concurrency, args.requests or concurrency, max_tokens,
                                       args.chat, extra, args.timeout, args.workload, args.arrival_rate,
-                                      args.arrival_offsets_ms)
+                                      args.arrival_offsets_ms, api_key=args.api_key)
                 time.sleep(max(args.settle, 0.0))
                 log = read_from(args.log, offset) if args.log else ""
                 cycles = parse_cycles(log)
-                after = get_status(base, args.status_path) if args.status_path else None
+                after = get_status(base, args.status_path, api_key=args.api_key) if args.status_path else None
                 report = burst_report(concurrency, max_tokens, events, cycles, slots if isinstance(slots, int) else None,
                                       find_ledger(status), find_ledger(after),
                                       limiting if isinstance(limiting, str) else None,

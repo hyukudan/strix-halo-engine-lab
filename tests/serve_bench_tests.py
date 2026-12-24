@@ -357,7 +357,7 @@ class MeasuredStream(unittest.TestCase):
         wire = b"".join(b"data: " + json.dumps(c).encode() + b"\n\n" for c in chunks)
         wire += b"data: [DONE]\n\n"
         ticks = iter(i * 0.6 for i in range(len(chunks) + 2))
-        with mock.patch.object(sb.urllib.request, "urlopen", return_value=io.BytesIO(wire)):
+        with mock.patch.object(sb, "_open_url", return_value=io.BytesIO(wire)):
             return sb.stream_request("http://localhost/fixture", {}, 1, clock=lambda: next(ticks))
 
     @staticmethod
@@ -716,6 +716,142 @@ class LiveLoopback(unittest.TestCase):
                 code = sb.main(["--url", "http://127.0.0.1:9", "--prompt-file", prompt, "--concurrency", "2",
                                 "--max-tokens", "4", "--timeout", "5"])
             self.assertEqual(code, 1)
+
+
+class HttpSecurity(unittest.TestCase):
+    def test_redirects_disabled_and_token_never_leaks(self):
+        sink_hits = []
+
+        class SinkHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                sink_hits.append((self.command, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_POST = do_GET
+
+        sink = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SinkHandler)
+        sink_url = f"http://127.0.0.1:{sink.server_address[1]}/stolen"
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            code = 307
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(self.code)
+                self.send_header("Location", sink_url)
+                self.end_headers()
+
+            do_POST = do_GET
+
+        redirector = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redir_base = f"http://127.0.0.1:{redirector.server_address[1]}"
+        t1 = threading.Thread(target=sink.serve_forever, daemon=True)
+        t2 = threading.Thread(target=redirector.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            for status_code in (302, 307):
+                RedirectHandler.code = status_code
+                ev = sb.stream_request(redir_base + "/v1/completions", {"prompt": "hi"}, 5, api_key="secret-tok")
+                self.assertIsNotNone(ev["error"])
+                self.assertIn("redirect refused", ev["error"])
+                self.assertIsNone(sb.get_status(redir_base, "/api/status", timeout=5, api_key="secret-tok"))
+            self.assertEqual(sink_hits, [])
+        finally:
+            redirector.shutdown()
+            redirector.server_close()
+            sink.shutdown()
+            sink.server_close()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+    def test_env_proxy_ignored_for_loopback(self):
+        proxy_hits = []
+        target_auth = []
+
+        class ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                proxy_hits.append((self.command, self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"via":"proxy"}')
+
+            do_POST = do_GET
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                target_auth.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        proxy_url = f"http://127.0.0.1:{proxy.server_address[1]}"
+        target_base = f"http://127.0.0.1:{target.server_address[1]}"
+        t1 = threading.Thread(target=proxy.serve_forever, daemon=True)
+        t2 = threading.Thread(target=target.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            env = {
+                "HTTP_PROXY": proxy_url,
+                "http_proxy": proxy_url,
+                "STRIX_API_KEY": "loopback-secret",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("NO_PROXY", None)
+                os.environ.pop("no_proxy", None)
+                res = sb.get_status(target_base, "/health", timeout=5)
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual(target_auth, ["Bearer loopback-secret"])
+            self.assertEqual(proxy_hits, [])
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            target.shutdown()
+            target.server_close()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+    def test_resolve_api_key_warns_when_dropping_env_key_for_remote(self):
+        secret = "sk-do-not-print-this-secret"
+        with mock.patch.dict(os.environ, {"STRIX_API_KEY": secret}, clear=False):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIsNone(sb._resolve_api_key(None, url="http://10.0.0.5:8080/v1/completions"))
+            warning = err.getvalue()
+            self.assertIn("WARNING", warning)
+            self.assertIn("10.0.0.5:8080", warning)
+            self.assertNotIn(secret, warning)
+
+            # Explicit empty string suppresses env lookup silently (used by bench-web).
+            err_silent = io.StringIO()
+            with contextlib.redirect_stderr(err_silent):
+                self.assertIsNone(sb._resolve_api_key("", url="http://10.0.0.5:8080/v1/completions"))
+            self.assertEqual(err_silent.getvalue(), "")
+
+            # Explicit api_key works for remote targets without warning.
+            err_explicit = io.StringIO()
+            with contextlib.redirect_stderr(err_explicit):
+                self.assertEqual(
+                    sb._resolve_api_key("explicit-remote-key", url="http://10.0.0.5:8080/v1/completions"),
+                    "explicit-remote-key",
+                )
+            self.assertEqual(err_explicit.getvalue(), "")
 
 
 if __name__ == "__main__":

@@ -41,6 +41,26 @@ def is_loopback_host_header(host_header: str | None) -> bool:
     return hostname in LOOPBACK_HOSTS
 
 
+def _url_origin_str(url: str) -> str | None:
+    parsed = urlparse((url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    default_port = 443 if scheme == "https" else 80
+    if port is None or port == default_port:
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
 def is_allowed_origin(origin_header: str | None, allowed_origins: set[str] | None = None) -> bool:
     """Return True if Origin is absent (non-browser client) or a loopback / allowed origin."""
     if origin_header is None:
@@ -57,6 +77,10 @@ def is_allowed_origin(origin_header: str | None, allowed_origins: set[str] | Non
         return False
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         return False
+    if allowed_origins:
+        norm = _url_origin_str(raw)
+        if norm and norm in allowed_origins:
+            return True
     hostname = (parsed.hostname or "").lower()
     return hostname in LOOPBACK_HOSTS
 
@@ -450,12 +474,16 @@ def create_server(
         allow_env_api_key_non_loopback=allow_env_api_key_non_loopback,
         max_retained_jobs=max_retained_jobs,
     )
+    effective_origins = set(allowed_origins) if allowed_origins else set()
+    target_origin = _url_origin_str(target_url)
+    if target_origin is not None:
+        effective_origins.add(target_origin)
     return BenchHTTPServer(
         (host, port),
         store=store,
         runner=runner,
         token=session_token,
-        allowed_origins=allowed_origins,
+        allowed_origins=effective_origins,
     )
 
 

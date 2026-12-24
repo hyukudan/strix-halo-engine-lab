@@ -180,7 +180,8 @@ class RunStore:
         return candidate
 
     def exists(self, run_id: str) -> bool:
-        return (self.run_dir(run_id) / "run.json").is_file()
+        with self._lock:
+            return (self.run_dir(run_id) / "run.json").is_file()
 
     def create_run(self, run_id: str, run_doc: dict[str, Any], label: dict[str, Any] | None = None) -> Path:
         with self._lock:
@@ -197,27 +198,30 @@ class RunStore:
             return target
 
     def write_run(self, run_id: str, run_doc: dict[str, Any]) -> None:
-        target = self.run_dir(run_id)
-        doc = dict(run_doc)
-        doc.setdefault("schema", SCHEMA)
-        doc["id"] = run_id
-        _atomic_write_json(target / "run.json", doc)
+        with self._lock:
+            target = self.run_dir(run_id)
+            doc = dict(run_doc)
+            doc.setdefault("schema", SCHEMA)
+            doc["id"] = run_id
+            _atomic_write_json(target / "run.json", doc)
 
     def append_sample(self, run_id: str, sample: dict[str, Any]) -> None:
-        target = self.run_dir(run_id)
-        target.mkdir(parents=True, exist_ok=True)
-        safe_sample = sanitize_secrets(sample)
-        line = json.dumps(safe_sample, separators=(",", ":"), ensure_ascii=False) + "\n"
-        with open(target / "samples.jsonl", "a", encoding="utf-8", newline="\n") as stream:
-            stream.write(line)
-            stream.flush()
+        with self._lock:
+            target = self.run_dir(run_id)
+            target.mkdir(parents=True, exist_ok=True)
+            safe_sample = sanitize_secrets(sample)
+            line = json.dumps(safe_sample, separators=(",", ":"), ensure_ascii=False) + "\n"
+            with open(target / "samples.jsonl", "a", encoding="utf-8", newline="\n") as stream:
+                stream.write(line)
+                stream.flush()
 
     def read_run(self, run_id: str) -> dict[str, Any] | None:
-        path = self.run_dir(run_id) / "run.json"
-        if not path.is_file():
-            return None
-        with open(path, encoding="utf-8") as stream:
-            return json.load(stream)
+        with self._lock:
+            path = self.run_dir(run_id) / "run.json"
+            if not path.is_file():
+                return None
+            with open(path, encoding="utf-8") as stream:
+                return json.load(stream)
 
     def read_label(self, run_id: str) -> dict[str, Any]:
         with self._lock:
@@ -245,63 +249,66 @@ class RunStore:
             return normalized
 
     def read_samples(self, run_id: str) -> list[dict[str, Any]]:
-        path = self.run_dir(run_id) / "samples.jsonl"
-        if not path.is_file():
-            return []
-        samples: list[dict[str, Any]] = []
-        with open(path, encoding="utf-8") as stream:
-            for line in stream:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    samples.append(json.loads(stripped))
-                except ValueError:
-                    continue
-        return samples
+        with self._lock:
+            path = self.run_dir(run_id) / "samples.jsonl"
+            if not path.is_file():
+                return []
+            samples: list[dict[str, Any]] = []
+            with open(path, encoding="utf-8") as stream:
+                for line in stream:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        samples.append(json.loads(stripped))
+                    except ValueError:
+                        continue
+            return samples
 
     def get_run_detail(self, run_id: str) -> dict[str, Any] | None:
-        doc = self.read_run(run_id)
-        if doc is None:
-            return None
-        result = dict(doc)
-        result["label"] = self.read_label(run_id)
-        result["samples"] = self.read_samples(run_id)
-        return result
-
-    def list_runs(self) -> list[dict[str, Any]]:
-        if not self._resolved_root.is_dir():
-            return []
-        entries: list[dict[str, Any]] = []
-        for child in self._resolved_root.iterdir():
-            if not child.is_dir():
-                continue
-            try:
-                run_id = validate_run_id(child.name)
-            except ValueError:
-                continue
+        with self._lock:
             doc = self.read_run(run_id)
             if doc is None:
-                continue
-            label = self.read_label(run_id)
-            entries.append({
-                "id": run_id,
-                "schema": doc.get("schema", SCHEMA),
-                "status": doc.get("status"),
-                "created_at": doc.get("created_at"),
-                "finished_at": doc.get("finished_at"),
-                "suite": doc.get("suite"),
-                "plan": doc.get("plan"),
-                "arms": [
-                    {k: arm.get(k) for k in ("name", "model", "profile", "git_sha")}
-                    for arm in (doc.get("arms") or [])
-                    if isinstance(arm, dict)
-                ],
-                "summary": doc.get("summary") or [],
-                "label": label,
-            })
-        entries.sort(key=lambda item: (item.get("created_at") or "", item.get("id") or ""), reverse=True)
-        return entries
+                return None
+            result = dict(doc)
+            result["label"] = self.read_label(run_id)
+            result["samples"] = self.read_samples(run_id)
+            return result
+
+    def list_runs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            if not self._resolved_root.is_dir():
+                return []
+            entries: list[dict[str, Any]] = []
+            for child in self._resolved_root.iterdir():
+                if not child.is_dir():
+                    continue
+                try:
+                    run_id = validate_run_id(child.name)
+                except ValueError:
+                    continue
+                doc = self.read_run(run_id)
+                if doc is None:
+                    continue
+                label = self.read_label(run_id)
+                entries.append({
+                    "id": run_id,
+                    "schema": doc.get("schema", SCHEMA),
+                    "status": doc.get("status"),
+                    "created_at": doc.get("created_at"),
+                    "finished_at": doc.get("finished_at"),
+                    "suite": doc.get("suite"),
+                    "plan": doc.get("plan"),
+                    "arms": [
+                        {k: arm.get(k) for k in ("name", "model", "profile", "git_sha")}
+                        for arm in (doc.get("arms") or [])
+                        if isinstance(arm, dict)
+                    ],
+                    "summary": doc.get("summary") or [],
+                    "label": label,
+                })
+            entries.sort(key=lambda item: (item.get("created_at") or "", item.get("id") or ""), reverse=True)
+            return entries
 
     def delete_run(self, run_id: str) -> bool:
         with self._lock:
