@@ -350,6 +350,23 @@ __global__ __launch_bounds__(32 * Waves) void kernel_image(View v, std::uint16_t
     select_product(v);
     core<TC>(nullptr, v.in, v.rows, cols_of<Waves, Form>(v), lds, StoreImage<E>{v.count, v.tile0, image, e});
 }
+// Specialized M <= 16 (zero-LDS, zero-barrier) kernels sharing core_r16: bit-identical to kernel / kernel_linear / kernel_image.
+template <unsigned Form, unsigned R16Waves = kR16Waves>
+__global__ __launch_bounds__(32 * R16Waves) void kernel_r16(View v, unsigned total_tiles) {
+    select_product(v);
+    core_r16<R16Waves, (Form & kWPacked) != 0U>(nullptr, v.in, v.rows, total_tiles, Cols<R16Waves, Form>{v}, Store{v.count, v.tile0, v.accumulate});
+}
+template <unsigned Form, unsigned R16Waves = kR16Waves>
+__global__ __launch_bounds__(32 * R16Waves) void kernel_linear_r16(View v, unsigned total_tiles) {
+    select_product(v);
+    core_r16<R16Waves, (Form & kWPacked) != 0U>(nullptr, v.in, v.rows, total_tiles, Cols<R16Waves, Form>{v}, StoreRounded{v.count, v.tile0, v.accumulate, v.bias});
+}
+template <unsigned Form, class E, unsigned R16Waves = kR16Waves>
+__global__ __launch_bounds__(32 * R16Waves) void kernel_image_r16(View v, std::uint16_t* image, typename E::Args e, unsigned total_tiles) {
+    if (v.batch > 1U) image += static_cast<std::size_t>(blockIdx.z) * v.batch_out;
+    select_product(v);
+    core_r16<R16Waves, (Form & kWPacked) != 0U>(nullptr, v.in, v.rows, total_tiles, Cols<R16Waves, Form>{v}, StoreImage<E>{v.count, v.tile0, image, e});
+}
 
 template <wmma_panel::Width Width>
 using Q8Panel = wmma_panel::Tile<wmma_panel::WeightClass::dense_q8, Width>;
@@ -553,6 +570,20 @@ template <unsigned Waves> inline void launch_form(const View& v, unsigned form, 
 // Caller checks supported(v) and the launch error (hipGetLastError).
 inline void enqueue(const View& v, hipStream_t stream, unsigned waves = 0U, unsigned form = kFormRule) {
     const unsigned f = form_for(form);
+    if (waves == 0U && v.rows <= 16U && r16_wmma_enabled()) {
+        View w = v;
+        w.tile0 = 0U;
+        const unsigned tiles = (w.count + 15U) / 16U, gz = w.batch > 1U ? w.batch : 1U;
+        const dim3 grid((tiles + kR16Waves - 1U) / kR16Waves, 1U, gz);
+        if (w.round_bf16 != 0U) {
+            if ((f & kWPacked) != 0U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_linear_r16<kWPacked>), grid, dim3(32U * kR16Waves), 0, stream, w, tiles);
+            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_linear_r16<0U>), grid, dim3(32U * kR16Waves), 0, stream, w, tiles);
+        } else {
+            if ((f & kWPacked) != 0U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_r16<kWPacked>), grid, dim3(32U * kR16Waves), 0, stream, w, tiles);
+            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_r16<0U>), grid, dim3(32U * kR16Waves), 0, stream, w, tiles);
+        }
+        return;
+    }
     if (waves == 0U && wmma_panel::hip::requested() != wmma_panel::Width::legacy) {
         const auto panel = [&]<unsigned Form>() {
             if (v.round_bf16 != 0U)
@@ -597,6 +628,15 @@ template <class E>
 inline void enqueue_image(const View& v, std::uint16_t* image, typename E::Args e, hipStream_t stream, unsigned waves = 0U,
                           unsigned form = kFormRule) {
     const unsigned f = form_for(form);
+    if (waves == 0U && v.rows <= 16U && r16_wmma_enabled()) {
+        View w = v;
+        w.tile0 = 0U;
+        const unsigned tiles = (w.count + 15U) / 16U, gz = w.batch > 1U ? w.batch : 1U;
+        const dim3 grid((tiles + kR16Waves - 1U) / kR16Waves, 1U, gz);
+        if ((f & kWPacked) != 0U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_image_r16<kWPacked, E>), grid, dim3(32U * kR16Waves), 0, stream, w, image, e, tiles);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_image_r16<0U, E>), grid, dim3(32U * kR16Waves), 0, stream, w, image, e, tiles);
+        return;
+    }
     if (waves == 0U && wmma_panel::hip::requested() != wmma_panel::Width::legacy) {
         const StoreImage<E> store{v.count, 0U, image, e};
         if ((f & kWPacked) != 0U ? try_panel<kWPacked>(v, store, "dense_q8_image", stream)

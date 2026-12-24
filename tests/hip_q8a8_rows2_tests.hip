@@ -269,10 +269,109 @@ bool negative_control() {
     }
     return ok;
 }
+bool test_r16_q8a8(bool bench) {
+    bool ok = true;
+    struct Case { unsigned in, outputs, rows, batch; };
+    const Case cases[] = {
+        {256U, 72U, 1U, 1U}, {384U, 96U, 7U, 1U}, {512U, 272U, 16U, 1U}, {256U, 128U, 16U, 3U},
+    };
+    for (const auto& c : cases) {
+        const unsigned bytes_per_row = c.in / 32U * 34U;
+        const unsigned x_stride = c.in * c.batch, out_stride = c.outputs * c.batch;
+        std::vector<std::uint8_t> weights(std::size_t{out_stride} * bytes_per_row);
+        for (std::size_t p = 0; p < weights.size(); p += 34U) {
+            const std::uint16_t scale = static_cast<std::uint16_t>(0x1c00U + mix(p) % 0x0c00U);
+            std::memcpy(weights.data() + p, &scale, sizeof(scale));
+            for (unsigned j = 0; j < 32; ++j) weights[p + 2U + j] = static_cast<std::uint8_t>(mix(p * 37U + j));
+        }
+        std::vector<std::int8_t> codes(std::size_t{c.rows} * x_stride);
+        for (std::size_t j = 0; j < codes.size(); ++j) codes[j] = static_cast<std::int8_t>(int(mix(j + 7U) % 255U) - 127);
+        std::vector<float> deltas(codes.size() / 32U), bias(c.outputs), init(std::size_t{c.rows} * out_stride);
+        for (std::size_t j = 0; j < deltas.size(); ++j) deltas[j] = static_cast<float>(1U + mix(j + 11U) % 97U) / 8192.0F;
+        for (std::size_t j = 0; j < bias.size(); ++j) bias[j] = static_cast<float>(int(mix(j + 3U) % 2001U) - 1000) / 4096.0F;
+        for (std::size_t j = 0; j < init.size(); ++j) init[j] = static_cast<float>(int(mix(j + 5U) % 2001U) - 1000) / 1024.0F;
+        const std::vector<std::uint16_t> image_init(init.size(), 0xa5a5U);
+        Buffer<std::uint8_t> dw(weights.size()); Buffer<std::int8_t> da(codes.size());
+        Buffer<float> dd(deltas.size()), db(bias.size()), out(init.size());
+        Buffer<std::uint16_t> image(image_init.size());
+        dw.upload(weights); da.upload(codes); dd.upload(deltas); db.upload(bias);
+        q8::View v{};
+        v.weight = dw.pointer; v.codes = da.pointer; v.deltas = dd.pointer; v.out = out.pointer;
+        v.row_bytes = bytes_per_row; v.in = c.in; v.count = c.outputs; v.rows = c.rows;
+        v.x_stride = x_stride; v.out_stride = out_stride; v.batch = c.batch;
+        v.batch_in = c.in; v.batch_out = c.outputs; v.batch_weight_bytes = std::uint64_t{c.outputs} * bytes_per_row;
+        for (unsigned form : {0U, q8::kWPacked}) {
+            auto cmp = [&](auto fn, const char* what) {
+                out.upload(init); fn(8U, form); check(hipGetLastError()); auto ref = out.download();
+                out.upload(init); fn(0U, form); check(hipGetLastError()); auto got = out.download();
+                if (std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) != 0) {
+                    std::printf("FAIL r16 q8a8 %s in=%u out=%u rows=%u batch=%u form=%u\n", what, c.in, c.outputs, c.rows, c.batch, form);
+                    ok = false;
+                }
+            };
+            cmp([&](unsigned w, unsigned f) { q8::enqueue(v, nullptr, w, f); }, "raw");
+            v.accumulate = 1U;
+            cmp([&](unsigned w, unsigned f) { q8::enqueue(v, nullptr, w, f); }, "accum");
+            v.accumulate = 0U; v.round_bf16 = 1U; v.bias = c.batch > 1U ? nullptr : db.pointer;
+            cmp([&](unsigned w, unsigned f) { q8::enqueue(v, nullptr, w, f); }, "linear");
+            v.round_bf16 = 0U; v.bias = nullptr;
+            if (q8::supported_image(v, image.pointer)) {
+                image.upload(image_init); q8::enqueue_image<Image>(v, image.pointer, nullptr, nullptr, 8U, form); check(hipGetLastError()); auto ref = image.download();
+                image.upload(image_init); q8::enqueue_image<Image>(v, image.pointer, nullptr, nullptr, 0U, form); check(hipGetLastError()); auto got = image.download();
+                if (std::memcmp(ref.data(), got.data(), ref.size() * sizeof(std::uint16_t)) != 0) {
+                    std::printf("FAIL r16 q8a8 image in=%u out=%u rows=%u batch=%u form=%u\n", c.in, c.outputs, c.rows, c.batch, form);
+                    ok = false;
+                }
+            }
+        }
+    }
+    std::printf("%s r16 q8a8 bitwise vs 8-wave (R=1/7/16, raw/accum/linear/image/batched)\n", ok ? "PASS" : "FAIL");
+    if (!bench) return ok;
+    struct BShape { const char* name; unsigned in, out; };
+    const BShape bshapes[] = {
+        {"qwen4 2048x12288", 2048U, 12288U}, {"qwen4 4096x2048", 4096U, 2048U},
+        {"qwen4 2048x1024", 2048U, 1024U},   {"hy4 3072x6144", 3072U, 6144U},
+        {"hy4 8192x3072", 8192U, 3072U},
+    };
+    const unsigned R = 16U;
+    hipEvent_t e0, e1;
+    check(hipEventCreate(&e0)); check(hipEventCreate(&e1));
+    for (const auto& s : bshapes) {
+        const unsigned bpr = s.in / 32U * 34U;
+        Buffer<std::uint8_t> dw(std::size_t{s.out} * bpr);
+        Buffer<std::int8_t> da(std::size_t{R} * s.in);
+        Buffer<float> dd(std::size_t{R} * (s.in / 32U)), db(s.out), out(std::size_t{R} * s.out);
+        check(hipMemset(dw.pointer, 0x2c, dw.count));
+        check(hipMemset(da.pointer, 0x11, da.count));
+        check(hipMemset(dd.pointer, 0x3b, dd.count * 4U));
+        check(hipMemset(db.pointer, 0, db.count * 4U));
+        q8::View v{};
+        v.weight = dw.pointer; v.codes = da.pointer; v.deltas = dd.pointer; v.out = out.pointer;
+        v.row_bytes = bpr; v.in = s.in; v.count = s.out; v.rows = R; v.x_stride = s.in; v.out_stride = s.out;
+        v.round_bf16 = 1U; v.bias = db.pointer;
+        constexpr int kIters = 20;
+        auto measure = [&](unsigned waves) {
+            for (int it = -3; it < kIters; ++it) {
+                if (it == 0) check(hipEventRecord(e0, nullptr));
+                q8::enqueue(v, nullptr, waves);
+            }
+            check(hipEventRecord(e1, nullptr)); check(hipGetLastError()); check(hipEventSynchronize(e1));
+            float ms = 0.0F; check(hipEventElapsedTime(&ms, e0, e1));
+            return double(ms) / double(kIters);
+        };
+        const double t_r16 = measure(0U), t_old = measure(8U);
+        const double bytes = double(dw.count) / 1e6;
+        std::printf("f16_q8a8 R=16 %-18s r16 %.3f ms (%5.1f GB/s) vs 8w %.3f ms (%5.1f GB/s) | %.2fx\n",
+                    s.name, t_r16, bytes / t_r16, t_old, bytes / t_old, t_old / t_r16);
+    }
+    check(hipEventDestroy(e0)); check(hipEventDestroy(e1));
+    return ok;
+}
 }  // namespace
 
-int main() {
-    bool ok = negative_control();
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--bench-r16") == 0) return test_r16_q8a8(true) ? 0 : 1;
+    bool ok = test_r16_q8a8(false) && negative_control();
     // Hy4 prompt-window products at 2048 rows (hidden 3072, q_lora 1024, latent 1536, H * v_head 8192, and the square and
     // double-width hidden products), plus partial row blocks (1000: the last CTA's waves past row 999; 17 and 40: waves
     // whose later row tiles have no live row), column remainders (576 = 2 x 256 + 64, 1056 = 4 x 256 + 32) and the

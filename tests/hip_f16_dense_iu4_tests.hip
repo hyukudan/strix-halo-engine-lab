@@ -49,7 +49,60 @@ __global__ void mul_kernel(const float* a, const float* b, float* out, std::size
 
 static bool is_nan16(std::uint16_t b) { return (b & 0x7c00U) == 0x7c00U && (b & 0x3ffU); }
 
-int main() {
+int bench_r16() {
+    struct Shape { const char* name; unsigned in, n; };
+    const Shape shapes[] = {
+        {"qwen27 5120x5120", 5120U, 5120U},
+        {"qwen27 5120x17408", 5120U, 17408U},
+        {"qwen27 17408x5120", 17408U, 5120U},
+        {"qwen4 2048x12288", 2048U, 12288U},
+        {"qwen4 4096x2048", 4096U, 2048U},
+        {"qwen4 2048x1024", 2048U, 1024U},
+    };
+    const unsigned R = 16U;
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> ux(-1.0F, 1.0F);
+    hipEvent_t e0, e1;
+    CHECK(hipEventCreate(&e0));
+    CHECK(hipEventCreate(&e1));
+    for (const auto& sh : shapes) {
+        const std::size_t wb = std::size_t(sh.n) * sh.in / 2U, sb = std::size_t(sh.n) * (sh.in / 64U) * 2U;
+        std::uint8_t* dw = nullptr;
+        float *dx = nullptr, *dy = nullptr;
+        CHECK(hipMalloc(&dw, wb + sb));
+        CHECK(hipMalloc(&dx, std::size_t(R) * sh.in * 4U));
+        CHECK(hipMalloc(&dy, std::size_t(R) * sh.n * 4U));
+        CHECK(hipMemset(dw, 0x33, wb));
+        std::vector<std::uint16_t> sc(sb / 2U, 0x2c00U);
+        CHECK(hipMemcpy(dw + wb, sc.data(), sb, hipMemcpyHostToDevice));
+        std::vector<float> hx(std::size_t(R) * sh.in);
+        for (auto& f : hx) f = ux(rng);
+        CHECK(hipMemcpy(dx, hx.data(), hx.size() * 4U, hipMemcpyHostToDevice));
+        iu::View v{dw, reinterpret_cast<const std::uint16_t*>(dw + wb), dx, dy, sh.in, sh.n, sh.n, R, sh.n, 0U, 0U};
+        constexpr int kIters = 20;
+        auto measure = [&](unsigned waves) -> double {
+            for (int it = -3; it < kIters; ++it) {
+                if (it == 0) { if (hipEventRecord(e0, nullptr) != hipSuccess) return -1.0; }
+                iu::enqueue(v, nullptr, waves);
+            }
+            if (hipEventRecord(e1, nullptr) != hipSuccess || hipGetLastError() != hipSuccess || hipEventSynchronize(e1) != hipSuccess) return -1.0;
+            float ms = 0.0F;
+            if (hipEventElapsedTime(&ms, e0, e1) != hipSuccess) return -1.0;
+            return double(ms) / double(kIters);
+        };
+        const double t_r16 = measure(0U), t_old = measure(8U);
+        const double bytes = double(wb + sb) / 1e6;
+        std::printf("f16_iu4 R=16 %-18s r16 %.3f ms (%5.1f GB/s) vs 8w %.3f ms (%5.1f GB/s) | %.2fx\n",
+                    sh.name, t_r16, bytes / t_r16, t_old, bytes / t_old, t_old / t_r16);
+        CHECK(hipFree(dw)); CHECK(hipFree(dx)); CHECK(hipFree(dy));
+    }
+    CHECK(hipEventDestroy(e0));
+    CHECK(hipEventDestroy(e1));
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--bench-r16") == 0) return bench_r16();
     int failures = 0;
     {  // 1. decode: column o has scale o, codes (k % 16) - 8 at k = 0..63
         const unsigned N = 65536U, K = 64U;
@@ -280,6 +333,50 @@ int main() {
         for (void* p : {static_cast<void*>(dg), static_cast<void*>(du), static_cast<void*>(dx), static_cast<void*>(yg), static_cast<void*>(yu),
                         static_cast<void*>(dxt), static_cast<void*>(href), static_cast<void*>(hpair)})
             CHECK(hipFree(p));
+    }
+    {  // 7. R <= 16 specialized zero-LDS core_r16 (waves = 0) vs 8-wave incumbent, direct and x16, bit for bit
+        const unsigned K = 256U, N = 80U, C = 72U;
+        std::mt19937 rng(19);
+        std::uniform_real_distribution<float> ux(-2.0F, 2.0F), us(0.001F, 0.02F);
+        std::uniform_int_distribution<int> uc(-8, 7);
+        std::vector<std::uint8_t> w(std::size_t(N) * K / 2U + std::size_t(N) * (K / 64U) * 2U, 0U);
+        for (unsigned o = 0; o < N; ++o)
+            for (unsigned k = 0; k < K; ++k)
+                strix::core::iu4_put(w[strix::core::iu4_weight_byte(int(k), int(o), int(N))], int(k % 2U), uc(rng));
+        auto* sc = reinterpret_cast<std::uint16_t*>(w.data() + std::size_t(N) * K / 2U);
+        for (unsigned i = 0; i < N * (K / 64U); ++i) sc[i] = __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(us(rng)));
+        std::uint8_t* dw = nullptr;
+        CHECK(hipMalloc(&dw, w.size()));
+        CHECK(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice));
+        unsigned bad = 0;
+        for (unsigned R : {1U, 7U, 16U}) {
+            std::vector<float> x(std::size_t(R) * K), sentinel(std::size_t(R) * N, -12345.0F);
+            for (auto& f : x) f = ux(rng);
+            float *dx = nullptr, *dy0 = nullptr, *dy8 = nullptr;
+            _Float16* dxt = nullptr;
+            CHECK(hipMalloc(&dx, x.size() * 4U)); CHECK(hipMalloc(&dy0, sentinel.size() * 4U));
+            CHECK(hipMalloc(&dy8, sentinel.size() * 4U)); CHECK(hipMalloc(&dxt, tall::x16_bytes(R, K)));
+            CHECK(hipMemcpy(dx, x.data(), x.size() * 4U, hipMemcpyHostToDevice));
+            tall::enqueue_x16_tiles(dx, dxt, R, K, 0);
+            iu::View v{dw, reinterpret_cast<const std::uint16_t*>(dw + std::size_t(N) * K / 2U), dx, dy0, K, N, C, R, N, 0U, 0U};
+            for (int x16 = 0; x16 < 2; ++x16) {
+                CHECK(hipMemcpy(dy0, sentinel.data(), sentinel.size() * 4U, hipMemcpyHostToDevice));
+                CHECK(hipMemcpy(dy8, sentinel.data(), sentinel.size() * 4U, hipMemcpyHostToDevice));
+                iu::View v0 = v, v8 = v;
+                v0.out = dy0; v8.out = dy8;
+                if (x16) { iu::enqueue_x16(v0, dxt, 0, 0U); iu::enqueue_x16(v8, dxt, 0, 8U); }
+                else { iu::enqueue(v0, 0, 0U); iu::enqueue(v8, 0, 8U); }
+                CHECK(hipGetLastError()); CHECK(hipDeviceSynchronize());
+                std::vector<float> h0(sentinel.size()), h8(sentinel.size());
+                CHECK(hipMemcpy(h0.data(), dy0, h0.size() * 4U, hipMemcpyDeviceToHost));
+                CHECK(hipMemcpy(h8.data(), dy8, h8.size() * 4U, hipMemcpyDeviceToHost));
+                bad += std::memcmp(h0.data(), h8.data(), h0.size() * 4U) != 0;
+            }
+            CHECK(hipFree(dx)); CHECK(hipFree(dy0)); CHECK(hipFree(dy8)); CHECK(hipFree(dxt));
+        }
+        CHECK(hipFree(dw));
+        std::printf("r16 core (R=1/7/16 direct+x16): vs 8-wave %s\n", bad ? "DIFFER" : "bitwise");
+        failures += bad != 0U;
     }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

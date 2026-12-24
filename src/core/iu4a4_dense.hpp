@@ -30,6 +30,7 @@
 #include "iu4a4_dense_types.hpp"
 #include "f16_dense_tall.hpp"
 #include "iu4a4_rot.hpp"
+#include "strix/env_flags.hpp"
 #include <hip/hip_runtime.h>
 #include "strix/hip/legacy_launch.hpp"
 #include <cstddef>
@@ -102,9 +103,26 @@ using I8 = int __attribute__((ext_vector_type(8)));
 using F4 = float __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ float fmax_(float a, float o) { return o > a ? o : a; }
 using I4 = int __attribute__((ext_vector_type(4)));
+typedef const __attribute__((address_space(1))) I2 GI2;
 typedef const __attribute__((address_space(1))) I4 GI4;
 typedef const __attribute__((address_space(1))) F4 GF4;
 typedef const __attribute__((address_space(1))) std::uint32_t GU32;
+
+// Rollback flag (default on; 0 = incumbent 128x128 8-wave CTA): specialized M<=16 (one WMMA row tile)
+// zero-barrier register-streaming dense and grouped IU4A4 kernels. Bit-identical to the 128x128 kernels.
+inline bool r16_wmma_enabled() {
+    static const bool on = ::strix::envcfg::flag("STRIX_IU4A4_R16_WMMA", true);
+    return on;
+}
+inline constexpr unsigned kR16DenseWaves = 2U;  // 2 waves x 1 N-tile = 32 cols/CTA (16 cols/wave)
+inline constexpr unsigned kR16Tw = 2U, kR16Waves = 1U, kR16CtaTilesN = kR16Tw * kR16Waves;
+template <bool NonTemporal, class T>
+__device__ __forceinline__ T load_weight_vec(const __attribute__((address_space(1))) T* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (NonTemporal) return __builtin_nontemporal_load(p);
+#endif
+    return *p;
+}
 
 // One wave per row (blockDim 256 = 8 rows). Lanes 0-15 take block 2 s, lanes 16-31 block 2 s + 1 of step s; lane
 // holds inputs 8 (lane % 16) .. + 7 of its block (the a4_tiles::Emu lane form, bitwise = fwht128).
@@ -793,6 +811,242 @@ __global__ __launch_bounds__(256) void grouped_gemm_kernel(Src src, Act a, unsig
         }
     }
 }
+
+// Specialized M <= 16 (one 16x16x16 IU4 WMMA row tile) dense GEMM: zero LDS and zero barriers in the K loop,
+// 1 N-tile (16 outputs) per wave for maximum CU occupancy on narrow N (e.g. 1024..2048), non-temporal weight
+// streaming (protecting the 32 MiB MALL for activations and state), and cross-group/cross-block register prefetch.
+// Every output is bit-identical to gemm_kernel and iu4a4_rot::dot.
+template <class Cols, class Store, bool NtW = true>
+__global__ __launch_bounds__(32U * kR16DenseWaves) void gemm_kernel_r16(Weights w, Act a, Cols cols, Store store) {
+    static_assert(kStagedStoreValid<Store>, "a staged store has put_chunk or RawStore's put");
+    constexpr unsigned kDenseStageStride = 20U;  // 16 cols + 4 pad floats (bank-conflict-free 16 B aligned rows)
+    __shared__ __attribute__((aligned(16))) float epilogue_lds[kStagedStore<Store> ? kR16DenseWaves * 16U * kDenseStageStride : 1U];
+    const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, l16 = lane & 15U, hi = lane >> 4U;
+    const unsigned ntiles = f16_dense_tall::detail::uni(w.n) / 16U;
+    const unsigned in = f16_dense_tall::detail::uni(w.in), blocks = in / rot::kBlock;
+    const unsigned nt = blockIdx.x * kR16DenseWaves + wave;
+    if (nt >= ntiles) return;
+    const GI2* const wbase = (const GI2*)w.codes + std::size_t(nt) * 16U + l16;
+    const GI2* const xbase = (const GI2*)a.codes + l16;
+    const GF4* const sbase = (const GF4*)w.step + std::size_t(nt) * 4U + hi * 2U;
+    const GU32* const ubase = (const GU32*)a.u + l16;
+    const std::size_t wunit = std::size_t(ntiles) * 16U;
+    const std::size_t sblk = std::size_t(ntiles) * 4U;
+    float acc[8];
+#pragma unroll
+    for (unsigned e = 0; e < 8U; ++e) acc[e] = 0.0F;
+    const I8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+    I2 wa = load_weight_vec<NtW>(wbase);
+    I2 xa = xbase[0];
+    for (unsigned b = 0; b < blocks; ++b) {
+        const std::uint32_t ub = ubase[std::size_t(b) * 16U];
+        F4 s0, s1;
+        I8 t;
+#pragma unroll
+        for (unsigned g = 0; g < rot::kGroupsPerBlock; ++g) {
+            const unsigned u1 = b * 8U + 2U * g + 1U;
+            const I2 wb = load_weight_vec<NtW>(wbase + std::size_t(u1) * wunit);
+            const I2 xb = xbase[std::size_t(u1) * 16U];
+            if (g == rot::kGroupsPerBlock - 1U) {
+                const GF4* const sb = sbase + std::size_t(b) * sblk;
+                s0 = load_weight_vec<NtW>(sb);
+                s1 = load_weight_vec<NtW>(sb + 1U);
+            }
+            I8 c = STRIX_HIP_WMMA_IU4(true, wa, true, xa, zero, false);
+            const unsigned u_next = u1 + 1U;
+            if (g + 1U < rot::kGroupsPerBlock || b + 1U < blocks) {
+                wa = load_weight_vec<NtW>(wbase + std::size_t(u_next) * wunit);
+                xa = xbase[std::size_t(u_next) * 16U];
+            }
+            c = STRIX_HIP_WMMA_IU4(true, wb, true, xb, c, false);
+            const int ug = static_cast<int>((ub >> (8U * g)) & 255U);
+#pragma unroll
+            for (unsigned e = 0; e < 8U; ++e) t[e] = g == 0U ? __mul24(ug, c[e]) : __mul24(ug, c[e]) + t[e];
+        }
+#pragma unroll
+        for (unsigned e = 0; e < 8U; ++e)
+            acc[e] = __builtin_fmaf(static_cast<float>(t[e]), e < 4U ? s0[e] : s1[e - 4U], acc[e]);
+    }
+    const float bm = a.base[l16];
+    const f16_dense_tall::ColumnTile ct = cols.tile(nt);
+    if (!f16_dense_tall::detail::uni(ct.live ? 1U : 0U)) return;
+    if constexpr (kStagedStore<Store>) {
+        float* const st = epilogue_lds + wave * (16U * kDenseStageStride);
+        store.run([&](auto& s) __attribute__((always_inline)) {
+#pragma unroll
+            for (unsigned e = 0; e < 8U; ++e) {
+                float v = acc[e] * bm;
+                asm volatile("" : "+v"(v));
+                st[l16 * kDenseStageStride + 2U * e + hi] = v;
+            }
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+#pragma unroll
+            for (unsigned it = 0; it < 2U; ++it) {
+                const unsigned row = it * 8U + lane / 4U, ch = lane % 4U;
+                if (row >= a.rows) continue;
+                put_chunk(s, ct, row, ch * 4U, *reinterpret_cast<const F4*>(st + row * kDenseStageStride + ch * 4U));
+            }
+            s.close();
+        });
+        return;
+    }
+    store.run([&](auto& s) __attribute__((always_inline)) {
+#pragma unroll
+        for (unsigned e = 0; e < 8U; ++e) {
+            const auto st = s.open(nt, ct, 2U * e + hi);
+            float v = acc[e] * bm;
+            asm volatile("" : "+v"(v));
+            if (l16 < a.rows) s.put(st, l16, v);
+        }
+        s.close();
+    });
+}
+
+// Specialized M <= 16 (one 16x16x16 IU4 WMMA row tile) grouped MoE GEMM: zero LDS and zero barriers in the K loop,
+// direct lane-row 16 B activation reads (one I4 load provides both K16 units of a 32-input A group), non-temporal
+// weight streaming, and wave-private staged epilogue for both plain and paired SwiGLU outputs. Bit-identical to
+// grouped_gemm_kernel and iu4a4_rot::dot.
+template <class Src, class Epi, bool NtW = true>
+__global__ __launch_bounds__(32U * kR16Waves) void grouped_gemm_kernel_r16(Src src, Act a, unsigned n, Epi epi) {
+    __shared__ __attribute__((aligned(16))) float epilogue_lds[kR16Waves * 16U * kStageStride];
+    const unsigned tile = blockIdx.y;
+    if (!src.active(tile)) return;
+    GroupCta g = src.bind(tile);
+    const unsigned rows = f16_dense_tall::detail::uni(g.rows);
+    if (rows == 0U) return;
+    const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, l16 = lane & 15U, hi = lane >> 4U;
+    const unsigned ntiles = f16_dense_tall::detail::uni(n) / 16U, in = f16_dense_tall::detail::uni(a.in);
+    const unsigned blocks = in / rot::kBlock;
+    const unsigned nt0 = blockIdx.x * kR16CtaTilesN + wave * kR16Tw;
+    if (nt0 >= ntiles) return;
+    unsigned nt[kR16Tw];
+#pragma unroll
+    for (unsigned i = 0; i < kR16Tw; ++i) nt[i] = nt0 + i < ntiles ? nt0 + i : ntiles - 1U;
+    const auto image_row = [&](unsigned r) __attribute__((always_inline)) {
+        const unsigned c = g.first + (r < rows ? r : rows - 1U);
+        if (!g.map) return c;
+        const unsigned m = g.map[c];
+        if (m < a.rows) return m;
+        if (g.fault) atomicOr(g.fault, kBoundsFault);
+        return a.rows - 1U;
+    };
+    const unsigned img_row = image_row(l16);
+    const GI2* const wbase = (const GI2*)g.w.codes + l16;
+    const GF4* const sbase = (const GF4*)g.w.step + hi * 2U;
+    const GI4* const xsrc = (const GI4*)(a.codes + std::size_t(img_row) * (in / 2U));
+    const GU32* const usrc = (const GU32*)(a.u + std::size_t(img_row) * blocks);
+    const auto load_w = [&](unsigned u, I2 (&wd)[kR16Tw]) __attribute__((always_inline)) {
+#pragma unroll
+        for (unsigned i = 0; i < kR16Tw; ++i)
+            wd[i] = load_weight_vec<NtW>(wbase + (std::size_t(u) * ntiles + nt[i]) * 16U);
+    };
+    float acc[kR16Tw][8];
+#pragma unroll
+    for (unsigned i = 0; i < kR16Tw; ++i)
+#pragma unroll
+        for (unsigned e = 0; e < 8U; ++e) acc[i][e] = 0.0F;
+    const I8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+    I2 wa[kR16Tw], wb[kR16Tw];
+    I4 xg = xsrc[0];
+    load_w(0U, wa);
+    for (unsigned b = 0; b < blocks; ++b) {
+        const std::uint32_t ub = usrc[b];
+        F4 s0[kR16Tw], s1[kR16Tw];
+        I8 t[kR16Tw];
+#pragma unroll
+        for (unsigned gr = 0; gr < rot::kGroupsPerBlock; ++gr) {
+            const unsigned u1 = b * 8U + 2U * gr + 1U;
+            load_w(u1, wb);
+            if (gr == rot::kGroupsPerBlock - 1U) {
+#pragma unroll
+                for (unsigned i = 0; i < kR16Tw; ++i) {
+                    const GF4* const sb = sbase + (std::size_t(b) * ntiles + nt[i]) * 4U;
+                    s0[i] = load_weight_vec<NtW>(sb);
+                    s1[i] = load_weight_vec<NtW>(sb + 1U);
+                }
+            }
+            const I2 xa = {xg[0], xg[1]}, xb = {xg[2], xg[3]};
+            I8 c0 = STRIX_HIP_WMMA_IU4(true, wa[0], true, xa, zero, false);
+            I8 c1 = STRIX_HIP_WMMA_IU4(true, wa[1], true, xa, zero, false);
+            const unsigned u_next = u1 + 1U;
+            if (gr + 1U < rot::kGroupsPerBlock || b + 1U < blocks) {
+                load_w(u_next, wa);
+                xg = xsrc[std::size_t(b) * 4U + gr + 1U];
+            }
+            c0 = STRIX_HIP_WMMA_IU4(true, wb[0], true, xb, c0, false);
+            c1 = STRIX_HIP_WMMA_IU4(true, wb[1], true, xb, c1, false);
+            const int ug = static_cast<int>((ub >> (8U * gr)) & 255U);
+#pragma unroll
+            for (unsigned e = 0; e < 8U; ++e) {
+                t[0][e] = gr == 0U ? __mul24(ug, c0[e]) : __mul24(ug, c0[e]) + t[0][e];
+                t[1][e] = gr == 0U ? __mul24(ug, c1[e]) : __mul24(ug, c1[e]) + t[1][e];
+            }
+        }
+#pragma unroll
+        for (unsigned i = 0; i < kR16Tw; ++i)
+#pragma unroll
+            for (unsigned e = 0; e < 8U; ++e)
+                acc[i][e] = __builtin_fmaf(static_cast<float>(t[i][e]), e < 4U ? s0[i][e] : s1[i][e - 4U], acc[i][e]);
+    }
+    float* const st = epilogue_lds + wave * (16U * kStageStride);
+    const unsigned c0 = Epi::kPaired ? nt0 * 8U : nt0 * 16U;
+    const bool vec = ((reinterpret_cast<std::uintptr_t>(g.y) | (g.y_row * sizeof(float))) & 15U) == 0U;
+    const float bm = a.base[img_row];
+    if constexpr (!Epi::kPaired) {
+#pragma unroll
+        for (unsigned k = 0; k < kR16Tw; ++k)
+#pragma unroll
+            for (unsigned e = 0; e < 8U; ++e) {
+                float v = acc[k][e] * bm;
+                asm volatile("" : "+v"(v));
+                if constexpr (requires { epi.round(v); }) v = epi.round(v);
+                st[l16 * kStageStride + k * 16U + 2U * e + hi] = v;
+            }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+#pragma unroll
+        for (unsigned it = 0; it < 4U; ++it) {
+            const unsigned row = it * 4U + lane / 8U, ch = lane % 8U;
+            if (row >= rows || nt0 + ch / 4U >= ntiles) continue;
+            const F4 v = *reinterpret_cast<const F4*>(st + row * kStageStride + ch * 4U);
+            std::size_t output_row = row;
+            if constexpr (requires { src.output_row(g, row); }) output_row = src.output_row(g, row);
+            float* const yp = g.y + output_row * g.y_row + c0 + ch * 4U;
+            if (vec) *reinterpret_cast<F4*>(yp) = v;
+            else {
+#pragma unroll
+                for (unsigned q = 0; q < 4U; ++q) yp[q] = v[q];
+            }
+        }
+    } else {
+#pragma unroll
+        for (unsigned e = 0; e < 8U; ++e) {
+            float gate = acc[0][e] * bm, up = acc[1][e] * bm;
+            asm volatile("" : "+v"(gate), "+v"(up));
+            st[l16 * kStageStride + 2U * e + hi] = epi(gate, up);
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+#pragma unroll
+        for (unsigned it = 0; it < 2U; ++it) {
+            const unsigned row = it * 8U + lane / 4U, ch = lane % 4U;
+            if (row >= rows || nt0 + 1U >= ntiles) continue;
+            const F4 v = *reinterpret_cast<const F4*>(st + row * kStageStride + ch * 4U);
+            std::size_t output_row = row;
+            if constexpr (requires { src.output_row(g, row); }) output_row = src.output_row(g, row);
+            float* const yp = g.y + output_row * g.y_row + c0 + ch * 4U;
+            if (vec) *reinterpret_cast<F4*>(yp) = v;
+            else {
+#pragma unroll
+                for (unsigned q = 0; q < 4U; ++q) yp[q] = v[q];
+            }
+        }
+    }
+}
 }  // namespace detail
 
 // Host side (stream-ordered; callers check supported() and hipGetLastError()).
@@ -896,6 +1150,12 @@ inline bool grouped_supported(unsigned in, unsigned n, bool paired, unsigned til
 // max_tile_rows: the plan's tallest tile (grid z = row slices of kCtaTilesM * 16 rows; a slice past a tile leaves).
 template <class Src, class Epi = PlainOut>
 inline void enqueue_grouped_gemm(const Src& src, unsigned tiles, unsigned max_tile_rows, unsigned n, const Act& a, hipStream_t s, Epi epi = {}) {
+    if (max_tile_rows <= 16U && detail::r16_wmma_enabled()) {
+        const unsigned ntiles = n / 16U;
+        const dim3 grid((ntiles + detail::kR16CtaTilesN - 1U) / detail::kR16CtaTilesN, tiles);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::grouped_gemm_kernel_r16<Src, Epi>), grid, dim3(32U * detail::kR16Waves), 0, s, src, a, n, epi);
+        return;
+    }
     const unsigned slices = grouped_slices(max_tile_rows);
     const dim3 grid((n / 16U + kCtaTilesN - 1U) / kCtaTilesN, tiles * slices);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::grouped_gemm_kernel<Src, Epi>), grid, dim3(32U * kWavesN * kWavesM), 0, s, src, a, n, slices, epi);
@@ -907,6 +1167,12 @@ inline void enqueue_requantise(const std::uint8_t* pack, const std::uint16_t* sc
 }
 template <class Cols, class Store = f16_dense_tall::RawStore>
 inline void enqueue_gemm(const Weights& w, const Act& a, Cols cols, hipStream_t s, Store store = {}) {
+    if (a.rows <= 16U && detail::r16_wmma_enabled()) {
+        const unsigned ntiles = w.n / 16U;
+        const unsigned gn = (ntiles + detail::kR16DenseWaves - 1U) / detail::kR16DenseWaves;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemm_kernel_r16<Cols, Store>), dim3(gn), dim3(32U * detail::kR16DenseWaves), 0, s, w, a, cols, store);
+        return;
+    }
     const unsigned mtiles = padded_rows(a.rows) / 16U, ntiles = w.n / 16U;
     const unsigned gm = (mtiles + kCtaTilesM - 1U) / kCtaTilesM, gn = (ntiles + kCtaTilesN - 1U) / kCtaTilesN;
     const dim3 grid = detail::kStagedStore<Store> ? dim3(gn, gm) : dim3(gm, gn);  // the kernel's CTA order (gemm_kernel)

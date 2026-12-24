@@ -143,7 +143,8 @@ inline hipError_t enqueue_planned(const expert_rows::Tables& tables, unsigned ro
     const unsigned assignments = rows * TopK;
     const unsigned tiles = expert_rows::tile_capacity(rows, TopK, kPlanExperts<Experts>, csr::kTileRows);
     const View<Input, Act> view{input, act, tables, b.status, TopK};
-    const auto status = csr::hip::launch(view, image, rows, assignments, tiles, true, {b.eo, image.hidden}, b.workspace, s, [] {});
+    const unsigned tile_cap = rows < csr::kTileRows ? rows : csr::kTileRows;
+    const auto status = csr::hip::launch(view, image, rows, assignments, tiles, true, {b.eo, image.hidden}, b.workspace, s, [] {}, tile_cap);
     return status.status;
 }
 
@@ -182,7 +183,8 @@ inline hipError_t enqueue_owned_pass(const std::uint32_t* ids, unsigned rows, un
     const unsigned tiles = expert_rows::tile_capacity(rows, TopK, kPlanExperts<Experts>, csr::kTileRows);
     const OwnedView<Input, Act> view{{input, act, tables, b.status, TopK}, owned.first};
     const csr::hip::Destination dest{b.eo, down ? image.hidden : image.intermediate};
-    const auto status = csr::hip::launch(view, image, rows, assignments, tiles, down, dest, b.workspace, s, [] {});
+    const unsigned tile_cap = rows < csr::kTileRows ? rows : csr::kTileRows;
+    const auto status = csr::hip::launch(view, image, rows, assignments, tiles, down, dest, b.workspace, s, [] {}, tile_cap);
     return status.status;
 }
 }  // namespace detail

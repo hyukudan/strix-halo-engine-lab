@@ -1194,6 +1194,7 @@ double operand_peak_tops(OperandClass act, const device::Peaks& peaks, bool dp4a
     case OperandClass::fp4_mma: return peaks.fp4;
     case OperandClass::a8_imma: return peaks.int8;
     case OperandClass::a4_imma:
+        if (peaks.int4 > 0.0) return peaks.int4;
         if (peaks.fp4 > 0.0) return peaks.fp4;
         return peaks.int8 > 0.0 ? 2.0 * peaks.int8 : 0.0;
     case OperandClass::i8_dp4a:

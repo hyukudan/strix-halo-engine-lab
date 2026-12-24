@@ -263,7 +263,9 @@ void test_class_tables() {
         check(g::select(weights, rdna35, 2048U, g::Tier::fast) == g::Body::incumbent, "explicit only at FAST");
         check(g::select(weights, rdna35, 2048U, g::Tier::turbo) == g::Body::incumbent, "explicit only at TURBO");
         check(g::select(weights, rdna35, 2048U, g::Tier::exact, g::Override::w4a4) == g::Body::incumbent, "never EXACT");
-        check(g::select(weights, rdna35, 64U, g::Tier::fast, g::Override::w4a4) == g::Body::incumbent, "prefill regime only");
+        check(g::select(weights, rdna35, 16U, g::Tier::fast, g::Override::w4a4) == g::Body::grouped_iu4a4, "rdna35 small_m w4a4");
+        check(g::select(weights, rdna35, 64U, g::Tier::fast, g::Override::w4a4) == g::Body::grouped_iu4a4, "rdna35 mid w4a4");
+        check(g::select(weights, lp::capabilities(lp::Device::rdna3), 64U, g::Tier::fast, g::Override::w4a4) == g::Body::incumbent, "rdna3 prefill regime only");
         check(g::select(weights, rdna35, 2048U, g::Tier::fast, g::Override::incumbent) == g::Body::incumbent, "override incumbent");
         check(g::select(weights, sm120, 2048U, g::Tier::fast, g::Override::w4a4) == g::Body::incumbent, "no row off RDNA");
     }

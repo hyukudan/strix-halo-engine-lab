@@ -322,13 +322,14 @@ struct Destination {
 // (max_tiles). between(): after the gate / up launch is enqueued (full passes).
 template <class View, class Between>
 inline Status launch(const View& view, const Image& image, unsigned rows, unsigned assignments, unsigned tiles, bool down,
-                     Destination dest, std::uint8_t* ws, hipStream_t s, Between between) {
+                     Destination dest, std::uint8_t* ws, hipStream_t s, Between between, unsigned max_tile_rows = kTileRows) {
     const unsigned hidden = image.hidden, inter = image.intermediate;
+    const unsigned tile_cap = max_tile_rows == 0U || max_tile_rows > kTileRows ? kTileRows : max_tile_rows;
     if (!ws || reinterpret_cast<std::uintptr_t>(ws) % 256U != 0U || rows == 0U || assignments == 0U || tiles == 0U ||
         !supported(hidden, inter) || image.experts == 0U || !image.gate_up_codes || !image.gate_up_steps ||
         (down && (!image.down_codes || !image.down_steps)) || !dest.base || dest.unit == 0U ||
-        !dense::grouped_supported(hidden, 2U * inter, true, tiles, kTileRows) ||
-        !dense::grouped_supported(inter, hidden, false, tiles, kTileRows))
+        !dense::grouped_supported(hidden, 2U * inter, true, tiles, tile_cap) ||
+        !dense::grouped_supported(inter, hidden, false, tiles, tile_cap))
         return {hipErrorInvalidValue, "w4a4 rot admission"};
     const Workspace w = workspace(rows, assignments, hidden, inter);
     auto* x = reinterpret_cast<float*>(ws + w.x);
@@ -348,7 +349,7 @@ inline Status launch(const View& view, const Image& image, unsigned rows, unsign
     static_cast<Operands<View>&>(gate) = {view, image.gate_up_codes, image.gate_up_steps, grouped_iu4_g64::code_bytes(hidden, 2U * inter),
                                           grouped_iu4_g64::rot_step_count(hidden, 2U * inter), hidden, 2U * inter, image.experts,
                                           assignments, h, inter};
-    dense::enqueue_grouped_gemm(gate, tiles, kTileRows, 2U * inter, tokens, s, Swiglu<View>{view});
+    dense::enqueue_grouped_gemm(gate, tiles, tile_cap, 2U * inter, tokens, s, Swiglu<View>{view});
     if (const auto e = hipGetLastError(); e != hipSuccess) return {e, "w4a4 rot paired gate/up"};
     if (!down) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (slot_rows_kernel<View>), dim3((assignments + 7U) / 8U), dim3(256), 0, s, view, assignments,
@@ -368,7 +369,7 @@ inline Status launch(const View& view, const Image& image, unsigned rows, unsign
     dn.out_map = map;
     Rounded<View> rounded{};
     rounded.v = view;
-    dense::enqueue_grouped_gemm(dn, tiles, kTileRows, hidden, inner, s, rounded);
+    dense::enqueue_grouped_gemm(dn, tiles, tile_cap, hidden, inner, s, rounded);
     return {hipGetLastError(), "w4a4 rot down"};
 }
 

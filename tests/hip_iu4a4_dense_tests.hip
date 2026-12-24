@@ -362,6 +362,10 @@ int main(int argc, char** argv) {
     fails += run_case(37, 512, 96, 1U);     // partial m tile, 6 W tiles (partial CTA in n)
     fails += run_case(130, 1280, 272, 2U);  // 2 m CTAs (second partial), 17 W tiles
     fails += run_case(16, 384, 16, 3U);     // odd block count, one tile each way
+    fails += run_case(1, 512, 96, 13U);     // R=1 small-M dense WMMA (default store)
+    fails += run_case(7, 640, 272, 14U, false, 275U, true);  // R=7 small-M dense WMMA (staged, odd pitch)
+    fails += run_case(16, 2048, 400, 15U, false, 0U, true);  // R=16 small-M dense WMMA (staged, multi-CTA)
+    fails += run_case(16, 2048, 400, 15U, false, 0U, false); // R=16 small-M dense WMMA (default, multi-CTA)
     fails += run_case(300, 2048, 400, 4U);  // 3 m CTAs, 25 W tiles
     fails += run_case(40, 17408, 32, 5U, true);  // map2 (gated-unit form), the longest CTA-quantiser row of the bound shapes
     fails += run_case(20, 24704, 32, 6U);        // past kCtaInputs: the wave-per-row quantiser
