@@ -136,6 +136,20 @@ defaults = ["src/hy4/serve/session_service.cpp"]
 apps = ["apps/strix_serve_main.cpp", "apps/hy4_rank_main.cpp"]
 adapter = ["src/hy4/serve/session_service.hpp", "src/weight/adapters/hy4.cpp"]
 
+# Same Hy4-flash text_config and vision_config contract, updated 4.1 checkpoint/release name.
+# Explicitly selected by id/name so "--model hy4" continues resolving to hy4-flash above.
+[models.hy4_1_flash]
+name = "hy4.1-flash"
+description = "models/hy4.1-flash.toml"
+family = "hy4_flash"
+cmake = ""
+select = "exact"
+profile_tag = "hy4"
+allow_pending_env = ""
+defaults = ["src/hy4/serve/session_service.cpp"]
+apps = ["apps/strix_serve_main.cpp", "apps/hy4_rank_main.cpp"]
+adapter = ["src/hy4/serve/session_service.hpp", "src/weight/adapters/hy4.cpp"]
+
 [models.inkling2_mini]
 name = "inkling2-mini"
 description = "models/inkling2-mini.toml"
