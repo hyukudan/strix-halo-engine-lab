@@ -1,5 +1,5 @@
 // Pure-host distributed transport primitives: CRC-32C, in-process memory pair,
-// USB4 layout/topology/host streams, and POSIX TCP transport (zero HIP dependencies).
+// USB4 layout/topology/host streams, and cross-OS TCP transport (zero HIP dependencies).
 #include "strix/crc32c.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/dist/communicator.hpp"
@@ -7,7 +7,20 @@
 #include "dist/usb4_sysfs.hpp"
 #include "strix/serve/json.hpp"
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#endif
+#else
 #include "dist_pairing_rules.hpp"
 #include "dist/worker_affinity.hpp"
 #include "dist_latency_trace.hpp"
@@ -41,6 +54,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <new>
@@ -1851,15 +1865,270 @@ void parse_stream_table(const char* text, std::uint32_t (&up_to)[4], std::uint8_
     }
 }
 
+#endif // !defined(_WIN32)
+
+// Cross-OS TCP socket primitives (Winsock2 on Windows, POSIX sockets on Linux/macOS).
+#if defined(_WIN32)
+using tcp_sock_t = SOCKET;
+constexpr tcp_sock_t kBadTcpSocket = INVALID_SOCKET;
+int tcp_last_error() noexcept { return ::WSAGetLastError(); }
+std::string tcp_error_text(int err) { return "Winsock error " + std::to_string(err); }
+void tcp_close(tcp_sock_t s) noexcept {
+    if (s != kBadTcpSocket) (void)::closesocket(s);
+}
+// Winsock does not wake a recv()/send() blocked on another thread on shutdown() alone; CancelIoEx
+// aborts in-flight synchronous I/O while keeping the handle owned until the sender worker joins.
+void tcp_shutdown_both(tcp_sock_t s) noexcept {
+    if (s == kBadTcpSocket) return;
+    (void)::shutdown(s, SD_BOTH);
+    (void)::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+}
+void tcp_set_blocking(tcp_sock_t s, bool blocking) {
+    u_long mode = blocking ? 0UL : 1UL;
+    if (::ioctlsocket(s, FIONBIO, &mode) != 0)
+        fail("ioctlsocket(FIONBIO) failed: " + tcp_error_text(tcp_last_error()));
+}
+void tcp_ensure_init() {
+    struct WinsockInit {
+        WinsockInit() {
+            WSADATA data{};
+            if (const int rc = ::WSAStartup(MAKEWORD(2, 2), &data); rc != 0)
+                fail("WSAStartup failed: error " + std::to_string(rc));
+        }
+    };
+    static WinsockInit init;
+}
+
+class TcpSenderWorker {
+public:
+    TcpSenderWorker() : thread_([this] { run(); }) {}
+    ~TcpSenderWorker() { stop_and_join(); }
+    TcpSenderWorker(const TcpSenderWorker&) = delete;
+    TcpSenderWorker& operator=(const TcpSenderWorker&) = delete;
+
+    void post(std::function<void()> job) {
+        {
+            std::unique_lock lock(mutex_);
+            if (stop_) throw std::logic_error("dist: tcp sender worker is retired");
+            if (busy_) throw std::logic_error("dist: tcp sender worker post() while the previous job is still running");
+            job_ = std::move(job);
+            error_ = nullptr;
+            busy_ = true;
+        }
+        wake_worker_.notify_one();
+    }
+
+    bool wait_until(std::chrono::steady_clock::time_point deadline) {
+        std::exception_ptr err;
+        {
+            std::unique_lock lock(mutex_);
+            if (!wake_caller_.wait_until(lock, deadline, [this] { return !busy_; })) return false;
+            err = std::exchange(error_, nullptr);
+        }
+        if (err) std::rethrow_exception(err);
+        return true;
+    }
+
+    void retire_after_abort() {
+        stop_and_join();
+        if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
+    }
+
+private:
+    void stop_and_join() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        wake_worker_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+
+    void run() {
+        while (true) {
+            std::function<void()> job;
+            {
+                std::unique_lock lock(mutex_);
+                wake_worker_.wait(lock, [this] { return stop_ || busy_; });
+                if (stop_ && !busy_) return;
+                job = std::move(job_);
+            }
+            std::exception_ptr err;
+            try {
+                job();
+            } catch (...) {
+                err = std::current_exception();
+            }
+            bool exiting = false;
+            {
+                std::lock_guard lock(mutex_);
+                error_ = err;
+                busy_ = false;
+                exiting = stop_;
+            }
+            wake_caller_.notify_all();
+            if (exiting) return;
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable wake_worker_;
+    std::condition_variable wake_caller_;
+    std::function<void()> job_;
+    std::exception_ptr error_;
+    bool busy_ = false;
+    bool stop_ = false;
+    std::thread thread_;
+};
+using TcpSender = TcpSenderWorker;
+#else
+using tcp_sock_t = int;
+constexpr tcp_sock_t kBadTcpSocket = -1;
+int tcp_last_error() noexcept { return errno; }
+std::string tcp_error_text(int err) { return std::strerror(err); }
+void tcp_close(tcp_sock_t s) noexcept {
+    if (s != kBadTcpSocket) (void)::close(s);
+}
+void tcp_shutdown_both(tcp_sock_t s) noexcept {
+    if (s != kBadTcpSocket) (void)::shutdown(s, SHUT_RDWR);
+}
+void tcp_set_blocking(tcp_sock_t s, bool blocking) {
+    const int flags = ::fcntl(s, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(s, F_SETFL, blocking ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK)) != 0)
+        fail(std::string("fcntl(O_NONBLOCK) failed: ") + std::strerror(errno));
+}
+void tcp_ensure_init() noexcept {}
+using TcpSender = Worker;
+#endif
+
+struct TcpSocketGuard {
+    tcp_sock_t fd = kBadTcpSocket;
+    TcpSocketGuard() = default;
+    explicit TcpSocketGuard(tcp_sock_t s) noexcept : fd(s) {}
+    ~TcpSocketGuard() { reset(); }
+    TcpSocketGuard(const TcpSocketGuard&) = delete;
+    TcpSocketGuard& operator=(const TcpSocketGuard&) = delete;
+    void reset() noexcept {
+        if (fd != kBadTcpSocket) tcp_close(fd);
+        fd = kBadTcpSocket;
+    }
+    [[nodiscard]] tcp_sock_t release() noexcept {
+        return std::exchange(fd, kBadTcpSocket);
+    }
+};
+
+bool tcp_is_self_connect(tcp_sock_t s) noexcept {
+    sockaddr_storage local{}, remote{};
+    socklen_t ln = static_cast<socklen_t>(sizeof(local));
+    socklen_t rn = static_cast<socklen_t>(sizeof(remote));
+    return ::getsockname(s, reinterpret_cast<sockaddr*>(&local), &ln) == 0 &&
+           ::getpeername(s, reinterpret_cast<sockaddr*>(&remote), &rn) == 0 &&
+           ln == rn && std::memcmp(&local, &remote, static_cast<std::size_t>(ln)) == 0;
+}
+
+bool tcp_connect_once(tcp_sock_t s, const sockaddr* addr, socklen_t addrlen,
+                      std::chrono::steady_clock::time_point until, int& out_error) {
+    out_error = 0;
+    tcp_set_blocking(s, false);
+    if (::connect(s, addr, addrlen) == 0) {
+        tcp_set_blocking(s, true);
+        return !tcp_is_self_connect(s);
+    }
+    const int err0 = tcp_last_error();
+#if defined(_WIN32)
+    if (err0 != WSAEWOULDBLOCK) {
+        out_error = err0;
+        return false;
+    }
+    const auto left_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        until - std::chrono::steady_clock::now()).count();
+    if (left_us <= 0) {
+        out_error = WSAETIMEDOUT;
+        return false;
+    }
+    fd_set wr, ex;
+    FD_ZERO(&wr);
+    FD_ZERO(&ex);
+    FD_SET(s, &wr);
+    FD_SET(s, &ex);
+    timeval tv{};
+    tv.tv_sec = static_cast<long>(std::min<long long>(left_us / 1000000LL, std::numeric_limits<long>::max()));
+    tv.tv_usec = static_cast<long>(left_us % 1000000LL);
+    const int ready = ::select(0, nullptr, &wr, &ex, &tv);
+    if (ready <= 0) {
+        out_error = ready == 0 ? WSAETIMEDOUT : tcp_last_error();
+        return false;
+    }
+    int so_err = 0;
+    socklen_t len = static_cast<socklen_t>(sizeof(so_err));
+    if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &len) != 0) {
+        out_error = tcp_last_error();
+        return false;
+    }
+    if (so_err != 0 || !FD_ISSET(s, &wr)) {
+        out_error = so_err != 0 ? so_err : WSAECONNREFUSED;
+        return false;
+    }
+#else
+    if (err0 != EINPROGRESS) {
+        out_error = err0;
+        return false;
+    }
+    while (true) {
+        const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            until - std::chrono::steady_clock::now()).count();
+        if (left_ms <= 0) {
+            out_error = ETIMEDOUT;
+            return false;
+        }
+        pollfd p{s, POLLOUT, 0};
+        const int wait_ms = static_cast<int>(std::min<long long>(left_ms, std::numeric_limits<int>::max()));
+        const int ready = ::poll(&p, 1, wait_ms);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) {
+            out_error = ready == 0 ? ETIMEDOUT : errno;
+            return false;
+        }
+        break;
+    }
+    int so_err = 0;
+    socklen_t len = static_cast<socklen_t>(sizeof(so_err));
+    if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &len) != 0) {
+        out_error = errno;
+        return false;
+    }
+    if (so_err != 0) {
+        out_error = so_err;
+        return false;
+    }
+#endif
+    tcp_set_blocking(s, true);
+    return !tcp_is_self_connect(s);
+}
+
 class TcpTransport final : public Transport {
 public:
-    TcpTransport(int fd, std::chrono::milliseconds timeout) : fd_(fd), timeout_(timeout) {
+    TcpTransport(tcp_sock_t fd, std::chrono::milliseconds timeout) : socket_(fd), timeout_(timeout) {
         const int one = 1;
-        ::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        if (::setsockopt(socket_.fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one)) != 0)
+            fail("TCP_NODELAY failed: " + tcp_error_text(tcp_last_error()));
+        const int buf = 4 << 20;
+        (void)::setsockopt(socket_.fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf), sizeof(buf));
+        (void)::setsockopt(socket_.fd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf), sizeof(buf));
+#if defined(_WIN32)
+        tcp_set_blocking(socket_.fd, true);
+        const DWORD ms = timeout_.count() > 0
+            ? static_cast<DWORD>(std::min<long long>(timeout_.count(), std::numeric_limits<DWORD>::max()))
+            : DWORD{1};
+        if (::setsockopt(socket_.fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms)) != 0 ||
+            ::setsockopt(socket_.fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms)) != 0)
+            fail("socket timeouts failed: " + tcp_error_text(tcp_last_error()));
+#endif
     }
     ~TcpTransport() override {
+        // Join the sender worker before closing the socket so in-flight I/O never touches a closed handle.
         sender_.reset();
-        ::close(fd_);
+        socket_.reset();
     }
     void exchange(std::span<const std::byte> out, std::span<std::byte> in) override {
         sender_->post([this, out] { send(out); });
@@ -1876,32 +2145,72 @@ public:
         if (error) std::rethrow_exception(error);
     }
     void send(std::span<const std::byte> message) override {
+        if (aborted_.load(std::memory_order_acquire)) connection_failed("send aborted");
         std::size_t done = 0;
         while (done < message.size()) {
+#if defined(_WIN32)
+            const int chunk = static_cast<int>(std::min<std::size_t>(message.size() - done, std::size_t{1} << 24));
+            const int n = ::send(socket_.fd, reinterpret_cast<const char*>(message.data() + done), chunk, 0);
+            if (n > 0) {
+                done += static_cast<std::size_t>(n);
+                continue;
+            }
+            const int err = tcp_last_error();
+            if (aborted_.load(std::memory_order_acquire) || err == WSA_OPERATION_ABORTED || err == WSAESHUTDOWN)
+                connection_failed("send aborted");
+            if (n < 0 && err == WSAEINTR) continue;
+            if (n < 0 && err == WSAETIMEDOUT) connection_failed("send timed out");
+            connection_failed("send failed: " + tcp_error_text(err));
+#else
             wait_for(POLLOUT, "send");
-            const auto n = ::send(fd_, message.data() + done, message.size() - done, MSG_NOSIGNAL | MSG_DONTWAIT);
+            const auto n = ::send(socket_.fd, message.data() + done, message.size() - done, MSG_NOSIGNAL | MSG_DONTWAIT);
             if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             if (n <= 0) connection_failed(std::string("send failed: ") + std::strerror(errno));
             done += static_cast<std::size_t>(n);
+#endif
         }
     }
     void receive(std::span<std::byte> message) override {
+        if (aborted_.load(std::memory_order_acquire)) connection_failed("receive aborted");
         std::size_t done = 0;
         while (done < message.size()) {
+#if defined(_WIN32)
+            const int chunk = static_cast<int>(std::min<std::size_t>(message.size() - done, std::size_t{1} << 24));
+            const int n = ::recv(socket_.fd, reinterpret_cast<char*>(message.data() + done), chunk, 0);
+            if (n > 0) {
+                done += static_cast<std::size_t>(n);
+                continue;
+            }
+            if (n == 0) connection_failed("peer closed the connection");
+            const int err = tcp_last_error();
+            if (aborted_.load(std::memory_order_acquire) || err == WSA_OPERATION_ABORTED || err == WSAESHUTDOWN)
+                connection_failed("receive aborted");
+            if (err == WSAEINTR) continue;
+            if (err == WSAETIMEDOUT) connection_failed("receive timed out");
+            connection_failed("receive failed: " + tcp_error_text(err));
+#else
             wait_for(POLLIN, "receive");
-            const auto n = ::recv(fd_, message.data() + done, message.size() - done, MSG_DONTWAIT);
+            const auto n = ::recv(socket_.fd, message.data() + done, message.size() - done, MSG_DONTWAIT);
             if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             if (n == 0) connection_failed("peer closed the connection");
             if (n < 0) connection_failed(std::string("receive failed: ") + std::strerror(errno));
             done += static_cast<std::size_t>(n);
+#endif
         }
+#if defined(__linux__)
+        {
+            const int one = 1;
+            (void)::setsockopt(socket_.fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+        }
+#endif
     }
     [[nodiscard]] std::chrono::milliseconds control_timeout() const noexcept override { return timeout_; }
     [[nodiscard]] std::string name() const override { return "tcp"; }
     [[nodiscard]] bool supports_peer_abort() const noexcept override { return true; }
     void abort(const std::string&) override {
+        aborted_.store(true, std::memory_order_release);
         // Wake both directions and leave the descriptor owned until the worker has joined.
-        (void)::shutdown(fd_, SHUT_RDWR);
+        tcp_shutdown_both(socket_.fd);
     }
 
 private:
@@ -1909,18 +2218,19 @@ private:
         record_failure({pair::Failure::unknown_rank, pair::FailureReason::link});
         fail(why);
     }
+#if !defined(_WIN32)
     void wait_for(short events, const char* what) {
-        pollfd p{fd_, events, 0};
+        pollfd p{socket_.fd, events, 0};
         const int ready = ::poll(&p, 1, static_cast<int>(timeout_.count()));
         if (ready == 0) connection_failed(std::string(what) + " timed out");
         if (ready < 0 && errno != EINTR) connection_failed(std::string(what) + " poll failed: " + std::strerror(errno));
     }
-    int fd_;
+#endif
+    TcpSocketGuard socket_;
     std::chrono::milliseconds timeout_;
-    std::unique_ptr<Worker> sender_ = std::make_unique<Worker>();
+    std::atomic<bool> aborted_{false};
+    std::unique_ptr<TcpSender> sender_ = std::make_unique<TcpSender>();
 };
-
-#endif // !defined(_WIN32)
 } // namespace
 
 std::uint32_t crc32c(std::span<const std::byte> bytes) noexcept {
@@ -2349,52 +2659,6 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
     }
 }
 
-std::unique_ptr<Transport> tcp_listen(std::uint16_t port, std::chrono::milliseconds timeout) {
-    const int server = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (server < 0) fail("socket failed");
-    const int one = 1;
-    ::setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
-    address.sin_port = htons(port);
-    if (::bind(server, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || ::listen(server, 1) != 0) {
-        ::close(server);
-        fail(std::string("bind/listen failed: ") + std::strerror(errno));
-    }
-    pollfd p{server, POLLIN, 0};
-    if (::poll(&p, 1, static_cast<int>(timeout.count())) <= 0) {
-        ::close(server);
-        fail("no peer connected before the timeout");
-    }
-    const int fd = ::accept(server, nullptr, nullptr);
-    ::close(server);
-    if (fd < 0) fail("accept failed");
-    return std::make_unique<TcpTransport>(fd, timeout);
-}
-
-std::unique_ptr<Transport> tcp_connect(const std::string& host, std::uint16_t port, std::chrono::milliseconds timeout) {
-    addrinfo hints{};
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* found = nullptr;
-    if (::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &found) != 0 || !found) fail("cannot resolve " + host);
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (true) {
-        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd >= 0 && ::connect(fd, found->ai_addr, found->ai_addrlen) == 0) {
-            ::freeaddrinfo(found);
-            return std::make_unique<TcpTransport>(fd, timeout);
-        }
-        if (fd >= 0) ::close(fd);
-        if (std::chrono::steady_clock::now() > deadline) {
-            ::freeaddrinfo(found);
-            fail("cannot connect to " + host);
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-}
-
 #else
 void arm_usb4_integrity_fault(Transport&, Usb4IntegrityFault) {
     fail("USB4 host transport requires POSIX/Linux");
@@ -2417,14 +2681,95 @@ std::unique_ptr<Transport> usb4_host_descriptors(std::vector<int>, std::vector<s
 std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions&, Usb4Topology*) {
     fail("USB4 host auto-pairing requires POSIX/Linux");
 }
-
-std::unique_ptr<Transport> tcp_listen(std::uint16_t, std::chrono::milliseconds) {
-    fail("POSIX tcp_listen transport requires POSIX/Linux");
-}
-
-std::unique_ptr<Transport> tcp_connect(const std::string&, std::uint16_t, std::chrono::milliseconds) {
-    fail("POSIX tcp_connect transport requires POSIX/Linux");
-}
 #endif
+
+std::unique_ptr<Transport> tcp_listen(std::uint16_t port, std::chrono::milliseconds timeout) {
+    tcp_ensure_init();
+    TcpSocketGuard server(::socket(AF_INET, SOCK_STREAM, 0));
+    if (server.fd == kBadTcpSocket) fail("socket failed: " + tcp_error_text(tcp_last_error()));
+    const int one = 1;
+    (void)::setsockopt(server.fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(port);
+    if (::bind(server.fd, reinterpret_cast<sockaddr*>(&address), static_cast<socklen_t>(sizeof(address))) != 0 ||
+        ::listen(server.fd, 1) != 0)
+        fail("bind/listen failed: " + tcp_error_text(tcp_last_error()));
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
+        const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        const int wait_ms = left_ms <= 0
+            ? 0
+            : static_cast<int>(std::min<long long>(left_ms, std::numeric_limits<int>::max()));
+#if defined(_WIN32)
+        WSAPOLLFD p{};
+        p.fd = server.fd;
+        p.events = POLLRDNORM;
+        const int ready = ::WSAPoll(&p, 1, wait_ms);
+        if (ready < 0) {
+            const int err = tcp_last_error();
+            if (err == WSAEINTR && std::chrono::steady_clock::now() < deadline) continue;
+            fail("listen poll failed: " + tcp_error_text(err));
+        }
+        if (ready == 0) fail("no peer connected before the timeout");
+        if ((p.revents & (POLLERR | POLLNVAL)) != 0) fail("listen socket error");
+        break;
+#else
+        pollfd p{server.fd, POLLIN, 0};
+        const int ready = ::poll(&p, 1, wait_ms);
+        if (ready < 0) {
+            if (errno == EINTR && std::chrono::steady_clock::now() < deadline) continue;
+            fail(std::string("listen poll failed: ") + std::strerror(errno));
+        }
+        if (ready == 0) fail("no peer connected before the timeout");
+        if ((p.revents & (POLLERR | POLLNVAL)) != 0) fail("listen socket error");
+        break;
+#endif
+    }
+    const tcp_sock_t fd = ::accept(server.fd, nullptr, nullptr);
+    server.reset();
+    if (fd == kBadTcpSocket) fail("accept failed: " + tcp_error_text(tcp_last_error()));
+    return std::make_unique<TcpTransport>(fd, timeout);
+}
+
+std::unique_ptr<Transport> tcp_connect(const std::string& host, std::uint16_t port, std::chrono::milliseconds timeout) {
+    tcp_ensure_init();
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* raw_found = nullptr;
+    const std::string service = std::to_string(port);
+    if (::getaddrinfo(host.c_str(), service.c_str(), &hints, &raw_found) != 0 || !raw_found)
+        fail("cannot resolve " + host);
+    std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> found(raw_found, &::freeaddrinfo);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    int last_err = 0;
+    auto attempt_cap = std::chrono::milliseconds(200);
+    while (true) {
+        for (addrinfo* ai = found.get(); ai != nullptr; ai = ai->ai_next) {
+            TcpSocketGuard sock(::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
+            if (sock.fd == kBadTcpSocket) {
+                last_err = tcp_last_error();
+                continue;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const auto attempt_until = std::min(deadline, now + attempt_cap);
+            if (tcp_connect_once(sock.fd, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen), attempt_until, last_err))
+                return std::make_unique<TcpTransport>(sock.release(), timeout);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            std::string msg = "cannot connect to " + host + ":" + service;
+            if (last_err != 0) msg += " (" + tcp_error_text(last_err) + ")";
+            fail(msg);
+        }
+        attempt_cap = std::min(attempt_cap * 2, std::chrono::milliseconds(1000));
+        const auto remaining = deadline - now;
+        std::this_thread::sleep_for(
+            std::min<std::chrono::steady_clock::duration>(std::chrono::milliseconds(20), remaining));
+    }
+}
 
 } // namespace strix::dist
