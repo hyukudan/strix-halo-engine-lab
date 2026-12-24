@@ -103,8 +103,8 @@ struct MlaAttentionParams {
     float* split_m = nullptr;                   // [rows, heads, max_splits] F32 (optional for R >= 8)
     float* split_l = nullptr;                   // [rows, heads, max_splits] F32
     float* split_o = nullptr;                   // [rows, heads, max_splits, 512] F32
-    const std::uint32_t* sparse_lists = nullptr;   // optional [rows, list_stride]
-    const std::uint32_t* sparse_counts = nullptr;  // optional [rows]
+    const std::uint32_t* sparse_lists = nullptr;   // optional [rows, list_stride] (or [1, list_stride] when shared_sparse_list)
+    const std::uint32_t* sparse_counts = nullptr;  // optional [rows] (or [1] when shared_sparse_list)
     std::uint32_t list_stride = 2048U;
     std::uint32_t rows = 1U;
     std::uint32_t heads = 32U;
@@ -113,6 +113,7 @@ struct MlaAttentionParams {
     std::uint32_t ring_mask = 0U;   // ring_slots - 1 for sliding window
     std::uint32_t max_splits = 16U;
     float scale = 0.0625F;          // 1 / sqrt(qk_head = 256)
+    bool shared_sparse_list = false;  // true: DFly2 draft mode — all rows share sparse_lists[0..sparse_counts[0]-1] + causal suffix pos0..pos0+r
 };
 
 cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stream = nullptr);

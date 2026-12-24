@@ -8,6 +8,12 @@
 #include "strix/numeric/declared.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/hy4_chat.hpp"
+#include "strix/spec/block/block_chain.hpp"
+#include "strix/spec/block/block_drafter.hpp"
+#include "strix/spec/block/block_parallel.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
+#include "strix/spec/selector/chain_arm.hpp"
+#include "strix/spec/verify/greedy_continuation.hpp"
 #include "strix/weight/formats/ieee_half.hpp"
 #include "strix/weight/formats/int4_g128.hpp"
 
@@ -23,7 +29,9 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -51,6 +59,263 @@ std::vector<std::uint32_t> parse_u32_csv(std::string_view text) {
         pos = end + 1U;
     }
     return out;
+}
+
+std::vector<double> parse_f64_csv(std::string_view text) {
+    std::vector<double> out;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        auto end = text.find(',', pos);
+        if (end == std::string_view::npos) end = text.size();
+        const auto tok = text.substr(pos, end - pos);
+        if (!tok.empty()) out.push_back(std::stod(std::string(tok)));
+        pos = end + 1U;
+    }
+    return out;
+}
+
+class CudaDflyBlockForward final : public strix::spec::BlockForward {
+public:
+    explicit CudaDflyBlockForward(Hy4CudaForward& f) : f_(f) {}
+
+    void forward(const strix::spec::BlockRequest& req, std::vector<std::uint32_t>& proposals,
+                 std::vector<float>& confidence) override {
+        const auto policy = f_.dfly_policy();
+        if (req.prefix != 0U && !policy.prefix_in_block) {
+            throw std::logic_error("hy4 cuda dfly: prefix rows not enabled");
+        }
+        const std::size_t expected_rows = req.k == 0U ? 0U : std::size_t{strix::spec::rows_needed(policy, req.prefix, req.k)};
+        if (req.k == 0U || req.ids.size() != expected_rows || req.ids.size() < std::size_t{1U} + req.prefix) {
+            throw std::logic_error("hy4 cuda dfly: invalid block request shape");
+        }
+        proposals.resize(req.k);
+        if (f_.dfly_confidence()) confidence.resize(req.k);
+        float* const conf = confidence.empty() ? nullptr : confidence.data();
+        const auto prefix = req.prefix != 0U ? req.ids.subspan(1U, req.prefix) : std::span<const std::uint32_t>{};
+        f_.dfly_block(req.ids[0], static_cast<std::uint32_t>(req.anchor_pos), req.k, proposals.data(), conf, prefix);
+    }
+
+    void accept(std::span<const std::uint32_t> emitted) override {
+        if (emitted.empty()) throw std::logic_error("hy4 cuda dfly: accept without emitted ids");
+    }
+
+private:
+    Hy4CudaForward& f_;
+};
+
+class CudaVerifyTarget final : public strix::spec::VerifyTarget {
+public:
+    explicit CudaVerifyTarget(Hy4CudaForward& f) : f_(f) {}
+
+    void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
+        const auto t0 = std::chrono::steady_clock::now();
+        f_.forward_rows(tokens, false);
+        verify_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const auto g = f_.rows_greedy();
+        const auto R = static_cast<std::uint32_t>(tokens.size());
+        if (g.size() < R) throw std::logic_error("hy4 cuda spec: verify greedy row count mismatch");
+        greedy.assign(g.begin(), g.begin() + R);
+    }
+
+    void commit(std::uint32_t k) override { f_.commit_rows(k); }
+    [[nodiscard]] double verify_ms() const noexcept { return verify_ms_; }
+
+private:
+    Hy4CudaForward& f_;
+    double verify_ms_ = 0.0;
+};
+
+struct CudaSpecSummary final : strix::spec::RoundSink {
+    std::vector<std::uint32_t> ids;
+    std::array<std::uint64_t, 9> rows_hist{};
+    std::uint64_t passes = 0ULL;
+    std::uint64_t proposed = 0ULL;
+    std::uint64_t accepted = 0ULL;
+    std::uint64_t dfly_blocks = 0ULL;
+    double dfly_ms = 0.0;
+    double verify_ms = 0.0;
+    double wall_ms = 0.0;
+    double plain_probe_ms = 0.0;
+    std::vector<double> verify_curve;
+
+    void round(const strix::spec::RoundRecord& row) override {
+        ++passes;
+        if (row.rows < rows_hist.size()) ++rows_hist[row.rows];
+        proposed += row.k;
+        accepted += row.accepted;
+    }
+};
+
+std::vector<double> build_rtx_verify_curve(double plain_ms, std::uint32_t max_rows,
+                                           std::span<const double> explicit_ms) {
+    if (!explicit_ms.empty()) {
+        if (explicit_ms.size() < max_rows) {
+            throw std::invalid_argument("--verify-ms needs at least " + std::to_string(max_rows) + " values");
+        }
+        return std::vector<double>(explicit_ms.begin(), explicit_ms.begin() + max_rows);
+    }
+    // Calibrated from live RTX PRO 6000 (sm_120a, 96 GiB GDDR7, segmented CUDA graphs) R=1..8 verify curve:
+    //   R=1..8: 13.43, 18.05, 22.64, 28.05, 32.57, 38.34, 43.71, 46.81 ms
+    static constexpr std::array<double, 8> kRtxMeasuredRatios{
+        1.000, 1.344, 1.686, 2.089, 2.425, 2.855, 3.255, 3.485};
+    const auto shape = strix::spec::moe_verify_seed_shape(strix::spec::hy4_int4_verify_bytes(), max_rows);
+    constexpr double kRtxExpertSlopeBoost = 1.55;
+    std::vector<double> curve(max_rows);
+    for (std::uint32_t r = 0U; r < max_rows; ++r) {
+        const double ratio = (r < kRtxMeasuredRatios.size())
+            ? kRtxMeasuredRatios[r]
+            : (1.0 + (shape[r] - 1.0) * kRtxExpertSlopeBoost);
+        curve[r] = std::max(plain_ms * ratio, 0.1);
+    }
+    return curve;
+}
+
+CudaSpecSummary run_dfly_spec_decode(Hy4CudaForward& fwd, std::span<const std::uint32_t> prompt,
+                                     std::uint32_t anchor, std::uint32_t gen_tokens, std::uint32_t eos_id,
+                                     bool ignore_eos, std::span<const double> explicit_verify_ms,
+                                     double draft_flush_seed_ms, double draft_step_seed_ms) {
+    constexpr std::uint32_t kMaxVerifyRows = 8U;
+    constexpr std::array<double, 7> kDflySurvival{0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80};
+
+    const auto plain_probe = strix::spec::probe_verify_step(fwd, anchor, explicit_verify_ms);
+    const double plain_ms = plain_probe.value_or(explicit_verify_ms.empty() ? 16.0 : explicit_verify_ms.front());
+    const auto verify_curve = build_rtx_verify_curve(plain_ms, kMaxVerifyRows, explicit_verify_ms);
+
+    const auto policy = strix::spec::block_chain::override_block_policy(fwd.dfly_policy(), 0U, kMaxVerifyRows);
+    CudaDflyBlockForward block_fwd(fwd);
+    strix::spec::ParallelBlockDrafter drafter(policy, block_fwd);
+    drafter.start(anchor, fwd.position());
+
+    auto tune_base = [&](strix::spec::BlockConfig& c) {
+        c.arbiter.windows.clear();
+        for (std::uint32_t w = 1U; w <= kMaxVerifyRows; ++w) c.arbiter.windows.push_back(w);
+        c.copy = true;
+        c.hybrid = true;
+        c.chain_max_k = kMaxVerifyRows - 1U;
+        c.chain_seed_step_ms = draft_step_seed_ms;
+        c.chain_seed_flush_ms = draft_flush_seed_ms;
+        c.fixed_costs = true;
+    };
+
+    strix::spec::ChainArm block_arm{&drafter, "dfly", 0.0, true};
+    block_arm.available = [&fwd, policy](std::uint64_t position, std::uint32_t width) {
+        const std::uint32_t draft_rows = strix::spec::block_chain::arm_draft_rows(policy, width);
+        return draft_rows != 0U && fwd.dfly_room(position, draft_rows);
+    };
+    block_arm.tune = [tune_base, policy, draft_flush_seed_ms, draft_step_seed_ms](strix::spec::BlockConfig& c) {
+        tune_base(c);
+        c = strix::spec::parallel_block_config(policy, draft_flush_seed_ms, std::move(c), draft_step_seed_ms);
+    };
+    block_arm.seed = [&verify_curve, &kDflySurvival](strix::spec::BlockDrafter& d) {
+        d.seed_verify_curve(std::span<const double>(verify_curve), kMaxVerifyRows);
+        d.seed_chain_survival(std::span<const double>(kDflySurvival), 2.0);
+    };
+
+    strix::spec::ChainArm fallback_arm{nullptr, "lookup"};
+    fallback_arm.available = [room = block_arm.available](std::uint64_t position, std::uint32_t width) {
+        return !room(position, width);
+    };
+    fallback_arm.probe_max_tokens = 1.5;
+
+    const std::array<strix::spec::ChainArm, 2> arms{block_arm, fallback_arm};
+    std::vector<std::optional<strix::spec::BlockDrafter>> arm_drafters(arms.size());
+    strix::spec::ArmSelector selector{};
+    for (std::size_t i = 0; i < arms.size(); ++i) {
+        strix::spec::BlockSetup setup{};
+        setup.max_rows = kMaxVerifyRows;
+        setup.tune = tune_base;
+        setup.seed = [&verify_curve](strix::spec::BlockDrafter& d) {
+            d.seed_verify_curve(std::span<const double>(verify_curve), kMaxVerifyRows);
+        };
+        strix::spec::bind_chain_arm(setup, arms[i], arms[i].chain);
+        auto& bd = strix::spec::make_block_drafter(arm_drafters[i], setup);
+        (void)selector.add(bd, arms[i].name, arms[i].probe_min_tokens, arms[i].available, arms[i].wins_ties,
+                           arms[i].probe_max_tokens);
+    }
+
+    CudaVerifyTarget target(fwd);
+    CudaSpecSummary res{};
+    res.plain_probe_ms = plain_ms;
+    res.verify_curve = verify_curve;
+
+    const std::uint64_t blocks0 = fwd.dfly_blocks();
+    const double df_ms0 = fwd.dfly_ms();
+    const std::uint64_t pos0 = fwd.position();
+    const strix::SerialTokenContinuationRequest req{
+        anchor, pos0, fwd.config().vocab, std::min<std::uint64_t>(pos0 + gen_tokens, fwd.context()),
+        gen_tokens, eos_id, !ignore_eos};
+
+    const auto t0 = std::chrono::steady_clock::now();
+    res.ids = strix::spec::execute_block_token_continuation(req, prompt, selector, target, kMaxVerifyRows, {},
+                                                            strix::spec::RowRule{}, &res)
+                  .generated_tokens;
+    res.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    res.dfly_blocks = fwd.dfly_blocks() - blocks0;
+    res.dfly_ms = fwd.dfly_ms() - df_ms0;
+    res.verify_ms = target.verify_ms();
+    return res;
+}
+
+struct PlainDecodeSummary {
+    std::vector<std::uint32_t> ids;
+    std::uint32_t decode_steps = 0U;
+    double decode_ms = 0.0;
+    double sum_embed = 0.0, sum_eio = 0.0, sum_egpu = 0.0, sum_attn = 0.0, sum_ffn = 0.0, sum_head = 0.0;
+};
+
+PlainDecodeSummary run_plain_decode(Hy4CudaForward& fwd, std::uint32_t anchor, std::uint32_t gen_tokens,
+                                    std::uint32_t eos_id, bool ignore_eos, bool timing) {
+    PlainDecodeSummary res{};
+    res.ids.reserve(gen_tokens);
+    res.ids.push_back(anchor);
+    std::uint32_t next_tok = anchor;
+    const auto td0 = std::chrono::steady_clock::now();
+    for (std::uint32_t step = 1U; step < gen_tokens; ++step) {
+        if (!ignore_eos && next_tok == eos_id) break;
+        if (fwd.position() + 1U >= fwd.context()) break;
+        next_tok = fwd.step_greedy(next_tok);
+        res.ids.push_back(next_tok);
+        ++res.decode_steps;
+        if (timing) {
+            const auto& tm = fwd.last_timing();
+            res.sum_embed += tm.embed;
+            res.sum_eio += tm.engram_io;
+            res.sum_egpu += tm.engram_gpu;
+            res.sum_attn += tm.attention;
+            res.sum_ffn += tm.ffn;
+            res.sum_head += tm.head;
+        }
+    }
+    res.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+    return res;
+}
+
+std::vector<std::uint32_t> encode_prompt(const Hy4CudaForwardScaffold& sc,
+                                         const std::shared_ptr<const strix::serve::BpeTokenizer>& tok,
+                                         const std::string& text, bool use_chat, bool use_think,
+                                         std::uint32_t bos_id) {
+    std::string encoded_input = text;
+    if (use_chat) {
+        strix::serve::Json::Object msg;
+        msg.emplace_back("role", strix::serve::Json("user"));
+        msg.emplace_back("content", strix::serve::Json(text));
+        strix::serve::Json::Array msgs;
+        msgs.emplace_back(std::move(msg));
+        strix::serve::ChatTemplateInput ci{};
+        ci.messages = strix::serve::Json(std::move(msgs));
+        ci.add_generation_prompt = true;
+        ci.enable_thinking = use_think;
+        ci.reasoning_effort = use_think ? "high" : "no_think";
+        const auto dialect = sc.hf_assets().has_value()
+            ? sc.hf_assets()->chat_dialect
+            : strix::serve::Hy4ChatDialect{};
+        encoded_input = strix::serve::render_hy4_chat(ci, dialect);
+    }
+    auto ids = tok->encode(encoded_input, true);
+    if (ids.empty() || (!use_chat && ids.front() != bos_id)) {
+        ids.insert(ids.begin(), bos_id);
+    }
+    return ids;
 }
 
 struct LogitMetrics {
@@ -216,6 +481,7 @@ void print_usage(const char* argv0) {
                  "Usage: %s --model <path> [options]\n"
                  "  --model <path>              HF checkpoint directory / index JSON / GGUF\n"
                  "  --prompt <text>             Text prompt (encoded via HF tokenizer)\n"
+                 "  --prompts-file <path>       TSV file (Name<TAB>ThinkFlag<TAB>Prompt) for multi-workload benchmark\n"
                  "  --chat                      Wrap --prompt in Hy4 chat template (no_think)\n"
                  "  --think                     With --chat, enable thinking (effort=high)\n"
                  "  --ids <id1,id2,...>         Explicit comma-separated prompt token IDs\n"
@@ -226,7 +492,15 @@ void print_usage(const char* argv0) {
                  "  --chunk <n>                 Max prefill chunk rows <= 128 (default: 128)\n"
                  "  --device <idx>              CUDA device index (default: 0)\n"
                  "  --threads <n>               Weight loader worker threads (default: 8)\n"
-                 "  --no-dfly                   Do not load DFly2 v4.1 sidecar\n"
+                 "  --dfly <auto|off|path>      DFly2 v4.1 drafter (default: auto; 'off' for plain decode)\n"
+                 "  --no-dfly                   Alias for --dfly off\n"
+                 "  --dfly-confidence <on|off>  Enable/disable DFly2 confidence head trimming (default: on)\n"
+                 "  --verify-ms <v1,...,v8>     Explicit RTX verify curve ms for R=1..8\n"
+                 "  --draft-seed-ms <ms>        Seed DFly2 draft block wall ms (default: 2.0)\n"
+                 "  --verify-exact              Also run plain decode and assert ids_equal=1 vs DFly2\n"
+                 "  --bench-curve               Benchmark R=1..8 verify_union + DFly2 k=1..7 block latency\n"
+                 "  --no-graphs                 Disable segmented CUDA Graphs (A/B toggle)\n"
+                 "  --no-dfly-mma1              Use FP32 instead of BF16 MMA1 for DFly2 LM head\n"
                  "  --no-engram                 Disable Engram injection\n"
                  "  --engram-cache-mib <n>      Override Engram CLOCK cache budget in MiB\n"
                  "  --no-mma1                   Use coalesced Q8_0 F32 GEMV instead of MMA1 in prefill\n"
@@ -241,16 +515,22 @@ void print_usage(const char* argv0) {
 
 int main(int argc, char** argv) {
     ForwardOptions opts{};
-    opts.loader.load_dfly = false;  // Default off for pure 42L trunk rank unless explicitly kept
+    opts.loader.load_dfly = true;  // Default ON: auto-discover DFly2 v4.1 sidecar (--dfly off rollback)
     std::string prompt_text;
+    std::string prompts_file;
     std::string ids_csv;
     bool use_chat = false;
     bool use_think = false;
     std::uint32_t gen_tokens = 64U;
     bool ignore_eos = false;
     bool verify_oracle = false;
+    bool verify_exact = false;
+    bool bench_curve = false;
     std::uint32_t verify_rows_check = 0U;
     std::vector<std::uint32_t> prefill_bench_lens;
+    std::vector<double> explicit_verify_ms;
+    double draft_flush_seed_ms = 1.2;
+    double draft_step_seed_ms = 0.55;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -265,6 +545,8 @@ int main(int argc, char** argv) {
             opts.loader.checkpoint_path = std::filesystem::path(next("--model"));
         } else if (arg == "--prompt") {
             prompt_text = std::string(next("--prompt"));
+        } else if (arg == "--prompts-file") {
+            prompts_file = std::string(next("--prompts-file"));
         } else if (arg == "--chat") {
             use_chat = true;
         } else if (arg == "--think") {
@@ -285,10 +567,38 @@ int main(int argc, char** argv) {
             opts.loader.device_index = std::stoi(std::string(next("--device")));
         } else if (arg == "--threads") {
             opts.loader.loader_threads = static_cast<unsigned>(std::stoul(std::string(next("--threads"))));
+        } else if (arg == "--dfly") {
+            const auto val = next("--dfly");
+            if (val == "off" || val == "0" || val == "none") {
+                opts.loader.load_dfly = false;
+                opts.loader.dfly_shard.clear();
+            } else if (val == "auto" || val == "on" || val == "1") {
+                opts.loader.load_dfly = true;
+                opts.loader.dfly_shard.clear();
+            } else {
+                opts.loader.load_dfly = true;
+                opts.loader.dfly_shard = std::filesystem::path(val);
+            }
         } else if (arg == "--load-dfly") {
             opts.loader.load_dfly = true;
         } else if (arg == "--no-dfly") {
             opts.loader.load_dfly = false;
+            opts.loader.dfly_shard.clear();
+        } else if (arg == "--dfly-confidence") {
+            const auto val = next("--dfly-confidence");
+            opts.loader.dfly_confidence = !(val == "off" || val == "0" || val == "false");
+        } else if (arg == "--verify-ms") {
+            explicit_verify_ms = parse_f64_csv(next("--verify-ms"));
+        } else if (arg == "--draft-seed-ms") {
+            draft_flush_seed_ms = std::stod(std::string(next("--draft-seed-ms")));
+        } else if (arg == "--verify-exact") {
+            verify_exact = true;
+        } else if (arg == "--bench-curve") {
+            bench_curve = true;
+        } else if (arg == "--no-graphs") {
+            opts.enable_cuda_graphs = false;
+        } else if (arg == "--no-dfly-mma1") {
+            opts.dfly_lm_head_mma1 = false;
         } else if (arg == "--no-engram") {
             opts.enable_engram = false;
         } else if (arg == "--engram-cache-mib") {
@@ -317,6 +627,9 @@ int main(int argc, char** argv) {
         print_usage(argv[0]);
         return 2;
     }
+    if (opts.loader.depth > 0U && opts.loader.depth < 42U) {
+        opts.loader.load_dfly = false;
+    }
 
     try {
         std::printf("=== strix-hy4-cuda-rank (Hy4.1-flash-INT4 CUDA Forward) ===\n");
@@ -332,14 +645,20 @@ int main(int argc, char** argv) {
         std::printf("model: active_layers=%u/%u hidden=%u vocab=%u experts=%u top_k=%u context=%u chunk=%u\n",
                     fwd.active_layers(), fwd.config().layers, fwd.config().hidden, fwd.config().vocab,
                     fwd.config().experts, fwd.config().top_k, fwd.context(), opts.max_chunk_rows);
-        std::printf("load: %.2f s (%.2f GB/s) | weights=%.3f GiB | kv=%.1f MiB | ws=%.1f MiB | nvml_used=%.3f/%.3f GiB (free=%.3f GiB) | rss=%.1f MiB\n",
+        std::printf("load: %.2f s (%.2f GB/s) | weights=%.3f GiB (trunk=%.3f dfly=%.3f) | kv=%.1f MiB | ws=%.1f MiB | nvml_used=%.3f/%.3f GiB (free=%.3f GiB) | rss=%.1f MiB\n",
                     sum.total_seconds, sum.total_gb_per_s, to_gib(sum.total_resident_bytes()),
+                    to_gib(sum.trunk_requested_bytes), to_gib(sum.dfly_requested_bytes),
                     to_mib(mem0.kv_cache_bytes), to_mib(mem0.workspace_bytes),
                     to_gib(mem0.nvml_used_bytes), to_gib(mem0.nvml_total_bytes), to_gib(mem0.nvml_free_bytes),
                     to_mib(mem0.host_rss_bytes));
+        if (fwd.has_dfly()) {
+            std::printf("dfly: %s\n", fwd.dfly_summary_line().c_str());
+        } else {
+            std::printf("dfly: off (plain decode, graphs=%d)\n", opts.enable_cuda_graphs ? 1 : 0);
+        }
         std::fflush(stdout);
 
-        // Load tokenizer if available (for --prompt encoding and output decoding).
+        // Load tokenizer if available (for --prompt / --prompts-file encoding and output decoding).
         std::shared_ptr<const strix::serve::BpeTokenizer> tok;
         std::uint32_t eos_id = 120025U;
         std::uint32_t bos_id = 120000U;
@@ -350,8 +669,8 @@ int main(int argc, char** argv) {
         try {
             tok = strix::hy4::load_hy4_tokenizer(opts.loader.checkpoint_path);
         } catch (const std::exception& e) {
-            if (!prompt_text.empty()) {
-                throw std::runtime_error(std::string("failed to load tokenizer for --prompt: ") + e.what());
+            if (!prompt_text.empty() || !prompts_file.empty()) {
+                throw std::runtime_error(std::string("failed to load tokenizer: ") + e.what());
             }
         }
 
@@ -360,27 +679,7 @@ int main(int argc, char** argv) {
         if (!ids_csv.empty()) {
             prompt_ids = parse_u32_csv(ids_csv);
         } else if (!prompt_text.empty()) {
-            std::string encoded_input = prompt_text;
-            if (use_chat) {
-                strix::serve::Json::Object msg;
-                msg.emplace_back("role", strix::serve::Json("user"));
-                msg.emplace_back("content", strix::serve::Json(prompt_text));
-                strix::serve::Json::Array msgs;
-                msgs.emplace_back(std::move(msg));
-                strix::serve::ChatTemplateInput ci{};
-                ci.messages = strix::serve::Json(std::move(msgs));
-                ci.add_generation_prompt = true;
-                ci.enable_thinking = use_think;
-                ci.reasoning_effort = use_think ? "high" : "no_think";
-                const auto dialect = sc.hf_assets().has_value()
-                    ? sc.hf_assets()->chat_dialect
-                    : strix::serve::Hy4ChatDialect{};
-                encoded_input = strix::serve::render_hy4_chat(ci, dialect);
-            }
-            prompt_ids = tok->encode(encoded_input, true);
-            if (prompt_ids.empty() || (!use_chat && prompt_ids.front() != bos_id)) {
-                prompt_ids.insert(prompt_ids.begin(), bos_id);
-            }
+            prompt_ids = encode_prompt(sc, tok, prompt_text, use_chat, use_think, bos_id);
         } else {
             prompt_ids = {bos_id, 1000U, 2000U, 3000U};
         }
@@ -459,65 +758,244 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
 
-        // ---- 3. Generation & Live Decode Benchmark ----
-        if (gen_tokens > 0U) {
+        // ---- 2b. Optional Verify-Curve & DFly2 Block Micro-Benchmark (--bench-curve) ----
+        if (bench_curve) {
+            std::printf("\n[RTX Verify Curve R=1..8 & DFly2 Block Latency Micro-Benchmark (graphs=%d)]\n",
+                        opts.enable_cuda_graphs ? 1 : 0);
+            std::vector<std::uint32_t> prefix(32U);
+            prefix[0] = bos_id;
+            for (std::uint32_t i = 1U; i < 32U; ++i) prefix[i] = 100U + i * 31U;
+            std::array<std::uint32_t, 8> probe_toks{1010U, 2020U, 3030U, 4040U, 5050U, 6060U, 7070U, 8080U};
+            for (std::uint32_t R = 1U; R <= 8U; ++R) {
+                std::vector<double> samples;
+                for (int rep = 0; rep < 5; ++rep) {
+                    fwd.reset();
+                    (void)fwd.prefill(prefix, opts.max_chunk_rows, false);
+                    const auto tv0 = std::chrono::steady_clock::now();
+                    fwd.forward_rows(std::span<const std::uint32_t>(probe_toks.data(), R), false);
+                    const double ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+                    fwd.commit_rows(R);
+                    if (rep >= 2) samples.push_back(ms);
+                }
+                std::sort(samples.begin(), samples.end());
+                std::printf("  verify R=%u: median=%.2f ms (min=%.2f max=%.2f) -> %.1f tok/s ceiling\n",
+                            R, samples[samples.size() / 2U], samples.front(), samples.back(),
+                            1000.0 * static_cast<double>(R) / samples[samples.size() / 2U]);
+                std::fflush(stdout);
+            }
+            if (fwd.has_dfly()) {
+                fwd.reset();
+                const std::uint32_t anc = fwd.prefill(prefix, opts.max_chunk_rows, false);
+                for (std::uint32_t k : {1U, 3U, 5U, 7U}) {
+                    std::vector<std::uint32_t> out(k);
+                    std::vector<float> conf(k);
+                    std::vector<double> samples;
+                    for (int rep = 0; rep < 6; ++rep) {
+                        const auto td0 = std::chrono::steady_clock::now();
+                        fwd.dfly_block(anc, fwd.position(), k, out.data(), fwd.dfly_confidence() ? conf.data() : nullptr);
+                        const double ms =
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                        if (rep >= 2) samples.push_back(ms);
+                    }
+                    std::sort(samples.begin(), samples.end());
+                    std::printf("  dfly   k=%u: median=%.3f ms (min=%.3f max=%.3f) conf0=%.3f\n",
+                                k, samples[samples.size() / 2U], samples.front(), samples.back(),
+                                fwd.dfly_confidence() ? conf[0] : -1.0F);
+                    std::fflush(stdout);
+                }
+            }
+        }
+
+        // ---- 2c. Multi-Workload Benchmark Suite (--prompts-file) ----
+        if (!prompts_file.empty() && gen_tokens > 0U) {
+            std::ifstream pin(prompts_file);
+            if (!pin) throw std::runtime_error("cannot open --prompts-file " + prompts_file);
+            std::printf("\n[Multi-Workload Benchmark Suite (gen=%u, dfly=%d, conf=%d, graphs=%d, verify_exact=%d)]\n",
+                        gen_tokens, fwd.has_dfly() ? 1 : 0, fwd.dfly_confidence() ? 1 : 0,
+                        opts.enable_cuda_graphs ? 1 : 0, verify_exact ? 1 : 0);
+            std::string line;
+            bool all_exact = true;
+            while (std::getline(pin, line)) {
+                if (line.empty() || line[0] == '#') continue;
+                const auto tab1 = line.find('\t');
+                if (tab1 == std::string::npos) continue;
+                const auto tab2 = line.find('\t', tab1 + 1U);
+                std::string name = line.substr(0U, tab1);
+                bool row_think = use_think;
+                std::string ptext;
+                if (tab2 != std::string::npos) {
+                    const std::string tflag = line.substr(tab1 + 1U, tab2 - tab1 - 1U);
+                    row_think = (tflag == "1" || tflag == "think" || tflag == "true");
+                    ptext = line.substr(tab2 + 1U);
+                } else {
+                    ptext = line.substr(tab1 + 1U);
+                }
+                const auto pids = encode_prompt(sc, tok, ptext, use_chat, row_think, bos_id);
+
+                PlainDecodeSummary plain{};
+                if (!fwd.has_dfly() || verify_exact) {
+                    fwd.reset();
+                    const std::uint32_t anc_p = fwd.prefill(pids, opts.max_chunk_rows, false);
+                    plain = run_plain_decode(fwd, anc_p, gen_tokens, eos_id, ignore_eos, false);
+                }
+
+                if (fwd.has_dfly()) {
+                    fwd.reset();
+                    const std::uint32_t anc_d = fwd.prefill(pids, opts.max_chunk_rows, false);
+                    const auto spec = run_dfly_spec_decode(fwd, pids, anc_d, gen_tokens, eos_id, ignore_eos,
+                                                           explicit_verify_ms, draft_flush_seed_ms, draft_step_seed_ms);
+                    const std::uint32_t emitted = spec.ids.size() > 1U ? static_cast<std::uint32_t>(spec.ids.size() - 1U) : 0U;
+                    const double dfly_tps = spec.wall_ms > 0.0 ? (1000.0 * static_cast<double>(emitted) / spec.wall_ms) : 0.0;
+                    const double plain_tps = (plain.decode_steps > 0U && plain.decode_ms > 0.0)
+                        ? (1000.0 * static_cast<double>(plain.decode_steps) / plain.decode_ms) : 0.0;
+                    const double E = spec.passes > 0U ? (static_cast<double>(emitted) / static_cast<double>(spec.passes)) : 0.0;
+                    const double acc_pct = spec.proposed > 0U
+                        ? (100.0 * static_cast<double>(spec.accepted) / static_cast<double>(spec.proposed)) : 0.0;
+                    const double draft_ms_blk = spec.dfly_blocks > 0U
+                        ? (spec.dfly_ms / static_cast<double>(spec.dfly_blocks)) : 0.0;
+                    const double verify_ms_pass = spec.passes > 0U
+                        ? (spec.verify_ms / static_cast<double>(spec.passes)) : 0.0;
+                    bool eq = true;
+                    std::size_t first_diff = 0U;
+                    if (verify_exact) {
+                        eq = (spec.ids == plain.ids);
+                        if (!eq) {
+                            all_exact = false;
+                            const std::size_t lim = std::min(spec.ids.size(), plain.ids.size());
+                            while (first_diff < lim && spec.ids[first_diff] == plain.ids[first_diff]) ++first_diff;
+                        }
+                    }
+                    std::printf("  %-16s | p=%3zu gen=%3u | plain=%6.2f tok/s | dfly=%6.2f tok/s (%4.2fx) | E=%.3f acc=%5.1f%% (%llu/%llu) | draft=%.2f ms/blk verify=%.2f ms/pass | ids_equal=%d | rows",
+                                name.c_str(), pids.size(), emitted, plain_tps, dfly_tps,
+                                plain_tps > 0.0 ? (dfly_tps / plain_tps) : 0.0, E, acc_pct,
+                                static_cast<unsigned long long>(spec.accepted),
+                                static_cast<unsigned long long>(spec.proposed),
+                                draft_ms_blk, verify_ms_pass, eq ? 1 : 0);
+                    for (std::size_t r = 1; r < spec.rows_hist.size(); ++r) {
+                        if (spec.rows_hist[r] > 0U) std::printf(" R%zu:%llu", r, static_cast<unsigned long long>(spec.rows_hist[r]));
+                    }
+                    if (!eq) {
+                        std::printf(" [DIFF@step=%zu pos=%zu plain=%u spec=%u]",
+                                    first_diff, pids.size() + first_diff,
+                                    first_diff < plain.ids.size() ? plain.ids[first_diff] : 0U,
+                                    first_diff < spec.ids.size() ? spec.ids[first_diff] : 0U);
+                    }
+                    std::printf("\n");
+                    std::fflush(stdout);
+                } else {
+                    const double plain_tps = (plain.decode_steps > 0U && plain.decode_ms > 0.0)
+                        ? (1000.0 * static_cast<double>(plain.decode_steps) / plain.decode_ms) : 0.0;
+                    std::printf("  %-16s | p=%3zu gen=%3u | plain=%6.2f tok/s (%.2f ms/tok)\n",
+                                name.c_str(), pids.size(), plain.decode_steps, plain_tps,
+                                plain.decode_steps > 0U ? (plain.decode_ms / static_cast<double>(plain.decode_steps)) : 0.0);
+                    std::fflush(stdout);
+                }
+            }
+            if (verify_exact && !all_exact) {
+                std::fprintf(stderr, "ERROR: ids_equal=0 mismatch detected in multi-workload suite!\n");
+                return 3;
+            }
+        }
+
+        // ---- 3. Single-Prompt Generation & Live Decode Benchmark ----
+        if (gen_tokens > 0U && prompts_file.empty()) {
             fwd.reset();
-            const auto engram_before_pf = fwd.engram_stats();
             const auto tp0 = std::chrono::steady_clock::now();
-            std::uint32_t next_tok = fwd.prefill(prompt_ids, opts.max_chunk_rows, false);
+            const std::uint32_t first_tok = fwd.prefill(prompt_ids, opts.max_chunk_rows, false);
             const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
 
             std::vector<std::uint32_t> generated;
-            generated.reserve(gen_tokens);
-            generated.push_back(next_tok);
+            if (fwd.has_dfly() && gen_tokens > 1U && prompt_ids.size() + gen_tokens + 8U <= fwd.context() && !opts.timing) {
+                const auto engram_before_dec = fwd.engram_stats();
+                const auto spec = run_dfly_spec_decode(fwd, prompt_ids, first_tok, gen_tokens, eos_id, ignore_eos,
+                                                       explicit_verify_ms, draft_flush_seed_ms, draft_step_seed_ms);
+                const auto engram_after_dec = fwd.engram_stats();
+                generated = spec.ids;
+                const std::uint32_t emitted = generated.size() > 1U ? static_cast<std::uint32_t>(generated.size() - 1U) : 0U;
+                const double tok_per_s = spec.wall_ms > 0.0 ? (1000.0 * static_cast<double>(emitted) / spec.wall_ms) : 0.0;
+                const double E = spec.passes > 0U ? (static_cast<double>(emitted) / static_cast<double>(spec.passes)) : 0.0;
+                const double acc_pct = spec.proposed > 0U
+                    ? (100.0 * static_cast<double>(spec.accepted) / static_cast<double>(spec.proposed)) : 0.0;
 
-            const auto engram_before_dec = fwd.engram_stats();
-            const auto td0 = std::chrono::steady_clock::now();
-            double sum_embed = 0, sum_eio = 0, sum_egpu = 0, sum_attn = 0, sum_ffn = 0, sum_head = 0;
-            std::uint32_t decode_steps = 0U;
-            for (std::uint32_t step = 1U; step < gen_tokens; ++step) {
-                if (!ignore_eos && next_tok == eos_id) break;
-                if (fwd.position() + 1U >= fwd.context()) break;
-                next_tok = fwd.step_greedy(next_tok);
-                generated.push_back(next_tok);
-                ++decode_steps;
-                if (opts.timing) {
-                    const auto& tm = fwd.last_timing();
-                    sum_embed += tm.embed;
-                    sum_eio += tm.engram_io;
-                    sum_egpu += tm.engram_gpu;
-                    sum_attn += tm.attention;
-                    sum_ffn += tm.ffn;
-                    sum_head += tm.head;
+                std::printf("\n[Generation & DFly2 v4.1 Speculative Decode Benchmark]\n");
+                std::printf("  prompt_tokens=%zu prefill_ms=%.2f (%.1f tok/s)\n",
+                            prompt_ids.size(), pf_ms,
+                            pf_ms > 0.0 ? (1000.0 * static_cast<double>(prompt_ids.size()) / pf_ms) : 0.0);
+                std::printf("  emitted=%u passes=%llu wall_ms=%.2f -> %.2f tok/s | E=%.3f | acc=%.1f%% (%llu/%llu)\n",
+                            emitted, static_cast<unsigned long long>(spec.passes), spec.wall_ms, tok_per_s, E, acc_pct,
+                            static_cast<unsigned long long>(spec.accepted),
+                            static_cast<unsigned long long>(spec.proposed));
+                std::printf("  dfly_blocks=%llu draft_ms=%.2f (%.2f ms/blk) | verify_ms=%.2f (%.2f ms/pass) | plain_probe=%.2f ms | rows",
+                            static_cast<unsigned long long>(spec.dfly_blocks), spec.dfly_ms,
+                            spec.dfly_blocks > 0U ? (spec.dfly_ms / static_cast<double>(spec.dfly_blocks)) : 0.0,
+                            spec.verify_ms,
+                            spec.passes > 0U ? (spec.verify_ms / static_cast<double>(spec.passes)) : 0.0,
+                            spec.plain_probe_ms);
+                for (std::size_t r = 1; r < spec.rows_hist.size(); ++r) {
+                    if (spec.rows_hist[r] > 0U) std::printf(" R%zu:%llu", r, static_cast<unsigned long long>(spec.rows_hist[r]));
+                }
+                std::printf("\n");
+
+                if (verify_exact) {
+                    fwd.reset();
+                    const std::uint32_t plain_first = fwd.prefill(prompt_ids, opts.max_chunk_rows, false);
+                    const auto plain = run_plain_decode(fwd, plain_first, gen_tokens, eos_id, ignore_eos, false);
+                    const bool eq = (plain.ids == spec.ids);
+                    const double plain_tps = (plain.decode_steps > 0U && plain.decode_ms > 0.0)
+                        ? (1000.0 * static_cast<double>(plain.decode_steps) / plain.decode_ms) : 0.0;
+                    std::printf("  exact_check: ids_equal=%d | plain=%.2f tok/s vs dfly=%.2f tok/s (%.2fx)\n",
+                                eq ? 1 : 0, plain_tps, tok_per_s, plain_tps > 0.0 ? (tok_per_s / plain_tps) : 0.0);
+                    if (!eq) {
+                        for (std::size_t k = 0; k < std::min(plain.ids.size(), spec.ids.size()); ++k) {
+                            if (plain.ids[k] != spec.ids[k]) {
+                                std::fprintf(stderr, "ERROR: first mismatch at step %zu: plain=%u dfly=%u\n",
+                                             k, plain.ids[k], spec.ids[k]);
+                                break;
+                            }
+                        }
+                        return 3;
+                    }
+                }
+                if (engram_before_dec.has_value() && engram_after_dec.has_value()) {
+                    const auto d_hits = engram_after_dec->payload_hits - engram_before_dec->payload_hits;
+                    const auto d_misses = engram_after_dec->payload_misses - engram_before_dec->payload_misses;
+                    const double hr = (d_hits + d_misses) > 0U
+                        ? (100.0 * static_cast<double>(d_hits) / static_cast<double>(d_hits + d_misses)) : 0.0;
+                    std::printf("  engram_decode: hits=%llu misses=%llu hit_rate=%.2f%%\n",
+                                static_cast<unsigned long long>(d_hits), static_cast<unsigned long long>(d_misses), hr);
+                }
+            } else {
+                const auto engram_before_dec = fwd.engram_stats();
+                const auto plain = run_plain_decode(fwd, first_tok, gen_tokens, eos_id, ignore_eos, opts.timing);
+                const auto engram_after_dec = fwd.engram_stats();
+                generated = plain.ids;
+
+                std::printf("\n[Generation & Decode Benchmark]\n");
+                std::printf("  prompt_tokens=%zu prefill_ms=%.2f (%.1f tok/s)\n",
+                            prompt_ids.size(), pf_ms,
+                            pf_ms > 0.0 ? (1000.0 * static_cast<double>(prompt_ids.size()) / pf_ms) : 0.0);
+                const double ms_per_tok = plain.decode_steps > 0U ? (plain.decode_ms / static_cast<double>(plain.decode_steps)) : 0.0;
+                const double tok_per_s = ms_per_tok > 0.0 ? (1000.0 / ms_per_tok) : 0.0;
+                std::printf("  decode_steps=%u decode_ms=%.2f -> %.2f ms/tok (%.2f tok/s)\n",
+                            plain.decode_steps, plain.decode_ms, ms_per_tok, tok_per_s);
+                if (opts.timing && plain.decode_steps > 0U) {
+                    const double inv = 1.0 / static_cast<double>(plain.decode_steps);
+                    std::printf("  stage_avg_ms: embed=%.3f engram_io=%.3f engram_gpu=%.3f attn=%.3f ffn=%.3f head=%.3f\n",
+                                plain.sum_embed * inv, plain.sum_eio * inv, plain.sum_egpu * inv,
+                                plain.sum_attn * inv, plain.sum_ffn * inv, plain.sum_head * inv);
+                }
+                if (engram_before_dec.has_value() && engram_after_dec.has_value()) {
+                    const auto d_hits = engram_after_dec->payload_hits - engram_before_dec->payload_hits;
+                    const auto d_misses = engram_after_dec->payload_misses - engram_before_dec->payload_misses;
+                    const double hr = (d_hits + d_misses) > 0U
+                        ? (100.0 * static_cast<double>(d_hits) / static_cast<double>(d_hits + d_misses)) : 0.0;
+                    std::printf("  engram_decode: hits=%llu misses=%llu hit_rate=%.2f%% (total_hits=%llu total_misses=%llu)\n",
+                                static_cast<unsigned long long>(d_hits), static_cast<unsigned long long>(d_misses), hr,
+                                static_cast<unsigned long long>(engram_after_dec->payload_hits),
+                                static_cast<unsigned long long>(engram_after_dec->payload_misses));
                 }
             }
-            const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-            const auto engram_after_dec = fwd.engram_stats();
-
-            std::printf("\n[Generation & Decode Benchmark]\n");
-            std::printf("  prompt_tokens=%zu prefill_ms=%.2f (%.1f tok/s)\n",
-                        prompt_ids.size(), pf_ms,
-                        pf_ms > 0.0 ? (1000.0 * static_cast<double>(prompt_ids.size()) / pf_ms) : 0.0);
-            const double ms_per_tok = decode_steps > 0U ? (dec_ms / static_cast<double>(decode_steps)) : 0.0;
-            const double tok_per_s = ms_per_tok > 0.0 ? (1000.0 / ms_per_tok) : 0.0;
-            std::printf("  decode_steps=%u decode_ms=%.2f -> %.2f ms/tok (%.2f tok/s)\n",
-                        decode_steps, dec_ms, ms_per_tok, tok_per_s);
-            if (opts.timing && decode_steps > 0U) {
-                const double inv = 1.0 / static_cast<double>(decode_steps);
-                std::printf("  stage_avg_ms: embed=%.3f engram_io=%.3f engram_gpu=%.3f attn=%.3f ffn=%.3f head=%.3f\n",
-                            sum_embed * inv, sum_eio * inv, sum_egpu * inv, sum_attn * inv, sum_ffn * inv, sum_head * inv);
-            }
-            if (engram_before_dec.has_value() && engram_after_dec.has_value()) {
-                const auto d_hits = engram_after_dec->payload_hits - engram_before_dec->payload_hits;
-                const auto d_misses = engram_after_dec->payload_misses - engram_before_dec->payload_misses;
-                const double hr = (d_hits + d_misses) > 0U
-                    ? (100.0 * static_cast<double>(d_hits) / static_cast<double>(d_hits + d_misses)) : 0.0;
-                std::printf("  engram_decode: hits=%llu misses=%llu hit_rate=%.2f%% (total_hits=%llu total_misses=%llu)\n",
-                            static_cast<unsigned long long>(d_hits), static_cast<unsigned long long>(d_misses), hr,
-                            static_cast<unsigned long long>(engram_after_dec->payload_hits),
-                            static_cast<unsigned long long>(engram_after_dec->payload_misses));
-            }
-            (void)engram_before_pf;
 
             std::printf("  generated_ids[%zu]:", generated.size());
             for (std::size_t i = 0; i < std::min<std::size_t>(generated.size(), 32U); ++i) {

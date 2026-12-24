@@ -806,13 +806,16 @@ __global__ __launch_bounds__(256) void build_prefill_csr_kernel(
                 }
             }
         }
-        // Parallel scatter of (row, slot) using shared-memory atomic cursors!
-        for (std::uint32_t i = t; i < total; i += 256U) {
-            const std::uint32_t e = routes[i];
-            if (e < experts) {
-                const std::uint32_t pos = atomicAdd(&s_cursors[e], 1U);
-                csr.sorted_rows[pos] = i / top_k;
-                csr.sorted_slots[pos] = i % top_k;
+        // Deterministic scatter of (row, slot) in ascending (row, slot) order so multi-tile experts
+        // (count > kPrefillTileM) assign identical rows to TF32 vs FP32 tiles across runs.
+        if (t == 0U) {
+            for (std::uint32_t i = 0U; i < total; ++i) {
+                const std::uint32_t e = routes[i];
+                if (e < experts) {
+                    const std::uint32_t pos = s_cursors[e]++;
+                    csr.sorted_rows[pos] = i / top_k;
+                    csr.sorted_slots[pos] = i % top_k;
+                }
             }
         }
         return;
@@ -845,14 +848,13 @@ __global__ __launch_bounds__(256) void build_prefill_csr_kernel(
         csr.offsets[experts] = off;
         csr.tile_begins[n_tiles] = off;
         *csr.tile_count = n_tiles;
-    }
-    __syncthreads();
-    for (std::uint32_t i = t; i < total; i += 256U) {
-        const std::uint32_t e = routes[i];
-        if (e < experts) {
-            const std::uint32_t pos = atomicAdd(&csr.cursors[e], 1U);
-            csr.sorted_rows[pos] = i / top_k;
-            csr.sorted_slots[pos] = i % top_k;
+        for (std::uint32_t i = 0U; i < total; ++i) {
+            const std::uint32_t e = routes[i];
+            if (e < experts) {
+                const std::uint32_t pos = csr.cursors[e]++;
+                csr.sorted_rows[pos] = i / top_k;
+                csr.sorted_slots[pos] = i % top_k;
+            }
         }
     }
 }

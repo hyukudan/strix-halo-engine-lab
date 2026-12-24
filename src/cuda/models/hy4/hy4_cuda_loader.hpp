@@ -193,7 +193,10 @@ struct Hy4CudaDflyWeights {
     dfly::PackFormat format = dfly::PackFormat::q8_0;
     std::uint32_t first_block = 0;
     bool has_confidence = false;
+    bool shared_base_head = false;
+    bool full_lc = true;
     float confidence_bias = 0.0F;
+    std::vector<float> lc_slot_scale_host;
     std::vector<Hy4CudaDflyLayerWeights> layers;
 
     // Global DFly2 tensors.
@@ -213,10 +216,14 @@ struct Hy4CudaDflyWeights {
     const DeviceTensor* hc_down = nullptr;
 
     // v4.1 low-rank logit correction (optional).
+    // lc_gate and lc_up are split row-by-row at load time into hidden-half (*_h) and embed-half (*_e)
+    // so W_h @ lc_hnorm(y) is batched once across all k slots while W_e (~20 MB total) stays L2-resident.
     const DeviceTensor* lc_hnorm = nullptr;
     const DeviceTensor* lc_enorm = nullptr;
-    const DeviceTensor* lc_gate = nullptr;
-    const DeviceTensor* lc_up = nullptr;
+    const DeviceTensor* lc_gate_h = nullptr;
+    const DeviceTensor* lc_gate_e = nullptr;
+    const DeviceTensor* lc_up_h = nullptr;
+    const DeviceTensor* lc_up_e = nullptr;
     const DeviceTensor* lc_down = nullptr;
     const DeviceTensor* lc_out = nullptr;
     const DeviceTensor* lc_slot_scale = nullptr;
