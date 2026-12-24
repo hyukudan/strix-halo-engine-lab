@@ -184,7 +184,8 @@ inline void put_le64(std::uint8_t* p, std::uint64_t v) noexcept {
     if (upstream.stage_count != downstream.stage_count)
         return detail::fail("stage-v1: stage_count mismatch (" + std::to_string(upstream.stage_count) + " vs " +
                             std::to_string(downstream.stage_count) + ")");
-    if (upstream.stage_index + 1U != downstream.stage_index || downstream.stage_index >= upstream.stage_count)
+    if (upstream.stage_index >= downstream.stage_index || downstream.stage_index - upstream.stage_index != 1U ||
+        downstream.stage_index >= upstream.stage_count)
         return detail::fail("stage-v1: non-adjacent or out-of-range stage indices (" +
                             std::to_string(upstream.stage_index) + " -> " + std::to_string(downstream.stage_index) +
                             " of " + std::to_string(upstream.stage_count) + ")");

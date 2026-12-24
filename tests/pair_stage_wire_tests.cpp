@@ -221,11 +221,16 @@ void test_fail_closed_link_rejections() {
         CHECK(!sw::validate_stage_link(s0, s1).ok);
     }
 
-    // Non-adjacent stage index
+    // Non-adjacent stage index (including uint32_t wraparound UINT32_MAX -> 0)
     {
         auto s0 = make_stage(0U, 3U, 0U, 16U, sw::Backend::hip);
         auto s2 = make_stage(2U, 3U, 16U, 32U, sw::Backend::hip);
         CHECK(!sw::validate_stage_link(s0, s2).ok);
+
+        auto wrap_up = make_stage(std::numeric_limits<std::uint32_t>::max(), 2U, 0U, 16U, sw::Backend::hip);
+        auto wrap_dn = make_stage(0U, 2U, 16U, 32U, sw::Backend::hip);
+        const auto wrap_res = sw::validate_stage_link(wrap_up, wrap_dn);
+        CHECK(!wrap_res.ok && wrap_res.reason.find("non-adjacent") != std::string::npos);
     }
 
     // Strict numeric_identity: zero rejected in strict mode, allowed in non-strict; mismatch always rejected
