@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/env_flags.hpp"
 #include "strix/exec/tierstream_rows.cuh"
 #include "strix/nemochonk_tier_order.hpp"
 #include "strix/tier/deferred_admit.hpp"
@@ -139,8 +140,23 @@ struct SpecDeferredAdmit {
 };
 
 // A split keeps one residency file per rank, named as on the pair engines.
+// Sentinel values "auto" and "none" are preserved without a rank suffix.
 inline std::string rank_file(const std::string &path, unsigned rank, unsigned world) {
-    return path.empty() || world == 1 ? path : path + ".rank" + std::to_string(rank);
+    if (path.empty() || path == "auto" || path == "none" || world == 1)
+        return path;
+    return path + ".rank" + std::to_string(rank);
+}
+
+// Resolve the persistent auto-seed file path for NemoChonk.
+// Honors STRIX_NEMOCHONK_RESIDENCY (via strix::envcfg) when set; otherwise
+// derives `<desc_path>.residency` (or `<desc_path>.ragged<offset>.residency`
+// when leading layers were compacted out of the descriptor).
+inline std::string auto_seed_file(const std::string &desc_path, unsigned layer_offset = 0) {
+    if (const char *env = strix::envcfg::text("STRIX_NEMOCHONK_RESIDENCY"); env && env[0] != '\0')
+        return std::string(env);
+    if (layer_offset > 0)
+        return desc_path + ".ragged" + std::to_string(layer_offset) + ".residency";
+    return desc_path + ".residency";
 }
 
 // Slice static recipe weights for a descriptor whose leading `layer_offset`
@@ -217,6 +233,11 @@ inline std::unique_ptr<gpu::GatedBank> open_bank(const std::string &path, gpu::T
                                                 unsigned layer_offset = 0) {
     options.seed = rank_file(options.seed, rank, world);
     options.save = rank_file(options.save, rank, world);
+    if (options.auto_seed_path.empty())
+        options.auto_seed_path = auto_seed_file(path, layer_offset);
+    options.auto_seed_path = rank_file(options.auto_seed_path, rank, world);
+    if (options.winpf_top_k == 0)
+        options.winpf_top_k = recipe::top_k;
     unsigned units = recipe::experts / world;
     return std::make_unique<gpu::GatedBank>(
         path, options, rank * units, units, recipe::unit_bytes,

@@ -2,6 +2,7 @@
 #include "strix/glm_tier_order.hpp"
 #include "strix/model_description.hpp"
 #include "strix/nemochonk_tier_order.hpp"
+#include "strix/tier/hint_prior.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -345,5 +346,113 @@ prior_pmin = 0.8
             return count;
         };
         require(count_bank10_residents(mod_order) > count_bank10_residents(base_order));
+    }
+
+    // ---- PR-3: atomic_write_file & TSHPRIO1 hint-prior writer/validator ----
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmp_dir = fs::temp_directory_path() / "strix_pr3_runtime_tier_tests";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        fs::create_directories(tmp_dir);
+
+        // 1. Atomic write creates, overwrites, and leaves no .tmp files.
+        const fs::path seed_file = tmp_dir / "auto.residency";
+        atomic_write_file(seed_file.string(), "first-payload");
+        atomic_write_file(seed_file.string(), "second-payload");
+        {
+            std::ifstream in(seed_file, std::ios::binary);
+            std::string got{std::istreambuf_iterator<char>(in), {}};
+            require(got == "second-payload");
+        }
+        unsigned entry_count = 0;
+        for (const auto& entry : fs::directory_iterator(tmp_dir)) {
+            ++entry_count;
+            require(entry.path().filename().string().find(".tmp.") == std::string::npos);
+        }
+        require(entry_count == 1U);
+        rejects([] { atomic_write_file("", "bad"); });
+
+        // 2. HintPriorRecorder captures (token, layer, experts) -> TSHPRIO1.
+        HintPriorDescriptor desc;
+        for (std::uint32_t g = 0; g < 4U; ++g) {
+            HintPriorLayer layer;
+            layer.index = g;
+            layer.n_units = 512U;
+            layer.unit_bytes = 11698176ULL;
+            layer.parts.push_back(HintPriorPart{0ULL, 11698176ULL, 11698176ULL});
+            desc.gated_layers.push_back(std::move(layer));
+        }
+
+        HintPriorRecorder recorder(2U, {512U, 512U, 512U, 512U});
+        const std::uint32_t obs_a[] = {7U, 42U, 7U};  // duplicate 7 deduplicated within obs
+        const std::uint32_t obs_b[] = {7U, 99U};
+        const std::uint32_t obs_c[] = {13U, 21U};
+        recorder.record(100, 0U, obs_a);
+        recorder.record(100, 0U, obs_b);
+        recorder.record(100, 1U, obs_c);
+        recorder.record(200, 0U, obs_c);
+        recorder.record(200, 3U, obs_a);  // layer >= prior_layers ignored
+        require(recorder.symbol_count() == 2U);
+        require(recorder.observation_count() == 4U);
+
+        const auto blob = recorder.encode(desc, 4U, "strix/unit-test-prior");
+        const auto summary = validate_hint_prior(blob, desc);
+        require(summary.n_gated == 4U);
+        require(summary.layers == 2U);
+        require(summary.k == 4U);
+        require(summary.symbols == 2U);
+        require(summary.provenance == "strix/unit-test-prior");
+
+        // Atomic write of TSHPRIO1 file.
+        const fs::path prior_file = tmp_dir / "captured.prior";
+        recorder.write_atomic(prior_file.string(), desc, 4U, "strix/unit-test-prior");
+        {
+            std::ifstream in(prior_file, std::ios::binary);
+            std::vector<std::uint8_t> disk_bytes{std::istreambuf_iterator<char>(in), {}};
+            require(disk_bytes == blob);
+        }
+
+        // 3. Reject altered checksum (flip 1 bit in SHA-256 trailer).
+        {
+            auto bad_sha = blob;
+            bad_sha.back() ^= 0x01U;
+            rejects([&] { (void)validate_hint_prior(bad_sha, desc); });
+        }
+        // 4. Reject altered payload byte (checksum mismatch).
+        {
+            auto bad_body = blob;
+            bad_body[12] ^= 0x01U;
+            rejects([&] { (void)validate_hint_prior(bad_body, desc); });
+        }
+        // 5. Reject bad magic & truncated buffer.
+        {
+            auto bad_magic = blob;
+            bad_magic[0] = 'X';
+            rejects([&] { (void)validate_hint_prior(bad_magic, desc); });
+            rejects([&] {
+                (void)validate_hint_prior(std::span<const std::uint8_t>(blob.data(), blob.size() - 1U), desc);
+            });
+        }
+        // 6. Reject different descriptor (different unit_bytes, different offset, different n_units, different hash).
+        {
+            auto other_ub = desc;
+            other_ub.gated_layers[0].unit_bytes += 4096ULL;
+            rejects([&] { (void)validate_hint_prior(blob, other_ub); });
+
+            auto other_off = desc;
+            other_off.gated_layers[1].parts[0].offset = 4096ULL;
+            rejects([&] { (void)validate_hint_prior(blob, other_off); });
+
+            auto other_units = desc;
+            other_units.gated_layers[0].n_units = 256U;
+            rejects([&] { (void)validate_hint_prior(blob, other_units); });
+
+            auto other_hash = desc;
+            other_hash.gated_layers[0].hash.push_back(0xDEADBEEFCAFEBABEULL);
+            rejects([&] { (void)validate_hint_prior(blob, other_hash); });
+        }
+
+        fs::remove_all(tmp_dir, ec);
     }
 }

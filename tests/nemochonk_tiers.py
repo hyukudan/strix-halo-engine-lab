@@ -71,6 +71,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "--sweep": "sweep-tiers",
             "--exclusive": "exclusive-tiers",
             "--epoch-scale": "epoch-scale",
+            "--pr3": "pr3-seed-prior",
         }
         op = next((ops[flag] for flag in ops if flag in sys.argv), "tiers")
         subprocess.run([sys.argv[1], op, desc], check=True)
