@@ -20,7 +20,7 @@ happens when a profile is omitted.
 | Inkling 2 Small | [Host inspection only](inkling2-small/README.md) |
 | ERNIE 5.5 Flash Preview | [HIP generation and HTTP](ernie-5.5-flash-preview/device-pair.md) |
 | Nemotron 3.5 Bolt E4B | [Gemma4-family CLI and HTTP](nemotron-3.5-bolt-e4b/README.md) · [Español](nemotron-3.5-bolt-e4b/README.es.md) |
-| Hy4-flash | [Experimental HIP CLI and HTTP](hy4-flash/README.md) · [Español](hy4-flash/README.es.md) |
+| Hy4-flash / Hy4.1-flash | [Experimental HIP CLI and HTTP](hy4-flash/README.md) · [Español](hy4-flash/README.es.md) |
 
 ## Implementation
 

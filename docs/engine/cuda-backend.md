@@ -177,6 +177,13 @@ host thread and a context recreated by a reset each resolve their own; a failed 
 change. `STRIX_CUDA_DENSE_BIG_LAUNCH_CACHE=0` (read at first use), or a runtime without context ids, resolves on every
 launch as before. Host fixture: `tests/qwen35_host_guards` (`qwen35-audit-*`). No device timing is recorded for it.
 
+## CUDA Qwen K-quant decoders and screened head default
+
+`src/cuda/weight/ggml_sources.cuh` and `src/cuda/weight/gsq_sources.cuh` include `Q2_K`, `Q3_K`, and `IQ2_XXS`
+decoders, and `src/cuda/core/moe_a8.cuh` / `src/cuda/models/qwen/qwen_moe.cu` support `Q4_K`, `Q5_K`, and `Q6_K`
+A8/`moe_mma` routed MoE down projections. In `src/cuda/models/qwen/qwen_prefill_driver.cu`,
+`STRIX_QRTX_SCREENED_HEAD_BITS` defaults to `8` (choices `2`, `4`, `8`).
+
 ## Routed CUDA prefill controls
 
 ### Native MXFP4 routed experts

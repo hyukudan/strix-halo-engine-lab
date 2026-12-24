@@ -124,6 +124,8 @@ round of the link graph (`Costs::join_rounds`, `join_relay`), and a line of grou
 layers (`grouped`). `strix/pair/planner.hpp` accepts a unit list (`Request::units`) and
 `strix/pair/partition.hpp` turns one declared model (`partition::Spec`) and one declared cluster into the
 partition per phase: layer ranges per rank, the ranks that divide a layer, the head and drafter rank and the
-state owner, with one prediction line to compare with a receipt. Two ranks keep every estimate, hash and
+state owner, with one prediction line to compare with a receipt. The backend-neutral `strix/stage-v1` wire
+contract (`include/strix/pair/stage_wire.hpp`) defines stage hand-off framing, and `include/strix/pair/expert_dispatch.hpp`
+generalizes expert-parallel dispatch to N ranks (up to `kMaxEpRanks = 8`). Two ranks keep every estimate, hash and
 receipt line bit for bit. These are host predictions: the transports, the collectives and every engine binder
 still run two ranks, so no launcher selects a form over more than two nodes yet.

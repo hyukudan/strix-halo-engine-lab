@@ -599,6 +599,10 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_F422_TS_T1_OVERLAP` | nemochonk (CUDA) | on (`1`, strict flag) | TierStream T1 overlap when built with `STRIX_ROW_TIERSTREAM`; `0` disables overlap (`src/models/nemochonk/flash_fast_cuda.cuh`). |
 | `STRIX_FORWARD_GRAPH_UMA_ZERO_COPY` | shared serve (HIP UMA) | on (`1`, exact flag) | Enables UMA zero-copy graph input staging on integrated HIP devices (discrete GPUs and CUDA always keep separate pinned host + device staging); `0` disables (`include/strix/serve/forward_graphs.hpp`). |
 | `STRIX_HY4_SCREENED_LM_HEAD` | hy4 (HIP) | off (`0`, strict flag) | Opt-in EXACT Cauchy-Schwarz screened greedy LM head (`src/hy4/hip/hy4_hip_forward.hip`). |
+| `STRIX_QRTX_SCREENED_HEAD_BITS` | qwen (CUDA) | `8` (`2` / `4` / `8`) | Screening bit width for the CUDA Qwen screened LM head (`src/cuda/models/qwen/qwen_prefill_driver.cu`). |
+| `STRIX_SERVE_BURST_PREFIX` | shared serve cohort | on (`1`, strict flag) | Auto-enables `burst_prefix_rows` on lane-state-capable cohort backends (`src/serve/cohort_decode.cpp`); `0` disables. |
+| `STRIX_SERVE_DISK_ROOT_CACHE` | shared serve cohort | off (`0`, strict flag) | Opt-in disk persistence for `stable_prefix` root checkpoints (`src/serve/cohort_lane_store.cpp`). |
+| `STRIX_CUDA_QWEN_CACHE_ROOT` | qwen (CUDA) | off (`0`, strict flag) | Opt-in root prefix checkpoint caching in CUDA Qwen serving (`include/strix/cuda/qwen_prefix_plan.hpp`). |
 | `STRIX_MUSE_KV4_PACK` | muse_glimmer | off (`0`, strict flag) | Opt-in 4-bit KV cache packing when `nvfp4` is not active (`src/models/muse_glimmer/reference.cu`). |
 | `STRIX_SERIAL_GRAPH_UMA_ZERO_COPY` | qwen (HIP UMA) | on (`1`, exact flag) | Uses mapped coherent UMA zero-copy auxiliary allocation for whole-graph execution on integrated `gfx1151` devices; `0` forces separate device `hipMalloc` (`src/hip_serial_graph.hip`). |
 | `STRIX_EMBED_BUILD_INFO` | qwen | ON | [configured-build-evidence](operations/startup-preflight.md#configured-build-evidence) |

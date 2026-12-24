@@ -39,3 +39,16 @@ tierstream/residency-v2 sha256=<model-digest> layers=2 units_per_layer=3,5 n=3
 The digest and full geometry must match. The reader also accepts
 `ds41-residency-v1` with uniform widths and flattened keys. Both backends
 write v2. A seed affects placement only and contains no model weights.
+
+## Runtime decay, ragged slicing, and GLM disk queue
+
+- **Single-pass epoch decay** (`include/strix/exec/tierstream_rows.cuh`): callers that open one
+  TierStream token per full forward pass (`begin_pass` / `end_pass`) use `epoch_scale = 1` via
+  `resolve_epoch_scale(gated_layers, /*single_pass_tokens=*/true)` / `set_single_pass_tokens(true)`
+  instead of scaling by `gated_layers`, preventing over-decay of decode heat across layers.
+- **`--ragged` front-offset weight slicing** (`src/nemochonk/tiers.hpp`): `plan_bank` / `open_bank`
+  accept `layer_offset` and slice static recipe `layer_weights` with `slice_layer_weights` when
+  leading layers are omitted into a compacted `RaggedExpertBank`.
+- **GLM `disk_queue=auto`** (`src/cuda/models/glm/producer/disk_queue.hpp`): `auto_disk_queue_bound`
+  computes `clamp(6 * L, 8, 24)` (where `L` is the number of read locations: unit file plus
+  `--weight-dirs` entries), capped by the staging buffer count when nonzero.

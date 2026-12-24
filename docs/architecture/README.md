@@ -4,7 +4,7 @@ This directory is the normative architecture guide for the inference engine.
 
 The architecture prioritizes low-latency local inference, capacity on unified memory, and optional multi-node execution. AMD Strix Halo (`gfx1151`, ROCm/HIP on Linux) is a primary target. The runtime also includes CUDA and other backend bindings, with coverage listed per family in the [support matrix](../support-matrix.md).
 
-Public contracts live in `include/strix/`. Shared implementations in `src/` implement those contracts and backend mechanisms. Family adapters bind them to model data and stages. Executables in `apps/` compose the adapters and shared runtime. The [shared-core map](../engine/shared-cores.md) locates these components. The layering ratchet in `tools/ci/check_layering.py` tracks existing exceptions and prevents their growth across shared code and model families (including `nemochonk`, `nemotron_cascade3`, and `muse_glimmer`).
+Public contracts live in `include/strix/`. Shared implementations in `src/` implement those contracts and backend mechanisms. Family adapters bind them to model data and stages. Executables in `apps/` compose the adapters and shared runtime. The [shared-core map](../engine/shared-cores.md) locates these components. The layering ratchet in `tools/ci/check_layering.py` (allowlist `tools/ci/layering_allowlist.txt`: 186 entries, 0 direct `getenv(` calls) tracks existing exceptions and prevents their growth across shared code and model families (including `nemochonk`, `nemotron_cascade3`, and `muse_glimmer`).
 
 ## Decision language
 

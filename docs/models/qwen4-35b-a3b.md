@@ -366,3 +366,19 @@ Home: `src/spec/dflash` (drafter, tap target, tap ledger, proposal controller),
 `src/spec/mtp` (block proposer hook, serial step observer); `apps/qwen_dflash_binding.hpp`
 and `apps/qwen_dflash_taps.hpp` hold only the tapped step, the two tensor names, the model
 file's policy values and the arm selection.
+
+## CUDA serving and K-quant support
+
+On CUDA (`apps/cuda_qwen_serve_main.cu`), `models/qwen4-35b-a3b.toml` declares
+`[drafter.policy.block_default_rows] cuda = 6`, so DFlash-2 defaults to `B=6` when the
+checkpoint's native block is at least 8 and `--dflash-block` is unset. On RTX PRO 6000
+(`sm_120a`, `Qwen4-35B-A3B-Q4_K` with `STRIX_QRTX_SCREENED_HEAD=1` and the default
+`STRIX_QRTX_SCREENED_HEAD_BITS=8`, 2048/2048 exact greedy parity), `B=6` measures
+`283.82 tok/s` at 256 tokens and `296.52 tok/s` sustained at 512 tokens (vs `276.19` /
+`292.02 tok/s` at native `B=8`); pass `--dflash-block 8` explicitly for high-acceptance
+reasoning prompts.
+
+The CUDA Qwen weight path (`src/cuda/weight/ggml_sources.cuh`, `src/cuda/weight/gsq_sources.cuh`,
+`src/cuda/core/moe_a8.cuh`, `src/cuda/models/qwen/qwen_moe.cu`) supports `Q2_K`, `Q3_K`, and
+`IQ2_XXS` decoders as well as `Q4_K`, `Q5_K`, and `Q6_K` A8/`moe_mma` routed MoE down
+projections.

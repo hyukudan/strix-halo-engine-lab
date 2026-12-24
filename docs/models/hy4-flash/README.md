@@ -118,8 +118,11 @@ Each distinct routed expert is read once per eligible multirow verification wind
 all tiers. `STRIX_HY4_ROWS_EXPERT_UNION=0` restores per-row dispatch. Verify
 windows batch Engram and indexer token-key launches per layer with per-row bit
 identity. Set `STRIX_HY4_VERIFY_WINDOW=0` to restore the per-row launches. The HIP prefill
-A8 producer and the Q8 and prefill store epilogues are on where admitted. The proposed
-IU4 attention pack remains pending. Two whole-model workers can use the
+A8 producer and the Q8 and prefill store epilogues are on where admitted. The sparse
+flash kernel (`src/attn_core/sparse_flash_wmma.hpp`) rolls `V^T` gather passes when
+`kGPass > 2`, eliminating DSA half-head register spills (`0.5760 → 0.3923 ms`). The
+EXACT Cauchy-Schwarz screened greedy LM head remains opt-in (`STRIX_HY4_SCREENED_LM_HEAD=0`
+by default). The proposed IU4 attention pack remains pending. Two whole-model workers can use the
 [replica router](../../engine/serving/serving.md#replica-routing).
 
 ### Pair launch
@@ -339,6 +342,22 @@ table were controls for that build. The main results page has the later measurem
 
 All of them run in the public host CI. `STRIX_HY4_GGUF` (CMake cache) passes the first pack file to the tests that
 accept it; only its header is read.
+
+## Hy4.1-flash
+
+`models/hy4.1-flash.toml` (compiled into `include/strix/model_data/hy4_1_flash.hpp` and registered
+in `models/registry.toml`) binds Hy4.1-flash onto the same Hy4 family stack:
+
+- **Shared vision config**: both `models/hy4-flash.toml` and `models/hy4.1-flash.toml` declare
+  `[vision]` on the shared Hy4 vision stack (`src/hy4/vision/hy4_vision.hpp`,
+  `src/hy4/serve/hy4_serve_vision.hpp`).
+- **`compressed-tensors` weights**: `include/strix/weight/compressed_tensors.hpp` and
+  `src/weight/compressed_tensors.cpp` parse and validate `compressed-tensors` INT4 g128 and FP8
+  128×128 layouts, distinguishing `.weight_scale` from `.weight_scale_inv` (block dequant
+  multiplier; ambiguous presence of both is rejected).
+- **DFly2 v4.1**: `include/strix/weight/hy4_dfly_map.hpp`, `src/weight/adapters/hy4_dfly.cpp`, and
+  `src/hy4/ref/hy4_dfly_ref.cpp` support DFly2 v4.1 (`sample_from_anchor=true`, `block=7`,
+  official sidecar `official/model-00132-of-00132.safetensors` with 91 BF16 tensors).
 
 ## Open points
 
