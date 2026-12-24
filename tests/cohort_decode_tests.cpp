@@ -4870,6 +4870,53 @@ void test_lane_spec_regime() {
     check(config.lane_speculation.max_live == 4U, "regime: lone-lane speculator stops above the regime");
     check(strix::serve::max_draft_for_live(config, 4U) == 3U && strix::serve::max_draft_for_live(config, 5U) == 0U &&
           strix::serve::max_draft_for_live(config, 64U) == 0U, "regime: no drafts above the regime");
+    check(strix::serve::lookup_draft_max_live() == 0U, "regime: lookup_draft_max_live defaults to 0 (conservative)");
+    check(config.device_draft_max_live == 0U, "regime: default apply_lane_spec_regime leaves device_draft_max_live 0");
+
+    // Opt-in hybrid lookup (STRIX_SERVE_LOOKUP_MAX_LIVE): paid device drafts stay capped at <= regime while
+    // free lookup drafts stay open up to lookup_draft_max_live (e.g. C=5..32 for SoT v2).
+    {
+        struct ScopedLookupEnv {
+            const char* name;
+            explicit ScopedLookupEnv(const char* n, const char* v) : name(n) { set(v); }
+            ~ScopedLookupEnv() { set(nullptr); }
+            void set(const char* v) const {
+#ifdef _WIN32
+                _putenv_s(name, v ? v : "");
+#else
+                if (v) setenv(name, v, 1);
+                else unsetenv(name);
+#endif
+            }
+        };
+        const ScopedLookupEnv env("STRIX_SERVE_LOOKUP_MAX_LIVE", "16");
+        check(strix::serve::lookup_draft_max_live() == 16U, "regime: STRIX_SERVE_LOOKUP_MAX_LIVE=16 parsed");
+
+        strix::serve::CohortConfig hybrid;
+        hybrid.context_draft = true;
+        hybrid.max_draft = 7U;
+        hybrid.max_draft_by_live = {7U, 3U};
+        hybrid.lane_speculation.max_live = 32U;
+        strix::serve::apply_lane_spec_regime(hybrid);
+        check(hybrid.lane_speculation.max_live == 4U,
+              "hybrid lookup: lone-lane speculator remains capped at regime (4)");
+        check(hybrid.device_draft_max_live == 4U,
+              "hybrid lookup: paid device drafter capped at regime (4)");
+        check(strix::serve::max_draft_for_live(hybrid, 4U) == 3U &&
+              strix::serve::max_draft_for_live(hybrid, 5U) == 3U &&
+              strix::serve::max_draft_for_live(hybrid, 16U) == 3U &&
+              strix::serve::max_draft_for_live(hybrid, 17U) == 0U,
+              "hybrid lookup: free lookup stays open for C=5..16 and stops at C=17");
+
+        strix::serve::CohortConfig no_ctx;
+        no_ctx.context_draft = false;
+        no_ctx.max_draft = 7U;
+        no_ctx.lane_speculation.max_live = 32U;
+        strix::serve::apply_lane_spec_regime(no_ctx);
+        check(no_ctx.device_draft_max_live == 0U &&
+              strix::serve::max_draft_for_live(no_ctx, 5U) == 0U,
+              "hybrid lookup: ignored when context_draft is disabled");
+    }
 }
 
 namespace {

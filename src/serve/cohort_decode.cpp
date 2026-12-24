@@ -944,6 +944,10 @@ std::uint32_t lane_speculation_max_live(std::uint32_t configured) {
 
 std::uint32_t lane_spec_regime_max_live() { return lane_speculation_max_live(kLaneSpecRegimeMaxLive); }
 
+std::uint32_t lookup_draft_max_live(std::uint32_t configured) {
+    return envcfg::number<std::uint32_t>("STRIX_SERVE_LOOKUP_MAX_LIVE", configured, 0U, 4096U);
+}
+
 bool lane_spec_switch(const char* setting, bool drafts_available) {
     return envcfg::flag(setting, drafts_available);
 }
@@ -969,7 +973,14 @@ bool bind_lane_spec_opt_in(const char* alias, const char* unavailable) {
 void apply_lane_spec_regime(CohortConfig& config, std::uint32_t max_live) {
     const auto regime = lane_speculation_max_live(max_live);
     config.lane_speculation.max_live = std::min(config.lane_speculation.max_live, regime);
-    if (config.max_draft != 0U) cap_draft_by_live(config.max_draft_by_live, regime, config.max_draft);
+    const auto lookup_max = config.context_draft ? lookup_draft_max_live() : 0U;
+    if (lookup_max > regime) {
+        config.device_draft_max_live =
+            config.device_draft_max_live != 0U ? std::min(config.device_draft_max_live, regime) : regime;
+        if (config.max_draft != 0U) cap_draft_by_live(config.max_draft_by_live, lookup_max, config.max_draft);
+    } else if (config.max_draft != 0U) {
+        cap_draft_by_live(config.max_draft_by_live, regime, config.max_draft);
+    }
 }
 
 void bind_adaptive_verify_table(CohortConfig& config) {

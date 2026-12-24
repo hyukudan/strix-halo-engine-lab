@@ -2641,6 +2641,95 @@ void test_sot_v2_scale_up_plumbing() {
     }
 }
 
+void test_sot_v2_tail_anti_collapse() {
+    struct ScopedEnv {
+        std::string name;
+        bool had = false;
+        std::string prev;
+        static void assign(const char* k, const char* v) {
+#ifdef _WIN32
+            ::_putenv_s(k, v ? v : "");
+#else
+            if (v) ::setenv(k, v, 1);
+            else ::unsetenv(k);
+#endif
+        }
+        ScopedEnv(const char* k, const char* v) : name(k) {
+            if (const char* cur = strix::envcfg::lookup_unrecorded(k)) {
+                had = true;
+                prev = cur;
+            }
+            assign(k, v);
+        }
+        ~ScopedEnv() { assign(name.c_str(), had ? prev.c_str() : nullptr); }
+    };
+
+    // 1. Default STRIX_SOT_CONTRACT_HEADROOM_PCT is 200 (conservative 2x) and honors valid overrides.
+    {
+        const ScopedEnv clear("STRIX_SOT_CONTRACT_HEADROOM_PCT", nullptr);
+        check(SkeletonOrchestrator::configured_contract_headroom_pct() == 200U,
+              "default STRIX_SOT_CONTRACT_HEADROOM_PCT should be 200");
+    }
+    {
+        const ScopedEnv set125("STRIX_SOT_CONTRACT_HEADROOM_PCT", "125");
+        check(SkeletonOrchestrator::configured_contract_headroom_pct() == 125U,
+              "STRIX_SOT_CONTRACT_HEADROOM_PCT=125 should resolve to 125");
+    }
+    for (const char* bad : {"50", "99", "401", "abc"}) {
+        const ScopedEnv bad_env("STRIX_SOT_CONTRACT_HEADROOM_PCT", bad);
+        bool threw = false;
+        try {
+            (void)SkeletonOrchestrator::configured_contract_headroom_pct();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "out-of-range STRIX_SOT_CONTRACT_HEADROOM_PCT should throw");
+    }
+
+    // 2. End-to-end CODE contract run with STRIX_SOT_CONTRACT_HEADROOM_PCT=125 bounds straggler max_tokens
+    //    and records skeleton_tail_ms when draining the final branch.
+    {
+        const ScopedEnv set125("STRIX_SOT_CONTRACT_HEADROOM_PCT", "125");
+        Bytes tokenizer;
+        GenerationQueue queue(8);
+        SkeletonOrchestrator sot{queue, tokenizer, 8192, 4, ""};
+        sot.mode = SkeletonMode::on;
+        sot.plan_v2 = true;
+        sot.plan_class = PlanClassHint::code;
+        GenerationJob req;
+        req.prompt = tokenizer.encode("Write two small JS helpers.", false);
+        req.max_tokens = 1200;
+        GenerationTicket parent;
+        std::thread worker([&] { sot.run(req, parent, "tail-cap-125"); });
+
+        auto plan = queue.take(true).value();
+        const std::string plan_text =
+            "CODE\n@@FILE app.js\n@@UNIT u1|4|fn1()\n@@UNIT u2|4|fn2()\nEND\n";
+        plan.job.on_tokens(tokenizer.encode(plan_text, false));
+        queue.finish(plan, {});
+
+        auto b0 = queue.take(true).value();
+        auto b1 = queue.take(true).value();
+        // Budget after planner (~60 tok) is ~1140; equal split ~570 per unit.
+        // At 125%, max_tokens should be ceil(570 * 125 / 100) ~= 713, strictly below the 200% (~1140) cap.
+        check(b0.job.max_tokens < 800 && b1.job.max_tokens < 800,
+              "STRIX_SOT_CONTRACT_HEADROOM_PCT=125 should bound contract unit max_tokens below 2x");
+        b0.job.on_tokens(tokenizer.encode("function fn1() { return 1; }\n```", false));
+        queue.finish(b0, {});
+        std::this_thread::sleep_for(5ms);
+        b1.job.on_tokens(tokenizer.encode("function fn2() { return 2; }\n```", false));
+        queue.finish(b1, {});
+
+        bool done = false;
+        while (!done) (void)parent.wait(100ms, done);
+        worker.join();
+        check(parent.error().empty(), "tail anti-collapse CODE run should succeed");
+        const auto tail_ms_str = extra_value(parent.stats(), "skeleton_tail_ms");
+        check(!tail_ms_str.empty() && std::stod(tail_ms_str) > 0.0,
+              "tail anti-collapse CODE run should record positive skeleton_tail_ms");
+    }
+}
+
 int main() {
     using S = SkeletonOrchestrator;
     check(S::parse_outline(R"({"points":[{"title":"a"},{"title":"b"}]})").size() == 2);
@@ -2740,5 +2829,6 @@ int main() {
     test_family_context_and_output_isolation();
     test_stable_prefix_and_cached_tokens_aggregation();
     test_sot_v2_scale_up_plumbing();
+    test_sot_v2_tail_anti_collapse();
     std::cout << "PASS skeleton\n";
 }

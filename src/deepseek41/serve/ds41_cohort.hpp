@@ -701,9 +701,13 @@ private:
     config.verify_first_device_draft = c.price_mixed_rows;
     if (c.draft_ranks != 0U && c.max_draft != 0U) {
         const std::uint32_t max_live = c.row_limit < 2U ? 0U : c.row_limit - 1U;
+        const auto regime_max = ::strix::serve::lane_spec_regime_max_live();
+        const auto paid_live = c.draft_live == 0U ? max_live : std::min(c.draft_live, max_live);
+        const auto lookup_max = c.context_draft ? ::strix::serve::lookup_draft_max_live() : 0U;
+        const bool hybrid_lookup = !c.dynamic_draft_gate && lookup_max > paid_live;
         const auto live = c.dynamic_draft_gate
                               ? max_live
-                              : (c.draft_live == 0U ? max_live : std::min(c.draft_live, max_live));
+                              : (hybrid_lookup ? std::min(lookup_max, max_live) : paid_live);
         for (std::uint32_t lanes = 1U; lanes <= live; ++lanes) {
             // Give each lane a depth that fits when all are ready; keep depth
             // one above half-width so the planner can spend the remaining rows.
@@ -722,14 +726,15 @@ private:
             arms.probe_drafts = true;
         }
         if (c.dynamic_draft_gate) {
-            // Keep paid DSpark capped at <= 4 live lanes while free lookup runs across wider steps.
+            // Keep paid DSpark capped at <= regime_max (default 4, configurable via STRIX_SERVE_LANE_SPEC_MAX_LIVE)
+            // while free lookup runs across wider steps.
             config.device_draft_max_live = c.draft_live != 0U
-                                               ? std::min(c.draft_live, ::strix::serve::kLaneSpecRegimeMaxLive)
-                                               : ::strix::serve::kLaneSpecRegimeMaxLive;
+                                               ? std::min(c.draft_live, regime_max)
+                                               : regime_max;
             auto& gate = config.slot_draft_gate;
             gate.enabled = true;
             gate.source_aware = true;
-            gate.busy_lanes = 5U;
+            gate.busy_lanes = config.device_draft_max_live + 1U;
             gate.busy_rows = c.row_limit;
             gate.min_lanes = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::min_lanes;
             gate.warmup_samples = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::warmup_samples;
@@ -744,6 +749,10 @@ private:
             gate.dense_expert_ratio = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::dense_expert_ratio;
             gate.draft_fixed_expert_ratio = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::draft_fixed_expert_ratio;
             gate.draft_slot_expert_ratio = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::draft_slot_expert_ratio;
+        } else if (hybrid_lookup) {
+            // Opt-in hybrid lookup (STRIX_SERVE_LOOKUP_MAX_LIVE): keep paid DSpark capped at paid_live
+            // (<= regime_max) while free lookup drafting stays open up to lookup_max (e.g. C=5..32 for SoT v2).
+            config.device_draft_max_live = paid_live != 0U ? std::min(paid_live, regime_max) : regime_max;
         }
     }
     config.prompt_slice = c.capacity;

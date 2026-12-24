@@ -5527,8 +5527,9 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
                  static_cast<unsigned long long>(cc.group.rows), cc.group_policy.short_rows);
     const char* const draft_mode = draft_ranks != 0U ? "dspark" :
         (cc.max_draft != 0U && cc.context_draft ? "lookup" : "off");
-    std::fprintf(stderr, "rank %u: cohort speculation %s (drafter ranks %u, live limit %u, mixed row pricing %u, dynamic draft gate %u)\n",
-                 rank, draft_mode, draft_ranks, cc.draft_live, cc.price_mixed_rows ? 1U : 0U,
+    const auto lookup_max_live = cc.context_draft ? strix::serve::lookup_draft_max_live() : 0U;
+    std::fprintf(stderr, "rank %u: cohort speculation %s (drafter ranks %u, live limit %u, lookup max live %u, mixed row pricing %u, dynamic draft gate %u)\n",
+                 rank, draft_mode, draft_ranks, cc.draft_live, lookup_max_live, cc.price_mixed_rows ? 1U : 0U,
                  cc.dynamic_draft_gate ? 1U : 0U);
     const auto coop = dspark_coop(a);
     if (ep_dspark) {

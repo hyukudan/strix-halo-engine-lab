@@ -63,7 +63,11 @@ struct SkeletonOrchestrator {
     std::string planner_model;
     RemotePlannerFn remote_planner;
     std::size_t max_shell_bytes = 0; // 0 = auto (STRIX_SOT_MAX_SHELL_BYTES or scaled from kDefaultMaxShellBytes)
+    static constexpr std::uint32_t kDefaultContractHeadroomPct = 200;
+    static constexpr std::uint32_t kMinContractHeadroomPct = 100;
+    static constexpr std::uint32_t kMaxContractHeadroomPct = 400;
     static std::uint32_t configured_default_max_sections();
+    static std::uint32_t configured_contract_headroom_pct();
     static std::size_t resolve_max_shell_bytes(std::size_t configured, std::size_t unit_count);
     static bool should_parallelize(SkeletonMode mode, std::string_view prompt, std::uint32_t budget);
     static std::vector<std::string> parse_outline(std::string_view text, std::size_t max_sections = kDefaultMaxSections);
