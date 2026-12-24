@@ -240,6 +240,7 @@ public:
     // representation as the single-rank path at the cut.
     void export_slot_hidden(float* host, std::uint32_t rows) const;
     void import_slot_hidden(const float* host, std::uint32_t rows) const;
+    [[nodiscard]] std::string slot_state_layout() const;
     [[nodiscard]] std::size_t slot_state_bytes(std::uint32_t rows) const;
     void export_slot_state(std::uint32_t lane, std::uint32_t rows, std::span<std::byte> state);
     void import_slot_state(std::uint32_t lane, std::uint32_t rows, std::span<const std::byte> state);
@@ -331,6 +332,7 @@ public:
     void copy_f32_async(float* dst, const float* src, std::size_t floats);
     void read_ids(const std::uint32_t* device, std::uint32_t n, std::uint32_t* host);
     void read_f32(const float* device, std::size_t floats, float* host);  // synchronises (taps / checks)
+    void write_f32(float* device, const float* host, std::size_t floats); // synchronises (lane state restore)
 
     void set_timing(bool on) noexcept;  // per-stage device sync for StepTimes (a first-receipt aid, not a tuned path)
     [[nodiscard]] const StepTimes& times() const noexcept;

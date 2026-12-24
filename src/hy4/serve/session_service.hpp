@@ -8,6 +8,7 @@
 #include "strix/hy4/placement_policy.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/hy4_chat.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/run.hpp"
@@ -128,6 +129,10 @@ struct SessionAssets {
     sv::CohortConfig cohort_config{};
     std::uint64_t context_tokens = 0;
     std::uint32_t vocab = 0;  // prompt ids below it (the cohort validates jobs before they reach a slot)
+    // Shared KV home (one-node retention, --prefix-cache-mb / --sessions). identity.known() == false: off.
+    sv::CohortRetention retention{};
+    std::uint64_t max_session_state_bytes = 0;
+    std::string retention_topology;
     // Replica router admission (serve::worker_execution_identity text); empty = the loader publishes none.
     std::string execution_identity;
 };

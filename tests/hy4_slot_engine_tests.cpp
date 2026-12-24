@@ -7,17 +7,22 @@
 // request's ids at C1 / C4 / C8, drafts off and on (MTP chain per lane), equal its greedy reference; the slot pass's
 // greedy ids reach the decoder through read_top (top == nullptr) and the MTP rows' through their own ids.
 #include "hy4/hip/cohort_backend.hpp"
+#include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -28,7 +33,7 @@ namespace ss = strix::session;
 namespace sv = strix::serve;
 namespace rows = strix::hy4::hipbind::rows;
 
-constexpr std::uint32_t kVocab = 1000, kHidden = 4, kVerifyRows = 8, kContext = 1024;
+constexpr std::uint32_t kVocab = 1000, kHidden = 4, kVerifyRows = 8, kContext = 2048, kSwaRing = 512;
 
 // The host "model": the next greedy id after a history. Most positions follow the pattern the fake drafter predicts
 // ((last * 7 + 3) % vocab), every fourth (by history hash) does not, so drafts are accepted and rejected.
@@ -54,6 +59,10 @@ public:
     [[nodiscard]] std::uint32_t max_positions() const { return kContext; }
     void configure_slots(std::uint32_t n, std::uint32_t cap) {
         hist_.assign(n, {});
+        swa_ring_.assign(n, std::vector<std::uint32_t>(kSwaRing, ~0U));
+        mtp_kv_.assign(n, {});
+        dfly_pred_.assign(n, ~0U);
+        dfly_hid_.assign(n, std::vector<float>(kHidden, 0.0F));
         book_.configure(n, kContext, wide_ ? rows::serve_verify_rows(n) : kVerifyRows);
         cap_ = cap;
         ++configured;
@@ -61,6 +70,10 @@ public:
     void reset_slot(std::uint32_t s) {
         book_.reset(s);
         hist_.at(s).clear();
+        std::fill(swa_ring_.at(s).begin(), swa_ring_.at(s).end(), ~0U);
+        mtp_kv_.at(s).clear();
+        dfly_pred_.at(s) = ~0U;
+        std::fill(dfly_hid_.at(s).begin(), dfly_hid_.at(s).end(), 0.0F);
     }
     const float* forward_slots(const ss::SlotRows* g, std::uint32_t n, const std::uint32_t* toks, std::uint32_t eager) {
         CHECK(book_.pending().empty());
@@ -82,15 +95,28 @@ public:
         logits_.assign(std::size_t{R} * kVocab, 0.0F);
         for (const auto& gr : plan) {
             auto& h = hist_.at(gr.slot);
+            auto& ring = swa_ring_.at(gr.slot);
             CHECK(h.size() == gr.pos0);
             for (std::uint32_t i = 0; i < gr.rows; ++i) {
                 const std::uint32_t r = gr.row0 + i;
+                const std::uint32_t p = gr.pos0 + i;
                 CHECK(toks[r] < kVocab);
+                // Verify SWA window ring integrity across all visible prior positions [max(0, p - 511), p - 1].
+                const std::uint32_t lo = p >= kSwaRing ? p - (kSwaRing - 1U) : 0U;
+                for (std::uint32_t q = lo; q < p; ++q) CHECK(ring[q % kSwaRing] == h[q]);
+                ring[p % kSwaRing] = toks[r];
                 h.push_back(toks[r]);
                 greedy_[r] = model_next(h);
                 logits_[std::size_t{r} * kVocab + greedy_[r]] = 1.0F;
                 hidden_[std::size_t{r} * kHidden] = static_cast<float>(gr.slot);
-                hidden_[std::size_t{r} * kHidden + 1U] = static_cast<float>(gr.pos0 + i);
+                hidden_[std::size_t{r} * kHidden + 1U] = static_cast<float>(p);
+                hidden_[std::size_t{r} * kHidden + 2U] = static_cast<float>(toks[r]);
+                hidden_[std::size_t{r} * kHidden + 3U] = static_cast<float>(greedy_[r]);
+            }
+            if (dfly && eager != 0U) {
+                const std::uint32_t last_r = gr.row0 + gr.rows - 1U;
+                dfly_pred_.at(gr.slot) = gr.pos0 + gr.rows - 1U;
+                std::copy_n(hidden_.data() + std::size_t{last_r} * kHidden, kHidden, dfly_hid_.at(gr.slot).data());
             }
         }
         if (prompt) slot_last_.assign(logits_.end() - kVocab, logits_.end());
@@ -100,7 +126,21 @@ public:
     void commit_slots(const std::uint32_t* accept) {
         book_.check_accept(accept);
         const auto& p = book_.pending();
-        for (std::size_t i = 0; i < p.size(); ++i) hist_.at(p[i].slot).resize(p[i].pos0 + accept[i]);
+        for (std::size_t i = 0; i < p.size(); ++i) {
+            const auto slot = p[i].slot;
+            const auto kept = p[i].pos0 + accept[i];
+            hist_.at(slot).resize(kept);
+            // Restore SWA ring slots for any rejected positions that wrapped over older keys.
+            auto& ring = swa_ring_.at(slot);
+            std::fill(ring.begin(), ring.end(), ~0U);
+            const std::uint32_t lo = kept > kSwaRing ? kept - kSwaRing : 0U;
+            for (std::uint32_t q = lo; q < kept; ++q) ring[q % kSwaRing] = hist_[slot][q];
+            if (dfly && accept[i] != 0U) {
+                const std::uint32_t last_r = p[i].row0 + accept[i] - 1U;
+                dfly_pred_.at(slot) = kept - 1U;
+                std::copy_n(hidden_.data() + std::size_t{last_r} * kHidden, kHidden, dfly_hid_.at(slot).data());
+            }
+        }
         book_.commit(accept);
     }
     void bind_slot(std::uint32_t s) { bound = s; }
@@ -122,6 +162,10 @@ public:
                 });
             for (std::size_t i = 0; i < pass.size(); ++i) {
                 const auto& row = pass[i];
+                auto& kv = mtp_kv_.at(row.slot);
+                CHECK(kv.size() >= row.pos);
+                if (kv.size() <= row.pos) kv.resize(std::size_t{row.pos} + 1U, ~0U);
+                kv[row.pos] = static_cast<std::uint32_t>(tokens[i]);
                 if (row.top_out) *row.top_out = static_cast<std::uint32_t>(next[i]);
                 if (row.hidden_out && row.hidden_out != row.hidden)
                     std::copy_n(row.hidden, kHidden, row.hidden_out);
@@ -141,14 +185,25 @@ public:
     [[nodiscard]] bool has_nextn() const { return nextn; }
     [[nodiscard]] bool has_dfly() const { return dfly; }
     [[nodiscard]] bool dfly_confidence() const { return false; }
+    [[nodiscard]] std::uint32_t position() const { return static_cast<std::uint32_t>(hist_.at(bound).size()); }
+    [[nodiscard]] const float* rows_hidden() const { return hidden_.data(); }
+    void dfly_hidden(const float* device_row, std::uint32_t pos) {
+        dfly_pred_.at(bound) = pos;
+        std::copy_n(device_row, kHidden, dfly_hid_.at(bound).data());
+    }
+    void set_prompt_hidden(std::function<void(const float*, std::uint32_t, std::uint32_t)>) {}
     [[nodiscard]] std::uint32_t slot_committed(std::uint32_t lane) const { return book_.committed(lane); }
     [[nodiscard]] bool dfly_room(std::uint64_t position, std::uint32_t width) const {
-        return dfly && width >= 2U && width <= kVerifyRows && position == hist_.at(bound).size() && position + width <= kContext;
+        return dfly && width >= 2U && width <= kVerifyRows && position != 0U &&
+               position == hist_.at(bound).size() && dfly_pred_.at(bound) == position - 1U && position + width <= kContext;
     }
     void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* tokens, float*) {
         CHECK(dfly_room(pos, k + 1U));
         auto history = hist_.at(bound);
         CHECK(anchor == model_next(history));
+        // Verify restored/live DFly2 predecessor hidden matches the target hidden at pos - 1.
+        CHECK(dfly_hid_.at(bound)[1] == static_cast<float>(pos - 1U));
+        CHECK(dfly_hid_.at(bound)[2] == static_cast<float>(history.back()));
         block_slots.push_back(bound);
         history.push_back(anchor);
         for (std::uint32_t i = 0; i < k; ++i) {
@@ -156,12 +211,19 @@ public:
             history.push_back(tokens[i]);
         }
     }
-    NextnOut nextn_rows(const std::uint32_t* tokens, const float* hidden, std::uint32_t n, std::uint32_t, bool, std::uint32_t = ~0U) {
+    NextnOut nextn_rows(const std::uint32_t* tokens, const float* hidden, std::uint32_t n, std::uint32_t pos0, bool, std::uint32_t = ~0U) {
         CHECK(n >= 1U && n <= kNextnRows);
+        auto& kv = mtp_kv_.at(bound);
+        // Every prior MTP KV position [0, pos0) must already be populated (checks MTP flush + restore integrity!).
+        CHECK(kv.size() >= pos0);
+        if (kv.size() < std::size_t{pos0} + n) kv.resize(std::size_t{pos0} + n, ~0U);
         auto& o = nextn_.emplace_back();  // stable until the test ends (a chain reads its rows later)
         o.top.resize(n);
         o.post.assign(hidden, hidden + std::size_t{n} * kHidden);
-        for (std::uint32_t r = 0; r < n; ++r) o.top[r] = (tokens[r] * 7U + 3U) % kVocab;
+        for (std::uint32_t r = 0; r < n; ++r) {
+            kv[pos0 + r] = tokens[r];
+            o.top[r] = (tokens[r] * 7U + 3U) % kVocab;
+        }
         ++nextn_calls;
         return {o.top.data(), o.post.data(), o.post.data()};
     }
@@ -170,6 +232,60 @@ public:
     void copy_f32_async(float* d, const float* s, std::size_t n) { std::memcpy(d, s, n * sizeof(float)); }
     void read_ids(const std::uint32_t* d, std::uint32_t n, std::uint32_t* h) { std::memcpy(h, d, n * sizeof(std::uint32_t)); }
     void read_f32(const float* d, std::size_t n, float* h) { std::memcpy(h, d, n * sizeof(float)); }
+    void write_f32(float* d, const float* h, std::size_t n) { std::memcpy(d, h, n * sizeof(float)); }
+    [[nodiscard]] std::string slot_state_layout() const {
+        return "fake-hy4-slot/v1 nx=" + std::to_string(nextn ? 1 : 0) + " df=" + std::to_string(dfly ? 1 : 0);
+    }
+    [[nodiscard]] std::size_t slot_state_bytes(std::uint32_t rows) const {
+        const std::size_t ring_rows = std::min<std::uint32_t>(rows, kSwaRing);
+        std::size_t bytes = (std::size_t{rows} + ring_rows) * sizeof(std::uint32_t);
+        if (nextn) bytes += std::size_t{rows} * sizeof(std::uint32_t);  // MTP KV slots [0, rows)
+        if (dfly) bytes += sizeof(std::uint32_t) + kHidden * sizeof(float);  // predecessor + hidden
+        return bytes;
+    }
+    void export_slot_state(std::uint32_t lane, std::uint32_t rows, std::span<std::byte> state) {
+        CHECK(state.size() == slot_state_bytes(rows) && book_.committed(lane) == rows && book_.pending().empty());
+        std::byte* out = state.data();
+        const auto put = [&](const void* src, std::size_t n) {
+            if (n != 0U) std::memcpy(out, src, n);
+            out += n;
+        };
+        put(hist_.at(lane).data(), std::size_t{rows} * sizeof(std::uint32_t));
+        const std::size_t ring_rows = std::min<std::uint32_t>(rows, kSwaRing);
+        put(swa_ring_.at(lane).data(), ring_rows * sizeof(std::uint32_t));
+        if (nextn) {
+            std::vector<std::uint32_t> kv(rows, ~0U);
+            const auto& src = mtp_kv_.at(lane);
+            for (std::uint32_t i = 0; i < rows && i < src.size(); ++i) kv[i] = src[i];
+            put(kv.data(), std::size_t{rows} * sizeof(std::uint32_t));
+        }
+        if (dfly) {
+            put(&dfly_pred_.at(lane), sizeof(std::uint32_t));
+            put(dfly_hid_.at(lane).data(), kHidden * sizeof(float));
+        }
+    }
+    void import_slot_state(std::uint32_t lane, std::uint32_t rows, std::span<const std::byte> state) {
+        CHECK(state.size() == slot_state_bytes(rows) && book_.pending().empty());
+        reset_slot(lane);
+        const std::byte* in = state.data();
+        const auto take = [&](void* dst, std::size_t n) {
+            if (n != 0U) std::memcpy(dst, in, n);
+            in += n;
+        };
+        hist_.at(lane).resize(rows);
+        take(hist_[lane].data(), std::size_t{rows} * sizeof(std::uint32_t));
+        const std::size_t ring_rows = std::min<std::uint32_t>(rows, kSwaRing);
+        take(swa_ring_.at(lane).data(), ring_rows * sizeof(std::uint32_t));
+        if (nextn) {
+            mtp_kv_.at(lane).resize(rows);
+            take(mtp_kv_[lane].data(), std::size_t{rows} * sizeof(std::uint32_t));
+        }
+        if (dfly) {
+            take(&dfly_pred_.at(lane), sizeof(std::uint32_t));
+            take(dfly_hid_.at(lane).data(), kHidden * sizeof(float));
+        }
+        book_.set_committed(lane, rows);
+    }
     bool sample_verify_rows(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t first,
                             std::span<std::uint32_t> ids) {
         if (!strix::token_sampling_enabled(sampler.policy())) return false;
@@ -193,7 +309,9 @@ private:
     Cfg cfg_;
     ss::SlotBook book_;
     std::uint32_t cap_ = 0;
-    std::vector<std::vector<std::uint32_t>> hist_;
+    std::vector<std::vector<std::uint32_t>> hist_, swa_ring_, mtp_kv_;
+    std::vector<std::uint32_t> dfly_pred_;
+    std::vector<std::vector<float>> dfly_hid_;
     std::vector<std::uint32_t> greedy_;
     std::vector<float> hidden_, logits_, slot_last_;
     std::vector<NextnRows> nextn_;
@@ -453,12 +571,141 @@ void wide_native_round() {
     }
 }
 
+void one_node_retention_mtp_dfly_tests() {
+    using RetEngine = strix::hy4::hipbind::RetainingSlotEngine<FakeForward>;
+    using RetDrafts = strix::hy4::hipbind::CohortDrafts<FakeForward, RetEngine>;
+    using RetBackend = sv::PackedSlotCohort<RetEngine, RetDrafts>;
+
+    // Build a > 512 token shared prefix (600 tokens) + 120 token suffix = 720 tokens
+    // so both the 512-token SWA ring AND the 512-row MtpChain ring are crossed!
+    std::vector<std::uint32_t> prefix(600U);
+    for (std::uint32_t i = 0; i < prefix.size(); ++i) prefix[i] = (i * 37U + 11U) % kVocab;
+    std::vector<std::uint32_t> extended = prefix;
+    for (std::uint32_t i = 0; i < 120U; ++i) extended.push_back((i * 53U + 19U) % kVocab);
+    const auto expected_prefix = reference(prefix, 24U);
+    const auto expected_extended = reference(extended, 24U);
+
+    for (const bool with_mtp : {false, true}) {
+        for (const bool with_dfly : {false, true}) {
+            FakeForward f;
+            f.nextn = with_mtp;
+            f.dfly = with_dfly;
+            RetEngine engine(f, kContext);
+            RetBackend be(engine, 2U, kVerifyRows, kContext, RetDrafts::Declared{FakeForward::kNextnRows, kArms});
+            be.set_prompt_passes({kContext, 1U, false});
+            CHECK(be.lane_state_supported() && be.decode_rows_reusable() && be.lane_state_files());
+
+            sv::CohortRetention retention;
+            retention.identity = {"hy4-test", "exact",
+                                  std::string("hy4-ret-") + (with_mtp ? "mtp" : "no") + "-" + (with_dfly ? "dfly" : "no"), 1U};
+            retention.policy.max_entries = 16U;
+            retention.policy.max_bytes = 64ULL << 20U;
+            retention.policy.completed_turns = true;
+            retention.prefixes_with_turns = true;
+            sv::CohortLaneStore home(be, retention);
+
+            sv::CohortConfig cfg;
+            cfg.context_draft = true;
+            cfg.lane_speculation.enabled = with_mtp || with_dfly;
+            cfg.lane_speculation.select_by_live = with_mtp || with_dfly;
+            cfg.prompt_slice = kContext;
+            cfg.prompt_leaf_replay = true;
+            cfg.lane_home = &home;
+            sv::CohortDecoder dec(be, cfg);
+            dec.set_fake_clock(1.0);
+
+            // 1. Cold 600-token prompt (> 512 tokens) -> captures prompt leaf + checkpoint.
+            sv::CohortRequest r1;
+            r1.id = 1;
+            r1.prompt = prefix;
+            r1.max_tokens = 24;
+            dec.submit(std::move(r1));
+            dec.run();
+            const auto res1 = dec.take_finished();
+            CHECK(res1.size() == 1U && res1[0].error.empty() && res1[0].ids == expected_prefix);
+            CHECK(home.stats().checkpoints >= 1U);
+
+            // 2. Restore 600-token prefix + continue 120-token suffix = 720 tokens (must match cold full prompt!).
+            sv::CohortRequest r2;
+            r2.id = 2;
+            r2.prompt = extended;
+            r2.max_tokens = 24;
+            dec.submit(std::move(r2));
+            dec.run();
+            const auto res2 = dec.take_finished();
+            CHECK(res2.size() == 1U && res2[0].error.empty() && res2[0].ids == expected_extended);
+            CHECK(res2[0].restored == prefix.size());
+
+            // 3. Exact prompt leaf hit (600 tokens, 0 suffix tokens -> immediate decode with MTP/DFly2!).
+            sv::CohortRequest r3;
+            r3.id = 3;
+            r3.prompt = prefix;
+            r3.max_tokens = 24;
+            dec.submit(std::move(r3));
+            dec.run();
+            const auto res3 = dec.take_finished();
+            CHECK(res3.size() == 1U && res3[0].error.empty() && res3[0].ids == expected_prefix);
+            CHECK(res3[0].restored == prefix.size() && res3[0].leaf_replayed);
+
+            // 4. Named session completed-turn capture & restore + disk save_turn / load_turn round trip!
+            auto turn = std::make_shared<sv::CohortTurn>(
+                sv::CohortTurn{{"session-gt512", "hy4-chat", "one-node", {}}, 16ULL << 20U});
+            sv::CohortRequest t1;
+            t1.id = 4;
+            t1.prompt = prefix;
+            t1.max_tokens = 16;
+            t1.turn = turn;
+            dec.submit(std::move(t1));
+            dec.run();
+            const auto tres1 = dec.take_finished();
+            CHECK(tres1.size() == 1U && tres1[0].error.empty() && tres1[0].ids == reference(prefix, 16U));
+            CHECK(home.stats().turn_admitted == 1U);
+
+            std::vector<std::uint32_t> turn2_prompt = prefix;
+            turn2_prompt.insert(turn2_prompt.end(), tres1[0].ids.begin(), tres1[0].ids.end());
+            for (std::uint32_t i = 0; i < 40U; ++i) turn2_prompt.push_back((i * 29U + 7U) % kVocab);
+            const auto expected_turn2 = reference(turn2_prompt, 20U);
+
+            const auto turn_dir = std::filesystem::temp_directory_path() /
+                                  ("strix-hy4-turn-" + std::to_string(with_mtp ? 1 : 0) + std::to_string(with_dfly ? 1 : 0));
+            std::error_code ignored;
+            std::filesystem::remove_all(turn_dir, ignored);
+            CHECK(home.save_turn(*turn, turn_dir.string()));
+
+            // Load into a brand-new CohortLaneStore + CohortDecoder and continue turn 2!
+            sv::CohortLaneStore home2(be, retention);
+            CHECK(home2.load_turn(*turn, turn_dir.string()));
+            sv::CohortConfig cfg2 = cfg;
+            cfg2.lane_home = &home2;
+            sv::CohortDecoder dec2(be, cfg2);
+            dec2.set_fake_clock(1.0);
+            sv::CohortRequest t2;
+            t2.id = 5;
+            t2.prompt = turn2_prompt;
+            t2.max_tokens = 20;
+            t2.turn = turn;
+            dec2.submit(std::move(t2));
+            dec2.run();
+            const auto tres2 = dec2.take_finished();
+            CHECK(tres2.size() == 1U && tres2[0].error.empty() && tres2[0].ids == expected_turn2);
+            CHECK(tres2[0].restored == prefix.size() + 15U);  // 600 prompt + 15 consumed reply inputs
+            std::filesystem::remove_all(turn_dir, ignored);
+            std::printf("hy4 retention mtp=%d dfly=%d: PASS (restored=%llu, turn_restored=%llu, leaf=%d)\n",
+                        with_mtp ? 1 : 0, with_dfly ? 1 : 0,
+                        static_cast<unsigned long long>(res2[0].restored),
+                        static_cast<unsigned long long>(tres2[0].restored),
+                        res3[0].leaf_replayed ? 1 : 0);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     block_liveness();
     block_after_drain(false);
     block_after_drain(true);
+    one_node_retention_mtp_dfly_tests();
     prompt_passes_contract();
     grouped_prompt_and_continuous_admission();
     packed_verify_boundaries();

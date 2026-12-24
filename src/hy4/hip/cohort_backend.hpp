@@ -13,9 +13,13 @@
 #include "strix/serve/slot_mtp_drafts.hpp"
 #include "strix/spec/lane/draft_width.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -28,11 +32,69 @@ inline constexpr std::string_view kCohortArms[] = {"mtp", "lookup"};
                                                                  (draft_data::mtp ? 1U : 0U) + (draft_data::lookup ? 1U : 0U));
 }
 
+// Extends rows::SlotEngine<Fwd> with per-slot state capture/restore (target KV,
+// MTP KV, and DFly2 predecessor/selection history) plus host<->device f32 transfers
+// for SlotMtpDrafts' tail hidden row.
+template <class Fwd>
+class RetainingSlotEngine : public rows::SlotEngine<Fwd> {
+    using Base = rows::SlotEngine<Fwd>;
+public:
+    RetainingSlotEngine(Fwd& f, std::uint32_t prefill_cap) : Base(f, prefill_cap), forward_ref_(f) {}
+
+    [[nodiscard]] bool slot_state_includes_mtp() const noexcept { return true; }
+    void read_f32(const float* device, std::size_t floats, float* host) {
+        this->forward().read_f32(device, floats, host);
+    }
+    void write_f32(float* device, const float* host, std::size_t floats) {
+        this->forward().write_f32(device, host, floats);
+    }
+
+    [[nodiscard]] ::strix::session::RankState capture_slot(std::uint32_t lane, std::uint32_t rows) {
+        auto& f = this->forward();
+        auto image = std::make_shared<std::vector<std::byte>>(f.slot_state_bytes(rows));
+        f.export_slot_state(lane, rows, *image);
+        return {image, image->size()};
+    }
+    [[nodiscard]] bool restore_slot(std::uint32_t lane, const ::strix::session::RankState& state, std::uint32_t rows) {
+        auto& f = this->forward();
+        const auto* image = static_cast<const std::vector<std::byte>*>(state.owner.get());
+        if (!image || image->size() != f.slot_state_bytes(rows)) return false;
+        // Mark the slot live in Base (for lone_slot / DFly2 admission) before restoring its state.
+        Base::reset_slot(lane);
+        try {
+            f.import_slot_state(lane, rows, *image);
+        } catch (...) {
+            Base::release_slot(lane);
+            throw;
+        }
+        return true;
+    }
+
+    [[nodiscard]] std::string slot_state_layout() const
+        requires requires(const Fwd& f) { { f.slot_state_layout() } -> std::convertible_to<std::string>; } {
+        return forward_ref_.slot_state_layout();
+    }
+    [[nodiscard]] std::vector<std::uint8_t> encode_slot_state(const ::strix::session::RankState& state) const {
+        const auto* image = static_cast<const std::vector<std::byte>*>(state.owner.get());
+        if (!image) throw std::invalid_argument("hy4 slot state: empty payload");
+        std::vector<std::uint8_t> out(image->size());
+        if (!out.empty()) std::memcpy(out.data(), image->data(), out.size());
+        return out;
+    }
+    [[nodiscard]] ::strix::session::RankState decode_slot_state(std::span<const std::uint8_t> raw) const {
+        auto image = std::make_shared<std::vector<std::byte>>(raw.size());
+        if (!raw.empty()) std::memcpy(image->data(), raw.data(), raw.size());
+        return {image, image->size()};
+    }
+
+private:
+    const Fwd& forward_ref_;
+};
+
 // Packed proposals use the shared MTP chain. The lone-lane selector can also
 // read that slot's DFly2 predecessor after prompt or packed verification.
-template <class Fwd>
-class CohortDrafts : public ::strix::serve::SlotMtpDrafts<rows::SlotEngine<Fwd>, spec::EngineChainDev> {
-    using Engine = rows::SlotEngine<Fwd>;
+template <class Fwd, class Engine = rows::SlotEngine<Fwd>>
+class CohortDrafts : public ::strix::serve::SlotMtpDrafts<Engine, spec::EngineChainDev> {
     using Base = ::strix::serve::SlotMtpDrafts<Engine, spec::EngineChainDev>;
     struct Block {
         rows::DflyForward<Fwd, true> forward;
@@ -45,6 +107,15 @@ public:
     void set_drafting(bool on) {
         Base::set_drafting(on);
         enabled_ = on;
+    }
+    void release(std::uint32_t lane) {
+        Base::release(lane);
+        if (lane < blocks_.size()) blocks_[lane].reset();
+    }
+    bool restore_lane_state(std::uint32_t lane, const typename Base::DraftSnapshot& snap, std::uint32_t rows)
+        requires Base::kDraftState {
+        if (lane < blocks_.size()) blocks_[lane].reset();
+        return Base::restore_lane_state(lane, snap, rows);
     }
     [[nodiscard]] std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor) {
         auto& f = engine_.forward();
@@ -73,8 +144,9 @@ private:
     bool enabled_ = true;
 };
 
-using SlotDrafts = CohortDrafts<Forward>;
-using SlotCohort = ::strix::serve::PackedSlotCohort<rows::SlotEngine<Forward>, SlotDrafts>;
+using SlotEngine = RetainingSlotEngine<Forward>;
+using SlotDrafts = CohortDrafts<Forward, SlotEngine>;
+using SlotCohort = ::strix::serve::PackedSlotCohort<SlotEngine, SlotDrafts>;
 
 // The engine glue and the shared cohort over it (the shared cohort is final: held, not derived); cohort() is the
 // CohortBackend the shared decoder / session drive.
@@ -113,7 +185,7 @@ public:
     [[nodiscard]] bool select_by_live() const { return lanes() > 1U; }
 
 private:
-    rows::SlotEngine<Forward> engine_;  // constructed before the shared cohort that holds a reference to it
+    SlotEngine engine_;  // constructed before the shared cohort that holds a reference to it
     SlotCohort cohort_;
     const bool round_supported_;
 };

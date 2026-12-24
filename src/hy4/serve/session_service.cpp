@@ -79,27 +79,46 @@ class CohortService final : public sv::SessionService {
 
     sv::ApiConfig configure(const Prepared& p) {
         auto config = api_config(p, assets_.execution_identity);
+        if (p.options.sessions && assets_.retention.identity.known()) config.sessions_enabled = true;
         cohort_.configure_api(config);
         return config;
     }
 
-    static sv::CohortSessionHooks make_hooks(std::uint32_t vocab) {
+    static sv::CohortSessionHooks make_hooks(const Prepared& p, const SessionAssets& assets) {
         sv::CohortSessionHooks hooks;
         hooks.shared_thinking_budget = true;
-        hooks.validate = [vocab](const sv::GenerationJob& job) {
+        hooks.validate = [vocab = assets.vocab](const sv::GenerationJob& job) {
             if (job.copy_rows) throw std::invalid_argument("hy4_flash slots do not support copy_rows");
             if (job.window_rows) throw std::invalid_argument("hy4_flash slots do not support window_rows");
             if (job.prompt.size() < 2U ||
                 (vocab != 0U && std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; })))
                 throw std::invalid_argument("invalid hy4_flash prompt");
         };
+        if (assets.retention.identity.known()) {
+            hooks.retention = assets.retention;
+            if (p.options.sessions) {
+                if (assets.max_session_state_bytes == 0U)
+                    throw std::invalid_argument("named Hy4 sessions require bounded lane retention");
+                hooks.retention.policy.completed_turns = true;
+                hooks.retention.prefixes_with_turns = true;
+                const auto topology = assets.retention_topology.empty() ? std::string("one-node")
+                                                                        : assets.retention_topology;
+                const auto max_bytes = assets.max_session_state_bytes;
+                hooks.turn = [topology, max_bytes](const sv::GenerationJob& job) -> std::shared_ptr<const sv::CohortTurn> {
+                    const auto& id = job.session_id.empty() ? job.session : job.session_id;
+                    if (id.empty()) return {};
+                    return std::make_shared<sv::CohortTurn>(
+                        sv::CohortTurn{{id, "hy4-chat", topology, {}}, max_bytes});
+                };
+            }
+        }
         return hooks;
     }
 
 public:
     CohortService(const Prepared& p, SessionAssets assets)
         : assets_(std::move(assets)), queue_(std::max(64U, p.options.slots)),
-          cohort_(queue_, *assets_.cohort, assets_.cohort_config, make_hooks(assets_.vocab)),
+          cohort_(queue_, *assets_.cohort, assets_.cohort_config, make_hooks(p, assets_)),
           api_(configure(p), sv::ApiTokenizerBinding(assets_.tokenizer), queue_, assets_.context_tokens,
                assets_.cohort->supports_final_logits()) {
         if (!p.options.prompt_u32.empty()) {
@@ -212,9 +231,8 @@ Options parse_options(std::span<const std::string> arguments) {
         if (o.sessions && o.prefix_cache_mb == 0U)
             throw std::invalid_argument("--sessions requires --prefix-cache-mb");
     } else if (!o.tensor_pair) {
-        if (o.prefix_cache_mb != 0U || o.sessions)
-            throw std::invalid_argument("--prefix-cache-mb / --sessions need --pair-cut: lane retention is bound on the "
-                                        "layer pair only (the one-node server has no retention binding)");
+        if (o.sessions && o.prefix_cache_mb == 0U)
+            throw std::invalid_argument("--sessions requires --prefix-cache-mb");
         if (o.pair_rank || !o.peer.empty() || !o.transport.empty())
             throw std::invalid_argument("pair flags require --pair-cut or --tp2");
     }
@@ -314,6 +332,9 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
         values.set("rank", entry(sv::Json(std::uint64_t{options.pair_rank.value()}), "cli"));
         values.set("prefix_cache_mb", entry(sv::Json(std::uint64_t{options.prefix_cache_mb}), "pair"));
         values.set("sessions", entry(sv::Json(options.sessions), "pair"));
+    } else if (!options.tensor_pair && options.prefix_cache_mb != 0U) {
+        values.set("prefix_cache_mb", entry(sv::Json(std::uint64_t{options.prefix_cache_mb}), "cli"));
+        values.set("sessions", entry(sv::Json(options.sessions), options.sessions ? "cli" : "builtin"));
     }
     auto dialect = sv::Json::object();
     dialect.set("suffix", sv::Json(pack.dialect.suffix));
@@ -330,7 +351,7 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     auto sampling = sv::Json::object();
     sampling.set("default", sv::Json("greedy (exact)"));
     sampling.set("policy", sv::Json("sampling-v1"));
-    const bool cohort_logits = options.slots > 1U || options.tensor_pair;
+    const bool cohort_logits = options.slots > 1U || options.tensor_pair || options.prefix_cache_mb != 0U;
     sampling.set("engine_samples", sv::Json(cohort_logits || kSerialSamples));
     sampling.set("logit_transforms", sv::Json(true));
     sampling.set("thinking_budget", sv::Json(true));
@@ -351,8 +372,9 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
         serve_only.push(std::move(l));
     };
     lever("bind/port/api_key", "strix-serve shell options (before --): listener and authentication only, no effect on tokens");
-    lever("http_slots", options.slots > 1U ? "requests share the packed slot cohort"
-                                            : "one shared session owner serializes generation requests");
+    lever("http_slots", options.slots > 1U || options.prefix_cache_mb != 0U
+                            ? "requests share the packed slot cohort"
+                            : "one shared session owner serializes generation requests");
 
     auto out = sv::Json::object();
     out.set("family", sv::Json(kFamily));
@@ -479,7 +501,7 @@ const char* usage() {
            "                            --prefill-route auto|one|stages|ring, also STRIX_HY4_TP_PREFILL_ROUTE;\n"
            "                            STRIX_HY4_TP_SERVE_SPEC=0 decodes plain)\n"
            "  --transport usb4auto|tcp --peer HOST --pair-port N\n"
-           "  --prefix-cache-mb N [--sessions]  lane retention budget (layer pair only)\n"
+           "  --prefix-cache-mb N [--sessions]  lane retention budget (one node and layer pair)\n"
            "  --print-effective-config  print the effective values and the serve-only levers, then exit\n";
 }
 

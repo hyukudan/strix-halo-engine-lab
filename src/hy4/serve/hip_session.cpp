@@ -778,15 +778,17 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     }
     ::strix::profile::apply(resolved->resolution);
     std::string execution_identity;
+    std::string model_hex;
     {
         std::vector<ModelContentFile> files;
         for (std::size_t i = 0; i < native.parts.size(); ++i) files.push_back({std::to_string(i), native.parts[i]});
-        execution_identity = router_identity(options, build_model_content_identity(files),
-                                             resolved->resolution.fingerprint(), "one-node",
+        const auto model = build_model_content_identity(files);
+        model_hex = model_content_identity_hex(model);
+        execution_identity = router_identity(options, model, resolved->resolution.fingerprint(), "one-node",
                                              ::strix::hy4::rot_lut_route(native.rot_lut.get()));
     }
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
-    if (options.slots > 1U) {
+    if (options.slots > 1U || options.prefix_cache_mb != 0U) {
         native.wide_cohort = decode.wide_cohort;
         // a whole prompt is one piece (the lone serve's Forward::prefill over the same windows: ids equal per lane)
         const std::uint32_t prefill_rows = native.context;
@@ -814,12 +816,29 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         const auto* proposal_refusal = !slots->options.nextn ? "hy4-mtp-weights-unavailable"
             : !slots->backend.supports_round_drafts() ? "hy4-mtp-round-unavailable" : nullptr;
         const bool batch = sv::bind_served_mixed_rounds(assets.cohort_config, options.mixed_rounds, options.slots,
-                                                      exact, nullptr, proposal_refusal);
+                                                      exact, options.slots == 1U ? "one-slot" : nullptr, proposal_refusal);
         assets.cohort_config.prompt_group = grouping;
         assets.cohort_config.burst_admission = assets.cohort->prompt_group_capacity().members > 1U;
         assets.cohort_config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
         if (options.mixed_rounds.requested)
             slots->backend.set_round_drafts(batch, assets.cohort_config.trace_steps);
+        if (options.prefix_cache_mb != 0U) {
+            const std::string route_tag = std::string("one-node")
+                + (slots->options.prompt_rows != 0U ? ":windows:" + std::to_string(slots->options.prompt_rows) : std::string{})
+                + (slots->forward.has_nextn() ? ":mtp" : std::string{})
+                + (slots->forward.has_dfly() ? ":dfly" : std::string{});
+            const std::string format_tag = "hy4-slots-v2-" + route_tag
+                + ::strix::hy4::rot_lut_route(slots->options.rot_lut.get());
+            assets.retention.identity = {model_hex, std::to_string(resolved->resolution.fingerprint()), format_tag, 1};
+            assets.retention.policy.max_entries = 64U;
+            assets.retention.policy.max_bytes = std::uint64_t{options.prefix_cache_mb} << 20U;
+            assets.retention_topology = route_tag;
+            if (options.sessions) {
+                const std::uint64_t draft_extra = slots->forward.has_nextn()
+                    ? std::uint64_t{slots->forward.config().hidden} * sizeof(float) + 64U : 0U;
+                assets.max_session_state_bytes = slots->forward.slot_state_bytes(slots->options.context) + draft_extra;
+            }
+        }
         assets.context_tokens = slots->options.context;
         assets.vocab = slots->forward.config().vocab;
         assets.owner = std::move(slots);
