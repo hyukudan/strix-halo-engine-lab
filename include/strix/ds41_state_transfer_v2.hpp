@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -15,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -24,7 +26,9 @@
 #include <utility>
 #include <vector>
 
+#include "strix/ds41_state_transfer.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/serve/http_client.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
 
@@ -679,6 +683,157 @@ inline bool handle_state_transfer_v2_route(StateTransferV2Store& store, const st
         fail(409, e.what());
     }
     return true;
+}
+
+struct StateTransferV2UploadOptions {
+    std::string handoff_url;  // accepts either .../admin/import-state or .../admin/import-state/v2
+    std::string api_key;
+    std::string identity;  // empty defaults to kDefaultStateTransferV2Identity
+    std::optional<std::uint32_t> reserve_tokens;
+    int timeout_s = 30;
+    std::size_t chunk_bytes = static_cast<std::size_t>(StateTransferV2Store::kChunkMaxBytes);
+    std::string transaction_id;  // optional 32-char lowercase hex id; auto-generated when empty
+};
+
+struct StateTransferV2UploadResult {
+    std::string transaction_id;
+    std::string sha256;
+    std::size_t chunks_sent = 0;
+    std::uint64_t bytes_sent = 0;
+    serve::Json receipt;
+};
+
+// Reusable host C++ chunked v2 streaming uploader over a persistent HttpKeepAliveClient.
+// Splits a serialized v1 attention state via plan_state_transfer_v1 and executes
+// begin -> chunk* -> finalize -> validate -> commit against POST /admin/import-state/v2/<id>/*.
+[[nodiscard]] inline StateTransferV2UploadResult upload_state_transfer_v2(
+    std::span<const std::uint8_t> v1_bytes, const StateTransferV2UploadOptions& opts) {
+    const auto plan = plan_state_transfer_v1(v1_bytes);
+    const std::string full_sha = strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(v1_bytes)));
+    const auto parsed = serve::parse_http_url(opts.handoff_url);
+    const std::string host = parsed.host.find(':') == std::string::npos ? parsed.host : "[" + parsed.host + "]";
+    const std::string origin = "http://" + host + ":" + parsed.port;
+
+    std::string tx_id = opts.transaction_id;
+    if (tx_id.empty()) {
+        std::random_device rd;
+        auto hex16 = [](std::uint64_t v) {
+            char buf[17];
+            std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+            return std::string(buf);
+        };
+        tx_id = hex16((std::uint64_t{rd()} << 32U) | rd()) + hex16((std::uint64_t{rd()} << 32U) | rd());
+    }
+    if (!StateTransferV2Store::is_valid_id(tx_id))
+        throw std::invalid_argument("v2 transaction_id must be 32 lowercase hex digits");
+
+    const std::string base_path = state_transfer_v2_base_path(parsed.path, tx_id);
+    const std::string identity = opts.identity.empty() ? std::string(kDefaultStateTransferV2Identity) : opts.identity;
+    const std::size_t chunk_max = std::clamp<std::size_t>(
+        opts.chunk_bytes == 0U ? static_cast<std::size_t>(StateTransferV2Store::kChunkMaxBytes) : opts.chunk_bytes,
+        1U, static_cast<std::size_t>(StateTransferV2Store::kChunkMaxBytes));
+
+    serve::HttpKeepAliveClient client(origin, opts.timeout_s > 0 ? opts.timeout_s : 30);
+    const auto post = [&](const std::string& action, std::string_view payload,
+                          serve::HttpKeepAliveClient::Headers headers) -> serve::Json {
+        if (!opts.api_key.empty()) headers.emplace_back("Authorization", "Bearer " + opts.api_key);
+        const auto [status, body] = client.post(base_path + action, headers, payload);
+        if (status != 200)
+            throw std::runtime_error("v2 " + action + " HTTP " + std::to_string(status) + ": " + body.substr(0, 256));
+        return serve::parse_json(body);
+    };
+    const auto post_json = [&](const std::string& action, const serve::Json& obj) -> serve::Json {
+        const std::string dumped = obj.dump();
+        return post(action, dumped, {{"Content-Type", "application/json"}});
+    };
+
+    bool begun = false;
+    try {
+        serve::Json manifest = serve::Json::object();
+        manifest.set("position", serve::Json(static_cast<std::uint64_t>(plan.position)));
+        manifest.set("identity", serve::Json(identity));
+        if (opts.reserve_tokens) manifest.set("reserve_tokens", serve::Json(static_cast<std::uint64_t>(*opts.reserve_tokens)));
+        serve::Json sections = serve::Json::array();
+        std::vector<std::uint8_t> final_buf;
+        for (const auto& sec : plan.sections) {
+            serve::Json item = serve::Json::object();
+            item.set("name", serve::Json(sec.name));
+            item.set("bytes", serve::Json(sec.bytes));
+            sections.push(std::move(item));
+            if (sec.name == "final") final_buf.resize(static_cast<std::size_t>(sec.bytes));
+        }
+        manifest.set("sections", std::move(sections));
+        begun = true;
+        (void)post_json("begin", manifest);
+
+        StateTransferV2UploadResult out;
+        out.transaction_id = tx_id;
+        out.sha256 = full_sha;
+
+        auto send_section_range = [&](const std::string& name, std::uint64_t base_offset,
+                                      std::span<const std::uint8_t> data) {
+            for (std::size_t at = 0; at < data.size(); at += chunk_max) {
+                const std::size_t len = std::min(chunk_max, data.size() - at);
+                const auto piece = data.subspan(at, len);
+                const std::string csha = strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(piece)));
+                (void)post("chunk",
+                           std::string_view(reinterpret_cast<const char*>(piece.data()), piece.size()),
+                           {{"Content-Type", "application/octet-stream"},
+                            {"X-State-Section", name},
+                            {"X-State-Offset", std::to_string(base_offset + at)},
+                            {"X-State-Sha256", csha}});
+                ++out.chunks_sent;
+                out.bytes_sent += len;
+            }
+        };
+
+        serve::Json segments = serve::Json::array();
+        for (const auto& sl : plan.slices) {
+            serve::Json seg = serve::Json::object();
+            seg.set("section", serve::Json(sl.section));
+            seg.set("offset", serve::Json(sl.section_offset));
+            seg.set("bytes", serve::Json(sl.bytes));
+            segments.push(std::move(seg));
+            const auto src = v1_bytes.subspan(static_cast<std::size_t>(sl.file_offset), static_cast<std::size_t>(sl.bytes));
+            if (sl.section == "final") {
+                std::memcpy(final_buf.data() + static_cast<std::size_t>(sl.section_offset), src.data(), src.size());
+            } else {
+                send_section_range(sl.section, sl.section_offset, src);
+            }
+        }
+        if (!final_buf.empty()) send_section_range("final", 0U, final_buf);
+
+        serve::Json assembly = serve::Json::object();
+        assembly.set("sha256", serve::Json(full_sha));
+        assembly.set("segments", std::move(segments));
+        (void)post_json("finalize", assembly);
+
+        const auto check_receipt = [&](const serve::Json& r) {
+            const auto* got = r.find("sha256");
+            const auto* pos = r.find("position");
+            if (!got || !got->is_string() || got->as_string() != full_sha ||
+                !pos || !pos->is_number() || static_cast<std::uint64_t>(pos->as_int()) != plan.position) {
+                throw std::runtime_error("v2 receipt SHA/position differs");
+            }
+        };
+        check_receipt(post_json("validate", serve::Json::object()));
+        out.receipt = post_json("commit", serve::Json::object());
+        check_receipt(out.receipt);
+        const auto* committed = out.receipt.find("committed");
+        if (!committed || !committed->is_bool() || !committed->as_bool())
+            throw std::runtime_error("v2 commit not acknowledged");
+        return out;
+    } catch (...) {
+        if (begun) {
+            try {
+                serve::HttpKeepAliveClient abort_client(origin, std::min(opts.timeout_s > 0 ? opts.timeout_s : 30, 5));
+                serve::HttpKeepAliveClient::Headers hdrs{{"Content-Type", "application/json"}};
+                if (!opts.api_key.empty()) hdrs.emplace_back("Authorization", "Bearer " + opts.api_key);
+                (void)abort_client.post(base_path + "abort", hdrs, "{}");
+            } catch (...) {}
+        }
+        throw;
+    }
 }
 
 }  // namespace strix::ds41

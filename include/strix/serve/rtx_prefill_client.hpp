@@ -135,6 +135,54 @@ namespace rtx_detail {
     return is_ipv6_all_zero_or_loopback(s, false);
 }
 
+// Strips a trailing "/v2" path segment (with optional trailing '/') from an HTTP URL to derive
+// the legacy monolithic v1 endpoint URL. Returns empty string if url does not end in "/v2".
+[[nodiscard]] inline std::string strip_v2_suffix_url(std::string_view url) {
+    const auto scheme = url.find("://");
+    const std::size_t path_begin = (scheme == std::string_view::npos) ? 0U : url.find('/', scheme + 3U);
+    if (path_begin == std::string_view::npos) return {};
+    const auto suffix_pos = url.find_first_of("?#", path_begin);
+    std::string_view path = (suffix_pos == std::string_view::npos)
+        ? url.substr(path_begin)
+        : url.substr(path_begin, suffix_pos - path_begin);
+    const std::string_view tail = (suffix_pos == std::string_view::npos) ? std::string_view{} : url.substr(suffix_pos);
+    while (!path.empty() && path.back() == '/') path.remove_suffix(1U);
+    if (path != "/v2" && !path.ends_with("/v2")) return {};
+    path.remove_suffix(3U);
+    std::string out(url.substr(0, path_begin));
+    if (path.empty()) out += '/';
+    else out += path;
+    out += tail;
+    return out;
+}
+
+// Returns true only when a remote prefill service rejected a v2 handoff because it is v1-only
+// (e.g. posted monolithically to /admin/import-state/v2 and received HTTP 404/405, or explicitly
+// refused the v2 protocol). Never returns true on transient busy/503 or downstream v2 handoff errors
+// ("v2 handoff:") such as identity mismatch (409) or receiver slot pressure (503).
+[[nodiscard]] inline bool is_v2_unsupported_reply(int status, std::string_view body) {
+    if (status == 200 || status == 401 || status == 403 || status == 413 || status == 500 || status == 503)
+        return false;
+    const std::string lower = lower_ascii(body);
+    if (lower.find("v2 handoff:") != std::string::npos) return false;
+    if (status == 404 || status == 405 || status == 501) return true;
+    if (status == 400) {
+        return lower.find("handoff_protocol") != std::string::npos ||
+               lower.find("protocol") != std::string::npos ||
+               lower.find("v2") != std::string::npos;
+    }
+    if (status == 502) {
+        if (lower.find("http 404") != std::string::npos || lower.find("http 405") != std::string::npos ||
+            lower.find("not found") != std::string::npos)
+            return true;
+        if (lower.find("v2") != std::string::npos &&
+            (lower.find("unsupported") != std::string::npos || lower.find("not supported") != std::string::npos ||
+             lower.find("unknown") != std::string::npos))
+            return true;
+    }
+    return false;
+}
+
 }  // namespace rtx_detail
 
 struct RtxPrefillOffloadConfig {
@@ -148,6 +196,8 @@ struct RtxPrefillOffloadConfig {
     bool local_rows_auto = false;         // optional Qwen cooperative split ("local_rows":"auto")
     std::uint32_t max_in_flight = 1;      // non-blocking concurrency cap; excess requests fall back locally immediately
     std::uint32_t failure_cooldown_ms = 5000;  // brief cool-down after transport/HTTP failure (0 = disabled)
+    std::string handoff_protocol;         // optional handoff protocol hint (e.g. "v2"); empty omits field
+    bool auto_v1_fallback = false;        // auto-downgrade /v2 handoff to v1 if remote service rejects v2 as unsupported
 };
 
 class RtxPrefillClient {
@@ -165,6 +215,7 @@ public:
             handoff_url_ = config_.handoff_url;
             explicit_handoff_ = true;
         }
+        handoff_protocol_ = config_.handoff_protocol;
         if (config_.timeout_s <= 0) config_.timeout_s = 120;
         if (config_.max_in_flight == 0U) config_.max_in_flight = 1U;
     }
@@ -227,6 +278,11 @@ public:
         return handoff_url_;
     }
 
+    [[nodiscard]] std::string handoff_protocol() const {
+        const std::lock_guard lock(handoff_mu_);
+        return handoff_protocol_;
+    }
+
     // For Qwen (whose producer exports position = tokens.size() - 1): when a prefix cache block size
     // is active and the unaligned tail is small (<= max_align_trim), trims tokens so the imported state
     // lands squarely on a cache block boundary and Turn 2+ hits HipPrefixStateCache.
@@ -249,9 +305,11 @@ public:
         if (error_out) error_out->clear();
         if (!enabled() || prompt.size() < 2U || uncached_tokens < config_.min_tokens) return false;
         std::string handoff;
+        std::string protocol;
         {
             const std::lock_guard lock(handoff_mu_);
             handoff = handoff_url_;
+            protocol = handoff_protocol_;
         }
         if (handoff.empty()) return false;
         const std::size_t send_count = choose_offload_tokens(prompt.size(), align_block_rows);
@@ -300,36 +358,65 @@ public:
 
         const auto slice = prompt.first(send_count);
         try {
-            std::string body;
-            body.reserve(slice.size() * 7U + handoff.size() + 128U);
-            body += "{\"tokens\":[";
-            for (std::size_t i = 0; i < slice.size(); ++i) {
-                if (i) body += ',';
-                body += std::to_string(slice[i]);
-            }
-            body += "],\"handoff\":";
-            body += Json(handoff).dump();
-            if (!config_.handoff_api_key.empty()) {
-                body += ",\"api_key\":";
-                body += Json(config_.handoff_api_key).dump();
-            }
-            if (reserve_tokens) {
-                body += ",\"reserve_tokens\":";
-                body += std::to_string(*reserve_tokens);
-            }
-            if (!config_.codec.empty()) {
-                body += ",\"handoff_codec\":";
-                body += Json(config_.codec).dump();
-            }
-            if (config_.local_rows_auto) body += ",\"local_rows\":\"auto\"";
-            body += '}';
+            const auto build_body = [&](const std::string& target_handoff, const std::string& target_protocol) {
+                std::string body;
+                body.reserve(slice.size() * 7U + target_handoff.size() + 160U);
+                body += "{\"tokens\":[";
+                for (std::size_t i = 0; i < slice.size(); ++i) {
+                    if (i) body += ',';
+                    body += std::to_string(slice[i]);
+                }
+                body += "],\"handoff\":";
+                body += Json(target_handoff).dump();
+                if (!config_.handoff_api_key.empty()) {
+                    body += ",\"api_key\":";
+                    body += Json(config_.handoff_api_key).dump();
+                }
+                if (reserve_tokens) {
+                    body += ",\"reserve_tokens\":";
+                    body += std::to_string(*reserve_tokens);
+                }
+                if (!config_.codec.empty()) {
+                    body += ",\"handoff_codec\":";
+                    body += Json(config_.codec).dump();
+                }
+                if (!target_protocol.empty()) {
+                    body += ",\"handoff_protocol\":";
+                    body += Json(target_protocol).dump();
+                }
+                if (config_.local_rows_auto) body += ",\"local_rows\":\"auto\"";
+                body += '}';
+                return body;
+            };
 
             HttpKeepAliveClient::Headers headers{{"Content-Type", "application/json"}};
             if (!config_.api_key.empty()) headers.emplace_back("Authorization", "Bearer " + config_.api_key);
 
             if (!client) client = std::make_unique<HttpKeepAliveClient>(origin_, config_.timeout_s);
-            const auto reply = client->post(prefill_path_, headers, std::string_view(body));
+            const std::string body = build_body(handoff, protocol);
+            auto reply = client->post(prefill_path_, headers, std::string_view(body));
             healthy = true;
+            if (reply.first != 200 && config_.auto_v1_fallback) {
+                const std::string v1_url = rtx_detail::strip_v2_suffix_url(handoff);
+                const bool targeting_v2 = (protocol == "v2") || !v1_url.empty();
+                if (targeting_v2 && rtx_detail::is_v2_unsupported_reply(reply.first, reply.second)) {
+                    const std::string next_url = v1_url.empty() ? handoff : v1_url;
+                    {
+                        const std::lock_guard lock(handoff_mu_);
+                        if (handoff_url_ == handoff) {
+                            handoff_url_ = next_url;
+                            handoff_protocol_.clear();
+                        }
+                    }
+                    v1_fallbacks_.fetch_add(1U, std::memory_order_relaxed);
+                    std::fprintf(stderr, "rtx-prefill: %s%s rejected v2 handoff (HTTP %d); falling back to v1 %s\n",
+                        origin_.c_str(), prefill_path_.c_str(), reply.first, next_url.c_str());
+                    const std::string v1_body = build_body(next_url, {});
+                    healthy = false;
+                    reply = client->post(prefill_path_, headers, std::string_view(v1_body));
+                    healthy = true;
+                }
+            }
             if (reply.first != 200) {
                 trigger_cooldown = true;
                 const std::string why = "HTTP " + std::to_string(reply.first);
@@ -372,6 +459,7 @@ public:
     [[nodiscard]] std::uint64_t local_declines() const noexcept { return local_declines_.load(std::memory_order_relaxed); }
     [[nodiscard]] std::uint64_t busy_skips() const noexcept { return busy_skips_.load(std::memory_order_relaxed); }
     [[nodiscard]] std::uint64_t cooldown_skips() const noexcept { return cooldown_skips_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t v1_fallbacks() const noexcept { return v1_fallbacks_.load(std::memory_order_relaxed); }
 
 private:
     RtxPrefillOffloadConfig config_;
@@ -382,6 +470,7 @@ private:
     std::string prefill_path_;
     mutable std::mutex handoff_mu_;
     std::string handoff_url_;
+    std::string handoff_protocol_;
     mutable std::mutex state_mu_;
     std::uint32_t in_flight_ = 0;
     std::chrono::steady_clock::time_point cooldown_until_{};
@@ -391,6 +480,7 @@ private:
     std::atomic<std::uint64_t> local_declines_{0};
     std::atomic<std::uint64_t> busy_skips_{0};
     std::atomic<std::uint64_t> cooldown_skips_{0};
+    std::atomic<std::uint64_t> v1_fallbacks_{0};
 };
 
 }  // namespace strix::serve

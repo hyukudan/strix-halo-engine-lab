@@ -296,8 +296,9 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::uint32_t import_frames_port = 0;  // --import-frames PORT: the same imports as strix::handoff sessions (0: off)
     std::string import_state_identity;     // --import-state-identity ID: optional expected identity for /admin/import-state/v2
     std::string rtx_prefill_url;           // --rtx-prefill URL: opt-in automatic RTX prefill offload (empty: off)
-    std::string rtx_prefill_handoff;       // --rtx-prefill-handoff URL: explicit local /admin/import-state callback URL
+    std::string rtx_prefill_handoff;       // --rtx-prefill-handoff URL: explicit local /admin/import-state/v2 callback URL
     std::uint32_t rtx_prefill_min_tokens = 2048;  // --rtx-prefill-min-tokens N
+    bool rtx_prefill_v1 = false;           // --rtx-prefill-v1: force legacy monolithic /admin/import-state callback
     unsigned connect_timeout = 60, peer_timeout = 60;
     bool tp = true, engram_direct = true, describe = false, describe_parts = false;
     bool device_prefill = true;                      // --prefill-path device (default since P15; rows = the batch steps)
@@ -3399,6 +3400,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     const std::uint32_t effective_import_parked = (!a.rtx_prefill_url.empty() && !a.import_parked_set)
         ? std::max<std::uint32_t>(a.slots, 1U)
         : std::max<std::uint32_t>(a.import_parked, 1U);
+    const std::string_view default_rtx_handoff_path = strix::ds41::default_rtx_prefill_handoff_path(a.rtx_prefill_v1);
     std::shared_ptr<serve::RtxPrefillClient> rtx_prefill;
     if (!a.rtx_prefill_url.empty()) {
         serve::RtxPrefillOffloadConfig rcfg;
@@ -3406,6 +3408,14 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         rcfg.min_tokens = a.rtx_prefill_min_tokens;
         rcfg.handoff_url = a.rtx_prefill_handoff;
         rcfg.handoff_api_key = config.api_key;
+        const bool use_v2_handoff = !a.rtx_prefill_v1 &&
+            (a.rtx_prefill_handoff.empty() || strix::ds41::handoff_url_uses_v2(a.rtx_prefill_handoff));
+        if (use_v2_handoff) {
+            rcfg.handoff_protocol = "v2";
+            // Auto-downgrade to monolithic v1 if the remote prefill service is v1-only, unless
+            // --import-state-identity is enforced (v1 does not check state identity).
+            rcfg.auto_v1_fallback = a.import_state_identity.empty();
+        }
         rtx_prefill = std::make_shared<serve::RtxPrefillClient>(std::move(rcfg));
         auto prev = std::move(config.prepare_job);
         config.prepare_job = [prev = std::move(prev), rtx_prefill, &parked_imports, effective_import_parked](
@@ -3462,11 +3472,11 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         if (rtx_prefill) {
             c.reserved_connections = std::max(c.reserved_connections, 4U);
             c.reserved_route_prefix = "/admin/import-state";
-            rtx_prefill->validate_handoff_for_bind(c.bind_address, "/admin/import-state");
+            rtx_prefill->validate_handoff_for_bind(c.bind_address, default_rtx_handoff_path);
         }
     };
     http_bindings.listening = [&](const serve::HttpServerConfig& bound, std::uint16_t port) {
-        if (rtx_prefill) rtx_prefill->set_default_handoff_origin(bound.bind_address, port, "/admin/import-state");
+        if (rtx_prefill) rtx_prefill->set_default_handoff_origin(bound.bind_address, port, default_rtx_handoff_path);
         if (a.import_frames_port != 0U) {
             frames = std::make_unique<strix::deepseek41::pieces::FramesImportListener>(
                 static_cast<std::uint16_t>(a.import_frames_port),
@@ -6278,6 +6288,8 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         } else if (s == "--rtx-prefill-min-tokens") {
             a.rtx_prefill_min_tokens = u32();
             if (a.rtx_prefill_min_tokens == 0U) throw std::invalid_argument("--rtx-prefill-min-tokens must be positive");
+        } else if (s == "--rtx-prefill-v1") {
+            a.rtx_prefill_v1 = true;
         }
         else if (s == "--connect-timeout") a.connect_timeout = static_cast<unsigned>(std::stoul(next()));
         else if (s == "--peer-timeout") a.peer_timeout = static_cast<unsigned>(std::stoul(next()));
@@ -6505,8 +6517,12 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         throw std::invalid_argument("--prefix-cache-dir and --prefix-cache-disk-mb require --serve-route native");
     if (!a.hetero_listen.empty() && !a.rtx_prefill_url.empty())
         throw std::invalid_argument("--rtx-prefill cannot be combined with --hetero-listen");
+    if (a.rtx_prefill_v1 && strix::ds41::handoff_url_uses_v2(a.rtx_prefill_handoff))
+        throw std::invalid_argument("--rtx-prefill-v1 cannot be combined with a /v2 --rtx-prefill-handoff URL");
     if (!a.rtx_prefill_url.empty() && (!scoped || a.http_bind_set))
-        serve::RtxPrefillClient::validate_handoff_for_bind(a.rtx_prefill_url, a.rtx_prefill_handoff, a.http_bind, "/admin/import-state");
+        serve::RtxPrefillClient::validate_handoff_for_bind(
+            a.rtx_prefill_url, a.rtx_prefill_handoff, a.http_bind,
+            strix::ds41::default_rtx_prefill_handoff_path(a.rtx_prefill_v1));
     if (!a.hetero_listen.empty() && a.hetero_token.empty()) throw std::invalid_argument("--hetero-listen needs --hetero-token-file");
     if (!a.hetero_listen.empty() && a.prefix_cache_mb != 0U)
         throw std::invalid_argument("--hetero-listen does not take the prefix cache (the pair does not keep layers [0, cut) of a split request)");
