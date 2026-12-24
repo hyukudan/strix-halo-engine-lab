@@ -87,6 +87,7 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     policy.correction = geo.has_hidden_correction;
     policy.logit_correction = geo.has_logit_correction;
     policy.anchor_proposes = geo.sample_from_anchor;
+    policy.prefix_in_block = policy.prefix_in_block && policy.mask == spec::BlockMask::causal;
     policy.draft_layers = geo.layers;
     policy.target_layer_count = geo.layers;
     if (geo.layers == 0U || geo.layers > spec::max_draft_layers || geo.target_kv_layers.size() < geo.layers)
@@ -233,6 +234,7 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
                          (use_lc ? " lc" : " hc") + (df.has_own_lm_head ? " own-head" : "") +
                          (df.sparse ? " sparse" : " dense") +
                          (df.device_chain ? " device-chain" : " host-chain") + (df.confidence ? " confidence" : "") +
+                         (df.policy.prefix_in_block ? " hybrid" : "") +
                          " block=" + std::to_string(df.policy.block) + " blocks " + std::to_string(df.first) + ".." +
                          std::to_string(df.first + df.layers - 1U) + " GiB=" +
                          std::to_string(static_cast<double>(df.bytes) / 1073741824.0) + "\n";
@@ -284,13 +286,18 @@ bool dfly_room(std::uint64_t p, std::uint32_t R) const noexcept {
         if (history.selected[i * df.selection_slots + slot] != prev) return false;
     return true;
 }
-void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uint32_t* out, float* confidence) {
+void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uint32_t* out, float* confidence,
+                std::span<const std::uint32_t> prefix = {}) {
     namespace bc = spec::block_chain;
     if (!df.on) throw std::logic_error("hy4 hip forward: dfly_block needs ForwardOptions::dfly");
     if (confidence && !df.confidence) throw std::logic_error("hy4 dfly: confidence head not loaded");
-    const std::uint32_t R = bc::block_rows_for(df.traits, k), h = c.hidden;
+    const auto n = static_cast<std::uint32_t>(prefix.size());
+    if (n != 0U && !df.policy.prefix_in_block)
+        throw std::invalid_argument("hy4 hip forward: DFly2 policy does not accept prefix rows");
+    const std::uint32_t R = k == 0U ? 0U : spec::rows_needed(df.policy, n, k), h = c.hidden;
     const std::uint32_t max_rows = std::min(vr.max, rows::kMaxVerifyRows);
-    if (k == 0U || R > max_rows) throw std::invalid_argument("hy4 hip forward: DFly2 block rows outside verify rows");
+    if (k == 0U || k > spec::max_drafts(df.policy, n) || R > max_rows)
+        throw std::invalid_argument("hy4 hip forward: DFly2 block rows outside verify rows");
     const bool logit_corr = df.traits.correction == bc::ChainCorrection::logit_low_rank;
     if (logit_corr && k > df.traits.lc_slots)
         throw std::invalid_argument("hy4 hip forward: DFly2 proposals exceed logit_correction slots");
@@ -301,7 +308,8 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
     vr.p0 = p;
     std::array<std::uint32_t, rows::kMaxVerifyRows> block{};
     block[0] = anchor;
-    for (std::uint32_t r = 1; r < R; ++r) block[r] = df.fill;
+    for (std::uint32_t r = 0; r < n; ++r) block[1U + r] = prefix[r];
+    for (std::uint32_t r = 1U + n; r < R; ++r) block[r] = df.fill;
     const auto& te = t("token_embd.weight");
     launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, std::span<const std::uint32_t>(block.data(), R),
                               df.x, c.hidden, s);
@@ -335,8 +343,8 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
         linear_vrows(blk(l, "ffn_down.weight"), df.act, df.ff, h, R, vr.f);     // dense SwiGLU, no post-FFN norm
         glu::launch_epilogue<glu::Round::bf16>(df.x, vr.f, nh, nh, df.x, s);     // x = bf(x + ffn)
     }
-    // Proposal rows: 0 .. k - 1 (v4.1 sample_from_anchor) or 1 .. k (v4.0).
-    const std::size_t row0_off = std::size_t{bc::proposal_row_offset(df.traits)} * h;
+    // Proposal rows: n .. n + k - 1 (v4.1 sample_from_anchor) or n + 1 .. n + k (v4.0).
+    const std::size_t row0_off = std::size_t{bc::proposal_row_offset(df.traits) + n} * h;
     norm_rows(df.x + row0_off, t("dfly.final_norm").f(), h, k, df.y);
     if (k >= 2U) linear_vrows_w(df.rank_head, 8U, df.y, h, c.vocab, k, vr.logits, false, nullptr);  // base logits once
     else {  // one row: the dense rows entry (the q8 rows form starts at 2 rows)
@@ -376,7 +384,7 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
           }();
     const std::uint32_t gwidth = bc::gather_width(df.traits);
     const HipEmbeddingTable embeddings{te.p, te.type, c.hidden, c.vocab};
-    std::uint32_t prev = anchor;
+    std::uint32_t prev = n != 0U ? prefix[n - 1U] : anchor;
     for (std::uint32_t j = 0; j < k; ++j) {
         const float* yj = df.y + std::size_t{j} * h;
         if (df.device_chain && j != 0U)
@@ -385,7 +393,7 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
             launch_hip_embedding_rows(embeddings, HipActivationStorage::fp32, std::span<const std::uint32_t>(&prev, 1),
                                       df.e, c.hidden, s);
         glu::launch_epilogue<glu::Round::bf16>(df.e, nullptr, h, h, df.e, s);
-        if (j == 0U) splice_image_embeddings_range(slot_image(bound), &prev, p, 1U, 1U, df.e);
+        if (j == 0U) splice_image_embeddings_range(slot_image(bound), &prev, p + n, 1U, 1U, df.e);
 
         const float* score_vec = nullptr;
         float slot_scale = 1.0F;

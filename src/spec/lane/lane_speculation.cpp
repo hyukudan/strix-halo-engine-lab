@@ -862,7 +862,11 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
     policy.steady_probe_regret = calibrated;
     policy.steady_plain_floor = calibrated && policy.steady_plain_floor;
     const bool steady = policy.steady_probe_tokens != 0U;
-    const bool separate_lookup = std::ranges::any_of(offered, [](const auto& arm) { return !arm.chain && arm.copy; });
+    // Only strip lookup from model arms when an unconditionally available lookup arm
+    // is registered; a conditionally gated fallback cannot serve lookup during normal decode.
+    const bool separate_lookup = std::ranges::any_of(offered, [](const auto& arm) {
+        return !arm.chain && arm.copy && !arm.available;
+    });
     selector_.emplace(std::move(policy));
     const auto add = [&](const spec::ChainArm& offer) {
         auto& arm = *arms_.emplace_back(std::make_unique<Arm>());

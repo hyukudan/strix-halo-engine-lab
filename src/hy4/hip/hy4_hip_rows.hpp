@@ -502,14 +502,27 @@ public:
     explicit DflyForward(Fwd& f, std::uint32_t slot = 0U) : f_(f), slot_(slot) {}
     void forward(const spec::BlockRequest& req, std::vector<std::uint32_t>& proposals, std::vector<float>& confidence) override {
         const auto policy = resolve_dfly_policy(f_);
-        const std::size_t expected_rows = req.k == 0U ? 0U : std::size_t{spec::rows_needed(policy, 0U, req.k)};
-        if (req.prefix != 0U || req.k == 0U || req.ids.size() != expected_rows)
+        if (req.prefix != 0U && !policy.prefix_in_block)
             throw std::logic_error("hy4 dfly: block rows (no prefix rows)");
+        const std::size_t expected_rows = req.k == 0U ? 0U : std::size_t{spec::rows_needed(policy, req.prefix, req.k)};
+        if (req.k == 0U || req.ids.size() != expected_rows || req.ids.size() < std::size_t{1U} + req.prefix)
+            throw std::logic_error("hy4 dfly: block rows");
         proposals.resize(req.k);
         if constexpr (Slotted) f_.bind_slot(slot_);
         if (f_.dfly_confidence()) confidence.resize(req.k);
-        f_.dfly_block(req.ids[0], static_cast<std::uint32_t>(req.anchor_pos), req.k, proposals.data(),
-                      confidence.empty() ? nullptr : confidence.data());
+        float* const conf = confidence.empty() ? nullptr : confidence.data();
+        if (req.prefix != 0U) {
+            const auto prefix = req.ids.subspan(1U, req.prefix);
+            if constexpr (requires {
+                    f_.dfly_block(req.ids[0], static_cast<std::uint32_t>(req.anchor_pos), req.k, proposals.data(), conf, prefix);
+                }) {
+                f_.dfly_block(req.ids[0], static_cast<std::uint32_t>(req.anchor_pos), req.k, proposals.data(), conf, prefix);
+            } else {
+                throw std::logic_error("hy4 dfly: forward does not accept prefix rows");
+            }
+        } else {
+            f_.dfly_block(req.ids[0], static_cast<std::uint32_t>(req.anchor_pos), req.k, proposals.data(), conf);
+        }
     }
     // KV share: the new anchor's predecessor is row emitted.size() - 1 of the last verify pass (its output_norm hidden)
     void accept(std::span<const std::uint32_t> emitted) override {
@@ -888,13 +901,13 @@ inline SpecOptions block_options(const SpecOptions& base) {
     return options;
 }
 
-// If DFly2 is the only resident model drafter, start there and use the
-// lookup arm when the block cannot read its shared KV at this position.
-inline spec::ChainArm block_lookup_fallback(const spec::ChainArm& block) {
+// If DFly2 is the only resident model drafter, start there and keep the
+// lookup arm available both alongside DFly2 (for calibrated/steady selection
+// when separate_lookup disables copy inside the model arm) and as the
+// non-retiring fallback whenever the block cannot read its shared KV.
+inline spec::ChainArm block_lookup_fallback(const spec::ChainArm& /*block*/) {
     spec::ChainArm fallback{nullptr, "lookup"};
-    fallback.available = [room = block.available](std::uint64_t position, std::uint32_t width) {
-        return !room(position, width);
-    };
+    fallback.base = true;
     return fallback;
 }
 
@@ -915,7 +928,8 @@ inline SpecResult spec_run(std::uint64_t position, std::span<const std::uint32_t
         };
         spec::bind_chain_arm(setup, arm, arm.chain);
         auto& drafter = spec::make_block_drafter(drafters[i], setup);
-        selector.add(drafter, arm.name, arm.probe_min_tokens, arm.available, arm.wins_ties, arm.probe_max_tokens);
+        const auto index = selector.add(drafter, arm.name, arm.probe_min_tokens, arm.available, arm.wins_ties, arm.probe_max_tokens);
+        if (arm.base) selector.set_base(index);
     }
     SpecResult result;
     // This runner uses a fixed token budget and lets the last ID remain pending.

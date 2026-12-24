@@ -200,8 +200,9 @@ public:
         return dfly && width >= min_rows && width <= kVerifyRows && position != 0U &&
                position == hist_.at(bound).size() && dfly_pred_.at(bound) == position - 1U && position + width <= kContext;
     }
-    void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* tokens, float*) {
-        const std::uint32_t R = strix::spec::rows_needed(dfly_pol, 0U, k);
+    void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* tokens, float*,
+                    std::span<const std::uint32_t> prefix = {}) {
+        const std::uint32_t R = strix::spec::rows_needed(dfly_pol, static_cast<std::uint32_t>(prefix.size()), k);
         CHECK(dfly_room(pos, R));
         auto history = hist_.at(bound);
         CHECK(anchor == model_next(history));
@@ -210,6 +211,7 @@ public:
         CHECK(dfly_hid_.at(bound)[2] == static_cast<float>(history.back()));
         block_slots.push_back(bound);
         history.push_back(anchor);
+        history.insert(history.end(), prefix.begin(), prefix.end());
         for (std::uint32_t i = 0; i < k; ++i) {
             tokens[i] = model_next(history);
             history.push_back(tokens[i]);
