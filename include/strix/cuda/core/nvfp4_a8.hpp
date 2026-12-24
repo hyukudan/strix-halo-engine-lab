@@ -49,4 +49,35 @@ void reference_convert_q8_0(const std::uint8_t* q8, std::uint32_t n, std::uint32
 float reference_dot(const std::uint8_t* codes, const std::uint8_t* scales, float tensor_scale, const std::int8_t* a,
                     const float* deltas_row, std::uint32_t k);
 
+// Planar OCP MXFP8 image (E4M3FN codes + UE8M0 power-of-two scale per 32 features), matching
+// strix::weight::microscaled::MatrixFormat::mxfp8 and Blackwell sm_120a m16n8k32 kind::mxf8f6f4.
+struct Mxfp8Image {
+    std::uint8_t* codes = nullptr;   // [N][K], signed E4M3FN
+    std::uint8_t* scales = nullptr;  // [N][K/32], UE8M0 exponent byte (2^(s - 127), 0 for zero group)
+    std::uint32_t n = 0, k = 0;
+    [[nodiscard]] std::size_t code_bytes() const { return std::size_t{n} * k; }
+    [[nodiscard]] std::size_t scale_bytes() const { return std::size_t{n} * (k / kBlock); }
+};
+[[nodiscard]] inline std::size_t mxfp8_image_bytes(std::uint32_t n, std::uint32_t k) {
+    return std::size_t{n} * (k + k / kBlock);
+}
+
+// GGUF wire types supported by the load-time GPU/host K-quant repack converters:
+// Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14).
+[[nodiscard]] inline constexpr bool supports_ggml_repack(std::uint32_t ggml_type) noexcept {
+    return ggml_type == 8U || ggml_type == 12U || ggml_type == 13U || ggml_type == 14U;
+}
+
+// Signed E4M3FN decode/encode (RNE with ties to even, saturates to [-448, 448], preserves sign bit).
+float e4m3_signed(std::uint8_t code);
+std::uint8_t encode_e4m3_signed(float x);
+
+// Host oracles for GGUF K-quant (Q4_K / Q5_K / Q6_K / Q8_0) -> NVFP4 (nvfp4-a8-v1) and planar MXFP8.
+// Exact bit-for-bit match to the CUDA load-time repack kernels.
+void reference_convert_ggml_nvfp4(std::uint32_t ggml_type, const std::uint8_t* src, std::uint32_t n, std::uint32_t k,
+                                  std::uint8_t* codes, std::uint8_t* scales, float* tensor_scale);
+void reference_convert_ggml_mxfp8(std::uint32_t ggml_type, const std::uint8_t* src, std::uint32_t n, std::uint32_t k,
+                                  std::uint8_t* codes, std::uint8_t* scales);
+float reference_mxfp8_dot(const std::uint8_t* codes, const std::uint8_t* scales, const float* x, std::uint32_t k);
+
 }  // namespace strix::cuda::core::nvfp4_a8

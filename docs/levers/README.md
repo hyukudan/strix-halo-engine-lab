@@ -45,9 +45,11 @@ Removal candidates, not proven dead.
 - `STRIX_CUDA_MOE_ADAPTIVE_ROWS`
 - `STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST`
 - `STRIX_CUDA_MOE_BLOCK_SCALED_TRACE`
+- `STRIX_CUDA_MXFP4_FAST_PIPE`
 - `STRIX_CUDA_NVFP4_PACK_ROWS`
 - `STRIX_CUDA_NVFP4_SKIP_PADDING`
 - `STRIX_CUDA_PACKED_DECODE_ATTENTION`
+- `STRIX_CUDA_PACKED_KV_FAST`
 - `STRIX_CUDA_PROGRAM_PDL`
 - `STRIX_CUDA_RECUR_NATIVE_MATH`
 - `STRIX_CUDA_ROUTE_TOPK`
@@ -403,6 +405,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH` | flag | off | turbo | `docs/optimizations.md` |
 | `STRIX_CUDA_GROUPED_TALL_PLAN_CACHE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_HEAD_PITCHED_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_CUDA_KQUANT_REPACK_PTX` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_L2_PERSIST` | flag | off | unclassified | `docs/engine/cuda-backend.md` |
 | `STRIX_CUDA_MOE_ADAPTIVE_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -411,10 +414,12 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_MOE_NATIVE_MXFP8` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_MOE_NVFP4_ROWS64` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CUDA_MOE_WIDE_NATIVE_TILE` | flag | off | unclassified | `docs/optimizations.md` |
+| `STRIX_CUDA_MXFP4_FAST_PIPE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_NVFP4_NORM_TAIL` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_CUDA_NVFP4_PACK_ROWS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_NVFP4_SKIP_PADDING` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_PACKED_DECODE_ATTENTION` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_CUDA_PACKED_KV_FAST` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_PAGED_QKV_PROBE` | flag | off | diagnostic | `docs/optimizations.md` |
 | `STRIX_CUDA_PREPARED_FLASH_SWZ4` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_PROGRAM_PDL` | flag | on | unclassified | **UNDOCUMENTED** |

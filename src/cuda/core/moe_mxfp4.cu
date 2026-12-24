@@ -1,4 +1,5 @@
 #include "strix/cuda/moe_mxfp4.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/moe/declared_exp.hpp"
 #include "moe_microscaled_r1.cuh"
 #include <cuda_fp16.h>
@@ -8,6 +9,11 @@ namespace strix::cuda::core {
 namespace {
 using namespace ::strix::moe_core::microscaled_r1::cuda_body;
 using Operand = packed::PackedOperand<packed::MatrixFormat::mxfp4>;
+
+bool mxfp4_fast_pipe_enabled() {
+    static const bool enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_MXFP4_FAST_PIPE", true);
+    return enabled;
+}
 
 struct Plane {
     const unsigned char *codes, *scales;
@@ -97,11 +103,15 @@ __device__ void quantize(const float* x, unsigned i, unsigned t, unsigned (&b)[2
     amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
     sb = min(254U, max(1U, (__float_as_uint(amax / 448.f) + 0x7fffffU) >> 23));
     b[0] = b[1] = 0;
+    // scale = 2^(sb - 127) is an exact power of two. Multiply by 2^(127 - sb) instead of
+    // dividing per element; bit-identical to vals[j] / scale across all E4M3FN representables.
+    const float inv_scale = (sb < 254U) ? __uint_as_float((254U - sb) << 23) : __uint_as_float(1U << 23);
 #pragma unroll
     for (unsigned j = 0; j < 8; j += 2) {
         unsigned short pair;
-        const float scale = __uint_as_float(sb << 23);
-        asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(pair) : "f"(vals[j+1]/scale), "f"(vals[j]/scale));
+        float v0 = vals[j], v1 = vals[j + 1];
+        if (sb == 254U) { v0 *= 0.5f; v1 *= 0.5f; }
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(pair) : "f"(v1 * inv_scale), "f"(v0 * inv_scale));
         b[j/4] |= unsigned(pair) << (8*(j%4));
     }
 }
@@ -142,8 +152,8 @@ __device__ void mma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, u
         row[m] = Gate ? v.rows[entry] : act_row(v, entry);
     }
     float acc[Tiles][2][4]{};
-    // Two adjacent vector loads cover a 128-byte code row segment.
-    // Larger M tiles spend registers on accumulators instead.
+    // Two adjacent vector loads (U=8) cover a 128-byte code row segment with full
+    // GDDR7 Little's Law concurrency; U=4 serves 128-aligned widths and multi-tile M.
     for (unsigned base = 0; base < k; base += 32*U) {
         uint4 codes[Gate ? 2 : 1][2][Vector ? U/4 : 1];
         unsigned scales[Gate ? 2 : 1][Vector ? U/4 : 1];
@@ -154,9 +164,9 @@ __device__ void mma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, u
                 const unsigned scale = 2*p*v.hidden*v.inter + (out+g+(t%2)*8)*k + base;
 #pragma unroll
                 for (unsigned j = 0; j < U/4; ++j) {
-                    scales[p][j] = *reinterpret_cast<const unsigned*>(w.scales + scale/32 + 4*j);
-                    codes[p][0][j] = *reinterpret_cast<const uint4*>(a + 64*j);
-                    codes[p][1][j] = *reinterpret_cast<const uint4*>(a + 4*k + 64*j);
+                    scales[p][j] = __ldg(reinterpret_cast<const unsigned*>(w.scales + scale/32 + 4*j));
+                    codes[p][0][j] = __ldg(reinterpret_cast<const uint4*>(a + 64*j));
+                    codes[p][1][j] = __ldg(reinterpret_cast<const uint4*>(a + 4*k + 64*j));
                 }
             }
         }
@@ -170,9 +180,9 @@ __device__ void mma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, u
                     const auto data = packed_rows<Gate>(v);
                     const size_t pos = size_t(row[m])*k + i;
                     const auto* words = reinterpret_cast<const unsigned*>(data.codes + pos);
-                    b[m][0] = words[t];
-                    b[m][1] = words[t+4];
-                    sb[m] = data.scales[pos/32];
+                    b[m][0] = __ldg(words + t);
+                    b[m][1] = __ldg(words + t + 4);
+                    sb[m] = __ldg(data.scales + pos/32);
                 } else quantize((Gate ? v.input : v.act) + size_t(row[m])*k, i, t, b[m], sb[m]);
             }
 #pragma unroll
@@ -268,7 +278,8 @@ __global__ void pack_rows(Mxfp4Routes v) {
 #endif
 }
 
-template<bool Gate, bool Fast, bool Packed = false, bool Direct = false, bool DecodePacked = false, class View = Mxfp4Routes>
+template<bool Gate, bool Fast, bool Packed = false, bool Direct = false, bool DecodePacked = false,
+         class View = Mxfp4Routes, bool VecPipe = false>
 __global__ void grouped(const __grid_constant__ View v) {
     unsigned group = v.first + blockIdx.y;
     if constexpr (std::is_same_v<View, Mxfp4Subset>) group = v.index[blockIdx.y];
@@ -305,11 +316,29 @@ __global__ void grouped(const __grid_constant__ View v) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
             if constexpr (std::is_same_v<View, Mxfp4Subset>) {
                 if (end-i > 8 && end-i <= 32) {
-                    if (end-i <= 16) mma_tile<Gate,true,true,2>(v, w, i, end, out);
-                    else mma_tile<Gate,true,true,4>(v, w, i, end, out);
+                    if (end-i <= 16) mma_tile<Gate,true,true,2,4>(v, w, i, end, out);
+                    else mma_tile<Gate,true,true,4,4>(v, w, i, end, out);
                     return;
                 }
                 mma_tile<Gate,true,true,1,8>(v, w, i, end, out);
+            } else if constexpr (DecodePacked && VecPipe) {
+                if (end-i > 8 && end-i <= 32) {
+                    if (end-i <= 16) mma_tile<Gate,true,true,2,4>(v, w, i, end, out);
+                    else mma_tile<Gate,true,true,4,4>(v, w, i, end, out);
+                    return;
+                }
+                if (((Gate ? v.hidden : v.inter) & 255U) == 0U) mma_tile<Gate,true,true,1,8>(v, w, i, end, out);
+                else mma_tile<Gate,true,true,1,4>(v, w, i, end, out);
+            } else if constexpr (VecPipe) {
+                if constexpr (!Packed) {
+                    if (end-i > 8 && end-i <= 32) {
+                        if (end-i <= 16) mma_tile<Gate,false,true,2,4>(v, w, i, end, out);
+                        else mma_tile<Gate,false,true,4,4>(v, w, i, end, out);
+                        return;
+                    }
+                }
+                if (((Gate ? v.hidden : v.inter) & 255U) == 0U) mma_tile<Gate, Packed || DecodePacked, true, 1, 8>(v, w, i, end, out);
+                else mma_tile<Gate, Packed || DecodePacked, true, 1, 4>(v, w, i, end, out);
             } else mma_tile<Gate, Packed || DecodePacked, DecodePacked>(v, w, i, end, out);
             if constexpr (Packed) return;
 #else
@@ -337,11 +366,14 @@ cudaError_t enqueue_mxfp4_subset(const Mxfp4Subset& v, cudaStream_t st) {
         !v.packed_x || !v.entries || !v.input_rows || v.act_capacity || v.first || v.entry_begin ||
         !v.hidden || !v.inter || v.hidden%256 || v.inter%256 || reinterpret_cast<uintptr_t>(v.arena)%16)
         return cudaErrorInvalidValue;
-    grouped<true,true,false,false,true><<<dim3(v.inter/64,v.groups),128,0,st>>>(v);
+    const bool pipe = mxfp4_fast_pipe_enabled();
+    if (pipe) grouped<true,true,false,false,true,Mxfp4Subset,true><<<dim3(v.inter/64,v.groups),128,0,st>>>(v);
+    else grouped<true,true,false,false,true,Mxfp4Subset,false><<<dim3(v.inter/64,v.groups),128,0,st>>>(v);
     if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
     pack_subset<<<dim3(4,v.groups),128,0,st>>>(v);
     if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
-    grouped<false,true,false,false,true><<<dim3(v.hidden/64,v.groups),128,0,st>>>(v);
+    if (pipe) grouped<false,true,false,false,true,Mxfp4Subset,true><<<dim3(v.hidden/64,v.groups),128,0,st>>>(v);
+    else grouped<false,true,false,false,true,Mxfp4Subset,false><<<dim3(v.hidden/64,v.groups),128,0,st>>>(v);
     return cudaGetLastError();
 }
 
@@ -349,11 +381,16 @@ cudaError_t enqueue_mxfp4_stage(Mxfp4Routes v, cudaStream_t st, bool fast, bool 
     if (!v.arena || !v.input || !v.hidden || !v.inter || v.hidden%64 || v.inter%64)
         return cudaErrorInvalidValue;
     const unsigned blocks = (gate ? v.inter : v.hidden) / (fast ? 64 : 4);
+    const bool vec_pipe = fast && mxfp4_fast_pipe_enabled() &&
+                          (v.hidden % 128U == 0U) && (v.inter % 128U == 0U) &&
+                          (reinterpret_cast<uintptr_t>(v.arena) % 16U == 0U);
     if (gate) {
-        if (fast) grouped<true,true,false,true><<<blocks,128,0,st>>>(v);
+        if (vec_pipe) grouped<true,true,false,true,false,Mxfp4Routes,true><<<blocks,128,0,st>>>(v);
+        else if (fast) grouped<true,true,false,true><<<blocks,128,0,st>>>(v);
         else grouped<true,false,false,true><<<blocks,128,0,st>>>(v);
     } else {
-        if (fast) grouped<false,true,false,true><<<blocks,128,0,st>>>(v);
+        if (vec_pipe) grouped<false,true,false,true,false,Mxfp4Routes,true><<<blocks,128,0,st>>>(v);
+        else if (fast) grouped<false,true,false,true><<<blocks,128,0,st>>>(v);
         else grouped<false,false,false,true><<<blocks,128,0,st>>>(v);
     }
     return cudaGetLastError();
@@ -378,16 +415,21 @@ cudaError_t enqueue_mxfp4(Mxfp4Routes v, cudaStream_t st, bool fast) {
         return cudaErrorInvalidValue;
     if (v.act_capacity && (v.entry_end > v.entries || v.entry_end <= v.entry_begin ||
                            v.entry_end - v.entry_begin > v.act_capacity)) return cudaErrorInvalidValue;
+    const bool pipe = mxfp4_fast_pipe_enabled();
+    const bool vec_aligned = pipe && (v.hidden % 128U == 0U) && (v.inter % 128U == 0U) &&
+                             (reinterpret_cast<uintptr_t>(v.arena) % 16U == 0U);
     if (fast && v.decode_input_ready) {
         if (!v.packed_x || !v.entries || !v.input_rows || v.act_capacity || v.first || v.entry_begin ||
             v.hidden%128 || v.inter%128 || reinterpret_cast<uintptr_t>(v.arena)%16)
             return cudaErrorInvalidValue;
         // One group per expert. Keep the eight-entry loop for repeated routes.
-        grouped<true,true,false,false,true><<<dim3(v.inter/64,v.groups),128,0,st>>>(v);
+        if (pipe) grouped<true,true,false,false,true,Mxfp4Routes,true><<<dim3(v.inter/64,v.groups),128,0,st>>>(v);
+        else grouped<true,true,false,false,true><<<dim3(v.inter/64,v.groups),128,0,st>>>(v);
         if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
         pack_rows<false><<<v.entries,128,0,st>>>(v);
         if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
-        grouped<false,true,false,false,true><<<dim3(v.hidden/64,v.groups),128,0,st>>>(v);
+        if (pipe) grouped<false,true,false,false,true,Mxfp4Routes,true><<<dim3(v.hidden/64,v.groups),128,0,st>>>(v);
+        else grouped<false,true,false,false,true><<<dim3(v.hidden/64,v.groups),128,0,st>>>(v);
         return cudaGetLastError();
     }
     if (fast && v.packed_x) {
@@ -398,19 +440,23 @@ cudaError_t enqueue_mxfp4(Mxfp4Routes v, cudaStream_t st, bool fast) {
             pack_rows<true><<<v.input_rows,128,0,st>>>(v);
             if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
         }
-        grouped<true,true,true><<<dim3(v.inter/64,tiles),128,0,st>>>(v);
+        if (vec_aligned) grouped<true,true,true,false,false,Mxfp4Routes,true><<<dim3(v.inter/64,tiles),128,0,st>>>(v);
+        else grouped<true,true,true><<<dim3(v.inter/64,tiles),128,0,st>>>(v);
         if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
         pack_rows<false><<<count,128,0,st>>>(v);
         if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
-        grouped<false,true,true><<<dim3(v.hidden/64,tiles),128,0,st>>>(v);
+        if (vec_aligned) grouped<false,true,true,false,false,Mxfp4Routes,true><<<dim3(v.hidden/64,tiles),128,0,st>>>(v);
+        else grouped<false,true,true><<<dim3(v.hidden/64,tiles),128,0,st>>>(v);
         return cudaGetLastError();
     }
     const unsigned tile = fast ? 64 : 4;
     const dim3 gate(v.inter/tile, v.groups), down(v.hidden/tile, v.groups);
-    if (fast) grouped<true,true><<<gate,128,0,st>>>(v);
+    if (fast && vec_aligned) grouped<true,true,false,false,false,Mxfp4Routes,true><<<gate,128,0,st>>>(v);
+    else if (fast) grouped<true,true><<<gate,128,0,st>>>(v);
     else grouped<true,false><<<gate,128,0,st>>>(v);
     if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
-    if (fast) grouped<false,true><<<down,128,0,st>>>(v);
+    if (fast && vec_aligned) grouped<false,true,false,false,false,Mxfp4Routes,true><<<down,128,0,st>>>(v);
+    else if (fast) grouped<false,true><<<down,128,0,st>>>(v);
     else grouped<false,false><<<down,128,0,st>>>(v);
     return cudaGetLastError();
 }
@@ -462,7 +508,7 @@ __global__ void publish_subset_routes_kernel(
     }
 }
 
-template<bool Gate, bool Fast>
+template<bool Gate, bool Fast, bool VecPipe = false, bool Packed = false>
 __global__ void grouped_ptrs_kernel(
     const __grid_constant__ Mxfp4Routes v,
     const std::uint8_t* const* expert_ptrs,
@@ -480,10 +526,25 @@ __global__ void grouped_ptrs_kernel(
     Plane w{base + (Gate ? 0 : size/2), base + 3*size/2 + (Gate ? 0 : size/32)};
     const unsigned out = (blockIdx.x * 4 + threadIdx.x/32) * (Fast ? 16 : 1);
     const unsigned end = v.begins[group + 1];
+    const bool aligned = (reinterpret_cast<std::uintptr_t>(base) & 15U) == 0U;
     for (unsigned i = v.begins[group]; i < end; i += 8) {
         if constexpr (Fast) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-            mma_tile<Gate, false, false>(v, w, i, end, out);
+            if constexpr (VecPipe) {
+                if (aligned) {
+                    if (end - i > 8U && end - i <= 32U) {
+                        if (end - i <= 16U) mma_tile<Gate, Packed, true, 2, 4>(v, w, i, end, out);
+                        else mma_tile<Gate, Packed, true, 4, 4>(v, w, i, end, out);
+                        return;
+                    }
+                    if (((Gate ? v.hidden : v.inter) & 255U) == 0U) mma_tile<Gate, Packed, true, 1, 8>(v, w, i, end, out);
+                    else mma_tile<Gate, Packed, true, 1, 4>(v, w, i, end, out);
+                } else {
+                    mma_tile<Gate, Packed, false>(v, w, i, end, out);
+                }
+            } else {
+                mma_tile<Gate, false, false>(v, w, i, end, out);
+            }
 #else
             __trap();
 #endif
@@ -524,10 +585,25 @@ cudaError_t enqueue_mxfp4_ptrs(
         return cudaErrorInvalidValue;
     const unsigned tile = fast ? 64 : 4;
     const dim3 gate(v.inter / tile, v.groups), down(v.hidden / tile, v.groups);
-    if (fast) grouped_ptrs_kernel<true, true><<<gate, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
+    const bool vec_pipe = fast && mxfp4_fast_pipe_enabled() &&
+                          (v.hidden % 128U == 0U) && (v.inter % 128U == 0U);
+    const bool decode_packed = vec_pipe && v.decode_input_ready && v.packed_x && v.entries &&
+                               v.input_rows && !v.act_capacity && !v.first && !v.entry_begin &&
+                               (reinterpret_cast<uintptr_t>(v.packed_x) % 4U == 0U);
+    if (decode_packed) {
+        grouped_ptrs_kernel<true, true, true, true><<<gate, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
+        if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
+        pack_rows<false><<<v.entries, 128, 0, st>>>(v);
+        if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
+        grouped_ptrs_kernel<false, true, true, true><<<down, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
+        return cudaGetLastError();
+    }
+    if (vec_pipe) grouped_ptrs_kernel<true, true, true, false><<<gate, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
+    else if (fast) grouped_ptrs_kernel<true, true><<<gate, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
     else grouped_ptrs_kernel<true, false><<<gate, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
     if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
-    if (fast) grouped_ptrs_kernel<false, true><<<down, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
+    if (vec_pipe) grouped_ptrs_kernel<false, true, true, false><<<down, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
+    else if (fast) grouped_ptrs_kernel<false, true><<<down, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
     else grouped_ptrs_kernel<false, false><<<down, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
     return cudaGetLastError();
 }
