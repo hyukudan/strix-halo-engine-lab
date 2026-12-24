@@ -416,6 +416,7 @@ int main(int argc, char** argv) {
         if (!taps_dir.empty() && !mtp) throw std::invalid_argument("--mtp-taps needs --mtp");
         if (!chain_ms.empty() && chain_ms.size() != 2U) throw std::invalid_argument("--chain-ms STEP,FLUSH");
         o.nextn = mtp;
+        o.prompt_hidden = o.prompt_hidden || (tp_rank >= 0 && o.prompt_rows != 0U && prefill_route != "one");
         const double t_load = now_ms();
         hb::Forward f(o);
         std::printf("load %.1f s, %u verify rows, prompt %zu ids (%s), context %u, draft head %s\n", (now_ms() - t_load) / 1000.0,

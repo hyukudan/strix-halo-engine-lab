@@ -4,8 +4,8 @@ name = "hy4.1-flash-int4"
 # Descriptive entry for the official Hy4.1-flash INT4 checkpoint (HuggingFace safetensors directory with native
 # 68 B/group symmetric INT4 g128 routed experts, BF16/FP8 linears transcoded to Q8_0 at load via PackTensorSource,
 # and 4-table 192 B/row BF16 Engram on SSD). strix-serve --model hy4_1_flash_int4 selects the hy4_flash ServiceFactory.
-# The official INT4 checkpoint ships num_nextn_predict_layers = 0 (no bundled MTP block); DFly2 INT4/FP8 drafter
-# support lands separately in PR-E.
+# The official INT4 checkpoint ships num_nextn_predict_layers = 0 (no bundled MTP block); DFly2 v4.1 INT4/FP8 drafter
+# (model-00132-of-00132.safetensors) is enabled below via block = true.
 
 [weights.role]
 experts = "int4_g128"

@@ -991,6 +991,7 @@ int run(int argc, char** argv) {
     // `--dfly-arm only` keeps it (without it the prompt pass throws "prompt hidden rows need ForwardOptions::nextn"); only
     // the MTP source itself is skipped for that arm.
     o.nextn = o.nextn || (spec_on && strix::hy4::draft_data::mtp && spec_run.block_in_pack);
+    o.prompt_hidden = o.prompt_hidden || (spec_on && tp_rank >= 0 && o.prompt_rows != 0U && prefill_route != "one");
     std::cout << "decode " << (spec_on ? "speculative (verify rows emit the greedy ids)" : "plain steps")
               << " [" << spec_decision.source
               << (spec_decision.enabled && !spec_on ? (gen <= 1U ? ", one id" : ", context holds no verify pass") : "") << "]"
