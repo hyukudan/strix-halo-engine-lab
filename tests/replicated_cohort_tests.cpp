@@ -12,6 +12,7 @@
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/cohort_session.hpp"
 #ifdef STRIX_TEST_LANE_HOME
+#include "strix/env_flags.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/lane_state_file.hpp"
 #endif
@@ -843,7 +844,7 @@ void run_lane_files() {
               std::filesystem::exists(generation / "lane.r1") && std::filesystem::exists(generation / "turn") &&
               std::filesystem::exists(dir + "/manifest"),
           "lane files: manifest + turn + one share per rank in one generation, complete when the save returns");
-    {   // A later turn whose rank 1 share cannot be written: the save throws, nothing is published.
+    {   // A later turn whose rank 1 share cannot be written: the save throws, nothing is published, and the pair stays alive.
         Pair link;
         FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
         be0.lane_state = be1.lane_state = true;
@@ -853,6 +854,7 @@ void run_lane_files() {
         Follower follower;
         follower.start(be1, link.t1, {});
         bool threw = false;
+        CohortResult after;
         {
             ReplicatedCohort rep(be0, link.t0, {});
             CohortLaneStore home(rep, ret);
@@ -866,10 +868,50 @@ void run_lane_files() {
             } catch (const std::exception&) {
                 threw = true;
             }
+            // The pair survives rank 1's save error and continues serving requests.
+            after = run_one(dec, make(4, p, 5));
+            rep.close();
         }
         follower.thread.join();
-        check(threw && !follower.error.empty(), "lane files: a rank 1 share that cannot be written fails the save");
+        check(threw && follower.error.empty(), "lane files: a rank 1 share that cannot be written fails the save without stopping the pair");
+        check(after.error.empty() && after.ids == solo(make(4, p, 5), vocab),
+              "lane files: pair keeps serving after rank 1 save failure");
         check(lane_generation(dir) == generation, "lane files: the failed save left the published generation in place");
+    }
+    {   // Named-session load_turn with a missing rank 1 share throws an error (never silently runs cold) and keeps the pair alive.
+        const auto saved_r1 = generation / "lane.r1";
+        const auto backup_r1 = std::filesystem::path(dir) / "lane.r1.bak";
+        std::filesystem::rename(saved_r1, backup_r1);
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        bool threw = false;
+        std::uint64_t entries_after = 99U;
+        CohortResult after;
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            CohortLaneStore home(rep, ret);
+            cfg.lane_home = &home;
+            CohortDecoder dec(rep, cfg);
+            try {
+                (void)home.load_turn(turn, dir);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            entries_after = home.stats().entries;
+            after = run_one(dec, make(5, p, 5));
+            rep.close();
+        }
+        follower.thread.join();
+        std::filesystem::rename(backup_r1, saved_r1);
+        check(threw && entries_after == 0U && follower.error.empty(),
+              "lane files: named-session load_turn with missing .r1 reports error without stopping the pair");
+        check(after.error.empty() && after.ids == solo(make(5, p, 5), vocab),
+              "lane files: pair keeps serving after named-session load_turn .r1 error");
     }
     auto next = p;
     next.insert(next.end(), a.ids.begin(), a.ids.end());
@@ -898,6 +940,294 @@ void run_lane_files() {
     check(b.error.empty() && b.ids == solo(make(2, next, 7), vocab), "lane files: the loaded follow-up == solo");
     check(b.restored == p.size() + a.ids.size() - 1U, "lane files: the whole turn restored (" + std::to_string(b.restored) + ")");
     std::filesystem::remove_all(dir);
+}
+
+struct ScopedEnvVar {
+    std::string key;
+    bool had_old = false;
+    std::string old_val;
+    ScopedEnvVar(const char* k, const char* value) : key(k) {
+        if (const char* cur = strix::envcfg::lookup_unrecorded(k)) {
+            had_old = true;
+            old_val = cur;
+        }
+        set(value);
+    }
+    ~ScopedEnvVar() { set(had_old ? old_val.c_str() : nullptr); }
+    void set(const char* value) const {
+#ifdef _WIN32
+        _putenv_s(key.c_str(), value ? value : "");
+#else
+        if (value) ::setenv(key.c_str(), value, 1);
+        else ::unsetenv(key.c_str());
+#endif
+    }
+};
+
+// Pair disk root cache fault containment: missing, corrupt, and unwritable .r1 shares never kill the pair,
+// output always matches solo, a broken .r1 is repaired on the next cold prefill, and rank 1 removes sibling
+// old generations after rank 0 publishes.
+void run_pair_disk_root_fault_containment() {
+    namespace fs = std::filesystem;
+    const std::string dir = (fs::temp_directory_path() / "strix-replica-disk-root-faults").string();
+    fs::remove_all(dir);
+    ScopedEnvVar env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+
+    const std::uint32_t vocab = 23, lanes = 2, rows = 8;
+    const std::vector<std::uint32_t> sys = {1, 2, 3, 4, 5, 6, 7, 8};
+    std::vector<std::uint32_t> prompt_a = sys, prompt_b = sys, prompt_c = sys;
+    for (std::uint32_t t : {10U, 11U, 12U, 13U, 14U, 15U}) prompt_a.push_back(t);
+    for (std::uint32_t t : {20U, 21U, 22U, 19U, 18U, 17U}) prompt_b.push_back(t);
+    for (std::uint32_t t : {9U, 12U, 15U, 18U, 21U, 3U}) prompt_c.push_back(t);
+
+    const auto make_req = [](std::uint64_t id, std::vector<std::uint32_t> prompt, std::uint32_t max_tokens) {
+        CohortRequest r;
+        r.id = id;
+        r.prompt = std::move(prompt);
+        r.max_tokens = max_tokens;
+        r.stable_prefix = 8U;
+        return r;
+    };
+    const auto run_one = [](CohortDecoder& dec, CohortRequest r) {
+        const auto id = r.id;
+        dec.submit(std::move(r));
+        dec.run();
+        for (auto& res : dec.take_finished())
+            if (res.id == id) return res;
+        throw std::runtime_error("request did not finish");
+    };
+    CohortRetention ret;
+    ret.identity = {"fake-model", "exact", "fake-lane-rows-v1", 1};
+    ret.policy.max_entries = 4;
+    ret.policy.max_bytes = 1U << 20;
+    ret.disk_root_dir = dir;
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.prompt_slice = 8;
+
+    const auto find_root_dir = [&]() -> fs::path {
+        if (!fs::exists(dir)) return {};
+        for (const auto& entry : fs::directory_iterator(dir))
+            if (entry.is_directory() && entry.path().filename().string().rfind("root-", 0) == 0U) return entry.path();
+        return {};
+    };
+
+    // 1. Unwritable .r1 during disk root save: pair survives, manifest is NOT published, pair keeps serving.
+    {
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        be1.fail_lane_save = true;
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        CohortResult ra, rb;
+        std::uint64_t saved = 99U;
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            CohortLaneStore home(rep, ret);
+            cfg.lane_home = &home;
+            CohortDecoder dec(rep, cfg);
+            ra = run_one(dec, make_req(1, prompt_a, 5));
+            saved = home.stats().disk_roots_saved;
+            rb = run_one(dec, make_req(2, prompt_b, 5));
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty(), "pair disk root unwritable .r1: pair survived (" + follower.error + ")");
+        check(ra.error.empty() && ra.ids == solo(make_req(1, prompt_a, 5), vocab),
+              "pair disk root unwritable .r1: first request == solo");
+        check(rb.error.empty() && rb.ids == solo(make_req(2, prompt_b, 5), vocab) && rb.restored == 8U,
+              "pair disk root unwritable .r1: subsequent request hits RAM on live pair");
+        check(saved == 0U, "pair disk root unwritable .r1: failed save not counted");
+        const auto root_dir = find_root_dir();
+        check(root_dir.empty() || !fs::exists(root_dir / "manifest"),
+              "pair disk root unwritable .r1: manifest was NOT published");
+    }
+
+    // 2. Seed a valid pair disk root on disk.
+    {
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        CohortResult ra;
+        std::uint64_t saved = 0U;
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            CohortLaneStore home(rep, ret);
+            cfg.lane_home = &home;
+            CohortDecoder dec(rep, cfg);
+            ra = run_one(dec, make_req(1, prompt_a, 5));
+            saved = home.stats().disk_roots_saved;
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty() && ra.error.empty() && ra.ids == solo(make_req(1, prompt_a, 5), vocab) &&
+                  saved == 1U,
+              "pair disk root seed: valid root saved");
+    }
+    const auto root_dir = find_root_dir();
+    check(!root_dir.empty() && fs::exists(root_dir / "manifest"), "pair disk root seed: manifest published");
+    const auto gen1 = lane_generation(root_dir.string());
+    check(fs::exists(gen1 / "lane.r0") && fs::exists(gen1 / "lane.r1"), "pair disk root seed: both shares exist");
+
+    // 3. Missing .r1: pair survives, cold prefill matches solo, root is repaired and reloads on next restart.
+    fs::remove(gen1 / "lane.r1");
+    {
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        CohortResult rb;
+        std::uint64_t saved = 0U;
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            CohortLaneStore home(rep, ret);
+            cfg.lane_home = &home;
+            CohortDecoder dec(rep, cfg);
+            rb = run_one(dec, make_req(2, prompt_b, 5));
+            saved = home.stats().disk_roots_saved;
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty(), "pair disk root missing .r1: pair survived (" + follower.error + ")");
+        check(rb.error.empty() && rb.restored == 0U && rb.ids == solo(make_req(2, prompt_b, 5), vocab),
+              "pair disk root missing .r1: recovered with cold prefill == solo");
+        check(saved == 1U, "pair disk root missing .r1: repaired root saved (did not skip)");
+    }
+    const auto gen2 = lane_generation(root_dir.string());
+    check(gen2 != gen1 && fs::exists(gen2 / "lane.r0") && fs::exists(gen2 / "lane.r1"),
+          "pair disk root missing .r1: new generation repaired both shares and pruned old generation");
+
+    // Verify next restart reloads the repaired root cleanly.
+    {
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        CohortResult rc;
+        std::uint64_t loaded = 0U;
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            CohortLaneStore home(rep, ret);
+            cfg.lane_home = &home;
+            CohortDecoder dec(rep, cfg);
+            rc = run_one(dec, make_req(3, prompt_c, 5));
+            loaded = home.stats().disk_roots_loaded;
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty() && rc.error.empty() && rc.restored == 8U && loaded == 1U &&
+                  rc.ids == solo(make_req(3, prompt_c, 5), vocab),
+              "pair disk root after missing .r1 repair: fresh pair restores repaired root == solo");
+    }
+
+    // 4. Corrupt .r1: pair survives, cold prefill matches solo, root is repaired and reloads on next restart.
+    {
+        const auto r1_path = (gen2 / "lane.r1").string();
+        std::vector<std::uint8_t> raw;
+        strix::session::checkpoint_io::read(r1_path, raw, strix::session::checkpoint_io::DirectIo::buffered, false);
+        raw[raw.size() / 2U] ^= 0x5AU;
+        strix::session::checkpoint_io::atomic_write(r1_path, std::as_bytes(std::span(raw)));
+    }
+    {
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        CohortResult rb;
+        std::uint64_t saved = 0U;
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            CohortLaneStore home(rep, ret);
+            cfg.lane_home = &home;
+            CohortDecoder dec(rep, cfg);
+            rb = run_one(dec, make_req(4, prompt_b, 5));
+            saved = home.stats().disk_roots_saved;
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty(), "pair disk root corrupt .r1: pair survived (" + follower.error + ")");
+        check(rb.error.empty() && rb.restored == 0U && rb.ids == solo(make_req(4, prompt_b, 5), vocab),
+              "pair disk root corrupt .r1: recovered with cold prefill == solo");
+        check(saved == 1U, "pair disk root corrupt .r1: repaired root saved (did not skip)");
+    }
+    const auto gen3 = lane_generation(root_dir.string());
+    check(gen3 != gen2 && fs::exists(gen3 / "lane.r0") && fs::exists(gen3 / "lane.r1"),
+          "pair disk root corrupt .r1: new generation repaired both shares");
+    {
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        CohortResult rc;
+        std::uint64_t loaded = 0U;
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            CohortLaneStore home(rep, ret);
+            cfg.lane_home = &home;
+            CohortDecoder dec(rep, cfg);
+            rc = run_one(dec, make_req(5, prompt_c, 5));
+            loaded = home.stats().disk_roots_loaded;
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty() && rc.error.empty() && rc.restored == 8U && loaded == 1U &&
+                  rc.ids == solo(make_req(5, prompt_c, 5), vocab),
+              "pair disk root after corrupt .r1 repair: fresh pair restores repaired root == solo");
+    }
+
+    // 5. Rank 1 sibling generation cleanup removes old gen-* directories on rank 1's disk and preserves kept/non-gen paths.
+    {
+        const auto prune_dir = fs::path(dir) / "peer-prune-check";
+        fs::remove_all(prune_dir);
+        fs::create_directories(prune_dir / "gen-0000000000000001");
+        fs::create_directories(prune_dir / "gen-0000000000000002");
+        fs::create_directories(prune_dir / "other-dir");
+        const std::byte dummy[4] = {std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+        strix::session::checkpoint_io::atomic_write(prune_dir / "gen-0000000000000001" / "lane.r1", dummy);
+        strix::session::checkpoint_io::atomic_write(prune_dir / "gen-0000000000000002" / "lane.r1", dummy);
+        strix::session::checkpoint_io::atomic_write(prune_dir / "manifest", dummy);
+        strix::session::checkpoint_io::atomic_write(prune_dir / "other-dir" / "keep.txt", dummy);
+
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            rep.prune_lane_state_generations(prune_dir.string(), "0000000000000002");
+            check(!fs::exists(prune_dir / "gen-0000000000000001"),
+                  "pair peer prune: rank 1 removed old sibling generation before return");
+            check(fs::exists(prune_dir / "gen-0000000000000002" / "lane.r1"),
+                  "pair peer prune: kept generation preserved");
+            check(fs::exists(prune_dir / "manifest") && fs::exists(prune_dir / "other-dir" / "keep.txt"),
+                  "pair peer prune: manifest and non-generation directories preserved");
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty(), "pair peer prune: follower exited cleanly");
+    }
+
+    fs::remove_all(dir);
 }
 
 // The shared KV home over a pair: rank 0's CohortLaneStore keeps lane states through ReplicatedCohort; rank 1 captures
@@ -2358,6 +2688,7 @@ int main() {
     run_lane_home(true);
     run_lane_home(false);
     run_lane_files();
+    run_pair_disk_root_fault_containment();
     run_resident_conversation(true);
     run_resident_conversation(false);
     run_lane_peer_refusal(true);

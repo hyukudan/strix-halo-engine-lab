@@ -46,13 +46,15 @@ constexpr std::uint32_t kInlineWords = kReplicaBlockWords - kWInline;
 // zeros, which read as "nothing to report".
 enum FeedbackWord : std::uint32_t {
     kFHandles = kWArg,       // handles listed from kWInline (two words each)
-    kFFlags = kWFlag,        // kFbMore | kFbRefused
+    kFFlags = kWFlag,        // kFbMore | kFbRefused | kFbSaveFailed | kFbLoadFailed
     kFBytesLo = kWRecords,   // bytes of the shares rank 1 holds under the budget
     kFBytesHi = kWDeferred,
     kFEntries = kWPayload,   // shares rank 1 holds
 };
-constexpr std::uint32_t kFbMore = 1U;     // more given-up handles follow in the next block
-constexpr std::uint32_t kFbRefused = 2U;  // rank 1 declined the lane state install of the message before
+constexpr std::uint32_t kFbMore = 1U;        // more given-up handles follow in the next block
+constexpr std::uint32_t kFbRefused = 2U;     // rank 1 declined the lane state install of the message before
+constexpr std::uint32_t kFbSaveFailed = 4U;  // rank 1 failed to write its lane state share of the message before
+constexpr std::uint32_t kFbLoadFailed = 8U;  // rank 1 failed to read its lane state share of the message before
 constexpr std::uint32_t kFeedbackHandles = kInlineWords / 2U;
 // Verify group rows word: the rows, and the group's score-read flag (CohortGroup::reads_scores) in the high bit.
 constexpr std::uint32_t kGroupRead = 0x80000000U;
@@ -91,7 +93,9 @@ enum Record : std::uint32_t {
     kRecLaneSave = 10, kRecLaneLoad = 11, kRecDiscardVerify = 12, kRecSelectedCommit = 13,
     // rank 0's lane state budget (ReplicaOptions::lane_state_budget_bytes) for rank 1's shares: bytes lo, bytes hi.
     // Sent once, before any lane state record, and only when a budget is set.
-    kRecLaneBudget = 14
+    kRecLaneBudget = 14,
+    // sibling generation cleanup after rank 0 publishes a generation: path = directory + "/gen-" + keep_generation
+    kRecLanePrune = 15
 };
 constexpr std::uint32_t kReqFirst = 1U, kReqFinal = 2U, kReqAttached = 4U, kReqPrompt = 8U, kReqCheckpoint = 16U;
 constexpr std::size_t kReqHeadWords = 5U;
@@ -474,26 +478,31 @@ void ReplicatedCohort::send(std::uint32_t op, std::uint32_t arg, std::uint32_t f
 // Rank 1's report in its block of this round: everything it applied through the round before.
 void ReplicatedCohort::absorb_lane_feedback(std::span<const std::uint32_t> in) {
     const std::uint32_t handles = in[kFHandles], flags = in[kFFlags];
-    if (handles > kFeedbackHandles || (flags & ~(kFbMore | kFbRefused)) != 0U)
+    if (handles > kFeedbackHandles || (flags & ~(kFbMore | kFbRefused | kFbSaveFailed | kFbLoadFailed)) != 0U)
         throw pair::ProtocolError("cohort replica: bad lane state report from rank 1");
+    const bool load_failed = (flags & kFbLoadFailed) != 0U;
     for (std::uint32_t i = 0; i < handles; ++i) {
         const std::uint64_t handle = join(in[kWInline + 2U * i], in[kWInline + 2U * i + 1U]);
         // a share rank 0 already dropped needs no mark (handles are never reused)
-        if (lane_live_.count(handle) != 0U && peer_absent_.insert(handle).second) ++lane_stats_.peer_evicted;
+        if (lane_live_.count(handle) != 0U && peer_absent_.insert(handle).second &&
+            !(load_failed && handle == loading_lane_handle_))
+            ++lane_stats_.peer_evicted;
     }
     peer_more_ = (flags & kFbMore) != 0U;
     if ((flags & kFbRefused) != 0U) peer_refused_ = true;
+    if ((flags & kFbSaveFailed) != 0U) peer_save_failed_ = true;
+    if (load_failed) peer_load_failed_ = true;
     lane_stats_.peer_bytes = join(in[kFBytesLo], in[kFBytesHi]);
     lane_stats_.peer_entries = in[kFEntries];
     if (lane_feedback_due_ && round_ >= lane_feedback_round_ && !peer_more_) lane_feedback_due_ = false;
 }
 
-// Whether rank 1 still holds its share of `handle`. Rank 1 gives a share up only to stay within the announced budget
-// and only while it applies a capture or a load, so once every such record is delivered and answered the marks are
-// complete: at most two control messages, and none when no budget is set (rank 1 then keeps every share).
+// Whether rank 1 still holds its share of `handle`. Rank 1 gives a share up to stay within the announced budget or
+// when a disk load fails; with a budget set, flush pending feedback so the marks are complete before deciding.
 bool ReplicatedCohort::peer_holds_lane_state(std::uint64_t handle) {
-    if (options_.lane_state_budget_bytes == 0U) return true;
-    while (lane_records_deferred_ || lane_feedback_due_) send(kOpFlush, 0U, 0U, {});
+    if (options_.lane_state_budget_bytes != 0U) {
+        while (lane_records_deferred_ || lane_feedback_due_) send(kOpFlush, 0U, 0U, {});
+    }
     return peer_absent_.count(handle) == 0U;
 }
 
@@ -680,6 +689,14 @@ std::string words_path(std::span<const std::uint32_t> r) {  // r = the record's 
         path[i] = static_cast<char>((r[3U + i / 4U] >> (8U * (i % 4U))) & 0xFFU);
     return path;
 }
+bool is_generation_dir_name(std::string_view name) noexcept {
+    constexpr std::string_view kPrefix = "gen-";
+    constexpr std::size_t kHexChars = 16U;
+    if (name.size() != kPrefix.size() + kHexChars || name.compare(0U, kPrefix.size(), kPrefix) != 0) return false;
+    return std::ranges::all_of(name.substr(kPrefix.size()), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
 } // namespace
 
 bool ReplicatedCohort::lane_state_files() const { return !options_.handoff && local_.lane_state_files(); }
@@ -697,16 +714,33 @@ void ReplicatedCohort::save_lane_state(const session::RankState& state, const st
     const auto words = path_words(share->handle, file);
     defer(kRecLaneSave, words, {});
     // The caller publishes the saved turn when this returns, so rank 1's share must be complete by then: the first
-    // message delivers the record, and rank 1 answers the second only after it applied it. A rank 1 that could not
-    // write its share has stopped the pair instead, and the second message throws.
+    // message delivers the record, and rank 1 answers the second only after it applied it. A rank 1 disk failure is
+    // reported in its feedback block so rank 0 throws without publishing the manifest and the pair stays alive.
     if (!local_only()) {
+        peer_save_failed_ = false;
         send(kOpFlush, 0U, 0U, {});
         send(kOpFlush, 0U, 0U, {});
+        if (peer_save_failed_) {
+            peer_save_failed_ = false;
+            throw std::runtime_error("cohort replica: rank 1 failed to write its lane state share");
+        }
     }
 }
 
 std::vector<std::string> ReplicatedCohort::lane_state_local_files(const std::string& file) const {
     return local_.lane_state_local_files(file + ".r0");
+}
+
+void ReplicatedCohort::prune_lane_state_generations(const std::string& directory, std::string_view keep_generation) {
+    if (aborted_ || closed_ || local_only() || options_.handoff) return;
+    const std::string keep_name = "gen-" + std::string(keep_generation);
+    if (directory.empty() || !is_generation_dir_name(keep_name)) return;
+    const std::string keep_path = directory + "/" + keep_name;
+    if (keep_path.size() > 4096U) return;
+    const auto words = path_words(0U, keep_path);
+    defer(kRecLanePrune, words, {});
+    send(kOpFlush, 0U, 0U, {});
+    send(kOpFlush, 0U, 0U, {});
 }
 
 session::RankState ReplicatedCohort::load_lane_state(const std::string& file) {
@@ -719,7 +753,22 @@ session::RankState ReplicatedCohort::load_lane_state(const std::string& file) {
     lane_live_.insert(handle);
     lane_records_deferred_ = true;
     const std::uint64_t bytes = mine.bytes;
-    return {std::make_shared<const LaneShare>(std::move(mine), handle, lane_drops_), bytes};
+    session::RankState out{std::make_shared<const LaneShare>(std::move(mine), handle, lane_drops_), bytes};
+    if (!local_only()) {
+        struct ClearLoading {
+            std::uint64_t& slot;
+            ~ClearLoading() { slot = 0U; }
+        } clear_loading{loading_lane_handle_};
+        loading_lane_handle_ = handle;
+        peer_load_failed_ = false;
+        send(kOpFlush, 0U, 0U, {});
+        send(kOpFlush, 0U, 0U, {});
+        if (peer_load_failed_) {
+            peer_load_failed_ = false;
+            throw std::runtime_error("cohort replica: rank 1 cannot read its lane state share");
+        }
+    }
+    return out;
 }
 bool ReplicatedCohort::decode_rows_reusable() const { return local_.decode_rows_reusable(); }
 
@@ -1040,6 +1089,8 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
     std::deque<std::uint64_t> lane_report;       // given-up handles not yet in a block
     std::uint64_t lane_budget = 0, lane_bytes = 0, lane_tick = 0;
     bool lane_refused = false;                   // the install of the message before was declined here
+    bool lane_save_failed = false;               // the lane file write of the message before failed here
+    bool lane_load_failed = false;               // the lane file read of the message before failed here
     const auto give_up = [&](std::uint64_t handle) {
         lane_given_up.insert(handle);
         lane_report.push_back(handle);
@@ -1079,11 +1130,14 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     lane_report.pop_front();
                 }
                 out[kFHandles] = listed;
-                out[kFFlags] = (lane_report.empty() ? 0U : kFbMore) | (lane_refused ? kFbRefused : 0U);
+                out[kFFlags] = (lane_report.empty() ? 0U : kFbMore) | (lane_refused ? kFbRefused : 0U) |
+                               (lane_save_failed ? kFbSaveFailed : 0U) | (lane_load_failed ? kFbLoadFailed : 0U);
                 out[kFBytesLo] = lo(lane_bytes);
                 out[kFBytesHi] = hi(lane_bytes);
                 out[kFEntries] = static_cast<std::uint32_t>(std::min<std::size_t>(lane_states.size(), 0xffffffffU));
                 lane_refused = false;
+                lane_save_failed = false;
+                lane_load_failed = false;
             }
             link.exchange(std::as_bytes(std::span(out)), std::as_writable_bytes(std::span(in)));
             pair::check_pair(mine, get_header(in));
@@ -1158,7 +1212,7 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                         records[at + 5U] > static_cast<std::uint32_t>(CohortBackend::LaneStatePurpose::prompt))
                         throw pair::ProtocolError("cohort replica: bad lane state purpose");
                     at += 2U + n;
-                } else if (kind == kRecLaneSave || kind == kRecLaneLoad) {
+                } else if (kind == kRecLaneSave || kind == kRecLaneLoad || kind == kRecLanePrune) {
                     const std::size_t n = records[at + 1U];
                     if (n < 3U || at + 5U > records.size() || records[at + 4U] > 4096U ||
                         n != 3U + (std::size_t{records[at + 4U]} + 3U) / 4U)
@@ -1310,23 +1364,53 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     const std::string file = words_path(r) + ".r1";
                     if (records[at] == kRecLaneSave) {
                         const auto it = lane_states.find(handle);
-                        if (it == lane_states.end()) throw pair::ProtocolError("cohort replica: save of an unknown lane state");
-                        // The home writes every saved turn into a new directory it created on rank 0's disk: this
-                        // rank's share goes under the same path on its own disk.
-                        if (const auto parent = std::filesystem::path(file).parent_path(); !parent.empty())
-                            session::checkpoint_io::create_directories(parent, true);
-                        local.save_lane_state(it->second.state, file);
-                        it->second.used = ++lane_tick;
+                        if (it == lane_states.end()) {
+                            if (lane_given_up.count(handle) == 0U)
+                                throw pair::ProtocolError("cohort replica: save of an unknown lane state");
+                            lane_save_failed = true;
+                        } else {
+                            // The home writes every saved turn into a new directory it created on rank 0's disk: this
+                            // rank's share goes under the same path on its own disk. A disk error here reports failure
+                            // back to rank 0 (which aborts manifest publication) without stopping the pair.
+                            const auto parent = std::filesystem::path(file).parent_path();
+                            try {
+                                if (!parent.empty()) session::checkpoint_io::create_directories(parent, true);
+                                local.save_lane_state(it->second.state, file);
+                                it->second.used = ++lane_tick;
+                            } catch (const std::exception&) {
+                                std::error_code ec;
+                                std::filesystem::remove(std::filesystem::path(file), ec);
+                                if (!parent.empty()) std::filesystem::remove(parent, ec);  // only if empty
+                                lane_save_failed = true;
+                            }
+                        }
                     } else {
                         if (lane_states.count(handle) != 0U || lane_given_up.count(handle) != 0U)
                             throw pair::ProtocolError("cohort replica: lane state handle reused");
                         session::RankState loaded;
                         try {
                             loaded = local.load_lane_state(file);
-                        } catch (const std::exception& ex) {
-                            throw pair::ProtocolError(std::string("cohort replica: rank 1 cannot read its lane state share: ") + ex.what());
+                            keep_lane_state(handle, std::move(loaded), true);
+                        } catch (const std::exception&) {
+                            give_up(handle);
+                            lane_load_failed = true;
                         }
-                        keep_lane_state(handle, std::move(loaded), true);
+                    }
+                    at += 2U + n;
+                } else if (records[at] == kRecLanePrune) {
+                    const std::size_t n = records[at + 1U];
+                    const auto r = records.subspan(at + 2U, n);
+                    const std::filesystem::path keep_path(words_path(r));
+                    const auto parent = keep_path.parent_path();
+                    const auto keep_name = keep_path.filename().string();
+                    if (!parent.empty() && is_generation_dir_name(keep_name)) {
+                        std::error_code ec;
+                        for (std::filesystem::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
+                            const auto name = it->path().filename().string();
+                            if (!is_generation_dir_name(name) || name == keep_name) continue;
+                            std::error_code removed;
+                            if (it->is_directory(removed)) std::filesystem::remove_all(it->path(), removed);
+                        }
                     }
                     at += 2U + n;
                 } else if (records[at] == kRecLaneDrop) {

@@ -248,14 +248,16 @@ public:
     [[nodiscard]] std::uint64_t lane_reuse_limit(std::uint32_t lane) const override { return local_.lane_reuse_limit(lane); }
     [[nodiscard]] std::uint64_t lane_restore_alignment() const override { return local_.lane_restore_alignment(); }
     // Lane state files: rank 0 writes / reads its share at file + ".r0" now; the same record makes rank 1 write / read
-    // its share of the same handle at file + ".r1" (on its own disk). save_lane_state returns only after rank 1 wrote
-    // its share (two control messages), so the home never publishes a turn whose rank 1 share is missing; a load is
-    // applied before the next call. A rank 1 file that cannot be written or read stops the pair (rank 0 has already
-    // installed its share's handle on a load).
+    // its share of the same handle at file + ".r1" (on its own disk). Both save_lane_state and load_lane_state wait
+    // for rank 1's reply (two control messages) so the home never publishes a turn whose rank 1 share failed to write,
+    // and a failed rank 1 read or write throws on rank 0 without stopping the pair (rank 1 gives up the failed load
+    // handle and keeps running; named-session save_turn / load_turn propagate the error while best-effort disk root
+    // persistence degrades cleanly to a cold prefill).
     [[nodiscard]] bool lane_state_files() const override;
     void save_lane_state(const session::RankState& state, const std::string& file) override;
     [[nodiscard]] session::RankState load_lane_state(const std::string& file) override;
     [[nodiscard]] std::vector<std::string> lane_state_local_files(const std::string& file) const override;
+    void prune_lane_state_generations(const std::string& directory, std::string_view keep_generation) override;
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override;
     [[nodiscard]] std::uint32_t prompt_route_class(std::uint64_t rows) const override;
     void prefill_group(std::span<const CohortPrompt> members) override;
@@ -343,7 +345,9 @@ private:
     std::vector<Bind> binds_;
     ReplicaLaneStats lane_stats_{};
     std::uint64_t lane_feedback_round_ = 0;  // the round whose block answers the last capture / load sent
+    std::uint64_t loading_lane_handle_ = 0;  // handle of a load_lane_state in flight (failed load != budget eviction)
     bool lane_records_deferred_ = false, lane_feedback_due_ = false, peer_more_ = false, peer_refused_ = false;
+    bool peer_save_failed_ = false, peer_load_failed_ = false;
     bool closed_ = false;
     bool aborted_ = false;  // closed by a failure (abort_replica), not by close()
 };

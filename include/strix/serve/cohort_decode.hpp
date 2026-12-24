@@ -898,6 +898,10 @@ public:
     // The files save_lane_state(state, file) has completed on this rank when it returns (a pair names its own rank's
     // share). The home digests them into the saved turn's manifest and checks them again before load_lane_state.
     [[nodiscard]] virtual std::vector<std::string> lane_state_local_files(const std::string& file) const { return {file}; }
+    // After the home publishes a generation in `directory` (retaining `keep_generation` and removing older sibling
+    // `gen-*` directories locally), notify a multi-rank backend so peer ranks remove their sibling `gen-*`
+    // directories on their own disks. Best-effort; default is a no-op.
+    virtual void prune_lane_state_generations(const std::string& /*directory*/, std::string_view /*keep_generation*/) {}
     // Read-only score for a free physical lane. Report only rows restore() can safely reuse for these traits.
     // Zero opts out. The query must neither bind the lane nor trigger a backend operation.
     [[nodiscard]] virtual std::uint64_t resident_prefix_rows(std::uint32_t, std::span<const std::uint32_t>,
