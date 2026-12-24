@@ -49,4 +49,38 @@ cudaError_t enqueue_mxfp4_stage(Mxfp4Routes view, cudaStream_t stream, bool fast
 // Only arena, input, act, raw, hidden, inter and limit are used.
 cudaError_t enqueue_mxfp4_squared_row(Mxfp4Routes view, cudaStream_t stream);
 cudaError_t enqueue_mxfp4(Mxfp4Routes view, cudaStream_t stream, bool fast = false);
+
+// Single-writer mapped mailbox for zero-sync native subset route publication.
+struct SubsetRouteMailbox {
+    static constexpr unsigned kMaxExperts = 1024;
+    std::uint32_t seq;
+    std::uint32_t count;
+    std::uint32_t vram_misses;
+    std::uint32_t io_misses;
+    std::uint32_t error;
+    std::uint32_t ids[kMaxExperts];
+    std::uint32_t io_miss_groups[kMaxExperts];
+};
+
+// Publish routed union metadata and I/O miss list into a mapped host mailbox
+// with system-scope release semantics (zero blocking cudaEventSynchronize).
+cudaError_t enqueue_mxfp4_subset_publish(
+    Mxfp4Routes view,
+    const std::uint8_t* const* gpu_ptrs,
+    const std::uint8_t* const* vram_ptrs,
+    const std::uint32_t* abort_flag,
+    unsigned experts,
+    std::uint32_t seq,
+    SubsetRouteMailbox* mailbox,
+    cudaStream_t stream);
+
+// Execute gate+up and down for all routed union groups whose expert_ptrs[id]
+// is non-null (VRAM resident or mapped pinned DDR5), skipping null entries.
+cudaError_t enqueue_mxfp4_ptrs(
+    Mxfp4Routes view,
+    const std::uint8_t* const* expert_ptrs,
+    unsigned experts,
+    const std::uint32_t* abort_flag,
+    cudaStream_t stream,
+    bool fast = false);
 } // namespace strix::cuda::core
