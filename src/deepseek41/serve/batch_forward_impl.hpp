@@ -469,6 +469,27 @@ struct BatchForward::Impl {
     bool expert_tp = false;
     ds41::VocabSlice head_slice{};
     std::shared_ptr<ds41::EngramRowReader> engram_reader;
+    std::shared_ptr<ds41::LazyEngramRowReader> engram_reader_lazy;
+    std::uint32_t engram_spec_rows = 0;  // rows of last step that staged misses via read_speculative()
+    [[nodiscard]] bool has_engram_reader() const noexcept {
+        return engram_reader != nullptr || engram_reader_lazy != nullptr;
+    }
+    ds41::EngramRowReader* ensure_engram_reader() {
+        if (!engram_reader && engram_reader_lazy) engram_reader = engram_reader_lazy->get();
+        return engram_reader.get();
+    }
+    void flush_engram_speculative() {
+        if (engram_spec_rows == 0U) return;
+        const std::uint32_t rows = engram_spec_rows;
+        engram_spec_rows = 0U;
+        if (!engram_reader) return;
+        std::vector<std::uint8_t> keep(rows, 0U);
+        for (const auto& g : last_segments) {
+            for (std::uint32_t k = 0; k < g.count && g.first + k < rows; ++k)
+                keep[g.first + k] = 1U;
+        }
+        engram_reader->commit_speculative_mask(keep);
+    }
     engram::StepWorker engram_worker;
     std::vector<std::uint8_t> engram_bytes;
     // STRIX_DS41_ENGRAM_ASYNC=1: the NVMe reads run on a host thread, one batch per Engram layer straight into its

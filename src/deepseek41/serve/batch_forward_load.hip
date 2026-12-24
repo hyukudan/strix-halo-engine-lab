@@ -913,7 +913,10 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                 const auto* t = m.tensors.at("blk." + std::to_string(l) + ".engram_embd.weight");
                 tables.push_back({t->absolute_offset, t->byte_size / 264U});
             }
-            m.engram_reader = std::make_shared<ds41::EngramRowReader>(gguf, std::move(tables), ds41::engram_reader_threads(64U), true);  // 64 on the pair since P15
+            // Defer EngramRowReader (and its dynamic free-RAM payload cache) until first use, after KV caches,
+            // decode scratch, routed expert banks (rot-lut / k2 / native), CohortDspark, and DevicePrefill allocate.
+            m.engram_reader_lazy = std::make_shared<ds41::LazyEngramRowReader>(
+                gguf, std::move(tables), ds41::engram_reader_threads(64U), true);  // 64 on the pair since P15
         }
     }
 
@@ -1309,7 +1312,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         // Use the maximum admitted step, independent of projection TP admission.
         // No new workspace: if either scratch/transport is too small, both read locally.
         m.engram_from_lead = options.communicator->agree_exchange(
-            requested && m.engram_async && m.engram_reader != nullptr,
+            requested && m.engram_async && m.has_engram_reader(),
             W * m.model.engram.rows_per_token() * 264U, m.half_other.bytes(),
             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6567726dU, 0U});
         const bool requested_channel =
@@ -1431,7 +1434,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         (void)batch_forward_detail::parse_ds41_decode_wire(::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"), tier, baseline);
     }
     // Local file reads can release uploads independently of transport run-ahead.
-    if (m.engram_async && m.engram_reader && (!m.engram_from_lead || options.rank == 0U))
+    if (m.engram_async && m.has_engram_reader() && (!m.engram_from_lead || options.rank == 0U))
         m.run_ahead_engram.emplace();
     // Dispatch keepalive (strix/device/dispatch_keepalive.hpp): the host enqueues a step far ahead of the device, so the
     // dependent dispatch after a long kernel would lose the doorbell state; run_step arms it while a step is in flight.
@@ -1502,6 +1505,7 @@ void BatchForward::share_prefill_weights(PrefillOptions& out) const {
     for (const auto& name : m.f8)
         if (name.ends_with("engram_kv.weight")) out.shared_engram_f8.emplace(name, m.dev(name));
     out.shared_engram_reader = out.engram_direct_io ? m.engram_reader : nullptr;
+    out.shared_engram_reader_lazy = out.engram_direct_io ? m.engram_reader_lazy : nullptr;
     out.expert_tp = m.expert_tp;
     out.hybrid_banks = m.routed_rot_lut.active() ? &m.routed_rot_lut : nullptr;
     out.hybrid_overlay = m.prefill_overlay;

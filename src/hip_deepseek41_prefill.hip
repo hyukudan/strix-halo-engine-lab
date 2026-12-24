@@ -667,6 +667,11 @@ struct DevicePrefill::Impl : LayerTemps {
     std::map<std::string, const ManifestTensor*> tensors;
     std::map<std::string, Dev<std::uint8_t>> weights;
     std::shared_ptr<ds41::EngramRowReader> engram_reader;
+    std::shared_ptr<ds41::LazyEngramRowReader> engram_reader_lazy;
+    ds41::EngramRowReader* ensure_engram_reader() {
+        if (!engram_reader && engram_reader_lazy) engram_reader = engram_reader_lazy->get();
+        return engram_reader.get();
+    }
     // the routed-expert MoE of every layer (one scratch; STRIX_DS41_PREFILL_MOE_PERSIST=0: one object per layer)
     bool moe_window_auto = false;
     std::unique_ptr<ds41::PrefillMoe> moe;
@@ -1846,9 +1851,18 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             tables.push_back({t->absolute_offset, t->byte_size / 264U});
             if (l >= options.first_layer && l < options.layers) has_active_engram = true;
         }
-        if (has_active_engram)
-            m.engram_reader = options.shared_engram_reader ? options.shared_engram_reader :
-                std::make_shared<ds41::EngramRowReader>(gguf, std::move(tables), 96U, options.engram_direct_io);
+        if (has_active_engram) {
+            if (options.shared_engram_reader) {
+                m.engram_reader = options.shared_engram_reader;
+            } else if (options.shared_engram_reader_lazy) {
+                m.engram_reader_lazy = options.shared_engram_reader_lazy;
+            } else {
+                // Defer EngramRowReader (and its dynamic free-RAM payload cache) until first run, after KV caches,
+                // attention lanes, residual streams, group states, and K2 prefill workspaces are allocated.
+                m.engram_reader_lazy = std::make_shared<ds41::LazyEngramRowReader>(
+                    gguf, std::move(tables), 96U, options.engram_direct_io);
+            }
+        }
     }
 
     namespace attn = ds41::attn;
@@ -3858,6 +3872,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         if (!project || !Tn || incoming.rows != Tn || incoming.piece != std::min(C, Tn) ||
             !incoming.matches(P0, tokens, m.engram_ahead_requests, requests)) incoming.done = 0;
         m.engram_ahead_requests.clear();
+        if (!requests.empty()) (void)m.ensure_engram_reader();
         if (grp == nullptr && !engram_next.empty() && !requests.empty() && m.engram_reader && m.engram_reader->payload_cache()) {  // without a cache nothing is reused
             if (rank_global_rows(split, T, W, me, owners) != global_row) throw std::logic_error("deepseek41 prefill: Engram lookahead row map");
             const auto Tx = static_cast<std::uint32_t>(engram_next.size());

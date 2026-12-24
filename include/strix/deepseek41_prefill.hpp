@@ -40,7 +40,7 @@ class Communicator;
 }
 
 namespace strix::weight::hybrid_rot_lut { class Overlay; }
-namespace strix::ds41 { class EngramRowReader; }
+namespace strix::ds41 { class EngramRowReader; class LazyEngramRowReader; }
 namespace strix::ds41::hip_routed_rot_lut { class State; }
 namespace strix::ds41::k2 { class Experts; }
 namespace strix::hip_rot_lut { struct MatrixView; }
@@ -173,6 +173,7 @@ struct PrefillOptions {
     std::map<std::string, const std::uint16_t*> shared_router_bf16;
     std::map<std::string, const std::uint8_t*> shared_engram_f8;
     std::shared_ptr<ds41::EngramRowReader> shared_engram_reader;
+    std::shared_ptr<ds41::LazyEngramRowReader> shared_engram_reader_lazy;
     // Same lifetime as shared_weights. Sizing can supply the layer mask without a device owner.
     std::vector<bool> hybrid_layers;
     // Keep the admitted pack with the mask. Reopening it would hash the whole pack again.
