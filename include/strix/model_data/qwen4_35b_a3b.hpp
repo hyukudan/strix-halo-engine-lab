@@ -61,6 +61,9 @@ inline constexpr std::int64_t shortlist_static_rows = 98304;
 inline constexpr std::int64_t tap_layers[] = {19, 23, 27, 31, 35};
 inline constexpr std::string_view tap_point = "adapter_plane";
 } // namespace block_contract
+namespace block_default_rows {
+inline constexpr std::int64_t cuda = 6;
+} // namespace block_default_rows
 inline constexpr std::string_view block_drafter = "dflash2";
 inline constexpr std::string_view block_drafter_repo = "RadixArk/Qwen4-35B-A3B-Dflash2";
 inline constexpr std::string_view block_drafter_tap = "block-input";

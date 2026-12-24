@@ -162,7 +162,7 @@ struct Options {
     bool vision_prepare = false;       // --vision-prepare: opt-in start-time projector/workspace prepare + warm-up (default off)
     std::string dflash_dir;            // --dflash DIR: DFlash-2 block drafter directory (config.json + model.safetensors)
     std::string dflash_tap;            // --dflash-tap block-input|stream0|mean (empty = model default)
-    std::uint32_t dflash_block = 0;    // --dflash-block B: optional draft block cap (>= 2; 0 = checkpoint native block)
+    std::uint32_t dflash_block = 0;    // --dflash-block B: optional draft block cap (>= 2; 0 = model/checkpoint default)
     strix::profile::Name resolved_profile = strix::profile::Name::standard;
     std::vector<std::string> prompt_files;
     std::optional<std::uint32_t> generate;
@@ -562,7 +562,14 @@ public:
             proposer_ = drafter_->block_proposer();
             const auto& c = drafter_->config();
             const std::uint32_t cap = std::min(c.block, engine.window_capacity());
-            max_block_ = o.dflash_block != 0U ? std::min(o.dflash_block, cap) : cap;
+            std::uint32_t default_block = cap;
+            if (qx::kShape.name == strix::model_data::qwen4_35b_a3b::name && c.block >= 8U) {
+                default_block = std::min<std::uint32_t>(
+                    static_cast<std::uint32_t>(
+                        strix::model_data::qwen4_35b_a3b::drafter::policy::block_default_rows::cuda),
+                    cap);
+            }
+            max_block_ = o.dflash_block != 0U ? std::min(o.dflash_block, cap) : default_block;
             if (max_block_ < 2U)
                 throw std::invalid_argument("--dflash: effective block size must be >= 2");
             std::string taps;
