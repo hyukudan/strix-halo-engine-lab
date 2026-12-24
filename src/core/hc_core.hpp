@@ -377,8 +377,11 @@ template <Spec S> __device__ __forceinline__ void stream_store(float* base, std:
     } else base[i] = rounded;
 }
 template <Spec S> __device__ __forceinline__ float post_value(float sigmoid) {
-    const float v = S.post_magnitude * sigmoid;
-    if constexpr (S.post_eps != 0.0F) return v + S.post_eps;
+    // ROCm 10.0 (Clang 23, gfx1151) can miscompile direct reads of these Spec fields.
+    constexpr float magnitude = S.post_magnitude;
+    constexpr float post_eps = S.post_eps;
+    const float v = magnitude * sigmoid;
+    if constexpr (post_eps != 0.0F) return v + post_eps;
     else return v;
 }
 
