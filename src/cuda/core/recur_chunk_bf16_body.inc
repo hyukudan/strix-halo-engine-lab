@@ -179,6 +179,9 @@ struct StageLayout32 {
 constexpr std::size_t kSmemBytes32 = 2ULL * StageLayout32::halfs * sizeof(std::uint16_t);
 
 // 128 CTAs (32 heads x 4 col-tiles of 32 cols), 2 warps (64 threads)/CTA, 100% cp.async double-buffered BF16 MMA.
+// Carries the recurrent state in FP32 registers across the entire prefill call and narrows once on store when
+// ST != f32 (window cadence: !tuning.round_each_row), preserving TC chunked GDN scan throughput under TURBO bf16.
+template <::strix::RecurrentStateType ST = ::strix::RecurrentStateType::f32>
 __global__ void __launch_bounds__(64, 4) chunk_scan_bf16_c32_kernel(
     Rows rows, const std::uint16_t* __restrict__ ws, const std::uint16_t* __restrict__ qk_ws,
     const float* __restrict__ state_in, float* __restrict__ state_out, std::uint32_t count) {
@@ -187,8 +190,7 @@ __global__ void __launch_bounds__(64, 4) chunk_scan_bf16_c32_kernel(
     const std::uint32_t h = blockIdx.x, kh = h % kKeyHeads, nch = gc::chunks(count);
     const int c0 = static_cast<int>(blockIdx.y * 32U);
     const int vw = warp * 16;
-    const float* s_in = state_in + static_cast<std::size_t>(h) * D * D;
-    float* s_out = state_out + static_cast<std::size_t>(h) * D * D;
+    const std::size_t head_base = static_cast<std::size_t>(h) * D * D;
 
     auto load = [&](std::uint32_t c, std::uint16_t* st) {
         const std::uint16_t* blk = ws + (static_cast<std::size_t>(c) * kValueHeads + h) * kBlkHalfs;
@@ -220,8 +222,11 @@ __global__ void __launch_bounds__(64, 4) chunk_scan_bf16_c32_kernel(
 #pragma unroll
     for (int nt = 0; nt < D / 8; ++nt)
 #pragma unroll
-        for (int e = 0; e < 4; ++e)
-            acc[nt][e] = s_in[static_cast<std::size_t>(8 * nt + tcs::c_col(lane, e)) * D + c0 + vw + tcs::c_row(lane, e)];
+        for (int e = 0; e < 4; ++e) {
+            const std::size_t idx = head_base + static_cast<std::size_t>(8 * nt + tcs::c_col(lane, e)) * D + c0 + vw + tcs::c_row(lane, e);
+            if constexpr (ST == ::strix::RecurrentStateType::f32) acc[nt][e] = state_in[idx];
+            else acc[nt][e] = ::strix::attn_core::rstate::Codec<ST>::load(reinterpret_cast<const std::uint16_t*>(state_in)[idx]);
+        }
     load(0U, smem);
     for (std::uint32_t c = 0; c < nch; ++c) {
         if (c + 1U < nch) load(c + 1U, smem + static_cast<int>((c + 1U) & 1U) * StageLayout32::halfs);
@@ -313,6 +318,9 @@ __global__ void __launch_bounds__(64, 4) chunk_scan_bf16_c32_kernel(
 #pragma unroll
     for (int nt = 0; nt < D / 8; ++nt)
 #pragma unroll
-        for (int e = 0; e < 4; ++e)
-            s_out[static_cast<std::size_t>(8 * nt + tcs::c_col(lane, e)) * D + c0 + vw + tcs::c_row(lane, e)] = acc[nt][e];
+        for (int e = 0; e < 4; ++e) {
+            const std::size_t idx = head_base + static_cast<std::size_t>(8 * nt + tcs::c_col(lane, e)) * D + c0 + vw + tcs::c_row(lane, e);
+            if constexpr (ST == ::strix::RecurrentStateType::f32) state_out[idx] = acc[nt][e];
+            else reinterpret_cast<std::uint16_t*>(state_out)[idx] = ::strix::attn_core::rstate::Codec<ST>::store(acc[nt][e]);
+        }
 }

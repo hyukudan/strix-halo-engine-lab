@@ -1072,6 +1072,15 @@ void recurrent_state_tier_wiring() {
             "requires a FAST or TURBO profile");
     refuses([&] { (void)resolve_tier("fast", {{strix::kRecurrentStateAccumEnv, "window"}}); },
             "requires the TURBO profile");
+    // HIP YaRN admission allows explicit rollback values (f32 / row) and refuses unqualified 16-bit / window values.
+    check(dc::yarn_environment_refusal({{strix::kRecurrentStateEnv, "f32"}}, 2).empty(),
+          "YaRN admits STRIX_RECURRENT_STATE=f32 rollback");
+    check(dc::yarn_environment_refusal({{strix::kRecurrentStateAccumEnv, "row"}}, 2).empty(),
+          "YaRN admits STRIX_RECURRENT_STATE_ACCUM=row rollback");
+    check(!dc::yarn_environment_refusal({{strix::kRecurrentStateEnv, "bf16"}}, 2).empty() &&
+              !dc::yarn_environment_refusal({{strix::kRecurrentStateEnv, "f16"}}, 2).empty() &&
+              !dc::yarn_environment_refusal({{strix::kRecurrentStateAccumEnv, "window"}}, 2).empty(),
+          "YaRN refuses unqualified 16-bit recurrent state and window cadence");
 }
 int main(int argc, char** argv) try {
 #ifndef _WIN32

@@ -60,24 +60,71 @@ bool refuses(const Args& a, const Env& env = {}, qo::Entry e = qo::Entry::serve)
 
 int main() {
     try {
-        for (const auto entry : {qo::Entry::serve, qo::Entry::prefill_service, qo::Entry::cli}) {
+        // Resident entries (serve, and CLI with export_state=false) promote FAST -> bf16+row and TURBO -> bf16+window.
+        for (const auto entry : {qo::Entry::serve, qo::Entry::cli}) {
+            const auto resolve_resident = [&](const Args& a, const Env& env = {}) {
+                auto req = parse(with_paths(a), env);
+                if (entry == qo::Entry::cli) req.engine.export_state = false;
+                return qo::resolve(req, entry);
+            };
+            const auto exact_r = resolve_resident({"--profile", "exact"});
+            const auto quality_r = resolve_resident({"--profile", "quality"});
+            const auto fast_r = resolve_resident({"--profile", "fast"});
+            const auto turbo_r = resolve_resident({"--profile", "turbo"});
+            check(exact_r.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      exact_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row &&
+                      exact_r.config.recurrent_state_resolved,
+                  "resident EXACT stays f32 + row");
+            check(quality_r.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      quality_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "resident quality stays f32 + row");
+            check(fast_r.config.recurrent_state == strix::RecurrentStateType::bf16 &&
+                      fast_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "resident FAST promotes recurrent state to bf16 + row");
+            check(turbo_r.config.recurrent_state == strix::RecurrentStateType::bf16 &&
+                      turbo_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::window,
+                  "resident TURBO promotes recurrent state to bf16 + window");
+        }
+
+        // Export routes (prefill_service and default export_state=true CLI) decline automatic profile promotion to bf16
+        // so startup does not crash against the f32-only v1 handoff contract, while still failing closed on explicit env.
+        const auto has_diff = [](const qo::Resolved& r, const char* name, const char* value) {
+            for (const auto& d : r.differences)
+                if (d.name == name && d.value == value && !d.reason.empty()) return true;
+            return false;
+        };
+        for (const auto entry : {qo::Entry::prefill_service, qo::Entry::cli}) {
             const auto exact_r = one({"--profile", "exact"}, entry);
             const auto quality_r = one({"--profile", "quality"}, entry);
             const auto fast_r = one({"--profile", "fast"}, entry);
             const auto turbo_r = one({"--profile", "turbo"}, entry);
             check(exact_r.config.recurrent_state == strix::RecurrentStateType::f32 &&
                       exact_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row &&
-                      exact_r.config.recurrent_state_resolved,
-                  "EXACT stays f32 + row");
+                      exact_r.differences.empty(),
+                  "export EXACT stays f32 + row with no differences");
             check(quality_r.config.recurrent_state == strix::RecurrentStateType::f32 &&
-                      quality_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
-                  "quality stays f32 + row");
-            check(fast_r.config.recurrent_state == strix::RecurrentStateType::bf16 &&
-                      fast_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
-                  "FAST promotes recurrent state to bf16 + row");
-            check(turbo_r.config.recurrent_state == strix::RecurrentStateType::bf16 &&
-                      turbo_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::window,
-                  "TURBO promotes recurrent state to bf16 + window");
+                      quality_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row &&
+                      quality_r.differences.empty(),
+                  "export quality stays f32 + row with no differences");
+            check(fast_r.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      fast_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row &&
+                      has_diff(fast_r, "recurrent_state", "f32"),
+                  "export FAST declines automatic bf16 promotion and records serve_differences");
+            check(turbo_r.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      turbo_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row &&
+                      has_diff(turbo_r, "recurrent_state", "f32") &&
+                      has_diff(turbo_r, "recurrent_state_cadence", "row"),
+                  "export TURBO declines automatic bf16+window promotion and records serve_differences");
+            const auto fast_f32_exp = one({"--profile", "fast"}, entry, Env{{"STRIX_RECURRENT_STATE", "f32"}});
+            check(fast_f32_exp.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      fast_f32_exp.differences.empty(),
+                  "export FAST explicit f32 rollback succeeds with no declined-promotion difference");
+            check(refuses({"--profile", "fast"}, Env{{"STRIX_RECURRENT_STATE", "bf16"}}, entry),
+                  "export FAST fails closed on explicit STRIX_RECURRENT_STATE=bf16");
+            check(refuses({"--profile", "turbo"}, Env{{"STRIX_RECURRENT_STATE", "bf16"}}, entry),
+                  "export TURBO fails closed on explicit STRIX_RECURRENT_STATE=bf16");
+            check(refuses({"--profile", "turbo"}, Env{{"STRIX_RECURRENT_STATE", "f16"}}, entry),
+                  "export TURBO fails closed on explicit STRIX_RECURRENT_STATE=f16");
         }
 
         const auto exact_r = one({"--profile", "exact"}, qo::Entry::serve);

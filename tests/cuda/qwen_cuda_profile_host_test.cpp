@@ -95,19 +95,31 @@ void same_request(const std::string& label, const Args& a, const Env& env = {}) 
     check(serve.contract == cli.contract && serve.contract == service.contract, label + ": contract differs");
     check(serve.resolution.notices() == cli.resolution.notices(), label + ": notices differ");
     check(diff(service.config, cli.config).empty(), label + ": prefill-service vs cli engine values differ");
-    std::set<std::string> named;
+    std::set<std::string> named, export_named;
     for (const auto& d : serve.differences) {
         named.insert(d.name);
         check(!d.reason.empty() && !d.value.empty(), label + ": difference " + d.name + " has no reason/value");
     }
+    for (const auto& d : cli.differences) {
+        export_named.insert(d.name);
+        check(!d.reason.empty() && !d.value.empty(), label + ": cli difference " + d.name + " has no reason/value");
+    }
+    check(cli.differences.size() == service.differences.size(), label + ": cli and service record the same differences");
     for (const auto& name : diff(serve.config, cli.config))
-        check(named.count(name) == 1, label + ": unexplained serve/cli difference in " + name);
+        check(named.count(name) + export_named.count(name) == 1, label + ": unexplained serve/cli difference in " + name);
     check(named == std::set<std::string>({"decode", "export_state", "release_by_layer", "block_schedule"}),
           label + ": serve differences are the three role levers and the flat block schedule");
     check(serve.config.block_schedule == std::vector<std::uint32_t>({8192}) &&
           cli.config.block_schedule == std::vector<std::uint32_t>({1024, 2048, 4096, 8192}) && cli.config.block_schedule == service.config.block_schedule,
           label + ": serve runs flat blocks of the schedule maximum, the hand-off entries keep the ramp");
-    check(cli.differences.empty() && service.differences.empty(), label + ": cli/service name no differences when --model is given");
+    const bool rstate_declined = serve.config.recurrent_state != cli.config.recurrent_state;
+    if (rstate_declined) {
+        check(export_named.count("recurrent_state") == 1 && cli.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                  service.config.recurrent_state == strix::RecurrentStateType::f32,
+              label + ": export entries decline automatic bf16 promotion and name recurrent_state");
+    } else {
+        check(cli.differences.empty() && service.differences.empty(), label + ": cli/service name no differences when --model is given");
+    }
     check(serve.config.decode && !serve.config.export_state && !serve.config.release_by_layer, label + ": serve role values");
     check(!cli.config.decode && cli.config.export_state && cli.config.release_by_layer, label + ": cli keeps the Config defaults");
 }
@@ -534,8 +546,9 @@ void turbo_binding() {
               serve.contract.find("gsq-iq-i8mma-turbo-cuda-v1") != std::string::npos,
           "turbo: TURBO expert arithmetic in both entries");
     check(qo::numerical_identity(serve.config).hash != qo::numerical_identity(plain.config).hash, "turbo: own numerical identity");
-    check(diff(serve.config, cli.config) == std::set<std::string>({"decode", "export_state", "release_by_layer"}),
-          "turbo: same values in both entries");
+    check(diff(serve.config, cli.config) == std::set<std::string>({"decode", "export_state", "release_by_layer",
+                                                                    "recurrent_state", "recurrent_state_cadence"}),
+          "turbo: serve and export-CLI differ only in role levers and declined bf16+window recurrent state");
     check(!plain.config.turbo_onfly_nvfp4 && plain.config.turbo_namespace.empty() &&
               qo::effective_config_json(plain).find("turbo_weights") == std::string::npos &&
               qo::effective_config_json(serve).find("\"turbo_weights\"") != std::string::npos,
@@ -586,9 +599,13 @@ void turbo_binding() {
               "turbo contract and effective config carry the per-regime expert rule: " + r.contract);
     }
     const auto tserve = qo::resolve(treq, qo::Entry::serve), tcli = qo::resolve(treq, qo::Entry::cli);
+    auto treq_resident = treq;
+    treq_resident.engine.export_state = false;
+    const auto tcli_resident = qo::resolve(treq_resident, qo::Entry::cli);
     check(tserve.contract == tcli.contract && tserve.choice == tcli.choice &&
-              qo::numerical_identity(tserve.config).hash == qo::numerical_identity(tcli.config).hash,
-          "turbo bundle: serve == CLI contract, choice and numerical identity");
+              qo::numerical_identity(tserve.config).hash == qo::numerical_identity(tcli_resident.config).hash &&
+              qo::numerical_identity(tserve.config).hash != qo::numerical_identity(tcli.config).hash,
+          "turbo bundle: serve == resident CLI numerical identity; export CLI declines bf16+window to f32+row");
     const auto outside = [&](const Args& extra, const std::string& why) {
         Args args{"--profile", "turbo"};
         args.insert(args.end(), extra.begin(), extra.end());

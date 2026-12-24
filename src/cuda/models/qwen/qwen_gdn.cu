@@ -453,6 +453,22 @@ std::uint16_t* ensure_qk_bf16(std::uint32_t count) {
     }
     return ws;
 }
+template <RecurrentStateType ST>
+void launch_scan_c32(const Rows& rows, const std::uint16_t* ws16, const std::uint16_t* qk16,
+    const float* state_in, float* state_out, std::uint32_t count, cudaStream_t stream) {
+    static std::uint64_t attr_mask = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
+    if (!bit || (attr_mask & bit) == 0ULL) {
+        check(cudaFuncSetAttribute(chunk_scan_bf16_c32_kernel<ST>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(kSmemBytes32)), "gdn bf16 chunk smem");
+        attr_mask |= bit;
+    }
+    chunk_scan_bf16_c32_kernel<ST><<<dim3(kValueHeads, gc::kDim / 32U), 64, kSmemBytes32, stream>>>(
+        rows, ws16, qk16, state_in, state_out, count);
+    check(cudaGetLastError(), "gdn bf16 chunk scan");
+}
 }  // namespace bf16c
 
 int chunk_mode() {
@@ -552,25 +568,31 @@ void launch_core_split(const std::uint16_t* input, std::uint64_t input_stride, c
         launch_conv(rows, count, conv_state, scratch, w, t, stream);
     }
     if (dop) cudaEventRecord(ev[2], stream);
-    if (count >= 64U && gdn_tc::chunk_enabled() && tuning.state_type == RecurrentStateType::f32) {
+    // Preserve Tensor Core BF16 chunked GDN scan (mode 3, default in CUDA TURBO) when typed state runs under
+    // window cadence (!tuning.round_each_row): chunk_scan_bf16_c32_kernel<ST> carries FP32 in registers across
+    // the prefill block and narrows once on store. Per-row rounding (round_each_row == true) and TF32 modes 1/2
+    // fall back to launch_recurrence_split for typed 16-bit states.
+    const bool tc_bf16_chunk_admitted = gdn_tc::chunk_mode() == 3 &&
+        (tuning.state_type == RecurrentStateType::f32 || !tuning.round_each_row);
+    if (count >= 64U && gdn_tc::chunk_enabled() &&
+        (tuning.state_type == RecurrentStateType::f32 || tc_bf16_chunk_admitted)) {
         if (gdn_tc::chunk_mode() == 3) {
             std::uint16_t* ws16 = gdn_tc::bf16c::ensure_ws_bf16(count);
             std::uint16_t* qk16 = gdn_tc::bf16c::ensure_qk_bf16(count);
             gdn_tc::bf16c::chunk_prep_bf16_kernel<<<dim3(gdn_tc::gc::chunks(count), kValueHeads), 128, 0, stream>>>(rows, ws16, qk16, count);
             check(cudaGetLastError(), "gdn bf16 chunk prep");
             if (dop) cudaEventRecord(ev[3], stream);
-            static std::uint64_t attr3_mask = 0;
-            int dev = 0;
-            cudaGetDevice(&dev);
-            const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
-            if (!bit || (attr3_mask & bit) == 0ULL) {
-                check(cudaFuncSetAttribute(gdn_tc::bf16c::chunk_scan_bf16_c32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                           static_cast<int>(gdn_tc::bf16c::kSmemBytes32)), "gdn bf16 chunk smem");
-                attr3_mask |= bit;
+            switch (tuning.state_type) {
+            case RecurrentStateType::f32:
+                gdn_tc::bf16c::launch_scan_c32<RecurrentStateType::f32>(rows, ws16, qk16, state_in, state_out, count, stream);
+                break;
+            case RecurrentStateType::bf16:
+                gdn_tc::bf16c::launch_scan_c32<RecurrentStateType::bf16>(rows, ws16, qk16, state_in, state_out, count, stream);
+                break;
+            case RecurrentStateType::f16:
+                gdn_tc::bf16c::launch_scan_c32<RecurrentStateType::f16>(rows, ws16, qk16, state_in, state_out, count, stream);
+                break;
             }
-            gdn_tc::bf16c::chunk_scan_bf16_c32_kernel<<<dim3(kValueHeads, gdn_tc::gc::kDim / 32U), 64, gdn_tc::bf16c::kSmemBytes32, stream>>>(
-                rows, ws16, qk16, state_in, state_out, count);
-            check(cudaGetLastError(), "gdn bf16 chunk scan");
         } else {
             float* ws = gdn_tc::ensure_ws(count);
             gdn_tc::chunk_prep_qwen_kernel<<<dim3(gdn_tc::gc::chunks(count), kValueHeads), 128, 0, stream>>>(rows, ws, count);
