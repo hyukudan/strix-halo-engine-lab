@@ -1,0 +1,165 @@
+schema = "strix-model/v1"
+name = "hy4.1-flash"
+
+# Descriptive entry for the Hy4.1-flash release (GGUF architecture hy_v4_flash; text_config and vision_config are
+# identical to Hy4-flash). strix-serve --model hy4_1_flash selects the hy4_flash ServiceFactory
+# (src/hy4/serve/session_service.cpp). Geometry, tensor names and shapes come from the pack
+# (src/weight/adapters/hy4.cpp). Pair timings are scoped to a deployment receipt.
+
+[weights.role]
+experts = "q4_k"
+
+[sampling]
+temperature = 0.9
+top_p = 1.0
+top_k = -1
+repetition_penalty = 1.05
+
+# Launchers project these columns into the engine's native, gated registry.
+[presets]
+default = "fast"
+native_kv = "bf16 latent"
+reference = "base"
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+levers = "turbo"
+
+# Exact arms for the whole-model rank (CLI and served lanes). Copy is available
+# with either model drafter and supplies proposals when neither asset is present.
+[drafter]
+kind = "model"
+
+[drafter.policy]
+lookup = true
+mtp = true
+# Disabled until DFly2 v4.1 fuse012 / logit_correction is implemented in src/hy4/.
+block = false
+block_sidecar = "official/model-00148-of-00148.safetensors"
+block_probe_min_tokens = 2.5
+# Pair (TP2) gate of the block arm: there the bundled head verifies R3 windows at ~63 ms
+# and a DFly2 R8 pass costs ~80 ms, so the block arm ties only at >= 4.0 tokens per
+# pass (record route receipt: one 6-pass probe at 3.0 lost ~150 ms of 6.6 s, -1.6 %).
+block_probe_min_tokens_pair = 4.0
+block_wins_ties = true
+# DFly2 device forms (hy4dec; env STRIX_HY4_DFLY_SPARSE / _DEVICE_CHAIN / _CONFIDENCE override): sparse = the
+# draft MLA reads the target's selected key list plus its causal block suffix (admits the arm past 2048 keys);
+# device_chain = proposals chained by resident ids (2 syncs per block); confidence = the shard's confidence head
+# trims the window. Defaults follow the one-node A/B (wave4 dec_hy4).
+block_confidence = false
+block_device_chain = true
+# From this prompt length the DFly2 block arm starts as the selector's incumbent (arm 0) and MTP is the challenger;
+# below it MTP starts. 0 = never. Off switch: STRIX_HY4_DFLY_FIRST=0. Earlier evidence (one node k15 prose, DFly2
+# forced, not through this order): 8192 DFly2 25.44 vs MTP 23.4-24.1 tok/s; 2048 DFly2 23.1-23.4 vs MTP 25.1. The
+# order first ran on one node in k-hy4-t1 (FAST CLI, gen 128, ids equal): DFly2 first 23.08 vs MTP first 23.50 tok/s at
+# 8192 (DFly2 led 45 of 51 passes but paid 3.98 rows/pass vs 3.58: more rejected rows), and 26.92 vs 27.92 at 32500
+# (DFly2 first lost its early passes to the MTP probe and never led again; MTP first probed DFly2, which then led 31 of
+# 41 passes at E 3.10). DFly2 first lost at both lengths, so MTP starts.
+block_first_min_context = 0
+block_sparse = true
+block_step_ms = 0.5
+block_flush_ms = 8.0
+
+[multi_device]
+version = 1
+order = ["concurrent", "measured_decode", "pair_prefill", "pair_decode_fast", "pair_decode"]
+
+[multi_device.forms.layers]
+ranks = 2
+axis = "layer"
+wire = "reference"
+
+[multi_device.forms.tensor]
+ranks = 2
+wire = "bf16-exact"
+expert_partition = "slots"
+expert_shares = [0.5, 0.5]
+draft_placement = "split"
+
+# The whole model also fits one node (the served one-node launch, speculation on): two such nodes serve independent
+# requests as replicas behind strix-router. One ready request keeps the pair forms below (the regime is first because
+# the pair regimes carry no concurrency bound); two or more (strix-serve --concurrency N, the router's endpoints) give
+# each request one whole node.
+[multi_device.forms.replica]
+ranks = 2
+objective = "throughput"
+
+[multi_device.regimes.concurrent]
+phase = "request"
+min_ready_requests = 2
+prefer = ["replica"]
+
+[multi_device.regimes.measured_decode]
+phase = "decode"
+min_tier = "fast"
+prefer = ["tensor"]
+lever = "hy4_tp_mtp_decode"
+measured = true
+
+[multi_device.regimes.pair_prefill]
+phase = "prefill"
+prefer = ["layers"]
+
+# FAST / TURBO pair decode: whole-model TP (same ids as one node; d@2k 30.7 tok/s with the drafters vs 17.7 on the
+# layer split, plain 21.9 vs 22.6 record, one binary). EXACT keeps the layer split below.
+[multi_device.regimes.pair_decode_fast]
+phase = "decode"
+min_tier = "fast"
+prefer = ["tensor"]
+
+[multi_device.regimes.pair_decode]
+phase = "decode"
+prefer = ["layers"]
+
+# Engine-read switches of this model that a [multi_device] key is planned to replace (listed in the effective
+# config when set; they still act inside the engine).
+[multi_device.legacy_env]
+STRIX_HY4_TP_JOIN_BF16 = "forms.tensor.wire"
+STRIX_HY4_TP_DRAFT = "forms.tensor.draft_placement"
+
+# Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
+[catalogue]
+engines = ["hy4", "hy4-flash", "hy4.1-flash"]
+
+[moe]
+# Qualification candidates. Defaults require a matching sealed FAST promotion.
+prefill_operands = [
+  { id = "hy4-sm120-nvfp4-2048-8192", device = "sm_120", operand = "nvfp4", first = 2048, last = 8192 },
+  { id = "hy4-gfx1151-iu4-2048-8192", device = "gfx1151", operand = "iu4", first = 2048, last = 8192 },
+]
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["0:all", "41:all"]
+evidence = "tools/a4_quality/README.md"
+
+# Executable decode spec (strix-model/v2 stage graph) that src/exec/lowering.cpp lowers onto the backend catalogue.
+[exec]
+spec = "spec/hy4-flash.toml"
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 42
+width = 3072
+mixer_units = 32
+dense_units = 1
+experts = 512
+top_k = 16
+vocab_units = 120832
+join_bytes_per_row = 12288
+seam_bytes_per_row = 24576
+join = "reduce"
+expert_join = "reduce"
+reduce_reference_world = 0
+drafter = true
