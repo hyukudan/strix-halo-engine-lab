@@ -18,6 +18,12 @@
 #include <unordered_map>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <fcntl.h>
 #include <io.h>
 #include <malloc.h>
@@ -113,8 +119,11 @@ std::uint64_t make_cache_key(std::uint32_t file_index, std::uint64_t offset) {
 struct RowReader::PayloadCache {
     struct Entry {
         std::uint64_t offset = 0;
-        bool referenced = false;
+        std::uint16_t hits = 0;        // saturating hit counter [0, 65535] inside former 7-byte padding
+        std::uint8_t referenced = 0;   // CLOCK second-chance bit (0 or 1)
+        std::uint8_t reserved = 0;
     };
+    static_assert(sizeof(Entry) == 16U);
     static constexpr std::size_t kMaxCapacity = std::size_t{1} << 29U;  // up to 536M entries (~64+ GiB)
     std::size_t row_bytes = 0;
     std::vector<Entry> entries;
@@ -152,7 +161,8 @@ struct RowReader::PayloadCache {
         while (index[p] != 0U) {
             auto& e = entries[index[p] - 1U];
             if (e.offset == offset) {
-                e.referenced = true;
+                e.referenced = 1U;
+                e.hits = static_cast<std::uint16_t>(e.hits + static_cast<std::uint16_t>(e.hits < 0xFFFFU));
                 std::memcpy(out, bytes(index[p] - 1U), row_bytes);
                 return true;
             }
@@ -184,7 +194,9 @@ struct RowReader::PayloadCache {
         while (index[probe] != 0U) {
             auto& existing = entries[index[probe] - 1U];
             if (existing.offset == offset) {
-                existing.referenced = true;
+                existing.referenced = 1U;
+                existing.hits =
+                    static_cast<std::uint16_t>(existing.hits + static_cast<std::uint16_t>(existing.hits < 0xFFFFU));
                 return false;
             }
             probe = (probe + 1U) & mask;
@@ -192,8 +204,11 @@ struct RowReader::PayloadCache {
         std::size_t slot = used;
         if (used < entries.size()) ++used;
         else {
-            while (entries[hand].referenced) {
-                entries[hand].referenced = false;
+            while (entries[hand].referenced != 0U) {
+                entries[hand].referenced = 0U;
+                if (entries[hand].hits > 1U) {
+                    entries[hand].hits = static_cast<std::uint16_t>((entries[hand].hits + 1U) >> 1U);
+                }
                 hand = (hand + 1U) % entries.size();
             }
             slot = hand;
@@ -203,12 +218,19 @@ struct RowReader::PayloadCache {
         }
         auto& e = entries[slot];
         e.offset = offset;
-        e.referenced = initially_referenced;
+        e.hits = initially_referenced ? 1U : 0U;
+        e.referenced = initially_referenced ? 1U : 0U;
+        e.reserved = 0U;
         std::memcpy(bytes(slot), src, row_bytes);
         std::size_t p = bucket(offset);
         while (index[p] != 0U) p = (p + 1U) & mask;
         index[p] = static_cast<std::uint32_t>(slot + 1U);
         return true;
+    }
+    void clear() noexcept {
+        std::fill(index.begin(), index.end(), 0U);
+        used = 0U;
+        hand = 0U;
     }
 };
 
@@ -231,6 +253,16 @@ void RowReader::init(const std::filesystem::path* default_file, const ReaderOpti
     require(threads >= 1 && threads <= 256 && !tables_.empty() && row_bytes_ >= 1U && row_bytes_ <= page_size,
             "Engram reader configuration");
     cache_i8_bf16_ = options.cache_i8_bf16;
+    disk_row_scale_ = options.disk_row_scale;
+    if (options.snapshot.has_value()) {
+        snapshot_opts_ = *options.snapshot;
+        if (snapshot_opts_.max_bytes == 0ULL) {
+            snapshot_opts_.load_path.clear();
+            snapshot_opts_.save_path.clear();
+        }
+    } else {
+        snapshot_opts_ = resolve_snapshot_options(payload_cache_bytes);
+    }
     if (cache_i8_bf16_) {
         require(row_bytes_ >= 2U && (row_bytes_ % 2U) == 0U, "Engram i8_bf16 cache codec requires even BF16 row_bytes");
         output_row_bytes_ = row_bytes_ / 2U + 2U;
@@ -304,6 +336,13 @@ void RowReader::init(const std::filesystem::path* default_file, const ReaderOpti
     // Avoid spawning idle worker threads (and their per-thread page buffers) when io_uring is active on every file;
     // workers are still lazily spawned if a non-ring fallback read is ever needed.
     if (!all_ring) ensure_workers();
+    if (cache_ && !snapshot_opts_.load_path.empty() && snapshot_opts_.max_bytes != 0ULL) {
+        const auto loaded = load_snapshot_unlocked(snapshot_opts_.load_path, snapshot_opts_.max_bytes);
+        if (!loaded.ok && !loaded.missing) {
+            std::fprintf(stderr, "engram_hot_snapshot action=ignore path=%s reason=\"%s\"\n",
+                         snapshot_opts_.load_path.string().c_str(), loaded.error.c_str());
+        }
+    }
 }
 
 void RowReader::ensure_workers() {
@@ -319,16 +358,30 @@ RowReader::~RowReader() {
     }
     wake_.notify_all();
     for (auto& t : threads_) t.join();
+    if (cache_ && !snapshot_opts_.save_path.empty() && snapshot_opts_.max_bytes != 0ULL) {
+        const bool clean_same_path = (snapshot_opts_.load_path == snapshot_opts_.save_path) &&
+                                     (stats_.snapshot_loaded_entries > 0ULL) &&
+                                     (stats_.committed_inserts == 0ULL) &&
+                                     (stats_.payload_misses == 0ULL);
+        if (!clean_same_path && cache_->used > 0U) {
+            const auto saved = save_snapshot_unlocked(snapshot_opts_.save_path, snapshot_opts_.max_bytes);
+            if (!saved.ok) {
+                std::fprintf(stderr, "engram_hot_snapshot action=save_failed path=%s reason=\"%s\"\n",
+                             snapshot_opts_.save_path.string().c_str(), saved.error.c_str());
+            }
+        }
+    }
     if (cache_) {
         const auto s = stats();
-        std::fprintf(stderr, "engram_payload_cache requests=%llu hits=%llu misses=%llu duplicates=%llu hit_bytes=%llu duplicate_bytes=%llu read_bytes=%llu output_bytes=%llu capacity=%llu entries=%llu storage_bytes=%llu evictions=%llu committed=%llu discarded_spec=%llu\n",
+        std::fprintf(stderr, "engram_payload_cache requests=%llu hits=%llu misses=%llu duplicates=%llu hit_bytes=%llu duplicate_bytes=%llu read_bytes=%llu output_bytes=%llu capacity=%llu entries=%llu storage_bytes=%llu evictions=%llu committed=%llu discarded_spec=%llu snap_loaded=%llu snap_saved=%llu\n",
                      static_cast<unsigned long long>(s.requests), static_cast<unsigned long long>(s.payload_hits),
                      static_cast<unsigned long long>(s.payload_misses), static_cast<unsigned long long>(s.batch_duplicates),
                      static_cast<unsigned long long>(s.payload_hit_bytes), static_cast<unsigned long long>(s.duplicate_bytes),
                      static_cast<unsigned long long>(s.page_bytes), static_cast<unsigned long long>(s.output_bytes),
                      static_cast<unsigned long long>(s.cache_capacity), static_cast<unsigned long long>(s.cache_entries),
                      static_cast<unsigned long long>(s.cache_storage_bytes), static_cast<unsigned long long>(s.cache_evictions),
-                     static_cast<unsigned long long>(s.committed_inserts), static_cast<unsigned long long>(s.discarded_spec_misses));
+                     static_cast<unsigned long long>(s.committed_inserts), static_cast<unsigned long long>(s.discarded_spec_misses),
+                     static_cast<unsigned long long>(s.snapshot_loaded_entries), static_cast<unsigned long long>(s.snapshot_saved_entries));
     }
     ring_.reset();
     files_.clear();
@@ -603,6 +656,169 @@ void RowReader::discard_speculative() {
     stats_.discarded_spec_misses += staged_misses_.size();
     staged_misses_.clear();
     staged_payload_.clear();
+}
+
+SnapshotGeometry RowReader::snapshot_geometry() const {
+    SnapshotGeometry g{};
+    g.disk_row_bytes = row_bytes_;
+    g.payload_row_bytes = output_row_bytes_;
+    g.row_scale = cache_i8_bf16_ ? RowScale::i8_bf16_per_row : disk_row_scale_;
+    g.tables.reserve(tables_.size());
+    for (std::size_t t = 0U; t < tables_.size(); ++t) {
+        g.tables.push_back(SnapshotTableView{tables_[t].rows, static_cast<std::uint32_t>(t)});
+    }
+    g.model_digest = snapshot_opts_.model_digest;
+    return g;
+}
+
+SnapshotLoadResult RowReader::load_snapshot_unlocked(const std::filesystem::path& path,
+                                                     std::uint64_t max_bytes) noexcept {
+    SnapshotLoadResult res{};
+    if (!cache_ || cache_->entries.empty()) {
+        res.error = "payload cache disabled";
+        return res;
+    }
+    try {
+        struct PrepareCtx {
+            RowReader* self = nullptr;
+            bool prepared = false;
+        } ctx{this, false};
+
+        auto prepare_fn = [](void* raw_ctx, std::span<const std::uint64_t> packed_keys) -> std::uint8_t* {
+            auto* c = static_cast<PrepareCtx*>(raw_ctx);
+            auto* self = c->self;
+            auto* cache = self->cache_.get();
+            if (packed_keys.size() > cache->entries.size()) return nullptr;
+
+            cache->clear();
+            c->prepared = true;
+            const std::size_t mask = cache->index.size() - 1U;
+            for (std::size_t i = 0U; i < packed_keys.size(); ++i) {
+                const std::uint64_t pk = packed_keys[i];
+                const std::uint8_t tbl = unpack_snapshot_table(pk);
+                const std::uint64_t row = unpack_snapshot_row(pk);
+                const std::uint8_t heat = unpack_snapshot_heat(pk);
+                const std::uint32_t fi = self->table_file_[tbl];
+                const std::uint64_t off = self->tables_[tbl].file_offset + row * self->row_bytes_;
+                if (fi >= 256U || (off >> 56U) != 0ULL) {
+                    cache->clear();
+                    return nullptr;
+                }
+                const std::uint64_t cache_key = (static_cast<std::uint64_t>(fi) << 56U) | off;
+                std::size_t p = cache->bucket(cache_key);
+                while (cache->index[p] != 0U) {
+                    if (cache->entries[cache->index[p] - 1U].offset == cache_key) {
+                        cache->clear();
+                        return nullptr;
+                    }
+                    p = (p + 1U) & mask;
+                }
+                auto& e = cache->entries[i];
+                e.offset = cache_key;
+                e.referenced = 1U;
+                e.hits = std::max<std::uint16_t>(1U, static_cast<std::uint16_t>(heat >> 1U));
+                e.reserved = 0U;
+                cache->index[p] = static_cast<std::uint32_t>(i + 1U);
+            }
+            cache->used = packed_keys.size();
+            cache->hand = 0U;
+            return cache->payload.get();
+        };
+
+        const auto geom = snapshot_geometry();
+        res = read_hot_snapshot(path, geom, static_cast<std::uint64_t>(cache_->entries.size()), max_bytes,
+                                prepare_fn, &ctx);
+        if (!res.ok) {
+            if (ctx.prepared) cache_->clear();
+        } else {
+            stats_.snapshot_loaded_entries = res.loaded_entries;
+        }
+    } catch (const std::exception& e) {
+        cache_->clear();
+        res.ok = false;
+        res.error = e.what();
+    } catch (...) {
+        cache_->clear();
+        res.ok = false;
+        res.error = "unknown exception loading hot snapshot";
+    }
+    return res;
+}
+
+SnapshotSaveResult RowReader::save_snapshot_unlocked(const std::filesystem::path& path,
+                                                     std::uint64_t max_bytes) noexcept {
+    SnapshotSaveResult res{};
+    if (!cache_ || cache_->entries.empty()) {
+        res.error = "payload cache disabled";
+        return res;
+    }
+    if (max_bytes == 0ULL) {
+        res.error = "snapshot budget is zero";
+        return res;
+    }
+    try {
+        const auto geom = snapshot_geometry();
+        const std::uint64_t max_entries = snapshot_max_entries_for_budget(
+            max_bytes, static_cast<std::uint32_t>(tables_.size()), output_row_bytes_);
+        const std::size_t cap_entries =
+            static_cast<std::size_t>(std::min<std::uint64_t>(max_entries, cache_->used));
+
+        auto score_of = [&](std::size_t slot) noexcept -> std::uint16_t {
+            const auto& e = cache_->entries[slot];
+            const std::uint32_t raw =
+                (static_cast<std::uint32_t>(e.hits) << 1U) | static_cast<std::uint32_t>(e.referenced != 0U);
+            return static_cast<std::uint16_t>(std::min<std::uint32_t>(65535U, raw));
+        };
+        auto key_of = [&](std::size_t slot, std::uint64_t& packed_out) noexcept -> bool {
+            const auto& e = cache_->entries[slot];
+            const std::uint32_t fi = static_cast<std::uint32_t>(e.offset >> 56U);
+            const std::uint64_t off = e.offset & 0x00FFFFFFFFFFFFFFULL;
+            for (std::size_t t = 0U; t < tables_.size(); ++t) {
+                if (table_file_[t] != fi) continue;
+                const std::uint64_t base = tables_[t].file_offset;
+                const std::uint64_t span_bytes = tables_[t].rows * static_cast<std::uint64_t>(row_bytes_);
+                if (off >= base && (off - base) < span_bytes && ((off - base) % row_bytes_) == 0ULL) {
+                    const std::uint64_t row = (off - base) / row_bytes_;
+                    const std::uint8_t heat =
+                        static_cast<std::uint8_t>(std::clamp<std::uint32_t>(e.hits, 1U, 255U));
+                    packed_out = pack_snapshot_key(heat, static_cast<std::uint8_t>(t), row);
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const auto winners = select_hot_snapshot_winners(cache_->used, cap_entries, score_of, key_of);
+        res = write_hot_snapshot(path, geom, winners, cache_->payload.get(), cache_->entries.size());
+        if (res.ok) {
+            stats_.snapshot_saved_entries = res.saved_entries;
+        }
+    } catch (const std::exception& e) {
+        res.ok = false;
+        res.error = e.what();
+    } catch (...) {
+        res.ok = false;
+        res.error = "unknown exception saving hot snapshot";
+    }
+    return res;
+}
+
+SnapshotLoadResult RowReader::load_snapshot(const std::filesystem::path& path,
+                                            std::optional<std::uint64_t> max_bytes) {
+    std::lock_guard<std::mutex> caller(read_mutex_);
+    const std::uint64_t budget = max_bytes.has_value()
+        ? *max_bytes
+        : (snapshot_opts_.max_bytes != 0ULL ? snapshot_opts_.max_bytes : (kSnapshotDefaultMaxMiB << 20U));
+    return load_snapshot_unlocked(path, budget);
+}
+
+SnapshotSaveResult RowReader::save_snapshot(const std::filesystem::path& path,
+                                            std::optional<std::uint64_t> max_bytes) {
+    std::lock_guard<std::mutex> caller(read_mutex_);
+    const std::uint64_t budget = max_bytes.has_value()
+        ? *max_bytes
+        : (snapshot_opts_.max_bytes != 0ULL ? snapshot_opts_.max_bytes : (kSnapshotDefaultMaxMiB << 20U));
+    return save_snapshot_unlocked(path, budget);
 }
 
 bool RowReader::payload_cache() const noexcept { return cache_ && !cache_->entries.empty(); }
