@@ -17,6 +17,20 @@ top_k = -1
 repetition_penalty = 1.05
 
 # Launchers project these columns into the engine's native, gated registry.
+# Measured prefill sweep on 1x Strix Halo (cluster1, gfx1151, ROCm 10.2, 42L 81.167 GiB resident):
+#   - Window scaling (int4_g128 form 71 iu8 WMMA, all 4 levers OFF, 100% bitwise identical across R):
+#       1K prompt: R=32 128.2 -> R=64 193.4 -> R=128 279.4 -> R=256 379.2 -> R=512 471.9 -> R=1024 553.9 tok/s (4.32x)
+#       2K prompt: R=1024 506.9 -> R=2048 602.3 tok/s (+18.8%, bitwise exact); FAST default prompt_rows=4096.
+#   - Promoted ON by default:
+#       * pf_mha=1 (FAST/TURBO incumbent, STRIX_HY4_PF_MHA=0 rollback): 1K +1.39% (551.3->559.0 / 574.0 tok/s,
+#         cos=0.99819, KL=1.29e-5), 2K +4.83% (602.3->631.4 tok/s, cos=0.99707, KL=1e-7), top-1 & top-5 exact.
+#       * moe_route_bf16=1 (bit-exact default ON for int4_g128 in hy4_hip_forward, STRIX_HY4_MOE_ROUTE_BF16=0 rollback):
+#         100% bitwise identical (max_d=0, KL=0), halves rawdots UMA (192->96 MiB @ R=2048), +3.47% over base
+#         (551.3->570.4 tok/s @ 1K), +3.20% over MHA (574.0->592.4 tok/s @ 1K), +3.07% over MHA (631.4->650.8 tok/s @ 2K).
+#   - Kept opt-in (FAST/TURBO):
+#       * pf_router_wmma=1 (BF16 router WMMA fixed for 41/41 layers, +123 MiB): +1.53% @ 1K (592.4->601.4 tok/s) and
+#         +0.58% @ 2K (650.8->654.5 tok/s) over MHA+BF16, cos=0.9976..0.9984, KL<=1.1e-5, top-1 match; bit-changing.
+#       * prompt_q8_f16=1: measured slower (-3.8% clean, 551.3->530.9 tok/s @ R=1024) vs q8a8_rows + pf_a8_producer.
 [presets]
 default = "fast"
 native_kv = "bf16 latent"
