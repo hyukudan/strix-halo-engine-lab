@@ -397,7 +397,7 @@ void serve_pair(const Options& options) {
     hello.contract[1] = engine->hidden_row_bytes();
     hello.contract[2] = engine->vocab();
     hello.contract[3] = strix::envcfg::flag("STRIX_DECODE_FUSE", true);
-    hello.contract[4] = strix::envcfg::flag("STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH", false);
+    hello.contract[4] = strix::envcfg::flag("STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH", true);
     hello.offers[0] = engine->slot_group_rows();
     hello.offers[1] = engine->packed_slot_state_bytes(local_options.max_positions);
     const auto peer = sv::agree_pair_cohort(backend, *link, hello);

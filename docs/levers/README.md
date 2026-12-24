@@ -165,7 +165,6 @@ Removal candidates, not proven dead.
 - `STRIX_QSA_PREFILL_SCATTER`
 - `STRIX_QWEN35_MTP_KV_CATCHUP`
 - `STRIX_QWEN35_PREFILL_LIVENESS`
-- `STRIX_QWEN_PACKED_GDN_GROUPED`
 - `STRIX_QWEN_PAIR_LOGITS_DIGEST`
 - `STRIX_QWEN_PF_PIPE_PEER`
 - `STRIX_QWEN_PF_PIPE_RANK`
@@ -2135,8 +2134,8 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_MODEL_DESCRIPTION` | text | site | unclassified | `docs/engine/adding-a-model.es.md` |
 | `STRIX_QWEN_MODEL_DESCRIPTION_CHECK` | text | site | diagnostic | `docs/engine/adding-a-model.es.md` |
 | `STRIX_QWEN_MOE_WAVE_PAIR` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_QWEN_PACKED_GDN_GROUPED` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH` | flag | on | exact | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_QWEN_PACKED_GDN_GROUPED` | flag | on | exact | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_QWEN_PAIR_FIRST_FRAME` | text | site | unclassified | `docs/engine/prefill/pair-prefill.es.md` |
 | `STRIX_QWEN_PAIR_LOGITS_DIGEST` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_PAIR_NATIVE_TAIL` | flag | off | fast | `docs/engine/prefill/pair-prefill.md` |

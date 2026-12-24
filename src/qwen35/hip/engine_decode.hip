@@ -556,7 +556,7 @@ void HipEngine::Impl::reset_slot(unsigned index) {
 
 void HipEngine::Impl::gdn_slots(const Layer& y, std::size_t gi, GdnProjections operands, std::span<const SlotGroup> packed,
                                 unsigned eager) {
-    static const bool grouped = strix::envcfg::flag("STRIX_QWEN_PACKED_GDN_GROUPED", false);
+    static const bool grouped = strix::envcfg::flag("STRIX_QWEN_PACKED_GDN_GROUPED", true);
     // The grouped step has no staged-convolution views (hip_gdn_decode_step_slots), so a deferred window runs per slot.
     if (grouped && !packed_deferred && packed.size() > 1U && packed.size() <= kHipGdnSlotGroups) {
         static_assert(kMaxRows <= kHipGdnSlotGroups);
