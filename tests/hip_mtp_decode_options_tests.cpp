@@ -734,19 +734,40 @@ void request_draft_head_contract(){
         const auto head = mtp_request_draft_head(q4, rare_prompt, qwen_vocab, core32k, false);
         require(!head.full && head.context_capacity == 4096U,
             "proposal policy reserves draft_context_vocab = 4096 by default");
-        require(head.base_tokens.size() == 32768U - 4096U,
+        constexpr std::size_t expected_base = 32768U - 4096U;
+        require(head.base_tokens.size() == expected_base,
             "base rows fill cap - 4096 dynamic context slots");
-        require(head.base_tokens.size() >= 4U &&
-                head.base_tokens[0] == 200001U && head.base_tokens[1] == 210002U &&
-                head.base_tokens[2] == 240003U && head.base_tokens[3] == 42U,
-            "prompt tokens are prepended ahead of core32k base_tokens so rare prompt IDs are not dropped");
-        // Explicit =0 rollback restores zero dynamic context slots.
+        const std::size_t prefix_len = expected_base - 3U;
+        bool canonical_prefix = head.base_tokens.size() == expected_base;
+        for (std::size_t i = 0; canonical_prefix && i < prefix_len; ++i)
+            canonical_prefix = head.base_tokens[i] == static_cast<std::uint32_t>(i);
+        require(canonical_prefix &&
+                head.base_tokens[prefix_len] == 200001U &&
+                head.base_tokens[prefix_len + 1U] == 210002U &&
+                head.base_tokens[prefix_len + 2U] == 240003U,
+            "canonical leading core32k prefix is preserved first and prompt-only IDs are appended at tail");
+        // Concurrent C>=2 requests with distinct rare/tail prompt IDs still share the canonical ~28k prefix.
+        const std::vector<std::uint32_t> rare_prompt_b{205001U, 215002U, 30000U, 100U};
+        const auto head_b = mtp_request_draft_head(q4, rare_prompt_b, qwen_vocab, core32k, false);
+        std::size_t shared = 0U;
+        while (shared < head.base_tokens.size() && shared < head_b.base_tokens.size() &&
+               head.base_tokens[shared] == head_b.base_tokens[shared]) ++shared;
+        require(head_b.base_tokens.size() == expected_base && shared == prefix_len &&
+                head_b.base_tokens[prefix_len] == 205001U &&
+                head_b.base_tokens[prefix_len + 1U] == 215002U &&
+                head_b.base_tokens[prefix_len + 2U] == 30000U,
+            "concurrent C>=2 requests share canonical leading core32k prefix while admitting tail/rare prompt IDs");
+        // Explicit =0 rollback restores zero dynamic context slots while keeping canonical prefix + prompt tail.
         q4.draft_context_vocab = 0U;
         q4.draft_context_vocab_explicit = true;
         const auto rollback = mtp_request_draft_head(q4, rare_prompt, qwen_vocab, core32k, false);
         require(!rollback.full && rollback.context_capacity == 0U && rollback.base_tokens.size() == 32768U &&
-                rollback.base_tokens[0] == 200001U,
-            "explicit draft_context_vocab=0 rolls back dynamic reservation while keeping prompt priority");
+                rollback.base_tokens[0] == 0U && rollback.base_tokens[42] == 42U &&
+                rollback.base_tokens[32764] == 32764U &&
+                rollback.base_tokens[32765] == 200001U &&
+                rollback.base_tokens[32766] == 210002U &&
+                rollback.base_tokens[32767] == 240003U,
+            "explicit draft_context_vocab=0 rolls back dynamic reservation while keeping canonical prefix + prompt tail");
         // Depth-1 confidence cut <= 0.35 preserves free R2 verify while keeping higher R4/R8 threshold.
         q4.window_rows_set = {2U, 4U, 8U};
         q4.decode_policy.confidence_cut = 0.75F;

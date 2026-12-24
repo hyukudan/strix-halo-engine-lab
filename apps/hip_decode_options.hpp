@@ -355,20 +355,62 @@ inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCli
         : (draft.context_capacity != 0U ? draft.context_capacity : mtp_effective_draft_context_vocab(options, true));
     const auto context = std::min(requested_context, cap - 1U);
     const auto* profile = find_mtp_draft_profile_by_sha256(options.sidecar_sha256);
-    std::vector<std::uint32_t> ranked;
+    const auto base_cap = cap - context;
+    std::vector<std::uint32_t> static_ranked;
+    std::size_t control_end = 0U;
     if (profile) {
         const auto& target = profile->target;
-        for (auto id = target.draft_control_first; id < target.draft_control_end; ++id) ranked.push_back(id);
+        for (auto id = target.draft_control_first; id < target.draft_control_end; ++id) static_ranked.push_back(id);
+        control_end = static_ranked.size();
     }
-    // Always prepend prompt tokens ahead of static base_tokens (e.g. core32k.bin) so domain/identifier/CJK
-    // tokens from the prompt are admitted first instead of being truncated by the static subset.
-    ranked.insert(ranked.end(), prompt.begin(), prompt.end());
-    ranked.insert(ranked.end(), draft.base_tokens.begin(), draft.base_tokens.end());
-    if (profile && ranked.size() < cap - context) {
+    static_ranked.insert(static_ranked.end(), draft.base_tokens.begin(), draft.base_tokens.end());
+    if (profile && static_ranked.size() < base_cap) {
         const auto ranked_prefix = std::min(profile->target.draft_prefix_rows, cap);
-        for (std::uint32_t id = 0; id < ranked_prefix; ++id) ranked.push_back(id);
+        for (std::uint32_t id = 0; id < ranked_prefix; ++id) static_ranked.push_back(id);
     }
-    auto base = spec::mtp_proposal_vocabulary(ranked, vocabulary, cap - context);
+    auto canonical = spec::mtp_proposal_vocabulary(static_ranked, vocabulary, base_cap);
+    // Keep canonical static order (control + core32k.bin) FIRST so HipMtpDraftHead::shared_rows(heads)
+    // stays high (~28,672) across concurrent C>=2 requests, while preserving 100% prompt-token admission
+    // priority ahead of the static tail by appending prompt-only IDs right before the dynamic context slots.
+    std::vector<std::uint8_t> priority(vocabulary, 0U);
+    std::size_t priority_count = 0U;
+    for (std::size_t i = 0; i < control_end && priority_count < base_cap; ++i) {
+        const auto id = static_ranked[i];
+        if (id < vocabulary && !priority[id]) {
+            priority[id] = 1U;
+            ++priority_count;
+        }
+    }
+    std::vector<std::uint32_t> prompt_ids;
+    prompt_ids.reserve(std::min<std::size_t>(prompt.size(), base_cap));
+    for (const auto id : prompt) {
+        if (id >= vocabulary || priority[id]) continue;
+        if (priority_count >= base_cap) break;
+        priority[id] = 1U;
+        ++priority_count;
+        prompt_ids.push_back(id);
+    }
+    const std::size_t non_priority_budget = base_cap - priority_count;
+    std::size_t prefix_len = 0U;
+    std::size_t non_priority_used = 0U;
+    while (prefix_len < canonical.size()) {
+        const auto id = canonical[prefix_len];
+        if (!priority[id]) {
+            if (non_priority_used >= non_priority_budget) break;
+            ++non_priority_used;
+        }
+        ++prefix_len;
+    }
+    std::vector<std::uint32_t> base;
+    base.reserve(std::min<std::size_t>(base_cap, prefix_len + prompt_ids.size()));
+    std::vector<std::uint8_t> in_prefix(vocabulary, 0U);
+    for (std::size_t i = 0; i < prefix_len; ++i) {
+        base.push_back(canonical[i]);
+        in_prefix[canonical[i]] = 1U;
+    }
+    for (const auto id : prompt_ids) {
+        if (!in_prefix[id]) base.push_back(id);
+    }
     if (base.empty()) return;
     draft.base_tokens = std::move(base);
     draft.context_capacity = context;
