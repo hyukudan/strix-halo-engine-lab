@@ -254,8 +254,15 @@ public:
     // handle and keeps running; named-session save_turn / load_turn propagate the error while best-effort disk root
     // persistence degrades cleanly to a cold prefill).
     [[nodiscard]] bool lane_state_files() const override;
+    // Multi-rank save/prune/discard serialize control messages over the owner-thread transport link.
+    [[nodiscard]] bool lane_state_files_async_safe() const override { return false; }
     void save_lane_state(const session::RankState& state, const std::string& file) override;
+    [[nodiscard]] std::optional<std::vector<LaneStateFileDigest>> save_lane_state_digested(
+        const session::RankState& state, const std::string& file) override;
     [[nodiscard]] session::RankState load_lane_state(const std::string& file) override;
+    [[nodiscard]] bool load_lane_state_verified(
+        const std::string& file, std::span<const LaneStateFileDigest> expected,
+        session::RankState& out) override;
     [[nodiscard]] std::vector<std::string> lane_state_local_files(const std::string& file) const override;
     void prune_lane_state_generations(const std::string& directory, std::string_view keep_generation) override;
     void discard_lane_state_generation(const std::string& directory, std::string_view generation) override;

@@ -1,6 +1,7 @@
 // Shared KV home of a cohort (strix/serve/cohort_lane_store.hpp).
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/serve/lane_state_file.hpp"
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/session/state_image.hpp"
 
@@ -18,6 +19,69 @@
 
 namespace strix::serve {
 namespace {
+
+constexpr std::size_t kGenerationChars = 16;
+constexpr std::string_view kRootDirPrefix = "root-";
+constexpr std::size_t kMaxPendingDiskSaves = 16;
+
+std::string hex64(std::uint64_t value) {
+    char hex[kGenerationChars + 1U];
+    std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(value));
+    return std::string(hex, kGenerationChars);
+}
+
+std::string root_contract_key(const session::Identity& id, std::uint64_t fixed_prefill_row_bytes,
+                              std::uint64_t align, std::string_view cache_template,
+                              const session::PromptLeafKey* leaf_key = nullptr) {
+    std::string key = id.model + "|" + id.profile + "|" + id.state_format + "|" + std::to_string(id.ranks) + "|" +
+                      std::to_string(fixed_prefill_row_bytes) + "|" + std::to_string(align) + "|" +
+                      std::string(cache_template);
+    if (leaf_key) {
+        const auto append_lp = [&](std::string_view field) {
+            key += "|";
+            key += std::to_string(field.size());
+            key += ":";
+            key.append(field.data(), field.size());
+        };
+        key += "|leaf-v1";
+        append_lp(leaf_key->scope);
+        append_lp(leaf_key->template_id);
+        append_lp(leaf_key->topology);
+        append_lp(leaf_key->producer);
+        key += "|" + std::to_string(leaf_key->generation) + "|" + std::to_string(leaf_key->route);
+    }
+    return key;
+}
+
+std::string root_prefix_hash(std::string_view contract_key, std::span<const std::uint32_t> tokens) {
+    std::uint64_t h = session::state_image::fnv64(std::as_bytes(std::span(contract_key.data(), contract_key.size())));
+    std::byte len_bytes[8];
+    const std::uint64_t n = tokens.size();
+    for (unsigned i = 0; i < 8U; ++i) len_bytes[i] = static_cast<std::byte>((n >> (8U * i)) & 0xFFU);
+    h = session::state_image::fnv64(len_bytes, h);
+    for (const std::uint32_t tok : tokens) {
+        std::byte t[4];
+        for (unsigned i = 0; i < 4U; ++i) t[i] = static_cast<std::byte>((tok >> (8U * i)) & 0xFFU);
+        h = session::state_image::fnv64(t, h);
+    }
+    return hex64(h);
+}
+
+std::shared_ptr<const session::PrefixSnapshot> exact_cached_prefix(
+    const session::PrefixCache& cache, const session::Identity& identity,
+    std::span<const std::uint32_t> tokens) {
+    if (tokens.empty()) return {};
+    std::vector<std::uint32_t> probe;
+    probe.reserve(tokens.size() + 1U);
+    probe.insert(probe.end(), tokens.begin(), tokens.end());
+    probe.push_back(0U);
+    auto found = cache.lookup(probe, identity, nullptr);
+    if (found && found->state.tokens.size() == tokens.size() &&
+        std::ranges::equal(found->state.tokens, tokens)) {
+        return found;
+    }
+    return {};
+}
 
 session::Policy home_policy(session::Policy policy) {
     // Ordinary lookups always leave a suffix. Only a separate, sealed leaf
@@ -47,9 +111,11 @@ CohortRetention checked(CohortBackend& backend, CohortRetention retention) {
 
 CohortLaneStore::CohortLaneStore(CohortBackend& backend, CohortRetention retention)
     : backend_(backend), retention_(checked(backend, std::move(retention))),
+      lane_leaf_key_(backend.lanes()),
       lane_handle_(backend.lanes()), slot_lane_(backend.lanes(), UINT32_MAX),
       resident_(backend.lanes()), leaf_retained_(backend.lanes()),
       store_(backend.lanes(), 1U, hooks()), cache_(home_policy(retention_.policy), retention_.owner) {
+    constexpr std::uint64_t kDefaultDiskRootMaxMb = 4096U;
     if (strix::envcfg::strict_flag("STRIX_SERVE_DISK_ROOT_CACHE", false)) {
         std::string dir = retention_.disk_root_dir;
         if (dir.empty()) {
@@ -57,13 +123,20 @@ CohortLaneStore::CohortLaneStore(CohortBackend& backend, CohortRetention retenti
                 dir = env_dir;
         }
         if (!dir.empty() && prompt_mode() && backend_.lane_state_files()) {
+            const auto env_max_mb = strix::envcfg::number<std::uint64_t>(
+                "STRIX_SERVE_DISK_ROOT_MAX_MB", kDefaultDiskRootMaxMb, 1U, UINT64_MAX >> 20U);
+            disk_root_max_bytes_ = retention_.disk_root_max_bytes != 0U
+                ? retention_.disk_root_max_bytes
+                : (env_max_mb << 20U);
             disk_root_dir_ = std::move(dir);
             disk_root_enabled_ = true;
+            disk_root_async_ = backend_.lane_state_files_async_safe();
         }
     }
 }
 
 CohortLaneStore::~CohortLaneStore() {
+    stop_disk_writer();
     for (std::uint32_t lane = 0; lane < lane_handle_.size(); ++lane) release(lane);
 }
 
@@ -149,6 +222,7 @@ session::KvHandle CohortLaneStore::handle_of(std::uint32_t lane) const {
 }
 
 void CohortLaneStore::release(std::uint32_t lane) noexcept {
+    if (lane < lane_leaf_key_.size()) lane_leaf_key_[lane].reset();
     if (lane >= lane_handle_.size() || !lane_handle_[lane].valid()) return;
     const auto handle = lane_handle_[lane];
     try { store_.release(handle); } catch (...) {}  // the hooks hold no physical state: nothing can leak
@@ -170,6 +244,7 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
         const session::PromptLeafKey* key, std::shared_ptr<const session::PromptLeaf>* leaf) {
     if (lane >= lane_handle_.size()) throw std::out_of_range("cohort lane store: lane out of range");
     release(lane);  // a lane is fresh at admission: a lease left by an unretired request ends here
+    if (key) lane_leaf_key_[lane] = *key;
     const auto handle = store_.acquire();
     slot_lane_[handle.slot] = lane;
     lane_handle_[lane] = handle;
@@ -250,9 +325,38 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
         }
     } else if (!turn && prompt_mode()) {
         hit = cache_.lookup(prompt, retention_.identity, key);
-        if (!hit && !key && disk_root_enabled_ && request.stable_prefix != 0U) {
-            hit = load_disk_root(prompt, request.stable_prefix, request.cache_template, &disk_root_hash);
-            loaded_from_disk = static_cast<bool>(hit);
+        std::uint64_t ram_rows = hit ? hit->state.tokens.size() : 0U;
+        if (disk_root_enabled_ && request.stable_prefix != 0U) {
+            const auto align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
+            const auto disk_root_rows = CohortPrefillPrefix::aligned(
+                std::min<std::uint64_t>(request.stable_prefix, prompt.size() - 1U), align);
+            if (disk_root_rows > ram_rows) {
+                const auto prefix = std::span(prompt).first(static_cast<std::size_t>(disk_root_rows));
+                const auto contract = root_contract_key(
+                    retention_.identity, retention_.fixed_prefill_row_bytes, align, request.cache_template, key);
+                const auto prefix_hash = root_prefix_hash(contract, prefix);
+                if (key) {
+                    if (const auto it = leaf_root_ram_.find(prefix_hash); it != leaf_root_ram_.end()) {
+                        if (auto cached = it->second.lock();
+                            cached && cached->identity == retention_.identity &&
+                            cached->state.tokens.size() == disk_root_rows &&
+                            std::ranges::equal(cached->state.tokens, prefix)) {
+                            hit = std::move(cached);
+                            ram_rows = disk_root_rows;
+                        } else {
+                            leaf_root_ram_.erase(it);
+                        }
+                    }
+                }
+                if (disk_root_rows > ram_rows) {
+                    if (auto disk_hit = load_disk_root(
+                            prompt, request.stable_prefix, request.cache_template, key, &disk_root_hash)) {
+                        hit = std::move(disk_hit);
+                        loaded_from_disk = true;
+                        if (key && !disk_root_hash.empty()) remember_leaf_root_ram(disk_root_hash, hit);
+                    }
+                }
+            }
         }
         if (hit) rows = hit->state.tokens.size();
     } else {
@@ -268,7 +372,13 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
         restored = store_.restore_prompt_prefix(handle, hit->state, rows);
     } catch (const std::exception& ex) {
         if (loaded_from_disk) {
-            if (!disk_root_hash.empty()) disk_root_repair_.insert(disk_root_hash);
+            if (!disk_root_hash.empty()) {
+                {
+                    std::lock_guard<std::mutex> lock(disk_root_mutex_);
+                    disk_root_repair_.insert(disk_root_hash);
+                }
+                leaf_root_ram_.erase(disk_root_hash);
+            }
             cache_.purge_prefixes(hit->state.tokens, retention_.identity);
         }
         // the lease is poisoned and the backend lane unusable: the request fails, retire releases both
@@ -277,7 +387,13 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
     }
     if (!restored) {
         if (loaded_from_disk) {
-            if (!disk_root_hash.empty()) disk_root_repair_.insert(disk_root_hash);
+            if (!disk_root_hash.empty()) {
+                {
+                    std::lock_guard<std::mutex> lock(disk_root_mutex_);
+                    disk_root_repair_.insert(disk_root_hash);
+                }
+                leaf_root_ram_.erase(disk_root_hash);
+            }
             cache_.purge_prefixes(hit->state.tokens, retention_.identity);
         }
         ++stats_.restore_declined;
@@ -347,13 +463,24 @@ void CohortLaneStore::prompt_read(std::uint32_t lane, const CohortRequest& reque
             return;
         }
         auto snap = capture(lane, committed);
-        if (cache_.admit(snap)) {
-            ++stats_.checkpoints;
-            if (disk_root_enabled_ && request.stable_prefix != 0U) {
-                const auto expected_root = CohortPrefillPrefix::aligned(request.stable_prefix, align);
-                if (expected_root != 0U && committed.size() == expected_root &&
-                    committed.size() < request.prompt.size()) {
-                    save_disk_root(*snap, request.cache_template);
+        const bool admitted = cache_.admit(snap);
+        if (admitted) ++stats_.checkpoints;
+        if (disk_root_enabled_ && request.stable_prefix != 0U) {
+            const auto expected_root = CohortPrefillPrefix::aligned(request.stable_prefix, align);
+            if (expected_root != 0U && committed.size() == expected_root &&
+                committed.size() < request.prompt.size()) {
+                const session::PromptLeafKey* leaf_key =
+                    (lane < lane_leaf_key_.size() && lane_leaf_key_[lane]) ? &*lane_leaf_key_[lane] : nullptr;
+                if (admitted || leaf_key != nullptr) {
+                    if (leaf_key) {
+                        const auto contract = root_contract_key(
+                            retention_.identity, retention_.fixed_prefill_row_bytes, align,
+                            request.cache_template, leaf_key);
+                        if (auto owned = exact_cached_prefix(cache_, retention_.identity, snap->state.tokens)) {
+                            remember_leaf_root_ram(root_prefix_hash(contract, snap->state.tokens), owned);
+                        }
+                    }
+                    save_disk_root(snap, request.cache_template, leaf_key);
                 }
             }
         }
@@ -427,7 +554,6 @@ constexpr std::string_view kGenerationPrefix = "gen-";
 constexpr std::string_view kTurnName = "turn";
 constexpr std::string_view kLaneName = "lane";
 constexpr std::string_view kAttachmentPrefix = "attachment.";
-constexpr std::size_t kGenerationChars = 16;
 
 // every field that decides whether a saved turn may be restored here (identity, then the turn's own metadata)
 std::string turn_key(const session::Identity& id, const session::TurnMetadata& turn) {
@@ -612,35 +738,6 @@ void remove_other_generations(const std::string& directory, const std::string& k
     }
 }
 
-constexpr std::string_view kRootDirPrefix = "root-";
-
-std::string hex64(std::uint64_t value) {
-    char hex[kGenerationChars + 1U];
-    std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(value));
-    return std::string(hex, kGenerationChars);
-}
-
-std::string root_contract_key(const session::Identity& id, std::uint64_t fixed_prefill_row_bytes,
-                              std::uint64_t align, std::string_view cache_template) {
-    return id.model + "|" + id.profile + "|" + id.state_format + "|" + std::to_string(id.ranks) + "|" +
-           std::to_string(fixed_prefill_row_bytes) + "|" + std::to_string(align) + "|" +
-           std::string(cache_template);
-}
-
-std::string root_prefix_hash(std::string_view contract_key, std::span<const std::uint32_t> tokens) {
-    std::uint64_t h = image_io::fnv64(std::as_bytes(std::span(contract_key.data(), contract_key.size())));
-    std::byte len_bytes[8];
-    const std::uint64_t n = tokens.size();
-    for (unsigned i = 0; i < 8U; ++i) len_bytes[i] = static_cast<std::byte>((n >> (8U * i)) & 0xFFU);
-    h = image_io::fnv64(len_bytes, h);
-    for (const std::uint32_t tok : tokens) {
-        std::byte t[4];
-        for (unsigned i = 0; i < 4U; ++i) t[i] = static_cast<std::byte>((tok >> (8U * i)) & 0xFFU);
-        h = image_io::fnv64(t, h);
-    }
-    return hex64(h);
-}
-
 std::string root_manifest_layout(const std::string& contract_key, const std::string& prefix_hash) {
     return "cohort-lane-store-root-manifest/v1|" + contract_key + "|" + prefix_hash;
 }
@@ -658,6 +755,30 @@ std::string root_entry_directory(const std::string& base_dir, const std::string&
 // entry_dir never unlinks an active lock inode or fails on Windows due to an open handle inside entry_dir.
 std::string root_lock_name(std::string_view prefix_hash) {
     return ".root-" + std::string(prefix_hash) + ".lock";
+}
+
+std::uint64_t directory_bytes(const fs::path& dir) noexcept {
+    std::uint64_t total = 0;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        std::error_code file_ec;
+        if (it->is_regular_file(file_ec) && !file_ec) {
+            const auto sz = it->file_size(file_ec);
+            if (!file_ec) total += sz;
+        }
+    }
+    return total;
+}
+
+fs::file_time_type root_entry_mtime(const fs::path& entry_dir) noexcept {
+    std::error_code ec;
+    const auto mt = fs::last_write_time(entry_dir / std::string(kManifestName), ec);
+    if (!ec) return mt;
+    ec.clear();
+    const auto dir_mt = fs::last_write_time(entry_dir, ec);
+    if (!ec) return dir_mt;
+    return fs::file_time_type::min();
 }
 
 template <typename ItemLayoutFn>
@@ -696,19 +817,31 @@ void save_generation_files(CohortBackend& backend, const session::PrefixSnapshot
         }
     } abandon{backend, directory, manifest.generation, generation_dir};
     io::create_directories(generation_dir, true);
-    backend.save_lane_state(snap.state.ranks.front(), generation_dir + "/" + std::string(kLaneName));
+    const auto lane_base = generation_dir + "/" + std::string(kLaneName);
+    const auto lane_digests = backend.save_lane_state_digested(snap.state.ranks.front(), lane_base);
     abandon.peer_saved = true;
     for (auto& name : lane_file_names(backend, generation_dir)) {
         const auto path = generation_dir + "/" + name;
-        manifest.files.push_back(digest_file(path, std::move(name)));
+        bool matched = false;
+        if (lane_digests) {
+            for (const auto& d : *lane_digests) {
+                if (d.path == path) {
+                    manifest.files.push_back(SavedFile{std::move(name), d.bytes, d.fnv});
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) manifest.files.push_back(digest_file(path, std::move(name)));
     }
     image_io::Image image;
     image.layout = item_layout(manifest.generation);
     image.position = snap.state.consumed;
     image.tokens = snap.state.tokens;
-    const auto encoded = image_io::encode(image);
+    std::uint64_t turn_fnv = 0;
+    const auto encoded = image_io::encode(image, &turn_fnv);
     io::atomic_write(generation_dir + "/" + std::string(kTurnName), encoded);
-    manifest.files.push_back(digest_of(std::string(kTurnName), encoded));
+    manifest.files.push_back(SavedFile{std::string(kTurnName), encoded.size(), turn_fnv});
     for (const auto& attachment : attachments) {
         auto name = std::string(kAttachmentPrefix) + attachment.name;
         io::atomic_write(generation_dir + "/" + name, attachment.bytes);
@@ -750,14 +883,18 @@ VerifiedGeneration read_generation_metadata(const std::string& directory, const 
     auto manifest = decode_manifest(std::as_bytes(std::span(raw)), layout);
     if (seen_generation) *seen_generation = manifest.generation;
     auto generation_dir = generation_directory(directory, manifest.generation);
+    const auto& turn_rec = recorded(manifest, kTurnName);
     io::read(generation_dir + "/" + std::string(kTurnName), raw, io::DirectIo::buffered, false);
-    require_recorded(manifest, digest_of(std::string(kTurnName), std::as_bytes(std::span(raw))));
+    if (raw.size() != turn_rec.bytes)
+        throw CorruptGenerationError("cohort lane store: turn file size disagrees with manifest");
     image_io::Image image;
+    std::uint64_t turn_fnv = 0;
     try {
-        image = image_io::decode(std::as_bytes(std::span(raw)), item_layout(manifest.generation));
+        image = image_io::decode(std::as_bytes(std::span(raw)), item_layout(manifest.generation), &turn_fnv);
     } catch (const std::runtime_error& ex) {
         throw CorruptGenerationError(ex.what());
     }
+    require_recorded(manifest, SavedFile{std::string(kTurnName), raw.size(), turn_fnv});
     if (image.position != image.tokens.size() || image.tokens.empty() || !image.regions.empty() ||
         image.position != manifest.position)
         throw CorruptGenerationError("cohort lane store: saved turn frontier and tokens disagree");
@@ -796,6 +933,13 @@ session::RankState verify_and_load_generation_lane(CohortBackend& backend, const
                                                    std::vector<CohortTurnAttachment>* loaded_attachments,
                                                    std::vector<std::uint8_t>& raw) {
     namespace io = session::checkpoint_io;
+    const auto lane_names = lane_file_names(backend, gen.generation_dir);
+    std::vector<CohortBackend::LaneStateFileDigest> expected_lane_files;
+    expected_lane_files.reserve(lane_names.size());
+    for (const auto& name : lane_names) {
+        const auto& rec = recorded(gen.manifest, name);
+        expected_lane_files.push_back({gen.generation_dir + "/" + name, rec.bytes, rec.fnv});
+    }
     // Every file this rank reads belongs to the manifest's generation, byte for byte, before the backend sees one.
     for (const auto& file : gen.manifest.files) {
         const auto path = gen.generation_dir + "/" + file.name;
@@ -808,34 +952,212 @@ session::RankState verify_and_load_generation_lane(CohortBackend& backend, const
             if (loaded_attachments)
                 loaded_attachments->push_back(
                     {file.name.substr(kAttachmentPrefix.size()), std::vector<std::byte>(bytes.begin(), bytes.end())});
-        } else if (file.name != kTurnName) {
+        } else if (file.name != kTurnName &&
+                   std::ranges::find(lane_names, file.name) == lane_names.end()) {
             require_recorded(gen.manifest, digest_file(path, file.name));
         }
     }
-    for (const auto& name : lane_file_names(backend, gen.generation_dir)) (void)recorded(gen.manifest, name);
-    return backend.load_lane_state(gen.generation_dir + "/" + std::string(kLaneName));
+    const auto lane_path = gen.generation_dir + "/" + std::string(kLaneName);
+    try {
+        session::RankState verified;
+        if (backend.load_lane_state_verified(lane_path, expected_lane_files, verified)) {
+            return verified;
+        }
+    } catch (const lane_state_file::CorruptError& ex) {
+        throw CorruptGenerationError(ex.what());
+    }
+    for (const auto& name : lane_names) {
+        require_recorded(gen.manifest, digest_file(gen.generation_dir + "/" + name, name));
+    }
+    return backend.load_lane_state(lane_path);
 }
 } // namespace
 
-void CohortLaneStore::save_disk_root(const session::PrefixSnapshot& snap, std::string_view cache_template) noexcept {
-    if (!disk_root_enabled_ || snap.state.ranks.size() != 1U || snap.state.tokens.empty()) return;
+void CohortLaneStore::remember_leaf_root_ram(
+    const std::string& prefix_hash, const std::shared_ptr<const session::PrefixSnapshot>& snap) noexcept {
+    if (prefix_hash.empty() || !snap) return;
+    for (auto it = leaf_root_ram_.begin(); it != leaf_root_ram_.end();) {
+        if (it->second.expired()) it = leaf_root_ram_.erase(it);
+        else ++it;
+    }
+    leaf_root_ram_[prefix_hash] = snap;
+}
+
+void CohortLaneStore::flush_disk_roots() noexcept {
+    std::unique_lock<std::mutex> lock(disk_root_mutex_);
+    disk_writer_idle_cv_.wait(lock, [this] {
+        return disk_writer_queue_.empty() && !disk_writer_active_;
+    });
+}
+
+void CohortLaneStore::stop_disk_writer() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(disk_root_mutex_);
+        disk_writer_stop_ = true;
+    }
+    disk_writer_cv_.notify_all();
+    if (disk_writer_thread_.joinable()) disk_writer_thread_.join();
+}
+
+void CohortLaneStore::disk_writer_loop() noexcept {
+    for (;;) {
+        DiskRootSaveJob job;
+        {
+            std::unique_lock<std::mutex> lock(disk_root_mutex_);
+            disk_writer_cv_.wait(lock, [this] { return disk_writer_stop_ || !disk_writer_queue_.empty(); });
+            if (disk_writer_queue_.empty()) {
+                if (disk_writer_stop_) break;
+                continue;
+            }
+            job = std::move(disk_writer_queue_.front());
+            disk_writer_queue_.pop_front();
+            disk_writer_active_ = true;
+            disk_writer_active_hash_ = job.prefix_hash;
+        }
+        execute_disk_root_save(job);
+        {
+            std::lock_guard<std::mutex> lock(disk_root_mutex_);
+            disk_writer_active_ = false;
+            disk_writer_active_hash_.clear();
+            if (disk_writer_queue_.empty()) disk_writer_idle_cv_.notify_all();
+        }
+    }
+}
+
+void CohortLaneStore::gc_disk_roots(std::string_view keep_prefix_hash) noexcept {
+    if (!disk_root_enabled_ || disk_root_max_bytes_ == 0U || disk_root_dir_.empty()) return;
     try {
         namespace io = session::checkpoint_io;
+        struct Candidate {
+            fs::path path;
+            std::string hash;
+            std::uint64_t bytes = 0;
+            fs::file_time_type mtime = fs::file_time_type::min();
+        };
+        std::vector<Candidate> candidates;
+        std::uint64_t total_bytes = 0;
+        std::error_code ec;
+        for (fs::directory_iterator it(fs::path(disk_root_dir_), ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code dir_ec;
+            if (!it->is_directory(dir_ec) || dir_ec) continue;
+            const auto name = it->path().filename().string();
+            if (name.size() != kRootDirPrefix.size() + kGenerationChars ||
+                name.compare(0U, kRootDirPrefix.size(), kRootDirPrefix) != 0)
+                continue;
+            const auto hash = name.substr(kRootDirPrefix.size());
+            if (!generation_name(hash)) continue;
+            const auto sz = directory_bytes(it->path());
+            total_bytes += sz;
+            candidates.push_back({it->path(), hash, sz, root_entry_mtime(it->path())});
+        }
+        if (total_bytes <= disk_root_max_bytes_) return;
+        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+            if (a.mtime != b.mtime) return a.mtime < b.mtime;
+            return a.hash < b.hash;
+        });
+        for (const auto& c : candidates) {
+            if (total_bytes <= disk_root_max_bytes_) break;
+            if (c.hash == keep_prefix_hash) continue;
+            try {
+                const io::DirectoryLock victim_lock(disk_root_dir_, io::LockMode::nonblocking,
+                                                    root_lock_name(c.hash));
+                std::error_code exist_ec;
+                if (!fs::exists(c.path, exist_ec) || exist_ec) {
+                    total_bytes = total_bytes > c.bytes ? total_bytes - c.bytes : 0U;
+                    continue;
+                }
+                std::error_code rm_ec;
+                fs::remove_all(c.path, rm_ec);
+                std::error_code after_ec;
+                if (!rm_ec || !fs::exists(c.path, after_ec)) {
+                    try {
+                        backend_.discard_lane_state_generation(c.path.string(), {});
+                    } catch (...) {
+                        // Best-effort peer cleanup after evicting an old root directory.
+                    }
+                    total_bytes = total_bytes > c.bytes ? total_bytes - c.bytes : 0U;
+                    disk_roots_evicted_.fetch_add(1U, std::memory_order_relaxed);
+                }
+            } catch (...) {
+                // Busy lock or transient filesystem error: skip this entry without blocking.
+            }
+        }
+    } catch (...) {
+        // Best-effort GC: never fail serving or crash the background writer.
+    }
+}
+
+void CohortLaneStore::execute_disk_root_save(const DiskRootSaveJob& job) noexcept {
+    if (!job.snap || job.snap->state.ranks.size() != 1U || job.snap->state.tokens.empty()) return;
+    bool saved = false;
+    try {
+        namespace io = session::checkpoint_io;
+        {
+            const io::DirectoryLock root_lock(disk_root_dir_, io::LockMode::nonblocking,
+                                              root_lock_name(job.prefix_hash));
+            bool needs_repair = false;
+            {
+                std::lock_guard<std::mutex> lock(disk_root_mutex_);
+                needs_repair = disk_root_repair_.count(job.prefix_hash) != 0U;
+            }
+            if (!needs_repair &&
+                published_root_matches(backend_, *job.snap, job.entry_dir, job.layout, job.contract, job.prefix_hash)) {
+                return;
+            }
+            save_generation_files(
+                backend_, *job.snap, job.entry_dir, job.layout,
+                [&](const std::string& gen) { return root_item_layout(job.contract, job.prefix_hash, gen); },
+                {}, io::LockMode::nonblocking);
+            {
+                std::lock_guard<std::mutex> lock(disk_root_mutex_);
+                disk_root_repair_.erase(job.prefix_hash);
+            }
+            disk_roots_saved_.fetch_add(1U, std::memory_order_relaxed);
+            saved = true;
+        }
+    } catch (...) {
+        // Best-effort disk persistence: RAM checkpoint is already admitted.
+    }
+    if (saved) gc_disk_roots(job.prefix_hash);
+}
+
+void CohortLaneStore::save_disk_root(std::shared_ptr<const session::PrefixSnapshot> snap,
+                                     std::string_view cache_template,
+                                     const session::PromptLeafKey* leaf_key) noexcept {
+    if (!disk_root_enabled_ || !snap || snap->state.ranks.size() != 1U || snap->state.tokens.empty()) return;
+    try {
         const auto align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
-        const auto contract = root_contract_key(retention_.identity, retention_.fixed_prefill_row_bytes,
-                                                align, cache_template);
-        const auto prefix_hash = root_prefix_hash(contract, snap.state.tokens);
-        const auto entry_dir = root_entry_directory(disk_root_dir_, prefix_hash);
-        const auto layout = root_manifest_layout(contract, prefix_hash);
-        const io::DirectoryLock root_lock(disk_root_dir_, io::LockMode::nonblocking, root_lock_name(prefix_hash));
-        const bool needs_repair = disk_root_repair_.count(prefix_hash) != 0U;
-        if (!needs_repair && published_root_matches(backend_, snap, entry_dir, layout, contract, prefix_hash)) return;
-        save_generation_files(
-            backend_, snap, entry_dir, layout,
-            [&](const std::string& gen) { return root_item_layout(contract, prefix_hash, gen); },
-            {}, io::LockMode::nonblocking);
-        disk_root_repair_.erase(prefix_hash);
-        ++stats_.disk_roots_saved;
+        auto contract = root_contract_key(retention_.identity, retention_.fixed_prefill_row_bytes,
+                                          align, cache_template, leaf_key);
+        auto prefix_hash = root_prefix_hash(contract, snap->state.tokens);
+        auto entry_dir = root_entry_directory(disk_root_dir_, prefix_hash);
+        auto layout = root_manifest_layout(contract, prefix_hash);
+        DiskRootSaveJob job{std::move(snap), std::move(contract), std::move(prefix_hash),
+                            std::move(entry_dir), std::move(layout)};
+        if (!disk_root_async_) {
+            execute_disk_root_save(job);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(disk_root_mutex_);
+            if (disk_writer_stop_) return;
+            for (auto& pending : disk_writer_queue_) {
+                if (pending.prefix_hash == job.prefix_hash) {
+                    pending = std::move(job);
+                    return;
+                }
+            }
+            if (disk_writer_active_ && disk_writer_active_hash_ == job.prefix_hash &&
+                disk_root_repair_.count(job.prefix_hash) == 0U) {
+                return;
+            }
+            if (disk_writer_queue_.size() >= kMaxPendingDiskSaves) return;
+            disk_writer_queue_.push_back(std::move(job));
+            if (!disk_writer_thread_.joinable()) {
+                disk_writer_thread_ = std::thread(&CohortLaneStore::disk_writer_loop, this);
+            }
+        }
+        disk_writer_cv_.notify_one();
     } catch (...) {
         // Best-effort disk persistence: RAM checkpoint is already admitted.
     }
@@ -843,7 +1165,8 @@ void CohortLaneStore::save_disk_root(const session::PrefixSnapshot& snap, std::s
 
 std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::load_disk_root(
     std::span<const std::uint32_t> prompt, std::uint32_t stable_prefix,
-    std::string_view cache_template, std::string* out_prefix_hash) noexcept {
+    std::string_view cache_template, const session::PromptLeafKey* leaf_key,
+    std::string* out_prefix_hash) noexcept {
     if (!disk_root_enabled_ || stable_prefix == 0U || prompt.size() < 2U) return {};
     const auto align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
     const auto root = CohortPrefillPrefix::aligned(
@@ -851,7 +1174,7 @@ std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::load_disk_root(
     if (root == 0U) return {};
     const auto prefix = prompt.first(static_cast<std::size_t>(root));
     const auto contract = root_contract_key(retention_.identity, retention_.fixed_prefill_row_bytes,
-                                            align, cache_template);
+                                            align, cache_template, leaf_key);
     const auto prefix_hash = root_prefix_hash(contract, prefix);
     if (out_prefix_hash) *out_prefix_hash = prefix_hash;
     const auto entry_dir = root_entry_directory(disk_root_dir_, prefix_hash);
@@ -890,16 +1213,35 @@ std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::load_disk_root(
             snap->identity = retention_.identity;
             snap->state = store_.adopt_prompt(std::move(gen.image.tokens), std::move(ranks));
             snap->attention_frontier = snap->recurrent_frontier = snap->state.consumed;
-            if (!cache_.admit(snap)) return {};
-            disk_root_repair_.erase(prefix_hash);
+            const bool admitted = cache_.admit(snap);
+            std::shared_ptr<const session::PrefixSnapshot> result = snap;
+            if (admitted) {
+                if (leaf_key) {
+                    if (auto owned = exact_cached_prefix(cache_, retention_.identity, snap->state.tokens)) {
+                        result = std::move(owned);
+                    }
+                }
+            } else {
+                if (!leaf_key || !cache_.can_admit_prompt(retention_.identity, root, snap->state.bytes)) return {};
+                if (auto owned = exact_cached_prefix(cache_, retention_.identity, snap->state.tokens)) {
+                    result = std::move(owned);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(disk_root_mutex_);
+                disk_root_repair_.erase(prefix_hash);
+            }
             ++stats_.disk_roots_loaded;
-            return snap;
+            return result;
         } catch (const CorruptGenerationError&) {
             // Fail-closed: upgrade to a nonblocking exclusive lock and re-verify that the published generation is
             // unchanged before removing a corrupt disk root directory. On read-only mounts, contention, or concurrent
             // republication, leave the directory intact.
             ++stats_.disk_roots_rejected;
-            disk_root_repair_.insert(prefix_hash);
+            {
+                std::lock_guard<std::mutex> lock(disk_root_mutex_);
+                disk_root_repair_.insert(prefix_hash);
+            }
             root_lock.reset();
             try {
                 const io::DirectoryLock excl_lock(disk_root_dir_, io::LockMode::nonblocking,
@@ -928,7 +1270,10 @@ std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::load_disk_root(
         } catch (...) {
             // Transient I/O, allocation, or peer/backend load failure (e.g., missing/corrupt .r1): leave the on-disk
             // entry intact, but mark it for repair so a subsequent save rewrites instead of skipping.
-            disk_root_repair_.insert(prefix_hash);
+            {
+                std::lock_guard<std::mutex> lock(disk_root_mutex_);
+                disk_root_repair_.insert(prefix_hash);
+            }
             return {};
         }
     } catch (...) {
@@ -1012,6 +1357,8 @@ bool CohortLaneStore::unpin(const std::string& keep) { return cache_.unpin(keep)
 
 CohortLaneStoreStats CohortLaneStore::stats() const noexcept {
     auto s = stats_;
+    s.disk_roots_saved = disk_roots_saved_.load(std::memory_order_relaxed);
+    s.disk_roots_evicted = disk_roots_evicted_.load(std::memory_order_relaxed);
     s.entries = cache_.size();
     s.bytes = cache_.bytes();
     return s;

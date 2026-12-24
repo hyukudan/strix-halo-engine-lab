@@ -707,6 +707,11 @@ bool is_generation_dir_name(std::string_view name) noexcept {
 bool ReplicatedCohort::lane_state_files() const { return !options_.handoff && local_.lane_state_files(); }
 
 void ReplicatedCohort::save_lane_state(const session::RankState& state, const std::string& file) {
+    (void)save_lane_state_digested(state, file);
+}
+
+std::optional<std::vector<CohortBackend::LaneStateFileDigest>> ReplicatedCohort::save_lane_state_digested(
+    const session::RankState& state, const std::string& file) {
     check_open();
     if (options_.handoff) throw std::logic_error("cohort replica: no dual-role lane home");
     const auto* share = static_cast<const LaneShare*>(state.owner.get());
@@ -715,7 +720,7 @@ void ReplicatedCohort::save_lane_state(const session::RankState& state, const st
     // not offered (the contract's throw) when rank 1 gave its share up: half a state on disk could never be loaded
     if (!peer_holds_lane_state(share->handle))
         throw std::runtime_error("cohort replica: rank 1 no longer holds its share of this lane state");
-    local_.save_lane_state(share->local, file + ".r0");
+    auto local_digests = local_.save_lane_state_digested(share->local, file + ".r0");
     const auto words = path_words(share->handle, file);
     defer(kRecLaneSave, words, {});
     // The caller publishes the saved turn when this returns, so rank 1's share must be complete by then: the first
@@ -730,6 +735,7 @@ void ReplicatedCohort::save_lane_state(const session::RankState& state, const st
             throw std::runtime_error("cohort replica: rank 1 failed to write its lane state share");
         }
     }
+    return local_digests;
 }
 
 std::vector<std::string> ReplicatedCohort::lane_state_local_files(const std::string& file) const {
@@ -791,6 +797,37 @@ session::RankState ReplicatedCohort::load_lane_state(const std::string& file) {
         }
     }
     return out;
+}
+
+bool ReplicatedCohort::load_lane_state_verified(
+    const std::string& file, std::span<const LaneStateFileDigest> expected, session::RankState& out) {
+    check_open();
+    if (options_.handoff) throw std::logic_error("cohort replica: no dual-role lane home");
+    session::RankState mine;
+    if (!local_.load_lane_state_verified(file + ".r0", expected, mine)) return false;
+    const std::uint64_t handle = ++next_lane_handle_;
+    const auto words = path_words(handle, file);
+    defer(kRecLaneLoad, words, {});
+    lane_live_.insert(handle);
+    lane_records_deferred_ = true;
+    const std::uint64_t bytes = mine.bytes;
+    session::RankState result{std::make_shared<const LaneShare>(std::move(mine), handle, lane_drops_), bytes};
+    if (!local_only()) {
+        struct ClearLoading {
+            std::uint64_t& slot;
+            ~ClearLoading() { slot = 0U; }
+        } clear_loading{loading_lane_handle_};
+        loading_lane_handle_ = handle;
+        peer_load_failed_ = false;
+        send(kOpFlush, 0U, 0U, {});
+        send(kOpFlush, 0U, 0U, {});
+        if (peer_load_failed_) {
+            peer_load_failed_ = false;
+            throw std::runtime_error("cohort replica: rank 1 cannot read its lane state share");
+        }
+    }
+    out = std::move(result);
+    return true;
 }
 bool ReplicatedCohort::decode_rows_reusable() const { return local_.decode_rows_reusable(); }
 

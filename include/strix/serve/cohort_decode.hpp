@@ -892,9 +892,33 @@ public:
     // THIS backend's share of a state capture_lane returned to `file` (serve/lane_state_file.hpp: the backend's layout
     // key and an integrity trailer); load_lane_state reads one back as a state restore_lane accepts. A pair backend
     // writes / reads each rank's share on its own rank (file + ".r<rank>"). false / throw = not offered.
+    struct LaneStateFileDigest {
+        std::string path;
+        std::uint64_t bytes = 0;
+        std::uint64_t fnv = 0;
+    };
     [[nodiscard]] virtual bool lane_state_files() const { return false; }
+    // True when save_lane_state / save_lane_state_digested / lane_state_local_files /
+    // prune_lane_state_generations / discard_lane_state_generation are thread-safe to run from a single
+    // background writer thread concurrently with decoder operations on other lanes (immutable host snapshot
+    // serialization + local filesystem I/O only). Multi-rank backends that serialize control messages over
+    // the owner-thread transport must return false.
+    [[nodiscard]] virtual bool lane_state_files_async_safe() const { return false; }
     virtual void save_lane_state(const session::RankState& state, const std::string& file);
     [[nodiscard]] virtual session::RankState load_lane_state(const std::string& file);
+    // Optional single-pass digest hooks: a backend that computes the whole-file byte count and FNV-64 during
+    // write / read returns them here so CohortLaneStore avoids re-reading the file on save and double-reading
+    // it on load. Default fallbacks preserve full compatibility with backends overriding save_lane_state / load_lane_state.
+    [[nodiscard]] virtual std::optional<std::vector<LaneStateFileDigest>> save_lane_state_digested(
+        const session::RankState& state, const std::string& file) {
+        save_lane_state(state, file);
+        return std::nullopt;
+    }
+    [[nodiscard]] virtual bool load_lane_state_verified(
+        const std::string& /*file*/, std::span<const LaneStateFileDigest> /*expected*/,
+        session::RankState& /*out*/) {
+        return false;
+    }
     // The files save_lane_state(state, file) has completed on this rank when it returns (a pair names its own rank's
     // share). The home digests them into the saved turn's manifest and checks them again before load_lane_state.
     [[nodiscard]] virtual std::vector<std::string> lane_state_local_files(const std::string& file) const { return {file}; }

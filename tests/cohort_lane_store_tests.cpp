@@ -12,15 +12,19 @@
 #include "strix/session/checkpoint_io.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <cstdint>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace strix::serve;
@@ -151,13 +155,27 @@ public:
     std::uint64_t reuse_limit = UINT64_MAX;
     // lane state files: the rows as little-endian words in the shared file body
     bool lane_state_files() const override { return true; }
+    bool lane_state_files_async_safe() const override { return async_save_safe; }
     void save_lane_state(const session::RankState& state, const std::string& file) override {
+        if (on_save_lane_state) on_save_lane_state(file);
         const auto& rows = *static_cast<const Rows*>(state.owner.get());
         std::vector<std::uint8_t> bytes(rows.size() * sizeof(std::uint32_t));
         if (!rows.empty()) std::memcpy(bytes.data(), rows.data(), bytes.size());
         lane_state_file::write(file, "fake-lane-rows-v1", bytes);
-        ++saves;
+        saves.fetch_add(1, std::memory_order_relaxed);
         if (fail_save) throw std::runtime_error("device read-back failed");  // after the share reached the disk
+    }
+    std::optional<std::vector<LaneStateFileDigest>> save_lane_state_digested(
+        const session::RankState& state, const std::string& file) override {
+        if (!use_digested_io) return CohortBackend::save_lane_state_digested(state, file);
+        if (on_save_lane_state) on_save_lane_state(file);
+        const auto& rows = *static_cast<const Rows*>(state.owner.get());
+        std::vector<std::uint8_t> bytes(rows.size() * sizeof(std::uint32_t));
+        if (!rows.empty()) std::memcpy(bytes.data(), rows.data(), bytes.size());
+        const auto d = lane_state_file::write_digested(file, "fake-lane-rows-v1", bytes);
+        saves.fetch_add(1, std::memory_order_relaxed);
+        if (fail_save) throw std::runtime_error("device read-back failed");
+        return std::vector<LaneStateFileDigest>{{file, d.bytes, d.fnv}};
     }
     session::RankState load_lane_state(const std::string& file) override {
         if (on_load_lane_state) on_load_lane_state(file);
@@ -169,13 +187,33 @@ public:
         const auto reported_bytes = load_bytes_override != 0U ? load_bytes_override : static_cast<std::uint64_t>(bytes.size());
         return {std::shared_ptr<const Rows>(std::move(rows)), reported_bytes};
     }
-    int saves = 0, loads = 0;
+    bool load_lane_state_verified(
+        const std::string& file, std::span<const LaneStateFileDigest> expected, session::RankState& out) override {
+        if (!use_digested_io || expected.size() != 1U || expected.front().path != file) return false;
+        if (on_load_lane_state) on_load_lane_state(file);
+        const auto bytes = lane_state_file::read_verified(
+            file, "fake-lane-rows-v1", expected.front().bytes, expected.front().fnv);
+        if (on_after_load_lane_state) on_after_load_lane_state(file);
+        auto rows = std::make_shared<Rows>(bytes.size() / sizeof(std::uint32_t));
+        if (!bytes.empty()) std::memcpy(rows->data(), bytes.data(), bytes.size());
+        ++loads;
+        const auto reported_bytes = load_bytes_override != 0U ? load_bytes_override : static_cast<std::uint64_t>(bytes.size());
+        out = session::RankState{std::shared_ptr<const Rows>(std::move(rows)), reported_bytes};
+        return true;
+    }
+    std::atomic<int> saves{0};
+    int loads = 0;
     bool fail_save = false;
+    bool async_save_safe = true;
+    bool use_digested_io = true;
     std::uint64_t load_bytes_override = 0U;
+    std::function<void(const std::string&)> on_save_lane_state;
     std::function<void(const std::string&)> on_load_lane_state;
     std::function<void(const std::string&)> on_after_load_lane_state;
+    std::mutex discard_mutex;
     std::vector<std::pair<std::string, std::string>> discarded;
     void discard_lane_state_generation(const std::string& directory, std::string_view gen) override {
+        std::lock_guard<std::mutex> lock(discard_mutex);
         discarded.emplace_back(directory, std::string(gen));
     }
 
@@ -1296,6 +1334,7 @@ void test_disk_root_persistence() {
         job_a.max_tokens = 4;
         auto ta = q1.submit(job_a);
         drain_owner(s1.runtime(), q1);
+        s1.lane_store()->flush_disk_roots();
         check(finished(ta, error) == solo(prompt_a, 4) && error.empty() && ta->stats().cached_tokens == 0U,
               "disk root on: instance 1 cold run == solo");
         check(s1.lane_store()->stats().disk_roots_saved == 1U && be1.saves == 1,
@@ -1307,6 +1346,7 @@ void test_disk_root_persistence() {
         plain.max_tokens = 4;
         auto tp = q1.submit(plain);
         drain_owner(s1.runtime(), q1);
+        s1.lane_store()->flush_disk_roots();
         check(finished(tp, error) == solo(unnamed, 4) && error.empty(), "disk root on: unnamed prompt == solo");
         check(s1.lane_store()->stats().disk_roots_saved == 1U && be1.saves == 1,
               "disk root on: unnamed prompt writes nothing to disk");
@@ -1366,6 +1406,7 @@ void test_disk_root_persistence() {
         job_b.max_tokens = 4;
         auto tb = q3.submit(job_b);
         drain_owner(s3.runtime(), q3);
+        s3.lane_store()->flush_disk_roots();
         check(finished(tb, error) == solo(prompt_b, 4) && error.empty() && tb->stats().cached_tokens == 0U,
               "disk root identity mismatch: different model does not load fake-model root");
         check(be3.loads == 0 && s3.lane_store()->stats().disk_roots_loaded == 0U,
@@ -1475,6 +1516,7 @@ void test_disk_root_persistence() {
         j_wip.max_tokens = 2;
         auto t_wip = q_wip.submit(j_wip);
         drain_owner(s_wip.runtime(), q_wip);
+        s_wip.lane_store()->flush_disk_roots();
         (void)finished(t_wip, error);
         fs::path wip_dir;
         for (const auto& entry : fs::directory_iterator(wip_base)) {
@@ -1550,6 +1592,7 @@ void test_disk_root_persistence() {
         j_a1.max_tokens = 4;
         auto t_a1 = q_a1.submit(j_a1);
         drain_owner(s_a1.runtime(), q_a1);
+        s_a1.lane_store()->flush_disk_roots();
         check(finished(t_a1, error) == solo(prompt_a, 4) && error.empty(),
               "disk root burst_prefix_align: cold run == solo");
         check(s_a1.lane_store()->stats().disk_roots_saved == 1U && be_a1.saves == 1,
@@ -1647,6 +1690,7 @@ void test_disk_root_fault_containment() {
         j.max_tokens = 4;
         auto t = q.submit(j);
         drain_owner(s.runtime(), q);
+        s.lane_store()->flush_disk_roots();
         check(finished(t, error) == solo(prompt_a, 4) && error.empty(), "disk root containment: seed == solo");
         check(s.lane_store()->stats().disk_roots_saved == 1U && be.saves == 1, "disk root containment: seeded once");
     }
@@ -1677,6 +1721,7 @@ void test_disk_root_fault_containment() {
         check(home.admit(0U, req) == 0U, "disk root shared lock save: cold admit");
         be.prefill(0U, std::span(prompt_b).first(8U), true);
         home.prompt_read(0U, req, std::span(prompt_b).first(8U));
+        home.flush_disk_roots();
         home.retire(0U, req, prompt_b, true);
         be.release(0U);
         check(be.saves == 0 && home.stats().disk_roots_saved == 0U,
@@ -1699,6 +1744,7 @@ void test_disk_root_fault_containment() {
         check(home.admit(0U, req) == 0U, "disk root identical skip: cold admit");
         be.prefill(0U, std::span(prompt_b).first(8U), true);
         home.prompt_read(0U, req, std::span(prompt_b).first(8U));
+        home.flush_disk_roots();
         home.retire(0U, req, prompt_b, true);
         be.release(0U);
         check(be.saves == 0 && home.stats().disk_roots_saved == 0U,
@@ -1720,6 +1766,7 @@ void test_disk_root_fault_containment() {
         j.max_tokens = 4;
         auto t = q.submit(j);
         drain_owner(s.runtime(), q);
+        s.lane_store()->flush_disk_roots();
         check(finished(t, error) == solo(prompt_b, 4) && error.empty() && t->stats().cached_tokens == 0U,
               "disk root declined repair: runs cold with solo ids");
         check(s.lane_store()->stats().disk_roots_saved == 1U && be.saves == 1,
@@ -1838,6 +1885,7 @@ void test_disk_root_fault_containment() {
         check(home_throw.admit(0U, req2) == 0U, "disk root throw repair: next request runs cold");
         be_throw.prefill(0U, std::span(prompt_b).first(8U), true);
         home_throw.prompt_read(0U, req2, std::span(prompt_b).first(8U));
+        home_throw.flush_disk_roots();
         home_throw.retire(0U, req2, prompt_b, true);
         be_throw.release(0U);
         check(home_throw.stats().disk_roots_saved == 1U && be_throw.saves == 1 &&
@@ -1851,6 +1899,7 @@ void test_disk_root_fault_containment() {
         fs::remove_all(ab_dir);
         LaneBackend be_ab(2);
         be_ab.alignment = 4U;
+        be_ab.async_save_safe = false;  // thread-local checkpoint_io::faults() targets synchronous save path
         CohortRetention ret_ab = retention(false);
         ret_ab.disk_root_dir = ab_dir;
         CohortLaneStore home_ab(be_ab, ret_ab);
@@ -2022,6 +2071,541 @@ void test_aligned_capture_with_stable_prefix() {
     }
 }
 
+void test_disk_root_pr4_hardening() {
+    namespace fs = std::filesystem;
+    namespace io = session::checkpoint_io;
+    namespace image_io = session::state_image;
+    const auto base = fs::temp_directory_path() / "strix-cohort-disk-root-pr4-test";
+    fs::remove_all(base);
+
+    // 1. Async background writer: slow/queued saves do not block prompt_read and drain cleanly on shutdown.
+    {
+        const auto dir = (base / "async-shutdown").string();
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool first_started = false;
+        bool release_saves = false;
+        int entered_saves = 0;
+
+        LaneBackend be(2);
+        be.alignment = 4U;
+        be.async_save_safe = true;
+        be.on_save_lane_state = [&](const std::string&) {
+            std::unique_lock<std::mutex> lock(gate_mu);
+            ++entered_saves;
+            first_started = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lock, [&] { return release_saves; });
+        };
+
+        const Rows r1 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        const Rows r2 = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+        const Rows r3 = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+
+        std::thread releaser;
+        {
+            CohortRetention ret = retention(false);
+            ret.disk_root_dir = dir;
+            CohortLaneStore home(be, ret);
+
+            const auto enqueue_root = [&](std::uint64_t id, const Rows& p) {
+                CohortRequest req = request(id, p, 2U);
+                req.stable_prefix = 8U;
+                req.reuse = false;
+                check(home.admit(0U, req) == 0U, "async shutdown: cold admit");
+                be.prefill(0U, std::span(p).first(8U), true);
+                home.prompt_read(0U, req, std::span(p).first(8U));
+                home.retire(0U, req, p, true);
+                be.release(0U);
+            };
+
+            enqueue_root(1U, r1);
+            // Wait until the background writer has entered save #1 (proving prompt_read returned before save completed).
+            {
+                std::unique_lock<std::mutex> lock(gate_mu);
+                const bool started = gate_cv.wait_for(lock, std::chrono::seconds(5), [&] { return first_started; });
+                check(started, "async shutdown: background writer started save #1 while prompt_read already returned");
+            }
+            check(be.saves.load(std::memory_order_relaxed) == 0,
+                  "async shutdown: save #1 still blocked in background while owner thread continues");
+
+            // Queue saves #2 and #3 while save #1 is still blocked!
+            enqueue_root(2U, r2);
+            enqueue_root(3U, r3);
+            check(be.saves.load(std::memory_order_relaxed) == 0,
+                  "async shutdown: queued saves #2 and #3 did not block owner thread");
+
+            // Release the gate asynchronously after a short pause while ~CohortLaneStore() is draining.
+            releaser = std::thread([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                {
+                    std::lock_guard<std::mutex> lock(gate_mu);
+                    release_saves = true;
+                }
+                gate_cv.notify_all();
+            });
+        }  // ~CohortLaneStore() MUST drain all 3 queued saves cleanly before returning!
+        releaser.join();
+
+        check(be.saves.load(std::memory_order_relaxed) == 3,
+              "async shutdown: destructor drained all 3 queued saves cleanly");
+        unsigned root_dirs = 0U;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (entry.is_directory() && entry.path().filename().string().rfind("root-", 0) == 0U) {
+                check(fs::exists(entry.path() / "manifest"), "async shutdown: drained root has published manifest");
+                ++root_dirs;
+            }
+        }
+        check(root_dirs == 3U, "async shutdown: all 3 distinct root directories published");
+
+        // Fresh store reloads all 3 roots cleanly from disk.
+        LaneBackend be_load(2);
+        be_load.alignment = 4U;
+        CohortRetention ret_load = retention(false);
+        ret_load.disk_root_dir = dir;
+        CohortLaneStore home_load(be_load, ret_load);
+        for (const auto* p : {&r1, &r2, &r3}) {
+            CohortRequest req = request(10U, *p, 2U);
+            req.stable_prefix = 8U;
+            req.retain = false;
+            check(home_load.admit(0U, req) == 8U, "async shutdown: fresh store reloads drained root");
+            home_load.retire(0U, req, {}, false);
+            be_load.release(0U);
+        }
+        check(home_load.stats().disk_roots_loaded == 3U, "async shutdown: reloaded all 3 drained roots");
+    }
+
+    // 2. Byte quota / GC: STRIX_SERVE_DISK_ROOT_MAX_MB validation, oldest-first eviction, and busy-lock skip.
+    {
+        const auto dir = (base / "quota-gc").string();
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+
+        // Invalid STRIX_SERVE_DISK_ROOT_MAX_MB values must throw std::invalid_argument.
+        for (const char* bad : {"0", "abc", "-5"}) {
+            ScopedEnv bad_max("STRIX_SERVE_DISK_ROOT_MAX_MB", bad);
+            LaneBackend be_bad(1);
+            CohortRetention ret_bad = retention(false);
+            ret_bad.disk_root_dir = dir;
+            bool threw = false;
+            try {
+                CohortLaneStore home_bad(be_bad, ret_bad);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            check(threw, std::string("quota gc: invalid STRIX_SERVE_DISK_ROOT_MAX_MB=") + bad + " throws");
+        }
+
+        const auto list_roots = [&](const std::string& d) {
+            std::vector<fs::path> out;
+            if (!fs::exists(d)) return out;
+            for (const auto& entry : fs::directory_iterator(d)) {
+                if (entry.is_directory() && entry.path().filename().string().rfind("root-", 0) == 0U)
+                    out.push_back(entry.path());
+            }
+            return out;
+        };
+        const auto dir_size = [](const fs::path& p) {
+            std::uint64_t total = 0;
+            for (const auto& entry : fs::recursive_directory_iterator(p)) {
+                if (entry.is_regular_file()) total += entry.file_size();
+            }
+            return total;
+        };
+
+        // Seed root A (oldest) and root B (middle) with generous quota first to measure exact per-root bytes.
+        const Rows pA = prompt_of(132U, 1U);
+        const Rows pB = prompt_of(132U, 2U);
+        const Rows pC = prompt_of(132U, 3U);
+        const Rows pD = prompt_of(132U, 4U);
+        fs::path rootA, rootB;
+        std::uint64_t single_root_bytes = 0;
+        {
+            LaneBackend be(1);
+            be.alignment = 4U;
+            CohortRetention ret = retention(false);
+            ret.disk_root_dir = dir;
+            CohortLaneStore home(be, ret);
+            auto save_one = [&](std::uint64_t id, const Rows& p) {
+                CohortRequest req = request(id, p, 2U);
+                req.stable_prefix = 128U;
+                req.reuse = false;
+                check(home.admit(0U, req) == 0U, "quota gc seed: cold admit");
+                be.prefill(0U, std::span(p).first(128U), true);
+                home.prompt_read(0U, req, std::span(p).first(128U));
+                home.flush_disk_roots();
+                home.retire(0U, req, p, true);
+                be.release(0U);
+            };
+            save_one(1U, pA);
+            auto roots = list_roots(dir);
+            check(roots.size() == 1U, "quota gc: root A created");
+            rootA = roots.front();
+            single_root_bytes = dir_size(rootA);
+            save_one(2U, pB);
+            roots = list_roots(dir);
+            check(roots.size() == 2U, "quota gc: root B created");
+            for (const auto& r : roots) if (r != rootA) rootB = r;
+        }
+        // Set deterministic mtimes: rootA oldest (-120s), rootB middle (-60s).
+        const auto now_ft = fs::file_time_type::clock::now();
+        fs::last_write_time(rootA / "manifest", now_ft - std::chrono::seconds(120));
+        fs::last_write_time(rootB / "manifest", now_ft - std::chrono::seconds(60));
+
+        // 2a. Quota allows ~2 roots: saving root C while rootA is locked (shared reader) must SKIP rootA
+        //     without blocking and evict rootB instead!
+        fs::path rootC;
+        {
+            const std::string lock_a = "." + rootA.filename().string() + ".lock";
+            const io::DirectoryLock busy_reader_a(dir, io::LockMode::nonblocking, lock_a,
+                                                  io::LockRange::platform_default, io::LockAccess::shared);
+            LaneBackend be(1);
+            be.alignment = 4U;
+            CohortRetention ret = retention(false);
+            ret.disk_root_dir = dir;
+            ret.disk_root_max_bytes = single_root_bytes * 2U + 64U;
+            CohortLaneStore home(be, ret);
+            CohortRequest req = request(3U, pC, 2U);
+            req.stable_prefix = 128U;
+            req.reuse = false;
+            check(home.admit(0U, req) == 0U, "quota gc busy skip: cold admit C");
+            be.prefill(0U, std::span(pC).first(128U), true);
+            home.prompt_read(0U, req, std::span(pC).first(128U));
+            home.flush_disk_roots();
+            home.retire(0U, req, pC, true);
+            be.release(0U);
+            check(home.stats().disk_roots_saved == 1U && home.stats().disk_roots_evicted == 1U,
+                  "quota gc busy skip: saved C and evicted 1 unlocked root");
+            check(fs::exists(rootA), "quota gc busy skip: locked oldest root A was preserved");
+            check(!fs::exists(rootB), "quota gc busy skip: unlocked next-oldest root B was evicted");
+            check(fs::exists(fs::path(dir) / ("." + rootB.filename().string() + ".lock")),
+                  "quota gc busy skip: persistent lock file was NOT unlinked");
+            for (const auto& r : list_roots(dir)) if (r != rootA) rootC = r;
+            check(!rootC.empty() && fs::exists(rootC / "manifest"), "quota gc busy skip: newest root C preserved");
+        }
+
+        // 2b. Once rootA's lock is released, saving root D evicts rootA (oldest) cleanly!
+        fs::last_write_time(rootA / "manifest", now_ft - std::chrono::seconds(120));
+        fs::last_write_time(rootC / "manifest", now_ft - std::chrono::seconds(30));
+        {
+            LaneBackend be(1);
+            be.alignment = 4U;
+            CohortRetention ret = retention(false);
+            ret.disk_root_dir = dir;
+            ret.disk_root_max_bytes = single_root_bytes * 2U + 64U;
+            CohortLaneStore home(be, ret);
+            CohortRequest req = request(4U, pD, 2U);
+            req.stable_prefix = 128U;
+            req.reuse = false;
+            check(home.admit(0U, req) == 0U, "quota gc oldest: cold admit D");
+            be.prefill(0U, std::span(pD).first(128U), true);
+            home.prompt_read(0U, req, std::span(pD).first(128U));
+            home.flush_disk_roots();
+            home.retire(0U, req, pD, true);
+            be.release(0U);
+            check(home.stats().disk_roots_evicted == 1U, "quota gc oldest: evicted 1 oldest root");
+            check(!fs::exists(rootA), "quota gc oldest: unlocked oldest root A was evicted");
+            check(fs::exists(rootC) && list_roots(dir).size() == 2U,
+                  "quota gc oldest: root C and root D remain within quota");
+        }
+
+        // 2c. STRIX_SERVE_DISK_ROOT_MAX_MB=1 env var enforces a 1 MiB byte quota without programmatic override.
+        {
+            const auto env_dir = (base / "quota-env-mb").string();
+            ScopedEnv max_mb("STRIX_SERVE_DISK_ROOT_MAX_MB", "1");
+            // 160k tokens * 4 bytes = 640 KiB lane + 640 KiB turn > 1 MiB for 2 roots (~640 KiB each > 1 MiB combined).
+            const Rows big1 = prompt_of(90000U, 11U);  // ~720 KiB total per root (360 KiB lane + 360 KiB turn)
+            const Rows big2 = prompt_of(90000U, 12U);
+            LaneBackend be(1);
+            be.alignment = 4U;
+            CohortRetention ret = retention(false);
+            ret.policy.max_bytes = 16U << 20;
+            ret.disk_root_dir = env_dir;
+            CohortLaneStore home(be, ret);
+            auto save_big = [&](std::uint64_t id, const Rows& p) {
+                CohortRequest req = request(id, p, 2U);
+                req.stable_prefix = 88000U;
+                req.reuse = false;
+                check(home.admit(0U, req) == 0U, "quota env mb: cold admit");
+                be.prefill(0U, std::span(p).first(88000U), true);
+                home.prompt_read(0U, req, std::span(p).first(88000U));
+                home.flush_disk_roots();
+                home.retire(0U, req, p, true);
+                be.release(0U);
+            };
+            save_big(1U, big1);
+            const auto first_roots = list_roots(env_dir);
+            check(first_roots.size() == 1U, "quota env mb: first ~700 KiB root fits in 1 MiB");
+            fs::last_write_time(first_roots.front() / "manifest", now_ft - std::chrono::seconds(60));
+            save_big(2U, big2);
+            check(home.stats().disk_roots_evicted == 1U && list_roots(env_dir).size() == 1U &&
+                      !fs::exists(first_roots.front()),
+                  "quota env mb: STRIX_SERVE_DISK_ROOT_MAX_MB=1 evicted oldest root when total exceeded 1 MiB");
+        }
+    }
+
+    // 3. Single-pass digest: bit-identical format, cross-compat with legacy digest_file, single read on load, fail-closed corrupt.
+    {
+        const auto dir_fast = (base / "single-pass-fast").string();
+        const auto dir_legacy = (base / "single-pass-legacy").string();
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+
+        // Verify encode_digested produces byte-identical bytes and exact whole-file FNV-64 as state_image::encode + fnv64.
+        std::vector<std::uint8_t> sample(200000U);
+        for (std::size_t i = 0; i < sample.size(); ++i) sample[i] = static_cast<std::uint8_t>((i * 37U + 13U) & 0xFFU);
+        std::uint64_t fast_fnv = 0;
+        const auto fast_encoded = lane_state_file::encode_digested("compat-layout-v1", sample, &fast_fnv);
+        image_io::Image legacy_img;
+        legacy_img.layout = "compat-layout-v1";
+        legacy_img.regions.push_back({"lane", std::vector<std::byte>(sample.size())});
+        std::memcpy(legacy_img.regions[0].bytes.data(), sample.data(), sample.size());
+        const auto legacy_encoded = image_io::encode(legacy_img);
+        check(fast_encoded == legacy_encoded, "single-pass encode: byte-for-byte identical to state_image::encode");
+        check(fast_fnv == image_io::fnv64(fast_encoded), "single-pass encode: whole-file FNV-64 matches full scan");
+        std::uint64_t decoded_fnv = 0;
+        const auto decoded = lane_state_file::decode_verified(fast_encoded, "compat-layout-v1", fast_fnv, &decoded_fnv);
+        check(decoded == sample && decoded_fnv == fast_fnv,
+              "single-pass decode: payload and whole-file FNV-64 match exactly");
+
+        // Cross-compatibility: save with digested path, load with legacy path, and vice versa.
+        const Rows p = prompt_of(32U, 7U);
+        const auto save_root = [&](const std::string& d, bool digested) {
+            LaneBackend be(1);
+            be.alignment = 4U;
+            be.use_digested_io = digested;
+            CohortRetention ret = retention(false);
+            ret.disk_root_dir = d;
+            CohortLaneStore home(be, ret);
+            CohortRequest req = request(1U, p, 2U);
+            req.stable_prefix = 16U;
+            check(home.admit(0U, req) == 0U, "single-pass cross: cold admit");
+            be.prefill(0U, std::span(p).first(16U), true);
+            home.prompt_read(0U, req, std::span(p).first(16U));
+            home.flush_disk_roots();
+            home.retire(0U, req, p, true);
+            be.release(0U);
+            check(home.stats().disk_roots_saved == 1U, "single-pass cross: saved");
+        };
+        save_root(dir_fast, true);
+        save_root(dir_legacy, false);
+
+        for (const auto& [d, load_digested, label] : std::vector<std::tuple<std::string, bool, const char*>>{
+                 {dir_fast, false, "single-pass saved -> legacy loaded"},
+                 {dir_legacy, true, "legacy saved -> single-pass loaded"},
+                 {dir_fast, true, "single-pass saved -> single-pass loaded"}}) {
+            LaneBackend be(1);
+            be.alignment = 4U;
+            be.use_digested_io = load_digested;
+            CohortRetention ret = retention(false);
+            ret.disk_root_dir = d;
+            CohortLaneStore home(be, ret);
+            CohortRequest req = request(2U, p, 2U);
+            req.stable_prefix = 16U;
+            req.retain = false;
+            check(home.admit(0U, req) == 16U && home.stats().disk_roots_loaded == 1U && be.loads == 1, label);
+            home.retire(0U, req, {}, false);
+            be.release(0U);
+        }
+
+        // Corrupt lane bytes under single-pass load_lane_state_verified must fail-closed before backend load.
+        fs::path root_fast;
+        for (const auto& entry : fs::directory_iterator(dir_fast))
+            if (entry.is_directory() && entry.path().filename().string().rfind("root-", 0) == 0U) root_fast = entry.path();
+        const auto lane_path = (generation_of(root_fast.string()) / "lane").string();
+        std::vector<std::uint8_t> raw;
+        io::read(lane_path, raw, io::DirectIo::buffered, false);
+        raw[raw.size() / 2U] ^= 0xA5U;
+        io::atomic_write(lane_path, std::as_bytes(std::span(raw)));
+        {
+            LaneBackend be_bad(1);
+            be_bad.alignment = 4U;
+            be_bad.use_digested_io = true;
+            CohortRetention ret = retention(false);
+            ret.disk_root_dir = dir_fast;
+            CohortLaneStore home_bad(be_bad, ret);
+            CohortRequest req = request(3U, p, 2U);
+            req.stable_prefix = 16U;
+            req.retain = false;
+            check(home_bad.admit(0U, req) == 0U && home_bad.stats().disk_roots_rejected == 1U && be_bad.loads == 0 &&
+                      !fs::exists(root_fast),
+                  "single-pass corrupt: checksum mismatch rejected fail-closed and corrupt root deleted");
+        }
+    }
+
+    // 4. S3: deep disk root beats shallow RAM hit, deeper RAM hit beats disk without IO, and disk miss keeps shallow RAM hit.
+    {
+        const auto dir = (base / "s3-deep-beats-shallow").string();
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+
+        const Rows deep_prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+        const Rows shallow_prompt = {1, 2, 3, 4, 25, 26, 27, 28};  // shares first 4 tokens only
+        const Rows deep_b = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 21, 22, 23, 24, 25, 26, 27, 28};
+        const Rows deep_c = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 29, 30, 2, 3};
+        const Rows missing_deep = {1, 2, 3, 4, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26};
+
+        // Seed a 12-row disk root for deep_prompt[0..12].
+        {
+            LaneBackend be(1);
+            be.alignment = 4U;
+            CohortRetention ret = retention(false);
+            ret.disk_root_dir = dir;
+            CohortLaneStore home(be, ret);
+            CohortDecoder dec(be, config(&home));
+            auto r = request(1U, deep_prompt, 4U);
+            r.stable_prefix = 12U;
+            const auto res = run_one(dec, r);
+            home.flush_disk_roots();
+            check(res.error.empty() && res.ids == solo(deep_prompt, 4) && home.stats().disk_roots_saved == 1U,
+                  "s3 seed: 12-row disk root saved");
+        }
+
+        // Fresh instance: populate a 4-row shallow RAM checkpoint first, then issue a request with stable_prefix=12.
+        {
+            LaneBackend be(1);
+            be.alignment = 4U;
+            CohortRetention ret = retention(false);
+            ret.disk_root_dir = dir;
+            CohortLaneStore home(be, ret);
+            // Manually capture a 4-row shallow prefix in RAM.
+            CohortRequest shallow_req = request(1U, shallow_prompt, 2U);
+            check(home.admit(0U, shallow_req) == 0U, "s3 shallow setup: cold admit");
+            be.prefill(0U, std::span(shallow_prompt).first(4U), true);
+            home.prompt_read(0U, shallow_req, std::span(shallow_prompt).first(4U));
+            home.retire(0U, shallow_req, shallow_prompt, true);
+            be.release(0U);
+
+            // Confirm missing_deep (no 12-row root on disk) falls back to the 4-row shallow RAM hit!
+            CohortDecoder dec(be, config(&home));
+            auto r_miss_disk = request(2U, missing_deep, 4U);
+            r_miss_disk.stable_prefix = 12U;
+            r_miss_disk.retain = false;
+            const auto res_miss = run_one(dec, r_miss_disk);
+            check(res_miss.error.empty() && res_miss.ids == solo(missing_deep, 4) && res_miss.restored == 4U &&
+                      home.stats().disk_roots_loaded == 0U,
+                  "s3 disk miss: preserves 4-row shallow RAM hit");
+
+            // Now issue deep_b (matches 12-row disk root > 4-row RAM hit): MUST load 12-row deep disk root!
+            auto r_deep = request(3U, deep_b, 4U);
+            r_deep.stable_prefix = 12U;
+            const auto res_deep = run_one(dec, r_deep);
+            check(res_deep.error.empty() && res_deep.ids == solo(deep_b, 4) && res_deep.restored == 12U &&
+                      home.stats().disk_roots_loaded == 1U && be.loads == 1,
+                  "s3 deep disk beats shallow RAM: restored 12-row disk root over 4-row RAM hit");
+
+            // Populate a 16-row RAM checkpoint, then issue deep_c (stable_prefix=12): RAM 16 >= disk 12 -> zero disk load!
+            auto r_16 = request(4U, deep_prompt, 4U);
+            r_16.stable_prefix = 12U;
+            (void)run_one(dec, r_16);  // aligns 19 prompt rows to 16-row RAM checkpoint!
+            auto r_deep_c = request(5U, deep_c, 4U);
+            r_deep_c.stable_prefix = 12U;
+            r_deep_c.retain = false;
+            const auto res_c = run_one(dec, r_deep_c);
+            check(res_c.error.empty() && res_c.ids == solo(deep_c, 4) && res_c.restored == 16U && be.loads == 1,
+                  "s3 deeper RAM beats disk: restored 16-row RAM hit without re-reading disk");
+        }
+    }
+
+    // 5. Leaf replay with disk root: scoped save/reload, RAM hit after first load, strict scope & generation isolation.
+    {
+        const auto dir = (base / "leaf-with-disk-root").string();
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+
+        const Rows sys = {1, 2, 3, 4, 5, 6, 7, 8};
+        Rows pA = sys, pB = sys, pC = sys;
+        for (std::uint32_t t : {10U, 11U, 12U, 13U, 14U, 15U}) pA.push_back(t);
+        for (std::uint32_t t : {20U, 21U, 22U, 23U, 24U, 25U}) pB.push_back(t);
+        for (std::uint32_t t : {29U, 28U, 27U, 26U, 25U, 24U}) pC.push_back(t);
+
+        const auto make_leaf_req = [](std::uint64_t id, Rows p, const char* conv) {
+            auto r = request(id, std::move(p), 4U);
+            r.stable_prefix = 8U;
+            r.cache_conversation = conv;
+            r.cache_template = "chat-v1";
+            return r;
+        };
+
+        // Instance 1: cold run with prompt_leaf_replay=true saves scoped disk root + RAM leaf.
+        {
+            LaneBackend be1(2);
+            be1.whole = true;
+            be1.alignment = 4U;
+            CohortRetention ret = retention(false);
+            ret.policy.max_bytes = 16U << 20;
+            ret.disk_root_dir = dir;
+            CohortLaneStore home1(be1, ret);
+            auto cfg1 = config(&home1);
+            cfg1.prompt_leaf_replay = true;
+            CohortDecoder dec1(be1, cfg1);
+
+            const auto cold = run_one(dec1, make_leaf_req(1U, pA, "tenant-a"));
+            home1.flush_disk_roots();
+            check(cold.error.empty() && cold.ids == solo(pA, 4) && cold.restored == 0U && !cold.leaf_replayed,
+                  "leaf+disk inst1: cold run == solo");
+            check(home1.stats().disk_roots_saved == 1U && home1.stats().leaves_kept == 1U,
+                  "leaf+disk inst1: saved scoped disk root and RAM leaf");
+
+            // Exact repeat hits RAM leaf directly.
+            const auto leaf_hit = run_one(dec1, make_leaf_req(2U, pA, "tenant-a"));
+            check(leaf_hit.error.empty() && leaf_hit.ids == cold.ids && leaf_hit.leaf_replayed &&
+                      leaf_hit.restored == pA.size(),
+                  "leaf+disk inst1: exact repeat hits RAM leaf");
+        }
+
+        // Instance 2 (restart): reloads scoped disk root for tenant-a, caches in RAM for follow-ups, isolates tenant-b & generation.
+        {
+            LaneBackend be2(2);
+            be2.whole = true;
+            be2.alignment = 4U;
+            CohortRetention ret = retention(false);
+            ret.policy.max_bytes = 16U << 20;
+            ret.disk_root_dir = dir;
+            CohortLaneStore home2(be2, ret);
+            auto cfg2 = config(&home2);
+            cfg2.prompt_leaf_replay = true;
+            CohortDecoder dec2(be2, cfg2);
+
+            // Different suffix, same scope ("tenant-a"): reloads 8-row scoped disk root!
+            const auto warm_b = run_one(dec2, make_leaf_req(1U, pB, "tenant-a"));
+            check(warm_b.error.empty() && warm_b.ids == solo(pB, 4) && warm_b.restored == 8U && !warm_b.leaf_replayed,
+                  "leaf+disk inst2: reloaded 8-row scoped disk root without stale leaf logits");
+            check(home2.stats().disk_roots_loaded == 1U && be2.loads == 1,
+                  "leaf+disk inst2: loaded once from disk");
+
+            // Third prompt, same scope ("tenant-a"): MUST hit RAM (0 extra disk reads)!
+            const auto warm_c = run_one(dec2, make_leaf_req(2U, pC, "tenant-a"));
+            check(warm_c.error.empty() && warm_c.ids == solo(pC, 4) && warm_c.restored == 8U && !warm_c.leaf_replayed,
+                  "leaf+disk inst2: follow-up hits scoped RAM root");
+            check(home2.stats().disk_roots_loaded == 1U && be2.loads == 1,
+                  "leaf+disk inst2: zero redundant disk reloads on follow-up leaf requests");
+
+            // Exact repeat of pB hits RAM leaf!
+            const auto leaf_b = run_one(dec2, make_leaf_req(3U, pB, "tenant-a"));
+            check(leaf_b.error.empty() && leaf_b.ids == warm_b.ids && leaf_b.leaf_replayed &&
+                      leaf_b.restored == pB.size(),
+                  "leaf+disk inst2: exact repeat after disk-root restore hits RAM leaf");
+
+            // Different scope ("tenant-b") MUST miss both RAM and disk!
+            const auto other_scope = run_one(dec2, make_leaf_req(4U, pB, "tenant-b"));
+            home2.flush_disk_roots();
+            check(other_scope.error.empty() && other_scope.ids == solo(pB, 4) && other_scope.restored == 0U &&
+                      !other_scope.leaf_replayed,
+                  "leaf+disk inst2: different scope misses tenant-a RAM and disk root");
+            check(home2.stats().disk_roots_saved == 1U,
+                  "leaf+disk inst2: tenant-b saved its own separate scoped disk root");
+
+            // Changed plan epoch (++generation) MUST miss both RAM and disk!
+            ++be2.generation;
+            const auto other_gen = run_one(dec2, make_leaf_req(5U, pB, "tenant-a"));
+            check(other_gen.error.empty() && other_gen.ids == solo(pB, 4) && other_gen.restored == 0U &&
+                      !other_gen.leaf_replayed,
+                  "leaf+disk inst2: changed plan generation misses both RAM and disk root");
+        }
+    }
+
+    fs::remove_all(base);
+}
+
 } // namespace
 
 int main() {
@@ -2046,6 +2630,7 @@ int main() {
         test_disk_root_persistence();
         test_disk_root_fault_containment();
         test_aligned_capture_with_stable_prefix();
+        test_disk_root_pr4_hardening();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: unexpected exception: " << ex.what() << '\n';
         return 1;
