@@ -202,6 +202,56 @@ int main(int argc, char** argv) {
                  "quantized v4.1 inspection fields");
     }
 
+    // 3b. Packed confidence_head.proj.weight_packed inspection and validation (logical width, row count, ambiguity)
+    {
+        const auto build_packed_conf = [&](std::uint64_t rows, std::uint64_t packed_cols, bool also_unpacked) {
+            std::string hdr = "{\"__metadata__\":{\"format\":\"pt\"}";
+            std::uint64_t off = 0;
+            const auto add = [&](const char* name, const char* dtype, std::initializer_list<std::uint64_t> shape,
+                                 std::uint64_t elem_bytes) {
+                std::uint64_t bytes = elem_bytes;
+                std::string sh;
+                for (const auto d : shape) {
+                    bytes *= d;
+                    sh += (sh.empty() ? "" : ",") + std::to_string(d);
+                }
+                hdr += std::string(",\"") + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[" + sh +
+                       "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+                off += bytes;
+            };
+            add("model.dfly_layers.0.input_layernorm.weight", "BF16", {128}, 2);
+            add("model.dfly_layers.0.mlp.gate_proj.weight_packed", "I32", {256, 16}, 4);
+            add("model.dfly_layers.0.self_attn.post_proj_norm.weight", "BF16", {128}, 2);
+            add("model.dfly_layers.mtp_fusion.gate1", "BF16", {128}, 2);
+            add("model.dfly_layers.mtp_fusion.gate2", "BF16", {128}, 2);
+            add("model.dfly_layers.logit_correction.down_proj.weight_packed", "I32", {128, 32}, 4);
+            add("model.dfly_layers.logit_correction.out_proj.weight_packed", "I32", {1024, 16}, 4);
+            add("model.dfly_layers.logit_correction.slot_scale", "BF16", {7}, 2);
+            add("model.dfly_layers.confidence_head.proj.weight_packed", "I32", {rows, packed_cols}, 4);
+            if (also_unpacked) add("model.dfly_layers.confidence_head.proj.weight", "BF16", {1, 256}, 2);
+            hdr += "}";
+            std::vector<w::Byte> file(8 + hdr.size() + off, w::Byte{0});
+            const std::uint64_t hlen = hdr.size();
+            for (int i = 0; i < 8; ++i) file[std::size_t(i)] = w::Byte(std::uint8_t(hlen >> (8 * i)));
+            std::memcpy(file.data() + 8, hdr.data(), hdr.size());
+            w::TensorIndex idx;
+            DM_CHECK(bool(w::index_safetensors(w::memory_source(file), idx)), "index packed confidence shard");
+            return idx;
+        };
+        tmap::Hy4DflyInspection pinfo;
+        std::string perr;
+        DM_CHECK(tmap::inspect_hy4_dfly2(build_packed_conf(1, 32, false), pinfo, perr),
+                 "packed confidence_head.proj.weight_packed [1, 32] -> 256 must pass: %s", perr.c_str());
+        DM_CHECK(pinfo.has_confidence_head && pinfo.confidence_in == 256U && pinfo.confidence_with_lc,
+                 "packed confidence_head inspection flags");
+        DM_CHECK(!tmap::inspect_hy4_dfly2(build_packed_conf(2, 32, false), pinfo, perr),
+                 "packed confidence_head with rows != 1 must be rejected");
+        DM_CHECK(!tmap::inspect_hy4_dfly2(build_packed_conf(1, 48, false), pinfo, perr),
+                 "packed confidence_head with incoherent logical width 384 must be rejected");
+        DM_CHECK(!tmap::inspect_hy4_dfly2(build_packed_conf(1, 32, true), pinfo, perr),
+                 "ambiguous confidence_head weight and weight_packed must be rejected");
+    }
+
     if (argc > 1) {  // official shard (v4.0 or v4.1): header only is read (index_safetensors), at full geometry
         std::shared_ptr<const w::Source> src;
         const auto st = w::open_source(argv[1], src);

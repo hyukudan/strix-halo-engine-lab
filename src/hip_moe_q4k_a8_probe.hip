@@ -1356,6 +1356,7 @@ __global__ void int4_g128_fp32_ref_gate_up_swiglu(const void* input,const std::u
     const unsigned e=routes[rs];
     if(e>=experts) {
         if(status) atomicOr(status,invalid_route);
+        act_scratch[static_cast<unsigned long long>(rs)*intermediate+i]=__uint_as_float(0x7FC00000U);
         return;
     }
     const std::size_t row_bytes=strix::weight::int4_g128::row_block_bytes(hidden);
@@ -1389,11 +1390,15 @@ __global__ void int4_g128_fp32_ref_down(const float* act_scratch,const std::uint
     const unsigned j=blockIdx.x*256U+threadIdx.x;
     const unsigned slot=blockIdx.y,r=blockIdx.z;
     if(j>=hidden) return;
-    if(status && *status!=0U) return;
     const unsigned rs=r*top_k+slot;
+    if(status && *status!=0U) {
+        rawdots[static_cast<unsigned long long>(rs)*hidden+j]=__uint_as_float(0x7FC00000U);
+        return;
+    }
     const unsigned e=routes[rs];
     if(e>=experts) {
         if(status) atomicOr(status,invalid_route);
+        rawdots[static_cast<unsigned long long>(rs)*hidden+j]=__uint_as_float(0x7FC00000U);
         return;
     }
     const std::size_t row_bytes=strix::weight::int4_g128::row_block_bytes(intermediate);
@@ -1413,7 +1418,10 @@ __global__ void int4_g128_fp32_ref_combine(const float* rawdots,const float* rou
     const std::uint32_t* status,unsigned hidden,unsigned top_k) {
     const unsigned j=blockIdx.x*256U+threadIdx.x,r=blockIdx.y;
     if(j>=hidden) return;
-    if(status && *status!=0U) return;
+    if(status && *status!=0U) {
+        combined[static_cast<unsigned long long>(r)*hidden+j]=__uint_as_float(0x7FC00000U);
+        return;
+    }
     float out=0.0F;
     for(unsigned k=0;k<top_k;++k) {
         const unsigned rs=r*top_k+k;
@@ -1532,7 +1540,7 @@ void enqueue_int4_g128_fp32_reference(const Int4G128Fp32RefShape& s, InputKind i
     if (swiglu_limit != moe::kSwigluNoClamp && (!std::isfinite(swiglu_limit) || !(swiglu_limit > 0.0F)))
         throw std::invalid_argument("int4_g128 FP32 reference: swiglu_limit must be +inf or finite positive");
     if (!b.input || !b.gate || !b.up || !b.down || !b.routes || !b.act_scratch || !b.rawdots ||
-        (b.combined && !b.route_weights))
+        !b.status || (b.combined && !b.route_weights))
         throw std::invalid_argument("int4_g128 FP32 reference: missing required device binding");
     hip_check(hipPeekAtLastError(), "int4_g128 FP32 reference pre-enqueue stale error");
     const dim3 gu_grid((s.intermediate + 255U) / 256U, s.top_k, s.rows);

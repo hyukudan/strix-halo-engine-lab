@@ -149,6 +149,7 @@ bool inspect_hy4_dfly2(const TensorIndex& index, Hy4DflyInspection& out, std::st
     bool saw_lc_down_weight = false, saw_lc_down_packed = false;
     bool saw_lc_out_weight = false, saw_lc_out_packed = false;
     bool saw_lm_head_weight = false, saw_lm_head_packed = false;
+    bool saw_conf_weight = false, saw_conf_packed = false;
     std::uint32_t lc_out_rank = 0;
     std::uint32_t lm_head_vocab = 0, lm_head_hidden = 0;
     const auto unpack_int4_cols = [&](const RawTensor& t, const char* label, std::uint32_t& dst) -> bool {
@@ -240,16 +241,27 @@ bool inspect_hy4_dfly2(const TensorIndex& index, Hy4DflyInspection& out, std::st
             lm_head_vocab = static_cast<std::uint32_t>(t.extents[0]);
             lm_head_hidden = cols;
         } else if (t.name == "model.dfly_layers.confidence_head.proj.weight") {
+            saw_conf_weight = true;
             out.has_confidence_head = true;
             if (t.extents.size() != 2U || t.extents[0] != 1U) {
                 error = "dfly confidence_head.proj.weight must be [1, width]";
                 return false;
             }
             out.confidence_in = static_cast<std::uint32_t>(t.extents[1]);
+        } else if (t.name == "model.dfly_layers.confidence_head.proj.weight_packed") {
+            saw_conf_packed = true;
+            out.has_confidence_head = true;
+            std::uint32_t width = 0;
+            if (!unpack_int4_cols(t, "dfly confidence_head.proj.weight_packed", width)) return false;
+            if (t.extents[0] != 1U) {
+                error = "dfly confidence_head.proj.weight_packed must be [1, packed_width]";
+                return false;
+            }
+            out.confidence_in = width;
         }
     }
     if ((saw_lc_down_weight && saw_lc_down_packed) || (saw_lc_out_weight && saw_lc_out_packed) ||
-        (saw_lm_head_weight && saw_lm_head_packed)) {
+        (saw_lm_head_weight && saw_lm_head_packed) || (saw_conf_weight && saw_conf_packed)) {
         error = "dfly shard contains ambiguous weight and weight_packed tensors";
         return false;
     }

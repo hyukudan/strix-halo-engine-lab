@@ -8691,6 +8691,35 @@ int main(int argc, char** arguments) {
         expect(state&&state->find("requested")->as_bool()&&state->find("effective")->as_bool()&&
             state->find("layout_version")->dump()=="1","direct B inspection engagement fields");
     }
+    {
+        // P2-9: effective config labels compile-time GPU arch as assumed when no runtime device name was queried,
+        // and uses normalized runtime GPU arch when provided.
+        RequestedOptions offline_req;
+        offline_req.options = parse({"decoder", "MODEL", "1"});
+        offline_req.environment["STRIX_SERVE_COHORT_REGIMES"] = "auto";
+        const auto offline_cfg = resolve_effective_config(
+            offline_req, ModelContract::qwen4_35b_a3b(), {}, {}, "", {}, {});
+        expect(offline_cfg.cohort_regimes_gpu_arch == hip::arch::Tuning::value.name &&
+               offline_cfg.cohort_regimes_gpu_arch_assumed,
+               "offline effective config marks compile-time cohort_regimes gpu_arch as assumed");
+        const auto offline_json = serve::parse_json(effective_config_json(offline_cfg));
+        const auto* offline_cr = offline_json.find("cohort_regimes");
+        expect(offline_cr && offline_cr->find("gpu_arch")->as_string() == hip::arch::Tuning::value.name &&
+               offline_cr->find("gpu_arch_source")->as_string() == "compile-time-assumed",
+               "offline effective config JSON labels cohort_regimes gpu_arch as compile-time-assumed");
+
+        RequestedOptions runtime_req = offline_req;
+        runtime_req.runtime_gpu_arch = "gfx1151:sramecc-:xnack-";
+        const auto runtime_cfg = resolve_effective_config(
+            runtime_req, ModelContract::qwen4_35b_a3b(), {}, {}, "", {}, {});
+        expect(runtime_cfg.cohort_regimes_gpu_arch == "gfx1151" && !runtime_cfg.cohort_regimes_gpu_arch_assumed,
+               "runtime effective config normalizes runtime gpu_arch and marks it non-assumed");
+        const auto runtime_json = serve::parse_json(effective_config_json(runtime_cfg));
+        const auto* runtime_cr = runtime_json.find("cohort_regimes");
+        expect(runtime_cr && runtime_cr->find("gpu_arch")->as_string() == "gfx1151" &&
+               runtime_cr->find("gpu_arch_source")->as_string() == "runtime",
+               "runtime effective config JSON labels cohort_regimes gpu_arch_source as runtime");
+    }
 
     t16k_admission_tests(request,model,info,manifest,capabilities);
     std::cout << "qwen effective config: " << failures << " failures\n";

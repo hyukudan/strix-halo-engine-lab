@@ -29,7 +29,7 @@ struct CohortRegimeSeed {
     if (model_name == model_data::qwen4_35b_a3b::name && arch == "gfx1151") {
         // No verified paired ABBA cohort-regime receipt is checked in for (qwen4-35b-a3b, gfx1151) yet.
         // Generate verified entries with:
-        //   python3 tools/serve_bench.py --emit-cohort-regime-costs --tier <exact|fast|turbo> \
+        //   python3 tools/serve_bench.py --emit-cohort-regime-costs --tier <exact|fast|turbo>
         //       --model qwen4-35b-a3b --gpu-arch gfx1151 --incumbent off_a.json --candidate on_b.json ...
         return {std::string_view{}, std::string_view{"empty"}};
     }
