@@ -77,6 +77,7 @@ struct VerifyRows {
     float *e = nullptr, *kvout = nullptr, *ik = nullptr;  // [max] Engram prepared rows / kv rows (5 x hidden) / indexer key rows
     std::vector<float> logits_host;
     std::vector<std::uint32_t> greedy;
+    bool logits_full = false;
 };
 VerifyRows vr;
 
@@ -198,14 +199,19 @@ void linear_vrows(const std::string& name, const float* x, std::uint32_t width, 
 // The output rows [r.first, r.first + r.count) of a Linear over R rows -> y[R][r.count] (tight): a tensor-parallel share.
 // Every output's arithmetic is independent of the range (the step's linear_rows over R rows).
 void linear_vrows_range(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, htp::Range r,
-                        std::uint32_t R, float* y) {
+                        std::uint32_t R, float* y, bool round = true) {
     const auto& tw = t(name);
-    if (tw.dims.at(0) != width || tw.bytes != row_bytes(tw.type, width) * outputs || r.first + r.count > outputs)
+    if (tw.dims.at(0) != width || r.first + r.count > outputs)
         throw std::runtime_error("hy4 hip forward: shape of " + name);
-    const std::uint8_t* const wptr = tw.p + row_bytes(tw.type, width) * r.first;
+    const bool q8_head = head_q8 != nullptr && name == "output.weight";
+    if (!q8_head && tw.bytes != row_bytes(tw.type, width) * outputs)
+        throw std::runtime_error("hy4 hip forward: shape of " + name);
+    const std::uint8_t* const base = q8_head ? head_q8 : tw.p;
+    const std::uint32_t type = q8_head ? 8U : tw.type;
+    const std::uint8_t* const wptr = base + row_bytes(type, width) * r.first;
     const auto n = static_cast<std::uint32_t>(r.count);
-    if (R == 1U) linear(wptr, tw.type, x, width, n, y, true);
-    else linear_vrows_w(wptr, tw.type, x, width, n, R, y, true, nullptr);
+    if (R == 1U) linear(wptr, type, x, width, n, y, round);
+    else linear_vrows_w(wptr, type, x, width, n, R, y, round, nullptr);
 }
 // linear_vrows over a weight pointer (R >= 2): rows of `outputs` weight rows of GGUF `type`.
 void linear_vrows_w(const std::uint8_t* weights, std::uint32_t type, const float* x, std::uint32_t width, std::uint32_t outputs,
@@ -707,8 +713,8 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
 // of the same entry as the one-node rows form (Q8_0 / dense rows over an output range, absorb / flash over a head range,
 // the A8 probe / down over a slot range), the joins are concatenations and the combine reads the 16 slot rows in slot
 // order: bitwise the one-node pass. Replicated as in the step: q_a, the latent / indexer cache rows, the router, routed
-// down / up, shared down, HC, norms, Engram, and here also the head (its logits join would move R x vocab / 2 x 4 B over
-// the link, about what splitting the BF16 head saves).
+// down / up, shared down, HC, norms, Engram, and full-logits passes of the head (greedy TP2 passes split the head
+// across vocab halves and exchange only 8 B/row finite picks, matching step()'s exact split argmax).
 float* tp_rows_mine(std::size_t slot_floats) const {
     return tp.rows + std::size_t{tp.flip} * 2U * tp.rows_slot + std::size_t{tp.rank} * slot_floats;
 }
@@ -932,7 +938,7 @@ void enqueue_vrows_site(std::uint32_t l, const char* prefix, const char* norm_na
 
 // One verify pass: rows r = 0 .. R-1 = tokens[r] at positions pos + r; greedy id per row (vr.greedy), logits rows on the
 // host when asked (vr.logits_host [R][vocab]). Synchronises. commit_rows(k) must follow before the next pass / step.
-void forward_rows(std::span<const std::uint32_t> toks, bool want_logits) {
+void forward_rows(std::span<const std::uint32_t> toks, bool want_logits, bool need_device_logits = false) {
     if (vr.max == 0U) throw std::logic_error("hy4 hip forward: forward_rows needs ForwardOptions::verify_rows");
     if (vr.rows != 0U) throw std::logic_error("hy4 hip forward: forward_rows before commit_rows of the previous pass");
     if (toks.empty() || toks.size() > std::min(vr.max, rows::kMaxVerifyRows))
@@ -953,7 +959,7 @@ void forward_rows(std::span<const std::uint32_t> toks, bool want_logits) {
         std::copy(words.begin(), words.end(), vr.pos_host + 4U * r);
     }
     check(hipMemcpyAsync(vr.dpos, vr.pos_host, 16U * R, hipMemcpyHostToDevice, s), "verify position words upload");
-    vrows_run(toks.data(), R, want_logits, start);
+    vrows_run(toks.data(), R, want_logits, need_device_logits, start);
 }
 
 void enqueue_vrows_greedy(std::uint32_t count_rows, strix::HipGreedyRowsReply* out) {
@@ -974,7 +980,8 @@ void enqueue_vrows_greedy(std::uint32_t count_rows, strix::HipGreedyRowsReply* o
 // The rows pass after the position words are uploaded: embedding, layers, head, greedy, checks (forward_rows and
 // forward_groups). The row positions come from vr.p0 (one group) or vr.rpos / vr.grp (several); after the layers every
 // row's sequence position moves past its rows.
-void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, std::chrono::steady_clock::time_point start) {
+void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, bool need_device_logits,
+               std::chrono::steady_clock::time_point start) {
     check(hipMemsetAsync(dstatus_all, 0, 8U * c.layers * 4U, s), "expert status clear");
     const std::size_t n = 4U * std::size_t{c.hidden};
     if (first == 0U) {
@@ -1025,8 +1032,27 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, std
                   "head mixes verify rows");
             check(hcc::enqueue_collapse<kHead>(vr.x0, vr.mixh, R, c.hidden, vr.u, s), "head collapse verify rows");
             norm_rows(vr.u, t("output_norm.weight").f(), c.hidden, R, vr.xn);
-            linear_vrows("output.weight", vr.xn, c.hidden, c.vocab, R, vr.logits, false);
-            enqueue_vrows_greedy(R, vr.device_replies);
+            const bool split_head = tp.world == 2U && tp.verify_split_head && !want_logits && !need_device_logits;
+            vr.logits_full = !split_head;
+            if (split_head) {
+                // Exact 8 B/row split argmax across TP2 ranks (each rank projects vocab/2 rows):
+                // bitwise identical to full head + enqueue_hip_greedy_rows_device (lowest token on ties, NaN/Inf status).
+                const auto vocab_rows = share(c.vocab);
+                const auto count = static_cast<unsigned>(vocab_rows.count);
+                linear_vrows_range("output.weight", vr.xn, c.hidden, c.vocab, vocab_rows, R, vr.logits, false);
+                hipLaunchKernelGGL(strix::core::tp_join::tp_pick_rows_finite_kernel, dim3(R), dim3(1024U), 0U, s,
+                                   vr.logits, count, count, static_cast<unsigned>(vocab_rows.first),
+                                   tp.pick + std::size_t{tp.rank} * 2U * R);
+                check(hipGetLastError(), "tp verify split argmax pick");
+                tp_gather(tp.pick, std::size_t{2U} * R * sizeof(float));
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(strix::core::tp_join::tp_pick_join_rows_finite_kernel<strix::HipGreedyRowsReply>),
+                    dim3((R + 63U) / 64U), dim3(64U), 0U, s, tp.pick, 2U, 2U * R, R, vr.device_replies);
+                check(hipGetLastError(), "tp verify split argmax join");
+            } else {
+                linear_vrows("output.weight", vr.xn, c.hidden, c.vocab, R, vr.logits, false);
+                enqueue_vrows_greedy(R, vr.device_replies);
+            }
         });
         if (want_logits) {
             vr.logits_host.resize(std::size_t{R} * c.vocab);
@@ -1095,7 +1121,7 @@ void forward_groups(const std::vector<strix::session::SlotBook::Group>& plan, co
     }
     check(hipMemcpyAsync(vr.dpos, vr.pos_host, 16U * R, hipMemcpyHostToDevice, s), "slot position words upload");
     check(hipMemcpyAsync(vr.rpos_dev, rows_host, 4U * R, hipMemcpyHostToDevice, s), "slot row positions upload");
-    vrows_run(toks, R, false, start);
+    vrows_run(toks, R, false, false, start);
 }
 
 // A prompt piece on the bound slot: prefill() (prompt_rows windows) or rows passes of verify_rows; with the next-token block

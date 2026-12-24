@@ -75,6 +75,12 @@ inline bool expert_union_enabled() {
     return strix::envcfg::flag("STRIX_HY4_ROWS_EXPERT_UNION", true);
 }
 
+// TP2 split verify head for greedy passes (each rank projects vocab/2 rows and exchanges 8 B/row finite picks).
+// Off switch: STRIX_HY4_TP_VERIFY_SPLIT_HEAD=0 (both ranks must agree).
+inline bool tp_verify_split_head_enabled() noexcept {
+    return strix::envcfg::flag("STRIX_HY4_TP_VERIFY_SPLIT_HEAD", true);
+}
+
 // WP-5 suffix-tail extension (default off, opt-in via STRIX_SPEC_SUFFIX_TAIL=1).
 inline bool suffix_tail_enabled() noexcept {
     return strix::envcfg::flag("STRIX_SPEC_SUFFIX_TAIL", false);
@@ -607,7 +613,7 @@ public:
     }
     void set_first_position(std::uint64_t position) override { first_position_ = position; }
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
-        verify_rows(tokens, greedy, false);
+        verify_rows(tokens, greedy, false, rule_.sampled());
         if (rule_.sampled()) {
             if constexpr (kDeviceSampling) {
                 if (f_.sample_verify_rows(0U, *sampler_, first_position_, greedy)) return;
@@ -617,9 +623,13 @@ public:
             });
         }
     }
-    void verify_rows(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy, bool scores) {
+    void verify_rows(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy, bool scores,
+                     bool device_scores = false) {
         const auto t0 = std::chrono::steady_clock::now();
-        f_.forward_rows(tokens, scores);  // synchronises
+        if constexpr (requires { f_.forward_rows(tokens, scores, device_scores); })
+            f_.forward_rows(tokens, scores, device_scores);  // synchronises
+        else
+            f_.forward_rows(tokens, scores);  // synchronises
         verify_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         const auto g = f_.rows_greedy();
         const auto R = static_cast<std::uint32_t>(tokens.size());

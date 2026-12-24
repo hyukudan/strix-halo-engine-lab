@@ -135,7 +135,7 @@ public:
         verified_ = speculative_ || groups.front().reads_scores;
         if (verified_) {
             last_row_ = static_cast<std::uint32_t>(tokens.size() - 1U);
-            target_->verify_rows(tokens, greedy_, false);
+            target_->verify_rows(tokens, greedy_, false, groups.front().reads_scores);
             std::ranges::copy(greedy_, top.begin());
         } else {
             top.front() = forward_.step_greedy(tokens.front());

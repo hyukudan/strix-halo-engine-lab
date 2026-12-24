@@ -175,9 +175,11 @@ public:
 
     // ---- verify rows (hy4_hip_rows.hpp / .inc), whole-model rank, options.verify_rows > 0 ----
     // R = tokens.size() rows at positions position() .. + R - 1 in one pass, each row bitwise what step() gives at that
-    // position (class BASE). Greedy id per row in rows_greedy(); the logits rows [R][vocab] in rows_logits() when asked.
+    // position (class BASE). Greedy id per row in rows_greedy(); the logits rows [R][vocab] in rows_logits() when `logits`
+    // is true, or retained on device in rows_logits_device() when `device_logits` is true (e.g. sampled / score-reading
+    // requests under TP2; when both are false under TP2, the head splits the vocabulary and exchanges 8 B/row picks).
     // Synchronises; commit_rows(k) (0 <= k <= R) keeps the first k rows before the next pass or step.
-    void forward_rows(std::span<const std::uint32_t> tokens, bool logits);
+    void forward_rows(std::span<const std::uint32_t> tokens, bool logits, bool device_logits = false);
     [[nodiscard]] std::span<const std::uint32_t> rows_greedy() const noexcept;
     [[nodiscard]] const std::vector<float>& rows_logits() const noexcept;
     bool sample_verify_rows(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,
