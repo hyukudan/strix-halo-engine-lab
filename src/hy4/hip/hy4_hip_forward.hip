@@ -4151,6 +4151,35 @@ struct Forward::Impl {
             }
         }
     }
+
+    ~Impl() {
+        if (s) {
+            (void)hipStreamSynchronize(s);
+            if (vrows_graphs) {
+                const auto& graphs = *vrows_graphs;
+                std::fprintf(stderr, "hy4 width graphs: captures=%u launches=%llu\n", graphs.instantiations(),
+                             static_cast<unsigned long long>(graphs.runs()));
+                vrows_graphs.reset();
+            }
+            screened_head.reset();
+            nx.q8.reset();  // the draft heads synchronise their stream (s) on destruction
+            nx.q4.reset();
+            slot_images.clear();
+            mrope.free_all();
+            mem.clear();
+            (void)hipStreamDestroy(s);
+            s = nullptr;
+        } else {
+            mrope.free_all();
+            mem.clear();
+        }
+        if (greedy_reply) { (void)hipHostFree(greedy_reply); greedy_reply = nullptr; }
+        if (stage) { (void)hipHostFree(stage); stage = nullptr; }
+        if (engram_stage) { (void)hipHostFree(engram_stage); engram_stage = nullptr; }
+        if (nx.top) { (void)hipHostFree(nx.top); nx.top = nullptr; }
+        if (nx.stages) { (void)hipHostFree(nx.stages); nx.stages = nullptr; }
+        if (nx.words) { (void)hipHostFree(nx.words); nx.words = nullptr; }
+    }
 };
 
 Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
@@ -4400,29 +4429,7 @@ const std::vector<float>& Forward::prefill(const std::vector<std::uint32_t>& pro
     const Impl::TpOneNode one(impl_->tp);  // each TP rank runs the whole prompt
     return impl_->prefill(prompt);
 }
-Forward::~Forward() {
-    if (impl_ && impl_->s) {
-        (void)hipStreamSynchronize(impl_->s);
-        if (impl_->vrows_graphs) {
-            const auto& graphs = *impl_->vrows_graphs;
-            std::fprintf(stderr, "hy4 width graphs: captures=%u launches=%llu\n", graphs.instantiations(),
-                         static_cast<unsigned long long>(graphs.runs()));
-            impl_->vrows_graphs.reset();
-        }
-        impl_->screened_head.reset();
-        impl_->nx.q8.reset();  // the draft heads synchronise their stream (s) on destruction
-        impl_->nx.q4.reset();
-        impl_->slot_images.clear();
-        impl_->mrope.free_all();
-        (void)hipStreamDestroy(impl_->s);
-    }
-    if (impl_ && impl_->greedy_reply) (void)hipHostFree(impl_->greedy_reply);
-    if (impl_ && impl_->stage) (void)hipHostFree(impl_->stage);
-    if (impl_ && impl_->engram_stage) (void)hipHostFree(impl_->engram_stage);
-    if (impl_ && impl_->nx.top) (void)hipHostFree(impl_->nx.top);
-    if (impl_ && impl_->nx.stages) (void)hipHostFree(impl_->nx.stages);
-    if (impl_ && impl_->nx.words) (void)hipHostFree(impl_->nx.words);
-}
+Forward::~Forward() = default;
 const float* Forward::rows_hidden() const noexcept { return impl_->vr.xn; }
 bool Forward::has_nextn() const noexcept { return impl_->nx.on; }
 bool Forward::has_dfly() const noexcept { return impl_->df.on; }

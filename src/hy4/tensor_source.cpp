@@ -4,22 +4,26 @@
 #include "strix/q8_0_rule.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/compressed_tensors.hpp"
+#include "strix/weight/confined_file.hpp"
 #include "strix/weight/formats/fp8_block.hpp"
 #include "strix/weight/formats/ieee_half.hpp"
 #include "strix/weight/formats/int4_g128.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/hy4_hf_map.hpp"
 #include "strix/weight/pack_source.hpp"
+#include "strix/weight/shard_name.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -367,13 +371,17 @@ Config parse_hf_config_with_checkpoint(const std::filesystem::path& checkpoint_d
         c.dense[l] = hf_cfg_out.is_dense_at(l) ? 1U : 0U;
     }
 
+    // PackTensorSource::build_catalog() does not yet catalog HF NextN (blk.{c.layers}.*) weights.
+    // Clamp c.nextn = 0 until HF NextN layer cataloging is implemented so Forward and serving do
+    // not advertise or attempt to load an uncataloged MTP block on bundled-NextN HF checkpoints.
     std::uint32_t nextn = 0U;
-    (void)json_u32(tc, "num_nextn_predict_layers", nextn);
-    c.nextn = nextn;
-    if (c.nextn == 1U) {
-        c.nextn_heads = hf_cfg_out.num_attention_heads;
-        c.nextn_indexed = 1U;
+    if (json_u32(tc, "num_nextn_predict_layers", nextn) && nextn > 0U) {
+        std::fprintf(stderr,
+                     "hy4 pack source: config.json reports num_nextn_predict_layers=%u, "
+                     "clamping to 0 until HF NextN layer cataloging is implemented\n",
+                     nextn);
     }
+    c.nextn = 0U;
 
     // Detect optional "language_model." tensor prefix.
     lm_prefix_out.clear();
@@ -618,6 +626,7 @@ private:
         bool expert_fused_bank = false;
         bool is_fp8 = false;
         std::vector<std::string> sources;       // For concat / stack
+        std::vector<std::uint8_t> source_is_fp8;  // Per-source FP8 128x128 flag for engram_kv_concat_q8
         std::vector<std::string> fold_partner;  // For norm_query when folding engram_gate
     };
 
@@ -625,6 +634,84 @@ private:
         const auto* raw = checkpoint_.find(hf_name);
         if (!raw) throw std::runtime_error("hy4 pack source: missing HF tensor: " + hf_name);
         return *raw;
+    }
+
+    void require_float_raw(const std::string& hf_name, std::uint64_t expected_elems) const {
+        const auto& raw = require_raw(hf_name);
+        const auto dtype = parse_wire_float_dtype(raw.wire_dtype);
+        if (dtype == g128::ScaleDtype::none) {
+            throw std::runtime_error("hy4 pack source: expected float tensor for " + hf_name + " (got " + raw.wire_dtype + ")");
+        }
+        if (raw.payload.range.bytes != expected_elems * g128::scale_dtype_bytes(dtype)) {
+            throw std::runtime_error("hy4 pack source: byte size mismatch for " + hf_name);
+        }
+    }
+
+    w::CompressedFp8MatrixView bind_fp8_matrix(const std::string& full_module_name,
+                                               std::uint64_t rows,
+                                               std::uint64_t cols) const {
+        w::CompressedFp8MatrixView view;
+        if (hf_config_.has_quantization_config) {
+            if (const auto st = w::bind_compressed_fp8_matrix(hf_config_.quant_config, checkpoint_, full_module_name,
+                                                              rows, cols, view);
+                !st) {
+                throw std::runtime_error("hy4 pack source: FP8 bind failed for " + full_module_name + ": " + st.detail);
+            }
+            return view;
+        }
+        const std::string weight_name = full_module_name + ".weight";
+        w::PackMatrixSource pms;
+        if (const auto st = w::PackMatrixSource::bind(checkpoint_, require_raw(weight_name), pms); !st) {
+            throw std::runtime_error("hy4 pack source: FP8 bind failed for " + weight_name + ": " + st.detail);
+        }
+        if (pms.encoding != w::PackMatrixSource::Encoding::fp8_block || pms.rows != rows || pms.columns != cols) {
+            throw std::runtime_error("hy4 pack source: FP8 shape/encoding mismatch for " + weight_name);
+        }
+        view.rows = pms.rows;
+        view.cols = pms.columns;
+        view.codes = pms.codes;
+        view.scales = pms.scales;
+        view.scale_dtype = pms.scale_dtype == g128::ScaleDtype::none ? g128::ScaleDtype::f32 : pms.scale_dtype;
+        view.weight_name = weight_name;
+        return view;
+    }
+
+    std::vector<float> read_fp8_scales_f32(const w::CompressedFp8MatrixView& view, const std::string& label) const {
+        const std::size_t s_elem = g128::scale_dtype_bytes(view.scale_dtype);
+        const std::size_t scale_rows = (view.rows + 127U) / 128U;
+        const std::size_t scale_cols = (view.cols + 127U) / 128U;
+        if (s_elem == 0U || view.scales.range.bytes != std::uint64_t{scale_rows} * scale_cols * s_elem) {
+            throw std::runtime_error("hy4 pack source: invalid FP8 block scale tensor for " + label);
+        }
+        std::vector<std::uint8_t> raw_scales(static_cast<std::size_t>(view.scales.range.bytes));
+        read_slice_exact(view.scales, raw_scales, view.scale_name.empty() ? label : view.scale_name);
+        std::vector<float> scales_f32(scale_rows * scale_cols);
+        for (std::size_t i = 0; i < scales_f32.size(); ++i) {
+            const float sv = g128::decode_scale(raw_scales.data() + i * s_elem, view.scale_dtype);
+            if (!g128::is_finite_f32(sv)) {
+                throw std::runtime_error("hy4 pack source: non-finite FP8 block scale in " + label);
+            }
+            scales_f32[i] = sv;
+        }
+        return scales_f32;
+    }
+
+    bool validate_linear_matrix(const std::string& full_module_name, std::uint64_t rows, std::uint64_t cols) const {
+        const std::string weight_name = full_module_name + ".weight";
+        const auto& raw = require_raw(weight_name);
+        const bool is_fp8 = (raw.wire_dtype == "F8_E4M3" || raw.wire_dtype == "F8_E4M3FN");
+        if (is_fp8) {
+            (void)bind_fp8_matrix(full_module_name, rows, cols);
+            return true;
+        }
+        const auto dtype = parse_wire_float_dtype(raw.wire_dtype);
+        if (dtype == g128::ScaleDtype::none) {
+            throw std::runtime_error("hy4 pack source: unsupported linear dtype " + raw.wire_dtype + " for " + weight_name);
+        }
+        if (raw.payload.range.bytes != rows * cols * g128::scale_dtype_bytes(dtype)) {
+            throw std::runtime_error("hy4 pack source: byte size mismatch for " + weight_name);
+        }
+        return false;
     }
 
     std::string hf_path(std::string_view tail) const {
@@ -682,30 +769,7 @@ private:
     }
 
     void add_linear_q8(std::string canonical, std::string full_module_name, std::uint64_t rows, std::uint64_t cols) {
-        const std::string weight_name = full_module_name + ".weight";
-        const auto& raw = require_raw(weight_name);
-        const bool is_fp8 = (raw.wire_dtype == "F8_E4M3" || raw.wire_dtype == "F8_E4M3FN");
-        if (is_fp8) {
-            w::CompressedFp8MatrixView view;
-            if (hf_config_.has_quantization_config) {
-                if (const auto st = w::bind_compressed_fp8_matrix(hf_config_.quant_config, checkpoint_, full_module_name, rows, cols, view); !st) {
-                    throw std::runtime_error("hy4 pack source: FP8 bind failed for " + full_module_name + ": " + st.detail);
-                }
-            } else {
-                w::PackMatrixSource pms;
-                if (const auto st = w::PackMatrixSource::bind(checkpoint_, raw, pms); !st) {
-                    throw std::runtime_error("hy4 pack source: FP8 bind failed for " + weight_name + ": " + st.detail);
-                }
-            }
-        } else {
-            const auto dtype = parse_wire_float_dtype(raw.wire_dtype);
-            if (dtype == g128::ScaleDtype::none) {
-                throw std::runtime_error("hy4 pack source: unsupported linear dtype " + raw.wire_dtype + " for " + weight_name);
-            }
-            if (raw.payload.range.bytes != rows * cols * g128::scale_dtype_bytes(dtype)) {
-                throw std::runtime_error("hy4 pack source: byte size mismatch for " + weight_name);
-            }
-        }
+        const bool is_fp8 = validate_linear_matrix(full_module_name, rows, cols);
         Record rec;
         rec.op = Op::linear_to_q8;
         rec.hf_name = std::move(full_module_name);
@@ -766,21 +830,17 @@ private:
             // kv_b_proj split -> attn_k_b (transposed [kl][nope] per head) + attn_v_b ([vd][kl] per head).
             {
                 const std::string kvb_mod = lp + "self_attn.kv_b_proj";
-                const std::string kvb_w = kvb_mod + ".weight";
-                const auto& raw = require_raw(kvb_w);
                 const std::uint64_t total_rows = H * (std::uint64_t{c.qk_nope} + c.v_head);
-                const auto dtype = parse_wire_float_dtype(raw.wire_dtype);
-                if (dtype == g128::ScaleDtype::none || raw.payload.range.bytes != total_rows * c.kv_lora * g128::scale_dtype_bytes(dtype)) {
-                    throw std::runtime_error("hy4 pack source: invalid kv_b_proj tensor: " + kvb_w);
-                }
+                const bool kvb_is_fp8 = validate_linear_matrix(kvb_mod, total_rows, c.kv_lora);
                 {
                     Record rec;
                     rec.op = Op::kv_b_k_transpose_q8;
-                    rec.hf_name = kvb_w;
+                    rec.hf_name = kvb_mod;
                     rec.layer = l;
                     rec.heads = H;
                     rec.rows = c.kv_lora;
                     rec.cols = c.qk_nope;
+                    rec.is_fp8 = kvb_is_fp8;
                     const std::uint64_t kb_bytes = H * c.kv_lora * q8_row_bytes(c.qk_nope);
                     add_entry(TensorDesc{blk(l, "attn_k_b.weight"), TensorEncoding::q8_0, kGgmlQ8_0,
                                          {c.qk_nope, c.kv_lora, H}, kb_bytes, true},
@@ -789,11 +849,12 @@ private:
                 {
                     Record rec;
                     rec.op = Op::kv_b_v_slice_q8;
-                    rec.hf_name = kvb_w;
+                    rec.hf_name = kvb_mod;
                     rec.layer = l;
                     rec.heads = H;
                     rec.rows = c.v_head;
                     rec.cols = c.kv_lora;
+                    rec.is_fp8 = kvb_is_fp8;
                     const std::uint64_t vb_bytes = H * c.v_head * q8_row_bytes(c.kv_lora);
                     add_entry(TensorDesc{blk(l, "attn_v_b.weight"), TensorEncoding::q8_0, kGgmlQ8_0,
                                          {c.kv_lora, c.v_head, H}, vb_bytes, true},
@@ -834,6 +895,11 @@ private:
                 const std::string ep = lp + "mlp.experts";
                 const auto* fused_gu = checkpoint_.find(ep + ".gate_up_proj_packed");
                 const auto* fused_dn = checkpoint_.find(ep + ".down_proj_packed");
+                if ((fused_gu != nullptr) != (fused_dn != nullptr)) {
+                    throw std::runtime_error("hy4 pack source: incomplete fused expert bank at layer " + std::to_string(l) +
+                                             " (found " + (fused_gu ? fused_gu->name : fused_dn->name) +
+                                             ", missing " + (fused_gu ? (ep + ".down_proj_packed") : (ep + ".gate_up_proj_packed")) + ")");
+                }
                 const bool is_fused = (fused_gu != nullptr && fused_dn != nullptr);
 
                 if (is_fused) {
@@ -865,9 +931,23 @@ private:
                             }
                         }
                     } else {
-                        (void)require_raw(ep + ".0.gate_proj.weight_packed");
-                        (void)require_raw(ep + ".0.up_proj.weight_packed");
-                        (void)require_raw(ep + ".0.down_proj.weight_packed");
+                        for (std::uint32_t e = 0; e < c.experts; ++e) {
+                            const std::string ex = ep + "." + std::to_string(e) + ".";
+                            for (const auto& [pname, erows, ecols] : std::array<std::tuple<const char*, std::uint64_t, std::uint64_t>, 3>{
+                                     {{"gate_proj", c.expert_ff, c.latent},
+                                      {"up_proj", c.expert_ff, c.latent},
+                                      {"down_proj", c.latent, c.expert_ff}}}) {
+                                const std::string wname = ex + pname + ".weight_packed";
+                                w::PackMatrixSource pms;
+                                if (const auto st = w::PackMatrixSource::bind(checkpoint_, require_raw(wname), pms); !st) {
+                                    throw std::runtime_error("hy4 pack source: per-expert bind failed for " + wname + ": " + st.detail);
+                                }
+                                if (pms.encoding != w::PackMatrixSource::Encoding::int4_g128 ||
+                                    pms.rows != erows || pms.columns != ecols) {
+                                    throw std::runtime_error("hy4 pack source: per-expert shape/encoding mismatch for " + wname);
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -935,15 +1015,18 @@ private:
                 rec.rows = h;
                 rec.cols = ein;
                 rec.sources.reserve(5U);
+                rec.source_is_fp8.reserve(5U);
                 for (std::uint32_t copy = 0; copy < 4U; ++copy) {
-                    const std::string src_name = ep + "key_projs." + std::to_string(copy) + ".weight";
-                    (void)require_raw(src_name);
-                    rec.sources.push_back(src_name);
+                    const std::string mod_name = ep + "key_projs." + std::to_string(copy);
+                    const bool is_fp8 = validate_linear_matrix(mod_name, h, ein);
+                    rec.sources.push_back(mod_name);
+                    rec.source_is_fp8.push_back(is_fp8 ? 1U : 0U);
                 }
                 {
-                    const std::string src_name = ep + "value_proj.weight";
-                    (void)require_raw(src_name);
-                    rec.sources.push_back(src_name);
+                    const std::string mod_name = ep + "value_proj";
+                    const bool is_fp8 = validate_linear_matrix(mod_name, h, ein);
+                    rec.sources.push_back(mod_name);
+                    rec.source_is_fp8.push_back(is_fp8 ? 1U : 0U);
                 }
                 const std::uint64_t bytes = 5U * h * q8_row_bytes(ein);
                 add_entry(TensorDesc{blk(l, "engram_kv.weight"), TensorEncoding::q8_0, kGgmlQ8_0, {ein, 5U * h}, bytes, true},
@@ -959,12 +1042,12 @@ private:
                 rec.sources.reserve(5U);
                 for (std::uint32_t copy = 0; copy < 4U; ++copy) {
                     const std::string src_name = ep + "key_projs." + std::to_string(copy) + ".bias";
-                    (void)require_raw(src_name);
+                    require_float_raw(src_name, h);
                     rec.sources.push_back(src_name);
                 }
                 {
                     const std::string src_name = ep + "value_proj.bias";
-                    (void)require_raw(src_name);
+                    require_float_raw(src_name, h);
                     rec.sources.push_back(src_name);
                 }
                 add_entry(TensorDesc{blk(l, "engram_kv_b.weight"), TensorEncoding::f32, kGgmlF32, {h, 5U}, 5U * h * 4U, false},
@@ -982,8 +1065,8 @@ private:
                 for (std::uint32_t copy = 0; copy < 4U; ++copy) {
                     const std::string nk = ep + "norm_key." + std::to_string(copy) + ".weight";
                     const std::string nq = ep + "norm_query." + std::to_string(copy) + ".weight";
-                    (void)require_raw(nk);
-                    (void)require_raw(nq);
+                    require_float_raw(nk, h);
+                    require_float_raw(nq, h);
                     rec.sources.push_back(nk);
                     rec.fold_partner.push_back(nq);
                 }
@@ -1000,7 +1083,7 @@ private:
                 rec.sources.reserve(4U);
                 for (std::uint32_t copy = 0; copy < 4U; ++copy) {
                     const std::string sc = ep + "unified_per_hc_scales." + std::to_string(copy);
-                    (void)require_raw(sc);
+                    require_float_raw(sc, h);
                     rec.sources.push_back(sc);
                 }
                 add_entry(TensorDesc{blk(l, "engram_hc_scale.weight"), TensorEncoding::f32, kGgmlF32, {h, 4U}, 4U * h * 4U, false},
@@ -1016,7 +1099,7 @@ private:
                 rec.sources.reserve(static_cast<std::size_t>(eheads));
                 for (std::uint64_t hd = 0; hd < eheads; ++hd) {
                     const std::string ln = ep + "lookup_per_head_norms." + std::to_string(hd) + ".weight";
-                    (void)require_raw(ln);
+                    require_float_raw(ln, edim);
                     rec.sources.push_back(ln);
                 }
                 add_entry(TensorDesc{blk(l, "engram_lookup_norm.weight"), TensorEncoding::f32, kGgmlF32,
@@ -1112,47 +1195,14 @@ private:
         }
     }
 
-    void stream_linear_q8(const Record& rec, const TensorChunkSink& sink) const {
-        if (!rec.is_fp8) {
-            stream_float_matrix_to_q8(require_raw(rec.hf_name + ".weight"), rec.rows, rec.cols, 0ULL, sink);
-            return;
-        }
+    void stream_fp8_matrix_to_q8(const std::string& full_module_name, std::uint64_t rows, std::uint64_t cols,
+                                 std::uint64_t dst_base_offset, const TensorChunkSink& sink) const {
         // FP8 128x128 block-quantized linear -> streamed in 128-row chunks (aligned to block height) to Q8_0.
-        w::CompressedFp8MatrixView view;
-        if (hf_config_.has_quantization_config) {
-            if (const auto st = w::bind_compressed_fp8_matrix(hf_config_.quant_config, checkpoint_, rec.hf_name,
-                                                              rec.rows, rec.cols, view);
-                !st) {
-                throw std::runtime_error("hy4 pack source: FP8 bind failed for " + rec.hf_name + ": " + st.detail);
-            }
-        } else {
-            w::PackMatrixSource pms;
-            if (const auto st = w::PackMatrixSource::bind(checkpoint_, require_raw(rec.hf_name + ".weight"), pms); !st) {
-                throw std::runtime_error("hy4 pack source: FP8 bind failed for " + rec.hf_name + ": " + st.detail);
-            }
-            view.rows = pms.rows;
-            view.cols = pms.columns;
-            view.codes = pms.codes;
-            view.scales = pms.scales;
-            view.scale_dtype = pms.scale_dtype == g128::ScaleDtype::none ? g128::ScaleDtype::f32 : pms.scale_dtype;
-            view.weight_name = rec.hf_name + ".weight";
-        }
-
-        const std::size_t s_elem = g128::scale_dtype_bytes(view.scale_dtype);
-        const std::size_t scale_rows = (view.rows + 127U) / 128U;
+        const auto view = bind_fp8_matrix(full_module_name, rows, cols);
+        const auto scales_f32 = read_fp8_scales_f32(view, full_module_name);
         const std::size_t scale_cols = (view.cols + 127U) / 128U;
-        std::vector<std::uint8_t> raw_scales(static_cast<std::size_t>(view.scales.range.bytes));
-        read_slice_exact(view.scales, raw_scales, view.scale_name.empty() ? rec.hf_name : view.scale_name);
-        std::vector<float> scales_f32(scale_rows * scale_cols);
-        for (std::size_t i = 0; i < scales_f32.size(); ++i) {
-            const float sv = g128::decode_scale(raw_scales.data() + i * s_elem, view.scale_dtype);
-            if (!g128::is_finite_f32(sv)) {
-                throw std::runtime_error("hy4 pack source: non-finite FP8 block scale in " + rec.hf_name);
-            }
-            scales_f32[i] = sv;
-        }
 
-        const std::uint64_t dst_row_bytes = q8_row_bytes(rec.cols);
+        const std::uint64_t dst_row_bytes = q8_row_bytes(cols);
         std::vector<std::uint8_t> code_chunk;
         std::vector<float> f32_chunk;
         std::vector<std::uint8_t> q8_chunk;
@@ -1161,7 +1211,7 @@ private:
             const std::size_t sb = r0 / 128U;
             w::Slice sub;
             if (const auto st = w::subslice(view.codes, {std::uint64_t{r0} * view.cols, std::uint64_t{nr} * view.cols}, sub); !st) {
-                throw std::runtime_error("hy4 pack source: FP8 subslice failed for " + rec.hf_name + ": " + st.detail);
+                throw std::runtime_error("hy4 pack source: FP8 subslice failed for " + full_module_name + ": " + st.detail);
             }
             code_chunk.resize(nr * view.cols);
             read_slice_exact(sub, code_chunk, view.weight_name);
@@ -1176,7 +1226,7 @@ private:
                     for (std::size_t j = 0; j < nc; ++j) {
                         const std::uint8_t code = src_row[c0 + j];
                         if (sf::e4m3_is_nan(code)) {
-                            throw std::runtime_error("hy4 pack source: NaN FP8 code in " + rec.hf_name);
+                            throw std::runtime_error("hy4 pack source: NaN FP8 code in " + full_module_name);
                         }
                         dst_row[c0 + j] = sf::e4m3(code) * sc;
                     }
@@ -1184,34 +1234,79 @@ private:
             }
             q8_chunk.resize(nr * static_cast<std::size_t>(dst_row_bytes));
             quantize_f32_rows_to_q8_0(f32_chunk.data(), nr, view.cols, q8_chunk.data());
-            sink(std::uint64_t{r0} * dst_row_bytes, q8_chunk);
+            sink(dst_base_offset + std::uint64_t{r0} * dst_row_bytes, q8_chunk);
         }
+    }
+
+    void stream_linear_q8(const Record& rec, const TensorChunkSink& sink) const {
+        if (!rec.is_fp8) {
+            stream_float_matrix_to_q8(require_raw(rec.hf_name + ".weight"), rec.rows, rec.cols, 0ULL, sink);
+            return;
+        }
+        stream_fp8_matrix_to_q8(rec.hf_name, rec.rows, rec.cols, 0ULL, sink);
     }
 
     // kv_b [H][nope + vd][kl]: K block per head transposed to [kl][nope] (matching hy4_dfly_pack.cpp:101-112).
     void stream_kv_b_k_q8(const Record& rec, const TensorChunkSink& sink) const {
-        const auto& raw = require_raw(rec.hf_name);
-        const auto dtype = parse_wire_float_dtype(raw.wire_dtype);
-        const std::size_t elem = g128::scale_dtype_bytes(dtype);
         const std::uint64_t H = rec.heads;
         const std::uint64_t kl = config_.kv_lora;
         const std::uint64_t nope = config_.qk_nope;
         const std::uint64_t vd = config_.v_head;
-        const std::uint64_t head_src_stride = (nope + vd) * kl * elem;
-        const std::size_t k_src_bytes = static_cast<std::size_t>(nope * kl * elem);
         const std::uint64_t kb_head_bytes = kl * q8_row_bytes(nope);
 
-        std::vector<std::uint8_t> raw_k(k_src_bytes);
         std::vector<float> src_f32(static_cast<std::size_t>(nope * kl));
         std::vector<float> kb_t(static_cast<std::size_t>(kl * nope));
         std::vector<std::uint8_t> q8_head(static_cast<std::size_t>(kb_head_bytes));
+
+        if (rec.is_fp8) {
+            const auto view = bind_fp8_matrix(rec.hf_name, H * (nope + vd), kl);
+            const auto scales_f32 = read_fp8_scales_f32(view, rec.hf_name);
+            const std::size_t scale_cols = (view.cols + 127U) / 128U;
+            std::vector<std::uint8_t> raw_k(static_cast<std::size_t>(nope * kl));
+            for (std::uint64_t hd = 0; hd < H; ++hd) {
+                const std::uint64_t r0 = hd * (nope + vd);
+                w::Slice sub;
+                if (const auto st = w::subslice(view.codes, {r0 * kl, nope * kl}, sub); !st) {
+                    throw std::runtime_error("hy4 pack source: kv_b FP8 K subslice failed: " + st.detail);
+                }
+                read_slice_exact(sub, raw_k, view.weight_name);
+                for (std::uint64_t n = 0; n < nope; ++n) {
+                    const float* sc_row = scales_f32.data() + static_cast<std::size_t>((r0 + n) / 128U) * scale_cols;
+                    const std::uint8_t* c_row = raw_k.data() + static_cast<std::size_t>(n * kl);
+                    float* dst_row = src_f32.data() + static_cast<std::size_t>(n * kl);
+                    for (std::uint64_t j = 0; j < kl; ++j) {
+                        const std::uint8_t code = c_row[j];
+                        if (sf::e4m3_is_nan(code)) {
+                            throw std::runtime_error("hy4 pack source: NaN FP8 code in " + rec.hf_name);
+                        }
+                        dst_row[j] = sf::e4m3(code) * sc_row[static_cast<std::size_t>(j / 128U)];
+                    }
+                }
+                for (std::uint64_t j = 0; j < kl; ++j) {
+                    for (std::uint64_t n = 0; n < nope; ++n) {
+                        kb_t[static_cast<std::size_t>(j * nope + n)] = src_f32[static_cast<std::size_t>(n * kl + j)];
+                    }
+                }
+                quantize_f32_rows_to_q8_0(kb_t.data(), static_cast<std::size_t>(kl), static_cast<std::size_t>(nope), q8_head.data());
+                sink(hd * kb_head_bytes, q8_head);
+            }
+            return;
+        }
+
+        const std::string weight_name = rec.hf_name + ".weight";
+        const auto& raw = require_raw(weight_name);
+        const auto dtype = parse_wire_float_dtype(raw.wire_dtype);
+        const std::size_t elem = g128::scale_dtype_bytes(dtype);
+        const std::uint64_t head_src_stride = (nope + vd) * kl * elem;
+        const std::size_t k_src_bytes = static_cast<std::size_t>(nope * kl * elem);
+        std::vector<std::uint8_t> raw_k(k_src_bytes);
 
         for (std::uint64_t hd = 0; hd < H; ++hd) {
             w::Slice sub;
             if (const auto st = w::subslice(raw.payload, {hd * head_src_stride, k_src_bytes}, sub); !st) {
                 throw std::runtime_error("hy4 pack source: kv_b K subslice failed: " + st.detail);
             }
-            read_slice_exact(sub, raw_k, rec.hf_name);
+            read_slice_exact(sub, raw_k, weight_name);
             decode_float_bytes_to_f32(raw_k, dtype, src_f32);
             for (std::uint64_t j = 0; j < kl; ++j) {
                 for (std::uint64_t n = 0; n < nope; ++n) {
@@ -1225,28 +1320,60 @@ private:
 
     // kv_b [H][nope + vd][kl]: V block per head [vd][kl] (matching hy4_dfly_pack.cpp:101-112).
     void stream_kv_b_v_q8(const Record& rec, const TensorChunkSink& sink) const {
-        const auto& raw = require_raw(rec.hf_name);
-        const auto dtype = parse_wire_float_dtype(raw.wire_dtype);
-        const std::size_t elem = g128::scale_dtype_bytes(dtype);
         const std::uint64_t H = rec.heads;
         const std::uint64_t kl = config_.kv_lora;
         const std::uint64_t nope = config_.qk_nope;
         const std::uint64_t vd = config_.v_head;
+        const std::uint64_t vb_head_bytes = vd * q8_row_bytes(kl);
+
+        std::vector<float> src_f32(static_cast<std::size_t>(vd * kl));
+        std::vector<std::uint8_t> q8_head(static_cast<std::size_t>(vb_head_bytes));
+
+        if (rec.is_fp8) {
+            const auto view = bind_fp8_matrix(rec.hf_name, H * (nope + vd), kl);
+            const auto scales_f32 = read_fp8_scales_f32(view, rec.hf_name);
+            const std::size_t scale_cols = (view.cols + 127U) / 128U;
+            std::vector<std::uint8_t> raw_v(static_cast<std::size_t>(vd * kl));
+            for (std::uint64_t hd = 0; hd < H; ++hd) {
+                const std::uint64_t r0 = hd * (nope + vd) + nope;
+                w::Slice sub;
+                if (const auto st = w::subslice(view.codes, {r0 * kl, vd * kl}, sub); !st) {
+                    throw std::runtime_error("hy4 pack source: kv_b FP8 V subslice failed: " + st.detail);
+                }
+                read_slice_exact(sub, raw_v, view.weight_name);
+                for (std::uint64_t v = 0; v < vd; ++v) {
+                    const float* sc_row = scales_f32.data() + static_cast<std::size_t>((r0 + v) / 128U) * scale_cols;
+                    const std::uint8_t* c_row = raw_v.data() + static_cast<std::size_t>(v * kl);
+                    float* dst_row = src_f32.data() + static_cast<std::size_t>(v * kl);
+                    for (std::uint64_t j = 0; j < kl; ++j) {
+                        const std::uint8_t code = c_row[j];
+                        if (sf::e4m3_is_nan(code)) {
+                            throw std::runtime_error("hy4 pack source: NaN FP8 code in " + rec.hf_name);
+                        }
+                        dst_row[j] = sf::e4m3(code) * sc_row[static_cast<std::size_t>(j / 128U)];
+                    }
+                }
+                quantize_f32_rows_to_q8_0(src_f32.data(), static_cast<std::size_t>(vd), static_cast<std::size_t>(kl), q8_head.data());
+                sink(hd * vb_head_bytes, q8_head);
+            }
+            return;
+        }
+
+        const std::string weight_name = rec.hf_name + ".weight";
+        const auto& raw = require_raw(weight_name);
+        const auto dtype = parse_wire_float_dtype(raw.wire_dtype);
+        const std::size_t elem = g128::scale_dtype_bytes(dtype);
         const std::uint64_t head_src_stride = (nope + vd) * kl * elem;
         const std::uint64_t v_offset_in_head = nope * kl * elem;
         const std::size_t v_src_bytes = static_cast<std::size_t>(vd * kl * elem);
-        const std::uint64_t vb_head_bytes = vd * q8_row_bytes(kl);
-
         std::vector<std::uint8_t> raw_v(v_src_bytes);
-        std::vector<float> src_f32(static_cast<std::size_t>(vd * kl));
-        std::vector<std::uint8_t> q8_head(static_cast<std::size_t>(vb_head_bytes));
 
         for (std::uint64_t hd = 0; hd < H; ++hd) {
             w::Slice sub;
             if (const auto st = w::subslice(raw.payload, {hd * head_src_stride + v_offset_in_head, v_src_bytes}, sub); !st) {
                 throw std::runtime_error("hy4 pack source: kv_b V subslice failed: " + st.detail);
             }
-            read_slice_exact(sub, raw_v, rec.hf_name);
+            read_slice_exact(sub, raw_v, weight_name);
             decode_float_bytes_to_f32(raw_v, dtype, src_f32);
             quantize_f32_rows_to_q8_0(src_f32.data(), static_cast<std::size_t>(vd), static_cast<std::size_t>(kl), q8_head.data());
             sink(hd * vb_head_bytes, q8_head);
@@ -1337,7 +1464,11 @@ private:
     void stream_engram_kv_q8(const Record& rec, const TensorChunkSink& sink) const {
         const std::uint64_t block_bytes = rec.rows * q8_row_bytes(rec.cols);
         for (std::size_t b = 0; b < rec.sources.size(); ++b) {
-            stream_float_matrix_to_q8(require_raw(rec.sources[b]), rec.rows, rec.cols, b * block_bytes, sink);
+            if (b < rec.source_is_fp8.size() && rec.source_is_fp8[b] != 0U) {
+                stream_fp8_matrix_to_q8(rec.sources[b], rec.rows, rec.cols, b * block_bytes, sink);
+            } else {
+                stream_float_matrix_to_q8(require_raw(rec.sources[b] + ".weight"), rec.rows, rec.cols, b * block_bytes, sink);
+            }
         }
     }
 
@@ -1474,6 +1605,110 @@ std::unique_ptr<TensorSource> open_hy4_tensor_source(std::span<const std::filesy
         return open_pack_tensor_source(parts.front());
     }
     return open_gguf_tensor_source(parts);
+}
+
+std::vector<ModelContentFile> hy4_model_content_files(std::span<const std::filesystem::path> parts) {
+    namespace fs = std::filesystem;
+    if (parts.empty()) {
+        throw std::invalid_argument("hy4 model content files: no checkpoint path provided");
+    }
+    if (parts.size() == 1U && !is_gguf_path(parts.front())) {
+        fs::path input = parts.front();
+        std::error_code ec;
+        if (fs::is_directory(input, ec)) {
+            input /= "model.safetensors.index.json";
+        }
+        std::vector<ModelContentFile> files;
+        if (input.extension() == ".json") {
+            const fs::path dir = resolve_checkpoint_dir(input);
+            const w::ConfinedDirectory directory(dir);
+            const auto manifest = directory.open(input.filename());
+            if (manifest->size() > w::kSafetensorsManifestMaxBytes) {
+                throw std::runtime_error("hy4 model content files: safetensors manifest exceeds 64 MiB: " + input.string());
+            }
+            std::string json(static_cast<std::size_t>(manifest->size()), '\0');
+            if (const auto st = manifest->read({0, json.size()}, std::as_writable_bytes(std::span(json))); !st) {
+                throw std::runtime_error("hy4 model content files: cannot read manifest " + input.string() + ": " + st.detail);
+            }
+            const auto parsed = serve::parse_json_unique(json);
+            const auto* weights = parsed.find("weight_map");
+            if (!weights || !weights->is_object() || weights->as_object().empty()) {
+                throw std::runtime_error("hy4 model content files: manifest has empty weight_map: " + input.string());
+            }
+            std::set<std::string> shards;
+            for (const auto& pair : weights->as_object()) {
+                if (!pair.second.is_string()) {
+                    throw std::runtime_error("hy4 model content files: non-string shard entry in " + input.string());
+                }
+                const auto& name = pair.second.as_string();
+                if (!w::safetensors_shard_name_ok(name)) {
+                    throw std::runtime_error("hy4 model content files: invalid safetensors shard name: " + name);
+                }
+                shards.insert(name);
+            }
+            const std::string manifest_name = input.filename().generic_string();
+            const fs::path config_path = dir / "config.json";
+            if (manifest_name != "config.json" && fs::is_regular_file(config_path, ec)) {
+                files.push_back({"config.json", config_path});
+            }
+            files.push_back({manifest_name, input});
+            for (const auto& shard : shards) {
+                // ConfinedDirectory::open validates existence and symlink confinement within dir.
+                (void)directory.open(shard);
+                files.push_back({shard, dir / shard});
+            }
+            std::sort(files.begin(), files.end(), [](const ModelContentFile& a, const ModelContentFile& b) {
+                return a.logical_name < b.logical_name;
+            });
+            return files;
+        }
+        if (input.extension() == ".safetensors") {
+            if (!fs::is_regular_file(input, ec)) {
+                throw std::runtime_error("hy4 model content files: safetensors shard not found: " + input.string());
+            }
+            const fs::path dir = resolve_checkpoint_dir(input);
+            const std::string shard_name = input.filename().generic_string();
+            const fs::path config_path = dir / "config.json";
+            if (shard_name != "config.json" && fs::is_regular_file(config_path, ec)) {
+                files.push_back({"config.json", config_path});
+            }
+            files.push_back({shard_name, input});
+            std::sort(files.begin(), files.end(), [](const ModelContentFile& a, const ModelContentFile& b) {
+                return a.logical_name < b.logical_name;
+            });
+            return files;
+        }
+        if (!fs::is_regular_file(input, ec)) {
+            throw std::runtime_error("hy4 model content files: unsupported or missing checkpoint path: " + input.string());
+        }
+        files.push_back({input.filename().generic_string(), input});
+        return files;
+    }
+
+    std::vector<ModelContentFile> files;
+    files.reserve(parts.size());
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        std::error_code ec;
+        if (!fs::is_regular_file(parts[i], ec)) {
+            throw std::runtime_error("hy4 model content files: checkpoint part is not a regular file: " + parts[i].string());
+        }
+        files.push_back({std::to_string(i), parts[i]});
+    }
+    return files;
+}
+
+std::uint64_t hy4_model_content_bytes(std::span<const std::filesystem::path> parts) {
+    const auto files = hy4_model_content_files(parts);
+    std::uint64_t total = 0U;
+    for (const auto& f : files) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(f.path, ec);
+        if (ec) {
+            throw std::runtime_error("hy4 model content bytes: cannot stat " + f.path.string() + ": " + ec.message());
+        }
+        total += static_cast<std::uint64_t>(sz);
+    }
+    return total;
 }
 
 }  // namespace strix::hy4
