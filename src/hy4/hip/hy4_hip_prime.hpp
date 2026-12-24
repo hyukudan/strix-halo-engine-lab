@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -34,16 +35,23 @@ namespace strix::hy4::hipbind::prime {
 // --prefill-route on a TP pair: the gather's transport, this rank, the pack identity and the prompt rows.
 struct PairPrime {
     strix::xport::tp_gather::HipPairGather* gather = nullptr;
+    // Optional transport provider (e.g. serve::HipTpGather::host_transport, draining the channel first).
+    // Takes precedence over `gather` when set.
+    std::function<strix::dist::Transport&()> host_transport{};
     unsigned rank = 0;
     std::string route = "auto";  // auto | stages | one | ring
     std::string pack;            // pack identity in the request digest (file size)
     std::uint32_t rows = 0;      // --prompt-rows (the windows)
+    // Optional cooperative cancellation predicate polled between layers of the window ring (TP2 served).
+    std::function<bool()> cancelled{};
 };
 // The prime's anchor (greedy id after the last prompt token) and the logits it came from. The caller finishes the
-// drafter's prompt (PromptFeed::finish_prompt(anchor)); the prime installed it.
+// drafter's prompt (PromptFeed::finish_prompt(anchor)); the prime installed it. When `cancelled` is true, the ring
+// aborted cooperatively with the shared transport aligned and the forward reset to position 0.
 struct Prime {
     std::uint32_t anchor = 0;
     std::vector<float> logits;
+    bool cancelled = false;
 };
 enum class Route { one, stages, ring };
 
@@ -73,6 +81,15 @@ inline std::uint32_t argmax(const float* v, std::size_t n) {  // first max, lowe
 inline double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+inline strix::dist::Transport& prime_transport(const PairPrime& sp) {
+    if (sp.host_transport) return sp.host_transport();
+    if (sp.gather) return sp.gather->host_transport();
+    throw std::invalid_argument("hy4 prime: missing pair transport");
+}
+struct ClearPromptHidden {
+    Forward& f;
+    ~ClearPromptHidden() { f.set_prompt_hidden({}); }
+};
 }  // namespace detail
 
 inline void swap_words(strix::dist::Transport& t, unsigned rank, std::span<const std::byte> mine, std::span<std::byte> peer) {
@@ -135,7 +152,7 @@ inline Prime prime_stages(Forward& f, const std::vector<std::uint32_t>& prompt, 
     namespace layers = strix::pair::layers;
     namespace relayout = strix::pair::relayout;
     const double t0 = detail::now_ms();
-    auto& t = sp.gather->host_transport();
+    auto& t = detail::prime_transport(sp);
     const unsigned rank = sp.rank;
     f.reset();
     const auto P = static_cast<std::uint32_t>(prompt.size());
@@ -155,26 +172,27 @@ inline Prime prime_stages(Forward& f, const std::vector<std::uint32_t>& prompt, 
     const bool head_rank = rank == map.owner(map.stages() - 1U), no_tail = Pw == P;
     std::vector<float> hidden;
     const auto stream = static_cast<hipStream_t>(f.stream_handle());
-    if (head_rank && (mtp || peer[1] != 0U)) {
-        hidden.resize(std::size_t{Pw} * h);
-        f.set_prompt_hidden([&hidden, h, stream](const float* rows, std::uint32_t p0, std::uint32_t n) {
-            if (hipMemcpyAsync(hidden.data() + std::size_t{p0} * h, rows, std::size_t{n} * h * sizeof(float), hipMemcpyDeviceToHost, stream) !=
-                    hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess)
-                throw std::runtime_error("--prefill-route stages: teacher rows read");
-        });
-    }
     std::vector<float> logits;
-    layers::StageOps ops;
-    const std::size_t row_bytes = f.seam_row_bytes();
-    ops.row_bytes = row_bytes;
-    ops.range = [&](std::span<const std::uint32_t> tok, const layers::Window& w, std::uint32_t a, std::uint32_t b, bool head) {
-        const auto& l = f.range_window(tok, w.start, a, b, head && no_tail);
-        if (head && no_tail) logits = l;
-    };
-    ops.seam = [&f](strix::pair::PipeFrame& fr, bool save, std::size_t bytes) { fr.staging->copy(save, 0, f.range_seam(), bytes); };
-    ops.fence = [&f] { f.sync(); };
     {
+        detail::ClearPromptHidden clear_hidden{f};
+        if (head_rank && (mtp || peer[1] != 0U)) {
+            hidden.resize(std::size_t{Pw} * h);
+            f.set_prompt_hidden([&hidden, h, stream](const float* rows, std::uint32_t p0, std::uint32_t n) {
+                if (hipMemcpyAsync(hidden.data() + std::size_t{p0} * h, rows, std::size_t{n} * h * sizeof(float), hipMemcpyDeviceToHost, stream) !=
+                        hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess)
+                    throw std::runtime_error("--prefill-route stages: teacher rows read");
+            });
+        }
+        layers::StageOps ops;
+        const std::size_t row_bytes = f.seam_row_bytes();
+        ops.row_bytes = row_bytes;
+        ops.range = [&](std::span<const std::uint32_t> tok, const layers::Window& w, std::uint32_t a, std::uint32_t b, bool head) {
+            const auto& l = f.range_window(tok, w.start, a, b, head && no_tail);
+            if (head && no_tail) logits = l;
+        };
+        ops.seam = [&f](strix::pair::PipeFrame& fr, bool save, std::size_t bytes) { fr.staging->copy(save, 0, f.range_seam(), bytes); };
+        ops.fence = [&f] { f.sync(); };
         const bool delivery_verified = strix::pair::agreed_delivery_verified(t);  // negotiate raw before LinkMux starts its reader
         strix::pair::LinkMux mux([&t](std::span<const std::byte> d) { t.send(d); }, [&t](std::span<std::byte> d) { t.receive(d); },
                                  [&t](const std::string& why) { t.abort(why); }, 2U, std::size_t{16} << 20U);
@@ -196,7 +214,6 @@ inline Prime prime_stages(Forward& f, const std::vector<std::uint32_t>& prompt, 
         pipes.reset();
         mux.close();
     }
-    f.set_prompt_hidden({});
     const double t_stages = detail::now_ms();
     const auto plan = relayout::plan(map, rank, [&f, Pw](std::uint32_t l) { return f.cache_bytes(l, Pw); });
     relayout::Link lk{[&t](std::span<const std::byte> b) { t.send(b); }, [&t](std::span<std::byte> b) { t.receive(b); },
@@ -240,7 +257,7 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
     namespace layers = strix::pair::layers;
     namespace ring = strix::pair::ring;
     const double t0 = detail::now_ms();
-    auto& t = sp.gather->host_transport();
+    auto& t = detail::prime_transport(sp);
     const unsigned rank = sp.rank;
     f.reset();
     const auto P = static_cast<std::uint32_t>(prompt.size());
@@ -259,28 +276,30 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
     const std::size_t last = chunks.size() - 1U;
     std::vector<float> hidden;
     const auto stream = static_cast<hipStream_t>(f.stream_handle());
-    if (mtp || peer[1] != 0U) {
-        hidden.resize(std::size_t{Pw} * h);
-        f.set_prompt_hidden([&hidden, h, stream](const float* rows, std::uint32_t p0, std::uint32_t n) {
-            if (hipMemcpyAsync(hidden.data() + std::size_t{p0} * h, rows, std::size_t{n} * h * sizeof(float), hipMemcpyDeviceToHost, stream) !=
-                    hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess)
-                throw std::runtime_error("--prefill-route ring: teacher rows read");
-        });
-    }
-    f.record_prompt(std::span<const std::uint32_t>(prompt.data(), Pw));
     std::vector<float> logits;
-    ring::Ops ops;
-    ops.run = [&](std::size_t k, const layers::Window& w, std::uint32_t l) {
-        const bool head = no_tail && k == last && l + 1U == L;
-        const auto& lg = f.range_window(std::span<const std::uint32_t>(prompt.data() + w.start, w.rows), w.start, l, l + 1U, head, true);
-        if (head) logits = lg;
-    };
-    ops.bytes = [&f](const layers::Window& w, std::uint32_t l) { return static_cast<std::size_t>(f.rows_bytes(l, w.start, w.start + w.rows)); };
-    ops.save = [&f](const layers::Window& w, std::uint32_t l, std::span<std::byte> out) { f.export_rows(l, w.start, w.start + w.rows, out); };
-    ops.load = [&f](const layers::Window& w, std::uint32_t l, std::span<const std::byte> in) { f.import_rows(l, w.start, w.start + w.rows, in); };
     ring::Stats rs;
     {
+        detail::ClearPromptHidden clear_hidden{f};
+        if (mtp || peer[1] != 0U) {
+            hidden.resize(std::size_t{Pw} * h);
+            f.set_prompt_hidden([&hidden, h, stream](const float* rows, std::uint32_t p0, std::uint32_t n) {
+                if (hipMemcpyAsync(hidden.data() + std::size_t{p0} * h, rows, std::size_t{n} * h * sizeof(float), hipMemcpyDeviceToHost, stream) !=
+                        hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess)
+                    throw std::runtime_error("--prefill-route ring: teacher rows read");
+            });
+        }
+        f.record_prompt(std::span<const std::uint32_t>(prompt.data(), Pw));
+        ring::Ops ops;
+        ops.run = [&](std::size_t k, const layers::Window& w, std::uint32_t l) {
+            const bool head = no_tail && k == last && l + 1U == L;
+            const auto& lg = f.range_window(std::span<const std::uint32_t>(prompt.data() + w.start, w.rows), w.start, l, l + 1U, head, true);
+            if (head) logits = lg;
+        };
+        ops.bytes = [&f](const layers::Window& w, std::uint32_t l) { return static_cast<std::size_t>(f.rows_bytes(l, w.start, w.start + w.rows)); };
+        ops.save = [&f](const layers::Window& w, std::uint32_t l, std::span<std::byte> out) { f.export_rows(l, w.start, w.start + w.rows, out); };
+        ops.load = [&f](const layers::Window& w, std::uint32_t l, std::span<const std::byte> in) { f.import_rows(l, w.start, w.start + w.rows, in); };
+        ops.cancelled = sp.cancelled;
         strix::pair::LinkMux mux([&t](std::span<const std::byte> d) { t.send(d); }, [&t](std::span<std::byte> d) { t.receive(d); },
                                  [&t](const std::string& why) { t.abort(why); }, 1U, std::size_t{16} << 20U);
         const ring::Link lk{[&mux](std::span<const std::byte> d) { mux.send(0U, d); }, [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
@@ -288,7 +307,11 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
         rs = ring::prefill(chunks, L, rank, identity, lk, ops);
         mux.close();
     }
-    f.set_prompt_hidden({});
+    if (rs.cancelled) {
+        f.sync();
+        f.reset();
+        return {0U, {}, true};
+    }
     const double t_ring = detail::now_ms();
     // each rank's own windows' teacher rows to a drafting peer (rank 0 sends first: no crossing sends on the raw link)
     const auto send_own = [&] {

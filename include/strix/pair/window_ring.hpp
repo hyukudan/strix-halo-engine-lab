@@ -74,12 +74,17 @@ struct Ops {
     // receiver's live buffer still holds stale state from window k-2 (or initial zeros). Window 0 never calls `load`,
     // so the caller must reset recurrent state on rank 0 before `prefill` (otherwise repeated requests start stale).
     std::function<void(const layers::Window&, std::uint32_t layer, std::span<const std::byte>)> load;
+    // Optional cooperative cancellation predicate (polled between layers / trailing receives). When either rank
+    // returns true, both ranks exchange a terminal cancel frame, drain in-flight peer frames so the underlying
+    // LinkMux closes with zero unread bytes, and return Stats::cancelled = true without aborting the shared link.
+    std::function<bool()> cancelled{};
 };
 
 struct Stats {
     std::size_t windows_here = 0;
     std::uint64_t sent = 0, received = 0;
     double run_ms = 0, wait_ms = 0, load_ms = 0, save_ms = 0, send_wait_ms = 0;
+    bool cancelled = false;
 };
 
 struct Header {
@@ -88,6 +93,8 @@ struct Header {
     std::uint64_t bytes = 0;
 };
 inline constexpr std::uint64_t kMagic = 0x57494E5252494E47ULL;  // "WINRRING"
+inline constexpr std::uint32_t kDoneWindow = 0xFFFFFFFEU;
+inline constexpr std::uint32_t kCancelWindow = 0xFFFFFFFFU;
 
 namespace detail {
 // One sender thread: frames go out in push order; buffers come back to a pool. A send failure aborts the link and is
@@ -185,19 +192,28 @@ inline Stats prefill(const std::vector<layers::Window>& ws, std::uint32_t layer_
     const auto ms = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     if (rank > 1U) throw std::invalid_argument("window ring: rank 0 or 1");
     if (ws.size() < 2U) throw std::invalid_argument("window ring: needs at least two windows");
+    if (ws.size() >= kDoneWindow) throw std::invalid_argument("window ring: window count overflow");
     if (layer_count == 0U) throw std::invalid_argument("window ring: no layers");
     if (!link.send || !link.receive || !link.abort || !ops.run || !ops.bytes || !ops.save || !ops.load)
         throw std::invalid_argument("window ring: link and ops must be complete");
     Stats st;
     std::vector<std::byte> in;
+    bool local_cancelled = false, peer_cancelled = false, peer_terminal = false;
+    const auto check_cancelled = [&ops] { return ops.cancelled && ops.cancelled(); };
     const auto fail = [&link](const std::string& why) {
         try { link.abort(why); } catch (...) {}
         throw std::runtime_error(why);
     };
-    const auto receive_one = [&](std::size_t j, std::uint32_t l) {
+    const auto receive_one = [&](std::size_t j, std::uint32_t l) -> bool {
         auto t0 = clock::now();
         Header h;
         link.receive(std::as_writable_bytes(std::span(&h, 1)));
+        if (h.magic == kMagic && h.identity == identity && h.window == kCancelWindow) {
+            if (h.layer != 0U || h.bytes != 0U) fail("window ring: malformed cancel header");
+            peer_cancelled = true;
+            peer_terminal = true;
+            return false;
+        }
         const std::size_t want = ops.bytes(ws[j], l);
         if (h.magic != kMagic || h.identity != identity || h.window != j || h.layer != l || h.bytes != want)
             fail("window ring: peer message " + std::to_string(h.window) + ":" + std::to_string(h.layer) + " (" + std::to_string(h.bytes) +
@@ -210,13 +226,26 @@ inline Stats prefill(const std::vector<layers::Window>& ws, std::uint32_t layer_
         ops.load(ws[j], l, std::span<const std::byte>(in));
         st.load_ms += ms(t1, clock::now());
         st.received += sizeof(Header) + want;
+        return true;
     };
     detail::Sender sender(link, max_queued);
     try {
-        for (std::size_t k = rank; k < ws.size(); k += 2U) {
-            ++st.windows_here;
+        for (std::size_t k = rank; k < ws.size() && !local_cancelled && !peer_cancelled; k += 2U) {
+            bool started = false;
             for (std::uint32_t l = 0; l < layer_count; ++l) {
-                if (k != 0U) receive_one(k - 1U, l);
+                if (check_cancelled()) {
+                    local_cancelled = true;
+                    break;
+                }
+                if (k != 0U && !receive_one(k - 1U, l)) break;
+                if (check_cancelled()) {
+                    local_cancelled = true;
+                    break;
+                }
+                if (!started) {
+                    ++st.windows_here;
+                    started = true;
+                }
                 auto t0 = clock::now();
                 ops.run(k, ws[k], l);
                 auto t1 = clock::now();
@@ -230,10 +259,47 @@ inline Stats prefill(const std::vector<layers::Window>& ws, std::uint32_t layer_
                 st.sent += sizeof(Header) + n;
             }
         }
-        const std::size_t last = ws.size() - 1U;
-        if (owner(last) != rank)
-            for (std::uint32_t l = 0; l < layer_count; ++l) receive_one(last, l);
+        if (!local_cancelled && !peer_cancelled) {
+            const std::size_t last = ws.size() - 1U;
+            if (owner(last) != rank) {
+                for (std::uint32_t l = 0; l < layer_count; ++l) {
+                    if (check_cancelled()) {
+                        local_cancelled = true;
+                        break;
+                    }
+                    if (!receive_one(last, l)) break;
+                }
+            }
+        }
+        // Symmetric terminal handshake: each rank sends one terminal header (kCancelWindow or kDoneWindow)
+        // and drains in-flight peer frames until the peer's terminal header arrives, so LinkMux::close()
+        // leaves the shared transport aligned with zero unread bytes even on mid-prefill cancellation.
+        const std::uint32_t terminal = (local_cancelled || peer_cancelled) ? kCancelWindow : kDoneWindow;
+        st.send_wait_ms += sender.push(Header{kMagic, identity, terminal, 0U, 0U}, {});
+        while (!peer_terminal) {
+            Header h;
+            link.receive(std::as_writable_bytes(std::span(&h, 1)));
+            if (h.magic != kMagic || h.identity != identity)
+                fail("window ring: bad peer header during close/cancel drain");
+            if (h.window == kCancelWindow) {
+                if (h.layer != 0U || h.bytes != 0U) fail("window ring: malformed cancel header");
+                peer_cancelled = true;
+                peer_terminal = true;
+            } else if (h.window == kDoneWindow) {
+                if (h.layer != 0U || h.bytes != 0U) fail("window ring: malformed done header");
+                peer_terminal = true;
+            } else if (local_cancelled && h.window < ws.size() && h.layer < layer_count) {
+                const std::size_t want = ops.bytes(ws[h.window], h.layer);
+                if (h.bytes != want) fail("window ring: peer payload size mismatch during cancel drain");
+                in.resize(want);
+                if (want != 0U) link.receive(std::span<std::byte>(in));
+            } else {
+                fail("window ring: unexpected peer frame " + std::to_string(h.window) + ":" + std::to_string(h.layer) +
+                     " during close/cancel drain");
+            }
+        }
         sender.finish();
+        st.cancelled = local_cancelled || peer_cancelled;
     } catch (...) {
         try { link.abort("window ring stopped"); } catch (...) {}
         throw;

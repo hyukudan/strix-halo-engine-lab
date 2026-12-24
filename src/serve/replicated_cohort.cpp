@@ -949,7 +949,18 @@ void ReplicatedCohort::prefill_request(std::uint32_t lane, std::span<const std::
                              "cohort replica: rank 0 prefill failed");
     }
     if (!local_.prompt_steps() || (first && scope.final && !scope.checkpoint)) {
-        prefill_scoped(lane, tokens, first, scope.prompt_rows);
+        if (scope.cancelled == nullptr) {
+            prefill_scoped(lane, tokens, first, scope.prompt_rows);
+            return;
+        }
+        // Keep the wire form of prefill_scoped on rank 1 while forwarding rank 0's local cancel signal to local_.
+        body_.assign({lo(scope.prompt_rows), hi(scope.prompt_rows)});
+        body_.insert(body_.end(), tokens.begin(), tokens.end());
+        send(kOpPrefillScoped, lane, first ? 1U : 0U, body_);
+        CohortPrefillScope local = scope;
+        local.min_decode_positions = local.max_decode_positions = 0U;
+        run_published([&] { local_.prefill_request(lane, tokens, first, local); },
+                      "cohort replica: rank 0 prefill failed");
         return;
     }
     if (lane >= prompt_sent_.size()) prompt_sent_.resize(std::size_t{lane} + 1U, 0U);

@@ -157,6 +157,9 @@ Options parse_options(std::span<const std::string> arguments) {
             o.transport = value();
             if (o.transport != "tcp" && o.transport != "usb4auto")
                 throw std::invalid_argument("--transport expects tcp or usb4auto");
+        } else if (a == "--prefill-route") {
+            o.prefill_route = value();
+            o.prefill_route_given = true;
         } else throw std::invalid_argument("unknown hy4_flash option: " + a + " (see --help)");
     }
     namespace kvf = session::kv_forms;
@@ -167,16 +170,30 @@ Options parse_options(std::span<const std::string> arguments) {
     const auto tier = o.profile.profile.value_or(::strix::profile::Name::standard);
     const bool exact_tier = tier == ::strix::profile::Name::standard;
     const bool lossy_tier = tier == ::strix::profile::Name::fast || tier == ::strix::profile::Name::turbo;
+    const auto valid_prefill_route = [](std::string_view r) {
+        return r == "auto" || r == "one" || r == "stages" || r == "ring";
+    };
+    if (o.prefill_route_given && !o.tensor_pair)
+        throw std::invalid_argument("--prefill-route requires --tp2");
     if (o.tensor_pair) {
-        // One whole-model lane per rank: each rank runs the whole prompt (Forward::prefill is the one-node prefill on a
-        // TP rank), then every decode step or verify pass is collective. The tier, the prompt window and the head copy
-        // are the one-node cells the native rank's --tp-rank reads. Speculation is the native rank's exact default with
-        // the drafters on rank 0 (the one-node next-token block, DFly2 when found, lookup) and every verify pass on both
-        // ranks: the ids of plain greedy decode. STRIX_HY4_TP_SERVE_SPEC=0 restores the plain tensor lane.
+        // One whole-model lane per rank: prompts with >= 2 full windows run the shared context-parallel window ring
+        // under --prefill-route auto (or one-node prefill on shorter prompts / --prefill-route one), then every decode
+        // step or verify pass is collective. The tier, the prompt window and the head copy are the one-node cells the
+        // native rank's --tp-rank reads. Speculation is the native rank's exact default with the drafters on rank 0
+        // (the one-node next-token block, DFly2 when found, lookup) and every verify pass on both ranks: the ids of
+        // plain greedy decode. STRIX_HY4_TP_SERVE_SPEC=0 restores the plain tensor lane.
         if (!o.pair_rank || o.pair_cut != 0U || o.slots != 1U || o.prefix_cache_mb != 0U || o.sessions)
             throw std::invalid_argument("--tp2 requires --rank 0|1 and one slot, without layer-cut or session retention");
         if (!exact_tier && !lossy_tier)
             throw std::invalid_argument("--tp2 requires --profile exact, fast or turbo");
+        if (!o.prefill_route_given) {
+            if (const char* env_route = envcfg::text("STRIX_HY4_TP_PREFILL_ROUTE"); env_route && *env_route) {
+                o.prefill_route = env_route;
+                o.prefill_route_from_env = true;
+            }
+        }
+        if (!valid_prefill_route(o.prefill_route))
+            throw std::invalid_argument("--prefill-route expects auto, one, stages or ring");
         o.tp_speculation = envcfg::flag("STRIX_HY4_TP_SERVE_SPEC", true);
     }
     if (o.pair_cut != 0U) {
@@ -287,6 +304,10 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     if (options.tensor_pair) {
         values.set("placement", entry(sv::Json("tensor"), "cli"));
         values.set("rank", entry(sv::Json(std::uint64_t{options.pair_rank.value()}), "cli"));
+        values.set("prefill_route", entry(sv::Json(options.prefill_route),
+                                          options.prefill_route_given ? "cli"
+                                          : options.prefill_route_from_env ? "env STRIX_HY4_TP_PREFILL_ROUTE"
+                                                                           : "builtin"));
     }
     if (options.pair_cut != 0U) {
         values.set("pair_cut", entry(sv::Json(std::uint64_t{options.pair_cut}), "cli"));
@@ -455,6 +476,7 @@ const char* usage() {
            "                            windows under --profile fast|turbo with --prompt-rows N\n"
            "  --tp2 --rank 0|1          tensor pair with one slot: exact speculative decode, drafters on rank 0\n"
            "                            (--profile, --prompt-rows, --head-q8 and --dfly as on one node;\n"
+           "                            --prefill-route auto|one|stages|ring, also STRIX_HY4_TP_PREFILL_ROUTE;\n"
            "                            STRIX_HY4_TP_SERVE_SPEC=0 decodes plain)\n"
            "  --transport usb4auto|tcp --peer HOST --pair-port N\n"
            "  --prefix-cache-mb N [--sessions]  lane retention budget (layer pair only)\n"

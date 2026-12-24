@@ -8,6 +8,7 @@
 #include "strix/pair/window_ring.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -183,6 +184,75 @@ void check_case(std::uint32_t P, std::uint32_t width, std::uint32_t nl, std::uin
     expect(std::equal(ref.x.begin() + last.start, ref.x.begin() + last.start + last.rows, own.x.begin() + last.start),
            tag + " last window output rows equal one rank");
     expect(res[0].st.sent == res[1].st.received && res[1].st.sent == res[0].st.received, tag + " every sent byte received");
+}
+
+void cancel_ring_rank(Wire& wire, unsigned r, std::uint64_t identity, std::uint32_t width,
+                      std::function<bool()> cancel_fn, Result& out, std::atomic<unsigned>* run_calls = nullptr) {
+    try {
+        strix::pair::LinkMux mux([&wire, r](std::span<const std::byte> d) { wire.send(r, d); },
+                                 [&wire, r](std::span<std::byte> d) { wire.receive(r, d); },
+                                 [&wire](const std::string&) { wire.abort(); }, 1U, std::size_t{64});
+        ring::Link link{[&mux](std::span<const std::byte> d) { mux.send(0U, d); },
+                        [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
+                        [&mux](const std::string& why) { mux.abort(why); }};
+        Toy& t = out.toy;
+        ring::Ops ops;
+        ops.run = [&t, run_calls](std::size_t, const layers::Window& w, std::uint32_t l) {
+            if (run_calls) run_calls->fetch_add(1U, std::memory_order_relaxed);
+            t.run(w, l);
+        };
+        ops.bytes = [&t](const layers::Window& w, std::uint32_t l) { return t.bytes(w, l); };
+        ops.save = [&t](const layers::Window& w, std::uint32_t l, std::span<std::byte> b) {
+            t.pieces(w, l, [&b](const std::uint64_t* src, std::size_t n, std::size_t at) {
+                std::memcpy(b.data() + at * sizeof(std::uint64_t), src, n * sizeof(std::uint64_t));
+            });
+        };
+        ops.load = [&t](const layers::Window& w, std::uint32_t l, std::span<const std::byte> b) {
+            t.pieces(w, l, [&b](std::uint64_t* dst, std::size_t n, std::size_t at) {
+                std::memcpy(dst, b.data() + at * sizeof(std::uint64_t), n * sizeof(std::uint64_t));
+            });
+        };
+        ops.cancelled = std::move(cancel_fn);
+        out.st = ring::prefill(layers::windows(t.P, width), t.layers_n, r, identity, link, ops, 2U);
+        mux.close();
+    } catch (const std::exception& e) {
+        out.error = e.what();
+        wire.abort();
+    }
+}
+
+void check_cancel_then_reuse(const std::string& label, std::uint32_t P, std::uint32_t width, std::uint32_t nl,
+                             std::uint32_t win, std::function<bool(unsigned)> make_cancel0,
+                             std::function<bool(unsigned)> make_cancel1 = nullptr, bool expect_zero_runs0 = false) {
+    Wire wire;
+    std::atomic<unsigned> polls0{0}, polls1{0}, runs0{0};
+    Result res[2]{{Toy(P, width, nl, win), {}, {}}, {Toy(P, width, nl, win), {}, {}}};
+    auto c0 = [&]() -> bool { return make_cancel0 && make_cancel0(polls0.fetch_add(1U, std::memory_order_relaxed)); };
+    auto c1 = [&]() -> bool { return make_cancel1 && make_cancel1(polls1.fetch_add(1U, std::memory_order_relaxed)); };
+    std::thread a(cancel_ring_rank, std::ref(wire), 0U, 101ULL, width, c0, std::ref(res[0]), &runs0);
+    std::thread b(cancel_ring_rank, std::ref(wire), 1U, 101ULL, width, c1, std::ref(res[1]), nullptr);
+    a.join();
+    b.join();
+    expect(res[0].error.empty() && res[1].error.empty(), label + " cancel without error: " + res[0].error + " | " + res[1].error);
+    expect(res[0].st.cancelled && res[1].st.cancelled, label + " both ranks observe cancelled");
+    expect(!wire.aborted, label + " shared wire stays alive after cancel");
+    if (expect_zero_runs0) expect(runs0.load() == 0U, label + " immediate cancel skips all run calls on rank 0");
+    // Reuse the EXACT SAME wire for a full uncancelled ring prefill: proves LinkMux left the stream aligned with zero unread bytes.
+    Toy ref(P, width, nl, win);
+    const auto ws = layers::windows(P, width);
+    for (const auto& w : ws)
+        for (std::uint32_t l = 0; l < nl; ++l) ref.run(w, l);
+    Result after[2]{{Toy(P, width, nl, win), {}, {}}, {Toy(P, width, nl, win), {}, {}}};
+    std::thread a2(ring_rank, std::ref(wire), 0U, 202ULL, width, std::ref(after[0]));
+    std::thread b2(ring_rank, std::ref(wire), 1U, 202ULL, width, std::ref(after[1]));
+    a2.join();
+    b2.join();
+    for (unsigned r = 0; r < 2U; ++r) {
+        expect(after[r].error.empty(), label + " reuse rank " + std::to_string(r) + " error: " + after[r].error);
+        expect(!after[r].st.cancelled, label + " reuse rank " + std::to_string(r) + " not cancelled");
+        expect(after[r].toy.full == ref.full && after[r].toy.rng == ref.rng,
+               label + " reuse rank " + std::to_string(r) + " caches match single rank");
+    }
 }
 
 // Hybrid GDP/DeltaNet + Attention toy model (fixed-size FP32 recurrent state S + conv history on recurrent layers,
@@ -459,6 +529,17 @@ int main() {
         b.join();
         expect(!res[0].error.empty() && !res[1].error.empty(), "identity disagreement fails both ranks");
     }
+    // Mid-prefill cooperative cancellation (shared transport stays alive and aligned for subsequent requests)
+    check_cancel_then_reuse("cancel before layer 0", 64U, 16U, 4U, 8U,
+                            [](unsigned) { return true; }, nullptr, true);
+    check_cancel_then_reuse("cancel mid-ring rank 0", 64U, 16U, 4U, 8U,
+                            [](unsigned n) { return n >= 3U; });
+    // Even window count (2 windows x 4 layers): rank 0 finishes window 0 (8 polls), then cancels during trailing receive
+    // of window 1 after rank 1 may already have sent kDoneWindow.
+    check_cancel_then_reuse("cancel during trailing receive", 32U, 16U, 4U, 8U,
+                            [](unsigned n) { return n >= 10U; });
+    check_cancel_then_reuse("simultaneous cancel both ranks", 64U, 16U, 4U, 8U,
+                            [](unsigned n) { return n >= 2U; }, [](unsigned n) { return n >= 2U; });
     // Hybrid GDP/DeltaNet + Attention layer mix (Nano-95B style: recurrent layers + attention layers)
     {
         const std::vector<bool> nano_mix{false, false, true, false, false, true};  // 4 recurrent, 2 attention

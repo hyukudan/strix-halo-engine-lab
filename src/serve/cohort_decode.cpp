@@ -4193,7 +4193,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                                                             .checkpoint = l.share_at != 0U && !l.share_done &&
                                                                 l.prompt_read + prompt_rows == l.share_at,
                                                             .checkpoint_ahead = l.share_at != 0U && !l.share_done &&
-                                                                l.prompt_read + prompt_rows < l.share_at});
+                                                                l.prompt_read + prompt_rows < l.share_at,
+                                                            .cancelled = &l.request.cancelled});
             } catch (const std::exception& ex) {
                 const std::uint32_t one[1] = {plan.prompt.front().lane};
                 if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {
@@ -4207,24 +4208,32 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             prompt_ms = now_ms() - t0;
             prompt_ms_ += prompt_ms;
             ++prefill_passes_;
-            prefill_rows_ += prompt_rows;
-            timeline("prefill", l, prompt_rows, t0, prompt_ms);
-            // The gap's row cost is learned from passes of at least the decoding floor only: a shorter pass (a lone short
-            // prompt, a remainder) is dominated by the fixed cost it is priced with and under-prices the next piece (gfx1151:
-            // a ~280-row lane prompt priced the first piece of an 8K prompt at ~2 s against a 1000 ms target).
-            if (one_pass && prompt_rows != 0U && prompt_rows >= std::max<std::uint64_t>(config_.prompt_slice_decoding, 1U))
-                last_row_ms_ = std::max(0.0, prompt_ms - config_.prompt_pass_fixed_ms) / static_cast<double>(prompt_rows);
-            if (kv_replay_ != KvReplay::none && (!l.riding || phase_programs)) l.prompt_replay.push_back({static_cast<std::size_t>(prompt_rows),
-                {l.request.prompt.size(), l.result.weight_extent, prompt_rows == l.prompt_left()}});
-            l.prompt_read += prompt_rows;
-            l.position += prompt_rows;
-            if (config_.lane_home)
-                config_.lane_home->prefill_checkpoint(plan.prompt.front().lane, l.request,
-                    std::span(l.request.prompt).first(static_cast<std::size_t>(l.prompt_read)));
-            if (l.request.prefilled) l.request.prefilled(l.prompt_read);
-            home_boundary(plan.prompt.front().lane, true);
-            share_boundary(plan.prompt.front().lane);
-            emit_first(plan.prompt.front().lane);
+            // A request cancelled during the pass (the backend may have abandoned its prefill): end here as cancelled
+            // with no prompt bookkeeping and no first id, as in the grouped prefill path above.
+            if (l.request.cancelled && l.request.cancelled()) {
+                l.result.cancelled = true;
+                first_done.emplace_back(&l, std::string());
+                prompt_rows = 0U;
+            } else {
+                prefill_rows_ += prompt_rows;
+                timeline("prefill", l, prompt_rows, t0, prompt_ms);
+                // The gap's row cost is learned from passes of at least the decoding floor only: a shorter pass (a lone short
+                // prompt, a remainder) is dominated by the fixed cost it is priced with and under-prices the next piece (gfx1151:
+                // a ~280-row lane prompt priced the first piece of an 8K prompt at ~2 s against a 1000 ms target).
+                if (one_pass && prompt_rows != 0U && prompt_rows >= std::max<std::uint64_t>(config_.prompt_slice_decoding, 1U))
+                    last_row_ms_ = std::max(0.0, prompt_ms - config_.prompt_pass_fixed_ms) / static_cast<double>(prompt_rows);
+                if (kv_replay_ != KvReplay::none && (!l.riding || phase_programs)) l.prompt_replay.push_back({static_cast<std::size_t>(prompt_rows),
+                    {l.request.prompt.size(), l.result.weight_extent, prompt_rows == l.prompt_left()}});
+                l.prompt_read += prompt_rows;
+                l.position += prompt_rows;
+                if (config_.lane_home)
+                    config_.lane_home->prefill_checkpoint(plan.prompt.front().lane, l.request,
+                        std::span(l.request.prompt).first(static_cast<std::size_t>(l.prompt_read)));
+                if (l.request.prefilled) l.request.prefilled(l.prompt_read);
+                home_boundary(plan.prompt.front().lane, true);
+                share_boundary(plan.prompt.front().lane);
+                emit_first(plan.prompt.front().lane);
+            }
         }
     }
     if (rolling && !fill_after_verify && !decode_due && (prompt_rows != 0U || chunked_step)) {
