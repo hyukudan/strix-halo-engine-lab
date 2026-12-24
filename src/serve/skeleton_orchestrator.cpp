@@ -618,10 +618,12 @@ class VerdictTrieHistory final : public SamplingHistory {
 public:
     VerdictTrieHistory(std::shared_ptr<SamplingHistory> inner,
                        std::shared_ptr<const VerdictTrie> trie,
-                       std::uint32_t close_id)
+                       std::uint32_t close_id,
+                       std::uint32_t think_cap = 0U)
         : inner_(std::move(inner)),
           trie_(std::move(trie)),
           close_id_(close_id),
+          think_cap_(think_cap),
           awaiting_close_(close_id != std::numeric_limits<std::uint32_t>::max()),
           done_(!trie_ || trie_->nodes.empty() || trie_->nodes[0].children.empty()) {}
 
@@ -629,13 +631,15 @@ public:
         return std::make_shared<VerdictTrieHistory>(
             inner_ ? inner_->fresh(limit) : std::shared_ptr<SamplingHistory>{},
             trie_,
-            close_id_);
+            close_id_,
+            think_cap_);
     }
 
     void commit(std::uint32_t token) noexcept override {
         if (inner_) inner_->commit(token);
         if (awaiting_close_) {
             if (token == close_id_) awaiting_close_ = false;
+            else ++think_tokens_;
             return;
         }
         if (done_) return;
@@ -651,7 +655,15 @@ public:
     }
 
     LogitPatch patch() const noexcept override {
-        if (awaiting_close_ || done_) {
+        if (awaiting_close_) {
+            if (think_cap_ > 0U && think_tokens_ >= think_cap_) {
+                LogitPatch out;
+                out.force = close_id_;
+                return out;
+            }
+            return inner_ ? inner_->patch() : LogitPatch{};
+        }
+        if (done_) {
             return inner_ ? inner_->patch() : LogitPatch{};
         }
         const auto& children = trie_->nodes[node_].children;
@@ -680,8 +692,10 @@ public:
         auto copy = std::make_unique<VerdictTrieHistory>(
             std::shared_ptr<SamplingHistory>(std::move(inner_preview)),
             trie_,
-            close_id_);
+            close_id_,
+            think_cap_);
         copy->awaiting_close_ = awaiting_close_;
+        copy->think_tokens_ = think_tokens_;
         copy->node_ = node_;
         copy->done_ = done_;
         return copy;
@@ -691,6 +705,8 @@ private:
     std::shared_ptr<SamplingHistory> inner_;
     std::shared_ptr<const VerdictTrie> trie_;
     std::uint32_t close_id_ = std::numeric_limits<std::uint32_t>::max();
+    std::uint32_t think_cap_ = 0U;
+    std::uint32_t think_tokens_ = 0U;
     bool awaiting_close_ = false;
     std::size_t node_ = 0;
     bool done_ = false;
@@ -891,6 +907,25 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                                 planner_closure_reason(), text);
         };
 
+        struct EarlyBranch {
+            std::shared_ptr<GenerationTicket> ticket;
+            std::chrono::steady_clock::time_point start;
+            std::uint32_t max_tokens = 0;
+            std::size_t decisions_count = 0;
+        };
+        struct EarlyBranchesGuard {
+            std::vector<EarlyBranch> items;
+            std::uint64_t reserved_budget = 0;
+            void cancel_all() noexcept {
+                for (auto& item : items) {
+                    if (item.ticket) item.ticket->cancel();
+                }
+                items.clear();
+                reserved_budget = 0;
+            }
+            ~EarlyBranchesGuard() { cancel_all(); }
+        } early_branches;
+
         if (plan_v2) {
             bool remote_ok = false;
             if (remote_planner && !planner_url.empty()) {
@@ -943,31 +978,61 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 }
             }
             if (!remote_ok) {
+                // Opt-in local v2 planner latency cuts (unset = default parity-exact behavior):
+                // - STRIX_SOT_PLANNER_THINK_MAX_TOKENS: 0 = pre-close thinking in planner prompt;
+                //   > 0 = force reasoning_end after N thinking tokens in VerdictTrieHistory.
+                // - STRIX_SOT_STREAM_DISPATCH: 1 = dispatch independent LIST units as soon as each
+                //   complete unit line streams from the local planner (before END), reserving 1 slot
+                //   for the planner and cancelling cleanly on any fallback/merge.
+                const std::int32_t planner_think_max = envcfg::number<std::int32_t>(
+                    "STRIX_SOT_PLANNER_THINK_MAX_TOKENS", -1, 0, 4096);
+                const bool stream_dispatch = envcfg::strict_flag("STRIX_SOT_STREAM_DISPATCH", false);
+
                 PlanParser parser(false);
                 auto status = PlanParser::Status::more;
                 bool seen_reasoning_end = reasoning_end.empty();
                 const auto marker = reasoning_end.empty() ? std::numeric_limits<std::uint32_t>::max()
                                                           : tokenizer.find(reasoning_end);
+                const bool exact_marker = !reasoning_end.empty() &&
+                    marker < tokenizer.vocab_size() &&
+                    tokenizer.token_bytes(marker) == reasoning_end;
                 bool early_stopped = false;
+                Ids early_prefix;
+                std::shared_ptr<const std::size_t> early_frontier;
+                bool early_queue_full = false;
                 try {
                     auto planner_job = planner;
+                    const bool preclose_think = (planner_think_max == 0) && exact_marker &&
+                        (planner_job.prompt.size() + 1U < context);
+                    if (preclose_think) {
+                        planner_job.prompt.push_back(marker);
+                        if (planner_job.prompt.size() + planner_job.max_tokens > context) {
+                            planner_job.max_tokens = static_cast<std::uint32_t>(context - planner_job.prompt.size());
+                        }
+                        thought.push_back(marker);
+                        seen_reasoning_end = true;
+                    }
                     std::shared_ptr<SamplingHistory> inner_history;
                     if (planner_job.sampling.history) {
                         inner_history = planner_job.sampling.history->fresh(
                             std::min<std::uint32_t>(planner_job.max_tokens, 2048U));
+                        if (preclose_think) inner_history->commit(marker);
                     }
                     last_planner_inner_history = inner_history;
                     // Publish ONLY the inner ThinkingLoopGuard (never VerdictTrieHistory) because
                     // api.cpp static_casts *published_history to ThinkingLoopGuard.
                     if (published_history) *published_history = inner_history;
-                    if (engine_samples && (reasoning_end.empty() || marker < tokenizer.vocab_size())) {
+                    const std::uint32_t think_cap = (!preclose_think && planner_think_max > 0 && exact_marker)
+                        ? static_cast<std::uint32_t>(planner_think_max)
+                        : 0U;
+                    if (engine_samples && (seen_reasoning_end || marker < tokenizer.vocab_size())) {
                         auto trie = build_verdict_trie(tokenizer, mode != SkeletonMode::on, plan_class);
-                        if (trie) {
-                            const std::uint32_t close_id = reasoning_end.empty()
+                        if (trie || think_cap > 0U) {
+                            const std::uint32_t close_id = seen_reasoning_end
                                 ? std::numeric_limits<std::uint32_t>::max()
                                 : marker;
                             planner_job.sampling.history = std::make_shared<VerdictTrieHistory>(
-                                inner_history, std::move(trie), close_id);
+                                inner_history, std::move(trie), close_id, think_cap);
                         } else {
                             planner_job.sampling.history = inner_history;
                         }
@@ -1018,6 +1083,76 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                                 ticket->cancel();
                                 break;
                             }
+                            if (status == PlanParser::Status::more &&
+                                stream_dispatch && !early_queue_full &&
+                                plan_class != PlanClassHint::code &&
+                                parser.plan().kind == PlanClass::sections) {
+                                const auto& partial = parser.plan();
+                                const std::uint32_t remaining_min = (request.max_tokens > planner.max_tokens)
+                                    ? (request.max_tokens - planner.max_tokens)
+                                    : 0U;
+                                const std::size_t max_early = std::min<std::size_t>(
+                                    {k, static_cast<std::size_t>(slots - 1U), remaining_min / kMinSectionTokens});
+                                if (early_branches.items.size() < max_early &&
+                                    partial.units.size() > early_branches.items.size()) {
+                                    if (early_prefix.empty()) {
+                                        early_prefix = planner.prompt;
+                                        early_prefix.insert(early_prefix.end(), thought.begin(), thought.end());
+                                        early_frontier = std::make_shared<const std::size_t>(early_prefix.size());
+                                    }
+                                    while (early_branches.items.size() < max_early &&
+                                           early_branches.items.size() < partial.units.size()) {
+                                        const std::size_t idx = early_branches.items.size();
+                                        const auto& u = partial.units[idx];
+                                        const std::uint32_t reserve_tail = (idx == 0U) ? kMinSectionTokens : 0U;
+                                        if (remaining_min <= early_branches.reserved_budget + reserve_tail) break;
+                                        const std::uint32_t avail_budget = static_cast<std::uint32_t>(
+                                            remaining_min - early_branches.reserved_budget - reserve_tail);
+                                        if (avail_budget < kMinSectionTokens) break;
+                                        const std::uint32_t weighted_est = std::max<std::uint32_t>(
+                                            kMinSectionTokens,
+                                            static_cast<std::uint32_t>(std::min<std::uint64_t>(u.size, 32U) * 128U));
+                                        const std::uint32_t cap_share = std::max<std::uint32_t>(
+                                            kMinSectionTokens, remaining_min / 2U);
+                                        const std::uint32_t est_limit = std::min({weighted_est, cap_share, avail_budget});
+                                        if (est_limit < kMinSectionTokens) break;
+                                        std::string s = "\nWrite only part " + std::to_string(idx + 1) +
+                                            ", starting with a newline and this exact line:\n" + u.opening + "\n";
+                                        if (!partial.decisions.empty()) {
+                                            s += "Respect these decisions:\n";
+                                            for (const auto& dec : partial.decisions) s += "- " + dec + "\n";
+                                        }
+                                        s += "Answer directly without further reasoning.\n";
+                                        const auto suffix = tokenizer.encode(s, false);
+                                        if (suffix.empty() || early_prefix.size() + suffix.size() + est_limit > context) {
+                                            break;
+                                        }
+                                        auto child = request;
+                                        child.output.reset();
+                                        child.ephemeral_prefix = shared_prefix;
+                                        child.prompt = early_prefix;
+                                        child.prompt.insert(child.prompt.end(), suffix.begin(), suffix.end());
+                                        child.max_tokens = est_limit;
+                                        if (child.sampling.history) {
+                                            child.sampling.history = child.sampling.history->fresh(child.max_tokens);
+                                            if (!thought.empty()) child.sampling.history->commit(thought.back());
+                                        }
+                                        child.fork_frontier = early_frontier;
+                                        auto early_ticket = queue.submit(std::move(child));
+                                        if (!early_ticket) {
+                                            early_queue_full = true;
+                                            break;
+                                        }
+                                        early_branches.reserved_budget += est_limit;
+                                        early_branches.items.push_back(EarlyBranch{
+                                            std::move(early_ticket),
+                                            std::chrono::steady_clock::now(),
+                                            est_limit,
+                                            partial.decisions.size()
+                                        });
+                                    }
+                                }
+                            }
                         }
                         if (hit_stop) break;
                     }
@@ -1028,9 +1163,11 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                     accumulate(ticket->stats());
                     children.tickets.clear();
                 } catch (const QueueUnavailableError&) {
+                    early_branches.cancel_all();
                     throw;
                 } catch (const std::exception& e) {
                     planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
+                    early_branches.cancel_all();
                     children.tickets.clear();
                     if (parent.cancelled()) return;
                     log_planner("planner_error", e.what());
@@ -1039,23 +1176,28 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
                 if (parent.cancelled()) return;
                 if (spent == 0) {
+                    early_branches.cancel_all();
                     log_planner("planner_empty", {});
                     return single(request, nullptr, "planner_empty");
                 }
                 if (!seen_reasoning_end) {
+                    early_branches.cancel_all();
                     log_planner("planner_no_reasoning_end", tokenizer.decode(thought, false));
                     return single(request, nullptr, "planner_no_reasoning_end");
                 }
                 if (outline.empty()) {
+                    early_branches.cancel_all();
                     log_planner("planner_empty", {});
                     return single(request, nullptr, "planner_empty");
                 }
                 if (status == PlanParser::Status::more) status = parser.finish();
                 if (status == PlanParser::Status::sequential) {
+                    early_branches.cancel_all();
                     log_planner("planner_declined", tokenizer.decode(outline, false));
                     return single(request, nullptr, "planner_declined");
                 }
                 if (status != PlanParser::Status::complete) {
+                    early_branches.cancel_all();
                     log_planner("planner_parse_failed",
                                 std::string(parser.error()) + " | " + tokenizer.decode(outline, false));
                     return single(request, nullptr, "planner_parse_failed");
@@ -1063,16 +1205,19 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 v2_plan = parser.plan();
                 if ((plan_class == PlanClassHint::list && v2_plan.kind != PlanClass::sections) ||
                     (plan_class == PlanClassHint::code && v2_plan.kind != PlanClass::contract)) {
+                    early_branches.cancel_all();
                     log_planner("plan_class_mismatch", tokenizer.decode(outline, false));
                     return single(request, nullptr, "plan_class_mismatch");
                 }
             }
             if (spent + v2_plan.units.size() > request.max_tokens) {
+                early_branches.cancel_all();
                 log_planner("budget", tokenizer.decode(outline, false));
                 return single(request, nullptr, "budget");
             }
             const auto budget = request.max_tokens - static_cast<std::uint32_t>(spent);
             if (budget / kMinSectionTokens < 2) {
+                early_branches.cancel_all();
                 log_planner("budget", tokenizer.decode(outline, false));
                 return single(request, nullptr, "budget");
             }
@@ -1080,14 +1225,58 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             merge_excess_units(v2_plan, budget, kMinSectionTokens);
             if (v2_plan.units.size() < 2 ||
                 static_cast<std::uint64_t>(v2_plan.units.size()) * kMinSectionTokens > budget) {
+                early_branches.cancel_all();
                 log_planner("budget", tokenizer.decode(outline, false));
                 return single(request, nullptr, "budget");
             }
             unit_budgets = split_weighted_budgets(v2_plan, budget, kMinSectionTokens);
             if (unit_budgets.size() != v2_plan.units.size() ||
                 std::any_of(unit_budgets.begin(), unit_budgets.end(), [](std::uint32_t b) { return b == 0; })) {
+                early_branches.cancel_all();
                 log_planner("budget", tokenizer.decode(outline, false));
                 return single(request, nullptr, "budget");
+            }
+            if (!early_branches.items.empty()) {
+                const bool merged = (v2_plan.units.size() != planned_count);
+                const bool decisions_changed = std::any_of(
+                    early_branches.items.begin(), early_branches.items.end(),
+                    [&](const EarlyBranch& eb) { return eb.decisions_count != v2_plan.decisions.size(); });
+                const std::size_t ec = early_branches.items.size();
+                const std::size_t rem_units = (ec <= v2_plan.units.size()) ? (v2_plan.units.size() - ec) : 0U;
+                const bool budget_ok = !merged && !decisions_changed &&
+                    v2_plan.kind == PlanClass::sections &&
+                    ec <= v2_plan.units.size() &&
+                    early_branches.reserved_budget <= budget &&
+                    (rem_units == 0U ||
+                     (budget - early_branches.reserved_budget) >= static_cast<std::uint64_t>(rem_units) * kMinSectionTokens);
+                if (budget_ok) {
+                    bool adopted = true;
+                    std::vector<std::uint32_t> rem_budgets;
+                    if (rem_units > 0U) {
+                        SkeletonPlan rem_plan;
+                        rem_plan.kind = PlanClass::sections;
+                        rem_plan.units.assign(v2_plan.units.begin() + static_cast<std::ptrdiff_t>(ec),
+                                              v2_plan.units.end());
+                        rem_budgets = split_weighted_budgets(
+                            rem_plan,
+                            static_cast<std::uint32_t>(budget - early_branches.reserved_budget),
+                            kMinSectionTokens);
+                        adopted = (rem_budgets.size() == rem_units) &&
+                            std::none_of(rem_budgets.begin(), rem_budgets.end(), [](std::uint32_t b) { return b == 0U; });
+                    }
+                    if (adopted) {
+                        for (std::size_t i = 0; i < ec; ++i) {
+                            unit_budgets[i] = early_branches.items[i].max_tokens;
+                        }
+                        for (std::size_t i = 0; i < rem_units; ++i) {
+                            unit_budgets[ec + i] = rem_budgets[i];
+                        }
+                    } else {
+                        early_branches.cancel_all();
+                    }
+                } else {
+                    early_branches.cancel_all();
+                }
             }
             is_contract = (v2_plan.kind == PlanClass::contract);
             plan_class_name = is_contract ? "contract" : "sections";
@@ -1298,8 +1487,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 }
             }
             std::uint32_t limit = unit_budgets[i];
-            if (suffix.empty() || prefix.size() + suffix.size() + limit > context)
+            if (suffix.empty() || prefix.size() + suffix.size() + limit > context) {
+                early_branches.cancel_all();
                 return single(request, nullptr, "section_context");
+            }
             if (is_contract) {
                 const std::uint64_t avail = context - prefix.size() - suffix.size();
                 const std::uint64_t boosted = static_cast<std::uint64_t>(limit) * 2U;
@@ -1333,25 +1524,36 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         }
         if (parent.cancelled()) return;
         std::vector<GenerationJob> branch_jobs = branches;
-        std::vector<std::size_t> submit_order(count);
-        for (std::size_t i = 0; i < count; ++i) submit_order[i] = i;
-        if (plan_v2 && v2_plan.units.size() == count) {
-            const auto sort_begin = is_contract ? submit_order.begin() : submit_order.begin() + 1;
+        const std::size_t early_dispatched = early_branches.items.size();
+        std::vector<std::size_t> submit_order;
+        submit_order.reserve(count - early_dispatched);
+        for (std::size_t i = early_dispatched; i < count; ++i) submit_order.push_back(i);
+        if (plan_v2 && v2_plan.units.size() == count && submit_order.size() > 1U) {
+            const auto sort_begin = (is_contract || early_dispatched > 0U)
+                ? submit_order.begin()
+                : submit_order.begin() + 1;
             std::stable_sort(sort_begin, submit_order.end(), [&](std::size_t a, std::size_t b) {
                 return v2_plan.units[a].size > v2_plan.units[b].size;
             });
         }
-        const std::size_t initial_wave = std::min<std::size_t>(count, slots);
+        const std::size_t remaining_slots = (slots > early_dispatched) ? (slots - early_dispatched) : 0U;
+        const std::size_t initial_wave = std::min<std::size_t>(submit_order.size(), remaining_slots);
         children.tickets.assign(count, {});
         std::vector<std::chrono::steady_clock::time_point> branch_start(count);
         std::vector<std::size_t> branch_tokens(count, 0);
         std::vector<double> branch_ms(count, 0.0);
+        for (std::size_t i = 0; i < early_dispatched; ++i) {
+            children.tickets[i] = std::move(early_branches.items[i].ticket);
+            branch_start[i] = early_branches.items[i].start;
+        }
+        early_branches.items.clear();
+        early_branches.reserved_budget = 0;
         std::size_t next_to_submit = initial_wave;
-        std::size_t active = initial_wave;
+        std::size_t active = early_dispatched + initial_wave;
         unsigned refill_retries = 0;
         const auto try_refill = [&] {
             static constexpr unsigned kMaxRefillRetries = 200;
-            while (next_to_submit < count && active < slots && !parent.cancelled()) {
+            while (next_to_submit < submit_order.size() && active < slots && !parent.cancelled()) {
                 const std::size_t j = submit_order[next_to_submit];
                 auto next_job = branch_jobs[j];
                 auto next_ticket = queue.submit(std::move(next_job));
@@ -1368,17 +1570,23 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             }
         };
         const auto branches_start = std::chrono::steady_clock::now();
-        {
+        if (initial_wave > 0U) {
             std::vector<GenerationJob> initial_jobs;
             initial_jobs.reserve(initial_wave);
             for (std::size_t w = 0; w < initial_wave; ++w)
                 initial_jobs.push_back(branch_jobs[submit_order[w]]);
             auto wave_tickets = queue.submit_group(std::move(initial_jobs));
-            if (wave_tickets.empty()) return single(request, nullptr, "group_submit_failed");
-            for (std::size_t w = 0; w < initial_wave; ++w) {
-                const std::size_t idx = submit_order[w];
-                children.tickets[idx] = std::move(wave_tickets[w]);
-                branch_start[idx] = branches_start;
+            if (wave_tickets.empty()) {
+                if (early_dispatched == 0U) return single(request, nullptr, "group_submit_failed");
+                // Early branches are already active; defer remaining units to try_refill().
+                next_to_submit = 0U;
+                active = early_dispatched;
+            } else {
+                for (std::size_t w = 0; w < initial_wave; ++w) {
+                    const std::size_t idx = submit_order[w];
+                    children.tickets[idx] = std::move(wave_tickets[w]);
+                    branch_start[idx] = branches_start;
+                }
             }
         }
         if (!is_contract && !thought.empty() && !emit(thought)) return;
@@ -1588,7 +1796,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                     }
                 }
             }
-            if (!waited && active == 0 && next_to_submit < count && !parent.cancelled())
+            if (!waited && active == 0 && next_to_submit < submit_order.size() && !parent.cancelled())
                 std::this_thread::sleep_for(5ms);
         }
         if (is_contract && !parent.cancelled()) {
@@ -1614,6 +1822,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (!plan_class_name.empty())
             stats.engine_extra.emplace_back("skeleton_plan_class", std::string(plan_class_name));
         stats.engine_extra.emplace_back("skeleton_branches", std::to_string(count));
+        if (early_dispatched > 0)
+            stats.engine_extra.emplace_back("skeleton_early_dispatched", std::to_string(early_dispatched));
         if (planned_count > count)
             stats.engine_extra.emplace_back("skeleton_planned_branches", std::to_string(planned_count));
         stats.engine_extra.emplace_back("skeleton_planner_ms", std::to_string(planner_ms));

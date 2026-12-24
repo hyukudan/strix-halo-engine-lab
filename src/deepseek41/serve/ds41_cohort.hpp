@@ -24,6 +24,7 @@
 // with ReplicaOptions{local_ops = true (commit and release touch only rank-local state: positions and slot room)}.
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prefill_group.hpp"
@@ -496,6 +497,46 @@ public:
         return ok;  // refused: the slot is fresh (reserved, position 0), the request prefills cold
     }
 
+    // Direct slot fork (FixedKvCohort::fork_slot / fork_lane_from):
+    // Opt-in STRIX_DS41_GPU_FORK_SLOT=1 uses Ops::fork_slot (GPU D2D copy_slot) when Ops offers it, avoiding the
+    // D2H/H2D export_state+import_state round-trip; default (0) preserves exact capture_slot_state+restore_slot_state.
+    [[nodiscard]] bool supports_fork_slot() const { return slot_state_supported(); }
+    [[nodiscard]] bool fork_slot(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) {
+        if (src == dst || src >= cfg_.slots || dst >= cfg_.slots) return false;
+        if (staged_ || rows == 0U || rows >= cfg_.capacity - 1U) return false;
+        if (!usable_[src] || pos_[src] != rows) return false;
+        if (!(decode_rows_reusable() || prompt_only_[src])) return false;
+        if constexpr (kOpsForks) {
+            if (::strix::envcfg::strict_flag("STRIX_DS41_GPU_FORK_SLOT", false)) {
+                ops_.reserve(dst);
+                pos_[dst] = 0U;
+                usable_[dst] = true;
+                bool ok = false;
+                try {
+                    ok = ops_.fork_slot(src, dst, rows);
+                } catch (...) {
+                    usable_[dst] = false;
+                    throw;
+                }
+                if (ok) pos_[dst] = static_cast<std::uint32_t>(rows);
+                prompt_only_[dst] = true;
+                return ok;
+            }
+        }
+        session::RankState state;
+        try {
+            state = capture_slot_state(src, rows, ::strix::serve::CohortBackend::LaneStatePurpose::prompt);
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (const ::strix::DeviceAllocationError&) {
+            throw;
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (!state.owner) return false;
+        return restore_slot_state(dst, state, rows);
+    }
+
     [[nodiscard]] std::uint32_t position(std::uint32_t slot) const { return pos_.at(slot); }
 
 private:
@@ -514,6 +555,9 @@ private:
         return static_cast<std::uint32_t>(at);
     }
 
+    static constexpr bool kOpsForks = requires(Ops& ops) {
+        { ops.fork_slot(std::uint32_t{}, std::uint32_t{}, std::uint64_t{}) } -> std::convertible_to<bool>;
+    };
     static constexpr bool kModelDraft = requires(Ops& ops, std::span<const std::byte> out, std::span<std::byte> in) {
         { ops.draft(0U, 0U, std::uint64_t{0}, 1U) } -> std::same_as<dspark::Draft>;
         ops.keep_rows(0U, 0U, 1U, 0U);
