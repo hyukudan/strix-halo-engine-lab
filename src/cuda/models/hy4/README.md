@@ -14,10 +14,17 @@ Host loader, VRAM budget planner, out-of-core Windows/Linux Engram verification,
   - Reuses `strix::engram::RowReader` (`src/engram/row_reader.cpp`) with Windows `FILE_FLAG_NO_BUFFERING` / Linux `O_DIRECT` + PR-3 dynamic host-RAM CLOCK payload cache sizing over all 4 BF16 Engram shards (`~126.72 GB`, `192 B/row`) without loading them into VRAM.
   - Exposes typed device pointer views (`Hy4CudaGlobalWeights`, `Hy4CudaLayerWeights`, `Hy4CudaDflyWeights`) matching the canonical Hy4 stage map (`src/hy4/hip/hy4_hip_plan.hpp`).
 - **`strix-cuda-hy4-loader-probe`** (`apps/cuda_hy4_loader_probe_main.cu`): live VRAM breakdown (NVML physical GDDR + `cudaMemGetInfo`), KV + indexer budget table (`4K..256K`), streaming load throughput, host RSS, and cold/warm `memcmp`-verified Engram direct-I/O smoke.
+- **`hy4_cuda_forward.hpp` / `hy4_cuda_forward.cu`** (`strix_hy4_cuda_forward`, zero `__global__` kernels) + **`apps/cuda_hy4_rank_main.cu`** (`strix-hy4-cuda-rank`):
+  - Full 42-layer CUDA forward (`step()`, `step_greedy()`, `prefill()`, `forward_rows()`, `commit_rows()`) calling shared device kernels in `src/cuda/core/`:
+    - `mla_ops.{cuh,cu}`: 4-stream broadcast, BF16-double RMSNorm, interleaved RoPE (`1e7` indexed / `1e4` sliding), vectorized `Q8_0` multi-linear + per-head `attn_k_b`/`attn_v_b` GEMV (`R <= 8`), absorbed MLA multi-head shared-KV + Split-KV with learnable sinks, compressed group indexer (`ratio=4`, 16-head ReLU + 4-pass radix top-511 + ascending group emission), ascending sigmoid+bias top-16 router.
+    - `int4_g128.{cuh,cu}`: native 68 B/group routed experts (`R=1` decode, `R=2..8` verify-union, `R=9..128` grouped CSR prefill).
+    - `hc_collapse_rms.{cuh,cu}`: fused 4-stream HC mix/collapse/RMSNorm + HC expand.
+    - `engram_row_prep.{cuh,cu}`: head RMSNorm + BF16 `inject_normalized_bf16`, paired with a persistent async Windows overlapped (`FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING`) / Linux `O_DIRECT` read-ahead worker (`strix::engram::RowReader`).
+    - `dense_rows` (`DenseArith::mma1` Tensor Cores for `R >= 9` prefill, `fp32` for `R <= 8` decode/verify + BF16 LM head + `argmax_rows`).
 
-## Measured RTX PRO 6000 (`96 GiB`, `sm_120`, Windows WDDM) Fit
+## Measured RTX PRO 6000 (`96 GiB`, `sm_120`, Windows WDDM) Fit & Live 42L Numbers
 
-Checkpoint: `D:\models\hy4.1-flash-int4` (42L + `model-00132` DFly2 v4.1 in `Q8_0`):
+Checkpoint: `<path/to/hy4.1-flash-int4>` (42L + `model-00132` DFly2 v4.1 in `Q8_0`):
 
 | Component | Resident Size | Tensors | Notes |
 | --- | ---: | ---: | --- |
@@ -30,44 +37,28 @@ Checkpoint: `D:\models\hy4.1-flash-int4` (42L + `model-00132` DFly2 v4.1 in `Q8_
 | **Total resident weights** | **`82.377 GiB`** (`88.45 GB`) | **1,476** | NVML physical delta `82.439 GiB` |
 | **Physical GDDR7 free remaining** | **`10.984 GiB`** (`11.79 GB`) | — | Fits `4K` (`91 MiB`) .. `256K` (`3.68 GiB`) KV + workspaces |
 
-- **Windows WDDM note**: `cudaMemGetInfo` clamps its reported soft budget to `0` once committed VRAM passes ~`80.3 GiB`; NVML confirms `10.984 GiB` physical GDDR7 free after both trunk and DFly2 are resident.
-- **Engram NVMe check**: 4 BF16 shards (`660,006,416` rows = `126.72 GB`), `FILE_FLAG_NO_BUFFERING=true`, PR-3 auto cache `~32 GiB`, 268 rows (boundary + 4 KiB page-straddling + random): `0` `memcmp` mismatches on both cold (`~7.8 ms`) and warm CLOCK (`~0.03 ms`) passes.
+- **Windows WDDM note**: `cudaMemGetInfo` clamps its reported soft budget to `0` once committed VRAM passes ~`80.3 GiB`; NVML confirms `11.911 GiB` free with trunk + `4K` KV (`91.5 MiB`) + workspace (`158.6 MiB`) resident (`83.682 / 95.593 GiB`), or `10.984 GiB` free with DFly2 v4.1 also resident.
+- **Engram NVMe check (overlapped direct I/O)**: 4 BF16 shards (`660,006,416` rows = `126.72 GB`), `FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING`, PR-3 auto cache `~31.5–32 GiB`, 268 rows: `0` `memcmp` mismatches on both cold (`3.69 ms`, ~72.6k IOPS) and warm CLOCK (`0.02 ms`) passes.
+- **CPU `HostRef` Oracle & Verify-Union Parity**:
+  - `1L` (dense L0 + indexed MLA): `top1 = 6/6`, `min_cos = 0.9999726`, `max_abs = 0.05955`; `verify_union R=8`: `8/8`, `min_cos = 1.00000000`, `max_abs = 0.000000`.
+  - `4L` (L0..3: dense + indexed + sliding + Engram L1 + `int4_g128` MoE): `top1 = 6/6`, `min_cos = 0.9992595`, `max_abs = 0.32714`; `verify_union R=8`: `8/8`, `min_cos = 1.00000000`, `max_abs = 0.000000`.
+  - `42L` full trunk `verify_union R=8` vs 8 sequential `step()`: **`top1 = 8/8`, `min_cos = 1.00000000`, `max_abs = 0.000000`**, `50.41 ms` (`6.30 ms/row` = `158.7 tok/s` verify).
+- **Live 42L Decode & Prefill (`strix-hy4-cuda-rank`, `ctx=4096`, `chunk=128`, `mma1=1`)**:
+  - **Plain decode (`R=1`, cold Engram)**: **`59.13 tok/s`** (`16.91 ms/tok`, `engram_io = 0.005 ms` overlapped!).
+  - **Long-context sparse decode (`pos = 2755..2769`, sparse indexer active)**: **`56.04 tok/s`** (`17.84 ms/tok`).
+  - **Prefill**: `p256` `826.9` cold / `906.5` warm `tok/s`; `p1024` `796.0` cold / `834.1` warm `tok/s`; `p2048` `775.1` cold / `797.7` warm `tok/s`; `p2560` (sparse) `775.8` cold / `782.0` warm `tok/s`.
 
-## Remaining Glue to Connect `pr/neon-hy4-cuda-kernels` into 42L `strix-hy4-cuda-rank`
+## Remaining Phase 2b Work
 
-All device kernels live in shared `src/cuda/core/` (never inside `src/cuda/models/hy4/`, keeping `tools/ci/check_layering.py` at 0 violations).
+- Wire the **DFly2 v4.1 CUDA block drafter** (`fuse012`, 5 shared-KV DSA layers over target layers `{25,29,33,37,41}`, low-rank `logit_correction`, LC confidence head) into `strix-hy4-cuda-rank` to pair with the already-verified `R=8` `forward_rows()` / `verify_union` (`50.41 ms`) path.
+- Capture segmented CUDA Graphs for `R=1` decode to eliminate Windows WDDM per-kernel launch overhead (`~1,260` launches/token).
 
-### 1. Already Available in Shared `src/cuda/core/` + `pr/neon-hy4-cuda-kernels`
-- **Routed `int4_g128` MoE + Hy4 4-stream HC + Engram BF16/i8 injection**: `src/cuda/core/int4_g128.cuh` (from sibling branch `pr/neon-hy4-cuda-kernels`).
-- **Dense `Q8_0` / `BF16` GEMV & rows GEMM**: `src/cuda/core/dense/` (`q8_a8_decode.cu`, `q8_a8_imma.cu`, `dense.cu`, `dense_mma.cu`).
-- **RMSNorm + RoPE + SwiGLU + Argmax / Sampling**: `src/cuda/core/norms/norms.cu`, `src/cuda/core/norms/rope.cu`, `src/cuda/core/head_argmax.cuh`, `strix_cuda_token_sampling`.
-- **Router top-k & ordered selection**: `src/cuda/core/route_select_ordered.cu` / `route_select.cuh` (sigmoid + `exp_probs_b` bias, top-16, `routed_scale = 3.998`).
-- **Async Engram wait & read-ahead**: `strix::engram::ReadAhead` (`src/engram/read_ahead.cpp`) + `strix::engram::cuda::wait_engram` (`src/cuda/core/engram_rows.cuh`).
-
-### 2. Exact Remaining Attention & Forward Glue (`MLA + sliding + indexer + verify union`)
-1. **Absorbed MLA Decode & Multi-Row Attention (`src/cuda/core/` shared entry)**:
-   - Query path: `attn_q_a` (`Q8_0`) -> `attn_q_a_norm` -> `attn_q_b` (`Q8_0`) -> split `[nope=192 | rope=64]` -> interleaved RoPE (`theta=1e7` indexed, `1e4` sliding) -> `attn_k_b` absorption (`q_nope [H, 192] -> q_lat [H, 512]`).
-   - KV path: `attn_kv_a_mqa` (`Q8_0`) -> `attn_kv_a_norm` on `[0..511]` + interleaved RoPE on `[512..575]` -> store BF16 latent row `[576]` into sliding ring (window 512) or indexed cache (`[context, 576]`).
-   - Attention core with **learnable attention sinks** (`attn_sinks [H]`):
-     - **Sliding layers** (30 layers, 64 heads, ring window 512): attend `min(pos + 1, 512)` contiguous ring slots.
-     - **Indexed DSA layers** (12 layers, 32 heads): dense causal prefix for `pos < 2048`, sparse selected list (`511 * 4 + own_group <= 2048`) for `pos >= 2048`.
-   - Output path: `attn_v_b` expansion (`[H, 512] -> [H, 256]`) -> `sigmoid(attn_gate)` elementwise gate -> `attn_output` (`Q8_0`) -> `post_attention_norm`.
-2. **Compressed Group Indexer (`ratio=4, heads=16, dim=128, top_groups=512`)**:
-   - Token key projection (`indexer.attn_k` + `indexer.k_norm`) into ring buffer (`token_ring_slots`).
-   - Every 4th closed token: gated group pooling (`indexer_compressor_{gate,value,norm,ape}`) -> write `[128]` BF16 pooled group key.
-   - Query scoring (`indexer.attn_q_b` + `indexer.proj` head weights, scale `1/sqrt(16*128)`) over visible closed groups -> top-511 group selection + own-group tail list (matching `strix::attn::group_indexer` and `src/cuda/core/compressed_index_attention.cuh`).
-3. **Verify-Row Union & Multi-Row MoE (`verify_rows >= 2`, needed for DFly2 v4.1)**:
-   - Batched `R`-row projections + per-row causal/windowed attention + indexed dense/sparse split (`vrows_flash_split`, `hy4_hip_plan.hpp:180`).
-   - **Verify-row expert union**: deduplicate routed expert IDs across `R` verify rows (`[R, 16] -> unique experts <= 16*R`), reading each `int4_g128` expert matrix once per verify pass while preserving per-row bitwise equivalence.
-4. **42L Forward Driver & DFly2 v4.1 Block Drafter (`strix-hy4-cuda-rank`)**:
-   - Allocate `Hy4CudaKvCache` + activation scratch (`X [4][3072]` 4-stream residual, MLA scratch, MoE latent/expert scratch, `output_hc_head` -> `output_norm` -> `output` BF16/Q8 head).
-   - Wire `step()` / `step_greedy()` / `prefill()` / `forward_rows()` / `commit_rows()` + DFly2 v4.1 (`fuse012`, 5 shared-KV DSA layers over target layers `{25,29,33,37,41}`, low-rank `logit_correction`, LC confidence head) and validate against the CPU oracle `strix::hy4::HostRef`.
-
-## Build & Run Probe
+## Build & Run
 
 ```powershell
 cmake -S . -B build-hy4-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRIX_ENABLE_CUDA_HY4=ON -DBUILD_TESTING=OFF -DCMAKE_CUDA_ARCHITECTURES=120a
-cmake --build build-hy4-cuda --target strix-cuda-hy4-loader-probe -j 16
+cmake --build build-hy4-cuda --target strix-cuda-hy4-loader-probe strix-hy4-cuda-rank -j 16
 $env:CUDA_DEVICE_ORDER='PCI_BUS_ID'; $env:CUDA_VISIBLE_DEVICES='0'
-.\build-hy4-cuda\strix-cuda-hy4-loader-probe.exe --model D:\models\hy4.1-flash-int4 --threads 8 --engram-samples 256
+.\build-hy4-cuda\strix-cuda-hy4-loader-probe.exe --model <path/to/hy4.1-flash-int4> --threads 8 --engram-samples 256
+.\build-hy4-cuda\strix-hy4-cuda-rank.exe --model <path/to/hy4.1-flash-int4> --chat --prompt "Explain Multi-head Latent Attention (MLA) concisely in 3 bullet points." --gen 128 --verify-rows-check 8 --prefill-bench 256,1024,2048,2560
 ```

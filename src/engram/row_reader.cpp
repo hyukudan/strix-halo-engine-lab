@@ -46,11 +46,13 @@ constexpr std::uint64_t page_size = 4096;
 
 // Positional read (pread; thread-safe on a shared descriptor) and page-aligned buffers.
 #if defined(_WIN32)
-// Native Windows: the descriptor wraps a file handle opened with CreateFileW; FILE_FLAG_NO_BUFFERING is the
-// O_DIRECT analogue (offsets, lengths and buffers page aligned, as the direct path reads whole pages), and
-// ReadFile with an OVERLAPPED offset on a synchronous handle is a positional read like pread.
+// Native Windows: open with FILE_FLAG_OVERLAPPED so concurrent worker threads issue true parallel
+// positional NVMe reads without serializing on a synchronous FILE_OBJECT lock or racing on its
+// shared event/file-pointer state. FILE_FLAG_NO_BUFFERING is the O_DIRECT analogue (offsets,
+// lengths and buffers page aligned, as the direct path reads whole pages).
 int open_rows_file(const std::filesystem::path& file, bool direct) {
-    const DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | (direct ? FILE_FLAG_NO_BUFFERING : 0U);
+    const DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED |
+                        (direct ? FILE_FLAG_NO_BUFFERING : 0U);
     const HANDLE h = ::CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr);
     if (h == INVALID_HANDLE_VALUE) return -1;
     const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
@@ -58,12 +60,33 @@ int open_rows_file(const std::filesystem::path& file, bool direct) {
     return fd;
 }
 long long read_at(int fd, std::uint8_t* out, std::size_t bytes, std::uint64_t offset) {
+    struct ThreadEvent {
+        HANDLE h = nullptr;
+        ThreadEvent() : h(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+        ~ThreadEvent() {
+            if (h != nullptr) ::CloseHandle(h);
+        }
+        ThreadEvent(const ThreadEvent&) = delete;
+        ThreadEvent& operator=(const ThreadEvent&) = delete;
+    };
+    thread_local ThreadEvent ev;
+    if (ev.h == nullptr) return -1;
+    ::ResetEvent(ev.h);
     OVERLAPPED at{};
     at.Offset = static_cast<DWORD>(offset & 0xffffffffU);
     at.OffsetHigh = static_cast<DWORD>(offset >> 32U);
+    at.hEvent = ev.h;
     DWORD got = 0;
     const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
-    if (!::ReadFile(handle, out, static_cast<DWORD>(bytes), &got, &at)) return -1;
+    if (!::ReadFile(handle, out, static_cast<DWORD>(bytes), &got, &at)) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_HANDLE_EOF) return 0;
+        if (err != ERROR_IO_PENDING) return -1;
+        if (!::GetOverlappedResult(handle, &at, &got, TRUE)) {
+            if (::GetLastError() == ERROR_HANDLE_EOF) return static_cast<long long>(got);
+            return -1;
+        }
+    }
     return static_cast<long long>(got);
 }
 std::uint8_t* alloc_pages(std::size_t bytes) { return static_cast<std::uint8_t*>(::_aligned_malloc(bytes, page_size)); }

@@ -4,18 +4,22 @@
 #include "strix/attn/group_indexer.hpp"
 #include "strix/hy4/presets.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/weight/confined_file.hpp"
+#include "strix/weight/shard_name.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <set>
@@ -135,9 +139,16 @@ void cuda_check(cudaError_t err, const char* what) {
     }
 }
 
-std::uint64_t align_up(std::uint64_t v, std::uint64_t a) noexcept {
+std::uint64_t align_up(std::uint64_t v, std::uint64_t a) {
     if (a <= 1ULL) return v;
-    return (v + a - 1ULL) & ~(a - 1ULL);
+    if (!std::has_single_bit(a)) {
+        throw std::invalid_argument("hy4 cuda loader: alignment must be a power of two");
+    }
+    const std::uint64_t mask = a - 1ULL;
+    if (v > std::numeric_limits<std::uint64_t>::max() - mask) {
+        throw std::overflow_error("hy4 cuda loader: align_up overflow");
+    }
+    return (v + mask) & ~mask;
 }
 
 std::string blk(std::uint32_t layer, std::string_view suffix) {
@@ -192,23 +203,39 @@ struct PinnedUploadRing {
 
     explicit PinnedUploadRing(std::size_t total_staging_bytes) {
         slot_bytes = std::max<std::size_t>(1ULL << 20U, total_staging_bytes / kSlots);
-        cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
-        for (std::size_t i = 0; i < kSlots; ++i) {
-            cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&buf[i]), slot_bytes, cudaHostAllocDefault), "cudaHostAlloc");
-            cuda_check(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming), "cudaEventCreateWithFlags");
-            cuda_check(cudaEventRecord(ev[i], stream), "cudaEventRecord init");
+        try {
+            cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
+            for (std::size_t i = 0; i < kSlots; ++i) {
+                cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&buf[i]), slot_bytes, cudaHostAllocDefault), "cudaHostAlloc");
+                cuda_check(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming), "cudaEventCreateWithFlags");
+                cuda_check(cudaEventRecord(ev[i], stream), "cudaEventRecord init");
+            }
+        } catch (...) {
+            cleanup();
+            throw;
         }
     }
 
-    ~PinnedUploadRing() {
+    ~PinnedUploadRing() { cleanup(); }
+
+    void cleanup() noexcept {
         if (stream != nullptr) {
             (void)cudaStreamSynchronize(stream);
         }
         for (std::size_t i = 0; i < kSlots; ++i) {
-            if (ev[i] != nullptr) (void)cudaEventDestroy(ev[i]);
-            if (buf[i] != nullptr) (void)cudaFreeHost(buf[i]);
+            if (ev[i] != nullptr) {
+                (void)cudaEventDestroy(ev[i]);
+                ev[i] = nullptr;
+            }
+            if (buf[i] != nullptr) {
+                (void)cudaFreeHost(buf[i]);
+                buf[i] = nullptr;
+            }
         }
-        if (stream != nullptr) (void)cudaStreamDestroy(stream);
+        if (stream != nullptr) {
+            (void)cudaStreamDestroy(stream);
+            stream = nullptr;
+        }
     }
 
     PinnedUploadRing(const PinnedUploadRing&) = delete;
@@ -246,9 +273,10 @@ void read_file_exact_ref(const std::filesystem::path& file, std::uint64_t offset
 }
 
 dfly::Geometry resolve_dfly_geometry(const std::filesystem::path& shard,
-                                     const std::filesystem::path& checkpoint_path) {
+                                     const std::filesystem::path& checkpoint_path,
+                                     const Config& trunk_config) {
     auto shard_geo = dfly::Geometry::from_shard(shard);
-    // Merge config.json metadata when present (carries target_kv_layers, mask_id, sample_from_anchor, etc.).
+    // Merge only dfly_* keys actually present in config.json (preserving v4.1 defaults detected from the shard).
     std::filesystem::path cfg_path;
     std::error_code ec;
     if (const auto sibling = shard.parent_path() / "config.json"; std::filesystem::is_regular_file(sibling, ec)) {
@@ -258,14 +286,55 @@ dfly::Geometry resolve_dfly_geometry(const std::filesystem::path& shard,
         if (std::filesystem::is_regular_file(dir_cfg, ec)) cfg_path = dir_cfg;
     }
     if (!cfg_path.empty()) {
-        const auto cfg_geo = dfly::Geometry::from_config_json(cfg_path);
-        shard_geo.target_kv_layers = cfg_geo.target_kv_layers;
-        shard_geo.mask_id = cfg_geo.mask_id;
-        shard_geo.target_index_topk = cfg_geo.target_index_topk;
-        shard_geo.attn_causal = cfg_geo.attn_causal;
-        shard_geo.sample_from_anchor = cfg_geo.sample_from_anchor;
-        shard_geo.eps = cfg_geo.eps;
-        if (cfg_geo.block != 0U) shard_geo.block = cfg_geo.block;
+        std::error_code sz_ec;
+        const auto sz = std::filesystem::file_size(cfg_path, sz_ec);
+        if (!sz_ec && sz <= weight::kSafetensorsManifestMaxBytes) {
+            std::ifstream in(cfg_path, std::ios::binary);
+            if (in) {
+                std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                const auto root = serve::parse_json_unique(text, 32U << 20U, 262144U);
+                if (root.is_object()) {
+                    const auto cfg_geo = dfly::Geometry::from_config_json(cfg_path);
+                    if (root.find("dfly_target_kv_layers") != nullptr) shard_geo.target_kv_layers = cfg_geo.target_kv_layers;
+                    if (root.find("dfly_mask_token_id") != nullptr) shard_geo.mask_id = cfg_geo.mask_id;
+                    if (root.find("dfly_target_index_topk") != nullptr) shard_geo.target_index_topk = cfg_geo.target_index_topk;
+                    if (root.find("dfly_attn_causal") != nullptr) shard_geo.attn_causal = cfg_geo.attn_causal;
+                    if (root.find("dfly_sample_from_anchor") != nullptr) shard_geo.sample_from_anchor = cfg_geo.sample_from_anchor;
+                    if (root.find("dfly_rms_norm_eps") != nullptr ||
+                        (root.find("text_config") && root.find("text_config")->is_object() &&
+                         root.find("text_config")->find("rms_norm_eps") != nullptr)) {
+                        shard_geo.eps = cfg_geo.eps;
+                    }
+                    const bool has_block_key =
+                        root.find("dfly_block_size") != nullptr ||
+                        (root.find("speculative_config") && root.find("speculative_config")->is_object() &&
+                         root.find("speculative_config")->find("num_speculative_tokens") != nullptr);
+                    if (has_block_key && cfg_geo.block != 0U) {
+                        shard_geo.block = cfg_geo.block;
+                    }
+                }
+            }
+        }
+    }
+    // Validate DFly2 geometry compatibility against the trunk checkpoint config.
+    if (shard_geo.hidden != trunk_config.hidden || shard_geo.kv_lora != trunk_config.kv_lora ||
+        shard_geo.rope != trunk_config.qk_rope || shard_geo.nope != trunk_config.qk_nope ||
+        shard_geo.v_head != trunk_config.v_head) {
+        throw std::runtime_error("hy4 cuda loader: DFly2 geometry incompatible with trunk checkpoint dimensions");
+    }
+    if (shard_geo.vocab != 0U && shard_geo.vocab != trunk_config.vocab) {
+        throw std::runtime_error("hy4 cuda loader: DFly2 vocab incompatible with trunk checkpoint vocab");
+    }
+    if (!shard_geo.target_kv_layers.empty()) {
+        if (shard_geo.target_kv_layers.size() != shard_geo.layers) {
+            throw std::runtime_error("hy4 cuda loader: DFly2 target_kv_layers count != DFly2 layer count");
+        }
+        for (const std::uint32_t tl : shard_geo.target_kv_layers) {
+            if (tl >= trunk_config.layers || trunk_config.indexed.at(tl) == 0U) {
+                throw std::runtime_error("hy4 cuda loader: DFly2 target_kv_layer " + std::to_string(tl) +
+                                         " is out of range or not an indexed trunk layer");
+            }
+        }
     }
     return shard_geo;
 }
@@ -305,19 +374,28 @@ std::vector<DeviceArena::Reservation> DeviceArena::plan(const std::vector<std::u
     std::vector<Reservation> out;
     out.reserve(sizes.size());
     const std::uint64_t align = std::max<std::uint64_t>(16ULL, align_bytes);
+    if (!std::has_single_bit(align)) {
+        throw std::invalid_argument("hy4 cuda loader: DeviceArena align_bytes must be a power of two");
+    }
     const std::uint64_t cap = std::max<std::uint64_t>(align, max_slab_bytes);
 
     std::uint64_t cur_offset = 0;
     for (const std::uint64_t sz : sizes) {
+        if (requested_bytes_ > std::numeric_limits<std::uint64_t>::max() - sz) {
+            throw std::overflow_error("hy4 cuda loader: DeviceArena requested_bytes overflow");
+        }
         requested_bytes_ += sz;
         const std::uint64_t padded = align_up(std::max<std::uint64_t>(sz, 1ULL), align);
-        if (slabs_.empty() || (cur_offset > 0ULL && cur_offset + padded > cap)) {
+        if (slabs_.empty() || (cur_offset > 0ULL && (padded > cap || cur_offset > cap - padded))) {
             if (!slabs_.empty()) {
                 slabs_.back().bytes = cur_offset;
                 allocated_bytes_ += cur_offset;
             }
             slabs_.push_back(Slab{nullptr, 0ULL});
             cur_offset = 0ULL;
+        }
+        if (cur_offset > std::numeric_limits<std::uint64_t>::max() - padded) {
+            throw std::overflow_error("hy4 cuda loader: DeviceArena slab offset overflow");
         }
         out.push_back(Reservation{slabs_.size() - 1U, cur_offset, sz});
         cur_offset += padded;
@@ -342,8 +420,10 @@ void DeviceArena::commit() {
 }
 
 void* DeviceArena::resolve(const Reservation& res) const noexcept {
-    if (res.slab_index >= slabs_.size() || slabs_[res.slab_index].ptr == nullptr) return nullptr;
-    return static_cast<std::uint8_t*>(slabs_[res.slab_index].ptr) + res.offset;
+    if (res.slab_index >= slabs_.size()) return nullptr;
+    const auto& slab = slabs_[res.slab_index];
+    if (slab.ptr == nullptr || res.offset > slab.bytes || res.byte_size > slab.bytes - res.offset) return nullptr;
+    return static_cast<std::uint8_t*>(slab.ptr) + res.offset;
 }
 
 void DeviceArena::release() noexcept {
@@ -424,14 +504,23 @@ KvCacheBudgetRow estimate_kv_cache_budget(const Config& config,
 
 std::optional<std::filesystem::path> discover_dfly_shard(const std::filesystem::path& checkpoint_path) {
     if (!is_hf_checkpoint_path(checkpoint_path)) return std::nullopt;
-    const auto dir = resolve_hf_checkpoint_dir(checkpoint_path);
-    const auto idx_path = dir / "model.safetensors.index.json";
     std::error_code ec;
+    const bool is_custom_manifest =
+        checkpoint_path.extension() == ".json" && checkpoint_path.filename() != "config.json" &&
+        std::filesystem::is_regular_file(checkpoint_path, ec);
+    const auto dir = is_custom_manifest ? checkpoint_path.parent_path() : resolve_hf_checkpoint_dir(checkpoint_path);
+    const auto idx_path = is_custom_manifest ? checkpoint_path : (dir / "model.safetensors.index.json");
     if (!std::filesystem::is_regular_file(idx_path, ec)) return std::nullopt;
+
+    const auto manifest_size = std::filesystem::file_size(idx_path, ec);
+    if (ec || manifest_size == 0ULL || manifest_size > weight::kSafetensorsManifestMaxBytes) return std::nullopt;
 
     std::ifstream in(idx_path, std::ios::binary);
     if (!in) return std::nullopt;
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string text(static_cast<std::size_t>(manifest_size), '\0');
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+    if (!in && static_cast<std::size_t>(in.gcount()) != text.size()) return std::nullopt;
+
     const auto root = serve::parse_json_unique(text, 32U << 20U, 262144U);
     if (!root.is_object()) return std::nullopt;
     const auto* wm = root.find("weight_map");
@@ -440,13 +529,19 @@ std::optional<std::filesystem::path> discover_dfly_shard(const std::filesystem::
     std::set<std::string> shards;
     for (const auto& [k, v] : wm->as_object()) {
         if (k.starts_with("model.dfly_layers.") && v.is_string()) {
-            shards.insert(v.as_string());
+            const auto& name = v.as_string();
+            if (!weight::safetensors_shard_name_ok(name)) {
+                throw std::runtime_error("hy4 cuda loader: invalid DFly2 shard name in manifest: " + name);
+            }
+            shards.insert(name);
         }
     }
     if (shards.size() != 1U) return std::nullopt;
-    const auto shard_path = dir / *shards.begin();
-    if (!std::filesystem::is_regular_file(shard_path, ec)) return std::nullopt;
-    return shard_path;
+    const std::string shard_name = *shards.begin();
+    // Validate shard lives inside `dir` as a regular non-symlink file (no traversal / symlink escape).
+    weight::ConfinedDirectory confined(dir);
+    (void)confined.open(std::filesystem::path(shard_name));
+    return dir / shard_name;
 }
 
 // ---- Hy4CudaForwardScaffold ----
@@ -806,10 +901,11 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
     }
     if (options.load_dfly && !dfly_path.empty()) {
         const auto t_dp0 = std::chrono::steady_clock::now();
-        const auto geo = resolve_dfly_geometry(dfly_path, options.checkpoint_path);
+        const auto geo = resolve_dfly_geometry(dfly_path, options.checkpoint_path, out->config_);
         const std::uint32_t first_block = out->config_.layers + 1U;
         auto weights = dfly::shard_weights(dfly_path);
         const auto pack = dfly::build_pack(geo, *weights, first_block, options.dfly_format, options.dfly_confidence);
+        weights.reset();  // Drop decoded FP32 host shard cache immediately before H2D upload.
         const auto t_dp1 = std::chrono::steady_clock::now();
         sum.dfly_pack_seconds = std::chrono::duration<double>(t_dp1 - t_dp0).count();
 
