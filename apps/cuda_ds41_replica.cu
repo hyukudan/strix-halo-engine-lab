@@ -512,6 +512,7 @@ int main(int argc, char** argv) {
 #ifdef STRIX_DS41_HTTP
     std::string http_host = "127.0.0.1", http_model = "deepseek-v4.1";
     unsigned http_port = 8080, prefix_mb = 0;
+    bool http_no_spec = false;
 #endif
     std::uint32_t user_slots = 1, batch_rows = 0;
     bool row_limit_given = false;
@@ -571,8 +572,13 @@ int main(int argc, char** argv) {
         draft_keep = 0;
         draft_keep_given = false;
         drafter_mode = strix::ds41::rtx::DrafterMode::on;
+#ifdef STRIX_DS41_HTTP
+        http_no_spec = false;
+#endif
         controller_prior = controller_costs = "none";
         controller_costs_given = false;
+        controller_learn = false;
+        learn_given = false;
         wb_defer = false;
         ce_pacing = false;
         wb_stream = false;
@@ -626,7 +632,7 @@ int main(int argc, char** argv) {
             }
         };
 #ifdef STRIX_DS41_HTTP
-        if (a == "--no-spec") { drafter_mode = strix::ds41::rtx::DrafterMode::off; continue; }
+        if (a == "--no-spec") { drafter_mode = strix::ds41::rtx::DrafterMode::off; http_no_spec = true; continue; }
         if (a == "--port") { http_port = u32(); continue; }
         if (a == "--host") { http_host = next(); continue; }
         if (a == "--model-id") { http_model = next(); continue; }
@@ -994,7 +1000,7 @@ int main(int argc, char** argv) {
                 controller_scope = on ? "chat" : "run";
                 controller_costs_given = false;
             }
-            else if (lever == "draft_keep") draft_keep = on ? 64U : 0U;
+            else if (lever == "draft_keep") { draft_keep = 0U; draft_keep_given = !on; }
             else if (lever == "draft_vocab_auto") draft_vocab = on ? "auto" : "full";
             else if (lever == "wb_defer") wb_defer = on;
             else if (lever == "ce_pacing") ce_pacing = on;
@@ -1375,7 +1381,10 @@ int main(int argc, char** argv) {
                 const bool off = (controller_prior.empty() || controller_prior == "none") && controller_costs == "none" && controller_scope == "run";
                 return on ? "on" : off ? "off" : "custom";
             }
-            if (lever == "draft_keep") return draft_keep == 64U && draft_keep_from.empty() ? "on" : draft_keep == 0U ? "off" : std::to_string(draft_keep);
+            if (lever == "draft_keep")
+                return !baseline_arena && !draft_keep_given && draft_keep == 0U && draft_keep_from.empty()
+                    ? "on"
+                    : draft_keep == 0U ? "off" : std::to_string(draft_keep);
             if (lever == "draft_vocab_auto") return draft_vocab.rfind("auto", 0) == 0 ? "on" : draft_vocab == "full" ? "off" : draft_vocab;
             if (lever == "wb_defer") return onoff(wb_defer);
             if (lever == "ce_pacing") return onoff(ce_pacing);
@@ -2046,7 +2055,7 @@ int main(int argc, char** argv) {
                 dopt.token_embd = reinterpret_cast<const std::uint16_t*>(p.device_tensor("token_embd.weight"));
                 dopt.output_tiled = p.head_tiled();  // the target's tiled head (no raw copy)
             }
-            if (!draft_keep_given && draft_keep == 0U && draft_keep_from.empty()) {
+            if (!baseline_arena && !draft_keep_given && draft_keep == 0U && draft_keep_from.empty()) {
                 std::uint64_t routed_bytes = 0;
                 for (const auto& st : lw->weights.stage)
                     routed_bytes += st.routed.gate.size() + st.routed.up.size() + st.routed.down.size();
@@ -3223,7 +3232,7 @@ int main(int argc, char** argv) {
             }
             seed_costs.reset();
             const bool native_disk = native && tplan.three_tier;
-            if (!learn_given) controller_learn = true;
+            if (!learn_given && !baseline_arena) controller_learn = true;
             // the default costs belong to the default warm start: a cold request (--controller-prior none) drops them
             if (!controller_costs.empty() && controller_costs != "none" && (prior_table || controller_costs_given)) {
                 if (!prior_table) usage("--controller-costs needs --controller-prior");
@@ -4619,7 +4628,7 @@ int main(int argc, char** argv) {
             },
             [&](const auto& layout, std::span<const unsigned> tokens) {
                 WindowTimes wt;
-                http_spec_pass = bool(drafter) && tokens.size() > layout.size();
+                http_spec_pass = tokens.size() > layout.size();
                 if (http_spec_pass) tier->set_spec_pass(static_cast<std::uint32_t>(tokens.size()));
                 return packed_forward(layout, tokens, bool(drafter), wt);
             },
@@ -4639,7 +4648,8 @@ int main(int argc, char** argv) {
                     base += layout[i].rows;
                 }
                 tier->commit_spec_pass(static_cast<std::uint32_t>(total_rows), accepted_mask.data());
-            });
+            },
+            http_no_spec);
 #else
         if (!serving) {
             configure_request();

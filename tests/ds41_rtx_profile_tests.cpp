@@ -329,12 +329,12 @@ int main() {
             Case{{}, {}}, Case{{"--profile", "exact"}, {}}, Case{{"--profile", "default"}, {}}, Case{{}, {{"STRIX_DS41_PROFILE", "exact"}}}};
         for (const auto& [args, env] : words) {
             const auto rep = pf::resolve(pf::App::replica, in(args, env));
-            CHECK(rep.json().size() == 3490U && strix::host_fnv::text(rep.json()) == 0x889cc45a9b2ea687ULL);
+            CHECK(rep.json().size() == 3515U && strix::host_fnv::text(rep.json()) == 0x221792df3a017163ULL);
             CHECK(pf::resolve(pf::App::prefill_service, in(args, env)).json() == service_json);
             CHECK(rep.qualification() == "qualified" && rep.pending().empty() == false);  // prompt_layer_major pending, as today
         }
         // fast: the replica's receipt is today's; the service lists its fast rows as pending and applies nothing new
-        CHECK(strix::host_fnv::text(run({"--profile", "fast"}).json()) == 0x4dda1d30593a3d14ULL);
+        CHECK(strix::host_fnv::text(run({"--profile", "fast"}).json()) == 0xce0714fa27b40406ULL);
         const auto sf = run({"--profile", "fast"}, {}, pf::App::prefill_service);
         CHECK(sf.on("host_promote") && !sf.on("batch_long") && !sf.on("fp16_dense_prefill"));
         CHECK(status(sf, "batch_long") == "pending" && status(sf, "fp16_dense_prefill") == "pending");
