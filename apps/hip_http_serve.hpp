@@ -184,7 +184,7 @@ public:
         request.cache_conversation = job.cache_conversation;
         request.cache_retention = job.cache_retention;
         request.prompt = job.prompt;
-        request.stable_prefix = job.stable_prefix;
+        request.stable_prefix = std::max(job.stable_prefix, job.ephemeral_prefix);
         request.prefix_intermediate_limit = job.prefix_intermediate_limit;
         request.message_starts = job.message_starts;
         request.max_tokens = job.max_tokens;
@@ -1063,7 +1063,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             request.prepared_prefix = std::static_pointer_cast<const PrefixLookupTicket>(std::move(callbacks.prepared_prefix));
             if (!job.embeds) request.prompt = job.prompt;
             else if (!bind_batch_image_request(options, job, request, callbacks)) return;
-            request.stable_prefix = job.stable_prefix;
+            request.stable_prefix = std::max(job.stable_prefix, job.ephemeral_prefix);
             request.prefix_intermediate_limit = job.prefix_intermediate_limit;
             request.message_starts = job.message_starts;
             request.max_tokens = job.max_tokens;

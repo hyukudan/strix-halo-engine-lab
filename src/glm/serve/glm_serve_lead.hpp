@@ -584,7 +584,9 @@ private:
         const bool import_route = !image && !p.a.sampler && cfg_.rtx_prefill && route_on_.load() && !imp_ &&
                                   n >= 2 && n >= cfg_.import_min_tokens;
         // A restore that reaches the root leaves nothing to store (prefill_chunk compares it with `done`).
-        p.root = cfg_.prefix_cache_bytes && cfg_.prefix_root && !import_route ? prefix_root_row(request(p.a).stable_prefix, n) : 0;
+        p.root = cfg_.prefix_cache_bytes && cfg_.prefix_root && !import_route
+                     ? prefix_root_row(std::max(request(p.a).stable_prefix, request(p.a).ephemeral_prefix), n)
+                     : 0;
         if (cfg_.prefix_cache_bytes) {
             if (image) p.a.image_key = strix::vision::image_cache_key(request(p.a).prompt, request(p.a).embeds);
             const auto* e = import_route ? nullptr : prefix_cache_->lookup(p.a.cache_key(), p.a.mtp_ok, cfg_.prefix_identity);

@@ -3812,8 +3812,9 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         c.presume = hit.resume;
         c.pshared = hit.shared;
         c.pkey = hit.key;
-        // the stable prefix in blocks (only the in-run snapshots use it); rank 1 plans the same snapshot points
-        const std::uint32_t stable = a.prefix_inrun ? std::min<std::uint32_t>(request(r).job.stable_prefix, static_cast<std::uint32_t>(prompt.size())) : 0U;
+        // the stable/ephemeral prefix in blocks (only the in-run RAM snapshots use it); rank 1 plans the same snapshot points
+        const std::uint32_t hint_prefix = std::max(request(r).job.stable_prefix, request(r).job.ephemeral_prefix);
+        const std::uint32_t stable = a.prefix_inrun ? std::min<std::uint32_t>(hint_prefix, static_cast<std::uint32_t>(prompt.size())) : 0U;
         const std::uint32_t stable_blocks = std::min<std::uint32_t>(stable / a.prefix_block, 0xFFFFFFU);
         c.cache_writes = r.writes.bit(0U);
         c.pflags = (plan_capture ? 1U : 0U) | (as_task ? kPrefillTask : 0U) | (image ? kPrefillEmbeds : 0U) |

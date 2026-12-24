@@ -1408,6 +1408,32 @@ void test_disk_root_persistence() {
         check(home_io.admit(0U, req) == 8U, "disk root after transient IO fault: reload succeeds");
         check(home_io.stats().disk_roots_loaded == 1U, "disk root after transient IO fault: loaded once");
 
+        // Contended per-root lock must degrade immediately to a clean cache miss without blocking or deleting.
+        {
+            const std::string lock_name = "." + saved_root_dir.filename().string() + ".lock";
+            const session::checkpoint_io::DirectoryLock held_lock(
+                dir, session::checkpoint_io::LockMode::blocking, lock_name);
+            LaneBackend be_busy(2);
+            be_busy.alignment = 4U;
+            CohortRetention ret_busy = retention(false);
+            ret_busy.disk_root_dir = dir;
+            CohortLaneStore home_busy(be_busy, ret_busy);
+            check(home_busy.admit(0U, req) == 0U, "disk root lock busy: admit misses cleanly without blocking");
+            check(be_busy.loads == 0 && home_busy.stats().disk_roots_loaded == 0U &&
+                      home_busy.stats().disk_roots_rejected == 0U,
+                  "disk root lock busy: zero loads and not counted as corrupt");
+            check(fs::exists(saved_root_dir), "disk root lock busy: valid directory preserved");
+        }
+        {
+            LaneBackend be_after(2);
+            be_after.alignment = 4U;
+            CohortRetention ret_after = retention(false);
+            ret_after.disk_root_dir = dir;
+            CohortLaneStore home_after(be_after, ret_after);
+            check(home_after.admit(0U, req) == 8U && home_after.stats().disk_roots_loaded == 1U,
+                  "disk root after lock release: reload succeeds");
+        }
+
         // Simulated in-progress directory (no manifest yet) must not be deleted on load.
         const auto wip_base = (fs::temp_directory_path() / "strix-cohort-disk-root-wip-test").string();
         fs::remove_all(wip_base);

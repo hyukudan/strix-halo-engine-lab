@@ -10,6 +10,7 @@
 #include "strix/serve/prefix_mark_options.hpp"
 
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -170,7 +171,7 @@ public:
         Plan p;
         if (!enabled()) return p;
         const auto n = job.prompt.size();
-        const auto root = settings_.root ? job.stable_prefix : 0U;
+        const auto root = settings_.root ? std::max(job.stable_prefix, job.ephemeral_prefix) : 0U;
         p.stops = capture_points(n, settings_.block, restored, settings_.stride, root);
         // The full grid still ends prefill chunks; publication preserves the
         // chunk schedule and the family's numerical identity.

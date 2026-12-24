@@ -13,7 +13,7 @@ s=pathlib.Path(sys.argv[1]).read_bytes()
 a=b'class MtpBridgeEngine final'; z=b'inline std::atomic<bool>& http_serve_stop_requested()'
 assert s.count(a)==s.count(z)==1, 'bridge anchors must be unique'
 v=s[s.index(a):s.index(z)]
-assert hashlib.sha256(v).hexdigest()=='6ea5218f1bfe34e5465e2b9d4534eb4c9706e89b7e03bbb272cf470d7233f70a', 'bridge changed'
+assert hashlib.sha256(v).hexdigest()=='8b3b310cc90559e6659df0021bb0a29d7559e20321055e5942c1f5aaf1b32925', 'bridge changed'
 p=pathlib.Path(sys.argv[2]);p.mkdir(parents=True,exist_ok=True)
 (p/'serial_bridge.inc').write_bytes(v)
 a=b'        // Serial native-control binding begin.'; z=b'        // Serial native-control binding end.'
