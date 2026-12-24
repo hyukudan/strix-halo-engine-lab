@@ -15,17 +15,40 @@ constexpr Extent X(S a, S b = S::one) { return Extent{a, b}; }
 constexpr std::array<Extent, 4> D(Extent a, Extent b = {}, Extent c = {}, Extent d = {}) { return {a, b, c, d}; }
 constexpr std::uint64_t B = type_bit(30);  // the official drafter is BF16
 
-constexpr Entry kDfly2[] = {
+constexpr Entry kFusionPrefix[] = {
     {"model.dfly_layers.mtp_fusion.enorm.weight", L::global, "dfly.fusion", D(X(S::hidden)), B},
     {"model.dfly_layers.mtp_fusion.hnorm.weight", L::global, "dfly.fusion", D(X(S::hidden)), B},
     {"model.dfly_layers.mtp_fusion.gate", L::global, "dfly.fusion", D(X(S::hidden)), B},
+};
+
+constexpr Entry kFusionFuse012[] = {
+    {"model.dfly_layers.mtp_fusion.gate1", L::global, "dfly.fusion", D(X(S::hidden)), B},
+    {"model.dfly_layers.mtp_fusion.gate2", L::global, "dfly.fusion", D(X(S::hidden)), B},
+};
+
+constexpr Entry kFusionSuffix[] = {
     {"model.dfly_layers.mtp_fusion.eh_proj.weight", L::global, "dfly.fusion", D(X(S::two, S::hidden), X(S::hidden)), B},
+};
+
+constexpr Entry kHiddenCorrection[] = {
     {"model.dfly_layers.hidden_correction.embed_norm.weight", L::global, "dfly.correction", D(X(S::hidden)), B},
     {"model.dfly_layers.hidden_correction.hidden_norm.weight", L::global, "dfly.correction", D(X(S::hidden)), B},
     {"model.dfly_layers.hidden_correction.gate_proj.weight", L::global, "dfly.correction", D(X(S::two, S::hidden), X(S::hidden)), B},
     {"model.dfly_layers.hidden_correction.up_proj.weight", L::global, "dfly.correction", D(X(S::two, S::hidden), X(S::hidden)), B},
     {"model.dfly_layers.hidden_correction.down_proj.weight", L::global, "dfly.correction", D(X(S::hidden), X(S::hidden)), B},
-    {"model.dfly_layers.confidence_head.proj.weight", L::global, "dfly.confidence", D(X(S::hidden), X(S::one)), B},
+};
+
+constexpr Entry kLogitCorrection[] = {
+    {"model.dfly_layers.logit_correction.embed_norm.weight", L::global, "dfly.logit_correction", D(X(S::hidden)), B},
+    {"model.dfly_layers.logit_correction.hidden_norm.weight", L::global, "dfly.logit_correction", D(X(S::hidden)), B},
+    {"model.dfly_layers.logit_correction.gate_proj.weight", L::global, "dfly.logit_correction", D(X(S::two, S::hidden), X(S::lc_ff)), B},
+    {"model.dfly_layers.logit_correction.up_proj.weight", L::global, "dfly.logit_correction", D(X(S::two, S::hidden), X(S::lc_ff)), B},
+    {"model.dfly_layers.logit_correction.down_proj.weight", L::global, "dfly.logit_correction", D(X(S::lc_ff), X(S::lc_rank)), B},
+    {"model.dfly_layers.logit_correction.out_proj.weight", L::global, "dfly.logit_correction", D(X(S::lc_rank), X(S::vocab)), B},
+    {"model.dfly_layers.logit_correction.slot_scale", L::global, "dfly.logit_correction", D(X(S::lc_slots)), B},
+};
+
+constexpr Entry kCommonTail[] = {
     {"model.dfly_layers.confidence_head.proj.bias", L::global, "dfly.confidence", D(X(S::one)), B},
     {"model.dfly_layers.final_norm.weight", L::global, "dfly.norm", D(X(S::hidden)), B},
     // Draft layers: pre-norm MLA with the target layer's sandwich norm, learned sink and output gate; dense SwiGLU.
@@ -46,78 +69,30 @@ constexpr Entry kDfly2[] = {
     {"model.dfly_layers.{L}.mlp.down_proj.weight", L::all, "dfly.mlp.down", D(X(S::dense_ff), X(S::hidden)), B},
 };
 
-constexpr Entry kDfly2V41[] = {
-    {"model.dfly_layers.mtp_fusion.enorm.weight", L::global, "dfly.fusion", D(X(S::hidden)), B},
-    {"model.dfly_layers.mtp_fusion.hnorm.weight", L::global, "dfly.fusion", D(X(S::hidden)), B},
-    {"model.dfly_layers.mtp_fusion.gate", L::global, "dfly.fusion", D(X(S::hidden)), B},
-    {"model.dfly_layers.mtp_fusion.gate1", L::global, "dfly.fusion", D(X(S::hidden)), B},
-    {"model.dfly_layers.mtp_fusion.gate2", L::global, "dfly.fusion", D(X(S::hidden)), B},
-    {"model.dfly_layers.mtp_fusion.eh_proj.weight", L::global, "dfly.fusion", D(X(S::two, S::hidden), X(S::hidden)), B},
-    {"model.dfly_layers.logit_correction.embed_norm.weight", L::global, "dfly.logit_correction", D(X(S::hidden)), B},
-    {"model.dfly_layers.logit_correction.hidden_norm.weight", L::global, "dfly.logit_correction", D(X(S::hidden)), B},
-    {"model.dfly_layers.logit_correction.gate_proj.weight", L::global, "dfly.logit_correction", D(X(S::two, S::hidden), X(S::lc_ff)), B},
-    {"model.dfly_layers.logit_correction.up_proj.weight", L::global, "dfly.logit_correction", D(X(S::two, S::hidden), X(S::lc_ff)), B},
-    {"model.dfly_layers.logit_correction.down_proj.weight", L::global, "dfly.logit_correction", D(X(S::lc_ff), X(S::lc_rank)), B},
-    {"model.dfly_layers.logit_correction.out_proj.weight", L::global, "dfly.logit_correction", D(X(S::lc_rank), X(S::vocab)), B},
-    {"model.dfly_layers.logit_correction.slot_scale", L::global, "dfly.logit_correction", D(X(S::lc_slots)), B},
-    {"model.dfly_layers.confidence_head.proj.weight", L::global, "dfly.confidence", D(X(S::confidence_in), X(S::one)), B},
-    {"model.dfly_layers.confidence_head.proj.bias", L::global, "dfly.confidence", D(X(S::one)), B},
-    {"model.dfly_layers.final_norm.weight", L::global, "dfly.norm", D(X(S::hidden)), B},
-    {"model.dfly_layers.{L}.input_layernorm.weight", L::all, "dfly.norm", D(X(S::hidden)), B},
-    {"model.dfly_layers.{L}.post_attention_layernorm.weight", L::all, "dfly.norm", D(X(S::hidden)), B},
-    {"model.dfly_layers.{L}.self_attn.q_a_layernorm.weight", L::all, "dfly.norm", D(X(S::q_lora)), B},
-    {"model.dfly_layers.{L}.self_attn.kv_a_layernorm.weight", L::all, "dfly.norm", D(X(S::kv_lora)), B},
-    {"model.dfly_layers.{L}.self_attn.post_proj_norm.weight", L::all, "dfly.norm", D(X(S::hidden)), B},
-    {"model.dfly_layers.{L}.self_attn.learnable_sink_param", L::all, "dfly.attention.sinks", D(X(S::heads)), B},
-    {"model.dfly_layers.{L}.self_attn.q_a_proj.weight", L::all, "dfly.attention.q_a", D(X(S::hidden), X(S::q_lora)), B},
-    {"model.dfly_layers.{L}.self_attn.q_b_proj.weight", L::all, "dfly.attention.q_b", D(X(S::q_lora), X(S::heads, S::qk_head)), B},
-    {"model.dfly_layers.{L}.self_attn.kv_a_proj_with_mqa.weight", L::all, "dfly.attention.kv_a", D(X(S::hidden), X(S::kv_a)), B},
-    {"model.dfly_layers.{L}.self_attn.kv_b_proj.weight", L::all, "dfly.attention.kv_b", D(X(S::kv_lora), X(S::heads, S::kv_b_head)), B},
-    {"model.dfly_layers.{L}.self_attn.linear_gate.weight", L::all, "dfly.attention.gate", D(X(S::hidden), X(S::heads, S::v_head)), B},
-    {"model.dfly_layers.{L}.self_attn.o_proj.weight", L::all, "dfly.attention.o", D(X(S::heads, S::v_head), X(S::hidden)), B},
-    {"model.dfly_layers.{L}.mlp.gate_proj.weight", L::all, "dfly.mlp.gate", D(X(S::hidden), X(S::dense_ff)), B},
-    {"model.dfly_layers.{L}.mlp.up_proj.weight", L::all, "dfly.mlp.up", D(X(S::hidden), X(S::dense_ff)), B},
-    {"model.dfly_layers.{L}.mlp.down_proj.weight", L::all, "dfly.mlp.down", D(X(S::dense_ff), X(S::hidden)), B},
-};
+template <bool Fuse012, bool HiddenCorrection, bool LogitCorrection, S ConfidenceIn>
+constexpr auto make_dfly2_table() {
+    constexpr std::size_t kSize = std::size(kFusionPrefix) + (Fuse012 ? std::size(kFusionFuse012) : 0U) +
+                                  std::size(kFusionSuffix) + (HiddenCorrection ? std::size(kHiddenCorrection) : 0U) +
+                                  (LogitCorrection ? std::size(kLogitCorrection) : 0U) + 1U + std::size(kCommonTail);
+    std::array<Entry, kSize> out{};
+    std::size_t pos = 0;
+    const auto append = [&](std::span<const Entry> entries) {
+        for (const auto& e : entries) out[pos++] = e;
+    };
+    append(kFusionPrefix);
+    if constexpr (Fuse012) append(kFusionFuse012);
+    append(kFusionSuffix);
+    if constexpr (HiddenCorrection) append(kHiddenCorrection);
+    if constexpr (LogitCorrection) append(kLogitCorrection);
+    out[pos++] = {"model.dfly_layers.confidence_head.proj.weight", L::global, "dfly.confidence",
+                  D(X(ConfidenceIn), X(S::one)), B};
+    append(kCommonTail);
+    return out;
+}
 
-constexpr Entry kDfly2V41WithHc[] = {
-    {"model.dfly_layers.mtp_fusion.enorm.weight", L::global, "dfly.fusion", D(X(S::hidden)), B},
-    {"model.dfly_layers.mtp_fusion.hnorm.weight", L::global, "dfly.fusion", D(X(S::hidden)), B},
-    {"model.dfly_layers.mtp_fusion.gate", L::global, "dfly.fusion", D(X(S::hidden)), B},
-    {"model.dfly_layers.mtp_fusion.gate1", L::global, "dfly.fusion", D(X(S::hidden)), B},
-    {"model.dfly_layers.mtp_fusion.gate2", L::global, "dfly.fusion", D(X(S::hidden)), B},
-    {"model.dfly_layers.mtp_fusion.eh_proj.weight", L::global, "dfly.fusion", D(X(S::two, S::hidden), X(S::hidden)), B},
-    {"model.dfly_layers.hidden_correction.embed_norm.weight", L::global, "dfly.correction", D(X(S::hidden)), B},
-    {"model.dfly_layers.hidden_correction.hidden_norm.weight", L::global, "dfly.correction", D(X(S::hidden)), B},
-    {"model.dfly_layers.hidden_correction.gate_proj.weight", L::global, "dfly.correction", D(X(S::two, S::hidden), X(S::hidden)), B},
-    {"model.dfly_layers.hidden_correction.up_proj.weight", L::global, "dfly.correction", D(X(S::two, S::hidden), X(S::hidden)), B},
-    {"model.dfly_layers.hidden_correction.down_proj.weight", L::global, "dfly.correction", D(X(S::hidden), X(S::hidden)), B},
-    {"model.dfly_layers.logit_correction.embed_norm.weight", L::global, "dfly.logit_correction", D(X(S::hidden)), B},
-    {"model.dfly_layers.logit_correction.hidden_norm.weight", L::global, "dfly.logit_correction", D(X(S::hidden)), B},
-    {"model.dfly_layers.logit_correction.gate_proj.weight", L::global, "dfly.logit_correction", D(X(S::two, S::hidden), X(S::lc_ff)), B},
-    {"model.dfly_layers.logit_correction.up_proj.weight", L::global, "dfly.logit_correction", D(X(S::two, S::hidden), X(S::lc_ff)), B},
-    {"model.dfly_layers.logit_correction.down_proj.weight", L::global, "dfly.logit_correction", D(X(S::lc_ff), X(S::lc_rank)), B},
-    {"model.dfly_layers.logit_correction.out_proj.weight", L::global, "dfly.logit_correction", D(X(S::lc_rank), X(S::vocab)), B},
-    {"model.dfly_layers.logit_correction.slot_scale", L::global, "dfly.logit_correction", D(X(S::lc_slots)), B},
-    {"model.dfly_layers.confidence_head.proj.weight", L::global, "dfly.confidence", D(X(S::confidence_in), X(S::one)), B},
-    {"model.dfly_layers.confidence_head.proj.bias", L::global, "dfly.confidence", D(X(S::one)), B},
-    {"model.dfly_layers.final_norm.weight", L::global, "dfly.norm", D(X(S::hidden)), B},
-    {"model.dfly_layers.{L}.input_layernorm.weight", L::all, "dfly.norm", D(X(S::hidden)), B},
-    {"model.dfly_layers.{L}.post_attention_layernorm.weight", L::all, "dfly.norm", D(X(S::hidden)), B},
-    {"model.dfly_layers.{L}.self_attn.q_a_layernorm.weight", L::all, "dfly.norm", D(X(S::q_lora)), B},
-    {"model.dfly_layers.{L}.self_attn.kv_a_layernorm.weight", L::all, "dfly.norm", D(X(S::kv_lora)), B},
-    {"model.dfly_layers.{L}.self_attn.post_proj_norm.weight", L::all, "dfly.norm", D(X(S::hidden)), B},
-    {"model.dfly_layers.{L}.self_attn.learnable_sink_param", L::all, "dfly.attention.sinks", D(X(S::heads)), B},
-    {"model.dfly_layers.{L}.self_attn.q_a_proj.weight", L::all, "dfly.attention.q_a", D(X(S::hidden), X(S::q_lora)), B},
-    {"model.dfly_layers.{L}.self_attn.q_b_proj.weight", L::all, "dfly.attention.q_b", D(X(S::q_lora), X(S::heads, S::qk_head)), B},
-    {"model.dfly_layers.{L}.self_attn.kv_a_proj_with_mqa.weight", L::all, "dfly.attention.kv_a", D(X(S::hidden), X(S::kv_a)), B},
-    {"model.dfly_layers.{L}.self_attn.kv_b_proj.weight", L::all, "dfly.attention.kv_b", D(X(S::kv_lora), X(S::heads, S::kv_b_head)), B},
-    {"model.dfly_layers.{L}.self_attn.linear_gate.weight", L::all, "dfly.attention.gate", D(X(S::hidden), X(S::heads, S::v_head)), B},
-    {"model.dfly_layers.{L}.self_attn.o_proj.weight", L::all, "dfly.attention.o", D(X(S::heads, S::v_head), X(S::hidden)), B},
-    {"model.dfly_layers.{L}.mlp.gate_proj.weight", L::all, "dfly.mlp.gate", D(X(S::hidden), X(S::dense_ff)), B},
-    {"model.dfly_layers.{L}.mlp.up_proj.weight", L::all, "dfly.mlp.up", D(X(S::hidden), X(S::dense_ff)), B},
-    {"model.dfly_layers.{L}.mlp.down_proj.weight", L::all, "dfly.mlp.down", D(X(S::dense_ff), X(S::hidden)), B},
-};
+constexpr auto kDfly2 = make_dfly2_table<false, true, false, S::hidden>();
+constexpr auto kDfly2V41 = make_dfly2_table<true, false, true, S::confidence_in>();
+constexpr auto kDfly2V41WithHc = make_dfly2_table<true, true, true, S::confidence_in>();
 
 bool parse_layer_suffix(std::string_view name, std::uint32_t& layer, std::string_view& suffix) {
     constexpr std::string_view kPrefix = "model.dfly_layers.";
