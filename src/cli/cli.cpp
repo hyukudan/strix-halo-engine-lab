@@ -9,6 +9,7 @@
 #include "strix/serve/prefix_mark_options.hpp"
 #include "strix/serve/router_options.hpp"
 #include "strix/serve/serve_config.hpp"
+#include "strix/serve/serve_config_options.hpp"
 #include "strix/profile/loop.hpp"
 #include "strix/profile/pair_mode.hpp"
 #include "strix/profile/rot_lut.hpp"
@@ -68,34 +69,6 @@ using Route = model::LaunchRoute;
 
 bool value_token(std::string_view value) { return !value.empty() && value.front() != '-'; }
 
-constexpr serve::config_file::Option kServeConfigOptions[] = {
-    {"model", "--model", serve::config_file::Kind::value},
-    {"bind", "--bind", serve::config_file::Kind::value},
-    {"host", "--bind", serve::config_file::Kind::value},
-    {"port", "--port", serve::config_file::Kind::value},
-    {"profile", "--profile", serve::config_file::Kind::value},
-    {"backend", "--backend", serve::config_file::Kind::value},
-    {"asset", "--asset", serve::config_file::Kind::path},
-    {"device_count", "--device-count", serve::config_file::Kind::value},
-    {"concurrency", "--concurrency", serve::config_file::Kind::value},
-    {"placement", "--placement", serve::config_file::Kind::value},
-    {"placement_prompt_rows", "--placement-prompt-rows", serve::config_file::Kind::value},
-    {"topology", "--topology", serve::config_file::Kind::path},
-    {"rank", "--rank", serve::config_file::Kind::value},
-    {"pair_mode", "--pair-mode", serve::config_file::Kind::value},
-    {"rot_lut", "--rot-lut", serve::config_file::Kind::value},
-    {"native_profile", "--native-profile", serve::config_file::Kind::flag},
-    {"prefix_cache_intermediate_limit", "--prefix-cache-intermediate-limit", serve::config_file::Kind::value},
-    {"all_on", "--all-on", serve::config_file::Kind::flag},
-    {"all_on_band", "--all-on-band", serve::config_file::Kind::value},
-    {"moe_topk", "--moe-topk", serve::config_file::Kind::value},
-    {"moe_norm_scale", "--moe-norm-scale", serve::config_file::Kind::value, 0, {}, "--moe-topk"},
-    {"loop", "--loop", serve::config_file::Kind::value},
-    {"loop_exit", "--loop-exit", serve::config_file::Kind::value},
-    {"vision", "--vision", serve::config_file::Kind::path},
-    session::kv_precision::kServeConfigOption,
-};
-
 bool has_serve_config_flag(const std::vector<std::string>& args) {
     for (std::size_t idx = 1; idx < args.size(); ++idx) {
         const std::string_view a = args[idx];
@@ -138,7 +111,8 @@ std::vector<std::string> expand_serve_config(const std::vector<std::string>& arg
     std::vector<const char*> argv;
     argv.reserve(normalized.size());
     for (const auto& s : normalized) argv.push_back(s.c_str());
-    auto expanded = serve::config_file::expand(static_cast<int>(argv.size()), argv.data(), kServeConfigOptions);
+    auto expanded = serve::config_file::expand(
+        static_cast<int>(argv.size()), argv.data(), serve::config_file::kCliServeConfigOptions);
     r.print_serve_config = expanded.print;
     if (expanded.print) r.serve_config_effective = std::move(expanded.effective);
     return expanded.argv;

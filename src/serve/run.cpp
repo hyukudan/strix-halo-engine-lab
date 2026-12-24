@@ -8,6 +8,7 @@
 #include "strix/serve/run.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
 #include "strix/serve/serve_config.hpp"
+#include "strix/serve/serve_config_options.hpp"
 #include "strix/session/kv_precision.hpp"
 
 #include <algorithm>
@@ -65,21 +66,9 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         return 2;
     };
     try {
-        // --serve-config FILE: the shell options below, validated and expanded in front of the command line
-        using config_file::Kind;
-        static constexpr config_file::Option shell_options[] = {
-            {"model", "--model", Kind::value}, {"registry_root", "--registry-root", Kind::path}, {"registry", "--registry", Kind::path},
-            {"description", "--description", Kind::value}, {"bind", "--bind", Kind::value}, {"port", "--port", Kind::value},
-            {"profile", "--profile", Kind::value}, {"backend", "--backend", Kind::value}, {"asset", "--asset", Kind::path},
-            {"device_count", "--device-count", Kind::value}, {"concurrency", "--concurrency", Kind::value},
-            {"placement", "--placement", Kind::value},
-            {"prefix_cache_intermediate_limit", "--prefix-cache-intermediate-limit", Kind::value},
-            {"all_on", "--all-on", Kind::flag}, {"all_on_band", "--all-on-band", Kind::value},
-            {"moe_topk", "--moe-topk", Kind::value}, {"moe_norm_scale", "--moe-norm-scale", Kind::value, 0, {}, "--moe-topk"},
-            {"loop", "--loop", Kind::value}, {"loop_exit", "--loop-exit", Kind::value},
-            {"vision", "--vision", Kind::path},
-            session::kv_precision::kServeConfigOption};
-        auto file = config_file::expand(argc, argv, shell_options);
+        // --serve-config FILE: shared shell options (include/strix/serve/serve_config_options.hpp),
+        // validated and expanded in front of the command line
+        auto file = config_file::expand(argc, argv, config_file::kShellServeConfigOptions);
         if (file.print) { out << file.effective; return 0; }
         std::vector<char*> expanded;
         for (auto& arg : file.argv) expanded.push_back(arg.data());

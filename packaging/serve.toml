@@ -1,14 +1,15 @@
-# Server configuration for `strix-serve --serve-config FILE` (flat root keys only).
-# Inspect expanded options with:
-#   strix-serve --serve-config /etc/strix/serve.toml --print-serve-config
+# Server configuration for `strix serve --serve-config FILE` and `strix-serve --serve-config FILE`
+# (flat root keys only). Inspect expanded options with:
+#   strix serve --serve-config /etc/strix/serve.toml --print-serve-config
 #
-# Schema matches shell_options[] in src/serve/run.cpp. Command-line flags override
-# values set here. Do NOT add a [http] table: strix-serve rejects nested tables.
+# Schema matches include/strix/serve/serve_config_options.hpp (shared by `strix serve` and
+# `strix-serve`; registry_root/registry/description apply to `strix-serve`). Command-line flags
+# override values set here. Do NOT add a [http] table: flat-key serving rejects nested tables.
 #
 # Note: `strix-hip-decode-token --serve-config FILE` uses a separate nested schema
 # (e.g. [http] serve = true, bind = "...", port = 8080); see docs/engine/serving/serve-config.md.
-# The default Linux strix.service unit reads STRIX_MODEL / STRIX_SERVE_ARGS from
-# /etc/strix/strix.env and does not read this file. Windows uses serve.args.
+# The default Linux strix.service unit reads this file via `strix serve --serve-config`.
+# Windows uses serve.args (and serve.toml when launching `strix` or a `--serve-config` binary).
 
 # HTTP listener address and port.
 bind = "127.0.0.1"

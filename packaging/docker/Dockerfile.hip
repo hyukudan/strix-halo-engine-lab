@@ -61,5 +61,5 @@ RUN useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/
 USER strix
 
 EXPOSE 8080
-ENTRYPOINT ["strix-serve"]
+ENTRYPOINT ["strix"]
 CMD ["--help"]
