@@ -23,7 +23,7 @@
 //       [--engram-direct] [--http-bind 127.0.0.1] [--http-port 0] [--http-api-key-file F] [--http-max-queue 64]
 //       [--http-max-connections 64] [--http-responses on|off] [--http-capabilities on|off]
 //       [--http-stream-receipts on|off] [--http-sse-keepalive 10] [--model-id deepseek-v4.1-flash] [--default-max-tokens 16384]
-//       [--skeleton-planner-tokens N]
+//       [--skeleton-planner-tokens N] [--allow-remote-planner] [--planner-url URL]
 //       [--default-thinking off|on] (chat mode of requests that set neither enable_thinking nor thinking.type)
 //       [--http-sampling reject|greedy] (a route that only decodes greedy, the staged tail: a request with
 //        temperature > 0 answers 400 (reject, default) or runs greedy and says so in its strix block (greedy))
@@ -176,6 +176,7 @@
 #include "strix/vision/gguf_weights.hpp"
 #include "deepseek41/vision_splice.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/remote_planner.hpp"
 #include "strix/serve/cache_retention.hpp"
 #include "strix/serve/final_logit_rows.hpp"
 #include "strix/serve/prefill_admission.hpp"
@@ -279,6 +280,8 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     bool pool_explicit = false;
     std::uint32_t default_max_tokens = sampling_defaults::default_max_tokens;
     std::optional<std::uint32_t> skeleton_planner_tokens;
+    bool allow_remote_planner = false;
+    std::string planner_url;
     bool http_responses = true, http_capabilities = true, http_stream_receipts = true;  // ApiConfig defaults (on)
     bool default_thinking = sampling_defaults::default_thinking;
     bool http_sampling_greedy = false;  // --http-sampling greedy: a greedy-only route downgrades temperature > 0 instead of 400
@@ -2839,6 +2842,8 @@ void configure_pair_http(serve::ApiConfig& config, const Args& a, std::uint32_t 
     config.model_id = a.model_id;
     config.default_max_tokens = a.default_max_tokens;
     if (a.skeleton_planner_tokens) config.planner_max_tokens = *a.skeleton_planner_tokens;
+    config.allow_remote_planner = a.allow_remote_planner;
+    config.planner_url = a.planner_url;
     config.default_thinking = a.default_thinking;  // --default-thinking (off: chat mode unless the request enables thinking)
     config.sampling_policy = engine_samples ? "sampling-v1" : a.http_sampling_greedy ? "greedy" : "reject";
     config.responses = a.http_responses;
@@ -6084,6 +6089,13 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
             if (error != std::errc{} || ptr != end || !limit)
                 throw std::invalid_argument(s + " requires a positive 32-bit integer");
             a.skeleton_planner_tokens = limit;
+        }
+        else if (s == "--allow-remote-planner") a.allow_remote_planner = true;
+        else if (s == "--planner-url") {
+            const auto url = next();
+            if (const auto err = serve::validate_api_planner_url(url, /*allow_remote=*/true, url); !err.empty())
+                throw std::invalid_argument(s + ": " + err);
+            a.planner_url = url;
         }
         else if (s == "--import-parked") a.import_parked = u32();
         else if (s == "--import-timeout-ms") {

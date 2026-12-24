@@ -1031,6 +1031,14 @@ struct ApiService::Impl {
           engine_samples(samples && config.engine_sampling_filters.temperature && config.engine_sampling_filters.seed),
           expiry_seconds(expiry_from(config.observe_expiry_seconds)) {
         if (config.reasoning_end_marker.empty()) throw std::invalid_argument("empty reasoning end marker");
+        if (!config.allow_remote_planner) {
+            config.allow_remote_planner = envcfg::strict_flag("STRIX_ALLOW_REMOTE_PLANNER", false);
+        }
+        if (config.planner_url.empty()) {
+            if (const char* env_planner = envcfg::text("STRIX_PLANNER_URL"); env_planner && *env_planner) {
+                config.planner_url = env_planner;
+            }
+        }
         if (!config.prefix_intermediate_limit) config.prefix_intermediate_limit = prefix_intermediate_limit();
         if (config.prefix_mark_block && config.prefix_intermediate_limit.value_or(0)) (void)prefix_replay_tail();
         build_media();
