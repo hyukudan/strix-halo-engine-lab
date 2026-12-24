@@ -1,13 +1,18 @@
 #include "strix/ds41_pipeline_front.hpp"
 #include "strix/ds41_pipeline_wire.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
 
 #include "deepseek41_real_config.inc"
 
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <random>
 #include <string>
 #include <thread>
@@ -100,6 +105,7 @@ int main() try {
     const auto attrs = strix::deepseek41::layer_attributes(config);
     const auto g = pipe::boundary_geometry(config);
     expect(g.stream_bytes_per_row() == 81920U, "stream 4 x 5120 FP32 per row");
+    expect(g.stream_bytes_per_row(true) == 40960U, "stream 4 x 5120 BF16 per row");
     expect(g.kv_entry_bytes == 288U && g.idx_entry_bytes == 68U, "compressed entry sizes");
     expect(g.mix_floats() == 24U, "mix floats");
 
@@ -133,6 +139,13 @@ int main() try {
         expect_throw([&] { (void)pipe::plan_boundary(attrs, 40); }, "cut 40 refused");
         const auto b = pipe::step_bytes(p23, g, 8191, 1);
         expect(b.stream == 81920U && b.mix == 96U && b.kv == 356U && b.topk_max == 2052U && b.candidates == 1024U, "cut 23 bytes of one row at 8K");
+        const auto b_bf16 = pipe::step_bytes(p23, g, 8191, 1, true);
+        expect(b_bf16.stream == 40960U && b_bf16.total() + 40960U == b.total(), "cut 23 BF16 stream halves seam stream bytes");
+        const auto p22 = pipe::plan_boundary(attrs, 22);
+        const auto b8_fp32 = pipe::step_bytes(p22, g, 8191, 8, false);
+        const auto b8_bf16 = pipe::step_bytes(p22, g, 8191, 8, true);
+        expect(b8_fp32.stream == 655360U && b8_bf16.stream == 327680U && b8_bf16.total() + 327680U == b8_fp32.total(),
+               "cut 22 8-row micro-batch BF16 stream drops 655360 -> 327680 B");
         std::printf("cut 23, one row at position 8191: stream %llu + side %llu (mix %llu, kv %llu, top-k <= %llu, candidates %llu) + framing %llu = %llu B\n",
                     static_cast<unsigned long long>(b.stream), static_cast<unsigned long long>(b.side()), static_cast<unsigned long long>(b.mix),
                     static_cast<unsigned long long>(b.kv), static_cast<unsigned long long>(b.topk_max), static_cast<unsigned long long>(b.candidates),
@@ -173,6 +186,106 @@ int main() try {
                 small.stream.pop_back();
                 expect_throw([&] { pipe::validate_boundary(small, plan, g); }, "stream size " + at, "stream");
             }
+    // ---- kStepStreamBf16: 2x BF16 seam packing, RNE rounding, fail-closed exact check, env gate ----
+    {
+        auto u2f = [](std::uint32_t u) {
+            float x = 0.0F;
+            std::memcpy(&x, &u, 4);
+            return x;
+        };
+        auto f2u = [](float x) {
+            std::uint32_t u = 0;
+            std::memcpy(&u, &x, 4);
+            return u;
+        };
+        // Exact BF16 words round-trip bitwise under both require_exact=true and require_exact=false.
+        const std::vector<float> exact_vals = {
+            0.0F, -0.0F, 1.0F, -2.5F, std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+            u2f(0x00010000U), u2f(0x3f810000U), u2f(0xbf800000U),
+        };
+        std::vector<std::uint8_t> packed_exact(exact_vals.size() * 2U), packed_rne(exact_vals.size() * 2U);
+        pipe::pack_stream_bf16(exact_vals, packed_exact, true);
+        pipe::pack_stream_bf16(exact_vals, packed_rne, false);
+        expect(packed_exact == packed_rne, "exact BF16 inputs produce identical wire bytes in exact and RNE modes");
+        std::vector<float> unpacked(exact_vals.size());
+        pipe::unpack_stream_bf16(packed_exact, unpacked);
+        for (std::size_t i = 0; i < exact_vals.size(); ++i)
+            expect(f2u(unpacked[i]) == f2u(exact_vals[i]), "exact BF16 bitwise round trip");
+
+        // Non-BF16 FP32 values: fail-closed when require_exact=true; RNE tie-to-even + quiet NaN when require_exact=false.
+        const std::vector<float> non_bf16 = {
+            u2f(0x3f808000U),  // tie -> even (0x3f800000)
+            u2f(0x3f818000U),  // tie -> even (0x3f820000)
+            u2f(0x3f800001U),  // tiny non-zero low bit -> 0x3f800000
+            u2f(0x7f800001U),  // signaling NaN -> quiet NaN (never Inf)
+            1.234567F,
+        };
+        std::vector<std::uint8_t> packed_non(non_bf16.size() * 2U);
+        expect_throw([&] { pipe::pack_stream_bf16(non_bf16, packed_non, true); }, "exact BF16 pack fails closed on non-BF16 FP32", "non-BF16");
+        pipe::pack_stream_bf16(non_bf16, packed_non, false);
+        std::vector<float> unpacked_non(non_bf16.size());
+        pipe::unpack_stream_bf16(packed_non, unpacked_non);
+        expect(f2u(unpacked_non[0]) == 0x3f800000U, "BF16 RNE tie to even (down)");
+        expect(f2u(unpacked_non[1]) == 0x3f820000U, "BF16 RNE tie to even (up)");
+        expect(f2u(unpacked_non[2]) == 0x3f800000U, "BF16 RNE low bit rounds down");
+        expect(std::isnan(unpacked_non[3]), "BF16 RNE preserves NaN as quiet NaN");
+        expect(f2u(unpacked_non[4]) == f2u(strix::weight::scalar_float::bf16_round(non_bf16[4])), "BF16 RNE matches scalar_float::bf16_round");
+        expect_throw([&] { pipe::pack_stream_bf16(non_bf16, std::span(packed_non).first(packed_non.size() - 1U), false); },
+                     "BF16 pack size mismatch", "size mismatch");
+        expect_throw([&] { pipe::unpack_stream_bf16(std::span(packed_non).first(packed_non.size() - 1U), unpacked_non); },
+                     "BF16 unpack size mismatch", "size mismatch");
+
+        // STEP encode/decode with kStepStreamBf16: exact 2x stream reduction, view_stream=false/true, truncation/trailing rejections.
+        const auto plan22 = pipe::plan_boundary(attrs, 22);
+        for (const std::uint32_t rows : {1U, 8U}) {
+            pipe::StepMsg fp32_msg;
+            fp32_msg.boundary = make_boundary(plan22, g, 4096, rows, rng);
+            pipe::StepMsg bf16_msg = fp32_msg;
+            bf16_msg.flags = pipe::kStepStreamBf16;
+            const auto fp32_bytes = pipe::encode(fp32_msg);
+            const auto bf16_bytes = pipe::encode(bf16_msg);
+            const std::size_t expected_saved = std::size_t{rows} * g.hc * g.hidden * 2U;
+            expect(bf16_bytes.size() + expected_saved == fp32_bytes.size(), "kStepStreamBf16 cuts stream payload exactly in half");
+            for (const bool view : {false, true}) {
+                const auto decoded = pipe::decode_step(bf16_bytes, g, 8, view);
+                expect((decoded.flags & pipe::kStepStreamBf16) != 0U, "kStepStreamBf16 flag preserved");
+                pipe::validate_boundary(decoded.boundary, plan22, g);
+                expect(decoded.boundary.stream_floats() == fp32_msg.boundary.stream.size(), "decoded BF16 stream float count");
+                bool all_match = true;
+                const float* got = decoded.boundary.stream_data();
+                for (std::size_t i = 0; i < fp32_msg.boundary.stream.size(); ++i) {
+                    if (f2u(got[i]) != f2u(strix::weight::scalar_float::bf16_round(fp32_msg.boundary.stream[i]))) {
+                        all_match = false;
+                        break;
+                    }
+                }
+                expect(all_match, "decoded BF16 stream matches scalar_float::bf16_round");
+                expect(decoded.boundary.tokens == fp32_msg.boundary.tokens &&
+                           decoded.boundary.sections.size() == fp32_msg.boundary.sections.size(),
+                       "decoded BF16 tokens and sections preserved");
+            }
+            expect_throw([&] { (void)pipe::decode_step(std::span(bf16_bytes).first(bf16_bytes.size() - 1U), g, 8); },
+                         "truncated BF16 step", "truncated");
+            auto padded = bf16_bytes;
+            padded.push_back(0);
+            expect_throw([&] { (void)pipe::decode_step(padded, g, 8); }, "trailing byte on BF16 step", "trailing");
+        }
+
+        // Opt-in env gate: default off, exact match on "1".
+        const char* prev = strix::envcfg::lookup_unrecorded("STRIX_DS41_PIPE_STREAM_BF16");
+        const std::string saved = prev ? prev : "";
+        const bool had_prev = prev != nullptr;
+        ::unsetenv("STRIX_DS41_PIPE_STREAM_BF16");
+        expect(!pipe::stream_bf16_enabled(), "STRIX_DS41_PIPE_STREAM_BF16 default is off");
+        ::setenv("STRIX_DS41_PIPE_STREAM_BF16", "1", 1);
+        expect(pipe::stream_bf16_enabled(), "STRIX_DS41_PIPE_STREAM_BF16=1 enables BF16");
+        ::setenv("STRIX_DS41_PIPE_STREAM_BF16", "0", 1);
+        expect(!pipe::stream_bf16_enabled(), "STRIX_DS41_PIPE_STREAM_BF16=0 disables BF16");
+        ::setenv("STRIX_DS41_PIPE_STREAM_BF16", "1extra", 1);
+        expect(!pipe::stream_bf16_enabled(), "STRIX_DS41_PIPE_STREAM_BF16 requires exact match");
+        if (had_prev) ::setenv("STRIX_DS41_PIPE_STREAM_BF16", saved.c_str(), 1);
+        else ::unsetenv("STRIX_DS41_PIPE_STREAM_BF16");
+    }
     {
         pipe::Result r;
         r.position = 17;
