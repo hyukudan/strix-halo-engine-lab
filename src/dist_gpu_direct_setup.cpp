@@ -604,6 +604,7 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
     agree(control, "armed " + session.text() + " " + exchange->parameters());
     (void)bind_rings(*exchange, options.rank, control, rings, session.nonce, true);
     agree(control, "ready " + session.text());
+    exchange->warmup();
     if (receipt) *receipt = text.str() + "; " + exchange->name() + "; " + exchange->parameters();
     return exchange;
 }
@@ -729,6 +730,7 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct_all(const Usb4AutoOptions& optio
         text << "; using the first " << setup.max_streams << " ring(s)";
     }
     agree(control, "active " + exchange->parameters());
+    exchange->warmup();
     if (receipt) *receipt = text.str() + settings + "; " + exchange->name() + "; " + exchange->parameters();
     return exchange;
 }

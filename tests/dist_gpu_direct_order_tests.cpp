@@ -442,6 +442,28 @@ void dummy_failure_does_not_leak_dmabuf() {
     // Teardown must NOT falsely quarantine the DMA-BUF pool when dummy() threw before scatter.
     require(script.pool_lifetimes[0].expired(), "dummy() failure leaked DMA-BUF pool / queue");
 }
+
+void warmup_collective() {
+    ::setenv("STRIX_DIST_GPU_LAZY_TX", "1", 1);
+    ::setenv("STRIX_DIST_GPU_GAP_PREPOST", "0", 1);
+    Script script;
+    auto direct = script.open(2);
+    direct->warmup();
+    // Warmup exercised both rings, retired RX/TX, and left sequence/stats/flag pristine for steady state.
+    require(script.tx_submits == 2U && script.rx_retires == 2U && script.retired_at.size() == 2U, "warmup did not exercise all rings");
+    require(script.flag() == 0U && direct->stats().exchanges == 0U && direct->stats().bytes == 0U, "warmup leaked flag or stats");
+    // Trace attachment must still be accepted after setup warmup (next_ remains 0).
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> trace(std::tmpfile(), &std::fclose);
+    require(trace != nullptr, "trace file");
+    direct->set_trace(trace.get());
+    exchange(*direct, 8192);
+    direct->quiesce(nullptr);
+    require(script.flag() == 1U && direct->stats().exchanges == 1U && !direct->stats().prepost_misses,
+            "post-warmup exchange did not start cleanly at sequence 1");
+    bool rejected = false;
+    try { direct->warmup(); } catch (const std::logic_error&) { rejected = true; }
+    require(rejected, "warmup must refuse after the first exchange");
+}
 } // namespace
 
 namespace strix::dist {
@@ -483,4 +505,5 @@ int main() {
     replay();
     fused_limit_occupancy();
     dummy_failure_does_not_leak_dmabuf();
+    warmup_collective();
 }

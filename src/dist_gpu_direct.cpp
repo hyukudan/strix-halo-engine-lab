@@ -616,6 +616,62 @@ public:
     [[nodiscard]] std::size_t link_count() const noexcept override { return links_.size(); }
     [[nodiscard]] unsigned rings() const noexcept override { return static_cast<unsigned>(links_.size()); }
     void use_rings(unsigned n) override { next_rings_ = n; }
+    void warmup() override {
+        check_failure();
+        if (next_ != 0U || started_ || pending_job_ || prepost_.valid)
+            throw std::logic_error("gpu-direct: warmup runs only before the first exchange");
+        const std::size_t bytes = std::min<std::size_t>(links_.size() * 8192U, capacity());
+        if (!bytes) return;
+        struct Buffers {
+            GpuDirectExchange& owner;
+            std::FILE* saved_trace = nullptr;
+            void *local = nullptr, *remote = nullptr;
+            bool active = false;
+            ~Buffers() {
+                owner.trace_ = saved_trace;
+                if (active && owner.boot_stream_ &&
+                    !xport::stream_retired(owner.boot_stream_, std::chrono::steady_clock::now() + owner.options_.timeout)) {
+                    owner.untracked_ = true;
+                    owner.cancel("warmup stream did not retire");
+                    return;  // stream may still access temporary buffers or imported arenas
+                }
+                if (local) (void)hipFree(local);
+                if (remote) (void)hipFree(remote);
+                owner.end_boot_stream();
+            }
+        } buffers{*this, std::exchange(trace_, nullptr)};
+        hipStream_t stream = boot_stream();
+        check(hipMalloc(&buffers.local, bytes), "warmup buffer");
+        check(hipMalloc(&buffers.remote, bytes), "warmup buffer");
+        buffers.active = true;
+        check(hipMemsetAsync(buffers.local, 0, bytes, stream), "warmup buffer");
+        const Geometry g = geometry(bytes, static_cast<unsigned>(links_.size()));
+        awake_.touch();
+        begin(stream, buffers.local, g, ExchangeIdentity{0U, 0U, 4U, 0xFFFFFFFFU}, nullptr, 0U);
+        finish(stream, buffers.remote);
+        collect();
+        const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
+        try {
+            const std::lock_guard owner(queue_owner_);
+            retire_rx(0U, deadline);
+            drain_tx(std::nullopt, deadline);
+        } catch (const std::exception& e) {
+            cancel(e.what());
+            throw;
+        }
+        check(hipStreamSynchronize(stream), "warmup stream");
+        buffers.active = false;
+        check_failure();
+        next_ = 0U;
+        sent_[0] = received_[0] = recv_pending_[0] = false;
+        __atomic_store_n(produced_, std::uint64_t{0}, __ATOMIC_RELEASE);
+        __atomic_store_n(flag_, std::uint64_t{0}, __ATOMIC_RELEASE);
+        {
+            std::lock_guard lock(stats_mutex_);
+            stats_ = DeviceExchangeStats{};
+        }
+        *gpu_retired_ = true;
+    }
     std::string diagnose(std::size_t bytes) override {
         check_failure();
         if (started_ || untracked_) throw std::logic_error("gpu-direct diagnose: an exchange is in flight");
