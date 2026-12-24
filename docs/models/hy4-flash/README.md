@@ -31,7 +31,7 @@ component that runs it on HIP, and says what is specific to this model.
 | weights, tensor names | GGUF reader + `weight/tensor_map` table, `core::HipRangeWeightLoader` per part and layer range | the naming map (`weight/adapters/hy4`), which tensors a layer range needs |
 | embedding (Q8_0, four streams) | `launch_hip_embedding_rows` + `ops/glu` epilogue | none |
 | Engram rows (layers 1, 11, 21, 31) | `engram::RowReader` (host pages) → `engram/hip` row prep + inject kernels | the hash spec (`src/hy4/hy4_engram_spec.cpp`), the gate/scale buffer layout |
-| hyper-connection mixes, collapse, expand | `core/hc_core` (`include/strix/hc` contract) | none (Hy4 spec preset in the contract) |
+| hyper-connection mixes, collapse, expand | `core/hc_core` (`include/strix/hc` contract) + fused mix/collapse/RMSNorm `core/hc_collapse_rms.hpp` (`STRIX_HY4_FUSED_HC=1`) | none (Hy4 spec preset in the contract) |
 | RMSNorm (7 per layer) | `ops/norm` kernel, `OutputForm::bf16_double` | norm traits (declared square root, FP32 weights) |
 | dense projections (q_a, q_b, kv_a, out, gate, dense FFN, shared expert, latent down/up) | decode: `q8_rows` direct form (+ BF16 store epilogue); prefill: `core/f16_dense_tall` q8a8 rows GEMM; router: dense rows tile | none |
 | RoPE (interleaved tail, theta per layer kind) | `ops/rope` launcher + native table | theta per layer kind |
@@ -44,7 +44,7 @@ component that runs it on HIP, and says what is specific to this model.
 | routed experts (gate/up Q4_K, down Q4_K/Q6_K, clamp) | decode: A8 probe + down kernels; prefill: grouped FP16 known-rows core | none |
 | expert combine + shared add | `moe_core` combine + `ops/glu` epilogue | none |
 | head (BF16, 120832 × 3072) and next token | `hip_lm_head_launcher`; device greedy row (`hip_generation_output`) | none |
-| two-node split | `pair::layers` layer pipeline (windows cross as FP32 rows), `pair/link` transports | default cut = middle layer |
+| two-node split | `pair::layers` layer pipeline (exact BF16 seam by default via `STRIX_HY4_SEAM_BF16=1`, `24,576 B/row`; `=0` restores FP32 `49,152 B/row`), `pair/link` transports | default cut = middle layer |
 | tier word | shared resolver (`strix/engine_profile.hpp`) | the lever rows (`include/strix/profiles/hy4.hpp`) |
 
 ### Files under the model directory and why they cannot be shared
@@ -117,7 +117,13 @@ The FAST one-node prompt schedule can use 2,048 or 4,096 rows according to the r
 Each distinct routed expert is read once per eligible multirow verification window in
 all tiers. `STRIX_HY4_ROWS_EXPERT_UNION=0` restores per-row dispatch. Verify
 windows batch Engram and indexer token-key launches per layer with per-row bit
-identity. Set `STRIX_HY4_VERIFY_WINDOW=0` to restore the per-row launches. The HIP prefill
+identity. Set `STRIX_HY4_VERIFY_WINDOW=0` to restore the per-row launches. Fused
+hyper-connection mix + collapse + RMSNorm (`src/core/hc_collapse_rms.hpp`, `STRIX_HY4_FUSED_HC=1`
+by default; `=0` restores unfused launches) removes 168 kernel launches per pass
+(`−0.30..−0.50 ms` at 6 layers on `gfx1151`, bit-identical). On TP2 greedy verification,
+`STRIX_HY4_TP_VERIFY_SPLIT_HEAD=1` (default on; both ranks must agree, `=0` restores the
+full head) splits the LM head across ranks with an exact 8 B/row finite argmax join
+(`−3.1 ms` constant at `R=1..8` TP2 loopback, `vocab=120,832`). The HIP prefill
 A8 producer and the Q8 and prefill store epilogues are on where admitted. The sparse
 flash kernel (`src/attn_core/sparse_flash_wmma.hpp`) rolls `V^T` gather passes when
 `kGPass > 2`, eliminating DSA half-head register spills (`0.5760 → 0.3923 ms`). The
@@ -207,11 +213,15 @@ and prints the full generated IDs. Under `--profile fast|turbo`, an explicit `--
 window's hidden rows crossing the link per window (the one-node window plan, so the one-node bits at the same `R`);
 the EXACT tier and the FAST default keep the verify rows. Startup prints `hy4 serve layer pair prompt=...` on stderr.
 The served layer pair reads the exact head in every tier; `--head-q8 1` is refused there.
-`--prefix-cache-mb` and `--sessions` bind lane retention on the layer pair only; one node and the tensor pair refuse
+`--prefix-cache-mb` and `--sessions` bind lane retention on one node (capturing MTP and DFly2
+drafter state with the shared lane home) and on the layer pair; the tensor pair refuses
 them by name.
 
 On a tensor pair, pass `--tp2 --rank 0|1 --transport usb4auto` on both ranks with the same tier word.
-It serves one slot. Only rank 0 loads the next-token block for HTTP drafting (the `STRIX_HY4_TP_DRAFT=0`
+It serves one slot. `--prefill-route auto|one|stages|ring` (also `STRIX_HY4_TP_PREFILL_ROUTE`) selects
+the TP2 served prompt route, including context-parallel window-ring prefill (`include/strix/pair/window_ring.hpp`)
+with cooperative cancellation (`auto` uses `ring` when the prompt has at least two full windows of
+`>= 256` rows, else one-node prefill on each rank). Only rank 0 loads the next-token block for HTTP drafting (the `STRIX_HY4_TP_DRAFT=0`
 form of the CLI). Rank 0 can also use DFly2 when its shard is found beside the pack, and lookup.
 The two ranks agree on the decode route in the pair hello. Both run every verification pass and
 commit the same rows. Rank 0 retains the final prompt scores for requests that need them, including
@@ -355,9 +365,12 @@ in `models/registry.toml`) binds Hy4.1-flash onto the same Hy4 family stack:
   `src/weight/compressed_tensors.cpp` parse and validate `compressed-tensors` INT4 g128 and FP8
   128×128 layouts, distinguishing `.weight_scale` from `.weight_scale_inv` (block dequant
   multiplier; ambiguous presence of both is rejected).
-- **DFly2 v4.1**: `include/strix/weight/hy4_dfly_map.hpp`, `src/weight/adapters/hy4_dfly.cpp`, and
-  `src/hy4/ref/hy4_dfly_ref.cpp` support DFly2 v4.1 (`sample_from_anchor=true`, `block=7`,
-  official sidecar `official/model-00132-of-00132.safetensors` with 91 BF16 tensors).
+- **DFly2 v4.1**: `include/strix/weight/hy4_dfly_map.hpp`, `src/weight/adapters/hy4_dfly.cpp`,
+  `src/hy4/ref/hy4_dfly_ref.cpp`, and the shared `block_chain` core
+  (`include/strix/spec/block/block_chain.hpp`, `src/spec/block/block_chain.cpp`,
+  `src/spec/block/block_chain_hip.hpp`, wired into HIP in `src/hy4/hip/hy4_hip_dfly.inc`) support
+  DFly2 v4.1 (`sample_from_anchor=true`, `block=7`, official sidecar
+  `official/model-00132-of-00132.safetensors` with 91 BF16 tensors).
 
 ## Open points
 

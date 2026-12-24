@@ -146,6 +146,10 @@ HTTP runs discarded warm-up.
 | DeepSeek V4.1 Flash | USB4 pair | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 785.7 / 1,681.7 / 1,522.3 |
 | DeepSeek V4.1 Flash | USB4 pair | HTTP | FAST | 1,971 | 695.7 |
 
+On `2× Strix Halo` (`DeepSeek-V4.1-Flash-1017-Q2`), `PR-3A` eliminates the first-request prefill
+spike (`431.9–464.6 → 270.9 ms`), with `long_2k` prefill measuring `633.3–634.0 tok/s` (8/8
+bit-exact, `usb4 integrity: clean`).
+
 ### Strix Halo HTTP cohorts
 
 Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings. C denotes concurrent clients. Aggregate

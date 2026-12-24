@@ -52,3 +52,29 @@ write v2. A seed affects placement only and contains no model weights.
 - **GLM `disk_queue=auto`** (`src/cuda/models/glm/producer/disk_queue.hpp`): `auto_disk_queue_bound`
   computes `clamp(6 * L, 8, 24)` (where `L` is the number of read locations: unit file plus
   `--weight-dirs` entries), capped by the staging buffer count when nonzero.
+
+## Runtime policy (`[tierstream.policy]`)
+
+`strix::tier::TierPolicy` (`include/strix/tier/runtime_tier_plan.hpp`, `src/core/runtime_tier_plan.cpp`)
+centralizes runtime TierStream settings under `[tierstream.policy]` and `[tierstream.policy.winpf]` in
+the model TOML files (`models/deepseek-v4.1-flash.toml`, `models/glm-5.3-flash.toml`,
+`models/nemochonk_flash_422b.toml`).
+
+- **Precedence:** `default < TOML < env (STRIX_TIERSTREAM_*) < CLI`. Unknown keys and out-of-range
+  values fail closed with `std::invalid_argument`.
+- **Window prefetch (`winpf`):** off by default (`enable = false`, `prior = "none"`). Enable explicitly
+  with `STRIX_TIERSTREAM_WINPF_ENABLE=1` or CLI flags (`--winpf` on DS41, `--winpf-enable` on NemoChonk).
+
+## Auto-seed and `TSHPRIO1` hint-prior
+
+- **NemoChonk `seed = "auto"`** (`src/nemochonk/tiers.hpp`, `src/models/nemochonk/run.cu`): selecting
+  `seed = "auto"` (TOML, `STRIX_TIERSTREAM_SEED=auto`, or `--residency-seed auto`) resolves
+  `STRIX_NEMOCHONK_RESIDENCY` when set, otherwise `<desc_path>.residency` (or
+  `<desc_path>.ragged<offset>.residency` for ragged descriptors; `.rank<R>` per EP rank). Saves use
+  atomic write-and-replace (`atomic_write_file`) and reloads validate the model SHA-256 and full
+  geometry.
+- **`TSHPRIO1` hint-prior writer and validator** (`include/strix/tier/hint_prior.hpp`,
+  `src/core/hint_prior.cpp`): `HintPriorRecorder` records `(token_id, gated_layer, experts)` hits and
+  atomically writes frozen `tierstream/hint-prior-v1` (`TSHPRIO1`) binaries (NemoChonk CLI:
+  `--capture-hint-prior FILE`, consumed with `--winpf-enable --winpf-prior FILE`).
+  `validate_hint_prior` verifies structure, descriptor identity, and SHA-256 on load.

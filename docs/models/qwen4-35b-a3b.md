@@ -371,12 +371,18 @@ file's policy values and the arm selection.
 
 On CUDA (`apps/cuda_qwen_serve_main.cu`), `models/qwen4-35b-a3b.toml` declares
 `[drafter.policy.block_default_rows] cuda = 6`, so DFlash-2 defaults to `B=6` when the
-checkpoint's native block is at least 8 and `--dflash-block` is unset. On RTX PRO 6000
-(`sm_120a`, `Qwen4-35B-A3B-Q4_K` with `STRIX_QRTX_SCREENED_HEAD=1` and the default
-`STRIX_QRTX_SCREENED_HEAD_BITS=8`, 2048/2048 exact greedy parity), `B=6` measures
-`283.82 tok/s` at 256 tokens and `296.52 tok/s` sustained at 512 tokens (vs `276.19` /
-`292.02 tok/s` at native `B=8`); pass `--dflash-block 8` explicitly for high-acceptance
-reasoning prompts.
+checkpoint's native block is at least 8 and `--dflash-block` is unset. Verified live
+measurements on RTX PRO 6000 (`sm_120a`):
+
+- **`UD-Q4_K_XL` (`9ac3532cfd`)**: AR `80.17 → 176.78 tok/s` (`2.21×`); DFlash-2 `B=6`
+  `251.57 tok/s` (`3.14×`, `1024/1024` exact greedy parity).
+- **`Qwen4-35B-A3B-Q4_K`**: DFlash-2 `B=6` `280.96 tok/s` at 256 tokens and `294.46 tok/s`
+  sustained at 512 tokens; pass `--dflash-block 8` explicitly for high-acceptance reasoning
+  prompts.
+- **Screened LM head (`STRIX_QRTX_SCREENED_HEAD`, default off `0`)**: with
+  `STRIX_QRTX_SCREENED_HEAD=1`, the 8-bit default (`STRIX_QRTX_SCREENED_HEAD_BITS=8`) fixes
+  the 2/4-bit `-10%` regression, but end-to-end throughput is roughly a wash versus `=0`
+  while costing `+548.5 MiB` VRAM.
 
 The CUDA Qwen weight path (`src/cuda/weight/ggml_sources.cuh`, `src/cuda/weight/gsq_sources.cuh`,
 `src/cuda/core/moe_a8.cuh`, `src/cuda/models/qwen/qwen_moe.cu`) supports `Q2_K`, `Q3_K`, and

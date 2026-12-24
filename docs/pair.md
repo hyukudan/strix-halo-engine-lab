@@ -80,6 +80,9 @@ PerfOpt on/off only on the same kernel.
   [multi-node and USB4 architecture](architecture/12-multi-node-and-usb4.md),
   [USB4 controller recovery](engine/transport/usb4-controller-recovery.md),
   [RoCE v2 RDMA host transport](engine/transport/communicator.md#roce-v2-rdma-host-transport) (`rdma-listen` / `rdma-connect`).
+- Layer-pipeline seam wire format: `include/strix/pair/layer_pipeline.hpp` provides an exact BF16 seam
+  (`SeamFormat::bf16_exact`, `STRIX_PAIR_SEAM_BF16`, fail-closed on non-BF16 FP32 words); Hy4 enables
+  it by default via `STRIX_HY4_SEAM_BF16=1` (`49,152 → 24,576 B/row`, `=0` restores FP32).
 - DeepSeek transport and prefill exchange defaults: [production defaults](models/deepseek-v4.1/production-defaults.md),
   [long contexts on two nodes](models/deepseek-v4.1/long-context.md).
 
