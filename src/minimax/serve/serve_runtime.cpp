@@ -290,9 +290,11 @@ public:
         group.plan = 0x4d4d5331ULL;  // "MMS1"
         if (deployment_plan) group.plan ^= std::stoull(deployment_plan->hash(),nullptr,16);
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * 6144, 256 * 782 * 128) * sizeof(float);
-        // exchange module for the decode steps (default on, STRIX_MM_XFER=off disables)
+        // exchange module for the decode steps (default on for host transports, off when a direct DeviceExchange is
+        // open so decode routes through Communicator::device_exchange(); explicit STRIX_MM_XFER=on|load|off overrides)
         namespace md = strix::minimax::defaults;
-        const auto xfer_mode = md::decode_exchange([](const char* key) { return strix::envcfg::lookup_unrecorded(key); });
+        const bool direct_open = gpu_direct != nullptr;
+        const auto xfer_mode = md::decode_exchange([](const char* key) { return strix::envcfg::lookup_unrecorded(key); }, direct_open);
         if (xfer_mode != md::DecodeExchange::off) {
             strix::minimax::xfer::Options xo;
             xo.rank = opt.rank;
@@ -303,7 +305,8 @@ public:
         }
         // The prefill exchange module is decided before model loading. Pair hello checks
         // the same route, chunk size and CRC settings before either rank serves work.
-        const bool serve_pfx = md::serve_pfx_default(cli);
+        // When a direct DeviceExchange is open, default PFX off unless STRIX_MM_SERVE_PFX or STRIX_MM_PFX opts in.
+        const bool serve_pfx = md::serve_pfx_default(cli) && (!direct_open || strix::envcfg::lookup_unrecorded("STRIX_MM_SERVE_PFX") != nullptr);
         const bool long_contexts = ms::serve_long_prompt_contexts(
             strix::envcfg::text("STRIX_MM_SERVE_DSPARK_LONG"), ms::serve_baseline(lookup), opt.slots);
         prefill_exchange = pfx::open(*transport, opt.rank, opt.max_rows, serve_pfx, serve_pfx);

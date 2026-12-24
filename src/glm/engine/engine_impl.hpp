@@ -487,6 +487,7 @@ struct Engine::Impl {
         if (xch == next) return;
         xch->complete(stream);
         hip_ok(hipStreamSynchronize(stream), "exchange switch sync");
+        if (comm && comm->device_exchange() && xch == fallback_xch) comm->release_transport(stream);
         xch = next;
     }
 

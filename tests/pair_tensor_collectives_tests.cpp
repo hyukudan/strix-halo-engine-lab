@@ -235,6 +235,27 @@ void policy() {
     check(narrow.gather_bytes * 4 == narrow.full_bytes && narrow.sharded_us < narrow.full_us, "BF16 wire crossover");
     rejects([&] { (void)pair::norm_wire_cost(bf16, 4095, 1, {34, 1.0 / 3500, 0}); });
     rejects([&] { (void)pair::norm_wire_cost(bf16, 6, 2, {34, 1.0 / 3500, 0}); });
+
+    // GLM direct DeviceExchange (usb4gpu) opt-in: host-only defaults stay unchanged; direct_available defaults
+    // decode_xfer off (routes through CommExchange -> DeviceExchange) and declines auto seqpar unless forced.
+    check(strix::glm::resolve_decode_xfer(true, false, nullptr), "GLM host-only keeps default decode_xfer=true");
+    check(!strix::glm::resolve_decode_xfer(false, false, nullptr), "GLM host-only keeps baseline decode_xfer=false");
+    check(!strix::glm::resolve_decode_xfer(true, false, "comm"), "GLM host-only STRIX_GLM_DECODE_XCH=comm");
+    check(strix::glm::resolve_decode_xfer(false, false, "xfer"), "GLM host-only STRIX_GLM_DECODE_XCH=xfer");
+    check(!strix::glm::resolve_decode_xfer(true, true, nullptr), "GLM direct DeviceExchange defaults decode to comm");
+    check(!strix::glm::resolve_decode_xfer(true, true, "comm"), "GLM direct DeviceExchange explicit comm");
+    check(strix::glm::resolve_decode_xfer(true, true, "xfer"), "GLM direct DeviceExchange explicit xfer override");
+    rejects([&] { (void)strix::glm::resolve_decode_xfer(true, true, "bogus"); });
+
+    check(strix::glm::admit_seqpar_prefill(Mode::automatic, true, false, "ineligible"),
+          "GLM host-only admits auto seqpar");
+    check(!strix::glm::admit_seqpar_prefill(Mode::automatic, true, true, "ineligible"),
+          "GLM direct DeviceExchange declines auto seqpar");
+    check(strix::glm::admit_seqpar_prefill(Mode::on, true, true, "ineligible"),
+          "GLM direct DeviceExchange honors explicit STRIX_GLM_PF_SEQPAR=1");
+    check(!strix::glm::admit_seqpar_prefill(Mode::off, true, true, "ineligible"),
+          "GLM direct DeviceExchange honors STRIX_GLM_PF_SEQPAR=0");
+    rejects([&] { (void)strix::glm::admit_seqpar_prefill(Mode::on, false, true, "ineligible"); });
 }
 
 }  // namespace

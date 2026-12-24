@@ -492,20 +492,25 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
     }
     opt.pf_pipeline = xfer::prefill_pipeline(opt.pf_pipeline, ::strix::levers::raw("STRIX_GLM_PF_PIPELINE"));
     if ((kv_shard || kv_shard_auto) && opt.pf_pipeline != 1) throw std::invalid_argument("kvshard: prefill pipeline 1 required");
-    // STRIX_GLM_PF_SEQPAR: auto (default) | 1 | 0. auto = on for ordinary TP2 replicated attention ownership,
-    // off (declined, legacy path) for TP1, external exchange or any KV-shard policy; 1 refuses those cases.
+    // STRIX_GLM_PF_SEQPAR: auto (default) | 1 | 0. auto = on for ordinary TP2 replicated attention ownership on host
+    // transports, off (declined, legacy communicator path) for TP1, external exchange, KV-shard policy, or an open
+    // direct DeviceExchange (usb4gpu); 1 forces SeqparExchange on an eligible TP2 communicator.
+    const bool direct_exchange = c != nullptr && c->device_exchange() != nullptr;
     const auto seqpar_mode = profile::resolve_pair_collective(kOwnerNorm, true, false);
     const bool seqpar_eligible = opt.world == 2 && opt.rank <= 1 && c != nullptr && !opt.external_exchange &&
                                  !kv_shard && !kv_shard_auto;
-    pf_seqpar = profile::admit_pair_collective(seqpar_mode, seqpar_eligible,
+    pf_seqpar = admit_seqpar_prefill(seqpar_mode, seqpar_eligible, direct_exchange,
         "glm seqpar: requires TP2 communicator and ordinary attention cache ownership");
-    pf_seqpar_auto_eligible = seqpar_mode == profile::PairCollectiveMode::automatic && seqpar_eligible;
+    pf_seqpar_auto_eligible = seqpar_mode == profile::PairCollectiveMode::automatic && seqpar_eligible && !direct_exchange;
     if (const char* value = ::strix::levers::raw("STRIX_GLM_PF_STREAMS")) pf_streams = xfer::seqpar_compute_streams(value);
     if (pf_streams == 1 && !pf_seqpar)
         throw std::invalid_argument("STRIX_GLM_PF_STREAMS=1 requires seqpar TP2 prefill");
-    if (seqpar_mode == profile::PairCollectiveMode::automatic && !seqpar_eligible && opt.world == 2)
+    if (seqpar_mode == profile::PairCollectiveMode::automatic && (!seqpar_eligible || direct_exchange) && opt.world == 2)
         std::fprintf(stderr, "glm prefill seqpar auto declined: %s; legacy path\n",
-                     kv_shard || kv_shard_auto ? "kv-shard policy" : opt.external_exchange ? "external exchange" : "no TP2 communicator");
+                     kv_shard || kv_shard_auto ? "kv-shard policy"
+                     : opt.external_exchange   ? "external exchange"
+                     : direct_exchange         ? "direct DeviceExchange"
+                                               : "no TP2 communicator");
     if (opt.world != 1 && opt.world != reference_world) throw std::invalid_argument("world must be 1 or the reference TP width");
     if (opt.rank >= opt.world || (opt.world == reference_world && comm &&
                                   (comm->group().world != opt.world || comm->group().rank != opt.rank)))
@@ -522,7 +527,8 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
         throw std::invalid_argument(std::string(prefill_wire_int8() ? "STRIX_TP2_WIRE_INT8=1" : "STRIX_GLM_PF_WIRE_BF16=1") +
             " needs the TP2 sequence-parallel prefill exchange (" +
             (opt.max_rows < 2 ? "max_rows < 2" : opt.world != 2 ? "requires TP2" : opt.external_exchange ? "external exchange" :
-             kv_shard || kv_shard_auto ? "kv-shard policy" : c == nullptr ? "no TP2 communicator" : "STRIX_GLM_PF_SEQPAR=0") + ")");
+             kv_shard || kv_shard_auto ? "kv-shard policy" : c == nullptr ? "no TP2 communicator" :
+             direct_exchange ? "direct DeviceExchange (set STRIX_GLM_PF_SEQPAR=1 to force)" : "STRIX_GLM_PF_SEQPAR=0") + ")");
     if (opt.capacity % kKpool != 0) throw std::invalid_argument("capacity must be a multiple of 4");
     if (const char* env = ::strix::levers::raw("STRIX_GLM_IDENTITY")) {
         const std::string mode(env);
@@ -572,11 +578,7 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
           : opt.external_exchange   ? std::shared_ptr<Exchange>(std::make_shared<MissingExchange>())
                                     : std::shared_ptr<Exchange>(std::make_shared<CommExchange>(*comm, opt.rank, std::max(8U, opt.exchange_rows ? opt.exchange_rows : opt.max_rows)));  // decode / verify calls carry up to 8 rows
     fallback_xch = xch;
-    if (const char* v = ::strix::levers::raw("STRIX_GLM_DECODE_XCH"); v != nullptr) {
-        const std::string kind(v);
-        if (kind != "comm" && kind != "xfer") throw std::invalid_argument("STRIX_GLM_DECODE_XCH must be comm or xfer");
-        opt.decode_xfer = kind == "xfer";
-    }
+    opt.decode_xfer = resolve_decode_xfer(opt.decode_xfer, direct_exchange, ::strix::levers::raw("STRIX_GLM_DECODE_XCH"));
     // Attention can borrow an idle Channel while TP uses the communicator.
     if (opt.world == 2 && comm != nullptr && !opt.external_exchange && opt.decode_xfer) {
         const unsigned rows = ::strix::serve::pair_forward_graph_enabled()
@@ -1768,6 +1770,7 @@ void Engine::Impl::install_prefill(PrefillPath& p) {
         Lib::admit(xfer::SeqparExchange::workspace_bytes(opt.max_rows), p.admission_margin(), "prefill seqpar channel");
         xch->complete(stream);
         hip_ok(hipStreamSynchronize(stream), "seqpar install");
+        if (comm->device_exchange()) comm->release_transport(stream);
         seqpar_xch = std::make_unique<xfer::SeqparExchange>(comm->transport(), opt.rank, opt.max_rows, stream, pf_streams,
                                                             opt.prefill_wire_qualification);
         std::fprintf(stderr, "glm prefill seqpar: on even chunks=owner-mhc-norm odd/singleton=legacy pipeline=%u\n",
