@@ -1,9 +1,12 @@
 // Host unit test for strix::hy4::VisionAdapter (src/hy4/vision/hy4_vision.{hpp,cpp}).
 #include "hy4/vision/hy4_vision.hpp"
+#include "ops/rope/rope.hpp"
 #include "strix/model_data/hy4_1_flash.hpp"
 #include "strix/model_data/hy4_flash.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/vision/encoder.hpp"
+#include "strix/vision/image_prompt.hpp"
+#include "strix/vision/mrope.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -502,6 +505,83 @@ void test_highres_size_table() {
     }
 }
 
+void test_mrope_split_tables_and_indexer_groups() {
+    const strix::hy4::VisionConfig cfg;
+    const auto axis = strix::hy4::mrope_axis(cfg);
+    // Verify [12, 10, 10] interleaved distribution across 32 pairs.
+    std::array<unsigned, 3> counts{0U, 0U, 0U};
+    for (unsigned j = 0; j < 32U; ++j) {
+        CHECK(axis[j] < 3U);
+        ++counts[axis[j]];
+    }
+    CHECK(counts == (std::array<unsigned, 3>{12U, 10U, 10U}));
+    CHECK(axis[0] == 0U && axis[1] == 1U && axis[2] == 2U && axis[30] == 0U && axis[31] == 0U);
+
+    // Build a synthetic prompt: 3 text tokens + 2x2 merged image with row newlines (6 rows: (0,0),(0,1),(0,2),(1,0),(1,1),(1,2)) + 5 text tokens = 14 tokens.
+    strix::vision::SpanLayout lay;
+    for (unsigned r = 0; r < 2U; ++r) {
+        for (unsigned c = 0; c < 2U; ++c) {
+            lay.role.push_back(strix::vision::SpanLayout::Role::image);
+            lay.lm_pos.push_back({0U, r, c});
+        }
+        lay.role.push_back(strix::vision::SpanLayout::Role::newline);
+        lay.lm_pos.push_back({0U, r, 2U});
+    }
+    const std::array<strix::vision::MropeSpan, 1> spans{{{3U, &lay}}};
+    const auto mp = strix::vision::mrope_positions(14U, spans);
+    // base=3, top=2 -> next after image = 6, then 5 text tokens -> next = 11, delta = 11 - 14 = -3.
+    CHECK(mp.next == 11 && mp.delta == -3);
+    auto kv = strix::vision::mrope_kv_aligned(mp);
+    for (std::int64_t p = 14; p < 24; ++p) kv.push_back({p, p, p});
+
+    // native_from = 9 (first text token after image: pos[9] == {9, 9, 9}).
+    // Indexer group ratio = 4 -> group g=2 covers rows [8..11] and rotates at row 4*2 = 8 < 9,
+    // so override_until(4) rounds 9 up to 12! Group g=3 starts at 12 >= 9 (pure native 1D).
+    strix::vision::ImagePromptPlan plan;
+    plan.width = 4;
+    plan.token = cfg.image_token_id;
+    plan.spans.push_back({3U, 6U, 0U});
+    plan.positions = kv;
+    CHECK(plan.native_from() == 9U);
+    CHECK(plan.override_until(4U) == 12U);
+
+    // Build native BF16-rounded split tables (theta = 1e7 indexed, 1e4 sliding) and gather M-RoPE split tables.
+    for (float theta : {10000000.0F, 10000.0F}) {
+        constexpr std::uint32_t kCtx = 24U;
+        std::vector<float> ncos(std::size_t{kCtx} * 32U), nsin(std::size_t{kCtx} * 32U);
+        strix::ops::rope::build_native_table(theta, 32U, 0U, kCtx, strix::ops::rope::Round::bf16, ncos.data(), nsin.data());
+
+        std::vector<float> mcos(std::size_t{kCtx} * 32U), msin(std::size_t{kCtx} * 32U);
+        strix::vision::mrope_gather_split_rows<32>(ncos, nsin, kv, axis, mcos, msin);
+
+        // 1. Every position p >= native_from() (9..23) MUST be bit-identical to native 1D.
+        for (std::size_t p = plan.native_from(); p < kCtx; ++p) {
+            for (std::size_t j = 0; j < 32U; ++j) {
+                CHECK(mcos[p * 32U + j] == ncos[p * 32U + j]);
+                CHECK(msin[p * 32U + j] == nsin[p * 32U + j]);
+            }
+        }
+        // 2. Group g=2 rotates at row 8 (last image row: lm_pos=(0,1,2) -> base=3 -> (3,4,5) -> kv-aligned (6,7,8)).
+        //    Its 32 pairs must pull from native rows 6 (t), 7 (h), 8 (w) per axis[j].
+        for (std::size_t j = 0; j < 32U; ++j) {
+            const std::size_t expected_pos = static_cast<std::size_t>(kv[8][axis[j]]);
+            CHECK(mcos[8U * 32U + j] == ncos[expected_pos * 32U + j]);
+            CHECK(msin[8U * 32U + j] == nsin[expected_pos * 32U + j]);
+        }
+        // 3. Group g=3 rotates at row 12 == override_until(4): bit-identical to native row 12.
+        for (std::size_t j = 0; j < 32U; ++j) {
+            CHECK(mcos[12U * 32U + j] == ncos[12U * 32U + j]);
+            CHECK(msin[12U * 32U + j] == nsin[12U * 32U + j]);
+        }
+        // 4. Text-only prompt (all axes equal {p, p, p}): entire table bit-identical to native 1D.
+        std::vector<std::array<std::int64_t, 3>> text_kv(kCtx);
+        for (std::size_t p = 0; p < kCtx; ++p) text_kv[p] = {static_cast<std::int64_t>(p), static_cast<std::int64_t>(p), static_cast<std::int64_t>(p)};
+        std::vector<float> tcos(ncos.size()), tsin(nsin.size());
+        strix::vision::mrope_gather_split_rows<32>(ncos, nsin, text_kv, axis, tcos, tsin);
+        CHECK(tcos == ncos && tsin == nsin);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -511,6 +591,7 @@ int main(int argc, char** argv) {
     test_synthetic_tower(false, true);
     test_synthetic_tower(true, false);
     test_highres_size_table();
+    test_mrope_split_tables_and_indexer_groups();
     if (failures == 0) {
         std::cout << "hy4-vision tests PASS\n";
         return 0;

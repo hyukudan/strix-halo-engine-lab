@@ -10,8 +10,10 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/model_family_registry.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/media.hpp"
 #include "strix/serve/serial_session_service.hpp"
 #include "strix/serve/stop_tokens.hpp"
+#include "strix/session/embed_rows.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/weight/tensor_map.hpp"
 #include <algorithm>
@@ -61,12 +63,13 @@ struct Prepared {
 
 constexpr sv::ModelServiceBinding<Prepared> binding{kFamily, "--gguf"};
 
-sv::ApiConfig api_config(const Prepared& p, const std::string& execution_identity) {
+sv::ApiConfig api_config(const Prepared& p, const SessionAssets& assets) {
     sv::ApiConfig config;
-    bind_api(config, p.options, p.pack);
+    bind_api(config, p.options, p.pack, assets.vision_adapter, assets.vision_arithmetic, assets.vision_on_epoch);
     config.status_slots = p.options.slots;
     config.strict_context_limit = true;
-    if (!execution_identity.empty()) config.deployment.execution_identity = [execution_identity] { return execution_identity; };
+    if (!assets.execution_identity.empty())
+        config.deployment.execution_identity = [id = assets.execution_identity] { return id; };
     return config;
 }
 
@@ -78,7 +81,7 @@ class CohortService final : public sv::SessionService {
     std::optional<int> startup_;
 
     sv::ApiConfig configure(const Prepared& p) {
-        auto config = api_config(p, assets_.execution_identity);
+        auto config = api_config(p, assets_);
         if (p.options.sessions && assets_.retention.identity.known()) config.sessions_enabled = true;
         cohort_.configure_api(config);
         return config;
@@ -87,12 +90,27 @@ class CohortService final : public sv::SessionService {
     static sv::CohortSessionHooks make_hooks(const Prepared& p, const SessionAssets& assets) {
         sv::CohortSessionHooks hooks;
         hooks.shared_thinking_budget = true;
-        hooks.validate = [vocab = assets.vocab](const sv::GenerationJob& job) {
+        const bool has_vision = static_cast<bool>(assets.vision_adapter);
+        if (has_vision) {
+            hooks.embed_rows = true;
+            hooks.prepare = assets.prepare_embeds;
+            hooks.withdraw = assets.withdraw_embeds;
+        }
+        hooks.validate = [vocab = assets.vocab, has_vision](const sv::GenerationJob& job) {
             if (job.copy_rows) throw std::invalid_argument("hy4_flash slots do not support copy_rows");
             if (job.window_rows) throw std::invalid_argument("hy4_flash slots do not support window_rows");
-            if (job.prompt.size() < 2U ||
-                (vocab != 0U && std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; })))
+            if (job.embeds && !has_vision)
+                throw std::invalid_argument("hy4_flash slots require --vision for image prompts");
+            if (job.prompt.size() < 2U) throw std::invalid_argument("invalid hy4_flash prompt");
+            if (job.embeds) {
+                job.embeds->validate(job.prompt);
+                if (vocab != 0U && std::ranges::any_of(job.prompt, [vocab](auto id) {
+                        return !session::is_embed_id(id) && id >= vocab;
+                    }))
+                    throw std::invalid_argument("invalid hy4_flash prompt");
+            } else if (vocab != 0U && std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; })) {
                 throw std::invalid_argument("invalid hy4_flash prompt");
+            }
         };
         if (assets.retention.identity.known()) {
             hooks.retention = assets.retention;
@@ -159,6 +177,10 @@ Options parse_options(std::span<const std::string> arguments) {
         if (sv::read_service_option(o, a, value, count, max_slots) || sv::read_pair_capacity(o, a, value, count))
             continue;
         if (a == "--gguf") o.gguf = value();
+        else if (a == "--vision") {
+            o.vision = value();
+            if (o.vision.empty()) throw std::invalid_argument("--vision requires a checkpoint dir, safetensors shard, or GGUF path");
+        }
         else if (a == "--ctx") { o.ctx = number<std::uint64_t>(a, value()); o.ctx_given = true; }
         else if (::strix::session::speculation_opt_out_argument(a)) o.no_mtp = true;
         else if (a == "--dfly") {
@@ -186,6 +208,8 @@ Options parse_options(std::span<const std::string> arguments) {
                         o.profile.profile.value_or(::strix::profile::Name::standard), kv_request);
     if (o.pair_cut != 0U && !o.dfly.empty() && o.dfly != "off")
         throw std::invalid_argument("--dfly FILE or beside requires a whole-model rank");
+    if (!o.vision.empty() && (o.pair_cut != 0U || o.tensor_pair))
+        throw std::invalid_argument("--vision requires one-node serving (no --pair-cut or --tp2)");
     const auto tier = o.profile.profile.value_or(::strix::profile::Name::standard);
     const bool exact_tier = tier == ::strix::profile::Name::standard;
     const bool lossy_tier = tier == ::strix::profile::Name::fast || tier == ::strix::profile::Name::turbo;
@@ -314,6 +338,7 @@ ServedDecode served_decode(const Options& options, const PackFacts& pack) {
 sv::Json effective_config(const Options& options, const PackFacts& pack) {
     auto values = sv::Json::object();
     values.set("gguf", entry(options.gguf.empty() ? sv::Json() : sv::Json(options.gguf), options.gguf.empty() ? "unset" : "cli"));
+    if (!options.vision.empty()) values.set("vision", entry(sv::Json(options.vision), "cli"));
     const std::uint64_t ctx = options.ctx_given && options.ctx ? options.ctx : pack.context_length;
     values.set("ctx", entry(sv::Json(ctx), options.ctx_given && options.ctx ? "cli" : pack.context_length ? "pack" : "unresolved"));
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), origin(options.max_tokens_given, "builtin")));
@@ -460,9 +485,24 @@ sv::CohortConfig layer_pair_schedule(sv::PrefillGroupPolicy grouping, bool burst
     return schedule;
 }
 
-void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pack) {
-    config.capabilities_extra = [kv = sv::parse_json(options.kv.json())](sv::Json& out) {
+void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pack,
+              std::shared_ptr<sv::ApiMediaAdapter> vision_adapter, std::string vision_arithmetic,
+              std::function<void(std::uint64_t)> vision_on_epoch) {
+    const bool has_vision = static_cast<bool>(vision_adapter);
+    if (has_vision) {
+        config.vision.adapters = {std::move(vision_adapter)};
+        config.vision.media.fetch = sv::media::fetch_policy_from_env();
+        config.vision.on_epoch = vision_on_epoch ? std::move(vision_on_epoch) : [](std::uint64_t) {};
+    }
+    config.capabilities_extra = [kv = sv::parse_json(options.kv.json()), has_vision,
+                                 vision_arithmetic = std::move(vision_arithmetic)](sv::Json& out) {
         out.set("kv", kv);
+        if (has_vision) {
+            auto v = sv::Json::object();
+            v.set("enabled", sv::Json(true));
+            if (!vision_arithmetic.empty()) v.set("arithmetic", sv::Json(vision_arithmetic));
+            out.set("vision", std::move(v));
+        }
     };
     config.model_id = options.model_id;
     config.default_max_tokens = options.max_tokens;
@@ -482,6 +522,7 @@ void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pa
 const char* usage() {
     return "hy4_flash family options (strix-serve --model hy4_flash -- OPTIONS):\n"
            "  --gguf PATH               first part of the Hy4-flash pack (tokenizer, chat template, weights)\n"
+           "  --vision PATH             image tower (checkpoint dir, safetensors shard, or GGUF mmproj; one node)\n"
            "  --ctx N                   context cap (default: the pack's context_length)\n"
            "  --max-tokens N            default reply cap (default 4096)\n"
            "  --model-id NAME           model id reported by the API (default hy4-flash)\n"
@@ -547,7 +588,7 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         if ((!assets.engine && !assets.cohort) || !assets.tokenizer)
             throw std::logic_error("incomplete Hy4 serve assets");
         if (assets.cohort) return std::make_unique<CohortService>(p, std::move(assets));
-        auto service = std::make_unique<sv::SerialSessionService>(api_config(p, assets.execution_identity), std::move(assets.tokenizer),
+        auto service = std::make_unique<sv::SerialSessionService>(api_config(p, assets), std::move(assets.tokenizer),
                                                                   std::move(assets.engine));
         if (!p.options.prompt_u32.empty())
             std::cout << service->generate_tokens(p.options.prompt_u32, p.options.max_tokens,

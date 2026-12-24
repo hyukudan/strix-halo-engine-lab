@@ -19,6 +19,7 @@
 // Zero model weight edits: safetensors are bound via vision::LookupWeights (or any vision::WeightSource).
 #include "strix/session/embed_rows.hpp"
 #include "strix/vision/adapter.hpp"
+#include "strix/vision/mrope.hpp"
 #include "strix/vision/preprocess.hpp"
 #include "strix/weight/tensor_access.hpp"
 
@@ -98,6 +99,15 @@ struct VisionConfig {
 
 // Parse and strictly validate config.json (throws std::invalid_argument on mismatch).
 [[nodiscard]] VisionConfig parse_vision_config(const std::string& config_json_text);
+
+// Hy4 M-RoPE frequency sections ([12, 10, 10], interleaved) and 32-pair axis lookup table
+// shared by attention RoPE (qk_rope = 64 -> 32 pairs) and indexer RoPE (index_dim = 128 -> 32 pairs).
+[[nodiscard]] inline vision::MropeSections mrope_sections(const VisionConfig& config = {}) noexcept {
+    return {{config.mrope_section[0], config.mrope_section[1], config.mrope_section[2]}, config.mrope_interleaved};
+}
+[[nodiscard]] inline std::array<std::uint8_t, 32> mrope_axis(const VisionConfig& config = {}) {
+    return vision::mrope_axis_table<32>(mrope_sections(config));
+}
 
 // Expected vit.* tensor specs for the official checkpoint inventory (441 tensors for 27 layers).
 // Dynamic dimensions (position_embedding rows, proj.0 output width, perceive.norm width) are passed in

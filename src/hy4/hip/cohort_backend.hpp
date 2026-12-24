@@ -41,6 +41,12 @@ class RetainingSlotEngine : public rows::SlotEngine<Fwd> {
 public:
     RetainingSlotEngine(Fwd& f, std::uint32_t prefill_cap) : Base(f, prefill_cap), forward_ref_(f) {}
 
+    void release_slot(std::uint32_t lane) {
+        if constexpr (requires { this->forward().clear_slot_image(lane); })
+            this->forward().clear_slot_image(lane);
+        Base::release_slot(lane);
+    }
+
     [[nodiscard]] bool slot_state_includes_mtp() const noexcept { return true; }
     void read_f32(const float* device, std::size_t floats, float* host) {
         this->forward().read_f32(device, floats, host);
