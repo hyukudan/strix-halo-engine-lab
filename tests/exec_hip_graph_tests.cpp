@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -57,6 +58,7 @@ struct MockOps {
     struct GraphExec {
         std::uint64_t id = 0;
         std::vector<std::byte> captured_args;
+        bool operator==(const GraphExec&) const = default;
     };
     struct Event {
         bool ready = true;
@@ -71,9 +73,12 @@ struct MockOps {
     bool fail_rebind = false;
     bool throw_on_launch = false;
     bool events_start_ready = true;
+    std::size_t fail_allocate_slot_at = std::numeric_limits<std::size_t>::max();
+    bool fail_after_staging_alloc = false;
 
     std::uint64_t next_graph_id = 1;
     std::uint64_t next_event_seq = 1;
+    std::size_t allocate_slot_calls = 0;
     std::uint64_t h2d_copies = 0;
     std::uint64_t d2h_copies = 0;
     std::uint64_t eager_launches = 0;
@@ -82,6 +87,8 @@ struct MockOps {
     std::uint64_t graphs_alive = 0;
     std::uint64_t slots_alive = 0;
     std::uint64_t stream_syncs = 0;
+    std::uint64_t unsynced_graph_mutations = 0;
+    bool stream_dirty = false;
     bool synced_before_destroy = false;
 
     [[nodiscard]] session::StepReplayBlock* descriptor() noexcept { return &desc; }
@@ -92,9 +99,16 @@ struct MockOps {
 
     template <class Slot>
     void allocate_slot(Slot& slot) {
+        const std::size_t idx = allocate_slot_calls++;
+        if (idx == fail_allocate_slot_at && !fail_after_staging_alloc) {
+            throw std::runtime_error("mock slot allocation failure");
+        }
         slot.staging = new Staging{};
         slot.done = Event{events_start_ready, 0};
         ++slots_alive;
+        if (idx == fail_allocate_slot_at && fail_after_staging_alloc) {
+            throw std::runtime_error("mock slot event creation failure");
+        }
     }
 
     template <class Slot>
@@ -108,11 +122,13 @@ struct MockOps {
 
     void sync_streams() noexcept {
         ++stream_syncs;
+        stream_dirty = false;
         if (graphs_alive > 0 || slots_alive > 0) synced_before_destroy = true;
     }
 
     void destroy_graph(GraphExec& exec) noexcept {
         if (exec.id != 0U) {
+            if (stream_dirty) ++unsynced_graph_mutations;
             exec.id = 0U;
             exec.captured_args.clear();
             --graphs_alive;
@@ -146,6 +162,7 @@ struct MockOps {
         std::size_t kernels = 0, copies = 0, memsets = 0;
         hip_detail::count_binding_kinds(program, binding, kernels, copies, memsets);
         if (rebind && exec.id != 0U) {
+            if (stream_dirty) ++unsynced_graph_mutations;
             if (!fail_rebind) {
                 exec.captured_args = program.args;
                 ++stats.rebinds;
@@ -171,6 +188,7 @@ struct MockOps {
     void launch_graph(GraphExec& exec) {
         if (throw_on_launch) throw std::runtime_error("mock graph launch failure");
         ++graph_launches;
+        if (!events_start_ready) stream_dirty = true;
         // Simulate indirect device execution reading from desc and captured arg scalar.
         std::uint32_t bias = 0;
         if (exec.captured_args.size() >= sizeof(std::uint32_t)) {
@@ -514,6 +532,138 @@ void test_submission_error_latches_failed() {
     require(latched, "unresolved submission error must latch failed state");
 }
 
+void test_binding_value_equality_and_aba_safety() {
+    Program p = make_program(12U);
+    HipGraphBinding gb;
+    HipProgramBinding b{};
+    b.nodes = {{HipNodeKind::kernel, {}}};
+    gb.remember(p, 0U, true, b);
+
+    // Equal binding at a different address (e.g., temporary/defaulted HipProgramBinding) must match and replay.
+    HipProgramBinding b_copy = b;
+    require(&b_copy != &b, "test requires distinct addresses");
+    require(gb.matches(p, 0U, b_copy), "equal binding at different address must match by value");
+    require(gb.select(p, 0U, b_copy) == GraphAction::replay, "equal binding at different address must replay");
+
+    // Different binding at the SAME address (stack slot reuse / ABA) must NOT match and must recapture.
+    b.nodes.push_back({HipNodeKind::kernel, {}});
+    require(!gb.matches(p, 0U, b), "mutated binding at same address must not ABA-match");
+    require(gb.select(p, 0U, b) == GraphAction::capture, "mutated binding at same address must force capture");
+
+    // End-to-end through HipExecutorCore: same-address binding change triggers validation and recapture.
+    MockOps ops;
+    HipExecutorCore<MockOps> exec(ops, true);
+    std::array<session::StepReplayRow, 2> row_buf{};
+    HipStepOut out{};
+
+    HipProgramBinding live_binding{}; // empty nodes (implicit single kernel)
+    exec.wait(exec.submit(p, make_input(row_buf, 1U, 1U, 2U), live_binding), std::span(&out, 1U));
+    require(exec.graph_stats(p.key).captures == 1U, "initial capture expected");
+
+    // Temporary default binding at another address replays without recapturing.
+    exec.wait(exec.submit(p, make_input(row_buf, 1U, 2U, 3U), HipProgramBinding{}), std::span(&out, 1U));
+    require(exec.graph_stats(p.key).captures == 1U && exec.graph_stats(p.key).replays == 2U,
+            "temporary empty binding must replay cached graph");
+
+    // Mutate live_binding at the exact same address to an explicit node list -> must recapture, not ABA-match.
+    live_binding.nodes = {{HipNodeKind::kernel, {}}};
+    exec.wait(exec.submit(p, make_input(row_buf, 1U, 3U, 4U), live_binding), std::span(&out, 1U));
+    require(exec.graph_stats(p.key).captures == 2U && exec.graph_stats(p.key).instantiations == 2U,
+            "same-address different binding must recapture instead of ABA-aliasing");
+
+    // Mutate live_binding at the exact same address to invalid node count -> must re-validate and reject.
+    live_binding.nodes.push_back({HipNodeKind::kernel, {}});
+    bool rejected = false;
+    try {
+        (void)exec.submit(p, make_input(row_buf, 1U, 4U, 5U), live_binding);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "same-address invalid binding must not bypass validation via ABA");
+}
+
+void test_pipelined_rebind_and_recapture_sync_streams() {
+    MockOps ops;
+    ops.events_start_ready = false;
+    HipExecutorCore<MockOps> exec(ops, true);
+    Program p = make_program(10U, 1U);
+    std::array<session::StepReplayRow, 2> row_buf{};
+
+    // Ticket 1: initial capture of rows=1 graph (in_flight == 0 -> no sync needed).
+    const auto t1 = exec.submit(p, make_input(row_buf, 1U, 1U, 0U, 0U), {});
+    require(exec.in_flight_tickets() == 1U && ops.stream_syncs == 0U, "initial idle capture must not sync");
+
+    // Ticket 2: initial capture of a DIFFERENT ProgramKey (rows=2, cached.exec is empty) while in_flight > 0.
+    // No existing executable is modified or destroyed, so no sync is needed.
+    Program p2 = make_program(20U, 2U);
+    const auto t2 = exec.submit(p2, make_input(row_buf, 2U, 1U, 0U, 1U), {});
+    require(exec.in_flight_tickets() == 2U && ops.stream_syncs == 0U && ops.unsynced_graph_mutations == 0U,
+            "fresh capture for distinct key must not sync or mutate in-flight graph");
+
+    // Ticket 3: pipelined in-place rebind of rows=1 graph while t1 is still in flight -> must sync_streams() first!
+    Program moved = p;
+    moved.identity = 200U;
+    const std::uint32_t new_bias = 30U;
+    std::memcpy(moved.args.data(), &new_bias, sizeof(new_bias));
+    exec.invalidate(1U);
+    const auto t3 = exec.submit(moved, make_input(row_buf, 1U, 2U, 1U, 2U), {});
+    require(ops.stream_syncs == 1U && ops.unsynced_graph_mutations == 0U,
+            "pipelined rebind while in_flight > 0 must sync_streams before hipGraphExecUpdate");
+    require(exec.graph_stats(p.key).rebinds == 1U, "expected in-place rebind");
+
+    // Ticket 4: pipelined full recapture (destroy_graph) of rows=1 graph while tickets are in flight -> must sync!
+    Program reshaped = moved;
+    reshaped.launches.front().grid.blocks[0] = 2U;
+    exec.invalidate(2U);
+    const auto t4 = exec.submit(reshaped, make_input(row_buf, 1U, 3U, 2U, 3U), {});
+    require(ops.stream_syncs == 2U && ops.unsynced_graph_mutations == 0U,
+            "pipelined recapture while in_flight > 0 must sync_streams before hipGraphExecDestroy");
+    require(exec.graph_stats(p.key).instantiations == 2U, "expected fresh instantiation after grid change");
+
+    HipStepOut out1{};
+    std::array<HipStepOut, 2> out2{};
+    exec.wait(t1, std::span(&out1, 1U));
+    require(out1.id == 11U, "t1 output mismatch");
+    exec.wait(t2, out2);
+    require(out2[0].id == 21U && out2[1].id == 23U, "t2 output mismatch");
+    exec.wait(t3, std::span(&out1, 1U));
+    require(out1.id == 33U, "t3 output mismatch");
+    exec.wait(t4, std::span(&out1, 1U));
+    require(out1.id == 35U, "t4 output mismatch");
+    require(exec.in_flight_tickets() == 0U, "all pipelined tickets must retire");
+}
+
+void test_partial_slot_allocation_cleanup() {
+    // Failure before staging allocation on slot 3 must free slots 0..2.
+    {
+        MockOps ops;
+        ops.fail_allocate_slot_at = 3U;
+        bool threw = false;
+        try {
+            HipExecutorCore<MockOps> exec(ops, true);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        require(threw, "mid-loop slot allocation failure must propagate");
+        require(ops.slots_alive == 0U, "already-allocated slots 0..k-1 must be freed on ctor throw");
+    }
+
+    // Failure after staging allocation on slot 2 (simulating event creation throw) must free slots 0..2.
+    {
+        MockOps ops;
+        ops.fail_allocate_slot_at = 2U;
+        ops.fail_after_staging_alloc = true;
+        bool threw = false;
+        try {
+            HipExecutorCore<MockOps> exec(ops, true);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        require(threw, "partial slot allocation failure must propagate");
+        require(ops.slots_alive == 0U, "partially allocated slot k and slots 0..k-1 must be freed on ctor throw");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -523,6 +673,9 @@ int main() {
         test_fallback_noncapturable_and_rollback_env();
         test_multi_ticket_pipelining_and_uma_direct();
         test_submission_error_latches_failed();
+        test_binding_value_equality_and_aba_safety();
+        test_pipelined_rebind_and_recapture_sync_streams();
+        test_partial_slot_allocation_cleanup();
         std::cout << "PASS exec_hip_graph: capture/replay/rebind, multi-ticket pipelining, UMA direct upload, rollback\n";
         return 0;
     } catch (const std::exception& error) {
