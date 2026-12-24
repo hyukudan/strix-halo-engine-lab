@@ -61,6 +61,7 @@ public:
         try {
             auto opened = open_tp_link(settings.rank, settings.port);
             offer.layout = pair::RankLayout::tensor;
+            offer.channel = pair::tp_channel_requested(opened.direct != nullptr);
             plan_ = pair::agree_rank_layout(*opened.host, settings.rank, offer);
             if (plan_.layout != pair::RankLayout::tensor) throw std::runtime_error("ernie tp: the pair did not agree the tensor layout");
             receipt_ = opened.receipt;

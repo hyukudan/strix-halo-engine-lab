@@ -22,6 +22,7 @@
 #include "strix/ernie/tp_speculation.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/env_flags.hpp"
+#include "xport/pair_device_link.hpp"
 #include "xport/tp_gather_hip.hpp"
 #include "core/sha256.hpp"
 #include "strix/ernie/inventory.hpp"
@@ -738,17 +739,21 @@ int run(int argc, char** argv) {
     const bool offline = !replay_dir.empty() || !step_lengths.empty() || !decode_lengths.empty();
     if (offline && layout == pr::RankLayout::tensor)
         throw std::invalid_argument("--tp requires a paired chat run");
-    std::unique_ptr<strix::dist::Transport> link;
+    std::unique_ptr<strix::pair::DeviceLink> link;
     if (!offline) {
         // A provisional FAST default has no TP qualification. Keep explicit numerical requests on the layer cut.
         const bool use_decoded_tile = settings.decoded_tile &&
             (settings.product.allow_pending || settings.product.find("decoded_tile")->status != strix::profile::Status::provisional);
+        const char* tp_transport = layout == pr::RankLayout::tensor ? strix::envcfg::text("STRIX_TP_TRANSPORT") : nullptr;
+        const auto t_link = clock_type::now();
+        auto opened = tp_transport ? strix::dist::open_pair(tp_transport, rank)
+                                   : strix::pair::open_device_link(rank, "ERNIE", settings.port);
         const pr::RankOptions options{
             .layout = layout,
             .tensor_supported = !seam_witness && settings.expert_pack.empty() && !settings.prefill_iu4.any() && !use_decoded_tile &&
                                 !settings.window_given && settings.window_costs.empty(),
             .wide_prefill = strix::envcfg::flag("STRIX_ERNIE_TP_PREFILL_WIDE", true),
-            .channel = strix::envcfg::flag("STRIX_TP_CHANNEL", true),
+            .channel = pr::tp_channel_requested(opened.direct != nullptr),
             // Sampling uses the same pair round with a complete head, even with no drafter.
             .speculate = strix::token_sampling_enabled(sampling_policy) ||
                          (settings.draft_depth != 0U && pr::draft_mode(settings) != "off"),
@@ -758,10 +763,6 @@ int run(int argc, char** argv) {
             .prompt_program = pr::pair_arithmetic(settings, rot_lut.enabled() ? std::string_view(rot_lut.summary.tag)
                                                                               : std::string_view{}),
         };
-        const char* tp_transport = layout == pr::RankLayout::tensor ? strix::envcfg::text("STRIX_TP_TRANSPORT") : nullptr;
-        const auto t_link = clock_type::now();
-        auto opened = tp_transport ? strix::dist::open_pair(tp_transport, rank)
-                                   : strix::pair::open_device_link(rank, "ERNIE", settings.port);
         const auto plan = pr::agree_rank_layout(*opened.host, rank, options);
         std::printf("rank%u pair layout=%s link_s=%.1f\n", rank, pr::rank_layout_name(plan.layout).data(),
                     ms_since(t_link) / 1000.0);
@@ -781,7 +782,8 @@ int run(int argc, char** argv) {
             dev::decline_rot_lut_route(rot_lut, "the tensor-parallel pair has no rot-lut stage form", std::cerr);
             return tp_run(settings, chats, generate, plan, std::move(opened), sampling_policy);
         }
-        link = std::move(opened.host);
+        link = std::make_unique<strix::pair::DeviceLink>(rank, 0x45524E50ULL /* "ERNP" */, std::move(opened), "ernie-pair");
+        (void)link->agree_link();
     }
 
     // Probes of the native rank: host trace per layer, seam digest of the prompt rows.
@@ -868,11 +870,13 @@ int run(int argc, char** argv) {
             std::fflush(stdout);
         }
         pr::lead_done(*link);
+        link->finish();
         std::printf("RESULT first-token chats=%zu ids_equal_chats=%u\n", chats.size(), all_equal);
         return with_expect == 0U || all_equal == chats.size() ? 0 : 3;
     }
 
     (void)pr::follow(device, *link, draft.hooks());
+    link->finish();
     std::printf("rank1 done\n");
     return 0;
 }
