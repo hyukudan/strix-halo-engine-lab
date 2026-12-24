@@ -11,8 +11,8 @@
 //   request's ids equal to its solo run while some drafts are rejected.
 // - Drafts on the pair (the route's default speculation): lookup windows and device drafter blocks (a two-rank call
 //   from the lane's pending token) for C = 1, 2, 4, 8 keep every request's ids equal to its solo run, rank 1 makes the
-//   same engine calls (drafts, taps and context retires included), and drafts are accepted; with the auto cap of one
-//   context, a second admission retires the first.
+//   same engine calls (drafts, taps and context retires included), and drafts are accepted; with a cap of one context,
+//   an excess admission declines DSpark on the new slot while keeping the first slot's live context intact.
 // - Context: a request runs to the private lead's context end (capacity - prompt ids, finish "context").
 // - Admission hooks: named sessions, oversize prompts and unagreed sampling are refused; prepare sets context_tokens.
 #include "strix/serve/proposal_depth.hpp"
@@ -843,12 +843,16 @@ void pair_drafts() {
         check(run.results[i].ids == solo_greedy(reqs[i], 256),
               "pair drafts cap 1: request " + std::to_string(i + 1) + " ids == solo");
     check(run.rank1.trace == run.rank0.trace && !run.rank0.mismatch, "pair drafts cap 1: rank 1 mirrors rank 0");
+    const auto first_retire = std::find_if(run.rank0.trace.begin(), run.rank0.trace.end(),
+                                           [](const std::string& t) { return t.rfind("X ", 0) == 0; });
+    const auto first_step_with_ctx = std::find_if(run.rank0.trace.begin(), run.rank0.trace.end(),
+                                                  [](const std::string& t) { return t.rfind("S/1 ", 0) == 0; });
+    check(first_step_with_ctx != run.rank0.trace.end() &&
+              (first_retire == run.rank0.trace.end() || first_step_with_ctx < first_retire),
+          "pair drafts cap 1: slot 0 kept its live context through excess admissions until release");
     check(std::count_if(run.rank0.trace.begin(), run.rank0.trace.end(),
-                        [](const std::string& t) { return t.rfind("X ", 0) == 0; }) > 0,
-          "pair drafts cap 1: a second admission retired the first context");
-    check(std::count_if(run.rank0.trace.begin(), run.rank0.trace.end(),
-                        [](const std::string& t) { return t[0] == 'P' && t.find(" c") != std::string::npos; }) >= 1,
-          "pair drafts cap 1: the first admission opened a context");
+                        [](const std::string& t) { return t[0] == 'P' && t.find(" c") != std::string::npos; }) == 1,
+          "pair drafts cap 1: only the first admission opened a context; excess slots declined");
 }
 
 void context_end() {
@@ -1003,12 +1007,18 @@ void admission_hooks() {
         prompt.max_tokens = 128U;
         for (const char* setting : {static_cast<const char*>(nullptr), "0", "1"}) {
             automatic.max_rows = ms::serve_long_prompt_contexts(setting, false, 1U) ? 36864U : automatic.chunk_rows;
+            const bool expect_long = !(setting && *setting == '0');
             for (const unsigned rows : {4096U, 4097U, 7791U, 30179U}) {
                 prompt.prompt.assign(rows, 1U);
-                check(mc::drafter_trait(automatic, prompt, 36864U) == (rows <= 4096U || (setting && *setting == '1')),
-                      "single slot: stream taps beyond the chunk only on explicit admission");
+                check(mc::drafter_trait(automatic, prompt, 36864U) == (rows <= 4096U || expect_long),
+                      "single slot: stream taps beyond the chunk by default unless opted out");
             }
         }
+        check(!ms::serve_long_prompt_contexts(nullptr, true, 1U) &&
+                  ms::serve_long_prompt_contexts(nullptr, false, 1U) &&
+                  !ms::serve_long_prompt_contexts("0", false, 1U) &&
+                  ms::serve_long_prompt_contexts("1", true, 1U),
+              "single slot: serve_long_prompt_contexts defaults on for slots >= 1 and honors opt-out / baseline");
         const auto long_hooks = mc::session_hooks(200, false, {}, streamed, [] {});
         sv::CohortRequest long_request, short_request;
         long_hooks.prepare(long_job, long_request);
@@ -1525,14 +1535,281 @@ void default_route_by_slots() {
     check(mc::default_route(4U), "default route: four slots -> cohort");
 }
 
+// Focused tests for MM-1 & MM-2 P0 fixes:
+// 1. Confidence population across single-slot draft() and packed draft_batch() + rollback flag.
+// 2. Prefix-cache hit DSpark context snapshot/restore (SlotImage + disk roundtrip + resident slot).
+// 3. Non-destructive excess-slot decline (no retire(mask) nuking existing live slots on concurrency spikes).
+void confidence_population() {
+    struct ScoredBatchEngine : FakeEngine {
+        using FakeEngine::FakeEngine;
+        std::array<double, ds::block> fixed_conf{0.91, 0.82, 0.73, 0.64, 0.55, 0.46, 0.37};
+        void draft_batch(std::span<const sv::CohortProposal> lanes,
+                         std::span<std::array<std::uint32_t, ds::block>> results,
+                         std::span<std::vector<double>> probabilities) {
+            if (!has_drafter || !taps) throw std::logic_error("scored batch: missing taps");
+            const bool emit_conf = ms::dspark_confidence_enabled();
+            for (const auto& lane : lanes) {
+                std::vector<std::uint32_t> tokens;
+                std::vector<double> prob;
+                draft_local(lane.lane, lane.pending, lane.position, tokens, prob);
+                std::copy_n(tokens.begin(), lane.room, results[lane.lane].begin());
+                if (emit_conf) {
+                    probabilities[lane.lane].assign(fixed_conf.begin(),
+                                                    fixed_conf.begin() + static_cast<std::ptrdiff_t>(lane.room));
+                } else {
+                    probabilities[lane.lane].clear();
+                }
+            }
+        }
+    };
+    ScoredBatchEngine engine(0, false, nullptr, 128);
+    engine.has_drafter = true;
+    engine.taps = true;
+    auto options = opts(128, false, 2U, true);
+    options.lane_spec = sv::PairLaneSpec::speculate;
+    mc::Decoder<ScoredBatchEngine> decoder(engine, options);
+    decoder.allocate_slots(2U);
+    const std::uint32_t wants[] = {1U};
+    const std::uint32_t prompt[] = {1U, 2U, 3U, 4U};
+    decoder.bind_slot(0U, 1U, wants);
+    (void)decoder.prefill_slot_first(0U, prompt, true);
+    {
+        const ScopedEnv conf_on("STRIX_MM_SERVE_DSPARK_CONFIDENCE", nullptr);
+        check(ms::dspark_confidence_enabled() && ms::serve_dspark_confidence(nullptr, false) &&
+                  !ms::serve_dspark_confidence("0", false) && !ms::serve_dspark_confidence(nullptr, true),
+              "confidence policy: default on, honors opt-out and baseline");
+        const sv::CohortProposal prop{0U, 5U, 1U, 4U, 0U, sv::CohortOutput::greedy};
+        decoder.propose_slots(std::span(&prop, 1U));
+        std::vector<std::uint32_t> tokens;
+        std::vector<double> probability;
+        decoder.propose_slot(0U, 5U, tokens, probability);
+        check(tokens.size() == 5U && probability.size() == 5U &&
+                  probability[0] == engine.fixed_conf[0] && probability[4] == engine.fixed_conf[4],
+              "packed draft_batch populates per-position confidence through propose_slot");
+    }
+    {
+        const ScopedEnv conf_off("STRIX_MM_SERVE_DSPARK_CONFIDENCE", "0");
+        check(!ms::dspark_confidence_enabled(), "confidence rollback: STRIX_MM_SERVE_DSPARK_CONFIDENCE=0 disables it");
+        const sv::CohortProposal prop{0U, 5U, 1U, 4U, 0U, sv::CohortOutput::greedy};
+        decoder.propose_slots(std::span(&prop, 1U));
+        std::vector<std::uint32_t> tokens;
+        std::vector<double> probability;
+        decoder.propose_slot(0U, 5U, tokens, probability);
+        check(tokens.size() == 5U && probability.empty(),
+              "confidence rollback: empty probabilities when STRIX_MM_SERVE_DSPARK_CONFIDENCE=0");
+    }
+}
+
+void prefix_hit_draft_context_restore() {
+    struct DraftContextEngine : FakeEngine {
+        using FakeEngine::FakeEngine;
+        std::vector<ds::ContextSnapshot> rings;
+        std::vector<std::uint64_t> imported_frontiers;
+        std::uint64_t export_calls = 0;
+
+        void init_rings() {
+            rings.assign(slots(), ds::ContextSnapshot{
+                std::vector<std::uint16_t>(ds::kContextSnapshotKvElements, 0U),
+                std::vector<std::uint16_t>(ds::kContextSnapshotKvElements, 0U),
+                std::vector<std::int64_t>(ds::window, -1)});
+        }
+        std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context) {
+            const auto next = FakeEngine::prefill(slot, tokens, pos0, context);
+            if (context) {
+                auto& r = rings.at(slot);
+                for (std::size_t i = 0; i < tokens.size(); ++i) {
+                    const std::uint64_t p = pos0 + i;
+                    const std::size_t slot_p = p % ds::window;
+                    r.positions[slot_p] = static_cast<std::int64_t>(p);
+                    r.k[slot_p * ds::kv_width] = static_cast<std::uint16_t>(tokens[i] + 100U);
+                    r.v[slot_p * ds::kv_width] = static_cast<std::uint16_t>(tokens[i] + 200U);
+                }
+            }
+            return next;
+        }
+        ds::ContextSnapshot export_draft_context(std::uint32_t slot) {
+            ++export_calls;
+            return rings.at(slot);
+        }
+        void import_draft_context(std::uint32_t slot, const ds::ContextSnapshot& snap, std::uint64_t frontier) {
+            auto verified = ds::trim_context_snapshot(snap, frontier);
+            if (!verified) throw std::invalid_argument("fake import_draft_context: invalid snapshot");
+            rings.at(slot) = std::move(*verified);
+            imported_frontiers.push_back(frontier);
+        }
+    };
+
+    // 1. Validate trim_context_snapshot canonical trimming and wrap rejection.
+    {
+        ds::ContextSnapshot snap{
+            std::vector<std::uint16_t>(ds::kContextSnapshotKvElements, 0U),
+            std::vector<std::uint16_t>(ds::kContextSnapshotKvElements, 0U),
+            std::vector<std::int64_t>(ds::window, -1)};
+        for (std::uint64_t p = 0; p < 16U; ++p) {
+            snap.positions[p] = static_cast<std::int64_t>(p);
+            snap.k[p * ds::kv_width] = static_cast<std::uint16_t>(p + 1U);
+            snap.v[p * ds::kv_width] = static_cast<std::uint16_t>(p + 10U);
+        }
+        auto trimmed = ds::trim_context_snapshot(snap, 8U);
+        check(trimmed.has_value() && trimmed->positions[7] == 7 && trimmed->positions[8] == -1 &&
+                  trimmed->k[7 * ds::kv_width] == 8U && trimmed->k[8 * ds::kv_width] == 0U &&
+                  trimmed->v[8 * ds::kv_width] == 0U,
+              "trim_context_snapshot clears positions >= frontier to canonical zero");
+        snap.positions[3] = -1;
+        check(!ds::trim_context_snapshot(snap, 8U).has_value(),
+              "trim_context_snapshot rejects snapshots missing a required window position");
+    }
+
+    // 2. Shared KV home (SlotImage) capture -> encode/decode -> restore preserves DSpark context at pos0 > 0.
+    {
+        DraftContextEngine engine(0, false, nullptr, 256, 2);
+        engine.has_drafter = true;
+        engine.init_rings();
+        auto options = opts(256, false, 2U);
+        options.reuse_rows = 8U;
+        mc::Decoder<DraftContextEngine> decoder(engine, options);
+        decoder.allocate_slots(2U);
+
+        const std::vector<std::uint32_t> p1{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U};
+        std::vector<std::uint32_t> p2 = p1;
+        p2[8] = 11U; p2[9] = 12U; p2.push_back(13U);  // shares 8-row prefix
+
+        const std::uint32_t yielding1[] = {1U, 1U, static_cast<std::uint32_t>(p1.size())};
+        decoder.bind_slot(0U, 1U, yielding1);
+        (void)decoder.prefill_slot_first(0U, p1, true);
+        check(decoder.context(0U) && decoder.taps(), "prefix restore: cold prefill opens DSpark context");
+
+        const auto captured = decoder.capture_slot_state(0U, 8U, sv::CohortBackend::LaneStatePurpose::prompt);
+        const auto encoded = decoder.encode_slot_state(captured);
+        const auto reloaded = decoder.decode_slot_state(encoded);
+        decoder.capture_slot(0U, p1);
+        decoder.release_slot(0U);
+
+        // Restore into a different slot (slot 1) from reloaded SlotImage: DSpark must survive pos0 == 8!
+        const std::uint32_t yielding2[] = {1U, 1U, static_cast<std::uint32_t>(p2.size())};
+        decoder.bind_slot(1U, 2U, yielding2);
+        check(decoder.restore_slot_state(1U, reloaded, 8U), "prefix restore: SlotImage restored into slot 1");
+        check(engine.imported_frontiers.size() == 1U && engine.imported_frontiers.back() == 8U,
+              "prefix restore: import_draft_context restored ring up to prefix frontier 8");
+        (void)decoder.prefill_slot_first(1U, std::span(p2).subspan(8U), false);
+        check(decoder.context(1U) && decoder.taps() && decoder.frontier(1U) == p2.size(),
+              "prefix restore: DSpark stays enabled after pos0 > 0 suffix prefill");
+        check(engine.rings[1].positions[7] == 7 && engine.rings[1].positions[8] == 8 &&
+                  engine.rings[1].positions[10] == 10 && engine.rings[1].k[0] == 101U &&
+                  engine.rings[1].k[10 * ds::kv_width] == 113U,
+              "prefix restore: DSpark ring merges restored prefix [0..7] and suffix [8..10]");
+        std::vector<std::uint32_t> drafts;
+        std::vector<double> probs;
+        decoder.propose_slot(1U, 7U, drafts, probs);
+        check(!drafts.empty() && drafts.size() == probs.size(),
+              "prefix restore: DSpark actively drafts after prefix-cache hit");
+        decoder.release_slot(1U);
+
+        // 3. Resident same-slot prefix reuse on slot 0 also preserves DSpark context.
+        decoder.bind_slot(0U, 3U, yielding2);
+        check(decoder.restore_slot(0U, p2) == 8U, "resident prefix restore: matched 8 rows on slot 0");
+        (void)decoder.prefill_slot_first(0U, std::span(p2).subspan(8U), false);
+        check(decoder.context(0U) && decoder.taps(),
+              "resident prefix restore: DSpark context stays enabled after pos0 > 0");
+        decoder.release_slot(0U);
+
+        // 4. Restoring a plain SlotImage (captured without DSpark) still works and cleanly declines DSpark.
+        const std::uint32_t plain_traits[] = {0U, 0U, static_cast<std::uint32_t>(p1.size())};
+        decoder.bind_slot(0U, 4U, plain_traits);
+        (void)decoder.prefill_slot_first(0U, p1, true);
+        const auto plain_state = decoder.capture_slot_state(0U, 8U, sv::CohortBackend::LaneStatePurpose::prompt);
+        decoder.release_slot(0U);
+        decoder.bind_slot(1U, 5U, yielding2);
+        check(decoder.restore_slot_state(1U, plain_state, 8U), "plain SlotImage restores cleanly for yielding request");
+        (void)decoder.prefill_slot_first(1U, std::span(p2).subspan(8U), false);
+        check(!decoder.context(1U), "plain SlotImage without draft context decodes without DSpark");
+    }
+}
+
+void excess_slot_decline() {
+    FakeEngine engine(0, false, nullptr, 128, 4);
+    engine.has_drafter = true;
+    engine.width = 4U;
+    auto options = opts(128, false, 1U);
+    mc::Decoder<FakeEngine> decoder(engine, options);
+    decoder.allocate_slots(4U);
+
+    const std::uint32_t wants[] = {1U};
+    const std::uint32_t p0[] = {1U, 2U, 3U, 4U};
+    const std::uint32_t p1[] = {5U, 6U, 7U, 8U};
+
+    // Slot 0 gets DSpark (1 / 1 inflight).
+    decoder.bind_slot(0U, 1U, wants);
+    (void)decoder.prefill_slot_first(0U, p0, true);
+    check(decoder.context(0U) && decoder.taps(), "excess decline: slot 0 acquires DSpark context");
+
+    const auto retires_before = std::count_if(engine.trace.begin(), engine.trace.end(),
+                                              [](const std::string& t) { return t.rfind("X ", 0) == 0; });
+
+    // Transient spike: slot 1 arrives while slot 0 is live. Slot 1 declines DSpark; slot 0 MUST keep it!
+    decoder.bind_slot(1U, 2U, wants);
+    (void)decoder.prefill_slot_first(1U, p1, true);
+    const auto retires_after_solo = std::count_if(engine.trace.begin(), engine.trace.end(),
+                                                  [](const std::string& t) { return t.rfind("X ", 0) == 0; });
+    check(decoder.context(0U) && !decoder.context(1U) && decoder.taps() && retires_after_solo == retires_before,
+          "excess decline: excess solo slot declines DSpark without retiring live slot 0");
+
+    // Grouped prefill on slots 2 and 3 while slot 0 is live: slot 0 STILL keeps its DSpark context!
+    const std::uint32_t group_slots[] = {2U, 3U};
+    const std::span<const std::uint32_t> group_prompts[] = {p1, p1};
+    std::uint32_t firsts[2]{};
+    decoder.prefill_group_first(group_slots, group_prompts, firsts);
+    const auto retires_after_group = std::count_if(engine.trace.begin(), engine.trace.end(),
+                                                   [](const std::string& t) { return t.rfind("X ", 0) == 0; });
+    check(decoder.context(0U) && !decoder.context(2U) && !decoder.context(3U) && decoder.taps() &&
+              retires_after_group == retires_before,
+          "excess decline: grouped prefill of new slots does not retire unrelated live slot 0");
+
+    // After transient slots finish, slot 0 still drafts with DSpark.
+    decoder.release_slot(1U);
+    decoder.release_slot(2U);
+    decoder.release_slot(3U);
+    std::vector<std::uint32_t> drafts;
+    std::vector<double> probs;
+    decoder.propose_slot(0U, 7U, drafts, probs);
+    check(decoder.context(0U) && !drafts.empty(),
+          "excess decline: surviving slot 0 keeps drafting after spike subsides");
+
+    // Once slot 0 finishes and releases, the next admitted slot can acquire DSpark again.
+    decoder.release_slot(0U);
+    check(!decoder.context(0U) && !decoder.taps(), "excess decline: release retires slot 0 and turns taps off");
+    decoder.bind_slot(1U, 3U, wants);
+    (void)decoder.prefill_slot_first(1U, p1, true);
+    check(decoder.context(1U) && decoder.taps(), "excess decline: new slot acquires DSpark after cap frees");
+
+    // End-to-end TP2 pair check with C=2 and drafter_inflight=1: slot 0 actively drafts while slot 1 declines cleanly.
+    auto pair_reqs = requests(2);
+    for (auto& r : pair_reqs) r.traits = {1U};
+    Run pair_run;
+    run_pair(pair_run, pair_reqs, opts(256, false, 1U), true);
+    check(pair_run.follower_error.empty() && pair_run.rank0.trace == pair_run.rank1.trace &&
+              !pair_run.rank0.mismatch && pair_run.results.size() == 2U,
+          "excess decline pair C2 cap 1: both ranks agree and finish");
+    check(pair_run.results[0].ids == solo_greedy(pair_reqs[0], 256) &&
+              pair_run.results[1].ids == solo_greedy(pair_reqs[1], 256),
+          "excess decline pair C2 cap 1: solo greedy parity preserved");
+    check(std::count_if(pair_run.rank0.trace.begin(), pair_run.rank0.trace.end(),
+                        [](const std::string& t) { return t.rfind("D 0 ", 0) == 0; }) > 0 &&
+              pair_run.rank0.device_kept > 0U,
+          "excess decline pair C2 cap 1: slot 0 actively drafted and kept device rows despite concurrent slot 1");
+}
+
 }  // namespace
 
-int main() {
+int main() try {
     wide_target();
     pair_round_pricing();
     pair_lane_regime();
     wide_score_rows();
     default_route_by_slots();
+    confidence_population();
+    prefix_hit_draft_context_restore();
+    excess_slot_decline();
     decoder_contract();
     yielding_context();
     pair_grouped();
@@ -1559,4 +1836,7 @@ int main() {
     }
     std::cout << "minimax cohort tests: OK\n";
     return 0;
+} catch (const std::exception& e) {
+    std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << '\n';
+    return 1;
 }

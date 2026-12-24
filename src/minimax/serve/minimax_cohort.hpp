@@ -16,8 +16,9 @@
 //    slot's next rows before any row reads them, as the private lead's `pos += accepted + 1`).
 //  - propose_slot: the DSpark device drafter's block from the lane's pending token (a two-rank forward: collective).
 //    A lane holds a drafter context as the private lead keeps one: asked by the request (bind_slot trait word 0, rank 0's
-//    admission prior, drafter_trait) and only while at most `drafter_inflight` lanes are live; an admission beyond that
-//    retires every context for good. The engine's draft taps are on while a context lives (always with taps_always).
+//    admission prior, drafter_trait) while fewer than `drafter_inflight` contexts are live; an excess admission declines
+//    DSpark on the new slot without retiring existing live contexts. The engine's draft taps are on while a context lives
+//    (always with taps_always).
 //    Greedy steps use the runner's append mask. A scored pass owns its tap buffer until the final keep arrives.
 //  - sample_slot_row(s): the pair sampling of the step's rows (strix/serve/pair_sampling.hpp through the runner: the
 //    follower sends its vocabulary slice, rank 0 decides). A collective call: ReplicaOptions::collective_reads.
@@ -118,9 +119,20 @@ public:
         bindings_.assign(lanes, {});
         prefixes_.assign(lanes, {});
         restored_.assign(lanes, 0U);
+        restored_context_.assign(lanes, false);
+        resident_draft_contexts_.assign(lanes, std::nullopt);
     }
 
 private:
+    static constexpr bool has_draft_context_io() noexcept {
+        return requires(Native& n, std::uint32_t slot, const dspark::ContextSnapshot& s, std::uint64_t frontier) {
+            { n.export_draft_context(slot) } -> std::convertible_to<dspark::ContextSnapshot>;
+            n.import_draft_context(slot, s, frontier);
+        };
+    }
+    [[nodiscard]] bool has_resident_draft_context(std::uint32_t slot) const noexcept {
+        return slot < resident_draft_contexts_.size() && resident_draft_contexts_[slot].has_value();
+    }
     // The follower receives only the restored prefix and one anchor. Keep
     // the original length so both ranks apply the same precision policy.
     struct Binding {
@@ -136,13 +148,17 @@ private:
         if (slot >= prefixes_.size() || !options_.reuse_rows) return 0U;
         const auto rows = request.prompt_rows ? request.prompt_rows : prompt.size();
         if (rows < prompt.size() || rows >= options_.capacity) return 0U;
-        return prefixes_[slot].match(prompt, options_.reuse_rows, native_.int4_regime(rows),
-                                     request.wants && !request.yields && drafter_enabled());
+        const bool block_for_drafter = request.wants && !request.yields && drafter_enabled() &&
+                                       !has_resident_draft_context(slot);
+        return prefixes_[slot].match(prompt, options_.reuse_rows, native_.int4_regime(rows), block_for_drafter);
     }
     void reset_prefix(std::uint32_t slot) {
         prefixes_[slot].reset(0, 0);
         restored_[slot] = 0;
+        restored_context_[slot] = false;
+        resident_draft_contexts_[slot].reset();
         draft_ready_[slot] = false;
+        round_probabilities_[slot].clear();
     }
 
 public:
@@ -158,14 +174,32 @@ public:
         const auto n = match_prefix(slot, prompt, bindings_[slot]);
         if (!n) return 0U;
         resolve_stage();
-        bindings_[slot].wants = false;
+        bool restored_ctx = false;
+        if constexpr (has_draft_context_io()) {
+            if (bindings_[slot].wants && drafter_enabled() && resident_draft_contexts_[slot]) {
+                if (auto trimmed = dspark::trim_context_snapshot(*resident_draft_contexts_[slot], n)) {
+                    native_.import_draft_context(slot, *trimmed, n);
+                    restored_ctx = true;
+                }
+            }
+        }
+        if (!restored_ctx) bindings_[slot].wants = false;
+        restored_context_[slot] = restored_ctx;
         prefixes_[slot].reset(n, prefixes_[slot].regime());
         restored_[slot] = frontier_[slot] = n;
         return n;
     }
     void capture_slot(std::uint32_t slot, std::span<const std::uint32_t> committed) {
         check_slot(slot);
-        if (options_.reuse_rows) prefixes_[slot].capture(committed, options_.reuse_rows);
+        if (options_.reuse_rows) {
+            prefixes_[slot].capture(committed, options_.reuse_rows);
+            if constexpr (has_draft_context_io()) {
+                if (context_[slot] && drafter_enabled())
+                    resident_draft_contexts_[slot] = native_.export_draft_context(slot);
+                else
+                    resident_draft_contexts_[slot].reset();
+            }
+        }
     }
     void bind_slot(std::uint32_t slot, std::uint64_t /*request_id*/, std::span<const std::uint32_t> traits) {
         check_slot(slot);
@@ -220,7 +254,9 @@ private:
     // The admission of one prompt (restored rows, drafter contexts, taps), shared by the whole and the stepped calls.
     PrefillAdmission admit_prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, bool first) {
         const std::uint64_t pos0 = first ? 0U : restored_[slot];
+        const bool had_restored_context = !first && restored_context_[slot];
         restored_[slot] = 0U;
+        restored_context_[slot] = false;
         if (!first && pos0 == 0U) throw std::logic_error("minimax cohort: a prompt is read by ONE prefill call");
         if (tokens.empty()) throw std::invalid_argument("minimax cohort: empty prompt");
         resolve_stage();
@@ -228,17 +264,12 @@ private:
             throw std::invalid_argument("minimax cohort: prefill differs from the bound prompt length");
         reset_prefix(slot);
         if (context_[slot]) retire(std::uint64_t{1} << slot);  // a reused slot never inherits a context
-        const auto others = static_cast<std::uint32_t>(std::count(live_.begin(), live_.end(), true)) -
-                            (live_[slot] ? 1U : 0U);
+        const auto active_contexts = static_cast<std::uint32_t>(std::count(context_.begin(), context_.end(), true));
         bool context = false;
         if (drafter_enabled()) {
-            if (others + 1U > options_.drafter_inflight) {  // an admission beyond the cap retires every context
-                std::uint64_t mask = 0;
-                for (std::size_t s = 0; s < context_.size(); ++s)
-                    if (context_[s]) mask |= std::uint64_t{1} << s;
-                if (mask != 0U) retire(mask);
-            }
-            context = pos0 == 0U && bindings_[slot].wants && others + 1U <= options_.drafter_inflight;
+            // Excess admissions decline DSpark only for the new slot so existing live slots keep their contexts.
+            context = (pos0 == 0U || had_restored_context) && bindings_[slot].wants &&
+                      active_contexts < options_.drafter_inflight;
         }
         bindings_[slot].wants = false;
         sync_taps(context);
@@ -307,10 +338,10 @@ public:
         }
         if (prefill_group_capacity().members < 2U) throw std::logic_error("minimax cohort: no grouped prefill offered");
         resolve_stage();
-        if (drafter_enabled()) {  // the outcome of the solo admissions: every context retired (live lanes and members)
+        if (drafter_enabled()) {  // retire only group member slots being overwritten; keep unrelated live contexts
             std::uint64_t mask = 0;
-            for (std::size_t s = 0; s < context_.size(); ++s)
-                if (context_[s]) mask |= std::uint64_t{1} << s;
+            for (const auto slot : slots)
+                if (context_[slot]) mask |= std::uint64_t{1} << slot;
             if (mask != 0U) retire(mask);
         }
         for (const auto slot : slots) {
@@ -447,10 +478,12 @@ public:
                 pending_[proposal.lane] = proposal.pending;
             }
         }
-        if constexpr (requires { native_.draft_batch(proposals, std::span(round_drafts_)); }) {
+        if constexpr (requires { native_.draft_batch(proposals, std::span(round_drafts_), std::span(round_probabilities_)); } ||
+                      requires { native_.draft_batch(proposals, std::span(round_drafts_)); }) {
             if (batch_drafts()) {
                 resolve_stage();
                 draft_ready_.fill(false);
+                for (auto& prob : round_probabilities_) prob.clear();
                 std::array<strix::serve::CohortProposal, strix::serve::kPairLaneSpecSlots> lanes{};
                 std::size_t count = 0;
                 for (auto proposal : proposals) {
@@ -461,7 +494,13 @@ public:
                     proposal.position = frontier_[slot];
                     lanes.at(count++) = proposal;
                 }
-                native_.draft_batch(std::span(lanes).first(count), std::span(round_drafts_));
+                if constexpr (requires { native_.draft_batch(std::span(lanes).first(count), std::span(round_drafts_),
+                                                             std::span(round_probabilities_)); }) {
+                    native_.draft_batch(std::span(lanes).first(count), std::span(round_drafts_),
+                                        std::span(round_probabilities_));
+                } else {
+                    native_.draft_batch(std::span(lanes).first(count), std::span(round_drafts_));
+                }
                 for (const auto& lane : std::span(lanes).first(count)) draft_ready_[lane.lane] = true;
                 return;
             }
@@ -508,6 +547,8 @@ public:
         if (draft_ready_[slot]) {
             const auto& draft = round_drafts_[slot];
             tokens.assign(draft.begin(), draft.end());
+            probability = std::move(round_probabilities_[slot]);
+            round_probabilities_[slot].clear();
             draft_ready_[slot] = false;
         } else if constexpr (requires { native_.owns_draft_slots(); }) {
             if (native_.owns_draft_slots()) {
@@ -577,6 +618,13 @@ public:
             image->bytes = native_.export_state(slot, rows);
             image->prefill_rows = std::min(rows, prefixes_[slot].written());
             image->int4 = prefixes_[slot].regime() != 0U;
+            if constexpr (has_draft_context_io()) {
+                if (context_[slot] && drafter_enabled() && image->prefill_rows > 0U) {
+                    auto snapshot = native_.export_draft_context(slot);
+                    if (auto trimmed = dspark::trim_context_snapshot(snapshot, image->prefill_rows))
+                        image->draft_context = std::move(*trimmed);
+                }
+            }
             strix::session::RankState state;
             state.bytes = image->bytes.size();
             state.owner = std::move(image);
@@ -585,7 +633,7 @@ public:
             throw std::logic_error("minimax cohort: no slot state on this native");
         }
     }
-    // The v2 image contains [prefill rows u64 LE][INT4 flag u8][rank-local planes].
+    // The v2 image contains [prefill rows u64 LE][flags u8 (bit0=INT4, bit1=draft_context)][rank-local planes][optional draft_context].
     [[nodiscard]] std::string slot_state_layout() const {
         if constexpr (requires { native_.state_layout(); }) return native_.state_layout();
         else return "minimax-slot-rows-v2";
@@ -593,23 +641,70 @@ public:
     [[nodiscard]] std::vector<std::uint8_t> encode_slot_state(const strix::session::RankState& state) const {
         const auto* image = static_cast<const SlotImage*>(state.owner.get());
         if (image == nullptr) throw std::invalid_argument("minimax cohort: an empty slot state");
-        std::vector<std::uint8_t> out(9U + image->bytes.size());
+        const bool has_draft = image->draft_context.has_value();
+        const std::size_t draft_bytes = has_draft ? dspark::kContextSnapshotWireBytes : 0U;
+        std::vector<std::uint8_t> out(9U + image->bytes.size() + draft_bytes);
         for (unsigned b = 0; b < 8U; ++b) out[b] = static_cast<std::uint8_t>(image->prefill_rows >> (8U * b));
-        out[8] = image->int4 ? 1U : 0U;
+        out[8] = static_cast<std::uint8_t>((image->int4 ? 1U : 0U) | (has_draft ? 2U : 0U));
         std::copy(image->bytes.begin(), image->bytes.end(), out.begin() + 9);
+        if (has_draft) {
+            const auto& snap = *image->draft_context;
+            if (snap.k.size() != dspark::kContextSnapshotKvElements ||
+                snap.v.size() != dspark::kContextSnapshotKvElements ||
+                snap.positions.size() != dspark::window)
+                throw std::invalid_argument("minimax cohort: invalid draft context snapshot geometry");
+            std::size_t off = 9U + image->bytes.size();
+            const auto put_u16 = [&](std::uint16_t val) {
+                out[off++] = static_cast<std::uint8_t>(val & 0xFFU);
+                out[off++] = static_cast<std::uint8_t>((val >> 8U) & 0xFFU);
+            };
+            for (const auto v : snap.k) put_u16(v);
+            for (const auto v : snap.v) put_u16(v);
+            for (const auto pos : snap.positions) {
+                const auto u = static_cast<std::uint64_t>(pos);
+                for (unsigned b = 0; b < 8U; ++b) out[off++] = static_cast<std::uint8_t>((u >> (8U * b)) & 0xFFU);
+            }
+        }
         return out;
     }
     [[nodiscard]] strix::session::RankState decode_slot_state(std::vector<std::uint8_t> bytes) const {
-        if (bytes.size() <= 9U || bytes[8] > 1U) throw std::runtime_error("minimax cohort: invalid slot state header");
+        if (bytes.size() <= 9U || bytes[8] > 3U) throw std::runtime_error("minimax cohort: invalid slot state header");
+        const bool has_draft = (bytes[8] & 2U) != 0U;
+        const std::size_t draft_bytes = has_draft ? dspark::kContextSnapshotWireBytes : 0U;
+        if (bytes.size() <= 9U + draft_bytes)
+            throw std::runtime_error("minimax cohort: invalid slot state header");
         auto image = std::make_shared<SlotImage>();
         for (unsigned b = 0; b < 8U; ++b) image->prefill_rows |= std::uint64_t{bytes[b]} << (8U * b);
-        image->int4 = bytes[8] != 0U;
-        image->bytes.assign(bytes.begin() + 9, bytes.end());
+        image->int4 = (bytes[8] & 1U) != 0U;
+        const std::size_t kv_end = bytes.size() - draft_bytes;
+        image->bytes.assign(bytes.begin() + 9, bytes.begin() + static_cast<std::ptrdiff_t>(kv_end));
         if constexpr (requires { native_.state_row_bytes(); }) {
             const auto width = native_.state_row_bytes();
             if (!width || image->bytes.size() % width || image->bytes.size() / width > options_.capacity ||
                 image->prefill_rows > image->bytes.size() / width)
                 throw std::runtime_error("minimax cohort: a slot state file of another row size");
+        }
+        if (has_draft) {
+            dspark::ContextSnapshot snap;
+            snap.k.resize(dspark::kContextSnapshotKvElements);
+            snap.v.resize(dspark::kContextSnapshotKvElements);
+            snap.positions.resize(dspark::window);
+            std::size_t off = kv_end;
+            const auto get_u16 = [&]() -> std::uint16_t {
+                const std::uint16_t lo = bytes[off++];
+                const std::uint16_t hi = bytes[off++];
+                return static_cast<std::uint16_t>(lo | (hi << 8U));
+            };
+            for (auto& v : snap.k) v = get_u16();
+            for (auto& v : snap.v) v = get_u16();
+            for (auto& pos : snap.positions) {
+                std::uint64_t u = 0;
+                for (unsigned b = 0; b < 8U; ++b) u |= std::uint64_t{bytes[off++]} << (8U * b);
+                pos = static_cast<std::int64_t>(u);
+            }
+            auto trimmed = dspark::trim_context_snapshot(snap, image->prefill_rows);
+            if (!trimmed) throw std::runtime_error("minimax cohort: invalid draft context snapshot");
+            image->draft_context = std::move(*trimmed);
         }
         strix::session::RankState state;
         state.bytes = image->bytes.size();
@@ -621,10 +716,15 @@ public:
         if constexpr (requires { native_.import_state(0U, std::uint64_t{}, std::uint64_t{}, std::span<const std::uint8_t>{}); }) {
             const auto& request = bindings_[slot];
             if (!options_.reuse_rows || !rows || rows % options_.reuse_rows || rows >= request.prompt_rows ||
-                request.prompt_rows >= options_.capacity || (request.wants && drafter_enabled() && !request.yields) ||
-                !state.owner) return false;
+                request.prompt_rows >= options_.capacity || !state.owner) return false;
             const auto* image = static_cast<const SlotImage*>(state.owner.get());
             if (rows > image->prefill_rows || image->int4 != native_.int4_regime(request.prompt_rows)) return false;
+            std::optional<dspark::ContextSnapshot> restored_draft;
+            if constexpr (has_draft_context_io()) {
+                if (request.wants && drafter_enabled() && image->draft_context)
+                    restored_draft = dspark::trim_context_snapshot(*image->draft_context, rows);
+            }
+            if (request.wants && drafter_enabled() && !request.yields && !restored_draft) return false;
             const auto* bytes = &image->bytes;
             const std::size_t row_bytes = native_.state_row_bytes();
             if (!row_bytes || state.bytes != bytes->size() || bytes->size() % row_bytes ||
@@ -633,7 +733,16 @@ public:
             if (context_[slot]) retire(std::uint64_t{1} << slot);
             reset_prefix(slot);
             native_.import_state(slot, rows, bytes->size() / row_bytes, std::span<const std::uint8_t>(*bytes));
-            bindings_[slot].wants = false;
+            if constexpr (has_draft_context_io()) {
+                if (restored_draft) {
+                    native_.import_draft_context(slot, *restored_draft, rows);
+                    restored_context_[slot] = true;
+                } else {
+                    bindings_[slot].wants = false;
+                }
+            } else {
+                bindings_[slot].wants = false;
+            }
             restored_[slot] = frontier_[slot] = rows;
             prefixes_[slot].reset(rows, image->int4);
             return true;
@@ -649,7 +758,9 @@ public:
         live_[slot] = false;
         bindings_[slot] = {};
         restored_[slot] = 0U;
+        restored_context_[slot] = false;
         draft_ready_[slot] = false;
+        round_probabilities_[slot].clear();
         if (context_[slot]) {
             retire(std::uint64_t{1} << slot);
             sync_taps(false);
@@ -708,6 +819,7 @@ private:
     }
 
     std::array<std::array<std::uint32_t, dspark::block>, strix::serve::kPairLaneSpecSlots> round_drafts_{};
+    std::array<std::vector<double>, strix::serve::kPairLaneSpecSlots> round_probabilities_{};
     std::array<bool, strix::serve::kPairLaneSpecSlots> draft_ready_{};
     strix::serve::CohortVerifyWork mixed_work_{}, decode_work_{};
     Native& native_;
@@ -722,8 +834,11 @@ private:
         std::vector<std::uint8_t> bytes;           // Engine::export_rows layout
         std::uint64_t prefill_rows = 0;            // leading rows a prefill wrote
         bool int4 = false;
+        std::optional<dspark::ContextSnapshot> draft_context;  // DSpark context snapshot at prefill_rows (if live)
     };
     std::vector<std::uint64_t> restored_;          // rows restored for the slot's next prefill (0 = cold prefill)
+    std::vector<bool> restored_context_;           // DSpark context snapshot restored for the slot's next prefill
+    std::vector<std::optional<dspark::ContextSnapshot>> resident_draft_contexts_;  // resident same-slot snapshots
     std::vector<engine::Row> rows_;                // the rows of the current engine step
     std::vector<strix::serve::SlotRows> staged_;   // the unresolved staged pass (empty = none)
     std::vector<std::uint32_t> staged_top_;        // its picks, for the pending token of each kept prefix

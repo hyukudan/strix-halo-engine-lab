@@ -128,6 +128,7 @@ public:
             std::function<double()> clock_ms;
             bool prefer_model = false;
             spec::SamConfig dual_sam{};
+            std::vector<double> verify_ms{};  // Optional verify cost curve in ms for rows 1..N
         };
 
         Linear(const Config& config, spec::ChainDrafter* model);
@@ -139,6 +140,8 @@ public:
         spec::StepRecord finish(std::span<const std::uint32_t> greedy, std::span<const std::uint32_t> stops,
                                 double verify_ms, std::vector<std::uint32_t>& emitted);
         [[nodiscard]] const spec::ArmSelector& selector() const { return selector_; }
+        [[nodiscard]] const spec::BlockDrafter* lookup_drafter() const noexcept { return lookup_ ? &*lookup_ : nullptr; }
+        [[nodiscard]] const spec::BlockDrafter* model_drafter() const noexcept { return model_ ? &*model_ : nullptr; }
 
     private:
         std::optional<spec::BlockDrafter> lookup_;

@@ -193,6 +193,11 @@ LaneSpeculator::Linear::Linear(const Config& config, spec::ChainDrafter* model)
     if (sam.enabled()) rows_.reserve(setup.max_rows);
     if (sam.mode == spec::SamMode::standalone) model = nullptr;
     const bool prefer_model = config.prefer_model || sam.mode == spec::SamMode::hybrid;
+    if (!config.verify_ms.empty()) {
+        setup.seed = [&config, max_rows = setup.max_rows](spec::BlockDrafter& d) {
+            d.seed_verify_curve(std::span<const double>(config.verify_ms), max_rows);
+        };
+    }
     setup.tune = [&](spec::BlockConfig& c) {
         c.copy = config.copy;
         c.proposer.index.capacity = config.lookup_tokens;

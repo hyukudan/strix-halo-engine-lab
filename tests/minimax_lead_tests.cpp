@@ -840,9 +840,9 @@ int main() try {
         const auto prefill = std::ranges::find_if(result.controls, [](const auto& c) {
             return c.command == static_cast<unsigned>(ms::Command::prefill);
         });
-        const bool streaming = setting && *setting == '1';
+        const bool streaming = !(setting && *setting == '0');
         check(prefill != result.controls.end() && prefill->plen == 7791U && (prefill->pflags & 1U) == unsigned(streaming),
-              "one-slot lead only attaches the serial tap sink to long prompts on opt-in");
+              "one-slot lead attaches the serial tap sink to long prompts by default and honors opt-out");
     }
     // Appended after the one-slot long-prompt cases: sampled serial and drafted (replay indices 67/68).
     {
@@ -881,6 +881,57 @@ int main() try {
         const auto speculative = sampled_run(true);
         check(serial == std::vector<unsigned>(20U, 107U) && speculative == serial,
               "private sampled drafts accept non-argmax IDs and match the serial stream");
+    }
+    // Appended after replay-indexed scenarios: Lead::costs_ seeding + BlockChain confidence trimming.
+    {
+        ml::Costs costs;
+        check(!costs.has_observations(), "Lead::Costs starts unobserved");
+        costs.observe(1U, 1U, 0.040);
+        costs.observe(1U, 8U, 0.096);
+        check(costs.has_observations(), "Lead::Costs tracks observations");
+        const auto curve = costs.verify_curve_ms(1U, ml::kStepRows);
+        check(curve.size() == ml::kStepRows && std::abs(curve[0] - 40.0) < 1e-6 && std::abs(curve[7] - 96.0) < 1e-6,
+              "Lead::Costs::verify_curve_ms exports measured ms curve");
+
+        std::vector<float> next_conf(7U, 0.99F);
+        std::uint32_t last_requested_k = 0U;
+        ms::BlockChain chain(ms::BlockChain::ScoredProposal(
+            [&](std::uint32_t, std::uint64_t, std::uint32_t k, std::vector<std::uint32_t>& out,
+                std::vector<float>& confidence) {
+                last_requested_k = k;
+                out.assign(k, 42U);
+                confidence.assign(next_conf.begin(), next_conf.begin() + static_cast<std::ptrdiff_t>(k));
+            }));
+        auto cfg = ms::spec_lane_config(ml::kStepRows, false, 1024U);
+        cfg.prefer_model = true;
+        cfg.verify_ms = curve;
+        ms::SpecLane lane(cfg, &chain);
+        const auto* model_drafter = lane.model_drafter();
+        check(model_drafter != nullptr &&
+                  std::abs(model_drafter->arbiter().verify_ms(1U) - 40.0) < 1e-6 &&
+                  std::abs(model_drafter->arbiter().verify_ms(8U) - 96.0) < 1e-6,
+              "LaneSpeculator::Linear seeds BlockDrafter Arbiter from Lead::costs_");
+
+        const std::vector<std::uint32_t> prompt{1U, 2U, 3U, 4U};
+        lane.start(prompt, 5U);
+
+        // High confidence across all drafted positions: keep every row Arbiter requested without trimming.
+        next_conf = {0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F, 0.99F};
+        const auto high_rows = lane.prepare({64U, ml::kStepRows, prompt.size(), 0U, {}, 1U}, true);
+        check(last_requested_k >= 2U && high_rows.size() == 1U + last_requested_k &&
+                  chain.last_confidence().size() == last_requested_k && chain.trimmed() == 0U,
+              "BlockChain keeps full requested window when confidence is high");
+        std::vector<std::uint32_t> greedy(high_rows.size(), 42U), emitted;
+        (void)lane.finish(greedy, {}, 96.0, emitted);
+
+        // Sharp drop after position 1: confidence trimming cuts low-survival tail rows.
+        next_conf = {0.95F, 0.90F, 0.05F, 0.05F, 0.05F, 0.05F, 0.05F};
+        const auto trimmed_rows = lane.prepare({64U, ml::kStepRows, prompt.size() + 8U, 0U, {}, 1U}, true);
+        check(last_requested_k >= 3U && trimmed_rows.size() >= 2U &&
+                  trimmed_rows.size() < 1U + last_requested_k && chain.trimmed() >= 1U,
+              "BlockChain trims low-confidence tail rows using seeded verify curve");
+        greedy.assign(trimmed_rows.size(), 42U);
+        (void)lane.finish(greedy, {}, 56.0, emitted);
     }
     std::cout << "production Lead traces: " << failures << " failures\n";
     return failures == 0 ? 0 : 1;

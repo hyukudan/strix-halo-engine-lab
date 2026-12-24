@@ -136,6 +136,12 @@ struct Costs {
     void reset() { *this = Costs{}; }
     static void ema(double& c, double x) { c = c <= 0 ? x : 0.8 * c + 0.2 * x; }
     void observe(unsigned shape, std::uint32_t rows, double s) { ema(v[shape][rows], s); }
+    [[nodiscard]] bool has_observations() const noexcept {
+        for (const auto& row : v)
+            for (const double x : row)
+                if (x > 0.0) return true;
+        return false;
+    }
     [[nodiscard]] double at(unsigned shape, std::uint32_t rows) const {
         for (unsigned sh : {shape, 0U}) {
             double base = 0;
@@ -149,6 +155,12 @@ struct Costs {
             if (n > 0) return base / n * (1.0 + 0.12 * (rows - 1));
         }
         return 0.05 * (1.0 + 0.12 * (rows - 1));
+    }
+    [[nodiscard]] std::vector<double> verify_curve_ms(unsigned shape, std::uint32_t max_rows) const {
+        std::vector<double> out;
+        out.reserve(max_rows);
+        for (std::uint32_t r = 1U; r <= max_rows; ++r) out.push_back(at(shape, r) * 1e3);
+        return out;
     }
 };
 
@@ -1143,23 +1155,28 @@ private:
         r.speculator.reset();
         r.chain.reset();
         if (r.context) {
-            r.chain = std::make_unique<ms::BlockChain>([this, &r](std::uint32_t anchor, std::uint64_t pos, std::uint32_t k,
-                                        std::vector<std::uint32_t>& out) {
-                Control c;
-                c.command = static_cast<std::uint32_t>(Command::draft);
-                c.dslots = 1;
-                c.dslot[0] = r.slot;
-                c.danchor[0] = anchor;
-                c.dpos[0] = pos;
-                (void)exchange(eng_, c, lock_);
-                const auto d = adapter_.draft(r.state, anchor, pos);
-                out.assign(d.tokens.begin(), d.tokens.begin() + k);
-                r.drafted = true;
-            });
+            r.chain = std::make_unique<ms::BlockChain>(
+                ms::BlockChain::ScoredProposal([this, &r](std::uint32_t anchor, std::uint64_t pos, std::uint32_t k,
+                                                          std::vector<std::uint32_t>& out,
+                                                          std::vector<float>& confidence) {
+                    Control c;
+                    c.command = static_cast<std::uint32_t>(Command::draft);
+                    c.dslots = 1;
+                    c.dslot[0] = r.slot;
+                    c.danchor[0] = anchor;
+                    c.dpos[0] = pos;
+                    (void)exchange(eng_, c, lock_);
+                    const auto d = adapter_.draft(r.state, anchor, pos);
+                    out.assign(d.tokens.begin(), d.tokens.begin() + k);
+                    if (d.has_confidence) confidence.assign(d.confidence.begin(), d.confidence.begin() + k);
+                    else confidence.clear();
+                    r.drafted = true;
+                }));
         }
         auto config = ms::spec_lane_config(kStepRows, copy, lookup_tokens_);
         config.prefer_model = pol_.dspark_mode == ds::Mode::on;
         config.clock_ms = [] { return std::chrono::duration<double, std::milli>(Time::now().time_since_epoch()).count(); };
+        config.verify_ms = costs_.verify_curve_ms(slots_ > 1U ? 2U : 1U, kStepRows);
         r.speculator = std::make_unique<ms::SpecLane>(config, r.chain.get());
         r.speculator->start(store_.tokens(r.state), r.last);
     }

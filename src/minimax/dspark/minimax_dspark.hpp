@@ -38,11 +38,13 @@
 // - exp is declared_exp (IEEE basic operations only); argmax: larger value first, the lower id on ties.
 // Draft numerics never change the output tokens: the target verifies every drafted token greedily.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -210,6 +212,52 @@ struct Ring {
     std::vector<std::int64_t> position;                // [window], -1 = empty
     Ring();
 };
+
+// Serializable snapshot of one sequence's DSpark context ring (canonical zeros for invalid slots).
+struct ContextSnapshot {
+    std::vector<std::uint16_t> k, v;                   // [layers][window][512], invalid slots canonical zero
+    std::vector<std::int64_t> positions;               // [window], -1 = empty
+};
+
+inline constexpr std::size_t kContextSnapshotKvElements =
+    static_cast<std::size_t>(layers) * window * kv_width;
+inline constexpr std::size_t kContextSnapshotWireBytes =
+    2U * kContextSnapshotKvElements * sizeof(std::uint16_t) +
+    static_cast<std::size_t>(window) * sizeof(std::int64_t);
+
+// Validates that `src` contains every required DSpark context position for `frontier`
+// ([max(0, frontier - context_keys), frontier)) and returns a canonical snapshot trimmed to `frontier`
+// (positions >= frontier or outside the window cleared to -1 with zero K/V).
+// Returns std::nullopt if geometry is invalid or any required position is missing.
+[[nodiscard]] inline std::optional<ContextSnapshot> trim_context_snapshot(
+    const ContextSnapshot& src, std::uint64_t frontier) {
+    if (src.k.size() != kContextSnapshotKvElements ||
+        src.v.size() != kContextSnapshotKvElements ||
+        src.positions.size() != window)
+        return std::nullopt;
+    const std::uint64_t first = frontier > context_keys ? frontier - context_keys : 0U;
+    for (std::uint64_t p = first; p < frontier; ++p) {
+        if (src.positions[p % window] != static_cast<std::int64_t>(p))
+            return std::nullopt;
+    }
+    ContextSnapshot out = src;
+    for (std::uint32_t slot_p = 0; slot_p < window; ++slot_p) {
+        const std::int64_t v = out.positions[slot_p];
+        const bool keep = v >= 0 &&
+            static_cast<std::uint64_t>(v) >= first &&
+            static_cast<std::uint64_t>(v) < frontier &&
+            static_cast<std::uint64_t>(v) % window == slot_p;
+        if (!keep) {
+            out.positions[slot_p] = -1;
+            for (std::uint32_t l = 0; l < layers; ++l) {
+                const auto off = (static_cast<std::size_t>(l) * window + slot_p) * kv_width;
+                std::fill_n(out.k.begin() + static_cast<std::ptrdiff_t>(off), kv_width, std::uint16_t{0});
+                std::fill_n(out.v.begin() + static_cast<std::ptrdiff_t>(off), kv_width, std::uint16_t{0});
+            }
+        }
+    }
+    return out;
+}
 
 // Context of committed rows: taps [n][30720] f32 at positions pos0 .. pos0 + n - 1.
 void append_context(const Weights& w, Ring& ring, const float* taps_rows, std::size_t n, std::uint64_t pos0);
