@@ -249,11 +249,11 @@ struct Forward::Impl {
     // so default_payload_cache_budget() observes real post-KV free memory and preserves >= 16 GiB headroom.
     void ensure_engram_reader() const {
         if (engram_reader || engram_tables_desc.empty()) return;
-        const strix::engram::ReaderOptions ro{
-            .row_bytes = engram_tables_desc.row_format.bytes(),
-            .payload_cache_bytes = strix::engram::default_payload_cache_budget(),
-            .cache_i8_bf16 = engram_use_i8_cache,
-            .disk_row_scale = engram_tables_desc.row_format.scale};
+        strix::engram::ReaderOptions ro;
+        ro.row_bytes = engram_tables_desc.row_format.bytes();
+        ro.payload_cache_bytes = strix::engram::default_payload_cache_budget();
+        ro.cache_i8_bf16 = engram_use_i8_cache;
+        ro.disk_row_scale = engram_tables_desc.row_format.scale;
         if (engram_tables_desc.tables.size() == 1U) {
             engram_reader = std::make_unique<strix::engram::RowReader>(
                 engram_tables_desc.tables.front().file, engram_tables_desc.tables, ro);
@@ -595,7 +595,44 @@ struct Forward::Impl {
         std::uint32_t* rows_wire_i8 = nullptr;
         // Split TP2 verify head for greedy passes (STRIX_HY4_TP_VERIFY_SPLIT_HEAD, default on; both ranks must agree).
         bool verify_split_head = true;
+        // TP2 cross-node Engram ordinal sharding (STRIX_HY4_ENGRAM_TP_SHARD, default on; both ranks must agree):
+        // Rank 0 reads/caches ordinals {0,2}, Rank 1 reads/caches {1,3}; pairs exchange piggybacked on L0/L10 joins.
+        bool engram_shard = true;
+        std::uint8_t* engram_wire = nullptr;    // [2][2][engram_wire_slot] ping-pong device swap buffers
+        std::size_t engram_wire_slot = 0;
+        std::uint32_t engram_wire_flip = 0;
+        std::uint8_t* engram_remote = nullptr;  // [engram_layers][engram_remote_stride] peer-exchanged raw rows
+        std::size_t engram_remote_stride = 0;
+        std::uint8_t* rows_piggy_buf = nullptr; // active piggyback buffer for tp_rows_place (null = regular path)
+        std::size_t rows_piggy_stride = 0;      // per-rank byte stride in rows_piggy_buf
     } tp;
+    struct TpEngramExchange {
+        bool active = false;
+        std::uint32_t rows = 0;
+        std::size_t ord_bytes = 0;
+        htp::EngramShardPlan plan{};
+        const strix::engram::StepPrefetch::Scope* job = nullptr;
+        std::array<const std::uint8_t*, 8> local_host{};
+        std::uint32_t waited_mask = 0;
+        std::uint32_t exchanged_mask = 0;
+        void reset() noexcept {
+            active = false;
+            rows = 0;
+            ord_bytes = 0;
+            plan = {};
+            job = nullptr;
+            local_host.fill(nullptr);
+            waited_mask = 0;
+            exchanged_mask = 0;
+        }
+    } tp_engram_ex;
+    struct TpEngramExchangeGuard {
+        TpEngramExchange& ex;
+        explicit TpEngramExchangeGuard(TpEngramExchange& e) noexcept : ex(e) { ex.reset(); }
+        ~TpEngramExchangeGuard() { ex.reset(); }
+        TpEngramExchangeGuard(const TpEngramExchangeGuard&) = delete;
+        TpEngramExchangeGuard& operator=(const TpEngramExchangeGuard&) = delete;
+    };
     // The one-node form inside a TP rank for a scope: prefill (each rank runs the whole prompt) and the next-token block
     // (the drafter, rank 0 only). Both ranks hold the whole pack; no gather runs in the scope.
     struct TpOneNode {
@@ -2029,10 +2066,18 @@ struct Forward::Impl {
         if (tp.bf16) return strix::pair::bf16_wire::wire_bytes(per_rank);
         return per_rank * 4U;
     }
+    std::uint8_t* tp_engram_wire_next(std::size_t slot_bytes) {
+        if (slot_bytes > tp.engram_wire_slot)
+            throw std::logic_error("hy4 hip forward: tp engram piggyback larger than its slot");
+        tp.engram_wire_flip ^= 1U;
+        return tp.engram_wire + std::size_t{tp.engram_wire_flip} * 2U * tp.engram_wire_slot;
+    }
     // The join of a step share: `base` = [2][per_rank] FP32 (slot q = rank q's share).
     // With STRIX_TP2_WIRE_INT8=1: lossy INT8_G256 wire. With tp.bf16 (default): exact BF16 wire. Otherwise FP32 gather.
-    void tp_join(float* base, std::size_t per_rank, std::size_t next_per_rank = 0U) {
-        const std::size_t next_bytes = next_per_rank ? tp_join_bytes(next_per_rank) : 0U;
+    void tp_join(float* base, std::size_t per_rank, std::size_t next_per_rank = 0U, std::size_t next_bytes_override = 0U) {
+        const std::size_t next_bytes = next_bytes_override != 0U ? next_bytes_override
+                                     : next_per_rank             ? tp_join_bytes(next_per_rank)
+                                                                 : 0U;
         if (tp.int8_wire) {
             std::uint32_t* const wbuf = tp_wire_i8(per_rank);
             strix::xport::tp_join_exec::join_int8_g256_wire(tp.gather, s, base, wbuf, per_rank, tp.rank, tp.calls,
@@ -2047,6 +2092,62 @@ struct Forward::Impl {
         std::uint16_t* const wbuf = tp_wire(per_rank);
         strix::xport::tp_join_exec::join_bf16_wire(tp.gather, s, base, wbuf, per_rank, tp.rank, flag, tp.calls,
                                             [](hipError_t e, const char* what) { check(e, what); }, next_bytes);
+    }
+    // Same as tp_join, but when TP2 Engram ordinal sharding exchanges a pair on `layer` (L0 for {0,1}, L10 for {2,3}),
+    // appends this rank's local ordinal raw bytes after the FFN wire payload in the SAME symmetric swap (0 extra RTTs).
+    void tp_join_layer(float* base, std::size_t per_rank, std::uint32_t layer, std::size_t next_per_rank = 0U) {
+        const int pair = tp_engram_ex.active ? htp::engram_exchange_pair_at_layer(tp_engram_ex.plan, layer) : -1;
+        if (pair < 0) {
+            tp_join(base, per_rank, next_per_rank);
+            return;
+        }
+        const std::uint32_t local_ord = htp::engram_local_ordinal_for_pair(static_cast<std::uint32_t>(pair), tp.rank);
+        const std::uint32_t peer_ord = htp::engram_peer_ordinal_for_pair(static_cast<std::uint32_t>(pair), tp.rank);
+        if (tp_engram_ex.job != nullptr) {
+            if (const auto wseq = tp_engram_ex.job->wait_seq(local_ord); wseq != 0U) {
+                engram_ready->wait_on_stream(s, wseq);
+                tp_engram_ex.waited_mask |= (1U << local_ord);
+            }
+        }
+        const auto layout = htp::make_piggyback_layout(tp_join_bytes(per_rank), tp_engram_ex.ord_bytes);
+        std::uint8_t* const pbuf = tp_engram_wire_next(layout.slot_bytes);
+        std::uint8_t* const slot_mine = pbuf + std::size_t{tp.rank} * layout.slot_bytes;
+        std::uint8_t* const slot_peer = pbuf + std::size_t{1U - tp.rank} * layout.slot_bytes;
+        if (tp.int8_wire) {
+            namespace xiw = strix::xport::int8_g256_wire;
+            check(xiw::enqueue_pack(base + tp.rank * per_rank, reinterpret_cast<std::uint32_t*>(slot_mine), per_rank, s),
+                  "tp engram piggyback int8 pack");
+        } else if (tp.bf16) {
+            check(xbw::enqueue_pack(base + tp.rank * per_rank, reinterpret_cast<std::uint16_t*>(slot_mine), per_rank, flag, s),
+                  "tp engram piggyback bf16 pack");
+        } else {
+            check(hipMemcpyAsync(slot_mine, base + tp.rank * per_rank, layout.payload_bytes, hipMemcpyDeviceToDevice, s),
+                  "tp engram piggyback f32 pack");
+        }
+        check(hipMemcpyAsync(slot_mine + layout.engram_offset, tp_engram_ex.local_host[local_ord], layout.engram_bytes,
+                             hipMemcpyHostToDevice, s),
+              "tp engram piggyback upload");
+        const std::size_t next_bytes = next_per_rank ? tp_join_bytes(next_per_rank) : 0U;
+        strix::xport::tp_join_exec::swap(tp.gather, s, pbuf, layout.slot_bytes, layout.slot_bytes, tp.calls, next_bytes);
+        if (tp.int8_wire) {
+            namespace xiw = strix::xport::int8_g256_wire;
+            check(xiw::enqueue_place({reinterpret_cast<const std::uint32_t*>(pbuf), layout.slot_bytes / 4U,
+                                      xiw::contract::groups(per_rank), 0U, per_rank, per_rank, 1U, base, 2U * per_rank},
+                                     s),
+                  "tp engram piggyback int8 widen");
+        } else if (tp.bf16) {
+            check(xbw::enqueue_place({reinterpret_cast<const std::uint16_t*>(pbuf), layout.slot_bytes / 2U, 0U, per_rank,
+                                      per_rank, 1U, base, 2U * per_rank},
+                                     s),
+                  "tp engram piggyback bf16 widen");
+        } else {
+            check(hipMemcpyAsync(base + (1U - tp.rank) * per_rank, slot_peer, layout.payload_bytes, hipMemcpyDeviceToDevice, s),
+                  "tp engram piggyback f32 place");
+        }
+        check(hipMemcpyAsync(tp.engram_remote + std::size_t{peer_ord} * tp.engram_remote_stride,
+                             slot_peer + layout.engram_offset, layout.engram_bytes, hipMemcpyDeviceToDevice, s),
+              "tp engram piggyback store peer");
+        tp_engram_ex.exchanged_mask |= (1U << peer_ord);
     }
     void allocate_tp() {
         const std::size_t m = htp::moe(0U, c.top_k, c.latent, c.shared_ff).slot;
@@ -2065,6 +2166,20 @@ struct Forward::Impl {
         if (tp.int8_wire && tp.wire_i8.base() == nullptr) {
             const std::size_t i8_slot = strix::pair::int8_g256_wire::wire_words(wire_slot);
             tp.wire_i8.bind(alloc<std::uint32_t>(4U * i8_slot), i8_slot);
+        }
+        if (tp.engram_shard && !c.engram_layers.empty()) {
+            const std::size_t max_rows = std::max<std::size_t>(1U, vr.max);
+            const std::size_t max_ord_bytes = max_rows * std::size_t{c.engram_heads()} * engram_raw_row_bytes();
+            const std::size_t max_base_bytes = wire_slot * 4U;
+            const auto layout = htp::make_piggyback_layout(max_base_bytes, max_ord_bytes);
+            if (tp.engram_wire == nullptr) {
+                tp.engram_wire_slot = layout.slot_bytes;
+                tp.engram_wire = alloc<std::uint8_t>(4U * tp.engram_wire_slot);
+            }
+            if (tp.engram_remote == nullptr) {
+                tp.engram_remote_stride = max_ord_bytes;
+                tp.engram_remote = alloc<std::uint8_t>(c.engram_layers.size() * tp.engram_remote_stride);
+            }
         }
     }
 
@@ -2087,13 +2202,30 @@ struct Forward::Impl {
         return {begin, count};
     }
 
+    [[nodiscard]] htp::EngramShardPlan tp_engram_shard_plan() const {
+        const bool ok = tp.engram_shard && tp.world == 2U && engram_async && !timing && engram_windows.empty() &&
+                        first == 0U && last == c.layers && tp.engram_wire != nullptr && tp.engram_remote != nullptr &&
+                        c.engram_layers.size() <= tp_engram_ex.local_host.size();
+        return htp::make_engram_shard_plan(c.engram_layers, tp.rank, tp.world, ok);
+    }
+
+    [[nodiscard]] std::uint64_t engram_wait_seq(const strix::engram::StepPrefetch::Scope& scope,
+                                                std::uint32_t ordinal) const noexcept {
+        if (tp_engram_ex.active &&
+            ((tp_engram_ex.exchanged_mask | tp_engram_ex.waited_mask) & (1U << ordinal)) != 0U) {
+            return 0U;
+        }
+        return scope.wait_seq(ordinal);
+    }
+
     [[nodiscard]] strix::engram::StepPrefetch::BonusKey make_engram_bonus_key(
         std::uint32_t position, std::span<const std::uint32_t> prefix_tokens, std::uint32_t tok,
-        std::uint32_t ord_begin, std::uint32_t ord_count) const noexcept {
+        std::uint32_t ord_begin, std::uint32_t ord_count, std::uint32_t ord_step = 1U) const noexcept {
         strix::engram::StepPrefetch::BonusKey key{};
         key.position = position;
         key.ord_begin = ord_begin;
         key.ord_count = ord_count;
+        key.ord_step = ord_step;
         const std::uint32_t max_n = std::min<std::uint32_t>(std::max<std::uint32_t>(1U, c.ngram), 8U);
         const std::uint32_t n = std::min<std::uint32_t>(position, max_n - 1U) + 1U;
         key.ngram_len = n;
@@ -2113,28 +2245,45 @@ struct Forward::Impl {
         if (!engram_async || timing || !engram_windows.empty() || vr.rows != 0U ||
             p != pos || tok >= c.vocab || tok == c.pad_token || c.engram_layers.empty())
             return;
-        const auto [ord_begin, ord_count] = local_engram_ordinal_range();
+        const auto shard = tp_engram_shard_plan();
+        std::uint32_t ord_begin = 0U, ord_count = 0U, ord_step = 1U;
+        if (shard.active) {
+            ord_begin = shard.local_ordinals.front();
+            ord_count = static_cast<std::uint32_t>(shard.local_ordinals.size());
+            ord_step = 2U;
+        } else {
+            std::tie(ord_begin, ord_count) = local_engram_ordinal_range();
+        }
         if (ord_count == 0U) return;
         ensure_engram_reader();
         if (!engram_reader) return;
-        const auto key = make_engram_bonus_key(p, tokens, tok, ord_begin, ord_count);
+        const auto key = make_engram_bonus_key(p, tokens, tok, ord_begin, ord_count, ord_step);
         const std::uint32_t heads = c.engram_heads();
         const std::span<const std::uint32_t> tail(key.tail.data(), key.ngram_len);
         std::vector<std::uint64_t> row_ids(heads);
         std::vector<strix::engram::RowRequest> req;
         req.reserve(std::size_t{ord_count} * heads);
         for (std::uint32_t k = 0; k < ord_count; ++k)
-            fill_engram_requests(tail, key.ngram_len - 1U, ord_begin + k, row_ids, req);
+            fill_engram_requests(tail, key.ngram_len - 1U, ord_begin + k * ord_step, row_ids, req);
         engram_prefetch.start_bonus(*engram_reader, key, heads, engram_raw_row_bytes(), std::move(req));
     }
 
     [[nodiscard]] strix::engram::StepPrefetch::Scope start_step_engram_async(std::uint32_t q, bool& preloaded) {
         preloaded = false;
+        tp_engram_ex.reset();
         if (!engram_async || c.engram_layers.empty() || tokens[q] == c.pad_token) {
             cancel_bonus_engram();
             return {};
         }
-        const auto [ord_begin, ord_count] = local_engram_ordinal_range();
+        const auto shard = tp_engram_shard_plan();
+        std::uint32_t ord_begin = 0U, ord_count = 0U, ord_step = 1U;
+        if (shard.active) {
+            ord_begin = shard.local_ordinals.front();
+            ord_count = static_cast<std::uint32_t>(shard.local_ordinals.size());
+            ord_step = 2U;
+        } else {
+            std::tie(ord_begin, ord_count) = local_engram_ordinal_range();
+        }
         if (ord_count == 0U) {
             cancel_bonus_engram();
             return {};
@@ -2155,11 +2304,19 @@ struct Forward::Impl {
         plan.speculative = false;
         plan.ordinals.reserve(ord_count);
         for (std::uint32_t k = 0; k < ord_count; ++k) {
-            const std::uint32_t ord = ord_begin + k;
-            plan.ordinals.push_back({ord, engram_stage + std::size_t{ord} * slot, slot});
+            const std::uint32_t ord = ord_begin + k * ord_step;
+            std::uint8_t* const dst = engram_stage + std::size_t{ord} * slot;
+            plan.ordinals.push_back({ord, dst, slot});
+            if (shard.active) tp_engram_ex.local_host[ord] = dst;
+        }
+        if (shard.active) {
+            tp_engram_ex.active = true;
+            tp_engram_ex.rows = 1U;
+            tp_engram_ex.ord_bytes = slot;
+            tp_engram_ex.plan = shard;
         }
         const auto key = make_engram_bonus_key(q, std::span<const std::uint32_t>(tokens.data(), q), tokens[q],
-                                               ord_begin, ord_count);
+                                               ord_begin, ord_count, ord_step);
         if (engram_prefetch.consume_bonus(key, plan.ordinals, slot, engram_reader.get())) {
             engram_reader->commit_speculative(1U);
             preloaded = true;
@@ -2172,7 +2329,7 @@ struct Forward::Impl {
         if (ord_count > 1U) {
             plan.stage2_requests.reserve(std::size_t{ord_count - 1U} * heads);
             for (std::uint32_t k = 1U; k < ord_count; ++k)
-                fill_engram_requests(tokens, q, ord_begin + k, row_ids, plan.stage2_requests);
+                fill_engram_requests(tokens, q, ord_begin + k * ord_step, row_ids, plan.stage2_requests);
         }
         if (!engram_ready) engram_ready.emplace();
         preloaded = true;
@@ -2189,27 +2346,33 @@ struct Forward::Impl {
         if (tokens[q] == c.pad_token) return;  // masked position: the Engram output is zero
         const std::size_t rb = engram_raw_row_bytes();
         const std::size_t slot = std::size_t{c.engram_heads()} * rb;
-        const std::span<std::uint8_t> host(engram_stage + std::size_t{ordinal} * slot, slot);
-        if (preloaded) {
-            if (wait_seq != 0U) engram_ready->wait_on_stream(s, wait_seq);
+        const bool remote_ready = tp_engram_ex.active && (tp_engram_ex.exchanged_mask & (1U << ordinal)) != 0U;
+        const std::uint8_t* rows_dev = erows;
+        if (remote_ready) {
+            rows_dev = tp.engram_remote + std::size_t{ordinal} * tp.engram_remote_stride;
         } else {
-            auto& rows = engram_row_ids;
-            auto& req = engram_row_requests;
-            rows.resize(c.engram_heads());
-            req.clear();
-            fill_engram_requests(tokens, q, ordinal, rows, req);
-            // pinned slot of this Engram ordinal: the copy never waits for the stream, so the host read overlaps the GPU's work
-            const std::size_t bytes = rows.size() * rb;
-            if (bytes > slot) throw std::runtime_error("hy4 hip forward: Engram rows exceed the staging slot");
-            ensure_engram_reader();
-            if (speculative) engram_reader->read_speculative(req, host, c.engram_heads(), spec_token_index);
-            else engram_reader->read(req, host);
+            const std::span<std::uint8_t> host(engram_stage + std::size_t{ordinal} * slot, slot);
+            if (preloaded) {
+                if (wait_seq != 0U) engram_ready->wait_on_stream(s, wait_seq);
+            } else {
+                auto& rows = engram_row_ids;
+                auto& req = engram_row_requests;
+                rows.resize(c.engram_heads());
+                req.clear();
+                fill_engram_requests(tokens, q, ordinal, rows, req);
+                // pinned slot of this Engram ordinal: the copy never waits for the stream, so the host read overlaps the GPU's work
+                const std::size_t bytes = rows.size() * rb;
+                if (bytes > slot) throw std::runtime_error("hy4 hip forward: Engram rows exceed the staging slot");
+                ensure_engram_reader();
+                if (speculative) engram_reader->read_speculative(req, host, c.engram_heads(), spec_token_index);
+                else engram_reader->read(req, host);
+            }
+            check(hipMemcpyAsync(erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram rows upload");
         }
-        check(hipMemcpyAsync(erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram rows upload");
         strix::engram::RowPrepView pv;
         pv.form = strix::engram::RowPrepForm::head_rms_bf16;
         pv.fmt = engram_row_format;
-        pv.rows = erows;
+        pv.rows = rows_dev;
         pv.row_count = c.engram_heads();
         pv.out = e;
         pv.norm_weight = t(blk(l, "engram_lookup_norm.weight")).f();
@@ -2473,9 +2636,15 @@ struct Forward::Impl {
                 linear_rows(blk(l, "ffn_up.weight"), xn, h, c.dense_ff, fr, up);
                 glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + fr.first, up + fr.first, fr.count, glu::no_clamp, act + fr.first, s);
             }
-            if (par) tp_join(act, fr.count, hr.count);
+            if (par) {
+                const bool piggy_down =
+                    tp_engram_ex.active && htp::engram_exchange_pair_at_layer(tp_engram_ex.plan, l) >= 0;
+                const std::size_t down_next_bytes =
+                    piggy_down ? htp::make_piggyback_layout(tp_join_bytes(hr.count), tp_engram_ex.ord_bytes).slot_bytes : 0U;
+                tp_join(act, fr.count, hr.count, down_next_bytes);
+            }
             linear_rows(blk(l, "ffn_down.weight"), act, c.dense_ff, h, hr, f);
-            if (par) tp_join(f, hr.count);
+            if (par) tp_join_layer(f, hr.count, l);
         } else {
             linear(blk(l, "ffn_gate_inp.weight"), xn, h, c.experts, rlog, false);
             strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(rlog, t(blk(l, "exp_probs_b.bias")).f(), ids, rw, 1U, s);
@@ -2550,7 +2719,7 @@ struct Forward::Impl {
                 linear_rows(blk(l, "ffn_up_shexp.weight"), xn, h, c.shared_ff, sr, up);
                 glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + sr.first, up + sr.first, sr.count, glu::no_clamp,
                                                                       tp.moe + m.act_mine, s);
-                tp_join(tp.moe, m.slot);
+                tp_join_layer(tp.moe, m.slot, l);
                 check(hipMemcpy2DAsync(act, sr.count * 4U, tp.moe + m.act_first, m.act_pitch * 4U, sr.count * 4U, 2U,
                                        hipMemcpyDeviceToDevice, s),
                       "shared activation join");
@@ -3484,8 +3653,10 @@ struct Forward::Impl {
         times = {};
         auto mark = std::chrono::steady_clock::now();
         const auto start = mark;
+        TpEngramExchangeGuard engram_ex_guard(tp_engram_ex);
         bool step_engram_preloaded = false;
         auto engram_job = start_step_engram_async(pos, step_engram_preloaded);
+        if (tp_engram_ex.active) tp_engram_ex.job = &engram_job;
         hpos = {pos, pos / kIdxRatio * kIdxRatio, pos / kIdxRatio, 0U};
         stage->pos = hpos;  // pinned: the copy does not wait for the stream
         check(hipMemcpyAsync(dpos, stage->pos.data(), sizeof hpos, hipMemcpyHostToDevice, s), "position upload");
@@ -3513,7 +3684,7 @@ struct Forward::Impl {
             const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
             if (found != c.engram_layers.end()) {
                 const auto ordinal = static_cast<std::uint32_t>(found - c.engram_layers.begin());
-                engram(l, ordinal, x0, false, 0U, step_engram_preloaded, engram_job.wait_seq(ordinal));
+                engram(l, ordinal, x0, false, 0U, step_engram_preloaded, engram_wait_seq(engram_job, ordinal));
                 sync_time(times.engram, mark);
             }
             site(l, "hc_attn", "attn_norm.weight", [&] { attention(l); });
@@ -4557,6 +4728,7 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather) {
     (void)htp::moe(rank, c.top_k, c.latent, c.shared_ff);
     im.screened_head.reset();
     im.tp.int8_wire = strix::pair::int8_g256_wire::int8_wire_enabled(false);
+    im.tp.engram_shard = rows::tp_engram_shard_enabled();
     im.allocate_tp();
     im.tp.rank = rank;
     im.tp.world = 2U;
@@ -4576,7 +4748,9 @@ std::string Forward::tp_receipt() const {
     const std::uint64_t sent = impl_->tp.int8_wire ? (n.bytes - logits) / 4U + logits
                              : impl_->tp.bf16      ? (n.bytes - logits) / 2U + logits
                                                    : n.bytes;
-    return "hy4 tp: rank " + std::to_string(impl_->tp.rank) + " of 2 (heads, o_proj / FFN / shared rows, routed slots 8 + 8, vocab halves); " +
+    const auto eshard = impl_->tp_engram_shard_plan();
+    return "hy4 tp: rank " + std::to_string(impl_->tp.rank) + " of 2 (heads, o_proj / FFN / shared rows, routed slots 8 + 8, vocab halves" +
+           (eshard.active ? ", engram ordinal shard" : "") + "); " +
            std::to_string(n.gathers) + " gathers per step, " + std::to_string(sent / 1024U) + " KiB sent per rank per step (joins " +
            (impl_->tp.int8_wire ? "int8_g256 wire" : impl_->tp.bf16 ? "bf16 exact wire" : "f32") + "); " + std::to_string(impl_->tp.calls) + " gathers so far";
 }

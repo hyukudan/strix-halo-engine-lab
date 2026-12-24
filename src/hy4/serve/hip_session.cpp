@@ -666,7 +666,9 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                           decode.tensor_contract(),
                           (use_channel ? 1ULL : 0ULL) | (direct_open ? 2ULL : 0ULL) |
                               (hb::rows::tp_verify_split_head_enabled() ? 4ULL : 0ULL) |
-                              (pair::int8_g256_wire::int8_wire_enabled(false) ? 8ULL : 0ULL),
+                              (pair::int8_g256_wire::int8_wire_enabled(false) ? 8ULL : 0ULL) |
+                              (hb::rows::tp_engram_shard_enabled() ? 16ULL : 0ULL) |
+                              (envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true) ? 32ULL : 0ULL),
                           local->options.prompt_window_band};
         (void)pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); });
     }

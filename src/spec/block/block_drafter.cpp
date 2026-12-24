@@ -1,6 +1,7 @@
 #include "strix/spec/block/block_drafter.hpp"
 
 #include "strix/env_flags.hpp"
+#include "strix/spec/lookup/suffix_tail.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
 #include "strix/spec/draft/fixed_depth.hpp"
@@ -54,6 +55,23 @@ BlockDrafter::BlockDrafter(BlockConfig config, ChainDrafter* chain)
 }
 
 double BlockDrafter::now_ms() const { return config_.clock_ms(); }
+
+void BlockDrafter::commit(std::span<const std::uint32_t> tokens, const SamPromptPtr& shared_prompt) {
+    if (proposer_) proposer_->commit(tokens, shared_prompt);
+    if (!config_.suffix_tail.enabled || tokens.empty()) return;
+    if (!suffix_sam_) {
+        const SamLimits limits{};
+        SamPromptPtr prefix = shared_prompt;
+        auto reused = sam_prefix_size(prefix, tokens, limits.prompt_states);
+        if (!reused) {
+            prefix = make_sam_prompt(tokens, limits.prompt_states);
+            reused = tokens.size();
+        }
+        suffix_sam_.emplace(std::move(prefix), limits.generation_states);
+        tokens = tokens.subspan(reused);
+    }
+    if (!tokens.empty()) suffix_sam_->commit(tokens);
+}
 
 void BlockDrafter::set_row_rule(const RowRule& rule) {
     if (sampled_ != rule.sampled()) {
@@ -268,6 +286,39 @@ Block BlockDrafter::complete(Plan&& plan, const StepParams& params, bool trim_st
         if (b.drafts.empty()) b.source = Source::serial;
         else take_runner_ups(b, b.copy, b.ext);
     }
+    // Post-chain O(1) incremental DualSam suffix-tail extension (skipped when pre-launched: trim_stop == false).
+    if (config_.suffix_tail.enabled && suffix_sam_ && trim_stop && !sampled_ && b.ext != 0U && !b.drafts.empty()) {
+        const auto lane_cap = 1U + draft_depth_for_lanes(
+            config_.arbiter.max_draft_by_live, params.live_lanes,
+            params.remaining > 0U ? params.remaining - 1U : 0U);
+        const auto max_rows = std::min({params.max_rows, params.remaining, config_.max_block,
+                                        config_.arbiter.windows.back(), kSamMaxDraft, lane_cap});
+        if (b.drafts.size() + 1U < max_rows) {
+            std::array<double, kSamMaxDraft + 1U> costs{};
+            for (std::uint32_t r = 1U; r <= max_rows; ++r)
+                costs[r] = arbiter_.verify_ms(r, params.context);
+            double surv = 1.0, exp_tok = 1.0;
+            for (std::uint32_t d = 1U; d <= b.drafts.size(); ++d) {
+                surv *= std::clamp(survival(b, d), 0.0, 1.0);
+                exp_tok += surv;
+            }
+            if (surv > 0.0) {
+                SuffixTailPolicy policy{std::span<const double>(costs.data(), std::size_t{max_rows} + 1U)};
+                policy.survival = surv;
+                policy.expected = std::max(1.0, exp_tok);
+                policy.prior = config_.suffix_tail.prior;
+                policy.max_total_rows = max_rows;
+                policy.min_match = config_.suffix_tail.min_match;
+                policy.wide_match = config_.suffix_tail.wide_match;
+                const auto added = append_suffix_tail(*suffix_sam_, b.drafts, policy);
+                if (added != 0U) {
+                    b.suffix_tail = added;
+                    if (!b.alts.empty()) b.alts.resize(b.drafts.size(), kNoToken);
+                    if (!b.alt_gap.empty()) b.alt_gap.resize(b.drafts.size(), -1.0f);
+                }
+            }
+        }
+    }
     // If this linear proposal reaches a stop token, the target either
     // diverges earlier or stops at that token. It needs the row that selects
     // the stop, but never the rows that consume it or follow it.
@@ -279,7 +330,8 @@ Block BlockDrafter::complete(Plan&& plan, const StepParams& params, bool trim_st
         if (stop != b.drafts.end()) {
             b.drafts.resize(kept);
             b.copy = std::min(b.copy, kept);
-            b.ext = kept - b.copy;
+            b.ext = std::min(b.ext, kept - b.copy);
+            b.suffix_tail = kept - b.copy - b.ext;
         }
     }
     if (b.source != Source::serial) place_siblings(b, params);
@@ -487,7 +539,7 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     Outcome o;
     o.source = b.source;
     o.bucket = b.bucket;
-    o.proposed = b.source == Source::lookup ? b.copy : std::uint32_t(b.drafts.size());
+    o.proposed = b.source == Source::lookup ? b.copy : static_cast<std::uint32_t>(b.drafts.size()) - b.suffix_tail;
     o.accepted = std::min(accepted, o.proposed);
     // The verifier can emit a matching stop token without committing its row.
     // It is not a rejected proposal for acceptance calibration.
@@ -696,7 +748,8 @@ StepRecord BlockSpeculator::settle(const Offer& offer, Block&& block, std::span<
     if (greedy.size() < block.rows()) {
         block.drafts.resize(greedy.size() - 1U);
         block.copy = std::min(block.copy, static_cast<std::uint32_t>(block.drafts.size()));
-        block.ext = static_cast<std::uint32_t>(block.drafts.size()) - block.copy;
+        block.ext = std::min(block.ext, static_cast<std::uint32_t>(block.drafts.size()) - block.copy);
+        block.suffix_tail = static_cast<std::uint32_t>(block.drafts.size()) - block.copy - block.ext;
         if (block.drafts.empty()) block.source = Source::serial;
     }
     const auto emitted = greedy.first(keep);

@@ -83,6 +83,12 @@ inline bool tp_verify_split_head_enabled() noexcept {
     return strix::envcfg::flag("STRIX_HY4_TP_VERIFY_SPLIT_HEAD", true);
 }
 
+// TP2 cross-node Engram ordinal sharding (Rank 0 -> {0,2}, Rank 1 -> {1,3} piggybacked on L0/L10 joins, 0 extra RTTs).
+// Off switch: STRIX_HY4_ENGRAM_TP_SHARD=0 (both ranks must agree).
+inline bool tp_engram_shard_enabled() noexcept {
+    return strix::envcfg::flag("STRIX_HY4_ENGRAM_TP_SHARD", true);
+}
+
 // Verify-row attention same-input Q8_0 projection group (attn_gate, attn_q_a, attn_kv_a_mqa, indexer.attn_k in one
 // launch per <= 8-row window; bitwise == separate launches). Off switch: STRIX_HY4_VERIFY_ATTN_GROUP=0.
 inline bool verify_attn_group_enabled() noexcept {
@@ -95,9 +101,9 @@ inline bool verify_q8_glu_enabled() noexcept {
     return strix::envcfg::flag("STRIX_HY4_VERIFY_Q8_GLU", true, strix::EnvFlagMatch::exact);
 }
 
-// WP-5 suffix-tail extension (default off, opt-in via STRIX_SPEC_SUFFIX_TAIL=1).
+// O(1) incremental DualSam suffix-tail extension on Hy4 / Hy4.1-flash (default on; rollback: STRIX_SPEC_SUFFIX_TAIL=0).
 inline bool suffix_tail_enabled() noexcept {
-    return strix::envcfg::flag("STRIX_SPEC_SUFFIX_TAIL", false);
+    return strix::envcfg::flag("STRIX_SPEC_SUFFIX_TAIL", true);
 }
 
 // Miss-budget width gating hook (default off, opt-in via STRIX_SPEC_MISS_BUDGET=1).
@@ -111,7 +117,7 @@ inline bool miss_budget_enabled() noexcept {
 [[nodiscard]] inline unsigned extend_hy4_suffix_tail(
     const spec::DualSam& sam, std::vector<std::uint32_t>& chain, unsigned max_total_rows,
     std::span<const double> verify_ms = {}, double survival = 1.0, double expected = 1.0, double prior = 1.0,
-    unsigned min_match = 4U, unsigned wide_match = 8U, unsigned max_tail = spec::kSamMaxDraft) {
+    unsigned min_match = 3U, unsigned wide_match = 8U, unsigned max_tail = spec::kSamMaxDraft) {
     const unsigned cap = std::min(max_total_rows, spec::kSpecMaxVerifyRows);
     if (chain.empty() || cap <= chain.size() + 1U || max_tail == 0U) return 0U;
     std::vector<double> costs;
@@ -715,7 +721,7 @@ struct SpecOptions {
     // tensor-parallel pair: the next-token block runs on both ranks with their shares (Forward::set_nextn_tp; rank 1 replays
     // the draft rounds on its own chain); false = the one-node block on rank 0 while rank 1 waits. Both ranks must agree.
     bool draft_tp = true;
-    // WP-5 suffix-tail extension (STRIX_SPEC_SUFFIX_TAIL=1, default off) and
+    // O(1) incremental DualSam suffix-tail extension (default on; rollback: STRIX_SPEC_SUFFIX_TAIL=0) and
     // miss-budget width gating (STRIX_SPEC_MISS_BUDGET=1, default off).
     bool suffix_tail = suffix_tail_enabled();
     bool miss_budget = miss_budget_enabled();
@@ -831,6 +837,8 @@ inline void tune_drafter(spec::BlockConfig& config, const SpecOptions& o) {
     config.chain_seed_step_ms = o.chain_step_ms;
     config.chain_seed_flush_ms = o.chain_flush_ms;
     config.fixed_costs = !o.verify_ms.empty();
+    config.suffix_tail.enabled = o.suffix_tail;
+    config.suffix_tail.min_match = 3U;
 }
 inline void seed_drafter(spec::BlockDrafter& d, const SpecOptions& o, std::span<const double> survival) {
     d.seed_verify_curve(std::span(o.verify_ms), o.max_rows);

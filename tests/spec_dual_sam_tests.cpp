@@ -1,4 +1,5 @@
 #include "strix/spec/block/block_drafter.hpp"
+#include "strix/spec/lookup/suffix_tail.hpp"
 #include "strix/spec/suffix_automaton.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/spec/verify/row_rule.hpp"
@@ -527,6 +528,68 @@ void stochastic_streams() {
               std::ranges::equal(target.committed, std::span(serial).first(n)), "sampled stream/state identity");
     }
 }
+
+void incremental_probe_parity() {
+    std::mt19937 random(94217);
+    constexpr std::array<Id, 8> alphabet{0, UINT32_MAX, 0x80000000U, 1, 3, 5, 37, 91};
+    for (Id trial = 0; trial < 200U; ++trial) {
+        const auto symbols = 1U + trial % alphabet.size();
+        const auto token = [&] { return alphabet[random() % symbols]; };
+        Ids prompt(random() % 64U), gen;
+        std::ranges::generate(prompt, token);
+        const sp::SamLimits limits{static_cast<Id>(3U + random() % 96U), static_cast<Id>(3U + random() % 80U)};
+        sp::DualSam sam(prompt, limits);
+        for (Id step = 0; step < 120U; ++step) {
+            if (step % 4U == 0U) {
+                const Id prefix_len = static_cast<Id>(random() % 6U);
+                Ids extra(prefix_len);
+                std::ranges::generate(extra, token);
+                const Id gamma = static_cast<Id>(1U + random() % sp::kSamMaxDraft);
+                sp::DualSam::ProbeState state{};
+                const auto inc = sam.begin_probe(gamma, extra, state);
+                const auto ref = sam.propose(gamma, extra);
+                compare(inc, ref);
+                // Step incrementally by up to 8 tokens (both continuation tokens and random tokens)
+                // and verify exact parity vs full-scan propose(1, extra) on every step.
+                const Id steps = static_cast<Id>(1U + random() % 8U);
+                for (Id k = 0; k < steps; ++k) {
+                    const Id next_tok = (k < inc.count && (random() % 2U == 0U)) ? inc.tokens[k] : token();
+                    extra.push_back(next_tok);
+                    const auto m_inc = sam.advance_probe(state, next_tok);
+                    const auto m_ref = sam.propose(1U, extra);
+                    check(m_inc.source == m_ref.source && m_inc.match_len == m_ref.match_len &&
+                              m_inc.hit_count == m_ref.hit_count && m_inc.source_end == m_ref.source_end,
+                          "incremental probe disagreed with full-scan propose(1, extra)");
+                }
+            }
+            if (random() % 7U == 0U) {
+                const auto oldest = static_cast<std::size_t>(sam.oldest_generation());
+                gen.resize(oldest + random() % (gen.size() - oldest + 1U));
+                check(sam.rewind(gen.size()), "rewind within history failed");
+            } else {
+                gen.push_back(token());
+                sam.append(gen.back());
+            }
+        }
+    }
+}
+
+void suffix_tail_zero_alloc() {
+    const Ids history{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 40,
+                      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 41};
+    sp::DualSam sam(history);
+    std::array<double, 18> costs{};
+    costs.fill(8.0);
+    sp::SuffixTailPolicy policy{costs, 0.5, 2.0, 0.5, 17U};
+    Ids chain{1, 2, 3, 4, 5, 6, 7, 8};
+    chain.reserve(16U);
+    allocations = 0;
+    count_allocations = true;
+    const unsigned added = sp::append_suffix_tail(sam, chain, policy);
+    count_allocations = false;
+    check(added == 4U && chain.size() == 12U, "suffix tail expected 4 appended tokens");
+    check(allocations == 0U, "incremental append_suffix_tail must perform zero heap allocations");
+}
 }  // namespace
 
 int main() {
@@ -541,6 +604,8 @@ int main() {
         hybrid_and_stops();
         distribution();
         stochastic_streams();
+        incremental_probe_parity();
+        suffix_tail_zero_alloc();
         std::cout << "Dual-SAM host checks passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& e) {

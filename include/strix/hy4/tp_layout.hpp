@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -156,6 +157,87 @@ template <class C, class BytesOf>
                     std::uint64_t{d.dense_layers} * (d.dense_ff / 2U + d.hidden / 2U) +
                     std::uint64_t{moe_layers} * moe(0U, d.top_k, d.latent, d.shared_ff).slot + d.vocab / 2U);
     return s;
+}
+
+// ---- TP2 cross-node Engram ordinal sharding (PR-4: Rank 0 -> {0,2,...}, Rank 1 -> {1,3,...}) ----
+// Piggybacks each pair (2p, 2p+1) onto the existing FFN TP join at layer engram_layers[p] - 1
+// (L0 for {0,1}, L10 for {2,3} on Hy4/Hy4.1 {1,11,21,31}): 0 extra USB4 RTTs, 2x cluster cache
+// capacity, 0.5x per-node NVMe IOPS, bitwise EXACT parity vs unsharded TP2.
+[[nodiscard]] constexpr std::uint32_t engram_owner_rank(std::uint32_t ordinal) noexcept {
+    return ordinal & 1U;
+}
+
+[[nodiscard]] constexpr std::uint32_t engram_peer_ordinal(std::uint32_t ordinal) noexcept {
+    return ordinal ^ 1U;
+}
+
+[[nodiscard]] constexpr std::uint32_t engram_local_ordinal_for_pair(std::uint32_t pair, std::uint32_t rank) noexcept {
+    return 2U * pair + (rank & 1U);
+}
+
+[[nodiscard]] constexpr std::uint32_t engram_peer_ordinal_for_pair(std::uint32_t pair, std::uint32_t rank) noexcept {
+    return 2U * pair + ((rank & 1U) ^ 1U);
+}
+
+struct EngramShardPlan {
+    bool active = false;
+    std::uint32_t rank = 0;
+    std::uint32_t total_ordinals = 0;
+    std::vector<std::uint32_t> local_ordinals;
+    std::vector<std::uint32_t> exchange_layers;  // pair p exchanges (2p, 2p+1) on FFN join of exchange_layers[p]
+};
+
+[[nodiscard]] inline EngramShardPlan make_engram_shard_plan(std::span<const std::uint32_t> engram_layers,
+                                                            std::uint32_t rank, std::uint32_t world,
+                                                            bool enabled) {
+    EngramShardPlan plan;
+    plan.rank = rank;
+    plan.total_ordinals = static_cast<std::uint32_t>(engram_layers.size());
+    if (!enabled || world != 2U || rank > 1U || engram_layers.size() < 2U || (engram_layers.size() % 2U) != 0U) {
+        return plan;
+    }
+    if (engram_layers[0] == 0U) return plan;
+    const std::size_t pairs = engram_layers.size() / 2U;
+    std::vector<std::uint32_t> exchange;
+    exchange.reserve(pairs);
+    for (std::size_t p = 0; p < pairs; ++p) {
+        if (engram_layers[p] == 0U) return plan;
+        const std::uint32_t ex_layer = engram_layers[p] - 1U;
+        if (ex_layer >= engram_layers[2U * p] || ex_layer >= engram_layers[2U * p + 1U]) return plan;
+        if (p != 0U && ex_layer <= exchange.back()) return plan;
+        exchange.push_back(ex_layer);
+    }
+    plan.active = true;
+    plan.exchange_layers = std::move(exchange);
+    plan.local_ordinals.reserve(pairs);
+    for (std::uint32_t p = 0; p < pairs; ++p) {
+        plan.local_ordinals.push_back(engram_local_ordinal_for_pair(p, rank));
+    }
+    return plan;
+}
+
+[[nodiscard]] inline int engram_exchange_pair_at_layer(const EngramShardPlan& plan, std::uint32_t layer) noexcept {
+    if (!plan.active) return -1;
+    for (std::size_t p = 0; p < plan.exchange_layers.size(); ++p) {
+        if (plan.exchange_layers[p] == layer) return static_cast<int>(p);
+    }
+    return -1;
+}
+
+// 16-byte aligned piggyback wire layout: [FFN wire payload | pad | raw Engram ordinal bytes | pad].
+// Satisfies 2B (BF16), 4B (FP32 / INT8_G256 words), and 16B (float4 / DMA) alignment.
+struct PiggybackLayout {
+    std::size_t payload_bytes = 0;
+    std::size_t engram_offset = 0;
+    std::size_t engram_bytes = 0;
+    std::size_t slot_bytes = 0;
+};
+
+[[nodiscard]] constexpr PiggybackLayout make_piggyback_layout(std::size_t payload_bytes,
+                                                              std::size_t engram_bytes) noexcept {
+    const std::size_t offset = (payload_bytes + 15U) & ~std::size_t{15U};
+    const std::size_t slot = (offset + engram_bytes + 15U) & ~std::size_t{15U};
+    return {payload_bytes, offset, engram_bytes, slot};
 }
 
 }  // namespace strix::hy4::tp

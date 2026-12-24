@@ -2309,6 +2309,135 @@ void test_step_prefetch_async_exactness_and_safety() {
     for (const auto& p : paths) std::filesystem::remove(p);
 }
 
+void test_step_prefetch_tp2_parity_shard() {
+    using namespace strix::engram;
+    constexpr std::uint32_t kOrds = 4U;
+    constexpr std::uint32_t kRowsPerTable = 64U;
+    constexpr std::uint32_t kHeads = 4U;
+    constexpr std::size_t rb = 192U;
+    constexpr std::size_t kSlotBytes = std::size_t{kHeads} * rb;
+    constexpr std::uint32_t kR = 4U;
+
+    std::vector<std::filesystem::path> paths;
+    std::vector<Table> tables;
+    for (std::uint32_t o = 0; o < kOrds; ++o) {
+        std::vector<std::uint8_t> data(std::size_t{kRowsPerTable} * rb);
+        for (std::uint32_t r = 0; r < kRowsPerTable; ++r)
+            for (std::size_t j = 0; j < rb; ++j)
+                data[std::size_t{r} * rb + j] = static_cast<std::uint8_t>((o * 53U + r * 11U + j * 3U) & 0xFFU);
+        const std::string name = "strix_engram_tp2_shard_t" + std::to_string(o) + ".bin";
+        paths.push_back(write_file(name.c_str(), data));
+        tables.push_back({0U, kRowsPerTable, paths.back()});
+    }
+
+    auto make_reqs_for = [&](std::uint32_t ord, std::uint32_t token_idx) {
+        std::vector<RowRequest> out;
+        out.reserve(kHeads);
+        for (std::uint32_t h = 0; h < kHeads; ++h)
+            out.push_back({ord, (std::uint64_t{token_idx} * 7U + ord * 5U + h * 3U) % kRowsPerTable});
+        return out;
+    };
+
+    {
+        ReaderOptions ro;
+        ro.row_bytes = static_cast<std::uint32_t>(rb);
+        ro.threads = 2U;
+        ro.direct_io = false;
+        ro.ring_io = false;
+        ro.payload_cache_bytes = 1ULL << 20U;
+        RowReader ref_reader(tables, ro);
+        RowReader r0_reader(tables, ro);
+        RowReader r1_reader(tables, ro);
+        StepPrefetch p0, p1;
+
+        // Reference unsharded read of all 4 ordinals across kR rows.
+        std::array<std::vector<std::uint8_t>, kOrds> ref_ord;
+        for (std::uint32_t o = 0; o < kOrds; ++o) {
+            ref_ord[o].resize(std::size_t{kR} * kSlotBytes);
+            std::vector<RowRequest> reqs;
+            for (std::uint32_t r = 0; r < kR; ++r) {
+                const auto rr = make_reqs_for(o, r + 1U);
+                reqs.insert(reqs.end(), rr.begin(), rr.end());
+            }
+            ref_reader.read(reqs, ref_ord[o]);
+        }
+
+        // BonusKey ord_step isolation: sharded bonus key (ord_step=2) must NOT match unsharded key (ord_step=1).
+        {
+            StepPrefetch::BonusKey sharded_key{};
+            sharded_key.position = 10U;
+            sharded_key.ngram_len = 2U;
+            sharded_key.tail[0] = 7U;
+            sharded_key.tail[1] = 8U;
+            sharded_key.ord_begin = 0U;
+            sharded_key.ord_count = 2U;
+            sharded_key.ord_step = 2U;
+            std::vector<RowRequest> breq;
+            for (std::uint32_t ord : {0U, 2U}) {
+                const auto rr = make_reqs_for(ord, 1U);
+                breq.insert(breq.end(), rr.begin(), rr.end());
+            }
+            p0.start_bonus(r0_reader, sharded_key, kHeads, rb, std::move(breq));
+            StepPrefetch::BonusKey unsharded_key = sharded_key;
+            unsharded_key.ord_step = 1U;
+            std::vector<std::uint8_t> dummy(2U * kSlotBytes);
+            std::array<StepPrefetch::OrdinalTarget, 2> targets{
+                StepPrefetch::OrdinalTarget{0U, dummy.data(), kSlotBytes},
+                StepPrefetch::OrdinalTarget{1U, dummy.data() + kSlotBytes, kSlotBytes}};
+            expect(!p0.consume_bonus(unsharded_key, targets, kSlotBytes, &r0_reader),
+                   "sharded BonusKey (ord_step=2) must not match unsharded BonusKey (ord_step=1)");
+        }
+
+        // Parity-sharded async prefetch: Rank 0 reads {0, 2}, Rank 1 reads {1, 3} -> 0.5x reads/node.
+        std::array<std::vector<std::uint8_t>, kOrds> r0_buf, r1_buf;
+        for (std::uint32_t o = 0; o < kOrds; ++o) {
+            r0_buf[o].assign(std::size_t{kR} * kSlotBytes, 0U);
+            r1_buf[o].assign(std::size_t{kR} * kSlotBytes, 0U);
+        }
+        auto run_rank = [&](RowReader& reader, StepPrefetch& pref, std::uint32_t rank,
+                            std::array<std::vector<std::uint8_t>, kOrds>& bufs) {
+            StepPrefetch::StepPlan plan;
+            plan.reader = &reader;
+            plan.rows = kR;
+            plan.heads = kHeads;
+            plan.raw_row_bytes = rb;
+            plan.speculative = true;
+            const std::uint32_t o0 = rank, o1 = rank + 2U;
+            plan.ordinals.push_back({o0, bufs[o0].data(), kSlotBytes});
+            plan.ordinals.push_back({o1, bufs[o1].data(), kSlotBytes});
+            for (std::uint32_t r = 0; r < kR; ++r) {
+                const auto r_s1 = make_reqs_for(o0, r + 1U);
+                plan.stage1_requests.insert(plan.stage1_requests.end(), r_s1.begin(), r_s1.end());
+                const auto r_s2 = make_reqs_for(o1, r + 1U);
+                plan.stage2_requests.insert(plan.stage2_requests.end(), r_s2.begin(), r_s2.end());
+            }
+            auto scope = pref.start(std::move(plan), {});
+            scope.finish();
+        };
+        const auto s0_before = r0_reader.stats().payload_misses;
+        const auto s1_before = r1_reader.stats().payload_misses;
+        run_rank(r0_reader, p0, 0U, r0_buf);
+        run_rank(r1_reader, p1, 1U, r1_buf);
+        const auto s0_misses = r0_reader.stats().payload_misses - s0_before;
+        const auto s1_misses = r1_reader.stats().payload_misses - s1_before;
+        expect(s0_misses == kR * kHeads * 2U && s1_misses == kR * kHeads * 2U,
+               "each TP2 rank reads exactly 2 of 4 ordinals (0.5x per-node I/O)");
+        // Simulated L0/L10 exchange: Rank 0 <-> Rank 1 for {0,1} and {2,3}.
+        r0_buf[1] = r1_buf[1];
+        r0_buf[3] = r1_buf[3];
+        r1_buf[0] = r0_buf[0];
+        r1_buf[2] = r0_buf[2];
+        for (std::uint32_t o = 0; o < kOrds; ++o) {
+            expect(r0_buf[o] == ref_ord[o] && r1_buf[o] == ref_ord[o],
+                   "sharded StepPrefetch + exchange matches unsharded RowReader bitwise");
+        }
+        p0.stop();
+        p1.stop();
+    }
+
+    for (const auto& p : paths) std::filesystem::remove(p);
+}
+
 } // namespace
 
 int main() {
@@ -2329,6 +2458,7 @@ int main() {
     test_cache_i8_bf16_codec_and_reader();
     test_hot_snapshot_comprehensive();
     test_step_prefetch_async_exactness_and_safety();
+    test_step_prefetch_tp2_parity_shard();
     if (failures == 0) std::printf("engram core tests: PASS\n");
     return failures == 0 ? 0 : 1;
 }
