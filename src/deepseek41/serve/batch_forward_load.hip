@@ -174,8 +174,9 @@ std::uint64_t pool_bytes_for(const TargetModel& model, const BatchForwardOptions
                                     attn::kKvEntryBytes + attn::kIdxEntryBytes);
 }
 
-// Activations and scratch of a step of up to max_rows rows (the constructor's allocations, term by term).
-std::uint64_t workspace_bytes_for(const TargetModel& model, const BatchForwardOptions& options) {
+// Activations and scratch of a step of up to max_rows rows (the constructor's allocations, term by term,
+// excluding the optional resident screened LM head).
+std::uint64_t base_workspace_bytes_for(const TargetModel& model, const BatchForwardOptions& options) {
     namespace attn = ds41::attn;
     const auto& c = model.config;
     const auto roles = attn::released_plan();
@@ -233,12 +234,70 @@ std::uint64_t workspace_bytes_for(const TargetModel& model, const BatchForwardOp
     return n;
 }
 
+// Resident bytes of the opt-in screened greedy LM head (STRIX_DS41_SCREENED_LM_HEAD=1; Q8_0 x FP32 plane + scratch).
+std::uint64_t screened_head_bytes_for(const TargetModel& model, const BatchForwardOptions& options,
+                                      bool hybrid_head, bool trellis_head, bool packed_head) {
+    if (options.world != 1U || options.sampling || options.gather_logits || options.slice_logits ||
+        hybrid_head || trellis_head || packed_head)
+        return 0U;
+    if (!strix::envcfg::flag("STRIX_DS41_SCREENED_LM_HEAD", false) || !core::screened_head_plan::enabled())
+        return 0U;
+    const auto& c = model.config;
+    if (c.hidden_size % 32U != 0U) return 0U;
+    const ManifestTensor* out_tensor = nullptr;
+    for (const auto& t : model.manifest.tensors) {
+        if (t.name == "output.weight") {
+            out_tensor = &t;
+            break;
+        }
+    }
+    if (out_tensor == nullptr || out_tensor->ggml_type != 8U) return 0U;
+    const unsigned rows = c.vocab_size;
+    const unsigned width = c.hidden_size;
+    const unsigned bits = core::screened_head_plan::kQ8PlaneBits;
+    if (!core::screened_head_plan::head_shape_supported(out_tensor, rows, width, bits)) return 0U;
+    const unsigned lanes = std::min<unsigned>(BatchForward::configured_row_limit(), core::screened_head_plan::kMaxLanes);
+    if (lanes == 0U) return 0U;
+    const std::size_t q8_stride = std::size_t{width / 32U} * 34U;
+    if (q8_stride > std::numeric_limits<std::size_t>::max() / rows) return 0U;
+    if (const auto opt = core::tiered_head::resolve(); opt.enabled) {
+        const core::tiered_head::Shape shape{
+            rows, width, core::tiered_head::Format::q8_0, q8_stride, core::tiered_head::Order::dense16, 0.0F};
+        if (!core::hip_tiered_head::admitted(shape) || !opt.shortlist || opt.shortlist > core::tiered_head::max_shortlist)
+            return 0U;
+        const core::tiered_head::Layout layout{
+            rows, width, std::min(opt.hot, rows), std::min(opt.shortlist, rows)};
+        const std::uint64_t plane_bytes =
+            std::uint64_t{layout.words()} * sizeof(std::uint32_t) +
+            std::uint64_t{layout.scales()} * sizeof(std::uint16_t) +
+            std::uint64_t{rows} * sizeof(core::tiered_head::Radius);
+        const unsigned cap = std::min(lanes, core::tiered_head::max_lanes);
+        return plane_bytes +
+               core::tiered_head::scratch_layout(layout, cap).bytes +
+               std::uint64_t{core::tiered_head::max_lanes} * sizeof(core::tiered_head::Stats);
+    }
+    const auto layout = core::screened_head::plane_layout(width, bits);
+    const std::uint64_t plane_bytes = std::uint64_t{rows} * (layout.row_bytes + 2U * sizeof(float));
+    const std::uint64_t scratch_bytes =
+        lanes == 1U
+            ? core::screened_head_plan::scratch_layout(rows, core::hip_screened_head::ResidentScreen::kCapacity).bytes
+            : core::screened_head_plan::lanes_layout(rows, core::hip_screened_head::ResidentScreen::kCapacity, lanes).bytes;
+    return plane_bytes + scratch_bytes;
+}
+
+std::uint64_t workspace_bytes_for(const TargetModel& model, const BatchForwardOptions& options,
+                                  bool hybrid_head, bool trellis_head, bool packed_head) {
+    return base_workspace_bytes_for(model, options) +
+           screened_head_bytes_for(model, options, hybrid_head, trellis_head, packed_head);
+}
+
 // Device bytes of the trellis sites this rank prepares for `options` (STRIX_DS41_TRELLIS / _MIX, _SITES, _SHEXP_TP,
 // _HEADOUT, _OA_GROUP): the prepared weights (trellis + suh + svh of every distinct pack tensor or slice), the context's
 // x / y staging, the HEADOUT row buffers and the o_a group runner's staging; the library workspaces are queried from the
 // library at load (BatchForward::trellis_library_bytes()). The same selection as the constructor (checked there).
 struct TrellisBytes {
     std::uint64_t weights = 0, staging = 0, head_rows = 0, oa_staging = 0;
+    bool has_head = false;
     [[nodiscard]] std::uint64_t total() const noexcept { return weights + staging + head_rows + oa_staging; }
 };
 TrellisBytes trellis_bytes_for(const TargetModel& model, const Plan& plan, const BatchForwardOptions& options) {
@@ -324,6 +383,7 @@ TrellisBytes trellis_bytes_for(const TargetModel& model, const Plan& plan, const
         }
     }
     if (seen.empty()) return out;
+    out.has_head = head_slices != 0U;
     out.staging = ds41::TrellisContext::staging_bytes_for(max_columns, max_rows);
     out.head_rows = ds41::head_rows_buffer_bytes(false, head_slices != 0U && ds41::trellis_headout_enabled(),
                                                  head_slices, BatchForward::configured_row_limit(), head_count);
@@ -430,12 +490,13 @@ batch_rows::Residency residency(const TargetModel& model, const Plan& plan, cons
     const auto hb = hybrid_bytes_for(model, options, tb.head_rows != 0U, overlay, routed_plan);
     batch_rows::ForwardBytes f;
     const bool hybrid_head = strix::weight::hybrid_rot_lut::head_shape_admitted(overlay, model.config.vocab_size, model.config.hidden_size);
+    const bool packed_head = ds41::dense_u6::site("output.weight", ds41::dense_u6::mode_from_env());
     f.weights = resident_weight_bytes(model, plan, options, routed_plan, hybrid_head);
     f.trellis = tb.total();
     f.hybrid = hb.total();
     f.state_per_slot = slot_state_bytes(model, options);
     f.pool = pool_bytes_for(model, options);
-    f.workspace = workspace_bytes_for(model, options);
+    f.workspace = workspace_bytes_for(model, options, hybrid_head, tb.has_head, packed_head);
     f.slots = options.slots;
     return batch_rows::rank_residency(f, BatchForward::configured_row_limit(), held_at_load, options.resident_pending);
 }
@@ -453,8 +514,9 @@ BatchForward::Footprint BatchForward::footprint(const std::filesystem::path& ggu
     const auto routed_plan = plan_routed_for(model, hybrid_ov);
     const auto hb = hybrid_bytes_for(model, options, tb.head_rows != 0U, hybrid_ov, &routed_plan);
     const bool hybrid_head = hy::head_shape_admitted(hybrid_ov, model.config.vocab_size, model.config.hidden_size);
+    const bool packed_head = ds41::dense_u6::site("output.weight", ds41::dense_u6::mode_from_env());
     return {resident_weight_bytes(model, plan, options, &routed_plan, hybrid_head), slot_state_bytes(model, options),
-            workspace_bytes_for(model, options), pool_bytes_for(model, options), tb.total(), hb.total()};
+            workspace_bytes_for(model, options, hybrid_head, tb.has_head, packed_head), pool_bytes_for(model, options), tb.total(), hb.total()};
 }
 
 BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForwardOptions& options) : impl_(std::make_unique<Impl>()) {
@@ -1283,18 +1345,10 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     if (options.slice_logits || options.gather_logits)
         m.logits_host.assign(std::size_t{W} * (options.gather_logits ? c.vocab_size : m.head_slice.count), 0.0F);
     check(hipStreamSynchronize(m.stream), "setup");
-    const auto expected_trellis = trellis_bytes_for(m.model, m.plan, options);
-    const auto expected_hybrid = hybrid_bytes_for(m.model, options, expected_trellis.head_rows != 0U, hybrid_overlay, &routed_plan);
-    const bool hybrid_head_ok = m.hybrid.on()
-                                    ? (m.hybrid.device_bytes() + m.hybrid_scratch.n * sizeof(float) + m.hybrid_head_rows_bytes == expected_hybrid.device + expected_hybrid.head_rows)
-                                    : (m.hybrid_head_rows_bytes == 0U);
-    const bool hybrid_ok = hybrid_head_ok && m.routed_rot_lut.device_bytes() == expected_hybrid.routed &&
-                           m.k2.device_bytes() + m.k2.workspace_bytes() == expected_hybrid.k2;
-    if (m.workspace != workspace_bytes_for(m.model, options) || m.state_bytes != slot_state_bytes(m.model, options) ||
-        weight_bytes() + m.compact_saved != resident_weight_bytes(m.model, m.plan, options, &routed_plan, !m.hybrid_head.empty()) ||
-        pool_bytes() != pool_bytes_for(m.model, options) || m.trellis_device != expected_trellis.total() || !hybrid_ok)
-        throw std::logic_error("deepseek41 batch forward: footprint() disagrees with the allocations");
-    if (!m.distributed() && m.hybrid_head.empty() && m.trellis_head.empty() &&
+    // Opt-in screened greedy LM head (Q8_0 x FP32, not bit-exact with incumbent Q8_0 x A8).
+    // Disabled when sampling or host logit reads are enabled because the screened path does not populate m.logits.
+    if (!m.distributed() && !options.sampling && !options.gather_logits && !options.slice_logits &&
+        m.hybrid_head.empty() && m.trellis_head.empty() &&
         m.head_slice.first == 0U && m.head_slice.count == c.vocab_size &&
         strix::envcfg::flag("STRIX_DS41_SCREENED_LM_HEAD", false) &&
         core::screened_head_plan::enabled()) {
@@ -1316,9 +1370,32 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                 check(hipHostGetDevicePointer(reinterpret_cast<void**>(&m.screened_reply_dev), host, 0),
                       "screened head replies");
                 m.screened_head = std::move(sc);
+                m.workspace += m.screened_head->device_bytes();
+                std::fprintf(stderr,
+                             "deepseek41 batch forward: screened LM head active (Q8_0 x FP32, not bit-exact with incumbent Q8_0 x A8; bits=%u lanes=%u device_MiB=%.1f)\n",
+                             m.screened_head->plane_bits(), lanes,
+                             static_cast<double>(m.screened_head->device_bytes()) / 1048576.0);
             }
         }
     }
+    const auto expected_trellis = trellis_bytes_for(m.model, m.plan, options);
+    const auto expected_hybrid = hybrid_bytes_for(m.model, options, expected_trellis.head_rows != 0U, hybrid_overlay, &routed_plan);
+    const bool hybrid_head_ok = m.hybrid.on()
+                                    ? (m.hybrid.device_bytes() + m.hybrid_scratch.n * sizeof(float) + m.hybrid_head_rows_bytes == expected_hybrid.device + expected_hybrid.head_rows)
+                                    : (m.hybrid_head_rows_bytes == 0U);
+    const bool hybrid_ok = hybrid_head_ok && m.routed_rot_lut.device_bytes() == expected_hybrid.routed &&
+                           m.k2.device_bytes() + m.k2.workspace_bytes() == expected_hybrid.k2;
+    const bool packed_head = m.cb4.contains("output.weight") || m.uniform.contains("output.weight");
+    const std::uint64_t expected_screened =
+        screened_head_bytes_for(m.model, options, !m.hybrid_head.empty(), !m.trellis_head.empty(), packed_head);
+    const std::uint64_t actual_screened = m.screened_head ? m.screened_head->device_bytes() : 0U;
+    const bool workspace_ok =
+        m.workspace - actual_screened == base_workspace_bytes_for(m.model, options) &&
+        (!m.screened_head || actual_screened == expected_screened);
+    if (!workspace_ok || m.state_bytes != slot_state_bytes(m.model, options) ||
+        weight_bytes() + m.compact_saved != resident_weight_bytes(m.model, m.plan, options, &routed_plan, !m.hybrid_head.empty()) ||
+        pool_bytes() != pool_bytes_for(m.model, options) || m.trellis_device != expected_trellis.total() || !hybrid_ok)
+        throw std::logic_error("deepseek41 batch forward: footprint() disagrees with the allocations");
     if (m.routed_rot_lut.active())
         m.prefill_overlay = std::make_shared<strix::weight::hybrid_rot_lut::Overlay>(std::move(hybrid_overlay));
     m.control = Dev<std::uint8_t>(2U * control_bytes);

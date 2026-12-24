@@ -836,6 +836,12 @@ DecodeProfile run_profile_decode(CudaEngine::Impl& impl, std::uint32_t steps) {
     DecodeProfile prof{};
     DecodeEventLog log;
     std::uint32_t tok = 100U % impl.config.vocab;
+#ifdef STRIX_HAS_CUDA_CORE_KERNELS
+    const bool use_screened = impl.screened_head && impl.screened_head->usable() &&
+                              impl.lm_head_w.quant == WeightQuant::bf16;
+#else
+    constexpr bool use_screened = false;
+#endif
     for (std::uint32_t s = 0U; s < steps; ++s) {
         if (impl.position >= impl.options.max_positions) break;
         log.reset_step();
@@ -843,6 +849,7 @@ DecodeProfile run_profile_decode(CudaEngine::Impl& impl, std::uint32_t steps) {
             impl.d_token_ids, tok, impl.d_decode_pos, impl.position);
         C3_CK(cudaGetLastError());
         enqueue_decode_body<true>(impl, true, &prof, &log);
+        impl.last_step_screened = use_screened;
         C3_CK(cudaMemcpyAsync(impl.h_pinned_out_token, impl.d_out_token, sizeof(std::uint32_t),
                               cudaMemcpyDeviceToHost, impl.stream));
         log.flush();

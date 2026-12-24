@@ -728,6 +728,7 @@ PrefillProfile run_profile_prefill(CudaEngine::Impl& impl, std::span<const std::
         impl.position += static_cast<std::uint32_t>(n);
         offset += n;
     }
+    impl.last_step_screened = false;
     C3_CK(cudaStreamSynchronize(impl.stream));
     prof.total_wall_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
