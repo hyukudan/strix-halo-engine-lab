@@ -121,6 +121,7 @@ public:
         restored_.assign(lanes, 0U);
         restored_context_.assign(lanes, false);
         resident_draft_contexts_.assign(lanes, std::nullopt);
+        prefill_draft_contexts_.assign(lanes, std::nullopt);
     }
 
 private:
@@ -130,8 +131,37 @@ private:
             n.import_draft_context(slot, s, frontier);
         };
     }
-    [[nodiscard]] bool has_resident_draft_context(std::uint32_t slot) const noexcept {
-        return slot < resident_draft_contexts_.size() && resident_draft_contexts_[slot].has_value();
+    static constexpr bool has_boundary_draft_context_export() noexcept {
+        return requires(Native& n, std::uint32_t slot, std::uint64_t rows) {
+            { n.export_draft_context(slot, rows) } -> std::convertible_to<dspark::ContextSnapshot>;
+        };
+    }
+    [[nodiscard]] bool has_resident_draft_context(std::uint32_t slot, std::uint64_t frontier) const noexcept {
+        if constexpr (!has_draft_context_io()) {
+            return false;
+        } else {
+            return slot < resident_draft_contexts_.size() && resident_draft_contexts_[slot].has_value() &&
+                   dspark::context_snapshot_covers(*resident_draft_contexts_[slot], frontier);
+        }
+    }
+    [[nodiscard]] std::optional<dspark::ContextSnapshot> export_draft_context_at(
+        std::uint32_t slot, std::uint64_t rows) {
+        if constexpr (!has_draft_context_io()) {
+            return std::nullopt;
+        } else {
+            if (rows == 0U || !context_[slot] || !drafter_enabled()) return std::nullopt;
+            if (slot < prefill_draft_contexts_.size() && prefill_draft_contexts_[slot]) {
+                if (auto trimmed = dspark::trim_context_snapshot(*prefill_draft_contexts_[slot], rows))
+                    return trimmed;
+            }
+            dspark::ContextSnapshot snapshot;
+            if constexpr (has_boundary_draft_context_export()) {
+                snapshot = native_.export_draft_context(slot, rows);
+            } else {
+                snapshot = native_.export_draft_context(slot);
+            }
+            return dspark::trim_context_snapshot(snapshot, rows);
+        }
     }
     // The follower receives only the restored prefix and one anchor. Keep
     // the original length so both ranks apply the same precision policy.
@@ -148,15 +178,18 @@ private:
         if (slot >= prefixes_.size() || !options_.reuse_rows) return 0U;
         const auto rows = request.prompt_rows ? request.prompt_rows : prompt.size();
         if (rows < prompt.size() || rows >= options_.capacity) return 0U;
-        const bool block_for_drafter = request.wants && !request.yields && drafter_enabled() &&
-                                       !has_resident_draft_context(slot);
-        return prefixes_[slot].match(prompt, options_.reuse_rows, native_.int4_regime(rows), block_for_drafter);
+        const auto n = prefixes_[slot].match(prompt, options_.reuse_rows, native_.int4_regime(rows), false);
+        if (n > 0U && request.wants && !request.yields && drafter_enabled() &&
+            !has_resident_draft_context(slot, n))
+            return 0U;
+        return n;
     }
     void reset_prefix(std::uint32_t slot) {
         prefixes_[slot].reset(0, 0);
         restored_[slot] = 0;
         restored_context_[slot] = false;
         resident_draft_contexts_[slot].reset();
+        prefill_draft_contexts_[slot].reset();
         draft_ready_[slot] = false;
         round_probabilities_[slot].clear();
     }
@@ -174,6 +207,9 @@ public:
         const auto n = match_prefix(slot, prompt, bindings_[slot]);
         if (!n) return 0U;
         resolve_stage();
+        if (context_[slot] || restored_context_[slot]) retire(std::uint64_t{1} << slot);
+        restored_context_[slot] = false;
+        prefill_draft_contexts_[slot].reset();
         bool restored_ctx = false;
         if constexpr (has_draft_context_io()) {
             if (bindings_[slot].wants && drafter_enabled() && resident_draft_contexts_[slot]) {
@@ -194,8 +230,10 @@ public:
         if (options_.reuse_rows) {
             prefixes_[slot].capture(committed, options_.reuse_rows);
             if constexpr (has_draft_context_io()) {
-                if (context_[slot] && drafter_enabled())
-                    resident_draft_contexts_[slot] = native_.export_draft_context(slot);
+                const auto aligned_rows = strix::serve::CohortPrefillPrefix::aligned(
+                    std::min<std::uint64_t>(prefixes_[slot].written(), committed.size()), options_.reuse_rows);
+                if (context_[slot] && drafter_enabled() && aligned_rows > 0U)
+                    resident_draft_contexts_[slot] = export_draft_context_at(slot, aligned_rows);
                 else
                     resident_draft_contexts_[slot].reset();
             }
@@ -284,6 +322,13 @@ private:
         pending_[slot] = next;
         live_[slot] = true;
         context_[slot] = context;
+        if constexpr (has_draft_context_io() && !has_boundary_draft_context_export()) {
+            prefill_draft_contexts_[slot].reset();
+            const auto aligned_rows = strix::serve::CohortPrefillPrefix::aligned(frontier_[slot], options_.reuse_rows);
+            if (context && drafter_enabled() && aligned_rows > 0U)
+                prefill_draft_contexts_[slot] =
+                    dspark::trim_context_snapshot(native_.export_draft_context(slot), aligned_rows);
+        }
         last_rows_ = 1U;  // the prefill's last row is the readable score row 0
         return next;
     }
@@ -619,11 +664,10 @@ public:
             image->prefill_rows = std::min(rows, prefixes_[slot].written());
             image->int4 = prefixes_[slot].regime() != 0U;
             if constexpr (has_draft_context_io()) {
-                if (context_[slot] && drafter_enabled() && image->prefill_rows > 0U) {
-                    auto snapshot = native_.export_draft_context(slot);
-                    if (auto trimmed = dspark::trim_context_snapshot(snapshot, image->prefill_rows))
-                        image->draft_context = std::move(*trimmed);
-                }
+                const auto draft_rows =
+                    strix::serve::CohortPrefillPrefix::aligned(image->prefill_rows, options_.reuse_rows);
+                if (context_[slot] && drafter_enabled() && draft_rows > 0U)
+                    image->draft_context = export_draft_context_at(slot, draft_rows);
             }
             strix::session::RankState state;
             state.bytes = image->bytes.size();
@@ -702,7 +746,10 @@ public:
                 for (unsigned b = 0; b < 8U; ++b) u |= std::uint64_t{bytes[off++]} << (8U * b);
                 pos = static_cast<std::int64_t>(u);
             }
-            auto trimmed = dspark::trim_context_snapshot(snap, image->prefill_rows);
+            const auto draft_rows = options_.reuse_rows
+                ? strix::serve::CohortPrefillPrefix::aligned(image->prefill_rows, options_.reuse_rows)
+                : image->prefill_rows;
+            auto trimmed = draft_rows > 0U ? dspark::trim_context_snapshot(snap, draft_rows) : std::nullopt;
             if (!trimmed) throw std::runtime_error("minimax cohort: invalid draft context snapshot");
             image->draft_context = std::move(*trimmed);
         }
@@ -730,7 +777,7 @@ public:
             if (!row_bytes || state.bytes != bytes->size() || bytes->size() % row_bytes ||
                 bytes->size() / row_bytes < rows || bytes->size() / row_bytes > options_.capacity) return false;
             resolve_stage();
-            if (context_[slot]) retire(std::uint64_t{1} << slot);
+            if (context_[slot] || restored_context_[slot]) retire(std::uint64_t{1} << slot);
             reset_prefix(slot);
             native_.import_state(slot, rows, bytes->size() / row_bytes, std::span<const std::uint8_t>(*bytes));
             if constexpr (has_draft_context_io()) {
@@ -754,6 +801,7 @@ public:
     void release_slot(std::uint32_t slot) {
         check_slot(slot);
         if (deferred_taps_) resolve_stage();
+        const bool had_restored_context = restored_context_[slot];
         frontier_[slot] = 0U;
         live_[slot] = false;
         bindings_[slot] = {};
@@ -761,7 +809,8 @@ public:
         restored_context_[slot] = false;
         draft_ready_[slot] = false;
         round_probabilities_[slot].clear();
-        if (context_[slot]) {
+        prefill_draft_contexts_[slot].reset();
+        if (context_[slot] || had_restored_context) {
             retire(std::uint64_t{1} << slot);
             sync_taps(false);
         }
@@ -839,6 +888,7 @@ private:
     std::vector<std::uint64_t> restored_;          // rows restored for the slot's next prefill (0 = cold prefill)
     std::vector<bool> restored_context_;           // DSpark context snapshot restored for the slot's next prefill
     std::vector<std::optional<dspark::ContextSnapshot>> resident_draft_contexts_;  // resident same-slot snapshots
+    std::vector<std::optional<dspark::ContextSnapshot>> prefill_draft_contexts_;   // prefill-boundary snapshots (1-arg native fallback)
     std::vector<engine::Row> rows_;                // the rows of the current engine step
     std::vector<strix::serve::SlotRows> staged_;   // the unresolved staged pass (empty = none)
     std::vector<std::uint32_t> staged_top_;        // its picks, for the pending token of each kept prefix

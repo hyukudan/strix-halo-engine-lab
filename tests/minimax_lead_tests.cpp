@@ -892,6 +892,13 @@ int main() try {
         const auto curve = costs.verify_curve_ms(1U, ml::kStepRows);
         check(curve.size() == ml::kStepRows && std::abs(curve[0] - 40.0) < 1e-6 && std::abs(curve[7] - 96.0) < 1e-6,
               "Lead::Costs::verify_curve_ms exports measured ms curve");
+        costs.observe(99U, 99U, 123.0);  // out-of-bounds observe ignored safely
+        const auto wide_curve = costs.verify_curve_ms(1U, 16U);
+        const auto bad_shape_curve = costs.verify_curve_ms(5U, 12U);
+        check(wide_curve.size() == 16U && wide_curve[15] > wide_curve[7] &&
+                  bad_shape_curve.size() == 12U && bad_shape_curve[0] > 0.0 &&
+                  costs.at(1U, 0U) > 0.0 && costs.at(99U, 12U) > 0.0,
+              "Lead::Costs::at guards shape < v.size() and rows <= kStepRows with safe extrapolation");
 
         std::vector<float> next_conf(7U, 0.99F);
         std::uint32_t last_requested_k = 0U;

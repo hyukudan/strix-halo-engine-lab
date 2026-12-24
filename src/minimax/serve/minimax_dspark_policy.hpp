@@ -39,13 +39,14 @@ template <class Env>
     return envcfg::parse_flag(setting, !baseline && slots >= 1U, EnvFlagMatch::exact);
 }
 
-// Per-position DSpark survival confidence readback (rollback via STRIX_MM_SERVE_DSPARK_CONFIDENCE=0).
+// Per-position DSpark survival confidence readback (rollback via STRIX_MM_SERVE_DSPARK_CONFIDENCE=0 or baseline).
 [[nodiscard]] inline bool serve_dspark_confidence(const char* setting, bool baseline) {
     return envcfg::parse_flag(setting, !baseline, EnvFlagMatch::exact);
 }
 
 [[nodiscard]] inline bool dspark_confidence_enabled() {
-    return envcfg::flag("STRIX_MM_SERVE_DSPARK_CONFIDENCE", true, EnvFlagMatch::exact);
+    return serve_dspark_confidence(envcfg::text("STRIX_MM_SERVE_DSPARK_CONFIDENCE"),
+                                   serve_baseline(envcfg::text));
 }
 
 [[nodiscard]] inline bool serve_append_sync(const char* setting, bool baseline) {

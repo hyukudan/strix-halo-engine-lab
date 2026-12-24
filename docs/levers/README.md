@@ -1420,6 +1420,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_DFLY_DEVICE_CHAIN` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_FIRST` | flag | on | unclassified | `models/hy4-flash.toml` |
 | `STRIX_HY4_DFLY_FULL_LC` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_HY4_DFLY_HYBRID` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_SHARE_BASE_HEAD` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_SPARSE` | flag | site | unclassified | `models/hy4-flash.toml` |
 | `STRIX_HY4_ENGRAM_ASYNC` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -1691,6 +1692,7 @@ Removal candidates, not proven dead.
 | `STRIX_MM_SERVE_CONVERSATION` | flag | off | unclassified | `docs/engine/serving/conversation-keep.md` |
 | `STRIX_MM_SERVE_DRAFT_SLOTS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_SERVE_DSPARK` | flag | off | unclassified | `docs/engine/optimization-table.md` |
+| `STRIX_MM_SERVE_DSPARK_CONFIDENCE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_SERVE_DSPARK_GROUPED` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MM_SERVE_DSPARK_LONG` | text | site | unclassified | `docs/engine/serving/dspark-auto-qualification.md` |
 | `STRIX_MM_SERVE_DSPARK_STAGE` | text | site | unclassified | `docs/measured-gains.es.md` |

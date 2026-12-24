@@ -178,8 +178,8 @@ struct CohortNative {
         run.eng.import_prefix(slot, rows, captured, bytes.data());
         run.install_resident(slot, rows);  // the next prefill of the slot may restart at `rows`
     }
-    ds::ContextSnapshot export_draft_context(std::uint32_t slot) {
-        return run.export_draft_context(slot);
+    ds::ContextSnapshot export_draft_context(std::uint32_t slot, std::uint64_t rows = 0) {
+        return run.export_draft_context(slot, rows);
     }
     void import_draft_context(std::uint32_t slot, const ds::ContextSnapshot& snapshot, std::uint64_t frontier) {
         run.import_draft_context(slot, snapshot, frontier);

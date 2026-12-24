@@ -135,7 +135,9 @@ struct Costs {
     std::array<std::array<double, kStepRows + 1>, 3> v{};
     void reset() { *this = Costs{}; }
     static void ema(double& c, double x) { c = c <= 0 ? x : 0.8 * c + 0.2 * x; }
-    void observe(unsigned shape, std::uint32_t rows, double s) { ema(v[shape][rows], s); }
+    void observe(unsigned shape, std::uint32_t rows, double s) {
+        if (shape < v.size() && rows <= kStepRows) ema(v[shape][rows], s);
+    }
     [[nodiscard]] bool has_observations() const noexcept {
         for (const auto& row : v)
             for (const double x : row)
@@ -143,7 +145,10 @@ struct Costs {
         return false;
     }
     [[nodiscard]] double at(unsigned shape, std::uint32_t rows) const {
+        const double scale = 1.0 + 0.12 * static_cast<double>(rows > 0U ? rows - 1U : 0U);
         for (unsigned sh : {shape, 0U}) {
+            if (sh >= v.size()) continue;
+            if (rows <= kStepRows && v[sh][rows] > 0) return v[sh][rows];
             double base = 0;
             int n = 0;
             for (std::uint32_t r = 1; r <= kStepRows; ++r)
@@ -151,10 +156,9 @@ struct Costs {
                     base += v[sh][r] / (1.0 + 0.12 * (r - 1));
                     ++n;
                 }
-            if (v[sh][rows] > 0) return v[sh][rows];
-            if (n > 0) return base / n * (1.0 + 0.12 * (rows - 1));
+            if (n > 0) return base / n * scale;
         }
-        return 0.05 * (1.0 + 0.12 * (rows - 1));
+        return 0.05 * scale;
     }
     [[nodiscard]] std::vector<double> verify_curve_ms(unsigned shape, std::uint32_t max_rows) const {
         std::vector<double> out;
