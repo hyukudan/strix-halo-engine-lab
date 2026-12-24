@@ -160,6 +160,13 @@ block_drafter = "dflash2"
 block_drafter_repo = "RadixArk/Qwen4-35B-A3B-Dflash2"
 block_drafter_tap = "block-input"
 
+# RTX PRO 6000 (sm_120a) CUDA serve DFlash-2 block width receipt (STRIX_QRTX_SCREENED_HEAD=1, 8-bit default; 2048/2048
+# exact greedy parity): --dflash-block 6 wins general throughput (283.82 tok/s @ 256 tok, 296.52 tok/s sustained @ 512
+# tok) vs native B=8 (276.19 / 292.02 tok/s); pass explicit --dflash-block 8 for high-acceptance reasoning prompts
+# (437.52 vs 400.65 tok/s). Applied by apps/cuda_qwen_serve_main.cu when native_block >= 8 and --dflash-block is unset.
+[drafter.policy.block_default_rows]
+cuda = 6
+
 # Fixed served depth band (serve::FixedServeDepth, CohortConfig::fixed_depth_rows), HIP FAST/TURBO: a batched round
 # whose fixed shape fits these rows offers every live lane its structural depth, with no price or floor (the engine
 # band keeps the acceptance trim). The HIP incumbent verify window computes every offered draft and pads a plain lane
