@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include "strix/hy4/placement.hpp"
+#include "strix/hy4/tp_layout.hpp"
 #include "strix/qwen35/pair_plan.hpp"
 
 namespace {
@@ -107,7 +108,27 @@ void test_inputs(const Table& t, const hp::Facts& f) {
     const auto p = strix::pair::chain::evaluate({d}, {}, resident, 4096U, 0U, 0U, {0U, f.layers}, 4096U);
     check(!p.valid, "one node: Engram resident refused");
     const auto trips = hp::tp_trips(t.records, f, 2U);
-    check(trips.size() == 86U, "86 exchanges per tensor-parallel token");
+    check(trips.size() == 128U, "128 gathers per tensor-parallel token (4 dense + 41 x 3 MoE + 1 head)");
+    // Cross-check against the runtime TP2 layout (strix::hy4::tp::step_count): exact gather count and bytes.
+    const auto moe = hp::layers_with(t.records, "router", f);
+    const auto indexed = hp::layers_with(t.records, "indexer", f);
+    strix::hy4::tp::Dims dims;
+    dims.layers = f.layers;
+    dims.dense_layers = f.layers - static_cast<std::uint32_t>(moe.size());
+    dims.hidden = f.hidden;
+    dims.vocab = f.vocab;
+    dims.v_head = f.v_head;
+    dims.dense_ff = f.dense_ff;
+    dims.top_k = f.top_k;
+    dims.latent = f.latent;
+    dims.shared_ff = f.shared_ff;
+    dims.heads_sum = static_cast<std::uint64_t>(indexed.size()) * f.sparse_heads +
+                     static_cast<std::uint64_t>(f.layers - indexed.size()) * f.sliding_heads;
+    const auto sc = strix::hy4::tp::step_count(dims);
+    double trip_bytes = 0.0;
+    for (const auto& tr : trips) trip_bytes += tr.bytes;
+    check(trips.size() == sc.gathers, "tp_trips count matches tp_layout step_count.gathers");
+    check(trip_bytes == static_cast<double>(sc.bytes), "tp_trips bytes match tp_layout step_count.bytes");
 }
 
 void test_plans(const Table& t, const hp::Facts& f) {
@@ -121,11 +142,11 @@ void test_plans(const Table& t, const hp::Facts& f) {
                     r.decode_ms, 1000.0 / r.decode_ms, r.resident_bytes_per_rank / GiB, r.reason.c_str());
     check(two[0].valid && near(two[0].decode_ms, 53.0, 0.6), "one node ~53 ms/token");
     check(two[1].valid && two[1].ranks == 2U && two[1].decode_ms > two[0].decode_ms, "layer chain cannot beat one node in decode");
-    check(two[2].valid && two[2].ranks == 2U && near(two[2].decode_ms, 36.8, 0.6), "tensor parallel x2 ~36.8 ms/token");
+    check(two[2].valid && two[2].ranks == 2U && near(two[2].decode_ms, 39.9, 0.6), "tensor parallel x2 ~39.9 ms/token");
     check(two[2].resident_bytes_per_rank / GiB < 108.0 - 2.0, "tensor parallel x2 fits a node");
-    // Four nodes: expert slices are 6 blocks of 256, so a 4th rank adds nothing over 3 (shares 2,2,1,1).
+    // Four nodes: 16 routed slots split evenly (4 slots/rank), so all 4 ranks contribute.
     const auto four = hp::decode_plans(t.records, f, node, 4U, link, b);
-    check(four.back().ranks == 3U && four.back().decode_ms < two[2].decode_ms, "four nodes: 3 tensor-parallel ranks");
+    check(four.back().ranks == 4U && four.back().decode_ms < two[2].decode_ms, "four nodes: 4 tensor-parallel ranks");
 }
 }  // namespace
 
