@@ -288,6 +288,7 @@ struct EngineOps {
         if (!policy.spec_arbiter) return;
         auto& c = context.at(slot);
         if (pos0 == 0) c.clear();
+        else if (c.size() > pos0) c.resize(static_cast<std::size_t>(pos0));
         c.insert(c.end(), tokens.begin(), tokens.end());
     }
 
@@ -315,13 +316,17 @@ struct EngineOps {
     std::vector<std::uint8_t> state_bytes_upto(std::uint32_t slot, std::uint64_t p) {
         return eng.state_bytes_upto(slot, p);
     }
-    void restore_state(std::uint32_t slot, const std::vector<std::uint8_t>& bytes, std::uint64_t p) {
+    void restore_state(std::uint32_t slot, const std::vector<std::uint8_t>& bytes, std::uint64_t p,
+                       std::span<const std::uint32_t> restored_tokens = {}) {
         // reset() above has cleared SlotSpec and the old seed. pos0 > 0 does not reset bootstrap control.
         control.calibration = sp::Calibration{};
         control.cycle = control.step = 0;
         hp_row.at(slot) = 0;
-        // lookup context: the restored prefix tokens are not known here; the index restarts at the suffix
-        if (policy.spec_arbiter) context.at(slot).clear();
+        // Rebuild/preserve the cached prompt prefix tokens on both ranks so prompt lookup stays alive after prefix hits.
+        if (policy.spec_arbiter) {
+            auto& ctx = context.at(slot);
+            ctx.assign(restored_tokens.begin(), restored_tokens.end());
+        }
         prefix_restored |= std::uint64_t{1} << slot;
         prefix_bootstrap_pending |= std::uint64_t{1} << slot;
         eng.restore_state(slot, bytes, p);
@@ -768,6 +773,7 @@ struct EngineOps {
                 control.cycle = control.step = 0;
             }
             tokens = provide(tokens, true);
+            remember(slot, tokens, pos0);
             eng.prefill_mtp_begin(slot, tokens, pos0);
             units_end = pos0 + tokens.size();
         }
@@ -941,6 +947,7 @@ struct EngineOps {
             [&]() -> std::uint32_t {
                 if (stager) stager->drop(id);  // both ranks restored: the engine holds the state now
                 std::vector<std::uint8_t>().swap(merged);  // release the merged copy (the engine holds the state now)
+                remember(slot, tokens, 0);
                 if (mtp) {
                     seed = sp::bootstrap(eng, slot, tokens, bootstrap, control, p);
                     seed_slot = slot;

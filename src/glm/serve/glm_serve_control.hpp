@@ -767,7 +767,11 @@ std::vector<std::uint32_t> replay(Eng& eng, Channel& ch, const Control& c, std::
                         e->identity == PrefixCache::key_of((c.pflags & kPrefillMtp) != 0, c.prefix_identity)) {
                         if constexpr (requires { eng.restore_state(c.pslot, *state, c.ppos); }) {
                             eng.reset(c.pslot);
-                            eng.restore_state(c.pslot, *state, c.ppos);
+                            if constexpr (requires { eng.restore_state(c.pslot, *state, c.ppos, std::span<const std::uint32_t>(e->ids)); }) {
+                                eng.restore_state(c.pslot, *state, c.ppos, std::span<const std::uint32_t>(e->ids));
+                            } else {
+                                eng.restore_state(c.pslot, *state, c.ppos);
+                            }
                             cache->touch(c.prefix_id);
                             ok = true;
                         }

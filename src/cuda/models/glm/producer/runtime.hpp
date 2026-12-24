@@ -13,6 +13,7 @@
 #include "disk_queue.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/glm_tier_order.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
 namespace strix::glm::rtxpf {
 using strix::cuda::core::trellis_ops::r2_all;
 using strix::cuda::core::trellis_ops::r2_dense;
@@ -95,14 +96,18 @@ struct DecodeOptions {
     // Round 2 of those kernels (opt-in, same values), RowR2 bits: r2pre A loads before the weight decode, r2dense
     // dense FP16 ordinary strips, r2idx FP32 index row chains, r2hc 4-wide hc reads, r2par parallel prefix/compaction.
     unsigned row_r2=0;
-    // MTP self-speculation (profile row mtp_self_spec, pending until a window shows equal digests): the service
-    // opens with 2-row decode buffers and 16 exported ids per layer; decode_spec verifies [pending, MTP draft]
-    // in one 2-row step and commits 1 or 2 tokens. Plain decode_one stays available on the same load.
-    bool mtp_spec=false;
-    bool spec_always=false; // mtp_self_spec "always": verify every step (no adaptive plain steps)
-    // Prompt-lookup drafts for the same verify (profile row lookup_drafts, pending; needs mtp_spec): up to 3
-    // drafts from the session's own tokens when its suffix occurred before, else the MTP draft.
-    bool spec_lookup=false;
+    // MTP self-speculation (profile row mtp_self_spec, models/glm-5.3-flash.toml [drafter.policy.rtx]): the service
+    // opens with multi-row decode buffers and 32 exported ids per layer; decode_spec verifies [pending, drafts...]
+    // in one multi-row step and commits 1..4 tokens. Plain decode_one stays available on the same load.
+    bool mtp_spec = ::strix::model_data::glm_5_3_flash::drafter::policy::rtx::mtp;
+    bool spec_always = false; // mtp_self_spec "always": verify every step (no adaptive plain steps)
+    // Prompt-lookup drafts for the same verify (profile row lookup_drafts; needs mtp_spec): up to 3
+    // drafts from the session's own tokens when its suffix occurred before, else MTP drafts.
+    bool spec_lookup = ::strix::model_data::glm_5_3_flash::drafter::policy::rtx::lookup;
+    // Maximum MTP drafts proposed per verify cycle (1..max_lookup_drafts, default 3): K=1 uses the
+    // catch-up / prefill seed directly; K=2..3 chain additional single-layer Layer 45 steps adaptively.
+    unsigned mtp_draft_k =
+        static_cast<unsigned>(::strix::model_data::glm_5_3_flash::drafter::policy::rtx::max_lookup_drafts);
     // After each prefill through the cache, the open decode placement is made resident again
     // (placement only); without it the last prefilled layers own the arena (profile row).
     bool restore_decode_residency=true;

@@ -91,7 +91,7 @@ GreedyDecoder::GreedyDecoder(engine::Engine& e, std::uint32_t slot, Seed seed, c
         proposer_ = std::make_unique<strix::spec::ContextProposer>();
         selector_ = std::make_unique<strix::spec::ArmSelector>();
         selector_->add("mtp");
-        selector_->add("plain");
+        selector_->add("plain", 0.0, [this](std::uint64_t, std::uint32_t) { return plain_available_; });
         selector_->add("lookup", 0.0, [this](std::uint64_t, std::uint32_t) { return lookup_available_; });
         if (policy.context) proposer_->commit(*policy.context);
         proposer_->commit(std::span<const std::uint32_t>(&seed.y0, 1));
@@ -135,6 +135,8 @@ bool GreedyDecoder::cycle() {
     ss::Source source = ss::Source::model;
     std::size_t arm = ss::ArmSelector::kNone;
     ss::Proposal proposal;
+    const bool paid_mtp_seed = has_paid_mtp_seed(!drafts.empty(), adaptive, table, control.calibration,
+                                                 drafts.empty() ? 0.0F : confidences[0]);
     if (selector_ && adaptive) {
         constexpr auto kLookupMax = static_cast<unsigned>(draft::max_lookup_drafts);
         static_assert(kLookupMax + 1 <= 8);  // Engine::mtp catch-up window
@@ -143,12 +145,14 @@ bool GreedyDecoder::cycle() {
         proposal = proposer_->propose({}, lk_limit);
         stats_.lookup_time(std::chrono::duration<double, std::micro>(Clock::now() - t0).count());
         lookup_available_ = !proposal.tokens.empty() && lk_limit > 0;
+        // Layer 45 catch-up already paid for seed.draft; never probe "plain" to throw away a gate-open seed.
+        plain_available_ = !paid_mtp_seed;
         arm = selector_->begin_pass(p, lk_limit + 1);
         if (arm == kLookupArm) {
             source = ss::Source::lookup;
             drafts.assign(proposal.tokens.begin(), proposal.tokens.end());
             confidences.assign(drafts.size(), 1.0F);
-        } else if (arm == kPlainArm) {
+        } else if (arm == kPlainArm && !paid_mtp_seed) {
             source = ss::Source::serial;
             drafts.clear();
             confidences.clear();

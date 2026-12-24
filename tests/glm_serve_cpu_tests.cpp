@@ -3813,6 +3813,94 @@ int main(int argc, char** argv) {
             CHECK(!o.follow_error.empty() && e1.embed_frames == 0);
         }
     }
+    // GLM-2: paired Cmd::prefix_restore passes the cached prompt prefix tokens (e->ids) to restore_state on BOTH
+    // ranks so prompt-lookup context is rebuilt/preserved instead of wiped, and suffix prefill appends cleanly.
+    {
+        struct ContextFakeEng : FakeEng {
+            std::vector<std::vector<std::uint32_t>> context;
+            explicit ContextFakeEng(std::uint32_t s) : FakeEng(s), context(s) {}
+            void reset(std::uint32_t s) {
+                FakeEng::reset(s);
+                context.at(s).clear();
+            }
+            void restore_state(std::uint32_t s, const std::vector<std::uint8_t>& bytes, std::uint64_t p,
+                               std::span<const std::uint32_t> restored_tokens = {}) {
+                FakeEng::restore_state(s, bytes, p);
+                context.at(s).assign(restored_tokens.begin(), restored_tokens.end());
+            }
+            std::uint32_t prefill(std::uint32_t s, std::span<const std::uint32_t> t, std::uint64_t pos0) {
+                auto& c = context.at(s);
+                if (pos0 == 0U) c.clear();
+                else if (c.size() > pos0) c.resize(static_cast<std::size_t>(pos0));
+                c.insert(c.end(), t.begin(), t.end());
+                return FakeEng::prefill(s, t, pos0);
+            }
+        };
+        const std::vector<std::uint32_t> cached_prefix{101, 202, 303, 404, 505, 606, 707, 808};
+        const std::vector<std::uint32_t> suffix{909, 1001, 1102};
+        std::vector<std::uint32_t> full_prompt = cached_prefix;
+        full_prompt.insert(full_prompt.end(), suffix.begin(), suffix.end());
+
+        Loopback lb;
+        gs::Channel c0(lb.side(0), 0), c1(lb.side(1), 1);
+        ContextFakeEng e0(2), e1(2);
+        gs::PrefixCache cache0(1U << 20), cache1(1U << 20);
+        const std::uint64_t ident = 0x123456789ABCDEF0ULL;
+        const auto run_cmd = [&](gs::Control cmd, std::vector<std::uint32_t> tokens = {}) {
+            std::thread follower([&] {
+                gs::Control reply;
+                reply.cmd = static_cast<std::uint32_t>(gs::Cmd::reply);
+                const auto rx = c1.exchange(reply);
+                std::vector<std::uint32_t> rx_tok;
+                (void)gs::replay(e1, c1, rx, rx_tok, false, 2U, 1024U, &cache1);
+            });
+            (void)c0.exchange(cmd);
+            (void)gs::replay(e0, c0, cmd, tokens, true, 2U, 1024U, &cache0);
+            follower.join();
+        };
+
+        // Prefill cached_prefix on slot 0, then prepare & commit snapshot id=1 on both ranks.
+        gs::Control pf;
+        pf.cmd = static_cast<std::uint32_t>(gs::Cmd::prefill);
+        pf.resets = 1U;
+        pf.pslot = 0U;
+        pf.ppos = 0U;
+        pf.plen = static_cast<std::uint32_t>(cached_prefix.size());
+        run_cmd(pf, cached_prefix);
+
+        gs::Control prep;
+        prep.cmd = static_cast<std::uint32_t>(gs::Cmd::prefix_prepare);
+        prep.pslot = 0U;
+        prep.ppos = cached_prefix.size();
+        prep.plen = static_cast<std::uint32_t>(cached_prefix.size());
+        prep.prefix_id = 1U;
+        prep.prefix_identity = ident;
+        run_cmd(prep, cached_prefix);
+
+        gs::Control commit;
+        commit.cmd = static_cast<std::uint32_t>(gs::Cmd::prefix_commit);
+        commit.prefix_id = 1U;
+        commit.prefix_ok = 1U;
+        run_cmd(commit);
+
+        // Restore snapshot id=1 into slot 1 on both ranks, then prefill the suffix.
+        gs::Control rst;
+        rst.cmd = static_cast<std::uint32_t>(gs::Cmd::prefix_restore);
+        rst.pslot = 1U;
+        rst.ppos = cached_prefix.size();
+        rst.prefix_id = 1U;
+        rst.prefix_identity = ident;
+        run_cmd(rst);
+        CHECK(e0.context.at(1) == cached_prefix && e1.context.at(1) == cached_prefix);
+
+        gs::Control suf;
+        suf.cmd = static_cast<std::uint32_t>(gs::Cmd::prefill);
+        suf.pslot = 1U;
+        suf.ppos = cached_prefix.size();
+        suf.plen = static_cast<std::uint32_t>(suffix.size());
+        run_cmd(suf, suffix);
+        CHECK(e0.context.at(1) == full_prompt && e1.context.at(1) == full_prompt);
+    }
     if (failures == 0) std::printf("glm serve cpu tests: ALL PASS\n");
     else std::printf("glm serve cpu tests: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;
