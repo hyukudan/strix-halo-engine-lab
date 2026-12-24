@@ -476,6 +476,7 @@ public:
         target_rows_=rows_.size();target_fixed_=fixed_.size();
         if (hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking) != hipSuccess)
             throw std::runtime_error("prefix state cache stream creation failed");
+        refresh_rtx_probe_snapshot();
     }
     ~HipPrefixStateCacheSession() { if (stream_) (void)hipStreamDestroy(stream_); }
     HipPrefixStateCacheSession(const HipPrefixStateCacheSession&) = delete;
@@ -507,6 +508,7 @@ public:
         std::memcpy(frame.data() + 32, extra.bytes.data(), 32);
         identity_ = sha256_bytes(frame);
         identity_extension_ = extra;
+        refresh_rtx_probe_snapshot();
     }
     void set_before_restore_hook(std::function<void()> hook) { require_unused(); before_restore_hook_ = std::move(hook); }
     void set_restore_hook(std::function<void(std::uint64_t)> hook) { require_unused(); restore_hook_ = std::move(hook); }
@@ -660,6 +662,7 @@ public:
         if (publish_layout) registry->set_layout(std::move(layout));
         else registry->require_layout(layout);
         rtx_registry_ = std::move(registry);
+        refresh_rtx_probe_snapshot();
     }
     // The geometry of this session's state (row and fixed components in capture order).
     [[nodiscard]] RtxStateLayout rtx_layout(const PersistentStateGenerations& base) const {
@@ -912,21 +915,36 @@ public:
                 if(store_->contains(digests[k-1U])) { best = std::max(best, k*block_rows_); break; }
         };
         probe(active_identity());
-        if (rtx_registry_ && !request_identity_) probe(rtx_import_cache_identity());
+        if (rtx_registry_ && !request_identity_) {
+            for (const auto& key : rtx_registry_->known_cached_producers())
+                probe(rtx_import_cache_identity(key.producer, key.local_rows));
+        }
         return best;
     }
     // Thread-safe probe for HTTP pre-admission offload (--rtx-prefill): longest prefix already cached
-    // under the RTX import cache identity (or base identity on legacy stores), without touching request state.
+    // under any recorded RTX import producer identity (or base identity on legacy stores). Reads only
+    // an immutable snapshot published before serving, never touching mutable per-request state such as
+    // request_identity_.
     [[nodiscard]] std::uint64_t rtx_cached_prefix_tokens(std::span<const std::uint32_t> prompt) const {
-        if (!store_ || !block_rows_ || prompt.size() < 2U) return 0;
+        if (prompt.size() < 2U) return 0;
+        std::shared_ptr<const RtxCacheProbeSnapshot> snap;
+        {
+            const std::lock_guard lock(rtx_probe_mu_);
+            snap = rtx_probe_snapshot_;
+        }
+        if (!snap || !snap->store || !snap->block_rows) return 0;
         std::uint64_t best = 0;
         const auto probe = [&](const ModelContentIdentity& id) {
-            const auto digests = prefix_cache_block_digests(id, prompt, block_rows_, (prompt.size() - 1U) / block_rows_);
+            const auto digests = prefix_cache_block_digests(id, prompt, snap->block_rows, (prompt.size() - 1U) / snap->block_rows);
             for (auto k = digests.size(); k > 0; --k)
-                if (store_->contains(digests[k - 1U])) { best = std::max(best, k * block_rows_); break; }
+                if (snap->store->contains(digests[k - 1U])) { best = std::max(best, k * snap->block_rows); break; }
         };
-        if (rtx_registry_) probe(rtx_import_cache_identity());
-        if (store_->policy().legacy) probe(identity_);
+        if (snap->rtx_registry) {
+            for (const auto& key : snap->rtx_registry->known_cached_producers())
+                probe(compute_rtx_import_cache_identity(snap->identity, snap->layout_identity, snap->fresh_execution,
+                    snap->fresh_compatibility, snap->block_rows, key.producer, key.local_rows));
+        }
+        if (snap->store->policy().legacy) probe(snap->identity);
         return best;
     }
     [[nodiscard]] bool joining_allowed() const {
@@ -1923,31 +1941,49 @@ private:
         return p;
     }
 
-    // Domain-separated cache identity for externally imported RTX states: never collides with
-    // locally-produced HIP checkpoints (identity_ / plan_identity_), and is queried only when
-    // --rtx-state-import (rtx_registry_) is enabled.
-    [[nodiscard]] ModelContentIdentity rtx_import_cache_identity() const {
+    // Domain-separated cache identity for externally imported RTX states: binds the immutable base
+    // identity, consumer layout/execution/compatibility, block size, exact producer triple
+    // (numerical, reduction, state_update), and cooperative local_rows so states from different
+    // producers (or cooperative vs full imports) never collide or share segments, and never collide
+    // with locally-produced HIP checkpoints.
+    [[nodiscard]] static ModelContentIdentity compute_rtx_import_cache_identity(
+        const ModelContentIdentity& base_identity, std::uint64_t layout_identity, std::uint64_t fresh_execution,
+        std::uint64_t fresh_compatibility, std::uint32_t block_rows, const RtxStateProducer& producer,
+        std::uint64_t local_rows = 0) {
         std::vector<std::byte> frame;
-        const auto& base = request_base_identity();
-        frame.reserve(base.bytes.size() + 40U);
-        for (const auto b : base.bytes) frame.push_back(static_cast<std::byte>(b));
+        frame.reserve(base_identity.bytes.size() + 72U);
+        for (const auto b : base_identity.bytes) frame.push_back(static_cast<std::byte>(b));
         const auto put = [&](std::uint64_t v) {
             for (unsigned k = 0; k < 8U; ++k) frame.push_back(static_cast<std::byte>((v >> (k * 8U)) & 255U));
         };
-        put(0x525458494d504331ULL);  // "RTXMPC1"
-        put(layout_.layout_identity);
-        put(rtx_fresh_execution_);
-        put(rtx_fresh_compatibility_);
-        put(block_rows_);
+        put(0x525458494d504332ULL);  // "RTXMPC2"
+        put(layout_identity);
+        put(fresh_execution);
+        put(fresh_compatibility);
+        put(block_rows);
+        put(producer.numerical);
+        put(producer.reduction);
+        put(producer.state_update);
+        put(local_rows);
         return sha256_bytes(frame);
     }
 
-    // Best-effort insertion of an eligible committed RTX import into store_ under rtx_import_cache_identity().
-    // Copies directly from host pinned staging (+ local_checkpoint segments when cooperative) without GPU D2H.
-    // Never fails the request on budget/headroom/allocation refusal.
+    [[nodiscard]] ModelContentIdentity rtx_import_cache_identity(const RtxStateProducer& producer,
+        std::uint64_t local_rows = 0) const {
+        return compute_rtx_import_cache_identity(identity_, layout_.layout_identity, rtx_fresh_execution_,
+            rtx_fresh_compatibility_, block_rows_, producer, local_rows);
+    }
+
+    // Best-effort insertion of an eligible committed RTX import into store_ under the producer-bound
+    // rtx_import_cache_identity(). Copies directly from host pinned staging (+ local_checkpoint segments
+    // when cooperative) without GPU D2H. Never reuses a segment unless its identity and producer triple
+    // match exactly. Never fails the request on budget/headroom/allocation refusal.
     void commit_rtx_state_to_cache(const SerialSessionContext& session, const RtxStateStaging& state,
         const std::shared_ptr<const PrefixCacheCheckpoint>& local_checkpoint) noexcept {
         if (!store_ || !retain_ || policy_selection_ || !block_rows_ || !state.committed()) return;
+        const auto producer = state.request().producer;
+        if (!producer.numerical || !producer.reduction || !producer.state_update) return;
+        const std::array<std::uint64_t, 3> producer_triple{producer.numerical, producer.reduction, producer.state_update};
         const auto p = state.position();
         const auto q = state.request().local_rows;
         if (p < block_rows_ || (p % block_rows_) != 0 || state.request().tokens.size() != p) return;
@@ -1958,17 +1994,19 @@ private:
                   local_checkpoint->segments.size() != local_blocks)) return;
         try {
             const auto start = std::chrono::steady_clock::now();
-            const auto cache_id = rtx_import_cache_identity();
+            const auto cache_id = rtx_import_cache_identity(producer, q);
             const auto blocks = p / block_rows_;
             const auto digests = prefix_cache_block_digests(cache_id, state.request().tokens, block_rows_, blocks);
             if (digests.size() != blocks) return;
             if (store_->contains(digests.back())) {
+                if (rtx_registry_) rtx_registry_->record_cached_producer(producer, q);
                 request_->rtx_cached = true;
                 return;
             }
             auto checkpoint = std::make_shared<PrefixCacheCheckpoint>();
             checkpoint->conversation = conversation_;
             checkpoint->identity = cache_id;
+            checkpoint->rtx_producer = producer_triple;
             checkpoint->digest = digests.back();
             checkpoint->position = p;
             checkpoint->block_rows = block_rows_;
@@ -1976,12 +2014,14 @@ private:
             checkpoint->fixed.bytes = fixed_bytes_;
             std::vector<std::shared_ptr<PrefixCacheSegment>> pending;
             for (std::uint64_t k = 0; k < blocks; ++k) {
-                if (auto retained = store_->find_segment(digests[k])) {
+                if (auto retained = store_->find_segment(digests[k]);
+                    retained && retained->identity == cache_id && retained->rtx_producer == producer_triple) {
                     checkpoint->segments.push_back(std::move(retained));
                     continue;
                 }
                 auto segment = std::make_shared<PrefixCacheSegment>();
                 segment->identity = cache_id;
+                segment->rtx_producer = producer_triple;
                 segment->digest = digests[k];
                 segment->parent = k ? digests[k - 1U] : cache_id;
                 segment->block_index = k;
@@ -2034,6 +2074,7 @@ private:
                 std::memcpy(checkpoint->fixed.data.get(), blob.data(), static_cast<std::size_t>(fixed_bytes_));
             }
             if (store_->insert(std::move(checkpoint), &reservation)) {
+                if (rtx_registry_) rtx_registry_->record_cached_producer(producer, q);
                 request_->captured_segment_bytes += captured_bytes;
                 request_->captured_fixed_bytes += fixed_bytes_;
                 ++request_->captured_checkpoints;
@@ -2053,19 +2094,37 @@ private:
         }
     }
 
-    // Turn 2+ cache hit for a previously imported RTX state stored under rtx_import_cache_identity().
+    // Turn 2+ cache hit for a previously imported RTX state stored under its exact producer-bound identity.
     std::uint64_t try_restore_cached_rtx_state(SerialSessionContext& session, std::span<const std::uint32_t> prompt,
         const std::function<void()>& reset_target) {
+        if (!rtx_registry_) return 0;
         const auto start = std::chrono::steady_clock::now();
-        const auto cache_id = rtx_import_cache_identity();
         const auto limit = prompt.size() - 1U;
         std::shared_ptr<const PrefixCacheCheckpoint> checkpoint;
-        try {
-            checkpoint = store_->find_longest(cache_id, prompt, block_rows_, limit, retain_, conversation_);
-        } catch (const PrefixCacheFatalError&) {
-            throw;
-        } catch (const std::exception&) {
-            return 0;
+        for (const auto& key : rtx_registry_->known_cached_producers()) {
+            const auto cache_id = rtx_import_cache_identity(key.producer, key.local_rows);
+            const std::array<std::uint64_t, 3> expected{key.producer.numerical, key.producer.reduction, key.producer.state_update};
+            const auto exact_producer = [&](const PrefixCacheCheckpoint& c) {
+                if (c.identity != cache_id) return false;
+                // RAM-originated RTX checkpoints carry the exact producer triple on both checkpoint and segments;
+                // disk-reloaded entries carry {0,0,0} on the struct while still bound by SHA-256 cache_id.
+                if (c.rtx_producer != std::array<std::uint64_t, 3>{} && c.rtx_producer != expected) return false;
+                for (const auto& seg : c.segments) {
+                    if (!seg || seg->identity != cache_id) return false;
+                    if (seg->rtx_producer != std::array<std::uint64_t, 3>{} && seg->rtx_producer != expected) return false;
+                }
+                return true;
+            };
+            std::shared_ptr<const PrefixCacheCheckpoint> candidate;
+            try {
+                candidate = store_->find_longest(cache_id, prompt, block_rows_, limit, retain_, conversation_);
+            } catch (const PrefixCacheFatalError&) {
+                throw;
+            } catch (const std::exception&) {
+                continue;
+            }
+            if (candidate && exact_producer(*candidate) && (!checkpoint || candidate->position > checkpoint->position))
+                checkpoint = std::move(candidate);
         }
         if (!checkpoint) return 0;
         request_->lookup_ms = ms(start);
@@ -2414,11 +2473,34 @@ private:
         certificate_decline(batch_restore_decline(verdict.refusal));
         return false;
     }
+    struct RtxCacheProbeSnapshot {
+        std::shared_ptr<PrefixStateCache> store;
+        std::shared_ptr<RtxStateImportRegistry> rtx_registry;
+        ModelContentIdentity identity;
+        std::uint64_t layout_identity = 0;
+        std::uint64_t fresh_execution = 0;
+        std::uint64_t fresh_compatibility = 0;
+        std::uint32_t block_rows = 0;
+    };
+    void refresh_rtx_probe_snapshot() {
+        auto snap = std::make_shared<RtxCacheProbeSnapshot>();
+        snap->store = store_;
+        snap->rtx_registry = rtx_registry_;
+        snap->identity = identity_;
+        snap->layout_identity = layout_.layout_identity;
+        snap->fresh_execution = rtx_fresh_execution_;
+        snap->fresh_compatibility = rtx_fresh_compatibility_;
+        snap->block_rows = block_rows_;
+        const std::lock_guard lock(rtx_probe_mu_);
+        rtx_probe_snapshot_ = std::move(snap);
+    }
     bool used_ = false, imported_ = false;
     std::optional<ModelContentIdentity> identity_extension_;
     std::optional<RtxStateImportFacts> rtx_facts_;
     std::shared_ptr<RtxStateImportRegistry> rtx_registry_;
     std::uint64_t rtx_fresh_execution_ = 0, rtx_fresh_compatibility_ = 0;
+    mutable std::mutex rtx_probe_mu_;
+    std::shared_ptr<const RtxCacheProbeSnapshot> rtx_probe_snapshot_;
     std::shared_ptr<PrefixStateCacheRequestStats> request_=fresh_prefix_request_stats();
     bool prepare_submitted_=false; // prepare_capture: the snapshot copies were submitted (a failure is then fatal)
     std::uint64_t staging_cap_ = 0;

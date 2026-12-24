@@ -67,6 +67,7 @@ struct PrefixCacheSegment {
     std::uint64_t block_index = 0;  // 0-based: rows [block_index*T, (block_index+1)*T)
     std::uint32_t block_rows = 0;
     std::vector<std::uint32_t> tokens;  // the T tokens of this block
+    std::array<std::uint64_t, 3> rtx_producer{};  // nonzero triple (numerical, reduction, state_update) for RTX imports
     PrefixCacheBuffer payload;
     // Scoped chain adopters retain ancestry once, rather than a full prefix
     // vector per snapshot. Zero charge/ancestor preserve the tiled producer.
@@ -79,6 +80,7 @@ struct PrefixCacheSegment {
 
 struct PrefixCacheCheckpoint {
     ModelContentIdentity identity, digest;
+    std::array<std::uint64_t, 3> rtx_producer{};  // nonzero triple (numerical, reduction, state_update) for RTX imports
     std::vector<std::uint64_t> producer_certificate; // nonempty: certified producer family
     std::string conversation; // retention only; never serialized or part of numerical identity
     bool intermediate_mark = false; // optional publication, first to yield under host pressure

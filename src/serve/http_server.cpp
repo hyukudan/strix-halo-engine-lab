@@ -299,7 +299,7 @@ struct HttpServer::Impl {
     std::condition_variable idle;
     std::set<Socket> open_fds; // under mutex; stop() shuts them down so blocked reads return
 
-    void handle(Socket fd, std::string peer) {
+    void handle(Socket fd, std::string peer, bool reserved_slot = false) {
         const int one = 1;
         set_option(fd, IPPROTO_TCP, TCP_NODELAY, one);
         if (config.write_timeout_seconds > 0) {
@@ -344,8 +344,10 @@ struct HttpServer::Impl {
             }
         };
         const auto start_request = [&] {
-            if (!deadline && config.request_timeout_seconds > 0)
-                deadline = Clock::now() + std::chrono::seconds(config.request_timeout_seconds);
+            if (!deadline && config.request_timeout_seconds > 0) {
+                const int secs = reserved_slot ? std::min(config.request_timeout_seconds, 5) : config.request_timeout_seconds;
+                deadline = Clock::now() + std::chrono::seconds(secs);
+            }
         };
         const auto too_late = [&] {
             connection.keep_alive = false;
@@ -354,7 +356,12 @@ struct HttpServer::Impl {
         while (!stopping.load()) {
             connection.reset();  // a refusal of this request (408/431/413/501) is its first response
             deadline.reset();
-            if (!buffer.empty()) start_request();  // a pipelined request is already arriving
+            if (reserved_slot) {
+                const int secs = config.request_timeout_seconds > 0 ? std::min(config.request_timeout_seconds, 5) : 5;
+                deadline = Clock::now() + std::chrono::seconds(secs);
+            } else if (!buffer.empty()) {
+                start_request();  // a pipelined request is already arriving
+            }
             // Header.
             std::size_t end = std::string::npos;
             while ((end = buffer.find("\r\n\r\n")) == std::string::npos) {
@@ -403,6 +410,20 @@ struct HttpServer::Impl {
             const auto q = request.target.find('?');
             request.path = request.target.substr(0, q);
             if (q != std::string::npos) request.query = request.target.substr(q + 1U);
+            if (reserved_slot) {
+                if (config.reserved_route_prefix.empty() || !request.path.starts_with(config.reserved_route_prefix)) {
+                    connection.keep_alive = false;
+                    connection.add_response_header("Retry-After", "1");
+                    connection.send(503, "application/json",
+                        R"({"error":{"message":"max connections reached","type":"server_error"}})");
+                    return;
+                }
+                // Approved reserved-route request: switch to the normal request deadline for body transfer.
+                if (config.request_timeout_seconds > 0)
+                    deadline = Clock::now() + std::chrono::seconds(config.request_timeout_seconds);
+                else
+                    deadline.reset();
+            }
             for (std::size_t at = line_end == std::string_view::npos ? head.size() : line_end + 2U; at < head.size();) {
                 auto next = head.find("\r\n", at);
                 if (next == std::string_view::npos) next = head.size();
@@ -577,6 +598,7 @@ void HttpServer::serve() {
         socklen_t size = sizeof(peer);
         Socket fd = kNoSocket;
         bool admitted = false;
+        bool reserved_slot = false;
         Socket listener = kNoSocket;
         {
             const std::lock_guard lock(impl.mutex);
@@ -597,11 +619,14 @@ void HttpServer::serve() {
             fd = ::accept(listener, reinterpret_cast<sockaddr*>(&peer), &size);
             if (fd == kNoSocket) continue;
             if (!nonblocking(fd)) { ::close(fd); continue; }
-            if (impl.connections.load() < impl.config.max_connections) {
+            const unsigned cur = impl.connections.load();
+            const unsigned total_cap = impl.config.max_connections + impl.config.reserved_connections;
+            if (cur < total_cap) {
                 // Admission is atomic with stop, before a handler can start.
                 try { impl.open_fds.insert(fd); }
                 catch (...) { ::close(fd); continue; }
                 ++impl.connections;
+                reserved_slot = (cur >= impl.config.max_connections);
                 admitted = true;
             }
         }
@@ -625,9 +650,9 @@ void HttpServer::serve() {
             shared.idle.notify_all();
         };
         try {
-            std::thread([shared = impl_, fd, peer_name = std::string(host), retire] {
+            std::thread([shared = impl_, fd, peer_name = std::string(host), reserved_slot, retire] {
                 // A failure inside one connection ends that connection only.
-                try { shared->handle(fd, peer_name); } catch (...) {}
+                try { shared->handle(fd, peer_name, reserved_slot); } catch (...) {}
                 close_gracefully(fd, shared->stopping);
                 retire(*shared);
             }).detach();

@@ -15,6 +15,7 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -161,12 +162,168 @@ void test_unreachable_fallback() {
     require(!err.empty() && client.fallbacks() == 1U && client.offloaded() == 0U, "unreachable fallback recorded");
 }
 
+void test_remote_rtx_refuses_loopback_default_handoff() {
+    const auto expect_refused = [](const std::string& rtx_url, const std::string& bind_addr) {
+        strix::serve::RtxPrefillOffloadConfig cfg;
+        cfg.url = rtx_url;
+        strix::serve::RtxPrefillClient client(cfg);
+        bool threw = false;
+        try {
+            client.set_default_handoff_origin(bind_addr, 8080, "/admin/rtx-import");
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "remote RTX with defaulted handoff must refuse loopback/wildcard bind");
+        bool static_threw = false;
+        try {
+            strix::serve::RtxPrefillClient::validate_handoff_for_bind(rtx_url, "", bind_addr, "/admin/rtx-import");
+        } catch (const std::invalid_argument&) {
+            static_threw = true;
+        }
+        require(static_threw, "static validate_handoff_for_bind must refuse loopback/wildcard bind");
+    };
+
+    for (const auto& rtx : {"http://192.168.1.50:8090", "http://rtx-host.lan:8090", "http://[2001:db8::5]:8090"}) {
+        for (const auto& bind : {"", "0.0.0.0", "::", "[::]", "127.0.0.1", "localhost", "::1", "[::1]"}) {
+            expect_refused(rtx, bind);
+        }
+    }
+
+    // Remote RTX with explicit non-loopback bind is allowed.
+    {
+        strix::serve::RtxPrefillOffloadConfig cfg;
+        cfg.url = "http://192.168.1.50:8090";
+        strix::serve::RtxPrefillClient client(cfg);
+        client.set_default_handoff_origin("192.168.1.10", 8080, "/admin/rtx-import");
+        require(client.handoff_url() == "http://192.168.1.10:8080/admin/rtx-import",
+            "remote RTX with non-loopback bind derives reachable handoff URL");
+    }
+
+    // Remote RTX with explicit --rtx-prefill-handoff + wildcard bind is allowed.
+    {
+        strix::serve::RtxPrefillOffloadConfig cfg;
+        cfg.url = "http://192.168.1.50:8090";
+        cfg.handoff_url = "http://192.168.1.10:8080/admin/rtx-import";
+        strix::serve::RtxPrefillClient client(cfg);
+        client.set_default_handoff_origin("0.0.0.0", 8080, "/admin/rtx-import");
+        require(client.handoff_url() == "http://192.168.1.10:8080/admin/rtx-import",
+            "explicit handoff URL preserved under wildcard bind");
+    }
+
+    // Loopback RTX with wildcard/loopback bind is allowed.
+    for (const auto& rtx : {"http://127.0.0.1:8090", "http://localhost:8090", "http://[::1]:8090"}) {
+        strix::serve::RtxPrefillOffloadConfig cfg;
+        cfg.url = rtx;
+        strix::serve::RtxPrefillClient client(cfg);
+        client.set_default_handoff_origin("0.0.0.0", 8080, "/admin/rtx-import");
+        require(client.handoff_url() == "http://127.0.0.1:8080/admin/rtx-import",
+            "loopback RTX allows wildcard default handoff");
+    }
+}
+
+void test_bounded_inflight_and_cooldown() {
+    // 1) Hanging remote prefill: concurrent request gets immediate non-blocking local fallback ("busy").
+    {
+        Listener l;
+        std::atomic<bool> in_handler{false};
+        std::atomic<bool> release{false};
+        std::thread server([&] {
+            const Sock s = ::accept(l.fd, nullptr, nullptr);
+            std::string carry;
+            strix::serve::HttpWireMessage m;
+            if (strix::serve::wire_read_message(s, m, 1U << 20U, false, carry).empty()) {
+                in_handler.store(true);
+                while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                const std::string reply = R"({"position":16})";
+                const std::string head = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(reply.size()) +
+                    "\r\nConnection: close\r\n\r\n";
+                strix::serve::wire_send_all(s, head.data(), head.size());
+                strix::serve::wire_send_all(s, reply.data(), reply.size());
+            }
+            close_sock(s);
+        });
+
+        strix::serve::RtxPrefillOffloadConfig cfg;
+        cfg.url = "http://127.0.0.1:" + std::to_string(l.port);
+        cfg.min_tokens = 8;
+        cfg.timeout_s = 10;
+        cfg.max_in_flight = 1;
+        cfg.failure_cooldown_ms = 200;
+        cfg.handoff_url = "http://127.0.0.1:8080/admin/rtx-import";
+        strix::serve::RtxPrefillClient client(cfg);
+        const std::vector<std::uint32_t> prompt(16, 3U);
+
+        std::atomic<bool> first_ok{false};
+        std::thread req1([&] { first_ok.store(client.try_prefill(prompt, prompt.size())); });
+        while (!in_handler.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string err2;
+        const bool ok2 = client.try_prefill(prompt, prompt.size(), std::nullopt, 0U, &err2);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        release.store(true);
+        req1.join();
+        server.join();
+
+        require(!ok2 && err2 == "busy" && client.busy_skips() == 1U,
+            "second concurrent request immediately falls back when in_flight == max_in_flight");
+        require(elapsed_ms < 500, "try-acquire did not block waiting for in-flight request");
+        require(first_ok.load() && client.offloaded() == 1U, "in-flight request completed normally");
+    }
+
+    // 2) Failure cool-down: after a 503 failure, immediate next attempt skips network; after cool-down it retries.
+    {
+        Listener l;
+        std::atomic<int> handled{0};
+        std::thread server([&] {
+            const Sock s = ::accept(l.fd, nullptr, nullptr);
+            std::string carry;
+            for (int status : {503, 200}) {
+                strix::serve::HttpWireMessage m;
+                if (!strix::serve::wire_read_message(s, m, 1U << 20U, false, carry).empty()) break;
+                ++handled;
+                const std::string reply = status == 200 ? R"({"position":16})" : R"({"error":"busy"})";
+                const std::string head = "HTTP/1.1 " + std::to_string(status) + " X\r\nContent-Length: " +
+                    std::to_string(reply.size()) + "\r\nConnection: keep-alive\r\n\r\n";
+                strix::serve::wire_send_all(s, head.data(), head.size());
+                strix::serve::wire_send_all(s, reply.data(), reply.size());
+            }
+            close_sock(s);
+        });
+
+        strix::serve::RtxPrefillOffloadConfig cfg;
+        cfg.url = "http://127.0.0.1:" + std::to_string(l.port);
+        cfg.min_tokens = 8;
+        cfg.timeout_s = 5;
+        cfg.failure_cooldown_ms = 150;
+        cfg.handoff_url = "http://127.0.0.1:8080/admin/rtx-import";
+        strix::serve::RtxPrefillClient client(cfg);
+        const std::vector<std::uint32_t> prompt(16, 5U);
+
+        std::string err;
+        require(!client.try_prefill(prompt, prompt.size(), std::nullopt, 0U, &err) && err == "HTTP 503",
+            "first call observes HTTP 503");
+        require(!client.try_prefill(prompt, prompt.size(), std::nullopt, 0U, &err) && err == "cooldown",
+            "immediate call during cool-down skips network");
+        require(client.cooldown_skips() == 1U && handled.load() == 1, "cool-down skipped without hitting server");
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        require(client.try_prefill(prompt, prompt.size(), std::nullopt, 0U, &err) && err.empty(),
+            "after cool-down expires, offload succeeds");
+        server.join();
+        require(handled.load() == 2 && client.offloaded() == 1U, "server saw 2 calls total (503 then 200)");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_default_off_and_alignment();
     test_offload_keepalive_and_local_decline();
     test_unreachable_fallback();
+    test_remote_rtx_refuses_loopback_default_handoff();
+    test_bounded_inflight_and_cooldown();
     std::printf("rtx prefill client tests passed\n");
     return 0;
 }

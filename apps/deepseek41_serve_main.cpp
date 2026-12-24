@@ -289,6 +289,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     double http_sse_progress_interval = 1.0;
     double http_sse_keepalive = 10.0;                                                    // seconds, 0: off
     std::uint32_t import_parked = 1;  // imported states parked in slots at most (POST /admin/import-state)
+    bool import_parked_set = false;
     std::uint32_t import_timeout_ms = 300000;  // receiver deadline from enqueue to commit
     bool pair_import_commit = true;  // rank 0 selects the protocol in the import command
     std::uint32_t import_frames_port = 0;  // --import-frames PORT: the same imports as strix::handoff sessions (0: off)
@@ -3308,6 +3309,10 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         return r.owner.valid() ? runtime.inspect(r.owner) : runtime.inspect(r.pending);
     };
     // DS41 request ownership binding ends.
+    std::atomic<std::uint32_t> parked_imports{0};
+    const std::uint32_t effective_import_parked = (!a.rtx_prefill_url.empty() && !a.import_parked_set)
+        ? std::max<std::uint32_t>(a.slots, 1U)
+        : std::max<std::uint32_t>(a.import_parked, 1U);
     std::shared_ptr<serve::RtxPrefillClient> rtx_prefill;
     if (!a.rtx_prefill_url.empty()) {
         serve::RtxPrefillOffloadConfig rcfg;
@@ -3317,13 +3322,15 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         rcfg.handoff_api_key = config.api_key;
         rtx_prefill = std::make_shared<serve::RtxPrefillClient>(std::move(rcfg));
         auto prev = std::move(config.prepare_job);
-        config.prepare_job = [prev = std::move(prev), rtx_prefill](
+        config.prepare_job = [prev = std::move(prev), rtx_prefill, &parked_imports, effective_import_parked](
                                  const serve::HttpRequest& req, const serve::Json& body, serve::GenerationJob& job) {
             if (prev) prev(req, body, job);
             // DS41 imported state carries a greedy token only; skip sampled, vision, session, cancelled or short requests.
             if (job.embeds || !job.session_id.empty() || job.sampling.temperature != 0.0 || job.sampling.history ||
                 (job.client_gone && job.client_gone())) return;
             if (job.prompt.size() < rtx_prefill->min_tokens()) return;
+            // Decline offload while parked import slots are at capacity so another request's unclaimed state is not evicted.
+            if (parked_imports.load(std::memory_order_relaxed) >= effective_import_parked) return;
             (void)rtx_prefill->try_prefill(job.prompt, job.prompt.size(), job.max_tokens);
         };
     }
@@ -3333,6 +3340,10 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     http.bind_address = a.http_bind;
     http.port = static_cast<std::uint16_t>(a.http_port);
     http.max_connections = a.max_connections;
+    if (rtx_prefill) {
+        http.reserved_connections = 4U;
+        http.reserved_route_prefix = "/admin/import-state";
+    }
     ImportBox imports;
     SessionBox session_jobs;
     // Set by the owner's stopped hook (after a failed run) or the drain; the shared lifecycle then stops the listener.
@@ -3359,6 +3370,11 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         if (a.http_bind_set) c.bind_address = a.http_bind;
         if (a.http_port_set) c.port = static_cast<std::uint16_t>(a.http_port);
         c.max_connections = a.max_connections;
+        if (rtx_prefill) {
+            c.reserved_connections = std::max(c.reserved_connections, 4U);
+            c.reserved_route_prefix = "/admin/import-state";
+            rtx_prefill->validate_handoff_for_bind(c.bind_address, "/admin/import-state");
+        }
     };
     http_bindings.listening = [&](const serve::HttpServerConfig& bound, std::uint16_t port) {
         if (rtx_prefill) rtx_prefill->set_default_handoff_origin(bound.bind_address, port, "/admin/import-state");
@@ -3611,9 +3627,13 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         }
     };
     // a parked state's slot back to the free ones
+    const auto sync_parked = [&] {
+        parked_imports.store(static_cast<std::uint32_t>(parked.size()), std::memory_order_relaxed);
+    };
     const auto unpark_oldest = [&] {
         const auto p = parked.front();
         parked.pop_front();
+        sync_parked();
         pool_release(p.slot);
         free_slots.push_back(p.slot);
         std::fprintf(stderr, "import: parked state of slot %u (position %u) dropped\n", p.slot, p.position);
@@ -3637,7 +3657,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         };
         if (cancelled() || (!pair_import_commit && !j.publication.begin_commit()))
             return fallback("the queued import was cancelled");
-        while (!parked.empty() && parked.size() >= std::max<std::uint32_t>(a.import_parked, 1U)) unpark_oldest();
+        while (!parked.empty() && parked.size() >= effective_import_parked) unpark_oldest();
         if (free_slots.empty() && !parked.empty()) unpark_oldest();
         if (free_slots.empty()) return fallback("no free slot for the state");
         const std::uint32_t slot = free_slots.back();
@@ -3723,6 +3743,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         p.tokens = st.tokens;
         p.sha256 = j.sha256;
         parked.push_back(std::move(p));
+        sync_parked();
         std::fprintf(stderr, "import: slot %u position %u next token %u, %zu bytes, digest %s, sha256 %.16s..; queue %.4f s, to rank 1 %.4f s, import %.4f s\n",
                      slot, st.position, st.next_token, j.bytes.size(), hex16(j.digest).c_str(), j.sha256.c_str(), res.queue_seconds,
                      res.replicate_seconds, res.device_seconds);
@@ -4039,6 +4060,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         if (active && active->r == &r) abort_task();
         const auto p = parked[m];
         parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(m));
+        sync_parked();
         pool_release(r.seq.slot);
         free_slots.push_back(r.seq.slot);
         r.seq.slot = p.slot;
@@ -4466,6 +4488,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                                     } else
                                         ++it;
                                 }
+                                sync_parked();
                             }
                             out.set("id", serve::Json(id));
                             out.set(op == "delete" ? "deleted" : "parked", serve::Json(true));
@@ -4612,6 +4635,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                             if (it->session_id == id) { pool_release(it->slot); free_slots.push_back(it->slot); it = parked.erase(it); }
                             else ++it;
                         }
+                        sync_parked();
                         bool reserved = false;
                         std::uint32_t slot = 0;
                         try {
@@ -4633,6 +4657,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                                 p.next_token = restored->attention.next_token; p.tokens = restored->attention.tokens;
                                 p.session_id = id; p.session_emitted = restored->frontier.emitted;
                                 parked.push_back(std::move(p)); reserved = false;
+                                sync_parked();
                             }
                         } catch (const std::exception &) {
                             if (reserved) pool_release(slot);
@@ -4647,6 +4672,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                     promote();
                     const auto p = parked[static_cast<std::size_t>(m)];
                     parked.erase(parked.begin() + m);
+                    sync_parked();
                     r->seq.slot = p.slot;
                     r->session_emitted = p.session_emitted;
                     r->seq.prompt = prompt;
@@ -6130,7 +6156,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
                 throw std::invalid_argument(s + ": " + err);
             a.planner_url = url;
         }
-        else if (s == "--import-parked") a.import_parked = u32();
+        else if (s == "--import-parked") { a.import_parked = u32(); a.import_parked_set = true; }
         else if (s == "--import-timeout-ms") {
             a.import_timeout_ms = u32();
             if (a.import_timeout_ms == 0U || a.import_timeout_ms > 300000U)
@@ -6375,6 +6401,8 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         throw std::invalid_argument("--prefix-cache-dir and --prefix-cache-disk-mb require --serve-route native");
     if (!a.hetero_listen.empty() && !a.rtx_prefill_url.empty())
         throw std::invalid_argument("--rtx-prefill cannot be combined with --hetero-listen");
+    if (!a.rtx_prefill_url.empty() && (!scoped || a.http_bind_set))
+        serve::RtxPrefillClient::validate_handoff_for_bind(a.rtx_prefill_url, a.rtx_prefill_handoff, a.http_bind, "/admin/import-state");
     if (!a.hetero_listen.empty() && a.hetero_token.empty()) throw std::invalid_argument("--hetero-listen needs --hetero-token-file");
     if (!a.hetero_listen.empty() && a.prefix_cache_mb != 0U)
         throw std::invalid_argument("--hetero-listen does not take the prefix cache (the pair does not keep layers [0, cut) of a split request)");
