@@ -127,17 +127,8 @@ std::vector<std::string> expand_serve_config(const std::vector<std::string>& arg
         }
         if (a == "--config") {
             normalized.emplace_back("--serve-config");
-            if (idx + 1U < args.size() && r.serve_config.empty()) r.serve_config = args[idx + 1U];
         } else if (a.starts_with("--config=")) {
-            const auto path = a.substr(9);
-            normalized.push_back("--serve-config=" + std::string(path));
-            if (r.serve_config.empty()) r.serve_config = std::string(path);
-        } else if (a == "--serve-config") {
-            normalized.emplace_back("--serve-config");
-            if (idx + 1U < args.size() && r.serve_config.empty()) r.serve_config = args[idx + 1U];
-        } else if (a.starts_with("--serve-config=")) {
-            normalized.emplace_back(a);
-            if (r.serve_config.empty()) r.serve_config = std::string(a.substr(15));
+            normalized.push_back("--serve-config=" + std::string(a.substr(9)));
         } else if (a == "--host") {
             normalized.emplace_back("--bind");
         } else {
@@ -566,8 +557,12 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             if (std::ranges::find(rest, "--vision") != rest.end()) invalid("duplicate --vision");
             if (!shell) rest.insert(rest.end(), {"--vision", req.vision});
         }
-        // -p / --prompt TEXT: convenience run option forwarded to the engine as --prompt TEXT.
+        // -p / --prompt TEXT: convenience run option forwarded as --prompt TEXT only on routes that
+        // declare text-prompt support (TEXT_PROMPT in cmake/families/*.cmake).
         if (!req.prompt.empty()) {
+            if (!route.text_prompt)
+                invalid("route " + std::string(route.binary) + " (" + entry.family + "/" + std::string(route.backend) +
+                        ") does not accept text -p/--prompt; pass token IDs via engine arguments after --");
             if (std::ranges::any_of(rest, [](std::string_view a) {
                     return a == "--prompt" || a == "-p" || a.starts_with("--prompt=");
                 }))

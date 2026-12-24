@@ -1465,7 +1465,7 @@ void serve_routes_for_inkling_ernie_qwen35(const fs::path& data) {
     require(q35_cuda.executable.stem() == "strix-cuda-qwen35-serve", "qwen35 CUDA serve uses dedicated dense server");
 }
 
-void serve_config_and_run_prompt(const fs::path& data, const ExecutableExists& exists) {
+void serve_config_and_run_prompt(const fs::path& data, const fs::path& build_data, const ExecutableExists& exists) {
     const auto dir = fs::temp_directory_path() / "strix-cli-tests-serve-config-prompt";
     fs::remove_all(dir);
     fs::create_directories(dir);
@@ -1500,7 +1500,7 @@ void serve_config_and_run_prompt(const fs::path& data, const ExecutableExists& e
                 req.asset == expected_asset && req.vision == expected_vision &&
                 req.kv.given() && !req.kv.native && req.device_count == 1U && req.concurrency == 4U &&
                 req.placement == "single" && req.prefix_intermediate_limit == 64U &&
-                req.all_on && req.serve_config == cfg_path.string(),
+                req.all_on,
                 "serve --serve-config/--config expands flat serve.toml");
     }
 
@@ -1586,28 +1586,48 @@ void serve_config_and_run_prompt(const fs::path& data, const ExecutableExists& e
     refuses([] { (void)parse({"serve", "fixture-qwen", "--prompt", "hi"}); }, "unexpected argument");
     refuses([] { (void)parse({"inspect", "fixture-qwen", "-p", "hi"}); }, "unexpected argument");
 
-    // Forwarded as --prompt TEXT in resolve() and dry-run dispatch()
+    // Route-aware -p / --prompt: refused on routes without text-prompt support (e.g., qwen, glm5),
+    // forwarded as --prompt TEXT on routes declaring TEXT_PROMPT (e.g., inkling2, gemma4).
     {
         Probes probes;
         probes.nodes_open = true;
-        const auto entries = strix::model_registry::load((data / "models/registry.toml").string());
-        const auto matrix = support::load(data / "support/matrix.toml");
-        const auto cmd = resolve(parse({"run", "fixture-qwen", "--asset", "model.gguf", "-p", "Hello world"}),
+        const auto fixture_entries = strix::model_registry::load((data / "models/registry.toml").string());
+        const auto fixture_matrix = support::load(data / "support/matrix.toml");
+        refuses([&] {
+            (void)resolve(parse({"run", "fixture-qwen", "--asset", "model.gguf", "-p", "Hello world"}),
+                          fixture_entries, fixture_matrix, probes, "bin", exists);
+        }, "does not accept text -p/--prompt");
+
+        const auto entries = strix::model_registry::load((build_data / "models/registry.toml").string());
+        const auto matrix = support::load(build_data / "support/matrix.toml");
+
+        // glm5 uses --prompt as a token-ID file path, never text; must refuse -p/--prompt.
+        refuses([&] {
+            (void)resolve(parse({"run", "glm-5.3-flash", "--backend", "hip", "--asset", "model.gguf",
+                                 "-p", "Hello world", "--", "--world", "2", "--rank", "0", "--transport", "tcp"}),
+                          entries, matrix, probes, "bin", exists);
+        }, "does not accept text -p/--prompt");
+
+        // inkling2-mini (HIP) declares TEXT_PROMPT: forwards --prompt TEXT and refuses duplicates.
+        const auto cmd = resolve(parse({"run", "inkling2-mini", "--backend", "hip", "--asset", "MODEL_DIR",
+                                        "-p", "Hello world"}),
                                  entries, matrix, probes, "bin", exists);
         const auto it = std::ranges::find(cmd.args, "--prompt");
         require(it != cmd.args.end() && it + 1 != cmd.args.end() && *(it + 1) == "Hello world",
-                "run -p forwards --prompt TEXT to engine");
+                "run -p forwards --prompt TEXT to TEXT_PROMPT route");
         refuses([&] {
-            (void)resolve(parse({"run", "fixture-qwen", "-p", "one", "--", "model.gguf", "--prompt", "two"}),
+            (void)resolve(parse({"run", "inkling2-mini", "--backend", "hip", "-p", "one",
+                                 "--", "MODEL_DIR", "--prompt", "two"}),
                           entries, matrix, probes, "bin", exists);
         }, "duplicate --prompt");
 
         std::ostringstream out;
-        const int rc = dispatch(parse({"run", "fixture-qwen", "--asset", "model.gguf", "--prompt", "Hi", "--dry-run"}),
-                                "bin", data, probes, exists, out);
+        const int rc = dispatch(parse({"run", "inkling2-mini", "--backend", "hip", "--asset", "MODEL_DIR",
+                                       "--prompt", "Hi", "--dry-run"}),
+                                "bin", build_data, probes, exists, out);
         require(rc == 0 && out.str().find("--prompt") != std::string::npos &&
                 out.str().find("Hi") != std::string::npos,
-                "run --prompt --dry-run prints forwarded --prompt");
+                "run --prompt --dry-run prints forwarded --prompt on TEXT_PROMPT route");
     }
 
     fs::remove_all(dir);
@@ -1643,7 +1663,7 @@ int main() {
         pair_mode_every_family(STRIX_CLI_BUILD_DATA);
         pair_router_options(STRIX_CLI_BUILD_DATA);
         serve_routes_for_inkling_ernie_qwen35(STRIX_CLI_BUILD_DATA);
-        serve_config_and_run_prompt(STRIX_CLI_FIXTURE, exists);
+        serve_config_and_run_prompt(STRIX_CLI_FIXTURE, STRIX_CLI_BUILD_DATA, exists);
         registry_root_fallback();
         readme_commands_resolve(STRIX_CLI_README, STRIX_CLI_BUILD_DATA);
         return 0;
