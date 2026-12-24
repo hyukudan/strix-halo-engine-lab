@@ -1295,12 +1295,13 @@ public:
     static constexpr unsigned kCapacity = screened_head_plan::kCapacity;
 
     // Returns an empty screen (usable() false) when the shape is unsupported or a weight is non-finite: the caller keeps
-    // the full head. softcap must be finite and > 0 (the transform the screen proves monotone).
+    // the full head. softcap == 0 selects identity (argmax of raw FP32 logits); softcap > 0 applies bf16_softcap.
     // max_lanes: the most activation rows one enqueue_lanes call screens (1..kMaxLanes); the scratch holds that many
     // lanes (plan::lanes_layout, ~1.7 MB per lane at a 200k-row head). One lane keeps the one-row scratch.
     ResidentScreen(const std::uint16_t* device_weights, unsigned rows, unsigned width, float softcap,
                    hipStream_t stream, unsigned bits = 8U, unsigned max_lanes = 1U) {
-        if (!screened_head_plan::shape_supported(device_weights, rows, width, softcap, bits)) return;
+        if (!screened_head_plan::head_shape_supported(device_weights, rows, width, bits)) return;
+        if (softcap != 0.0F && !(softcap > 0.0F && std::isfinite(softcap))) return;
         build(device_weights, rows, width, softcap, stream, bits, max_lanes);
     }
     // The unimodal hinge screen (G = LogitHinges(bf16(y)), screened_head.hpp): usable() false as above, or when

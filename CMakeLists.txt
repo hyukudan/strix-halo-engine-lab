@@ -12590,6 +12590,7 @@ if(STRIX_FAMILY_NEMOTRON_CASCADE3 AND TARGET strix_core AND TARGET strix_state)
             strix_family_nemotron_cascade3 CUDA::cudart CUDA::cublas CUDA::cublasLt)
         if(TARGET strix_cuda_core_kernels)
             target_link_libraries(strix_nemotron_cascade3_cuda PUBLIC strix_cuda_core_kernels)
+            target_compile_definitions(strix_nemotron_cascade3_cuda PRIVATE STRIX_HAS_CUDA_CORE_KERNELS=1)
         endif()
         target_compile_features(strix_nemotron_cascade3_cuda PUBLIC cxx_std_20 cuda_std_20)
         target_compile_options(strix_nemotron_cascade3_cuda PRIVATE

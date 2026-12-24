@@ -4,6 +4,7 @@
 
 #include "cuda/core/engram_row_prep.cuh"
 #include "cuda/core/hc_collapse_rms.cuh"
+#include "cuda/core/head_screened.cuh"
 #include "cuda/core/int4_g128.cuh"
 #include "cuda/core/mla_ops.cuh"
 #include "ops/glu/glu.hpp"
@@ -12,6 +13,7 @@
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/group_indexer.hpp"
 #include "strix/cuda_core/dense.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/hy4/presets.hpp"
 
 #include <cuda_runtime.h>
@@ -290,6 +292,10 @@ struct Hy4CudaForward::Impl {
     std::vector<std::uint32_t> host_greedy;
     bool timing = false;
     StepTimingMs last_time{};
+    // Opt-in EXACT Cauchy-Schwarz screened greedy LM head (cuda/core/head_screened.cuh, STRIX_HY4_SCREENED_LM_HEAD=1).
+    bool screened_head_on = false;
+    std::unique_ptr<::strix::cuda::core::head_screened::ResidentScreen> screened_bf16;
+    std::unique_ptr<::strix::cuda::core::head_screened::ResidentQ8Screen> screened_q8;
 
     // HC specs matching strix::hy4::preset.
     ::strix::hc::Spec hc_sub{};
@@ -374,6 +380,7 @@ struct Hy4CudaForward::Impl {
         allocate_caches();
         allocate_workspaces();
         build_rope_tables();
+        build_screened_head();
 
         // 3. Initialize Engram hasher & out-of-core Windows/Linux RowReader if any active layer has full Engram weights.
         if (opts.enable_engram && active_engram_ordinals > 0U && cfg.engram_heads() > 0U && scaffold->has_engram()) {
@@ -731,6 +738,38 @@ struct Hy4CudaForward::Impl {
         };
         upload(cfg.rope_theta_indexed, cos_idx, sin_idx);
         upload(cfg.rope_theta_sliding, cos_swa, sin_swa);
+    }
+
+    void build_screened_head() {
+        screened_bf16.reset();
+        screened_q8.reset();
+        screened_head_on = ::strix::envcfg::flag("STRIX_HY4_SCREENED_LM_HEAD", false);
+        if (!screened_head_on || !::strix::core::screened_head_plan::enabled()) return;
+        const auto* out = scaffold->globals().output;
+        if (!out || !out->data) return;
+        namespace hs = ::strix::cuda::core::head_screened;
+        namespace plan = ::strix::core::screened_head_plan;
+        const unsigned lanes = std::min<unsigned>(max_head_rows, plan::kMaxLanes);
+        const auto fmt = to_cc_format(*out);
+        if (fmt == cc::WeightFormat::q8_0) {
+            if (cfg.hidden % 32U != 0U) return;
+            const std::size_t q8_stride = std::size_t{cfg.hidden / 32U} * 34U;
+            auto sc = std::make_unique<hs::ResidentQ8Screen>(
+                static_cast<const std::uint8_t*>(out->data), q8_stride, cfg.vocab, cfg.hidden,
+                0.0F, stream, plan::kQ8PlaneBits, lanes);
+            if (sc && sc->usable()) {
+                ws_bytes += sc->device_bytes();
+                screened_q8 = std::move(sc);
+            }
+        } else if (fmt == cc::WeightFormat::bf16) {
+            auto sc = std::make_unique<hs::ResidentScreen>(
+                static_cast<const std::uint16_t*>(out->data), cfg.vocab, cfg.hidden,
+                0.0F, stream, plan::plane_bits(), lanes);
+            if (sc && sc->usable()) {
+                ws_bytes += sc->device_bytes();
+                screened_bf16 = std::move(sc);
+            }
+        }
     }
 
     // ---- Dense linear dispatch helpers -----------------------------------------------------------------------------
@@ -1230,10 +1269,23 @@ struct Hy4CudaForward::Impl {
             const auto& gl = scaffold->globals();
             run_hc_collapse_rms(hc_head, x_head, gl.output_hc_fn, gl.output_hc_base, gl.output_hc_scale,
                                 gl.output_norm, head_rows, xn);
-            const auto lm_w = make_dense_weight(gl.output, cfg.hidden, cfg.vocab);
-            const cc::DenseArith lm_arith = (head_rows >= 9U) ? cc::DenseArith::mma1 : cc::DenseArith::fp32;
-            check_cuda(cc::dense_rows(lm_w, xn, d_logits, head_rows, nullptr, stream, lm_arith), "lm_head dense_rows");
-            check_cuda(cc::argmax_rows(d_logits, cfg.vocab, head_rows, d_argmax_out, d_argmax_ws, stream), "argmax_rows");
+            namespace hp = ::strix::cuda::core::head_argmax;
+            const bool use_screened_q8 = !copy_logits_to_host && screened_q8 && screened_q8->usable() &&
+                                         head_rows <= screened_q8->max_lanes();
+            const bool use_screened_bf16 = !copy_logits_to_host && !use_screened_q8 && screened_bf16 &&
+                                           screened_bf16->usable() && head_rows <= screened_bf16->max_lanes();
+            if (use_screened_q8) {
+                check_cuda(screened_q8->enqueue(xn, hp::EmitIndexOrNone{d_argmax_out}, stream, head_rows, cfg.hidden),
+                           "lm_head screened q8");
+            } else if (use_screened_bf16) {
+                check_cuda(screened_bf16->enqueue(xn, hp::EmitIndexOrNone{d_argmax_out}, stream, head_rows, cfg.hidden),
+                           "lm_head screened bf16");
+            } else {
+                const auto lm_w = make_dense_weight(gl.output, cfg.hidden, cfg.vocab);
+                const cc::DenseArith lm_arith = (head_rows >= 9U) ? cc::DenseArith::mma1 : cc::DenseArith::fp32;
+                check_cuda(cc::dense_rows(lm_w, xn, d_logits, head_rows, nullptr, stream, lm_arith), "lm_head dense_rows");
+                check_cuda(cc::argmax_rows(d_logits, cfg.vocab, head_rows, d_argmax_out, d_argmax_ws, stream), "argmax_rows");
+            }
 
             auto* argmax_h = h_argmax_pin.as<std::uint32_t>();
             check_cuda(cudaMemcpyAsync(argmax_h, d_argmax_out, std::size_t{head_rows} * sizeof(std::uint32_t),

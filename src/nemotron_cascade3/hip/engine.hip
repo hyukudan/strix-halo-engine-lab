@@ -2366,6 +2366,23 @@ std::unique_ptr<HipEngine> HipEngine::load_safetensors(const std::filesystem::pa
     };
     finalize_turbo_weights(*impl);
 
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+    if (!impl->tp.lm_head_sharded && impl->lm_head.format == WeightFormat::bf16 && impl->lm_head.data != nullptr &&
+        ::strix::envcfg::flag("STRIX_CASCADE3_SCREENED_LM_HEAD", false) &&
+        ::strix::core::screened_head_plan::enabled()) {
+        auto sc = std::make_unique<::strix::core::hip_screened_head::ResidentScreen>(
+            reinterpret_cast<const std::uint16_t*>(impl->lm_head.data), impl->config.vocab, impl->config.hidden,
+            0.0F, impl->stream, ::strix::core::screened_head_plan::plane_bits(), 1U);
+        if (sc && sc->usable()) {
+            impl->d_screened_reply = impl->alloc_device_typed<HipGreedyRowsReply>(1U);
+            C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl->h_pinned_screened_reply),
+                                    sizeof(HipGreedyRowsReply), 0U));
+            impl->stats.workspace_bytes += sc->device_bytes() + sizeof(HipGreedyRowsReply);
+            impl->screened_head = std::move(sc);
+        }
+    }
+#endif
+
     impl->stats.load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
@@ -2540,6 +2557,23 @@ std::unique_ptr<HipEngine> HipEngine::from_host_weights(const Config& config,
         }
     }
 
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+    if (!impl->tp.lm_head_sharded && impl->lm_head.format == WeightFormat::bf16 && impl->lm_head.data != nullptr &&
+        ::strix::envcfg::flag("STRIX_CASCADE3_SCREENED_LM_HEAD", false) &&
+        ::strix::core::screened_head_plan::enabled()) {
+        auto sc = std::make_unique<::strix::core::hip_screened_head::ResidentScreen>(
+            reinterpret_cast<const std::uint16_t*>(impl->lm_head.data), impl->config.vocab, impl->config.hidden,
+            0.0F, impl->stream, ::strix::core::screened_head_plan::plane_bits(), 1U);
+        if (sc && sc->usable()) {
+            impl->d_screened_reply = impl->alloc_device_typed<HipGreedyRowsReply>(1U);
+            C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl->h_pinned_screened_reply),
+                                    sizeof(HipGreedyRowsReply), 0U));
+            impl->stats.workspace_bytes += sc->device_bytes() + sizeof(HipGreedyRowsReply);
+            impl->screened_head = std::move(sc);
+        }
+    }
+#endif
+
     impl->stats.load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     auto engine = std::unique_ptr<HipEngine>(new HipEngine(std::move(impl)));
@@ -2569,6 +2603,7 @@ void HipEngine::reset() {
     }
     C3_HIP_CK(hipStreamSynchronize(impl_->stream));
     impl_->position = 0U;
+    impl_->last_step_screened = false;
 }
 
 std::uint32_t HipEngine::prefill(std::span<const std::uint32_t> token_ids, bool compute_logits) {
@@ -2585,6 +2620,13 @@ void HipEngine::copy_last_logits(std::span<float> dst) const {
     }
     C3_HIP_CK(hipSetDevice(impl_->options.device_index));
     if (!impl_->tp.lm_head_sharded) {
+        if (impl_->last_step_screened) {
+            const bool lm_f16 = hip_detail::format_uses_fp16_act(impl_->lm_head.format);
+            C3_HIP_CK(hip_detail::launch_matrix_gemv(
+                impl_->lm_head, impl_->d_normed_f32, lm_f16 ? impl_->d_normed_f16_lm : nullptr,
+                impl_->d_logits, hip_detail::GemvEpilogue::none, impl_->stream));
+            impl_->last_step_screened = false;
+        }
         C3_HIP_CK(hipMemcpyAsync(dst.data(), impl_->d_logits, dst.size() * sizeof(float),
                                  hipMemcpyDeviceToHost, impl_->stream));
         C3_HIP_CK(hipStreamSynchronize(impl_->stream));

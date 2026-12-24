@@ -827,6 +827,13 @@ void enqueue_decode_head_local(HipEngine::Impl& impl, bool norm_already_done) {
                                            impl.d_normed_f32, lm_f16 ? impl.d_normed_f16_lm : nullptr,
                                            true, stream, true));
     }
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+    if (!tp.lm_head_sharded && impl.screened_head && impl.screened_head->usable() &&
+        impl.lm_head.format == WeightFormat::bf16) {
+        C3_HIP_CK(impl.screened_head->enqueue(impl.d_normed_f32, impl.d_screened_reply, stream));
+        return;
+    }
+#endif
     C3_HIP_CK(launch_matrix_gemv(impl.lm_head, impl.d_normed_f32, lm_f16 ? impl.d_normed_f16_lm : nullptr,
                                  impl.d_logits, GemvEpilogue::none, stream));
     if (tp.lm_head_sharded) {
@@ -972,11 +979,32 @@ std::uint32_t run_decode_step(HipEngine::Impl& impl, std::uint32_t token_id, boo
 
     std::uint32_t next_token = 0xFFFFFFFFU;
     if (compute_logits) {
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+        const bool used_screened = !impl.tp.lm_head_sharded && impl.screened_head && impl.screened_head->usable() &&
+                                   impl.lm_head.format == WeightFormat::bf16;
+        impl.last_step_screened = used_screened;
+        if (used_screened) {
+            C3_HIP_CK(hipMemcpyAsync(impl.h_pinned_screened_reply, impl.d_screened_reply,
+                                     sizeof(HipGreedyRowsReply), hipMemcpyDeviceToHost, impl.stream));
+            C3_HIP_CK(hipStreamSynchronize(impl.stream));
+            next_token = impl.h_pinned_screened_reply->status == 0U
+                             ? impl.h_pinned_screened_reply->token
+                             : 0xFFFFFFFFU;
+        } else {
+            C3_HIP_CK(hipMemcpyAsync(impl.h_pinned_out_token, impl.d_out_token, sizeof(std::uint32_t),
+                                     hipMemcpyDeviceToHost, impl.stream));
+            C3_HIP_CK(hipStreamSynchronize(impl.stream));
+            next_token = *impl.h_pinned_out_token;
+        }
+#else
+        impl.last_step_screened = false;
         C3_HIP_CK(hipMemcpyAsync(impl.h_pinned_out_token, impl.d_out_token, sizeof(std::uint32_t),
                                  hipMemcpyDeviceToHost, impl.stream));
         C3_HIP_CK(hipStreamSynchronize(impl.stream));
         next_token = *impl.h_pinned_out_token;
+#endif
     } else {
+        impl.last_step_screened = false;
         C3_HIP_CK(hipStreamSynchronize(impl.stream));
     }
 

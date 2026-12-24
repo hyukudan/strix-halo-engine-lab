@@ -5,6 +5,10 @@
 #include "quant_kernels.cuh"
 
 #include "cuda/core/mamba2_cuda.cuh"
+#ifdef STRIX_HAS_CUDA_CORE_KERNELS
+#include "cuda/core/head_screened.cuh"
+#include "strix/env_flags.hpp"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -13,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -148,6 +153,7 @@ cudaError_t launch_moe_router_topk_from_logits(const float* router_logits, const
 
 // Forward declarations of decode and prefill entry points on CudaEngine::Impl.
 std::uint32_t run_decode_step(CudaEngine::Impl& impl, std::uint32_t token_id, bool compute_logits);
+void materialize_last_logits(CudaEngine::Impl& impl);
 std::uint32_t run_prefill(CudaEngine::Impl& impl, std::span<const std::uint32_t> token_ids, bool compute_logits);
 DecodeProfile run_profile_decode(CudaEngine::Impl& impl, std::uint32_t steps);
 PrefillProfile run_profile_prefill(CudaEngine::Impl& impl, std::span<const std::uint32_t> token_ids);
@@ -253,6 +259,11 @@ struct strix::nemotron_cascade3::CudaEngine::Impl {
     std::uint32_t* d_out_token = nullptr;   // [1] uint32
     std::uint32_t* d_token_ids = nullptr;   // [chunk] uint32
     std::uint32_t* d_decode_pos = nullptr;  // [1] uint32
+#ifdef STRIX_HAS_CUDA_CORE_KERNELS
+    // Opt-in EXACT Cauchy-Schwarz screened greedy LM head (cuda/core/head_screened.cuh, STRIX_CASCADE3_SCREENED_LM_HEAD=1).
+    std::unique_ptr<::strix::cuda::core::head_screened::ResidentScreen> screened_head;
+#endif
+    mutable bool last_step_screened = false;
 
     // Pinned host buffers for zero-overhead D2H/H2D
     std::uint32_t* h_pinned_out_token = nullptr;
@@ -284,6 +295,9 @@ struct strix::nemotron_cascade3::CudaEngine::Impl {
             (void)cudaGraphDestroy(decode_graph);
             decode_graph = nullptr;
         }
+#ifdef STRIX_HAS_CUDA_CORE_KERNELS
+        screened_head.reset();
+#endif
         if (cublas != nullptr) {
             (void)cublasDestroy(cublas);
             cublas = nullptr;

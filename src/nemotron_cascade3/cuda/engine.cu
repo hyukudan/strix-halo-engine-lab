@@ -1331,6 +1331,22 @@ std::unique_ptr<CudaEngine> CudaEngine::load_safetensors(const std::filesystem::
                                  " tensors, loaded " + std::to_string(loaded_tensors));
     }
 
+#ifdef STRIX_HAS_CUDA_CORE_KERNELS
+    if (impl->lm_head_w.quant == WeightQuant::bf16 && impl->lm_head != nullptr &&
+        ::strix::envcfg::flag("STRIX_CASCADE3_SCREENED_LM_HEAD", false) &&
+        ::strix::core::screened_head_plan::enabled()) {
+        namespace hs = ::strix::cuda::core::head_screened;
+        namespace plan = ::strix::core::screened_head_plan;
+        auto sc = std::make_unique<hs::ResidentScreen>(
+            reinterpret_cast<const std::uint16_t*>(impl->lm_head), c.vocab, c.hidden,
+            0.0F, impl->stream, plan::plane_bits(), 1U);
+        if (sc && sc->usable()) {
+            impl->stats.workspace_bytes += sc->device_bytes();
+            impl->screened_head = std::move(sc);
+        }
+    }
+#endif
+
     impl->stats.load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
@@ -1428,6 +1444,22 @@ std::unique_ptr<CudaEngine> CudaEngine::from_host_weights(const Config& config,
         }
     }
 
+#ifdef STRIX_HAS_CUDA_CORE_KERNELS
+    if (impl->lm_head_w.quant == WeightQuant::bf16 && impl->lm_head != nullptr &&
+        ::strix::envcfg::flag("STRIX_CASCADE3_SCREENED_LM_HEAD", false) &&
+        ::strix::core::screened_head_plan::enabled()) {
+        namespace hs = ::strix::cuda::core::head_screened;
+        namespace plan = ::strix::core::screened_head_plan;
+        auto sc = std::make_unique<hs::ResidentScreen>(
+            reinterpret_cast<const std::uint16_t*>(impl->lm_head), c.vocab, c.hidden,
+            0.0F, impl->stream, plan::plane_bits(), 1U);
+        if (sc && sc->usable()) {
+            impl->stats.workspace_bytes += sc->device_bytes();
+            impl->screened_head = std::move(sc);
+        }
+    }
+#endif
+
     impl->stats.load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     auto engine = std::unique_ptr<CudaEngine>(new CudaEngine(std::move(impl)));
@@ -1447,6 +1479,7 @@ void CudaEngine::reset() {
     for (__half* p : impl_->attn_kv_caches) C3_CK(cudaMemsetAsync(p, 0, kv_bytes, impl_->stream));
     C3_CK(cudaStreamSynchronize(impl_->stream));
     impl_->position = 0U;
+    impl_->last_step_screened = false;
 }
 
 std::uint32_t CudaEngine::prefill(std::span<const std::uint32_t> token_ids, bool compute_logits) {
@@ -1462,6 +1495,9 @@ void CudaEngine::copy_last_logits(std::span<float> dst) const {
         throw std::invalid_argument("nemotron_cascade3: copy_last_logits size mismatch");
     }
     C3_CK(cudaSetDevice(impl_->options.device_index));
+    if (impl_->last_step_screened) {
+        detail::materialize_last_logits(*impl_);
+    }
     C3_CK(cudaMemcpyAsync(dst.data(), impl_->d_logits, dst.size() * sizeof(float),
                           cudaMemcpyDeviceToHost, impl_->stream));
     C3_CK(cudaStreamSynchronize(impl_->stream));

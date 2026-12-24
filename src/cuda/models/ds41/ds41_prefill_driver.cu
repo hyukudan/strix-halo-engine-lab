@@ -11,6 +11,7 @@
 
 #include "ds41_engram_io.hpp"
 #include "../../core/engram_rows.cuh"
+#include "core/screened_head_plan.hpp"
 #include "ds41_expert_streamer.hpp"
 #include "strix/cuda/ds41_attention.hpp"
 #include "strix/cuda/ds41_core.hpp"
@@ -1583,7 +1584,10 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     const std::size_t dense0 = device_buffer_bytes();
     m.core = std::make_unique<LayerCore>(*m.file, o.first_layer, o.end_layer, m.has_embed(), m.has_head(), std::max({1U, o.head_rows, o.step_capacity()}), m.st, o.share_step_storage,
                                          o.dense_onfly, o.compact_span ? std::max(o.decode_rows, o.head_rows) : 0U, o.external_prompt_stream);
-    if (o.screened_lm_head && m.has_head()) m.core->prepare_screen(m.st);
+    const bool screened_lm_head_opt = o.screened_lm_head ||
+                                      (strix::envcfg::flag("STRIX_DS41_SCREENED_LM_HEAD", false) &&
+                                       strix::core::screened_head_plan::enabled());
+    if (screened_lm_head_opt && m.has_head()) m.core->prepare_screen(m.st);
     if (o.dense_onfly != DenseOnfly::off) {
         const auto& os = m.core->onfly_stats();
         std::fprintf(stderr,
@@ -4302,7 +4306,10 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     // dense onfly: free -> every step on the images; keep -> decode steps only (prompt steps keep the Q8_0 bits)
     const bool onfly = o.dense_onfly == DenseOnfly::free ||
                        (o.dense_onfly == DenseOnfly::keep && !sweep && !io.routed_prompt && !m.onfly_prompt);
-    const bool screened = o.screened_lm_head && head && !want_logits && !io.transform_last_row &&
+    const bool screened_lm_head_opt = o.screened_lm_head ||
+                                      (strix::envcfg::flag("STRIX_DS41_SCREENED_LM_HEAD", false) &&
+                                       strix::core::screened_head_plan::enabled());
+    const bool screened = screened_lm_head_opt && head && !want_logits && !io.transform_last_row &&
                           !io.routed_prompt && !sweep && R <= 8;
     Impl::Decode::Key key{R, bucket, stop, !embed, want_out, timing, io.sections_cut, m.sequence, hooked, hooked ? io.moe_site_epoch : 0U,
                                 io.draft_hidden, draft_first, io.draft_hidden_raw, screened, onfly};

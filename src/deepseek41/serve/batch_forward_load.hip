@@ -1294,6 +1294,31 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         weight_bytes() + m.compact_saved != resident_weight_bytes(m.model, m.plan, options, &routed_plan, !m.hybrid_head.empty()) ||
         pool_bytes() != pool_bytes_for(m.model, options) || m.trellis_device != expected_trellis.total() || !hybrid_ok)
         throw std::logic_error("deepseek41 batch forward: footprint() disagrees with the allocations");
+    if (!m.distributed() && m.hybrid_head.empty() && m.trellis_head.empty() &&
+        m.head_slice.first == 0U && m.head_slice.count == c.vocab_size &&
+        strix::envcfg::flag("STRIX_DS41_SCREENED_LM_HEAD", false) &&
+        core::screened_head_plan::enabled()) {
+        const auto tit = m.tensors.find("output.weight");
+        const auto wit = m.weights.find("output.weight");
+        if (tit != m.tensors.end() && wit != m.weights.end() && tit->second->ggml_type == 8U &&
+            m.cb4.find("output.weight") == m.cb4.end() && m.uniform.find("output.weight") == m.uniform.end() &&
+            c.hidden_size % 32U == 0U) {
+            const std::size_t q8_stride = std::size_t{c.hidden_size / 32U} * 34U;
+            const unsigned lanes = std::min<unsigned>(W, core::screened_head_plan::kMaxLanes);
+            auto sc = std::make_unique<core::hip_screened_head::ResidentScreen>(
+                wit->second.p, q8_stride, c.vocab_size, c.hidden_size, 0.0F, m.stream,
+                core::screened_head_plan::kQ8PlaneBits, lanes, core::tiered_head::Order::dense16);
+            if (sc && sc->usable()) {
+                HipGreedyRowsReply* host = nullptr;
+                check(hipHostMalloc(reinterpret_cast<void**>(&host), sizeof(HipGreedyRowsReply) * lanes,
+                                    hipHostMallocMapped), "screened head replies");
+                m.screened_reply_host.reset(host);
+                check(hipHostGetDevicePointer(reinterpret_cast<void**>(&m.screened_reply_dev), host, 0),
+                      "screened head replies");
+                m.screened_head = std::move(sc);
+            }
+        }
+    }
     if (m.routed_rot_lut.active())
         m.prefill_overlay = std::make_shared<strix::weight::hybrid_rot_lut::Overlay>(std::move(hybrid_overlay));
     m.control = Dev<std::uint8_t>(2U * control_bytes);
