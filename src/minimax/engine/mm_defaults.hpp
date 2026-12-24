@@ -64,8 +64,10 @@ struct Resolved {
 using Lookup = profile::Lookup;
 
 // The decode exchange can be absent, loaded for later use, or active at startup.
+// When a direct DeviceExchange (usb4gpu) is open, unset STRIX_MM_XFER defaults to off so decode routes through
+// Communicator::device_exchange(); explicit STRIX_MM_XFER=on|load|off overrides.
 enum class DecodeExchange { off, loaded, active };
-DecodeExchange decode_exchange(const Lookup& env);
+DecodeExchange decode_exchange(const Lookup& env, bool direct_available = false);
 xport::ExchangeFormat decode_wire_format(const Lookup& env);  // decode_wire(env).format
 std::string_view decode_exchange_name(DecodeExchange mode);
 

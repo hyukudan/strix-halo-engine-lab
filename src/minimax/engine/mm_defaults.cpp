@@ -87,9 +87,10 @@ std::size_t pf_async_min_rows(const char* value) {
     return rows;
 }
 
-DecodeExchange decode_exchange(const Lookup& env) {
+DecodeExchange decode_exchange(const Lookup& env, bool direct_available) {
     const char* value = env("STRIX_MM_XFER");
-    if (!value || std::string_view(value) == "on") return DecodeExchange::active;
+    if (!value) return direct_available ? DecodeExchange::off : DecodeExchange::active;
+    if (std::string_view(value) == "on") return DecodeExchange::active;
     if (std::string_view(value) == "off") return DecodeExchange::off;
     return DecodeExchange::loaded;
 }

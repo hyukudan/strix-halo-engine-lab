@@ -1854,6 +1854,28 @@ static void test_export_cli_words() {
     }
 }
 
+void test_direct_device_exchange() {
+    // Host-only default (direct_available=false): unset STRIX_MM_XFER stays active.
+    check(md::decode_exchange(lookup({})) == md::DecodeExchange::active,
+          "host-only default decode_exchange stays active");
+    check(md::decode_exchange(lookup({{"STRIX_MM_XFER", "off"}}), false) == md::DecodeExchange::off,
+          "host-only explicit STRIX_MM_XFER=off");
+    check(md::decode_exchange(lookup({{"STRIX_MM_XFER", "load"}}), false) == md::DecodeExchange::loaded,
+          "host-only explicit STRIX_MM_XFER=load");
+    // Direct DeviceExchange (usb4gpu) open: unset STRIX_MM_XFER defaults off so decode routes through DeviceExchange;
+    // STRIX_TP_CHANNEL=1 does not silently override it; explicit STRIX_MM_XFER=on|load|off overrides.
+    check(md::decode_exchange(lookup({}), true) == md::DecodeExchange::off,
+          "direct DeviceExchange defaults decode_exchange off");
+    check(md::decode_exchange(lookup({{"STRIX_TP_CHANNEL", "1"}}), true) == md::DecodeExchange::off,
+          "STRIX_TP_CHANNEL=1 does not override direct DeviceExchange");
+    check(md::decode_exchange(lookup({{"STRIX_MM_XFER", "on"}}), true) == md::DecodeExchange::active,
+          "direct DeviceExchange honors explicit STRIX_MM_XFER=on");
+    check(md::decode_exchange(lookup({{"STRIX_MM_XFER", "load"}}), true) == md::DecodeExchange::loaded,
+          "direct DeviceExchange honors explicit STRIX_MM_XFER=load");
+    check(md::decode_exchange(lookup({{"STRIX_MM_XFER", "off"}}), true) == md::DecodeExchange::off,
+          "direct DeviceExchange honors explicit STRIX_MM_XFER=off");
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: " << argv[0] << " minimax_production_receipt.txt\n";
@@ -1893,6 +1915,7 @@ int main(int argc, char** argv) {
         test_unbound_levers();
         test_w4a4_explicit_flash_layers();
         test_export_cli_words();
+        test_direct_device_exchange();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;
