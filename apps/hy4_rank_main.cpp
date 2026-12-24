@@ -1062,7 +1062,8 @@ int run(int argc, char** argv) {
             (strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true) ? 32U : 0U) |
             (hr::expert_union_enabled() ? 64U : 0U) |
             (tp_force ? 128U : 0U) | (opened.direct ? 256U : 0U) | (!dump_path.empty() ? 512U : 0U) |
-            (!verify_seeds.empty() ? 1024U : 0U);  // both ranks bypass the collective pricing probes together
+            (!verify_seeds.empty() ? 1024U : 0U) |
+            (hr::tp_verify_split_head_enabled() ? 4096U : 0U);  // both ranks agree on verify split head and pricing probe bypass
         const auto route_agreement = md::phase_route_fingerprint(prefill_route, phase_cost_text);
         agree_hy4_pair(*opened.host, static_cast<std::uint32_t>(tp_rank), pair_vote, profile.fingerprint(), pair_model_identity, o, prompt,
                        gen, repeat, route_agreement, flags, tp_trip_us, tp_rates, teacher);

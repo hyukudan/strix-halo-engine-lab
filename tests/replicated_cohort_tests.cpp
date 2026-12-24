@@ -327,6 +327,7 @@ public:
         std::vector<std::uint8_t> bytes(rows_of.size() * 4U);
         if (!rows_of.empty()) std::memcpy(bytes.data(), rows_of.data(), bytes.size());
         if (fail_lane_save_device_oom) throw strix::DeviceAllocationError("injected device oom on save", 2);
+        if (fail_lane_save_bad_alloc) throw std::bad_alloc();
         if (fail_lane_save) throw std::runtime_error("lane state share not written");
         lane_state_file::write(file, "fake-lane-rows-v1 " + file_tag, bytes);
         log.push_back("Lw");
@@ -334,8 +335,11 @@ public:
     bool fail_lane_save = false;
     bool fail_lane_save_device_oom = false;
     bool fail_lane_load_device_oom = false;
+    bool fail_lane_save_bad_alloc = false;
+    bool fail_lane_load_bad_alloc = false;
     strix::session::RankState load_lane_state(const std::string& file) override {
         if (fail_lane_load_device_oom) throw strix::DeviceAllocationError("injected device oom on load", 2);
+        if (fail_lane_load_bad_alloc) throw std::bad_alloc();
         const auto bytes = lane_state_file::read(file, "fake-lane-rows-v1 " + file_tag);
         auto rows_of = std::make_shared<std::vector<std::uint32_t>>(bytes.size() / 4U);
         if (!bytes.empty()) std::memcpy(rows_of->data(), bytes.data(), bytes.size());
@@ -1361,6 +1365,46 @@ void run_pair_disk_root_fault_containment() {
         check(lead_threw && !follower.error.empty() && follower.error.find("injected device oom") != std::string::npos,
               std::string("pair C3 ") + (test_load ? "load" : "save") +
                   ": DeviceAllocationError propagates out of follower instead of being swallowed (" + follower.error + ")");
+    }
+
+    // 9. Host std::bad_alloc on rank 1 optional lane-cache save/load is caught and reported as save/load failure
+    // without killing the pair (unlike DeviceAllocationError / ProtocolError / logic_error which stay fatal).
+    for (const bool test_load : {false, true}) {
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        if (test_load) be1.fail_lane_load_bad_alloc = true;
+        else be1.fail_lane_save_bad_alloc = true;
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        bool lead_reported_failure = false;
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            if (test_load) {
+                try {
+                    (void)rep.load_lane_state((gen3 / "lane").string());
+                } catch (const std::runtime_error&) {
+                    lead_reported_failure = true;
+                }
+            } else {
+                const std::vector<std::uint32_t> tok = {1, 2, 3, 4};
+                rep.prefill(0U, tok, true);
+                const auto st = rep.capture_lane(0U, tok.size(), CohortBackend::LaneStatePurpose::prompt);
+                try {
+                    rep.save_lane_state(st, (fs::path(dir) / "badalloc-save-lane").string());
+                } catch (const std::runtime_error&) {
+                    lead_reported_failure = true;
+                }
+            }
+            // Pair is still healthy and can close cleanly.
+            rep.close();
+        }
+        follower.thread.join();
+        check(lead_reported_failure && follower.error.empty(),
+              std::string("pair bad_alloc ") + (test_load ? "load" : "save") +
+                  ": routed to lane failure without killing follower (" + follower.error + ")");
     }
 
     fs::remove_all(dir);

@@ -1874,6 +1874,107 @@ void test_direct_device_exchange() {
           "direct DeviceExchange honors explicit STRIX_MM_XFER=load");
     check(md::decode_exchange(lookup({{"STRIX_MM_XFER", "off"}}), true) == md::DecodeExchange::off,
           "direct DeviceExchange honors explicit STRIX_MM_XFER=off");
+
+    // Direct DeviceExchange x {fast, turbo}: profile-selected packed decode and prefill wires decline cleanly to f32
+    // with recorded declines, while explicit packed wire requests stay armed so the engine refuses them, and explicit
+    // exchanger opt-ins keep the packed wires.
+    using strix::xport::ExchangeFormat;
+    for (const char* tier : {"fast", "turbo"}) {
+        const std::string tag = std::string("direct ") + tier + ": ";
+        const auto expected_packed = std::string_view(tier) == "turbo" ? ExchangeFormat::i8b64 : ExchangeFormat::bf16;
+        const EnvMap base_map{{md::kProductProfileEnv, tier}};
+        const auto base_env = lookup(base_map);
+
+        // Control: host-only (direct_available=false) selects packed wires.
+        check(md::decode_wire(base_env, false).format == expected_packed, tag + "host-only selects packed decode wire");
+        check(md::prefill_policy(base_env, false).exchange_fmt == expected_packed, tag + "host-only selects packed prefill wire");
+
+        // Direct open with no env overrides: both profile-selected packed wires decline to f32 and record declines.
+        const auto dw = md::decode_wire(base_env, true);
+        check(dw.format == ExchangeFormat::f32 && dw.reason.find("direct") != std::string::npos,
+              tag + "decode_wire declines profile packed wire to f32");
+        check(md::prefill_wire_request(base_env, true) == nullptr,
+              tag + "prefill_wire_request declines profile packed wire under direct");
+        const auto pf = md::prefill_policy(base_env, true);
+        check(pf.exchange_fmt == ExchangeFormat::f32 && pf.exchange_fmt_reason.find("direct") != std::string::npos,
+              tag + "prefill_policy declines profile packed wire to f32");
+        const auto pr = md::profile_resolution(base_env, 0U, true);
+        bool saw_pf_decline = false, saw_dw_decline = false;
+        for (const auto& d : pr.declines()) {
+            if (d.lever == "tp2_exchange_fmt" && d.effective == "f32" && d.reason.find("direct") != std::string::npos)
+                saw_pf_decline = true;
+            if (d.lever == "decode_wire_bf16" && d.effective == "f32" && d.reason.find("direct") != std::string::npos)
+                saw_dw_decline = true;
+        }
+        check(saw_pf_decline, tag + "records tp2_exchange_fmt decline");
+        check(saw_dw_decline, tag + "records decode_wire_bf16 decline");
+        check(pr.find("decode_wire_bf16") != nullptr && pr.find("decode_wire_bf16")->value == "0",
+              tag + "profile_resolution sets decode_wire_bf16=0");
+        check(pr.find("tp2_exchange_fmt") != nullptr && pr.find("tp2_exchange_fmt")->value == "f32",
+              tag + "profile_resolution sets tp2_exchange_fmt=f32");
+
+        // Explicit exchanger opt-ins restore packed wires under direct.
+        const EnvMap opt_in_map{{md::kProductProfileEnv, tier}, {"STRIX_MM_XFER", "on"}, {"STRIX_MM_PFX", "on"}};
+        const auto opt_in = lookup(opt_in_map);
+        check(md::decode_wire(opt_in, true).format == expected_packed, tag + "STRIX_MM_XFER=on keeps packed decode wire");
+        check(md::prefill_policy(opt_in, true).exchange_fmt == expected_packed, tag + "STRIX_MM_PFX=on keeps packed prefill wire");
+        const EnvMap serve_opt_in_map{{md::kProductProfileEnv, tier}, {"STRIX_MM_SERVE_PFX", "1"}};
+        const auto serve_opt_in = lookup(serve_opt_in_map);
+        check(md::prefill_policy(serve_opt_in, true).exchange_fmt == expected_packed,
+              tag + "STRIX_MM_SERVE_PFX=1 keeps packed prefill wire");
+
+        // Explicit packed wire requests are NOT silently declined under direct (stay packed so Engine::agree_pair refuses).
+        const EnvMap exp_dw_map{{md::kProductProfileEnv, tier}, {"STRIX_MM_DECODE_WIRE_BF16", "1"}};
+        check(md::decode_wire(lookup(exp_dw_map), true).format == ExchangeFormat::bf16,
+              tag + "explicit STRIX_MM_DECODE_WIRE_BF16=1 stays armed under direct");
+        const EnvMap exp_pf_map{{md::kProductProfileEnv, tier}, {"STRIX_TP2_EXCHANGE_FMT", "bf16"}};
+        check(md::prefill_policy(lookup(exp_pf_map), true).exchange_fmt == ExchangeFormat::bf16,
+              tag + "explicit STRIX_TP2_EXCHANGE_FMT=bf16 stays armed under direct");
+        const EnvMap exp_own_map{{md::kProductProfileEnv, tier}, {"STRIX_MINIMAX_XPORT_FMT", "bf16"}};
+        check(md::prefill_policy(lookup(exp_own_map), true).exchange_fmt == ExchangeFormat::bf16,
+              tag + "explicit STRIX_MINIMAX_XPORT_FMT=bf16 stays armed under direct");
+        if (std::string_view(tier) == "turbo") {
+            const EnvMap exp_i8_map{{md::kProductProfileEnv, tier}, {"STRIX_TP2_WIRE_INT8", "1"}};
+            const auto exp_i8 = lookup(exp_i8_map);
+            check(md::decode_wire(exp_i8, true).format == ExchangeFormat::i8b64,
+                  tag + "explicit STRIX_TP2_WIRE_INT8=1 decode wire stays armed under direct");
+            check(md::prefill_policy(exp_i8, true).exchange_fmt == ExchangeFormat::i8b64,
+                  tag + "explicit STRIX_TP2_WIRE_INT8=1 prefill wire stays armed under direct");
+        }
+    }
+
+    // Runtime helper decline_direct_profile_wires() exports f32 / 0 for profile-selected wires and leaves explicit ones alone.
+    const char* const keys[] = {md::kProductProfileEnv, "STRIX_MM_DECODE_WIRE_BF16", "STRIX_TP2_EXCHANGE_FMT",
+                                "STRIX_MINIMAX_XPORT_FMT", "STRIX_TP2_WIRE_INT8", "STRIX_MM_BASELINE", "STRIX_BASELINE"};
+    std::map<std::string, std::string> saved;
+    for (const char* key : keys) {
+        if (const char* v = strix::envcfg::lookup_unrecorded(key)) saved[key] = v;
+        (void)::unsetenv(key);
+    }
+    const auto process = [](const char* key) { return strix::envcfg::lookup_unrecorded(key); };
+    for (const char* tier : {"fast", "turbo"}) {
+        (void)::unsetenv("STRIX_MM_DECODE_WIRE_BF16");
+        (void)::unsetenv("STRIX_TP2_EXCHANGE_FMT");
+        (void)::unsetenv("STRIX_TP2_WIRE_INT8");
+        (void)::setenv(md::kProductProfileEnv, tier, 1);
+        md::decline_direct_profile_wires(true, false, false);
+        check(md::decode_wire(process).format == ExchangeFormat::f32,
+              std::string("decline_direct_profile_wires ") + tier + " exports decode f32");
+        check(md::prefill_policy(process).exchange_fmt == ExchangeFormat::f32,
+              std::string("decline_direct_profile_wires ") + tier + " exports prefill f32");
+        // Explicit packed requests remain armed.
+        (void)::setenv("STRIX_MM_DECODE_WIRE_BF16", "1", 1);
+        (void)::setenv("STRIX_TP2_EXCHANGE_FMT", "bf16", 1);
+        md::decline_direct_profile_wires(true, false, false);
+        check(md::decode_wire(process).format == ExchangeFormat::bf16,
+              std::string("decline_direct_profile_wires ") + tier + " keeps explicit decode bf16");
+        check(md::prefill_policy(process).exchange_fmt == ExchangeFormat::bf16,
+              std::string("decline_direct_profile_wires ") + tier + " keeps explicit prefill bf16");
+    }
+    for (const char* key : keys) {
+        (void)::unsetenv(key);
+        if (const auto it = saved.find(key); it != saved.end()) (void)::setenv(key, it->second.c_str(), 1);
+    }
 }
 
 int main(int argc, char** argv) {

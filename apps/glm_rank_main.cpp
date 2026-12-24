@@ -282,6 +282,7 @@ int main(int argc, char** argv) {
                 const std::string v = next();
                 if (v != "comm" && v != "xfer") throw std::invalid_argument("--decode-xch comm|xfer");
                 opt.decode_xfer = v == "xfer";
+                opt.decode_xfer_explicit = true;
             }
             else if (a == "--identity") {
                 const std::string v = next();
@@ -344,6 +345,10 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--mtp-prefill-gate requires --spec 1 --mtp 1");
         if (eff.identity.source == "baseline") opt.identity = ge::IdentityMode::kR1;
         if (eff.decode_xch.source == "baseline") opt.decode_xfer = false;
+        else if (eff.decode_xch.source == "explicit") {
+            opt.decode_xfer = eff.decode_xch.value == "xfer";
+            opt.decode_xfer_explicit = true;
+        }
         opt.split_frame_mode = static_cast<unsigned>(eff.split_policy.mode);
         opt.split_frame_crossover = static_cast<unsigned>(eff.split_policy.crossover);
         opt.decode_wire_format = static_cast<std::uint32_t>(eff.decode_wire.format);
@@ -482,6 +487,14 @@ int main(int argc, char** argv) {
             // the DS/MiniMax 'hp' host path (STRIX_DIST_CRC_PARALLEL / HOST_CRC_OVERLAP / HOST_CHUNK_BYTES) is set by rank_defaults
             (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "600000", 0);
             auto opened = strix::dist::open_pair(transport_spec, opt.rank);
+            if (opened.direct != nullptr) {
+                rd::apply_direct_route(eff, true, [](const char* k, const char* v) { (void)strix::levers::publish_and_export(k, v); });
+                opt.decode_xfer = eff.decode_xch.value == "xfer";
+                opt.decode_xfer_explicit = eff.decode_xch.source == "explicit";
+                opt.decode_wire_format = static_cast<std::uint32_t>(eff.decode_wire.format);
+                opt.decode_wire_identity = eff.decode_wire.identity;
+                opt.pair_run_ahead = eff.pair_run_ahead.on;
+            }
             pair_link_desc = opened.link_layout.describe();
             pair_link = rd::prefill_link(opened.link_layout);
             measured_prefill_pair = rd::ordinary_lossy_prefill(request, eff) &&
@@ -912,7 +925,10 @@ int main(int argc, char** argv) {
             if (identity != ge::IdentityMode::kR1b && identity != ge::IdentityMode::kR1)
                 throw std::invalid_argument("--spec-run requires actual identity r1b or r1");
             if (opt.world == 2 && !eng.decode_xfer_enabled())
-                throw std::invalid_argument("--spec-run requires automatic decode Xfer routing (TP2)");
+                throw std::invalid_argument(
+                    comm && comm->device_exchange() != nullptr
+                        ? "--spec-run requires decode Xfer routing (TP2): direct DeviceExchange defaults decode to comm; set STRIX_GLM_DECODE_XCH=xfer or --decode-xch xfer"
+                        : "--spec-run requires automatic decode Xfer routing (TP2; set STRIX_GLM_DECODE_XCH=xfer or --decode-xch xfer)");
             std::string raw_ks;
             for (int i = 2; i + 1 < argc; ++i)
                 if (std::string(argv[i]) == "--spec-run") raw_ks = argv[i + 1];

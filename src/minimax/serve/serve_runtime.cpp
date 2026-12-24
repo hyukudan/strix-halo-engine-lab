@@ -307,6 +307,9 @@ public:
         // the same route, chunk size and CRC settings before either rank serves work.
         // When a direct DeviceExchange is open, default PFX off unless STRIX_MM_SERVE_PFX or STRIX_MM_PFX opts in.
         const bool serve_pfx = md::serve_pfx_default(cli) && (!direct_open || strix::envcfg::lookup_unrecorded("STRIX_MM_SERVE_PFX") != nullptr);
+        const char* raw_pfx = strix::envcfg::lookup_unrecorded("STRIX_MM_PFX");
+        const bool pfx_active = raw_pfx != nullptr ? std::string_view(raw_pfx) == "on" : serve_pfx;
+        md::decline_direct_profile_wires(direct_open, xfer_mode == md::DecodeExchange::active, pfx_active);
         const bool long_contexts = ms::serve_long_prompt_contexts(
             strix::envcfg::text("STRIX_MM_SERVE_DSPARK_LONG"), ms::serve_baseline(lookup), opt.slots);
         prefill_exchange = pfx::open(*transport, opt.rank, opt.max_rows, serve_pfx, serve_pfx);

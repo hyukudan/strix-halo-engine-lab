@@ -578,7 +578,8 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
           : opt.external_exchange   ? std::shared_ptr<Exchange>(std::make_shared<MissingExchange>())
                                     : std::shared_ptr<Exchange>(std::make_shared<CommExchange>(*comm, opt.rank, std::max(8U, opt.exchange_rows ? opt.exchange_rows : opt.max_rows)));  // decode / verify calls carry up to 8 rows
     fallback_xch = xch;
-    opt.decode_xfer = resolve_decode_xfer(opt.decode_xfer, direct_exchange, ::strix::levers::raw("STRIX_GLM_DECODE_XCH"));
+    opt.decode_xfer = resolve_decode_xfer(opt.decode_xfer, direct_exchange, ::strix::levers::raw("STRIX_GLM_DECODE_XCH"),
+                                          opt.decode_xfer_explicit);
     // Attention can borrow an idle Channel while TP uses the communicator.
     if (opt.world == 2 && comm != nullptr && !opt.external_exchange && opt.decode_xfer) {
         const unsigned rows = ::strix::serve::pair_forward_graph_enabled()
@@ -592,6 +593,22 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
         }
         if (opt.pair_run_ahead) decode->bind_run_ahead(true);
         decode_xch = std::move(decode);
+    } else if (!opt.external_exchange && !load_test) {
+        if (opt.decode_wire_format != 0U) {
+            const auto fmt = static_cast<strix::xport::ExchangeFormat>(opt.decode_wire_format);
+            throw std::invalid_argument(std::string("packed decode wire ") + strix::xport::exchange_format_name(fmt) +
+                " requires XferExchange decode routing (" +
+                (direct_exchange
+                     ? "direct DeviceExchange defaulted decode to comm; set STRIX_GLM_DECODE_XCH=xfer or --decode-xch xfer to force XferExchange"
+                     : "decode_xfer is off") + ")");
+        }
+        if (opt.pair_run_ahead) {
+            opt.pair_run_ahead = false;
+            static_cast<void>(::strix::profile::record_decline(
+                {"pair_run_ahead", "1", "0", ::strix::profile::DeclineOrigin::conflict, {},
+                 direct_exchange ? "direct DeviceExchange routes decode without XferExchange" : "decode_xfer is off"},
+                std::cerr));
+        }
     }
     if (kv_shard) bind_shard_exchange();
     pf = reference_prefill();

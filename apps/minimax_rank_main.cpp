@@ -2293,6 +2293,9 @@ int main(int argc, char** argv) {
         // with the server: any STRIX_MM_BASELINE value but 0, or STRIX_BASELINE=1). When a direct DeviceExchange is
         // open, default PFX off so prefill routes through Communicator::device_exchange() unless STRIX_MM_PFX opts in.
         const bool pfx_default_on = strix::minimax::defaults::rank_pfx_default(argv[3]) && !direct_open;
+        const char* raw_pfx = strix::envcfg::lookup_unrecorded("STRIX_MM_PFX");
+        const bool pfx_active = raw_pfx != nullptr ? std::string_view(raw_pfx) == "on" : pfx_default_on;
+        md::decline_direct_profile_wires(direct_open, xfer_mode == md::DecodeExchange::active, pfx_active);
         auto [pfx, pfx_on] = strix::minimax::pfx::open(*transport, opt.rank, opt.max_rows, !direct_open, pfx_default_on);
         if (pfx) {
             g_pfx = pfx.get();

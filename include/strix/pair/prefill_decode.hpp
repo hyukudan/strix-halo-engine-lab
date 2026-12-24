@@ -347,13 +347,19 @@ namespace detail {
 inline constexpr std::uint64_t version = 1;
 inline constexpr std::uint64_t magic = 0x5354524958504644ULL; // STRIXPFD
 
-inline void agree(dist::Transport& link, const Plan& plan, const Request& request, std::uint64_t role) {
-    if (!link.supports_peer_abort() || request.id == 0U || request.binding == state::ImportBinding{})
+template <class Transport>
+inline void agree(Transport& link, const Plan& plan, const Request& request, std::uint64_t role) {
+    bool peer_abort = true;
+    if constexpr (requires { link.supports_peer_abort(); }) peer_abort = link.supports_peer_abort();
+    if (!peer_abort || request.id == 0U || request.binding == state::ImportBinding{})
         throw std::invalid_argument("prefill/decode: request binding and abortable transport are required");
     const auto negotiation = version + (request.lookahead_rows ? 1U : 0U);
     Hello local{magic ^ negotiation, request.id, plan.hash(), role}, remote{};
     std::memcpy(local.data() + 4, request.binding.data(), request.binding.size());
-    link.exchange(std::as_bytes(std::span(local)), std::as_writable_bytes(std::span(remote)));
+    const auto out = std::as_bytes(std::span(local));
+    const auto in = std::as_writable_bytes(std::span(remote));
+    if constexpr (requires { link.exchange(out, in); }) link.exchange(out, in);
+    else link.exchange_control(out, in);
     local[3] = 1U - role;
     if (remote != local) throw std::runtime_error("prefill/decode: request, role, identity or state schedule differs");
 }
@@ -365,10 +371,14 @@ inline std::uint64_t landing_rows(const Plan& plan, const Request& request) {
     return rows + lookahead;
 }
 
-inline bool landing_vote(dist::Transport& link, std::uint64_t rows, bool ready) {
+template <class Transport>
+inline bool landing_vote(Transport& link, std::uint64_t rows, bool ready) {
     const std::array<std::uint64_t, 2> local{rows, ready ? 1U : 0U};
     std::array<std::uint64_t, 2> remote{};
-    link.exchange(std::as_bytes(std::span(local)), std::as_writable_bytes(std::span(remote)));
+    const auto out = std::as_bytes(std::span(local));
+    const auto in = std::as_writable_bytes(std::span(remote));
+    if constexpr (requires { link.exchange(out, in); }) link.exchange(out, in);
+    else link.exchange_control(out, in);
     if (remote[0] != rows || remote[1] > 1U) throw std::runtime_error("prefill/decode: landing extent differs");
     return ready && remote[1] == 1U;
 }
@@ -403,16 +413,24 @@ inline void note_absorbed(const Control& control) noexcept {
         catch (...) { control.progress->note_absorbed("unknown exception"); }
     } catch (...) {}
 }
-inline TransferResult cancel(dist::Transport& link, const Control& control, const char* why) noexcept {
+template <class Transport>
+inline TransferResult cancel(Transport& link, const Control& control, const char* why) noexcept {
     try { link.abort(why); } catch (...) {}
     enter(control, Stage::cancelled);
     return TransferResult::cancelled;
 }
 
-inline Pipe open_pipe(dist::Transport& link, const Plan& plan, unsigned role, Pipe::Checksum checksum) {
+template <class Transport>
+inline Pipe open_pipe(Transport& link, const Plan& plan, unsigned role, Pipe::Checksum checksum) {
     PipeOptions opts;
     opts.wire_version = version;
-    opts.delivery_verified = link.verifies_delivery();  // no second host CRC over a verifying link
+    // A link that negotiated seam CRC elision (agree_link / use_agreement) governs delivery_verified, so a device
+    // route without agreed device CRC keeps its seam CRC even when the host transport verifies delivery. A host-only
+    // link without link agreement falls back to verifies_delivery() (usb4 integrity, in-process).
+    if constexpr (requires { link.crc_elided(); })
+        opts.delivery_verified = link.crc_elided();
+    else if constexpr (requires { link.verifies_delivery(); })
+        opts.delivery_verified = link.verifies_delivery();
     opts.validate = [&](const PipeHeader& h, std::uint64_t seq) {
         if (h != header(plan, seq)) throw std::runtime_error("prefill/decode: unexpected state frame header");
         return plan.frames()[static_cast<std::size_t>(seq)].bytes;
@@ -429,8 +447,8 @@ inline Pipe open_pipe(dist::Transport& link, const Plan& plan, unsigned role, Pi
 // Order::layers makes that every layer; the final call of a window always carries Plan::layers()).
 // save snapshots the requested bytes into the current slot.
 // continuation writes the native first-step input after the final window and its state have been captured.
-template <class Advance, class Save, class Continuation>
-TransferResult send(dist::Transport& link, const Plan& plan, const Request& request, Advance&& advance, Save&& save,
+template <class Advance, class Save, class Continuation, class Transport = dist::Transport>
+TransferResult send(Transport& link, const Plan& plan, const Request& request, Advance&& advance, Save&& save,
                     Continuation&& continuation, Pipe::Checksum checksum = {}, const Control& control = {}) {
     constexpr bool by_layer = std::invocable<Advance&, std::uint64_t, std::uint64_t>;
     bool handed_over = false;   // the continuation is with the pipe: the outcome is the commit's
@@ -513,8 +531,8 @@ TransferResult send(dist::Transport& link, const Plan& plan, const Request& requ
 // cancellation, any failure). Bytes restored before a cancellation or failure stay in the private slot the lease
 // covers and are never visible. A failure after publish returned does not undo the publication: receive() then
 // reports committed and sets Progress::ack_uncertain.
-template <class Restore, class Publish>
-TransferResult receive(dist::Transport& link, const Plan& plan, const Request& request, Restore&& restore, Publish&& publish,
+template <class Restore, class Publish, class Transport = dist::Transport>
+TransferResult receive(Transport& link, const Plan& plan, const Request& request, Restore&& restore, Publish&& publish,
                        Pipe::Checksum checksum = {}, const ReserveLanding& reserve = {}, const Control& control = {}) {
     bool published = false;
     try {

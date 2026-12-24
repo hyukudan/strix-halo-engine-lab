@@ -424,6 +424,42 @@ void landing_pause_and_retry() {
     require(sent == received && sent == std::array{pd::TransferResult::retry, pd::TransferResult::committed} &&
             windows_run == windows.size() && publication, "refusal pauses work and lets the same request retry");
 }
+
+// Link providing agreed crc_elided(): prefill_decode::open_pipe must honor crc_elided() over verifies_delivery(), so a
+// link whose host transport verifies delivery but whose negotiated link agreement kept seam CRC (crc_elided() == false)
+// still detects a corrupted payload byte.
+void negotiated_crc_elided_honored() {
+    struct AgreedLink {
+        End& inner;
+        bool elided = false;
+        void send(std::span<const std::byte> b) { inner.send(b); }
+        void receive(std::span<std::byte> b) { inner.receive(b); }
+        void exchange(std::span<const std::byte> out, std::span<std::byte> in) { inner.exchange(out, in); }
+        void abort(const std::string& why) { inner.abort(why); }
+        [[nodiscard]] bool supports_peer_abort() const noexcept { return true; }
+        [[nodiscard]] bool verifies_delivery() const noexcept { return true; }
+        [[nodiscard]] bool crc_elided() const noexcept { return elided; }
+    };
+    const pd::Plan plan(whole, windows, early, logits.size(), 13);
+    Mailboxes boxes;
+    End raw_source(boxes, 0U, plan.frames().front().bytes), raw_dest(boxes, 1U);
+    AgreedLink source{raw_source, false}, dest{raw_dest, false};
+    std::exception_ptr send_error, receive_error;
+    unsigned commits = 0;
+    std::thread consumer([&] {
+        try {
+            (void)pd::receive(dest, plan, kRequest, [](const auto&, auto) {}, [&](auto) { ++commits; });
+        } catch (...) { receive_error = std::current_exception(); }
+    });
+    try {
+        (void)pd::send(source, plan, kRequest, [](auto) {},
+            [](const auto&, auto bytes) { std::ranges::fill(bytes, std::byte{0}); },
+            [&](auto continuation) { std::ranges::copy(logits, continuation.begin()); });
+    } catch (...) { send_error = std::current_exception(); }
+    consumer.join();
+    require(send_error && receive_error && commits == 0,
+            "crc_elided() == false must keep seam CRC even when verifies_delivery() == true");
+}
 } // namespace
 
 int main() {
@@ -431,6 +467,7 @@ int main() {
         plan_and_budget();
         multi_world_and_piece_compatibility();
         landing_pause_and_retry();
+        negotiated_crc_elided_honored();
         for (const auto fault : {Fault::request_fault, Fault::layout, Fault::crc, Fault::producer, Fault::restore, Fault::publish,
                                  Fault::none}) loopback(fault);
     } catch (const std::exception& e) {

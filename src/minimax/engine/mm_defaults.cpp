@@ -119,7 +119,7 @@ std::vector<Resolved> resolve(const Lookup& env) {
     return out;
 }
 
-strix::xport::PairWire decode_wire(const Lookup& env) {
+strix::xport::PairWire decode_wire(const Lookup& env, bool direct_available) {
     const char* const raw = env(kDecodeWire.env.data());
     const bool set = raw != nullptr && *raw != '\0';
     if (set && std::string_view(raw) != "0" && std::string_view(raw) != "1")
@@ -135,8 +135,13 @@ strix::xport::PairWire decode_wire(const Lookup& env) {
     const bool base = baseline(env) || strix::envcfg::parse_flag(env("STRIX_BASELINE"), false, strix::EnvFlagMatch::exact);
     // Precedence: explicit STRIX_MM_DECODE_WIRE_BF16 -> explicit STRIX_TP2_WIRE_INT8 -> tier default
     // (turbo: i8b64, fast: bf16, exact/quality/standard/baseline: f32).
-    const bool turbo_i8_default = !set && !i8_off && !base && tier == profile::Name::turbo;
-    const bool fast_bf16_default = !set && !i8_on && !base && (tier == profile::Name::fast || (i8_off && tier == profile::Name::turbo));
+    // When direct_available is true and the decode exchanger is not active, decline profile-selected packed wires to
+    // f32 so direct DeviceExchange starts cleanly; keep explicitly requested wires armed so the engine refuses them.
+    const bool direct_declined = direct_available && decode_exchange(env, true) != DecodeExchange::active;
+    const bool turbo_i8_candidate = !set && !i8_off && !base && tier == profile::Name::turbo;
+    const bool fast_bf16_candidate = !set && !i8_on && !base && (tier == profile::Name::fast || (i8_off && tier == profile::Name::turbo));
+    const bool turbo_i8_default = turbo_i8_candidate && !direct_declined;
+    const bool fast_bf16_default = fast_bf16_candidate && !direct_declined;
     const char* const request = set ? (std::string_view(raw) == "1" ? "bf16" : "f32")
                                     : (i8_on || turbo_i8_default) ? "i8b64"
                                     : fast_bf16_default ? "bf16"
@@ -148,6 +153,8 @@ strix::xport::PairWire decode_wire(const Lookup& env) {
         wire.reason = "profile turbo default (i8b64; STRIX_TP2_WIRE_INT8=0 drops to bf16, STRIX_MM_DECODE_WIRE_BF16=0 restores FP32)";
     else if (fast_bf16_default)
         wire.reason = std::string("profile ") + profile::name(tier) + " default (bit-changing, gate v2 FAST PASS)";
+    else if (direct_declined && (turbo_i8_candidate || fast_bf16_candidate))
+        wire.reason = "declined: direct DeviceExchange routes decode without STRIX_MM_XFER=on (f32)";
     if (wire.packed()) {
         const auto expected = wire.format == xport::ExchangeFormat::i8b64 ? kDecodeWireInt8Identity : kDecodeWireIdentity;
         if (wire.identity != expected)
@@ -156,21 +163,27 @@ strix::xport::PairWire decode_wire(const Lookup& env) {
     return wire;
 }
 
-xport::ExchangeFormat decode_wire_format(const Lookup& env) { return decode_wire(env).format; }
+xport::ExchangeFormat decode_wire_format(const Lookup& env, bool direct_available) { return decode_wire(env, direct_available).format; }
 
 namespace {
-bool prefill_wire_default_eligible(const Lookup& env) {
+bool prefill_wire_default_eligible(const Lookup& env, bool direct_available = false) {
     const char* pfx = env("STRIX_MM_PFX");
     if (pfx != nullptr && *pfx != '\0' && std::string_view(pfx) != "on") return false;
     const char* serve_pfx = env("STRIX_MM_SERVE_PFX");
     if (serve_pfx != nullptr && *serve_pfx != '\0' && std::string_view(serve_pfx) != "1" && std::string_view(serve_pfx) != "on") return false;
     const char* interleave = env("STRIX_MM_PF_INTERLEAVE");
     if (interleave != nullptr && std::string_view(interleave) == "comm") return false;
+    if (direct_available) {
+        const bool pfx_explicit_on = pfx != nullptr && std::string_view(pfx) == "on";
+        const bool serve_pfx_explicit_on = serve_pfx != nullptr &&
+            (std::string_view(serve_pfx) == "1" || std::string_view(serve_pfx) == "on");
+        if (!pfx_explicit_on && !serve_pfx_explicit_on) return false;
+    }
     return true;
 }
 }  // namespace
 
-const char* prefill_wire_request(const Lookup& env) {
+const char* prefill_wire_request(const Lookup& env, bool direct_available) {
     const char* const shared = env(strix::xport::kExchangeFormatEnv);
     const char* const own = env(kPrefillWire.env.data());
     const char* const word = env(kProductProfileEnv);
@@ -189,7 +202,7 @@ const char* prefill_wire_request(const Lookup& env) {
     if (i8_set && std::string_view(raw_i8) != "0" && std::string_view(raw_i8) != "1")
         throw std::invalid_argument(std::string(strix::xport::kInt8WireEnv) + " must be 0 or 1");
     if (i8_set && std::string_view(raw_i8) == "1") return "i8b64";
-    if (!base && prefill_wire_default_eligible(env)) {
+    if (!base && prefill_wire_default_eligible(env, direct_available)) {
         if (tier == profile::Name::turbo && !i8_set) return "i8b64";
         if (tier == profile::Name::fast || tier == profile::Name::turbo) return "bf16";
     }
@@ -200,16 +213,16 @@ namespace {
 // The product profile word's resolution for the startup-scoped switches (strict: an unknown word throws; else it is
 // ignored, as prefill_policy() always did). The tp2_exchange_fmt row reads the one prefill wire request, so a format
 // selected by STRIX_MINIMAX_XPORT_FMT enters the fingerprint exactly as the same value of STRIX_TP2_EXCHANGE_FMT.
-profile::Resolution resolve_startup_profile(const Lookup& env, const Lookup& settings, bool strict) {
+profile::Resolution resolve_startup_profile(const Lookup& env, const Lookup& settings, bool strict, bool direct_available = false) {
     profile::Inputs in;
     if (const char* name = env(kProductProfileEnv); name != nullptr && *name != 0 && (strict || profile::is_name(name)))
         in.profile = profile::parse(name);
-    (void)decode_wire(env);  // the shared pair adapter admits the decode wire (throws before any resolution)
+    (void)decode_wire(env, direct_available);  // the shared pair adapter admits the decode wire (throws before any resolution)
     // Startup scope of decode_wire_bf16 (kDecodeWireStartupLadder): the pair engine runs on HIP, and the startup device
     // is the measured pair architecture (inspection runs without a device).
     in.backend = std::string(kDecodeWireStartupBackend);
     in.startup_device = std::string(kDecodeWireStartupDevice);
-    const char* const wire = prefill_wire_request(env);
+    const char* const wire = prefill_wire_request(env, direct_available);
     if (wire == nullptr || *wire == '\0') {
         in.env = settings;
     } else {
@@ -228,14 +241,14 @@ const char* msa_flash_decline_reason(bool rework, bool fused, unsigned layers) {
     return nullptr;
 }
 
-PrefillPolicy prefill_policy(const Lookup& env) {
+PrefillPolicy prefill_policy(const Lookup& env, bool direct_available) {
     namespace fp = strix::fast_profile;
     const fp::Member& flash = kFastMembers[0];
     const char* raw = env(flash.env);
     if (fp::set(raw) && std::strcmp(raw, "0") != 0 && !fp::accepted(flash, raw))
         throw std::invalid_argument("STRIX_MM_PF_MSA_FLASH must be 0, 1, 2 or 3");
     PrefillPolicy p;
-    const auto profile = resolve_startup_profile(env, env, false);
+    const auto profile = resolve_startup_profile(env, env, false, direct_available);
     const auto setting = [&](const char* key, std::string_view row) -> const char* {
         if (const char* value = env(key)) return value;
         const auto* entry = profile.find(row);
@@ -381,7 +394,7 @@ PrefillPolicy prefill_policy(const Lookup& env) {
     }
     // Shared TP2 exchange format: an explicit f16 is its own named FAST policy (tp2-xchg-f16-v0), like an explicit
     // FAST member; the exact baseline (STRIX_MM_BASELINE=1) refuses it (fail closed) and no profile selects it.
-    const char* const format_env = prefill_wire_request(env);  // STRIX_MINIMAX_XPORT_FMT, else STRIX_TP2_EXCHANGE_FMT
+    const char* const format_env = prefill_wire_request(env, direct_available);  // STRIX_MINIMAX_XPORT_FMT, else STRIX_TP2_EXCHANGE_FMT
     const auto requested_format = strix::xport::parse_exchange_format(format_env);
     const bool block_format = xport::exchange_block_bits(requested_format) != 0;
     const std::string policy_name = block_format
@@ -389,7 +402,7 @@ PrefillPolicy prefill_policy(const Lookup& env) {
         : requested_format == xport::ExchangeFormat::bf16 ? "tp2-xchg-bf16-rne-v1" : "tp2-xchg-f16-v0";
     const bool allow_packed = !baseline(env) &&
         (requested_format != strix::xport::ExchangeFormat::bf16 || profile_column_selects_bundle(env));
-    const auto tier = block_format ? resolve_startup_profile(env, env, true).profile : profile::Name::standard;
+    const auto tier = block_format ? resolve_startup_profile(env, env, true, direct_available).profile : profile::Name::standard;
     const bool block_baseline = block_format && strix::envcfg::parse_flag(env("STRIX_BASELINE"), false, strix::EnvFlagMatch::exact);
     const auto xf = strix::xport::resolve_exchange_format(format_env, allow_packed,
         policy_name + ", not under STRIX_MM_BASELINE=1", kBlockPrefillFormats, tier, baseline(env) || block_baseline);
@@ -406,12 +419,19 @@ PrefillPolicy prefill_policy(const Lookup& env) {
     const char* const raw_own = env(kPrefillWire.env.data());
     const char* const raw_i8 = env(strix::xport::kInt8WireEnv);
     const bool pf_explicit = (raw_shared != nullptr && *raw_shared != '\0') || (raw_own != nullptr && *raw_own != '\0');
-    if (!pf_explicit && raw_i8 != nullptr && std::string_view(raw_i8) == "1")
+    const bool i8_explicit_on = raw_i8 != nullptr && std::string_view(raw_i8) == "1";
+    const char* const host_format_env = direct_available && !pf_explicit && !i8_explicit_on ? prefill_wire_request(env, false) : nullptr;
+    if (!pf_explicit && i8_explicit_on)
         p.exchange_fmt_reason = "explicit STRIX_TP2_WIRE_INT8=1 under " + std::string(profile::name(tier)) + " (bit-changing)";
     else if (!pf_explicit && xf.format != strix::xport::ExchangeFormat::f32)
-        p.exchange_fmt_reason = std::string("profile ") + profile::name(resolve_startup_profile(env, env, true).profile) +
+        p.exchange_fmt_reason = std::string("profile ") + profile::name(resolve_startup_profile(env, env, true, direct_available).profile) +
                                 " default (" + xport::exchange_format_name(xf.format) + "; STRIX_TP2_EXCHANGE_FMT=f32 restores FP32)";
-    else
+    else if (direct_available && xf.format == strix::xport::ExchangeFormat::f32 && host_format_env != nullptr &&
+             strix::xport::parse_exchange_format(host_format_env) != strix::xport::ExchangeFormat::f32) {
+        const std::string reason = "direct DeviceExchange routes prefill without PFX";
+        p.exchange_fmt_reason = "declined: " + reason + " (f32)";
+        p.declines.push_back({"tp2_exchange_fmt", host_format_env, "f32", profile::DeclineOrigin::conflict, {}, reason});
+    } else
         p.exchange_fmt_reason = xf.reason;
     if (raw_own != nullptr && *raw_own != '\0')
         p.exchange_fmt_reason += std::string("; ") + std::string(kPrefillWire.env);
@@ -480,14 +500,15 @@ void validate_dense_tail_request(const Lookup& env) {
 }
 }  // namespace
 
-profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned> rank) {
+profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned> rank, bool direct_available) {
     validate_dense_tail_request(env);  // the dense tail row is resolved and validated here, once, for every reader
-    const auto p = prefill_policy(env);
+    const auto p = prefill_policy(env, direct_available);
     const auto base = strix::fast_profile::lookup(p.canonical, env);
     const std::string effective_mode = std::to_string(p.msa_flash);
     const char* format = env("STRIX_MMX_MODEL_FORMAT");
     const char* iu4 = env("STRIX_MM_IU4_LAYERS");
     const std::string iu4_ranges = strix::fast_profile::layer_ranges(kMsaLayers, [&](unsigned l) { return p.iu4_layers.test(l); });
+    const auto dwire = decode_wire(env, direct_available);
     const auto settings = [&](const char* key) -> const char* {
         if (std::strcmp(key, "STRIX_MOE_EXPERT_GEMM") == 0) return p.rotated_w4a4 ? "w4a4" : nullptr;
         if (std::strcmp(key, "STRIX_MMX_MODEL_FORMAT") == 0) {
@@ -520,10 +541,10 @@ profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned
         }
         if (std::strcmp(key, "STRIX_MM_PF_ROUTER_WMMA_LAYERS") == 0) return p.router_wmma ? p.router_wmma_layers.c_str() : nullptr;
         // The decode wire as decode_wire() runs it: an explicit switch as given, the profile's cell while it runs
-        // (unset keeps the word's status), else the FP32 builtin (a baseline under a FAST / TURBO word).
+        // (unset keeps the word's status), else the FP32 builtin (a baseline under a FAST / TURBO word, or direct).
         if (std::strcmp(key, kDecodeWire.env.data()) == 0) {
             if (const char* raw = env(key); raw != nullptr && *raw != '\0') return raw;
-            if (decode_wire(env).packed()) return nullptr;
+            if (dwire.packed()) return nullptr;
             const char* const word = env(kProductProfileEnv);
             const bool column = word != nullptr && *word != 0 && profile::is_name(word) &&
                 (profile::parse(word) == profile::Name::fast || profile::parse(word) == profile::Name::turbo);
@@ -532,8 +553,8 @@ profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned
         return base(key);
     };
     // Product profile: '--profile NAME' of rank and serve, exported by print_or_apply() (one value for both apps).
-    auto resolution = resolve_startup_profile(env, settings, true);
-    if (const auto wire = decode_wire(env); wire.format == xport::ExchangeFormat::i8b64) {
+    auto resolution = resolve_startup_profile(env, settings, true, direct_available);
+    if (dwire.format == xport::ExchangeFormat::i8b64) {
         const char* raw = env(kDecodeWire.env.data());
         if (raw == nullptr || *raw == '\0') {
             for (auto& e : resolution.entries)
@@ -543,7 +564,47 @@ profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned
     }
     resolution.decision_regime = profile::decline_regime("prefill", 0, 0, {}, rank);
     for (const auto& row : p.declines) resolution.add_decline(row);
+    if (direct_available && !dwire.packed()) {
+        if (const auto host_wire = decode_wire(env, false); host_wire.packed())
+            resolution.add_decline({"decode_wire_bf16", host_wire.name(), "f32", profile::DeclineOrigin::conflict, {},
+                                    "direct DeviceExchange routes decode without STRIX_MM_XFER=on"});
+    }
     return resolution;
+}
+
+void decline_direct_profile_wires(bool direct_available, bool decode_xfer_active, bool prefill_pfx_active) {
+    if (!direct_available) return;
+    const Lookup env = process_env;
+    const char* const raw_i8 = env(strix::xport::kInt8WireEnv);
+    const bool i8_explicit_on = raw_i8 != nullptr && std::string_view(raw_i8) == "1";
+    if (!decode_xfer_active) {
+        const char* const raw_dw = env(kDecodeWire.env.data());
+        const bool dw_set = raw_dw != nullptr && *raw_dw != '\0';
+        if (!dw_set && !i8_explicit_on) {
+            if (const auto prof = decode_wire(env, false); prof.packed()) {
+                if (export_env(kDecodeWire.env.data(), "0", 1) == 0)
+                    strix::envcfg::note_default_export(kDecodeWire.env.data(), "0");
+                (void)profile::record_decline({"decode_wire_bf16", prof.name(), "f32", profile::DeclineOrigin::conflict, {},
+                                               "direct DeviceExchange routes decode without STRIX_MM_XFER=on"},
+                                              std::cerr);
+            }
+        }
+    }
+    if (!prefill_pfx_active) {
+        const char* const raw_shared = env(strix::xport::kExchangeFormatEnv);
+        const char* const raw_own = env(kPrefillWire.env.data());
+        const bool pf_set = (raw_shared != nullptr && *raw_shared != '\0') || (raw_own != nullptr && *raw_own != '\0');
+        if (!pf_set && !i8_explicit_on) {
+            if (const char* const prof = prefill_wire_request(env, false);
+                prof != nullptr && xport::parse_exchange_format(prof) != xport::ExchangeFormat::f32) {
+                if (export_env(strix::xport::kExchangeFormatEnv, "f32", 1) == 0)
+                    strix::envcfg::note_default_export(strix::xport::kExchangeFormatEnv, "f32");
+                (void)profile::record_decline({"tp2_exchange_fmt", prof, "f32", profile::DeclineOrigin::conflict, {},
+                                               "direct DeviceExchange routes prefill without PFX"},
+                                              std::cerr);
+            }
+        }
+    }
 }
 
 ::strix::session::kv_precision::Resolution rank_kv_resolution(const ::strix::session::kv_precision::Request& request, const Lookup& env) {
