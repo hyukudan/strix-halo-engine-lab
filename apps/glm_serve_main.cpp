@@ -58,6 +58,7 @@
 // (verify / commit / adaptive K, the CLI --decode route); rank 1 replays mtp_enter / mtp_run / mtp_leave. Any second
 // request ends the decoder at a cycle boundary (deferred rows flushed) and batched plain steps follow.
 #include "device/hip_cost_identity.hpp"
+#include "strix/vision/image_scope.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/glm/pair_state.hpp"
 #include "strix/pair/state_decls.hpp"
@@ -325,7 +326,7 @@ struct EngineOps {
         // Rebuild/preserve the cached prompt prefix tokens on both ranks so prompt lookup stays alive after prefix hits.
         if (policy.spec_arbiter) {
             auto& ctx = context.at(slot);
-            ctx.assign(restored_tokens.begin(), restored_tokens.end());
+            ctx = strix::vision::key_vocabulary_rows(restored_tokens);
         }
         prefix_restored |= std::uint64_t{1} << slot;
         prefix_bootstrap_pending |= std::uint64_t{1} << slot;
