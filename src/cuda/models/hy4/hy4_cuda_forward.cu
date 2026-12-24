@@ -1420,7 +1420,6 @@ struct Hy4CudaForward::Impl {
         df.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
->>>>>>> pr/neon-hy4-cuda-dfly2
     // ---- Dense linear dispatch helpers -----------------------------------------------------------------------------
 
     void linear_q8_single(const DeviceTensor* tw, const float* x, float* y,
