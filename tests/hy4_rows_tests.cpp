@@ -660,8 +660,11 @@ void check_dfly_v41_source() {
                 n, static_cast<unsigned long long>(f.calls), f.max_k_seen, static_cast<unsigned long long>(res.accepted));
 }
 
-// P0-2a: block_lookup_fallback must stay available during normal decode (when dfly_room == true) as well as when
-// dfly_room == false, and mark itself as the non-retiring base arm so lookup is never dead or retired.
+// P0-2a (fixed): block_lookup_fallback stays conditionally gated on !dfly_room with base=false so:
+//   - DFly2 stays arm 0 / base_ (never retired under uncalibrated ArmSelector, and never interrupted at pass 8
+//     while winning);
+//   - LaneSpeculator keeps c.copy enabled inside DFly2 during normal decode (both uncalibrated and steady);
+//   - Lookup takes over cleanly whenever DFly2 lacks shared-KV room and cannot be retired while DFly2 is unavailable.
 void check_block_lookup_fallback_availability() {
     NullChain chain;
     hb::rows::SpecOptions o;
@@ -672,10 +675,75 @@ void check_block_lookup_fallback_availability() {
     CHECK(!block.available(150U, 2U));
 
     const auto fallback = hb::rows::block_lookup_fallback(block);
-    CHECK(fallback.chain == nullptr && fallback.name == "lookup" && fallback.copy && fallback.base);
-    // Unconditional availability: empty predicate means always available (both inside and outside dfly_room).
-    CHECK(!fallback.available || (fallback.available(10U, 2U) && fallback.available(150U, 2U)));
-    std::printf("block_lookup_fallback availability: unconditional + base=true PASS\n");
+    CHECK(fallback.chain == nullptr && fallback.name == "lookup" && fallback.copy && !fallback.base);
+    CHECK(fallback.available && !fallback.available(10U, 2U) && fallback.available(150U, 2U));
+    CHECK(fallback.probe_max_tokens <= 1.5);
+
+    // Uncalibrated ArmSelector (default retire_after == 2, exit_after == 3, first_probe == 8):
+    //  1. 10 consecutive 1-token passes on "dfly" (arm 0) must NEVER retire or exit arm 0.
+    {
+        strix::spec::ArmSelector selector;  // default uncalibrated config (retire_after=2, exit_after=3)
+        CHECK(selector.config().retire_after == 2U && selector.config().exit_after == 3U);
+        const auto i0 = selector.add(block.name, block.probe_min_tokens, block.available, block.wins_ties,
+                                     block.probe_max_tokens);
+        const auto i1 = selector.add(fallback.name, fallback.probe_min_tokens, fallback.available, fallback.wins_ties,
+                                     fallback.probe_max_tokens);
+        if (fallback.base) selector.set_base(i1);
+        CHECK(i0 == 0U && i1 == 1U && selector.base() == 0U);
+        for (std::uint32_t pass = 0; pass < 10U; ++pass) {
+            const auto picked = selector.begin_pass(10U + pass, 8U);
+            CHECK(picked == 0U);
+            selector.end_pass_count(picked, 1U, 50.0);
+        }
+        CHECK(!selector.retired(0U) && selector.retirements() == 0U && selector.active() == 0U);
+        CHECK(selector.stats(0U).passes == 10U && selector.stats(1U).passes == 0U);
+    }
+
+    //  2. Winning "dfly" (5 tokens/pass) must NOT be interrupted at pass 8 (first_probe) by a lookup probe.
+    {
+        strix::spec::ArmSelector selector;
+        CHECK(selector.config().first_probe == 8U);
+        (void)selector.add(block.name, block.probe_min_tokens, block.available, block.wins_ties, block.probe_max_tokens);
+        (void)selector.add(fallback.name, fallback.probe_min_tokens, fallback.available, fallback.wins_ties,
+                           fallback.probe_max_tokens);
+        for (std::uint32_t pass = 0; pass < 20U; ++pass) {
+            const auto picked = selector.begin_pass(10U + pass, 8U);
+            CHECK(picked == 0U);
+            selector.end_pass_count(picked, 5U, 55.0);
+        }
+        CHECK(selector.stats(0U).passes == 20U && selector.stats(1U).probes == 0U && selector.stats(1U).passes == 0U);
+    }
+
+    //  3. When dfly_room == false for 10 consecutive 1-token passes, lookup serves safely without being retired,
+    //     and returns control to dfly as soon as dfly_room becomes true again.
+    {
+        bool room_ok = true;
+        const auto dyn_block = hb::rows::block_arm(chain, strix::spec::hy4_dfly2_v41(), hb::rows::block_options(o),
+            [&](std::uint64_t, std::uint32_t width) { return room_ok && width >= 1U; }, false);
+        const auto dyn_fallback = hb::rows::block_lookup_fallback(dyn_block);
+        strix::spec::ArmSelector selector;
+        (void)selector.add(dyn_block.name, dyn_block.probe_min_tokens, dyn_block.available, dyn_block.wins_ties,
+                           dyn_block.probe_max_tokens);
+        (void)selector.add(dyn_fallback.name, dyn_fallback.probe_min_tokens, dyn_fallback.available,
+                           dyn_fallback.wins_ties, dyn_fallback.probe_max_tokens);
+        // Start with dfly winning, then drop room_ok for 10 dry passes, then restore room_ok.
+        for (std::uint32_t pass = 0; pass < 4U; ++pass) {
+            const auto picked = selector.begin_pass(10U + pass, 8U);
+            CHECK(picked == 0U);
+            selector.end_pass_count(picked, 4U, 50.0);
+        }
+        room_ok = false;
+        for (std::uint32_t pass = 0; pass < 10U; ++pass) {
+            const auto picked = selector.begin_pass(20U + pass, 8U);
+            CHECK(picked == 1U);
+            selector.end_pass_count(picked, 1U, 50.0);
+        }
+        CHECK(!selector.retired(0U) && !selector.retired(1U) && selector.retirements() == 0U);
+        room_ok = true;
+        const auto resumed = selector.begin_pass(30U, 8U);
+        CHECK(resumed == 0U);
+    }
+    std::printf("block_lookup_fallback availability: !room + dfly non-retiring + no pass-8 probe PASS\n");
 }
 
 // P0-2b: Causal hybrid copy+DFly2 v4.1 (prefix_in_block):

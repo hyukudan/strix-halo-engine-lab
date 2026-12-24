@@ -321,6 +321,9 @@ private:
             inner_.draft(prefix, k, out);
             lead_.hash_ = draft_hash(out);
         }
+        [[nodiscard]] std::uint32_t max_extension(std::uint32_t prefix, std::uint32_t chain_max_k) const noexcept override {
+            return inner_.max_extension(prefix, chain_max_k);
+        }
         void accept(std::span<const std::uint32_t> emitted) override {
             if (emitted.size() > kMaxRows) throw std::invalid_argument("spec pair round: accept of more than 8 ids");
             if (lead_.accept_n_ != kNoAccept) throw std::logic_error("spec pair round: two accepts without a round between them");

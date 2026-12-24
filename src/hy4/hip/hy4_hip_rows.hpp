@@ -901,13 +901,19 @@ inline SpecOptions block_options(const SpecOptions& base) {
     return options;
 }
 
-// If DFly2 is the only resident model drafter, start there and keep the
-// lookup arm available both alongside DFly2 (for calibrated/steady selection
-// when separate_lookup disables copy inside the model arm) and as the
-// non-retiring fallback whenever the block cannot read its shared KV.
-inline spec::ChainArm block_lookup_fallback(const spec::ChainArm& /*block*/) {
+// If DFly2 is the only resident model drafter, start there (keeping DFly2 as
+// arm 0 / base_ so uncalibrated runs never retire it or interrupt winning passes
+// with a serial lookup probe) and keep lookup available whenever the block
+// cannot read its shared KV. Because fallback.available is conditional,
+// LaneSpeculator keeps c.copy enabled inside DFly2 during normal decode.
+inline spec::ChainArm block_lookup_fallback(const spec::ChainArm& block) {
     spec::ChainArm fallback{nullptr, "lookup"};
-    fallback.base = true;
+    if (block.available) {
+        fallback.available = [room = block.available](std::uint64_t position, std::uint32_t width) {
+            return !room(position, width);
+        };
+    }
+    fallback.probe_max_tokens = 1.5;
     return fallback;
 }
 
@@ -916,7 +922,14 @@ inline SpecResult spec_run(std::uint64_t position, std::span<const std::uint32_t
     std::uint32_t n, const SpecOptions& options, spec::VerifyTarget& target, std::span<const spec::ChainArm> arms,
     const spec::ArmSelectorConfig& cfg = {}) {
     std::vector<std::optional<spec::BlockDrafter>> drafters(arms.size());
-    spec::ArmSelector selector(cfg);
+    spec::ArmSelectorConfig effective_cfg = cfg;
+    for (std::size_t i = 1; i < arms.size(); ++i) {
+        if (arms[i].base) {
+            effective_cfg.retire_after = 0U;
+            break;
+        }
+    }
+    spec::ArmSelector selector(effective_cfg);
     for (std::size_t i = 0; i < arms.size(); ++i) {
         const auto& arm = arms[i];
         spec::BlockSetup setup;

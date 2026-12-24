@@ -375,6 +375,10 @@ void LaneSpeculator::Chain::accept(std::span<const std::uint32_t> emitted) {
     if (engine_) engine_->accept(emitted);
 }
 
+std::uint32_t LaneSpeculator::Chain::max_extension(std::uint32_t prefix, std::uint32_t chain_max_k) const noexcept {
+    return engine_ ? engine_->max_extension(prefix, chain_max_k) : chain_max_k;
+}
+
 std::span<const std::uint32_t> LaneSpeculator::Chain::runner_ups() const {
     return engine_ ? engine_->runner_ups() : std::span<const std::uint32_t>();
 }

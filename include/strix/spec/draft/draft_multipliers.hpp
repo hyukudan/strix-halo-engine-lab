@@ -204,6 +204,9 @@ public:
         inner_.accept_path(emitted, rows);
     }
     [[nodiscard]] bool defer_draft() noexcept override { return inner_.defer_draft(); }
+    [[nodiscard]] std::uint32_t max_extension(std::uint32_t prefix, std::uint32_t chain_max_k) const noexcept override {
+        return inner_.max_extension(prefix, chain_max_k);
+    }
     void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override {
         inner_.price_verify(arbiter, context, draft_ms);
     }
@@ -342,6 +345,9 @@ public:
         inner_.accept_path(emitted, rows);
     }
     [[nodiscard]] bool defer_draft() noexcept override { return inner_.defer_draft(); }
+    [[nodiscard]] std::uint32_t max_extension(std::uint32_t prefix, std::uint32_t chain_max_k) const noexcept override {
+        return inner_.max_extension(prefix, chain_max_k);
+    }
     // The inner drafter prices its own pass: it hears the price only when the pass is its own.
     void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override {
         priced_ = Price{&arbiter, context, draft_ms};

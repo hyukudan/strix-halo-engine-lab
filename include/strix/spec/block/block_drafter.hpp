@@ -104,6 +104,13 @@ public:
     virtual void accept(std::span<const std::uint32_t> emitted) = 0;
     // A priced drafter may defer this pass before the arbiter offers it or times it.
     [[nodiscard]] virtual bool defer_draft() noexcept { return false; }
+    // Maximum novel drafts this drafter can emit after `prefix` copied tokens (capped by chain_max_k).
+    // Parallel block drafters override this with their remaining block capacity so BlockDrafter::plan()
+    // never prices phantom extension depths that would clamp to k = 0.
+    [[nodiscard]] virtual std::uint32_t max_extension(std::uint32_t /*prefix*/,
+                                                      std::uint32_t chain_max_k) const noexcept {
+        return chain_max_k;
+    }
     // Optional: the verify price of the draft() call that follows (the block's arbiter, the context in positions and the
     // drafter's own expected wall for this draft). A drafter that keeps fewer rows by its own confidence prices them
     // with it; emitted ids never change. Called only before draft(), never before draft_prelaunch().
