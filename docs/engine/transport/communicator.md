@@ -1,8 +1,8 @@
 # Two-rank communicator
 
-Status: first layer of the distributed runtime. `include/strix/dist/communicator.hpp`, `src/dist_communicator.cpp`
-(library `strix_dist`), the probe `strix-dist-tcp-probe` and the two-rank fixtures in
-`tests/hip_ds41_formats_tests.hip`.
+Status: first layer of the distributed runtime. `include/strix/dist/communicator.hpp`, portable host
+transport in `src/dist_host_transport.cpp` (library `strix_dist_host`, linked by `strix_dist`),
+the probe `strix-dist-tcp-probe` and the two-rank fixtures in `tests/hip_ds41_formats_tests.hip`.
 
 ## Pieces
 

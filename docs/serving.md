@@ -6,7 +6,9 @@ Use this guide to choose an HTTP entry point and expose it safely. Check the [mo
 for supported placements and model-specific startup requirements. The measured serving results stay on the model pages; the request contracts, options and gates are
 in [docs/engine/serving/serving.md](engine/serving/serving.md).
 
-Use `strix-serve --model MODEL` for a family with a linked service factory.
+Use `strix-serve --model MODEL` (or `strix serve`, which accepts `--serve-config FILE` /
+`--config FILE`; `strix run` also accepts `-p`/`--prompt` gated by route capability) for a family
+with a linked service factory.
 The shell reads the model registry and starts the shared HTTP lifecycle around that
 adapter. `--list-models` and `--inspect` show registered entries and factory
 availability. `--family-inspect` delegates validation to the linked family.
@@ -237,6 +239,9 @@ pass it would run alone; only the step boundary moves.
 - [Prompt token memo](engine/serving/token-memo.md): a turn that resends its history encodes only the new tail.
 - Queued prefix protection (Qwen server, `STRIX_PREFIX_QUEUE_PROTECT=1`, default off): a waiting request holds the
   longest compatible cached prefix state so eviction cannot drop it before the request is admitted.
+- Shared cohort burst-prefix checkpoints (`STRIX_SERVE_BURST_PREFIX=1`, default on for lane-state-capable backends; `=0`
+  disables), opt-in disk persistence for `stable_prefix` root checkpoints (`STRIX_SERVE_DISK_ROOT_CACHE=0` default,
+  `=1` enables), and opt-in CUDA Qwen root prefix checkpoints (`STRIX_CUDA_QWEN_CACHE_ROOT=0` default, `=1` enables).
 - [Prefix state cache](engine/serving/prefix-state-cache.md) and
   [serving prefill and prefix-cache composition](engine/serving/serving-prefill-prefix-cache.md).
 - [DeepSeek prefix cache qualification](engine/serving/ds41-prefix-cache-qualification.md),
