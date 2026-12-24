@@ -32,11 +32,13 @@
 #if defined(__HIPCC__) || defined(__HIP__)
 #include <hip/hip_runtime.h>
 #define STRIX_WEIGHT_CHUNK_DEVICE __device__
+#define STRIX_WEIGHT_CHUNK_HD __host__ __device__
 #define STRIX_WEIGHT_CHUNK_INLINE __device__ __forceinline__
 #else
 #include <bit>
 #include <cstring>
 #define STRIX_WEIGHT_CHUNK_DEVICE
+#define STRIX_WEIGHT_CHUNK_HD
 #define STRIX_WEIGHT_CHUNK_INLINE inline
 #endif
 
@@ -209,9 +211,9 @@ template <bool Streaming, HalfScale Scale> struct Chunk<Format::mxfp4_b32, Strea
 template <bool Streaming, HalfScale Scale> struct Chunk<Format::int4_g128, Streaming, Scale> {
     unsigned lo, hi;  // 2 little-endian uint32 words = 16 offset-8 signed 4-bit nibbles
     float s;
-    STRIX_WEIGHT_CHUNK_DEVICE Chunk() = default;
+    STRIX_WEIGHT_CHUNK_HD Chunk() = default;
     // A 16-chunk never crosses a 128-group; the 68-byte block stride keeps scale and nibble words 4-byte aligned.
-    STRIX_WEIGHT_CHUNK_DEVICE Chunk(const std::uint8_t* row, unsigned i) {
+    STRIX_WEIGHT_CHUNK_HD Chunk(const std::uint8_t* row, unsigned i) {
         const std::uint8_t* p = row + std::size_t(i / weight::int4_g128::kGroupSize) * weight::int4_g128::kRowBlockBytes;
         const std::uint8_t* q = p + 4U + (i % weight::int4_g128::kGroupSize) / 2U;
 #if defined(__HIPCC__) || defined(__HIP__)
@@ -224,7 +226,7 @@ template <bool Streaming, HalfScale Scale> struct Chunk<Format::int4_g128, Strea
         std::memcpy(&hi, q + 4U, sizeof(hi));
 #endif
     }
-    STRIX_WEIGHT_CHUNK_DEVICE float at(unsigned e) const {
+    STRIX_WEIGHT_CHUNK_HD float at(unsigned e) const {
         const unsigned word = e < 8U ? lo : hi;
         return static_cast<float>(weight::int4_g128::decode_nibble(word, e & 7U)) * s;
     }
@@ -390,4 +392,5 @@ inline constexpr unsigned block_elements(Format f) { return f == Format::bf16 ? 
 } // namespace strix::core::weight_decode
 
 #undef STRIX_WEIGHT_CHUNK_INLINE
+#undef STRIX_WEIGHT_CHUNK_HD
 #undef STRIX_WEIGHT_CHUNK_DEVICE

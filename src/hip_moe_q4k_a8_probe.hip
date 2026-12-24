@@ -5,12 +5,16 @@
 #include "strix/hip_arch_caps.hpp"
 #include "strix/hip_moe_q4k_a8_probe.hpp"
 #include "strix/hip_moe_a8_down.hpp"
+#include "strix/hip_moe_int4_g128_ref.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
+#include "strix/moe/declared_exp.hpp"
 #include "strix/moe/routed_window_batch.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/moe_slot_merge.hpp"
+#include "core/weight_decode.hpp"
 #include "moe_core/expert_batch_decode_plan.hpp"
+#include "moe_core/int4_g128_a8_trait.hpp"
 #if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
 #error "Q4K A8G32 requires nonfinite checks and strict floating-point semantics"
 #endif
@@ -384,6 +388,37 @@ __global__ void project_iq(const unsigned char* gate,const unsigned char* up,con
     acc=acc+strix::hip_wave32_dpp::xor32(acc, 4);
     if(c==0) output[(slot*2U+which)*rows+row]=acc;
 }
+// Native 68B/group symmetric INT4 g128 gate/up (int4_g128_numerical_identity): 8 lanes per output row,
+// half = c >> 2 owns 128-groups G = 2k + half, sub = c & 3 owns g32 sub-group 4G + sub.
+// Per 128-group: scale * ((t0 + t1) + (t2 + t3)) where t_s = delta * float(dot(nibble, a) - 8 * sum_a).
+__global__ void project_int4_g128(const unsigned char* gate,const unsigned char* up,const unsigned* routes,
+    const signed char* codes,const float* deltas,const int* sums,const unsigned* status,
+    float* output,unsigned hidden,unsigned rows) {
+    namespace g128 = strix::moe_core::int4_g128_a8;
+    __shared__ __align__(16) signed char local_codes[max_hidden];
+    __shared__ __align__(16) float local_deltas[max_hidden/32U];
+    __shared__ __align__(16) int local_sums[max_hidden/32U];
+    if(*status!=0) return;
+    for(unsigned i=threadIdx.x;i<hidden;i+=256U) local_codes[i]=codes[i];
+    for(unsigned i=threadIdx.x;i<hidden/32U;i+=256U) {local_deltas[i]=deltas[i];local_sums[i]=sums[i];}
+    __syncthreads();
+    const unsigned lane=threadIdx.x&31U,c=lane&7U,half=c>>2U,sub=c&3U;
+    const unsigned row=blockIdx.x*32U+(threadIdx.x/32U)*4U+lane/8U;
+    const unsigned which=blockIdx.y,slot=blockIdx.z,expert=routes[slot];
+    const unsigned groups128=hidden/g128::kGroupSize;
+    const auto* weights=(which==0?gate:up)+(static_cast<unsigned long long>(expert)*rows+row)*groups128*g128::kBlockBytes;
+    float acc=0.0F;
+    #pragma unroll 1
+    for(unsigned g128_idx=half;g128_idx<groups128;g128_idx+=2U) {
+        const auto sg=g128::load_subgroup(weights+g128_idx*g128::kBlockBytes,sub);
+        const unsigned g32=g128_idx*4U+sub;
+        const float term=g128::group_term_quad(sg,reinterpret_cast<const int*>(local_codes+g32*32U),
+            local_sums[g32],local_deltas[g32]);
+        acc=acc+term;
+    }
+    acc=acc+strix::hip_wave32_dpp::xor32(acc, 4);
+    if(c==0) output[(slot*2U+which)*rows+row]=acc;
+}
 // Two independent projection DAGs consume the same staged activation values.
 // Keep all affine corrections, operand order and rounding boundaries literal.
 __device__ __forceinline__ float paired_shared(const unsigned char* packed,int4 a0,int4 a1,
@@ -461,25 +496,34 @@ void admit_q5k_stream(hipStream_t stream) {
 }
 }
 namespace {
+bool requires_eager_q5k_stream(WeightOperand op) {
+    return op == WeightOperand::q5_k || op == WeightOperand::q2_0 || op == WeightOperand::iq2_s ||
+           op == WeightOperand::iq3_xxs || op == WeightOperand::iq3_s || op == WeightOperand::iq4_xs;
+}
 void enqueue_projection(const Request& request,const Bindings& b,hipStream_t stream) {
     auto* status=reinterpret_cast<unsigned*>(b.status.address);
     const auto* routes=reinterpret_cast<const unsigned*>(b.routes.address);
     auto* codes=reinterpret_cast<signed char*>(b.codes.address);auto* deltas=reinterpret_cast<float*>(b.deltas.address);
     auto* sums=reinterpret_cast<int*>(b.sums.address);
+    const WeightOperand gate_op = resolved_gate_operand(request);
     const auto iq=[&]<std::uint32_t T>(){
         STRIX_HIP_LAUNCH(Wave32, project_iq<T><<<dim3(request.shape.rows/32U,2,request.shape.top_k),256,0,stream>>>(
             reinterpret_cast<const unsigned char*>(b.gate.address),reinterpret_cast<const unsigned char*>(b.up.address),
             routes,codes,deltas,status,reinterpret_cast<float*>(b.output.address),request.shape.hidden,request.shape.rows));
     };
-    if (request.gate_type == gsq_a8::type_iq2_s) iq.template operator()<gsq_a8::type_iq2_s>();
-    else if (request.gate_type == gsq_a8::type_iq3_xxs) iq.template operator()<gsq_a8::type_iq3_xxs>();
-    else if (request.gate_type == gsq_a8::type_iq3_s) iq.template operator()<gsq_a8::type_iq3_s>();
-    else if (request.gate_type == gsq_a8::type_iq4_xs) iq.template operator()<gsq_a8::type_iq4_xs>();
-    else if (request.gate_type == 42) {
+    if (gate_op == WeightOperand::int4_g128) {
+        STRIX_HIP_LAUNCH(Wave32, project_int4_g128<<<dim3(request.shape.rows/32U,2,request.shape.top_k),256,0,stream>>>(
+            reinterpret_cast<const unsigned char*>(b.gate.address),reinterpret_cast<const unsigned char*>(b.up.address),
+            routes,codes,deltas,sums,status,reinterpret_cast<float*>(b.output.address),request.shape.hidden,request.shape.rows));
+    } else if (gate_op == WeightOperand::iq2_s) iq.template operator()<gsq_a8::type_iq2_s>();
+    else if (gate_op == WeightOperand::iq3_xxs) iq.template operator()<gsq_a8::type_iq3_xxs>();
+    else if (gate_op == WeightOperand::iq3_s) iq.template operator()<gsq_a8::type_iq3_s>();
+    else if (gate_op == WeightOperand::iq4_xs) iq.template operator()<gsq_a8::type_iq4_xs>();
+    else if (gate_op == WeightOperand::q2_0) {
         STRIX_HIP_LAUNCH(Wave32, project_q20<<<dim3(request.shape.rows/32U,2,request.shape.top_k),256,0,stream>>>(
             reinterpret_cast<const unsigned char*>(b.gate.address),reinterpret_cast<const unsigned char*>(b.up.address),
             routes,codes,deltas,sums,status,reinterpret_cast<float*>(b.output.address),request.shape.hidden,request.shape.rows));
-    } else if (request.gate_type == 13) {
+    } else if (gate_op == WeightOperand::q5_k) {
         STRIX_HIP_LAUNCH(Wave32, project_q5k<<<dim3(request.shape.rows/32U,2,request.shape.top_k),256,0,stream>>>(
             reinterpret_cast<const unsigned char*>(b.gate.address),reinterpret_cast<const unsigned char*>(b.up.address),
             routes,codes,deltas,sums,status,reinterpret_cast<float*>(b.output.address),request.shape.hidden,request.shape.rows));
@@ -493,7 +537,7 @@ void enqueue_projection(const Request& request,const Bindings& b,hipStream_t str
 } // namespace
 void enqueue_probe(const Request& request,const Bindings& b,hipStream_t stream) {
     validate(request,b);
-    if (request.gate_type == 13 || gsq_a8::gate_type(request.gate_type)) admit_q5k_stream(stream);
+    if (requires_eager_q5k_stream(resolved_gate_operand(request))) admit_q5k_stream(stream);
     hip_check(hipPeekAtLastError(),"Q4K A8 pre-enqueue stale error");
     auto* status=reinterpret_cast<unsigned*>(b.status.address);
     const auto* routes=reinterpret_cast<const unsigned*>(b.routes.address);
@@ -510,7 +554,7 @@ void enqueue_probe(const Request& request,const Bindings& b,hipStream_t stream) 
 void enqueue_serial_prologue_probe(const Request& request,const Bindings& b,float* clear,unsigned clear_words,
     const float* route_weights,hipStream_t stream) {
     validate(request,b);
-    if (request.gate_type == 13 || gsq_a8::gate_type(request.gate_type)) admit_q5k_stream(stream);
+    if (requires_eager_q5k_stream(resolved_gate_operand(request))) admit_q5k_stream(stream);
     if(!clear || !route_weights || request.shape.top_k>1024U) throw std::invalid_argument("Q4K A8 serial prologue bindings are invalid");
     hip_check(hipPeekAtLastError(),"Q4K A8 pre-enqueue stale error");
     auto* status=reinterpret_cast<unsigned*>(b.status.address);
@@ -527,7 +571,7 @@ void enqueue_serial_prologue_probe(const Request& request,const Bindings& b,floa
 }
 void enqueue_probe_shared_expert_gate_and_up(const Request& request,const Bindings& b,hipStream_t stream) {
     validate(request,b);
-    if (request.gate_type != 12) throw std::invalid_argument("shared gate/up staging supports Q4K only");
+    if (resolved_gate_operand(request) != WeightOperand::q4_k) throw std::invalid_argument("shared gate/up staging supports Q4K only");
     hip_check(hipPeekAtLastError(),"Q4K A8 pre-enqueue stale error");
     auto* status=reinterpret_cast<unsigned*>(b.status.address);
     const auto* routes=reinterpret_cast<const unsigned*>(b.routes.address);
@@ -546,7 +590,7 @@ void enqueue_probe_shared_expert_gate_and_up(const Request& request,const Bindin
 }
 void enqueue_quantize_only(const Request& request,const Bindings& b,hipStream_t stream) {
     validate(request,b);
-    if (request.gate_type == 13 || gsq_a8::gate_type(request.gate_type)) admit_q5k_stream(stream);
+    if (requires_eager_q5k_stream(resolved_gate_operand(request))) admit_q5k_stream(stream);
     hip_check(hipPeekAtLastError(),"Q4K A8 pre-enqueue stale error");
     auto* status=reinterpret_cast<unsigned*>(b.status.address);
     const auto* routes=reinterpret_cast<const unsigned*>(b.routes.address);
@@ -739,6 +783,47 @@ __global__ __launch_bounds__(256) void down_rawdots_kq(const unsigned char* weig
         acc=acc+paired;
     }
     acc=acc+strix::hip_wave32_dpp::xor32(acc, 2);
+    acc=acc+strix::hip_wave32_dpp::xor32(acc, 4);
+    if(c==0) rawdots[slot*hidden+row]=acc;
+}
+// Native 68B/group symmetric INT4 g128 down trait (int4_g128_a8_down_numerical_identity):
+// 8 lanes per output row, LDS-staged activation, all 128-group slices staged in registers before compute.
+__global__ __launch_bounds__(256) void down_rawdots_int4_g128(const unsigned char* weights,const unsigned* routes,
+    const signed char* codes,const float* deltas,const int* sums,float* rawdots,
+    unsigned* status,unsigned* aggregate,unsigned hidden,unsigned width,unsigned experts) {
+    namespace g128 = strix::moe_core::int4_g128_a8;
+    __shared__ __align__(16) signed char local_codes[c1_max_rows];
+    __shared__ __align__(16) float local_deltas[c1_max_rows/32U];
+    __shared__ __align__(16) int local_sums[c1_max_rows/32U];
+    if(*status!=0) return;
+    const unsigned slot=blockIdx.y,expert=routes[slot];
+    if(expert>=experts) {if(threadIdx.x==0) down_error(status,aggregate,down_invalid_route);return;}
+    for(unsigned i=16U*threadIdx.x;i<width;i+=4096U)
+        *reinterpret_cast<int4*>(local_codes+i)=*reinterpret_cast<const int4*>(codes+slot*width+i);
+    for(unsigned i=threadIdx.x;i<width/32U;i+=256U) {local_deltas[i]=deltas[slot*(width/32U)+i];local_sums[i]=sums[slot*(width/32U)+i];}
+    __syncthreads();
+    const unsigned lane=threadIdx.x&31U,c=lane&7U,half=c>>2U,sub=c&3U;
+    const unsigned row=blockIdx.x*32U+(threadIdx.x/32U)*4U+lane/8U;
+    const unsigned groups128=width/g128::kGroupSize;
+    constexpr unsigned max_pairs=c1_max_rows/(2U*g128::kGroupSize);  // 6 pairs = 30 VGPRs
+    const auto* row_weights=weights+(static_cast<unsigned long long>(expert)*hidden+row)*groups128*g128::kBlockBytes;
+    g128::SubGroup staged[max_pairs];
+#pragma unroll
+    for(unsigned i=0;i<max_pairs;++i) {
+        const unsigned g128_idx=min(2U*i+half,groups128-1U);
+        staged[i]=g128::load_subgroup(row_weights+g128_idx*g128::kBlockBytes,sub);
+    }
+    float acc=0.0F;
+#pragma unroll
+    for(unsigned i=0;i<max_pairs;++i) {
+        const unsigned g128_idx=2U*i+half;
+        if(g128_idx<groups128) {
+            const unsigned g32=g128_idx*4U+sub;
+            const float term=g128::group_term_quad(staged[i],reinterpret_cast<const int*>(local_codes+g32*32U),
+                local_sums[g32],local_deltas[g32]);
+            acc=acc+term;
+        }
+    }
     acc=acc+strix::hip_wave32_dpp::xor32(acc, 4);
     if(c==0) rawdots[slot*hidden+row]=acc;
 }
@@ -980,7 +1065,16 @@ void enqueue_down_rawdots(const DownRequest& r,const DownBindings& b,const SlotM
     if(tail.tickets && (!tail.route_weights || !tail.accumulation || !tail.output || !tail.record ||
         r.shape.hidden%strix::moe_slot_merge::tile_rows!=0U || r.shape.top_k>strix::moe_slot_merge::max_slots))
         throw std::invalid_argument("A8 down slot-merge tail requires weights, accumulation, output, record, H % 64 == 0, K <= 16");
-    if(r.weight_type==12 || r.weight_type==14) {
+    const WeightOperand down_op = resolved_down_operand(r);
+    if(down_op==WeightOperand::int4_g128) {
+        if(tail.tickets) throw std::invalid_argument("A8 down slot-merge tail is not bound for int4_g128 rawdots");
+        STRIX_HIP_LAUNCH(Wave32, down_rawdots_int4_g128<<<dim3(r.shape.hidden/32U,r.shape.top_k),256,0,stream>>>(
+            reinterpret_cast<const unsigned char*>(b.weights.address),reinterpret_cast<const unsigned*>(b.routes.address),
+            reinterpret_cast<const signed char*>(b.codes.address),reinterpret_cast<const float*>(b.deltas.address),
+            reinterpret_cast<const int*>(b.sums.address),reinterpret_cast<float*>(b.rawdots.address),
+            reinterpret_cast<unsigned*>(b.status.address),reinterpret_cast<unsigned*>(b.aggregate_status.address),
+            r.shape.hidden,r.shape.intermediate,r.shape.experts));
+    } else if(down_op==WeightOperand::q4_k || down_op==WeightOperand::q6_k) {
         if(tail.tickets) throw std::invalid_argument("A8 down slot-merge tail is not bound for the K-quant (Q4_K / Q6_K) rawdots");
         const auto kq=[&]<std::uint32_t T>() {
             STRIX_HIP_LAUNCH(Wave32, down_rawdots_kq<T><<<dim3(r.shape.hidden/32U,r.shape.top_k),256,0,stream>>>(
@@ -990,22 +1084,22 @@ void enqueue_down_rawdots(const DownRequest& r,const DownBindings& b,const SlotM
                 reinterpret_cast<unsigned*>(b.status.address),reinterpret_cast<unsigned*>(b.aggregate_status.address),
                 r.shape.hidden,r.shape.intermediate,r.shape.experts));
         };
-        if(r.weight_type==12) kq.template operator()<12U>(); else kq.template operator()<14U>();
-    } else if(r.weight_type==gsq_a8::type_iq4_nl) {
+        if(down_op==WeightOperand::q4_k) kq.template operator()<12U>(); else kq.template operator()<14U>();
+    } else if(down_op==WeightOperand::iq4_nl) {
         STRIX_HIP_LAUNCH(Wave32, down_rawdots_iq<gsq_a8::type_iq4_nl><<<dim3(r.shape.hidden/64U,r.shape.top_k),256,0,stream>>>(
             reinterpret_cast<const unsigned char*>(b.weights.address),reinterpret_cast<const unsigned*>(b.routes.address),
             reinterpret_cast<const signed char*>(b.codes.address),reinterpret_cast<const float*>(b.deltas.address),
             reinterpret_cast<float*>(b.rawdots.address),
             reinterpret_cast<unsigned*>(b.status.address),reinterpret_cast<unsigned*>(b.aggregate_status.address),
             r.shape.hidden,r.shape.intermediate,r.shape.experts,tail));
-    } else if(r.weight_type==42) {
+    } else if(down_op==WeightOperand::q2_0) {
         STRIX_HIP_LAUNCH(Wave32, down_rawdots_q20<<<dim3(r.shape.hidden/64U,r.shape.top_k),256,0,stream>>>(
             reinterpret_cast<const unsigned char*>(b.weights.address),reinterpret_cast<const unsigned*>(b.routes.address),
             reinterpret_cast<const signed char*>(b.codes.address),reinterpret_cast<const float*>(b.deltas.address),
             reinterpret_cast<const int*>(b.sums.address),reinterpret_cast<float*>(b.rawdots.address),
             reinterpret_cast<unsigned*>(b.status.address),reinterpret_cast<unsigned*>(b.aggregate_status.address),
             r.shape.hidden,r.shape.intermediate,r.shape.experts,tail));
-    } else if(r.weight_type==7) {
+    } else if(down_op==WeightOperand::q5_1) {
         STRIX_HIP_LAUNCH(Wave32, down_rawdots<true><<<dim3(r.shape.hidden/64U,r.shape.top_k),256,0,stream>>>(
             reinterpret_cast<const unsigned char*>(b.weights.address),reinterpret_cast<const unsigned*>(b.routes.address),
             reinterpret_cast<const signed char*>(b.codes.address),reinterpret_cast<const float*>(b.deltas.address),
@@ -1092,6 +1186,54 @@ __global__ __launch_bounds__(256) void project_union(const unsigned char* gate,c
         if(c==0) output[static_cast<unsigned long long>(r)*out_row+(slot*2U+which)*rows+row]=acc;
     }
 }
+// project_int4_g128 of every union plan entry: each distinct expert's weight row is staged once in registers
+// (6 SubGroups = 30 VGPRs for hidden <= 1536), then every assigned row runs the exact project_int4_g128 chain.
+template<class Plan>
+__global__ __launch_bounds__(256) void project_union_int4_g128(const unsigned char* gate,const unsigned char* up,Plan plan,
+    const signed char* codes,const float* deltas,const int* sums,const unsigned* status,
+    float* output,unsigned hidden,unsigned rows,unsigned top_k) {
+    namespace g128 = strix::moe_core::int4_g128_a8;
+    __shared__ __align__(16) signed char local_codes[c1_max_rows];
+    __shared__ __align__(16) float local_deltas[c1_max_rows/32U];
+    __shared__ __align__(16) int local_sums[c1_max_rows/32U];
+    if(*status!=0) return;
+    const auto tile = grouped::tile(plan, blockIdx.z);
+    if (tile.count == 0U) return;
+    const unsigned lane=threadIdx.x&31U,c=lane&7U,half=c>>2U,sub=c&3U;
+    const unsigned row=blockIdx.x*32U+(threadIdx.x/32U)*4U+lane/8U;
+    const unsigned which=blockIdx.y,groups128=hidden/g128::kGroupSize;
+    constexpr unsigned max_pairs=c1_max_rows/(2U*g128::kGroupSize);
+    const auto* weights=(which==0?gate:up)+(static_cast<unsigned long long>(tile.expert)*rows+row)*groups128*g128::kBlockBytes;
+    g128::SubGroup staged[max_pairs];
+#pragma unroll
+    for(unsigned i=0;i<max_pairs;++i) {
+        const unsigned g128_idx=min(2U*i+half,groups128-1U);
+        staged[i]=g128::load_subgroup(weights+g128_idx*g128::kBlockBytes,sub);
+    }
+    const unsigned long long out_row=2ULL*top_k*rows;
+    for (unsigned job = 0; job < tile.count; ++job) {
+        unsigned r, slot;
+        if (!tile.assignment(job, r, slot)) continue;
+        __syncthreads();
+        const unsigned long long at=static_cast<unsigned long long>(r)*hidden;
+        for(unsigned i=threadIdx.x;i<hidden;i+=256U) local_codes[i]=codes[at+i];
+        for(unsigned i=threadIdx.x;i<hidden/32U;i+=256U) {local_deltas[i]=deltas[at/32U+i];local_sums[i]=sums[at/32U+i];}
+        __syncthreads();
+        float acc=0.0F;
+#pragma unroll
+        for(unsigned i=0;i<max_pairs;++i) {
+            const unsigned g128_idx=2U*i+half;
+            if(g128_idx<groups128) {
+                const unsigned g32=g128_idx*4U+sub;
+                const float term=g128::group_term_quad(staged[i],reinterpret_cast<const int*>(local_codes+g32*32U),
+                    local_sums[g32],local_deltas[g32]);
+                acc=acc+term;
+            }
+        }
+        acc=acc+strix::hip_wave32_dpp::xor32(acc, 4);
+        if(c==0) output[static_cast<unsigned long long>(r)*out_row+(slot*2U+which)*rows+row]=acc;
+    }
+}
 // down_activation_body for row blockIdx.z at its C1 extents.
 template<bool Clamp>
 __global__ void down_activation_rows(float* intermediates,const unsigned* routes,signed char* codes,float* deltas,int* sums,
@@ -1151,6 +1293,134 @@ __global__ __launch_bounds__(256) void down_rawdots_kq_union(const unsigned char
         if(c==0) rawdots[rs*hidden+row]=acc;
     }
 }
+// down_rawdots_int4_g128 of every union plan entry: weight row staged once, bitwise identical to R x down_rawdots_int4_g128.
+template<class Plan>
+__global__ __launch_bounds__(256) void down_rawdots_int4_g128_union(const unsigned char* weights,Plan plan,
+    const signed char* codes,const float* deltas,const int* sums,float* rawdots,
+    unsigned* status,unsigned* aggregate,unsigned hidden,unsigned width,unsigned experts,unsigned top_k) {
+    namespace g128 = strix::moe_core::int4_g128_a8;
+    __shared__ __align__(16) signed char local_codes[c1_max_rows];
+    __shared__ __align__(16) float local_deltas[c1_max_rows/32U];
+    __shared__ __align__(16) int local_sums[c1_max_rows/32U];
+    if(*status!=0) return;
+    const auto tile = grouped::tile(plan, blockIdx.y);
+    if (tile.count == 0U) return;
+    const unsigned expert = tile.expert;
+    if(expert>=experts) {if(threadIdx.x==0) down_error(status,aggregate,down_invalid_route);return;}
+    const unsigned lane=threadIdx.x&31U,c=lane&7U,half=c>>2U,sub=c&3U;
+    const unsigned row=blockIdx.x*32U+(threadIdx.x/32U)*4U+lane/8U;
+    const unsigned groups128=width/g128::kGroupSize;
+    constexpr unsigned max_pairs=c1_max_rows/(2U*g128::kGroupSize);
+    const auto* row_weights=weights+(static_cast<unsigned long long>(expert)*hidden+row)*groups128*g128::kBlockBytes;
+    g128::SubGroup staged[max_pairs];
+#pragma unroll
+    for(unsigned i=0;i<max_pairs;++i) {
+        const unsigned g128_idx=min(2U*i+half,groups128-1U);
+        staged[i]=g128::load_subgroup(row_weights+g128_idx*g128::kBlockBytes,sub);
+    }
+    for (unsigned job = 0; job < tile.count; ++job) {
+        unsigned r, slot;
+        if (!tile.assignment(job, r, slot)) continue;
+        const unsigned long long rs=static_cast<unsigned long long>(r)*top_k+slot;
+        __syncthreads();
+        for(unsigned i=16U*threadIdx.x;i<width;i+=4096U)
+            *reinterpret_cast<int4*>(local_codes+i)=*reinterpret_cast<const int4*>(codes+rs*width+i);
+        for(unsigned i=threadIdx.x;i<width/32U;i+=256U) {local_deltas[i]=deltas[rs*(width/32U)+i];local_sums[i]=sums[rs*(width/32U)+i];}
+        __syncthreads();
+        float acc=0.0F;
+#pragma unroll
+        for(unsigned i=0;i<max_pairs;++i) {
+            const unsigned g128_idx=2U*i+half;
+            if(g128_idx<groups128) {
+                const unsigned g32=g128_idx*4U+sub;
+                const float term=g128::group_term_quad(staged[i],reinterpret_cast<const int*>(local_codes+g32*32U),
+                    local_sums[g32],local_deltas[g32]);
+                acc=acc+term;
+            }
+        }
+        acc=acc+strix::hip_wave32_dpp::xor32(acc, 4);
+        if(c==0) rawdots[rs*hidden+row]=acc;
+    }
+}
+// ---- Slow FP32 BASE reference kernels on Chunk<Format::int4_g128> (exact_dequant, no FMA) ----
+template<bool Bf16>
+__global__ void int4_g128_fp32_ref_gate_up_swiglu(const void* input,const std::uint8_t* gate,const std::uint8_t* up,
+    const std::uint32_t* routes,float* act_scratch,std::uint32_t* status,
+    unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k,float swiglu_limit) {
+    namespace wd = strix::core::weight_decode;
+    using ChunkG128 = wd::Chunk<strix::weight::DecoderFormat::int4_g128>;
+    const unsigned i=blockIdx.x*256U+threadIdx.x;
+    const unsigned slot=blockIdx.y,r=blockIdx.z;
+    if(i>=intermediate) return;
+    const unsigned rs=r*top_k+slot;
+    const unsigned e=routes[rs];
+    if(e>=experts) {
+        if(status) atomicOr(status,invalid_route);
+        return;
+    }
+    const std::size_t row_bytes=strix::weight::int4_g128::row_block_bytes(hidden);
+    const std::uint8_t* g_row=gate+(static_cast<std::size_t>(e)*intermediate+i)*row_bytes;
+    const std::uint8_t* u_row=up+(static_cast<std::size_t>(e)*intermediate+i)*row_bytes;
+    const unsigned long long x_off=static_cast<unsigned long long>(r)*hidden;
+    float g=0.0F,u=0.0F;
+    for(unsigned c=0;c<hidden;c+=16U) {
+        const ChunkG128 cg(g_row,c);
+        const ChunkG128 cu(u_row,c);
+#pragma unroll
+        for(unsigned j=0;j<16U;++j) {
+            float xv;
+            if constexpr(Bf16) {
+                const auto bits=static_cast<const std::uint16_t*>(input)[x_off+c+j];
+                xv=__uint_as_float(static_cast<unsigned>(bits)<<16U);
+            } else {
+                xv=static_cast<const float*>(input)[x_off+c+j];
+            }
+            g=g+cg.at(j)*xv;
+            u=u+cu.at(j)*xv;
+        }
+    }
+    act_scratch[static_cast<unsigned long long>(rs)*intermediate+i]=
+        strix::moe::declared_math::swiglu_clamped(g,u,swiglu_limit);
+}
+__global__ void int4_g128_fp32_ref_down(const float* act_scratch,const std::uint8_t* down,const std::uint32_t* routes,
+    float* rawdots,std::uint32_t* status,unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k) {
+    namespace wd = strix::core::weight_decode;
+    using ChunkG128 = wd::Chunk<strix::weight::DecoderFormat::int4_g128>;
+    const unsigned j=blockIdx.x*256U+threadIdx.x;
+    const unsigned slot=blockIdx.y,r=blockIdx.z;
+    if(j>=hidden) return;
+    if(status && *status!=0U) return;
+    const unsigned rs=r*top_k+slot;
+    const unsigned e=routes[rs];
+    if(e>=experts) {
+        if(status) atomicOr(status,invalid_route);
+        return;
+    }
+    const std::size_t row_bytes=strix::weight::int4_g128::row_block_bytes(intermediate);
+    const std::uint8_t* d_row=down+(static_cast<std::size_t>(e)*hidden+j)*row_bytes;
+    const float* act=act_scratch+static_cast<unsigned long long>(rs)*intermediate;
+    float y=0.0F;
+    for(unsigned c=0;c<intermediate;c+=16U) {
+        const ChunkG128 cd(d_row,c);
+#pragma unroll
+        for(unsigned k=0;k<16U;++k) {
+            y=y+cd.at(k)*act[c+k];
+        }
+    }
+    rawdots[static_cast<unsigned long long>(rs)*hidden+j]=y;
+}
+__global__ void int4_g128_fp32_ref_combine(const float* rawdots,const float* route_weights,float* combined,
+    const std::uint32_t* status,unsigned hidden,unsigned top_k) {
+    const unsigned j=blockIdx.x*256U+threadIdx.x,r=blockIdx.y;
+    if(j>=hidden) return;
+    if(status && *status!=0U) return;
+    float out=0.0F;
+    for(unsigned k=0;k<top_k;++k) {
+        const unsigned rs=r*top_k+k;
+        out=out+route_weights[rs]*rawdots[static_cast<unsigned long long>(rs)*hidden+j];
+    }
+    combined[static_cast<unsigned long long>(r)*hidden+j]=out;
+}
 DownBindings union_row0(const DownBindings& b,std::uint32_t rows) {
     DownBindings row=b;
     for(auto* v:{&row.intermediates,&row.routes,&row.codes,&row.deltas,&row.sums,&row.rawdots}) v->bytes/=rows;
@@ -1184,10 +1454,17 @@ void enqueue_probe_union(const Request& request,const Bindings& b,DeviceBytes pl
     if(request.input==InputKind::bf16) STRIX_HIP_LAUNCH(Wave32, quantize_rows<true><<<rows,256,0,stream>>>(input,hidden,codes,deltas,sums,status));
     else STRIX_HIP_LAUNCH(Wave32, quantize_rows<false><<<rows,256,0,stream>>>(input,hidden,codes,deltas,sums,status));
     hip_check(hipGetLastError(),"Q4K A8 union quantizer enqueue");
+    const WeightOperand gate_op = resolved_gate_operand(request);
     const auto project = [&](auto view, unsigned tiles) {
-        STRIX_HIP_LAUNCH(Wave32, project_union<decltype(view)><<<dim3(request.shape.rows / 32U, 2U, tiles), 256, 0, stream>>>(
-            reinterpret_cast<const unsigned char*>(b.gate.address), reinterpret_cast<const unsigned char*>(b.up.address),
-            view, codes, deltas, sums, status, reinterpret_cast<float*>(b.output.address), hidden, request.shape.rows, top_k));
+        if (gate_op == WeightOperand::int4_g128) {
+            STRIX_HIP_LAUNCH(Wave32, project_union_int4_g128<decltype(view)><<<dim3(request.shape.rows / 32U, 2U, tiles), 256, 0, stream>>>(
+                reinterpret_cast<const unsigned char*>(b.gate.address), reinterpret_cast<const unsigned char*>(b.up.address),
+                view, codes, deltas, sums, status, reinterpret_cast<float*>(b.output.address), hidden, request.shape.rows, top_k));
+        } else {
+            STRIX_HIP_LAUNCH(Wave32, project_union<decltype(view)><<<dim3(request.shape.rows / 32U, 2U, tiles), 256, 0, stream>>>(
+                reinterpret_cast<const unsigned char*>(b.gate.address), reinterpret_cast<const unsigned char*>(b.up.address),
+                view, codes, deltas, sums, status, reinterpret_cast<float*>(b.output.address), hidden, request.shape.rows, top_k));
+        }
     };
     if (compact) project(compact_plan, grouped::tile_capacity(rows, top_k, request.shape.experts));
     else project(static_cast<const grouped::row_mask::Plan*>(mask_plan), rows * top_k);
@@ -1214,7 +1491,17 @@ void enqueue_down_rawdots_union(const DownRequest& r,const DownBindings& b,std::
     validate_down_union(r,b,rows,plan,layout);
     down_admit(r,union_row0(b,rows),stream);
     const auto top_k = r.shape.top_k;
+    const WeightOperand down_op = resolved_down_operand(r);
     const auto kq = [&](auto view, unsigned tiles) {
+        if (down_op == WeightOperand::int4_g128) {
+            STRIX_HIP_LAUNCH(Wave32, down_rawdots_int4_g128_union<decltype(view)><<<dim3(r.shape.hidden / 32U, tiles), 256, 0, stream>>>(
+                reinterpret_cast<const unsigned char*>(b.weights.address), view,
+                reinterpret_cast<const signed char*>(b.codes.address), reinterpret_cast<const float*>(b.deltas.address),
+                reinterpret_cast<const int*>(b.sums.address), reinterpret_cast<float*>(b.rawdots.address),
+                reinterpret_cast<unsigned*>(b.status.address), reinterpret_cast<unsigned*>(b.aggregate_status.address),
+                r.shape.hidden, r.shape.intermediate, r.shape.experts, top_k));
+            return;
+        }
         const auto project = [&]<std::uint32_t T>() {
             STRIX_HIP_LAUNCH(Wave32, down_rawdots_kq_union<T, decltype(view)><<<dim3(r.shape.hidden / 32U, tiles), 256, 0, stream>>>(
                 reinterpret_cast<const unsigned char*>(b.weights.address), view,
@@ -1223,7 +1510,7 @@ void enqueue_down_rawdots_union(const DownRequest& r,const DownBindings& b,std::
                 reinterpret_cast<unsigned*>(b.status.address), reinterpret_cast<unsigned*>(b.aggregate_status.address),
                 r.shape.hidden, r.shape.intermediate, r.shape.experts, top_k));
         };
-        if (r.weight_type == 12U) project.template operator()<12U>();
+        if (down_op == WeightOperand::q4_k) project.template operator()<12U>();
         else project.template operator()<14U>();
     };
     if (layout == UnionPlanLayout::compact) {
@@ -1233,5 +1520,42 @@ void enqueue_down_rawdots_union(const DownRequest& r,const DownBindings& b,std::
         kq(reinterpret_cast<const grouped::row_mask::Plan*>(plan.address), rows * top_k);
     }
     hip_check(hipGetLastError(),"A8 down union rawdot enqueue");
+}
+void enqueue_int4_g128_fp32_reference(const Int4G128Fp32RefShape& s, InputKind input_kind, float swiglu_limit,
+                                      const Int4G128Fp32RefBindings& b, hipStream_t stream) {
+    if (s.hidden == 0U || s.hidden % weight::int4_g128::kGroupSize != 0U ||
+        s.intermediate == 0U || s.intermediate % weight::int4_g128::kGroupSize != 0U ||
+        s.experts == 0U || s.top_k == 0U || s.rows == 0U)
+        throw std::invalid_argument("int4_g128 FP32 reference: invalid shape (hidden/intermediate must be positive multiples of 128)");
+    if (input_kind != InputKind::bf16 && input_kind != InputKind::fp32)
+        throw std::invalid_argument("int4_g128 FP32 reference: unsupported input kind");
+    if (swiglu_limit != moe::kSwigluNoClamp && (!std::isfinite(swiglu_limit) || !(swiglu_limit > 0.0F)))
+        throw std::invalid_argument("int4_g128 FP32 reference: swiglu_limit must be +inf or finite positive");
+    if (!b.input || !b.gate || !b.up || !b.down || !b.routes || !b.act_scratch || !b.rawdots ||
+        (b.combined && !b.route_weights))
+        throw std::invalid_argument("int4_g128 FP32 reference: missing required device binding");
+    hip_check(hipPeekAtLastError(), "int4_g128 FP32 reference pre-enqueue stale error");
+    const dim3 gu_grid((s.intermediate + 255U) / 256U, s.top_k, s.rows);
+    if (input_kind == InputKind::bf16) {
+        STRIX_HIP_LAUNCH(Wave32, int4_g128_fp32_ref_gate_up_swiglu<true><<<gu_grid, 256, 0, stream>>>(
+            b.input, b.gate, b.up, b.routes, b.act_scratch, b.status,
+            s.hidden, s.intermediate, s.experts, s.top_k, swiglu_limit));
+    } else {
+        STRIX_HIP_LAUNCH(Wave32, int4_g128_fp32_ref_gate_up_swiglu<false><<<gu_grid, 256, 0, stream>>>(
+            b.input, b.gate, b.up, b.routes, b.act_scratch, b.status,
+            s.hidden, s.intermediate, s.experts, s.top_k, swiglu_limit));
+    }
+    hip_check(hipGetLastError(), "int4_g128 FP32 reference gate/up enqueue");
+    const dim3 dn_grid((s.hidden + 255U) / 256U, s.top_k, s.rows);
+    STRIX_HIP_LAUNCH(Wave32, int4_g128_fp32_ref_down<<<dn_grid, 256, 0, stream>>>(
+        b.act_scratch, b.down, b.routes, b.rawdots, b.status,
+        s.hidden, s.intermediate, s.experts, s.top_k));
+    hip_check(hipGetLastError(), "int4_g128 FP32 reference down enqueue");
+    if (b.combined) {
+        const dim3 cb_grid((s.hidden + 255U) / 256U, s.rows);
+        STRIX_HIP_LAUNCH(Wave32, int4_g128_fp32_ref_combine<<<cb_grid, 256, 0, stream>>>(
+            b.rawdots, b.route_weights, b.combined, b.status, s.hidden, s.top_k));
+        hip_check(hipGetLastError(), "int4_g128 FP32 reference combine enqueue");
+    }
 }
 }

@@ -411,3 +411,197 @@ __global__ __launch_bounds__(32U*Waves) void down_prefill_wmma(const unsigned ch
         else raw[index]=Round?strix::ops::glu::epilogue<strix::ops::glu::Round::bf16>(result[e],nullptr,row):result[e];
     }
 }
+
+// Native 68B/group symmetric INT4 g128 iu8 WMMA chains (int4_g128_numerical_identity / int4_g128_a8_down_numerical_identity):
+// Bit-identical to project_int4_g128 and down_rawdots_int4_g128!
+// Per 128-weight group g = 0..groups128-1:
+//   t_sub = delta_{4g+sub} * (group_float(r_sub) - 8.0F * sum_{4g+sub}),
+//   term  = scale_g * ((t_0 + t_1) + (t_2 + t_3)),
+//   acc[g & 1U] = acc[g & 1U] + term; fold: acc[0] + acc[1].
+template<unsigned V, unsigned Groups>
+__device__ __forceinline__ void int4_g128_chains(const unsigned char* w, const WmmaRowsStage<Groups>& s,
+    unsigned groups128, unsigned i, unsigned h, float (&out)[8]) {
+    namespace g128 = strix::moe_core::int4_g128_a8;
+    struct Block {
+        float scale;
+        unsigned words[16];
+    };
+    const auto load = [&](unsigned g, Block& x) {
+        const auto* packed = w + g * g128::kBlockBytes;
+        __builtin_memcpy(&x.scale, packed, sizeof(x.scale));
+        __builtin_memcpy(x.words, packed + 4U, sizeof(x.words));
+    };
+    float acc[2][8];
+#pragma unroll
+    for (unsigned p = 0; p < 2U; ++p)
+#pragma unroll
+        for (unsigned e = 0; e < 8U; ++e) acc[p][e] = 0.0F;
+    const auto eval_sub = [&](const Block& cur, unsigned g, unsigned sub, float (&t_out)[8]) {
+        unsigned q0, q1, q2, q3, q4, q5, q6, q7;
+        g128::unpack_word_u8x4(cur.words[sub * 4U + 0U], q0, q1);
+        g128::unpack_word_u8x4(cur.words[sub * 4U + 1U], q2, q3);
+        g128::unpack_word_u8x4(cur.words[sub * 4U + 2U], q4, q5);
+        g128::unpack_word_u8x4(cur.words[sub * 4U + 3U], q6, q7);
+        const wmma_v4i b0{static_cast<int>(q0), static_cast<int>(q1), static_cast<int>(q2), static_cast<int>(q3)};
+        const wmma_v4i b1{static_cast<int>(q4), static_cast<int>(q5), static_cast<int>(q6), static_cast<int>(q7)};
+        const unsigned g32 = 4U * g + sub;
+        const wmma_v8i r = group_dot(s.a[2U * g32][i], b0, s.a[2U * g32 + 1U][i], b1);
+        float deltas[8], sums[8];
+        row_values<V>(&s.delta[g32][8U * h], deltas);
+        row_values<V>(&s.sum[g32][8U * h], sums);
+#pragma unroll
+        for (unsigned e = 0; e < V; ++e) {
+            const float diff = group_float(r[e]) - 8.0F * sums[e];
+            t_out[e] = deltas[e] * diff;
+        }
+    };
+    const auto step = [&](unsigned g, const Block& cur) {
+        float t_even[8], t_odd[8], s01[8];
+        eval_sub(cur, g, 0U, t_even);
+        eval_sub(cur, g, 1U, t_odd);
+#pragma unroll
+        for (unsigned e = 0; e < V; ++e) s01[e] = t_even[e] + t_odd[e];
+        eval_sub(cur, g, 2U, t_even);
+        eval_sub(cur, g, 3U, t_odd);
+        const unsigned slot = g & 1U;
+#pragma unroll
+        for (unsigned e = 0; e < V; ++e) {
+            const float s23 = t_even[e] + t_odd[e];
+            const float sum4 = s01[e] + s23;
+            const float term = cur.scale * sum4;
+            acc[slot][e] = acc[slot][e] + term;
+        }
+    };
+    Block x[2];
+    load(0U, x[0]);
+#pragma unroll 1
+    for (unsigned g = 0; g < groups128; g += 2U) {
+        if (g + 1U < groups128) load(g + 1U, x[1]);
+        step(g, x[0]);
+        if (g + 1U < groups128) {
+            if (g + 2U < groups128) load(g + 2U, x[0]);
+            step(g + 1U, x[1]);
+        }
+    }
+#pragma unroll
+    for (unsigned e = 0; e < V; ++e) out[e] = acc[0][e] + acc[1][e];
+}
+
+// Grouped-prefill iu8 WMMA gate/up + clamped SwiGLU + A8 down quantizer for native int4_g128 experts.
+// Grid x = CSR batch (count <= 16), y = output tile (8 * Waves outputs per CTA).
+template<unsigned Waves>
+__global__ __launch_bounds__(32U * Waves) void project_prefill_wmma_int4_g128(
+    const unsigned char* gate, const unsigned char* up, PrefillRows view,
+    unsigned hidden, unsigned outputs, float swiglu_limit) {
+    namespace g128 = strix::moe_core::int4_g128_a8;
+    constexpr unsigned Outs = 8U * Waves, Groups = max_hidden / 32U;
+    const auto& csr = view.csr;
+    if ((wmma_a8_status(view) & ~projection_nonfinite) || blockIdx.x >= csr.summary[2]) return;
+    const unsigned begin = csr.begins[blockIdx.x], count = csr.begins[blockIdx.x + 1U] - begin;
+    const unsigned expert = csr.experts[blockIdx.x];
+    __shared__ union { WmmaRowsStage<Groups> s; float tile[2][wmma_batch][Outs]; } lds;
+    __shared__ unsigned row_of[wmma_batch], slot_of[wmma_batch];
+    if (threadIdx.x < wmma_batch && threadIdx.x < count) {
+        row_of[threadIdx.x] = csr.rows[begin + threadIdx.x];
+        slot_of[threadIdx.x] = csr.slots[begin + threadIdx.x];
+    }
+    __syncthreads();
+    wmma_stage_rows<Groups>(lds.s, count, hidden, 32U * Waves,
+        [&](unsigned a) { return at(view.codes, row_of[a]); },
+        [&](unsigned a) { return at(view.deltas, row_of[a]); },
+        [&](unsigned a) { return at(view.sums, row_of[a]); });
+    __syncthreads();
+    const unsigned lane = threadIdx.x & 31U, wave = threadIdx.x / 32U;
+    const unsigned i = lane & 15U, h = lane >> 4U, m = wave & 1U, t = wave >> 1U;
+    const unsigned tile_base = blockIdx.y * Outs, out = tile_base + 16U * t + i;
+    const unsigned groups128 = hidden / g128::kGroupSize, valid = (count + 1U) / 2U;
+    const auto* w = (m == 0U ? gate : up) +
+                    (static_cast<unsigned long long>(expert) * outputs + out) * groups128 * g128::kBlockBytes;
+    float result[8] = {};
+    if (valid <= 2U) int4_g128_chains<2U>(w, lds.s, groups128, i, h, result);
+    else if (valid <= 4U) int4_g128_chains<4U>(w, lds.s, groups128, i, h, result);
+    else int4_g128_chains<8U>(w, lds.s, groups128, i, h, result);
+    __syncthreads();
+#pragma unroll
+    for (unsigned e = 0; e < 8U; ++e) if (2U * e + h < count) lds.tile[m][2U * e + h][16U * t + i] = result[e];
+    __syncthreads();
+    constexpr unsigned Quads = Outs / 32U;
+    for (unsigned job = wave; job < count * Quads; job += Waves) {
+        const unsigned a = job / Quads, quad = job % Quads, tile_index = tile_base / 32U + quad;
+        const auto r = row_of[a], slot = slot_of[a];
+        float* output = at(view.output, r);
+        const unsigned feature = tile_index * 32U + lane, at_slot = slot * 2U * outputs + feature;
+        const float g = lds.tile[0][a][32U * quad + lane], u = lds.tile[1][a][32U * quad + lane];
+        const auto clamped = strix::moe::swiglu_clamp(g, u, swiglu_limit);
+        const float hv = (clamped.gate / (1.0F + expf(-clamped.gate))) * clamped.up;
+        output[at_slot + outputs] = u;
+        const unsigned bad = static_cast<unsigned>(__ballot(!isfinite(g) || !isfinite(u) || !isfinite(hv)));
+        if (bad != 0U) {
+            output[at_slot] = g;
+            if (lane == 0U) {
+                atomicOr(at(view.status, r), projection_nonfinite);
+                atomicOr(csr.summary, projection_nonfinite);
+            }
+            continue;
+        }
+        float x = fabsf(hv);
+        for (int stride = 16; stride != 0; stride /= 2) x = fmaxf(x, strix::hip_wave32_dpp::xor32(x, stride));
+        const bool tiny = x > 0.0F && x < 0x1p-119F;
+        const float delta = x == 0.0F || tiny ? 1.0F : divide_rne(x, 127.0F);
+        const float rounded = tiny ? 0.0F : rintf(divide_rne(hv, delta));
+        const int code = static_cast<int>(fminf(127.0F, fmaxf(-127.0F, rounded)));
+        int sum = code;
+        for (int stride = 16; stride != 0; stride /= 2) sum += strix::hip_wave32_dpp::xor32(sum, stride);
+        output[at_slot] = hv;
+        at(view.down_codes, r)[slot * outputs + feature] = static_cast<signed char>(code);
+        if (lane == 0U) {
+            at(view.down_deltas, r)[slot * (outputs / 32U) + tile_index] = delta;
+            at(view.down_sums, r)[slot * (outputs / 32U) + tile_index] = sum;
+        }
+    }
+}
+
+// Grouped-prefill iu8 WMMA down projection for native int4_g128 experts.
+// Grid x = CSR batch (count <= 16), y = hidden output tile (16 * Waves outputs per CTA).
+template<unsigned Waves, bool Round = false, bool Compact = false>
+__global__ __launch_bounds__(32U * Waves) void down_prefill_wmma_int4_g128(
+    const unsigned char* weights, PrefillRows view, unsigned hidden, unsigned width) {
+    namespace g128 = strix::moe_core::int4_g128_a8;
+    constexpr unsigned Outs = 16U * Waves, Groups = c1_max_rows / 32U;
+    const auto& csr = view.csr;
+    if (wmma_a8_status(view) || blockIdx.x >= csr.summary[2]) return;
+    const unsigned begin = csr.begins[blockIdx.x], count = csr.begins[blockIdx.x + 1U] - begin;
+    const unsigned expert = csr.experts[blockIdx.x];
+    __shared__ WmmaRowsStage<Groups> s;
+    __shared__ unsigned row_of[wmma_batch], slot_of[wmma_batch];
+    if (threadIdx.x < wmma_batch && threadIdx.x < count) {
+        row_of[threadIdx.x] = csr.rows[begin + threadIdx.x];
+        slot_of[threadIdx.x] = csr.slots[begin + threadIdx.x];
+    }
+    __syncthreads();
+    const unsigned groups = width / 32U;
+    wmma_stage_rows<Groups>(s, count, width, 32U * Waves,
+        [&](unsigned a) { return at(view.down_codes, row_of[a]) + slot_of[a] * width; },
+        [&](unsigned a) { return at(view.down_deltas, row_of[a]) + slot_of[a] * groups; },
+        [&](unsigned a) { return at(view.down_sums, row_of[a]) + slot_of[a] * groups; });
+    __syncthreads();
+    const unsigned lane = threadIdx.x & 31U, wave = threadIdx.x / 32U;
+    const unsigned i = lane & 15U, h = lane >> 4U, valid = (count + 1U) / 2U;
+    const unsigned row = blockIdx.y * Outs + 16U * wave + i;
+    const unsigned groups128 = width / g128::kGroupSize;
+    const auto* row_weights = weights + (static_cast<unsigned long long>(expert) * hidden + row) * groups128 * g128::kBlockBytes;
+    float result[8] = {};
+    if (valid <= 2U) int4_g128_chains<2U>(row_weights, s, groups128, i, h, result);
+    else if (valid <= 4U) int4_g128_chains<4U>(row_weights, s, groups128, i, h, result);
+    else int4_g128_chains<8U>(row_weights, s, groups128, i, h, result);
+#pragma unroll
+    for (unsigned e = 0; e < 8U; ++e) if (2U * e + h < count) {
+        const unsigned a = 2U * e + h;
+        auto* const raw = at(view.rawdots, row_of[a]);
+        const unsigned index = slot_of[a] * hidden + row;
+        if constexpr (Compact)
+            ::strix::moe_route_bf16_store(reinterpret_cast<std::uint16_t*>(raw), index, result[e]);
+        else
+            raw[index] = Round ? strix::ops::glu::epilogue<strix::ops::glu::Round::bf16>(result[e], nullptr, row) : result[e];
+    }
+}
