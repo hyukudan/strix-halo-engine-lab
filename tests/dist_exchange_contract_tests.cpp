@@ -534,6 +534,40 @@ void route_table_overrides() {
         expect(threw, "invalid STRIX_DIST_ROUTE_LARGE rejected");
         clear_env();
     }
+    // 5. Large (>1 MiB) direct exchanges without an explicit hint must NOT blindly prepost (avoids dummy() miss rounds),
+    // while <=1 MiB exchanges keep blind prepost and explicit hints on >1 MiB are still honored.
+    {
+        constexpr std::size_t large = 1720320U;  // 1.64 MiB (short_64 prefill size)
+        constexpr std::size_t mid = std::size_t{256} << 10U;
+        setenv("STRIX_DIST_ROUTE_LARGE", "gpu", 1);
+        auto single = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U,
+                                 .direct_capacity = std::size_t{4} << 20U});
+        const auto err1 = run(single, [&](unsigned r, Rank& rank) {
+            std::vector<std::byte> out(large), in(large);
+            for (std::size_t i = 0; i < large; ++i) out[i] = pattern(r, i, 21U);
+            rank.comm->exchange(nullptr, out.data(), in.data(), large, Tag{1U, 0U, 1U});
+            rank.comm->exchange(nullptr, out.data(), in.data(), mid, Tag{1U, 1U, 2U});
+            rank.comm->set_next_direct_hint(large);
+            rank.comm->exchange(nullptr, out.data(), in.data(), large, Tag{1U, 2U, 3U});
+        });
+        expect(err1[0].empty() && err1[1].empty(), "large direct hint policy (single): " + err1[0] + " | " + err1[1]);
+        const auto& pred1 = single[0].direct->predictions;
+        expect(pred1.size() == 3U && pred1[0].first == 0U && pred1[1].first == mid && pred1[2].first == large,
+               "single-chunk >1 MiB must suppress blind prepost while preserving <=1 MiB and explicit hints");
+
+        auto chunked = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U,
+                                  .direct_capacity = std::size_t{1} << 20U});
+        const auto err2 = run(chunked, [&](unsigned r, Rank& rank) {
+            std::vector<std::byte> out(large), in(large);
+            for (std::size_t i = 0; i < large; ++i) out[i] = pattern(r, i, 22U);
+            rank.comm->exchange(nullptr, out.data(), in.data(), large, Tag{1U, 0U, 4U});
+        });
+        expect(err2[0].empty() && err2[1].empty(), "large direct hint policy (chunked): " + err2[0] + " | " + err2[1]);
+        const auto& pred2 = chunked[0].direct->predictions;
+        expect(pred2.size() == 2U && pred2[0].first == large - (std::size_t{1} << 20U) && pred2[1].first == 0U,
+               "multi-chunk >1 MiB must prepost intermediate chunk and suppress blind prepost after final chunk");
+        clear_env();
+    }
     expect(configured_device_route_identity() == device_route_identity("table"),
            "unset overrides preserve incumbent table identity");
 }

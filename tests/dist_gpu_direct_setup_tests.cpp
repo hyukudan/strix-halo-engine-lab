@@ -33,7 +33,7 @@ std::vector<std::string> selected;
 std::vector<std::uint32_t> groups;
 std::string bad_hello;
 std::uint64_t last_epoch = 0;
-unsigned hello_count = 0;
+unsigned hello_count = 0, warmup_count = 0;
 strix::transport::GpuQueueSyscall owned_ioctl_reply{0, 0};
 
 struct Control : Transport {
@@ -88,6 +88,7 @@ struct Links : GpuDirectLinks {
         for (std::size_t j = 0; j < weights.size(); ++j) links[j].weight = weights[j];
     }
     void keep(std::size_t n) override { links.resize(n); }
+    void warmup() override { ++warmup_count; }
     std::vector<double> round_trip_us(std::size_t, std::size_t) override {
         std::vector<double> times(links.size());
         std::iota(times.begin(), times.end(), 1.0);
@@ -292,7 +293,7 @@ void setup() {
         require(!inspect(direct).options.weighted && !inspect(direct).options.cable_shares, "all-Direct default split changed");
     };
     incumbent();
-    require(hello_count == 2, "layout skipped HELLO");
+    require(hello_count == 2 && warmup_count == 2, "layout skipped HELLO or warmup");
     for (auto field : {" spread ", " weighted ", " cable_shares "}) {
         peer.flip = field;
         refuses([&] { (void)open(1); });
@@ -336,11 +337,13 @@ void setup() {
     ::unsetenv(weighted);
     ::setenv(shares, "0", 1);
     incumbent();
+    const auto warmups_before_faults = warmup_count;
     for (const auto* phase : {"host ", "SGPD2 ", "session ", "armed ", "HELLO ", "binding ", "parameters ", "ready "}) {
         peer.corrupt = phase;
         peer.response = "SGPD2 0 0 0 ABI wrong route paired 18446744073709551615";
         refuses([&] { (void)open(2); });
     }
+    require(warmup_count == warmups_before_faults, "failed setup must not invoke warmup");
     peer.corrupt = "4 ";
     for (const auto* record : {"-1 1", "18446744073709551615 1", "4 0 x", "4 1 data0 data0 data1 data1 extra"}) {
         peer.response = record;

@@ -209,6 +209,11 @@ public:
     // Everything both ranks must have identical for the parts of a message to be cut the same way and land in the
     // same slots: wire format version, link count, depth, slot bytes, min_part, split rule.
     [[nodiscard]] virtual std::string parameters() const = 0;
+    // Setup only (collective on both ranks, before the first exchange): runs one minimal device-direct round trip
+    // across all active rings to eagerly load the HIP scatter/gather code object, initialize hipStreamWaitValue64
+    // signal waits, touch DMA-BUF arenas from compute, and wake the progress worker without altering sequence
+    // numbers, stats, or steady-state behavior.
+    virtual void warmup() {}
 };
 
 // Imports and arms every link, then returns the exchange engine. Both ranks pass their links in the same

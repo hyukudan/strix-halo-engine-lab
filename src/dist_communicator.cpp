@@ -983,7 +983,9 @@ void Communicator::start_direct_chunk(hipStream_t stream, std::size_t offset, st
     const auto remaining = direct_bytes_ - offset - n;
     // A single short message may fit the full capacity, including the
     // bytes above the 64-byte-rounded limit used for non-final chunks.
-    const auto predicted = hinted_ && next_hint_ <= direct_->capacity() ? next_hint_ : chunk;
+    // Do not blindly prepost after a >1 MiB exchange without an explicit hint.
+    const auto predicted = hinted_ ? (next_hint_ <= direct_->capacity() ? next_hint_ : chunk)
+                                   : (direct_bytes_ <= kDefaultRouteGpuMidMaxBytes ? chunk : std::size_t{0});
     const auto after = remaining ? std::min(chunk, remaining) : predicted;
     if (!remaining) hinted_ = false;
     direct_->use_rings(direct_offset_ ? mix_rings_ : route(n).rings);
@@ -1070,8 +1072,11 @@ void Communicator::start_message(hipStream_t stream, const void* local, std::siz
                 const auto next = next_hint_ > capacity ? chunk : next_hint_;
                 direct_hint(next, next ? route(next).rings : r.rings);
                 hinted_ = false;
-            } else {
+            } else if (direct_bytes_ <= kDefaultRouteGpuMidMaxBytes) {
                 direct_hint(direct_bytes_, r.rings);
+            } else {
+                // Avoid blind prepost on >1 MiB exchanges without an explicit hint (prevents lazy dummy() miss rounds).
+                direct_hint(0U, r.rings);
             }
             direct_->start(stream, direct_local_, direct_bytes_, ExchangeIdentity{group_.plan, tag.request, tag.kind, tag.layer});
         } else if (direct_chunk_overlap_) {
