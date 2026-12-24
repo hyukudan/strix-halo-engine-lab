@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/exec/tierstream_rows.cuh"
+#include "strix/nemochonk_tier_order.hpp"
 #include "strix/tier/deferred_admit.hpp"
 #ifdef __HIPCC__
 #include <recipes/nemochonk_strix.hpp>
@@ -160,10 +161,13 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
                            unsigned rank, unsigned world, unsigned local, ts_budget &b, ts_options &o,
                            ts_plan **p, unsigned layer_offset = 0) {
     recipe::Limits limits;
-    if (size_t(layer_offset) + layers > limits.weights.size())
+    const auto &full_weights = !options.layer_weights.empty()
+                                   ? options.layer_weights
+                                   : tier_profile().layer_weights;
+    if (size_t(layer_offset) + layers > full_weights.size())
         return TS_E_INVALID;
     limits.layers = layers;
-    limits.weights = slice_layer_weights(limits.weights, layer_offset, layers);
+    limits.weights = slice_layer_weights(full_weights, layer_offset, layers);
     limits.max_pinned_bytes = options.pinned;
     limits.vram_total_bytes = device;
     limits.ram_total_bytes = options.explicit_ram ? host : 0;
@@ -171,32 +175,40 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
     limits.skew_aware = !seed.hot.empty();
     limits.fixed_ids = seed.pinned;
     auto hot = seed.order();
+    ts_status status = TS_OK;
 #ifdef __HIPCC__
     auto pool = std::min(device, host);
-    if (world == 1)
-        return recipe::plan_strix(d, pool, hot, b, o, p, options.rows, limits);
-    // The EP2 recipe geometry on its shared planner, which also takes a pinned
-    // cap, fixed units and a partial descriptor. The pool is the measured share
-    // of this rank, so no node size bounds it, and ranks that share a device
-    // split one safety margin between them.
-    if (!local || local > world)
-        return TS_E_INVALID;
-    tierstream::moe::Rank r{};
-    limits.weights.clear();
-    limits.world = recipe::strix_ep2::world;
-    limits.rank = rank;
-    limits.reserve_only = true;
-    limits.vram_margin_bytes /= local;
-    auto status = tierstream::moe::plan_uma_ep(d, options.rows, pool, hot, r, p, limits);
-    b = r.budget;
-    o = r.options;
-    return status;
+    if (world == 1) {
+        status = recipe::plan_strix(d, pool, hot, b, o, p, options.rows, limits);
+    } else {
+        // The EP2 recipe geometry on its shared planner, which also takes a pinned
+        // cap, fixed units and a partial descriptor. The pool is the measured share
+        // of this rank, so no node size bounds it, and ranks that share a device
+        // split one safety margin between them.
+        if (!local || local > world)
+            return TS_E_INVALID;
+        tierstream::moe::Rank r{};
+        limits.weights.clear();
+        limits.world = recipe::strix_ep2::world;
+        limits.rank = rank;
+        limits.reserve_only = true;
+        limits.vram_margin_bytes /= local;
+        status = tierstream::moe::plan_uma_ep(d, options.rows, pool, hot, r, p, limits);
+        b = r.budget;
+        o = r.options;
+    }
 #else
     (void)rank;
     (void)world;
     (void)local;
-    return recipe::plan(d, device, host, hot, b, o, p, options.rows, nullptr, limits);
+    status = recipe::plan(d, device, host, hot, b, o, p, options.rows, nullptr, limits);
 #endif
+    if (status == TS_OK && options.policy) {
+        tier::apply(*options.policy, o);
+        if (options.policy->evict == tier::Evict::lru)
+            o.score_hysteresis = 0;
+    }
+    return status;
 }
 
 inline std::unique_ptr<gpu::GatedBank> open_bank(const std::string &path, gpu::TierOptions options,

@@ -935,6 +935,17 @@ struct TierSite::Impl {
         so.dg_prior_len = o.prior.size();
         so.dg_wb_defer = o.wb_defer ? 1U : 0U;
         so.dg_wb_stream = o.wb_stream ? 1U : 0U;  // explicit both ways: an older tierstream's default was 0
+        if (o.policy) {
+            strix::tier::apply(*o.policy, so);
+            if (!three_tier && !subsets) {
+#ifdef SS_DG_DISK_QUEUE
+                so.dg_disk_queue = 0;
+#endif
+#ifdef SS_DG_BANK_KEEP
+                so.dg_bank_keep = 0;
+#endif
+            }
+        }
 #ifdef SS_DG_DISK_TIER
         if (three_tier || subsets) {
             so.dg_disk_tier = 1U;
@@ -950,7 +961,8 @@ struct TierSite::Impl {
 #ifdef SS_DG_LANDING
             so.dg_landing_blocks = !subsets && o.disk_prefetch ? o.disk_landings : 0U;
             if (so.dg_landing_blocks) {
-                so.dg_landing_ttl = ::strix::envcfg::number<unsigned>("STRIX_DS41_LANDING_TTL", 4U);
+                const unsigned default_ttl = o.policy ? o.policy->landing_ttl : 4U;
+                so.dg_landing_ttl = ::strix::envcfg::number<unsigned>("STRIX_DS41_LANDING_TTL", default_ttl);
                 so.dg_landing_max_queued = ::strix::ds41::landing_readers(
                     ::strix::ds41::read_location_count(o.weight_read.weight_dirs));
             }
@@ -1680,7 +1692,7 @@ void TierSite::set_winpf(const TierWinpf& w) {
     p.l1_min_votes = static_cast<float>(w.l1_min_votes);
     p.l1_cap = w.l1_cap;
     p.l1_pmin = w.l1_pmin;
-    p.prior_layers = 5;
+    p.prior_layers = w.prior_layers;
     p.prior_cap = w.prior_cap;
     p.prior_pmin = w.prior_pmin;
     p.revert_unused = w.revert_unused ? 1U : 0U;

@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/tier/runtime_tier_plan.hpp"
 #include "strix/tier/shadow_probe.hpp"
 #include "strix/exec/layer_span_prefill.hpp"
 
@@ -55,6 +56,7 @@ struct TierWinpf {
     std::uint32_t l1_cap = 1;
     float l1_pmin = 0.4F;
     std::uint32_t prior_cap = 1;
+    std::uint32_t prior_layers = 5;
     float prior_pmin = 0.7F;
     bool revert_unused = true;
     std::uint32_t l1_min_votes = 1;
@@ -138,6 +140,7 @@ struct TierSiteOptions {
     std::vector<std::array<std::uint64_t, 3>> rot_lut_layer_offsets;
     std::vector<std::array<std::uint64_t, 3>> source_strides;
     std::vector<std::uint32_t> physical_ids;
+    std::optional<strix::tier::TierPolicy> policy;
 };
 
 // Device-gated arenas have one fixed part shape each. Split the admitted pack by

@@ -1,8 +1,13 @@
 #include "strix/ds41_tier_order.hpp"
+#include "strix/glm_tier_order.hpp"
 #include "strix/model_description.hpp"
+#include "strix/nemochonk_tier_order.hpp"
+#include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <string>
 
 using namespace strix::tier;
 static void require(bool ok) {
@@ -16,6 +21,20 @@ template <class F> void rejects(F run) {
     }
     throw std::runtime_error("accepted invalid tier plan");
 }
+
+struct ScopedEnv {
+    std::string name;
+    explicit ScopedEnv(std::string key, const char* value) : name(std::move(key)) { set(value); }
+    ~ScopedEnv() { set(nullptr); }
+    void set(const char* value) {
+#ifdef _WIN32
+        (void)_putenv_s(name.c_str(), value ? value : "");
+#else
+        if (value) (void)::setenv(name.c_str(), value, 1);
+        else (void)::unsetenv(name.c_str());
+#endif
+    }
+};
 int main(int argc, char** argv) {
     require(argc == 2);
     const auto& ds = strix::ds41::tier_profile();
@@ -79,4 +98,252 @@ fixed_layers = [2]
     require(left.local(seed) == Keys{2, 1} && right.local(seed) == Keys{3, 0});
     require(right.global(right.local(seed)) == Keys{7, 2});
     require(order(right.local(seed), Keys{2, 2}, Keys{1, 2}, 2, 0).front() == 3);
+
+    // ---- TierPolicy: unknown keys ----
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\nunknown_key = 1\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy.winpf]\nunknown_winpf = true\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream]\npolicy = 42\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\nwinpf = 42\n")); });
+
+    // ---- TierPolicy: ranges & types ----
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\nevict = \"fifo\"\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\nseed = \"manual\"\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\ndisk_queue = \"fast\"\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\ndisk_queue = 0\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\ndisk_queue = 65\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\nlandings_per_lookahead = -1\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\nlandings_per_lookahead = 4097\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\nlanding_ttl = 1025\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\nclean_copies = 4097\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\nbank_keep = 3\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy]\nwb_defer = 1\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy.winpf]\nprior = \"\"\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy.winpf]\nprior_layers = 65\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy.winpf]\nprior_pmin = -0.01\n")); });
+    rejects([] { (void)resolve(strix::model_description::parse("[tierstream.policy.winpf]\nprior_pmin = 1.01\n")); });
+    rejects([] {
+        Overrides bad;
+        bad.bank_keep = 3;
+        (void)resolve(strix::model_description::parse(""), bad);
+    });
+    rejects([] {
+        Overrides bad;
+        bad.disk_queue = std::optional<unsigned>(0U);
+        (void)resolve(strix::model_description::parse(""), bad);
+    });
+    {
+        ScopedEnv bad_env("STRIX_TIERSTREAM_BANK_KEEP", "9");
+        rejects([] { (void)resolve(strix::model_description::parse("")); });
+    }
+
+    // ---- TierPolicy: precedence (default < TOML < env < CLI) ----
+    {
+        TierPolicy custom_default;
+        custom_default.evict = Evict::lru;
+        custom_default.seed = SeedMode::none;
+        custom_default.landings_per_lookahead = 8;
+        custom_default.landing_ttl = 2;
+        custom_default.disk_queue = 4U;
+        custom_default.clean_copies = 1;
+        custom_default.bank_keep = 1;
+        custom_default.wb_defer = false;
+        custom_default.wb_stream = false;
+        custom_default.winpf.enable = false;
+        custom_default.winpf.prior_layers = 2;
+        custom_default.winpf.prior_pmin = 0.5f;
+
+        // 1. Default alone (empty TOML)
+        const auto empty_model = strix::model_description::parse("");
+        require(resolve(empty_model, {}, custom_default) == custom_default);
+
+        // 2. TOML overrides default (unmentioned fields stay at default)
+        const auto toml_model = strix::model_description::parse(R"(
+[tierstream.policy]
+evict = "scored"
+seed = "auto"
+landings_per_lookahead = 16
+disk_queue = 12
+wb_defer = true
+
+[tierstream.policy.winpf]
+enable = true
+prior = "model.prior"
+prior_layers = 5
+prior_pmin = 0.8
+)");
+        const auto from_toml = resolve(toml_model, {}, custom_default);
+        require(from_toml.evict == Evict::scored);
+        require(from_toml.seed == SeedMode::auto_);
+        require(from_toml.landings_per_lookahead == 16U);
+        require(from_toml.landing_ttl == 2U); // inherited from custom_default
+        require(from_toml.disk_queue == std::optional<unsigned>(12U));
+        require(from_toml.clean_copies == 1U); // inherited from custom_default
+        require(from_toml.bank_keep == 1U);
+        require(from_toml.wb_defer == true);
+        require(from_toml.wb_stream == false); // inherited from custom_default
+        require(from_toml.winpf.enable == true);
+        require(from_toml.winpf.prior == "model.prior");
+        require(from_toml.winpf.prior_layers == 5U);
+        require(std::fabs(from_toml.winpf.prior_pmin - 0.8f) < 1e-6f);
+
+        // 3. Env overrides TOML
+        ScopedEnv e_evict("STRIX_TIERSTREAM_EVICT", "auto");
+        ScopedEnv e_dq("STRIX_TIERSTREAM_DISK_QUEUE", "18");
+        ScopedEnv e_ttl("STRIX_TIERSTREAM_LANDING_TTL", "6");
+        ScopedEnv e_wbs("STRIX_TIERSTREAM_WB_STREAM", "true");
+        ScopedEnv e_pmin("STRIX_TIERSTREAM_WINPF_PRIOR_PMIN", "0.65");
+        const auto from_env = resolve(toml_model, {}, custom_default);
+        require(from_env.evict == Evict::auto_);
+        require(from_env.disk_queue == std::optional<unsigned>(18U));
+        require(from_env.landing_ttl == 6U);
+        require(from_env.wb_stream == true);
+        require(std::fabs(from_env.winpf.prior_pmin - 0.65f) < 1e-6f);
+        require(from_env.landings_per_lookahead == 16U); // TOML still beats default
+
+        // 4. CLI overrides env and TOML (including explicit "auto" for disk_queue)
+        Overrides cli;
+        cli.evict = Evict::lru;
+        cli.disk_queue = std::optional<unsigned>(std::nullopt); // explicit auto
+        cli.landing_ttl = 3U;
+        cli.wb_defer = false;
+        cli.winpf.prior_pmin = 0.9f;
+        const auto from_cli = resolve(toml_model, cli, custom_default);
+        require(from_cli.evict == Evict::lru);
+        require(!from_cli.disk_queue.has_value());
+        require(from_cli.landing_ttl == 3U);
+        require(from_cli.wb_defer == false);
+        require(from_cli.wb_stream == true); // still from env
+        require(std::fabs(from_cli.winpf.prior_pmin - 0.9f) < 1e-6f);
+        require(!describe(from_cli).empty());
+    }
+
+    // ---- Field-for-field identity for DS41, NemoChonk, and GLM ----
+    {
+        const auto ds_pol = strix::ds41::tier_policy();
+        require(ds_pol.evict == Evict::auto_);
+        require(ds_pol.seed == SeedMode::auto_);
+        require(ds_pol.landings_per_lookahead == 32U);
+        require(ds_pol.landing_ttl == 4U);
+        require(!ds_pol.disk_queue.has_value());
+        require(ds_pol.clean_copies == 0U);
+        require(ds_pol.bank_keep == 2U);
+        require(ds_pol.wb_defer == true);
+        require(ds_pol.wb_stream == true);
+        require(ds_pol.winpf.enable == false);
+        require(ds_pol.winpf.prior == "none");
+        require(ds_pol.winpf.prior_layers == 5U);
+        require(std::fabs(ds_pol.winpf.prior_pmin - 0.7f) < 1e-6f);
+
+        const auto nc_pol = strix::nemochonk::tier_policy();
+        require(nc_pol.evict == Evict::scored);
+        require(nc_pol.seed == SeedMode::none);
+        require(nc_pol.landings_per_lookahead == 16U);
+        require(nc_pol.landing_ttl == 4U);
+        require(!nc_pol.disk_queue.has_value());
+        require(nc_pol.clean_copies == 0U);
+        require(nc_pol.bank_keep == 2U);
+        require(nc_pol.wb_defer == true);
+        require(nc_pol.wb_stream == true);
+        require(nc_pol.winpf.enable == false);
+        require(nc_pol.winpf.prior == "none");
+        require(nc_pol.winpf.prior_layers == 4U);
+        require(std::fabs(nc_pol.winpf.prior_pmin - 0.7f) < 1e-6f);
+
+        const auto& nc_prof = strix::nemochonk::tier_profile();
+        require(nc_prof.layer_weights.size() == 37U);
+        require(nc_prof.layer_weights[0] == 165U && nc_prof.layer_weights[1] == 165U);
+        require(nc_prof.layer_weights[2] == 130U && nc_prof.layer_weights[9] == 130U);
+        require(nc_prof.layer_weights[10] == 100U && nc_prof.layer_weights[31] == 100U);
+        require(nc_prof.layer_weights[32] == 115U && nc_prof.layer_weights[35] == 115U);
+        require(nc_prof.layer_weights[36] == 170U);
+
+        const auto glm_pol = strix::glm::tier_policy();
+        require(glm_pol.evict == Evict::auto_);
+        require(glm_pol.seed == SeedMode::auto_);
+        require(glm_pol.landings_per_lookahead == 0U);
+        require(glm_pol.landing_ttl == 0U);
+        require(!glm_pol.disk_queue.has_value());
+        require(glm_pol.clean_copies == 0U);
+        require(glm_pol.bank_keep == 0U);
+        require(glm_pol.wb_defer == true);
+        require(glm_pol.wb_stream == true);
+
+#if __has_include(<tierstream/ts.h>)
+        // Verify apply(policy, ts_options) produces field-for-field identical ts_options.
+        auto make_base = [] {
+            ts_options o{};
+            o.struct_size = sizeof(o);
+            o.dg_wb_defer = 1;
+            o.dg_wb_stream = 1;
+            return o;
+        };
+        // NemoChonk discrete default
+        ts_options nc_expected = make_base();
+        nc_expected.policy = TS_POLICY_SCORED;
+        nc_expected.dg_inclusive_blocks = 0;
+#ifdef TS_DG_BANK_KEEP
+        nc_expected.dg_bank_keep = 2;
+#endif
+#ifdef TS_DG_DISK_QUEUE_AUTO
+        nc_expected.dg_disk_queue = TS_DG_DISK_QUEUE_AUTO;
+#endif
+        nc_expected.dg_landing_blocks = 16;
+        nc_expected.dg_landing_ttl = 4;
+
+        ts_options nc_actual = make_base();
+        nc_actual.dg_landing_blocks = 16;
+        apply(nc_pol, nc_actual);
+        require(nc_actual.policy == nc_expected.policy);
+        require(nc_actual.dg_inclusive_blocks == nc_expected.dg_inclusive_blocks);
+        require(nc_actual.dg_bank_keep == nc_expected.dg_bank_keep);
+        require(nc_actual.dg_disk_queue == nc_expected.dg_disk_queue);
+        require(nc_actual.dg_wb_defer == nc_expected.dg_wb_defer);
+        require(nc_actual.dg_wb_stream == nc_expected.dg_wb_stream);
+        require(nc_actual.dg_landing_ttl == nc_expected.dg_landing_ttl);
+
+        // When dg_landing_blocks == 0, apply must leave dg_landing_ttl == 0.
+        ts_options no_land = make_base();
+        no_land.dg_landing_blocks = 0;
+        no_land.dg_landing_ttl = 0;
+        apply(ds_pol, no_land);
+        require(no_land.dg_landing_ttl == 0U);
+#if defined(TS_DG_AUTO_EVICT)
+        require(no_land.policy == TS_POLICY_SCORED_AUTO);
+#else
+        require(no_land.policy == TS_POLICY_SCORED);
+#endif
+#endif
+    }
+
+    // ---- Changing a TOML weight updates NemoChonk's tier plan ----
+    {
+        std::ifstream in(argv[1]);
+        require(bool(in));
+        std::string toml_text{std::istreambuf_iterator<char>(in), {}};
+        const auto base_profile = profile(strix::model_description::parse(toml_text));
+        const unsigned resident = 2000;
+        const unsigned pinned = 4000;
+        const auto base_order = order({}, base_profile.units, base_profile.layer_weights, resident, pinned);
+
+        // Boost bank 10 weight (first 100 in layer_weights) from 100 to 500 in TOML text.
+        const std::string needle = "    100, 100, 100, 100, 100, 100, 100, 100, 100, 100,";
+        const auto pos = toml_text.find(needle);
+        require(pos != std::string::npos);
+        std::string modified_text = toml_text;
+        modified_text.replace(pos, needle.size(), "    500, 100, 100, 100, 100, 100, 100, 100, 100, 100,");
+        const auto mod_profile = profile(strix::model_description::parse(modified_text));
+        require(mod_profile.layer_weights[10] == 500U);
+        const auto mod_order = order({}, mod_profile.units, mod_profile.layer_weights, resident, pinned);
+        require(mod_order != base_order);
+
+        auto count_bank10_residents = [&](const Keys& ord) {
+            unsigned count = 0;
+            const unsigned lo = 10U * 512U;
+            const unsigned hi = 11U * 512U;
+            for (unsigned i = 0; i < resident; ++i)
+                if (ord[i] >= lo && ord[i] < hi) ++count;
+            return count;
+        };
+        require(count_bank10_residents(mod_order) > count_bank10_residents(base_order));
+    }
 }

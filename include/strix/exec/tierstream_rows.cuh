@@ -6,6 +6,7 @@
 #endif
 #include "core/sha256.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/tier/runtime_tier_plan.hpp"
 #include <tierstream/recipes/moe_tiers.hpp>
 #include <tierstream/residency_seed.hpp>
 #include <array>
@@ -130,6 +131,10 @@ struct TierOptions {
     // True for 1-token-per-pass callers (epoch_scale = 1); false for legacy
     // 1-token-per-layer callers (epoch_scale = gated_layers).
     bool single_pass_tokens = false;
+    // Optional resolved TierPolicy and per-layer weights from TOML.
+    // Empty defaults preserve exact legacy behavior for existing callers.
+    std::optional<tier::TierPolicy> policy;
+    std::vector<uint32_t> layer_weights;
 };
 
 // Gauges and counters of one bank, read between tokens.
@@ -299,13 +304,15 @@ class GatedBank {
         ts_plan *p = nullptr;
         checked(planner(d, seed, budget, opt, &p));
         plan.reset(p);
+        if (options.policy)
+            tier::apply(*options.policy, opt);
         if (!dirs.empty())
             opt.weight_dirs = dirs.c_str();
         if (options.clean_copies >= 0)
             opt.dg_inclusive_blocks = uint32_t(options.clean_copies);
         if (opt.dg_landing_blocks) {
             // A landing outlives the layers between its prediction and its demand.
-            opt.dg_landing_ttl = 4;
+            opt.dg_landing_ttl = options.policy ? options.policy->landing_ttl : 4U;
             opt.dg_landing_max_queued = ::strix::exec::available_prefetch(opt.dg_landing_blocks, 0, 24);
             // Resolve TS_DG_DISK_QUEUE_AUTO with opt.weight_dirs set so multi-NVMe
             // setups (e.g. 3x NVMe -> q=18, staging=18) are properly budgeted before

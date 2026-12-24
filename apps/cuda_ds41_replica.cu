@@ -403,8 +403,9 @@ int main(int argc, char** argv) {
     bool disk_queue_adapt = strix::envcfg::flag("STRIX_DS41_TIER_DISK_QUEUE_ADAPT", false);
     bool clean_evict = strix::envcfg::flag("STRIX_DS41_TIER_CLEAN_EVICT", false);
     bool revert_unused = strix::envcfg::flag("STRIX_DS41_TIER_REVERT_UNUSED", false);
-    std::uint32_t bank_keep = 2;
-    try { bank_keep = strix::envcfg::number<std::uint32_t>("STRIX_DS41_TIER_BANK_KEEP", 2, 0, 2); }
+    const auto ds41_policy = strix::ds41::tier_policy();
+    std::uint32_t bank_keep = ds41_policy.bank_keep;
+    try { bank_keep = strix::envcfg::number<std::uint32_t>("STRIX_DS41_TIER_BANK_KEEP", ds41_policy.bank_keep, 0, 2); }
     catch (const std::exception& e) { usage(e.what()); }
     std::optional<bool> hybrid_request;
     bool incremental_stop = false;
@@ -413,8 +414,8 @@ int main(int argc, char** argv) {
     bool shadow_lookahead = true;
     bool shadow_lookahead_explicit = false;
     bool disk_prefetch = false, disk_explicit = false, prior_floor_explicit = false;
-    std::uint32_t disk_landings = 32;
-    bool winpf_on = false;
+    std::uint32_t disk_landings = ds41_policy.landings_per_lookahead;
+    bool winpf_on = ds41_policy.winpf.enable;
     // Default disk_staging to 24 when host RAM >= 96 GiB (else 8).
     std::uint32_t disk_staging = []() -> std::uint32_t {
         constexpr std::uint64_t k96GiB = 96ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -437,8 +438,12 @@ int main(int argc, char** argv) {
     // clamp(6 x read locations, 8, 24) capped by --disk-staging: one drive 8, two 12, three 18, four or more 24;
     // a library without the auto value gets 4. STRIX_DS41_DISK_QUEUE=auto|N sets it, --disk-queue 1 / --baseline = one at a time.
     const char* disk_queue_env = ::strix::levers::raw("STRIX_DS41_DISK_QUEUE");
-    std::uint32_t disk_queue = disk_queue_env && std::string(disk_queue_env) != "auto"
-                                   ? static_cast<std::uint32_t>(std::strtoul(disk_queue_env, nullptr, 10)) : strix::ds41::cuda::kDiskQueueAuto;
+    const std::uint32_t policy_disk_queue = ds41_policy.disk_queue ? *ds41_policy.disk_queue : strix::ds41::cuda::kDiskQueueAuto;
+    std::uint32_t disk_queue = disk_queue_env && *disk_queue_env
+                                   ? (std::string(disk_queue_env) != "auto"
+                                          ? static_cast<std::uint32_t>(std::strtoul(disk_queue_env, nullptr, 10))
+                                          : strix::ds41::cuda::kDiskQueueAuto)
+                                   : policy_disk_queue;
     // Whole-device budgets (strix/ds41_rtx_budget.hpp; tierstream ss_budget_plan / ss_budget_ledger): --vram-total-gib N = the WHOLE device
     // (CUDA context + trunk + attention state for --max-positions + drafter + workspaces + arena + margin), --ram-total-gib
     // M = the process's whole commit (pinned included). The arena and the pinned tier get what the measured fixed parts
@@ -468,20 +473,22 @@ int main(int argc, char** argv) {
     std::uint32_t wb_alt = 0;  // --wb-alt N: chats phases alternate the spare target --spares / 0 every N decode tokens
     // window prefetch (tierstream winpf): on in phases whose name ends in 'w' (wforce<K>w, wforcep<K>w, spec<K>w,
     // schats<K>[b<B>][f<N>]w); --winpf-prior FILE (tierstream/hint-prior-v1), knobs below; --wb-defer = dg_wb_defer
-    std::string winpf_prior_file;
+    std::string winpf_prior_file = ds41_policy.winpf.prior == "none" ? std::string{} : ds41_policy.winpf.prior;
     TierWinpf winpf_knobs;
+    winpf_knobs.prior_layers = ds41_policy.winpf.prior_layers;
+    winpf_knobs.prior_pmin = ds41_policy.winpf.prior_pmin;
     // auto (scored victims after verify windows) measured: DSpark -14 % misses/token, +6.4 % tok/s (7 chats), plain
     // unchanged; a tierstream without the auto policy keeps lru (notice below)
-    std::string evict = TierSite::can_auto_evict() ? "auto" : "lru";
+    std::string evict = TierSite::can_auto_evict() ? std::string(strix::tier::to_string(ds41_policy.evict)) : "lru";
     if (!TierSite::can_auto_evict()) std::fprintf(stderr, "eviction: auto needs a tierstream with ts_dg_end_rows; using lru\n");
     bool census = false;  // --census: per-cycle census in the summaries (~15x the JSON of a request, measured)
-    bool wb_defer = true;  // adopted default: deferred write-backs; --no-wb-defer = boundary write-backs
+    bool wb_defer = ds41_policy.wb_defer;  // adopted default: deferred write-backs; --no-wb-defer = boundary write-backs
     const char* ce_env = ::strix::levers::raw("STRIX_DS41_CE_PACING");
     bool ce_pacing = !(ce_env && std::string(ce_env) == "0");  // default ON (PRO A/B: exact, not slower)
     // tierstream dg_wb_stream: deferred write-backs on their own D2H stream (overlapping the next layer's demand H2D)
     // instead of the demand stream; default ON (PRO copy bench: duplex 43.3 -> 44.8 GB/s; transport only)
     const char* wbs_env = ::strix::levers::raw("STRIX_DS41_WB_STREAM");
-    bool wb_stream = !(wbs_env && std::string(wbs_env) == "0");
+    bool wb_stream = (wbs_env && *wbs_env) ? (std::string(wbs_env) != "0") : ds41_policy.wb_stream;
     std::string draft_file, draft_vocab = "auto", window_arg = "controller", controller_scope = "chat";
     bool phases_explicit = false;  // --phases auto (explicit only): chats with a history file pick DSpark / copy / plain per request
     // --drafter auto|on|off (strix/ds41_rtx_drafter_select.hpp; STRIX_DS41_DRAFTER): whether --draft loads; auto = off
@@ -2397,6 +2404,22 @@ int main(int argc, char** argv) {
             to.wb_defer = wb_defer;
             to.ce_pacing = ce_pacing;
             to.wb_stream = wb_stream;
+            {
+                strix::tier::TierPolicy resolved_policy = ds41_policy;
+                resolved_policy.evict = strix::tier::parse_evict(evict);
+                resolved_policy.landings_per_lookahead = disk_landings;
+                resolved_policy.bank_keep = bank_keep;
+                resolved_policy.clean_copies = to.inclusive_units;
+                resolved_policy.disk_queue =
+                    disk_queue == strix::ds41::cuda::kDiskQueueAuto ? std::nullopt : std::optional<unsigned>(disk_queue);
+                resolved_policy.wb_defer = wb_defer;
+                resolved_policy.wb_stream = wb_stream;
+                resolved_policy.winpf.enable = winpf_on;
+                resolved_policy.winpf.prior = winpf_prior_file.empty() ? "none" : winpf_prior_file;
+                resolved_policy.winpf.prior_layers = winpf_knobs.prior_layers;
+                resolved_policy.winpf.prior_pmin = winpf_knobs.prior_pmin;
+                to.policy = std::move(resolved_policy);
+            }
             if (!winpf_prior_file.empty()) {
                 std::ifstream pf(winpf_prior_file, std::ios::binary);
                 if (!pf) usage("cannot read --winpf-prior");

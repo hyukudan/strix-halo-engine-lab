@@ -6,6 +6,10 @@
 #include <string>
 #include <vector>
 
+#if __has_include(<tierstream/ts.h>)
+#include <tierstream/ts.h>
+#endif
+
 namespace strix::model_description {
 struct ModelDescription;
 }
@@ -29,6 +33,107 @@ double total_gib(std::string_view name, const std::string& value);
 struct Profile {
     Keys units, layer_weights, guard_layers, moe_layers, fixed;
 };
+
+enum class Evict { lru, scored, auto_ };
+enum class SeedMode { none, auto_ };
+
+struct WinpfPolicy {
+    bool enable = false;
+    std::string prior = "none";
+    unsigned prior_layers = 4;
+    float prior_pmin = 0.7f;
+    bool operator==(const WinpfPolicy&) const = default;
+};
+
+struct TierPolicy {
+    Evict evict = Evict::scored;
+    SeedMode seed = SeedMode::none;
+    unsigned landings_per_lookahead = 16;
+    unsigned landing_ttl = 4;
+    unsigned clean_copies = 0;
+    unsigned bank_keep = 2;
+    std::optional<unsigned> disk_queue;  // empty = auto
+    bool wb_defer = true;
+    bool wb_stream = true;
+    WinpfPolicy winpf{};
+    bool operator==(const TierPolicy&) const = default;
+};
+
+struct WinpfOverrides {
+    std::optional<bool> enable;
+    std::optional<std::string> prior;
+    std::optional<unsigned> prior_layers;
+    std::optional<float> prior_pmin;
+};
+
+struct Overrides {
+    std::optional<Evict> evict;
+    std::optional<SeedMode> seed;
+    std::optional<unsigned> landings_per_lookahead;
+    std::optional<unsigned> landing_ttl;
+    std::optional<unsigned> clean_copies;
+    std::optional<unsigned> bank_keep;
+    // Outer nullopt = not overridden; inner nullopt = explicit "auto"; inner unsigned = explicit depth.
+    std::optional<std::optional<unsigned>> disk_queue;
+    std::optional<bool> wb_defer;
+    std::optional<bool> wb_stream;
+    WinpfOverrides winpf{};
+};
+
+Evict parse_evict(std::string_view text);
+std::string_view to_string(Evict evict) noexcept;
+SeedMode parse_seed_mode(std::string_view text);
+std::string_view to_string(SeedMode seed) noexcept;
+std::optional<unsigned> parse_disk_queue(std::string_view text);
+std::string describe(const TierPolicy& policy);
+
+// Resolve [tierstream.policy] and [tierstream.policy.winpf] with precedence:
+//   defaults < TOML < env (STRIX_TIERSTREAM_*, via strix::envcfg) < CLI (overrides).
+// Rejects unknown keys and out-of-range values with std::invalid_argument.
+TierPolicy resolve(const model_description::ModelDescription& model, const Overrides& overrides = {},
+                   const TierPolicy& defaults = {});
+
+#if __has_include(<tierstream/ts.h>)
+inline void apply(const TierPolicy& policy, ts_options& opt) {
+    switch (policy.evict) {
+    case Evict::lru:
+        opt.policy = TS_POLICY_LRU;
+        break;
+    case Evict::scored:
+        opt.policy = TS_POLICY_SCORED;
+        break;
+    case Evict::auto_:
+#if defined(TS_DG_AUTO_EVICT)
+        opt.policy = TS_POLICY_SCORED_AUTO;
+#else
+        opt.policy = TS_POLICY_SCORED;
+#endif
+        break;
+    }
+    opt.dg_inclusive_blocks = policy.clean_copies;
+#ifdef TS_DG_BANK_KEEP
+    opt.dg_bank_keep = policy.bank_keep;
+#endif
+#ifdef TS_DG_DISK_QUEUE
+    if (policy.disk_queue.has_value()) {
+        opt.dg_disk_queue = *policy.disk_queue;
+    } else {
+#ifdef TS_DG_DISK_QUEUE_AUTO
+        opt.dg_disk_queue = TS_DG_DISK_QUEUE_AUTO;
+#else
+        opt.dg_disk_queue = 4U;
+#endif
+    }
+#endif
+    opt.dg_wb_defer = policy.wb_defer ? 1U : 0U;
+    opt.dg_wb_stream = policy.wb_stream ? 1U : 0U;
+#ifdef TS_DG_LANDING
+    if (opt.dg_landing_blocks)
+        opt.dg_landing_ttl = policy.landing_ttl;
+#endif
+}
+#endif
+
 Profile profile(const model_description::ModelDescription& model);
 Keys fixed_keys(const Profile&, const Options&);
 using Heat = std::vector<std::uint64_t>;
