@@ -23,6 +23,7 @@
 #include "core/f16_dense_q8a8.hpp"
 #include "core/hip_prompt_projection.hpp"
 #include "core/hip_screened_head.hpp"
+#include "core/hc_collapse_rms.hpp"
 #include "core/hc_core.hpp"
 #include "core/wmma_tiled.hpp"
 #include "core/hip_range_weight_loader.hpp"
@@ -172,6 +173,10 @@ struct Forward::Impl {
     // the per-row path, ROWS_BITWISE 15/15; R8 verify -1.6 ms on gfx1151); 0 = the per-row launches.
     bool verify_window = strix::envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true);
     bool verify_combine_fuse = strix::envcfg::flag("STRIX_HY4_VERIFY_COMBINE_FUSE", true);
+    // STRIX_HY4_FUSED_HC: shared fused HC mix_final + collapse + RMSNorm (core/hc_collapse_rms.hpp, bit-identical to
+    // enqueue_mixes + enqueue_collapse + rmsnorm_kernel<NormTraits, 256>; cuts 2 launches per HC site: 168 per pass
+    // across 42 layers + 2 for the head); 0/false = separate launches.
+    bool fused_hc = strix::envcfg::strict_flag("STRIX_HY4_FUSED_HC", true);
     bool pf_trace = strix::envcfg::flag("STRIX_HY4_PF_TRACE", false);
 
     std::vector<DevMem> mem;  // every allocation (weights, caches, workspace)
@@ -2126,15 +2131,37 @@ struct Forward::Impl {
         check(hipGetLastError(), "ffn launch");
     }
 
+    // Shared HC mix + collapse + RMSNorm (core/hc_collapse_rms.hpp when fused_hc and hidden == S.hidden; bit-identical
+    // to enqueue_mixes + enqueue_collapse + rmsnorm_kernel<NormTraits, 256>). Cuts 2 launches per site (168 per pass
+    // across 42 layers + 2 at the head). Graph-capture safe.
+    template <hcs::Spec S, class M>
+    void hc_mix_collapse_norm(const float* stream, const float* fn, const float* base, const float* scale,
+                              const float* gain, unsigned rows, M* mix_out, float* part_buf, float* tmp_u,
+                              float* out, const char* tag) {
+        a8_drop(out);
+        if (fused_hc && c.hidden == S.hidden) {
+            check(hcc::enqueue_mix_collapse_rms<S, S.store, NormTraits, S.hidden>(
+                      stream, fn, base, scale, rows, 1U, c.hc_eps, c.rms_eps, gain, c.rms_eps, mix_out, part_buf,
+                      out, s),
+                  tag);
+            return;
+        }
+        check(hcc::enqueue_mixes<S>(stream, fn, base, scale, rows, c.hidden, 1U, c.hc_eps, c.rms_eps, mix_out,
+                                    part_buf, s),
+              tag);
+        check(hcc::enqueue_collapse<S>(stream, mix_out, rows, c.hidden, tmp_u, s), tag);
+        if (rows == 1U) norm(tmp_u, gain, c.hidden, c.rms_eps, out);
+        else norm_rows(tmp_u, gain, c.hidden, rows, out);
+    }
+
     // one hyper-connection site without the host-side buffer swap (graph-capture safe: caller swaps x0/x1 outside).
     template <class Sub>
     void enqueue_site(std::uint32_t l, const char* prefix, const char* norm_name, Sub&& sub) {
         const std::string p(prefix);
-        check(hcc::enqueue_mixes<kSub>(x0, t(blk(l, (p + "_fn.weight").c_str())).f(), t(blk(l, (p + "_base.weight").c_str())).f(),
-                                       t(blk(l, (p + "_scale.weight").c_str())).f(), 1U, c.hidden, 1U, c.hc_eps, c.rms_eps, mix, partial, s),
-              "hc mixes");
-        check(hcc::enqueue_collapse<kSub>(x0, mix, 1U, c.hidden, u, s), "hc collapse");
-        norm(u, t(blk(l, norm_name)).f(), c.hidden, c.rms_eps, xn);
+        hc_mix_collapse_norm<kSub>(x0, t(blk(l, (p + "_fn.weight").c_str())).f(),
+                                   t(blk(l, (p + "_base.weight").c_str())).f(),
+                                   t(blk(l, (p + "_scale.weight").c_str())).f(), t(blk(l, norm_name)).f(), 1U, mix,
+                                   partial, u, xn, "hc site");
         sub();
         check(hcc::enqueue_expand<kSub>(hcc::SubSum{f, nullptr, nullptr}, x0, mix, 1U, c.hidden, x1, s), "hc expand");
     }
@@ -2686,11 +2713,18 @@ struct Forward::Impl {
     template <class Sub>
     void site_rows(std::uint32_t l, const char* prefix, const char* norm_name, std::uint32_t R, Sub&& sub) {
         const std::string p(prefix);
-        check(hcc::enqueue_mixes<kSub>(pr.x0, t(blk(l, (p + "_fn.weight").c_str())).f(), t(blk(l, (p + "_base.weight").c_str())).f(),
-                                       t(blk(l, (p + "_scale.weight").c_str())).f(), R, c.hidden, 1U, c.hc_eps, c.rms_eps, pr.mix, pr.partial, s),
-              "hc mixes rows");
-        check(hcc::enqueue_collapse<kSub>(pr.x0, pr.mix, R, c.hidden, pr.u, s), "hc collapse rows");
-        norm_rows(pr.u, t(blk(l, norm_name)).f(), c.hidden, R, pr.xn, &a8_xn);
+        if (!pf_a8_producer) {
+            hc_mix_collapse_norm<kSub>(pr.x0, t(blk(l, (p + "_fn.weight").c_str())).f(),
+                                       t(blk(l, (p + "_base.weight").c_str())).f(),
+                                       t(blk(l, (p + "_scale.weight").c_str())).f(), t(blk(l, norm_name)).f(), R,
+                                       pr.mix, pr.partial, pr.u, pr.xn, "hc site rows");
+        } else {
+            check(hcc::enqueue_mixes<kSub>(pr.x0, t(blk(l, (p + "_fn.weight").c_str())).f(), t(blk(l, (p + "_base.weight").c_str())).f(),
+                                           t(blk(l, (p + "_scale.weight").c_str())).f(), R, c.hidden, 1U, c.hc_eps, c.rms_eps, pr.mix, pr.partial, s),
+                  "hc mixes rows");
+            check(hcc::enqueue_collapse<kSub>(pr.x0, pr.mix, R, c.hidden, pr.u, s), "hc collapse rows");
+            norm_rows(pr.u, t(blk(l, norm_name)).f(), c.hidden, R, pr.xn, &a8_xn);
+        }
         sub();
         check(hcc::enqueue_expand<kSub>(hcc::SubSum{pr.f, nullptr, nullptr}, pr.x0, pr.mix, R, c.hidden, pr.x1, s), "hc expand rows");
         std::swap(pr.x0, pr.x1);
@@ -2756,11 +2790,9 @@ struct Forward::Impl {
             check(hipMemcpyAsync(seam, pr.x0, n * R * 4U, hipMemcpyDeviceToDevice, s), "seam rows out");
         if (head) {
             const float* xl = pr.x0 + std::size_t{R - 1U} * n;
-            check(hcc::enqueue_mixes<kHead>(xl, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), 1U,
-                                            c.hidden, 1U, c.hc_eps, c.rms_eps, mixh, partial, s),
-                  "head mixes");
-            check(hcc::enqueue_collapse<kHead>(xl, mixh, 1U, c.hidden, u, s), "head collapse");
-            norm(u, t("output_norm.weight").f(), c.hidden, c.rms_eps, xn);
+            hc_mix_collapse_norm<kHead>(xl, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
+                                        t("output_hc_scale.weight").f(), t("output_norm.weight").f(), 1U, mixh, partial,
+                                        u, xn, "head site");
             linear("output.weight", xn, c.hidden, c.vocab, logits_d, false);
             check(hipMemcpyAsync(logits.data(), logits_d, logits.size() * 4U, hipMemcpyDeviceToHost, s), "logits read");
         }
@@ -2958,11 +2990,9 @@ struct Forward::Impl {
         std::uint32_t bad = 0;
         if (last == c.layers) {
             const auto run_head = [&] {
-                check(hcc::enqueue_mixes<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), 1U,
-                                                c.hidden, 1U, c.hc_eps, c.rms_eps, mixh, partial, s),
-                      "head mixes");
-                check(hcc::enqueue_collapse<kHead>(x0, mixh, 1U, c.hidden, u, s), "head collapse");
-                norm(u, t("output_norm.weight").f(), c.hidden, c.rms_eps, xn);
+                hc_mix_collapse_norm<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
+                                            t("output_hc_scale.weight").f(), t("output_norm.weight").f(), 1U, mixh,
+                                            partial, u, xn, "head site");
                 const auto vocab_rows = share(c.vocab);  // enable_tp: this rank's vocabulary rows, then the logits joined
                 if (tp.world == 1U && greedy && screened_head && screened_head->usable()) {
                     check(screened_head->enqueue(xn, greedy_device_reply, s), "screened head");
@@ -3377,11 +3407,9 @@ struct Forward::Impl {
     void prompt_hidden_rows(std::uint32_t p0, std::uint32_t R, bool wide = false, const std::uint32_t* next = nullptr) {
         if (!nx.sink) return;
         if (!nx.ph) throw std::logic_error("hy4 hip forward: prompt hidden rows without the next-token workspace");
-        check(hcc::enqueue_mixes<kHead>(pr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), R,
-                                        c.hidden, 1U, c.hc_eps, c.rms_eps, nx.mixh, nx.partial, s),
-              "prompt head mixes");
-        check(hcc::enqueue_collapse<kHead>(pr.x0, nx.mixh, R, c.hidden, nx.pu, s), "prompt head collapse");
-        norm_rows(nx.pu, t("output_norm.weight").f(), c.hidden, R, nx.ph);
+        hc_mix_collapse_norm<kHead>(pr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
+                                    t("output_hc_scale.weight").f(), t("output_norm.weight").f(), R, nx.mixh,
+                                    nx.partial, nx.pu, nx.ph, "prompt head site");
         nx.kv_written = 0;
         if (wide && nx.prompt_kv && nx.we && tp.world != 2U && !nx.tp) {
             const std::uint32_t n = next ? R : R - 1U;
