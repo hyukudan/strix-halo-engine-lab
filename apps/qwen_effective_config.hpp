@@ -149,6 +149,7 @@ inline void validate_http_serving_memory(const Options& o,const PrefillMemory& m
 }
 struct EffectiveConfig {
     RecurrentStateType recurrent_state = RecurrentStateType::f32;
+    RecurrentStateCadence recurrent_state_cadence = RecurrentStateCadence::row;
     Options options;
     // Present only when an automatic eager prompt precedes a resident
     // lockstep decode graph. The original, validated graph ceilings live here.
@@ -240,7 +241,7 @@ inline Environment requested_prefill_environment(Get get, moe::Expansion expansi
             "STRIX_KNOWN_PREFIX_WINDOW", "STRIX_KNOWN_PREFIX_FULL_ROWS", "STRIX_KNOWN_PREFIX_EXPERT_UNION",
             "STRIX_KNOWN_WINDOW_ROUTER_ROWS", "STRIX_KNOWN_PREFIX_PREFILL_ROWS",
             "STRIX_RTX_EXPORT_STATE", "STRIX_QRTX_STEP_DUMP", "STRIX_PROMPT_BATCH_ROWS", "STRIX_PREFILL_LOGITS_DIGEST",
-            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_QPF2K_T16K_SINGLE_PASS", "STRIX_QPF2K_CALL_COSTS", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT", ple_paged_switch, kRecurrentStateEnv,
+            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_QPF2K_T16K_SINGLE_PASS", "STRIX_QPF2K_CALL_COSTS", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT", ple_paged_switch, kRecurrentStateEnv, kRecurrentStateAccumEnv,
             "STRIX_QSA_UNION_MERGE", "STRIX_QSA_SCORE_ROWS64", "STRIX_QSA_SCORE_SPLIT_LOADS", "STRIX_QSA_INDEX_BAND", "STRIX_QSA_POOL_PACKED", "STRIX_QSA_DECODE_POOL",
             "STRIX_QSA_DECODE_SELECT", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT", "STRIX_QWEN_ROUTER_BF16", "STRIX_Q6P",
             "STRIX_QPF2K_GDN_CHUNK16", "STRIX_QPF2K_GDN_CHUNK16_MAX_ROWS", "STRIX_QPF2K_GDN_COOP_LAUNCH",
@@ -3085,8 +3086,20 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         entry.reason = h32_requested ? "H32 expert image requested" : tap_requested ? "FP32 activation calibration requested"
                                                                                     : "gate v2 pending (--allow-pending runs it)";
     }
-    require_recurrent_state_tier(model.recurrent_state,model.recurrent_state_cadence,proposed.options.product_profile.profile,
-        proposed.options.baseline || env_is(proposed.environment,"STRIX_BASELINE","1"));
+    const bool rstate_baseline = proposed.options.baseline || env_is(proposed.environment, "STRIX_BASELINE", "1");
+    const auto rstate_env_it = proposed.environment.find(kRecurrentStateEnv);
+    const auto rstate_accum_it = proposed.environment.find(kRecurrentStateAccumEnv);
+    const char* raw_rstate = rstate_env_it == proposed.environment.end()
+        ? (model.recurrent_state != RecurrentStateType::f32 ? recurrent_state_type_name(model.recurrent_state) : nullptr)
+        : rstate_env_it->second.c_str();
+    const char* raw_rstate_accum = rstate_accum_it == proposed.environment.end()
+        ? (model.recurrent_state_cadence != RecurrentStateCadence::row ? recurrent_state_cadence_name(model.recurrent_state_cadence) : nullptr)
+        : rstate_accum_it->second.c_str();
+    const auto rstate_policy = recurrent_state_policy_for_tier(
+        proposed.options.product_profile.profile, rstate_baseline, raw_rstate, raw_rstate_accum);
+    auto resolved_model = model;
+    resolved_model.recurrent_state = rstate_policy.type;
+    resolved_model.recurrent_state_cadence = rstate_policy.cadence;
     if (const auto* prune = proposed.options.product_profile.find("moe_route_prune");
         prune && prune->status == qwen::profile::Status::pending)
         proposed.environment.erase(std::string(prune->lever->env));
@@ -3141,11 +3154,12 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
             return r;
         };
     }
-    auto result=resolve_prefill_effective_config(proposed,model,info,manifest,content,capabilities,charged_memory);
-    result.recurrent_state=model.recurrent_state;
-    resolve_serve_prefill(result,model,content,capabilities,memory,proposed.environment,info,manifest);
-    resolve_session_defaults(result.options,model,request.environment,memory.available);
-    resolve_prefix_defaults(result.options,model,request.environment,memory.available);
+    auto result=resolve_prefill_effective_config(proposed,resolved_model,info,manifest,content,capabilities,charged_memory);
+    result.recurrent_state=resolved_model.recurrent_state;
+    result.recurrent_state_cadence=resolved_model.recurrent_state_cadence;
+    resolve_serve_prefill(result,resolved_model,content,capabilities,memory,proposed.environment,info,manifest);
+    resolve_session_defaults(result.options,resolved_model,request.environment,memory.available);
+    resolve_prefix_defaults(result.options,resolved_model,request.environment,memory.available);
     resolve_http_session_ram(result,memory);
     auto& o = result.options;
     for (auto& entry : o.product_profile.entries) {

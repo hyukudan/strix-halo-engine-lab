@@ -18,6 +18,7 @@
 #include "strix/cuda/qwen_route_bf16.hpp"
 #include "strix/cuda/qwen_mtp_diagnostic.hpp"
 #include "strix/qwen_weight_packs.hpp"
+#include "strix/recurrent_state_type.hpp"
 #include "strix/lever.hpp"
 #include "strix/cuda/image_rows.hpp"
 #include "strix/serve/prefill_group.hpp"
@@ -135,6 +136,11 @@ struct Config {
     // runs *expert_narrow. Unset: expert_arithmetic everywhere. See expert_arithmetic_for.
     std::optional<qwen_packs::ExpertArithmetic> expert_narrow;
     std::uint32_t expert_regime_min_rows = 0;
+    // GDN recurrent matrix storage and rounding cadence (strix/recurrent_state_policy.hpp).
+    // Default (EXACT / direct API): f32 + row. Resolved per tier by qwen_options::resolve().
+    RecurrentStateType recurrent_state = RecurrentStateType::f32;
+    RecurrentStateCadence recurrent_state_cadence = RecurrentStateCadence::row;
+    bool recurrent_state_resolved = false;
 };
 
 // The expert arithmetic of one routed-MoE call. `window`: a step/verify window (decode regime); `rows`: the block's rows.

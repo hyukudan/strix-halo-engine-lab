@@ -83,6 +83,8 @@ std::set<std::string> diff(const qp::Config& a, const qp::Config& b) {
     ne("forms.ple_a8", a.forms.ple_a8 != b.forms.ple_a8);
     ne("expert_wide_tile", a.expert_wide_tile != b.expert_wide_tile);
     ne("expert_wide_min_rows", a.expert_wide_min_rows != b.expert_wide_min_rows);
+    ne("recurrent_state", a.recurrent_state != b.recurrent_state);
+    ne("recurrent_state_cadence", a.recurrent_state_cadence != b.recurrent_state_cadence);
     return d;
 }
 // serve vs cli: the same request. Fails on a Resolution, contract or Config difference that is not named.
@@ -992,6 +994,75 @@ int main(int argc, char** argv) {
         effective_config();
         route_governors();
         snapshot_forms();
+        {   // P1-2: Tier-aware recurrent state policy wiring (EXACT stays f32+row; FAST -> bf16+row; TURBO -> bf16+window;
+            // explicit STRIX_RECURRENT_STATE=f32 rollback works; disallowed tiers/cadences fail closed).
+            const auto exact_r = one({"--profile", "exact"}, qo::Entry::serve);
+            const auto quality_r = one({"--profile", "quality"}, qo::Entry::serve);
+            const auto fast_r = one({"--profile", "fast"}, qo::Entry::serve);
+            const auto turbo_r = one({"--profile", "turbo"}, qo::Entry::serve);
+            check(exact_r.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      exact_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row &&
+                      exact_r.config.recurrent_state_resolved,
+                  "EXACT stays f32 + row");
+            check(quality_r.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      quality_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "quality stays f32 + row");
+            check(fast_r.config.recurrent_state == strix::RecurrentStateType::bf16 &&
+                      fast_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "FAST promotes recurrent state to bf16 + row");
+            check(turbo_r.config.recurrent_state == strix::RecurrentStateType::bf16 &&
+                      turbo_r.config.recurrent_state_cadence == strix::RecurrentStateCadence::window,
+                  "TURBO promotes recurrent state to bf16 + window");
+            const auto fast_f32 = one({"--profile", "fast"}, qo::Entry::serve, Env{{"STRIX_RECURRENT_STATE", "f32"}});
+            const auto turbo_f32 = one({"--profile", "turbo"}, qo::Entry::serve, Env{{"STRIX_RECURRENT_STATE", "f32"}});
+            const auto turbo_row = one({"--profile", "turbo"}, qo::Entry::serve, Env{{"STRIX_RECURRENT_STATE_ACCUM", "row"}});
+            const auto fast_base = one({"--profile", "fast"}, qo::Entry::serve, Env{{"STRIX_BASELINE", "1"}});
+            check(fast_f32.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      fast_f32.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "FAST rollback via STRIX_RECURRENT_STATE=f32");
+            check(turbo_f32.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      turbo_f32.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "TURBO rollback via STRIX_RECURRENT_STATE=f32");
+            check(turbo_row.config.recurrent_state == strix::RecurrentStateType::bf16 &&
+                      turbo_row.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "TURBO explicit row cadence override");
+            check(fast_base.config.recurrent_state == strix::RecurrentStateType::f32 &&
+                      fast_base.config.recurrent_state_cadence == strix::RecurrentStateCadence::row,
+                  "STRIX_BASELINE=1 keeps f32 + row in FAST");
+            check(refuses({"--profile", "exact"}, Env{{"STRIX_RECURRENT_STATE", "bf16"}}, qo::Entry::serve),
+                  "EXACT refuses STRIX_RECURRENT_STATE=bf16");
+            check(refuses({"--profile", "fast"}, Env{{"STRIX_RECURRENT_STATE_ACCUM", "window"}}, qo::Entry::serve),
+                  "FAST refuses STRIX_RECURRENT_STATE_ACCUM=window");
+            check(qo::numerical_identity(fast_r.config).hash != qo::numerical_identity(fast_f32.config).hash &&
+                      qo::numerical_identity(turbo_r.config).hash != qo::numerical_identity(turbo_row.config).hash &&
+                      qo::handoff_numerical_id_config("base", fast_r.config) != qo::handoff_numerical_id_config("base", fast_f32.config),
+                  "bf16/window recurrent state separates numerical and handoff identities from f32/row");
+            const auto fast_json = strix::serve::parse_json(qo::effective_config_json(fast_r));
+            const auto turbo_json = strix::serve::parse_json(qo::effective_config_json(turbo_r));
+            const auto exact_json = strix::serve::parse_json(qo::effective_config_json(exact_r));
+            check(exact_json.find("gdn_recurrent_state")->as_string() == "f32" &&
+                      fast_json.find("gdn_recurrent_state")->as_string() == "bf16" &&
+                      fast_json.find("gdn_recurrent_state_cadence")->as_string() == "row" &&
+                      turbo_json.find("gdn_recurrent_state")->as_string() == "bf16" &&
+                      turbo_json.find("gdn_recurrent_state_cadence")->as_string() == "window",
+                  "effective_config_json reports tier-resolved gdn_recurrent_state and cadence");
+            const auto dir = fs::temp_directory_path() / "strix_qwen_cuda_rstate_identity_test";
+            fs::create_directories(dir / "tables");
+            { std::ofstream(dir / "tables" / "a.bin") << "x"; std::ofstream(dir / "rope.bin") << "y"; std::ofstream(dir / "m.gguf") << "z"; }
+            qp::Config pc;
+            pc.model_gguf = (dir / "m.gguf").string();
+            pc.tables_dir = (dir / "tables").string();
+            pc.rope_table = (dir / "rope.bin").string();
+            const auto pf_f32 = px::canonical_identity(px::identity_fields(pc, 1024));
+            pc.recurrent_state = strix::RecurrentStateType::bf16;
+            pc.recurrent_state_cadence = strix::RecurrentStateCadence::row;
+            const auto pf_bf16_row = px::canonical_identity(px::identity_fields(pc, 1024));
+            pc.recurrent_state_cadence = strix::RecurrentStateCadence::window;
+            const auto pf_bf16_win = px::canonical_identity(px::identity_fields(pc, 1024));
+            check(pf_f32 != pf_bf16_row && pf_bf16_row != pf_bf16_win && pf_f32 != pf_bf16_win,
+                  "prefix cache identity distinguishes f32, bf16+row, and bf16+window");
+            fs::remove_all(dir);
+        }
         {   // P1-6: CUDA serve execution_identity folds handoff_numerical_id_config + bit-changing levers and uses content-based weights ID.
             namespace fs = std::filesystem;
             const Env no_bf16_route{{"STRIX_QPF2K_MOE_ROUTE_BF16", "0"}};

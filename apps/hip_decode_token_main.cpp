@@ -1780,6 +1780,16 @@ static int run_decode_entry(
     // TODO(R3): automatic prefix budgets remain gated off. Qualifying them requires
     // a post-weight-residency observation after lane plans, shared prefix/capture
     // peak admission and reserved host headroom; this early observation is insufficient.
+    // Resolve tier-aware GDN recurrent state before memory estimation so admission, layout and runtime agree
+    // (EXACT/quality/baseline -> f32+row; FAST -> bf16+row; TURBO -> bf16+window; STRIX_RECURRENT_STATE=f32 opts out).
+    {
+        const bool rstate_baseline = options.baseline ||
+            strix::env_flag_default_off("STRIX_BASELINE", strix::EnvFlagMatch::first_character);
+        const auto rstate_policy = strix::recurrent_state_policy_for_tier(
+            options.product_profile.profile, rstate_baseline);
+        model.recurrent_state = rstate_policy.type;
+        model.recurrent_state_cadence = rstate_policy.cadence;
+    }
     auto prompt_memory = strix::decode_cli::observe_prefill_memory(prompt_capabilities);
     prompt_memory.estimate = [&](const strix::decode_cli::Options& candidate) {
         auto required = strix::decode_cli::compile_prompt_requirements(candidate, model, manifest, mapped.bytes());
@@ -1937,6 +1947,8 @@ static int run_decode_entry(
          lockstep.rank.has_value() && !target_input_export}, model, info, manifest,
         admitted_content, prompt_capabilities, prompt_memory);
     options = effective.options;
+    model.recurrent_state = effective.recurrent_state;
+    model.recurrent_state_cadence = effective.recurrent_state_cadence;
     const auto& decode_options = effective.graph_decode ? *effective.graph_decode : options;
     const bool resident_graph = decode_options.execution.mode == strix::DecodeExecutionMode::graph;
     if (lockstep.rank) {
