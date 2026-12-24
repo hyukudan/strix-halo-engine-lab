@@ -3,6 +3,7 @@
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/token_sampling.hpp"
 #include "strix/ds41_dense_plan.hpp"
+#include "strix/ds41_state_transfer_v2.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/device/linux_dpm_boost_guard.hpp"
 #include "strix/env_flags.hpp"
@@ -293,6 +294,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::uint32_t import_timeout_ms = 300000;  // receiver deadline from enqueue to commit
     bool pair_import_commit = true;  // rank 0 selects the protocol in the import command
     std::uint32_t import_frames_port = 0;  // --import-frames PORT: the same imports as strix::handoff sessions (0: off)
+    std::string import_state_identity;     // --import-state-identity ID: optional expected identity for /admin/import-state/v2
     std::string rtx_prefill_url;           // --rtx-prefill URL: opt-in automatic RTX prefill offload (empty: off)
     std::string rtx_prefill_handoff;       // --rtx-prefill-handoff URL: explicit local /admin/import-state callback URL
     std::uint32_t rtx_prefill_min_tokens = 2048;  // --rtx-prefill-min-tokens N
@@ -2779,6 +2781,90 @@ void handle_import(const Args& a, const serve::ApiConfig& config, ServeState& st
     response.send(200, "application/json", out.dump());
 }
 
+// POST /admin/import-state/v2/<id>/{begin,chunk,finalize,validate,commit,abort}:
+// Streams immutable cache sections in <= 4 MiB SHA-256-checked chunks, validates the assembled v1 state
+// on validate, and commits into the exact same ImportBox scheduler queue on commit (keeping v1 untouched).
+std::unique_ptr<strix::ds41::StateTransferV2Store> make_import_v2_store(const Args& a, ServeState& state, ImportBox& box) {
+    strix::ds41::StateTransferV2Store::Config cfg;
+    cfg.max_context = a.context;
+    cfg.expected_identity = a.import_state_identity;
+    cfg.on_validate = [&a](std::span<const std::uint8_t> bytes, std::uint32_t position, std::uint32_t next_token) -> std::shared_ptr<void> {
+        auto parsed = std::make_shared<strix::deepseek41::AttentionState>(
+            strix::deepseek41::deserialize_attention_state(bytes));
+        const auto& st = *parsed;
+        if (st.layers.size() != a.layers)
+            throw std::invalid_argument("the state has " + std::to_string(st.layers.size()) + " layers, the server " + std::to_string(a.layers));
+        for (std::uint32_t l = 0; l < a.layers; ++l) {
+            if (!strix::deepseek41::attention_layer_present(st.layers[l]))
+                throw std::invalid_argument("layer " + std::to_string(l) + " is missing from the state");
+        }
+        if (st.position == 0U || st.position != position || st.next_token != next_token || st.tokens.size() != st.position)
+            throw std::invalid_argument("the state's token history or metadata does not match");
+        if (st.position + 1U >= a.context)
+            throw std::invalid_argument("the state fills the context (" + std::to_string(a.context) + ")");
+        return parsed;
+    };
+    cfg.on_commit = [&a, &state, &box](const strix::ds41::StateTransferV2Store::CommitInput& in)
+        -> strix::ds41::StateTransferV2Store::CommitOutcome {
+        const auto commit_t0 = Clock::now();
+        const auto fail = [](int status, const std::string& message, const std::string& fallback = {}) {
+            strix::ds41::StateTransferV2Store::CommitOutcome out;
+            out.status = status;
+            out.body = serve::Json::object();
+            out.body.set("error", serve::Json(message));
+            out.body.set("committed", serve::Json(false));
+            out.body.set("imported", serve::Json(false));
+            if (!fallback.empty()) out.body.set("fallback", serve::Json(fallback));
+            return out;
+        };
+        if (state.draining.load() || state.failed.load())
+            return fail(503, "the server is draining or failed");
+        if (!in.assembled || !in.validated_state)
+            return fail(409, "validated state payload unavailable");
+        const auto parsed = std::static_pointer_cast<strix::deepseek41::AttentionState>(in.validated_state);
+        auto job = std::make_shared<ImportJob>();
+        job->state = *parsed;
+        job->bytes = *in.assembled;
+        job->sha256 = in.sha256;
+        job->digest = job->state.digest();
+        job->reserve_tokens = in.reserve_tokens.value_or(a.default_max_tokens);
+        job->queued = Clock::now();
+        auto future = job->done.get_future();
+        {
+            const std::lock_guard lock(box.mutex);
+            box.jobs.push_back(job);
+        }
+        if (future.wait_until(job->queued + std::chrono::milliseconds(a.import_timeout_ms)) != std::future_status::ready &&
+            job->publication.cancel())
+            return fail(503, "import deadline before commit", "pair");
+        const auto res = future.get();
+        if (res.status != 200) return fail(res.status, res.error, res.fallback);
+        strix::ds41::StateTransferV2Store::CommitOutcome out;
+        out.status = 200;
+        out.body = serve::Json::object();
+        out.body.set("validated", serve::Json(true));
+        out.body.set("committed", serve::Json(true));
+        out.body.set("imported", serve::Json(true));
+        out.body.set("id", serve::Json(in.id));
+        out.body.set("position", serve::Json(static_cast<std::uint64_t>(in.position)));
+        out.body.set("sha256", serve::Json(in.sha256));
+        out.body.set("next_token", serve::Json(static_cast<std::uint64_t>(in.next_token)));
+        out.body.set("digest", serve::Json(hex16(job->digest)));
+        out.body.set("bytes", serve::Json(in.bytes));
+        out.body.set("slot", serve::Json(static_cast<std::uint64_t>(res.slot)));
+        out.body.set("validation_s", serve::Json(in.validation_s));
+        serve::Json timing = serve::Json::object();
+        timing.set("validation_s", serve::Json(in.validation_s));
+        timing.set("queue_s", serve::Json(res.queue_seconds));
+        timing.set("replicate_s", serve::Json(res.replicate_seconds));
+        timing.set("device_s", serve::Json(res.device_seconds));
+        timing.set("commit_s", serve::Json(std::chrono::duration<double>(Clock::now() - commit_t0).count()));
+        out.body.set("timing", std::move(timing));
+        return out;
+    };
+    return std::make_unique<strix::ds41::StateTransferV2Store>(std::move(cfg));
+}
+
 
 // --import-frames PORT (streaming protocol): the PC streams the state file as
 // strix::handoff pieces while its prefill runs: piece kind 1 = layer l's record (as serialize_attention_state writes it;
@@ -3345,6 +3431,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         http.reserved_route_prefix = "/admin/import-state";
     }
     ImportBox imports;
+    auto imports_v2 = make_import_v2_store(a, state, imports);
     SessionBox session_jobs;
     // Set by the owner's stopped hook (after a failed run) or the drain; the shared lifecycle then stops the listener.
     std::atomic<bool> http_stop{false};
@@ -3364,6 +3451,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         if (strix::deepseek41::sched::session_admin_route(a.session_ram_bytes != 0, http_request.path))
             return handle_session(a, config, session_jobs, http_request, response);
         if (http_request.path == "/admin/import-state") return handle_import(a, config, state, imports, http_request, response);
+        if (strix::ds41::handle_state_transfer_v2_route(*imports_v2, config.api_key, state.draining.load() || state.failed.load(), http_request, response))
+            return;
         api.handle(http_request, response);
     };
     http_bindings.configure = [&](serve::HttpServerConfig& c) {
@@ -6163,6 +6252,11 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
                 throw std::invalid_argument("--import-timeout-ms expects 1..300000");
         }
         else if (s == "--import-frames") a.import_frames_port = u32();
+        else if (s == "--import-state-identity") {
+            a.import_state_identity = next();
+            if (a.import_state_identity.empty() || a.import_state_identity.size() > 256U)
+                throw std::invalid_argument("--import-state-identity expects 1..256 characters");
+        }
         else if (s == "--rtx-prefill") {
             const auto url = next();
             (void)serve::parse_http_url(url);

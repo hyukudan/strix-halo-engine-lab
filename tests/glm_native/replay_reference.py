@@ -38,14 +38,17 @@ def exact(sock, n):
     return bytes(out)
 
 class Sender:
-    def __init__(self, sock, key):
-        self.sock, self.key = sock, key
+    def __init__(self, sock, key, per_frame_ack=False):
+        self.sock, self.key, self.per_frame_ack = sock, key, per_frame_ack
         self.nonce, self.sequence = exact(sock, 32), 0
     def packet(self, body):
         size = u32(len(body))
         mac = hmac.digest(self.key, self.nonce+u64(self.sequence)+size+body, 'sha256')
         self.sequence += 1
         self.sock.sendall(size+body+mac)
+        op = struct.unpack_from('<I', body, 0)[0] if len(body) >= 4 else 0
+        if op == 2 and not self.per_frame_ack:
+            return 0
         return exact(self.sock, 1)[0]
 
 def replay(endpoint, path, rank, *, key, model, prompt, node, mtp, transaction):

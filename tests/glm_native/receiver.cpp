@@ -406,7 +406,8 @@ int main(int argc, char** argv) {
         b.prompt = unhex(argv[3]);
         b.model = unhex(argv[4]);
         if (const char* v = std::getenv("GLM_TEST_WIRE_VERSION")) b.version = unsigned(std::stoul(v));  // 2 = DSA once
-        auto s = receive(argv[1], read_key(argv[2]), b);
+        const bool per_frame_ack = std::getenv("GLM_TEST_PER_FRAME_ACK") && std::string(std::getenv("GLM_TEST_PER_FRAME_ACK")) == "1";
+        auto s = receive(argv[1], read_key(argv[2]), b, nullptr, {}, 900, per_frame_ack);
         strix::Sha256Fast sha;
         s->apply([&](const Frame&, auto data) { sha.update(std::as_bytes(data)); });
         std::cout << "SEALED " << strix::model_content_identity_hex(sha.finalize()) << "\n";
