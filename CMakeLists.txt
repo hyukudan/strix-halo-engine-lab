@@ -184,6 +184,7 @@ option(STRIX_FAMILY_QWEN35_HIP "Build the qwen35 dense (Qwen3.8-27B) HIP decode 
 option(STRIX_FAMILY_MINIMAX "Build the minimax-m3 model family modules, apps and tests" ON)
 option(STRIX_FAMILY_NEMOTRON_CASCADE3 "Build the nemotron_cascade3 (Nemotron-Labs-Cascade-3-30B-A3B) model family module" OFF)
 option(STRIX_ENABLE_CUDA_DS41 "Build the deepseek41 CUDA backend (sm_120 / sm_89 / sm_86) and its tests" OFF)
+option(STRIX_ENABLE_CUDA_HY4 "Build the Hy4 / Hy4.1 CUDA backend host/loader/forward scaffold and probe" OFF)
 option(STRIX_ENABLE_CUDA "Build optional CUDA accelerators for host tools" OFF)
 option(STRIX_ENABLE_CUDA_RUNTIME "Build optional CUDA inference runtime engines (e.g. nemotron_cascade3)" OFF)
 option(STRIX_ENABLE_CUDA_TRELLIS "Build experimental compressed-weight CUDA linear kernels and probes" OFF)
@@ -209,7 +210,7 @@ if(STRIX_CUDA_DS41_ONLY)
 endif()
 # Optional CUDA accelerators of host tools (the rot-lut325 pack coder). enable_language and find_package are
 # idempotent, so a re-configure (CMAKE_CUDA_COMPILER already cached) still defines CUDA::cudart.
-if(STRIX_ENABLE_CUDA OR STRIX_ENABLE_CUDA_RUNTIME)
+if(STRIX_ENABLE_CUDA OR STRIX_ENABLE_CUDA_RUNTIME OR STRIX_ENABLE_CUDA_HY4)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
         set(CMAKE_CUDA_ARCHITECTURES "120a;89;86")
     endif()
@@ -12468,6 +12469,43 @@ endif()
 if(STRIX_CUDA_DS41_ONLY AND TARGET strix-cohort-decode-tests)
     target_link_libraries(strix-cohort-decode-tests PRIVATE strix_spec strix_core)
     target_include_directories(strix-cohort-decode-tests PRIVATE src)
+endif()
+
+# ---- Hy4 / Hy4.1 CUDA backend host/loader/forward scaffold & RTX PRO 6000 VRAM probe ----
+if((STRIX_ENABLE_CUDA_HY4 OR STRIX_ENABLE_CUDA_RUNTIME OR STRIX_ENABLE_CUDA OR STRIX_CUDA_CORE)
+   AND TARGET strix_hy4_source AND TARGET strix_hy4_hf_assets AND TARGET strix_hy4_dfly_ref AND TARGET strix_engram)
+    if(NOT TARGET CUDA::cudart)
+        find_package(CUDAToolkit REQUIRED)
+    endif()
+    add_library(strix_hy4_cuda_loader STATIC
+        src/cuda/models/hy4/hy4_cuda_loader.cu)
+    target_include_directories(strix_hy4_cuda_loader PUBLIC include PRIVATE src)
+    target_link_libraries(strix_hy4_cuda_loader PUBLIC
+        strix_hy4_source strix_hy4_hf_assets strix_hy4_dfly_ref strix_engram Threads::Threads CUDA::cudart)
+    target_compile_features(strix_hy4_cuda_loader PUBLIC cxx_std_20 cuda_std_20)
+    target_compile_options(strix_hy4_cuda_loader PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+    if(MSVC)
+        target_compile_options(strix_hy4_cuda_loader PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8,/W4,/wd4068,/wd4324,/wd4702,/wd4244,/wd4267,/wd4389,/wd4459>)
+    endif()
+    if(NOT DEFINED STRIX_WARNINGS_AS_ERRORS OR STRIX_WARNINGS_AS_ERRORS)
+        target_compile_options(strix_hy4_cuda_loader PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Werror=all-warnings>)
+    endif()
+
+    add_executable(strix-cuda-hy4-loader-probe apps/cuda_hy4_loader_probe_main.cu)
+    target_link_libraries(strix-cuda-hy4-loader-probe PRIVATE strix_hy4_cuda_loader)
+    target_include_directories(strix-cuda-hy4-loader-probe PRIVATE include src)
+    target_compile_features(strix-cuda-hy4-loader-probe PRIVATE cxx_std_20 cuda_std_20)
+    target_compile_options(strix-cuda-hy4-loader-probe PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+    if(MSVC)
+        target_compile_options(strix-cuda-hy4-loader-probe PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8,/W4,/wd4068,/wd4324,/wd4702,/wd4244,/wd4267,/wd4389,/wd4459>)
+    endif()
+    if(NOT DEFINED STRIX_WARNINGS_AS_ERRORS OR STRIX_WARNINGS_AS_ERRORS)
+        target_compile_options(strix-cuda-hy4-loader-probe PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Werror=all-warnings>)
+    endif()
 endif()
 
 # ---- nemotron_cascade3 model family module (default OFF; host foundation + FP32 oracle) ----

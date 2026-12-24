@@ -374,16 +374,24 @@ void RowReader::read_one(const RowRequest& r, std::uint8_t* out, std::uint8_t* p
     const std::uint64_t first = offset & ~(page_size - 1);
     const std::uint64_t last = (offset + row_bytes_ + page_size - 1) & ~(page_size - 1);
     const std::size_t length = static_cast<std::size_t>(last - first);  // one or two pages
+    // Safetensors shards need not end on a 4 KiB page boundary; direct I/O on the final page legitimately
+    // returns (file_bytes - first) < length up to EOF while still covering [offset, offset + row_bytes_).
+    const std::size_t expected = static_cast<std::size_t>(std::min<std::uint64_t>(last, f.file_bytes) - first);
     std::size_t got = 0;
-    while (got < length) {
+    while (got < expected) {
         const auto n = read_at(f.fd, page + got, length - got, first + got);
         if (n <= 0) throw std::runtime_error("Engram row direct read failed");
         got += static_cast<std::size_t>(n);
-        if (got % page_size) throw std::runtime_error("Engram direct read returned a partial page");
+        if (got < expected && (got % page_size) != 0U) {
+            throw std::runtime_error("Engram direct read returned a partial page");
+        }
+    }
+    if (first + got < offset + row_bytes_) {
+        throw std::runtime_error("Engram direct read truncated before row end");
     }
     write_decoded_row(page + (offset - first), out);
     page_reads_.fetch_add(1, std::memory_order_relaxed);
-    page_bytes_.fetch_add(length, std::memory_order_relaxed);
+    page_bytes_.fetch_add(got, std::memory_order_relaxed);
 }
 
 void RowReader::worker() {
