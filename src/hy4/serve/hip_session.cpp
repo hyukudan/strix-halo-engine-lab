@@ -521,6 +521,18 @@ struct PairAssets {
           backend(layer, slots, rows::kMaxVerifyRows, options.context) {}
 };
 
+// Content-identity file list: expands an HF PackCheckpoint directory (or manifest inside it) to its regular files
+// via pack_content_files(), while keeping exact legacy {0, 1, ...} logical names for GGUF parts.
+std::vector<ModelContentFile> model_content_files(std::span<const std::filesystem::path> parts) {
+    if (parts.size() == 1U && ::strix::hy4::is_hf_checkpoint_path(parts.front())) {
+        return pack_content_files(::strix::hy4::resolve_hf_checkpoint_dir(parts.front()));
+    }
+    std::vector<ModelContentFile> files;
+    files.reserve(parts.size());
+    for (std::size_t i = 0; i < parts.size(); ++i) files.push_back({std::to_string(i), parts[i]});
+    return files;
+}
+
 // Replica router admission (serve::worker_execution_identity): every GGUF part (the pair hello's model identity), the
 // requested profile, the resolution fingerprint and the route, so two workers admit each other only on equal tokens.
 std::string router_identity(const Options& options, const ModelContentIdentity& model, std::uint64_t profile,
@@ -857,6 +869,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
 #ifdef STRIX_HY4_SERVE_VISION
     std::shared_ptr<VisionStack> vision_stack;
     if (!options.vision.empty()) {
+        const std::filesystem::path vision_path =
+            (options.vision == "auto") ? std::filesystem::path(options.gguf) : std::filesystem::path(options.vision);
         vision::TowerRequest tower_req;
 #ifdef STRIX_HY4_SERVE_VISION_HIP
         tower_req.device_linked = true;
@@ -872,7 +886,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         decode_limits.max_bytes = media_limits.max_image_bytes;
         decode_limits.max_pixels = media_limits.max_pixels;
         vision_stack = make_vision_stack_from_path(
-            options.vision, [tok = tokenizer](const std::string& text) { return tok->encode(text, true); },
+            vision_path, [tok = tokenizer](const std::string& text) { return tok->encode(text, true); },
             decode_limits, tower_req, device_factory, VisionRecipe{}, pack.dialect.suffix);
         std::cerr << "hy4 serve vision on (" << vision_stack->encoder->arithmetic() << " tower: "
                   << vision_stack->tower.reason << ")\n";

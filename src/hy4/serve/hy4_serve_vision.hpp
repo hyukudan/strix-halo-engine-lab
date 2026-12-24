@@ -196,7 +196,8 @@ struct VisionTowerPlan {
         if (t.name.starts_with("vit.")) vit_index.tensors.push_back(t);
     }
     if (vit_index.tensors.empty())
-        throw std::invalid_argument("--vision: no vit.* tensors found in " + path.string());
+        throw std::invalid_argument("--vision: no vit.* tensors found in " + path.string() +
+                                    " (pass a Hy4/Hy4.1 checkpoint directory, safetensors shard, or GGUF projector with vit.* weights)");
 
     const auto find_vit = [&](std::string_view name) -> const weight::RawTensor* {
         for (const auto& t : vit_index.tensors)
@@ -206,7 +207,8 @@ struct VisionTowerPlan {
     const auto* pos_t = find_vit("vit.embeddings.position_embedding.weight");
     const auto* norm_t = find_vit("vit.perceive.norm.weight");
     const auto* p0_t = find_vit("vit.perceive.proj.0.weight");
-    if (!pos_t || !norm_t || !p0_t)
+    const auto* p2_t = find_vit("vit.perceive.proj.2.weight");
+    if (!pos_t || !norm_t || !p0_t || !p2_t)
         throw std::invalid_argument("--vision: missing required vit.embeddings/perceive tensors in " + path.string());
 
     std::uint64_t pos_elems = 1U;
@@ -214,9 +216,19 @@ struct VisionTowerPlan {
     if (model.width == 0U || pos_elems % model.width != 0U)
         throw std::invalid_argument("--vision: invalid position_embedding shape");
     const std::uint64_t pos_rows = pos_elems / model.width;
-    const auto pos_grid = static_cast<std::uint64_t>(std::llround(std::sqrt(static_cast<double>(pos_rows))));
-    if (pos_grid == 0U || pos_grid * pos_grid != pos_rows)
-        throw std::invalid_argument("--vision: position_embedding rows must form a square grid");
+    bool pos_has_cls = false;
+    std::uint64_t pos_grid = static_cast<std::uint64_t>(std::llround(std::sqrt(static_cast<double>(pos_rows))));
+    if (pos_grid == 0U || pos_grid * pos_grid != pos_rows) {
+        if (pos_rows > 1U) {
+            const auto g = static_cast<std::uint64_t>(std::llround(std::sqrt(static_cast<double>(pos_rows - 1U))));
+            if (g > 0U && g * g == pos_rows - 1U) {
+                pos_grid = g;
+                pos_has_cls = true;
+            }
+        }
+        if (!pos_has_cls)
+            throw std::invalid_argument("--vision: position_embedding rows must form a square grid (or 1 + square grid)");
+    }
 
     std::uint64_t norm_elems = 1U;
     for (const auto d : norm_t->extents) norm_elems *= d;
@@ -224,11 +236,25 @@ struct VisionTowerPlan {
     if (!norm_pre_merge && norm_elems != model.merged_width())
         throw std::invalid_argument("--vision: vit.perceive.norm.weight length disagrees with vision config");
 
-    if (p0_t->extents.size() != 2U || p0_t->extents[1] != model.merged_width() || p0_t->extents[0] == 0U)
-        throw std::invalid_argument("--vision: vit.perceive.proj.0.weight shape disagrees with vision config");
-    const std::uint64_t proj_hidden = p0_t->extents[0];
+    bool conv_projector = false;
+    std::uint64_t proj_hidden = 0U;
+    if (p0_t->extents.size() == 2U && p0_t->extents[0] > 0U && p0_t->extents[1] == model.merged_width() &&
+        p2_t->extents.size() == 2U && p2_t->extents[0] == model.out_hidden && p2_t->extents[1] == p0_t->extents[0]) {
+        proj_hidden = p0_t->extents[0];
+        conv_projector = false;
+    } else if (p0_t->extents.size() == 4U && p0_t->extents[0] > 0U && p0_t->extents[1] == model.width &&
+               p0_t->extents[2] == model.merge && p0_t->extents[3] == model.merge &&
+               p2_t->extents.size() == 4U && p2_t->extents[0] == model.out_hidden &&
+               p2_t->extents[1] == p0_t->extents[0] && p2_t->extents[2] == 1U && p2_t->extents[3] == 1U) {
+        proj_hidden = p0_t->extents[0];
+        conv_projector = true;
+        // 4D Conv2d [out_ch, in_ch, merge, merge] flattens input features as (c, dy, dx) = channel-major.
+        recipe.merge_slot_major = false;
+    } else {
+        throw std::invalid_argument("--vision: vit.perceive.proj.{0,2}.weight shapes disagree with vision config");
+    }
 
-    auto specs = vision_tensor_specs(model, pos_grid, proj_hidden, norm_pre_merge);
+    auto specs = vision_tensor_specs(model, pos_grid, proj_hidden, norm_pre_merge, pos_has_cls, conv_projector);
     // Allow BF16 / F32 / F16 wire dtypes matching each tensor as stored in the checkpoint (static views).
     for (auto& spec : specs) {
         if (const auto* raw = find_vit(spec.name)) {

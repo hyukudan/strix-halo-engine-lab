@@ -231,8 +231,49 @@ int main() try {
         auto disk_stack = strix::hy4::serve::make_vision_stack_from_path(dir, tok, {});
         CHECK(disk_stack && disk_stack->bridge);
         CHECK(disk_stack->model.layers == 1U && disk_stack->model.out_hidden == 24U);
+        CHECK(!disk_stack->adapter->pos_has_cls());
+        CHECK(disk_stack->adapter->recipe().merge_slot_major);
         const auto dspan = disk_stack->bridge->encode(item, 64U);
         CHECK(!dspan.cache_hit && dspan.lease && !dspan.layout.empty());
+
+        // Also verify official Hy4.1-flash-INT4 safetensors layout: 1 + G*G position_embedding (CLS at row 0),
+        // pre-merge perceive norm [W], and 4D Conv2d perceive.proj.{0,2}.weight ([H,W,2,2], [O,H,1,1]).
+        {
+            const auto specs = strix::hy4::vision_tensor_specs(cfg, 4U, 32U, true, true, true);
+            std::string hdr = "{";
+            std::vector<float> payload;
+            std::size_t byte_off = 0;
+            for (std::size_t i = 0; i < specs.size(); ++i) {
+                const auto& s = specs[i];
+                std::size_t elems = 1U;
+                for (auto d : s.extents) elems *= static_cast<std::size_t>(d);
+                const std::size_t bytes = elems * sizeof(float);
+                if (i) hdr += ",";
+                hdr += "\"" + s.name + "\":{\"dtype\":\"F32\",\"shape\":[";
+                for (std::size_t j = 0; j < s.extents.size(); ++j) {
+                    if (j) hdr += ",";
+                    hdr += std::to_string(s.extents[j]);
+                }
+                hdr += "],\"data_offsets\":[" + std::to_string(byte_off) + "," + std::to_string(byte_off + bytes) + "]}";
+                byte_off += bytes;
+                for (std::size_t k = 0; k < elems; ++k)
+                    payload.push_back(0.02F + 0.001F * static_cast<float>(k % 7U));
+            }
+            hdr += "}";
+            const std::uint64_t hdr_len = hdr.size();
+            std::ofstream out(dir / "model.safetensors", std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+            out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+            out.write(reinterpret_cast<const char*>(payload.data()),
+                      static_cast<std::streamsize>(payload.size() * sizeof(float)));
+        }
+        auto conv_stack = strix::hy4::serve::make_vision_stack_from_path(dir, tok, {});
+        CHECK(conv_stack && conv_stack->bridge);
+        CHECK(conv_stack->adapter->pos_has_cls());
+        CHECK(conv_stack->adapter->norm_pre_merge());
+        CHECK(!conv_stack->adapter->recipe().merge_slot_major);
+        const auto cspan = conv_stack->bridge->encode(item, 64U);
+        CHECK(!cspan.cache_hit && cspan.lease && !cspan.layout.empty());
         std::filesystem::remove_all(dir, ec);
     }
 

@@ -110,12 +110,15 @@ struct VisionConfig {
 }
 
 // Expected vit.* tensor specs for the official checkpoint inventory (441 tensors for 27 layers).
-// Dynamic dimensions (position_embedding rows, proj.0 output width, perceive.norm width) are passed in
-// when known from the safetensors header / index; defaults use the canonical Hy4-flash layout.
+// Dynamic dimensions (position_embedding rows with optional leading CLS row, proj.0 output width,
+// perceive.norm width, and 2D linear vs 4D Conv2d perceive projector weights) are passed in when
+// known from the safetensors header / index; defaults use the canonical Hy4-flash layout.
 [[nodiscard]] std::vector<weight::TensorSpec> vision_tensor_specs(const VisionConfig& config,
                                                                   std::uint64_t pos_grid = 128,
                                                                   std::uint64_t proj_hidden = 4608,
-                                                                  bool norm_pre_merge = false);
+                                                                  bool norm_pre_merge = false,
+                                                                  bool pos_has_cls = false,
+                                                                  bool conv_projector = false);
 
 // Processing policy fields NOT stated in config.json (explicitly tracked in identity()).
 struct VisionRecipe {
@@ -155,6 +158,7 @@ public:
     [[nodiscard]] const VisionConfig& model() const noexcept { return config_; }
     [[nodiscard]] const VisionRecipe& recipe() const noexcept { return recipe_; }
     [[nodiscard]] std::uint32_t pos_grid() const noexcept { return pos_grid_; }
+    [[nodiscard]] bool pos_has_cls() const noexcept { return pos_has_cls_; }
     [[nodiscard]] std::uint32_t proj_hidden() const noexcept { return proj_hidden_; }
     [[nodiscard]] bool norm_pre_merge() const noexcept { return norm_pre_merge_; }
     [[nodiscard]] bool bound() const noexcept { return bound_; }
@@ -167,6 +171,7 @@ private:
     std::string digest_;
     VisionRecipe recipe_;
     std::uint32_t pos_grid_ = 0;
+    bool pos_has_cls_ = false;
     std::uint32_t proj_hidden_ = 0;
     bool norm_pre_merge_ = false;
     bool bound_ = false;
