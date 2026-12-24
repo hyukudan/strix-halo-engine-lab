@@ -1160,8 +1160,10 @@ inline void clear_screened_plane_cache() noexcept {
 
 // On UMA (integrated == 1), avoid a redundant large host vector copy when the weight allocation is
 // already host-accessible (pinned/mapped host memory or managed memory). For raw hipMalloc device
-// pointers, return nullptr and keep the safe hipMemcpyAsync D2H path.
+// pointers or interior pointers whose hostPointer base differs, return nullptr and keep the safe
+// hipMemcpyAsync D2H path.
 inline const void* direct_host_view_if_uma(const void* device_ptr, int device) noexcept {
+    if (device_ptr == nullptr) return nullptr;
     int integrated = 0;
     if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device) != hipSuccess || integrated == 0)
         return nullptr;
@@ -1170,7 +1172,8 @@ inline const void* direct_host_view_if_uma(const void* device_ptr, int device) n
         static_cast<void>(hipGetLastError());
         return nullptr;
     }
-    if (attr.type == hipMemoryTypeHost && attr.hostPointer != nullptr) return attr.hostPointer;
+    if (attr.type == hipMemoryTypeHost && attr.hostPointer != nullptr && attr.devicePointer == device_ptr)
+        return attr.hostPointer;
     if (attr.isManaged) return device_ptr;
     return nullptr;
 }
