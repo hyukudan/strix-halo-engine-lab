@@ -133,6 +133,7 @@ Removal candidates, not proven dead.
 - `STRIX_HIP_PAGED_INT8_READ`
 - `STRIX_HIP_SP4_BATCH_M32`
 - `STRIX_HIP_SP4_SINGLE_WAVE`
+- `STRIX_HY4_DECODE_Q6`
 - `STRIX_HY4_DFLY_CONFIDENCE`
 - `STRIX_HY4_DFLY_DEVICE_CHAIN`
 - `STRIX_HY4_DFLY_SHARE_BASE_HEAD`
@@ -1414,7 +1415,7 @@ Removal candidates, not proven dead.
 | `STRIX_HTTP_EAGER_SLOTS` | text | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_HTTP_SLOT_TIMING` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HTTP_SPARE_SLOTS` | flag | on | unclassified | `docs/engine/serving/serving.md` |
-| `STRIX_HY4_DECODE_IU4` | text | site | profile | **UNDOCUMENTED** |
+| `STRIX_HY4_DECODE_IU4` | text | site | profile | `models/hy4.1-flash-int4.toml` |
 | `STRIX_HY4_DECODE_Q6` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_CONFIDENCE` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_DEVICE_CHAIN` | flag | site | unclassified | **UNDOCUMENTED** |
@@ -1426,7 +1427,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_ENGRAM_ASYNC` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_FUSED_HC` | text | site | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_INT4_G128_FP32_REF` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_HY4_MOE_ROUTE_BF16` | text | site | profile | `docs/optimizations.json` |
+| `STRIX_HY4_MOE_ROUTE_BF16` | flag | on | profile | `docs/optimizations.json` |
 | `STRIX_HY4_MTP_COMPACT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_PF_A8_PRODUCER` | flag | on | profile | **UNDOCUMENTED** |
 | `STRIX_HY4_PF_MHA` | flag | off | profile | `docs/models/hy4-flash/README.md` |
