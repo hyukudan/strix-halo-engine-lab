@@ -12,6 +12,7 @@
 // once. The canonical-payload SHA-256 is an optional diagnostic. No GPU here: the engine copies a committed
 // staging into device state.
 #include "strix/bp_codec.hpp"
+#include "strix/recurrent_state_type.hpp"
 #include "strix/rotary_descriptor.hpp"
 #include "strix/model_runtime_binding.hpp"
 #include "strix/prefix_state_cache.hpp"
@@ -53,6 +54,7 @@ struct RtxStateLayout {
     std::uint64_t row_bytes = 0, fixed_bytes = 0;
     std::uint64_t layout_identity = 0;  // the session state layout identity of the consumer
     std::uint64_t context_tokens = 0;  // consumer route capacity
+    RecurrentStateType recurrent_state = RecurrentStateType::f32;  // consumer GDN recurrent state storage contract
     RotaryIdentity rotary;  // resolved model identity, including the existing table SHA256
     // Descriptive (the consumer's own facts, reported so a producer can check it targets the same model):
     // per prompt row, how many times each persistent-state flag generation advances (the serial plan's

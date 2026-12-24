@@ -84,6 +84,22 @@ void loopback() {
     widths.push_back(4);
     check_chunk(pieces, widths, &pool, "multi-segment chunk");
     check_chunk(pieces, widths, nullptr, "multi-segment chunk without a pool");
+    // Resolved recurrent_state governs element_width and Sender::layout() fail-closed admission (tier-aware, no env read).
+    require(qh::element_width("recurrent_matrix", strix::RecurrentStateType::f32) == 4U &&
+            qh::element_width("recurrent_matrix", strix::RecurrentStateType::bf16) == 2U &&
+            qh::element_width("recurrent_matrix", strix::RecurrentStateType::f16) == 2U,
+            "element_width reflects explicit RecurrentStateType");
+    for (const auto state_type : {strix::RecurrentStateType::bf16, strix::RecurrentStateType::f16}) {
+        qh::Options opts;
+        opts.recurrent_state = state_type;
+        qh::Sender sender("http://127.0.0.1:1/admin/rtx-import", "", 1, opts);
+        bool refused = false;
+        try { (void)sender.layout(); }
+        catch (const std::invalid_argument& e) {
+            refused = std::string(e.what()).find("no producer state contract") != std::string::npos;
+        }
+        require(refused, "Sender::layout must refuse non-f32 Options::recurrent_state before HTTP");
+    }
     std::cout << "loopback codec chunks: exact\n";
 }
 

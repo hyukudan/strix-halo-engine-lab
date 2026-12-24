@@ -20,6 +20,7 @@
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/moe_route_bf16.hpp"
 #include "strix/rtx_state_import.hpp"
+#include "strix/recurrent_state_policy.hpp"
 #include "strix/serial_session.hpp"
 #include "strix/session/mark_plan.hpp"
 #include "strix/session_state_layout.hpp"
@@ -432,7 +433,7 @@ public:
         std::uint32_t block_rows, std::uint64_t every, const ModelContract& model,
         const SerialSessionStateLayout& layout, const SessionStateMemoryBinding& memory)
         : store_(std::move(store)), identity_(identity), block_rows_(block_rows), every_(every),
-          layout_(layout), memory_(memory), rotary_(model.rotary_identity()) {
+          layout_(layout), memory_(memory), rotary_(model.rotary_identity()), recurrent_state_(model.recurrent_state) {
         // A null store: the component registry only (--rtx-state-import / STRIX_RTX_EXPORT_STATE without a prefix
         // cache): no capture, no lookup, no disk tier.
         if (!identity_.valid() || !block_rows_ || !every_ || every_ % block_rows_)
@@ -673,6 +674,7 @@ public:
         l.fixed_bytes = fixed_bytes_;
         l.layout_identity = layout_.layout_identity;
         l.context_tokens = layout_.context_tokens;
+        l.recurrent_state = recurrent_state_;
         l.rotary = rotary_;
         if (rtx_facts_) {
             l.generations_per_row = rtx_facts_->generations_per_row;
@@ -696,6 +698,7 @@ public:
         if (!request || !position || position > prompt.size() || session.next_position != position ||
             (request->position ? request->position != position : position != prompt.size()))
             return;
+        require_f32_recurrent_state(recurrent_state_, "STRIX_RTX_EXPORT_STATE (no producer state contract)");
         if (session.health != SerialSessionHealth::ready || session.arithmetic_lineage.tainted ||
             session.arithmetic_lineage.intervals.empty() || !arithmetic_lineage_valid(session.arithmetic_lineage, position))
             throw std::runtime_error("STRIX_RTX_EXPORT_STATE: the session cannot be exported at this position");
@@ -2392,6 +2395,7 @@ private:
     const SerialSessionStateLayout& layout_;
     const SessionStateMemoryBinding& memory_;
     const RotaryIdentity rotary_;
+    const RecurrentStateType recurrent_state_ = RecurrentStateType::f32;
     std::size_t target_rows_=0,target_fixed_=0;
     std::vector<Row> rows_;
     std::vector<Fixed> fixed_;

@@ -1840,6 +1840,9 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>(read_model
         m.state_type = policy.type;
         m.state_cadence = policy.cadence;
     }
+    m.cfg.recurrent_state = m.state_type;
+    m.cfg.recurrent_state_cadence = m.state_cadence;
+    m.cfg.recurrent_state_resolved = true;
     // Keep v1 state export fail-closed on f32 until the handoff wire protocol negotiates the producer state codec;
     // resident CUDA decode/serve admits typed 16-bit recurrent state (row cadence for FAST, window cadence for TURBO).
     if (m.cfg.export_state)

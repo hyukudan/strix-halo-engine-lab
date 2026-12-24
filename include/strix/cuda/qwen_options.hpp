@@ -326,10 +326,34 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
         };
         const char* baseline_raw = get_env("STRIX_BASELINE");
         const bool baseline = baseline_raw && baseline_raw[0] == '1';
-        const auto rstate_policy = r.inputs.env
+        auto rstate_policy = r.inputs.env
             ? ::strix::recurrent_state_policy_for_tier(profile, baseline, get_env("STRIX_RECURRENT_STATE"),
                                                        get_env("STRIX_RECURRENT_STATE_ACCUM"))
             : ::strix::recurrent_state_policy_for_tier(profile, baseline);
+        // State-export routes (prefill service and export-enabled CLI) cannot emit typed 16-bit recurrent state until
+        // v1 node handoff negotiates the producer codec: decline automatic profile promotion to f32 + row (recording
+        // serve_differences), while still failing closed if STRIX_RECURRENT_STATE=bf16|f16 was requested explicitly.
+        const bool export_route = entry == Entry::prefill_service || (entry != Entry::serve && c.export_state);
+        if (export_route && rstate_policy.type != ::strix::RecurrentStateType::f32) {
+            if (std::string_view(rstate_policy.origin) == "explicit") {
+                ::strix::require_f32_recurrent_state(rstate_policy.type,
+                    "CUDA state export (node handoff has no producer state contract)");
+            }
+            const auto declined_cadence = rstate_policy.cadence;
+            rstate_policy.type = ::strix::RecurrentStateType::f32;
+            rstate_policy.cadence = ::strix::RecurrentStateCadence::row;
+            rstate_policy.fast = false;
+            if (!r.inputs.env) {
+                ::strix::envcfg::record(::strix::kRecurrentStateEnv, nullptr, "f32");
+                ::strix::envcfg::record(::strix::kRecurrentStateAccumEnv, nullptr, "row");
+            }
+            out.differences.push_back({"recurrent_state", "f32",
+                "v1 state export keeps f32 recurrent state (automatic profile promotion to bf16 declined; node handoff has no producer state contract)"});
+            if (declined_cadence != ::strix::RecurrentStateCadence::row) {
+                out.differences.push_back({"recurrent_state_cadence", "row",
+                    "v1 state export keeps row cadence with f32 recurrent state (automatic profile promotion to window declined)"});
+            }
+        }
         c.recurrent_state = rstate_policy.type;
         c.recurrent_state_cadence = rstate_policy.cadence;
         c.recurrent_state_resolved = true;
