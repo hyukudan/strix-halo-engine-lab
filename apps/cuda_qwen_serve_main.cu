@@ -2150,17 +2150,18 @@ int main(int argc, char** argv) {
         config.constraint_execution_routes = {(mtp_windows || dflash_windows) ? "mtp-host" : "serial-host"};
         serve::GenerationQueue queue(o.max_queue);
         {
-            std::string weights_id(engine.weight_pack_id());
-            if (weights_id.empty()) weights_id = std::filesystem::path(o.engine.model_gguf).filename().string();
-            if (weights_id.empty()) weights_id = "cuda-qwen";
-            std::replace(weights_id.begin(), weights_id.end(), '|', '_');
-            const std::string_view tier_word = o.resolved_profile == strix::profile::Name::standard
-                ? std::string_view("exact")
-                : std::string_view(strix::profile::name(o.resolved_profile));
-            const std::string levers = "backend=cuda-a8,slots=" + std::to_string(o.http_slots) +
-                ",max_pos=" + std::to_string(o.engine.max_positions) +
-                (mtp_windows ? ",mtp=on" : "") + (dflash_windows ? ",dflash=on" : "");
-            serve::bind_worker_execution_identity(config.deployment, "qwen3.8", weights_id, tier_word, levers);
+            if (const auto weights_id = qo::content_weights_id(o.engine.model_gguf, o.engine.turbo_pack); !weights_id.empty()) {
+                const std::string_view tier_word = o.resolved_profile == strix::profile::Name::standard
+                    ? std::string_view("exact")
+                    : std::string_view(strix::profile::name(o.resolved_profile));
+                const std::string levers = qo::serve_execution_levers(
+                    o.engine, engine.weight_pack_id(), mtp_windows, dflash_windows, !o.vision.empty(),
+                    o.vision_tensor_cores);
+                serve::bind_worker_execution_identity(config.deployment, "qwen3.8", weights_id, tier_word, levers);
+            } else {
+                std::cerr << "strix-cuda-qwen-serve: warning: content-based weights identity unavailable; "
+                             "omitting execution_identity so router admission refuses\n";
+            }
             const std::uint64_t max_pos = std::max<std::uint64_t>(1U, o.engine.max_positions);
             const std::uint64_t base_bytes = engine.session_bytes_at(0U);
             const std::uint64_t max_bytes = engine.session_bytes_at(max_pos);

@@ -1795,6 +1795,7 @@ void test_disk_root_fault_containment() {
             check(home.admit(0U, req) == 0U, "repub setup: cold admit");
             be.prefill(0U, std::span(prompt_a).first(8U), true);
             home.prompt_read(0U, req, std::span(prompt_a).first(8U));
+            home.flush_disk_roots();
             home.retire(0U, req, prompt_a, true);
             be.release(0U);
         }
@@ -2078,7 +2079,7 @@ void test_disk_root_pr4_hardening() {
     const auto base = fs::temp_directory_path() / "strix-cohort-disk-root-pr4-test";
     fs::remove_all(base);
 
-    // 1. Async background writer: slow/queued saves do not block prompt_read and drain cleanly on shutdown.
+    // 1. Async background writer: slow/queued saves do not block prompt_read; shutdown drops queued saves and finishes only the active one.
     {
         const auto dir = (base / "async-shutdown").string();
         ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
@@ -2137,7 +2138,7 @@ void test_disk_root_pr4_hardening() {
             check(be.saves.load(std::memory_order_relaxed) == 0,
                   "async shutdown: queued saves #2 and #3 did not block owner thread");
 
-            // Release the gate asynchronously after a short pause while ~CohortLaneStore() is draining.
+            // Release the gate asynchronously after a short pause while ~CohortLaneStore() is stopping.
             releaser = std::thread([&] {
                 std::this_thread::sleep_for(std::chrono::milliseconds(30));
                 {
@@ -2146,35 +2147,105 @@ void test_disk_root_pr4_hardening() {
                 }
                 gate_cv.notify_all();
             });
-        }  // ~CohortLaneStore() MUST drain all 3 queued saves cleanly before returning!
+        }  // ~CohortLaneStore() MUST drop queued saves #2/#3 and finish only active save #1!
         releaser.join();
 
-        check(be.saves.load(std::memory_order_relaxed) == 3,
-              "async shutdown: destructor drained all 3 queued saves cleanly");
+        check(be.saves.load(std::memory_order_relaxed) == 1 && entered_saves == 1,
+              "async shutdown: destructor finished only the active save and dropped queued saves");
         unsigned root_dirs = 0U;
         for (const auto& entry : fs::directory_iterator(dir)) {
             if (entry.is_directory() && entry.path().filename().string().rfind("root-", 0) == 0U) {
-                check(fs::exists(entry.path() / "manifest"), "async shutdown: drained root has published manifest");
+                check(fs::exists(entry.path() / "manifest"), "async shutdown: active root has published manifest");
                 ++root_dirs;
             }
         }
-        check(root_dirs == 3U, "async shutdown: all 3 distinct root directories published");
+        check(root_dirs == 1U, "async shutdown: only the active root directory published");
 
-        // Fresh store reloads all 3 roots cleanly from disk.
+        // Fresh store reloads active root r1 and misses dropped r2/r3.
         LaneBackend be_load(2);
         be_load.alignment = 4U;
         CohortRetention ret_load = retention(false);
         ret_load.disk_root_dir = dir;
         CohortLaneStore home_load(be_load, ret_load);
-        for (const auto* p : {&r1, &r2, &r3}) {
-            CohortRequest req = request(10U, *p, 2U);
+        {
+            CohortRequest req = request(10U, r1, 2U);
             req.stable_prefix = 8U;
             req.retain = false;
-            check(home_load.admit(0U, req) == 8U, "async shutdown: fresh store reloads drained root");
+            check(home_load.admit(0U, req) == 8U, "async shutdown: fresh store reloads active root r1");
             home_load.retire(0U, req, {}, false);
             be_load.release(0U);
         }
-        check(home_load.stats().disk_roots_loaded == 3U, "async shutdown: reloaded all 3 drained roots");
+        for (const auto* p : {&r2, &r3}) {
+            CohortRequest req = request(11U, *p, 2U);
+            req.stable_prefix = 8U;
+            req.retain = false;
+            check(home_load.admit(0U, req) == 0U, "async shutdown: dropped queued roots were not written");
+            home_load.retire(0U, req, {}, false);
+            be_load.release(0U);
+        }
+        check(home_load.stats().disk_roots_loaded == 1U, "async shutdown: reloaded only the 1 active root");
+    }
+
+    // 1b. Async pending byte cap bounds queued snapshots alongside the 16-count cap; flush_disk_roots drains accepted jobs.
+    {
+        const auto dir = (base / "async-byte-cap").string();
+        ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool first_started = false;
+        bool release_saves = false;
+
+        LaneBackend be(2);
+        be.alignment = 4U;
+        be.async_save_safe = true;
+        be.on_save_lane_state = [&](const std::string&) {
+            std::unique_lock<std::mutex> lock(gate_mu);
+            first_started = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lock, [&] { return release_saves; });
+        };
+
+        const Rows r1 = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+        const Rows r2 = {21, 22, 23, 24, 25, 26, 27, 28, 29, 30};
+        const Rows r3 = {31, 32, 33, 34, 35, 36, 37, 38, 39, 40};
+
+        CohortRetention ret = retention(false);
+        ret.disk_root_dir = dir;
+        // Each 8-token snapshot is 32 B rank payload + 32 B token ids = 64 B.
+        // Cap pending queue at 96 B so at most 1 queued snapshot fits while save #1 is active.
+        ret.disk_root_max_pending_bytes = 96U;
+        CohortLaneStore home(be, ret);
+
+        const auto enqueue_root = [&](std::uint64_t id, const Rows& p) {
+            CohortRequest req = request(id, p, 2U);
+            req.stable_prefix = 8U;
+            req.reuse = false;
+            check(home.admit(0U, req) == 0U, "async byte cap: cold admit");
+            be.prefill(0U, std::span(p).first(8U), true);
+            home.prompt_read(0U, req, std::span(p).first(8U));
+            home.retire(0U, req, p, true);
+            be.release(0U);
+        };
+
+        enqueue_root(1U, r1);
+        {
+            std::unique_lock<std::mutex> lock(gate_mu);
+            check(gate_cv.wait_for(lock, std::chrono::seconds(5), [&] { return first_started; }),
+                  "async byte cap: save #1 active");
+        }
+        enqueue_root(2U, r2);  // queued (64 B <= 96 B)
+        enqueue_root(3U, r3);  // dropped (64 + 64 = 128 B > 96 B)
+
+        {
+            std::lock_guard<std::mutex> lock(gate_mu);
+            release_saves = true;
+        }
+        gate_cv.notify_all();
+        home.flush_disk_roots();
+
+        check(be.saves.load(std::memory_order_relaxed) == 2 && home.stats().disk_roots_saved == 2U,
+              "async byte cap: active save #1 + in-budget save #2 flushed, over-budget save #3 dropped");
     }
 
     // 2. Byte quota / GC: STRIX_SERVE_DISK_ROOT_MAX_MB validation, oldest-first eviction, and busy-lock skip.

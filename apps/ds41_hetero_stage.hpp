@@ -86,7 +86,6 @@ public:
     // World 2: both ranks call it; while rank 0 waits, a 64-byte host exchange every 5 s keeps rank 1 (and the link) in
     // step, so no rank sits in a device exchange past the transport's no-progress limit; it ends with rank 0's verdict.
     void connect() {
-        if (o_.local) return;
         const auto beat = [&](std::uint32_t status) {  // 0 waiting, 1 connected, 2 failed (rank 1 gets rank 0's + negotiated flags)
             if (o_.world != 2U) return status;
             std::array<std::byte, 64> out{}, in{};
@@ -101,6 +100,10 @@ public:
             }
             return status;
         };
+        if (o_.local) {
+            if (o_.world == 2U) (void)beat(1U);
+            return;
+        }
         if (o_.rank != 0U) {
             std::uint32_t st = 0;
             while ((st = beat(0U)) == 0U) {

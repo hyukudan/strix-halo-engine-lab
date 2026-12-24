@@ -14,9 +14,12 @@
 #include "strix/spec/draft/drafter_discovery.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
 #include "strix/qwen35/mtp/mtp_draft_discovery.hpp"
+#include "strix/model_content_hash.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <ostream>
@@ -682,5 +685,71 @@ inline std::uint64_t handoff_numerical_id_config(std::string_view exact_name,con
     if(has_turbo_identity(config))
         id += "|"+turbo_identity(config);
     return fnv64(id);
+}
+
+inline constexpr std::string_view kServeHandoffNumericalName =
+    "strix-cuda-qwen-prefill:a8-single-profile:hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1";
+
+// Content-based SHA-256 weights identity over every GGUF split part (and optional converted TURBO pack).
+// Never falls back to filename or placeholder strings: returns empty when any file is missing or unhashable.
+inline std::string content_weights_id(const std::string& model_gguf, const std::string& turbo_pack = {}) {
+    if (model_gguf.empty()) return {};
+    try {
+        namespace fs = std::filesystem;
+        std::vector<::strix::ModelContentFile> files;
+        const auto parts = ::strix::weight_pack::gguf_parts(model_gguf);
+        if (parts.empty()) return {};
+        files.reserve(parts.size());
+        for (const auto& part : parts) {
+            const fs::path p(part);
+            std::error_code ec;
+            if (!fs::is_regular_file(p, ec) || ec) return {};
+            files.push_back({p.filename().generic_string(), p});
+        }
+        if (!turbo_pack.empty()) {
+            const auto pack_files = ::strix::pack_content_files(turbo_pack);
+            for (const auto& pf : pack_files) {
+                files.push_back({"turbo-pack/" + pf.logical_name, pf.path});
+            }
+        }
+        std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+            return a.logical_name < b.logical_name;
+        });
+        const auto digest = ::strix::build_model_content_identity(files);
+        if (!digest.valid()) return {};
+        return ::strix::model_content_identity_hex(digest);
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+// Execution-identity levers for CUDA Qwen serving: folds handoff_numerical_id_config(config),
+// numerical_identity(config).hash, and every bit-changing lever (omitting capacity-only slots).
+inline std::string serve_execution_levers(const qp::Config& config, std::string_view weight_pack_id,
+                                          bool mtp_windows, bool dflash_windows,
+                                          bool vision_enabled = false, bool vision_tensor_cores = false) {
+    char num_hex[17]{};
+    std::snprintf(num_hex, sizeof(num_hex), "%016llx",
+                  static_cast<unsigned long long>(handoff_numerical_id_config(kServeHandoffNumericalName, config)));
+    char nid_hex[17]{};
+    std::snprintf(nid_hex, sizeof(nid_hex), "%016llx",
+                  static_cast<unsigned long long>(numerical_identity(config).hash));
+    std::string levers = "backend=cuda-a8,max_pos=" + std::to_string(config.max_positions);
+    if (!weight_pack_id.empty()) {
+        std::string pack(weight_pack_id);
+        std::replace(pack.begin(), pack.end(), '|', '_');
+        levers += ",pack=" + pack;
+    }
+    levers += ",num=";
+    levers += num_hex;
+    levers += ",nid=";
+    levers += nid_hex;
+    if (config.qsa_kv_fp16) levers += ",kv=fp16";
+    if (config.decode_f32_residual) levers += ",res=f32";
+    if (config.diagnostic_bf16_mtp) levers += ",diag_bf16_mtp=1";
+    if (mtp_windows) levers += ",mtp=on";
+    if (dflash_windows) levers += ",dflash=on";
+    if (vision_enabled) levers += vision_tensor_cores ? ",vision=tc" : ",vision=on";
+    return levers;
 }
 }  // namespace strix::cuda::qwen_options

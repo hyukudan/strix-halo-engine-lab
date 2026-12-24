@@ -23,6 +23,13 @@ namespace {
 constexpr std::size_t kGenerationChars = 16;
 constexpr std::string_view kRootDirPrefix = "root-";
 constexpr std::size_t kMaxPendingDiskSaves = 16;
+constexpr std::uint64_t kMaxPendingDiskSaveBytes = 512ULL << 20;
+
+std::uint64_t snapshot_pending_bytes(const session::PrefixSnapshot& snap) noexcept {
+    const std::uint64_t token_bytes =
+        static_cast<std::uint64_t>(snap.state.tokens.size()) * sizeof(std::uint32_t);
+    return snap.state.bytes <= UINT64_MAX - token_bytes ? snap.state.bytes + token_bytes : UINT64_MAX;
+}
 
 std::string hex64(std::uint64_t value) {
     char hex[kGenerationChars + 1U];
@@ -128,6 +135,11 @@ CohortLaneStore::CohortLaneStore(CohortBackend& backend, CohortRetention retenti
             disk_root_max_bytes_ = retention_.disk_root_max_bytes != 0U
                 ? retention_.disk_root_max_bytes
                 : (env_max_mb << 20U);
+            disk_root_max_pending_bytes_ = retention_.disk_root_max_pending_bytes != 0U
+                ? retention_.disk_root_max_pending_bytes
+                : (retention_.policy.max_bytes != 0U
+                       ? std::min<std::uint64_t>(kMaxPendingDiskSaveBytes, retention_.policy.max_bytes)
+                       : kMaxPendingDiskSaveBytes);
             disk_root_dir_ = std::move(dir);
             disk_root_enabled_ = true;
             disk_root_async_ = backend_.lane_state_files_async_safe();
@@ -991,10 +1003,15 @@ void CohortLaneStore::flush_disk_roots() noexcept {
 }
 
 void CohortLaneStore::stop_disk_writer() noexcept {
+    std::deque<DiskRootSaveJob> dropped;
     {
         std::lock_guard<std::mutex> lock(disk_root_mutex_);
         disk_writer_stop_ = true;
+        dropped.swap(disk_writer_queue_);
+        disk_writer_pending_bytes_ = 0U;
+        if (!disk_writer_active_) disk_writer_idle_cv_.notify_all();
     }
+    dropped.clear();  // release pinned snapshots outside the mutex
     disk_writer_cv_.notify_all();
     if (disk_writer_thread_.joinable()) disk_writer_thread_.join();
 }
@@ -1005,12 +1022,12 @@ void CohortLaneStore::disk_writer_loop() noexcept {
         {
             std::unique_lock<std::mutex> lock(disk_root_mutex_);
             disk_writer_cv_.wait(lock, [this] { return disk_writer_stop_ || !disk_writer_queue_.empty(); });
-            if (disk_writer_queue_.empty()) {
-                if (disk_writer_stop_) break;
-                continue;
-            }
+            if (disk_writer_stop_) break;
+            if (disk_writer_queue_.empty()) continue;
             job = std::move(disk_writer_queue_.front());
             disk_writer_queue_.pop_front();
+            disk_writer_pending_bytes_ =
+                disk_writer_pending_bytes_ > job.bytes ? disk_writer_pending_bytes_ - job.bytes : 0U;
             disk_writer_active_ = true;
             disk_writer_active_hash_ = job.prefix_hash;
         }
@@ -1019,7 +1036,7 @@ void CohortLaneStore::disk_writer_loop() noexcept {
             std::lock_guard<std::mutex> lock(disk_root_mutex_);
             disk_writer_active_ = false;
             disk_writer_active_hash_.clear();
-            if (disk_writer_queue_.empty()) disk_writer_idle_cv_.notify_all();
+            if (disk_writer_queue_.empty() || disk_writer_stop_) disk_writer_idle_cv_.notify_all();
         }
     }
 }
@@ -1132,8 +1149,9 @@ void CohortLaneStore::save_disk_root(std::shared_ptr<const session::PrefixSnapsh
         auto prefix_hash = root_prefix_hash(contract, snap->state.tokens);
         auto entry_dir = root_entry_directory(disk_root_dir_, prefix_hash);
         auto layout = root_manifest_layout(contract, prefix_hash);
+        const std::uint64_t job_bytes = snapshot_pending_bytes(*snap);
         DiskRootSaveJob job{std::move(snap), std::move(contract), std::move(prefix_hash),
-                            std::move(entry_dir), std::move(layout)};
+                            std::move(entry_dir), std::move(layout), job_bytes};
         if (!disk_root_async_) {
             execute_disk_root_save(job);
             return;
@@ -1143,7 +1161,15 @@ void CohortLaneStore::save_disk_root(std::shared_ptr<const session::PrefixSnapsh
             if (disk_writer_stop_) return;
             for (auto& pending : disk_writer_queue_) {
                 if (pending.prefix_hash == job.prefix_hash) {
+                    const std::uint64_t base_bytes = disk_writer_pending_bytes_ > pending.bytes
+                        ? disk_writer_pending_bytes_ - pending.bytes
+                        : 0U;
+                    if (job_bytes > disk_root_max_pending_bytes_ ||
+                        base_bytes > disk_root_max_pending_bytes_ - job_bytes) {
+                        return;
+                    }
                     pending = std::move(job);
+                    disk_writer_pending_bytes_ = base_bytes + job_bytes;
                     return;
                 }
             }
@@ -1152,10 +1178,15 @@ void CohortLaneStore::save_disk_root(std::shared_ptr<const session::PrefixSnapsh
                 return;
             }
             if (disk_writer_queue_.size() >= kMaxPendingDiskSaves) return;
-            disk_writer_queue_.push_back(std::move(job));
+            if (job_bytes > disk_root_max_pending_bytes_ ||
+                disk_writer_pending_bytes_ > disk_root_max_pending_bytes_ - job_bytes) {
+                return;
+            }
             if (!disk_writer_thread_.joinable()) {
                 disk_writer_thread_ = std::thread(&CohortLaneStore::disk_writer_loop, this);
             }
+            disk_writer_queue_.push_back(std::move(job));
+            disk_writer_pending_bytes_ += job_bytes;
         }
         disk_writer_cv_.notify_one();
     } catch (...) {

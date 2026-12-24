@@ -247,7 +247,11 @@ StreamListener::StreamListener(const std::string& host, std::uint16_t port, std:
     if (s == kBad) sys_fail(label_, "socket");
     fd_ = static_cast<std::intptr_t>(s);
     int one = 1;
+#if defined(_WIN32)
+    (void)::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one));
+#else
     (void)::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+#endif
     if (::bind(s, res->ai_addr, static_cast<socklen_t>(res->ai_addrlen)) != 0) sys_fail(label_, "bind " + host + ":" + service);
     if (::listen(s, 4) != 0) sys_fail(label_, "listen");
     sockaddr_storage a{};
