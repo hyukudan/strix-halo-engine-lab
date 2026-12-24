@@ -74,10 +74,11 @@ int main() {
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, false, g::Override::w4a4) == g::Body::incumbent, "exact", rows);
         // No body: other backends, and formats without a block-scaled body (MXFP8 coda, GGUF, EXL3).
         check(g::select(g::ExpertWeights::nvfp4, sm90, rows, true, g::Override::w4a4) == g::Body::incumbent, "nvfp4 other backend", rows);
-        // RDNA: NVFP4 / MXFP8 banks take the integer W4A4 body on prefill launches only, and only when asked.
+        // RDNA 3.5: NVFP4 / MXFP8 banks take the integer W4A4 body across small_m (R<=16), mid (R<=64) and prefill
+        // when explicitly asked (Override::w4a4); default table stays incumbent in FAST/TURBO, and EXACT never selects it.
         for (const auto weights : {g::ExpertWeights::nvfp4, g::ExpertWeights::mxfp8}) {
-            check(g::select(weights, rdna35, rows, true, g::Override::w4a4) == (small ? g::Body::incumbent : g::Body::grouped_iu4a4),
-                  "rdna integer body: explicit, prefill only", rows);
+            check(g::select(weights, rdna35, rows, true, g::Override::w4a4) == g::Body::grouped_iu4a4,
+                  "rdna35 integer body: explicit across small_m / mid / prefill", rows);
             check(g::select(weights, rdna35, rows, true) == g::Body::incumbent && g::select(weights, rdna35, rows, g::Tier::turbo) == g::Body::incumbent,
                   "rdna integer body is opt-in in every tier", rows);
             check(g::select(weights, rdna35, rows, false, g::Override::w4a4) == g::Body::incumbent, "rdna exact", rows);

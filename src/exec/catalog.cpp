@@ -49,7 +49,8 @@ double peak_tops(const device::Peaks& peaks) {
     if constexpr (Act == OperandClass::f16_mma) return peaks.fp16;
     if constexpr (Act == OperandClass::fp8_mma) return peaks.fp8;
     if constexpr (Act == OperandClass::fp4_mma) return peaks.fp4;
-    if constexpr (Act == OperandClass::a8_imma || Act == OperandClass::a4_imma) return peaks.int8;
+    if constexpr (Act == OperandClass::a8_imma) return peaks.int8;
+    if constexpr (Act == OperandClass::a4_imma) return peaks.int4 > 0.0 ? peaks.int4 : peaks.int8;
     // The profile's tensor INT8 rate does not price scalar DP4A.
     return 0; // Populate when admitting an operand class with a matching device fact.
 }

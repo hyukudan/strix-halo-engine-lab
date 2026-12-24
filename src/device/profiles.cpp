@@ -46,7 +46,8 @@ Profile parse_profile(const Table& row) {
         field<std::string>(row, "vendor"), field<std::string>(row, "arch"),
         unsigned_field<std::uint64_t>(row, "memory_bytes"), real_field(row, "memory_gbytes_ps"),
         {real_field(peaks, "fp32"), real_field(peaks, "fp16"), real_field(peaks, "bf16"),
-         real_field(peaks, "fp8"), real_field(peaks, "fp4"), real_field(peaks, "int8")},
+         real_field(peaks, "fp8"), real_field(peaks, "fp4"), real_field(peaks, "int8"),
+         peaks.contains("int4") ? real_field(peaks, "int4") : 0.0},
         unsigned_field<std::uint32_t>(row, "units"), field<std::string>(row, "unit_kind"),
         unsigned_field<std::uint32_t>(pcie, "gen"), unsigned_field<std::uint32_t>(pcie, "width"),
         field<std::string>(row, "host_link"), field<bool>(row, "unified"), field<std::string>(row, "measured"),
@@ -96,7 +97,7 @@ Profile parse_profile(const Table& row) {
     if (profile.unmeasured && (!profile.measured.empty() || profile.lowbit_rows.small_rows != 0 ||
                                given(profile.memory_gbytes_ps) || given(profile.peaks.fp32) ||
                                given(profile.peaks.fp16) || given(profile.peaks.bf16) || given(profile.peaks.fp8) ||
-                               given(profile.peaks.fp4) || given(profile.peaks.int8) ||
+                               given(profile.peaks.fp4) || given(profile.peaks.int8) || given(profile.peaks.int4) ||
                                !profile.legacy_hip_receipt_product.empty()))
         throw std::invalid_argument("device profiles: an unmeasured profile cannot supply measured fields, rates, schedules or receipts");
     return profile;
@@ -225,7 +226,9 @@ std::string catalogue_toml() {
         if (!p.memory_source.empty()) os << "memory_source = " << quoted(p.memory_source) << "\n";
         os << "memory_gbytes_ps = " << num(p.memory_gbytes_ps) << "\n"
            << "peaks = { fp32 = " << num(p.peaks.fp32) << ", fp16 = " << num(p.peaks.fp16) << ", bf16 = " << num(p.peaks.bf16)
-           << ", fp8 = " << num(p.peaks.fp8) << ", fp4 = " << num(p.peaks.fp4) << ", int8 = " << num(p.peaks.int8) << " }\n"
+           << ", fp8 = " << num(p.peaks.fp8) << ", fp4 = " << num(p.peaks.fp4) << ", int8 = " << num(p.peaks.int8);
+        if (p.peaks.int4 != 0.0) os << ", int4 = " << num(p.peaks.int4);
+        os << " }\n"
            << "units = " << p.units << "\n"
            << "unit_kind = " << quoted(p.unit_kind) << "\n"
            << "pcie = { gen = " << p.pcie_gen << ", width = " << p.pcie_width << " }\n"
