@@ -433,30 +433,37 @@ public:
             throw;
         }
     }
+    void ensure_dummy(hipStream_t stream, bool track_event) {
+        if (dummy_local_) return;
+        const std::size_t cap = capacity();
+        if (!cap) return;
+        if (track_event && !dummy_ready_)
+            check(hipEventCreateWithFlags(&dummy_ready_, witness_flags), "gpu-direct scratch event");
+        check(hipMalloc(&dummy_local_, cap), "gpu-direct scratch");
+        try { check(hipMalloc(&dummy_remote_, cap), "gpu-direct scratch"); }
+        catch (...) { (void)hipFree(dummy_local_); dummy_local_ = nullptr; throw; }
+        bool memsetting = false;
+        try {
+            check(hipMemsetAsync(dummy_local_, 0, cap, stream), "gpu-direct scratch");
+            memsetting = true;
+            if (track_event) {
+                check(hipEventRecord(dummy_ready_, stream), "gpu-direct scratch event");
+                dummy_pending_ = true;
+            }
+        } catch (...) {
+            if (!memsetting) {
+                (void)hipFree(dummy_remote_); dummy_remote_ = nullptr;
+                (void)hipFree(dummy_local_); dummy_local_ = nullptr;
+            } else {
+                dummy_untracked_ = true;
+            }
+            throw;
+        }
+    }
     // An internal exchange with the early receive's geometry (scratch buffers, a reserved control identity); `next`:
     // the geometry whose receive it posts before its own TX (the real exchange after a wrong guess), or none.
     void dummy(hipStream_t stream, const Geometry* next) {
-        if (!dummy_local_) {
-            if (!dummy_ready_) check(hipEventCreateWithFlags(&dummy_ready_, witness_flags), "gpu-direct scratch event");
-            check(hipMalloc(&dummy_local_, capacity()), "gpu-direct scratch");
-            try { check(hipMalloc(&dummy_remote_, capacity()), "gpu-direct scratch"); }
-            catch (...) { (void)hipFree(dummy_local_); dummy_local_ = nullptr; throw; }
-            bool memsetting = false;
-            try {
-                check(hipMemsetAsync(dummy_local_, 0, capacity(), stream), "gpu-direct scratch");
-                memsetting = true;
-                check(hipEventRecord(dummy_ready_, stream), "gpu-direct scratch event");
-                dummy_pending_ = true;
-            } catch (...) {
-                if (!memsetting) {
-                    (void)hipFree(dummy_remote_); dummy_remote_ = nullptr;
-                    (void)hipFree(dummy_local_); dummy_local_ = nullptr;
-                } else {
-                    dummy_untracked_ = true;
-                }
-                throw;
-            }
-        }
+        ensure_dummy(stream, true);
         const Geometry guessed = prepost_.geometry;
         begin(stream, dummy_local_, guessed, ExchangeIdentity{0U, 0U, 4U, 0xFFFFFFFFU}, next, trace_ ? trace_wall_ns() : 0U);
         finish(stream, dummy_remote_);
@@ -632,8 +639,9 @@ public:
                 if (active && owner.boot_stream_ &&
                     !xport::stream_retired(owner.boot_stream_, std::chrono::steady_clock::now() + owner.options_.timeout)) {
                     owner.untracked_ = true;
+                    owner.dummy_untracked_ = true;
                     owner.cancel("warmup stream did not retire");
-                    return;  // stream may still access temporary buffers or imported arenas
+                    return;  // stream may still access temporary buffers, dummy scratch, or imported arenas
                 }
                 if (local) (void)hipFree(local);
                 if (remote) (void)hipFree(remote);
@@ -641,14 +649,27 @@ public:
             }
         } buffers{*this, std::exchange(trace_, nullptr)};
         hipStream_t stream = boot_stream();
-        check(hipMalloc(&buffers.local, bytes), "warmup buffer");
-        check(hipMalloc(&buffers.remote, bytes), "warmup buffer");
-        buffers.active = true;
-        check(hipMemsetAsync(buffers.local, 0, bytes, stream), "warmup buffer");
+        void *src = nullptr, *dst = nullptr;
+        if (policy_.prepost) {
+            // Preallocate and zero-init the prepost-miss dummy() scratch buffers here so the
+            // first runtime prepost miss never incurs a lazy 2x hipMalloc + memset stall, while
+            // keeping setups with prepost disabled free of extra VRAM overhead.
+            buffers.active = true;
+            ensure_dummy(stream, false);
+            src = dummy_local_;
+            dst = dummy_remote_;
+        } else {
+            check(hipMalloc(&buffers.local, bytes), "warmup buffer");
+            check(hipMalloc(&buffers.remote, bytes), "warmup buffer");
+            buffers.active = true;
+            check(hipMemsetAsync(buffers.local, 0, bytes, stream), "warmup buffer");
+            src = buffers.local;
+            dst = buffers.remote;
+        }
         const Geometry g = geometry(bytes, static_cast<unsigned>(links_.size()));
         awake_.touch();
-        begin(stream, buffers.local, g, ExchangeIdentity{0U, 0U, 4U, 0xFFFFFFFFU}, nullptr, 0U);
-        finish(stream, buffers.remote);
+        begin(stream, src, g, ExchangeIdentity{0U, 0U, 4U, 0xFFFFFFFFU}, nullptr, 0U);
+        finish(stream, dst);
         collect();
         const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
         try {

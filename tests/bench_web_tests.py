@@ -824,6 +824,161 @@ class BenchWebTests(unittest.TestCase):
         self.assertEqual(self.fake.auth_headers[-1], "Bearer explicit-hook-key")
         self.assertNotIn("explicit-hook-key", json.dumps(event))
 
+    def test_multi_turn_arm_isolation_on_shared_url(self) -> None:
+        # Simulate a server whose prefix cache remembers exact Turn-0 prompts across arms.
+        seen_turn0_prompts: set[str] = set()
+        orig_mode = self.fake.mode
+
+        # Track whether Turn 0 of Arm B hits Arm A's prompt when sharing one URL.
+        self.fake.mode = "multi_turn_cache"
+        status, _, data = _http_request(
+            self.port,
+            "POST",
+            "/v1/bench/run",
+            token=self.token,
+            body={
+                "workloads": ["multi_turn"],
+                "passes": 1,
+                "concurrency": [1],
+                "max_tokens": 64,
+                "seed": 77,
+                "arms": [
+                    {"name": "A", "url": self.fake.url},
+                    {"name": "B", "url": self.fake.url},
+                ],
+            },
+        )
+        self.assertEqual(status, 202)
+        detail = self._wait_run_done(json.loads(data)["id"])
+        self.assertEqual(detail["status"], "done")
+        arm_a_t0 = [s for s in detail["samples"] if s["arm"] == "A" and s["turn"] == 0]
+        arm_b_t0 = [s for s in detail["samples"] if s["arm"] == "B" and s["turn"] == 0]
+        self.assertEqual(len(arm_a_t0), 1)
+        self.assertEqual(len(arm_b_t0), 1)
+        self.assertNotEqual(arm_a_t0[0]["prompt_sha256"], arm_b_t0[0]["prompt_sha256"])
+        for req in self.fake.requests:
+            msgs = req.get("messages") or []
+            if len(msgs) == 1:
+                seen_turn0_prompts.add(msgs[0]["content"])
+        self.assertEqual(len(seen_turn0_prompts), 2)
+
+        # When arms target two distinct server URLs, multi_turn Turn-0 prompts remain identical.
+        other_fake = FakeSSEServer()
+        other_fake.mode = "multi_turn_cache"
+        other_fake.start()
+        try:
+            status2, _, data2 = _http_request(
+                self.port,
+                "POST",
+                "/v1/bench/run",
+                token=self.token,
+                body={
+                    "workloads": ["multi_turn"],
+                    "passes": 1,
+                    "concurrency": [1],
+                    "max_tokens": 64,
+                    "seed": 77,
+                    "arms": [
+                        {"name": "A", "url": self.fake.url},
+                        {"name": "B", "url": other_fake.url},
+                    ],
+                },
+            )
+            self.assertEqual(status2, 202)
+            detail2 = self._wait_run_done(json.loads(data2)["id"])
+            self.assertEqual(detail2["status"], "done")
+            a2_t0 = [s for s in detail2["samples"] if s["arm"] == "A" and s["turn"] == 0]
+            b2_t0 = [s for s in detail2["samples"] if s["arm"] == "B" and s["turn"] == 0]
+            self.assertEqual(a2_t0[0]["prompt_sha256"], b2_t0[0]["prompt_sha256"])
+        finally:
+            other_fake.stop()
+            self.fake.mode = orig_mode
+
+    def test_store_concurrent_write_append_and_read_run(self) -> None:
+        run_id = "concurrent-store-test"
+        base_doc = {
+            "id": run_id,
+            "status": "running",
+            "created_at": "2026-12-24T00:00:00Z",
+            "finished_at": None,
+            "arms": [],
+            "plan": {},
+            "summary": [],
+        }
+        self.server.store.create_run(run_id, base_doc)
+        errors: list[Exception] = []
+        barrier = threading.Barrier(3)
+
+        def writer() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for i in range(25):
+                    doc = dict(base_doc, status="done" if i == 24 else "running", seq=i)
+                    self.server.store.write_run(run_id, doc)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def appender() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for i in range(25):
+                    self.server.store.append_sample(run_id, {"arm": "A", "pass": i, "valid": True})
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def reader() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for _ in range(25):
+                    doc = self.server.store.read_run(run_id)
+                    self.assertIsNotNone(doc)
+                    detail = self.server.store.get_run_detail(run_id)
+                    self.assertIsNotNone(detail)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=writer),
+            threading.Thread(target=appender),
+            threading.Thread(target=reader),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+        self.assertEqual(errors, [])
+        final_detail = self.server.store.get_run_detail(run_id)
+        self.assertIsNotNone(final_detail)
+        self.assertEqual(final_detail["status"], "done")
+        self.assertEqual(len(final_detail["samples"]), 25)
+
+    def test_remote_target_url_origin_allowed_for_dashboard(self) -> None:
+        remote_server = web_server.create_server(
+            host="127.0.0.1",
+            port=0,
+            runs_dir=self.runs_dir,
+            target_url="http://10.0.0.5:8080/",
+            token="remote-tok",
+        )
+        remote_port = remote_server.server_address[1]
+        t = threading.Thread(target=remote_server.serve_forever, daemon=True)
+        t.start()
+        try:
+            status_ok, headers_ok, _ = _http_request(
+                remote_port, "GET", "/v1/bench/suites", token="remote-tok", origin="http://10.0.0.5:8080"
+            )
+            self.assertEqual(status_ok, 200)
+            self.assertEqual(headers_ok.get("access-control-allow-origin"), "http://10.0.0.5:8080")
+
+            status_bad, _, _ = _http_request(
+                remote_port, "GET", "/v1/bench/suites", token="remote-tok", origin="https://evil.example"
+            )
+            self.assertEqual(status_bad, 403)
+        finally:
+            remote_server.shutdown()
+            remote_server.server_close()
+            t.join(timeout=5.0)
+
 
 class StatsTests(unittest.TestCase):
     """Pure-stdlib paired ABBA statistics tests (PR-3)."""

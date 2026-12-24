@@ -86,10 +86,19 @@ def deterministic_nonce(
     pass_idx: int,
     lane_idx: int,
     turn_idx: int = 0,
+    *,
+    arm_salt: str | None = None,
 ) -> str:
-    """Deterministic per-pass nonce independent of arm name so A/B arms receive identical prompts."""
-    raw = f"{seed}:{workload_id}:{concurrency}:{pass_idx}:{lane_idx}:{turn_idx}".encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()[:16]
+    """Deterministic per-pass nonce.
+
+    Independent of arm name by default so single-turn A/B arms receive identical
+    prompts. Pass arm_salt (for multi_turn arms sharing a server origin) to isolate
+    retained prefix caches between arms without changing prompt structure or length.
+    """
+    raw_str = f"{seed}:{workload_id}:{concurrency}:{pass_idx}:{lane_idx}:{turn_idx}"
+    if arm_salt is not None:
+        raw_str = f"{raw_str}:{arm_salt}"
+    return hashlib.sha256(raw_str.encode("utf-8")).hexdigest()[:16]
 
 
 def percentile(values: list[float], q: float) -> float | None:
@@ -908,12 +917,18 @@ class BenchRunner:
                     break
                 self._probe_arm(arm, resolved_keys[idx])
 
+            arm_origins = [_url_origin(str(arm.get("url", self.default_target_url))) for arm in run_doc["arms"]]
+            origin_counts: dict[tuple[str, str, int], int] = {}
+            for origin in arm_origins:
+                origin_counts[origin] = origin_counts.get(origin, 0) + 1
+
             for idx, arm in enumerate(run_doc["arms"]):
                 if job.is_cancelled():
                     break
                 arm_name = arm["name"]
                 arm_key = resolved_keys[idx]
                 endpoint = _chat_endpoint(str(arm["url"]))
+                shares_origin = origin_counts.get(arm_origins[idx], 0) > 1
                 context_limit = arm.get("context_tokens") if isinstance(arm.get("context_tokens"), int) else None
 
                 for workload in workloads:
@@ -974,7 +989,10 @@ class BenchRunner:
                                 })
 
                                 if sub_kind == "multi_turn":
-                                    nonce = deterministic_nonce(seed, effective_wid, c, pass_idx, 0, 0)
+                                    arm_salt = f"arm-{idx}:{arm_name}" if shares_origin else None
+                                    nonce = deterministic_nonce(
+                                        seed, effective_wid, c, pass_idx, 0, 0, arm_salt=arm_salt
+                                    )
                                     history: list[dict[str, str]] = []
                                     for turn_idx, turn in enumerate(turns or []):
                                         if job.is_cancelled():

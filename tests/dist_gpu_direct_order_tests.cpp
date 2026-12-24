@@ -456,10 +456,15 @@ void warmup_collective() {
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> trace(std::tmpfile(), &std::fclose);
     require(trace != nullptr, "trace file");
     direct->set_trace(trace.get());
+    const unsigned creations_after_setup = script.creations;
+    direct->expect_next(8192, 2);
     exchange(*direct, 8192);
+    // Trigger a prepost miss: dummy() must reuse buffers preallocated by warmup() without lazy event creation.
+    exchange(*direct, 128);
     direct->quiesce(nullptr);
-    require(script.flag() == 1U && direct->stats().exchanges == 1U && !direct->stats().prepost_misses,
-            "post-warmup exchange did not start cleanly at sequence 1");
+    require(script.creations == creations_after_setup, "post-warmup prepost miss lazily allocated dummy resources");
+    require(direct->stats().prepost_misses == 1U && direct->stats().exchanges == 3U && !script.unsafe_tx,
+            "post-warmup exchange and prepost-miss recovery failed");
     bool rejected = false;
     try { direct->warmup(); } catch (const std::logic_error&) { rejected = true; }
     require(rejected, "warmup must refuse after the first exchange");
