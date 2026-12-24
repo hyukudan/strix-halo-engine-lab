@@ -44,6 +44,15 @@ std::vector<std::uint8_t> make_rows(const strix::engram::RowFormat& f, std::uint
     std::vector<std::uint8_t> rows(static_cast<std::size_t>(count) * f.bytes());
     for (std::uint32_t i = 0; i < count; ++i) {
         std::uint8_t* r = rows.data() + static_cast<std::size_t>(i) * f.bytes();
+        if (f.scale == strix::engram::RowScale::bf16) {
+            for (std::uint32_t j = 0; j < f.elements; ++j) {
+                const float v = g.uniform(-2.0F, 2.0F);
+                const std::uint16_t b = strix::weight::scalar_float::bf16_encode(v);
+                r[2U * j] = static_cast<std::uint8_t>(b & 0xFFU);
+                r[2U * j + 1U] = static_cast<std::uint8_t>(b >> 8U);
+            }
+            continue;
+        }
         for (std::uint32_t j = 0; j < f.elements; ++j) {
             auto c = static_cast<std::uint8_t>((i * 37U + j * 11U + (g.next() & 3U)) & 0xFFU);
             if (!nan && (c & 0x7FU) == 0x7FU) c = static_cast<std::uint8_t>(c ^ 1U);
@@ -228,9 +237,11 @@ int main() {
     decode_case(RowScale::e8m0_per32, 256U);  // DS41 rows (264 B)
     decode_case(RowScale::none, 96U);         // model-B rows (96 B)
     decode_case(RowScale::f32_per_row, 64U);
+    decode_case(RowScale::bf16, 96U);         // HF Hy4.1 BF16 rows (192 B)
     decode_bf16_case(RowScale::e8m0_per32, 256U);
     decode_bf16_case(RowScale::none, 96U);
     decode_bf16_case(RowScale::f32_per_row, 64U);  // the one scale whose products need the rounding
+    decode_bf16_case(RowScale::bf16, 96U);
     decode_bf16_ds41_exhaustive();
     head_rms_case(96U, 16U, 9U, false);  // model-B geometry
     head_rms_case(96U, 16U, 2U, true);

@@ -64,6 +64,14 @@ bool products_fit_int64(const Spec& s) {
 
 void decode_row(const RowFormat& fmt, std::span<const std::uint8_t> bytes, std::span<float> out) {
     require(bytes.size() == fmt.bytes() && out.size() == fmt.elements, "Engram row decode size");
+    if (fmt.scale == RowScale::bf16) {
+        for (std::uint32_t j = 0; j < fmt.elements; ++j) {
+            const std::uint32_t lo = bytes[2U * j];
+            const std::uint32_t hi = bytes[2U * j + 1U];
+            out[j] = weight::scalar_float::u2f((lo | (hi << 8U)) << 16U);
+        }
+        return;
+    }
     const std::uint8_t* scales = bytes.data() + fmt.elements;
     float row_scale = 1.0F;
     if (fmt.scale == RowScale::f32_per_row) std::memcpy(&row_scale, scales, sizeof(float));

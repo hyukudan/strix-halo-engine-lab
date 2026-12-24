@@ -43,7 +43,7 @@ namespace strix::hy4::hipbind {
 enum class NextnHead : std::uint8_t { full, q8, q4 };
 
 struct ForwardOptions {
-    std::vector<std::filesystem::path> parts;  // the pack's GGUF parts (all of them; the Engram table is read by row)
+    std::vector<std::filesystem::path> parts;  // GGUF parts or a single HF checkpoint directory / index JSON
     std::uint32_t depth = 0;                   // 0: the pack's depth; else Config::truncated(depth)
     std::uint32_t first = 0, last = 0;         // trunk layers of this rank; last 0 = depth
     std::uint32_t context = 4096;              // positions this forward may hold
@@ -77,7 +77,8 @@ struct LoadReport {
     double seconds = 0;
     std::uint64_t bytes = 0;
     std::uint32_t tensors = 0;
-    std::string queue_line;  // core::weight_load_line of each part
+    std::string queue_line;       // core::weight_load_line of each part (and source identity notes)
+    std::string source_identity;  // non-empty when the TensorSource applied a lossy load-time transcode
 };
 
 struct StepTimes {  // ms of the last step, by stage family (device-synchronised per stage only when timing is on)

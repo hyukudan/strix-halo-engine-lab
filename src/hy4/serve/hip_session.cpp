@@ -1,5 +1,7 @@
 #include "hy4/serve/session_service.hpp"
 
+#include "strix/hy4/hf_assets.hpp"
+
 #include "hy4/hip/cohort_backend.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_prime.hpp"
@@ -610,7 +612,7 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
         if (options.sessions)
             sv::bind_pair_turns(hooks, api, topology, "hy4-chat", local->forward.slot_state_bytes(native.context));
     }
-    auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
+    auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(::strix::hy4::load_hy4_tokenizer(options.gguf));
     auto service = std::make_unique<sv::PairCohortService>(local->backend, *link, schedule, std::move(hooks), replica,
                         std::move(api), sv::ApiTokenizerBinding(std::move(tokenizer)), 64U, std::function<bool()>{}, local);
     if (!options.prompt_u32.empty())
@@ -738,7 +740,7 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
         out.set("prefill_route", sv::Json(prefill_route));
         out.set("hy4_drafters", sv::Json(drafters));
     };
-    auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
+    auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(::strix::hy4::load_hy4_tokenizer(options.gguf));
     auto service = std::make_unique<sv::PairCohortService>(local->lane, transport, schedule, std::move(hooks), replica,
                         std::move(api), sv::ApiTokenizerBinding(std::move(tokenizer)), 64U, std::function<bool()>{}, local);
     if (!options.prompt_u32.empty())
@@ -787,7 +789,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.context = static_cast<std::uint32_t>(context);
     native.prompt_window_band = window_band == hp::kNoPromptBound ? 0U : window_band;
     native.verify_rows = decode.verify_rows;
-    for (const auto& part : weight_pack::gguf_parts(options.gguf)) native.parts.emplace_back(part);
+    if (::strix::hy4::is_hf_checkpoint_path(options.gguf)) native.parts.emplace_back(options.gguf);
+    else for (const auto& part : weight_pack::gguf_parts(options.gguf)) native.parts.emplace_back(part);
     // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF; the forward consumes
     // the head class and the other stage classes are declined by name (hy4/hy4_rot_lut.hpp).
     native.rot_lut = ::strix::hy4::forward_rot_lut_pack(native.parts, resolved->resolution.profile, std::cerr);
@@ -857,7 +860,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         execution_identity = router_identity(options, model, resolved->resolution.fingerprint(), "one-node",
                                              ::strix::hy4::rot_lut_route(native.rot_lut.get()));
     }
-    auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
+    auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(::strix::hy4::load_hy4_tokenizer(options.gguf));
 #ifdef STRIX_HY4_SERVE_VISION
     std::shared_ptr<VisionStack> vision_stack;
     if (!options.vision.empty()) {

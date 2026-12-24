@@ -22,15 +22,21 @@ inline constexpr unsigned row_prep_wave = 32U, row_prep_threads = 256U, row_prep
 
 template <RowScale Scale, std::size_t Elements>
 __device__ __forceinline__ float row_value_device(const unsigned char* __restrict__ row, unsigned j) {
-    const float v = ::strix::weight::scalar_float::e4m3(row[j]);
-    if constexpr (Scale == RowScale::e8m0_per32) {
-        return v * ::strix::weight::scalar_float::e8m0(row[static_cast<unsigned>(Elements) + j / 32U]);
-    } else if constexpr (Scale == RowScale::f32_per_row) {
-        float s;
-        __builtin_memcpy(&s, row + Elements, sizeof(float));
-        return v * s;
+    if constexpr (Scale == RowScale::bf16) {
+        const std::uint32_t lo = row[2U * j];
+        const std::uint32_t hi = row[2U * j + 1U];
+        return ::strix::weight::scalar_float::u2f((lo | (hi << 8U)) << 16U);
     } else {
-        return v;
+        const float v = ::strix::weight::scalar_float::e4m3(row[j]);
+        if constexpr (Scale == RowScale::e8m0_per32) {
+            return v * ::strix::weight::scalar_float::e8m0(row[static_cast<unsigned>(Elements) + j / 32U]);
+        } else if constexpr (Scale == RowScale::f32_per_row) {
+            float s;
+            __builtin_memcpy(&s, row + Elements, sizeof(float));
+            return v * s;
+        } else {
+            return v;
+        }
     }
 }
 

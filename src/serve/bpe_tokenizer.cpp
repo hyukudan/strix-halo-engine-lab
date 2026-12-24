@@ -339,6 +339,16 @@ bool field_is_unset(const Json& object, std::string_view name) {
     return !field || field->is_null();
 }
 
+bool normalizer_is_unset_or_empty(const Json& root) {
+    const auto* norm = root.find("normalizer");
+    if (!norm || norm->is_null()) return true;
+    if (field_is_string(*norm, "type", "Sequence")) {
+        const auto* seq = norm->find("normalizers");
+        return seq && seq->is_array() && seq->as_array().empty();
+    }
+    return false;
+}
+
 bool plain_hf_byte_bpe_layout(const Json& root, const Json& model, const Json& pre, const Json& split, const Json& bytelevel,
                                bool validated_prefix) {
     const auto* decoder = root.find("decoder");
@@ -360,6 +370,22 @@ bool isolated_regex(const Json& split, std::string_view expression) {
     const auto* pattern = split.find("pattern");
     return field_is_string(split, "type", "Split") && field_is_string(split, "behavior", "Isolated") &&
            field_is_bool(split, "invert", false) && pattern && field_is_string(*pattern, "Regex", expression);
+}
+
+bool isolating_splits_layout(const Json::Array& stages) {
+    constexpr auto cjk = u8"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+";
+    const std::string_view cjk_pattern(reinterpret_cast<const char*>(cjk));
+    constexpr std::string_view classes =
+        "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+"
+        "|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+"
+        "| ?[\\p{P}\\p{S}]+[\r\n]*"
+        "|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
+    return stages.size() == 4U &&
+           isolated_regex(stages[0], R"(\p{N}{1,3})") &&
+           isolated_regex(stages[1], cjk_pattern) &&
+           isolated_regex(stages[2], classes) &&
+           field_is_string(stages[3], "type", "ByteLevel") &&
+           field_is_bool(stages[3], "add_prefix_space", false) && field_is_bool(stages[3], "use_regex", false);
 }
 
 bool decimal_triplet_layout(const Json::Array& stages) {
@@ -776,9 +802,12 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_hf(const std::string& pat
     const auto* ignore = model->find("ignore_merges");
     const bool is_decimal = strict && seq && seq->is_array() && field_is_string(*pre, "type", "Sequence") &&
                             decimal_triplet_layout(seq->as_array());
-    if (!seq || !seq->is_array() || (seq->size() != 2U && !is_decimal) ||
+    const bool is_isolating = strict && seq && seq->is_array() && field_is_string(*pre, "type", "Sequence") &&
+                              isolating_splits_layout(seq->as_array());
+    const bool normalizer_ok = is_isolating ? normalizer_is_unset_or_empty(root) : field_is_unset(root, "normalizer");
+    if (!seq || !seq->is_array() || (seq->size() != 2U && !is_decimal && !is_isolating) ||
         (strict ? (ignore && !ignore->is_bool()) : !field_is_bool(*model, "ignore_merges", true)) ||
-        !field_is_unset(root, "normalizer")) {
+        !normalizer_ok) {
         throw std::invalid_argument("tokenizer: " + path + " has an unsupported byte-level BPE layout");
     }
     const auto& split = seq->as_array()[0];
@@ -800,7 +829,8 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_hf(const std::string& pat
         (!model->find("byte_fallback") || model->find("byte_fallback")->is_bool()) &&
         (!unk || unk->is_null() || (unk->is_string() && vocab->find(unk->as_string()))) &&
         raw_prefix_template(root, *vocab);
-    if ((!is_glm && !is_o200k && !is_qwen && !decimal_layout) ||
+    const bool isolating_layout = is_isolating && plain_layout;
+    if ((!is_glm && !is_o200k && !is_qwen && !decimal_layout && !isolating_layout) ||
         (strict && !plain_layout && !decimal_layout) || !field_is_string(bytelevel, "type", "ByteLevel")) {
         throw std::invalid_argument("tokenizer: " + path + " has an unsupported byte-level pre-tokenizer");
     }
@@ -845,7 +875,7 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_hf(const std::string& pat
         }
     }
     auto out = from_parts(std::move(tokens), std::move(types), merges,
-                          is_decimal ? "decimal-triplets" : is_o200k ? "o200k" : is_qwen ? "qwen35" : "glm4");
+                          is_decimal ? "decimal-triplets" : is_isolating ? "hy_v4" : is_o200k ? "o200k" : is_qwen ? "qwen35" : "glm4");
     auto& impl = *const_cast<BpeTokenizer&>(*out).impl_;
     if (strict) {
         if (is_decimal) {

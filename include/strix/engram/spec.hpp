@@ -19,16 +19,19 @@
 
 namespace strix::engram {
 
-// Scale carried by a stored row. e8m0_per32: one E8M0 byte per 32 elements after the codes (DS41, 264-byte rows);
+// Scale / storage format carried by a stored row. e8m0_per32: one E8M0 byte per 32 elements after the codes (DS41, 264-byte rows);
 // none: raw E4M3 codes (packs storing bare codes: the per-row amax/448 scale of the reference cancels in the per-head RMSNorm up to
-// its eps term); f32_per_row: one little-endian float after the codes.
-enum class RowScale : std::uint8_t { none, e8m0_per32, f32_per_row };
+// its eps term); f32_per_row: one little-endian float after the codes; bf16: raw little-endian BF16 elements (2 bytes/element,
+// e.g. 96 elements = 192-byte rows in HF Hy4.1 checkpoints).
+enum class RowScale : std::uint8_t { none, e8m0_per32, f32_per_row, bf16 };
 
 struct RowFormat {
-    std::uint32_t elements = 0;  // E4M3 codes per row (= head_dim)
+    std::uint32_t elements = 0;  // values per row (= head_dim)
     RowScale scale = RowScale::none;
     [[nodiscard]] constexpr std::uint32_t bytes() const noexcept {
-        return elements + (scale == RowScale::e8m0_per32 ? elements / 32U : scale == RowScale::f32_per_row ? 4U : 0U);
+        return scale == RowScale::bf16
+             ? elements * 2U
+             : elements + (scale == RowScale::e8m0_per32 ? elements / 32U : scale == RowScale::f32_per_row ? 4U : 0U);
     }
 };
 

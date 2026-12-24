@@ -124,10 +124,11 @@ void allocate_verify() {
     vr.pos_host = static_cast<std::uint32_t*>(vr.pos_pin.get(5U * R * sizeof(std::uint32_t), hipHostMallocDefault));
     {
         const std::size_t eh = std::max<std::size_t>(1U, std::size_t{c.engram_heads()} * c.engram_dim);
-        vr.erows = alloc<std::uint8_t>(R * eh); vr.e = alloc<float>(R * eh); vr.kvout = alloc<float>(R * 5U * h);
+        const std::size_t eh_raw = std::max<std::size_t>(1U, std::size_t{c.engram_heads()} * engram_raw_row_bytes());
+        vr.erows = alloc<std::uint8_t>(R * eh_raw); vr.e = alloc<float>(R * eh); vr.kvout = alloc<float>(R * 5U * h);
         vr.ik = alloc<float>(R * kIdxDim);
     }
-    vr.engram_row_bytes = std::max<std::size_t>(1U, c.engram_layers.size()) * c.engram_heads() * c.engram_dim;
+    vr.engram_row_bytes = std::max<std::size_t>(1U, c.engram_layers.size()) * c.engram_heads() * engram_raw_row_bytes();
     vr.engram_host = static_cast<std::uint8_t*>(vr.engram_pin.get(R * vr.engram_row_bytes, hipHostMallocDefault));
     if (verify_window && vr.max > 1U && !c.engram_layers.empty() &&
         strix::envcfg::flag("STRIX_ENGRAM_WINDOW_READ", true))
@@ -362,12 +363,11 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
         return;
     }
     const std::uint32_t eheads = c.engram_heads();
-    const std::size_t bytes = std::size_t{eheads} * c.engram_dim;
+    const std::size_t bytes = std::size_t{eheads} * engram_raw_row_bytes();
     auto& row_ids = engram_row_ids;
     row_ids.resize(eheads);
     const auto request_row = [&](std::uint32_t position, auto& requests) {
-        engram_hash->at(tokens, position, ordinal, row_ids);
-        for (const auto id : row_ids) requests.push_back({0U, id});
+        fill_engram_requests(tokens, position, ordinal, row_ids, requests);
     };
     if (vr.engram_window_host != nullptr) {
         const std::span<std::uint8_t> host(vr.engram_window_host + std::size_t{ordinal} * vr.max * bytes,
@@ -392,14 +392,14 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
     }
     strix::engram::RowPrepView pv;
     pv.form = strix::engram::RowPrepForm::head_rms_bf16;
-    pv.fmt = strix::engram::RowFormat{96U, strix::engram::RowScale::none};
+    pv.fmt = engram_row_format;
     pv.rows = vr.erows;
     pv.row_count = std::size_t{R} * eheads;
     pv.out = vr.e;
     pv.norm_weight = t(blk(l, "engram_lookup_norm.weight")).f();
     pv.heads = eheads;
     pv.eps = c.engram_norm_eps;
-    strix::engram::hip::enqueue_row_prep<strix::engram::RowPrepForm::head_rms_bf16, strix::engram::RowScale::none, 96U>(pv, s);
+    enqueue_engram_head_rms(pv);
     linear_vrows(blk(l, "engram_kv.weight"), vr.e, eheads * c.engram_dim, 5U * c.hidden, R, vr.kvout, true, t(blk(l, "engram_kv_b.weight")).f());
     strix::engram::InjectView iv;
     iv.form = strix::engram::InjectForm::normalized_bf16;

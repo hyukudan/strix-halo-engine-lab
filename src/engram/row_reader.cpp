@@ -76,8 +76,35 @@ void close_fd(int fd) { ::close(fd); }
 
 } // namespace
 
-// One open reader owns the file identity. Model files must remain immutable for its lifetime,
-// as for resident weights. Absolute byte offsets also deduplicate overlapping table aliases.
+struct RowReader::OpenFile {
+    std::filesystem::path path;
+    int fd = -1;
+    bool direct = false;
+    std::uint64_t file_bytes = 0;
+    std::unique_ptr<core::DirectRowFetcher> fetcher;
+    OpenFile() = default;
+    ~OpenFile() {
+        fetcher.reset();
+        if (fd >= 0) close_fd(fd);
+    }
+    OpenFile(const OpenFile&) = delete;
+    OpenFile& operator=(const OpenFile&) = delete;
+};
+
+namespace {
+// Pack (file_index, byte_offset) into one 64-bit cache key: up to 256 distinct shard files and 64 PiB per file.
+// Keeps PayloadCache::Entry identical in size to a raw uint64_t offset so cache capacity is unchanged for single-file readers.
+std::uint64_t make_cache_key(std::uint32_t file_index, std::uint64_t offset) {
+    if (file_index >= 256U || (offset >> 56U) != 0ULL) {
+        throw std::out_of_range("Engram cache key out of range");
+    }
+    return (static_cast<std::uint64_t>(file_index) << 56U) | offset;
+}
+}  // namespace
+
+// One open reader owns the file identities. Model files must remain immutable for its lifetime,
+// as for resident weights. (file_index, absolute byte offset) deduplicates overlapping table aliases
+// within the same file while keeping tables in distinct shard files disjoint.
 // Fixed open-addressed index: no per-row allocations or tombstones, and all storage fits budget.
 struct RowReader::PayloadCache {
     struct Entry {
@@ -166,6 +193,15 @@ struct RowReader::PayloadCache {
 
 RowReader::RowReader(const std::filesystem::path& file, std::vector<Table> tables, const ReaderOptions& options)
     : row_bytes_(options.row_bytes), tables_(std::move(tables)) {
+    init(&file, options);
+}
+
+RowReader::RowReader(std::vector<Table> tables, const ReaderOptions& options)
+    : row_bytes_(options.row_bytes), tables_(std::move(tables)) {
+    init(nullptr, options);
+}
+
+void RowReader::init(const std::filesystem::path* default_file, const ReaderOptions& options) {
     const unsigned threads = options.threads;
     const bool direct_io = options.direct_io, ring = options.ring_io;
     const unsigned depth = options.ring_depth;
@@ -178,42 +214,62 @@ RowReader::RowReader(const std::filesystem::path& file, std::vector<Table> table
         catch (const std::bad_alloc&) { cache_.reset(); }  // an optional cache never prevents loading
         if (cache_ && cache_->entries.empty()) cache_.reset();
     }
+    table_file_.resize(tables_.size(), 0U);
+    const auto open_or_find = [&](const std::filesystem::path& p) -> std::uint32_t {
+        require(!p.empty(), "Engram table has no backing file");
+        for (std::size_t i = 0; i < files_.size(); ++i)
+            if (files_[i]->path == p) return static_cast<std::uint32_t>(i);
+        auto of = std::make_unique<OpenFile>();
+        of->path = p;
 #if defined(_WIN32)
-    if (direct_io) {
-        fd_ = open_rows_file(file, true);
-        direct_ = fd_ >= 0;
-    }
-    if (fd_ < 0) fd_ = open_rows_file(file, false);
-    if (fd_ < 0)
-        throw std::runtime_error("Engram reader cannot open the model file: Win32 error " + std::to_string(::GetLastError()));
-    struct _stat64 st{};
-    if (::_fstat64(fd_, &st) != 0) { close_fd(fd_); throw std::runtime_error("Engram reader cannot stat the model file"); }
+        if (direct_io) {
+            of->fd = open_rows_file(p, true);
+            of->direct = of->fd >= 0;
+        }
+        if (of->fd < 0) of->fd = open_rows_file(p, false);
+        if (of->fd < 0)
+            throw std::runtime_error("Engram reader cannot open the model file: Win32 error " + std::to_string(::GetLastError()));
+        struct _stat64 st{};
+        if (::_fstat64(of->fd, &st) != 0) throw std::runtime_error("Engram reader cannot stat the model file");
 #else
-    if (direct_io) {
-        fd_ = ::open(file.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-        direct_ = fd_ >= 0;
-    }
-    if (fd_ < 0) fd_ = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd_ < 0) throw std::runtime_error("Engram reader cannot open the model file: " + std::string(std::strerror(errno)));
-    strix::LoaderCapture::record(file, fd_);
-    struct stat st{};
-    if (::fstat(fd_, &st) != 0) { close_fd(fd_); throw std::runtime_error("Engram reader cannot stat the model file"); }
+        if (direct_io) {
+            of->fd = ::open(p.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+            of->direct = of->fd >= 0;
+        }
+        if (of->fd < 0) of->fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (of->fd < 0) throw std::runtime_error("Engram reader cannot open the model file: " + std::string(std::strerror(errno)));
+        strix::LoaderCapture::record(p, of->fd);
+        struct stat st{};
+        if (::fstat(of->fd, &st) != 0) throw std::runtime_error("Engram reader cannot stat the model file");
 #endif
-    file_bytes_ = static_cast<std::uint64_t>(st.st_size);
-    for (const auto& t : tables_)
-        if (t.rows == 0 || t.file_offset > file_bytes_ || t.rows > (file_bytes_ - t.file_offset) / row_bytes_) {
-            close_fd(fd_);
+        of->file_bytes = static_cast<std::uint64_t>(st.st_size);
+        if (of->direct && ring && depth != 0U) of->fetcher = core::DirectRowFetcher::make(of->fd, depth);
+        const auto idx = static_cast<std::uint32_t>(files_.size());
+        files_.push_back(std::move(of));
+        return idx;
+    };
+    for (std::size_t ti = 0; ti < tables_.size(); ++ti) {
+        const auto& t = tables_[ti];
+        const std::filesystem::path& target = t.file.empty()
+            ? (default_file ? *default_file : t.file)
+            : t.file;
+        const auto fi = open_or_find(target);
+        table_file_[ti] = fi;
+        const auto fbytes = files_[fi]->file_bytes;
+        if (t.rows == 0 || t.file_offset > fbytes || t.rows > (fbytes - t.file_offset) / row_bytes_) {
             throw std::invalid_argument("Engram table lies outside the model file");
         }
-    thread_count_ = threads;
-    if (direct_) {
-        // reads in flight on the ring (ReaderOptions::ring_depth, default 256: the measured best of 64..512 on the
-        // NVMe drives of both nodes; one ring against 96 threads: +15-25 % rows per second and one busy core, not 96 threads)
-        if (ring && depth != 0U) fetcher_ = core::DirectRowFetcher::make(fd_, depth);
     }
-    // Avoid spawning idle worker threads (and their per-thread page buffers) when io_uring is active;
+    direct_ = !files_.empty();
+    bool all_ring = !files_.empty();
+    for (const auto& f : files_) {
+        direct_ = direct_ && f->direct;
+        all_ring = all_ring && f->fetcher && f->fetcher->usable();
+    }
+    thread_count_ = threads;
+    // Avoid spawning idle worker threads (and their per-thread page buffers) when io_uring is active on every file;
     // workers are still lazily spawned if a non-ring fallback read is ever needed.
-    if (!fetcher_ || !fetcher_->usable()) ensure_workers();
+    if (!all_ring) ensure_workers();
 }
 
 void RowReader::ensure_workers() {
@@ -239,12 +295,15 @@ RowReader::~RowReader() {
                      static_cast<unsigned long long>(s.cache_capacity), static_cast<unsigned long long>(s.cache_entries),
                      static_cast<unsigned long long>(s.cache_storage_bytes), static_cast<unsigned long long>(s.cache_evictions));
     }
-    if (fd_ >= 0) close_fd(fd_);
+    files_.clear();
 }
 
 bool RowReader::ring_io() const {
     std::lock_guard<std::mutex> lock(read_mutex_);
-    return fetcher_ && fetcher_->usable();
+    if (files_.empty()) return false;
+    for (const auto& f : files_)
+        if (!f->fetcher || !f->fetcher->usable()) return false;
+    return true;
 }
 
 std::size_t RowReader::worker_threads() const {
@@ -254,11 +313,12 @@ std::size_t RowReader::worker_threads() const {
 
 void RowReader::read_one(const RowRequest& r, std::uint8_t* out, std::uint8_t* page) {
     if (r.table >= tables_.size() || r.row >= tables_[r.table].rows) throw std::out_of_range("Engram row out of range");
+    const OpenFile& f = *files_[table_file_[r.table]];
     const std::uint64_t offset = tables_[r.table].file_offset + r.row * row_bytes_;
-    if (!direct_) {
+    if (!f.direct) {
         std::size_t got = 0;
         while (got < row_bytes_) {
-            const auto n = read_at(fd_, out + got, row_bytes_ - got, offset + got);
+            const auto n = read_at(f.fd, out + got, row_bytes_ - got, offset + got);
             if (n <= 0) throw std::runtime_error("Engram row read failed");
             got += static_cast<std::size_t>(n);
         }
@@ -271,7 +331,7 @@ void RowReader::read_one(const RowRequest& r, std::uint8_t* out, std::uint8_t* p
     const std::size_t length = static_cast<std::size_t>(last - first);  // one or two pages
     std::size_t got = 0;
     while (got < length) {
-        const auto n = read_at(fd_, page + got, length - got, first + got);
+        const auto n = read_at(f.fd, page + got, length - got, first + got);
         if (n <= 0) throw std::runtime_error("Engram row direct read failed");
         got += static_cast<std::size_t>(n);
         if (got % page_size) throw std::runtime_error("Engram direct read returned a partial page");
@@ -340,34 +400,70 @@ void RowReader::read(std::span<const RowRequest> requests, std::span<std::uint8_
             if (r.table >= tables_.size() || r.row >= tables_[r.table].rows) throw std::out_of_range("Engram row out of range");
         for (std::size_t i = 0; i < requests.size(); ++i) {
             const auto& r = requests[i];
-            const auto offset = tables_[r.table].file_offset + r.row * row_bytes_;
-            const auto [it, unique] = seen.emplace(offset, i);
+            const std::uint64_t key = make_cache_key(table_file_[r.table], tables_[r.table].file_offset + r.row * row_bytes_);
+            const auto [it, unique] = seen.emplace(key, i);
             canonical[i] = it->second;
             if (!unique) { ++duplicates; continue; }
-            if (cache_->get(offset, out.data() + i * row_bytes_)) ++hits;
+            if (cache_->get(key, out.data() + i * row_bytes_)) ++hits;
             else { misses.push_back(r); destinations.push_back(i); }
         }
     }
     const std::span<const RowRequest> todo = cache_ ? std::span<const RowRequest>(misses) : requests;
     bool fetched = false;
-    if (fetcher_ && fetcher_->usable() && !todo.empty()) {
-        std::vector<core::RowFetch> rows(todo.size());
+    if (!todo.empty()) {
+        bool all_ring = true;
+        bool single_file = true;
+        std::uint32_t first_fi = 0U;
         for (std::size_t i = 0; i < todo.size(); ++i) {
             const auto& r = todo[i];
             if (r.table >= tables_.size() || r.row >= tables_[r.table].rows) throw std::out_of_range("Engram row out of range");
-            rows[i] = {tables_[r.table].file_offset + r.row * row_bytes_, static_cast<std::uint32_t>(row_bytes_)};
+            const std::uint32_t fi = table_file_[r.table];
+            if (i == 0U) first_fi = fi;
+            else if (fi != first_fi) single_file = false;
+            if (!files_[fi]->fetcher || !files_[fi]->fetcher->usable()) all_ring = false;
         }
-        core::RowFetchStats fs;
-        try {
-            fetcher_->fetch(rows, [&](std::uint32_t i, const std::uint8_t* p) {
-                std::memcpy(out.data() + (destinations.empty() ? i : destinations[i]) * row_bytes_, p, row_bytes_);
-            }, &fs);
-        } catch (const std::runtime_error& e) {
-            throw std::runtime_error(std::string("Engram batch read failed: ") + e.what());
+        if (all_ring) {
+            if (single_file) {
+                std::vector<core::RowFetch> rows(todo.size());
+                for (std::size_t i = 0; i < todo.size(); ++i) {
+                    const auto& r = todo[i];
+                    rows[i] = {tables_[r.table].file_offset + r.row * row_bytes_, static_cast<std::uint32_t>(row_bytes_)};
+                }
+                core::RowFetchStats fs;
+                try {
+                    files_[first_fi]->fetcher->fetch(rows, [&](std::uint32_t i, const std::uint8_t* p) {
+                        std::memcpy(out.data() + (destinations.empty() ? i : destinations[i]) * row_bytes_, p, row_bytes_);
+                    }, &fs);
+                } catch (const std::runtime_error& e) {
+                    throw std::runtime_error(std::string("Engram batch read failed: ") + e.what());
+                }
+                page_reads_.fetch_add(fs.rows, std::memory_order_relaxed);
+                page_bytes_.fetch_add(fs.read_bytes, std::memory_order_relaxed);
+            } else {
+                for (std::size_t fi = 0; fi < files_.size(); ++fi) {
+                    std::vector<core::RowFetch> rows;
+                    std::vector<std::size_t> dests;
+                    for (std::size_t i = 0; i < todo.size(); ++i) {
+                        const auto& r = todo[i];
+                        if (table_file_[r.table] != fi) continue;
+                        rows.push_back({tables_[r.table].file_offset + r.row * row_bytes_, static_cast<std::uint32_t>(row_bytes_)});
+                        dests.push_back(destinations.empty() ? i : destinations[i]);
+                    }
+                    if (rows.empty()) continue;
+                    core::RowFetchStats fs;
+                    try {
+                        files_[fi]->fetcher->fetch(rows, [&](std::uint32_t j, const std::uint8_t* p) {
+                            std::memcpy(out.data() + dests[j] * row_bytes_, p, row_bytes_);
+                        }, &fs);
+                    } catch (const std::runtime_error& e) {
+                        throw std::runtime_error(std::string("Engram batch read failed: ") + e.what());
+                    }
+                    page_reads_.fetch_add(fs.rows, std::memory_order_relaxed);
+                    page_bytes_.fetch_add(fs.read_bytes, std::memory_order_relaxed);
+                }
+            }
+            fetched = true;
         }
-        page_reads_.fetch_add(fs.rows, std::memory_order_relaxed);  // rows read from the file (a coalesced read serves several)
-        page_bytes_.fetch_add(fs.read_bytes, std::memory_order_relaxed);
-        fetched = true;
     }
     std::unique_lock<std::mutex> lock(mutex_);
     batch_ = fetched ? std::span<const RowRequest>() : todo;
@@ -391,7 +487,7 @@ void RowReader::read(std::span<const RowRequest> requests, std::span<std::uint8_
     if (cache_) {
         for (std::size_t j = 0; j < misses.size(); ++j) {
             const auto& r = misses[j];
-            cache_->put(tables_[r.table].file_offset + r.row * row_bytes_,
+            cache_->put(make_cache_key(table_file_[r.table], tables_[r.table].file_offset + r.row * row_bytes_),
                         out.data() + destinations[j] * row_bytes_);
         }
         for (std::size_t i = 0; i < requests.size(); ++i)

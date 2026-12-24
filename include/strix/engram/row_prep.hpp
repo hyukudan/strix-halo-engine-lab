@@ -65,6 +65,11 @@ constexpr const char* row_prep_invalid(const RowPrepView& v) {
 
 // One stored value j of a row (the decode_row arithmetic of spec.cpp).
 inline float row_value(const RowFormat& fmt, const std::uint8_t* row, std::uint32_t j) {
+    if (fmt.scale == RowScale::bf16) {
+        const std::uint32_t lo = row[2U * j];
+        const std::uint32_t hi = row[2U * j + 1U];
+        return weight::scalar_float::u2f((lo | (hi << 8U)) << 16U);
+    }
     const float v = weight::scalar_float::e4m3(row[j]);
     if (fmt.scale == RowScale::e8m0_per32) return v * weight::scalar_float::e8m0(row[fmt.elements + j / 32U]);
     if (fmt.scale == RowScale::f32_per_row) {
