@@ -249,10 +249,12 @@ bool pattern_matches(std::string_view pattern,
                      std::string_view module_name) {
     if (pattern.starts_with("re:")) {
         if (cached && cached->raw == pattern && cached->regex.has_value()) {
-            return std::regex_search(module_name.begin(), module_name.end(), *cached->regex);
+            return std::regex_search(module_name.begin(), module_name.end(), *cached->regex,
+                                     std::regex_constants::match_continuous);
         }
         const std::regex re(std::string(pattern.substr(3)), std::regex::ECMAScript);
-        return std::regex_search(module_name.begin(), module_name.end(), re);
+        return std::regex_search(module_name.begin(), module_name.end(), re,
+                                 std::regex_constants::match_continuous);
     }
     return pattern == module_name;
 }

@@ -472,6 +472,26 @@ int main() {
         threw = false;
         try { layers::check_stage_map(StageMap::parse("0,6,12", L), 0U, false); } catch (const std::invalid_argument&) { threw = true; }
         expect(threw, "missing range hook refused");
+
+        // StageMap decode refuses visit_token and allow_early_stop.
+        const auto map2 = StageMap::parse("0,6,12", L);
+        layers::Link dummy_link;
+        layers::DecodeOps base_ops;
+        base_ops.range = [](std::uint32_t, std::uint32_t, std::uint32_t, bool) {};
+        {
+            auto ops = base_ops;
+            ops.visit_token = [](std::uint32_t&) { return true; };
+            threw = false;
+            try { (void)layers::decode(map2, 0U, 0U, 1U, nullptr, &dummy_link, ops); } catch (const std::invalid_argument&) { threw = true; }
+            expect(threw, "StageMap decode refuses visit_token");
+        }
+        {
+            auto ops = base_ops;
+            ops.allow_early_stop = true;
+            threw = false;
+            try { (void)layers::decode(map2, 0U, 0U, 1U, nullptr, &dummy_link, ops); } catch (const std::invalid_argument&) { threw = true; }
+            expect(threw, "StageMap decode refuses allow_early_stop");
+        }
     }
     {   // refusals of the step form: both hooks bound, a skipped seam, a save before the load, a seam on the wrong stage
         const auto map = StageMap::parse("0,4,8,12", L, 3U);
