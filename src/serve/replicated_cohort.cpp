@@ -1,6 +1,7 @@
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/deployment.hpp"
+#include "strix/device_allocation_error.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 
@@ -31,7 +32,7 @@ namespace strix::serve {
 namespace {
 
 // Control block layout (32-bit words).
-constexpr std::uint32_t kMagic = 0x53524334U;  // "SRC4" (SRC3 + proposal state)
+constexpr std::uint32_t kMagic = 0x53524335U;  // "SRC5" (SRC4 + lane file failure feedback, prune, discard)
 enum Word : std::uint32_t {
     kWMagic = 0, kWOp, kWRoundLo, kWRoundHi, kWAckLo, kWAckHi, kWRank, kWArg, kWFlag,
     kWRecords,       // deferred commit / release records
@@ -95,7 +96,11 @@ enum Record : std::uint32_t {
     // Sent once, before any lane state record, and only when a budget is set.
     kRecLaneBudget = 14,
     // sibling generation cleanup after rank 0 publishes a generation: path = directory + "/gen-" + keep_generation
-    kRecLanePrune = 15
+    kRecLanePrune = 15,
+    // best-effort peer generation discard (abandoned save or corrupt root cleanup):
+    // handle == 1: remove single generation dir at path (directory + "/gen-" + generation) and parent if empty
+    // handle == 0: remove all gen-* subdirs inside path (directory) and path if empty
+    kRecLaneDiscard = 16
 };
 constexpr std::uint32_t kReqFirst = 1U, kReqFinal = 2U, kReqAttached = 4U, kReqPrompt = 8U, kReqCheckpoint = 16U;
 constexpr std::size_t kReqHeadWords = 5U;
@@ -740,6 +745,23 @@ void ReplicatedCohort::prune_lane_state_generations(const std::string& directory
     const auto words = path_words(0U, keep_path);
     defer(kRecLanePrune, words, {});
     send(kOpFlush, 0U, 0U, {});
+}
+
+void ReplicatedCohort::discard_lane_state_generation(const std::string& directory, std::string_view generation) {
+    if (aborted_ || closed_ || local_only() || options_.handoff || directory.empty()) return;
+    if (generation.empty()) {
+        if (directory.size() > 4096U) return;
+        const auto words = path_words(0U, directory);
+        defer(kRecLaneDiscard, words, {});
+        send(kOpFlush, 0U, 0U, {});
+        return;
+    }
+    const std::string target_name = "gen-" + std::string(generation);
+    if (!is_generation_dir_name(target_name)) return;
+    const std::string target_path = directory + "/" + target_name;
+    if (target_path.size() > 4096U) return;
+    const auto words = path_words(1U, target_path);
+    defer(kRecLaneDiscard, words, {});
     send(kOpFlush, 0U, 0U, {});
 }
 
@@ -1108,14 +1130,16 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
             lane_states.erase(victim);
         }
     };
-    const auto keep_lane_state = [&](std::uint64_t handle, session::RankState state, bool charged) {
+    const auto keep_lane_state = [&](std::uint64_t handle, session::RankState state, bool charged) -> bool {
         if (charged && lane_budget != 0U && state.bytes > lane_budget) {  // can never fit: not kept
             give_up(handle);
-            return;
+            return false;
         }
-        if (charged) lane_bytes += state.bytes;
-        lane_states.emplace(handle, LaneEntry{std::move(state), ++lane_tick, charged});
+        const std::uint64_t bytes = state.bytes;
+        const auto [it, inserted] = lane_states.emplace(handle, LaneEntry{std::move(state), ++lane_tick, charged});
+        if (inserted && charged) lane_bytes += bytes;
         shrink_lane_states(handle);
+        return true;
     };
     std::vector<std::vector<std::uint32_t>> lane_prompts;     // kOpPrefillRequest: the lanes' whole prompts
     try {
@@ -1212,11 +1236,14 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                         records[at + 5U] > static_cast<std::uint32_t>(CohortBackend::LaneStatePurpose::prompt))
                         throw pair::ProtocolError("cohort replica: bad lane state purpose");
                     at += 2U + n;
-                } else if (kind == kRecLaneSave || kind == kRecLaneLoad || kind == kRecLanePrune) {
+                } else if (kind == kRecLaneSave || kind == kRecLaneLoad || kind == kRecLanePrune ||
+                           kind == kRecLaneDiscard) {
                     const std::size_t n = records[at + 1U];
                     if (n < 3U || at + 5U > records.size() || records[at + 4U] > 4096U ||
                         n != 3U + (std::size_t{records[at + 4U]} + 3U) / 4U)
                         throw pair::ProtocolError("cohort replica: bad lane state file record");
+                    if (kind == kRecLaneDiscard && join(records[at + 2U], records[at + 3U]) > 1U)
+                        throw pair::ProtocolError("cohort replica: bad lane discard mode");
                     at += 2U + n;
                 } else throw pair::ProtocolError("cohort replica: unknown record");
                 if (at > records.size()) throw pair::ProtocolError("cohort replica: truncated commit record");
@@ -1377,7 +1404,13 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                                 if (!parent.empty()) session::checkpoint_io::create_directories(parent, true);
                                 local.save_lane_state(it->second.state, file);
                                 it->second.used = ++lane_tick;
-                            } catch (const std::exception&) {
+                            } catch (const pair::ProtocolError&) {
+                                throw;
+                            } catch (const DeviceAllocationError&) {
+                                throw;
+                            } catch (const std::runtime_error& e) {
+                                std::fprintf(stderr, "cohort replica: rank 1 save_lane_state failed (%s): %s\n",
+                                             file.c_str(), e.what());
                                 std::error_code ec;
                                 std::filesystem::remove(std::filesystem::path(file), ec);
                                 if (!parent.empty()) std::filesystem::remove(parent, ec);  // only if empty
@@ -1388,12 +1421,29 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                         if (lane_states.count(handle) != 0U || lane_given_up.count(handle) != 0U)
                             throw pair::ProtocolError("cohort replica: lane state handle reused");
                         session::RankState loaded;
+                        bool loaded_ok = false;
                         try {
                             loaded = local.load_lane_state(file);
-                            keep_lane_state(handle, std::move(loaded), true);
-                        } catch (const std::exception&) {
+                            loaded_ok = true;
+                        } catch (const pair::ProtocolError&) {
+                            throw;
+                        } catch (const DeviceAllocationError&) {
+                            throw;
+                        } catch (const std::runtime_error& e) {
+                            std::fprintf(stderr, "cohort replica: rank 1 load_lane_state failed (%s): %s\n",
+                                         file.c_str(), e.what());
                             give_up(handle);
                             lane_load_failed = true;
+                        }
+                        if (loaded_ok) {
+                            const std::uint64_t loaded_bytes = loaded.bytes;
+                            if (!keep_lane_state(handle, std::move(loaded), true)) {
+                                std::fprintf(stderr,
+                                             "cohort replica: rank 1 loaded lane state (%s) exceeds budget (%llu > %llu bytes)\n",
+                                             file.c_str(), static_cast<unsigned long long>(loaded_bytes),
+                                             static_cast<unsigned long long>(lane_budget));
+                                lane_load_failed = true;
+                            }
                         }
                     }
                     at += 2U + n;
@@ -1411,6 +1461,30 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                             std::error_code removed;
                             if (it->is_directory(removed)) std::filesystem::remove_all(it->path(), removed);
                         }
+                    }
+                    at += 2U + n;
+                } else if (records[at] == kRecLaneDiscard) {
+                    const std::size_t n = records[at + 1U];
+                    const auto r = records.subspan(at + 2U, n);
+                    const std::uint64_t mode = join(r[0], r[1]);
+                    const std::filesystem::path target(words_path(r));
+                    std::error_code ec;
+                    if (mode == 1U) {
+                        const auto name = target.filename().string();
+                        const auto parent = target.parent_path();
+                        if (!parent.empty() && is_generation_dir_name(name) &&
+                            std::filesystem::is_directory(target, ec) && !ec) {
+                            std::filesystem::remove_all(target, ec);
+                            std::filesystem::remove(parent, ec);  // only if empty
+                        }
+                    } else if (mode == 0U && !target.empty()) {
+                        for (std::filesystem::directory_iterator it(target, ec), end; !ec && it != end; it.increment(ec)) {
+                            const auto name = it->path().filename().string();
+                            if (!is_generation_dir_name(name)) continue;
+                            std::error_code removed;
+                            if (it->is_directory(removed)) std::filesystem::remove_all(it->path(), removed);
+                        }
+                        std::filesystem::remove(target, ec);  // only if empty
                     }
                     at += 2U + n;
                 } else if (records[at] == kRecLaneDrop) {

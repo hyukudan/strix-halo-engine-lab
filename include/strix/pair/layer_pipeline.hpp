@@ -562,8 +562,12 @@ PrefillStats prefill_two_stage(const Placement& p, std::span<const std::uint32_t
     if (p.stages() != 2U) throw std::invalid_argument("layer pipeline: prefill_two_stage needs two stages");
     const auto count = windows(prompt.size(), width, tail_rows).size();
     options.validate = validator(identity, count, p.cuts.at(1), width + tail_rows, ops.row_bytes, ops.seam_format);
-    // A link that checks every delivered byte itself (usb4 integrity, in-process): no second host piece CRC.
-    if constexpr (requires { link.verifies_delivery(); })
+    // A link that negotiated seam CRC elision (agree_link / use_agreement) governs delivery_verified, so a device
+    // route without agreed device CRC keeps its seam CRC even when the host transport verifies delivery. A host-only
+    // link without link agreement falls back to verifies_delivery() (usb4 integrity, in-process).
+    if constexpr (requires { link.crc_elided(); })
+        options.delivery_verified = options.delivery_verified || link.crc_elided();
+    else if constexpr (requires { link.verifies_delivery(); })
         options.delivery_verified = options.delivery_verified || link.verifies_delivery();
     auto bound_staging = std::move(staging);
     if constexpr (requires(Transport& l, PipeStaging& s) { l.bind_staging(s); }) {

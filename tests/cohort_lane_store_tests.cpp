@@ -174,6 +174,10 @@ public:
     std::uint64_t load_bytes_override = 0U;
     std::function<void(const std::string&)> on_load_lane_state;
     std::function<void(const std::string&)> on_after_load_lane_state;
+    std::vector<std::pair<std::string, std::string>> discarded;
+    void discard_lane_state_generation(const std::string& directory, std::string_view gen) override {
+        discarded.emplace_back(directory, std::string(gen));
+    }
 
     bool reusable = false, decline = false, fail = false, fail_capture = false;
     std::uint64_t prompt_rows = 0, own_restores = 0, own_captures = 0, restores = 0;
@@ -1786,7 +1790,7 @@ void test_disk_root_fault_containment() {
         check(home_ok.admit(0U, req) == 8U && home_ok.stats().disk_roots_loaded == 1U,
               "repub cleanup: preserved G2 loads cleanly");
 
-        // Control: when generation is unchanged under exclusive lock, corrupt root IS deleted.
+        // Control: when generation is unchanged under exclusive lock, corrupt root IS deleted and peer discard notified.
         LaneBackend be_unchanged(2);
         be_unchanged.alignment = 4U;
         be_unchanged.load_bytes_override = 16U;
@@ -1794,9 +1798,79 @@ void test_disk_root_fault_containment() {
         check(home_unchanged.admit(0U, req) == 0U && home_unchanged.stats().disk_roots_rejected == 1U,
               "repub cleanup control: unchanged G2 rejected");
         check(!fs::exists(root1), "repub cleanup control: unchanged corrupt root directory deleted");
+        check(be_unchanged.discarded.size() == 1U && fs::path(be_unchanged.discarded.front().first) == root1 &&
+                  be_unchanged.discarded.front().second.empty(),
+              "repub cleanup control: notified peer discard for deleted corrupt root");
 
         fs::remove_all(repub_dir);
         fs::remove_all(stage_dir);
+    }
+
+    // 5b. C2: When restoring a disk-loaded root throws, purge it from RAM and mark for repair before rethrowing.
+    {
+        const auto gen_before = generation_of(saved_root_dir.string());
+        LaneBackend be_throw(2);
+        be_throw.alignment = 4U;
+        be_throw.fail = true;  // restore_lane throws
+        CohortRetention ret_throw = retention(false);
+        ret_throw.disk_root_dir = dir;
+        CohortLaneStore home_throw(be_throw, ret_throw);
+        CohortRequest req = request(1U, prompt_b, 4U);
+        req.stable_prefix = 8U;
+        bool threw = false;
+        try {
+            (void)home_throw.admit(0U, req);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "disk root throw repair: admit rethrew restore failure");
+        check(home_throw.stats().restore_failed == 1U && home_throw.stats().entries == 0U,
+              "disk root throw repair: poisoned disk root purged from RAM");
+        home_throw.retire(0U, req, {}, false);
+        be_throw.release(0U);
+
+        // Next request (with backend healthy) runs cold instead of hitting poisoned RAM and repairs disk root.
+        be_throw.fail = false;
+        CohortRequest req2 = request(2U, prompt_b, 4U);
+        req2.stable_prefix = 8U;
+        req2.reuse = false;  // bypass reload to verify repair flag prevents identical-root skip on save
+        req2.retain = true;
+        check(home_throw.admit(0U, req2) == 0U, "disk root throw repair: next request runs cold");
+        be_throw.prefill(0U, std::span(prompt_b).first(8U), true);
+        home_throw.prompt_read(0U, req2, std::span(prompt_b).first(8U));
+        home_throw.retire(0U, req2, prompt_b, true);
+        be_throw.release(0U);
+        check(home_throw.stats().disk_roots_saved == 1U && be_throw.saves == 1 &&
+                  generation_of(saved_root_dir.string()) != gen_before,
+              "disk root throw repair: marked for repair and republished new generation");
+    }
+
+    // 5c. C1: Abandoned save after save_lane_state notifies peer discard with the abandoned generation token.
+    {
+        const auto ab_dir = (fs::temp_directory_path() / "strix-cohort-abandon-discard-test").string();
+        fs::remove_all(ab_dir);
+        LaneBackend be_ab(2);
+        be_ab.alignment = 4U;
+        CohortRetention ret_ab = retention(false);
+        ret_ab.disk_root_dir = ab_dir;
+        CohortLaneStore home_ab(be_ab, ret_ab);
+        CohortRequest req = request(1U, prompt_a, 4U);
+        req.stable_prefix = 8U;
+        check(home_ab.admit(0U, req) == 0U, "abandon discard: cold admit");
+        be_ab.prefill(0U, std::span(prompt_a).first(8U), true);
+        // 1st replace = lane_state_file::write succeeds; 2nd replace = turn file fails -> Abandon fires peer discard.
+        io::faults() = {};
+        io::faults().fail = io::Operation::replace;
+        io::faults().skip = 1;
+        home_ab.prompt_read(0U, req, std::span(prompt_a).first(8U));
+        io::faults() = {};
+        home_ab.retire(0U, req, prompt_a, true);
+        be_ab.release(0U);
+        check(be_ab.saves == 1 && home_ab.stats().disk_roots_saved == 0U,
+              "abandon discard: lane saved locally before turn write failed");
+        check(be_ab.discarded.size() == 1U && !be_ab.discarded.front().second.empty(),
+              "abandon discard: peer discard notified with abandoned generation token");
+        fs::remove_all(ab_dir);
     }
 
     // 6. load_turn retries once when manifest generation changes concurrently mid-load.

@@ -9,6 +9,7 @@
 #include "strix/serve/packed_layer_stage.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/dist/exchange_transport.hpp"
+#include "strix/device_allocation_error.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/cohort_session.hpp"
 #ifdef STRIX_TEST_LANE_HOME
@@ -325,17 +326,21 @@ public:
         const auto& rows_of = *static_cast<const std::vector<std::uint32_t>*>(state.owner.get());
         std::vector<std::uint8_t> bytes(rows_of.size() * 4U);
         if (!rows_of.empty()) std::memcpy(bytes.data(), rows_of.data(), bytes.size());
+        if (fail_lane_save_device_oom) throw strix::DeviceAllocationError("injected device oom on save", 2);
         if (fail_lane_save) throw std::runtime_error("lane state share not written");
         lane_state_file::write(file, "fake-lane-rows-v1 " + file_tag, bytes);
         log.push_back("Lw");
     }
     bool fail_lane_save = false;
+    bool fail_lane_save_device_oom = false;
+    bool fail_lane_load_device_oom = false;
     strix::session::RankState load_lane_state(const std::string& file) override {
+        if (fail_lane_load_device_oom) throw strix::DeviceAllocationError("injected device oom on load", 2);
         const auto bytes = lane_state_file::read(file, "fake-lane-rows-v1 " + file_tag);
         auto rows_of = std::make_shared<std::vector<std::uint32_t>>(bytes.size() / 4U);
         if (!bytes.empty()) std::memcpy(rows_of->data(), bytes.data(), bytes.size());
         log.push_back("Ll");
-        return {std::shared_ptr<const std::vector<std::uint32_t>>(std::move(rows_of)), bytes.size()};
+        return {std::shared_ptr<const std::vector<std::uint32_t>>(std::move(rows_of)), bytes.size() * lane_share_scale};
     }
 
     std::vector<std::string> log;
@@ -1194,7 +1199,7 @@ void run_pair_disk_root_fault_containment() {
               "pair disk root after corrupt .r1 repair: fresh pair restores repaired root == solo");
     }
 
-    // 5. Rank 1 sibling generation cleanup removes old gen-* directories on rank 1's disk and preserves kept/non-gen paths.
+    // 5. C6: Rank 1 sibling generation cleanup sends one non-blocking flush and removes old gen-* after explicit flush.
     {
         const auto prune_dir = fs::path(dir) / "peer-prune-check";
         fs::remove_all(prune_dir);
@@ -1214,9 +1219,13 @@ void run_pair_disk_root_fault_containment() {
         follower.start(be1, link.t1, {});
         {
             ReplicatedCohort rep(be0, link.t0, {});
+            const auto rounds_before = rep.rounds();
             rep.prune_lane_state_generations(prune_dir.string(), "0000000000000002");
+            check(rep.rounds() == rounds_before + 1U,
+                  "pair peer prune: sends a single non-blocking flush (no second blocking flush)");
+            rep.keepalive();  // explicit flush ensures rank 1 completed the prune before inspecting disk
             check(!fs::exists(prune_dir / "gen-0000000000000001"),
-                  "pair peer prune: rank 1 removed old sibling generation before return");
+                  "pair peer prune: rank 1 removed old sibling generation after flush");
             check(fs::exists(prune_dir / "gen-0000000000000002" / "lane.r1"),
                   "pair peer prune: kept generation preserved");
             check(fs::exists(prune_dir / "manifest") && fs::exists(prune_dir / "other-dir" / "keep.txt"),
@@ -1225,6 +1234,133 @@ void run_pair_disk_root_fault_containment() {
         }
         follower.thread.join();
         check(follower.error.empty(), "pair peer prune: follower exited cleanly");
+    }
+
+    // 6. C1: Abandoned save after rank 1 wrote its share discards rank 1's abandoned generation without touching published gen3.
+    {
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            // Create a fresh root directory where a first save fails on rank 0 AFTER lane.r1 succeeded.
+            const auto ab_dir = (fs::path(dir) / "abandon-r1").string();
+            fs::remove_all(ab_dir);
+            CohortRetention ret_ab = ret;
+            ret_ab.disk_root_dir = ab_dir;
+            CohortLaneStore home_ab(rep, ret_ab);
+            cfg.lane_home = &home_ab;
+            CohortDecoder dec(rep, cfg);
+            // Faults are thread-local to rank 0: 1st replace = lane.r0 succeeds; rank 1 writes lane.r1;
+            // 2nd replace = turn file fails on rank 0 -> Abandon removes rank 0's dir and sends peer discard for rank 1.
+            strix::session::checkpoint_io::faults() = {};
+            strix::session::checkpoint_io::faults().fail = strix::session::checkpoint_io::Operation::replace;
+            strix::session::checkpoint_io::faults().skip = 1;
+            const auto r_ab = run_one(dec, make_req(6, prompt_a, 4));
+            strix::session::checkpoint_io::faults() = {};
+            rep.keepalive();
+            check(r_ab.error.empty() && r_ab.ids == solo(make_req(6, prompt_a, 4), vocab),
+                  "pair abandon discard: request == solo despite failed disk save");
+            check(home_ab.stats().disk_roots_saved == 0U, "pair abandon discard: failed save not counted");
+            unsigned leaked_gens = 0U;
+            if (fs::exists(ab_dir)) {
+                for (const auto& entry : fs::recursive_directory_iterator(ab_dir)) {
+                    if (entry.is_directory() && entry.path().filename().string().rfind("gen-", 0) == 0U) ++leaked_gens;
+                }
+            }
+            check(leaked_gens == 0U, "pair abandon discard: rank 1 abandoned generation was discarded (no leak)");
+            // Also verify direct discard of a single generation preserves published sibling, and empty generation removes all gen-*.
+            const auto d_dir = fs::path(dir) / "peer-discard-check";
+            fs::remove_all(d_dir);
+            fs::create_directories(d_dir / "gen-000000000000000a");
+            fs::create_directories(d_dir / "gen-000000000000000b");
+            const std::byte dummy[4] = {std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+            strix::session::checkpoint_io::atomic_write(d_dir / "gen-000000000000000a" / "lane.r1", dummy);
+            strix::session::checkpoint_io::atomic_write(d_dir / "gen-000000000000000b" / "lane.r1", dummy);
+            rep.discard_lane_state_generation(d_dir.string(), "000000000000000a");
+            rep.keepalive();
+            check(!fs::exists(d_dir / "gen-000000000000000a") && fs::exists(d_dir / "gen-000000000000000b" / "lane.r1"),
+                  "pair discard single generation: removes only target generation and preserves published sibling");
+            rep.discard_lane_state_generation(d_dir.string(), {});
+            rep.keepalive();
+            check(!fs::exists(d_dir), "pair discard all generations: removes remaining gen-* and empty parent dir");
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty(), "pair abandon discard: follower exited cleanly (" + follower.error + ")");
+    }
+
+    // 7. C5: Oversized rank 1 share on disk reports kFbLoadFailed (not counted as loaded, not falsely counted as eviction).
+    {
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        be1.lane_share_scale = 4U;  // rank 1 loaded share = 8 * 4 * 4 = 128 bytes
+        ReplicaOptions opt0;
+        opt0.lane_state_budget_bytes = 64U;  // rank 0 fits (32B), rank 1 loaded share (128B) exceeds budget
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        CohortResult rc;
+        CohortLaneStoreStats home_stats{};
+        ReplicaLaneStats rep_stats{};
+        {
+            ReplicatedCohort rep(be0, link.t0, opt0);
+            CohortLaneStore home(rep, ret);
+            cfg.lane_home = &home;
+            CohortDecoder dec(rep, cfg);
+            auto req = make_req(7, prompt_c, 5);
+            req.retain = false;  // isolate load behavior
+            rc = run_one(dec, req);
+            home_stats = home.stats();
+            rep_stats = rep.lane_state_stats();
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty(), "pair oversized .r1 load: follower survived (" + follower.error + ")");
+        check(rc.error.empty() && rc.restored == 0U && rc.ids == solo(make_req(7, prompt_c, 5), vocab),
+              "pair oversized .r1 load: ran cold with solo ids");
+        check(home_stats.disk_roots_loaded == 0U && home_stats.restore_declined == 0U && rep_stats.peer_evicted == 0U,
+              "pair oversized .r1 load: reported as load failure (not loaded, not restore_declined, not peer_evicted)");
+    }
+
+    // 8. C3: Non-I/O DeviceAllocationError on rank 1 save/load is NOT swallowed as a disk failure.
+    for (const bool test_load : {false, true}) {
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        if (test_load) be1.fail_lane_load_device_oom = true;
+        else be1.fail_lane_save_device_oom = true;
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        bool lead_threw = false;
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            try {
+                if (test_load) {
+                    (void)rep.load_lane_state((gen3 / "lane").string());
+                } else {
+                    const std::vector<std::uint32_t> tok = {1, 2, 3, 4};
+                    rep.prefill(0U, tok, true);
+                    const auto st = rep.capture_lane(0U, tok.size(), CohortBackend::LaneStatePurpose::prompt);
+                    rep.save_lane_state(st, (fs::path(dir) / "oom-save-lane").string());
+                }
+                rep.close();
+            } catch (const std::exception&) {
+                lead_threw = true;
+            }
+        }
+        follower.thread.join();
+        check(lead_threw && !follower.error.empty() && follower.error.find("injected device oom") != std::string::npos,
+              std::string("pair C3 ") + (test_load ? "load" : "save") +
+                  ": DeviceAllocationError propagates out of follower instead of being swallowed (" + follower.error + ")");
     }
 
     fs::remove_all(dir);

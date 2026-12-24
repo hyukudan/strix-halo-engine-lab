@@ -902,6 +902,10 @@ public:
     // `gen-*` directories locally), notify a multi-rank backend so peer ranks remove their sibling `gen-*`
     // directories on their own disks. Best-effort; default is a no-op.
     virtual void prune_lane_state_generations(const std::string& /*directory*/, std::string_view /*keep_generation*/) {}
+    // Best-effort peer cleanup for an abandoned save (`generation` non-empty: remove only `directory/gen-<generation>`
+    // and `directory` if empty) or a removed corrupt root (`generation` empty: remove all `gen-*` directories inside
+    // `directory` and `directory` if empty). Default is a no-op.
+    virtual void discard_lane_state_generation(const std::string& /*directory*/, std::string_view /*generation*/) {}
     // Read-only score for a free physical lane. Report only rows restore() can safely reuse for these traits.
     // Zero opts out. The query must neither bind the lane nor trigger a backend operation.
     [[nodiscard]] virtual std::uint64_t resident_prefix_rows(std::uint32_t, std::span<const std::uint32_t>,
