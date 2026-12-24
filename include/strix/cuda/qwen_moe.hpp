@@ -32,7 +32,7 @@ inline constexpr std::uint32_t hip_batch = 16, tile_rows = 64;
 // Row status / summary bits (include/strix/hip_moe_q4k_a8_probe.hpp:6, known_rows.hip:75).
 inline constexpr std::uint32_t invalid_route = 1, nonfinite_activation = 2, invalid_delta = 4, projection_nonfinite = 8;
 // ggml type ids.
-inline constexpr std::uint32_t type_q5_1 = 7, type_q8_0 = 8, type_q4_k = 12, type_q5_k = 13;
+inline constexpr std::uint32_t type_q5_1 = 7, type_q8_0 = 8, type_q4_k = 12, type_q5_k = 13, type_q6_k = 14;
 
 // Row r of a view lives at base + r * stride (bytes). Every base and stride must be 16-byte aligned.
 template <class T> struct Strided { T* base = nullptr; std::uint64_t stride = 0; };
@@ -82,7 +82,7 @@ struct Weights {
     std::uint32_t gate_type = type_q4_k;       // 12 or 13 (gate and up share it)
     const std::uint8_t* gate = nullptr;        // [experts][ffn][hidden/256 blocks]
     const std::uint8_t* up = nullptr;
-    std::uint32_t down_type = type_q5_1;       // 7 or 8
+    std::uint32_t down_type = type_q5_1;       // 7, 8, or (when ffn % 256 == 0) 12, 13, 14
     const std::uint8_t* down = nullptr;        // [experts][hidden][ffn/32 blocks]
     ExpertArithmetic arithmetic=ExpertArithmetic::incumbent;
     bool decode_tile = true;   // gsq_bf16_mma / gsq_i8_turbo: steps of <= 16 rows bind the decode tile form (bitwise the tile form)

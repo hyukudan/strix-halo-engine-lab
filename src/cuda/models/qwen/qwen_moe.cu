@@ -131,6 +131,7 @@ struct MoeBinding {
 };
 using Q4Source=weight::OperandSource<weight::GgmlTag<12>,weight::SignedA8Tag,OperandArch,weight::CudaFourChainImma>;
 using Q5Source=weight::OperandSource<weight::GgmlTag<13>,weight::SignedA8Tag,OperandArch,weight::CudaFourChainImma>;
+using Q6Source=weight::OperandSource<weight::GgmlTag<14>,weight::SignedA8Tag,OperandArch,weight::CudaFourChainImma>;
 using Q51Source=weight::OperandSource<weight::GgmlTag<7>,weight::SignedA8Tag,OperandArch,weight::CudaFourChainImma>;
 using Q8Source=weight::OperandSource<weight::GgmlTag<8>,weight::SignedA8Tag,OperandArch,weight::CudaFourChainImma>;
 bool decode_rows_enabled() { static const bool on=strix::envcfg::flag("STRIX_QRTX_DECODE_KERNELS",true); return on; }
@@ -176,6 +177,17 @@ void validate_expert_arithmetic(const Weights& w,bool moe_mma) {
 }
 template <class K> void set_smem(K kernel, unsigned bytes) {
     check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)), "MoE smem attribute");
+}
+template <class Source, bool RouteBF16, unsigned MT, unsigned NW>
+void run_down_fast(dim3 grid, const Rows& v, const Weights& w, cudaStream_t s) {
+    using L = FastDownLayout<Source, MT, NW>;
+    static bool once = (set_smem(down_fast_kernel<Source, MoeBinding, RouteBF16, MT, NW>, L::total), true); (void)once;
+    down_fast_kernel<Source, MoeBinding, RouteBF16, MT, NW><<<grid, L::THREADS, L::total, s>>>(w.down, v);
+}
+template <class Source, bool RouteBF16>
+void run_down_exact(dim3 grid, const Rows& v, const Weights& w, cudaStream_t s) {
+    static bool once = (set_smem(down_kernel<Source, MoeBinding, RouteBF16>, DownLayout<Source>::total), true); (void)once;
+    down_kernel<Source, MoeBinding, RouteBF16><<<grid, kDownThreads, DownLayout<Source>::total, s>>>(w.down, v);
 }
 
 }  // namespace
@@ -267,32 +279,37 @@ void enqueue_down_storage(const Rows& v, std::uint32_t rows, const Weights& w, c
         const dim3 grid(csr_sizes(rows).max_tiles, hidden / 8U);
         if (w.down_type == type_q5_1) down_rows_kernel<Q51Source, MoeBinding, RouteBF16><<<grid, 256, 0, s>>>(w.down, v);
         else if (w.down_type == type_q8_0) down_rows_kernel<Q8Source, MoeBinding, RouteBF16><<<grid, 256, 0, s>>>(w.down, v);
-        else throw std::invalid_argument("MoE down type");
+        else if constexpr (ffn % 256U == 0U) {
+            if (w.down_type == type_q4_k) down_rows_kernel<Q4Source, MoeBinding, RouteBF16><<<grid, 256, 0, s>>>(w.down, v);
+            else if (w.down_type == type_q5_k) down_rows_kernel<Q5Source, MoeBinding, RouteBF16><<<grid, 256, 0, s>>>(w.down, v);
+            else if (w.down_type == type_q6_k) down_rows_kernel<Q6Source, MoeBinding, RouteBF16><<<grid, 256, 0, s>>>(w.down, v);
+            else throw std::invalid_argument("MoE down type");
+        } else throw std::invalid_argument("MoE down type");
         check(cudaGetLastError(), "MoE down rows");
         return;
     }
     if (moe_mma) {
         constexpr unsigned MT = MOE_FD_MT, NW = MOE_FD_NW;
         const dim3 grid(csr_sizes(rows).max_tiles, hidden / (16U * NW));
-        if (w.down_type == type_q5_1) {
-            using L = FastDownLayout<Q51Source, MT, NW>;
-            static bool once = (set_smem(down_fast_kernel<Q51Source, MoeBinding, RouteBF16, MT, NW>, L::total), true); (void)once;
-            down_fast_kernel<Q51Source, MoeBinding, RouteBF16, MT, NW><<<grid, L::THREADS, L::total, s>>>(w.down, v);
-        } else if (w.down_type == type_q8_0) {
-            using L = FastDownLayout<Q8Source, MT, NW>;
-            static bool once = (set_smem(down_fast_kernel<Q8Source, MoeBinding, RouteBF16, MT, NW>, L::total), true); (void)once;
-            down_fast_kernel<Q8Source, MoeBinding, RouteBF16, MT, NW><<<grid, L::THREADS, L::total, s>>>(w.down, v);
+        if (w.down_type == type_q5_1) run_down_fast<Q51Source, RouteBF16, MT, NW>(grid, v, w, s);
+        else if (w.down_type == type_q8_0) run_down_fast<Q8Source, RouteBF16, MT, NW>(grid, v, w, s);
+        else if constexpr (ffn % 256U == 0U) {
+            if (w.down_type == type_q4_k) run_down_fast<Q4Source, RouteBF16, MT, NW>(grid, v, w, s);
+            else if (w.down_type == type_q5_k) run_down_fast<Q5Source, RouteBF16, MT, NW>(grid, v, w, s);
+            else if (w.down_type == type_q6_k) run_down_fast<Q6Source, RouteBF16, MT, NW>(grid, v, w, s);
+            else throw std::invalid_argument("MoE down type");
         } else throw std::invalid_argument("MoE down type");
         check(cudaGetLastError(), "MoE down moe_mma");
         return;
     }
     const dim3 grid(csr_sizes(rows).max_tiles, hidden / kDownOuts);
-    if (w.down_type == type_q5_1) {
-        static bool once = (set_smem(down_kernel<Q51Source, MoeBinding, RouteBF16>, DownLayout<Q51Source>::total), true); (void)once;
-        down_kernel<Q51Source, MoeBinding, RouteBF16><<<grid, kDownThreads, DownLayout<Q51Source>::total, s>>>(w.down, v);
-    } else if (w.down_type == type_q8_0) {
-        static bool once = (set_smem(down_kernel<Q8Source, MoeBinding, RouteBF16>, DownLayout<Q8Source>::total), true); (void)once;
-        down_kernel<Q8Source, MoeBinding, RouteBF16><<<grid, kDownThreads, DownLayout<Q8Source>::total, s>>>(w.down, v);
+    if (w.down_type == type_q5_1) run_down_exact<Q51Source, RouteBF16>(grid, v, w, s);
+    else if (w.down_type == type_q8_0) run_down_exact<Q8Source, RouteBF16>(grid, v, w, s);
+    else if constexpr (ffn % 256U == 0U) {
+        if (w.down_type == type_q4_k) run_down_exact<Q4Source, RouteBF16>(grid, v, w, s);
+        else if (w.down_type == type_q5_k) run_down_exact<Q5Source, RouteBF16>(grid, v, w, s);
+        else if (w.down_type == type_q6_k) run_down_exact<Q6Source, RouteBF16>(grid, v, w, s);
+        else throw std::invalid_argument("MoE down type");
     } else throw std::invalid_argument("MoE down type");
     check(cudaGetLastError(), "MoE down");
 }
@@ -328,7 +345,9 @@ bool native_types(const Weights& w) {
     if(w.arithmetic==ExpertArithmetic::gsq_a8_dot4 && gsq_types(w)) return false;
 
     const bool a8_gate = w.gate_type == type_q4_k || w.gate_type == type_q5_k;
-    const bool a8_down = w.down_type == type_q5_1 || w.down_type == type_q8_0;
+    const bool kquant_down = (ffn % 256U == 0U) &&
+        (w.down_type == type_q4_k || w.down_type == type_q5_k || w.down_type == type_q6_k);
+    const bool a8_down = w.down_type == type_q5_1 || w.down_type == type_q8_0 || kquant_down;
     return !(a8_gate && a8_down);
 }
 
