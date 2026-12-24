@@ -55,7 +55,7 @@ VisionAsset load_vision_asset(const std::filesystem::path& path, const Config* t
             if (target) require_vision_matches_target(c, *target);
             std::vector<gguf::TensorInfo> table;
             for (const auto& t : expected_vision_tensors(c))
-                table.push_back({t.name, t.dimensions, t.ggml_type});
+                table.push_back({t.name, t.dimensions, canonical_type(t.type_mask)});
             constexpr std::string_view prefixes[]{"vision.", "aligner.", "image_"};
             budget.exact_bytes = 970536960;
             budget.admit = [&](const auto& header) { model = indexed_vision_1214(header); };
