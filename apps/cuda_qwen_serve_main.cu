@@ -2149,6 +2149,39 @@ int main(int argc, char** argv) {
         config.enforce_anthropic_thinking_budget = o.anthropic_thinking_budget_enforce;
         config.constraint_execution_routes = {(mtp_windows || dflash_windows) ? "mtp-host" : "serial-host"};
         serve::GenerationQueue queue(o.max_queue);
+        {
+            std::string weights_id(engine.weight_pack_id());
+            if (weights_id.empty()) weights_id = std::filesystem::path(o.engine.model_gguf).filename().string();
+            if (weights_id.empty()) weights_id = "cuda-qwen";
+            std::replace(weights_id.begin(), weights_id.end(), '|', '_');
+            const std::string_view tier_word = o.resolved_profile == strix::profile::Name::standard
+                ? std::string_view("exact")
+                : std::string_view(strix::profile::name(o.resolved_profile));
+            const std::string levers = "backend=cuda-a8,slots=" + std::to_string(o.http_slots) +
+                ",max_pos=" + std::to_string(o.engine.max_positions) +
+                (mtp_windows ? ",mtp=on" : "") + (dflash_windows ? ",dflash=on" : "");
+            serve::bind_worker_execution_identity(config.deployment, "qwen3.8", weights_id, tier_word, levers);
+            const std::uint64_t max_pos = std::max<std::uint64_t>(1U, o.engine.max_positions);
+            const std::uint64_t base_bytes = engine.session_bytes_at(0U);
+            const std::uint64_t max_bytes = engine.session_bytes_at(max_pos);
+            const std::uint64_t kv_per_token = max_bytes > base_bytes
+                ? (max_bytes - base_bytes + max_pos - 1U) / max_pos
+                : 0U;
+            config.deployment.capacity_provider = [&queue, slots = std::uint64_t{o.http_slots}, kv_per_token,
+                                                   margin_bytes = std::uint64_t{o.slot_margin_mib} << 20U] {
+                const auto q = queue.snapshot();
+                serve::ServeCapacity cap{slots, q.running, std::nullopt, q.queued};
+                std::size_t free_vram = 0, total_vram = 0;
+                if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
+                    cap.kv_bytes_free = free_vram > margin_bytes ? static_cast<std::uint64_t>(free_vram - margin_bytes) : 0U;
+                    if (kv_per_token != 0U) {
+                        cap.kv_bytes_per_token = kv_per_token;
+                        cap.kv_bytes_total = static_cast<std::uint64_t>(total_vram);
+                    }
+                }
+                return cap;
+            };
+        }
         px::Cache prefix_cache(o.engine, o.prefix);
         config.state_cache_stats = [&prefix_cache] { return prefix_cache.stats_json(); };
         // /api/status names the bound device (id, UUID, PCI, attach) next to the prefix cache counters.

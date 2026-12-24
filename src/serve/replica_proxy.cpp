@@ -249,7 +249,10 @@ private:
 ReplicaProxy::ReplicaProxy(ReplicaProxyConfig config)
     : config_(std::move(config)), router_(config_.replicas.size(), router_options(config_)),
       states_(config_.replicas.size()), generations_(config_.replicas.size()), counters_(config_.replicas.size()),
-      queue_(config_.queue_aging_tokens_per_ms) {}
+      queue_(config_.queue_aging_tokens_per_ms) {
+    if (config_.allow_heterogeneous && config_.cluster)
+        throw std::invalid_argument("replica proxy: allow_heterogeneous cannot be combined with adaptive cluster");
+}
 
 void ReplicaProxy::capacity_changed() {
     queue_.wake();
@@ -310,21 +313,40 @@ void ReplicaProxy::admit_distinct_workers() {
         if (states.size() != r + 1)
             throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report worker_instance_id");
     }
-    // One execution per placement: a request must return the same tokens whichever worker serves it. A pair launch
-    // requires the identity; otherwise it is required as soon as one worker publishes it.
-    const bool published = std::any_of(states.begin(), states.end(),
-        [](const ReplicaState& state) { return !state.execution_identity.empty(); });
     std::string execution;
-    if (published || config_.pair || config_.cluster) {
-        for (std::size_t r = 0; r < states.size(); ++r) {
-            if (states[r].execution_identity.empty())
-                throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report execution_identity");
-            if (states[r].execution_identity != states.front().execution_identity)
-                throw std::invalid_argument(replica_label(config_.replicas[r]) +
-                    " executes a different pack, tier, numerical profile or lever set than " +
-                    replica_label(config_.replicas.front()) + " (execution_identity differs)");
+    std::string model;
+    if (config_.allow_heterogeneous) {
+        if (config_.cluster)
+            throw std::invalid_argument("--allow-heterogeneous cannot be combined with --adaptive-cluster");
+        const bool published_model = std::any_of(states.begin(), states.end(),
+            [](const ReplicaState& state) { return !state.model_id.empty(); });
+        if (published_model) {
+            for (std::size_t r = 0; r < states.size(); ++r) {
+                if (states[r].model_id.empty())
+                    throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report model");
+                if (states[r].model_id != states.front().model_id)
+                    throw std::invalid_argument(replica_label(config_.replicas[r]) +
+                        " serves a different model than " + replica_label(config_.replicas.front()) +
+                        " (model differs)");
+            }
+            model = states.front().model_id;
         }
-        execution = states.front().execution_identity;
+    } else {
+        // One execution per placement: a request must return the same tokens whichever worker serves it. A pair launch
+        // requires the identity; otherwise it is required as soon as one worker publishes it.
+        const bool published = std::any_of(states.begin(), states.end(),
+            [](const ReplicaState& state) { return !state.execution_identity.empty(); });
+        if (published || config_.pair || config_.cluster) {
+            for (std::size_t r = 0; r < states.size(); ++r) {
+                if (states[r].execution_identity.empty())
+                    throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report execution_identity");
+                if (states[r].execution_identity != states.front().execution_identity)
+                    throw std::invalid_argument(replica_label(config_.replicas[r]) +
+                        " executes a different pack, tier, numerical profile or lever set than " +
+                        replica_label(config_.replicas.front()) + " (execution_identity differs)");
+            }
+            execution = states.front().execution_identity;
+        }
     }
     if (config_.cluster) {
         if (execution != config_.cluster->execution_identity)
@@ -336,6 +358,7 @@ void ReplicaProxy::admit_distinct_workers() {
     }
     ++status_sweep_;
     admitted_execution_ = std::move(execution);
+    admitted_model_ = std::move(model);
     connect_hosts_ = std::move(connect_hosts);
     states_ = std::move(states);
 }
@@ -396,8 +419,10 @@ void ReplicaProxy::refresh() {
                 return peer.worker_instance_id == id;
             }) > 1)
             state.healthy = false;
-        // A replaced worker is routable only with the admitted execution (same pack, tier, numerics, levers).
+        // A replaced worker is routable only with the admitted execution (same pack, tier, numerics, levers),
+        // or with the admitted model in opt-in heterogeneous mode.
         if (!admitted_execution_.empty() && state.execution_identity != admitted_execution_) state.healthy = false;
+        if (!admitted_model_.empty() && state.model_id != admitted_model_) state.healthy = false;
         const bool replaced = states_[r].worker_instance_id != id;
         if ((states_[r].healthy && !state.healthy) || replaced) router_.forget(r);
         if (states_[r].healthy != state.healthy || replaced) ++generations_[r];
@@ -445,6 +470,8 @@ Json ReplicaProxy::status() const {
         if (!s.execution_identity.empty()) row.set("execution_identity", Json(s.execution_identity));
         if (!admitted_execution_.empty() && s.execution_identity != admitted_execution_)
             row.set("refusal", Json("execution_identity differs from the admitted workers"));
+        else if (!admitted_model_.empty() && s.model_id != admitted_model_)
+            row.set("refusal", Json("model differs from the admitted workers"));
         row.set("capacity", std::move(capacity));
         if (config_.cluster) {
             row.set("phase_prompt_rows", s.phase_prompt_rows);
@@ -480,7 +507,9 @@ Json ReplicaProxy::status() const {
         out.set("adaptive_cluster", std::move(stats));
     }
     if (config_.pair) out.set("pair_decode", Json("replica"));
+    out.set("allow_heterogeneous", Json(config_.allow_heterogeneous));
     if (!admitted_execution_.empty()) out.set("execution_identity", Json(admitted_execution_));
+    if (!admitted_model_.empty()) out.set("model", Json(admitted_model_));
     out.set("retried_before_send", Json(retried_.load()));
     if (config_.work != WorkPolicy::count) out.set("work_aware", Json(true));
     out.set("work_policy", Json(std::string(work_policy_name(config_.work))));

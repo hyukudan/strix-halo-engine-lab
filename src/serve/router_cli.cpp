@@ -62,6 +62,7 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
             continue;
         }
         if (arg == "--print-effective-config") { c.print = true; continue; }
+        if (arg == "--allow-heterogeneous") { proxy.allow_heterogeneous = true; continue; }
         if (arg == "--work-aware" || arg == "--work-aware=tokens") { work = WorkPolicy::tokens; continue; }
         if (arg == "--work-aware=priced") { work = WorkPolicy::priced; continue; }
         if (arg == "--no-work-aware") { work = WorkPolicy::count; continue; }
@@ -145,6 +146,8 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
     if (guard) proxy.idle_peer_guard = *guard;
     if (cap) proxy.slot_cap = *cap;
     if (escape) proxy.session_escape_when_full = *escape;
+    if (proxy.allow_heterogeneous && proxy.cluster)
+        throw std::invalid_argument("--allow-heterogeneous cannot be combined with --adaptive-cluster");
     if (proxy.cluster) {
         if (proxy.replicas.size() != (proxy.cluster->memory_fit_single_node ? 2U : 1U))
             throw std::invalid_argument("--adaptive-cluster: need two whole workers or one sharded leader");
@@ -162,6 +165,7 @@ Json router_policy_json(const RouterCommandLine& command) {
     const auto& p = command.proxy;
     Json out = Json::object();
     out.set("policy_preset", Json(p.policy_preset));
+    out.set("allow_heterogeneous", Json(p.allow_heterogeneous));
     if (p.cluster) out.set("adaptive_cluster", cluster_policy_json(*p.cluster));
     out.set("work_policy", Json(std::string(work_policy_name(p.work))));
     out.set("idle_peer_guard", Json(p.idle_peer_guard));
@@ -191,6 +195,9 @@ std::string_view router_usage() noexcept {
         "  --listen HOST:PORT        address to serve on (default 127.0.0.1:8090)\n"
         "  --pair                    route a model across 2..64 running replicas\n"
         "  --adaptive-cluster FILE   identity-pinned v1 JSON prices for two replicas or one sharded leader\n"
+        "  --allow-heterogeneous     admit replicas with differing execution_identity (e.g. CUDA + HIP); requires\n"
+        "                            matching model and distinct worker instances (default off; incompatible with\n"
+        "                            --adaptive-cluster)\n"
         "  --print-effective-config  print the resolved placement policy (and, with --description, the replica\n"
         "                            admission) without connecting to the workers\n"
         "  --preset optimal|incumbent  policy preset (default optimal). optimal = --work-aware=priced\n"

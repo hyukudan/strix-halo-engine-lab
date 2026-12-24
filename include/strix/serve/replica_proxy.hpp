@@ -43,6 +43,10 @@ struct ReplicaProxyConfig {
     // idle-peer guard and the slot cap. Direct construction retains the incumbent settings below.
     WorkPolicy work = WorkPolicy::count;
     bool pair = false;  // use the pair capacity tie-break and report the active serving form
+    // Opt-in heterogeneous routing (e.g. CUDA + HIP replicas): allow differing execution_identity across workers
+    // while still requiring distinct worker_instance_id and matching model (when published). Default false preserves
+    // fail-closed identical execution_identity admission. Incompatible with adaptive cluster lockstep.
+    bool allow_heterogeneous = false;
     // KV bytes reserved per estimated token at placement. 0 (default) = no KV is reserved, unless
     // kv_from_workers adopts the value the workers publish in their status capacity (`kv_bytes_per_token`).
     std::uint64_t kv_bytes_per_token = 0;
@@ -148,7 +152,8 @@ private:
     ReplicaRouter router_;
     mutable std::mutex mutex_;
     std::vector<std::string> connect_hosts_; // populated once by policy admission, before serving
-    std::string admitted_execution_;         // the workers' common execution_identity (empty: not published)
+    std::string admitted_execution_;         // the workers' common execution_identity (empty: not published or heterogeneous)
+    std::string admitted_model_;             // the workers' common model_id when heterogeneous admission saw one
     std::string admitted_group_;             // never change a worker's role on a status refresh
     std::uint32_t first_rank_ = 0;
     std::uint64_t status_sweep_ = 0;
