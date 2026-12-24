@@ -450,10 +450,8 @@ void test_error_rejections() {
          R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false},"targets":["re:[unclosed"]}}})"},
         {"unsupported actorder group",
          R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false,"actorder":"group"},"targets":["re:.*"]}}})"},
-        {"unsupported actorder static",
-         R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false,"actorder":"static"},"targets":["re:.*"]}}})"},
-        {"unsupported actorder weight",
-         R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false,"actorder":"weight"},"targets":["re:.*"]}}})"},
+        {"unsupported actorder dynamic",
+         R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false,"actorder":"dynamic"},"targets":["re:.*"]}}})"},
         {"unsupported actorder true",
          R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false,"actorder":true},"targets":["re:.*"]}}})"},
         {"malformed actorder integer",
@@ -468,8 +466,8 @@ void test_error_rejections() {
         CT_CHECK(!bool(st), "expected rejection for %s", label);
     }
 
-    // Explicit disabled actorder spellings (null, false, "none") remain accepted.
-    for (const char* actorder_val : {"null", "false", R"("none")"}) {
+    // Disabled and layout-preserving actorder spellings (null, false, "none", "static", "weight") are accepted.
+    for (const char* actorder_val : {"null", "false", R"("none")", R"("static")", R"("weight")"}) {
         const std::string json =
             std::string(R"({"quant_method":"compressed-tensors","config_groups":{"g":{"format":"pack-quantized","weights":{"num_bits":4,"type":"int","strategy":"group","group_size":128,"symmetric":true,"dynamic":false,"actorder":)") +
             actorder_val + R"(},"targets":["re:.*\\.gate_proj$"]}}})";

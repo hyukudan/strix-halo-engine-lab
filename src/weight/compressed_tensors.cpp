@@ -58,7 +58,10 @@ Status validate_no_actorder(const serve::Json* field, std::string_view ctx) {
     }
     if (field->is_string()) {
         const auto& v = field->as_string();
-        if (v.empty() || v == "none") return {Error::ok, {}};
+        // "static" (default GPTQ value in llm-compressor) and "weight" affect calibration order only and
+        // preserve the standard checkpoint layout without weight_g_idx remapping; reject "group", "dynamic",
+        // and any other layout-altering ordering.
+        if (v.empty() || v == "none" || v == "static" || v == "weight") return {Error::ok, {}};
         return {Error::unsupported_arithmetic,
                 std::string(ctx) + ": unsupported activation ordering actorder='" + v + "'"};
     }

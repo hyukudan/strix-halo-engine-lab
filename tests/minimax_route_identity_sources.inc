@@ -32,6 +32,7 @@
 // Refreshed 11 receipts after dist_host split, prefix KV COW/eviction, lookup periodic counter, envcfg routing/caching, and DS41 MallNt; no MiniMax selector changed.
 // Refreshed 9 receipts after envcfg getenv migration (apps/src/include), fork_slot cohort wiring, glm_json delegation, and gcc15 -Werror fix; no MiniMax selector changed.
 // Refreshed 11 receipts after cache P1 fixes (disk-root DirectoryLock + typed corruption, glm-align/stable_prefix/ephemeral_prefix, fork_slot catch, fair scoped eviction) and Hy4.1 CMake/builtin entries; no MiniMax selector changed.
+// Refreshed cohort_lane_store.cpp receipt after non-blocking load_disk_root DirectoryLock fix; no MiniMax selector changed.
 {"CMakeLists.txt", 0xa8cfdb20fb276a6dULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x4fc320acc1f4d875ULL},
@@ -461,7 +462,7 @@
 {"src/serve/adaptive_cluster.cpp", 0x90d0c2a4b13ac1f9ULL},
 {"src/serve/cluster_handoff.cpp", 0x8e3c783c11996b3fULL},
 {"src/serve/cohort_decode.cpp", 0x1a2d22c0305b322eULL},
-{"src/serve/cohort_lane_store.cpp", 0x53e48983338850a7ULL},
+{"src/serve/cohort_lane_store.cpp", 0x55419b360fd0169cULL},
 {"src/serve/cohort_passes.cpp", 0xa3835a5cd68821d5ULL},
 {"src/serve/cohort_session.cpp", 0x3e3f4dc3c3012ca2ULL},
 {"src/serve/cohort_session_cli.cpp", 0x57584dc2a75a42a3ULL},

@@ -667,7 +667,7 @@ public:
     }
     void committed(const sp::BlockCycle& cycle) {
         proposer_->committed(cycle);
-        publish_status_snapshot();
+        try { publish_status_snapshot(); } catch (...) {}
     }
     void abandoned() noexcept {
         proposer_->abandoned();

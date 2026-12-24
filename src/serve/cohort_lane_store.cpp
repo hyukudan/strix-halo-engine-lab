@@ -795,7 +795,9 @@ std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::load_disk_root(
     const auto layout = root_manifest_layout(contract, prefix_hash);
     try {
         namespace io = session::checkpoint_io;
-        const io::DirectoryLock root_lock(disk_root_dir_, io::LockMode::blocking, root_lock_name(prefix_hash));
+        // Non-blocking: load_disk_root runs on the admit() path, so writer contention must degrade to a clean
+        // cache miss rather than stalling all active decode lanes.
+        const io::DirectoryLock root_lock(disk_root_dir_, io::LockMode::nonblocking, root_lock_name(prefix_hash));
         if (!fs::exists(fs::path(entry_dir), exists_ec) || exists_ec) return {};
         try {
             std::vector<std::uint8_t> raw;
