@@ -352,7 +352,9 @@ Status validate_compressed_module_tensors(const CompressedTensorsConfig& config,
                                           const TensorIndex& index,
                                           std::string_view module_name,
                                           std::uint64_t expected_rows,
-                                          std::uint64_t expected_cols) {
+                                          std::uint64_t expected_cols,
+                                          CompressedModuleValidation* out) {
+    if (out != nullptr) *out = {};
     if (expected_rows == 0U || expected_cols == 0U)
         return {Error::unsupported_shape, "compressed-tensors: empty expected matrix shape"};
 
@@ -400,6 +402,11 @@ Status validate_compressed_module_tensors(const CompressedTensorsConfig& config,
                 return {Error::malformed, prefix + ": weight_shape values disagree with expected shape"};
             }
         }
+        if (out != nullptr) {
+            out->scheme = match.scheme;
+            out->scale_kind = CompressedScaleKind::weight_scale;
+            out->scale_tensor_name = prefix + ".weight_scale";
+        }
         return {Error::ok, {}};
     }
 
@@ -409,14 +416,27 @@ Status validate_compressed_module_tensors(const CompressedTensorsConfig& config,
             !has_rank2_shape(*weight, expected_rows, expected_cols)) {
             return {Error::malformed, prefix + ": missing or malformed F8_E4M3 weight [rows, cols]"};
         }
-        const auto* scale = find_tensor(index, prefix + ".weight_scale");
-        if (!scale) scale = find_tensor(index, prefix + ".weight_scale_inv");
+        const auto* direct_scale = find_tensor(index, prefix + ".weight_scale");
+        const auto* inv_scale = find_tensor(index, prefix + ".weight_scale_inv");
+        if (direct_scale && inv_scale) {
+            return {Error::malformed,
+                    prefix + ": ambiguous FP8 block scale (both weight_scale and weight_scale_inv present)"};
+        }
+        const bool is_inv = (direct_scale == nullptr && inv_scale != nullptr);
+        const auto* scale = is_inv ? inv_scale : direct_scale;
         const std::uint64_t scale_rows = (expected_rows + kFp8BlockSize - 1U) / kFp8BlockSize;
         const std::uint64_t scale_cols = (expected_cols + kFp8BlockSize - 1U) / kFp8BlockSize;
         if (!scale || !is_float_scale_dtype(scale->wire_dtype) ||
             !has_rank2_shape(*scale, scale_rows, scale_cols)) {
             return {Error::malformed,
-                    prefix + ": missing or malformed FP8 128x128 block scale [ceil(rows/128), ceil(cols/128)]"};
+                    prefix + ": missing or malformed FP8 128x128 block scale (" +
+                        (is_inv ? "weight_scale_inv" : "weight_scale") +
+                        ") [ceil(rows/128), ceil(cols/128)]"};
+        }
+        if (out != nullptr) {
+            out->scheme = match.scheme;
+            out->scale_kind = is_inv ? CompressedScaleKind::weight_scale_inv : CompressedScaleKind::weight_scale;
+            out->scale_tensor_name = is_inv ? (prefix + ".weight_scale_inv") : (prefix + ".weight_scale");
         }
         return {Error::ok, {}};
     }
@@ -425,6 +445,11 @@ Status validate_compressed_module_tensors(const CompressedTensorsConfig& config,
     if (!weight || !is_float_scale_dtype(weight->wire_dtype) ||
         !has_rank2_shape(*weight, expected_rows, expected_cols)) {
         return {Error::malformed, prefix + ": missing or malformed unquantized BF16/F16/F32 weight"};
+    }
+    if (out != nullptr) {
+        out->scheme = CompressedQuantScheme::unquantized;
+        out->scale_kind = CompressedScaleKind::none;
+        out->scale_tensor_name.clear();
     }
     return {Error::ok, {}};
 }
