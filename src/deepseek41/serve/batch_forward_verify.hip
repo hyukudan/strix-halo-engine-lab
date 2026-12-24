@@ -142,6 +142,8 @@ ExecutionBufferAddress BatchForward::gather_target_row(std::uint32_t index, std:
     const auto sl = m.head_slice;
     if (!m.options.sampling || (prompt.empty() ? index >= stats_.rows : index != 0U || prompt.size() != vocab))
         throw std::invalid_argument("deepseek41 batch forward: invalid target score row");
+    if (prompt.empty() && m.last_step_screened)
+        throw std::logic_error("deepseek41 batch forward: resident logits are unavailable after a screened head step");
     auto* row = m.logits.p + std::size_t{index} * vocab;
     if (!prompt.empty()) {
         check(hipMemcpyAsync(row + sl.first, prompt.data() + sl.first, std::size_t{sl.count} * sizeof(float),
@@ -200,6 +202,8 @@ void BatchForward::sample_decode_rows(std::span<const batch_rows::SampledRow> ro
     if (!m.options.sampling || rows.empty() || rows.size() != tokens.size() ||
         rows.size() > m.row_capacity || rows.size() > batch_rows::sampled_rows_per_step)
         throw std::invalid_argument("deepseek41 batch forward: invalid sampled row batch");
+    if (m.last_step_screened)
+        throw std::logic_error("deepseek41 batch forward: resident logits are unavailable after a screened head step");
     std::array<std::uint32_t, extended_max_rows> indices{};
     std::uint64_t seen = 0;
     for (std::size_t i = 0; i < rows.size(); ++i) {

@@ -607,8 +607,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     const exec::GraphRouteScope target_route(route);
     const bool run_ahead_step = channel_step && m.run_ahead && !tr && !m.options.layer_timing && sampled_rows == 0U;
     const bool use_screened_head = m.screened_head && m.screened_head->usable() && !m.distributed() &&
-                                   sampled_rows == 0U && score_slots_ == 0U && !m.options.gather_logits &&
-                                   !m.options.slice_logits && R <= m.screened_head->max_lanes();
+                                   !m.options.sampling && sampled_rows == 0U && score_slots_ == 0U &&
+                                   !m.options.gather_logits && !m.options.slice_logits &&
+                                   R <= m.screened_head->max_lanes();
     auto* const logit_reply = run_ahead_step ? m.run_ahead_logits.p : m.logits_host.data();
     if (tr) tr->begin(R);
     const auto comm_at_start = m.distributed() ? m.options.communicator->stats() : dist::CommunicatorStats{};
@@ -2329,7 +2330,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         }
         case Op::head: {
             const bool hybrid_head = !m.hybrid_head.empty();
-            // the final norm's A8 only for the Q8 head (screened, overlay, and trellis heads read the F32 rows)
+            // Final norm A8 only for the incumbent Q8_0 x A8 head; screened (Q8_0 x FP32), overlay, and trellis heads read F32 rows.
             const bool head_a8 = !use_screened_head && ds41::head_reads_a8(hybrid_head, !m.trellis_head.empty());
             m.head_rows_valid = !use_screened_head && ds41::head_rows_form(hybrid_head, !m.trellis_head.empty() && m.headout, R);
             // gate runs (gather) and world-1 kept logits read [row][vocab]: rows projected to head_rows go to logits too
@@ -2802,6 +2803,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         for (const auto& g : segments) m.slots[g.slot].hasher->truncate(g.position);
         m.front_segments.clear();
         for (const auto& g : segments) m.front_segments.push_back({g.slot, g.first, g.count, g.position});
+        m.last_step_screened = false;
         tokens_.clear();
         stats_.seconds = seconds_since(t_step);
         return tokens_;
@@ -2886,6 +2888,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                      m.options.rank, ds41::decode_xport_name(channel_step),
                      static_cast<unsigned long long>(m.decode_xport_steps),
                      static_cast<unsigned long long>(m.decode_xport_declined));
+    m.last_step_screened = use_screened_head;
     tokens_.resize(R);
     if (use_screened_head) {
         const auto* replies = m.screened_reply_host.get();

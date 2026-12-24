@@ -341,13 +341,17 @@ struct BatchForward::Impl {
         bool operator==(const HeadBinding&) const = default;
     };
     ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, graph_capacity>> head_graphs;
-    // Opt-in EXACT Cauchy-Schwarz screened greedy LM head (core/hip_screened_head.hpp, STRIX_DS41_SCREENED_LM_HEAD=1).
+    // Opt-in Cauchy-Schwarz screened greedy LM head (core/hip_screened_head.hpp, STRIX_DS41_SCREENED_LM_HEAD=1).
+    // Evaluates Q8_0 x FP32 (exact w.r.t. Q8_0 x FP32, skipping A8 activation quantization; not bit-exact with the
+    // incumbent Q8_0 x A8 head because core::hip_screened_head has no Q8_0 x A8 pass-2 kernel).
+    // Disabled whenever options.sampling, slice_logits, or gather_logits is set, since it does not populate m.logits.
     struct HostReplyFree {
         void operator()(HipGreedyRowsReply* p) const noexcept { if (p) (void)hipHostFree(p); }
     };
     std::unique_ptr<core::hip_screened_head::ResidentScreen> screened_head;
     std::unique_ptr<HipGreedyRowsReply, HostReplyFree> screened_reply_host;
     HipGreedyRowsReply* screened_reply_dev = nullptr;
+    bool last_step_screened = false;
     // STRIX_HYBRID_ROT_LUT_PACK (strix/weight/hybrid_rot_lut_overlay.hpp, strix/ds41_hybrid_rot_lut.hpp), as
     // DeviceForward: the vocabulary slices this process computes as row windows of a rot-lut head next to the model's
     // own head, through the one shared launch (HybridDevice::launch). Empty (the default): the head step is the
