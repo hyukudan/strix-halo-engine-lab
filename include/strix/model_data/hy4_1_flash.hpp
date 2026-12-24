@@ -145,6 +145,33 @@ inline constexpr std::int64_t top_k = -1;
 inline constexpr double top_p = 0x1p+0 /* 1 */;
 } // namespace sampling
 inline constexpr std::string_view schema = "strix-model/v1";
+namespace vision {
+inline constexpr std::int64_t depth = 27;
+inline constexpr std::string_view hidden_act = "gelu";
+inline constexpr std::int64_t hidden_size = 1152;
+inline constexpr std::int64_t image_end_token_id = 120119;
+inline constexpr std::int64_t image_newline_token_id = 120121;
+inline constexpr std::int64_t image_start_token_id = 120118;
+inline constexpr std::int64_t image_token_id = 120120;
+inline constexpr std::int64_t intermediate_size = 4304;
+inline constexpr std::string_view interpolate_mode = "bilinear";
+inline constexpr std::int64_t max_image_size = 2048;
+inline constexpr std::int64_t max_image_tokens = 4096;
+inline constexpr std::int64_t max_vit_seq_len = 16384;
+inline constexpr std::int64_t min_image_size = 512;
+inline constexpr std::int64_t num_channels = 3;
+inline constexpr std::int64_t num_heads = 16;
+inline constexpr std::int64_t out_hidden_size = 3072;
+inline constexpr std::int64_t patch_size = 16;
+inline constexpr std::string_view projector_type = "rmsnorm_mlp_adapter";
+inline constexpr double rms_norm_eps = 0x1.4f8b588e368f1p-17 /* 1e-05 */;
+inline constexpr double rope_2d_theta = 0x1.388p+13 /* 10000 */;
+inline constexpr std::int64_t spatial_merge_size = 2;
+inline constexpr std::int64_t temporal_patch_size = 1;
+inline constexpr std::int64_t video_end_token_id = 120123;
+inline constexpr std::int64_t video_start_token_id = 120122;
+inline constexpr std::int64_t video_token_id = 120124;
+} // namespace vision
 namespace weights {
 namespace role {
 inline constexpr std::string_view experts = "q4_k";

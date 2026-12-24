@@ -2,6 +2,7 @@
 // verifies VisionStack -> ApiMediaBridge (decode/resize/cache/intern) -> PromptEmbeds (M-RoPE KV-aligned plan &
 // image_cache_key) and ensures text-only prompts never trigger the embed path.
 #include "hy4/serve/hy4_serve_vision.hpp"
+#include "strix/model_data/hy4_1_flash.hpp"
 #include "strix/vision/encoder.hpp"
 
 #include <filesystem>
@@ -155,6 +156,32 @@ int main() {
     const auto text_plan = pe.plan(text_only, nullptr, 128U);
     CHECK(text_plan.empty());
     CHECK(strix::hy4::serve::PromptEmbeds::cache_key(text_plan) == text_only);
+
+    // Verify Hy4.1-flash full geometry from model_data resolves through the shared modular tower planner.
+    {
+        namespace v41 = strix::model_data::hy4_1_flash::vision;
+        strix::hy4::VisionConfig full;
+        full.layers = static_cast<std::uint32_t>(v41::depth);
+        full.width = static_cast<std::uint32_t>(v41::hidden_size);
+        full.heads = static_cast<std::uint32_t>(v41::num_heads);
+        full.kv_heads = static_cast<std::uint32_t>(v41::num_heads);
+        full.mlp_width = static_cast<std::uint32_t>(v41::intermediate_size);
+        full.out_hidden = static_cast<std::uint32_t>(v41::out_hidden_size);
+        full.text_hidden = static_cast<std::uint32_t>(v41::out_hidden_size);
+        full.patch = static_cast<std::uint32_t>(v41::patch_size);
+        full.merge = static_cast<std::uint32_t>(v41::spatial_merge_size);
+        full.image_start_token_id = static_cast<std::uint32_t>(v41::image_start_token_id);
+        full.image_end_token_id = static_cast<std::uint32_t>(v41::image_end_token_id);
+        full.image_token_id = static_cast<std::uint32_t>(v41::image_token_id);
+        full.image_newline_token_id = static_cast<std::uint32_t>(v41::image_newline_token_id);
+        const auto full_plan = strix::hy4::serve::plan_vision_tower(full, {});
+        CHECK(!full_plan.choice.device);
+        CHECK(full_plan.arithmetic == strix::vision::ReferenceEncoder::kArithmetic);
+        const strix::hy4::serve::PromptEmbeds full_pe(full);
+        CHECK(full_pe.binding().width == 3072U);
+        CHECK(full_pe.binding().image_token == 120120U);
+        CHECK(full_pe.binding().multi_axis);
+    }
 
     if (failures == 0) {
         std::cout << "hy4-serve-vision tests PASS\n";

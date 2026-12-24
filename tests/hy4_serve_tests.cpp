@@ -428,16 +428,33 @@ void shell_tests(const std::filesystem::path& root) {
     std::filesystem::create_directories(root / "models");
     write(root / "models" / "registry.toml",
           "schema = \"strix-registry/v1\"\n\n[models.hy4_flash]\nname = \"hy4-flash\"\ndescription = \"models/hy4-flash.toml\"\n"
-          "family = \"hy4_flash\"\ncmake = \"\"\nprofile_tag = \"hy4\"\nallow_pending_env = \"\"\ndefaults = []\napps = []\nadapter = []\n");
+          "family = \"hy4_flash\"\ncmake = \"\"\nprofile_tag = \"hy4\"\nallow_pending_env = \"\"\ndefaults = []\napps = []\nadapter = []\n\n"
+          "[models.hy4_1_flash]\nname = \"hy4.1-flash\"\ndescription = \"models/hy4.1-flash.toml\"\n"
+          "family = \"hy4_flash\"\ncmake = \"\"\nselect = \"exact\"\nprofile_tag = \"hy4\"\nallow_pending_env = \"\"\ndefaults = []\napps = []\nadapter = []\n");
     write(root / "models" / "hy4-flash.toml", "name = \"hy4-flash\"\nschema = \"strix-model/v1\"\n");
+    write(root / "models" / "hy4.1-flash.toml", "name = \"hy4.1-flash\"\nschema = \"strix-model/v1\"\n");
     sv::ServiceFactories factories;
     h::install_session_service(factories);
     const std::string r = root.string();
 
     const auto list = invoke({"serve", "--registry-root", r, "--list-models"}, factories);
-    check(list.code == 0 && list.out.find("hy4_flash\thy4-flash\thy4_flash\tbuilt") != std::string::npos, "list-models: " + list.out + list.error);
+    check(list.code == 0 && list.out.find("hy4_flash\thy4-flash\thy4_flash\tbuilt") != std::string::npos &&
+              list.out.find("hy4_1_flash\thy4.1-flash\thy4_flash\tbuilt") != std::string::npos,
+          "list-models: " + list.out + list.error);
     const auto inspect = invoke({"serve", "--registry-root", r, "--model", "hy4_flash", "--inspect"}, factories);
     check(inspect.code == 0 && inspect.out == "hy4_flash\thy4-flash\thy4_flash\tmodels/hy4-flash.toml\tbuilt\n", "inspect: " + inspect.out + inspect.error);
+    const auto inspect41 = invoke({"serve", "--registry-root", r, "--model", "hy4_1_flash", "--inspect"}, factories);
+    check(inspect41.code == 0 && inspect41.out == "hy4_1_flash\thy4.1-flash\thy4_flash\tmodels/hy4.1-flash.toml\tbuilt\n",
+          "inspect hy4.1-flash: " + inspect41.out + inspect41.error);
+    const auto family41 = invoke({"serve", "--registry-root", r, "--model", "hy4_1_flash", "--family-inspect"}, factories);
+    check(family41.code == 0 && family41.out.find("models/hy4.1-flash.toml") != std::string::npos &&
+              family41.out.find("\"model_id\":{\"value\":\"hy4.1-flash\",\"origin\":\"builtin\"}") != std::string::npos,
+          "family-inspect hy4.1-flash: " + family41.out + family41.error);
+    const auto override41 = invoke({"serve", "--registry-root", r, "--model", "hy4_1_flash", "--",
+                                    "--model-id", "custom-hy41", "--print-effective-config"}, factories);
+    check(override41.code == 0 &&
+              override41.out.find("\"model_id\":{\"value\":\"custom-hy41\",\"origin\":\"cli\"}") != std::string::npos,
+          "model-id override hy4.1-flash: " + override41.out + override41.error);
     const auto family = invoke({"serve", "--registry-root", r, "--model", "hy4_flash", "--family-inspect", "--", "--max-tokens", "512"}, factories);
     check(family.code == 0 && family.out.find("models/hy4-flash.toml") != std::string::npos &&
               family.out.find("\"max_tokens\":{\"value\":512,\"origin\":\"cli\"}") != std::string::npos &&

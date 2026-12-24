@@ -1,5 +1,6 @@
 #pragma once
-// Hy4-flash image tower adapter (strix::vision::VisionAdapter) on the shared vision stack.
+// Hy4-flash / Hy4.1-flash image tower adapter (strix::vision::VisionAdapter) on the shared vision stack.
+// (Both releases share the exact same HYV4FlashForConditionalGeneration vision_config and 441 vit.* tensors.)
 //
 // Reads the checkpoint's config.json (HYV4FlashForConditionalGeneration, model_type = "hy_v4_flash"):
 //   - 27 pre-LayerNorm ViT blocks: width 1152, 16 heads (head_dim 72), GELU MLP 4304, fused from separate

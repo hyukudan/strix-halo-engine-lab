@@ -472,6 +472,7 @@ void install_session_service(sv::ServiceFactories& factories) {
 void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader loader) {
     auto f = binding.factory([](const sv::ServiceSelection& s, Prepared& p) {
         p.options = parse_options(s.arguments);
+        if (!p.options.model_id_given && !s.model.name.empty()) p.options.model_id = s.model.name;
         p.pack = read_pack_facts(p.options);
     }, usage, [](const Prepared& p) { return effective_config(p.options, p.pack); });
     f.create = [loader = std::move(loader)](const sv::ServiceSelection& s) -> std::unique_ptr<sv::SessionService> {
