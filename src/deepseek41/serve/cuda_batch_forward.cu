@@ -1,4 +1,5 @@
 #include "strix/deepseek41/serve/cuda_batch_forward.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/model_data/deepseek_v4_1_flash_1214.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
@@ -7,6 +8,7 @@
 #include "strix/serve/deepseek_chat.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -60,6 +62,14 @@ void CudaBatchForward::prefill_request(unsigned lane, Ids tokens, bool first, co
 
 spec::ChainDrafter* CudaBatchForward::lane_chain_drafter(unsigned lane, unsigned anchor, std::uint64_t pos) {
     return lanes_binding ? lanes_binding->chain_drafter(lane, anchor, pos) : nullptr;
+}
+
+std::vector<spec::ChainArm> CudaBatchForward::lane_chain_arms(unsigned lane, unsigned anchor, std::uint64_t pos) {
+    return lanes_binding ? lanes_binding->chain_arms(lane, anchor, pos) : std::vector<spec::ChainArm>{};
+}
+
+void CudaBatchForward::lane_observe_stream(unsigned lane, Ids stream) {
+    if (lanes_binding) lanes_binding->observe_stream(lane, stream);
 }
 
 void CudaBatchForward::tune_lane_speculation(spec::BlockConfig& config) const {
@@ -135,14 +145,15 @@ void CudaBatchForward::commit(Ids accepted) {
 void CudaBatchForward::run(common::GenerationQueue& queue, const std::function<void()>& ready) {
     if (!slots || slots > pending.size() || slots > rows || rows > 32 || !chunk)
         throw std::invalid_argument("invalid CUDA batch geometry");
+    const bool no_spec = ::strix::session::speculation_environment_requested_off();
     CohortDecoderConfig binding;
     binding.slots = slots;
     binding.capacity = context;
     binding.row_limit = rows;
     binding.window_rows = std::min(rows, dspark::block_size + 1U);
-    binding.max_draft = draft ? binding.window_rows - 1U : 0U;
+    binding.context_draft = !no_spec && ::strix::envcfg::flag("STRIX_DS41_LOOKUP", true);
+    binding.max_draft = (draft || binding.context_draft) ? binding.window_rows - 1U : 0U;
     binding.draft_ranks = draft ? 1U : 0U;
-    binding.context_draft = false;
     binding.price_mixed_rows = binding.dynamic_draft_gate = bool(draft);
     auto config = ds41_cohort_scheduling(binding);
     config.prompt_slice = chunk;

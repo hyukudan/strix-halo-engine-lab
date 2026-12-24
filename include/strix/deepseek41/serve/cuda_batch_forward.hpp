@@ -42,6 +42,8 @@ struct CudaBatchForward final : ::strix::serve::CohortBackend {
     void propose_round(std::span<const ::strix::serve::CohortProposal>) override;
     void propose(unsigned, unsigned, std::vector<unsigned>&, std::vector<double>&) override;
     ::strix::spec::ChainDrafter* lane_chain_drafter(unsigned, unsigned, std::uint64_t) override;
+    std::vector<::strix::spec::ChainArm> lane_chain_arms(unsigned, unsigned, std::uint64_t) override;
+    void lane_observe_stream(unsigned, Ids) override;
     void tune_lane_speculation(::strix::spec::BlockConfig&) const override;
     void seed_lane_speculation(::strix::spec::BlockDrafter&) const override;
     void propose(const ::strix::serve::CohortProposal&, std::vector<unsigned>&, std::vector<double>&) override;

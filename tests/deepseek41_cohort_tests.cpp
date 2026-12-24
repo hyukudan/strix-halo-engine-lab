@@ -3204,9 +3204,42 @@ void test_ds41_fork_slot() {
     }
 }
 
+// DS41-3: Ds41LaneDraft::Slot must not bind a static uncalibrated row prior (draft_ms = 0, priced_binding_ = false),
+// which would block ParallelBlockDrafter::price_verify() from learning the live Arbiter verify curve and draft_ms.
+void test_ds41_lane_draft_live_price_verify() {
+    DraftOps ops(1U, 0U, 1U);
+    auto cfg = draft_config(1U);
+    cfg.slots = 1U;
+    cfg.context_draft = true;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    // Steep uncalibrated static prior (would discard moderate-confidence drafts if bound with draft_ms = 0).
+    scheduling.prior = {10.0, 0.0, 40.0};
+    ds::Ds41LaneDraft lane_draft(*backend, scheduling);
+    const auto prompt = prompt_of(8U, 5U);
+    backend->prefill(0U, prompt, true);
+    const auto first = backend->prefill_top(0U);
+    const auto arms = lane_draft.chain_arms(0U, first, prompt.size());
+    check(arms.size() == 2U && arms[0].name == "dspark" && arms[1].name == "lookup" && arms[0].chain != nullptr,
+          "Ds41LaneDraft exposes dspark + lookup arms when context_draft is enabled");
+    auto* chain = arms[0].chain;
+    strix::spec::BlockConfig bcfg;
+    lane_draft.tune(bcfg);
+    bcfg.chain_seed_flush_ms = 2.0;
+    strix::spec::BlockDrafter drafter(bcfg, chain);
+    // Seed a flat live verify curve in the Arbiter (10.0 + 0.5*(R-1)), simulating a fast GPU.
+    for (std::uint32_t r = 1U; r <= dsp::block_size + 1U; ++r)
+        drafter.seed_verify_ms(r, 10.0 + 0.5 * static_cast<double>(r - 1U));
+    drafter.commit(prompt);
+    const auto block = drafter.next({.remaining = 32U, .max_rows = dsp::block_size + 1U, .context = prompt.size()});
+    check(block.source == strix::spec::Source::model && !block.drafts.empty(),
+          "Ds41LaneDraft uses live Arbiter verify curve + draft_ms instead of discarding block via stale static prior");
+}
+
 }  // namespace
 
 int main() {
+    test_ds41_lane_draft_live_price_verify();
     test_dynamic_slot_draft_gate();
     test_source_aware_draft_gate();
     test_ds41_lookup_limits_and_batched_proposals();

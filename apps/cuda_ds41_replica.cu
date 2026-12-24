@@ -497,7 +497,8 @@ int main(int argc, char** argv) {
     if (const char* v = ::strix::levers::raw("STRIX_DS41_DRAFTER"); v && *v && !strix::ds41::rtx::parse_drafter_mode(v, drafter_mode))
         usage("STRIX_DS41_DRAFTER must be auto, on or off");
     std::string draft_keep_from;  // --draft-keep-from FILE: route_stats lines of an earlier run (summed)
-    std::uint32_t draft_keep = 64;  // --draft-keep N: the N most routed experts per drafter stage stay (0: all); adopted default 64
+    std::uint32_t draft_keep = 0;  // --draft-keep N: the N most routed experts per drafter stage stay (0: all when VRAM permits)
+    bool draft_keep_given = false;
     bool route_stats = false;  // --route-stats: the drafter's routed-expert usage per speculative phase (pruning study)
     std::string draft_trace, controller_prior = "builtin:64", controller_save;  // survival-table warm start: adopted default = the
     // built-in node prior; "none" = the cold controller; FILE[:CAP] = a stored table
@@ -506,7 +507,7 @@ int main(int argc, char** argv) {
     bool controller_prior_alt = false;
     std::string controller_costs = "14.8,18.7,26.6,28.9,33.2,37.3,1.6";  // seeded costs (ms), adopted default; "none" = unseeded
     std::uint32_t controller_explore = 0;
-    bool controller_learn = false, learn_given = false;
+    bool controller_learn = true, learn_given = false;
     int draft_device = -1;
 #ifdef STRIX_DS41_HTTP
     std::string http_host = "127.0.0.1", http_model = "deepseek-v4.1";
@@ -568,6 +569,7 @@ int main(int argc, char** argv) {
         q8_r1 = false;
         q8_r1_pad = false;
         draft_keep = 0;
+        draft_keep_given = false;
         drafter_mode = strix::ds41::rtx::DrafterMode::on;
         controller_prior = controller_costs = "none";
         controller_costs_given = false;
@@ -834,7 +836,7 @@ int main(int argc, char** argv) {
         continue;
     more_options:
         if (a == "--route-stats") route_stats = true;
-        else if (a == "--draft-keep") draft_keep = static_cast<std::uint32_t>(std::stoul(next()));
+        else if (a == "--draft-keep") { draft_keep = static_cast<std::uint32_t>(std::stoul(next())); draft_keep_given = true; }
         else if (a == "--draft-keep-from") draft_keep_from = next();
         else if (a == "--draft-trace") draft_trace = next();
         else if (a == "--controller-prior") controller_prior = next();
@@ -1434,7 +1436,7 @@ int main(int argc, char** argv) {
         }
         kj << ']';
         field("draft_keep_ids", kj.str());
-        field("controller_explore", controller_explore); field("controller_learn", learn_given ? controller_learn : native_file);
+        field("controller_explore", controller_explore); field("controller_learn", controller_learn);
         field("controller_prior_alt", controller_prior_alt); str("controller_save", controller_save);
         field("spares", spares); field("host_spares", host_spares); field("predict", predict);
         field("decode_graphs", !stream_pairs && !no_decode_graphs && !o.stream_hashes);
@@ -2043,6 +2045,25 @@ int main(int argc, char** argv) {
             if (ddev == target_device) {
                 dopt.token_embd = reinterpret_cast<const std::uint16_t*>(p.device_tensor("token_embd.weight"));
                 dopt.output_tiled = p.head_tiled();  // the target's tiled head (no raw copy)
+            }
+            if (!draft_keep_given && draft_keep == 0U && draft_keep_from.empty()) {
+                std::uint64_t routed_bytes = 0;
+                for (const auto& st : lw->weights.stage)
+                    routed_bytes += st.routed.gate.size() + st.routed.up.size() + st.routed.down.size();
+                std::size_t free_b = 0, total_b = 0;
+                {
+                    DeviceScope ds(ddev);
+                    STRIX_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+                }
+                std::uint64_t room_b = free_b;
+                if (caps.device_capped() && ddev == target_device) {
+                    std::uint64_t fixed = strix::ds41::rtx::budget_bytes(caps.vram_margin_gib);
+                    if (meter)
+                        for (const auto& stage : meter->stages()) fixed += stage.second;
+                    const auto cap_b = strix::ds41::rtx::budget_bytes(caps.vram_total_gib);
+                    room_b = std::min<std::uint64_t>(room_b, cap_b > fixed ? cap_b - fixed : 0U);
+                }
+                if (room_b < routed_bytes + (4ULL << 30U)) draft_keep = 64U;
             }
             dopt.keep = resolve_keep(emit);
             {
@@ -3202,7 +3223,7 @@ int main(int argc, char** argv) {
             }
             seed_costs.reset();
             const bool native_disk = native && tplan.three_tier;
-            if (!learn_given) controller_learn = native_disk;
+            if (!learn_given) controller_learn = true;
             // the default costs belong to the default warm start: a cold request (--controller-prior none) drops them
             if (!controller_costs.empty() && controller_costs != "none" && (prior_table || controller_costs_given)) {
                 if (!prior_table) usage("--controller-costs needs --controller-prior");
@@ -3739,7 +3760,7 @@ int main(int argc, char** argv) {
                 auto& job = *jobs[i];
                 const auto left = job.steps + 1U - static_cast<unsigned>(job.output.size());
                 if (!left || (serving && job.output.back() == guard_tokenizer->eos_token())) continue;
-                const auto n = job.spec ? std::min({4U, batch_rows / active, left}) : 1U;
+                const auto n = job.spec ? std::min({dspark_rows(), batch_rows / active, left}) : 1U;
                 layout.push_back({i + 1, n});
                 anchors.push_back(job.output.back());
                 capture |= job.spec;

@@ -110,7 +110,7 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
         assert not cfg["ooo_subset"]
         assert cfg["controller_learn"] and cfg["controller_costs"] == "38,62,88,114,140,166,1.6"
         assert not call(native + ["--no-controller-learn"])["controller_learn"]
-        assert not call(native + ["--no-file-tier"])["controller_learn"]
+        assert call(native + ["--no-file-tier"])["controller_learn"]
         assert call(native + ["--controller-costs", "none"])["controller_costs"] == "none"
         split = call(native + ["--ooo-subset"])
         assert split["ooo_subset"] and not split["decode_graphs"] and not split["disk_prefetch"]
@@ -141,7 +141,8 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     # Make portable equivalent inputs. Private receipt inputs can replace them at test time.
     stats = root / 'keep.jsonl'
     counts = []
-    for ids in default['draft_keep_ids']:
+    keep64 = call(['--draft-keep', '64'])
+    for ids in keep64['draft_keep_ids']:
         row = [0] * 128
         for rank, expert in enumerate(ids):
             row[expert] = 128 - rank
@@ -157,10 +158,11 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     keep_arg = os.environ.get('STRIX_DS41_CONFIG_KEEP', str(stats))
     production = call(['--arena-gib', 'auto', '--spares', '96', '--host-spares', '48', '--predict', '8',
                        '--pressure-spares', '8', '--max-rows', '6', '--window', 'controller', '--controller-scope', 'chat',
-                       '--draft-vocab', 'auto:' + str(vocab), '--draft-keep', '64', '--draft-keep-from', keep_arg,
+                       '--draft-vocab', 'auto:' + str(vocab), '--draft-keep', '0',
                        '--controller-prior', prior_arg, '--controller-costs', '14.8,18.7,26.6,28.9,33.2,37.3,1.6',
                        '--controller-explore', '0', '--wb-defer'])
     assert default == production, {k: (default[k], production[k]) for k in diff(default, production)}
+    assert keep64 == call(['--draft-keep', '64', '--draft-keep-from', keep_arg])
     assert default['census'] is False and default['evict'] in ('auto', 'lru')
     assert default['ce_pacing'] is True
     assert diff(default, call(['--no-ce-pacing'])) == {'ce_pacing'}
@@ -277,7 +279,7 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
                         (['--fuse-off'], {'fuse', 'decode_fuse_hc', 'decode_fuse_shared'}), (['--records-inline'], {'records_inline'}),
                         (['--router-pf0'], {'router_form'}), (['--qakv-auto'], {'qakv_s1'}),
                         (['--q8-r1-off'], {'q8_r1'}), (['--q8-r1-pad'], {'q8_r1_pad'}),
-                        (['--draft-keep', '0'], {'draft_keep', 'draft_keep_ids', 'arena_gib'}),
+                        (['--draft-keep', '64'], {'draft_keep', 'draft_keep_ids', 'arena_gib'}),
                         (['--controller-prior', 'none'], {'controller_prior'}),
                         (['--controller-costs', 'none'], {'controller_costs'}),
                         (['--no-wb-defer'], {'wb_defer'}), (['--engram-cache-mb', '0'], {'engram_cache_mb'}),

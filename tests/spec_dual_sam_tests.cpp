@@ -250,14 +250,38 @@ void policy_and_reuse() {
     first.commit(std::array{1000U});
     check(first.propose({}, 15).tokens.empty() && first.sam_route() == sp::SamRoute::model, "weak hybrid route");
 
-    sp::ContextProposer backoff(cfg);
-    backoff.commit(prompt);
-    backoff.commit(std::array{1U, 2U, 3U, 4U});
-    check(!backoff.propose({}, 15).tokens.empty(), "initial strong match");
-    backoff.observe_sam(2, 0);
-    check(backoff.propose({}, 15).tokens.empty() && backoff.sam_route() == sp::SamRoute::target, "K=1 backoff");
-    backoff.commit(std::array{8U});
-    check(backoff.propose({}, 15).tokens == Ids{9U}, "one-row shadow recovery");
+    sp::ProposerConfig standalone_cfg;
+    standalone_cfg.dual_sam = host_config(sp::SamMode::standalone);
+    sp::ContextProposer standalone_backoff(standalone_cfg);
+    standalone_backoff.commit(prompt);
+    standalone_backoff.commit(std::array{1U, 2U, 3U, 4U});
+    check(!standalone_backoff.propose({}, 15).tokens.empty(), "standalone initial strong match");
+    standalone_backoff.observe_sam(2, 0);
+    check(standalone_backoff.propose({}, 15).tokens.empty() && standalone_backoff.sam_route() == sp::SamRoute::target,
+          "standalone K=1 backoff");
+    standalone_backoff.commit(std::array{8U});
+    check(standalone_backoff.propose({}, 15).tokens == Ids{9U}, "standalone one-row shadow recovery");
+
+    sp::SamPolicy hybrid_policy(host_config(sp::SamMode::hybrid));
+    match.match_len = 8U;
+    match.count = 16U;
+    hybrid_policy.observe(15, 2);
+    const auto backed_off = hybrid_policy.choose(match, 12U);
+    check(backed_off.route == sp::SamRoute::model && backed_off.rows == 12U,
+          "hybrid backoff must fall back to model drafter, not target/1");
+    check(hybrid_policy.choose(match, 1U).route == sp::SamRoute::target &&
+          hybrid_policy.choose(match, 1U).rows == 1U, "hybrid room=1 stays target/1");
+
+    sp::ContextProposer hybrid_backoff(cfg);
+    hybrid_backoff.commit(prompt);
+    hybrid_backoff.commit(std::array{1U, 2U, 3U, 4U});
+    check(!hybrid_backoff.propose({}, 15).tokens.empty(), "hybrid initial strong match");
+    hybrid_backoff.observe_sam(2, 0);
+    check(hybrid_backoff.propose({}, 15).tokens.empty() && hybrid_backoff.sam_route() == sp::SamRoute::model,
+          "hybrid backoff routes to model");
+    hybrid_backoff.commit(std::array{8U});
+    check(hybrid_backoff.propose({}, 15).tokens == Ids{9U} && hybrid_backoff.sam_route() == sp::SamRoute::copy,
+          "hybrid shadow recovery returns to copy");
 }
 
 Ids repeat(std::string_view text, Id count) {
@@ -412,6 +436,33 @@ void hybrid_and_stops() {
             check(weak.rows() == 1 && !model.offers && !model.calls && model.followed.empty(),
                   "standalone touched a model drafter");
         }
+    }
+    // SHARED-1: under SamMode::hybrid, a strong lookup hit while Dual-SAM is in backoff must fall back
+    // to the neural drafter (Source::model, K > 0) instead of emitting Source::serial (K = 0).
+    {
+        sp::BlockConfig cfg;
+        cfg.proposer.dual_sam = host_config(sp::SamMode::hybrid);
+        cfg.chain_max_k = 3U;
+        cfg.fixed_costs = true;
+        cfg.chain_seed_step_ms = cfg.chain_seed_flush_ms = 0.001;
+        CountingChain model;
+        sp::BlockDrafter drafter(cfg, &model);
+        for (Id i = 1U; i <= 16U; ++i) drafter.seed_verify_ms(i, 1.0);
+        const Ids prompt{1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 8, 9, 1, 2, 3, 4};
+        drafter.commit(prompt);
+        const auto copy = drafter.next({});
+        check(copy.source == sp::Source::lookup && copy.copy > 0U && !model.calls,
+              "hybrid backoff test: initial strong match uses copy");
+        // Trigger backoff with 0 accepted, then re-commit the matching 4-gram so the next step is a strong hit during backoff.
+        drafter.observe(copy, 0U, 1.0, std::array{99U, 1U, 2U, 3U, 4U}, prompt.size() - 1U);
+        const auto during_backoff = drafter.next({});
+        check(during_backoff.source == sp::Source::model && during_backoff.drafts.size() == 3U && model.calls == 1U,
+              "hybrid backoff with strong lookup hit must route to model (not K=0 serial)");
+        // Shadow prediction sees matching continuation token 8U and recovers Dual-SAM back to copy.
+        drafter.observe(during_backoff, 0U, 1.0, std::array{8U}, prompt.size() + 4U);
+        const auto recovered = drafter.next({});
+        check(recovered.source == sp::Source::lookup && recovered.copy > 0U && recovered.drafts.front() == 9U,
+              "hybrid backoff recovers back to copy after shadow hit");
     }
     const auto prompt = repeat("abcdefghijklmnopqrst", 3);
     const auto trace = repeat("abcdefghijklmnopqrst", 1);
