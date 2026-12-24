@@ -433,11 +433,13 @@ struct HipMtpWindowVerifier::Impl {
             const auto model=cost && std::string_view(cost)=="legacy"?MtpWindowCostEstimate::Model::legacy:MtpWindowCostEstimate::Model::robust;
             std::vector<std::uint32_t> rows;for(const auto& o:owners) rows.push_back(o.rows);
             minp=std::make_unique<MtpMinPWindowController>(std::move(rows),min_probability,model,64,timing_independent,price_draft_steps);
+            if(policy.depth1_min_probability) minp->set_depth1_min_probability(*policy.depth1_min_probability);
         }
         if(prefix && mtp_depth_controller_enabled() && !timing_independent) {
             require(!target->token_sampler(),"depth MTP controller requires greedy selection");
             std::vector<std::uint32_t> rows;for(const auto& o:owners)rows.push_back(o.rows);
             depth=std::make_unique<MtpDepthWindowController>(std::move(rows),min_probability,mtp_depth_domain_prior());
+            if(policy.depth1_min_probability) depth->set_depth1_min_probability(*policy.depth1_min_probability);
         }
         // The survival controller prices options by measured time: never with a timing-independent schedule.
         survival=prefix && hip_mtp_survival_controller() && !timing_independent;

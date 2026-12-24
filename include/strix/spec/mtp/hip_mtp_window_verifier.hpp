@@ -18,6 +18,8 @@ struct HipMtpWindowVerificationPolicy {
     bool bounded_window_rollback=false; // explicit candidate, full fallback remains default
     // Adaptive owner choice (prefix owners only): 0 keeps the largest fitting owner.
     float min_probability=0.0F;
+    // Optional depth-1 (k = 0 -> R2 verify) minimum probability (defaults to min_probability).
+    std::optional<float> depth1_min_probability;
     // Owner choice and draft continuation from draft probabilities only (no measured
     // cycle times), so a sampled run is reproducible from its seed.
     bool timing_independent_schedule=false;

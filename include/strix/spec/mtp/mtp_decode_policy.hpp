@@ -12,6 +12,7 @@ namespace strix::spec {
 
 struct MtpDecodePolicy {
     std::optional<float> confidence_cut;
+    std::optional<float> depth1_confidence_cut;
     std::uint32_t proposal_vocabulary_rows = 0;
     bool proposal_q4_0 = false;
     bool group_by_depth = false;

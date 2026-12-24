@@ -889,8 +889,9 @@ Options parse_options(
                 else if(key=="--mtp-window-history-intervals")m.window_history_intervals=n;
                 else if(key=="--mtp-window-expert-union-bytes"){m.window_expert_union_bytes=n;m.window_expert_union_bytes_explicit=true;}
                 else if(key=="--mtp-draft-context-vocab"){
-                    if(!n || n>UINT32_MAX)throw std::invalid_argument("MTP draft context vocabulary cap must be 1..uint32");
+                    if(n>UINT32_MAX)throw std::invalid_argument("MTP draft context vocabulary cap must be 0..uint32");
                     m.draft_context_vocab=static_cast<std::uint32_t>(n);
+                    m.draft_context_vocab_explicit=true;
                 }
                 else if(key=="--mtp-candidate-depth" || key=="--mtp-target-window-rows") {
                     if(n>UINT32_MAX)throw std::invalid_argument("MTP depth/rows exceeds uint32");

@@ -119,9 +119,12 @@ arms = ["mtp", "lookup"]
 weights = "q8_0"
 
 # Greedy gfx115x proposal policy for FAST and TURBO.
+# depth1_confidence_cut <= 0.35 preserves free R2 verify (the HIP R2 owner already pads a plain R1 row to 2 rows),
+# while confidence_cut = 0.75/0.80 continues gating depth >= 2 entering R4/R8.
 [drafter.decode.solo]
 device = "gfx115?"
 confidence_cut = 0.75
+depth1_confidence_cut = 0.35
 proposal_vocabulary_rows = 32768
 proposal_quant = "q4_0"
 group_by_depth = true
@@ -130,6 +133,7 @@ require_width_identity = true
 [drafter.decode.shared]
 device = "gfx115?"
 confidence_cut = 0.80
+depth1_confidence_cut = 0.35
 proposal_vocabulary_rows = 32768
 proposal_quant = "q4_0"
 group_by_depth = true
@@ -160,10 +164,12 @@ block_drafter = "dflash2"
 block_drafter_repo = "RadixArk/Qwen4-35B-A3B-Dflash2"
 block_drafter_tap = "block-input"
 
-# RTX PRO 6000 (sm_120a) CUDA serve DFlash-2 block width receipt (STRIX_QRTX_SCREENED_HEAD=1, 8-bit default; 2048/2048
-# exact greedy parity): --dflash-block 6 wins general throughput (283.82 tok/s @ 256 tok, 296.52 tok/s sustained @ 512
-# tok) vs native B=8 (276.19 / 292.02 tok/s); pass explicit --dflash-block 8 for high-acceptance reasoning prompts
-# (437.52 vs 400.65 tok/s). Applied by apps/cuda_qwen_serve_main.cu when native_block >= 8 and --dflash-block is unset.
+# RTX PRO 6000 (sm_120a) CUDA serve DFlash-2 block width receipt (opt-in STRIX_QRTX_SCREENED_HEAD=1 with 8-bit
+# STRIX_QRTX_SCREENED_HEAD_BITS default; screened head defaults off because ~wash at +548.5 MiB VRAM; 2048/2048
+# exact greedy parity): --dflash-block 6 wins static-width general throughput (283.82 tok/s @ 256 tok, 296.52 tok/s
+# sustained @ 512 tok) vs static B=8 (276.19 / 292.02 tok/s); with the logistic width planner / width_cut active,
+# apps/cuda_qwen_serve_main.cu runs up to B=8 and trims low-certainty prose dynamically (437.52 vs 400.65 tok/s on
+# high-acceptance reasoning prompts), falling back to this static cap when width_cut is disabled.
 [drafter.policy.block_default_rows]
 cuda = 6
 
