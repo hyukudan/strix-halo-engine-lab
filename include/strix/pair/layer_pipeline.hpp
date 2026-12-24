@@ -550,9 +550,8 @@ void receive_value(Transport& link, T& value) { link.receive(std::as_writable_by
 // One two-stage prefill over a transport: builds the seam pair::Pipe (role = the stage, validator over the identity,
 // window count and cut), runs prefill() and joins the pipe before returning, so the transport serves the session
 // messages again. `staging` (optional) returns the engine's seam staging; `abort_reason` goes to link.abort when the
-// transport has one. `checksum` (optional): the piece CRC32C of the seam (empty = SeamCrc, the bytewise table: ~0.6 GB/s
-// on gfx1151 nodes, the seam's bottleneck for wide rows; Inkling 2 Mini 32K, 453 MB windows: 730 ms CRC vs 185 ms wire
-// per window on each side). A binder passes its hardware CRC32C (dist::crc32c), as for the relay.
+// transport has one. `checksum` (optional): the piece CRC32C of the seam (empty = SeamCrc, hardware-backed CRC32C
+// with portable fallback). A binder may still pass an explicit checksum such as dist::crc32c.
 template <class Transport>
 PrefillStats prefill_two_stage(const Placement& p, std::span<const std::uint32_t> prompt, std::uint32_t width,
                                std::uint64_t identity, Transport& link, const StageOps& ops, PipeOptions options,
@@ -653,8 +652,8 @@ inline unsigned receive_verified(const Link& from, std::uint64_t (&words)[5], st
 struct RelayOps {
     std::function<std::vector<std::byte>(std::uint32_t layer)> save;          // one layer's state on this stage
     std::function<void(std::uint32_t layer, std::span<const std::byte>)> load; // decoder only
-    // Checksum of one message's bytes; empty = SeamCrc (bytewise table). A binder with a hardware CRC32C passes it:
-    // the relay moves the whole KV + recurrent state once, a few hundred MB at long contexts.
+    // Checksum of one message's bytes; empty = SeamCrc (hardware-backed CRC32C with portable fallback).
+    // A binder may still supply an explicit checksum such as dist::crc32c.
     std::function<std::uint32_t(std::span<const std::byte>)> checksum;
     std::size_t chunk_bytes = link_chunk_bytes;   // largest single transport call of a message's payload
     // Receiver-side length check of each incoming message, before its payload is allocated: the exact state bytes of one
