@@ -216,6 +216,7 @@ private:
 
 bool single_crc_wanted() { return strix::envcfg::flag("STRIX_DIST_SINGLE_CRC", true); }
 bool host_pipelined_wanted() { return strix::envcfg::flag("STRIX_DIST_HOST_PIPELINED", true); }
+constexpr const char* single_crc_mismatch = "the ranks disagree on the single-CRC contract (STRIX_DIST_SINGLE_CRC must match on both ranks)";
 } // namespace
 
 namespace {
