@@ -294,6 +294,9 @@ struct GenerationJob {
     ClusterLease cluster_lease{};
     // Unique per validated parallel job. Only siblings may fork this frontier.
     std::shared_ptr<const std::size_t> fork_frontier = {};
+    // Intra-request RAM-only shared prefix boundary (e.g. Skeleton-of-Thought planner/branch prompt);
+    // unlike stable_prefix, this is never persisted to cross-request disk root caches.
+    std::uint32_t ephemeral_prefix = 0;
 };
 
 struct TokenEmission {

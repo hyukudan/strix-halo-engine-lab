@@ -1036,6 +1036,8 @@ struct CohortRequest {
     std::shared_ptr<const std::size_t> fork_frontier = {};
     // Leading system/tools token boundary (GenerationJob::stable_prefix); 0 = unknown/none.
     std::uint32_t stable_prefix = 0;
+    // Intra-request RAM-only shared prefix boundary (GenerationJob::ephemeral_prefix); never persisted as a disk root.
+    std::uint32_t ephemeral_prefix = 0;
 };
 
 struct CohortResult {

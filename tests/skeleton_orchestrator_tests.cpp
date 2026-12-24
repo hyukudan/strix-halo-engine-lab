@@ -2286,9 +2286,10 @@ void test_family_context_and_output_isolation() {
 }
 
 void test_stable_prefix_and_cached_tokens_aggregation() {
-    // 1. Local warm planner + warm branches: planner and branches all receive
-    //    stable_prefix == request.prompt.size(); parent stats keep planner hit
-    //    clamped to prompt_tokens while engine_extra aggregates branch cache hits.
+    // 1. Local warm planner + warm branches: planner and branches preserve caller's
+    //    stable_prefix (for cross-request disk-root reuse) and carry ephemeral_prefix
+    //    == request.prompt.size() (for RAM-only intra-request sharing); parent stats
+    //    keep planner hit clamped to prompt_tokens while engine_extra aggregates branch cache hits.
     {
         GenerationQueue queue;
         Bytes tokenizer;
@@ -2296,7 +2297,7 @@ void test_stable_prefix_and_cached_tokens_aggregation() {
         GenerationJob request;
         request.prompt = tokenizer.encode("System prompt + user question about two topics", false);
         const auto expected_prefix = static_cast<std::uint32_t>(request.prompt.size());
-        request.stable_prefix = 6; // Smaller caller prefix must be promoted to full shared prompt boundary.
+        request.stable_prefix = 6; // Caller's system+tools prefix must stay intact for disk-root reuse.
         request.max_tokens = 1024;
         request.stop_tokens = {0};
 
@@ -2308,8 +2309,10 @@ void test_stable_prefix_and_cached_tokens_aggregation() {
         std::jthread worker([&] { runner.run(request, parent, "cache-local-warm"); });
 
         auto plan = queue.take(true).value();
-        check(plan.job.stable_prefix == expected_prefix,
-              "planner must receive stable_prefix == request.prompt.size()");
+        check(plan.job.stable_prefix == 6U,
+              "planner must preserve caller stable_prefix (not overwrite with unique user prompt)");
+        check(plan.job.ephemeral_prefix == expected_prefix,
+              "planner must receive ephemeral_prefix == request.prompt.size()");
         const std::string code_plan =
             "CODE\n"
             "=Keep minimal.\n"
@@ -2329,10 +2332,12 @@ void test_stable_prefix_and_cached_tokens_aggregation() {
 
         auto b0 = queue.take(true).value();
         auto b1 = queue.take(true).value();
-        check(b0.job.stable_prefix == expected_prefix,
-              "first CODE branch must receive stable_prefix == request.prompt.size()");
-        check(b1.job.stable_prefix == expected_prefix,
-              "second CODE branch must receive stable_prefix == request.prompt.size()");
+        check(b0.job.stable_prefix == 6U && b1.job.stable_prefix == 6U,
+              "CODE branches must preserve caller stable_prefix");
+        check(b0.job.ephemeral_prefix == expected_prefix,
+              "first CODE branch must receive ephemeral_prefix == request.prompt.size()");
+        check(b1.job.ephemeral_prefix == expected_prefix,
+              "second CODE branch must receive ephemeral_prefix == request.prompt.size()");
 
         b0.job.on_tokens(tokenizer.encode("console.log('ok');\n```", false));
         GenerationStats b0_stats;
@@ -2400,14 +2405,16 @@ void test_stable_prefix_and_cached_tokens_aggregation() {
 
         auto b0 = queue.take(true).value();
         auto b1 = queue.take(true).value();
-        check(b0.job.stable_prefix == expected_prefix && b1.job.stable_prefix == expected_prefix,
-              "remote-planned branches must receive stable_prefix == request.prompt.size()");
+        check(b0.job.stable_prefix == 0U && b1.job.stable_prefix == 0U,
+              "remote-planned branches must not synthesize disk-root stable_prefix");
+        check(b0.job.ephemeral_prefix == expected_prefix && b1.job.ephemeral_prefix == expected_prefix,
+              "remote-planned branches must receive ephemeral_prefix == request.prompt.size()");
 
-        // Transient error on b0 triggers retry; retried job must keep stable_prefix.
+        // Transient error on b0 triggers retry; retried job must preserve stable_prefix and ephemeral_prefix.
         queue.finish(b0, {}, "transient");
         auto b0_retry = queue.take(true).value();
-        check(b0_retry.job.stable_prefix == expected_prefix,
-              "retried branch must preserve stable_prefix == request.prompt.size()");
+        check(b0_retry.job.stable_prefix == 0U && b0_retry.job.ephemeral_prefix == expected_prefix,
+              "retried branch must preserve stable_prefix and ephemeral_prefix");
 
         b0_retry.job.on_tokens(tokenizer.encode("const x = 1;\n```", false));
         GenerationStats s0;
@@ -2448,16 +2455,17 @@ void test_stable_prefix_and_cached_tokens_aggregation() {
         std::jthread worker([&] { runner.run(request, parent, "cache-zero-compat"); });
 
         auto plan = queue.take(true).value();
-        check(plan.job.stable_prefix == request.prompt.size(),
-              "v1 planner must receive stable_prefix == request.prompt.size()");
+        check(plan.job.stable_prefix == 0U && plan.job.ephemeral_prefix == request.prompt.size(),
+              "v1 planner must keep stable_prefix=0 and set ephemeral_prefix == request.prompt.size()");
         plan.job.on_tokens(tokenizer.encode(R"(["Alpha","Beta"])", false));
         queue.finish(plan, {});
 
         auto b0 = queue.take(true).value();
         auto b1 = queue.take(true).value();
-        check(b0.job.stable_prefix == request.prompt.size() &&
-              b1.job.stable_prefix == request.prompt.size(),
-              "v1 branches must receive stable_prefix == request.prompt.size()");
+        check(b0.job.stable_prefix == 0U && b1.job.stable_prefix == 0U &&
+                  b0.job.ephemeral_prefix == request.prompt.size() &&
+                  b1.job.ephemeral_prefix == request.prompt.size(),
+              "v1 branches must keep stable_prefix=0 and set ephemeral_prefix == request.prompt.size()");
         b0.job.on_tokens(Ids{'A', 0});
         queue.finish(b0, {});
         b1.job.on_tokens(Ids{'B', 0});

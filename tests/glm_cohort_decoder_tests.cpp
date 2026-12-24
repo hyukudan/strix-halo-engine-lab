@@ -1645,6 +1645,67 @@ void prompt_retention_unaligned_capture() {
                   home.stats().capture_failed == 0U && engine.chunk_ok,
                   "second follow-up restores 12 rows without capture_failed");
 
+            // 12 tokens with chunk 4 (GLM prefill_emits_first()==true, so prompt_rows==12 is chunk-aligned):
+            // captures all 12 rows naturally via home_boundary without double capture.
+            sv::CohortRequest req12;
+            req12.id = 105U;
+            req12.prompt = {31U, 32U, 33U, 34U, 35U, 36U, 37U, 38U, 39U, 40U, 41U, 42U};
+            req12.max_tokens = 4U;
+            const auto before_cp = home.stats().checkpoints;
+            dec.submit(req12);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 0U && res[0].ids == solo(req12),
+                  "12-token prompt runs cleanly with exact ids");
+            check(home.stats().checkpoints == before_cp + 1U && home.stats().capture_failed == 0U && engine.chunk_ok,
+                  "12-token prompt captures aligned checkpoint once");
+
+            // Follow-up sharing req12 + 2 tokens restores all 12 rows.
+            sv::CohortRequest req14 = req12;
+            req14.id = 106U;
+            req14.prompt.insert(req14.prompt.end(), {43U, 44U});
+            dec.submit(req14);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 12U &&
+                      res[0].ids == solo(req14),
+                  "follow-up to 12-token prompt restores expected 12-row aligned prefix");
+
+            // Chat with stable_prefix=4 and unaligned 11-token prompt captures BOTH 4 (root) and 8 (aligned boundary).
+            sv::CohortRequest req_root;
+            req_root.id = 107U;
+            req_root.prompt = {51U, 52U, 53U, 54U, 55U, 56U, 57U, 58U, 59U, 60U, 61U};
+            req_root.stable_prefix = 4U;
+            req_root.max_tokens = 4U;
+            const auto before_root_cp = home.stats().checkpoints;
+            dec.submit(req_root);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].ids == solo(req_root) &&
+                      home.stats().checkpoints == before_root_cp + 2U && home.stats().capture_failed == 0U &&
+                      engine.chunk_ok,
+                  "stable_prefix=4 with 11-token prompt captures both root=4 and aligned boundary=8");
+
+            // Different chat sharing only system prompt hits 4; follow-up of same chat hits 8.
+            sv::CohortRequest req_sys;
+            req_sys.id = 108U;
+            req_sys.prompt = {51U, 52U, 53U, 54U, 81U, 82U, 83U};
+            req_sys.max_tokens = 4U;
+            dec.submit(req_sys);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 4U && res[0].ids == solo(req_sys),
+                  "sibling chat hits 4-token system root");
+
+            sv::CohortRequest req_cont = req_root;
+            req_cont.id = 109U;
+            req_cont.prompt.insert(req_cont.prompt.end(), {62U, 63U});
+            dec.submit(req_cont);
+            dec.run();
+            res = dec.take_finished();
+            check(res.size() == 1U && res[0].error.empty() && res[0].restored == 8U && res[0].ids == solo(req_cont),
+                  "follow-up turn hits 8-token aligned boundary despite stable_prefix=4");
+
             // Prompt shorter than one chunk (3 tokens): no aligned boundary, no capture_failed.
             sv::CohortRequest short_req;
             short_req.id = 104U;
@@ -1935,14 +1996,14 @@ int main() {
             gs::CohortDecoderConfig media_cfg{4U, 128U, true};
             media_cfg.media = true;
             gs::GlmCohortDecoder<ReasonEngine> media_dec(re, media_cfg);
-            check(media_dec.prefill_group_capacity().reason == "glm-group-media", "group decline reason: media");
+            check(std::string_view(media_dec.prefill_group_capacity().reason) == "glm-group-media", "group decline reason: media");
             gs::GlmCohortDecoder<ReasonEngine> no_mtp_dec(re, {4U, 128U, false});
-            check(no_mtp_dec.prefill_group_capacity().reason == "glm-group-no-mtp", "group decline reason: no-mtp");
+            check(std::string_view(no_mtp_dec.prefill_group_capacity().reason) == "glm-group-no-mtp", "group decline reason: no-mtp");
             gs::GlmCohortDecoder<ReasonEngine> p2_dec(re, {4U, 128U, true});
-            check(p2_dec.prefill_group_capacity().reason == "glm-group-pipeline-2", "group decline reason: pipeline-2");
+            check(std::string_view(p2_dec.prefill_group_capacity().reason) == "glm-group-pipeline-2", "group decline reason: pipeline-2");
             re.pipeline = 1U;
             gs::GlmCohortDecoder<ReasonEngine> unsup_dec(re, {4U, 128U, true});
-            check(unsup_dec.prefill_group_capacity().reason == "glm-group-engine-unsupported", "group decline reason: engine-unsupported");
+            check(std::string_view(unsup_dec.prefill_group_capacity().reason) == "glm-group-engine-unsupported", "group decline reason: engine-unsupported");
         }
         for (const std::uint32_t n : {1U, 4U, 8U}) {
             const auto local = run_pair(n, 3U);

@@ -577,11 +577,67 @@ struct CohortDecoder::Lane {
     bool window_decided = false;      // the route was chosen at the lane's first step (never revisited)
     std::uint64_t prefix_checked_at = 0U;
     bool home_read = false;           // the shared KV home saw the lane's prompt boundary (CohortLaneHome::prompt_read)
-    // CohortConfig::burst_prefix_rows: the shared boundary a waiting request restores (0 = none) and whether the lane
-    // reached it (checkpoint handed to the home, or the lane read past it in one pass).
+    // CohortConfig::burst_prefix_rows / stable_prefix / ephemeral_prefix / aligned_capture_boundary:
+    // the next shared boundary a waiting request or follow-up restores (0 = none), whether the lane reached it,
+    // and up to two strictly later queued interior marks (so system-prompt roots, ephemeral boundaries, and
+    // aligned prompt boundaries never suppress one another).
     std::uint64_t share_at = 0;
     bool share_done = false;
     bool share_aligned = false;
+    struct ShareMark {
+        std::uint64_t at = 0;
+        bool aligned = false;
+    };
+    std::array<ShareMark, 2> share_next{};
+    std::uint8_t share_next_count = 0;
+    void enqueue_share_mark(std::uint64_t at, bool aligned) noexcept {
+        if (at == 0U) return;
+        if (share_at == 0U) {
+            share_at = at;
+            share_aligned = aligned;
+            share_done = false;
+            return;
+        }
+        if (at == share_at) {
+            if (!aligned) share_aligned = false;
+            return;
+        }
+        if (at < share_at) {
+            const ShareMark displaced{share_at, share_aligned};
+            share_at = at;
+            share_aligned = aligned;
+            enqueue_share_mark(displaced.at, displaced.aligned);
+            return;
+        }
+        for (std::uint8_t i = 0U; i < share_next_count; ++i) {
+            if (share_next[i].at == at) {
+                if (!aligned) share_next[i].aligned = false;
+                return;
+            }
+        }
+        if (share_next_count >= share_next.size()) return;
+        std::uint8_t pos = share_next_count;
+        while (pos > 0U && share_next[pos - 1U].at > at) {
+            share_next[pos] = share_next[pos - 1U];
+            --pos;
+        }
+        share_next[pos] = {at, aligned};
+        ++share_next_count;
+    }
+    void advance_share_mark() noexcept {
+        while (share_next_count != 0U) {
+            const ShareMark next = share_next[0];
+            for (std::uint8_t i = 1U; i < share_next_count; ++i) share_next[i - 1U] = share_next[i];
+            --share_next_count;
+            if (next.at > prompt_read) {
+                share_at = next.at;
+                share_aligned = next.aligned;
+                share_done = false;
+                return;
+            }
+        }
+        share_done = true;
+    }
     struct PromptReplay {
         std::size_t rows;
         CohortPrefillScope scope;
@@ -1245,12 +1301,14 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     }
     config_.burst_prefix_rows = env_number<std::uint32_t>("STRIX_SERVE_BURST_PREFIX_ROWS", config_.burst_prefix_rows, 0U,
                                                           std::numeric_limits<std::uint32_t>::max());
-    if (config_.burst_prefix_rows != 0U && config_.burst_prefix_align == 0U) {
-        const std::uint64_t align = backend_.lane_state_supported()
-                                        ? std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U)
-                                        : 1U;
-        config_.burst_prefix_align = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(align, std::numeric_limits<std::uint32_t>::max()));
+    if (config_.burst_prefix_rows != 0U) {
+        const std::uint64_t min_align = backend_.lane_state_supported()
+                                            ? std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U)
+                                            : 1U;
+        if (config_.burst_prefix_align < min_align) {
+            config_.burst_prefix_align = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(min_align, std::numeric_limits<std::uint32_t>::max()));
+        }
     }
     // Apply the diagnostic controls before the EXACT and qualification guards.
     config_.lane_speculation.select_by_live =
@@ -2191,8 +2249,10 @@ bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
                     if (!native_fork && (lane->share_at == 0U || lane->share_aligned) && config_.prompt_slice_decoding != 0U &&
                         lane->prompt_read > lane->prompt_start) continue;
                     if (lane->share_at == 0U || lane->share_aligned) {
+                        const std::uint64_t prev_aligned = lane->share_aligned ? lane->share_at : 0U;
                         lane->share_at = n;
                         lane->share_aligned = false;
+                        if (prev_aligned > n) lane->enqueue_share_mark(prev_aligned, true);
                     }
                     if (lane->share_at == n) return true;
                 }
@@ -2230,8 +2290,10 @@ bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
         if (l.share_at == 0U || l.share_aligned) {
             if (l.prompt_read > boundary) continue;  // read past it already: nothing to hand over
             if (config_.prompt_slice_decoding != 0U && l.prompt_read > l.prompt_start) continue;  // pieces already cut
+            const std::uint64_t prev_aligned = l.share_aligned ? l.share_at : 0U;
             l.share_at = boundary;
             l.share_aligned = false;
+            if (prev_aligned > boundary) l.enqueue_share_mark(prev_aligned, true);
         }
         if (boundary >= l.share_at) return true;  // its checkpoint at share_at matches this prompt
     }
@@ -2694,18 +2756,23 @@ void CohortDecoder::admit() {
                 throw std::logic_error("cohort decoder: restore returned more rows than the lane may restore");
             l.prompt_read = l.prompt_start = l.position = l.result.restored = restored;
             if (config_.lane_home != nullptr && config_.lane_home->supports_root_checkpoint() &&
-                l.request.retain && !l.request.turn && !l.request.prompt_scores &&
-                !l.request.fork_frontier && l.request.stable_prefix != 0U && l.share_at == 0U) {
-                const std::uint64_t align = std::max<std::uint64_t>(
-                    backend_.lane_restore_alignment(), std::max<std::uint64_t>(config_.burst_prefix_align, 1U));
+                l.request.retain && !l.request.turn && !l.request.prompt_scores && !l.request.fork_frontier) {
+                const std::uint64_t align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
                 const std::uint64_t prompt_rows_total = p.size() - (l.whole ? 0U : 1U);
-                const std::uint64_t root = (static_cast<std::uint64_t>(l.request.stable_prefix) / align) * align;
-                if (root > l.prompt_start && root < prompt_rows_total && root < p.size()) l.share_at = root;
+                if (l.request.stable_prefix != 0U) {
+                    const std::uint64_t root = (static_cast<std::uint64_t>(l.request.stable_prefix) / align) * align;
+                    if (root > l.prompt_start && root < prompt_rows_total && root < p.size())
+                        l.enqueue_share_mark(root, false);
+                }
+                if (l.request.ephemeral_prefix != 0U) {
+                    const std::uint64_t eph = (static_cast<std::uint64_t>(l.request.ephemeral_prefix) / align) * align;
+                    if (eph > l.prompt_start && eph < prompt_rows_total && eph < p.size())
+                        l.enqueue_share_mark(eph, false);
+                }
             }
-            if (config_.lane_home != nullptr && l.share_at == 0U) {
+            if (config_.lane_home != nullptr) {
                 if (const auto boundary = config_.lane_home->aligned_capture_boundary(l.request, l.prompt_start); boundary != 0U) {
-                    l.share_at = boundary;
-                    l.share_aligned = true;
+                    l.enqueue_share_mark(boundary, true);
                 }
             }
             if (config_.lane_home)
@@ -3316,12 +3383,19 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         Lane* l = lanes_[index].get();
         if (l == nullptr || l->share_at == 0U || l->share_done) return;
         if (l->prompt_read < l->share_at && !l->riding && l->prompt_left() != 0) return;
-        l->share_done = true;
-        if (l->prompt_read != l->share_at || l->position != l->prompt_read || config_.lane_home == nullptr) return;
-        config_.lane_home->prompt_read(
-            static_cast<std::uint32_t>(index), l->request,
-            std::span<const std::uint32_t>(l->request.prompt.data(), static_cast<std::size_t>(l->share_at)));
-        if (!l->share_aligned) ++burst_prefix_checkpoints_;
+        const auto captured_at = l->share_at;
+        const bool was_aligned = l->share_aligned;
+        if (l->prompt_read == captured_at && l->position == l->prompt_read && config_.lane_home != nullptr) {
+            config_.lane_home->prompt_read(
+                static_cast<std::uint32_t>(index), l->request,
+                std::span<const std::uint32_t>(l->request.prompt.data(), static_cast<std::size_t>(captured_at)));
+            if (!was_aligned) ++burst_prefix_checkpoints_;
+        }
+        if (!l->riding && l->prompt_left() != 0) l->advance_share_mark();
+        else {
+            l->share_next_count = 0U;
+            l->share_done = true;
+        }
     };
     for (std::size_t i = 0; i < lanes_.size(); ++i) share_boundary(i);
     auto& round = *step_scratch_;

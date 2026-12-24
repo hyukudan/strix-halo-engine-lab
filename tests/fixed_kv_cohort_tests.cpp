@@ -2653,6 +2653,7 @@ void test_fork_slot_and_shared_prefix() {
         struct LaneStateForkDecoder {
             std::vector<std::vector<std::uint32_t>> slots;
             bool state_supported = true;
+            bool throw_runtime_on_capture = false;
             std::uint64_t prefill_rows = 0;
             unsigned captures = 0;
             unsigned restores = 0;
@@ -2675,6 +2676,8 @@ void test_fork_slot_and_shared_prefix() {
             [[nodiscard]] bool decode_rows_reusable() const { return false; }
             [[nodiscard]] RankState capture_slot_state(std::uint32_t lane, std::uint64_t rows,
                                                        CohortBackend::LaneStatePurpose) {
+                if (throw_runtime_on_capture)
+                    throw std::runtime_error("backend capture state unavailable");
                 if (slots.at(lane).size() != rows)
                     throw std::invalid_argument("lane state frontier mismatch");
                 ++captures;
@@ -2734,6 +2737,28 @@ void test_fork_slot_and_shared_prefix() {
         }
         // Incompatible frontier throws std::invalid_argument inside capture_slot_state -> fails closed.
         check(!backend.fork_slot(0U, 1U, 2U), "lane-state fork: mismatched frontier fails closed");
+
+        // Backend std::runtime_error (e.g. Ernie/DS41) inside capture_slot_state must also fail closed
+        // and let CohortDecoder fall back to cold prefill instead of failing the follower request.
+        raw->throw_runtime_on_capture = true;
+        check(!backend.fork_slot(0U, 1U, 4U), "lane-state fork: std::runtime_error fails closed");
+        auto boundary2 = std::make_shared<const std::size_t>(4U);
+        for (unsigned i = 0; i < 2U; ++i) {
+            CohortRequest req;
+            req.id = 100U + i;
+            req.prompt = {5U, 6U, 7U, 8U, i + 10U, 42U};
+            req.max_tokens = 5U;
+            req.fork_frontier = boundary2;
+            scheduler.submit(req);
+        }
+        scheduler.run();
+        const auto fallback_results = scheduler.take_finished();
+        check(fallback_results.size() == 2U, "lane-state fork runtime_error: both siblings complete");
+        for (const auto& r : fallback_results) {
+            check(r.error.empty() && r.ids == reference.at(r.id - 100U),
+                  "lane-state fork runtime_error: cold fallback matches solo without error");
+        }
+        raw->throw_runtime_on_capture = false;
     }
 }
 
