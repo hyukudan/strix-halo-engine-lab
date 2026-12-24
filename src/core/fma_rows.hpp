@@ -97,6 +97,7 @@ template <> struct Reduction<Reduce::blocked16_tree> : Reduction<Reduce::chain> 
 
 #include "strix/fma_rows_policy.hpp"
 #include "core/round_store.hpp"
+#include "core/streaming_weight_load.hpp"
 #include "strix/attn/group_indexer.hpp"
 
 #include <atomic>
@@ -402,6 +403,8 @@ inline void launch_xres(const float* x, Weight wt, unsigned in, unsigned rows, G
     g.first[0] = 0;
     for (unsigned p = 0; p < g.count; ++p) g.first[p + 1] = g.first[p] + (g.n[p] + C - 1) / C;
     const dim3 grid((rows + RT - 1) / RT, (g.first[g.count] + CB - 1) / CB);
+    // xres_kernel loads 32B/64B sub-cacheline strips (KS = 16/32) via 4B load_pair; keep L1/L2 cached so
+    // consecutive stages hit the same 128B cacheline (measured +23% overfetch regression with slc dlc on gfx1151).
     if (wt == Weight::F16)
         xres_kernel<RT, C, Weight::F16, KX, CB, KS><<<grid, C * 4, 0, s>>>(x, in, rows, g);
     else if (wt == Weight::BF16)
@@ -442,6 +445,8 @@ inline void launch(const float* x, Weight wt, unsigned in, unsigned rows, Group 
         else if (nb > blocks) blocks = nb;
     }
     const dim3 grid((rows + RT - 1) / RT, blocks);
+    // pipe_kernel loads 32B/64B sub-cacheline strips (KS = 16/32) via 4B load_pair; keep L1/L2 cached so
+    // consecutive stages hit the same 128B cacheline (measured +23% overfetch regression with slc dlc on gfx1151).
     if (wt == Weight::F16)
         pipe_kernel<RT, C, Weight::F16, NP, KS, DB><<<grid, C * 4, 0, s>>>(x, in, rows, g);
     else if (wt == Weight::BF16)
@@ -541,7 +546,7 @@ template <Reduce R> struct Blocked16Scratch {
     static __device__ inline float parts[kBlockedOutputs * Reduction<R>::blocks];
 };
 
-template <Reduce R, Blocked16Form F, unsigned Rows>
+template <Reduce R, Blocked16Form F, unsigned Rows, bool Streaming = false>
 __global__ __launch_bounds__(F == Blocked16Form::split ? 64 : 128) void blocked_rows_kernel(Blocked16Launch jobs) {
     using Math = Reduction<R>;
     constexpr bool split = F == Blocked16Form::split, staged = F != Blocked16Form::packed;
@@ -573,7 +578,7 @@ __global__ __launch_bounds__(F == Blocked16Form::split ? 64 : 128) void blocked_
         auto chunk = [&](unsigned c) {
             const std::size_t at = packed ? ((static_cast<std::size_t>(c / 8) * g.n[q] + o) * Math::blocks + j) * 8
                                           : static_cast<std::size_t>(o) * Math::inputs + j * Math::inputs_per_block + c;
-            const uint4 raw = *reinterpret_cast<const uint4*>(g.w[q] + at);
+            const uint4 raw = strix::core::load_weight_u32x4<Streaming, 16U>(g.w[q] + at);
             const auto* h = reinterpret_cast<const std::uint16_t*>(&raw);
 #pragma unroll
             for (unsigned k = 0; k < 8; ++k) {
@@ -631,12 +636,12 @@ __global__ __launch_bounds__(256) void blocked_rows_finish(Blocked16Launch jobs)
     g.y[q][static_cast<std::size_t>(rel / g.n[q]) * g.ldy[q] + rel % g.n[q]] = Math::tree(p);
 }
 
-template <Reduce R, unsigned Rows = 1>
+template <Reduce R, bool Streaming = false, unsigned Rows = 1>
 inline void launch_packed_rows(Blocked16Launch jobs, unsigned groups, hipStream_t stream) {
     if (jobs.g.rows == Rows)
-        blocked_rows_kernel<R, Blocked16Form::packed, Rows><<<groups, 128, 0, stream>>>(jobs);
+        blocked_rows_kernel<R, Blocked16Form::packed, Rows, Streaming><<<groups, 128, 0, stream>>>(jobs);
     else if constexpr (Rows < kBlockedRows)
-        launch_packed_rows<R, Rows + 1>(jobs, groups, stream);
+        launch_packed_rows<R, Streaming, Rows + 1>(jobs, groups, stream);
 }
 }  // namespace detail
 
@@ -660,25 +665,29 @@ inline hipError_t launch(const Blocked16Group& group, Blocked16Form form, hipStr
         jobs.slots[q + 1] = jobs.slots[q] + group.rows * group.n[q];
     }
     const unsigned groups = jobs.first[group.count];
-    switch (form) {
-    case Blocked16Form::split: {
-        detail::blocked_rows_kernel<R, Blocked16Form::split, 0><<<dim3(Reduction<R>::blocks, groups), 64, 0, stream>>>(jobs);
-        const hipError_t error = hipGetLastError();
-        if (error != hipSuccess) return error;
-        detail::blocked_rows_finish<R><<<(jobs.slots[group.count] + 255) / 256, 256, 0, stream>>>(jobs);
-        break;
-    }
-    case Blocked16Form::staged:
-        detail::blocked_rows_kernel<R, Blocked16Form::staged, 1><<<groups, 128, 0, stream>>>(jobs);
-        break;
-    case Blocked16Form::staged_packed:
-        detail::blocked_rows_kernel<R, Blocked16Form::staged_packed, 1><<<groups, 128, 0, stream>>>(jobs);
-        break;
-    case Blocked16Form::packed:
-        detail::launch_packed_rows<R>(jobs, groups, stream);
-        break;
-    }
-    return hipGetLastError();
+    const bool stream_weights = strix::core::mall_stream_weights_enabled();
+    const auto run = [&]<bool Streaming>() -> hipError_t {
+        switch (form) {
+        case Blocked16Form::split: {
+            detail::blocked_rows_kernel<R, Blocked16Form::split, 0, Streaming><<<dim3(Reduction<R>::blocks, groups), 64, 0, stream>>>(jobs);
+            const hipError_t error = hipGetLastError();
+            if (error != hipSuccess) return error;
+            detail::blocked_rows_finish<R><<<(jobs.slots[group.count] + 255) / 256, 256, 0, stream>>>(jobs);
+            break;
+        }
+        case Blocked16Form::staged:
+            detail::blocked_rows_kernel<R, Blocked16Form::staged, 1, Streaming><<<groups, 128, 0, stream>>>(jobs);
+            break;
+        case Blocked16Form::staged_packed:
+            detail::blocked_rows_kernel<R, Blocked16Form::staged_packed, 1, Streaming><<<groups, 128, 0, stream>>>(jobs);
+            break;
+        case Blocked16Form::packed:
+            detail::launch_packed_rows<R, Streaming>(jobs, groups, stream);
+            break;
+        }
+        return hipGetLastError();
+    };
+    return stream_weights ? run.template operator()<true>() : run.template operator()<false>();
 }
 
 }  // namespace strix::core::fma_rows
