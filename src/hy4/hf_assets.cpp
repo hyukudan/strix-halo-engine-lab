@@ -4,6 +4,7 @@
 #include "strix/serve/tokenizer_limits.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -119,7 +120,16 @@ HfCheckpointAssets load_hf_checkpoint_assets(const std::filesystem::path& path) 
     if (!read_u32_field(text_cfg, "engram_pad_id", assets.pad_token_id)) {
         (void)read_u32_field(text_cfg, "pad_token_id", assets.pad_token_id);
     }
-    (void)read_u32_field(text_cfg, "num_nextn_predict_layers", assets.num_nextn_predict_layers);
+    // PackTensorSource does not yet catalog HF NextN (blk.{c.layers}.*) weights; clamp to 0 so
+    // session_service does not advertise pack.next_token_block = true and crash Forward::Forward().
+    std::uint32_t raw_nextn = 0U;
+    if (read_u32_field(text_cfg, "num_nextn_predict_layers", raw_nextn) && raw_nextn > 0U) {
+        std::fprintf(stderr,
+                     "hy4 hf assets: config.json reports num_nextn_predict_layers=%u, "
+                     "clamping to 0 until HF NextN layer cataloging is implemented\n",
+                     raw_nextn);
+    }
+    assets.num_nextn_predict_layers = 0U;
 
     std::error_code ec;
     const auto gen_path = assets.dir / "generation_config.json";

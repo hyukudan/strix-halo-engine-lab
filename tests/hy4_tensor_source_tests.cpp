@@ -22,6 +22,7 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/hy4/hf_assets.hpp"
 #include "strix/hy4/tensor_source.hpp"
+#include "strix/model_content_hash.hpp"
 #include "strix/numeric/declared.hpp"
 #include "strix/weight/compressed_tensors.hpp"
 #include "strix/weight/formats/ieee_half.hpp"
@@ -459,6 +460,14 @@ void test_gguf_tensor_source_byte_identity() {
             const auto streamed = src->read_tensor(ti.name);
             PRC_CHECK(streamed == direct, "GGUF byte identity mismatch for %s", ti.name.c_str());
         }
+    }
+    // Verify split GGUF content-file expansion and byte accounting.
+    {
+        const auto cfiles = hy4::hy4_model_content_files(parts);
+        PRC_CHECK(cfiles.size() == 2U && cfiles[0].logical_name == "0" && cfiles[1].logical_name == "1" &&
+                  cfiles[0].path == f1 && cfiles[1].path == f2, "split GGUF content files mismatch");
+        const auto total_bytes = hy4::hy4_model_content_bytes(parts);
+        PRC_CHECK(total_bytes == fs::file_size(f1) + fs::file_size(f2), "split GGUF content bytes mismatch");
     }
     std::printf("[PASS] test_gguf_tensor_source_byte_identity\n");
 }
@@ -1044,7 +1053,348 @@ void test_pack_checkpoint_streaming_and_transforms() {
                   "HF checkpoint assets mismatch");
     }
 
+    // 3h. Verify P1-1 content hashing & size accounting on HF dir vs index.json vs shard mutation.
+    {
+        const std::array<fs::path, 1> idx_parts{tmp.path / "model.safetensors.index.json"};
+        const auto dir_files = hy4::hy4_model_content_files(dir_parts);
+        const auto idx_files = hy4::hy4_model_content_files(idx_parts);
+        PRC_CHECK(dir_files.size() == 5U && idx_files.size() == 5U, "expected config + index + 3 shards (got %zu)", dir_files.size());
+        for (std::size_t i = 0; i < dir_files.size(); ++i) {
+            PRC_CHECK(dir_files[i].logical_name == idx_files[i].logical_name && dir_files[i].path == idx_files[i].path,
+                      "dir vs index.json file list mismatch at %zu", i);
+        }
+        const auto expected_bytes = fs::file_size(tmp.path / "config.json") +
+                                    fs::file_size(tmp.path / "model.safetensors.index.json") +
+                                    fs::file_size(tmp.path / s0) + fs::file_size(tmp.path / s1) + fs::file_size(tmp.path / s2);
+        PRC_CHECK(hy4::hy4_model_content_bytes(dir_parts) == expected_bytes &&
+                  hy4::hy4_model_content_bytes(idx_parts) == expected_bytes,
+                  "HF content byte sum mismatch");
+        const auto id_dir = strix::build_model_content_identity(dir_files);
+        const auto id_idx = strix::build_model_content_identity(idx_files);
+        PRC_CHECK(id_dir == id_idx, "dir and index.json must produce identical model_sha256");
+
+        // Mutating 1 byte of shard s1 (leaving model.safetensors.index.json untouched) MUST change model_sha256!
+        {
+            std::vector<std::uint8_t> s1_bytes = read_file_slice(tmp.path / s1, 0U, fs::file_size(tmp.path / s1));
+            PRC_CHECK(!s1_bytes.empty(), "empty shard s1");
+            s1_bytes.back() ^= 0x01U;
+            write_bytes(tmp.path / s1, s1_bytes);
+            const auto id_mutated = strix::build_model_content_identity(hy4::hy4_model_content_files(idx_parts));
+            PRC_CHECK(!(id_mutated == id_idx), "shard mutation must change index.json content identity");
+            s1_bytes.back() ^= 0x01U;
+            write_bytes(tmp.path / s1, s1_bytes);
+        }
+
+        // Single safetensors shard path works and includes sibling config.json.
+        const std::array<fs::path, 1> single_shard{tmp.path / s0};
+        const auto single_files = hy4::hy4_model_content_files(single_shard);
+        PRC_CHECK(single_files.size() == 2U, "single shard should include config.json + shard");
+
+        // Path traversal in weight_map must be rejected.
+        ScopedTempDir bad_tmp("bad_manifest");
+        write_text(bad_tmp.path / "model.safetensors.index.json",
+                   R"json({"weight_map":{"w":"../escape.safetensors"}})json");
+        bool threw = false;
+        try { (void)hy4::hy4_model_content_files(std::array<fs::path, 1>{bad_tmp.path}); }
+        catch (const std::exception&) { threw = true; }
+        PRC_CHECK(threw, "path traversal in weight_map must fail");
+    }
+
+    // 3i. Verify P1-2: num_nextn_predict_layers > 0 in HF config.json is clamped to 0 until NextN cataloging exists.
+    {
+        std::string nextn_cfg = config_json;
+        const auto pos = nextn_cfg.find("\"num_nextn_predict_layers\": 0");
+        PRC_CHECK(pos != std::string::npos, "missing num_nextn_predict_layers token");
+        nextn_cfg.replace(pos, std::strlen("\"num_nextn_predict_layers\": 0"), "\"num_nextn_predict_layers\": 1");
+        write_text(tmp.path / "config.json", nextn_cfg);
+        const auto assets_nextn = hy4::load_hf_checkpoint_assets(tmp.path);
+        PRC_CHECK(assets_nextn.num_nextn_predict_layers == 0U,
+                  "HF assets must clamp num_nextn_predict_layers to 0");
+        const auto src_nextn = hy4::open_hy4_tensor_source(dir_parts);
+        PRC_CHECK(src_nextn->config().nextn == 0U,
+                  "PackTensorSource must clamp config().nextn to 0");
+        write_text(tmp.path / "config.json", config_json);
+    }
+
     std::printf("[PASS] test_pack_checkpoint_streaming_and_transforms\n");
+}
+
+// ---- Test 4b: P2-3 validation & FP8 128x128 kv_b_proj / engram_kv + expert bank error handling ----
+void test_pack_checkpoint_validation_and_fp8_kv_engram() {
+    ScopedTempDir tmp("pack_p23");
+
+    constexpr std::uint32_t kHidden = 128U;
+    constexpr std::uint32_t kVocab = 64U;
+    constexpr std::uint32_t kHeads = 2U;
+    constexpr std::uint32_t kQLora = 64U;
+    constexpr std::uint32_t kKvLora = 64U;
+    constexpr std::uint32_t kNope = 32U;
+    constexpr std::uint32_t kRope = 32U;
+    constexpr std::uint32_t kVHead = 32U;
+    constexpr std::uint32_t kExperts = 3U;
+    constexpr std::uint32_t kLatent = 128U;
+    constexpr std::uint32_t kExpertFf = 128U;
+    constexpr std::uint32_t kEngramDim = 16U;
+    constexpr std::uint32_t kEngramIn = 4U * kEngramDim;
+
+    // Config WITHOUT quantization_config (tests PackMatrixSource::bind FP8 fallback + all-expert validation).
+    const std::string cfg_no_q = R"json({
+      "model_type": "hy_v4_flash",
+      "text_config": {
+        "model_type": "hy_v4_flash",
+        "hidden_size": 128,
+        "vocab_size": 64,
+        "num_hidden_layers": 1,
+        "first_k_dense_replace": 0,
+        "num_attention_heads": 2,
+        "swa_num_attention_heads": 2,
+        "q_lora_rank": 64,
+        "kv_lora_rank": 64,
+        "qk_nope_head_dim": 32,
+        "qk_rope_head_dim": 32,
+        "v_head_dim": 32,
+        "intermediate_size": 128,
+        "n_routed_experts": 3,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 128,
+        "routed_expert_hidden_size": 128,
+        "routed_scaling_factor": 1.0,
+        "swiglu_limit": 10.0,
+        "hc_mult": 4,
+        "index_n_heads": 2,
+        "index_head_dim": 32,
+        "compressed_indexer_compress_ratio": 4,
+        "compressed_indexer_group_topk": 4,
+        "sliding_window": 16,
+        "max_position_embeddings": 4096,
+        "engram_seed": 0,
+        "engram_max_ngram_size": 3,
+        "engram_n_head_per_ngram": 2,
+        "engram_n_embed_per_ngram": 32,
+        "engram_layer_ids": [1],
+        "engram_layer_head_vocab_sizes": { "1": [[5, 7], [11, 13]] },
+        "layer_types": ["sliding_attention"],
+        "mlp_layer_types": ["sparse"],
+        "rope_parameters": {
+          "deepseek_sparse_attention": {"rope_theta": 10000000},
+          "sliding_attention": {"rope_theta": 10000}
+        }
+      }
+    })json";
+
+    std::uint32_t rng = 98765U;
+    const auto next_f = [&](float scale) {
+        rng = rng * 1664525U + 1013904223U;
+        const float u = static_cast<float>(rng >> 8U) / static_cast<float>(1U << 24U);
+        return sf::bf16_round((u * 2.0F - 1.0F) * scale);
+    };
+    const auto make_vec = [&](std::size_t n, float scale) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = next_f(scale);
+        return v;
+    };
+    const auto make_fp8_pair = [&](std::vector<StTensor>& dst, const std::string& mod,
+                                   std::uint64_t rows, std::uint64_t cols, std::vector<float>& ref_out) {
+        const std::uint64_t sr = (rows + 127U) / 128U;
+        const std::uint64_t sc = (cols + 127U) / 128U;
+        std::vector<std::uint8_t> codes(rows * cols);
+        std::vector<float> scales(sr * sc);
+        for (auto& s : scales) s = sf::bf16_round(0.03F + std::fabs(next_f(0.04F)));
+        ref_out.resize(rows * cols);
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t c = 0; c < cols; ++c) {
+                const std::uint8_t code = sf::e4m3_encode(next_f(1.5F));
+                codes[r * cols + c] = code;
+                ref_out[r * cols + c] = sf::e4m3(code) * scales[(r / 128U) * sc + (c / 128U)];
+            }
+        }
+        dst.push_back({mod + ".weight", "F8_E4M3", {rows, cols}, std::move(codes)});
+        dst.push_back({mod + ".weight_scale_inv", "BF16", {sr, sc}, encode_bf16(scales)});
+    };
+    const auto make_packed = [&](std::size_t rows, std::size_t cols) {
+        std::vector<std::uint8_t> out(rows * (cols / 8U) * 4U, 0x88U);
+        return out;
+    };
+    const auto make_scales = [&](std::size_t count) {
+        std::vector<float> s(count, 0.01F);
+        return encode_bf16(s);
+    };
+
+    const auto build_base_tensors = [&](std::vector<float>& kvb_fp8_ref, std::vector<float>& eng_k0_fp8_ref,
+                                        std::vector<float>& eng_v_fp8_ref) {
+        std::vector<StTensor> ts;
+        const auto add_bf16 = [&](std::string name, std::vector<std::uint64_t> shape, std::span<const float> v) {
+            ts.push_back({std::move(name), "BF16", std::move(shape), encode_bf16(v)});
+        };
+        const auto add_f32 = [&](std::string name, std::vector<std::uint64_t> shape, std::span<const float> v) {
+            ts.push_back({std::move(name), "F32", std::move(shape), encode_f32(v)});
+        };
+        add_bf16("model.embed_tokens.weight", {kVocab, kHidden}, make_vec(kVocab * kHidden, 0.5F));
+        add_bf16("lm_head.weight", {kVocab, kHidden}, make_vec(kVocab * kHidden, 0.5F));
+        add_bf16("model.norm.weight", {kHidden}, make_vec(kHidden, 1.0F));
+        add_f32("model.hc_head.hc_head_fn", {4U, 4U * kHidden}, make_vec(16U * kHidden, 0.1F));
+        add_f32("model.hc_head.hc_head_base", {4U}, make_vec(4U, 0.5F));
+        add_f32("model.hc_head.hc_head_scale", {1U}, std::array<float, 1>{0.25F});
+
+        const std::string lp = "model.layers.0.";
+        add_bf16(lp + "input_layernorm.weight", {kHidden}, make_vec(kHidden, 1.0F));
+        add_bf16(lp + "post_attention_layernorm.weight", {kHidden}, make_vec(kHidden, 1.0F));
+        add_bf16(lp + "self_attn.q_a_layernorm.weight", {kQLora}, make_vec(kQLora, 1.0F));
+        add_bf16(lp + "self_attn.kv_a_layernorm.weight", {kKvLora}, make_vec(kKvLora, 1.0F));
+        add_bf16(lp + "self_attn.post_proj_norm.weight", {kHidden}, make_vec(kHidden, 1.0F));
+        add_bf16(lp + "mlp.combine_output_norm.weight", {kHidden}, make_vec(kHidden, 1.0F));
+        add_f32(lp + "self_attn.learnable_sink_param", {kHeads}, make_vec(kHeads, 1.0F));
+        for (const char* hc : {"hc_attn_layer", "hc_mlp_layer"}) {
+            add_f32(lp + hc + ".hc_pre.hc_fn", {8U, 4U * kHidden}, make_vec(32U * kHidden, 0.1F));
+            add_f32(lp + hc + ".hc_pre.hc_base", {8U}, make_vec(8U, 0.5F));
+            add_f32(lp + hc + ".hc_pre.hc_scale", {2U}, make_vec(2U, 0.5F));
+        }
+        add_bf16(lp + "self_attn.q_a_proj.weight", {kQLora, kHidden}, make_vec(kQLora * kHidden, 0.3F));
+        add_bf16(lp + "self_attn.kv_a_proj_with_mqa.weight", {kKvLora + kRope, kHidden}, make_vec((kKvLora + kRope) * kHidden, 0.3F));
+        add_bf16(lp + "self_attn.q_b_proj.weight", {kHeads * (kNope + kRope), kQLora}, make_vec(kHeads * (kNope + kRope) * kQLora, 0.3F));
+        add_bf16(lp + "self_attn.linear_gate.weight", {kHeads * kVHead, kHidden}, make_vec(kHeads * kVHead * kHidden, 0.3F));
+        add_bf16(lp + "self_attn.o_proj.weight", {kHidden, kHeads * kVHead}, make_vec(kHidden * kHeads * kVHead, 0.3F));
+        // FP8 128x128 kv_b_proj!
+        make_fp8_pair(ts, lp + "self_attn.kv_b_proj", kHeads * (kNope + kVHead), kKvLora, kvb_fp8_ref);
+
+        add_bf16(lp + "mlp.gate.weight", {kExperts, kHidden}, make_vec(kExperts * kHidden, 0.2F));
+        add_f32(lp + "mlp.gate.e_score_correction_bias", {kExperts}, make_vec(kExperts, 0.1F));
+        add_bf16(lp + "mlp.routed_expert_down_proj.weight", {kLatent, kHidden}, make_vec(kLatent * kHidden, 0.2F));
+        add_bf16(lp + "mlp.routed_expert_up_proj.weight", {kHidden, kLatent}, make_vec(kHidden * kLatent, 0.2F));
+        add_bf16(lp + "mlp.shared_experts.gate_proj.weight", {kExpertFf, kHidden}, make_vec(kExpertFf * kHidden, 0.2F));
+        add_bf16(lp + "mlp.shared_experts.up_proj.weight", {kExpertFf, kHidden}, make_vec(kExpertFf * kHidden, 0.2F));
+        add_bf16(lp + "mlp.shared_experts.down_proj.weight", {kHidden, kExpertFf}, make_vec(kHidden * kExpertFf, 0.2F));
+
+        const std::string ep = lp + "engram_layer.";
+        std::vector<std::int32_t> lt(kVocab, 0);
+        ts.push_back({ep + "lookup_table", "I32", {kVocab}, encode_i32(lt)});
+        ts.push_back({ep + "multi_head_embedding.embedding.weight", "BF16", {36U, kEngramDim},
+                      encode_bf16(make_vec(36U * kEngramDim, 0.5F))});
+        // FP8 128x128 on engram key_projs.0 and value_proj, BF16 on key_projs.1..3!
+        make_fp8_pair(ts, ep + "key_projs.0", kHidden, kEngramIn, eng_k0_fp8_ref);
+        make_fp8_pair(ts, ep + "value_proj", kHidden, kEngramIn, eng_v_fp8_ref);
+        add_bf16(ep + "value_proj.bias", {kHidden}, make_vec(kHidden, 0.1F));
+        add_bf16(ep + "unified_pre_gamma", {kHidden}, make_vec(kHidden, 1.0F));
+        for (std::uint32_t c = 0; c < 4U; ++c) {
+            if (c > 0U) add_bf16(ep + "key_projs." + std::to_string(c) + ".weight", {kHidden, kEngramIn}, make_vec(kHidden * kEngramIn, 0.2F));
+            add_bf16(ep + "key_projs." + std::to_string(c) + ".bias", {kHidden}, make_vec(kHidden, 0.1F));
+            add_bf16(ep + "norm_key." + std::to_string(c) + ".weight", {kHidden}, make_vec(kHidden, 1.0F));
+            add_bf16(ep + "norm_query." + std::to_string(c) + ".weight", {kHidden}, make_vec(kHidden, 1.0F));
+            add_bf16(ep + "unified_per_hc_scales." + std::to_string(c), {kHidden}, make_vec(kHidden, 0.2F));
+            add_bf16(ep + "lookup_per_head_norms." + std::to_string(c) + ".weight", {kEngramDim}, make_vec(kEngramDim, 1.0F));
+        }
+        return ts;
+    };
+
+    const auto write_single = [&](const fs::path& dir, const std::vector<StTensor>& ts) {
+        fs::create_directories(dir);
+        write_text(dir / "config.json", cfg_no_q);
+        write_safetensors_file(dir / "model.safetensors", ts);
+        return dir / "model.safetensors";
+    };
+
+    // Case 1: Valid checkpoint with FP8 128x128 kv_b_proj + FP8 128x128 engram_kv + per-expert 0..2.
+    {
+        std::vector<float> kvb_ref, eng_k0_ref, eng_v_ref;
+        auto ts = build_base_tensors(kvb_ref, eng_k0_ref, eng_v_ref);
+        for (std::uint32_t e = 0; e < kExperts; ++e) {
+            const std::string ex = "model.layers.0.mlp.experts." + std::to_string(e) + ".";
+            for (const auto& [pname, er, ec] : std::array<std::tuple<const char*, std::uint64_t, std::uint64_t>, 3>{
+                     {{"gate_proj", kExpertFf, kLatent}, {"up_proj", kExpertFf, kLatent}, {"down_proj", kLatent, kExpertFf}}}) {
+                ts.push_back({ex + pname + ".weight_packed", "I32", {er, ec / 8U}, make_packed(er, ec)});
+                ts.push_back({ex + pname + ".weight_scale", "BF16", {er, ec / 128U}, make_scales(er * (ec / 128U))});
+            }
+        }
+        const auto shard = write_single(tmp.path / "fp8_ok", ts);
+        const auto src = hy4::open_hy4_tensor_source(std::array<fs::path, 1>{shard});
+
+        // Verify FP8 kv_b_proj K transpose and V slice match ground truth within Q8_0 tolerance.
+        const auto kb = decode_q8_matrix(src->read_tensor("blk.0.attn_k_b.weight"), kHeads * kKvLora, kNope);
+        const auto vb = decode_q8_matrix(src->read_tensor("blk.0.attn_v_b.weight"), kHeads * kVHead, kKvLora);
+        float max_k = 0.0F, max_v = 0.0F;
+        for (std::size_t hd = 0; hd < kHeads; ++hd) {
+            const float* base = kvb_ref.data() + hd * (kNope + kVHead) * kKvLora;
+            for (std::size_t j = 0; j < kKvLora; ++j)
+                for (std::size_t n = 0; n < kNope; ++n)
+                    max_k = std::max(max_k, std::fabs(kb[(hd * kKvLora + j) * kNope + n] - base[n * kKvLora + j]));
+            for (std::size_t v = 0; v < kVHead; ++v)
+                for (std::size_t j = 0; j < kKvLora; ++j)
+                    max_v = std::max(max_v, std::fabs(vb[(hd * kVHead + v) * kKvLora + j] - base[(kNope + v) * kKvLora + j]));
+        }
+        PRC_CHECK(max_k < 0.01F && max_v < 0.01F, "FP8 kv_b_proj decode error too large: k=%.6f v=%.6f", max_k, max_v);
+
+        // Verify FP8 engram_kv (block 0 = key_projs.0, block 4 = value_proj) matches ground truth!
+        const auto ekv = decode_q8_matrix(src->read_tensor("blk.0.engram_kv.weight"), 5U * kHidden, kEngramIn);
+        float max_e0 = 0.0F, max_ev = 0.0F;
+        for (std::size_t i = 0; i < eng_k0_ref.size(); ++i) {
+            max_e0 = std::max(max_e0, std::fabs(ekv[i] - eng_k0_ref[i]));
+            max_ev = std::max(max_ev, std::fabs(ekv[4U * kHidden * kEngramIn + i] - eng_v_ref[i]));
+        }
+        PRC_CHECK(max_e0 < 0.01F && max_ev < 0.01F, "FP8 engram_kv decode error too large: k0=%.6f v=%.6f", max_e0, max_ev);
+    }
+
+    // Case 2: Half-present fused expert bank (gate_up_proj_packed without down_proj_packed) throws explicitly.
+    {
+        std::vector<float> a, b, c;
+        auto ts = build_base_tensors(a, b, c);
+        ts.push_back({"model.layers.0.mlp.experts.gate_up_proj_packed", "I32",
+                      {kExperts, 2U * kExpertFf, kLatent / 8U}, make_packed(kExperts * 2U * kExpertFf, kLatent)});
+        ts.push_back({"model.layers.0.mlp.experts.gate_up_proj_scale", "BF16",
+                      {kExperts, 2U * kExpertFf, kLatent / 128U}, make_scales(kExperts * 2U * kExpertFf * (kLatent / 128U))});
+        const auto shard = write_single(tmp.path / "half_fused", ts);
+        std::string msg;
+        try { (void)hy4::open_hy4_tensor_source(std::array<fs::path, 1>{shard}); }
+        catch (const std::exception& e) { msg = e.what(); }
+        PRC_CHECK(msg.find("incomplete fused expert bank") != std::string::npos,
+                  "expected incomplete fused expert bank error, got: %s", msg.c_str());
+    }
+
+    // Case 3: Missing expert e = 2 when !has_quantization_config fails at catalog time (not just expert 0).
+    {
+        std::vector<float> a, b, c;
+        auto ts = build_base_tensors(a, b, c);
+        for (std::uint32_t e = 0; e < kExperts - 1U; ++e) {
+            const std::string ex = "model.layers.0.mlp.experts." + std::to_string(e) + ".";
+            for (const auto& [pname, er, ec] : std::array<std::tuple<const char*, std::uint64_t, std::uint64_t>, 3>{
+                     {{"gate_proj", kExpertFf, kLatent}, {"up_proj", kExpertFf, kLatent}, {"down_proj", kLatent, kExpertFf}}}) {
+                ts.push_back({ex + pname + ".weight_packed", "I32", {er, ec / 8U}, make_packed(er, ec)});
+                ts.push_back({ex + pname + ".weight_scale", "BF16", {er, ec / 128U}, make_scales(er * (ec / 128U))});
+            }
+        }
+        const auto shard = write_single(tmp.path / "missing_expert2", ts);
+        bool threw = false;
+        try { (void)hy4::open_hy4_tensor_source(std::array<fs::path, 1>{shard}); }
+        catch (const std::exception&) { threw = true; }
+        PRC_CHECK(threw, "missing expert 2 without quantization_config must fail at catalog time");
+    }
+
+    // Case 4: Unsupported dtype (I32) on engram_kv fails at catalog time (not mid-stream).
+    {
+        std::vector<float> a, b, c;
+        auto ts = build_base_tensors(a, b, c);
+        for (std::uint32_t e = 0; e < kExperts; ++e) {
+            const std::string ex = "model.layers.0.mlp.experts." + std::to_string(e) + ".";
+            for (const auto& [pname, er, ec] : std::array<std::tuple<const char*, std::uint64_t, std::uint64_t>, 3>{
+                     {{"gate_proj", kExpertFf, kLatent}, {"up_proj", kExpertFf, kLatent}, {"down_proj", kLatent, kExpertFf}}}) {
+                ts.push_back({ex + pname + ".weight_packed", "I32", {er, ec / 8U}, make_packed(er, ec)});
+                ts.push_back({ex + pname + ".weight_scale", "BF16", {er, ec / 128U}, make_scales(er * (ec / 128U))});
+            }
+        }
+        for (auto& t : ts) {
+            if (t.name == "model.layers.0.engram_layer.key_projs.1.weight") {
+                t.dtype = "I32";
+                t.bytes.assign(kHidden * kEngramIn * 4U, 0U);
+            }
+        }
+        const auto shard = write_single(tmp.path / "bad_engram_dtype", ts);
+        bool threw = false;
+        try { (void)hy4::open_hy4_tensor_source(std::array<fs::path, 1>{shard}); }
+        catch (const std::exception&) { threw = true; }
+        PRC_CHECK(threw, "unsupported I32 dtype on engram_kv must fail at catalog time");
+    }
+
+    std::printf("[PASS] test_pack_checkpoint_validation_and_fp8_kv_engram\n");
 }
 
 // ---- Test 5: Read-only smoke test against real D:\models\hy4.1-flash-int4 ----
@@ -1203,6 +1553,7 @@ int main(int argc, char** argv) {
         test_engram_4table_bf16_reader_and_prep();
         test_gguf_tensor_source_byte_identity();
         test_pack_checkpoint_streaming_and_transforms();
+        test_pack_checkpoint_validation_and_fp8_kv_engram();
 
         for (int i = 1; i < argc; ++i) {
             if (std::string_view(argv[i]) == "--real-model-dir" && i + 1 < argc) {

@@ -39,6 +39,7 @@
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_prime.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
+#include "strix/hy4/tensor_source.hpp"
 #include "strix/spec/block_parallel.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/env_flags.hpp"
@@ -457,7 +458,7 @@ int main(int argc, char** argv) {
             stage_prime.gather = tpg.get();
             stage_prime.rank = static_cast<unsigned>(tp_rank);
             stage_prime.route = prefill_route;
-            stage_prime.pack = std::to_string(std::filesystem::file_size(o.parts.front()));
+            stage_prime.pack = std::to_string(strix::hy4::hy4_model_content_bytes(o.parts));
             stage_prime.rows = o.prompt_rows;
             sp = &stage_prime;
             std::printf("prefill route %s (pair auto: window ring when >= 2 full windows, else one)\n", prefill_route.c_str());

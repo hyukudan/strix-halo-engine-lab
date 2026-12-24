@@ -22,6 +22,7 @@
 #include "hy4/ref/hy4_host_ref.hpp"
 #include "strix/engram/row_reader.hpp"
 #include "strix/engram/spec.hpp"
+#include "strix/model_content_hash.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -129,5 +130,16 @@ public:
 
 // Auto-dispatches GGUF parts vs HuggingFace PackCheckpoint path.
 [[nodiscard]] std::unique_ptr<TensorSource> open_hy4_tensor_source(std::span<const std::filesystem::path> parts);
+
+// Expands checkpoint part paths into concrete regular files for content hashing and byte-size accounting:
+//   - GGUF parts: preserved 1:1 with logical names "0", "1", ... (matching historical pair/serve identity).
+//   - HF PackCheckpoint directory or safetensors index JSON: expands to config.json (if present), the resolved
+//     manifest JSON, and all unique referenced *.safetensors shard files in sorted lexicographic order.
+//   - Single *.safetensors shard: expands to config.json (if present beside it) and the shard file itself.
+// Throws std::invalid_argument / std::runtime_error on missing, unreadable, or malformed manifests/shards.
+[[nodiscard]] std::vector<ModelContentFile> hy4_model_content_files(std::span<const std::filesystem::path> parts);
+
+// Total byte size across all concrete regular files returned by hy4_model_content_files(parts).
+[[nodiscard]] std::uint64_t hy4_model_content_bytes(std::span<const std::filesystem::path> parts);
 
 }  // namespace strix::hy4

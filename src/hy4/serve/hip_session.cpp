@@ -541,10 +541,7 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     native.last = rank == 0U ? options.pair_cut : layers;
     native.prompt_rows = prompt_rows;  // 0: the verify rows (hy4 profile pair_prompt_rows)
     native.head_q8 = false;
-    std::vector<ModelContentFile> files;
-    for (std::size_t i = 0; i < native.parts.size(); ++i)
-        files.push_back({std::to_string(i), native.parts[i]});
-    const auto model = build_model_content_identity(files);
+    const auto model = build_model_content_identity(::strix::hy4::hy4_model_content_files(native.parts));
     if (!options.peer.empty()) pair::set_env("HY4_SERVE_PEER", options.peer.c_str());
     if (!options.transport.empty()) pair::set_env("HY4_SERVE_TRANSPORT", options.transport.c_str());
     std::shared_ptr<dist::Transport> link = pair::open_link(rank, "HY4_SERVE", options.pair_port);
@@ -638,10 +635,7 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                                   std::uint64_t profile, const ServedDecode& decode, std::uint64_t window_band) {
     const bool speculative = decode.speculation.enabled;
     const auto rank = options.pair_rank.value();
-    std::vector<ModelContentFile> files;
-    for (std::size_t i = 0; i < native.parts.size(); ++i)
-        files.push_back({std::to_string(i), native.parts[i]});
-    const auto model = build_model_content_identity(files);
+    const auto model = build_model_content_identity(::strix::hy4::hy4_model_content_files(native.parts));
     auto local = std::make_shared<TensorAssets>(std::move(native), speculative, rank, window_band);
     if (!options.peer.empty()) pair::set_env("HY4_SERVE_PEER", options.peer.c_str());
     if (!options.transport.empty()) pair::set_env("HY4_SERVE_TRANSPORT", options.transport.c_str());
@@ -854,9 +848,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     std::string execution_identity;
     std::string model_hex;
     {
-        std::vector<ModelContentFile> files;
-        for (std::size_t i = 0; i < native.parts.size(); ++i) files.push_back({std::to_string(i), native.parts[i]});
-        const auto model = build_model_content_identity(files);
+        const auto model = build_model_content_identity(::strix::hy4::hy4_model_content_files(native.parts));
         model_hex = model_content_identity_hex(model);
         execution_identity = router_identity(options, model, resolved->resolution.fingerprint(), "one-node",
                                              ::strix::hy4::rot_lut_route(native.rot_lut.get()));
