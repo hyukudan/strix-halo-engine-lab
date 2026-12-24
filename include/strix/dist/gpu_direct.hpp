@@ -61,6 +61,7 @@ struct DeviceExchangeStats {
     std::uint64_t timed = 0;
     double scatter_gpu = 0.0, wait_gpu = 0.0, gather_gpu = 0.0; // scatter kernel; scatter end -> gather start; gather kernel
     double exposed_wait_gpu = 0.0; // before hipStreamWaitValue64 -> gather start (includes marker/release overhead; eager bidirectional timed exchanges)
+    std::uint64_t batched_steps = 0; // SGU_IOC_STEP single-ioctl batched submissions executed
 };
 
 // Identity of one collective, carried in-band and checked by the receiver (as the host path's trailer).
