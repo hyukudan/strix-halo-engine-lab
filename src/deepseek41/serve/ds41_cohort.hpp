@@ -607,7 +607,7 @@ public:
     [[nodiscard]] bool ready(std::uint32_t lane) const override { return lane < slots_.size(); }
     spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
         auto& slot = slots_.at(lane);
-        slot = std::make_unique<Slot>(target_, lane, prior_);
+        slot = std::make_unique<Slot>(target_, lane);
         slot->chain.start(anchor, position);
         return &slot->chain;
     }
@@ -633,12 +633,8 @@ private:
     }
 
     struct Slot final : spec::BlockForward {
-        Slot(::strix::serve::CohortBackend& backend, std::uint32_t slot, const ::strix::serve::CycleCost& prior)
-            : target(backend), lane(slot), chain(spec::ds41_dspark(), *this) {
-            chain.bind_row_prior([prior](std::uint32_t rows) {
-                return verify_prior(prior, rows);
-            }, {});
-        }
+        Slot(::strix::serve::CohortBackend& backend, std::uint32_t slot)
+            : target(backend), lane(slot), chain(spec::ds41_dspark(), *this) {}
 
         void forward(const spec::BlockRequest& req, std::vector<std::uint32_t>& tokens,
                      std::vector<float>& confidence) override {

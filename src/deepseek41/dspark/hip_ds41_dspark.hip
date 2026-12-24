@@ -670,7 +670,7 @@ struct DeviceDrafter::Impl {
         }
     } gate_counts;
     DeviceDrafter::MarkovGateStats gstats;
-    // STRIX_DS41_DSPARK_SHORTLIST (ds41_dspark_shortlist.hpp; default 1, 0 = the full head; read at construction): the shortlist domain of a
+    // STRIX_DS41_DSPARK_SHORTLIST (ds41_dspark_shortlist.hpp; default 0 = the full head, 1 = opt-in shortlist; read at construction): the shortlist domain of a
     // full-vocabulary install (sl engaged) and the full head of the draft it decides so (FullHead).
     shortlist::Settings sl_settings = shortlist::settings(::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST"),
                                                           ::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST_ROWS"),

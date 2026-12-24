@@ -129,17 +129,17 @@ default_rows = 8
 window_rows = 8
 physical_rows = 64
 
-# DSpark draft shortlist head (STRIX_DS41_DSPARK_SHORTLIST=0 restores the full head; default on with one rank,
-# silicon-verified +8.3 % one-rank decode; strix/spec/dspark/shortlist_domain.hpp over the shared hot-rare table and
-# miss window of strix/spec/dflash/shortlist_head.hpp). It applies when the requested draft vocabulary is the full one
-# (STRIX_DS41_DSPARK_VOCAB / --dspark-vocab full), with one drafting context on one rank (two EP2 cohort ranks only
-# with an explicit STRIX_DS41_DSPARK_SHORTLIST=1: the split head halves the domain): the head reads ids
-# [0, static_rows) in place, the control range [control_begin, control_end) (the tokenizer's added-token block:
-# template, thinking and tool ids) and dynamic_rows gathered rows of the prompt's and the committed stream's other ids;
-# after a miss, or miss_trigger misses in the last miss_window committed ids, the next draft runs the full head. The
-# target verifies every draft, so served ids never change.
+# DSpark draft shortlist head (opt-in STRIX_DS41_DSPARK_SHORTLIST=1; default off so the full 129,280 vocabulary is
+# scored and HIP graph capture of head & chain is unblocked; strix/spec/dspark/shortlist_domain.hpp over the shared
+# hot-rare table and miss window of strix/spec/dflash/shortlist_head.hpp). When opted in, it applies when the requested
+# draft vocabulary is the full one (STRIX_DS41_DSPARK_VOCAB / --dspark-vocab full), with one drafting context on one
+# rank (two EP2 cohort ranks also require replicated histories): the head reads ids [0, static_rows) in place, the
+# control range [control_begin, control_end) (the tokenizer's added-token block: template, thinking and tool ids) and
+# dynamic_rows gathered rows of the prompt's and the committed stream's other ids; after a miss, or miss_trigger misses
+# in the last miss_window committed ids, the next draft runs the full head. The target verifies every draft, so served
+# ids never change.
 [drafter.policy.block_shortlist]
-default_on = true
+default_on = false
 static_rows = 32768
 dynamic_rows = 8192
 control_begin = 128000

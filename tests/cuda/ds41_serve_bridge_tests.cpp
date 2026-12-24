@@ -67,8 +67,86 @@ static void test_draft_batch() {
     check(calls == 2 && singles == 2);
 }
 
+static void test_lookup_and_chain_arms() {
+    // DS41-2: CudaBatchForward enables context_draft by default (when STRIX_MTP != 0) and wires lane_chain_arms().
+    // 1. Lookup-only (draft == nullptr): a repeating pattern in the prompt produces lookup drafts and accepted tokens.
+    {
+        Bridge b;
+        b.slots = 1;
+        b.rows = 6;
+        b.chunk = 8;
+        const std::vector<unsigned> pattern = {10, 11, 12, 13, 14, 15, 16, 17};
+        std::size_t pos = 0;
+        b.ingest = [&](unsigned, Bridge::Ids ids, bool first, Bridge::Ids, bool) {
+            if (first) pos = 0;
+            pos += ids.size();
+            return pattern[pos % pattern.size()];
+        };
+        b.forward = [&](std::span<const Bridge::Group> groups, Bridge::Ids ids, std::span<unsigned> top) {
+            check(groups.size() == 1U);
+            for (unsigned j = 0; j < groups[0].rows; ++j) {
+                check(ids[j] == pattern[(pos + j) % pattern.size()]);
+                top[j] = pattern[(pos + j + 1U) % pattern.size()];
+            }
+        };
+        b.keep = [&](Bridge::Ids kept) { pos += kept[0]; };
+
+        sv::GenerationQueue q;
+        sv::GenerationJob job;
+        for (unsigned rep = 0; rep < 3; ++rep) job.prompt.insert(job.prompt.end(), pattern.begin(), pattern.end());
+        job.max_tokens = 24;
+        auto ticket = q.submit(std::move(job));
+        std::thread worker([&] { b.run(q); });
+        std::vector<unsigned> out;
+        bool done = false;
+        while (!done) {
+            auto part = ticket->wait(std::chrono::seconds(2), done);
+            out.insert(out.end(), part.begin(), part.end());
+        }
+        q.shutdown();
+        worker.join();
+        check(ticket->error().empty() && out.size() == 24U);
+        for (std::size_t i = 0; i < out.size(); ++i) check(out[i] == pattern[i % pattern.size()]);
+        check(ticket->stats().proposed > 0U && ticket->stats().accepted > 0U);
+    }
+    // 2. With draft bound: lane_chain_arms() exposes both dspark and lookup arms.
+    {
+        Bridge b;
+        b.slots = 1;
+        b.rows = 6;
+        b.chunk = 8;
+        unsigned next = 0;
+        b.ingest = [&](unsigned, Bridge::Ids ids, bool, Bridge::Ids, bool) { return next = ids.back() + 1U; };
+        b.forward = [&](std::span<const Bridge::Group> groups, Bridge::Ids ids, std::span<unsigned> top) {
+            for (unsigned j = 0; j < groups[0].rows; ++j) top[j] = ids[j] + 1U;
+        };
+        b.keep = [&](Bridge::Ids kept) { next += kept[0]; };
+        b.draft = [&](unsigned, unsigned anchor, unsigned room, auto& ids, auto& probs) {
+            for (unsigned j = 1; j <= room; ++j) { ids.push_back(anchor + j); probs.push_back(0.95); }
+        };
+        bool saw_arms = false;
+        sv::GenerationQueue q;
+        sv::GenerationJob job;
+        job.prompt = {1, 2, 3, 4, 1, 2, 3, 4};
+        job.max_tokens = 6;
+        auto ticket = q.submit(std::move(job));
+        std::thread worker([&] {
+            b.run(q, [&] {
+                const auto arms = b.lane_chain_arms(0U, 5U, 8U);
+                saw_arms = arms.size() == 2U && arms[0].name == "dspark" && arms[1].name == "lookup";
+            });
+        });
+        bool done = false;
+        while (!done) (void)ticket->wait(std::chrono::seconds(2), done);
+        q.shutdown();
+        worker.join();
+        check(saw_arms && ticket->error().empty());
+    }
+}
+
 int main(int argc, char**) {
     test_draft_batch();
+    test_lookup_and_chain_arms();
     sv::WindowPrice price;
     check(!price.admit(8, 15, true) && price.admit(8, 16, true));
     price.observe(true, 0.1, 16);

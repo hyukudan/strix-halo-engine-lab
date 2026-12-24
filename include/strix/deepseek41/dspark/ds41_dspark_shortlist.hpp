@@ -1,8 +1,8 @@
 #pragma once
 // DeepSeek V4.1 DSpark shortlist head: the model's binding of the shared draft domain (strix/spec/dspark/shortlist_domain.hpp).
 // Policy values are model data ([drafter.policy.block_shortlist] of models/deepseek-v4.1-flash.toml); the switches:
-//   STRIX_DS41_DSPARK_SHORTLIST        unset / 1 (default): on; 0: off, the incumbent domain (anything else is refused).
-//                                      Two ranks: only an explicit 1 opts in (unset keeps the full split head).
+//   STRIX_DS41_DSPARK_SHORTLIST        unset / 0 (default): off, the full 129,280 vocab (unblocks head & chain graphs);
+//                                      1: opt-in shortlist (anything else is refused). Two ranks also require replicated histories.
 //   STRIX_DS41_DSPARK_SHORTLIST_ROWS   static rows (ids [0, N) read in place), 1 .. control_begin - 1
 //   STRIX_DS41_DSPARK_SHORTLIST_SLOTS  dynamic slots (gathered prompt / committed ids), 1 .. 65536
 // Admission (DeviceDrafter::set_vocabulary): the requested vocabulary is the full one (an explicit restricted

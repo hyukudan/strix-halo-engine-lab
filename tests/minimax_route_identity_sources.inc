@@ -162,7 +162,7 @@
 {"include/strix/session/stream_readback.hpp", 0x5b1b9d766584296bULL},
 {"include/strix/spec/block/block_drafter.hpp", 0xc195e1133433ee41ULL},
 {"include/strix/spec/draft/drafter_discovery.hpp", 0xf68692918248568eULL},
-{"include/strix/spec/draft/dual_sam_policy.hpp", 0xa86a3ae59ce5bd14ULL},
+{"include/strix/spec/draft/dual_sam_policy.hpp", 0x61bdf9340950bb21ULL},
 {"include/strix/spec/draft/speculation_default.hpp", 0x54810babf4ae3092ULL},
 {"include/strix/spec/dspark/markov_cand_gate.hpp", 0x3dd7324d9cc24bedULL},
 {"include/strix/spec/dspark/markov_cand_plan.hpp", 0x66e948c7349b364eULL},

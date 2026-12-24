@@ -45,9 +45,10 @@ bool throws(F&& f) {
 
 void test_settings() {
     const auto off = ds::settings(nullptr, nullptr, nullptr);
-    EXPECT(off.requested, "unset: on (the default)");
-    EXPECT(!ds::settings("0", nullptr, nullptr).requested && ds::settings("", nullptr, nullptr).requested, "0: off; empty: the default");
-    EXPECT(ds::settings("1", nullptr, nullptr).requested, "1: on");
+    EXPECT(!off.requested, "unset: off (the default)");
+    EXPECT(!ds::settings("0", nullptr, nullptr).requested && !ds::settings("", nullptr, nullptr).requested,
+           "0: off; empty: the default (off)");
+    EXPECT(ds::settings("1", nullptr, nullptr).requested, "1: opt-in on");
     const auto& g = off.config.geometry;
     EXPECT(g.vocab == 129280U && g.static_rows == ds::policy::static_rows && g.dynamic_rows == ds::policy::dynamic_rows &&
                g.control_ranges == 1U && g.control[0].begin == ds::policy::control_begin &&
@@ -55,8 +56,8 @@ void test_settings() {
            "defaults are the model data");
     EXPECT(off.config.pressure.window == ds::policy::miss_window &&
                off.config.pressure.window_miss_trigger == ds::policy::miss_trigger, "miss window");
-    EXPECT(ds::policy::default_on && off.requested == ds::policy::default_on,
-           "the model data is the single source of truth for the default");
+    EXPECT(!ds::policy::default_on && off.requested == ds::policy::default_on,
+           "the model data is the single source of truth for the default (off)");
     const auto custom = ds::settings("1", "16384", "4096");
     EXPECT(custom.config.geometry.static_rows == 16384U && custom.config.geometry.dynamic_rows == 4096U, "overrides");
     for (const char* bad : {"2", "yes", "on"}) EXPECT(throws([&] { (void)ds::settings(bad, nullptr, nullptr); }), "switch '%s'", bad);
@@ -100,11 +101,11 @@ void test_admission() {
         const char* reason;
     };
     const Split splits[] = {
-        {&unset, true, true, 1U, 2U, false, "split-head"},  {&unset, false, true, 4U, 2U, false, "split-head"},
+        {&unset, true, true, 1U, 2U, false, "off"},         {&unset, false, true, 4U, 2U, false, "off"},
         {&one, false, true, 1U, 2U, false, "split-head"},   {&one, true, true, 1U, 2U, true, "shortlist-split"},
         {&one, true, true, 8U, 2U, true, "shortlist-split"}, {&one, true, false, 1U, 2U, false, "explicit-vocabulary"},
         {&zero, true, true, 1U, 2U, false, "off"},          {&one, true, true, 1U, 1U, true, "shortlist"},
-        {&unset, false, true, 1U, 1U, true, "shortlist"},   {&one, true, true, 1U, 3U, false, "world"},
+        {&unset, false, true, 1U, 1U, false, "off"},        {&one, true, true, 1U, 3U, false, "world"},
     };
     for (const auto& c : splits) {
         const auto a = ds::admit(c.s->requested, c.full, c.sequences, c.world, ds::split_admitted(*c.s, c.replicated));
