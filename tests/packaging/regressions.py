@@ -123,12 +123,16 @@ def test_1():
 def test_2():
     unit = source('packaging/linux/strix.service.in')
     command = next(line.split('=', 1)[1] for line in unit.splitlines() if line.startswith('ExecStart='))
-    argv = shlex.split(command.replace('${STRIX_MODEL}', 'model.gguf').replace('$STRIX_SERVE_ARGS', ''))
+    argv = shlex.split(command.replace('@STRIX_PKG_BINDIR@', '/usr/bin')
+                              .replace('@STRIX_PKG_SYSCONFDIR@', '/etc/strix')
+                              .replace('${STRIX_MODEL}', 'model.gguf')
+                              .replace('$STRIX_SERVE_ARGS', ''))
     # Contract check of the actual installed command, without loading a model.
-    assert '--serve-config' not in argv, 'service uses an unimplemented option'
-    assert '--http-serve' in argv, 'service does not enable HTTP'
-    assert any(token.isdecimal() for token in argv[2:]), 'missing bootstrap token'
-    assert argv[1] == 'model.gguf'
+    assert argv[0] == '/usr/bin/strix', f'service does not use unified strix entrypoint: {argv[0]}'
+    assert argv[1] == 'serve', f'service does not invoke serve subcommand: {argv}'
+    assert '--serve-config' in argv, 'service does not pass --serve-config'
+    cfg_idx = argv.index('--serve-config')
+    assert cfg_idx + 1 < len(argv) and argv[cfg_idx + 1] == '/etc/strix/serve.toml'
 
 
 def test_3():
