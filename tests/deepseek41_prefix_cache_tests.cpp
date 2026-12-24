@@ -282,6 +282,12 @@ void test_runs() {
     expect(q.ends == (V{2048, 2904}) && q.points == (V{2560, 2816}), "reach: near points stay inside");
     q = ds::plan_prefill_runs(0, 0, 3000, 256, 4096, 9, false, 0, 1300);
     expect(q.ends == V{3000} && q.points == (V{1280, 2816}), "extra point (stable prefix) inside the run");
+    q = ds::plan_prefill_runs(0, 0, 3000, 256, 4096, 9, false, 0, 1300, 2060);
+    expect(q.ends == V{3000} && q.points == (V{1280, 2048, 2816}), "both stable and ephemeral prefix points retained");
+    q = ds::select_prefix_prefill_plan(0, 0, 3000, 256, 4096, 9, true, true, false, 0, 1300, 2060);
+    expect(q.ends == V{3000} && q.points == (V{1280, 2048, 2816}), "select_prefix_prefill_plan retains both stable and ephemeral marks");
+    q = ds::select_prefix_prefill_plan(0, 0, 3000, 256, 4096, 9, true, true, false, 0, 1300, 1300);
+    expect(q.ends == V{3000} && q.points == (V{1280, 2816}), "equal stable and ephemeral marks deduplicate");
     q = ds::plan_prefill_runs(0, 0, 3000, 256, 4096, 9, false, 512, 1300);
     expect(q.ends == (V{1280, 3000}) && q.points == V{2816}, "extra point beyond reach splits");
     q = ds::plan_prefill_runs(1536, 1536, 3000, 256, 4096, 9, false, 512, 1300);

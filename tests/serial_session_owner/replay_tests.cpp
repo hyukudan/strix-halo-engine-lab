@@ -28,7 +28,7 @@ struct MtpServeRequest {
  std::string session_id,session_operation,session_durability,cache_conversation;
  serve::CacheRetention cache_retention=serve::CacheRetention::server_policy;
  std::vector<std::uint32_t> prompt,stop_tokens;
- std::uint32_t stable_prefix=0;
+ std::uint32_t stable_prefix=0,ephemeral_prefix=0;
  std::optional<std::uint64_t> prefix_intermediate_limit;
  std::vector<std::uint32_t> message_starts;
  std::uint32_t max_tokens=0;

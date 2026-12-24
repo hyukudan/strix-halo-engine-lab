@@ -645,7 +645,8 @@ std::vector<std::uint32_t> plan_prefill_pieces(std::uint32_t resume, std::uint32
 }
 
 PrefillRunPlan plan_prefill_runs(std::uint32_t resume, std::uint32_t shared, std::uint32_t total, std::uint32_t block,
-                                 std::uint32_t max_rows, std::uint32_t min_rows, bool before_tail, std::uint32_t reach, std::uint32_t extra) {
+                                 std::uint32_t max_rows, std::uint32_t min_rows, bool before_tail, std::uint32_t reach,
+                                 std::uint32_t extra, std::uint32_t extra2) {
     if (block == 0U || block % 8U != 0U || max_rows < 8U) throw std::invalid_argument("plan_prefill_runs: block a multiple of 8, max_rows >= 8");
     if (resume > total) throw std::invalid_argument("plan_prefill_runs: resume beyond the prompt");
     min_rows = std::max<std::uint32_t>(min_rows, 1U);
@@ -667,6 +668,7 @@ PrefillRunPlan plan_prefill_runs(std::uint32_t resume, std::uint32_t shared, std
     if (last_full > resume && last_full < total) cuts.push_back(last_full);
     if (before_tail && last_full >= block && last_full - block > resume) cuts.push_back(last_full - block);
     if (const auto e = extra / block * block; e > resume && e + min_rows <= total) cuts.push_back(e);
+    if (const auto e2 = extra2 / block * block; e2 > resume && e2 + min_rows <= total) cuts.push_back(e2);
     std::sort(cuts.begin(), cuts.end());
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
     for (const auto p : cuts)
@@ -683,9 +685,10 @@ PrefillRunPlan plan_prefill_runs(std::uint32_t resume, std::uint32_t shared, std
 
 PrefillRunPlan select_prefix_prefill_plan(std::uint32_t resume, std::uint32_t shared, std::uint32_t total, std::uint32_t block,
                                           std::uint32_t max_rows, std::uint32_t min_rows, bool capture, bool inrun,
-                                          bool before_tail, std::uint32_t reach, std::uint32_t stable) {
+                                          bool before_tail, std::uint32_t reach, std::uint32_t stable,
+                                          std::uint32_t ephemeral) {
     if (!capture) return {plan_prefill_pieces(resume, 0U, total, max_rows, max_rows, min_rows), {}};
-    if (inrun) return plan_prefill_runs(resume, shared, total, block, max_rows, min_rows, before_tail, reach, stable);
+    if (inrun) return plan_prefill_runs(resume, shared, total, block, max_rows, min_rows, before_tail, reach, stable, ephemeral);
     return {plan_prefill_pieces(resume, shared, total, block, max_rows, min_rows, before_tail), {}};
 }
 

@@ -870,7 +870,7 @@ public:
         return requested_captures_.contains(position) || (publication_endpoint_ && position == publication_endpoint_);
     }
     void plan_publication(std::uint64_t restored, std::uint64_t root, std::optional<std::uint64_t> limit,
-                          std::span<const std::uint32_t> message_starts) {
+                          std::span<const std::uint32_t> message_starts, std::uint64_t ephemeral = 0) {
         if (!limit && grouped_restore_ && store_ && retain_ && every_ && !store_->policy().legacy && plan_enabled_ &&
             block_rows_ && plan_.rows && plan_.rows % block_rows_ == 0 && plan_n_ > 1U) {
             // Explicit L1 without intermediate marks: the last full-T boundary below the prompt end (the point a
@@ -895,7 +895,10 @@ public:
         // The shifted predictor segment ends before p. The store matches precisely [0, p).
         r.replay_lookahead = false;
         if (*limit) r.replay_tail = serve::prefix_replay_tail();
-        const std::array<std::uint64_t, 1> roots{prefix_root_capture(root, plan_n_, plan_.rows)};
+        const std::array<std::uint64_t, 2> roots{
+            prefix_root_capture(root, plan_n_, plan_.rows),
+            prefix_root_capture(ephemeral, plan_n_, plan_.rows),
+        };
         r.joiners = roots;
         publication_marks_ = session::plan_marks(r);
         publication_endpoint_ = (session::mark_limit(plan_n_, 1) / r.block) * r.block;

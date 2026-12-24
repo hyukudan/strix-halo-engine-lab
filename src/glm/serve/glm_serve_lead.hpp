@@ -406,7 +406,8 @@ private:
         std::size_t done = 0;
         unsigned chunk = 0;  // fixed at admission
         bool prefill_route_resolved = false;
-        std::uint64_t root = 0;  // root row still to store (LeadConfig::prefix_root); 0: none
+        std::vector<std::uint64_t> roots;  // ascending root/ephemeral marks still to store (LeadConfig::prefix_root)
+        std::size_t root_idx = 0;
         Active a;
         // RTX route: the import this prompt waits for (0: none, or fallen back to the chunked prefill)
         std::uint32_t import_id = 0;
@@ -583,10 +584,14 @@ private:
         // Preserve the optional FAST import route's identity selection; native snapshots never replace an eligible import.
         const bool import_route = !image && !p.a.sampler && cfg_.rtx_prefill && route_on_.load() && !imp_ &&
                                   n >= 2 && n >= cfg_.import_min_tokens;
-        // A restore that reaches the root leaves nothing to store (prefill_chunk compares it with `done`).
-        p.root = cfg_.prefix_cache_bytes && cfg_.prefix_root && !import_route
-                     ? prefix_root_row(std::max(request(p.a).stable_prefix, request(p.a).ephemeral_prefix), n)
-                     : 0;
+        // A restore that reaches a mark leaves nothing to store for it (prefill_chunk skips marks <= `done`).
+        if (cfg_.prefix_cache_bytes && cfg_.prefix_root && !import_route) {
+            const auto s = prefix_root_row(request(p.a).stable_prefix, n);
+            const auto e = prefix_root_row(request(p.a).ephemeral_prefix, n);
+            if (s != 0) p.roots.push_back(s);
+            if (e != 0 && e != s) p.roots.push_back(e);
+            std::sort(p.roots.begin(), p.roots.end());
+        }
         if (cfg_.prefix_cache_bytes) {
             if (image) p.a.image_key = strix::vision::image_cache_key(request(p.a).prompt, request(p.a).embeds);
             const auto* e = import_route ? nullptr : prefix_cache_->lookup(p.a.cache_key(), p.a.mtp_ok, cfg_.prefix_identity);
@@ -690,7 +695,9 @@ private:
         // the same pacer; grouping is capped at one base-equivalent: a layer unit has no per-call pass to amortize.
         // A prompt that fits one base chunk keeps the token call (one call either way).
         // A root still to store keeps the token calls up to it (a units session runs to the end of the prompt).
-        if (p.units || (!p.a.wmma_prefill && p.root <= p.done && cfg_.prefill_units_rows != 0 && p.a.mtp_ok && p.chunk != 0 && lanes != 0 && n - p.done > p.chunk &&
+        while (p.root_idx < p.roots.size() && p.roots[p.root_idx] <= p.done) ++p.root_idx;
+        const std::uint64_t next_root = p.root_idx < p.roots.size() ? p.roots[p.root_idx] : 0;
+        if (p.units || (!p.a.wmma_prefill && next_root == 0 && cfg_.prefill_units_rows != 0 && p.a.mtp_ok && p.chunk != 0 && lanes != 0 && n - p.done > p.chunk &&
                         cfg_.prefill_units_admit && cfg_.prefill_units_admit(n - p.done) &&
                         (!cfg_.pin_admits || cfg_.pin_admits(n, p.done, n)))) {  // the session's max_rows pieces must be admitted calls
             const bool start = !p.units;
@@ -715,8 +722,8 @@ private:
         } else {
             auto plan = cfg_.interleave.plan(p.chunk, n - p.done, lanes, cfg_.prefill_chunk_cap, p.ms_per_token);
             if (cfg_.pin_chunk) plan.tokens = cfg_.pin_chunk(n, p.done, plan.tokens);
-            if (p.root > p.done) {
-                const auto to_root = static_cast<std::size_t>(p.root - p.done);
+            if (next_root > p.done) {
+                const auto to_root = static_cast<std::size_t>(next_root - p.done);
                 // The root store needs a cut at the root: taken only when that cut keeps every row's core.
                 if (plan.tokens >= to_root && (!cfg_.pin_root || cfg_.pin_root(n, p.done, p.done + to_root))) plan.tokens = to_root;
             }
@@ -733,7 +740,7 @@ private:
         if constexpr (requires { eng_.select_turbo_prefill(n, request(p.a).max_tokens, false, kPromptPrefillLanes, 0U); }) {
             if (!p.prefill_route_resolved) {
                 p.prefill_route_resolved = true;
-                const bool fresh = p.done == 0 && p.root == 0 && (p.a.mtp_ok || !cfg_.mtp) &&
+                const bool fresh = p.done == 0 && p.roots.empty() && (p.a.mtp_ok || !cfg_.mtp) &&
                     !p.a.sampler && !request(p.a).embeds && p.import_id == 0;
                 const auto rows = p.units ? cfg_.prefill_units_rows : last ? 0U : static_cast<unsigned>(m);
                 p.a.wmma_prefill = eng_.select_turbo_prefill(n, request(p.a).max_tokens, fresh, kPromptPrefillLanes, rows);
@@ -806,7 +813,10 @@ private:
             }
         }
         if (!last) {
-            if (p.root != 0 && p.done == p.root) store_root(p);
+            if (next_root != 0 && p.done == next_root) {
+                store_root(p, next_root);
+                ++p.root_idx;
+            }
             runtime().publish_progress(p.a.state, {strix::serve::GenerationPhase::prefill, p.done, 0, n});
             return;
         }
@@ -926,11 +936,10 @@ private:
     // Root store (LeadConfig::prefix_root): the prefill call just ended at the root row, so the slot holds exactly the
     // prompt rows [0, root) (the chunk boundary every chunked prefill has; with MTP the drafter row root - 1 is the
     // chunk-boundary case of store_prefix). Key = those ids. Refusal is counted, never an error.
-    void store_root(Prefilling& p) {
+    void store_root(Prefilling& p, std::uint64_t row) {
         const auto& prompt = p.a.cache_key();
-        std::vector<std::uint32_t> key(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(p.root));
-        const bool ok = store_snapshot(p.slot, p.a.mtp_ok, p.root, false, key);
-        p.root = 0;
+        std::vector<std::uint32_t> key(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(row));
+        const bool ok = store_snapshot(p.slot, p.a.mtp_ok, row, false, key);
         std::lock_guard<std::mutex> l(m_);
         ++(ok ? stats_.prefix_root_stores : stats_.prefix_root_refused);
     }

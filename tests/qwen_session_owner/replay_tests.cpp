@@ -72,7 +72,7 @@ struct MtpBatchRequest {
     serve::CacheRetention cache_retention=serve::CacheRetention::server_policy;
     std::string cache_conversation;
     std::vector<std::uint32_t> prompt, stop_tokens;
-    std::uint32_t stable_prefix=0;
+    std::uint32_t stable_prefix=0, ephemeral_prefix=0;
     std::optional<std::uint64_t> prefix_intermediate_limit;
     std::vector<std::uint32_t> message_starts;
     std::shared_ptr<const PrefixLookupTicket> prepared_prefix{};

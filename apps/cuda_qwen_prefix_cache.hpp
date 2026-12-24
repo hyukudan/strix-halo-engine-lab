@@ -112,12 +112,12 @@ public:
     struct Plan {
         std::vector<std::uint64_t> stops, selected;
         bool bounded = false;
-        std::uint64_t root = 0, end = 0;
+        std::uint64_t root = 0, ephemeral = 0, end = 0;
 
         bool publishes(std::uint64_t p) const {
             return std::binary_search(selected.begin(), selected.end(), p);
         }
-        bool intermediate(std::uint64_t p) const { return bounded && p != root && p != end; }
+        bool intermediate(std::uint64_t p) const { return bounded && p != root && p != ephemeral && p != end; }
     };
 
     Cache(const qwen_prefill::Config& config, const Settings& settings)
@@ -171,17 +171,20 @@ public:
         Plan p;
         if (!enabled()) return p;
         const auto n = job.prompt.size();
-        const auto root = settings_.root ? std::max(job.stable_prefix, job.ephemeral_prefix) : 0U;
-        p.stops = capture_points(n, settings_.block, restored, settings_.stride, root);
+        const auto root = settings_.root ? job.stable_prefix : 0U;
+        const auto ephemeral = settings_.root ? job.ephemeral_prefix : 0U;
+        p.stops = capture_points(n, settings_.block, restored, settings_.stride, root, {}, {}, 0U, true, ephemeral);
         // The full grid still ends prefill chunks; publication preserves the
         // chunk schedule and the family's numerical identity.
         if (settings_.max_intermediate) {
             p.bounded = true;
             p.root = session::root_mark(root, n, settings_.block, 2);
+            p.ephemeral = session::root_mark(ephemeral, n, settings_.block, 2);
             if (!p.stops.empty()) p.end = p.stops.back();
             p.selected = capture_points(n, settings_.block, restored, settings_.stride, root,
                                          settings_.max_intermediate, job.message_starts,
-                                         *settings_.max_intermediate ? serve::prefix_replay_tail() : 0U, mtp_);
+                                         *settings_.max_intermediate ? serve::prefix_replay_tail() : 0U, mtp_,
+                                         ephemeral);
         } else p.selected = p.stops;
         return p;
     }

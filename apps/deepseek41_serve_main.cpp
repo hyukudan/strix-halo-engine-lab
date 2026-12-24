@@ -1351,7 +1351,8 @@ public:
     public:
         Task(SlotPrefill& sp, std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, serve::CacheCapture capture,
              std::uint32_t stable = 0, std::shared_ptr<const strix::session::EmbedTable> embeds = {},
-             bool sample = false, strix::TokenSampler* sampler = nullptr, bool whole_tick = true, const std::vector<std::uint32_t>& image_key = {})
+             bool sample = false, strix::TokenSampler* sampler = nullptr, bool whole_tick = true, const std::vector<std::uint32_t>& image_key = {},
+             std::uint32_t ephemeral = 0)
             : sp_(sp), slot_(slot), prompt_(prompt), image_key_(image_key), hit_(hit), capture_(capture), embeds_(std::move(embeds)),
               sample_(sample), sampler_(sampler), t0_(Clock::now()) {
             namespace ds = strix::deepseek41;
@@ -1399,14 +1400,15 @@ public:
             out_.state_seconds = std::chrono::duration<double>(Clock::now() - t0_).count();
             auto plan = ds::select_prefix_prefill_plan(hit.resume, hit.shared, N, sp_.a_.prefix_block, rows, kMinRows,
                                                        sp_.cache_ && capture_.scheduled, sp_.a_.prefix_inrun, sp_.a_.prefix_before_tail,
-                                                       sp_.a_.prefix_inrun_reach, stable);
+                                                       sp_.a_.prefix_inrun_reach, stable, ephemeral);
             ends_ = std::move(plan.ends);
             points_ = std::move(plan.points);
             const auto& cache = sp_.a_;
             const bool optional_capture = cache.cache_profile == "agent" && !cache.set_inrun && !cache.set_reach &&
                                           !cache.prefix_before_tail && !cache.prefix_session;
             snapshots_ = serve::PrefillSnapshotPolicy::for_request(
-                serve::prefill_snapshot_deferral_enabled(), optional_capture, hit.shared, stable, cache.prefix_block);
+                serve::prefill_snapshot_deferral_enabled(), optional_capture, hit.shared,
+                std::max(stable, ephemeral), cache.prefix_block);
             if (sp_.diagnostics_) {
                 const auto baseline = ds::plan_prefill_pieces(hit.resume, 0U, N, rows, rows, kMinRows);
                 for (const auto end : ends_)
@@ -1655,8 +1657,9 @@ public:
     };
     std::unique_ptr<Task> begin(std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, serve::CacheCapture capture,
                                 std::uint32_t stable = 0, std::shared_ptr<const strix::session::EmbedTable> embeds = {},
-                                bool sample = false, strix::TokenSampler* sampler = nullptr, bool whole_tick = true, const std::vector<std::uint32_t>& image_key = {}) {
-        return std::make_unique<Task>(*this, slot, prompt, hit, capture, stable, std::move(embeds), sample, sampler, whole_tick, image_key);
+                                bool sample = false, strix::TokenSampler* sampler = nullptr, bool whole_tick = true, const std::vector<std::uint32_t>& image_key = {},
+                                std::uint32_t ephemeral = 0) {
+        return std::make_unique<Task>(*this, slot, prompt, hit, capture, stable, std::move(embeds), sample, sampler, whole_tick, image_key, ephemeral);
     }
     // Cohort retention owns a complete lane, including any subsequently decoded rows.
     // Its caller advances to the next attention window before handing the suffix back.
@@ -1715,8 +1718,8 @@ public:
     PrefillOutcome run(std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, serve::CacheCapture capture,
                        std::uint32_t stable = 0, std::shared_ptr<const strix::session::EmbedTable> embeds = {},
                        bool sample = false, strix::TokenSampler* sampler = nullptr, std::vector<float>* scores = nullptr,
-                       const std::vector<std::uint32_t>& image_key = {}) {
-        auto t = begin(slot, prompt, hit, capture, stable, std::move(embeds), sample, sampler, true, image_key);
+                       const std::vector<std::uint32_t>& image_key = {}, std::uint32_t ephemeral = 0) {
+        auto t = begin(slot, prompt, hit, capture, stable, std::move(embeds), sample, sampler, true, image_key, ephemeral);
         while (!t->done()) (void)t->step(strix::deepseek41::sched::next_unit_end(t->rows(), t->default_ends(), 0U, kMinRows), 0U);
         return t->finish(scores);
     }
@@ -2499,7 +2502,8 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
             if ((c.pflags & kPrefillTask) != 0U) {  // interleave: units follow (prefill_unit)
                 if (task) throw std::runtime_error("control channel: a prefill task is already running");
                 task = prefill->begin(c.pslot, prompt, hit, insert, (c.pflags >> kPrefillHintShift) * a.prefix_block,
-                                      embeds, sample, nullptr, (c.pflags & kPrefillIdleWhole) != 0U, image_key);
+                                      embeds, sample, nullptr, (c.pflags & kPrefillIdleWhole) != 0U, image_key,
+                                      c.reserved_prefill[1] * a.prefix_block);
                 if (task->done()) {  // the whole prompt was cached: no unit (rank 0 does the same)
                     const auto o = task->finish();
                     prefill->on_prefill(c.pslot, cache_prompt, (image && image_key.empty()) || o.d1);
@@ -2510,7 +2514,8 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
                 dog.pause(false);
                 continue;
             }
-            const auto o = prefill->run(c.pslot, prompt, hit, insert, (c.pflags >> kPrefillHintShift) * a.prefix_block, embeds, sample, nullptr, nullptr, image_key);
+            const auto o = prefill->run(c.pslot, prompt, hit, insert, (c.pflags >> kPrefillHintShift) * a.prefix_block, embeds, sample, nullptr, nullptr, image_key,
+                                        c.reserved_prefill[1] * a.prefix_block);
             prefill->on_prefill(c.pslot, cache_prompt, (image && image_key.empty()) || o.d1);
             if (spec) spec->imported(c.pslot, image ? real : prompt, c.plen, o.next_token, o.seed.streams, o.seed.rows, fwd.stream());
             log_outcome(c.pslot, c.plen, o);
@@ -3817,13 +3822,15 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         c.presume = hit.resume;
         c.pshared = hit.shared;
         c.pkey = hit.key;
-        // the stable/ephemeral prefix in blocks (only the in-run RAM snapshots use it); rank 1 plans the same snapshot points
-        const std::uint32_t hint_prefix = std::max(request(r).job.stable_prefix, request(r).job.ephemeral_prefix);
-        const std::uint32_t stable = a.prefix_inrun ? std::min<std::uint32_t>(hint_prefix, static_cast<std::uint32_t>(prompt.size())) : 0U;
+        // the stable and ephemeral prefixes in blocks (only the in-run RAM snapshots use them); rank 1 plans the same snapshot points
+        const std::uint32_t stable = a.prefix_inrun ? std::min<std::uint32_t>(request(r).job.stable_prefix, static_cast<std::uint32_t>(prompt.size())) : 0U;
         const std::uint32_t stable_blocks = std::min<std::uint32_t>(stable / a.prefix_block, 0xFFFFFFU);
+        const std::uint32_t ephemeral = a.prefix_inrun ? std::min<std::uint32_t>(request(r).job.ephemeral_prefix, static_cast<std::uint32_t>(prompt.size())) : 0U;
+        const std::uint32_t ephemeral_blocks = std::min<std::uint32_t>(ephemeral / a.prefix_block, 0xFFFFFFU);
         c.cache_writes = r.writes.bit(0U);
         c.pflags = (plan_capture ? 1U : 0U) | (as_task ? kPrefillTask : 0U) | (image ? kPrefillEmbeds : 0U) |
                    (sample ? kPrefillSample : 0U) | (idle_whole ? kPrefillIdleWhole : 0U) | (stable_blocks << kPrefillHintShift);
+        c.reserved_prefill[1] = ephemeral_blocks;
         c.snaps = pending_snaps;
         pending_snaps = 0;
         take_commits(c);
@@ -3865,7 +3872,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             active.emplace();
             active->r = &r;
             active->task = prefill->begin(r.seq.slot, prompt, hit, insert, stable_blocks * a.prefix_block, embeds,
-                                          sample, r.sampler.get(), idle_whole, image_key);
+                                          sample, r.sampler.get(), idle_whole, image_key, ephemeral_blocks * a.prefix_block);
             active->hit = hit;
             active->disk_failed = disk_failed;
             active->t0 = t0;
@@ -3874,7 +3881,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             if (active->task->done()) finish_task();  // the whole prompt was cached (rank 1 finishes it too)
             return;
         }
-        const auto o = prefill->run(r.seq.slot, prompt, hit, insert, stable_blocks * a.prefix_block, embeds, sample, r.sampler.get(), nullptr, image_key);
+        const auto o = prefill->run(r.seq.slot, prompt, hit, insert, stable_blocks * a.prefix_block, embeds, sample, r.sampler.get(), nullptr, image_key,
+                                    ephemeral_blocks * a.prefix_block);
         prefill->on_prefill(r.seq.slot, cache_prompt, (image && image_key.empty()) || o.d1);
         dog.pause(false);
         last_round = Clock::now();
