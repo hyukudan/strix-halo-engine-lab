@@ -112,7 +112,11 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/lookup_cuda.cu  # K10c token lookup family
     ${_cc_root}/src/cuda/core/spec_accept.cu  # STRIX_SPEC_DEVICE_ACCEPT greedy accept + token ring
     ${_cc_root}/src/cuda/core/embed_splice.cu  # provided embedding rows (session/embed_splice_device.hpp)
-    ${_cc_root}/src/cuda/core/spec_kv_rollback.cu)  # device commit by accepted length (session/kv_row_append.hpp)
+    ${_cc_root}/src/cuda/core/spec_kv_rollback.cu  # device commit by accepted length (session/kv_row_append.hpp)
+    ${_cc_root}/src/cuda/core/int4_g128.cu  # native 68 B/group symmetric INT4 g128 MoE decode/union/prefill + A8
+    ${_cc_root}/src/cuda/core/hc_collapse_rms.cu  # fused HC mix_partial + mix_final + collapse + RMSNorm + expand
+    ${_cc_root}/src/cuda/core/engram_row_prep.cu  # Engram row_prep (bf16, i8_bf16_per_row, e4m3)
+    ${_cc_root}/src/cuda/core/block_chain.cu)  # parallel block-drafter (DFly2) BF16 fusion & logit correction
 option(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH "Prefetch dense MMA weights before the PDL wait" OFF)
 if(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH)
     target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH=1)
@@ -520,6 +524,29 @@ if(BUILD_TESTING)
     target_include_directories(strix-cuda-kv-pack-variants-test PRIVATE ${_cc_root}/include ${_cc_root}/src)
     target_compile_options(strix-cuda-kv-pack-variants-test PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
+    # Native 68 B/group int4_g128 MoE + fused HC/RMSNorm + Engram row_prep + DFly2 block_chain parity & sm_120a bench.
+    add_executable(strix-cuda-hy4-kernels-tests ${_cc_root}/tests/cuda_core/hy4_kernels_tests.cu)
+    if(TARGET strix_hc)
+        target_link_libraries(strix-cuda-hy4-kernels-tests PRIVATE strix_hc)
+    else()
+        target_sources(strix-cuda-hy4-kernels-tests PRIVATE ${_cc_root}/src/hc/hc_ref.cpp)
+        if(MSVC)
+            set_source_files_properties(${_cc_root}/src/hc/hc_ref.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
+        else()
+            set_source_files_properties(${_cc_root}/src/hc/hc_ref.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+        endif()
+    endif()
+    target_link_libraries(strix-cuda-hy4-kernels-tests PRIVATE strix_cuda_core_kernels strix_lowprec_ref strix-weight)
+    target_include_directories(strix-cuda-hy4-kernels-tests PRIVATE ${_cc_root}/include ${_cc_root}/src)
+    target_compile_features(strix-cuda-hy4-kernels-tests PRIVATE cxx_std_20 cuda_std_20)
+    target_compile_options(strix-cuda-hy4-kernels-tests PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+    if(MSVC)
+        target_compile_options(strix-cuda-hy4-kernels-tests PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8,/wd4702>)
+    endif()
+    add_test(NAME strix-cuda-hy4-kernels-tests COMMAND strix-cuda-hy4-kernels-tests --check-only)
+    set_tests_properties(strix-cuda-hy4-kernels-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;cuda;exactness")
     foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight row-weight-mma kv-nvfp4-decode w6-post-scale)
         if(_lp_case STREQUAL "lowprec-gemm")
             set(_lp_src ${_cc_root}/tests/cuda_lowprec_tests.cu)
