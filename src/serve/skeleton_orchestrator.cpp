@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "strix/serve/skeleton_orchestrator.hpp"
 #include "strix/serve/skeleton_plan.hpp"
 #include "strix/session/parallel_job.hpp"
@@ -35,6 +36,37 @@ bool OrderedBranchStreamer::push(std::size_t i, std::span<const std::uint32_t> i
         if (!head.done || ++current_ == branches_.size()) return true;
         ids = branches_[current_].pending;
     }
+}
+
+std::uint32_t SkeletonOrchestrator::configured_default_max_sections() {
+    const auto configured = envcfg::number<std::uint32_t>(
+        "STRIX_SOT_MAX_SECTIONS", 0U, 0U, kMaxAutoSections);
+    if (configured == 0U) return kDefaultMaxSections;
+    if (configured < 2U) {
+        throw std::invalid_argument("STRIX_SOT_MAX_SECTIONS must be 0 (auto) or in [2, " +
+                                    std::to_string(kMaxAutoSections) + "]");
+    }
+    return configured;
+}
+
+std::size_t SkeletonOrchestrator::resolve_max_shell_bytes(std::size_t configured, std::size_t unit_count) {
+    if (configured > 0U) {
+        return std::clamp<std::size_t>(configured, kMinMaxShellBytes, kMaxShellBytesCap);
+    }
+    const auto env_bytes = envcfg::number<std::size_t>(
+        "STRIX_SOT_MAX_SHELL_BYTES", 0U, 0U, kMaxShellBytesCap);
+    if (env_bytes > 0U) {
+        if (env_bytes < kMinMaxShellBytes) {
+            throw std::invalid_argument("STRIX_SOT_MAX_SHELL_BYTES must be 0 (auto) or in [" +
+                                        std::to_string(kMinMaxShellBytes) + ", " +
+                                        std::to_string(kMaxShellBytesCap) + "]");
+        }
+        return env_bytes;
+    }
+    if (unit_count > kDefaultMaxSections) {
+        return std::min<std::size_t>(kMaxShellBytesCap, unit_count * 256U);
+    }
+    return kDefaultMaxShellBytes;
 }
 
 bool SkeletonOrchestrator::should_parallelize(SkeletonMode mode, std::string_view prompt, std::uint32_t budget) {
@@ -730,7 +762,6 @@ void log_branches(std::string_view request_id, std::uint32_t slots,
 void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& parent, std::string request_id) const {
     const auto start = std::chrono::steady_clock::now();
     Children children;
-    children.tickets.reserve(kDefaultMaxSections);
     GenerationStats stats;
     auto first_emit = start;
     bool planner_ran = false;
@@ -790,10 +821,12 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         children.tickets.clear();
     };
     const auto execute = [&] {
+        const auto default_cap = configured_default_max_sections();
         const auto k = (max_sections == 0)
-            ? std::min<std::size_t>(slots, kDefaultMaxSections)
+            ? std::min<std::size_t>(slots, default_cap)
             : std::min<std::size_t>(max_sections, kMaxBudgetSections);
         if (slots < 2 || k < 2) return single(request, nullptr, "slots");
+        children.tickets.reserve(k);
         if (request.max_tokens < 2U * kMinSectionTokens + 1U) return single(request, nullptr, "budget");
         const auto shared_prefix = static_cast<std::uint32_t>(
             std::min<std::size_t>(request.prompt.size(), std::numeric_limits<std::uint32_t>::max()));
@@ -1228,7 +1261,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         Ids prefix;
         if (is_contract) {
             prefix = request.prompt;
-            const std::string compact = "\n" + build_compact_code_contract(v2_plan);
+            const std::size_t shell_cap = resolve_max_shell_bytes(max_shell_bytes, v2_plan.units.size());
+            const std::string compact = "\n" + build_compact_code_contract(v2_plan, shell_cap);
             const auto compact_ids = tokenizer.encode(compact, false);
             prefix.insert(prefix.end(), compact_ids.begin(), compact_ids.end());
         } else {

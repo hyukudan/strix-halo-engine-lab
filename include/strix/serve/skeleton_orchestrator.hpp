@@ -51,15 +51,20 @@ struct SkeletonOrchestrator {
     std::uint32_t planner_max_tokens = 512;
     SkeletonMode mode = SkeletonMode::automatic;
     static constexpr std::uint32_t kDefaultMaxSections = 8;
+    static constexpr std::uint32_t kMaxAutoSections = 32;
+    static constexpr std::uint32_t kMaxRequestUnits = 32;
     static constexpr std::uint32_t kMaxBudgetSections = 64;
     static constexpr std::uint32_t kMinSectionTokens = 128;
-    std::size_t max_sections = 0; // 0 = auto (min(slots, kDefaultMaxSections))
+    std::size_t max_sections = 0; // 0 = auto (min(slots, configured_default_max_sections()))
     bool plan_v2 = false;
     bool engine_samples = true; // false on greedy-only backends that cannot read final logits / apply SamplingHistory
     PlanClassHint plan_class = PlanClassHint::auto_select;
     std::string planner_url;
     std::string planner_model;
     RemotePlannerFn remote_planner;
+    std::size_t max_shell_bytes = 0; // 0 = auto (STRIX_SOT_MAX_SHELL_BYTES or scaled from kDefaultMaxShellBytes)
+    static std::uint32_t configured_default_max_sections();
+    static std::size_t resolve_max_shell_bytes(std::size_t configured, std::size_t unit_count);
     static bool should_parallelize(SkeletonMode mode, std::string_view prompt, std::uint32_t budget);
     static std::vector<std::string> parse_outline(std::string_view text, std::size_t max_sections = kDefaultMaxSections);
     // Runs outside the engine owner thread. The caller owns and drains the parent ticket.
