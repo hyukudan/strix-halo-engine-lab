@@ -137,6 +137,7 @@ __global__ void topk_candidates_f32_kernel(const float* logits, std::uint32_t vo
     // Resolve cutoff ties in strictly ascending token-id order until K elements are filled.
     // Skip chunks with no ties in one barrier rather than running a full workgroup prefix scan per chunk.
     for (std::uint32_t base = 0U; base < vocab && s_out < k; base += kBlock) {
+        const std::uint32_t base_out = s_out;
         const std::uint32_t i = base + tid;
         const std::uint32_t eq = (i < vocab && topk_float_desc_key(row[i]) == prefix) ? 1U : 0U;
         if (!__syncthreads_or(eq != 0U)) continue;
@@ -148,7 +149,6 @@ __global__ void topk_candidates_f32_kernel(const float* logits, std::uint32_t vo
             scan[tid] += add;
             __syncthreads();
         }
-        const std::uint32_t base_out = s_out;
         if (eq != 0U) {
             const std::uint32_t pos = base_out + scan[tid] - 1U;
             if (pos < k) dst[pos] = i;
