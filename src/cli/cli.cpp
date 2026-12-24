@@ -8,6 +8,7 @@
 #include "strix/profile/all_on.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
 #include "strix/serve/router_options.hpp"
+#include "strix/serve/serve_config.hpp"
 #include "strix/profile/loop.hpp"
 #include "strix/profile/pair_mode.hpp"
 #include "strix/profile/rot_lut.hpp"
@@ -57,7 +58,8 @@ constexpr std::string_view usage =
     "                                  --pair-receipt --pair-timing --pair-port --pair-mbps --pair-decode-batch\n"
     "             [--vision FILE] (image input: the model's projector file, passed to the engine as --vision FILE)\n"
     "             [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
-    "             (serve also takes --host H, --port P and --prefix-cache-intermediate-limit N)\n"
+    "             (run also takes -p/--prompt TEXT)\n"
+    "             (serve also takes --serve-config/--config FILE, --print-serve-config, --host/--bind H, --port P and --prefix-cache-intermediate-limit N)\n"
     "       strix serve MODEL (--pair|--cluster|--replicas) --replica URL ... (2..64) [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n";
 
 using Route = model::LaunchRoute;
@@ -65,6 +67,91 @@ using Route = model::LaunchRoute;
 [[noreturn]] void invalid(std::string reason) { throw std::invalid_argument(std::move(reason)); }
 
 bool value_token(std::string_view value) { return !value.empty() && value.front() != '-'; }
+
+constexpr serve::config_file::Option kServeConfigOptions[] = {
+    {"model", "--model", serve::config_file::Kind::value},
+    {"bind", "--bind", serve::config_file::Kind::value},
+    {"host", "--bind", serve::config_file::Kind::value},
+    {"port", "--port", serve::config_file::Kind::value},
+    {"profile", "--profile", serve::config_file::Kind::value},
+    {"backend", "--backend", serve::config_file::Kind::value},
+    {"asset", "--asset", serve::config_file::Kind::path},
+    {"device_count", "--device-count", serve::config_file::Kind::value},
+    {"concurrency", "--concurrency", serve::config_file::Kind::value},
+    {"placement", "--placement", serve::config_file::Kind::value},
+    {"placement_prompt_rows", "--placement-prompt-rows", serve::config_file::Kind::value},
+    {"topology", "--topology", serve::config_file::Kind::path},
+    {"rank", "--rank", serve::config_file::Kind::value},
+    {"pair_mode", "--pair-mode", serve::config_file::Kind::value},
+    {"rot_lut", "--rot-lut", serve::config_file::Kind::value},
+    {"native_profile", "--native-profile", serve::config_file::Kind::flag},
+    {"prefix_cache_intermediate_limit", "--prefix-cache-intermediate-limit", serve::config_file::Kind::value},
+    {"all_on", "--all-on", serve::config_file::Kind::flag},
+    {"all_on_band", "--all-on-band", serve::config_file::Kind::value},
+    {"moe_topk", "--moe-topk", serve::config_file::Kind::value},
+    {"moe_norm_scale", "--moe-norm-scale", serve::config_file::Kind::value, 0, {}, "--moe-topk"},
+    {"loop", "--loop", serve::config_file::Kind::value},
+    {"loop_exit", "--loop-exit", serve::config_file::Kind::value},
+    {"vision", "--vision", serve::config_file::Kind::path},
+    session::kv_precision::kServeConfigOption,
+};
+
+bool has_serve_config_flag(const std::vector<std::string>& args) {
+    for (std::size_t idx = 1; idx < args.size(); ++idx) {
+        const std::string_view a = args[idx];
+        if (a == "--") break;
+        if (a == "--serve-config" || a.starts_with("--serve-config=") ||
+            a == "--config" || a.starts_with("--config=") ||
+            a == "--print-serve-config")
+            return true;
+    }
+    return false;
+}
+
+std::vector<std::string> expand_serve_config(const std::vector<std::string>& args, Request& r) {
+    // Normalize --config[=FILE] -> --serve-config[=FILE], --host -> --bind, and a leading positional
+    // MODEL -> --model MODEL so CLI arguments always override keys from serve.toml.
+    std::vector<std::string> normalized;
+    normalized.reserve(args.size() + 1U);
+    normalized.push_back(args.front());
+    std::size_t idx = 1;
+    if (idx < args.size() && value_token(args[idx])) {
+        normalized.emplace_back("--model");
+        normalized.push_back(args[idx++]);
+    }
+    for (; idx < args.size(); ++idx) {
+        const std::string_view a = args[idx];
+        if (a == "--") {
+            normalized.insert(normalized.end(), args.begin() + static_cast<std::ptrdiff_t>(idx), args.end());
+            break;
+        }
+        if (a == "--config") {
+            normalized.emplace_back("--serve-config");
+            if (idx + 1U < args.size() && r.serve_config.empty()) r.serve_config = args[idx + 1U];
+        } else if (a.starts_with("--config=")) {
+            const auto path = a.substr(9);
+            normalized.push_back("--serve-config=" + std::string(path));
+            if (r.serve_config.empty()) r.serve_config = std::string(path);
+        } else if (a == "--serve-config") {
+            normalized.emplace_back("--serve-config");
+            if (idx + 1U < args.size() && r.serve_config.empty()) r.serve_config = args[idx + 1U];
+        } else if (a.starts_with("--serve-config=")) {
+            normalized.emplace_back(a);
+            if (r.serve_config.empty()) r.serve_config = std::string(a.substr(15));
+        } else if (a == "--host") {
+            normalized.emplace_back("--bind");
+        } else {
+            normalized.emplace_back(a);
+        }
+    }
+    std::vector<const char*> argv;
+    argv.reserve(normalized.size());
+    for (const auto& s : normalized) argv.push_back(s.c_str());
+    auto expanded = serve::config_file::expand(static_cast<int>(argv.size()), argv.data(), kServeConfigOptions);
+    r.print_serve_config = expanded.print;
+    if (expanded.print) r.serve_config_effective = std::move(expanded.effective);
+    return expanded.argv;
+}
 
 // --device-count / --placement as the shared multi-device query (CLI and server build the same one).
 profile::multi_device::Query placement_query(const Request& req) {
@@ -274,30 +361,43 @@ Request parse(const std::vector<std::string>& args) {
     else if (verb == "serve") r.verb = Verb::serve;
     else invalid("unknown command; see strix --help");
 
+    const std::vector<std::string> expanded_serve_args =
+        (r.verb == Verb::serve && has_serve_config_flag(args)) ? expand_serve_config(args, r) : std::vector<std::string>{};
+    const auto& active_args = expanded_serve_args.empty() ? args : expanded_serve_args;
+
     const bool launch = r.verb == Verb::run || r.verb == Verb::serve;
-    if (r.verb == Verb::devices && i < args.size() && args[i] == "init") {
+    if (r.verb == Verb::devices && i < active_args.size() && active_args[i] == "init") {
         r.devices_init = true;
         ++i;
     }
     const bool allows_json = r.verb == Verb::doctor || r.verb == Verb::devices ||
         r.verb == Verb::models || r.verb == Verb::inspect || r.verb == Verb::plan ||
         r.verb == Verb::pull || r.verb == Verb::support;
-    if (launch || r.verb == Verb::inspect || r.verb == Verb::plan || r.verb == Verb::pull) {
-        if (launch && i < args.size() && args[i] == "--model") ++i;
-        if (i == args.size() || !value_token(args[i])) invalid(verb + " requires MODEL");
-        r.model = args[i++];
+    if (r.verb == Verb::serve) {
+        if (i < active_args.size() && active_args[i] == "--model") {
+            ++i;
+            if (i == active_args.size() || !value_token(active_args[i])) invalid("serve requires MODEL");
+            r.model = active_args[i++];
+        } else if (i < active_args.size() && value_token(active_args[i])) {
+            r.model = active_args[i++];
+        }
+    } else if (r.verb == Verb::run || r.verb == Verb::inspect || r.verb == Verb::plan || r.verb == Verb::pull) {
+        if (launch && i < active_args.size() && active_args[i] == "--model") ++i;
+        if (i == active_args.size() || !value_token(active_args[i])) invalid(verb + " requires MODEL");
+        r.model = active_args[i++];
     }
-    while (i < args.size()) {
-        const auto& arg = args[i++];
+    while (i < active_args.size()) {
+        const auto& arg = active_args[i++];
         const auto value = [&]() -> const std::string& {
-            if (i == args.size() || !value_token(args[i])) invalid(arg + " requires a value");
-            return args[i++];
+            if (i == active_args.size() || !value_token(active_args[i])) invalid(arg + " requires a value");
+            return active_args[i++];
         };
         if (launch && arg == "--") {
-            r.args.assign(args.begin() + static_cast<std::ptrdiff_t>(i), args.end());
+            r.args.assign(active_args.begin() + static_cast<std::ptrdiff_t>(i), active_args.end());
             break;
         }
-        if (r.devices_init && arg == "--output" && r.devices.empty()) r.devices = value();
+        if (r.verb == Verb::serve && arg == "--model" && r.model.empty()) r.model = value();
+        else if (r.devices_init && arg == "--output" && r.devices.empty()) r.devices = value();
         else if (allows_json && !r.devices_init && arg == "--json" && !r.json) r.json = true;
         else if (r.verb == Verb::support && arg == "--family" && r.support_filter.family.empty())
             r.support_filter.family = value();
@@ -327,6 +427,16 @@ Request parse(const std::vector<std::string>& args) {
         else if (launch && session::kv_precision::take(arg, value, r.kv)) {}
         else if (launch && arg == "--asset" && r.asset.empty()) r.asset = value();
         else if (launch && arg == "--vision" && r.vision.empty()) r.vision = value();
+        else if (r.verb == Verb::run && (arg == "-p" || arg == "--prompt" || arg.starts_with("--prompt="))) {
+            if (!r.prompt.empty()) invalid("duplicate --prompt");
+            if (arg.starts_with("--prompt=")) {
+                const auto text = std::string_view(arg).substr(9);
+                if (text.empty()) invalid("--prompt requires a value");
+                r.prompt = std::string(text);
+            } else {
+                r.prompt = value();
+            }
+        }
         else if (launch && profile::rot_lut::option(arg)) profile::rot_lut::take(r.rot_lut, arg, value);
         else if (launch && pair::is_mode_option(arg)) {
             std::optional<pair::StartupMode> mode;
@@ -386,6 +496,7 @@ Request parse(const std::vector<std::string>& args) {
         else invalid("unexpected argument '" + arg + "'; see strix --help");
     }
     if (launch) r.moe_expansion.extract(r.args);
+    if (r.verb == Verb::serve && !r.print_serve_config && r.model.empty()) invalid("serve requires MODEL");
     if (r.verb == Verb::plan && (!r.context || !r.json)) invalid("plan requires --context N and --json");
     return r;
 }
@@ -454,6 +565,14 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
         if (!req.vision.empty()) {
             if (std::ranges::find(rest, "--vision") != rest.end()) invalid("duplicate --vision");
             if (!shell) rest.insert(rest.end(), {"--vision", req.vision});
+        }
+        // -p / --prompt TEXT: convenience run option forwarded to the engine as --prompt TEXT.
+        if (!req.prompt.empty()) {
+            if (std::ranges::any_of(rest, [](std::string_view a) {
+                    return a == "--prompt" || a == "-p" || a.starts_with("--prompt=");
+                }))
+                invalid("duplicate --prompt");
+            rest.insert(rest.end(), {"--prompt", req.prompt});
         }
         // --pair-mode through the resolver strix-serve uses (strix/profile/pair_mode.hpp), so both launchers give
         // one outcome for every family: forwarded to an engine that reads the option, resolved from the model's
@@ -737,6 +856,12 @@ int dispatch(const Request& req, const std::filesystem::path& bin, const std::fi
         return 0;
     }
     case Verb::pull: return dispatch_pull(req, data, out);
+    case Verb::serve:
+        if (req.print_serve_config) {
+            out << req.serve_config_effective;
+            return 0;
+        }
+        break;
     default: break;
     }
     const auto entries = model_registry::load((data / "models/registry.toml").string());

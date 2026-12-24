@@ -49,6 +49,12 @@ struct Request {
     // run/serve --vision FILE: the model's image projector file. Forwarded to the selected engine as its own
     // `--vision FILE` option (to strix-serve as the shell option); an engine without image input refuses it by name.
     std::string vision = {};
+    // run -p / --prompt TEXT: convenience prompt flag forwarded to the engine as `--prompt TEXT`.
+    std::string prompt = {};
+    // serve --serve-config / --config FILE: flat TOML serve config expanded in front of CLI options.
+    std::string serve_config = {};
+    std::string serve_config_effective = {};
+    bool print_serve_config = false;
     profile::moe_expansion::Request moe_expansion{};
     std::string pull_profile;
     std::string store_dir;

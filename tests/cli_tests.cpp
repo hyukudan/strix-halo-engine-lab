@@ -1465,6 +1465,154 @@ void serve_routes_for_inkling_ernie_qwen35(const fs::path& data) {
     require(q35_cuda.executable.stem() == "strix-cuda-qwen35-serve", "qwen35 CUDA serve uses dedicated dense server");
 }
 
+void serve_config_and_run_prompt(const fs::path& data, const ExecutableExists& exists) {
+    const auto dir = fs::temp_directory_path() / "strix-cli-tests-serve-config-prompt";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto cfg_path = dir / "serve.toml";
+    {
+        std::ofstream out(cfg_path);
+        out << "model = \"fixture-qwen\"\n"
+            << "bind = \"0.0.0.0\"\n"
+            << "port = 9100\n"
+            << "profile = \"fast\"\n"
+            << "asset = \"weights/model.gguf\"\n"
+            << "kv = \"fp8\"\n"
+            << "device_count = 1\n"
+            << "concurrency = 4\n"
+            << "placement = \"single\"\n"
+            << "prefix_cache_intermediate_limit = 64\n"
+            << "all_on = true\n"
+            << "vision = \"weights/mmproj.gguf\"\n";
+    }
+    const auto expected_asset = (dir / "weights/model.gguf").lexically_normal().generic_string();
+    const auto expected_vision = (dir / "weights/mmproj.gguf").lexically_normal().generic_string();
+
+    // --serve-config FILE and --config FILE (space-separated and =FILE)
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"serve", "--serve-config", cfg_path.string()},
+             {"serve", "--serve-config=" + cfg_path.string()},
+             {"serve", "--config", cfg_path.string()},
+             {"serve", "--config=" + cfg_path.string()}}) {
+        const auto req = parse(args);
+        require(req.verb == Verb::serve && req.model == "fixture-qwen" && req.host == "0.0.0.0" &&
+                req.port == "9100" && req.profile == strix::profile::Name::fast &&
+                req.asset == expected_asset && req.vision == expected_vision &&
+                req.kv.given() && !req.kv.native && req.device_count == 1U && req.concurrency == 4U &&
+                req.placement == "single" && req.prefix_intermediate_limit == 64U &&
+                req.all_on && req.serve_config == cfg_path.string(),
+                "serve --serve-config/--config expands flat serve.toml");
+    }
+
+    // CLI options (positional MODEL, --model, --host, --bind, --port, -- passthrough) win over serve.toml
+    const auto override_pos = parse({"serve", "fixture-pair", "--config", cfg_path.string(),
+                                     "--host", "127.0.0.1", "--port", "9200", "--", "--http-batch", "0"});
+    require(override_pos.model == "fixture-pair" && override_pos.host == "127.0.0.1" &&
+            override_pos.port == "9200" &&
+            override_pos.args == std::vector<std::string>{"--http-batch", "0"},
+            "CLI positional MODEL, --host, --port, and -- override serve.toml");
+
+    const auto override_flag = parse({"serve", "--model", "fixture-pair", "--serve-config", cfg_path.string(),
+                                      "--bind", "::1"});
+    require(override_flag.model == "fixture-pair" && override_flag.host == "::1" && override_flag.port == "9100",
+            "CLI --model and --bind override serve.toml");
+
+    // --print-serve-config prints effective options and exits 0 via dispatch()
+    {
+        Probes probes;
+        probes.nodes_open = true;
+        std::ostringstream out;
+        const int rc = dispatch(parse({"serve", "--config", cfg_path.string(), "--port", "9300",
+                                       "--print-serve-config"}),
+                                "bin", data, probes, exists, out);
+        require(rc == 0 && out.str().find("port = \"9300\"  # command line") != std::string::npos &&
+                out.str().find("bind = \"0.0.0.0\"  # ") != std::string::npos,
+                "serve --print-serve-config prints effective options with origins");
+    }
+
+    // Dry-run dispatch with --config resolves the engine command cleanly
+    {
+        Probes probes;
+        probes.nodes_open = true;
+        std::ostringstream out;
+        const int rc = dispatch(parse({"serve", "--config", cfg_path.string(), "--dry-run"}),
+                                "bin", data, probes, exists, out);
+        require(rc == 0 && out.str().find("strix-hip-decode-token") != std::string::npos &&
+                out.str().find("--http-bind") != std::string::npos &&
+                out.str().find("0.0.0.0") != std::string::npos &&
+                out.str().find("--http-port") != std::string::npos &&
+                out.str().find("9100") != std::string::npos &&
+                out.str().find("--vision") != std::string::npos,
+                "serve --config --dry-run resolves engine command");
+    }
+
+    // Refusals for serve config
+    const auto no_model_cfg = dir / "no_model.toml";
+    { std::ofstream(no_model_cfg) << "bind = \"127.0.0.1\"\nport = 8080\n"; }
+    refuses([&] { (void)parse({"serve", "--config", no_model_cfg.string()}); }, "serve requires MODEL");
+    require(parse({"serve", "fixture-qwen", "--config", no_model_cfg.string()}).port == "8080",
+            "CLI model satisfies serve.toml without model key");
+
+    const auto nested_cfg = dir / "nested.toml";
+    { std::ofstream(nested_cfg) << "[http]\nport = 8080\n"; }
+    refuses([&] { (void)parse({"serve", "fixture-qwen", "--config", nested_cfg.string()}); }, "unknown serve-config key");
+
+    const auto secret_cfg = dir / "secret.toml";
+    { std::ofstream(secret_cfg) << "api_key = \"sk-secret\"\n"; }
+    refuses([&] { (void)parse({"serve", "fixture-qwen", "--config", secret_cfg.string()}); }, "inline credentials");
+
+    refuses([&] { (void)parse({"serve", "--config", cfg_path.string(), "--serve-config", cfg_path.string()}); },
+            "--serve-config given twice");
+    refuses([&] { (void)parse({"serve", "--config"}); }, "--serve-config requires a file");
+    refuses([&] { (void)parse({"serve", "--config="}); }, "--serve-config requires a file");
+    refuses([&] { (void)parse({"serve", "--config", (dir / "missing.toml").string()}); }, "cannot open serve config");
+    refuses([&] { (void)parse({"run", "fixture-qwen", "--config", cfg_path.string()}); }, "unexpected argument");
+
+    // strix run -p / --prompt convenience flag
+    const auto run_short = parse({"run", "fixture-qwen", "-p", "Hello world"});
+    require(run_short.verb == Verb::run && run_short.prompt == "Hello world" && run_short.args.empty(),
+            "run -p stores prompt without polluting passthrough args");
+    const auto run_long = parse({"run", "fixture-qwen", "--prompt", "Summarize this"});
+    require(run_long.prompt == "Summarize this" && run_long.args.empty(), "run --prompt stores prompt");
+    const auto run_eq = parse({"run", "fixture-qwen", "--prompt=Explain Strix"});
+    require(run_eq.prompt == "Explain Strix" && run_eq.args.empty(), "run --prompt= stores prompt");
+
+    // Refusals for -p / --prompt
+    refuses([] { (void)parse({"run", "fixture-qwen", "-p"}); }, "requires a value");
+    refuses([] { (void)parse({"run", "fixture-qwen", "--prompt"}); }, "requires a value");
+    refuses([] { (void)parse({"run", "fixture-qwen", "--prompt="}); }, "requires a value");
+    refuses([] { (void)parse({"run", "fixture-qwen", "-p", "a", "--prompt", "b"}); }, "duplicate --prompt");
+    refuses([] { (void)parse({"serve", "fixture-qwen", "-p", "hi"}); }, "unexpected argument");
+    refuses([] { (void)parse({"serve", "fixture-qwen", "--prompt", "hi"}); }, "unexpected argument");
+    refuses([] { (void)parse({"inspect", "fixture-qwen", "-p", "hi"}); }, "unexpected argument");
+
+    // Forwarded as --prompt TEXT in resolve() and dry-run dispatch()
+    {
+        Probes probes;
+        probes.nodes_open = true;
+        const auto entries = strix::model_registry::load((data / "models/registry.toml").string());
+        const auto matrix = support::load(data / "support/matrix.toml");
+        const auto cmd = resolve(parse({"run", "fixture-qwen", "--asset", "model.gguf", "-p", "Hello world"}),
+                                 entries, matrix, probes, "bin", exists);
+        const auto it = std::ranges::find(cmd.args, "--prompt");
+        require(it != cmd.args.end() && it + 1 != cmd.args.end() && *(it + 1) == "Hello world",
+                "run -p forwards --prompt TEXT to engine");
+        refuses([&] {
+            (void)resolve(parse({"run", "fixture-qwen", "-p", "one", "--", "model.gguf", "--prompt", "two"}),
+                          entries, matrix, probes, "bin", exists);
+        }, "duplicate --prompt");
+
+        std::ostringstream out;
+        const int rc = dispatch(parse({"run", "fixture-qwen", "--asset", "model.gguf", "--prompt", "Hi", "--dry-run"}),
+                                "bin", data, probes, exists, out);
+        require(rc == 0 && out.str().find("--prompt") != std::string::npos &&
+                out.str().find("Hi") != std::string::npos,
+                "run --prompt --dry-run prints forwarded --prompt");
+    }
+
+    fs::remove_all(dir);
+}
+
 void registry_root_fallback() {
     const auto base = fs::temp_directory_path() / "strix-cli-registry-root";
     fs::remove_all(base);
@@ -1495,6 +1643,7 @@ int main() {
         pair_mode_every_family(STRIX_CLI_BUILD_DATA);
         pair_router_options(STRIX_CLI_BUILD_DATA);
         serve_routes_for_inkling_ernie_qwen35(STRIX_CLI_BUILD_DATA);
+        serve_config_and_run_prompt(STRIX_CLI_FIXTURE, exists);
         registry_root_fallback();
         readme_commands_resolve(STRIX_CLI_README, STRIX_CLI_BUILD_DATA);
         return 0;
