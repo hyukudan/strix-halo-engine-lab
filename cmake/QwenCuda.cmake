@@ -66,7 +66,6 @@ endif()
 # template) for the RTX engine: strix_qwen_handoff and strix_serve_win, with the libraries they call linked by name.
 include(${CMAKE_CURRENT_LIST_DIR}/StrixServeStandalone.cmake)
 strix_add_standalone_serve(strix_serve_win strix_qwen_handoff)
-include(${CMAKE_CURRENT_LIST_DIR}/StrixBuildInfo.cmake)  # generated/strix/build_info.hpp for src/preflight.cpp
 add_executable(strix-cuda-qwen-prefill-service apps/cuda_qwen_prefill_service_main.cu)
 target_link_libraries(strix-cuda-qwen-prefill-service PRIVATE strix_qwen_cuda strix_qwen_handoff)
 add_executable(strix-cuda-qwen-logits apps/cuda_qwen_logits_main.cu)

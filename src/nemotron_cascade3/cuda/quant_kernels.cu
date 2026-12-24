@@ -39,7 +39,7 @@ __device__ __forceinline__ std::uint16_t ld_global_stream_u16(const void* p) {
 
 // Convert 2 E4M3 FP8 bytes (in low 16 bits of v) -> __half2 (byte 0 -> .x, byte 1 -> .y).
 __device__ __forceinline__ __half2 e4m3x2_to_half2(std::uint32_t v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
     std::uint32_t r;
     asm("{\n .reg .b16 lo, hi;\n mov.b32 {lo, hi}, %1;\n cvt.rn.f16x2.e4m3x2 %0, lo;\n}" : "=r"(r) : "r"(v));
     return *reinterpret_cast<const __half2*>(&r);
@@ -53,7 +53,7 @@ __device__ __forceinline__ __half2 e4m3x2_to_half2(std::uint32_t v) {
 // Convert 4 E2M1 FP4 bytes (1 uint32 = 8 FP4 values) -> 4 __half2 pairs.
 // For each byte b, low nibble -> .x, high nibble -> .y.
 __device__ __forceinline__ void e2m1x8_to_half2x4(std::uint32_t w, __half2 (&out)[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
     std::uint32_t r0, r1, r2, r3;
     asm("{\n .reg .b8 b0, b1, b2, b3;\n mov.b32 {b0, b1, b2, b3}, %4;\n"
         " cvt.rn.f16x2.e2m1x2 %0, b0;\n"
@@ -81,7 +81,7 @@ __device__ __forceinline__ void e2m1x8_to_half2x4(std::uint32_t w, __half2 (&out
 
 // Convert pair (lo, hi) FP32 -> 1 packed E2M1x2 byte (lo in low nibble, hi in high nibble).
 __device__ __forceinline__ std::uint32_t f32x2_to_e2m1x2(float lo, float hi) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
     std::uint32_t r;
     asm("{\n .reg .b8 h;\n cvt.rn.satfinite.e2m1x2.f32 h, %1, %2;\n cvt.u32.u8 %0, h;\n}"
         : "=r"(r)
@@ -2486,16 +2486,33 @@ struct Fp8LtRunner::Impl {
     float* d_one = nullptr;
     std::size_t max_ws_bytes = 0U;
 
+    struct PlanKey {
+        std::uint32_t M = 0U;
+        std::uint32_t N = 0U;
+        std::uint32_t K = 0U;
+        bool operator==(const PlanKey&) const noexcept = default;
+    };
+
+    struct PlanKeyHash {
+        std::size_t operator()(const PlanKey& k) const noexcept {
+            std::size_t h = std::hash<std::uint32_t>{}(k.M);
+            h ^= std::hash<std::uint32_t>{}(k.N) + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
+            h ^= std::hash<std::uint32_t>{}(k.K) + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
+            return h;
+        }
+    };
+
     struct CachedPlan {
         cublasLtMatrixLayout_t layout_a = nullptr;
         cublasLtMatrixLayout_t layout_b = nullptr;
         cublasLtMatrixLayout_t layout_c = nullptr;
         cublasLtMatmulAlgo_t algo{};
         std::size_t ws_size = 0U;
+        std::size_t queried_ws = 0U;
         bool valid = false;
     };
     cublasLtMatmulDesc_t desc = nullptr;
-    std::unordered_map<std::uint64_t, CachedPlan> cache;
+    std::unordered_map<PlanKey, CachedPlan, PlanKeyHash> cache;
 
     ~Impl() noexcept {
         for (auto& [key, p] : cache) {
@@ -2511,10 +2528,30 @@ struct Fp8LtRunner::Impl {
         if (handle) (void)cublasLtDestroy(handle);
     }
 
-    static std::uint64_t make_key(std::uint32_t M, std::uint32_t N, std::uint32_t K) noexcept {
-        return (static_cast<std::uint64_t>(M) << 36U) |
-               (static_cast<std::uint64_t>(N) << 18U) |
-               static_cast<std::uint64_t>(K);
+    void select_heuristic(CachedPlan& p, std::size_t avail_ws) {
+        constexpr int kMaxAlgos = 16;
+        cublasLtMatmulHeuristicResult_t results[kMaxAlgos]{};
+        int found = 0;
+        const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+            handle, desc, p.layout_a, p.layout_b, p.layout_c, p.layout_c,
+            pref, kMaxAlgos, results, &found);
+        p.queried_ws = avail_ws;
+        p.valid = false;
+        p.ws_size = 0U;
+        // Pick the first valid heuristic candidate deterministically on the request path.
+        // Live timing with cudaEventSynchronize would serialize multi-stream MoE prefill
+        // and introduce non-deterministic algorithm selection across concurrent streams.
+        if (st == CUBLAS_STATUS_SUCCESS && found > 0) {
+            for (int i = 0; i < found; ++i) {
+                if (results[i].state == CUBLAS_STATUS_SUCCESS &&
+                    results[i].workspaceSize <= avail_ws) {
+                    p.algo = results[i].algo;
+                    p.ws_size = results[i].workspaceSize;
+                    p.valid = true;
+                    return;
+                }
+            }
+        }
     }
 };
 
@@ -2560,43 +2597,22 @@ void Fp8LtRunner::gemm_f32(const std::uint8_t* w_fp8, const std::uint8_t* x_fp8,
     C3_CUBLAS(cublasLtMatmulDescSetAttribute(
         impl_->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_scale_dev, sizeof(x_scale_dev)));
 
-    const std::uint64_t key = Impl::make_key(M, N, K);
+    const std::size_t avail_ws = workspace ? workspace_bytes : 0U;
+    const Impl::PlanKey key{M, N, K};
     auto it = impl_->cache.find(key);
     if (it == impl_->cache.end()) {
         Impl::CachedPlan p{};
         C3_CUBLAS(cublasLtMatrixLayoutCreate(&p.layout_a, CUDA_R_8F_E4M3, K, N, K));
         C3_CUBLAS(cublasLtMatrixLayoutCreate(&p.layout_b, CUDA_R_8F_E4M3, K, M, K));
         C3_CUBLAS(cublasLtMatrixLayoutCreate(&p.layout_c, CUDA_R_32F, N, M, N));
-        constexpr int kMaxAlgos = 16;
-        cublasLtMatmulHeuristicResult_t results[kMaxAlgos]{};
-        int found = 0;
-        const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
-            impl_->handle, impl_->desc, p.layout_a, p.layout_b, p.layout_c, p.layout_c,
-            impl_->pref, kMaxAlgos, results, &found);
-        const std::size_t avail_ws = workspace ? workspace_bytes : 0U;
-        int best_idx = -1;
-        // Pick the first valid heuristic candidate deterministically on the request path.
-        // Live timing with cudaEventSynchronize would serialize multi-stream MoE prefill
-        // and introduce non-deterministic algorithm selection across concurrent streams.
-        if (st == CUBLAS_STATUS_SUCCESS && found > 0) {
-            for (int i = 0; i < found; ++i) {
-                if (results[i].state == CUBLAS_STATUS_SUCCESS &&
-                    results[i].workspaceSize <= avail_ws) {
-                    best_idx = i;
-                    break;
-                }
-            }
-        }
-        if (best_idx >= 0) {
-            p.algo = results[best_idx].algo;
-            p.ws_size = results[best_idx].workspaceSize;
-            p.valid = true;
-        }
+        impl_->select_heuristic(p, avail_ws);
         it = impl_->cache.emplace(key, p).first;
+    } else if (!it->second.valid && avail_ws > it->second.queried_ws) {
+        impl_->select_heuristic(it->second, avail_ws);
     }
 
     const Impl::CachedPlan& plan = it->second;
-    if (!plan.valid) {
+    if (!plan.valid || plan.ws_size > avail_ws) {
         C3_CK(launch_fp8_gemm_fallback(w_fp8, x_fp8, x_scale_dev, alpha, y_f32, M, N, K, stream));
         return;
     }

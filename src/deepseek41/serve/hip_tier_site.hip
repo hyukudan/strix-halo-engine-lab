@@ -523,26 +523,28 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     }
     std::vector<ts_dg_unit> initial;
     for (auto k : hot) initial.push_back({static_cast<int>(k/slice.count), static_cast<int>(k%slice.count)});
-    const auto ds41_policy = ::strix::ds41::tier_policy();
-    // Transient prompt holds leave the decode working set intact. Admit
-    // first touches immediately when optimizing for a repeated turn.
-    {
-        ::strix::tier::TierPolicy hip_policy = ds41_policy;
-        hip_policy.evict = decode_lru ? ::strix::tier::Evict::lru : ::strix::tier::Evict::scored;
-        hip_policy.clean_copies = o.dg_inclusive_blocks;
+    ::strix::tier::TierPolicy recipe_defaults{};
+    recipe_defaults.evict = ::strix::tier::Evict::scored;
+    recipe_defaults.clean_copies = o.dg_inclusive_blocks;
 #ifdef TS_DG_BANK_KEEP
-        hip_policy.bank_keep = o.dg_bank_keep;
+    recipe_defaults.bank_keep = o.dg_bank_keep;
 #endif
 #ifdef TS_DG_DISK_QUEUE
-        hip_policy.disk_queue = o.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO
-                                    ? std::nullopt
-                                    : std::optional<unsigned>(o.dg_disk_queue);
+    if (o.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO || o.dg_disk_queue == 0U) {
+        recipe_defaults.disk_queue = std::nullopt;
+    } else {
+        recipe_defaults.disk_queue = o.dg_disk_queue;
+    }
 #endif
 #ifdef TS_DG_LANDING
-        if (o.dg_landing_blocks) hip_policy.landing_ttl = o.dg_landing_ttl;
+    if (o.dg_landing_blocks) recipe_defaults.landing_ttl = o.dg_landing_ttl;
 #endif
-        ::strix::tier::apply(hip_policy, o);
-    }
+    // Transient prompt holds leave the decode working set intact. Admit
+    // first touches immediately when optimizing for a repeated turn.
+    ::strix::tier::Overrides overrides{};
+    if (decode_lru) overrides.evict = ::strix::tier::Evict::lru;
+    const auto ds41_policy = ::strix::ds41::tier_policy(overrides, recipe_defaults);
+    ::strix::tier::apply(ds41_policy, o);
     if (decode_lru) {
         o.score_hysteresis = 0;
         s.budget_drafts = true;
