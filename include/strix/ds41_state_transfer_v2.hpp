@@ -31,6 +31,7 @@
 #include "strix/serve/http_client.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/serve/secure_equal.hpp"
 
 namespace strix::ds41 {
 
@@ -83,6 +84,13 @@ public:
 
     [[nodiscard]] static bool is_valid_id(std::string_view id) noexcept { return is_hex_lower(id, 32U); }
     [[nodiscard]] static bool is_valid_sha256(std::string_view sha) noexcept { return is_hex_lower(sha, 64U); }
+    [[nodiscard]] static constexpr std::size_t server_max_active(std::size_t slots) noexcept {
+        return std::clamp<std::size_t>(slots, 2U, 8U);
+    }
+    [[nodiscard]] static constexpr std::uint64_t server_lease_seconds(std::uint32_t import_timeout_ms) noexcept {
+        const std::uint64_t timeout_s = (std::uint64_t{import_timeout_ms} + 999U) / 1000U;
+        return std::clamp<std::uint64_t>(timeout_s, 30U, 120U);
+    }
 
     [[nodiscard]] serve::Json begin(const std::string& key, const serve::Json& manifest) {
         require(is_valid_id(key), "transaction id must be 32 lowercase hex digits");
@@ -340,6 +348,31 @@ public:
 
     [[nodiscard]] CommitOutcome commit(const std::string& key) {
         CommitInput input;
+        struct CommitGuard {
+            StateTransferV2Store* self = nullptr;
+            const std::string* key = nullptr;
+            bool armed = false;
+            void disarm() noexcept { armed = false; }
+            ~CommitGuard() noexcept {
+                if (!armed || !self || !key) return;
+                try {
+                    {
+                        const std::lock_guard lock(self->mu_);
+                        auto it = self->txs_.find(*key);
+                        if (it != self->txs_.end() && it->second.stage == Stage::committing) {
+                            it->second.stage = Stage::validated;
+                            try {
+                                it->second.touched = self->config_.now();
+                            } catch (...) {
+                            }
+                        }
+                    }
+                    self->cv_.notify_all();
+                } catch (...) {
+                    self->cv_.notify_all();
+                }
+            }
+        } guard;
         {
             std::unique_lock lock(mu_);
             auto it = txs_.find(key);
@@ -368,8 +401,6 @@ public:
                 record_committed_locked(key);
                 return {200, receipt};
             }
-            tx.stage = Stage::committing;
-            tx.touched = config_.now();
             input.id = key;
             input.sha256 = tx.assembly.sha256;
             input.position = tx.manifest.position;
@@ -379,6 +410,11 @@ public:
             input.validation_s = tx.validation_s;
             input.assembled = tx.assembled;
             input.validated_state = tx.validated_state;
+            tx.touched = config_.now();
+            tx.stage = Stage::committing;
+            guard.self = this;
+            guard.key = &key;
+            guard.armed = true;
         }
 
         CommitOutcome outcome;
@@ -390,6 +426,13 @@ public:
             outcome.status = 500;
             outcome.body = serve::Json::object();
             outcome.body.set("error", serve::Json(e.what()));
+            outcome.body.set("committed", serve::Json(false));
+            outcome.body.set("imported", serve::Json(false));
+        } catch (...) {
+            threw = true;
+            outcome.status = 500;
+            outcome.body = serve::Json::object();
+            outcome.body.set("error", serve::Json("unknown commit exception"));
             outcome.body.set("committed", serve::Json(false));
             outcome.body.set("imported", serve::Json(false));
         }
@@ -410,6 +453,7 @@ public:
                     it->second.touched = config_.now();
                 }
             }
+            guard.disarm();
         }
         cv_.notify_all();
         return outcome;
@@ -597,10 +641,14 @@ inline bool handle_state_transfer_v2_route(StateTransferV2Store& store, const st
         fail(405, "POST required for /admin/import-state/v2");
         return true;
     }
-    if (!api_key.empty() && request.header("authorization") != "Bearer " + api_key &&
-        request.header("x-api-key") != api_key) {
-        fail(401, "invalid or missing API key");
-        return true;
+    if (!api_key.empty()) {
+        // Both comparisons always run, each in time independent of the key content.
+        const bool by_bearer = serve::secure_equal(request.header("authorization"), "Bearer " + api_key);
+        const bool by_header = serve::secure_equal(request.header("x-api-key"), api_key);
+        if (!by_bearer && !by_header) {
+            fail(401, "invalid or missing API key");
+            return true;
+        }
     }
 
     const std::string_view rest = std::string_view(request.path).substr(kPrefix.size());
@@ -681,6 +729,8 @@ inline bool handle_state_transfer_v2_route(StateTransferV2Store& store, const st
         }
     } catch (const std::exception& e) {
         fail(409, e.what());
+    } catch (...) {
+        fail(500, "internal error");
     }
     return true;
 }

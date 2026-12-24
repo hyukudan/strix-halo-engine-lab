@@ -60,11 +60,14 @@ bool check_modes(const std::uint8_t* row, unsigned start) {
 } // namespace
 
 int main() {
-    alignas(16) std::array<std::uint8_t, 65U> bytes{};
-    auto* row = bytes.data() + 1U;
-    for (unsigned base = 0; base < 65536U; base += 32U) {
-        for (unsigned i = 0; i < 32U; ++i) put16(row + 2U * i, base + i);
-        if (!check_modes<Format::bf16>(row, 0U) || !check_modes<Format::bf16>(row, 16U)) return 1;
+    alignas(16) std::array<std::uint8_t, 80U> bytes{};
+    // Exercise both 16B-aligned and unaligned BF16 row pointers across all 4 policies (incl. Streaming=true).
+    for (unsigned align_off : {0U, 1U, 2U, 4U, 8U, 14U}) {
+        auto* row = bytes.data() + align_off;
+        for (unsigned base = 0; base < 65536U; base += 32U) {
+            for (unsigned i = 0; i < 32U; ++i) put16(row + 2U * i, base + i);
+            if (!check_modes<Format::bf16>(row, 0U) || !check_modes<Format::bf16>(row, 16U)) return 1;
+        }
     }
 
     std::array<std::uint8_t, 8U * 34U> q8{};

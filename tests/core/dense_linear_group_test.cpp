@@ -96,10 +96,36 @@ void check_group_sweeps() {
         expect(!plan.eligible(true, x, y), "ineligible wide sweep", plan.count, plan.rows);
 }
 
+void check_bf16_streaming_alignment_fallback() {
+    namespace dl = strix::core::dense_linear;
+    static_assert(dl::bf16_streaming_aligned(std::uintptr_t{0x1000U}, 32U));
+    static_assert(dl::bf16_streaming_aligned(std::uintptr_t{0x1010U}, 64U));
+    static_assert(!dl::bf16_streaming_aligned(std::uintptr_t{0U}, 32U));
+    static_assert(!dl::bf16_streaming_aligned(std::uintptr_t{0x1002U}, 32U));
+    static_assert(!dl::bf16_streaming_aligned(std::uintptr_t{0x1008U}, 32U));
+    static_assert(!dl::bf16_streaming_aligned(std::uintptr_t{0x1000U}, 2U));
+    static_assert(!dl::bf16_streaming_aligned(std::uintptr_t{0x1000U}, 24U));
+    static_assert(!dl::bf16_streaming_aligned(std::uintptr_t{0x1000U}, 34U));
+
+    alignas(16) std::uint8_t buf[96]{};
+    expect(dl::bf16_streaming_aligned(buf, 32U), "16B-aligned BF16 view admits Streaming=true", 0U, 32U);
+    expect(dl::bf16_streaming_aligned(buf + 16U, 48U), "16B-aligned offset BF16 view admits Streaming=true", 16U, 48U);
+    expect(!dl::bf16_streaming_aligned(static_cast<const void*>(nullptr), 32U), "null BF16 view falls back", 0U, 32U);
+    for (unsigned off : {1U, 2U, 4U, 6U, 8U, 12U, 14U, 15U}) {
+        expect(!dl::bf16_streaming_aligned(buf + off, 32U), "unaligned BF16 base pointer falls back to Streaming=false",
+               off, 32U);
+    }
+    for (unsigned stride : {2U, 4U, 8U, 10U, 14U, 18U, 24U, 30U, 34U}) {
+        expect(!dl::bf16_streaming_aligned(buf, stride), "unaligned BF16 row_bytes falls back to Streaming=false",
+               0U, stride);
+    }
+}
+
 }  // namespace
 
 int main() {
     check_group_sweeps();
+    check_bf16_streaming_alignment_fallback();
     // Decode tight-row block widths: 4 waves x tile 2 (rows <= 8) or 4 (rows 16).
     const unsigned widths[] = {8U, 16U};
     const std::vector<std::vector<unsigned>> groups = {
