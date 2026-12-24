@@ -10,10 +10,13 @@
 #include "strix/ds41_formats.hpp"
 #include "strix/engram/hasher.hpp"
 #include "strix/engram/read_ahead.hpp"
+#include "strix/engram/row_prep.hpp"
 #include "strix/engram/row_reader.hpp"
 #include "strix/engram/spec.hpp"
 #include "strix/engram/step_worker.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
 #if defined(STRIX_ENGRAM_HY4)
 #include "strix/hy4/engram_spec.hpp"
 #endif
@@ -687,6 +690,368 @@ void test_uring_idle_workers_and_step_worker() {
     std::filesystem::remove(path);
 }
 
+void set_test_env(const char* key, const char* value) {
+#if defined(_WIN32)
+    ::_putenv_s(key, value ? value : "");
+#else
+    if (value) ::setenv(key, value, 1);
+    else ::unsetenv(key);
+#endif
+}
+
+struct ScopedEnv {
+    std::string key;
+    std::string prev;
+    bool had = false;
+    explicit ScopedEnv(const char* k) : key(k) {
+        if (const char* p = strix::envcfg::lookup_unrecorded(k)) {
+            had = true;
+            prev = p;
+        }
+    }
+    ~ScopedEnv() { set_test_env(key.c_str(), had ? prev.c_str() : nullptr); }
+};
+
+void test_clock_cold_insert_referenced_false() {
+    std::vector<std::uint8_t> bytes(96U * 16U);
+    for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<std::uint8_t>((i * 37U + 11U) & 0xFFU);
+    const auto path = write_file("strix_engram_clock_cold.bin", bytes);
+    const std::vector<strix::engram::Table> tables{{0U, 16U}};
+    // row_bytes = 96 -> entry_bytes = 112, +16 index = 128 B/entry -> budget 256 => capacity == 2.
+    {
+        strix::engram::ReaderOptions o;
+        o.row_bytes = 96U;
+        o.threads = 1U;
+        o.direct_io = false;
+        o.ring_io = false;
+        o.payload_cache_bytes = 256U;
+        strix::engram::RowReader reader(path, tables, o);
+        expect(reader.stats().cache_capacity == 2U, "CLOCK test cache capacity == 2");
+
+        std::vector<std::uint8_t> buf(96U);
+        auto read_row = [&](std::uint64_t r) {
+            const strix::engram::RowRequest req{0U, r};
+            reader.read(std::span(&req, 1), buf);
+        };
+        // Fill A(0) and B(1), then hit both so A.ref=true, B.ref=true.
+        read_row(0U);
+        read_row(1U);
+        read_row(0U);
+        read_row(1U);
+        expect(reader.stats().payload_hits == 2U && reader.stats().payload_misses == 2U, "A and B promoted to hot");
+
+        // Cold insert C(2): sweeps A(true->false), B(true->false), evicts A at slot 0, inserts C with ref=false, hand=1.
+        read_row(2U);
+        expect(reader.stats().cache_evictions == 1U, "C evicted A");
+
+        // Promote B(1) back to hot (B.ref=true).
+        read_row(1U);
+        expect(reader.stats().payload_hits == 3U && reader.stats().payload_misses == 3U, "B is still hot");
+
+        // Cold insert D(3): hand=1 sees B.ref=true -> clears B.ref=false, hand=0 sees C.ref=false -> evicts cold C!
+        // (With the old bug C.ref=true, hand would wrap around and evict hot B instead!)
+        read_row(3U);
+        expect(reader.stats().cache_evictions == 2U, "D triggered one eviction");
+
+        const auto before = reader.stats();
+        read_row(1U);  // Hot B must survive!
+        const auto after_b = reader.stats();
+        expect(after_b.payload_hits == before.payload_hits + 1U && after_b.payload_misses == before.payload_misses,
+               "cold insert referenced=false: hot B survived eviction of cold one-shot C");
+
+        read_row(2U);  // Cold C must have been evicted!
+        const auto after_c = reader.stats();
+        expect(after_c.payload_misses == after_b.payload_misses + 1U,
+               "cold insert referenced=false: cold one-shot C was evicted");
+        expect(std::fabs(after_c.hit_rate() - static_cast<double>(after_c.payload_hits) /
+                                                  static_cast<double>(after_c.payload_hits + after_c.payload_misses)) < 1e-12,
+               "ReaderStats::hit_rate() matches hits / (hits + misses)");
+    }
+    std::filesystem::remove(path);
+}
+
+void test_speculative_commit_gating() {
+    std::vector<std::uint8_t> bytes(96U * 32U);
+    Lcg g{2026};
+    for (auto& b : bytes) b = static_cast<std::uint8_t>(g.next());
+    const auto path = write_file("strix_engram_spec_gate.bin", bytes);
+    const std::vector<strix::engram::Table> tables{{0U, 32U}};
+    // capacity == 4 (4 * 128 = 512 B).
+    {
+        strix::engram::ReaderOptions o;
+        o.row_bytes = 96U;
+        o.threads = 2U;
+        o.direct_io = false;
+        o.ring_io = false;
+        o.payload_cache_bytes = 512U;
+        strix::engram::RowReader reader(path, tables, o);
+        expect(reader.stats().cache_capacity == 4U, "speculative test cache capacity == 4");
+
+        // Warm 4 hot entries H0..H3 (rows 0..3).
+        std::vector<strix::engram::RowRequest> hot{{0U, 0U}, {0U, 1U}, {0U, 2U}, {0U, 3U}};
+        std::vector<std::uint8_t> hot_out(hot.size() * 96U);
+        reader.read(hot, hot_out);
+        reader.read(hot, hot_out);
+        expect(reader.stats().cache_entries == 4U && reader.stats().cache_evictions == 0U && reader.stats().payload_hits == 4U,
+               "hot entries cached and promoted");
+
+        // Speculative verify window of R=4 tokens, 2 heads/token (8 draft rows: rows 10..17).
+        std::vector<strix::engram::RowRequest> draft;
+        for (std::uint64_t r = 10U; r < 18U; ++r) draft.push_back({0U, r});
+        std::vector<std::uint8_t> draft_out(draft.size() * 96U);
+        reader.read_speculative(draft, draft_out, /*token_stride=*/2U, /*token_base=*/0U);
+        bool bytes_ok = true;
+        for (std::size_t i = 0; i < draft.size(); ++i)
+            bytes_ok = bytes_ok && std::memcmp(draft_out.data() + i * 96U, bytes.data() + draft[i].row * 96U, 96U) == 0;
+        expect(bytes_ok, "read_speculative returns exact file bytes");
+        expect(reader.stats().staged_spec_misses == 8U && reader.stats().cache_evictions == 0U,
+               "uncommitted draft misses are staged without evicting hot entries");
+
+        // Reject all drafts (kept = 0): zero evictions, all 4 hot rows still hit!
+        reader.commit_speculative(0U);
+        const auto after_reject = reader.stats();
+        expect(after_reject.staged_spec_misses == 0U && after_reject.discarded_spec_misses == 8U &&
+                   after_reject.cache_evictions == 0U,
+               "rejected draft rows discarded without polluting cache");
+        reader.read(hot, hot_out);
+        expect(reader.stats().payload_hits == after_reject.payload_hits + 4U &&
+                   reader.stats().payload_misses == after_reject.payload_misses,
+               "hot entries 100% preserved after full draft rejection");
+
+        // Partial accept (kept = 1 -> accepts token 0's 2 rows {10, 11}, discards tokens 1..3's 6 rows {12..17}).
+        reader.read_speculative(draft, draft_out, 2U, 0U);
+        const auto before_partial = reader.stats();
+        reader.commit_speculative(1U);
+        const auto after_partial = reader.stats();
+        expect(after_partial.staged_spec_misses == 0U &&
+                   after_partial.committed_inserts == before_partial.committed_inserts + 2U &&
+                   after_partial.discarded_spec_misses == before_partial.discarded_spec_misses + 6U,
+               "partial commit admits accepted prefix and discards rejected tail");
+        std::vector<strix::engram::RowRequest> accepted{{0U, 10U}, {0U, 11U}};
+        std::vector<std::uint8_t> two(2U * 96U);
+        reader.read(accepted, two);
+        expect(reader.stats().payload_hits == after_partial.payload_hits + 2U, "accepted draft rows hit cache");
+        const auto before_rej_check = reader.stats();
+        std::vector<strix::engram::RowRequest> rejected{{0U, 16U}, {0U, 17U}};
+        reader.read(rejected, two);
+        expect(reader.stats().payload_misses == before_rej_check.payload_misses + 2U,
+               "rejected draft rows were never admitted to cache");
+
+        // Multi-slot mask commit & discard_speculative.
+        std::vector<strix::engram::RowRequest> multi{{0U, 20U}, {0U, 21U}, {0U, 22U}, {0U, 23U}};
+        std::vector<std::uint8_t> four(4U * 96U);
+        reader.read_speculative(multi, four, 1U, 0U);
+        const std::array<std::uint8_t, 4> mask{0U, 1U, 0U, 1U};
+        const auto before_mask = reader.stats();
+        reader.commit_speculative_mask(mask);
+        const auto after_mask = reader.stats();
+        expect(after_mask.committed_inserts == before_mask.committed_inserts + 2U &&
+                   after_mask.discarded_spec_misses == before_mask.discarded_spec_misses + 2U,
+               "commit_speculative_mask admits only masked tokens");
+        reader.read_speculative(std::vector<strix::engram::RowRequest>{{0U, 24U}, {0U, 25U}}, two, 1U, 0U);
+        const auto before_disc = reader.stats();
+        reader.discard_speculative();
+        expect(reader.stats().staged_spec_misses == 0U &&
+                   reader.stats().discarded_spec_misses == before_disc.discarded_spec_misses + 2U,
+               "discard_speculative clears queue and counts discarded misses");
+        expect(throws([&] { reader.read_speculative(accepted, two, 0U, 0U); }), "token_stride == 0 rejected");
+    }
+    std::filesystem::remove(path);
+}
+
+void test_dynamic_payload_cache_sizing() {
+    using strix::engram::PayloadCacheBudgetPolicy;
+    using strix::engram::compute_payload_cache_budget;
+    constexpr std::uint64_t kMiB = 1ULL << 20U;
+    constexpr std::uint64_t kGiB = 1ULL << 30U;
+
+    // Pure policy checks across hardware profiles.
+    expect(compute_payload_cache_budget(75ULL * kGiB, 0U) == 0U, "default_mib == 0 disables cache");
+    expect(compute_payload_cache_budget(0U, 256U) == 256ULL * kMiB, "unknown RAM falls back to default_mib");
+    expect(compute_payload_cache_budget(8ULL * kGiB, 256U) == 128ULL * kMiB, "8 GiB free falls back to avail/64");
+    expect(compute_payload_cache_budget(16ULL * kGiB, 256U) == 256ULL * kMiB, "16 GiB free boundary uses 256 MiB");
+    expect(compute_payload_cache_budget(20ULL * kGiB, 256U) == 4ULL * kGiB, "20 GiB free preserves 16 GiB headroom");
+    const auto strix_halo_budget = compute_payload_cache_budget(75ULL * kGiB, 256U);
+    expect(strix_halo_budget >= 33ULL * kGiB && strix_halo_budget <= 34ULL * kGiB &&
+               (75ULL * kGiB - strix_halo_budget) >= 16ULL * kGiB,
+           "128 GiB Strix Halo (75 GiB free) auto-sizes to ~33.75 GiB preserving >= 16 GiB headroom");
+    expect(compute_payload_cache_budget(200ULL * kGiB, 256U) == 48ULL * kGiB, "200 GiB free caps at 48 GiB");
+
+    // Monotonicity across available RAM sweep.
+    const std::uint64_t samples[] = {
+        4ULL * kGiB, 8ULL * kGiB, 16ULL * kGiB, 16ULL * kGiB + 100ULL * kMiB,
+        16ULL * kGiB + 512ULL * kMiB, 20ULL * kGiB, 32ULL * kGiB, 75ULL * kGiB, 200ULL * kGiB};
+    bool mono = true;
+    std::uint64_t prev = 0U;
+    for (const auto avail : samples) {
+        const auto b = compute_payload_cache_budget(avail, 256U);
+        mono = mono && b >= prev && b <= avail;
+        prev = b;
+    }
+    expect(mono, "dynamic payload cache budget is monotonic and never exceeds available RAM");
+
+    // Env overrides via strix::envcfg::* (both primary and alias, plus default OFF i8 switch).
+    ScopedEnv save_primary("STRIX_ENGRAM_PAYLOAD_CACHE_MIB");
+    ScopedEnv save_alias("STRIX_ENGRAM_CACHE_MIB");
+    ScopedEnv save_i8("STRIX_ENGRAM_CACHE_I8");
+    set_test_env("STRIX_ENGRAM_PAYLOAD_CACHE_MIB", nullptr);
+    set_test_env("STRIX_ENGRAM_CACHE_MIB", nullptr);
+    set_test_env("STRIX_ENGRAM_CACHE_I8", nullptr);
+
+    const auto avail_now = strix::engram::available_host_memory_bytes();
+    expect(strix::engram::default_payload_cache_budget(256U) == compute_payload_cache_budget(avail_now, 256U),
+           "unset env resolves to dynamic free-RAM budget");
+    set_test_env("STRIX_ENGRAM_PAYLOAD_CACHE_MIB", "0");
+    expect(strix::engram::default_payload_cache_budget(256U) == 0U, "STRIX_ENGRAM_PAYLOAD_CACHE_MIB=0 disables cache");
+    set_test_env("STRIX_ENGRAM_PAYLOAD_CACHE_MIB", "512");
+    const auto expect_512 = avail_now != 0U ? std::min<std::uint64_t>(512ULL * kMiB, avail_now) : 512ULL * kMiB;
+    expect(strix::engram::default_payload_cache_budget(256U) == expect_512,
+           "STRIX_ENGRAM_PAYLOAD_CACHE_MIB overrides auto budget");
+    set_test_env("STRIX_ENGRAM_PAYLOAD_CACHE_MIB", nullptr);
+    set_test_env("STRIX_ENGRAM_CACHE_MIB", "384");
+    const auto expect_384 = avail_now != 0U ? std::min<std::uint64_t>(384ULL * kMiB, avail_now) : 384ULL * kMiB;
+    expect(strix::engram::default_payload_cache_budget(256U) == expect_384,
+           "STRIX_ENGRAM_CACHE_MIB alias overrides auto budget");
+    set_test_env("STRIX_ENGRAM_CACHE_MIB", "not_a_number");
+    expect(throws([] { (void)strix::engram::default_payload_cache_budget(256U); }),
+           "invalid cache MiB override throws std::invalid_argument");
+
+    expect(!strix::engram::cache_i8_bf16_enabled(), "STRIX_ENGRAM_CACHE_I8 defaults OFF");
+    set_test_env("STRIX_ENGRAM_CACHE_I8", "1");
+    expect(strix::engram::cache_i8_bf16_enabled(), "STRIX_ENGRAM_CACHE_I8=1 opts in");
+    set_test_env("STRIX_ENGRAM_CACHE_I8", "0");
+    expect(!strix::engram::cache_i8_bf16_enabled(), "STRIX_ENGRAM_CACHE_I8=0 opts out");
+    set_test_env("STRIX_ENGRAM_CACHE_I8", "maybe");
+    expect(throws([] { (void)strix::engram::cache_i8_bf16_enabled(); }), "invalid STRIX_ENGRAM_CACHE_I8 throws");
+}
+
+void test_cache_i8_bf16_codec_and_reader() {
+    using namespace strix::engram;
+    constexpr std::uint32_t kElem = 96U;
+    const RowFormat bf16_fmt{kElem, RowScale::bf16};
+    const RowFormat i8_fmt{kElem, RowScale::i8_bf16_per_row};
+    expect(bf16_fmt.bytes() == 192U && i8_fmt.bytes() == 98U, "BF16 is 192 B and i8_bf16_per_row is 98 B");
+
+    // Generate 64 diverse BF16 rows (random Gaussian-like, zero, negative-only, tiny, large).
+    constexpr std::uint32_t kRows = 64U;
+    std::vector<std::uint8_t> disk(kRows * 192U, 0U);
+    Lcg g{98765};
+    auto rand_uniform = [&] { return -1.0F + 2.0F * static_cast<float>(g.next() & 0xFFFFFFU) / 16777216.0F; };
+    auto write_bf16 = [](std::uint8_t* dst, float v) {
+        const std::uint16_t b = strix::weight::scalar_float::bf16_encode(v);
+        dst[0] = static_cast<std::uint8_t>(b & 0xFFU);
+        dst[1] = static_cast<std::uint8_t>(b >> 8U);
+    };
+    for (std::uint32_t r = 0; r < kRows; ++r) {
+        std::uint8_t* row = disk.data() + std::size_t{r} * 192U;
+        if (r == 0U) continue;  // all zeros
+        for (std::uint32_t j = 0; j < kElem; ++j) {
+            // Sum of 4 uniforms approximates N(0, 1) like real Engram embeddings.
+            float v = 0.5F * (rand_uniform() + rand_uniform() + rand_uniform() + rand_uniform());
+            if (r == 1U) v = -std::fabs(v) - 0.05F;  // negative-only
+            else if (r == 2U) v *= 1.0e-35F;         // tiny subnormal-scale
+            else if (r == 3U) v *= 500.0F;           // large magnitude
+            write_bf16(row + 2U * j, v);
+        }
+    }
+
+    // Round-trip accuracy & post-RMSNorm cosine similarity.
+    std::vector<float> norm_w(kElem, 1.0F);
+    for (std::uint32_t j = 0; j < kElem; ++j) norm_w[j] = strix::numeric::round_to_bf16(0.5F + 0.5F * std::fabs(rand_uniform()));
+    auto cosine = [](std::span<const float> a, std::span<const float> b) {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+            na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+            nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+        }
+        return (na > 0.0 && nb > 0.0) ? dot / std::sqrt(na * nb) : 1.0;
+    };
+    double min_raw_cos = 1.0, min_rms_cos = 1.0;
+    bool zero_exact = true;
+    std::vector<std::uint8_t> encoded_all(kRows * 98U);
+    for (std::uint32_t r = 0; r < kRows; ++r) {
+        const auto bf_row = std::span<const std::uint8_t>(disk.data() + std::size_t{r} * 192U, 192U);
+        const auto i8_row = std::span<std::uint8_t>(encoded_all.data() + std::size_t{r} * 98U, 98U);
+        encode_bf16_row_to_i8_bf16(bf_row, i8_row, kElem);
+        std::array<float, kElem> ref_f{}, got_f{};
+        decode_row(bf16_fmt, bf_row, ref_f);
+        decode_row(i8_fmt, i8_row, got_f);
+        if (r == 0U) {
+            for (float v : got_f) zero_exact = zero_exact && (v == 0.0F);
+            continue;
+        }
+        min_raw_cos = std::min(min_raw_cos, cosine(ref_f, got_f));
+        // Also verify decode_i8_bf16_row_to_bf16 round-trip agrees closely.
+        std::array<std::uint8_t, 192U> rt_bf{};
+        decode_i8_bf16_row_to_bf16(i8_row, rt_bf, kElem);
+        std::array<float, kElem> rt_f{};
+        decode_row(bf16_fmt, rt_bf, rt_f);
+        min_raw_cos = std::min(min_raw_cos, cosine(ref_f, rt_f));
+
+        // Post-head_rms_bf16 cosine (Hy4.1 Engram eps = 0x1p-23f) for normal rows.
+        if (r != 2U) {
+            std::array<float, kElem> ref_rms{}, got_rms{};
+            RowPrepView rv{RowPrepForm::head_rms_bf16, bf16_fmt, bf_row.data(), 1U, ref_rms.data(), norm_w.data(), 1U, 0x1p-23F};
+            RowPrepView gv{RowPrepForm::head_rms_bf16, i8_fmt, i8_row.data(), 1U, got_rms.data(), norm_w.data(), 1U, 0x1p-23F};
+            row_prep_reference(rv);
+            row_prep_reference(gv);
+            min_rms_cos = std::min(min_rms_cos, cosine(ref_rms, got_rms));
+        }
+    }
+    expect(zero_exact, "98 B codec preserves all-zero rows exactly");
+    expect(min_raw_cos > 0.9999, "98 B codec raw decode cosine > 0.9999");
+    expect(min_rms_cos > 0.9999, "98 B codec post-RMSNorm cosine > 0.9999");
+
+    // End-to-end RowReader + PayloadCache capacity (+75% rows/GiB) + ReadAhead with cache_i8_bf16.
+    const auto path = write_file("strix_engram_i8_codec.bin", disk);
+    const std::vector<Table> tables{{0U, kRows}};
+    constexpr std::uint64_t kBudget = 1ULL << 20U;
+    {
+        ReaderOptions opt_bf16;
+        opt_bf16.row_bytes = 192U;
+        opt_bf16.threads = 2U;
+        opt_bf16.direct_io = false;
+        opt_bf16.payload_cache_bytes = kBudget;
+        opt_bf16.cache_i8_bf16 = false;
+        RowReader reader_bf16(path, tables, opt_bf16);
+
+        for (const bool direct : {false, true}) {
+            ReaderOptions opt_i8 = opt_bf16;
+            opt_i8.direct_io = direct;
+            opt_i8.cache_i8_bf16 = true;
+            RowReader reader_i8(path, tables, opt_i8);
+            expect(reader_i8.disk_row_bytes() == 192U && reader_i8.row_bytes() == 98U && reader_i8.cache_i8_bf16(),
+                   "RowReader cache_i8_bf16 exposes 192 B disk / 98 B output");
+            expect(reader_i8.stats().cache_capacity > (reader_bf16.stats().cache_capacity * 17U) / 10U,
+                   "98 B cache codec increases capacity by +75% per byte budget");
+            std::vector<RowRequest> req;
+            for (std::uint32_t r = 0; r < kRows; ++r) req.push_back({0U, r});
+            req.push_back({0U, 5U});  // in-batch duplicate
+            std::vector<std::uint8_t> out_miss(req.size() * 98U), out_hit(req.size() * 98U);
+            reader_i8.read(req, out_miss);
+            reader_i8.read(req, out_hit);
+            expect(out_miss == out_hit, "98 B cached hit bytes equal cold miss transcoded bytes");
+            bool match_ref = true;
+            for (std::size_t i = 0; i < req.size(); ++i)
+                match_ref = match_ref &&
+                            std::memcmp(out_hit.data() + i * 98U, encoded_all.data() + req[i].row * 98U, 98U) == 0;
+            expect(match_ref, "RowReader cache_i8_bf16 output matches encode_bf16_row_to_i8_bf16 bitwise");
+            expect(reader_i8.stats().payload_hits == kRows && reader_i8.stats().payload_hit_bytes == kRows * 98U,
+                   "98 B cache hit byte accounting uses 98 B/row");
+            if (!direct) {
+                ReadAhead ahead(reader_i8);
+                const auto ticket = ahead.submit(req);
+                const auto got = ahead.wait(ticket);
+                expect(got.size() == out_hit.size() && std::memcmp(got.data(), out_hit.data(), got.size()) == 0,
+                       "ReadAhead supports 98 B cache_i8_bf16 RowReader");
+                ahead.release(ticket);
+            }
+        }
+    }
+    std::filesystem::remove(path);
+}
+
 } // namespace
 
 int main() {
@@ -699,6 +1064,10 @@ int main() {
     test_reader_96();
     test_read_ahead();
     test_uring_idle_workers_and_step_worker();
+    test_clock_cold_insert_referenced_false();
+    test_speculative_commit_gating();
+    test_dynamic_payload_cache_sizing();
+    test_cache_i8_bf16_codec_and_reader();
     if (failures == 0) std::printf("engram core tests: PASS\n");
     return failures == 0 ? 0 : 1;
 }

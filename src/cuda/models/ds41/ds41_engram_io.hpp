@@ -4,6 +4,7 @@
 
 #include "strix/ds41_file_reader.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -15,7 +16,6 @@
 #include <span>
 #include <stdexcept>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -38,7 +38,8 @@ class EngramIoThread {
 public:
     explicit EngramIoThread(FileReader& reader, std::size_t cache_records = 0, bool issue_all = false,
                             std::span<std::uint64_t> gate = {})
-        : reader_(reader), cache_(cache_records), issue_all_(issue_all), gate_(gate), th_([this] { loop(); }) {}
+        : reader_(reader), cache_(cache_records), published_cache_stats_{.capacity = cache_.cap},
+          issue_all_(issue_all), gate_(gate), th_([this] { loop(); }) {}
     ~EngramIoThread() {
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -60,30 +61,53 @@ public:
         submit(std::move(offsets), {out1, out14}, true);
     }
 
+    struct CacheStats {
+        std::uint64_t hits = 0, misses = 0, evictions = 0;
+        std::uint64_t entries = 0, capacity = 0;
+        std::uint64_t committed_inserts = 0, discarded_spec_misses = 0, staged_spec_misses = 0;
+    };
+
     // offsets[i] of the records of layer i into outs[i] (the previous job must be complete: wait_idle_checked when its
     // records are used, else wait_idle). Submitting forgets the previous job's error.
     void submit(std::vector<std::vector<std::uint64_t>> offsets, std::vector<std::uint8_t*> outs,
                 bool lookahead = false) {
+        submit_impl(std::move(offsets), std::move(outs), lookahead, false, 1U, 0U);
+    }
+    // Speculative verify submission: cache misses are staged with token_index = token_base + k / token_stride
+    // and only admitted to the flat open-addressed cache when commit_speculative(kept_tokens) is called.
+    void submit_speculative(std::vector<std::vector<std::uint64_t>> offsets, std::vector<std::uint8_t*> outs,
+                            std::size_t token_stride, std::uint32_t token_base = 0U, bool lookahead = false) {
+        if (token_stride == 0U) throw std::invalid_argument("Engram speculative token stride");
+        submit_impl(std::move(offsets), std::move(outs), lookahead, true, token_stride, token_base);
+    }
+    // Admit staged misses for token_index < kept_tokens (caller must wait_idle_checked first so no job is running).
+    void commit_speculative(std::uint32_t kept_tokens) {
         std::lock_guard<std::mutex> g(mu_);
-        if (busy_) throw std::logic_error("ds41 cuda decode: Engram job submitted while one is in flight");
-        if (outs.size() != offsets.size()) throw std::invalid_argument("Engram output count");
-        for (std::size_t i = 0; i < offsets.size(); ++i)
-            if (!offsets[i].empty() && !outs[i]) throw std::invalid_argument("missing Engram output");
-        staged_ = issue_all_ || lookahead;
-        if (!gate_.empty()) {
-            if (gate_.size() <= offsets.size() || generation_ == UINT64_MAX - 1)
-                throw std::logic_error("invalid Engram gate capacity or sequence");
-            // Previous consumer has completed. Clear any discarded job's abort.
-            for (std::size_t i = 1; i < gate_.size(); ++i) gate_[i] = 0;
-            gate_[0] = generation_ + 1U;
+        if (busy_) throw std::logic_error("ds41 cuda decode: commit_speculative while Engram job is in flight");
+        if (cache_.cap != 0U) {
+            for (const auto& m : staged_misses_) {
+                if (m.token_index < kept_tokens) {
+                    if (cache_.insert(m.offset, staged_payload_.data() + m.payload_offset)) ++cache_committed_;
+                } else {
+                    ++cache_discarded_;
+                }
+            }
         }
-        offsets_ = std::move(offsets);
-        outs_ = std::move(outs);
-        error_ = nullptr;
-        layers_done_.store(0U, std::memory_order_release);
-        busy_ = true;
-        ++generation_;
-        cv_.notify_all();
+        staged_misses_.clear();
+        staged_payload_.clear();
+        published_cache_stats_ = snapshot_cache_stats_unlocked();
+    }
+    void discard_speculative() {
+        std::lock_guard<std::mutex> g(mu_);
+        if (busy_) throw std::logic_error("ds41 cuda decode: discard_speculative while Engram job is in flight");
+        cache_discarded_ += staged_misses_.size();
+        staged_misses_.clear();
+        staged_payload_.clear();
+        published_cache_stats_ = snapshot_cache_stats_unlocked();
+    }
+    [[nodiscard]] CacheStats cache_stats() {
+        std::lock_guard<std::mutex> g(mu_);
+        return published_cache_stats_;
     }
     // the job's layer i is in (wait on condition variable when not yet published)
     void wait_layer(std::uint32_t i, bool /*spin*/) {
@@ -117,43 +141,149 @@ public:
     }
 
 private:
+    void submit_impl(std::vector<std::vector<std::uint64_t>> offsets, std::vector<std::uint8_t*> outs,
+                     bool lookahead, bool speculative, std::size_t token_stride, std::uint32_t token_base) {
+        std::lock_guard<std::mutex> g(mu_);
+        if (busy_) throw std::logic_error("ds41 cuda decode: Engram job submitted while one is in flight");
+        if (outs.size() != offsets.size()) throw std::invalid_argument("Engram output count");
+        for (std::size_t i = 0; i < offsets.size(); ++i)
+            if (!offsets[i].empty() && !outs[i]) throw std::invalid_argument("missing Engram output");
+        staged_ = issue_all_ || lookahead;
+        speculative_ = speculative;
+        spec_token_stride_ = token_stride;
+        spec_token_base_ = token_base;
+        if (!gate_.empty()) {
+            if (gate_.size() <= offsets.size() || generation_ == UINT64_MAX - 1)
+                throw std::logic_error("invalid Engram gate capacity or sequence");
+            // Previous consumer has completed. Clear any discarded job's abort.
+            for (std::size_t i = 1; i < gate_.size(); ++i) gate_[i] = 0;
+            gate_[0] = generation_ + 1U;
+        }
+        offsets_ = std::move(offsets);
+        outs_ = std::move(outs);
+        error_ = nullptr;
+        layers_done_.store(0U, std::memory_order_release);
+        busy_ = true;
+        ++generation_;
+        cv_.notify_all();
+    }
+
     static constexpr std::size_t kRecord = 264U;
-    // Engram records by file offset (clock replacement); used by the I/O thread only.
+    // Flat open-addressed CLOCK cache by file offset (no heap nodes, no tombstones, no per-insert allocations).
     struct RowCache {
-        explicit RowCache(std::size_t n) : cap(n), rows(new std::uint8_t[n * kRecord]), key(n, ~std::uint64_t{0}), ref(n, 0) { where.reserve(n); }
+        static constexpr std::size_t kMaxCap = std::size_t{1} << 29U;
+        explicit RowCache(std::size_t n) : cap(std::min(n, kMaxCap)) {
+            if (cap == 0U) return;
+            std::size_t size = 1U;
+            while (size < 2U * cap) size *= 2U;
+            // Only indexed slots are readable. Avoid touching the entire multi-GiB
+            // record budget on the first step before a single record is loaded.
+            rows = std::unique_ptr<std::uint8_t[]>(new std::uint8_t[cap * kRecord]);
+            key.resize(cap, 0U);
+            ref.resize(cap, 0U);
+            index.resize(size, 0U);
+        }
         std::size_t cap = 0, used = 0, hand = 0;
-        // Only indexed slots are readable. Avoid touching the entire multi-GiB
-        // record budget on the first step before a single record is loaded.
+        std::uint64_t evictions = 0;
         std::unique_ptr<std::uint8_t[]> rows;
         std::vector<std::uint64_t> key;
         std::vector<std::uint8_t> ref;
-        std::unordered_map<std::uint64_t, std::uint32_t> where;
-        // a throwing insertion (the map's allocation) leaves no key pointing at a slot whose bytes are another record:
-        // the slot is unkeyed until the index entry exists
-        static constexpr std::uint64_t kNoKey = ~std::uint64_t{0};
-        void insert(std::uint64_t off, const std::uint8_t* rec) {
-            if (where.count(off)) return;
-            std::size_t slot;
+        std::vector<std::uint32_t> index;  // slot + 1; 0 = empty
+
+        [[nodiscard]] std::size_t bucket(std::uint64_t off) const noexcept {
+            off ^= off >> 30U; off *= 0xbf58476d1ce4e5b9ULL;
+            off ^= off >> 27U; off *= 0x94d049bb133111ebULL;
+            off ^= off >> 31U;
+            return static_cast<std::size_t>(off) & (index.size() - 1U);
+        }
+        bool get(std::uint64_t off, std::uint8_t* out) noexcept {
+            if (cap == 0U) return false;
+            const std::size_t mask = index.size() - 1U;
+            std::size_t p = bucket(off);
+            while (index[p] != 0U) {
+                const std::size_t slot = static_cast<std::size_t>(index[p] - 1U);
+                if (key[slot] == off) {
+                    ref[slot] = 1U;
+                    std::memcpy(out, rows.get() + slot * kRecord, kRecord);
+                    return true;
+                }
+                p = (p + 1U) & mask;
+            }
+            return false;
+        }
+        void erase(std::uint64_t off) noexcept {
+            const std::size_t mask = index.size() - 1U;
+            std::size_t hole = bucket(off);
+            while (key[index[hole] - 1U] != off) hole = (hole + 1U) & mask;
+            std::size_t p = (hole + 1U) & mask;
+            while (index[p] != 0U) {
+                const std::size_t home = bucket(key[index[p] - 1U]);
+                if (((hole - home) & mask) < ((p - home) & mask)) {
+                    index[hole] = index[p];
+                    hole = p;
+                }
+                p = (p + 1U) & mask;
+            }
+            index[hole] = 0U;
+        }
+        bool insert(std::uint64_t off, const std::uint8_t* rec) noexcept {
+            if (cap == 0U) return false;
+            const std::size_t mask = index.size() - 1U;
+            std::size_t probe = bucket(off);
+            while (index[probe] != 0U) {
+                const std::size_t slot = static_cast<std::size_t>(index[probe] - 1U);
+                if (key[slot] == off) {
+                    ref[slot] = 1U;
+                    return false;
+                }
+                probe = (probe + 1U) & mask;
+            }
+            std::size_t slot = 0U;
             if (used < cap) {
                 slot = used++;
             } else {
-                while (ref[hand]) {
-                    ref[hand] = 0;
+                while (ref[hand] != 0U) {
+                    ref[hand] = 0U;
                     hand = (hand + 1U) % cap;
                 }
                 slot = hand;
                 hand = (hand + 1U) % cap;
-                if (key[slot] != kNoKey) where.erase(key[slot]);
+                erase(key[slot]);
+                ++evictions;
             }
-            key[slot] = kNoKey;
-            ref[slot] = 0;
-            where.emplace(off, static_cast<std::uint32_t>(slot));
-            std::memcpy(rows.get() + slot * kRecord, rec, kRecord);
             key[slot] = off;
+            ref[slot] = 0U;  // cold insert starts probationary (referenced = false)
+            std::memcpy(rows.get() + slot * kRecord, rec, kRecord);
+            std::size_t p = bucket(off);
+            while (index[p] != 0U) p = (p + 1U) & mask;
+            index[p] = static_cast<std::uint32_t>(slot + 1U);
+            return true;
         }
     };
-    // one layer's records: hits from the cache, the misses read in one queued batch (then cached)
-    void read_layer(const std::vector<std::uint64_t>& offs, std::uint8_t* out) {
+    struct StagedMiss {
+        std::uint64_t offset = 0;
+        std::uint32_t token_index = 0;
+        std::size_t payload_offset = 0;
+    };
+    void record_miss(std::uint64_t off, std::size_t k, const std::uint8_t* rec, bool speculative,
+                     std::size_t token_stride, std::uint32_t token_base) {
+        if (!speculative) {
+            if (cache_.insert(off, rec)) ++cache_committed_;
+            return;
+        }
+        constexpr std::size_t kMaxStagedMisses = 65536U;
+        if (staged_misses_.size() >= kMaxStagedMisses) {
+            ++cache_discarded_;
+            return;
+        }
+        const std::uint32_t tok_idx = token_base + static_cast<std::uint32_t>(k / token_stride);
+        const std::size_t pay_off = staged_payload_.size();
+        staged_payload_.insert(staged_payload_.end(), rec, rec + kRecord);
+        staged_misses_.push_back(StagedMiss{off, tok_idx, pay_off});
+    }
+    // one layer's records: hits from the cache, the misses read in one queued batch (then cached or staged)
+    void read_layer(const std::vector<std::uint64_t>& offs, std::uint8_t* out,
+                    bool speculative, std::size_t token_stride, std::uint32_t token_base) {
         if (cache_.cap == 0U) {
             reader_.read_records_queued(offs, kRecord, out);
             return;
@@ -161,11 +291,10 @@ private:
         miss_at_.clear();
         miss_off_.clear();
         for (std::size_t k = 0; k < offs.size(); ++k) {
-            const auto it = cache_.where.find(offs[k]);
-            if (it != cache_.where.end()) {
-                std::memcpy(out + k * kRecord, cache_.rows.get() + std::size_t{it->second} * kRecord, kRecord);
-                cache_.ref[it->second] = 1;
+            if (cache_.get(offs[k], out + k * kRecord)) {
+                ++cache_hits_;
             } else {
+                ++cache_misses_;
                 miss_at_.push_back(k);
                 miss_off_.push_back(offs[k]);
             }
@@ -174,15 +303,17 @@ private:
         miss_rows_.resize(miss_off_.size() * kRecord);
         reader_.read_records_queued(miss_off_, kRecord, miss_rows_.data());
         for (std::size_t j = 0; j < miss_at_.size(); ++j) {
-            std::memcpy(out + miss_at_[j] * kRecord, miss_rows_.data() + j * kRecord, kRecord);
-            cache_.insert(miss_off_[j], miss_rows_.data() + j * kRecord);
+            const std::uint8_t* rec = miss_rows_.data() + j * kRecord;
+            std::memcpy(out + miss_at_[j] * kRecord, rec, kRecord);
+            record_miss(miss_off_[j], miss_at_[j], rec, speculative, token_stride, token_base);
         }
     }
 
     // every layer's records of a job: the cache hits copied first, then every miss in one staged queue; layer i is
-    // released (layers_done_ = i + 1) once its misses are in; the misses enter the cache after the last layer (an
-    // insertion never evicts a hit this job still copies)
-    void read_job_staged(const std::vector<std::vector<std::uint64_t>>& offsets, const std::vector<std::uint8_t*>& outs) {
+    // released (layers_done_ = i + 1) once its misses are in; the misses enter the cache (or staging) after the last
+    // layer (an insertion never evicts a hit this job still copies)
+    void read_job_staged(const std::vector<std::vector<std::uint64_t>>& offsets, const std::vector<std::uint8_t*>& outs,
+                         bool speculative, std::size_t token_stride, std::uint32_t token_base) {
         const std::size_t L = offsets.size();
         miss_at_.clear();
         miss_off_.clear();
@@ -190,11 +321,10 @@ private:
         for (std::size_t i = 0; i < L; ++i) {
             const auto& offs = offsets[i];
             for (std::size_t k = 0; k < offs.size(); ++k) {
-                const auto it = cache_.cap ? cache_.where.find(offs[k]) : cache_.where.end();
-                if (it != cache_.where.end()) {
-                    std::memcpy(outs[i] + k * kRecord, cache_.rows.get() + std::size_t{it->second} * kRecord, kRecord);
-                    cache_.ref[it->second] = 1;
+                if (cache_.get(offs[k], outs[i] + k * kRecord)) {
+                    ++cache_hits_;
                 } else {
+                    if (cache_.cap != 0U) ++cache_misses_;
                     miss_at_.push_back(k);
                     miss_off_.push_back(offs[k]);
                 }
@@ -217,8 +347,9 @@ private:
             return;
         }
         reader_.read_records_queued_staged(miss_off_, kRecord, miss_rows_.data(), miss_layer_end_, release);
-        if (cache_.cap)
-            for (std::size_t j = 0; j < miss_off_.size(); ++j) cache_.insert(miss_off_[j], miss_rows_.data() + j * kRecord);
+        if (cache_.cap != 0U)
+            for (std::size_t j = 0; j < miss_off_.size(); ++j)
+                record_miss(miss_off_[j], miss_at_[j], miss_rows_.data() + j * kRecord, speculative, token_stride, token_base);
     }
 
     void publish(std::size_t i, bool failed = false) noexcept {
@@ -235,6 +366,9 @@ private:
         for (;;) {
             std::vector<std::vector<std::uint64_t>> offsets;
             std::vector<std::uint8_t*> outs;
+            bool staged = false, speculative = false;
+            std::size_t token_stride = 1U;
+            std::uint32_t token_base = 0U;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&] { return stop_ || generation_ != seen; });
@@ -242,13 +376,17 @@ private:
                 seen = generation_;
                 offsets = std::move(offsets_);
                 outs = std::move(outs_);
+                staged = staged_;
+                speculative = speculative_;
+                token_stride = spec_token_stride_;
+                token_base = spec_token_base_;
             }
             const auto t0 = std::chrono::steady_clock::now();
             const double issue0 = reader_.stats().issue_seconds;
             std::exception_ptr err;
-            if (staged_ && offsets.size() > 1U) {
+            if (staged && offsets.size() > 1U) {
                 try {
-                    read_job_staged(offsets, outs);
+                    read_job_staged(offsets, outs, speculative, token_stride, token_base);
                 } catch (...) {
                     err = std::current_exception();
                 }
@@ -265,7 +403,7 @@ private:
             } else
             for (std::size_t i = 0; i < offsets.size(); ++i) {
                 try {
-                    if (!err && !offsets[i].empty()) read_layer(offsets[i], outs[i]);
+                    if (!err && !offsets[i].empty()) read_layer(offsets[i], outs[i], speculative, token_stride, token_base);
                 } catch (...) {
                     err = std::current_exception();
                 }
@@ -281,6 +419,7 @@ private:
                 std::lock_guard<std::mutex> g(mu_);
                 last_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 last_issue_seconds_ = reader_.stats().issue_seconds - issue0;
+                published_cache_stats_ = snapshot_cache_stats_unlocked();
                 layers_done_.store(~0U, std::memory_order_release);
                 busy_ = false;
             }
@@ -298,12 +437,30 @@ private:
     std::uint64_t generation_ = 0;
     bool busy_ = false, stop_ = false;
     double last_seconds_ = 0.0, last_issue_seconds_ = 0.0;
+    CacheStats snapshot_cache_stats_unlocked() const noexcept {
+        return CacheStats{
+            .hits = cache_hits_,
+            .misses = cache_misses_,
+            .evictions = cache_.evictions,
+            .entries = cache_.used,
+            .capacity = cache_.cap,
+            .committed_inserts = cache_committed_,
+            .discarded_spec_misses = cache_discarded_,
+            .staged_spec_misses = staged_misses_.size(),
+        };
+    }
     RowCache cache_;
+    CacheStats published_cache_stats_{};
+    std::uint64_t cache_hits_ = 0, cache_misses_ = 0, cache_committed_ = 0, cache_discarded_ = 0;
+    std::vector<StagedMiss> staged_misses_;
+    std::vector<std::uint8_t> staged_payload_;
     std::vector<std::size_t> miss_at_;
     std::vector<std::uint64_t> miss_off_;
     std::vector<std::uint8_t> miss_rows_;
     std::vector<std::size_t> miss_layer_end_;  // read_job_staged: the misses of layers [0, i] end at miss_layer_end_[i]
-    bool issue_all_ = false, staged_ = false;
+    bool issue_all_ = false, staged_ = false, speculative_ = false;
+    std::size_t spec_token_stride_ = 1U;
+    std::uint32_t spec_token_base_ = 0U;
     std::span<std::uint64_t> gate_;  // target, then ready words in job order
     std::thread th_;  // last: starts after the members above exist
 };

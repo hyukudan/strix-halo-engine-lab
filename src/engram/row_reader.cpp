@@ -1,4 +1,5 @@
 #include "strix/engram/row_reader.hpp"
+#include "strix/engram/spec.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/file_snapshot.hpp"
 #include "core/direct_row_fetch.hpp"
@@ -111,25 +112,28 @@ struct RowReader::PayloadCache {
         std::uint64_t offset = 0;
         bool referenced = false;
     };
+    static constexpr std::size_t kMaxCapacity = std::size_t{1} << 29U;  // up to 536M entries (~64+ GiB)
     std::size_t row_bytes = 0;
     std::vector<Entry> entries;
-    std::vector<std::uint8_t> payload;  // [slot][row_bytes]
+    // Uninitialized payload slab so multi-GiB caches demand-page only slots actually populated.
+    std::unique_ptr<std::uint8_t[]> payload;  // [slot][row_bytes]
     std::vector<std::uint32_t> index;  // slot + 1; zero = empty
     std::size_t used = 0, hand = 0;
     std::uint64_t evictions = 0;
 
     // Budgeted bytes of one entry: offset, payload and flag, 8-byte aligned (a {u64, row, bool} record).
     static std::size_t entry_bytes(std::size_t row) { return (sizeof(std::uint64_t) + row + 1U + 7U) & ~std::size_t{7}; }
-    std::uint8_t* bytes(std::size_t slot) { return payload.data() + slot * row_bytes; }
+    std::uint8_t* bytes(std::size_t slot) { return payload.get() + slot * row_bytes; }
 
     PayloadCache(std::uint64_t budget, std::size_t row) : row_bytes(row) {
         // At most four index words per entry after rounding the table up to a power of two.
-        const std::size_t capacity = static_cast<std::size_t>(std::min<std::uint64_t>(budget / (entry_bytes(row) + 16U), 1U << 25U));
+        const std::size_t capacity = static_cast<std::size_t>(
+            std::min<std::uint64_t>(budget / (entry_bytes(row) + 16U), kMaxCapacity));
         if (capacity == 0) return;
         std::size_t size = 1;
         while (size < 2U * capacity) size *= 2U;
         entries.resize(capacity);
-        payload.resize(capacity * row);
+        payload = std::unique_ptr<std::uint8_t[]>(new std::uint8_t[capacity * row]);
         index.resize(size);
     }
     std::size_t bucket(std::uint64_t offset) const {
@@ -168,8 +172,20 @@ struct RowReader::PayloadCache {
         }
         index[hole] = 0U;
     }
-    void put(std::uint64_t offset, const std::uint8_t* src) {
-        if (entries.empty()) return;
+    // Cold insertion starts with referenced = false (probationary CLOCK) unless initially_referenced is requested.
+    // Returns true if a new entry was inserted, false if the key was already present (and promoted to referenced).
+    bool put(std::uint64_t offset, const std::uint8_t* src, bool initially_referenced = false) {
+        if (entries.empty()) return false;
+        const auto mask = index.size() - 1U;
+        std::size_t probe = bucket(offset);
+        while (index[probe] != 0U) {
+            auto& existing = entries[index[probe] - 1U];
+            if (existing.offset == offset) {
+                existing.referenced = true;
+                return false;
+            }
+            probe = (probe + 1U) & mask;
+        }
         std::size_t slot = used;
         if (used < entries.size()) ++used;
         else {
@@ -183,11 +199,13 @@ struct RowReader::PayloadCache {
             ++evictions;
         }
         auto& e = entries[slot];
-        e.offset = offset; e.referenced = true;
+        e.offset = offset;
+        e.referenced = initially_referenced;
         std::memcpy(bytes(slot), src, row_bytes);
         std::size_t p = bucket(offset);
-        while (index[p] != 0U) p = (p + 1U) & (index.size() - 1U);
+        while (index[p] != 0U) p = (p + 1U) & mask;
         index[p] = static_cast<std::uint32_t>(slot + 1U);
+        return true;
     }
 };
 
@@ -209,8 +227,15 @@ void RowReader::init(const std::filesystem::path* default_file, const ReaderOpti
     // A row spans at most two pages of the direct path's page buffer.
     require(threads >= 1 && threads <= 256 && !tables_.empty() && row_bytes_ >= 1U && row_bytes_ <= page_size,
             "Engram reader configuration");
+    cache_i8_bf16_ = options.cache_i8_bf16;
+    if (cache_i8_bf16_) {
+        require(row_bytes_ >= 2U && (row_bytes_ % 2U) == 0U, "Engram i8_bf16 cache codec requires even BF16 row_bytes");
+        output_row_bytes_ = row_bytes_ / 2U + 2U;
+    } else {
+        output_row_bytes_ = row_bytes_;
+    }
     if (payload_cache_bytes != 0U) {
-        try { cache_ = std::make_unique<PayloadCache>(payload_cache_bytes, row_bytes_); }
+        try { cache_ = std::make_unique<PayloadCache>(payload_cache_bytes, output_row_bytes_); }
         catch (const std::bad_alloc&) { cache_.reset(); }  // an optional cache never prevents loading
         if (cache_ && cache_->entries.empty()) cache_.reset();
     }
@@ -287,13 +312,14 @@ RowReader::~RowReader() {
     for (auto& t : threads_) t.join();
     if (cache_) {
         const auto s = stats();
-        std::fprintf(stderr, "engram_payload_cache requests=%llu hits=%llu misses=%llu duplicates=%llu hit_bytes=%llu duplicate_bytes=%llu read_bytes=%llu output_bytes=%llu capacity=%llu entries=%llu storage_bytes=%llu evictions=%llu\n",
+        std::fprintf(stderr, "engram_payload_cache requests=%llu hits=%llu misses=%llu duplicates=%llu hit_bytes=%llu duplicate_bytes=%llu read_bytes=%llu output_bytes=%llu capacity=%llu entries=%llu storage_bytes=%llu evictions=%llu committed=%llu discarded_spec=%llu\n",
                      static_cast<unsigned long long>(s.requests), static_cast<unsigned long long>(s.payload_hits),
                      static_cast<unsigned long long>(s.payload_misses), static_cast<unsigned long long>(s.batch_duplicates),
                      static_cast<unsigned long long>(s.payload_hit_bytes), static_cast<unsigned long long>(s.duplicate_bytes),
                      static_cast<unsigned long long>(s.page_bytes), static_cast<unsigned long long>(s.output_bytes),
                      static_cast<unsigned long long>(s.cache_capacity), static_cast<unsigned long long>(s.cache_entries),
-                     static_cast<unsigned long long>(s.cache_storage_bytes), static_cast<unsigned long long>(s.cache_evictions));
+                     static_cast<unsigned long long>(s.cache_storage_bytes), static_cast<unsigned long long>(s.cache_evictions),
+                     static_cast<unsigned long long>(s.committed_inserts), static_cast<unsigned long long>(s.discarded_spec_misses));
     }
     files_.clear();
 }
@@ -311,17 +337,29 @@ std::size_t RowReader::worker_threads() const {
     return threads_.size();
 }
 
+void RowReader::write_decoded_row(const std::uint8_t* disk_src, std::uint8_t* out_dst) const {
+    if (!cache_i8_bf16_) {
+        std::memcpy(out_dst, disk_src, output_row_bytes_);
+        return;
+    }
+    encode_bf16_row_to_i8_bf16(std::span<const std::uint8_t>(disk_src, row_bytes_),
+                               std::span<std::uint8_t>(out_dst, output_row_bytes_),
+                               row_bytes_ / 2U);
+}
+
 void RowReader::read_one(const RowRequest& r, std::uint8_t* out, std::uint8_t* page) {
     if (r.table >= tables_.size() || r.row >= tables_[r.table].rows) throw std::out_of_range("Engram row out of range");
     const OpenFile& f = *files_[table_file_[r.table]];
     const std::uint64_t offset = tables_[r.table].file_offset + r.row * row_bytes_;
     if (!f.direct) {
+        std::uint8_t* const dst = cache_i8_bf16_ ? page : out;
         std::size_t got = 0;
         while (got < row_bytes_) {
-            const auto n = read_at(f.fd, out + got, row_bytes_ - got, offset + got);
+            const auto n = read_at(f.fd, dst + got, row_bytes_ - got, offset + got);
             if (n <= 0) throw std::runtime_error("Engram row read failed");
             got += static_cast<std::size_t>(n);
         }
+        if (cache_i8_bf16_) write_decoded_row(page, out);
         page_reads_.fetch_add(1, std::memory_order_relaxed);
         page_bytes_.fetch_add(row_bytes_, std::memory_order_relaxed);
         return;
@@ -336,7 +374,7 @@ void RowReader::read_one(const RowRequest& r, std::uint8_t* out, std::uint8_t* p
         got += static_cast<std::size_t>(n);
         if (got % page_size) throw std::runtime_error("Engram direct read returned a partial page");
     }
-    std::memcpy(out, page + (offset - first), row_bytes_);
+    write_decoded_row(page + (offset - first), out);
     page_reads_.fetch_add(1, std::memory_order_relaxed);
     page_bytes_.fetch_add(length, std::memory_order_relaxed);
 }
@@ -366,7 +404,7 @@ void RowReader::worker() {
             if (i >= batch.size()) break;
             try {
                 const auto dest = destinations_.empty() ? i : destinations_[i];
-                read_one(batch[i], out + dest * row_bytes_, page);
+                read_one(batch[i], out + dest * output_row_bytes_, page);
             } catch (const std::exception& e) {
                 if (error.empty()) error = e.what();
             }
@@ -384,8 +422,19 @@ void RowReader::worker() {
 }
 
 void RowReader::read(std::span<const RowRequest> requests, std::span<std::uint8_t> out) {
+    read_impl(requests, out, false, 1U, 0U);
+}
+
+void RowReader::read_speculative(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
+                                 std::size_t token_stride, std::uint32_t token_base) {
+    require(token_stride != 0U, "Engram speculative token stride");
+    read_impl(requests, out, true, token_stride, token_base);
+}
+
+void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
+                          bool speculative, std::size_t token_stride, std::uint32_t token_base) {
     std::lock_guard<std::mutex> caller(read_mutex_);
-    require(out.size() == requests.size() * row_bytes_, "Engram read output size");
+    require(out.size() == requests.size() * output_row_bytes_, "Engram read output size");
     if (requests.empty()) return;
     const auto start = std::chrono::steady_clock::now();
     std::vector<RowRequest> misses;
@@ -404,7 +453,7 @@ void RowReader::read(std::span<const RowRequest> requests, std::span<std::uint8_
             const auto [it, unique] = seen.emplace(key, i);
             canonical[i] = it->second;
             if (!unique) { ++duplicates; continue; }
-            if (cache_->get(key, out.data() + i * row_bytes_)) ++hits;
+            if (cache_->get(key, out.data() + i * output_row_bytes_)) ++hits;
             else { misses.push_back(r); destinations.push_back(i); }
         }
     }
@@ -432,7 +481,7 @@ void RowReader::read(std::span<const RowRequest> requests, std::span<std::uint8_
                 core::RowFetchStats fs;
                 try {
                     files_[first_fi]->fetcher->fetch(rows, [&](std::uint32_t i, const std::uint8_t* p) {
-                        std::memcpy(out.data() + (destinations.empty() ? i : destinations[i]) * row_bytes_, p, row_bytes_);
+                        write_decoded_row(p, out.data() + (destinations.empty() ? i : destinations[i]) * output_row_bytes_);
                     }, &fs);
                 } catch (const std::runtime_error& e) {
                     throw std::runtime_error(std::string("Engram batch read failed: ") + e.what());
@@ -453,7 +502,7 @@ void RowReader::read(std::span<const RowRequest> requests, std::span<std::uint8_
                     core::RowFetchStats fs;
                     try {
                         files_[fi]->fetcher->fetch(rows, [&](std::uint32_t j, const std::uint8_t* p) {
-                            std::memcpy(out.data() + dests[j] * row_bytes_, p, row_bytes_);
+                            write_decoded_row(p, out.data() + dests[j] * output_row_bytes_);
                         }, &fs);
                     } catch (const std::runtime_error& e) {
                         throw std::runtime_error(std::string("Engram batch read failed: ") + e.what());
@@ -485,13 +534,33 @@ void RowReader::read(std::span<const RowRequest> requests, std::span<std::uint8_
     out_ = nullptr;
     if (failed_) throw std::runtime_error("Engram batch read failed: " + error_);
     if (cache_) {
-        for (std::size_t j = 0; j < misses.size(); ++j) {
-            const auto& r = misses[j];
-            cache_->put(make_cache_key(table_file_[r.table], tables_[r.table].file_offset + r.row * row_bytes_),
-                        out.data() + destinations[j] * row_bytes_);
+        if (!speculative) {
+            for (std::size_t j = 0; j < misses.size(); ++j) {
+                const auto& r = misses[j];
+                const std::uint64_t key = make_cache_key(table_file_[r.table], tables_[r.table].file_offset + r.row * row_bytes_);
+                if (cache_->put(key, out.data() + destinations[j] * output_row_bytes_, false)) ++stats_.committed_inserts;
+            }
+        } else {
+            constexpr std::size_t kMaxStagedMisses = 65536U;
+            staged_misses_.reserve(std::min(kMaxStagedMisses, staged_misses_.size() + misses.size()));
+            for (std::size_t j = 0; j < misses.size(); ++j) {
+                if (staged_misses_.size() >= kMaxStagedMisses) {
+                    ++stats_.discarded_spec_misses;
+                    continue;
+                }
+                const auto& r = misses[j];
+                const std::size_t dest = destinations[j];
+                const std::uint64_t key = make_cache_key(table_file_[r.table], tables_[r.table].file_offset + r.row * row_bytes_);
+                const std::uint32_t tok_idx = token_base + static_cast<std::uint32_t>(dest / token_stride);
+                const std::uint32_t col_idx = static_cast<std::uint32_t>(dest % token_stride);
+                const std::size_t pay_off = staged_payload_.size();
+                const std::uint8_t* src = out.data() + dest * output_row_bytes_;
+                staged_payload_.insert(staged_payload_.end(), src, src + output_row_bytes_);
+                staged_misses_.push_back(StagedMiss{key, tok_idx, col_idx, pay_off});
+            }
         }
         for (std::size_t i = 0; i < requests.size(); ++i)
-            if (canonical[i] != i) std::memcpy(out.data() + i * row_bytes_, out.data() + canonical[i] * row_bytes_, row_bytes_);
+            if (canonical[i] != i) std::memcpy(out.data() + i * output_row_bytes_, out.data() + canonical[i] * output_row_bytes_, output_row_bytes_);
     }
     stats_.requests += requests.size();
     stats_.payload_hits += hits;
@@ -502,6 +571,51 @@ void RowReader::read(std::span<const RowRequest> requests, std::span<std::uint8_
     stats_.busy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
+void RowReader::commit_speculative(std::uint32_t kept_tokens, std::uint32_t hot_prefix_cols) {
+    std::lock_guard<std::mutex> caller(read_mutex_);
+    if (!cache_) {
+        staged_misses_.clear();
+        staged_payload_.clear();
+        return;
+    }
+    for (const auto& m : staged_misses_) {
+        if (m.token_index < kept_tokens) {
+            const bool hot = m.column_index < hot_prefix_cols;
+            if (cache_->put(m.key, staged_payload_.data() + m.payload_offset, hot)) ++stats_.committed_inserts;
+        } else {
+            ++stats_.discarded_spec_misses;
+        }
+    }
+    staged_misses_.clear();
+    staged_payload_.clear();
+}
+
+void RowReader::commit_speculative_mask(std::span<const std::uint8_t> keep_token, std::uint32_t hot_prefix_cols) {
+    std::lock_guard<std::mutex> caller(read_mutex_);
+    if (!cache_) {
+        staged_misses_.clear();
+        staged_payload_.clear();
+        return;
+    }
+    for (const auto& m : staged_misses_) {
+        if (m.token_index < keep_token.size() && keep_token[m.token_index] != 0U) {
+            const bool hot = m.column_index < hot_prefix_cols;
+            if (cache_->put(m.key, staged_payload_.data() + m.payload_offset, hot)) ++stats_.committed_inserts;
+        } else {
+            ++stats_.discarded_spec_misses;
+        }
+    }
+    staged_misses_.clear();
+    staged_payload_.clear();
+}
+
+void RowReader::discard_speculative() {
+    std::lock_guard<std::mutex> caller(read_mutex_);
+    stats_.discarded_spec_misses += staged_misses_.size();
+    staged_misses_.clear();
+    staged_payload_.clear();
+}
+
 bool RowReader::payload_cache() const noexcept { return cache_ && !cache_->entries.empty(); }
 
 ReaderStats RowReader::stats() const {
@@ -509,33 +623,72 @@ ReaderStats RowReader::stats() const {
     auto s = stats_;
     s.page_reads = page_reads_.load();
     s.page_bytes = page_bytes_.load();
-    s.payload_hit_bytes = s.payload_hits * row_bytes_;
-    s.duplicate_bytes = s.batch_duplicates * row_bytes_;
+    s.payload_hit_bytes = s.payload_hits * output_row_bytes_;
+    s.duplicate_bytes = s.batch_duplicates * output_row_bytes_;
+    s.staged_spec_misses = staged_misses_.size();
     if (cache_) {
         s.cache_capacity = cache_->entries.size();
         s.cache_entries = cache_->used;
-        s.cache_storage_bytes = cache_->entries.size() * PayloadCache::entry_bytes(row_bytes_) + cache_->index.size() * sizeof(std::uint32_t);
+        s.cache_storage_bytes = cache_->entries.size() * PayloadCache::entry_bytes(output_row_bytes_) + cache_->index.size() * sizeof(std::uint32_t);
         s.cache_evictions = cache_->evictions;
     }
     return s;
 }
 
-std::uint64_t default_payload_cache_budget(std::uint64_t default_mib) {
-    const auto mib = ::strix::envcfg::number<std::uint64_t>("STRIX_ENGRAM_PAYLOAD_CACHE_MIB", default_mib, 0U, 8192U);
-    if (mib == 0U) return 0U;
-    std::uint64_t budget = mib << 20U;
-#if !defined(_WIN32)
+std::uint64_t available_host_memory_bytes() noexcept {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (::GlobalMemoryStatusEx(&ms)) return static_cast<std::uint64_t>(ms.ullAvailPhys);
+    return 0U;
+#else
     std::ifstream info("/proc/meminfo");
     std::string key, unit;
     std::uint64_t kib = 0;
     while (info >> key >> kib >> unit) {
-        if (key == "MemAvailable:") {
-            budget = std::min<std::uint64_t>(budget, (kib * 1024ULL) / (mib > 2048U ? 1ULL : 64ULL));
-            break;
-        }
+        if (key == "MemAvailable:") return kib * 1024ULL;
     }
+    return 0U;
 #endif
-    return budget;
+}
+
+std::uint64_t compute_payload_cache_budget(std::uint64_t available_bytes, std::uint64_t default_mib,
+                                           const PayloadCacheBudgetPolicy& policy) noexcept {
+    if (default_mib == 0U) return 0U;
+    const std::uint64_t default_bytes = default_mib << 20U;
+    if (available_bytes == 0U) return default_bytes;
+    const std::uint64_t fallback = std::min<std::uint64_t>(available_bytes / 64ULL, default_bytes);
+    if (available_bytes <= policy.headroom_bytes) return fallback;
+    const std::uint64_t usable = available_bytes - policy.headroom_bytes;
+    const double frac = std::clamp(policy.free_fraction, 0.0, 1.0);
+    const auto scaled = static_cast<std::uint64_t>(static_cast<double>(available_bytes) * frac);
+    const std::uint64_t cap = std::min<std::uint64_t>(policy.max_bytes, usable);
+    const std::uint64_t floor = std::min<std::uint64_t>(policy.min_bytes, cap);
+    return std::max<std::uint64_t>(fallback, std::clamp(scaled, floor, cap));
+}
+
+std::uint64_t default_payload_cache_budget(std::uint64_t default_mib) {
+    constexpr std::uint64_t kMaxOverrideMib = 65536U;  // 64 GiB explicit override cap
+    const std::uint64_t available = available_host_memory_bytes();
+    const std::uint64_t auto_bytes = compute_payload_cache_budget(available, default_mib);
+    const std::uint64_t auto_mib = auto_bytes >> 20U;
+    const char* primary_raw = ::strix::envcfg::lookup_unrecorded("STRIX_ENGRAM_PAYLOAD_CACHE_MIB");
+    const bool has_primary = primary_raw != nullptr && primary_raw[0] != '\0';
+    const char* alias_raw = ::strix::envcfg::lookup_unrecorded("STRIX_ENGRAM_CACHE_MIB");
+    const bool has_alias = !has_primary && alias_raw != nullptr && alias_raw[0] != '\0';
+    if (has_primary || has_alias) {
+        const char* env_name = has_primary ? "STRIX_ENGRAM_PAYLOAD_CACHE_MIB" : "STRIX_ENGRAM_CACHE_MIB";
+        const auto mib = ::strix::envcfg::number<std::uint64_t>(env_name, auto_mib, 0U, kMaxOverrideMib);
+        if (mib == 0U) return 0U;
+        const std::uint64_t requested = mib << 20U;
+        return available != 0U ? std::min<std::uint64_t>(requested, available) : requested;
+    }
+    (void)::strix::envcfg::number<std::uint64_t>("STRIX_ENGRAM_PAYLOAD_CACHE_MIB", auto_mib, 0U, kMaxOverrideMib);
+    return auto_bytes;
+}
+
+bool cache_i8_bf16_enabled() {
+    return ::strix::envcfg::strict_flag("STRIX_ENGRAM_CACHE_I8", false);
 }
 
 } // namespace strix::engram

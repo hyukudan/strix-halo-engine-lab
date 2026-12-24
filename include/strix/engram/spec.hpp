@@ -22,16 +22,17 @@ namespace strix::engram {
 // Scale / storage format carried by a stored row. e8m0_per32: one E8M0 byte per 32 elements after the codes (DS41, 264-byte rows);
 // none: raw E4M3 codes (packs storing bare codes: the per-row amax/448 scale of the reference cancels in the per-head RMSNorm up to
 // its eps term); f32_per_row: one little-endian float after the codes; bf16: raw little-endian BF16 elements (2 bytes/element,
-// e.g. 96 elements = 192-byte rows in HF Hy4.1 checkpoints).
-enum class RowScale : std::uint8_t { none, e8m0_per32, f32_per_row, bf16 };
+// e.g. 96 elements = 192-byte rows in HF Hy4.1 checkpoints); i8_bf16_per_row: signed INT8 codes followed by one little-endian BF16
+// per-row amax/127 scale (elements + 2 bytes, e.g. 98-byte rows for opt-in FAST cache compression of BF16 tables).
+enum class RowScale : std::uint8_t { none, e8m0_per32, f32_per_row, bf16, i8_bf16_per_row };
 
 struct RowFormat {
     std::uint32_t elements = 0;  // values per row (= head_dim)
     RowScale scale = RowScale::none;
     [[nodiscard]] constexpr std::uint32_t bytes() const noexcept {
-        return scale == RowScale::bf16
-             ? elements * 2U
-             : elements + (scale == RowScale::e8m0_per32 ? elements / 32U : scale == RowScale::f32_per_row ? 4U : 0U);
+        if (scale == RowScale::bf16) return elements * 2U;
+        if (scale == RowScale::i8_bf16_per_row) return elements + 2U;
+        return elements + (scale == RowScale::e8m0_per32 ? elements / 32U : scale == RowScale::f32_per_row ? 4U : 0U);
     }
 };
 
@@ -74,8 +75,14 @@ void validate(const Spec& spec);
 // the unsigned 64-bit hash equals a reference computed in int64 with a floor modulo (torch / numpy `%`).
 [[nodiscard]] bool products_fit_int64(const Spec& spec);
 
-// Host reference decode of one stored row to FP32 (exact: E4M3 x scale). bytes.size() == fmt.bytes(),
-// out.size() == fmt.elements.
+// Host reference decode of one stored row to FP32 (exact: E4M3 x scale, BF16, or INT8 x BF16 scale).
+// bytes.size() == fmt.bytes(), out.size() == fmt.elements.
 void decode_row(const RowFormat& fmt, std::span<const std::uint8_t> bytes, std::span<float> out);
+
+// Opt-in FAST 98 B cache codec for raw BF16 tables (elements * 2 B -> elements + 2 B: signed INT8 codes + BF16 scale).
+void encode_bf16_row_to_i8_bf16(std::span<const std::uint8_t> bf16_bytes, std::span<std::uint8_t> out_i8_bf16,
+                                std::uint32_t elements);
+void decode_i8_bf16_row_to_bf16(std::span<const std::uint8_t> i8_bf16_bytes, std::span<std::uint8_t> out_bf16,
+                                std::uint32_t elements);
 
 } // namespace strix::engram

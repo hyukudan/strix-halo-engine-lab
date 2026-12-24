@@ -26,6 +26,11 @@ __device__ __forceinline__ float row_value_device(const unsigned char* __restric
         const std::uint32_t lo = row[2U * j];
         const std::uint32_t hi = row[2U * j + 1U];
         return ::strix::weight::scalar_float::u2f((lo | (hi << 8U)) << 16U);
+    } else if constexpr (Scale == RowScale::i8_bf16_per_row) {
+        const auto q = static_cast<std::int8_t>(row[j]);
+        const std::uint32_t lo = row[Elements];
+        const std::uint32_t hi = row[Elements + 1U];
+        return static_cast<float>(q) * ::strix::weight::scalar_float::u2f((lo | (hi << 8U)) << 16U);
     } else {
         const float v = ::strix::weight::scalar_float::e4m3(row[j]);
         if constexpr (Scale == RowScale::e8m0_per32) {

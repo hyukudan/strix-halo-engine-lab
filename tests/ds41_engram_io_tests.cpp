@@ -222,6 +222,83 @@ int main() try {
                         run(Case{fail_layer, staged, cache, direct, spin}, path, data);
                         ++cases;
                     }
+    {
+        // Flat open-addressed CLOCK RowCache: cold insert ref=0, speculative commit-gating, and backshift-delete churn.
+        FileReader reader(path, false, 2);
+        EngramIoThread io(reader, 2U, false);
+        std::uint8_t out[kRecord]{};
+        auto read_one = [&](std::uint64_t off) {
+            io.submit({{off}}, {out});
+            io.wait_idle_checked();
+            check(std::memcmp(out, data.data() + off, kRecord) == 0, "flat cache record bytes");
+        };
+        const std::uint64_t a = 0U, b = kRecord, c = 2U * kRecord, d = 3U * kRecord;
+        read_one(a);
+        read_one(b);
+        read_one(a);
+        read_one(b);  // a, b hot
+        read_one(c);  // evicts a, inserts cold c (ref=0)
+        read_one(b);  // b hot again
+        read_one(d);  // must evict cold c, keeping hot b
+        const auto s0 = io.cache_stats();
+        read_one(b);
+        const auto s1 = io.cache_stats();
+        check(s1.hits == s0.hits + 1U && s1.misses == s0.misses, "EngramIoThread flat cache: hot b survived cold c");
+        read_one(c);
+        const auto s2 = io.cache_stats();
+        check(s2.misses == s1.misses + 1U, "EngramIoThread flat cache: cold c evicted");
+
+        // Speculative commit-gating: rejected drafts do not evict hot entries.
+        EngramIoThread spec_io(reader, 4U, true);
+        std::vector<std::uint8_t> buf0(4U * kRecord), buf1(4U * kRecord);
+        const std::vector<std::uint64_t> hot0{0U, kRecord}, hot1{2U * kRecord, 3U * kRecord};
+        spec_io.submit({hot0, hot1}, {buf0.data(), buf1.data()});
+        spec_io.wait_idle_checked();
+        spec_io.submit({hot0, hot1}, {buf0.data(), buf1.data()});
+        spec_io.wait_idle_checked();
+        const auto st_warm = spec_io.cache_stats();
+        check(st_warm.entries == 4U && st_warm.evictions == 0U && st_warm.hits == 4U, "spec_io warm state");
+
+        const std::vector<std::uint64_t> draft0{10U * kRecord, 11U * kRecord, 12U * kRecord, 13U * kRecord};
+        const std::vector<std::uint64_t> draft1{20U * kRecord, 21U * kRecord, 22U * kRecord, 23U * kRecord};
+        spec_io.submit_speculative({draft0, draft1}, {buf0.data(), buf1.data()}, /*token_stride=*/1U, 0U);
+        spec_io.wait_idle_checked();
+        check(spec_io.cache_stats().staged_spec_misses == 8U && spec_io.cache_stats().evictions == 0U,
+              "spec_io staged misses without evicting hot entries");
+        spec_io.commit_speculative(0U);
+        check(spec_io.cache_stats().discarded_spec_misses == 8U && spec_io.cache_stats().evictions == 0U,
+              "spec_io rejected drafts discarded");
+        const auto st_before_hot = spec_io.cache_stats();
+        spec_io.submit({hot0, hot1}, {buf0.data(), buf1.data()});
+        spec_io.wait_idle_checked();
+        check(spec_io.cache_stats().hits == st_before_hot.hits + 4U, "spec_io hot entries survived draft rejection");
+
+        // Partial accept (kept = 1 -> accepts offset[0] of each layer = 2 rows, discards 6).
+        spec_io.submit_speculative({draft0, draft1}, {buf0.data(), buf1.data()}, 1U, 0U);
+        spec_io.wait_idle_checked();
+        const auto st_pre_part = spec_io.cache_stats();
+        spec_io.commit_speculative(1U);
+        const auto st_post_part = spec_io.cache_stats();
+        check(st_post_part.committed_inserts == st_pre_part.committed_inserts + 2U &&
+                  st_post_part.discarded_spec_misses == st_pre_part.discarded_spec_misses + 6U,
+              "spec_io partial commit admitted 2 and discarded 6");
+
+        // Churn stress test: 2000 inserts into 16-slot flat open-addressed cache (exercises backshift delete).
+        EngramIoThread churn_io(reader, 16U, false);
+        std::vector<std::uint64_t> batch(32U);
+        std::vector<std::uint8_t> bout(32U * kRecord);
+        for (std::uint64_t step = 0; step < 64U; ++step) {
+            for (std::size_t i = 0; i < 32U; ++i)
+                batch[i] = ((step * 19U + i * 7U) % 512U) * kRecord;
+            churn_io.submit({batch}, {bout.data()});
+            churn_io.wait_idle_checked();
+            for (std::size_t i = 0; i < 32U; ++i)
+                check(std::memcmp(bout.data() + i * kRecord, data.data() + batch[i], kRecord) == 0,
+                      "flat cache churn byte identity");
+        }
+        check(churn_io.cache_stats().evictions > 100U && churn_io.cache_stats().entries == 16U,
+              "flat cache churn exercised evictions");
+    }
     std::cout << "EngramIoThread checks passed (" << cases << " cases)\n";
     return 0;
 } catch (const std::exception& e) {
