@@ -10,10 +10,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -296,6 +298,178 @@ void test_commit_failure_is_retryable(const SplitState& split) {
     require(second.status == 200 && second.body.find("committed")->as_bool(), "retry commit succeeds after 503");
     const auto third = store.commit(key);
     require(third.status == 200 && calls.load() == 2, "post-commit retry returns cached receipt without re-invoking callback");
+}
+
+struct NonStdCommitFault {
+    int code = 0;
+};
+
+void test_commit_non_std_exception_and_concurrent_waiter_recovery(const SplitState& split) {
+    // 1) Non-std::exception throw during on_commit while a concurrent waiter is blocked on Stage::committing:
+    //    must revert stage to validated, wake the waiter without deadlocking, and let the waiter's retry succeed.
+    std::mutex sync_mu;
+    std::condition_variable sync_cv;
+    bool in_first_commit = false;
+    bool release_first_commit = false;
+    std::atomic<int> calls{0};
+
+    v2::StateTransferV2Store::Config cfg;
+    cfg.expected_identity = "fixture-id";
+    cfg.on_commit = [&](const v2::StateTransferV2Store::CommitInput& in) {
+        const int n = ++calls;
+        if (n == 1) {
+            {
+                const std::lock_guard lock(sync_mu);
+                in_first_commit = true;
+            }
+            sync_cv.notify_all();
+            std::unique_lock lock(sync_mu);
+            sync_cv.wait(lock, [&] { return release_first_commit; });
+            throw NonStdCommitFault{42};
+        }
+        v2::StateTransferV2Store::CommitOutcome out;
+        out.status = 200;
+        out.body = sv::Json::object();
+        out.body.set("committed", sv::Json(true));
+        out.body.set("imported", sv::Json(true));
+        out.body.set("id", sv::Json(in.id));
+        out.body.set("sha256", sv::Json(in.sha256));
+        return out;
+    };
+    v2::StateTransferV2Store store(std::move(cfg));
+
+    const std::string key = "66666666666666666666666666666666";
+    upload_all(store, key, split);
+    (void)store.finalize(key, split.finalize_manifest);
+    (void)store.validate(key);
+
+    v2::StateTransferV2Store::CommitOutcome first_outcome;
+    std::thread t1([&] { first_outcome = store.commit(key); });
+    {
+        std::unique_lock lock(sync_mu);
+        sync_cv.wait(lock, [&] { return in_first_commit; });
+    }
+
+    // Launch a concurrent waiter that parks in cv_.wait while t1 holds Stage::committing.
+    v2::StateTransferV2Store::CommitOutcome waiter_outcome;
+    std::atomic<bool> waiter_entered{false};
+    std::thread t2([&] {
+        waiter_entered.store(true, std::memory_order_release);
+        waiter_outcome = store.commit(key);
+    });
+    while (!waiter_entered.load(std::memory_order_acquire)) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    // Release t1 so it throws NonStdCommitFault.
+    {
+        const std::lock_guard lock(sync_mu);
+        release_first_commit = true;
+    }
+    sync_cv.notify_all();
+
+    t1.join();
+    t2.join();
+
+    require(first_outcome.status == 500 && !first_outcome.body.find("committed")->as_bool() &&
+                !first_outcome.body.find("imported")->as_bool() &&
+                !first_outcome.body.find("error")->as_string().empty(),
+            "non-std::exception in commit returns 500 JSON error");
+    require(waiter_outcome.status == 200 && waiter_outcome.body.find("committed")->as_bool() && calls.load() == 2,
+            "concurrent waiter wakes cleanly and succeeds after non-std::exception rollback");
+
+    // 2) After a non-std::exception commit failure, the transaction is back in validated stage and can be aborted.
+    v2::StateTransferV2Store::Config cfg2;
+    cfg2.expected_identity = "fixture-id";
+    cfg2.on_commit = [](const v2::StateTransferV2Store::CommitInput&) -> v2::StateTransferV2Store::CommitOutcome {
+        throw NonStdCommitFault{99};
+    };
+    v2::StateTransferV2Store store2(std::move(cfg2));
+    const std::string key2 = "77777777777777777777777777777777";
+    upload_all(store2, key2, split);
+    (void)store2.finalize(key2, split.finalize_manifest);
+    (void)store2.validate(key2);
+    const auto fail_out = store2.commit(key2);
+    require(fail_out.status == 500 && !fail_out.body.find("committed")->as_bool(),
+            "non-std::exception commit returns 500");
+    const auto aborted = store2.abort(key2);
+    require(aborted.find("aborted")->as_bool() && store2.active_count() == 0U,
+            "transaction reverts from committing to validated so abort succeeds and store is not wedged");
+}
+
+void test_secure_equal_auth_and_multi_slot_config(const SplitState& split) {
+    // 1) Server sizing helpers scale max_active cleanly and cap lease_seconds below 15-min lockout.
+    static_assert(v2::StateTransferV2Store::server_max_active(0U) == 2U);
+    static_assert(v2::StateTransferV2Store::server_max_active(1U) == 2U);
+    static_assert(v2::StateTransferV2Store::server_max_active(4U) == 4U);
+    static_assert(v2::StateTransferV2Store::server_max_active(8U) == 8U);
+    static_assert(v2::StateTransferV2Store::server_max_active(16U) == 8U);
+    static_assert(v2::StateTransferV2Store::server_lease_seconds(1000U) == 30U);
+    static_assert(v2::StateTransferV2Store::server_lease_seconds(60000U) == 60U);
+    static_assert(v2::StateTransferV2Store::server_lease_seconds(300000U) == 120U);
+
+    auto now = std::chrono::steady_clock::now();
+    v2::StateTransferV2Store::Config cfg;
+    cfg.expected_identity = "fixture-id";
+    cfg.max_active = v2::StateTransferV2Store::server_max_active(4U);
+    cfg.lease_seconds = v2::StateTransferV2Store::server_lease_seconds(300000U);
+    cfg.now = [&] { return now; };
+    v2::StateTransferV2Store store(std::move(cfg));
+
+    const std::string k1 = "81111111111111111111111111111111";
+    const std::string k2 = "82222222222222222222222222222222";
+    const std::string k3 = "83333333333333333333333333333333";
+    (void)store.begin(k1, split.begin_manifest);
+    (void)store.begin(k2, split.begin_manifest);
+    require(store.active_count() == 2U, "multi-slot config allows concurrent active transactions");
+    now += std::chrono::seconds(121);
+    (void)store.begin(k3, split.begin_manifest);
+    require(store.active_count() == 1U, "crashed sender lease expires after <= 120s instead of 15 min");
+    (void)store.abort(k3);
+
+    // 2) Route auth uses constant-time secure_equal on both Authorization and X-Api-Key headers.
+    const std::string api_key = "ds41-secure-equal-key";
+    sv::HttpServerConfig scfg;
+    scfg.bind_address = "127.0.0.1";
+    scfg.port = 0;
+    sv::HttpServer server(scfg, [&](const sv::HttpRequest& req, sv::HttpResponseWriter& resp) {
+        if (v2::handle_state_transfer_v2_route(store, api_key, false, req, resp)) return;
+        resp.send(404, "application/json", R"({"error":"not found"})");
+    });
+    server.listen();
+    std::thread server_thread([&] { server.serve(); });
+    struct StopGuard {
+        sv::HttpServer& s;
+        std::thread& t;
+        ~StopGuard() {
+            s.stop();
+            if (t.joinable()) t.join();
+        }
+    } guard{server, server_thread};
+
+    sv::HttpKeepAliveClient client("http://127.0.0.1:" + std::to_string(server.port()), 15);
+    const std::string base = "/admin/import-state/v2/91111111111111111111111111111111/";
+
+    // Wrong same-length Bearer, prefix-only key, and missing key all get 401.
+    require(client.post(base + "begin",
+                        {{"Content-Type", "application/json"}, {"Authorization", "Bearer ds41-secure-equal-kez"}},
+                        split.begin_manifest.dump()).first == 401,
+            "wrong same-length Bearer rejected with 401");
+    require(client.post(base + "begin",
+                        {{"Content-Type", "application/json"}, {"X-Api-Key", "ds41-secure-equal-ke"}},
+                        split.begin_manifest.dump()).first == 401,
+            "prefix X-Api-Key rejected with 401");
+    require(client.post(base + "begin",
+                        {{"Content-Type", "application/json"},
+                         {"Authorization", "Bearer wrong"},
+                         {"X-Api-Key", "ds41-secure-equal-key"}},
+                        split.begin_manifest.dump()).first == 200,
+            "valid X-Api-Key succeeds even with mismatched Authorization");
+    require(client.post(base + "abort",
+                        {{"Content-Type", "application/json"},
+                         {"Authorization", "Bearer " + api_key},
+                         {"X-Api-Key", "wrong"}},
+                        "{}").first == 200,
+            "valid Bearer succeeds even with mismatched X-Api-Key");
 }
 
 void test_http_end_to_end_v2_and_v1_coexistence(const ds::AttentionState& st, const SplitState& split) {
@@ -733,6 +907,8 @@ int main() try {
     test_v2_url_helpers();
     test_store_lifecycle_and_errors(st, split);
     test_commit_failure_is_retryable(split);
+    test_commit_non_std_exception_and_concurrent_waiter_recovery(split);
+    test_secure_equal_auth_and_multi_slot_config(split);
     test_http_end_to_end_v2_and_v1_coexistence(st, split);
     test_rtx_prefill_default_v2_streaming_end_to_end(st, split);
     std::printf("PASS ds41_import_state_v2_tests (%d checks)\n", g_checks);

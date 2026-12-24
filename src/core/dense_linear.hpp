@@ -179,6 +179,15 @@ struct TightGroupSweep {
         return x + bytes * inputs <= y || y + bytes * outputs <= x;
     }
 };
+
+// Non-temporal 16-byte BF16 vector loads (load_chunk<true, 16U>) require both base pointer
+// and row stride to be 16-byte aligned; views with < 16B alignment fall back to Streaming = false.
+[[nodiscard]] constexpr bool bf16_streaming_aligned(std::uintptr_t data, std::size_t row_bytes) noexcept {
+    return data != 0U && (data % 16U) == 0U && (row_bytes % 16U) == 0U;
+}
+[[nodiscard]] inline bool bf16_streaming_aligned(const void* data, std::size_t row_bytes) noexcept {
+    return bf16_streaming_aligned(reinterpret_cast<std::uintptr_t>(data), row_bytes);
+}
 } // namespace strix::core::dense_linear
 
 #if defined(__HIPCC__)
@@ -201,6 +210,16 @@ struct View {
     unsigned inputs, outputs;
     std::size_t row_bytes;
 };
+
+[[nodiscard]] inline bool bf16_streaming_aligned(const View& w) noexcept {
+    return bf16_streaming_aligned(w.data, w.row_bytes);
+}
+
+template <weight_decode::Format Format>
+[[nodiscard]] inline bool view_streaming_admitted(const View& w) noexcept {
+    if constexpr (Format == weight_decode::Format::bf16) return bf16_streaming_aligned(w);
+    else return true;
+}
 
 __device__ __forceinline__ float wave_sum32(float v) {
     // Fixed butterfly (xor 16,8,4,2,1): identical bits for every schedule.
@@ -358,7 +377,7 @@ __global__ void __launch_bounds__(128) tail_kernel(View w, const float* x, float
 template <weight_decode::Format Format, class Tail>
 inline hipError_t enqueue_tight_row_tail(View w, const float* input, float* output, const Tail& tail,
                                          hipStream_t stream) {
-    if (strix::core::mall_stream_weights_enabled())
+    if (strix::core::mall_stream_weights_enabled() && view_streaming_admitted<Format>(w))
         tail_kernel<Format, Tail, true><<<(w.outputs + 3U) / 4U, 128, 0, stream>>>(w, input, output, tail);
     else
         tail_kernel<Format, Tail, false><<<(w.outputs + 3U) / 4U, 128, 0, stream>>>(w, input, output, tail);
@@ -825,7 +844,8 @@ inline hipError_t enqueue_slot_rows(const SlotRows& g, unsigned projections, uns
     if (projections == 0U || projections > kSlotProjectionsMax || slots == 0U || g.input_divisor == 0U || g.outputs == 0U ||
         g.inputs % 16U != 0U)
         return hipErrorInvalidValue;
-    if (strix::core::mall_stream_weights_enabled())
+    if (strix::core::mall_stream_weights_enabled() &&
+        (Format != weight_decode::Format::bf16 || (g.row_bytes % 16U) == 0U))
         slot_rows_kernel<Format, RoundBf16, true><<<dim3((g.outputs + 3U) / 4U, slots, projections), 128, 0, stream>>>(g, experts, x);
     else
         slot_rows_kernel<Format, RoundBf16, false><<<dim3((g.outputs + 3U) / 4U, slots, projections), 128, 0, stream>>>(g, experts, x);
@@ -924,7 +944,8 @@ inline hipError_t enqueue_expert_rows(const ExpertRows& g, unsigned rows_per_til
     const unsigned grid = static_cast<unsigned>(bound < 8192U ? bound : 8192U);
     switch (rows_per_tile) {
     case 4U:
-        if (strix::core::mall_stream_weights_enabled())
+        if (strix::core::mall_stream_weights_enabled() &&
+            (Format != weight_decode::Format::bf16 || (g.row_bytes % 16U) == 0U))
             stream_expert_rows_kernel<4U, Format, RoundBf16><<<grid, 128, 0, stream>>>(g, x);
         else
             expert_rows_kernel<4U, Format, RoundBf16><<<grid, 128, 0, stream>>>(g, x);
@@ -962,7 +983,7 @@ inline void launch_tight_rows(View w, const float* input, float* output, unsigne
     constexpr auto epilogue = RoundBf16 ? Epilogue::store_tight_rows_bf16 : Epilogue::store_tight_rows;
     const unsigned blocks = (w.outputs + block_outputs - 1U) / block_outputs;
     if constexpr (Rows <= 4U) {
-        if (strix::core::mall_stream_weights_enabled()) {
+        if (strix::core::mall_stream_weights_enabled() && view_streaming_admitted<Format>(w)) {
             stream_kernel<Rows, tile, Format, epilogue><<<blocks, 128, 0, stream>>>(w, w, input, output, rows);
             return;
         }
@@ -997,10 +1018,12 @@ inline hipError_t launch_bf16_tight_rows_group(const View* w, float* const* outp
     if (count == 0U || count > kTightGroupMax) return hipErrorInvalidValue;
     TightGroup group{};
     unsigned outputs[kTightGroupMax]{};
+    bool views_aligned = true;
     for (unsigned p = 0; p < count; ++p) {
         group.w[p] = w[p];
         group.out[p] = output[p];
         outputs[p] = w[p].outputs;
+        views_aligned = views_aligned && bf16_streaming_aligned(w[p]);
     }
     if (!plan_tight_blocks(outputs, count, 4U * tile, group.blocks)) return hipErrorInvalidValue;
     if constexpr (RowGrid) {
@@ -1008,7 +1031,8 @@ inline hipError_t launch_bf16_tight_rows_group(const View* w, float* const* outp
         if (grid.row_blocks == 0U || grid.row_blocks > kMaxGridY) return hipErrorInvalidValue;
         const auto columns = static_cast<std::uint32_t>(group.blocks.total());
         const bool panel = panel_major && grid.row_blocks > 1U && columns <= kMaxGridY;
-        const bool stream_weights = Rows <= 4U && grid.row_blocks == 1U && strix::core::mall_stream_weights_enabled();
+        const bool stream_weights =
+            Rows <= 4U && grid.row_blocks == 1U && views_aligned && strix::core::mall_stream_weights_enabled();
         const auto launch = [&]<bool PanelMajor, bool Staged>() {
             const auto dims = core::rows::cell_grid(columns, grid.row_blocks, PanelMajor);
             if constexpr (Rows <= 4U) {
@@ -1035,7 +1059,7 @@ inline hipError_t launch_bf16_tight_rows_group(const View* w, float* const* outp
         }
     } else {
         if constexpr (Rows <= 4U) {
-            if (strix::core::mall_stream_weights_enabled()) {
+            if (views_aligned && strix::core::mall_stream_weights_enabled()) {
                 grouped_kernel<Rows, tile, weight_decode::Format::bf16, epilogue, TightGroup, true>
                     <<<group.blocks.first[count], 128, 0, stream>>>(group, input, rows);
                 return hipGetLastError();
@@ -1209,13 +1233,17 @@ template <weight_decode::Format Format, bool RoundBf16 = false>
 inline hipError_t enqueue_wide_tight_rows_group(WideTightGroup group, unsigned count, unsigned rows, hipStream_t stream) {
     if (count == 0U || count > kWideTightGroupMax || rows == 0U || rows > 16U) return hipErrorInvalidValue;
     unsigned outputs[kWideTightGroupMax]{};
-    for (unsigned i = 0; i < count; ++i) outputs[i] = group.w[i].outputs;
+    bool views_admitted = true;
+    for (unsigned i = 0; i < count; ++i) {
+        outputs[i] = group.w[i].outputs;
+        views_admitted = views_admitted && view_streaming_admitted<Format>(group.w[i]);
+    }
     const auto launch = [&]<unsigned Rows>() {
         constexpr unsigned tile = kTightTile<Rows, Format>;
         constexpr auto epilogue = RoundBf16 ? Epilogue::store_tight_rows_bf16 : Epilogue::store_tight_rows;
         if (!plan_tight_blocks(outputs, count, 4U * tile, group.blocks)) return hipErrorInvalidValue;
         if constexpr (Rows <= 4U) {
-            if (strix::core::mall_stream_weights_enabled()) {
+            if (views_admitted && strix::core::mall_stream_weights_enabled()) {
                 grouped_kernel<Rows, tile, Format, epilogue, WideTightGroup, true>
                     <<<group.blocks.total(), 128, 0, stream>>>(group, nullptr, rows);
                 return hipGetLastError();

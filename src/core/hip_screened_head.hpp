@@ -431,6 +431,7 @@ inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened
         ? dense_linear::View{head.q8_data, head.width, head.rows, head.q8_row_bytes}
         : dense_linear::View{reinterpret_cast<const std::uint8_t*>(head.weights), head.width, head.rows,
                              std::size_t{head.width} * sizeof(std::uint16_t)};
+    const bool stream_pass2 = stream_weights && (q8 || dense_linear::bf16_streaming_aligned(view));
     if (fold_pick) {
         const dense_linear::MappedRows mapped{ids, &state->count, capacity};
         const auto run_fold = [&]<bool Streaming>() {
@@ -451,21 +452,21 @@ inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened
                     view, x, y, mapped, state, head.rows, capacity, SoftcapG{head.softcap}, device_reply, fold);
             }
         };
-        if (stream_weights) run_fold.template operator()<true>();
+        if (stream_pass2) run_fold.template operator()<true>();
         else run_fold.template operator()<false>();
         return hipGetLastError();
     }
     if (head.candidates.format != candidates::Format::none) {
         launch_packed_pass2(head, x, 0U, y, state, ids, capacity, 0U, 0U, dim3(grids.pass2), stream);
     } else if (q8) {
-        if (stream_weights)
+        if (stream_pass2)
             dense_linear::mapped_rows_kernel<weight_decode::Format::q8_0, true><<<grids.pass2, 128, 0, stream>>>(
                 view, x, y, dense_linear::MappedRows{ids, &state->count, capacity});
         else
             dense_linear::mapped_rows_kernel<weight_decode::Format::q8_0, false><<<grids.pass2, 128, 0, stream>>>(
                 view, x, y, dense_linear::MappedRows{ids, &state->count, capacity});
     } else {
-        if (stream_weights)
+        if (stream_pass2)
             dense_linear::mapped_rows_kernel<weight_decode::Format::bf16, true><<<grids.pass2, 128, 0, stream>>>(
                 view, x, y, dense_linear::MappedRows{ids, &state->count, capacity});
         else
@@ -770,6 +771,7 @@ inline hipError_t enqueue_screened_greedy_lanes(const screened_head_plan::Launch
         ? dense_linear::View{a.head.q8_data, a.head.width, a.head.rows, a.head.q8_row_bytes}
         : dense_linear::View{reinterpret_cast<const std::uint8_t*>(a.head.weights), a.head.width, a.head.rows,
                              std::size_t{a.head.width} * sizeof(std::uint16_t)};
+    const bool stream_pass2 = stream_weights && (q8 || dense_linear::bf16_streaming_aligned(view));
     if (batched) {
         if (const auto status = hipGetLastError(); status != hipSuccess) return status;
         const auto compact = screened_head_plan::compact_grid(a).grid<dim3>();
@@ -786,12 +788,12 @@ inline hipError_t enqueue_screened_greedy_lanes(const screened_head_plan::Launch
             launch_packed_pass2(a.head, a.x, a.x_stride, y, state, ids, a.capacity,
                 layout.y_stride, layout.ids_stride, pass2, stream);
         else if (q8) {
-            if (stream_weights)
+            if (stream_pass2)
                 rescore_lanes_q8_kernel<true><<<pass2, 128, 0, stream>>>(view, a.x, a.x_stride, y, state, ids, a.capacity, layout);
             else
                 rescore_lanes_q8_kernel<false><<<pass2, 128, 0, stream>>>(view, a.x, a.x_stride, y, state, ids, a.capacity, layout);
         } else {
-            if (stream_weights)
+            if (stream_pass2)
                 rescore_lanes_kernel<true><<<pass2, 128, 0, stream>>>(view, a.x, a.x_stride, y, state, ids, a.capacity, layout);
             else
                 rescore_lanes_kernel<false><<<pass2, 128, 0, stream>>>(view, a.x, a.x_stride, y, state, ids, a.capacity, layout);
@@ -825,14 +827,14 @@ inline hipError_t enqueue_screened_greedy_lanes(const screened_head_plan::Launch
             launch_packed_pass2(a.head, lane_x(l), 0U, lane_y, state + l, lane_ids, a.capacity,
                 0U, 0U, dim3(a.grids.pass2), stream);
         else if (q8) {
-            if (stream_weights)
+            if (stream_pass2)
                 dense_linear::mapped_rows_kernel<weight_decode::Format::q8_0, true><<<a.grids.pass2, 128, 0, stream>>>(
                     view, lane_x(l), lane_y, dense_linear::MappedRows{lane_ids, &state[l].count, a.capacity});
             else
                 dense_linear::mapped_rows_kernel<weight_decode::Format::q8_0, false><<<a.grids.pass2, 128, 0, stream>>>(
                     view, lane_x(l), lane_y, dense_linear::MappedRows{lane_ids, &state[l].count, a.capacity});
         } else {
-            if (stream_weights)
+            if (stream_pass2)
                 dense_linear::mapped_rows_kernel<weight_decode::Format::bf16, true><<<a.grids.pass2, 128, 0, stream>>>(
                     view, lane_x(l), lane_y, dense_linear::MappedRows{lane_ids, &state[l].count, a.capacity});
             else
@@ -1090,7 +1092,8 @@ inline hipError_t enqueue_rescore_rows(const screened_head_plan::RescoreLaunch& 
     if (const auto e = hipGetLastError(); e != hipSuccess) return e;
     const dense_linear::View view{reinterpret_cast<const std::uint8_t*>(a.head.weights), a.head.width, a.head.rows,
                                   std::size_t{a.head.width} * sizeof(std::uint16_t)};
-    const bool stream_weights = strix::core::mall_stream_weights_enabled();
+    const bool stream_weights =
+        strix::core::mall_stream_weights_enabled() && dense_linear::bf16_streaming_aligned(view);
     if (rescore_scatter_fold_enabled()) {
         auto* done = reinterpret_cast<unsigned*>(a.scratch + layout.done);
         for (unsigned l = 0; l < a.lanes; ++l) {

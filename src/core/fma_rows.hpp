@@ -658,14 +658,17 @@ inline hipError_t launch(const Blocked16Group& group, Blocked16Form form, hipStr
         throw std::invalid_argument("fma_rows blocked16: invalid group size");
     detail::Blocked16Launch jobs{group, {}, {}};
     const unsigned outputs = split ? 64 : 8;
+    bool weights_aligned = true;
     for (unsigned q = 0; q < group.count; ++q) {
         if (group.n[q] == 0 || group.n[q] > (kBlockedOutputs - jobs.slots[q]) / group.rows)
             throw std::invalid_argument("fma_rows blocked16: invalid output count");
+        weights_aligned = weights_aligned && group.w[q] != nullptr &&
+                          (reinterpret_cast<std::uintptr_t>(group.w[q]) % 16U) == 0U;
         jobs.first[q + 1] = jobs.first[q] + (group.n[q] + outputs - 1) / outputs;
         jobs.slots[q + 1] = jobs.slots[q] + group.rows * group.n[q];
     }
     const unsigned groups = jobs.first[group.count];
-    const bool stream_weights = strix::core::mall_stream_weights_enabled();
+    const bool stream_weights = weights_aligned && strix::core::mall_stream_weights_enabled();
     const auto run = [&]<bool Streaming>() -> hipError_t {
         switch (form) {
         case Blocked16Form::split: {

@@ -2787,6 +2787,8 @@ void handle_import(const Args& a, const serve::ApiConfig& config, ServeState& st
 // on validate, and commits into the exact same ImportBox scheduler queue on commit (keeping v1 untouched).
 std::unique_ptr<strix::ds41::StateTransferV2Store> make_import_v2_store(const Args& a, ServeState& state, ImportBox& box) {
     strix::ds41::StateTransferV2Store::Config cfg;
+    cfg.max_active = strix::ds41::StateTransferV2Store::server_max_active(a.slots);
+    cfg.lease_seconds = strix::ds41::StateTransferV2Store::server_lease_seconds(a.import_timeout_ms);
     cfg.max_context = a.context;
     cfg.expected_identity = a.import_state_identity;
     cfg.on_validate = [&a](std::span<const std::uint8_t> bytes, std::uint32_t position, std::uint32_t next_token) -> std::shared_ptr<void> {
