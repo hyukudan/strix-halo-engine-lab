@@ -121,10 +121,10 @@ void test_loopback_and_api_planner_url_validation() {
         const std::string err = validate_api_planner_url(lan, false, {});
         check(!err.empty() && err.find("loopback") != std::string::npos &&
               err.find("STRIX_ALLOW_REMOTE_PLANNER=1") != std::string::npos &&
-              err.find("--allow-remote-planner") != std::string::npos &&
               err.find("STRIX_PLANNER_URL") != std::string::npos &&
-              err.find("--planner-url") != std::string::npos,
-              "non-loopback rejected without opt-in and names env/CLI controls");
+              err.find("--allow-remote-planner") == std::string::npos &&
+              err.find("--planner-url") == std::string::npos,
+              "non-loopback rejected without opt-in and names env controls without DS41-only CLI flags");
         check(validate_api_planner_url(lan, true, {}).empty(), "non-loopback allowed with allow_remote=true");
         check(validate_api_planner_url(lan, false, lan).empty(), "non-loopback allowed when matching configured URL");
         check(!validate_api_planner_url(lan, false, "http://192.168.1.99:8080/v1/chat/completions").empty(),

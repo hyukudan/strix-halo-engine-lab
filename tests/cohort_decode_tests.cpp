@@ -1,6 +1,7 @@
 #include "strix/profile/decline.hpp"
 // Host-only tests for the shared multi-request decoder (strix/serve/cohort_decode.hpp) over a fake engine.
 // Invariant: every request's ids equal its solo greedy run, whatever joins, leaves, drafts or row plans happen.
+#include "strix/device_allocation_error.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/group_member_outcomes.hpp"
 #include "strix/serve/async_decode.hpp"
@@ -3169,6 +3170,42 @@ void test_sibling_fork() {
           "aligned native fork: shared 4-row prefix prefilled once");
     for (const auto& result : aligned_results)
         check(result.ids == aligned_ref.at(result.id - 1), "aligned native fork preserves solo ids");
+
+    // Optional sibling fork OOM (host std::bad_alloc or device DeviceAllocationError) must fall back to
+    // cold prefill rather than failing the follower request.
+    for (const bool device_oom : {false, true}) {
+        struct OomForkBackend final : FakeBackend {
+            using FakeBackend::FakeBackend;
+            bool throw_device = false;
+            unsigned fork_attempts = 0;
+            bool supports_lane_fork() const override { return true; }
+            bool fork_lane_from(std::uint32_t, std::uint32_t, std::uint64_t) override {
+                ++fork_attempts;
+                if (throw_device) throw strix::DeviceAllocationError("device malloc: out of memory", 2);
+                throw std::bad_alloc();
+            }
+        };
+        OomForkBackend oom_backend(4, 8, 23);
+        oom_backend.throw_device = device_oom;
+        CohortDecoder oom_decoder(oom_backend, cfg);
+        for (unsigned i = 0; i < 4; ++i) {
+            CohortRequest request;
+            request.id = i + 1;
+            request.prompt = {1, 2, 3, 4, i, 9};
+            request.max_tokens = 8;
+            request.fork_frontier = boundary;
+            oom_decoder.submit(request);
+        }
+        oom_decoder.run();
+        const auto oom_results = oom_decoder.take_finished();
+        check(oom_results.size() == 4 && oom_backend.fork_attempts >= 1,
+              device_oom ? "device OOM fork attempted and completed" : "host OOM fork attempted and completed");
+        for (const auto& result : oom_results) {
+            check(result.error.empty() && result.ids == reference.at(result.id - 1),
+                  device_oom ? "device OOM fork falls back to cold prefill"
+                             : "host OOM fork falls back to cold prefill");
+        }
+    }
 }
 
 void test_sibling_frontier_checkpoint_home() {

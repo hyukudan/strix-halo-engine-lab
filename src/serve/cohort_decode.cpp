@@ -49,6 +49,7 @@
 #include <limits>
 #include <locale>
 #include <map>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -2747,8 +2748,20 @@ void CohortDecoder::admit() {
                         n >= p.size() || n >= peer->request.prompt.size() ||
                         !std::equal(p.begin(), p.begin() + static_cast<std::ptrdiff_t>(n), peer->request.prompt.begin()))
                         continue;
-                    if (backend_.fork_lane_from(src, index, n)) {
-                        restored = n;
+                    try {
+                        if (backend_.fork_lane_from(src, index, n)) {
+                            restored = n;
+                            break;
+                        }
+                    } catch (const std::bad_alloc& ex) {
+                        std::fprintf(stderr,
+                            "strix: optional lane fork (%u -> %u, %llu rows) out of host memory (%s); falling back to cold prefill\n",
+                            src, static_cast<unsigned>(index), static_cast<unsigned long long>(n), ex.what());
+                        break;
+                    } catch (const DeviceAllocationError& ex) {
+                        std::fprintf(stderr,
+                            "strix: optional lane fork (%u -> %u, %llu rows) out of device memory (%s); falling back to cold prefill\n",
+                            src, static_cast<unsigned>(index), static_cast<unsigned long long>(n), ex.what());
                         break;
                     }
                 }

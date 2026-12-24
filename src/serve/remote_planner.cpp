@@ -310,8 +310,8 @@ std::string validate_api_planner_url(
         (configured_planner_url.empty() || url != configured_planner_url) &&
         !is_loopback_planner_url(url)) {
         return "non-loopback planner_url requires explicit server-side opt-in "
-               "(STRIX_ALLOW_REMOTE_PLANNER=1 / --allow-remote-planner / allow_remote_planner) "
-               "or a matching configured planner_url (STRIX_PLANNER_URL / --planner-url)";
+               "(STRIX_ALLOW_REMOTE_PLANNER=1 / allow_remote_planner) "
+               "or a matching configured planner_url (STRIX_PLANNER_URL)";
     }
     return {};
 }

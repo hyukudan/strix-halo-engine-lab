@@ -473,7 +473,7 @@ int main(int argc, char** argv) {
     auto c = std::make_shared<ServeHealthRecord>();
     c->context_tokens = 8192; c->slots = 1;
     c->prefix_host_bytes = 0;
-    c->build_info = parse_json(R"({"version":"0.1.0","git_sha":"/secret/account","compiler_id":"secret-host","argv":"secret-token","hostname":"private-host"})");
+    c->build_info = parse_json(R"({"version":"0.1.0","git_sha":"/secret/account","compiler_id":"secret-host","argv":"secret-token","hostname":"private-host","target_isa":["gfx1151","sm_120a-real","sm_120","sm_89","sm_120/secret","sm_evil"]})");
     c->asset_verification = parse_json(R"({"model_key":"private-host","member":"/secret/account"})");
     c->draft_profile = "/secret/account";
     ScriptedProbe probe;
@@ -538,8 +538,15 @@ int main(int argc, char** argv) {
         check(probe.reads == reads_before, "legacy never reads provider");
         env("STRIX_SERVE_HEALTH_RECORD", nullptr);
     }
-    for (const char* seed : {"/secret/account", "private-host", "secret-token", "secret-host"})
+    for (const char* seed : {"/secret/account", "private-host", "secret-token", "secret-host", "sm_evil"})
         check(result.body.find(seed) == std::string::npos, "privacy seed absent");
+    {
+        const auto& isas = at(at(at(j, "release"), "build_info"), "target_isa").as_array();
+        std::vector<std::string> got;
+        for (const auto& item : isas) got.push_back(item.as_string());
+        check(got == std::vector<std::string>{"gfx1151", "sm_120a-real", "sm_120", "sm_89"},
+              "health target_isa preserves valid gfx* and sm_* entries and filters invalid ones");
+    }
     check(at(j, "model").as_string() == legacy.model_id, "configured public model preserved and escaped");
     for (const auto state : {BackendState::starting, BackendState::probe_pending, BackendState::unresponsive, BackendState::failed, BackendState::draining}) {
         probe.value.state = state; check(get(api).status == 503, "nonresponsive state 503");

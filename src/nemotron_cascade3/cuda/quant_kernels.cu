@@ -2575,76 +2575,19 @@ void Fp8LtRunner::gemm_f32(const std::uint8_t* w_fp8, const std::uint8_t* x_fp8,
             impl_->pref, kMaxAlgos, results, &found);
         const std::size_t avail_ws = workspace ? workspace_bytes : 0U;
         int best_idx = -1;
-        int valid_count = 0;
+        // Pick the first valid heuristic candidate deterministically on the request path.
+        // Live timing with cudaEventSynchronize would serialize multi-stream MoE prefill
+        // and introduce non-deterministic algorithm selection across concurrent streams.
         if (st == CUBLAS_STATUS_SUCCESS && found > 0) {
             for (int i = 0; i < found; ++i) {
                 if (results[i].state == CUBLAS_STATUS_SUCCESS &&
                     results[i].workspaceSize <= avail_ws) {
-                    if (best_idx < 0) best_idx = i;
-                    ++valid_count;
+                    best_idx = i;
+                    break;
                 }
             }
         }
         if (best_idx >= 0) {
-            if (valid_count > 1) {
-                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-                const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_status);
-                if (cap_err != cudaSuccess) (void)cudaGetLastError();
-                if (cap_err == cudaSuccess && cap_status == cudaStreamCaptureStatusNone) {
-                    cudaEvent_t ev0{}, ev1{};
-                    if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
-                        const float tune_beta = 0.0f;
-                        float best_ms = 1e30f;
-                        int tuned_idx = -1;
-                        for (int i = 0; i < found; ++i) {
-                            if (results[i].state != CUBLAS_STATUS_SUCCESS ||
-                                results[i].workspaceSize > avail_ws) {
-                                continue;
-                            }
-                            if (cublasLtMatmul(impl_->handle, impl_->desc, &alpha,
-                                               w_fp8, p.layout_a, x_fp8, p.layout_b, &tune_beta,
-                                               y_f32, p.layout_c, y_f32, p.layout_c,
-                                               &results[i].algo, workspace, results[i].workspaceSize,
-                                               stream) != CUBLAS_STATUS_SUCCESS) {
-                                (void)cudaGetLastError();
-                                continue;
-                            }
-                            if (cudaEventRecord(ev0, stream) != cudaSuccess) {
-                                (void)cudaGetLastError();
-                                continue;
-                            }
-                            bool ok = true;
-                            for (int r = 0; r < 3; ++r) {
-                                if (cublasLtMatmul(impl_->handle, impl_->desc, &alpha,
-                                                   w_fp8, p.layout_a, x_fp8, p.layout_b, &tune_beta,
-                                                   y_f32, p.layout_c, y_f32, p.layout_c,
-                                                   &results[i].algo, workspace, results[i].workspaceSize,
-                                                   stream) != CUBLAS_STATUS_SUCCESS) {
-                                    (void)cudaGetLastError();
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if (!ok) continue;
-                            if (cudaEventRecord(ev1, stream) != cudaSuccess ||
-                                cudaEventSynchronize(ev1) != cudaSuccess) {
-                                (void)cudaGetLastError();
-                                continue;
-                            }
-                            float ms = 1e30f;
-                            if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms < best_ms) {
-                                best_ms = ms;
-                                tuned_idx = i;
-                            }
-                        }
-                        if (tuned_idx >= 0) best_idx = tuned_idx;
-                    } else {
-                        (void)cudaGetLastError();
-                    }
-                    if (ev1) (void)cudaEventDestroy(ev1);
-                    if (ev0) (void)cudaEventDestroy(ev0);
-                }
-            }
             p.algo = results[best_idx].algo;
             p.ws_size = results[best_idx].workspaceSize;
             p.valid = true;

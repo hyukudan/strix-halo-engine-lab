@@ -1039,6 +1039,13 @@ struct ApiService::Impl {
                 config.planner_url = env_planner;
             }
         }
+        if (!config.planner_url.empty()) {
+            if (const auto err = validate_api_planner_url(
+                    config.planner_url, /*allow_remote=*/true, config.planner_url);
+                !err.empty()) {
+                throw std::invalid_argument("invalid planner_url (STRIX_PLANNER_URL): " + err);
+            }
+        }
         if (!config.prefix_intermediate_limit) config.prefix_intermediate_limit = prefix_intermediate_limit();
         if (config.prefix_mark_block && config.prefix_intermediate_limit.value_or(0)) (void)prefix_replay_tail();
         build_media();

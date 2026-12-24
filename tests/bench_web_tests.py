@@ -1122,6 +1122,25 @@ class StatsTests(unittest.TestCase):
         # Single-arm runs return empty ab list.
         self.assertEqual(web_runner.summarize_ab(samples, [{"name": "base"}]), [])
 
+        # Multi-turn arms on the same origin receive per-arm nonce salts, so prompt_sha256 differs.
+        # In that case, ids must be reported as "unavailable" rather than "mismatch".
+        salted_samples = []
+        for p in range(4):
+            salted_samples.append({
+                "arm": "base", "workload": "multi_turn", "c": 1, "pass": p, "lane": 0, "turn": 0,
+                "warmup": False, "valid": True, "prompt_sha256": f"prompt-a-{p}", "ids_sha256": f"id-a-{p}",
+                "decode_tok_s": 100.0 + (p % 2) * 0.2, "tpot_ms": 10.0 - (p % 2) * 0.02,
+            })
+            salted_samples.append({
+                "arm": "fast", "workload": "multi_turn", "c": 1, "pass": p, "lane": 0, "turn": 0,
+                "warmup": False, "valid": True, "prompt_sha256": f"prompt-b-{p}", "ids_sha256": f"id-b-{p}",
+                "decode_tok_s": 120.0 + (p % 2) * 0.2, "tpot_ms": 8.33 - (p % 2) * 0.02,
+            })
+        salted_ab = web_runner.summarize_ab(salted_samples, arms)
+        salted_by_metric = {row["metric"]: row for row in salted_ab}
+        self.assertEqual(salted_by_metric["decode_tok_s"]["ids"], "unavailable")
+        self.assertEqual(salted_by_metric["tpot_ms"]["ids"], "unavailable")
+
         # End-to-end 2-arm runner execution populates run_doc["ab"].
         srv_a = FakeSSEServer()
         srv_b = FakeSSEServer()
