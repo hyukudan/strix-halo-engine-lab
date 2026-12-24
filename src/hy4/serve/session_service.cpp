@@ -174,8 +174,8 @@ Options parse_options(std::span<const std::string> arguments) {
         } else if (a == "--peer") o.peer = value();
         else if (a == "--transport") {
             o.transport = value();
-            if (o.transport != "tcp" && o.transport != "usb4auto")
-                throw std::invalid_argument("--transport expects tcp or usb4auto");
+            if (o.transport != "tcp" && o.transport != "usb4auto" && o.transport != "usb4gpu")
+                throw std::invalid_argument("--transport expects tcp, usb4auto or usb4gpu");
         } else if (a == "--prefill-route") {
             o.prefill_route = value();
             o.prefill_route_given = true;
@@ -214,8 +214,13 @@ Options parse_options(std::span<const std::string> arguments) {
         if (!valid_prefill_route(o.prefill_route))
             throw std::invalid_argument("--prefill-route expects auto, one, stages or ring");
         o.tp_speculation = envcfg::flag("STRIX_HY4_TP_SERVE_SPEC", true);
+        o.tp_device_exchange = envcfg::flag("STRIX_HY4_TP_DEVICE_EXCHANGE", false);
+        if (o.transport == "usb4gpu" && !o.tp_device_exchange)
+            throw std::invalid_argument("--transport usb4gpu requires STRIX_HY4_TP_DEVICE_EXCHANGE=1");
     }
     if (o.pair_cut != 0U) {
+        if (o.transport == "usb4gpu")
+            throw std::invalid_argument("--transport usb4gpu requires --tp2");
         if (!o.pair_rank || o.slots < 2U || o.slots > hipbind::rows::kMaxVerifyRows)
             throw std::invalid_argument("Hy4 pair requires --rank 0|1 and --slots 2..8");
         if (!exact_tier && !lossy_tier)
@@ -326,6 +331,8 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
                                           options.prefill_route_given ? "cli"
                                           : options.prefill_route_from_env ? "env STRIX_HY4_TP_PREFILL_ROUTE"
                                                                            : "builtin"));
+        values.set("device_exchange", entry(sv::Json(options.tp_device_exchange),
+                                            options.tp_device_exchange ? "env STRIX_HY4_TP_DEVICE_EXCHANGE" : "builtin"));
     }
     if (options.pair_cut != 0U) {
         values.set("pair_cut", entry(sv::Json(std::uint64_t{options.pair_cut}), "cli"));
@@ -499,8 +506,9 @@ const char* usage() {
            "  --tp2 --rank 0|1          tensor pair with one slot: exact speculative decode, drafters on rank 0\n"
            "                            (--profile, --prompt-rows, --head-q8 and --dfly as on one node;\n"
            "                            --prefill-route auto|one|stages|ring, also STRIX_HY4_TP_PREFILL_ROUTE;\n"
-           "                            STRIX_HY4_TP_SERVE_SPEC=0 decodes plain)\n"
-           "  --transport usb4auto|tcp --peer HOST --pair-port N\n"
+           "                            STRIX_HY4_TP_SERVE_SPEC=0 decodes plain;\n"
+           "                            STRIX_HY4_TP_DEVICE_EXCHANGE=1 enables usb4gpu DeviceExchange A/B)\n"
+           "  --transport usb4auto|usb4gpu|tcp --peer HOST --pair-port N\n"
            "  --prefix-cache-mb N [--sessions]  lane retention budget (one node and layer pair)\n"
            "  --print-effective-config  print the effective values and the serve-only levers, then exit\n";
 }

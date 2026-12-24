@@ -266,6 +266,10 @@ void test_route_split() {
     check(pr::gather_route_label(pr::GatherRoute::device_direct, 65536U) ==
               std::string("device direct (stream-ordered) above 65536 B; staged (host-staged exchange) up to 65536 B"), "split label");
     check(pr::gather_route_label(pr::GatherRoute::device_direct, 0U) == std::string("device direct (stream-ordered)"), "plain label");
+    check(std::string(pr::gather_route_key(pr::GatherRoute::staged)) == "staged" &&
+              std::string(pr::gather_route_key(pr::GatherRoute::device_direct)) == "device_direct" &&
+              std::string(pr::gather_route_key(pr::GatherRoute::channel)) == "channel",
+          "gather_route_key canonical names");
     Legacy legacy;
     Fast fast;
     Link d(0U, pr::GatherRoute::device_direct, &legacy, &fast, 65536U);

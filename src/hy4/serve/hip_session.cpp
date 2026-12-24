@@ -584,8 +584,11 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     auto local = std::make_shared<TensorAssets>(std::move(native), speculative, rank, window_band);
     if (!options.peer.empty()) pair::set_env("HY4_SERVE_PEER", options.peer.c_str());
     if (!options.transport.empty()) pair::set_env("HY4_SERVE_TRANSPORT", options.transport.c_str());
+    else if (options.tp_device_exchange) pair::set_env("HY4_SERVE_TRANSPORT", "usb4gpu");
     const bool use_channel = envcfg::flag("STRIX_TP_CHANNEL", true);
-    auto opened = pair::open_device_link(rank, "HY4_SERVE", options.pair_port, false);
+    auto opened = pair::open_device_link(rank, "HY4_SERVE", options.pair_port, options.tp_device_exchange);
+    const bool direct_open = opened.direct != nullptr;
+    const std::string transport_receipt = opened.receipt;
     local->gather.emplace(std::move(opened), rank, std::size_t{2} << 20U, local->forward.stream_handle(), use_channel);
     auto& transport = local->gather->host_transport();
     const dist::PairAbortOnUnwind abort(&transport, rank);
@@ -605,7 +608,9 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                           envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true), envcfg::flag("STRIX_ENGRAM_WINDOW_READ", true),
                           envcfg::flag("STRIX_INDEX_GROUP_WINDOW", true),
                           // Agree on the pair's route. Only rank 0 needs the drafter weights.
-                          decode.tensor_contract(), use_channel ? 1U : 0U, local->options.prompt_window_band};
+                          decode.tensor_contract(),
+                          (use_channel ? 1ULL : 0ULL) | (direct_open ? 2ULL : 0ULL),
+                          local->options.prompt_window_band};
         (void)pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); });
     }
     local->lane.set_tp_prime({&*local->gather, rank, options.prefill_route, model_content_identity_hex(model)});
@@ -621,7 +626,11 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     } else {
         local->forward.enable_tp(rank, local->gather->callback());
     }
-    std::cout << "hy4 serve tp2 rank=" << rank << " route=" << local->gather->route_name() << " slots=1 speculation="
+    const auto gather_route_key = std::string(pair::gather_route_key(local->gather->route()));
+    const auto gather_route_label = local->gather->route_label();
+    std::cout << "hy4 serve tp2 rank=" << rank << " route=" << gather_route_label
+              << (transport_receipt.empty() ? std::string{} : " transport=" + transport_receipt)
+              << " slots=1 speculation="
               << (speculative ? "on drafters=" + std::string(local->lane.drafters()) : std::string("off")) << priced
               << " prompt="
               << (local->options.prompt_rows != 0U ? "windows rows=" + std::to_string(local->options.prompt_rows)
@@ -660,11 +669,12 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     api.request_timings = true;
     api.strict_context_limit = true;
     api.capabilities_extra = [common = std::move(api.capabilities_extra), drafters = std::string(local->lane.drafters()),
-                              prefill_route = options.prefill_route](
+                              prefill_route = options.prefill_route, gather_route_key, gather_route_label](
                                   sv::Json& out) {
         common(out);
         out.set("placement", sv::Json("tensor"));
-        out.set("gather_route", sv::Json("staged"));
+        out.set("gather_route", sv::Json(gather_route_key));
+        out.set("gather_route_label", sv::Json(gather_route_label));
         out.set("prefill_route", sv::Json(prefill_route));
         out.set("hy4_drafters", sv::Json(drafters));
     };

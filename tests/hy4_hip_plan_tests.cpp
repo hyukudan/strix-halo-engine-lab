@@ -638,6 +638,28 @@ void check_indexer_binding() {
     }
 }
 
+void check_world3_stage_plan() {
+    // 3x Strix prefill stage-map planning on Hy4's 42 layers (world=3; TP3 remains disallowed).
+    const auto p2 = hb::pair_stage_plan(8192U, 42U, 2048U);
+    CHECK(p2.map.world == 2U && p2.map.layers() == 42U && p2.map.stages() == 2U * p2.map.virtual_stages());
+    for (const std::size_t prompt : {std::size_t{8192U}, std::size_t{32768U}}) {
+        for (const std::uint32_t width : {0U, 2048U}) {
+            const auto p3 = hb::pair_stage_plan(prompt, 42U, width, 3U);
+            CHECK(p3.map.world == 3U);
+            CHECK(p3.map.layers() == 42U);
+            CHECK(p3.map.cuts.front() == strix::pair::StageCut(0U));
+            CHECK(p3.map.cuts.back() == strix::pair::StageCut(42U));
+            CHECK(p3.map.stages() == 3U * p3.map.virtual_stages());
+            CHECK(p3.map.virtual_stages() >= 1U && p3.map.virtual_stages() <= 3U);
+            for (std::uint32_t s = 0; s < p3.map.stages(); ++s)
+                CHECK(p3.map.cuts[s + 1U].layer - p3.map.cuts[s].layer >= 4U);
+        }
+    }
+    const auto line3 = strix::pair::StageMap::parse("0,14,28,42", 42U, 3U);
+    CHECK(line3.world == 3U && line3.stages() == 3U && line3.virtual_stages() == 1U &&
+          line3.owns(0U, 0U) && line3.owns(1U, 14U) && line3.owns(2U, 28U));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -649,6 +671,7 @@ int main(int argc, char** argv) {
         check_indexer_binding();
         check_prompt_plan();
         check_stage_windows();
+        check_world3_stage_plan();
         check_profile();
         check_profile_regime();
         check_profile_pf_mha();
