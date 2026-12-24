@@ -2283,8 +2283,10 @@ int main(int argc, char** argv) try {
                     R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})");
                 check(refused.status == 400 &&
                       refused.body.find("STRIX_ALLOW_REMOTE_PLANNER=1") != std::string::npos &&
-                      refused.body.find("--allow-remote-planner") != std::string::npos,
-                      "default env refuses non-loopback planner_url and names opt-in controls");
+                      refused.body.find("STRIX_PLANNER_URL") != std::string::npos &&
+                      refused.body.find("--allow-remote-planner") == std::string::npos &&
+                      refused.body.find("--planner-url") == std::string::npos,
+                      "default env refuses non-loopback planner_url and names env opt-in controls");
             }
             {
                 const ScopedEnv allow_off("STRIX_ALLOW_REMOTE_PLANNER", "false");
@@ -2356,11 +2358,15 @@ int main(int argc, char** argv) try {
             {
                 const ScopedEnv clear_allow("STRIX_ALLOW_REMOTE_PLANNER", nullptr);
                 const ScopedEnv bad_url("STRIX_PLANNER_URL", "https://127.0.0.1:8443/v1/chat/completions");
-                ApiService bad_url_api(config, tokenizer, queue, engine.context_tokens(), false);
-                const auto reply = post_local(bad_url_api,
-                    R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":512,"strix":{"skeleton":"on"}})");
-                check(reply.status == 500 && reply.body.find("misconfigured server planner_url") != std::string::npos,
-                      "misconfigured https:// STRIX_PLANNER_URL returns 500");
+                bool threw = false;
+                try {
+                    ApiService bad_url_api(config, tokenizer, queue, engine.context_tokens(), false);
+                } catch (const std::invalid_argument& e) {
+                    const std::string msg = e.what();
+                    threw = msg.find("STRIX_PLANNER_URL") != std::string::npos &&
+                            msg.find("https://") != std::string::npos;
+                }
+                check(threw, "invalid https:// STRIX_PLANNER_URL throws std::invalid_argument at startup");
             }
         }
         // A terminal receipt parse throws inside ApiService after SSE headers. The API must let the server close

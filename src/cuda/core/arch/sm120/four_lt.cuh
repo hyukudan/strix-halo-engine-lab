@@ -206,6 +206,10 @@ public:
                 plan.lt.prepare(plan.stripe,shape.second,rows,nullptr,nullptr,budget,shape.first,
                                 can_tune?weights:nullptr,can_tune?input:nullptr,
                                 can_tune?output:nullptr,can_tune?work:nullptr);
+            if (can_tune) {
+                status=cudaStreamSynchronize(nullptr);
+                if (status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+            }
         } catch (...) {
             cudaFree(work);
             throw;

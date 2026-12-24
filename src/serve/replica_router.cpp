@@ -667,7 +667,7 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
             if (keep) { chosen = best; reason = RouteReason::prefix; }
             chosen_fraction = fraction(keep ? best : least);
         }
-    } else if (holds && policy && !request.prompt_bytes.empty()) {
+    } else if (holds && policy && request.full_prompt && !request.prompt_bytes.empty()) {
         std::size_t depth = 0, at = 0;
         for_each_block(request.prompt_bytes, [&](std::uint64_t key) {
             ++at;

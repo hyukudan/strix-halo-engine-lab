@@ -590,6 +590,7 @@ void session_prefix_pricing() {
     auto turn1 = job(8192, 32);
     turn1.session_key = "sess-long";
     turn1.prompt_bytes = history;
+    turn1.full_prompt = true;
     const auto holder = router.place(turn1, states);
     require(holder < 2, "initial session placement");
     router.first_token(holder, turn1);
@@ -610,6 +611,7 @@ void session_prefix_pricing() {
     auto followup = job(8192, 32);
     followup.session_key = "sess-long";
     followup.prompt_bytes = followup_prompt;
+    followup.full_prompt = true;
     AdmissionDrain drain;
     require(router.place(followup, states, 0, &drain) == holder && router.last_reason() == RouteReason::session,
             "cached session follow-up refused on busy holder");
@@ -620,13 +622,22 @@ void session_prefix_pricing() {
             std::isfinite(last.marginal_ms), "session hit priced as cold prompt");
     router.finished(holder, followup);
 
+    // A delta request (/v1/sessions/* with full_prompt == false) must NOT earn prefix credit from
+    // matching bytes and must still be deferred on a busy holder.
+    auto delta = followup;
+    delta.full_prompt = false;
+    require(router.place(delta, states, 0, &drain) == kNoReplica && router.last_reason() == RouteReason::saturated &&
+            drain.requested == (1ULL << holder) && router.cluster_counters().prefill_deferrals == 1,
+            "delta session follow-up earned false prefix credit");
+
     // An unmatched long prompt on the same busy session holder is still deferred.
     const std::string cold_prompt(256, 'z');
     auto cold = job(8192, 32);
     cold.session_key = "sess-long";
     cold.prompt_bytes = cold_prompt;
+    cold.full_prompt = true;
     require(router.place(cold, states, 0, &drain) == kNoReplica && router.last_reason() == RouteReason::saturated &&
-            drain.requested == (1ULL << holder) && router.cluster_counters().prefill_deferrals == 1,
+            drain.requested == (1ULL << holder) && router.cluster_counters().prefill_deferrals == 2,
             "cold session follow-up bypassed unprotected prefill deferral");
 
     // With prefix_credit == 0, even a matching session prefix gets no credit and is deferred on a busy holder.

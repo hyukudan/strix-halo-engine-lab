@@ -356,14 +356,30 @@ def summarize_ab(samples: list[dict[str, Any]], arms: list[dict[str, Any]]) -> l
 
         compared_ids = 0
         mismatched_ids = False
+        prompts_differ = False
         for key in common_keys:
+            prompt_a = a_map[key].get("prompt_sha256")
+            prompt_b = b_map[key].get("prompt_sha256")
+            if (
+                isinstance(prompt_a, str)
+                and prompt_a
+                and isinstance(prompt_b, str)
+                and prompt_b
+                and prompt_a != prompt_b
+            ):
+                prompts_differ = True
+                continue
             id_a = a_map[key].get("ids_sha256")
             id_b = b_map[key].get("ids_sha256")
             if isinstance(id_a, str) and id_a and isinstance(id_b, str) and id_b:
                 compared_ids += 1
                 if id_a != id_b:
                     mismatched_ids = True
-        ids_status = "unavailable" if compared_ids == 0 else ("mismatch" if mismatched_ids else "exact")
+        ids_status = (
+            "unavailable"
+            if (prompts_differ or compared_ids == 0)
+            else ("mismatch" if mismatched_ids else "exact")
+        )
 
         for metric in METRIC_NAMES:
             a_vals = [a_map[k].get(metric) for k in common_keys]

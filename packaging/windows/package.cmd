@@ -10,9 +10,9 @@ set "MODE=%~2"
 set "ARCHS=%~3"
 set "TIERSTREAM=%~4"
 rem No labels or goto: cmd mis-scans labels in LF-only batch files (the repository stores text as LF).
-set "USAGE=usage: package.cmd BUILD_DIR qwen|ds41|core|full|all|all-families [CUDA_ARCHS, default 120a-real] [TIERSTREAM_DIR, ds41/all/all-families]"
+set "USAGE=usage: package.cmd BUILD_DIR qwen|ds41|core|full|all|all-families [CUDA_ARCHS, default 120] [TIERSTREAM_DIR, ds41/all/all-families]"
 if "%BUILD%"=="" (echo %USAGE% & exit /b 2)
-if "%ARCHS%"=="" set "ARCHS=120a-real"
+if "%ARCHS%"=="" set "ARCHS=120"
 if /i "%MODE%"=="all" set "MODE=cuda-all"
 if /i "%MODE%"=="cuda-all" (
   if "%TIERSTREAM%"=="" (echo %USAGE% & exit /b 2)
