@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 # Ensure tools/ is importable so we reuse tools/serve_bench.py directly.
 _TOOLS_DIR = str(Path(__file__).resolve().parents[2])
@@ -34,7 +35,9 @@ from . import SCHEMA  # noqa: E402
 from .store import RunStore, sanitize_secrets  # noqa: E402
 
 DEFAULT_SUITE_PATH = Path(__file__).resolve().parent / "suite_core_v1.json"
-METRIC_NAMES = ("prefill_tok_s", "decode_tok_s", "effective_tok_s", "tpot_ms")
+METRIC_NAMES = ("prefill_tok_s", "decode_tok_s", "effective_tok_s", "tpot_ms", "ttft_ms")
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+DEFAULT_MAX_RETAINED_JOBS = 16
 
 
 class RunConflictError(RuntimeError):
@@ -78,14 +81,14 @@ def longctx_filler(chars: int) -> str:
 
 def deterministic_nonce(
     seed: int,
-    arm_name: str,
     workload_id: str,
     concurrency: int,
     pass_idx: int,
     lane_idx: int,
     turn_idx: int = 0,
 ) -> str:
-    raw = f"{seed}:{arm_name}:{workload_id}:{concurrency}:{pass_idx}:{lane_idx}:{turn_idx}".encode("utf-8")
+    """Deterministic per-pass nonce independent of arm name so A/B arms receive identical prompts."""
+    raw = f"{seed}:{workload_id}:{concurrency}:{pass_idx}:{lane_idx}:{turn_idx}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -332,6 +335,60 @@ def _new_run_id() -> str:
     return f"{ts}-{secrets.token_hex(2)}"
 
 
+def _url_origin(url: str) -> tuple[str, str, int]:
+    """Parse and strictly validate an http/https target URL, returning (scheme, host, port)."""
+    if not isinstance(url, str):
+        raise SuiteError("target URL must be a string")
+    cleaned = url.strip()
+    if not cleaned:
+        raise SuiteError("target URL must not be empty")
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
+        raise SuiteError("target URL contains whitespace or control characters")
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise SuiteError(f"disallowed target URL scheme: {scheme or '<none>'} (only http/https allowed)")
+    if parsed.username is not None or parsed.password is not None:
+        raise SuiteError("target URL must not contain credentials")
+    if parsed.query or parsed.fragment:
+        raise SuiteError("target URL must not contain query or fragment")
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise SuiteError("target URL missing hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise SuiteError(f"invalid port in target URL: {exc}") from exc
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, hostname, effective_port)
+
+
+def is_loopback_url(url: str) -> bool:
+    """Return True iff url is a valid http/https URL pointing to a loopback host."""
+    try:
+        _, hostname, _ = _url_origin(url)
+    except SuiteError:
+        return False
+    return hostname in LOOPBACK_HOSTS
+
+
+def validate_target_url(
+    url: str,
+    *,
+    allowed_origins: set[tuple[str, str, int]] | None = None,
+) -> str:
+    """Validate an arm target URL against SSRF and disallowed schemes."""
+    origin = _url_origin(url)
+    _, hostname, _ = origin
+    if hostname in LOOPBACK_HOSTS:
+        return url.strip()
+    if allowed_origins is not None and origin in allowed_origins:
+        return url.strip()
+    raise SuiteError(
+        f"target URL host {hostname!r} is not loopback (use 127.0.0.1/localhost/[::1] or --allow-target)"
+    )
+
+
 def _chat_endpoint(base_url: str) -> str:
     clean = base_url.rstrip("/")
     if clean.endswith("/v1/chat/completions") or clean.endswith("/v1/completions"):
@@ -442,11 +499,20 @@ class BenchRunner:
         suite_path: str | Path | None = None,
         default_target_url: str = "http://127.0.0.1:8080",
         request_timeout: float = 300.0,
+        allowed_targets: list[str] | set[str] | tuple[str, ...] | None = None,
+        allow_env_api_key_non_loopback: bool = False,
+        max_retained_jobs: int = DEFAULT_MAX_RETAINED_JOBS,
     ) -> None:
         self.store = store
         self.suite_path = Path(suite_path) if suite_path is not None else DEFAULT_SUITE_PATH
-        self.default_target_url = default_target_url
+        self._default_target_origin = _url_origin(default_target_url)
+        self.default_target_url = default_target_url.strip()
+        self._allowed_target_origins: set[tuple[str, str, int]] = {self._default_target_origin}
+        for target in allowed_targets or ():
+            self._allowed_target_origins.add(_url_origin(target))
+        self.allow_env_api_key_non_loopback = bool(allow_env_api_key_non_loopback)
         self.request_timeout = request_timeout
+        self._max_retained_jobs = max(1, int(max_retained_jobs))
         self._lock = threading.Lock()
         self._active_job: RunJob | None = None
         self._jobs: dict[str, RunJob] = {}
@@ -496,6 +562,32 @@ class BenchRunner:
     def get_job(self, run_id: str) -> RunJob | None:
         with self._lock:
             return self._jobs.get(run_id)
+
+    def _prune_jobs_locked(self) -> None:
+        """Evict oldest finished jobs when in-memory cache exceeds max_retained_jobs."""
+        if len(self._jobs) <= self._max_retained_jobs:
+            return
+        for candidate_id in list(self._jobs.keys()):
+            if len(self._jobs) <= self._max_retained_jobs:
+                break
+            candidate = self._jobs[candidate_id]
+            if candidate is self._active_job or not candidate.done_event.is_set():
+                continue
+            self._jobs.pop(candidate_id, None)
+
+    def forget_job(self, run_id: str) -> bool:
+        """Remove a non-active run from in-memory job cache (e.g. on DELETE)."""
+        with self._lock:
+            if (
+                self._active_job is not None
+                and self._active_job.run_id == run_id
+                and not self._active_job.done_event.is_set()
+            ):
+                return False
+            job = self._jobs.pop(run_id, None)
+        if job is not None:
+            job.finish()
+        return True
 
     def cancel_run(self, run_id: str) -> bool:
         with self._lock:
@@ -554,13 +646,25 @@ class BenchRunner:
         if not isinstance(raw_arms, list):
             raise SuiteError("arms must be a list")
         arms: list[dict[str, Any]] = []
+        arm_api_keys: dict[int, str] = {}
         for idx, raw_arm in enumerate(raw_arms):
             if isinstance(raw_arm, str):
-                arms.append({"name": raw_arm, "url": self.default_target_url, "model": ""})
+                validated_url = validate_target_url(
+                    self.default_target_url,
+                    allowed_origins=self._allowed_target_origins,
+                )
+                arms.append({"name": raw_arm, "url": validated_url, "model": ""})
             elif isinstance(raw_arm, dict):
+                raw_arm_key = raw_arm.get("api_key")
+                if isinstance(raw_arm_key, str) and raw_arm_key:
+                    arm_api_keys[idx] = raw_arm_key
                 arm_clean = sanitize_secrets(dict(raw_arm))
                 arm_clean.setdefault("name", chr(ord("A") + idx))
                 arm_clean.setdefault("url", self.default_target_url)
+                arm_clean["url"] = validate_target_url(
+                    arm_clean["url"],
+                    allowed_origins=self._allowed_target_origins,
+                )
                 arm_clean.setdefault("model", "")
                 arms.append(arm_clean)
             else:
@@ -578,72 +682,105 @@ class BenchRunner:
                 raise RunConflictError(f"run {self._active_job.run_id} is already active")
             self._active_job = job
             self._jobs[run_id] = job
+            self._prune_jobs_locked()
 
-        plan = {
-            "passes": passes,
-            "warmup": warmup,
-            "concurrency": concurrency,
-            "workloads": selected_ids,
-            "order": str(spec.get("order", "sequential")),
-            "seed": seed,
-            "temperature": temperature,
-            "return_token_emissions": return_token_emissions,
-        }
-        run_doc = {
-            "schema": SCHEMA,
-            "id": run_id,
-            "status": "running",
-            "created_at": _now_iso(),
-            "finished_at": None,
-            "suite": {
-                "id": suite_data["id"],
-                "version": suite_data["version"],
-                "sha256": sha,
-            },
-            "client": _client_info(),
-            "hardware": {
-                "label": "",
-                "gpu": "",
-                "driver": "",
-                "memory_bytes": 0,
-                "power_mode": "",
-            },
-            "arms": arms,
-            "plan": plan,
-            "summary": [],
-            "ab": [],
-        }
-        label = {
-            "name": spec.get("name", ""),
-            "tags": spec.get("tags", []),
-            "notes": spec.get("notes", ""),
-        }
-        self.store.create_run(run_id, run_doc, label=label)
+        started = False
+        try:
+            plan = {
+                "passes": passes,
+                "warmup": warmup,
+                "concurrency": concurrency,
+                "workloads": selected_ids,
+                "order": str(spec.get("order", "sequential")),
+                "seed": seed,
+                "temperature": temperature,
+                "return_token_emissions": return_token_emissions,
+            }
+            run_doc = {
+                "schema": SCHEMA,
+                "id": run_id,
+                "status": "running",
+                "created_at": _now_iso(),
+                "finished_at": None,
+                "suite": {
+                    "id": suite_data["id"],
+                    "version": suite_data["version"],
+                    "sha256": sha,
+                },
+                "client": _client_info(),
+                "hardware": {
+                    "label": "",
+                    "gpu": "",
+                    "driver": "",
+                    "memory_bytes": 0,
+                    "power_mode": "",
+                },
+                "arms": arms,
+                "plan": plan,
+                "summary": [],
+                "ab": [],
+            }
+            label = {
+                "name": spec.get("name", ""),
+                "tags": spec.get("tags", []),
+                "notes": spec.get("notes", ""),
+            }
+            self.store.create_run(run_id, run_doc, label=label)
 
-        worker = threading.Thread(
-            target=self._execute_run,
-            args=(
-                job,
-                run_doc,
-                [workloads_by_id[wid] for wid in selected_ids],
-                max_tokens_override,
-                min_completion_ratio_override,
-                runtime_api_key,
-            ),
-            daemon=True,
-            name=f"bench-run-{run_id}",
-        )
-        worker.start()
+            worker = threading.Thread(
+                target=self._execute_run,
+                args=(
+                    job,
+                    run_doc,
+                    [workloads_by_id[wid] for wid in selected_ids],
+                    max_tokens_override,
+                    min_completion_ratio_override,
+                    runtime_api_key,
+                    arm_api_keys,
+                ),
+                daemon=True,
+                name=f"bench-run-{run_id}",
+            )
+            worker.start()
+            started = True
+        finally:
+            if not started:
+                job.finish()
+                with self._lock:
+                    if self._active_job is job:
+                        self._active_job = None
+                    self._jobs.pop(run_id, None)
         return {"id": run_id, "status": "running"}
+
+    def _resolve_arm_api_key(
+        self,
+        arm_url: str,
+        *,
+        explicit_arm_key: str | None = None,
+        runtime_api_key: str | None = None,
+    ) -> str:
+        """Resolve per-arm API key without leaking env keys to non-default or non-loopback targets."""
+        if explicit_arm_key:
+            return explicit_arm_key
+        if runtime_api_key:
+            return runtime_api_key
+        origin = _url_origin(arm_url)
+        if origin == self._default_target_origin and (
+            origin[1] in LOOPBACK_HOSTS or self.allow_env_api_key_non_loopback
+        ):
+            return os.environ.get("STRIX_API_KEY") or ""
+        # Return "" (not None) so serve_bench._resolve_api_key() never reads process env vars.
+        return ""
 
     def _probe_arm(self, arm: dict[str, Any], api_key: str | None) -> None:
         base = str(arm.get("url", self.default_target_url)).rstrip("/")
-        health = sb.get_status(base, "/health", timeout=2, api_key=api_key)
+        effective_key = self._resolve_arm_api_key(base) if api_key is None else api_key
+        health = sb.get_status(base, "/health", timeout=2, api_key=effective_key)
         if isinstance(health, dict):
             release = health.get("release") if isinstance(health.get("release"), dict) else {}
             if isinstance(release.get("git_sha"), str):
                 arm.setdefault("git_sha", release["git_sha"])
-        status = sb.get_status(base, "/api/status", timeout=2, api_key=api_key)
+        status = sb.get_status(base, "/api/status", timeout=2, api_key=effective_key)
         if isinstance(status, dict):
             if isinstance(status.get("profile"), str):
                 arm.setdefault("profile", status["profile"])
@@ -741,6 +878,7 @@ class BenchRunner:
         max_tokens_override: int | None,
         min_completion_ratio_override: float | None,
         api_key: str | None,
+        arm_api_keys: dict[int, str] | None = None,
     ) -> None:
         run_id = run_doc["id"]
         plan = run_doc["plan"]
@@ -750,20 +888,31 @@ class BenchRunner:
         seed = plan["seed"]
         temperature = plan["temperature"]
         return_token_emissions = plan["return_token_emissions"]
+        per_arm_keys = arm_api_keys or {}
 
         all_samples: list[dict[str, Any]] = []
         status = "done"
 
         try:
-            for arm in run_doc["arms"]:
+            resolved_keys: list[str] = [
+                self._resolve_arm_api_key(
+                    str(arm.get("url", self.default_target_url)),
+                    explicit_arm_key=per_arm_keys.get(idx),
+                    runtime_api_key=api_key,
+                )
+                for idx, arm in enumerate(run_doc["arms"])
+            ]
+
+            for idx, arm in enumerate(run_doc["arms"]):
                 if job.is_cancelled():
                     break
-                self._probe_arm(arm, api_key)
+                self._probe_arm(arm, resolved_keys[idx])
 
-            for arm in run_doc["arms"]:
+            for idx, arm in enumerate(run_doc["arms"]):
                 if job.is_cancelled():
                     break
                 arm_name = arm["name"]
+                arm_key = resolved_keys[idx]
                 endpoint = _chat_endpoint(str(arm["url"]))
                 context_limit = arm.get("context_tokens") if isinstance(arm.get("context_tokens"), int) else None
 
@@ -825,7 +974,7 @@ class BenchRunner:
                                 })
 
                                 if sub_kind == "multi_turn":
-                                    nonce = deterministic_nonce(seed, arm_name, effective_wid, c, pass_idx, 0, 0)
+                                    nonce = deterministic_nonce(seed, effective_wid, c, pass_idx, 0, 0)
                                     history: list[dict[str, str]] = []
                                     for turn_idx, turn in enumerate(turns or []):
                                         if job.is_cancelled():
@@ -847,7 +996,7 @@ class BenchRunner:
                                             job,
                                             endpoint,
                                             body,
-                                            api_key,
+                                            arm_key,
                                             max_tokens=max_tokens,
                                             allow_cached=(turn_idx > 0) or allow_cached,
                                             min_completion_ratio=min_ratio,
@@ -886,7 +1035,7 @@ class BenchRunner:
                                         allow_cached=allow_cached,
                                         min_ratio=min_ratio,
                                         return_token_emissions=return_token_emissions,
-                                        api_key=api_key,
+                                        api_key=arm_key,
                                     )
                                     for sample in pass_samples:
                                         if sample is None:
@@ -923,6 +1072,7 @@ class BenchRunner:
             with self._lock:
                 if self._active_job is job:
                     self._active_job = None
+                self._prune_jobs_locked()
 
     def _run_concurrent_pass(
         self,
@@ -946,7 +1096,7 @@ class BenchRunner:
         api_key: str | None,
     ) -> list[dict[str, Any] | None]:
         def run_lane(lane_idx: int, barrier: threading.Barrier | None) -> dict[str, Any] | None:
-            nonce = deterministic_nonce(seed, arm["name"], effective_wid, c, pass_idx, lane_idx, 0)
+            nonce = deterministic_nonce(seed, effective_wid, c, pass_idx, lane_idx, 0)
             messages = [{"role": "user", "content": f"Request nonce {nonce}.\n\n{prompt_text}"}]
             body = self._build_request_body(
                 arm=arm,

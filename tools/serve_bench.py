@@ -44,6 +44,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 SCHEMA = "strix.serve_bench.v1"
@@ -580,11 +581,27 @@ def validate_emission_trace(trace, tokens):
     return (times, counts), None
 
 
-def _resolve_api_key(api_key=None):
-    """Return explicit api_key or read from env; never log or persist the returned value."""
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_url(url):
+    if not isinstance(url, str) or not url.strip():
+        return False
+    parsed = urllib.parse.urlparse(url.strip())
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    return (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+
+
+def _resolve_api_key(api_key=None, url=None):
+    """Return explicit api_key or STRIX_API_KEY (loopback targets only); never OPENAI_API_KEY."""
     if api_key is not None:
         return api_key or None
-    return os.environ.get("STRIX_API_KEY") or os.environ.get("OPENAI_API_KEY") or None
+    if url is not None and not _is_loopback_url(url):
+        return None
+    return os.environ.get("STRIX_API_KEY") or None
 
 
 def sse_data(response, *, is_cancelled=None):
@@ -606,7 +623,7 @@ def stream_request(url, body, timeout, clock=time.perf_counter, *, on_content=No
         event["cancelled"] = True
         return event
     headers = {"Content-Type": "application/json"}
-    token = _resolve_api_key(api_key)
+    token = _resolve_api_key(api_key, url=url)
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
@@ -763,10 +780,11 @@ def run_campaign(url, prompts, concurrency, count, max_tokens, chat, extra, time
 def get_status(base, path, timeout=30, api_key=None):
     try:
         headers = {}
-        token = _resolve_api_key(api_key)
+        target = base + path
+        token = _resolve_api_key(api_key, url=target)
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        request = urllib.request.Request(base + path, headers=headers)
+        request = urllib.request.Request(target, headers=headers)
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read())
     except (urllib.error.URLError, OSError, ValueError):

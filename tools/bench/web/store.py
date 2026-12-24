@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import threading
 from typing import Any
 
 from . import SCHEMA
@@ -169,6 +170,7 @@ class RunStore:
         self.runs_dir = Path(runs_dir).expanduser() if runs_dir is not None else default_runs_dir()
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self._resolved_root = self.runs_dir.resolve()
+        self._lock = threading.RLock()
 
     def run_dir(self, run_id: str) -> Path:
         validate_run_id(run_id)
@@ -181,17 +183,18 @@ class RunStore:
         return (self.run_dir(run_id) / "run.json").is_file()
 
     def create_run(self, run_id: str, run_doc: dict[str, Any], label: dict[str, Any] | None = None) -> Path:
-        target = self.run_dir(run_id)
-        target.mkdir(parents=True, exist_ok=True)
-        doc = dict(run_doc)
-        doc.setdefault("schema", SCHEMA)
-        doc["id"] = run_id
-        _atomic_write_json(target / "run.json", doc)
-        _atomic_write_json(target / "label.json", normalize_label(label))
-        samples_path = target / "samples.jsonl"
-        if not samples_path.exists():
-            samples_path.write_text("", encoding="utf-8")
-        return target
+        with self._lock:
+            target = self.run_dir(run_id)
+            target.mkdir(parents=True, exist_ok=True)
+            doc = dict(run_doc)
+            doc.setdefault("schema", SCHEMA)
+            doc["id"] = run_id
+            _atomic_write_json(target / "run.json", doc)
+            _atomic_write_json(target / "label.json", normalize_label(label))
+            samples_path = target / "samples.jsonl"
+            if not samples_path.exists():
+                samples_path.write_text("", encoding="utf-8")
+            return target
 
     def write_run(self, run_id: str, run_doc: dict[str, Any]) -> None:
         target = self.run_dir(run_id)
@@ -217,27 +220,29 @@ class RunStore:
             return json.load(stream)
 
     def read_label(self, run_id: str) -> dict[str, Any]:
-        path = self.run_dir(run_id) / "label.json"
-        if not path.is_file():
-            return normalize_label(None)
-        try:
-            with open(path, encoding="utf-8") as stream:
-                return normalize_label(json.load(stream))
-        except (OSError, ValueError):
-            return normalize_label(None)
+        with self._lock:
+            path = self.run_dir(run_id) / "label.json"
+            if not path.is_file():
+                return normalize_label(None)
+            try:
+                with open(path, encoding="utf-8") as stream:
+                    return normalize_label(json.load(stream))
+            except (OSError, ValueError):
+                return normalize_label(None)
 
     def write_label(self, run_id: str, patch: dict[str, Any]) -> dict[str, Any]:
-        target = self.run_dir(run_id)
-        if not (target / "run.json").is_file():
-            raise FileNotFoundError(run_id)
-        current = self.read_label(run_id)
-        merged = dict(current)
-        for field in ("name", "tags", "notes"):
-            if field in patch:
-                merged[field] = patch[field]
-        normalized = normalize_label(merged)
-        _atomic_write_json(target / "label.json", normalized)
-        return normalized
+        with self._lock:
+            target = self.run_dir(run_id)
+            if not (target / "run.json").is_file():
+                raise FileNotFoundError(run_id)
+            current = self.read_label(run_id)
+            merged = dict(current)
+            for field in ("name", "tags", "notes"):
+                if field in patch:
+                    merged[field] = patch[field]
+            normalized = normalize_label(merged)
+            _atomic_write_json(target / "label.json", normalized)
+            return normalized
 
     def read_samples(self, run_id: str) -> list[dict[str, Any]]:
         path = self.run_dir(run_id) / "samples.jsonl"
@@ -299,11 +304,12 @@ class RunStore:
         return entries
 
     def delete_run(self, run_id: str) -> bool:
-        target = self.run_dir(run_id)
-        if not target.exists():
-            return False
-        shutil.rmtree(target)
-        return True
+        with self._lock:
+            target = self.run_dir(run_id)
+            if not target.exists():
+                return False
+            shutil.rmtree(target)
+            return True
 
     def export_json(self, run_id: str) -> str | None:
         detail = self.get_run_detail(run_id)

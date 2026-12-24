@@ -13,10 +13,11 @@ python -m tools.bench.web.server --port 8099
 
 (Script location: `tools/bench/web/server.py`. Optional flags: `--host 127.0.0.1`, `--target-url URL`, `--runs-dir DIR`, `--suite PATH`, `--token TOKEN`. Non-loopback bind addresses are refused.)
 
-On startup, the sidecar prints its session URL with the generated bearer token:
+On startup, the sidecar prints its listening address and a ready-to-open dashboard URL containing the generated bearer token:
 
 ```text
-strix-bench-web listening on http://127.0.0.1:8099/#token=<session-token>
+strix-bench-web listening on http://127.0.0.1:8099
+dashboard URL: http://127.0.0.1:8080/dashboard#bench&bench_token=<session-token>&bench_host=127.0.0.1:8099
 ```
 
 3. Open `http://127.0.0.1:8080/dashboard` in a browser and select the **Benchmark** tab (served lazily from `GET /dashboard/bench.js` on both `ApiService` and `ReplicaProxy`). Point the tab at `127.0.0.1:8099` and paste the session token.
