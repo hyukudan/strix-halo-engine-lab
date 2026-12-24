@@ -280,6 +280,50 @@ void test_hy41_model_data_contract() {
     std::string why;
     CHECK(strix::vision::hip_supported(adapter.config(), &why));
     CHECK(strix::hy4::vision_tensor_specs(cfg).size() == 441U);
+    const auto conv_specs = strix::hy4::vision_tensor_specs(cfg, 128U, 4608U, true, true, true);
+    CHECK(conv_specs.size() == 441U);
+    bool saw_pos = false, saw_p0 = false, saw_p2 = false;
+    for (const auto& s : conv_specs) {
+        if (s.name == "vit.embeddings.position_embedding.weight") {
+            CHECK(s.extents == (std::vector<std::uint64_t>{16385U, 1152U}));
+            saw_pos = true;
+        } else if (s.name == "vit.perceive.proj.0.weight") {
+            CHECK(s.extents == (std::vector<std::uint64_t>{4608U, 1152U, 2U, 2U}));
+            saw_p0 = true;
+        } else if (s.name == "vit.perceive.proj.2.weight") {
+            CHECK(s.extents == (std::vector<std::uint64_t>{3072U, 4608U, 1U, 1U}));
+            saw_p2 = true;
+        }
+    }
+    CHECK(saw_pos && saw_p0 && saw_p2);
+}
+
+void test_cls_pos_embed_slicing() {
+    const auto cfg = tiny_config();
+    const std::size_t proj_hidden = 48;
+    const std::size_t pos_grid = 4;
+    auto src_plain = make_tiny_weights(cfg, pos_grid, proj_hidden, true);
+    auto src_cls = src_plain;
+    // Prepend a distinct CLS row (all -9.0f) at row 0: adapter must slice [1..G*G] and match plain bitwise.
+    auto& pe = src_cls.map.at("vit.embeddings.position_embedding.weight");
+    std::vector<float> with_cls(cfg.width, -9.0F);
+    with_cls.insert(with_cls.end(), pe.data.begin(), pe.data.end());
+    pe.data = std::move(with_cls);
+    pe.rows = pos_grid * pos_grid + 1U;
+
+    strix::hy4::VisionRecipe recipe;
+    recipe.merge_slot_major = false;
+    strix::hy4::VisionAdapter a_plain(cfg, std::string(64, '7'), recipe);
+    strix::hy4::VisionAdapter a_cls(cfg, std::string(64, '7'), recipe);
+    strix::vision::EncoderWeights w_plain, w_cls;
+    a_plain.bind(src_plain, w_plain);
+    a_cls.bind(src_cls, w_cls);
+    CHECK(!a_plain.pos_has_cls() && a_cls.pos_has_cls());
+    CHECK(a_plain.pos_grid() == pos_grid && a_cls.pos_grid() == pos_grid);
+    CHECK(w_cls.pos_embed.rows == pos_grid * pos_grid && w_cls.pos_embed.cols == cfg.width);
+    for (std::size_t i = 0; i < w_plain.pos_embed.size(); ++i)
+        CHECK(w_cls.pos_embed.at(i) == w_plain.pos_embed.at(i));
+    CHECK(a_plain.identity() != a_cls.identity());
 }
 
 void test_official_config(int argc, char** argv) {
@@ -590,6 +634,7 @@ int main(int argc, char** argv) {
     test_refusals();
     test_synthetic_tower(false, true);
     test_synthetic_tower(true, false);
+    test_cls_pos_embed_slicing();
     test_highres_size_table();
     test_mrope_split_tables_and_indexer_groups();
     if (failures == 0) {

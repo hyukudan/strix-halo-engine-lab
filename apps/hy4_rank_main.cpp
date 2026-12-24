@@ -240,6 +240,26 @@ void agree_hy4_pair(strix::dist::Transport& transport, unsigned rank,
     }
 }
 
+std::vector<strix::ModelContentFile> pair_content_files(std::span<const std::filesystem::path> parts,
+                                                        bool use_filename_logical = false) {
+    if (parts.size() == 1U && strix::hy4::is_hf_checkpoint_path(parts.front())) {
+        return strix::pack_content_files(strix::hy4::resolve_hf_checkpoint_dir(parts.front()));
+    }
+    std::vector<strix::ModelContentFile> files;
+    files.reserve(parts.size());
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        files.push_back({use_filename_logical ? parts[i].filename().string() : std::to_string(i), parts[i]});
+    }
+    return files;
+}
+
+std::string pair_pack_tag(const std::filesystem::path& first_part, const strix::ModelContentIdentity& model) {
+    if (strix::hy4::is_hf_checkpoint_path(first_part)) {
+        return strix::model_content_identity_hex(model);
+    }
+    return std::to_string(std::filesystem::file_size(first_part));
+}
+
 // Two stages of the shared layer pipeline over one link (pair/link.hpp: HY4_RANK / HY4_PEER / HY4_TRANSPORT).
 int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint32_t>& prompt, std::uint32_t gen, std::uint32_t cut,
              std::uint32_t repeat, std::uint16_t port, bool rows_explicit, bool pipe_guess,
@@ -267,14 +287,25 @@ int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint3
         const auto rows = strix::hy4::hipbind::rows::cache_rows(o.prompt_rows, o.verify_rows);
         for (std::uint32_t layer = 0; layer < depth; ++layer)
             memory[layer].slot_bytes = strix::hy4::hipbind::layer_caches(full, layer, o.context, rows).bytes();
-        for (const auto& part : o.parts) {
-            const auto info = strix::gguf::read_file(part);
-            for (const auto& tensor : info.tensors) {
+        if (o.parts.size() == 1U && strix::hy4::is_hf_checkpoint_path(o.parts.front())) {
+            const auto source = strix::hy4::open_hy4_tensor_source(o.parts);
+            for (const auto& tensor : source->tensors()) {
                 const auto layer = strix::pair::place::block_of(tensor.name);
                 if (layer >= 0 && layer < depth)
                     memory[static_cast<std::size_t>(layer)].resident_bytes += tensor.byte_size;
                 else if (tensor.name == "token_embd.weight") fixed[0].resident_bytes += tensor.byte_size;
                 else if (depth == full.layers && tensor.name.starts_with("output")) fixed[1].resident_bytes += tensor.byte_size;
+            }
+        } else {
+            for (const auto& part : o.parts) {
+                const auto info = strix::gguf::read_file(part);
+                for (const auto& tensor : info.tensors) {
+                    const auto layer = strix::pair::place::block_of(tensor.name);
+                    if (layer >= 0 && layer < depth)
+                        memory[static_cast<std::size_t>(layer)].resident_bytes += tensor.byte_size;
+                    else if (tensor.name == "token_embd.weight") fixed[0].resident_bytes += tensor.byte_size;
+                    else if (depth == full.layers && tensor.name.starts_with("output")) fixed[1].resident_bytes += tensor.byte_size;
+                }
             }
         }
         cut = strix::plan::rank_cut(depth, legacy_cut, rank_devices,
@@ -301,7 +332,7 @@ int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint3
     auto stream = static_cast<hipStream_t>(fwd.stream_handle());
     const std::uint32_t W = o.prompt_rows;
     const std::uint64_t identity = layers::fnv(
-        layers::fnv(14695981039346656037ULL, "hy4|" + std::to_string(std::filesystem::file_size(o.parts.front())) + "|" +
+        layers::fnv(14695981039346656037ULL, "hy4|" + pair_pack_tag(o.parts.front(), model) + "|" +
                                                  std::to_string(depth) + "|" + std::to_string(cut) + "|" + std::to_string(W)),
         std::span<const std::uint32_t>(prompt));
     const auto count = layers::windows(prompt.size(), W).size();
@@ -496,7 +527,7 @@ int run_pair_stages(strix::hy4::hipbind::ForwardOptions o, const std::vector<std
     const std::size_t fp32_row_bytes = own.front().fwd->seam_fp32_row_bytes();
     const std::uint32_t W = o.prompt_rows;
     const std::uint64_t identity = layers::fnv(
-        layers::fnv(14695981039346656037ULL, "hy4|" + std::to_string(std::filesystem::file_size(o.parts.front())) + "|" +
+        layers::fnv(14695981039346656037ULL, "hy4|" + pair_pack_tag(o.parts.front(), model) + "|" +
                                                  std::to_string(depth) + "|" + map.text() + "|" + std::to_string(W)),
         std::span<const std::uint32_t>(prompt));
     const auto chunks = layers::windows(prompt.size(), W).size();
@@ -882,8 +913,7 @@ int run(int argc, char** argv) {
     const char* promotion_request = strix::profile::environment(inputs.env, "STRIX_PROMOTION_KEY");
     strix::profile::PromotionScope promotion;
     if (!execution.empty() && hp::promotion_key_wanted(promotion_request != nullptr ? promotion_request : "")) {
-        std::vector<strix::ModelContentFile> files;
-        for (const auto& part : o.parts) files.push_back({part.filename().string(), part});
+        const auto files = pair_content_files(o.parts, true);
         promotion = {device_product, strix::model_content_identity_hex(strix::build_model_content_identity(files)),
                      std::string(hp::kRankRoute), 1U};
     }
@@ -902,10 +932,16 @@ int run(int argc, char** argv) {
             throw std::invalid_argument("--deploy: Hy4 TURBO iu4 images are not in the pair census");
         const auto cfg = strix::hy4::load_hy4_config(o.parts.front());
         std::vector<strix::gguf::FileInfo> infos;
-        for (const auto& part : o.parts) infos.push_back(strix::gguf::read_file(part));
+        std::unique_ptr<strix::hy4::TensorSource> pack_source;
         std::vector<strix::hy4::hipbind::TensorSize> sizes;
-        for (const auto& info : infos)
-            for (const auto& tensor : info.tensors) sizes.push_back({tensor.name, tensor.byte_size});
+        if (o.parts.size() == 1U && strix::hy4::is_hf_checkpoint_path(o.parts.front())) {
+            pack_source = strix::hy4::open_hy4_tensor_source(o.parts);
+            for (const auto& tensor : pack_source->tensors()) sizes.push_back({tensor.name, tensor.byte_size});
+        } else {
+            for (const auto& part : o.parts) infos.push_back(strix::gguf::read_file(part));
+            for (const auto& info : infos)
+                for (const auto& tensor : info.tensors) sizes.push_back({tensor.name, tensor.byte_size});
+        }
         const unsigned rank = tp_rank >= 0 ? static_cast<unsigned>(tp_rank) : layer_pair ? strix::pair::env_rank("HY4") : 0U;
         const auto* transport = strix::envcfg::text("HY4_TRANSPORT");
         const bool tensor = tp_rank >= 0 || (!layer_pair && deployment->topology == "tp2");
@@ -1016,14 +1052,13 @@ int run(int argc, char** argv) {
     if (stage_map == "off") stage_map.clear();
     strix::ModelContentIdentity pair_model_identity;
     if (layer_pair || tp_rank >= 0) {
-        std::vector<strix::ModelContentFile> parts;
-        for (std::size_t i = 0; i < o.parts.size(); ++i) parts.push_back({std::to_string(i), o.parts[i]});
+        const auto parts = pair_content_files(o.parts);
         // The identity hashes every byte of the model on a cold hash cache (minutes): say so, the pair prints nothing else
         // until the weights are loaded.
         std::uintmax_t id_bytes = 0;
-        for (const auto& part : o.parts) id_bytes += std::filesystem::file_size(part);
+        for (const auto& part : parts) id_bytes += std::filesystem::file_size(part.path);
         std::cout << "pair model identity: hashing " << std::fixed << std::setprecision(1) << static_cast<double>(id_bytes) / 1073741824.0
-                  << " GiB (cached after the first run)\n" << std::flush;
+                  << " GiB across " << parts.size() << " file(s) (cached after the first run)\n" << std::flush;
         const auto id_t0 = std::chrono::steady_clock::now();
         pair_model_identity = strix::build_model_content_identity(parts);
         std::cout << "pair model identity: done in " << std::setprecision(1)

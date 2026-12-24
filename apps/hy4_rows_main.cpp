@@ -457,7 +457,15 @@ int main(int argc, char** argv) {
             stage_prime.gather = tpg.get();
             stage_prime.rank = static_cast<unsigned>(tp_rank);
             stage_prime.route = prefill_route;
-            stage_prime.pack = std::to_string(std::filesystem::file_size(o.parts.front()));
+            if (std::filesystem::is_directory(o.parts.front())) {
+                std::uint64_t total_bytes = 0;
+                for (const auto& entry : std::filesystem::recursive_directory_iterator(o.parts.front())) {
+                    if (entry.is_regular_file()) total_bytes += entry.file_size();
+                }
+                stage_prime.pack = std::to_string(total_bytes);
+            } else {
+                stage_prime.pack = std::to_string(std::filesystem::file_size(o.parts.front()));
+            }
             stage_prime.rows = o.prompt_rows;
             sp = &stage_prime;
             std::printf("prefill route %s (pair auto: window ring when >= 2 full windows, else one)\n", prefill_route.c_str());

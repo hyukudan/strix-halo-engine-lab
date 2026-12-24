@@ -650,6 +650,7 @@ struct Forward::Impl {
         }
     } q6;
     std::vector<std::filesystem::path> part_paths;  // the GGUF parts (decode_iu4: one pack beside each)
+    bool pack_checkpoint_source = false;            // true when loaded from HF PackCheckpoint instead of GGUF
     bool seam_bf16 = strix::envcfg::flag("STRIX_HY4_SEAM_BF16", true);  // exact BF16 layer-pipeline seam (24,576 B/row)
     void* seam = nullptr;  // [rmax][4][hidden] BF16 (or FP32 when !seam_bf16) X rows of a layer-pipeline window (stage of a layer split only)
     [[nodiscard]] std::size_t seam_fp32_row_bytes() const noexcept { return 4U * std::size_t{c.hidden} * sizeof(float); }
@@ -786,6 +787,7 @@ struct Forward::Impl {
         const auto t0 = std::chrono::steady_clock::now();
         const auto src_parts = source.part_paths();
         part_paths.assign(src_parts.begin(), src_parts.end());
+        pack_checkpoint_source = (source.kind() == strix::hy4::TensorSourceKind::pack_checkpoint);
         report.source_identity = source.identity_tag();
         for (const auto l : c.engram_layers)
             if (l >= first && l < last) engram_w1[l] = alloc<float>(5U * std::size_t{c.hidden});
@@ -1565,7 +1567,9 @@ struct Forward::Impl {
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<std::unique_ptr<strix::lowbit_iu4::ConvertedPack>> packs;
         std::string pack_names;
-        if (!tapping)
+        if (!tapping) {
+            if (pack_checkpoint_source)
+                throw std::invalid_argument("hy4 decode_iu4: calibrated .decode-iu4 packs require GGUF parts, not an HF PackCheckpoint");
             for (const auto& part : part_paths) {
                 // A part that holds no admitted Q8_0 matrix of this rank needs no pack (Hy4: the attention lives in part 1).
                 const auto info = gguf::read_file(part);
@@ -1585,6 +1589,7 @@ struct Forward::Impl {
                 }
                 pack_names += " pack=" + std::filesystem::path(path).filename().string() + ":" + id;
             }
+        }
         else
             strix::q6p::iu4::tap_open(tap);
         int device = 0;

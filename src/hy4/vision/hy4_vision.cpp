@@ -84,11 +84,10 @@ std::string read_str(const serve::Json& obj, const char* key, const std::string&
     return v->as_string();
 }
 
-std::uint32_t isqrt_exact(std::size_t n, const char* what) {
-    if (n == 0) bad(std::string(what) + " is empty");
+std::uint32_t try_isqrt_exact(std::size_t n) noexcept {
+    if (n == 0) return 0U;
     const auto r = static_cast<std::uint64_t>(std::llround(std::sqrt(static_cast<double>(n))));
-    if (r == 0 || r * r != static_cast<std::uint64_t>(n) || r > std::numeric_limits<std::uint32_t>::max())
-        bad(std::string(what) + " is not a square grid");
+    if (r == 0 || r * r != static_cast<std::uint64_t>(n) || r > std::numeric_limits<std::uint32_t>::max()) return 0U;
     return static_cast<std::uint32_t>(r);
 }
 
@@ -232,7 +231,8 @@ VisionConfig parse_vision_config(const std::string& config_json_text) {
 }
 
 std::vector<weight::TensorSpec> vision_tensor_specs(const VisionConfig& c, std::uint64_t pos_grid,
-                                                    std::uint64_t proj_hidden, bool norm_pre_merge) {
+                                                    std::uint64_t proj_hidden, bool norm_pre_merge,
+                                                    bool pos_has_cls, bool conv_projector) {
     const std::uint64_t W = c.width;
     const std::uint64_t M = c.mlp_width;
     const std::uint64_t P = c.patch;
@@ -245,7 +245,7 @@ std::vector<weight::TensorSpec> vision_tensor_specs(const VisionConfig& c, std::
     };
     add("vit.embeddings.patch_embedding.weight", {W, C, P, P});
     if (c.patch_bias) add("vit.embeddings.patch_embedding.bias", {W});
-    add("vit.embeddings.position_embedding.weight", {pos_grid * pos_grid, W});
+    add("vit.embeddings.position_embedding.weight", {pos_grid * pos_grid + (pos_has_cls ? 1U : 0U), W});
     for (std::uint32_t l = 0; l < c.layers; ++l) {
         const std::string p = "vit.layers." + std::to_string(l) + ".";
         add(p + "input_layernorm.weight", {W});
@@ -262,10 +262,17 @@ std::vector<weight::TensorSpec> vision_tensor_specs(const VisionConfig& c, std::
         add(p + "mlp.dense_4h_to_h.bias", {W});
     }
     add("vit.perceive.norm.weight", {norm_pre_merge ? W : MD});
-    add("vit.perceive.proj.0.weight", {proj_hidden, MD});
-    add("vit.perceive.proj.0.bias", {proj_hidden});
-    add("vit.perceive.proj.2.weight", {O, proj_hidden});
-    add("vit.perceive.proj.2.bias", {O});
+    if (conv_projector) {
+        add("vit.perceive.proj.0.weight", {proj_hidden, W, c.merge, c.merge});
+        add("vit.perceive.proj.0.bias", {proj_hidden});
+        add("vit.perceive.proj.2.weight", {O, proj_hidden, 1U, 1U});
+        add("vit.perceive.proj.2.bias", {O});
+    } else {
+        add("vit.perceive.proj.0.weight", {proj_hidden, MD});
+        add("vit.perceive.proj.0.bias", {proj_hidden});
+        add("vit.perceive.proj.2.weight", {O, proj_hidden});
+        add("vit.perceive.proj.2.bias", {O});
+    }
     add("vit.perceive.image_newline", {O});
     return specs;
 }
@@ -329,6 +336,7 @@ std::string VisionAdapter::identity() const {
       << "|theta=" << bits(config_.rope_theta)
       << "|pgrid=" << pos_grid_
       << "|npre=" << (norm_pre_merge_ ? "1" : "0");
+    if (pos_has_cls_) s << "|pcls=1";
     return s.str();
 }
 
@@ -423,8 +431,23 @@ void VisionAdapter::bind(vision::WeightSource& source, vision::EncoderWeights& w
     const auto pos = need_any(source, "vit.embeddings.position_embedding.weight");
     require(pos.size() % W == 0, "vit.embeddings.position_embedding.weight size is not divisible by hidden_size");
     const std::size_t pos_rows = pos.size() / W;
-    pos_grid_ = isqrt_exact(pos_rows, "vit.embeddings.position_embedding.weight rows");
-    weights.pos_embed = vision::Tensor{pos.data, pos.type, pos_rows, W};
+    if (const std::uint32_t g = try_isqrt_exact(pos_rows); g != 0U) {
+        pos_grid_ = g;
+        pos_has_cls_ = false;
+        weights.pos_embed = vision::Tensor{pos.data, pos.type, pos_rows, W};
+    } else if (pos_rows > 1U) {
+        const std::uint32_t g_cls = try_isqrt_exact(pos_rows - 1U);
+        require(g_cls != 0U, "vit.embeddings.position_embedding.weight rows must form a square grid (or 1 + square grid)");
+        require(pos.data != nullptr, "vit.embeddings.position_embedding.weight has null host buffer");
+        pos_grid_ = g_cls;
+        pos_has_cls_ = true;
+        // Official Hy4/Hy4.1 checkpoints store a leading CLS/extra row at index 0 followed by the G x G spatial grid.
+        const std::size_t elem_bytes = (pos.type == vision::Tensor::Type::f32) ? 4U : 2U;
+        const auto* spatial_ptr = static_cast<const std::byte*>(pos.data) + W * elem_bytes;
+        weights.pos_embed = vision::Tensor{spatial_ptr, pos.type, pos_rows - 1U, W};
+    } else {
+        bad("vit.embeddings.position_embedding.weight rows is not a square grid");
+    }
 
     weights.blocks.resize(config_.layers);
     for (std::uint32_t l = 0; l < config_.layers; ++l) {
