@@ -182,7 +182,9 @@ launch as before. Host fixture: `tests/qwen35_host_guards` (`qwen35-audit-*`). N
 `src/cuda/weight/ggml_sources.cuh` and `src/cuda/weight/gsq_sources.cuh` include `Q2_K`, `Q3_K`, and `IQ2_XXS`
 decoders, and `src/cuda/core/moe_a8.cuh` / `src/cuda/models/qwen/qwen_moe.cu` support `Q4_K`, `Q5_K`, and `Q6_K`
 A8/`moe_mma` routed MoE down projections. In `src/cuda/models/qwen/qwen_prefill_driver.cu`,
-`STRIX_QRTX_SCREENED_HEAD_BITS` defaults to `8` (choices `2`, `4`, `8`).
+`STRIX_QRTX_SCREENED_HEAD` defaults to `0` (off) and `STRIX_QRTX_SCREENED_HEAD_BITS` defaults to `8`
+(choices `2`, `4`, `8`); on RTX PRO 6000 (`sm_120a`), 8-bit screening fixes the 2/4-bit `-10%` regression
+but is roughly a wash versus `STRIX_QRTX_SCREENED_HEAD=0` while using `+548.5 MiB` VRAM.
 
 ## Routed CUDA prefill controls
 
