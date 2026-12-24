@@ -493,6 +493,55 @@ include("{(root / 'packaging/StrixPackaging.cmake').as_posix()}")
     result = bash(release, shell_path(packages))
     assert result.returncode != 0 and 'strix-core' in result.stdout
 
+    # CUDA Linux + Windows release artifacts accepted, partial CUDA Linux and unexpected ZIP rejected.
+    cuda_packages = tmp / 'packages-cuda'
+    cuda_expected = {}
+    cuda_manifest_linux = write(tmp / 'cuda-linux-archs.txt', '120: unqualified\n')
+    cuda_manifest_win = write(tmp / 'cuda-win-archs.txt', '120: qualified\n')
+    for component in ('core', 'tools', 'docs', 'hip', 'cuda'):
+        for suffix in ('_0.1.0-1_amd64.deb', '-0.1.0-1.x86_64.rpm', '-0.1.0-1-linux-x86_64.tar.gz'):
+            name = f'strix-{component}{suffix}'
+            package = write(cuda_packages / name, name)
+            if component == 'hip' and suffix.endswith('.tar.gz'):
+                with tarfile.open(package, 'w:gz') as archive:
+                    archive.add(manifest, arcname='usr/share/strix/support/hip-archs.txt')
+            elif component == 'cuda' and suffix.endswith('.tar.gz'):
+                with tarfile.open(package, 'w:gz') as archive:
+                    archive.add(cuda_manifest_linux, arcname='usr/share/strix/support/cuda-archs.txt')
+            cuda_expected[name] = hashlib.sha256(package.read_bytes()).hexdigest()
+    win_zip_name = 'strix-cuda-0.1.0-windows-x86_64.zip'
+    win_zip = cuda_packages / win_zip_name
+    with zipfile.ZipFile(win_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(cuda_manifest_win, 'strix-cuda-0.1.0-windows-x86_64/share/strix/support/cuda-archs.txt')
+    cuda_expected[win_zip_name] = hashlib.sha256(win_zip.read_bytes()).hexdigest()
+
+    ok(bash(release, shell_path(cuda_packages)))
+    cuda_checksums = (cuda_packages / 'SHA256SUMS').read_text(encoding='utf-8').splitlines()
+    assert cuda_checksums == [f'{digest} *{name}' for name, digest in cuda_expected.items()], cuda_checksums
+    cuda_notes = (cuda_packages / 'release-notes.md').read_text(encoding='utf-8').splitlines()
+    assert cuda_notes == (['## Packages'] + [f'- `{name}`' for name in cuda_expected] +
+                          ['', '## Qualified targets', '- HIP gfx1151: qualified', '- CUDA 120: qualified']), cuda_notes
+
+    extra_zip = write(cuda_packages / 'strix-extra-0.1.0-windows-x86_64.zip', 'unexpected')
+    result = bash(release, shell_path(cuda_packages))
+    assert result.returncode != 0 and 'Unexpected package' in result.stdout
+    extra_zip.unlink()
+
+    (cuda_packages / 'strix-cuda-0.1.0-1.x86_64.rpm').unlink()
+    result = bash(release, shell_path(cuda_packages))
+    assert result.returncode != 0 and 'strix-cuda' in result.stdout
+
+    # package-targets.sh supports cuda-full mode.
+    cuda_full_receipt = write(tmp / 'build-cuda-full.txt',
+                              'executables:\n  core:strix\n  cuda:strix-cuda-qwen35-decode\n  cuda:strix-cuda-nemotron-cascade3\n')
+    targets_res = bash(root / 'packaging' / 'package-targets.sh', shell_path(cuda_full_receipt), 'cuda-full')
+    ok(targets_res)
+    assert targets_res.stdout.splitlines() == ['strix-cuda-qwen35-decode', 'strix-cuda-nemotron-cascade3'], targets_res.stdout
+
+    # package.cmd keeps ARCHS=120 default.
+    pkg_cmd = (root / 'packaging' / 'windows' / 'package.cmd').read_text(encoding='utf-8')
+    assert 'if "%ARCHS%"=="" set "ARCHS=120"' in pkg_cmd
+
 
 def test_12():
     """Windows CUDA unified bundle merge and side-by-side qwen + ds41 install/uninstall."""
