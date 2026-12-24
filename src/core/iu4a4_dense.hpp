@@ -1167,6 +1167,7 @@ inline void enqueue_requantise(const std::uint8_t* pack, const std::uint16_t* sc
 }
 template <class Cols, class Store = f16_dense_tall::RawStore>
 inline void enqueue_gemm(const Weights& w, const Act& a, Cols cols, hipStream_t s, Store store = {}) {
+    if (a.rows == 0U) return;
     if (a.rows <= 16U && detail::r16_wmma_enabled()) {
         const unsigned ntiles = w.n / 16U;
         const unsigned gn = (ntiles + detail::kR16DenseWaves - 1U) / detail::kR16DenseWaves;

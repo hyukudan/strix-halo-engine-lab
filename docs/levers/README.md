@@ -138,6 +138,8 @@ Removal candidates, not proven dead.
 - `STRIX_HY4_DECODE_Q6`
 - `STRIX_HY4_DFLY_CONFIDENCE`
 - `STRIX_HY4_DFLY_DEVICE_CHAIN`
+- `STRIX_HY4_DFLY_IU4`
+- `STRIX_HY4_DFLY_Q6`
 - `STRIX_HY4_DFLY_SHARE_BASE_HEAD`
 - `STRIX_HY4_PROMPT_KV_WIDE`
 - `STRIX_HY4_Q8_ATTN_GROUP`
@@ -153,6 +155,7 @@ Removal candidates, not proven dead.
 - `STRIX_INKLING_SERVE_DRAFT_TAPS`
 - `STRIX_INKLING_SERVE_TAPES`
 - `STRIX_INT4_FP8_PREFILL`
+- `STRIX_IU4A4_R16_WMMA`
 - `STRIX_MM_AB_STATE`
 - `STRIX_MM_DRAFT_AB`
 - `STRIX_MM_PFX_CRC`
@@ -879,6 +882,7 @@ Removal candidates, not proven dead.
 | `STRIX_EXPERT_REFILL_SHARED_ROWS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_EXPERT_RESIDENCY` | text | site | unclassified | `docs/engine/memory/expert-residency.md` |
 | `STRIX_EXPERT_ROW_WEIGHTED_REFILL` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_F16_DENSE_R16_WMMA` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_DENSE_TAIL` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_F16_IU4_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_IU4_X16_256` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -1426,6 +1430,7 @@ Removal candidates, not proven dead.
 | `STRIX_HTTP_EAGER_SLOTS` | text | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_HTTP_SLOT_TIMING` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HTTP_SPARE_SLOTS` | flag | on | unclassified | `docs/engine/serving/serving.md` |
+| `STRIX_HY4_CUDA_GRAPHS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_DECODE_IU4` | text | site | profile | `models/hy4.1-flash-int4.toml` |
 | `STRIX_HY4_DECODE_Q6` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_CONFIDENCE` | flag | site | unclassified | **UNDOCUMENTED** |
@@ -1433,9 +1438,12 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_DFLY_FIRST` | flag | on | unclassified | `models/hy4-flash.toml` |
 | `STRIX_HY4_DFLY_FULL_LC` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_HYBRID` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_HY4_DFLY_IU4` | integer | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_HY4_DFLY_Q6` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_SHARE_BASE_HEAD` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_SPARSE` | flag | site | unclassified | `models/hy4-flash.toml` |
 | `STRIX_HY4_ENGRAM_ASYNC` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_HY4_ENGRAM_TP_SHARD` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_FUSED_HC` | text | site | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_INT4_G128_FP32_REF` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_MOE_ROUTE_BF16` | flag | on | profile | `docs/optimizations.json` |
@@ -1531,6 +1539,7 @@ Removal candidates, not proven dead.
 | `STRIX_INTPREFILL_DENSE_ROWS` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_INTPREFILL_MOE_TUNE` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_INTPREFILL_RESOURCES` | flag | off | unclassified | `docs/engine/prefill/routed-moe-organizations.md` |
+| `STRIX_IU4A4_R16_WMMA` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_ONE_SWEEP` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_IU4_R8_SINGLE_DECODE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_ROW_REDUCTION` | text | site | unclassified | **UNDOCUMENTED** |
@@ -2677,7 +2686,7 @@ Removal candidates, not proven dead.
 | `STRIX_SPEC_RESIDENT_RUNTIME` | mixed | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPEC_ROUND_LOG` | integer | site | diagnostic | `models/inkling2-mini.toml` |
 | `STRIX_SPEC_SUFFIX_MAX_ROWS` | number | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_SPEC_SUFFIX_TAIL` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_SPEC_SUFFIX_TAIL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPLIT_LINK_MBPS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPLIT_PAIR_ROWS_S` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPLIT_RTX_ROWS_S` | number | site | unclassified | **UNDOCUMENTED** |

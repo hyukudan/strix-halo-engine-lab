@@ -208,14 +208,14 @@ struct Operands {
     const std::uint8_t* codes;
     const float* steps;
     std::size_t code_stride, step_stride;
-    unsigned in, n, experts, assignments;
+    unsigned in, n, experts, assignments, max_rows;
     float* out;
     std::size_t out_row;
     __device__ __forceinline__ bool active(unsigned t) const { return t < v.tile_count(); }
     // The tile, or rows = 0 when it names an expert outside the image or positions outside the pass.
     __device__ __forceinline__ Tile admit(unsigned t) const {
         const auto tile = v.tile(t);
-        if (tile.expert < experts && tile.rows != 0U && tile.rows <= kTileRows && tile.first <= assignments &&
+        if (tile.expert < experts && tile.rows != 0U && tile.rows <= max_rows && tile.first <= assignments &&
             tile.rows <= assignments - tile.first)
             return {tile.expert, tile.first, tile.rows};
         v.fail_plan();
@@ -348,7 +348,7 @@ inline Status launch(const View& view, const Image& image, unsigned rows, unsign
     GatherSource<View> gate{};
     static_cast<Operands<View>&>(gate) = {view, image.gate_up_codes, image.gate_up_steps, grouped_iu4_g64::code_bytes(hidden, 2U * inter),
                                           grouped_iu4_g64::rot_step_count(hidden, 2U * inter), hidden, 2U * inter, image.experts,
-                                          assignments, h, inter};
+                                          assignments, tile_cap, h, inter};
     dense::enqueue_grouped_gemm(gate, tiles, tile_cap, 2U * inter, tokens, s, Swiglu<View>{view});
     if (const auto e = hipGetLastError(); e != hipSuccess) return {e, "w4a4 rot paired gate/up"};
     if (!down) {
@@ -365,7 +365,7 @@ inline Status launch(const View& view, const Image& image, unsigned rows, unsign
     ScatterSource<View> dn{};
     static_cast<Operands<View>&>(dn) = {view, image.down_codes, image.down_steps, grouped_iu4_g64::code_bytes(inter, hidden),
                                         grouped_iu4_g64::rot_step_count(inter, hidden), inter, hidden, image.experts, assignments,
-                                        dest.base, dest.unit};
+                                        tile_cap, dest.base, dest.unit};
     dn.out_map = map;
     Rounded<View> rounded{};
     rounded.v = view;
