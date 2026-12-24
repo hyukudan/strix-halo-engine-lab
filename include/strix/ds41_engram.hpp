@@ -21,6 +21,8 @@
 #include <cstdlib>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 namespace strix::ds41 {
@@ -43,7 +45,7 @@ using EngramRowRequest = engram::RowRequest;
 using EngramReaderStats = engram::ReaderStats;
 
 // STRIX_DS41_ENGRAM_PAYLOAD_CACHE=1 enables a per-reader CLOCK cache and batch offset deduplication.
-// Default off. Automatic budget delegates to engram::default_payload_cache_budget(256U) (dynamic free-RAM sizing
+// Default on (=0 disables). Automatic budget delegates to engram::default_payload_cache_budget(256U) (dynamic free-RAM sizing
 // preserving >= 16 GiB headroom, up to 45% of available RAM capped at 48 GiB, or fallback min(avail/64, 256 MiB)).
 // STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB overrides it up to 8192 MiB and available RAM.
 [[nodiscard]] std::uint64_t engram_payload_cache_budget();
@@ -54,6 +56,38 @@ class EngramRowReader : public engram::RowReader {
 public:
     EngramRowReader(const std::filesystem::path& file, std::vector<EngramTable> tables, unsigned threads = 16,
                     bool direct_io = true, std::uint64_t payload_cache_bytes = engram_payload_cache_budget());
+};
+
+// Post-allocation / lazy holder for a shared EngramRowReader: stores open parameters at model load time and
+// constructs EngramRowReader (sizing its payload cache via engram_payload_cache_budget() against post-KV,
+// post-expert, post-drafter, post-prefill MemAvailable) on first get().
+class LazyEngramRowReader {
+public:
+    LazyEngramRowReader(std::filesystem::path file, std::vector<EngramTable> tables, unsigned threads = 16,
+                        bool direct_io = true)
+        : file_(std::move(file)), tables_(std::move(tables)), threads_(threads), direct_io_(direct_io) {}
+
+    explicit LazyEngramRowReader(std::shared_ptr<EngramRowReader> existing) : reader_(std::move(existing)) {}
+
+    [[nodiscard]] std::shared_ptr<EngramRowReader> get() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!reader_ && !tables_.empty())
+            reader_ = std::make_shared<EngramRowReader>(file_, tables_, threads_, direct_io_);
+        return reader_;
+    }
+
+    [[nodiscard]] bool initialized() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return reader_ != nullptr;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::filesystem::path file_;
+    std::vector<EngramTable> tables_;
+    unsigned threads_ = 16;
+    bool direct_io_ = true;
+    std::shared_ptr<EngramRowReader> reader_;
 };
 
 // Worker threads of the decode runners' Engram reader: STRIX_DS41_ENGRAM_THREADS=N (1..256), else `fallback`.

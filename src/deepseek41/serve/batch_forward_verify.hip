@@ -13,6 +13,10 @@ void BatchForward::commit(std::uint32_t slot, std::uint32_t kept) {
     if (m.native && m.last_segments.size() == 1U)
         m.native->commit_deferred_admit(kept);
 #endif
+    if (m.last_segments.size() == 1U && m.engram_spec_rows != 0U) {
+        m.engram_spec_rows = 0U;
+        if (m.engram_reader) m.engram_reader->commit_speculative(kept);
+    }
     if (kept == g.count) return;
     auto& S = m.slots[slot];
     const std::uint32_t last = g.position + kept - 1U;

@@ -625,6 +625,14 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         m.rope_pinned.p[W + r] = attn::rope_row(attn::RopeKind::compressed, row_pos[r]);
         m.rope_pinned.p[2U * W + r] = attn::rope_row(attn::RopeKind::compressed, row_pos[r] / 2U * 2U);
     }
+    m.flush_engram_speculative();
+    bool speculative_pass = false;
+    for (const auto& g : segments) {
+        if (g.count > 1U) {
+            speculative_pass = true;
+            break;
+        }
+    }
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     if (m.native) {
         if (!m.last_segments.empty()) {
@@ -638,13 +646,6 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         m.native->hint_window({m.token_pinned.p, R});
     }
     std::unique_lock<std::mutex> pass_lock;
-    bool speculative_pass = false;
-    for (const auto& g : segments) {
-        if (g.count > 1U) {
-            speculative_pass = true;
-            break;
-        }
-    }
     if (m.native && m.options.allow_graphs && !tail && !front_cut && !tr && !m.options.layer_timing && !run_ahead_step)
         pass_lock = m.native->prepare_pass(R, speculative_pass);
     const bool native_pass = pass_lock.owns_lock();
@@ -691,10 +692,13 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     while (engram_in_range < engram_layers && e.layer_ids[engram_in_range] < layer_end) ++engram_in_range;
     std::uint32_t engram_first = 0;  // a TAIL step reads layer_ids [engram_first, engram_in_range) only
     while (engram_first < engram_in_range && e.layer_ids[engram_first] < first_layer) ++engram_first;
-    const bool engram_async = !whole_graph && m.engram_async && m.engram_reader && engram_in_range > engram_first;
+    const bool has_reader = m.has_engram_reader();
+    const bool engram_async = !whole_graph && m.engram_async && has_reader && engram_in_range > engram_first;
     const bool engram_peer_rows = engram_async && m.engram_from_lead;
     const bool rows_from_lead = engram_peer_rows && m.options.rank != 0U;
     const bool local_lookup = !rows_from_lead && engram_in_range > engram_first;
+    if (local_lookup && has_reader) (void)m.ensure_engram_reader();
+    const bool speculative_engram = speculative_pass && front_cut == 0U;
     const auto per_token = std::size_t{engram_layers} * cols;
     std::vector<std::uint64_t> engram_rows(local_lookup ? R * per_token : 0U);
     for (std::uint32_t r = 0; r < R; ++r) {
@@ -705,9 +709,17 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     // STRIX_DS41_ENGRAM_ASYNC (DeviceForward::step_window): layer li's rows in [row][column] order, read straight into
     // its pinned staging on a reusable persistent worker thread (engram::StepWorker); Op::engram of the layer waits for
     // them and uploads them. The previous step ended synchronised.
-    // engram_io is declared last: on unwinding it waits for the worker before the requests it reads go away.
+    // engram_spec_guard is declared before engram_io: on unwinding, engram_io joins the worker first, then any staged
+    // speculative misses from the failed step are discarded.
     std::vector<std::vector<ds41::EngramRowRequest>> layer_requests(engram_async && local_lookup ? engram_in_range : 0U);
     double engram_read_seconds = 0.0;
+    struct EngramSpecGuard {
+        ds41::EngramRowReader* reader = nullptr;
+        bool armed = false;
+        ~EngramSpecGuard() {
+            if (armed && reader != nullptr) reader->discard_speculative();
+        }
+    } engram_spec_guard;
     engram::StepWorker::Active engram_io;
     if (engram_async && local_lookup) {
         for (std::uint32_t li = engram_first; li < engram_in_range; ++li) {
@@ -716,6 +728,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 for (std::uint32_t k = 0; k < cols; ++k)
                     layer_requests[li].push_back({li, engram_rows[(std::size_t{r} * engram_layers + li) * cols + k]});
         }
+        if (speculative_engram) {
+            engram_spec_guard.reader = m.engram_reader.get();
+            engram_spec_guard.armed = true;
+        }
         m.run_ahead_engram->publish(0U);
         engram_io = m.engram_worker.start([&](engram::StepWorker&) {
             const auto t0 = std::chrono::steady_clock::now();
@@ -723,7 +739,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             try {
                 for (; li < engram_in_range; ++li) {
                     std::uint8_t* out = m.erows_pinned.p + std::size_t{li} * R * cols * 264U;
-                    m.engram_reader->read(layer_requests[li], {out, layer_requests[li].size() * 264U});
+                    if (speculative_engram)
+                        m.engram_reader->read_speculative(layer_requests[li], {out, layer_requests[li].size() * 264U}, cols, 0U);
+                    else
+                        m.engram_reader->read(layer_requests[li], {out, layer_requests[li].size() * 264U});
                     m.run_ahead_engram->publish(std::uint64_t{li} + 1U);
                 }
             } catch (...) {
@@ -752,7 +771,13 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 for (std::uint32_t li = engram_first; li < engram_in_range; ++li)
                     for (std::uint32_t k = 0; k < cols; ++k) requests.push_back({li, engram_rows[(std::size_t{r} * engram_layers + li) * cols + k]});
             m.engram_bytes.resize(requests.size() * 264U);
-            m.engram_reader->read(requests, m.engram_bytes);
+            if (speculative_engram) {
+                engram_spec_guard.reader = m.engram_reader.get();
+                engram_spec_guard.armed = true;
+                m.engram_reader->read_speculative(requests, m.engram_bytes, std::size_t{engram_count} * cols, 0U);
+            } else {
+                m.engram_reader->read(requests, m.engram_bytes);
+            }
             stats_.engram_seconds = seconds_since(t0);
         }
         for (std::uint32_t li = engram_first; li < engram_in_range; ++li)  // [layer][row][column]
@@ -2879,6 +2904,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     for (const auto& g : segments) {
         m.slots[g.slot].position += g.count;
         m.last_segments.push_back({g.slot, g.first, g.count, g.position});
+    }
+    if (engram_spec_guard.armed) {
+        engram_spec_guard.armed = false;
+        m.engram_spec_rows = R;
     }
     m.last_first_layer = first_layer;
     if (tail && m.front_segments.size() == m.last_segments.size() &&

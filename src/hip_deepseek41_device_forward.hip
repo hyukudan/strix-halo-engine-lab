@@ -401,6 +401,21 @@ struct DeviceForward::Impl {
     bool expert_tp = false;
     ds41::VocabSlice head_slice{};                   // head rows resident on this rank
     std::unique_ptr<ds41::EngramRowReader> engram_reader;
+    std::filesystem::path engram_reader_file;
+    std::vector<ds41::EngramTable> engram_reader_tables;
+    unsigned engram_reader_threads = 64U;
+    bool engram_reader_pending = false;
+    [[nodiscard]] bool has_engram_reader() const noexcept {
+        return engram_reader != nullptr || engram_reader_pending;
+    }
+    ds41::EngramRowReader* ensure_engram_reader() {
+        if (!engram_reader && engram_reader_pending) {
+            engram_reader = std::make_unique<ds41::EngramRowReader>(
+                engram_reader_file, std::move(engram_reader_tables), engram_reader_threads, true);
+            engram_reader_pending = false;
+        }
+        return engram_reader.get();
+    }
     std::vector<std::uint8_t> engram_bytes;  // Engram rows of the current token, [engram layer][column] x 264 B
     // STRIX_DS41_ENGRAM_ASYNC=1: the NVMe reads run on a host thread, one batch per Engram layer straight into its
     // pinned staging, while the plan is enqueued; each layer's upload waits only for its own rows (same bytes).
@@ -909,7 +924,12 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
             const auto* t = m.tensors.at("blk." + std::to_string(l) + ".engram_embd.weight");
             tables.push_back({t->absolute_offset, t->byte_size / 264U});
         }
-        m.engram_reader = std::make_unique<ds41::EngramRowReader>(gguf, std::move(tables), ds41::engram_reader_threads(64U), true);  // 64 on the pair since P15
+        // Defer EngramRowReader (and its dynamic free-RAM payload cache) until first step, after KV caches,
+        // routed expert banks, and decode scratch are allocated.
+        m.engram_reader_file = gguf;
+        m.engram_reader_tables = std::move(tables);
+        m.engram_reader_threads = ds41::engram_reader_threads(64U);  // 64 on the pair since P15
+        m.engram_reader_pending = true;
     }
 
     const auto& c = m.model.config;
@@ -1132,7 +1152,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     }());
     // P13 defaults (after P12): HC_SITE, QA_KV, ENGRAM_ASYNC and COMPRESS_RING on, =0 turns each off.
     m.engram_async = strix::envcfg::flag("STRIX_DS41_ENGRAM_ASYNC", true);
-    if (m.engram_async && m.engram_reader) m.engram_ready.emplace();
+    if (m.engram_async && m.has_engram_reader()) m.engram_ready.emplace();
     m.compress_ring = strix::envcfg::flag("STRIX_DS41_COMPRESS_RING", true);
     if (m.split_shared && (I % 64U != 0U || H % 2U != 0U)) throw std::invalid_argument("deepseek41 device forward: shared split geometry");
     if (m.split_shared)
@@ -1726,6 +1746,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
     // staging (the layout of the synchronous path); Op::engram of the layer waits for it, then uploads it. The previous
     // step ended synchronised, so no upload still reads the staging. engram_io is declared last: on unwinding it joins
     // the reads before the requests they use go away.
+    if (engram_count != 0U) (void)m.ensure_engram_reader();
     const bool engram_async = m.engram_async && m.engram_reader && engram_count != 0U;
     std::vector<std::vector<ds41::EngramRowRequest>> layer_requests(engram_async ? engram_in_range : 0U);
     double engram_read_seconds = 0.0;

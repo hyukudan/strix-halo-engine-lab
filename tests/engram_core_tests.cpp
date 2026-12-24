@@ -1114,11 +1114,52 @@ void test_cache_i8_bf16_codec_and_reader() {
     std::filesystem::remove(path);
 }
 
+void test_ds41_lazy_engram_reader() {
+    const auto path = std::filesystem::temp_directory_path() / "strix_engram_ds41_lazy_test.bin";
+    constexpr std::uint64_t kRows = 16U;
+    std::vector<std::uint8_t> data(kRows * 264U, 0U);
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>((i * 37U + 13U) & 0xffU);
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    }
+    ScopedEnv save_on("STRIX_DS41_ENGRAM_PAYLOAD_CACHE");
+    ScopedEnv save_mib("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB");
+    set_test_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE", "1");
+    set_test_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", "1");
+    {
+        // Construct lazy holder pointing at non-existent path first to prove construction does NOT open/allocate.
+        strix::ds41::LazyEngramRowReader never_opened(
+            path.parent_path() / "strix_engram_nonexistent_never_opened.bin",
+            std::vector<strix::ds41::EngramTable>{{0U, kRows}}, 2U, false);
+        expect(!never_opened.initialized(), "LazyEngramRowReader does not construct reader before first get()");
+
+        // Shared lazy holder: initializes once on first get(), returns identical shared_ptr thereafter, honors MiB override.
+        auto shared_lazy = std::make_shared<strix::ds41::LazyEngramRowReader>(
+            path, std::vector<strix::ds41::EngramTable>{{0U, kRows}}, 2U, false);
+        expect(!shared_lazy->initialized(), "shared LazyEngramRowReader starts uninitialized");
+        auto r1 = shared_lazy->get();
+        expect(shared_lazy->initialized() && r1 != nullptr, "LazyEngramRowReader materializes on first get()");
+        auto r2 = shared_lazy->get();
+        expect(r1.get() == r2.get(), "LazyEngramRowReader shares single EngramRowReader instance across callers");
+        expect(r1->payload_cache(), "LazyEngramRowReader honors STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB override");
+        expect(r1->stats().cache_storage_bytes <= (1ULL << 20U),
+               "LazyEngramRowReader cache storage respects 1 MiB explicit override");
+        std::vector<std::uint8_t> out(2U * 264U, 0U);
+        r1->read(std::vector<strix::ds41::EngramRowRequest>{{0U, 3U}, {0U, 11U}}, out);
+        expect(std::memcmp(out.data(), data.data() + 3U * 264U, 264U) == 0 &&
+                   std::memcmp(out.data() + 264U, data.data() + 11U * 264U, 264U) == 0,
+               "LazyEngramRowReader returns exact 264-byte DS41 rows");
+    }
+    std::filesystem::remove(path);
+}
+
 } // namespace
 
 int main() {
     test_ds41_rebind();
     test_ds41_payload_cache_budget_diagnostic();
+    test_ds41_lazy_engram_reader();
 #if defined(STRIX_ENGRAM_HY4)
     test_hy4();
 #endif
