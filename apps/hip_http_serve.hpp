@@ -757,7 +757,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         }
     };
     auto images = std::make_shared<ImageTable>();
-    const auto verify = HipMtpCohortBackend::resolve_verify_policy(options, runner.model_name());
+    const auto verify = HipMtpCohortBackend::resolve_verify_policy(options, runner.model_name(), runner.gpu_arch());
     const bool wide_verify = verify.wide_verify;
     // Keep the sidecar loaded in the plain A/B arm: the HIP HTTP route
     // requires it at startup even when no speculative row is requested.
@@ -766,6 +766,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         !drafts ? "drafts-disabled" : options.baseline ? "baseline-route" : nullptr);
     const auto tier = options.product_profile.profile;
     const std::string regime_mode(verify.mode);
+    const std::string regime_costs_source(verify.costs_source);
     const auto& regimes = verify.regimes;
     HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
                                 [table](std::uint64_t id) { return table->find(id); }, lane_spec, regimes,
@@ -909,20 +910,26 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     };
     const auto extra = config.capabilities_extra;
     const bool resident_runtime = drafts && spec::causal_resident_runtime_enabled();
-    config.capabilities_extra = [extra, wide_verify, lane_spec, drafts, resident_runtime, regime_mode, regimes](serve::Json& out) {
+    config.capabilities_extra = [extra, wide_verify, lane_spec, drafts, resident_runtime, regime_mode,
+                                 regime_costs_source, regimes](serve::Json& out) {
         if (extra) extra(out);
         out.set("scheduler", "cohort");
         out.set("wide_verify", wide_verify);
         out.set("cohort_regimes", regime_mode);
+        out.set("cohort_regimes_costs_source", regime_costs_source);
         out.set("cohort_regimes_selected", regimes.enabled());
+        out.set("cohort_regimes_map", qwen::format_cohort_regime_summary(regimes));
         out.set("lane_speculation", lane_spec);
         out.set("resident_draft_runtime", resident_runtime);
         out.set("speculation", drafts);
     };
     serve::ApiService api(config, tokenizer, queue, options.context_tokens, samples);
     QwenHttpService service(options, api, session.runtime(), bool(rtx_import), runner.slots(), [&] { return failed.load(); });
-    std::fprintf(stderr, "http serve route: cohort (shared multi-request decoder; --serve-route %s, wide_verify=%s)\n",
-                 std::string(options.serve_route).c_str(), wide_verify ? "on" : "off");
+    const std::string regime_map = qwen::format_cohort_regime_summary(regimes);
+    std::fprintf(stderr, "http serve route: cohort (shared multi-request decoder; --serve-route %s, wide_verify=%s, "
+                         "cohort_regimes=%s, costs_source=%s, regimes=%s)\n",
+                 std::string(options.serve_route).c_str(), wide_verify ? "on" : "off",
+                 regime_mode.c_str(), regime_costs_source.c_str(), regime_map.c_str());
     run_http_service(options, service, before_listen, scoped);
 }
 
