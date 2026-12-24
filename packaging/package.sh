@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Build and package one Linux release tree (docs/install.md).
-#   packaging/package.sh BUILD_DIR host|hip|cuda-qwen [--hip-archs "gfx1151;gfx1201"] [--cuda-archs 120]
+#   packaging/package.sh BUILD_DIR host|hip|cuda-qwen|cuda-full [--hip-archs "gfx1151;gfx1201"] [--cuda-archs 120]
 #                        [--rpath DIR] [--jobs N] [--generators "TGZ;DEB;RPM"] [--require-tag] [-- CMAKE_ARGS...]
 # host: strix-core, strix-tools, strix-docs. hip: strix-hip (HIP targets from --hip-archs, default gfx1151; the
 # package description and share/strix/support/build-hip.txt mark each one qualified or unqualified).
-# cuda-qwen: strix-cuda (Linux CUDA, compiled only, not qualified). Only the packaged executables are built
+# cuda-qwen / cuda-full: strix-cuda (Linux CUDA, compiled only, not qualified). Only the packaged executables are built
 # (CMAKE_SKIP_INSTALL_ALL_DEPENDENCY). Logs go to BUILD_DIR/*.log; the last lines list the packages.
 # Wrap the whole command in the host's build-lane script when one is required (e.g. a shared build node).
 set -euo pipefail
@@ -32,7 +32,10 @@ case "$mode" in
     host) opts=(-DSTRIX_ENABLE_HIP_RUNTIME=OFF) ;;
     hip) opts=(-DSTRIX_ENABLE_HIP_RUNTIME=ON "-DSTRIX_HIP_ARCHS=$hip_archs" "-DCMAKE_HIP_ARCHITECTURES=$hip_archs") ;;
     cuda-qwen) opts=(-DSTRIX_CUDA_QWEN_ONLY=ON "-DCMAKE_CUDA_ARCHITECTURES=$cuda_archs") ;;
-    *) echo "package.sh: mode is host, hip or cuda-qwen" >&2; exit 2 ;;
+    cuda-full) opts=(-DSTRIX_CUDA_CORE=ON -DSTRIX_ENABLE_CUDA=ON -DSTRIX_ENABLE_CUDA_RUNTIME=ON
+        -DSTRIX_FAMILY_NEMOTRON_CASCADE3=ON -DSTRIX_FAMILY_H3=ON -DSTRIX_MINIMAX_CUDA=ON
+        -DSTRIX_ENABLE_HIP_RUNTIME=OFF "-DCMAKE_CUDA_ARCHITECTURES=$cuda_archs") ;;
+    *) echo "package.sh: mode is host, hip, cuda-qwen or cuda-full" >&2; exit 2 ;;
 esac
 mkdir -p "$build"
 cmake -S "$src" -B "$build" "${common[@]}" "${opts[@]}" "${extra[@]}" >"$build/configure.log" 2>&1 ||
