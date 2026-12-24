@@ -10,7 +10,7 @@
 // Model numerics: BF16-rounded Linear / norm / residual rows as the target's rows forms; the drafter's bits change which
 // tokens are proposed, never an emitted id (the target verifies greedily).
 struct Dfly {
-    bool on = false, sparse = false, device_chain = false, confidence = false, has_own_lm_head = false;
+    bool on = false, sparse = false, device_chain = false, confidence = false, has_own_lm_head = false, full_lc = false;
     spec::BlockPolicy policy = spec::hy4_dfly2();
     spec::block_chain::BlockChainTraits traits{};
     std::uint32_t first = 0, layers = 0, ff = 0, fill = 0, cand = 256, budget = 0, selection_slots = 0;
@@ -38,6 +38,7 @@ struct Dfly {
     float confidence_bias = 0.0F;
     std::uint32_t *ids_device = nullptr, *ids_host = nullptr;
     HipGreedyRowsReply *picks_device = nullptr, *picks_host = nullptr;
+    strix::argmax::Partial* lc_partials = nullptr;                    // v4.1 full-vocab LC argmax block partials
     float *logits_host = nullptr, *scores_host = nullptr;             // [max_k][vocab], [cand]
     std::vector<std::uint32_t> cand_ids;
     std::uint64_t bytes = 0, blocks = 0;
@@ -70,7 +71,22 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     namespace bc = spec::block_chain;
     if (first != 0U || last != c.layers) throw std::invalid_argument("hy4 hip forward: the DFly2 drafter runs on a whole-model rank");
     if (vr.max < 2U) throw std::invalid_argument("hy4 hip forward: the DFly2 drafter needs verify rows >= 2 (its block rows)");
-    const auto geo = dp::Geometry::from_shard(shard);
+    auto geo = dp::Geometry::from_shard(shard);
+    // P1-2: Honor sibling config.json for lm_head sharing. If config.json explicitly disables dfly own lm_head
+    // or declares dfly_lm_head_provenance.source == "base" (e.g. RTN FP8 duplicate of trunk BF16 lm_head in
+    // hy4.1-flash-int4), reuse the target's resident BF16->Q8_0 head_q8 instead of uploading a lossy 394 MB copy.
+    bool shared_base_head = false;
+    if (geo.has_own_lm_head && strix::envcfg::flag("STRIX_HY4_DFLY_SHARE_BASE_HEAD", true)) {
+        std::error_code cfg_ec;
+        const auto cfg_path = shard.parent_path() / "config.json";
+        if (std::filesystem::is_regular_file(cfg_path, cfg_ec)) {
+            const auto cfg_geo = dp::Geometry::from_config_json(cfg_path);
+            if (!cfg_geo.has_own_lm_head || cfg_geo.lm_head_from_base) {
+                geo.has_own_lm_head = false;
+                shared_base_head = true;
+            }
+        }
+    }
     if (!geo.attn_causal || !geo.attn_post_proj_norm)
         throw std::runtime_error("hy4 hip forward: DFly2 requires causal attention and post_proj_norm");
     if (!geo.has_hidden_correction && !geo.has_logit_correction)
@@ -102,6 +118,7 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         throw std::runtime_error("hy4 hip forward: the DFly2 geometry is not this pack's DSA layer");
 
     const bool use_lc = !geo.has_hidden_correction && geo.has_logit_correction;
+    const bool full_lc = use_lc && strix::envcfg::flag("STRIX_HY4_DFLY_FULL_LC", true);
     bc::BlockChainTraits traits{};
     traits.fusion = policy.fusion;
     traits.correction = use_lc ? bc::ChainCorrection::logit_low_rank : bc::ChainCorrection::hidden_residual;
@@ -109,15 +126,26 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     traits.confidence_with_lc = geo.confidence_with_lc;
     traits.hidden = geo.hidden;
     traits.vocab = c.vocab;
-    traits.candidates = std::min(df.cand, c.vocab);
+    traits.candidates = full_lc ? 0U : std::min(df.cand, c.vocab);
     traits.lc_ff = geo.lc_ff;
     traits.lc_rank = geo.lc_rank;
     traits.lc_slots = geo.lc_slots;
     bc::validate(traits);
 
+    const bool trunk_has_int4 = [&] {
+        for (const auto& [name, tensor] : w)
+            if (tensor.type == strix::hy4::kTensorTypeInt4G128) return true;
+        return false;
+    }();
+    const bool default_confidence = geo.is_v41()
+        ? (trunk_has_int4 ? ::strix::model_data::hy4_1_flash_int4::drafter::policy::block_confidence
+                          : ::strix::model_data::hy4_1_flash::drafter::policy::block_confidence)
+        : draft_data::block_confidence;
+
     df.policy = policy;
     df.traits = traits;
     df.has_own_lm_head = geo.has_own_lm_head;
+    df.full_lc = full_lc;
     df.first = c.layers + 1U;
     df.layers = geo.layers;
     df.ff = geo.ff;
@@ -125,7 +153,7 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     df.budget = policy.share_budget;
     df.sparse = strix::envcfg::flag("STRIX_HY4_DFLY_SPARSE", draft_data::block_sparse);
     df.device_chain = strix::envcfg::flag("STRIX_HY4_DFLY_DEVICE_CHAIN", draft_data::block_device_chain);
-    df.confidence = strix::envcfg::flag("STRIX_HY4_DFLY_CONFIDENCE", draft_data::block_confidence);
+    df.confidence = strix::envcfg::flag("STRIX_HY4_DFLY_CONFIDENCE", default_confidence);
     if (df.sparse && kIndexListStride > df.budget)
         throw std::invalid_argument("hy4 dfly: target selection exceeds the draft share budget");
     df.share = {};
@@ -136,7 +164,9 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     }
     {
         auto weights = dp::shard_weights(shard);
-        const auto pack = dp::build_pack(geo, *weights, df.first, dp::parse_pack_format(format), df.confidence);
+        const auto pack_fmt = dp::parse_pack_format(format);
+        const bool native_lc_int4 = df.full_lc && pack_fmt == dp::PackFormat::q8_0;
+        const auto pack = dp::build_pack(geo, *weights, df.first, pack_fmt, df.confidence, native_lc_int4);
         if (df.confidence)
             std::memcpy(&df.confidence_bias, pack.at("dfly.confidence.bias").bytes.data(), sizeof(float));
         if (use_lc) {
@@ -185,15 +215,21 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     } else {
         df.hc = alloc<float>(h);
     }
-    df.cand_rows = alloc<std::uint16_t>(std::size_t{eff_cand} * gwidth);
-    df.scores = alloc<float>(eff_cand);
+    if (!df.full_lc) {
+        df.cand_rows = alloc<std::uint16_t>(std::size_t{eff_cand} * gwidth);
+        df.scores = alloc<float>(eff_cand);
+    } else {
+        df.lc_partials = alloc<strix::argmax::Partial>(bc::kFullLogitCorrMaxBlocks);
+    }
     if (df.confidence) {
         df.confidence_device = alloc<float>(max_k);
         df.confidence_host = static_cast<float*>(df.confidence_pin.get(max_k * sizeof(float), hipHostMallocDefault));
     }
-    if (df.device_chain) {
-        const auto id_count = max_k * eff_cand;
-        df.ids_device = alloc<std::uint32_t>(id_count);
+    if (df.device_chain || df.full_lc) {
+        if (!df.full_lc) {
+            const auto id_count = max_k * eff_cand;
+            df.ids_device = alloc<std::uint32_t>(id_count);
+        }
         df.picks_device = alloc<HipGreedyRowsReply>(max_k);
         df.picks_host = static_cast<HipGreedyRowsReply*>(
             df.picks_pin.get(max_k * sizeof(HipGreedyRowsReply), hipHostMallocDefault));
@@ -229,9 +265,15 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         }
     }
     df.on = true;
+    const char* lc_out_tag = "";
+    if (use_lc) {
+        const auto lct = t("dfly.lc_out").type;
+        lc_out_tag = lct == dp::kGgmlInt4G128 ? " lc-out=int4" : (lct == 8U ? " lc-out=q8" : " lc-out=bf16");
+    }
     report.queue_line += "dfly2" + std::string(geo.is_v41() ? " v4.1" : " v4.0") + " drafter " + format +
                          (df.traits.fusion == spec::Fusion::fuse012 ? " fuse012" : " slot0") +
-                         (use_lc ? " lc" : " hc") + (df.has_own_lm_head ? " own-head" : "") +
+                         (use_lc ? (df.full_lc ? " full-lc" : " lc-cand256") : " hc") + lc_out_tag +
+                         (df.has_own_lm_head ? " own-head" : (shared_base_head ? " shared-base-head" : "")) +
                          (df.sparse ? " sparse" : " dense") +
                          (df.device_chain ? " device-chain" : " host-chain") + (df.confidence ? " confidence" : "") +
                          (df.policy.prefix_in_block ? " hybrid" : "") +
@@ -358,30 +400,43 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
         v.out = vr.logits;
         launch_hip_dense_rows(v, s);
     }
+    const bool use_full_lc = logit_corr && df.full_lc;
     const std::uint32_t eff_cand = bc::effective_candidates(df.traits);
-    if (df.device_chain) {
-        // Select top-K candidates per slot directly on GPU (eliminates D2H logits copy, mid-block sync, and CPU heap).
-        strix::core::enqueue_topk_candidates_f32(vr.logits, k, c.vocab, eff_cand, df.ids_device, s);
-        check(hipGetLastError(), "dfly device topk candidates");
-    } else {
-        check(hipMemcpyAsync(df.logits_host, vr.logits, std::size_t{k} * c.vocab * sizeof(float), hipMemcpyDeviceToHost, s), "dfly logits");
-        check(hipStreamSynchronize(s), "dfly logits sync");
+    if (!use_full_lc) {
+        if (df.device_chain) {
+            // Select top-K candidates per slot directly on GPU (eliminates D2H logits copy, mid-block sync, and CPU heap).
+            strix::core::enqueue_topk_candidates_f32(vr.logits, k, c.vocab, eff_cand, df.ids_device, s);
+            check(hipGetLastError(), "dfly device topk candidates");
+        } else {
+            check(hipMemcpyAsync(df.logits_host, vr.logits, std::size_t{k} * c.vocab * sizeof(float), hipMemcpyDeviceToHost, s), "dfly logits");
+            check(hipStreamSynchronize(s), "dfly logits sync");
+        }
     }
     // Per-slot autoregressive correction chain driven by df.traits:
     //   - hidden_residual (v4.0): y_j' = bf(y_j + C(y_j, E(prev))), gather full LM head [cand][h], score head . y_j'
-    //   - logit_low_rank (v4.1): r_j = LC(y_j, E(prev)) [lc_rank], gather dfly.lc_out [cand][lc_rank],
-    //                            score base[id] + slot_scale[j] * bf(lc_out[id] . r_j)
-    const HipEmbeddingTable gather_table = logit_corr
-        ? [&] {
-              const auto& lc_out = t("dfly.lc_out");
-              return HipEmbeddingTable{lc_out.p, lc_out.type, df.traits.lc_rank, c.vocab};
-          }()
-        : [&] {
-              const auto& head = df.has_own_lm_head ? t("dfly.lm_head") : t("output.weight");
-              return (!df.has_own_lm_head && head_q8 != nullptr)
-                  ? HipEmbeddingTable{head_q8, 8U, c.hidden, c.vocab}
-                  : HipEmbeddingTable{head.p, head.type, c.hidden, c.vocab};
-          }();
+    //   - logit_low_rank (v4.1, full_lc): fused full-vocab argmax_i(base[i] + slot_scale[j] * bf(lc_out[i] . r_j))
+    //   - logit_low_rank (v4.1, rollback STRIX_HY4_DFLY_FULL_LC=0): cand=256 gather + combine + indexed greedy
+    const HipEmbeddingTable gather_table = use_full_lc
+        ? HipEmbeddingTable{}
+        : (logit_corr
+               ? [&] {
+                     const auto& lc_out = t("dfly.lc_out");
+                     return HipEmbeddingTable{lc_out.p, lc_out.type, df.traits.lc_rank, c.vocab};
+                 }()
+               : [&] {
+                     const auto& head = df.has_own_lm_head ? t("dfly.lm_head") : t("output.weight");
+                     return (!df.has_own_lm_head && head_q8 != nullptr)
+                         ? HipEmbeddingTable{head_q8, 8U, c.hidden, c.vocab}
+                         : HipEmbeddingTable{head.p, head.type, c.hidden, c.vocab};
+                 }());
+    const Tensor* const lc_out_tensor = use_full_lc ? &t("dfly.lc_out") : nullptr;
+    const bc::LogitCorrWeightFormat lc_out_fmt = [&] {
+        if (!use_full_lc) return bc::LogitCorrWeightFormat::bf16;
+        if (lc_out_tensor->type == strix::hy4::dfly::kGgmlInt4G128) return bc::LogitCorrWeightFormat::int4_g128;
+        if (lc_out_tensor->type == 8U) return bc::LogitCorrWeightFormat::q8_0;
+        if (lc_out_tensor->type == 30U) return bc::LogitCorrWeightFormat::bf16;
+        throw std::runtime_error("hy4 dfly: unsupported dfly.lc_out tensor type for full-vocab LC");
+    }();
     const std::uint32_t gwidth = bc::gather_width(df.traits);
     const HipEmbeddingTable embeddings{te.p, te.type, c.hidden, c.vocab};
     std::uint32_t prev = n != 0U ? prefix[n - 1U] : anchor;
@@ -426,6 +481,24 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
             glu::launch_epilogue<glu::Round::bf16>(df.hc, yj, h, h, df.hc, s);       // y_j' = bf(y_j + C)
             score_vec = df.hc;
             if (confidence) linear("dfly.confidence.weight", df.hc, h, 1U, df.confidence_device + j, false);
+        }
+
+        if (use_full_lc) {
+            bc::launch_full_vocab_logit_correction_argmax(
+                vr.logits + std::size_t{j} * c.vocab, lc_out_tensor->p, lc_out_fmt, df.lc_lat, slot_scale, c.vocab,
+                df.traits.lc_rank, df.lc_partials, df.picks_device + j, s);
+            check(hipGetLastError(), "dfly full-vocab logit correction argmax");
+            if (confidence && j + 1U == k)
+                check(hipMemcpyAsync(df.confidence_host, df.confidence_device, std::size_t{k} * sizeof(float),
+                                     hipMemcpyDeviceToHost, s), "dfly confidence");
+            if (df.device_chain) continue;
+            check(hipMemcpyAsync(df.picks_host + j, df.picks_device + j, sizeof(HipGreedyRowsReply),
+                                 hipMemcpyDeviceToHost, s), "dfly full-lc pick");
+            check(hipStreamSynchronize(s), "dfly full-lc pick sync");
+            if (df.picks_host[j].status != 0U) throw std::runtime_error("hy4 dfly: non-finite full-vocab LC scores");
+            prev = df.picks_host[j].token;
+            out[j] = prev;
+            continue;
         }
 
         const auto offset = std::size_t{j} * eff_cand;

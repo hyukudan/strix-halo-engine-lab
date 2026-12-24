@@ -82,6 +82,11 @@ public:
     [[nodiscard]] virtual const std::vector<float>& tensor(const std::string& name) = 0;
     // One row of a large table (the Engram table) without decoding the whole tensor.
     [[nodiscard]] virtual std::vector<float> row(const std::string& name, std::uint64_t row) = 0;
+    // Optional native 68 B/group symmetric int4_g128 row-block export (zero FP32 unpack/requantize). Default: unavailable.
+    [[nodiscard]] virtual bool pack_int4_g128(const std::string& /*name*/, std::vector<std::uint8_t>& /*out*/,
+                                              std::uint64_t& /*rows*/, std::uint64_t& /*cols*/) {
+        return false;
+    }
 };
 
 // Random weights with the pack's names and shapes for `config` (deterministic in seed). Tensors whose name contains

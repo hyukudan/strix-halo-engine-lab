@@ -34,7 +34,7 @@ namespace strix::hy4::dfly {
 
 enum class PackFormat : std::uint8_t { bf16, q8_0 };
 
-inline constexpr std::uint32_t kGgmlF32 = 0U, kGgmlQ8_0 = 8U, kGgmlBf16 = 30U;
+inline constexpr std::uint32_t kGgmlF32 = 0U, kGgmlQ8_0 = 8U, kGgmlBf16 = 30U, kGgmlInt4G128 = 0xFFFF'0128U;
 
 struct PackTensor {
     std::string name;                  // "blk.<b>.attn_q_a.weight" / "dfly.eh_proj"
@@ -62,8 +62,10 @@ struct Pack {
 };
 
 // Pack the projections used by the forward, optionally including the draft confidence head.
+// When `lc_out_native_int4` is true and the weight source exposes native 68 B/group int4_g128 row-blocks for
+// logit_correction.out_proj, dfly.lc_out is stored in kGgmlInt4G128 (8.22 MB vs 16.43 MB Q8_0, zero requant error).
 [[nodiscard]] Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFormat format,
-                              bool confidence = false);
+                              bool confidence = false, bool lc_out_native_int4 = false);
 // Device name of draft layer i's tensor `suffix` ("attn_q_a.weight").
 [[nodiscard]] std::string block_name(std::uint32_t first_block, std::uint32_t layer, const char* suffix);
 [[nodiscard]] PackFormat parse_pack_format(const std::string& text);  // "bf16" | "q8"

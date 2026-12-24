@@ -76,7 +76,8 @@ std::uint64_t Pack::total_bytes() const {
     return n;
 }
 
-Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFormat f, bool confidence) {
+Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFormat f, bool confidence,
+                bool lc_out_native_int4) {
     Pack p;
     p.first_block = first_block;
     p.block = g.block;
@@ -166,7 +167,14 @@ Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFo
         put_linear(p, "dfly.lc_gate", w.tensor("logit_correction.gate_proj.weight"), g.lc_ff, 2U * h, f);
         put_linear(p, "dfly.lc_up", w.tensor("logit_correction.up_proj.weight"), g.lc_ff, 2U * h, f);
         put_linear(p, "dfly.lc_down", w.tensor("logit_correction.down_proj.weight"), g.lc_rank, g.lc_ff, f);
-        put_linear(p, "dfly.lc_out", w.tensor("logit_correction.out_proj.weight"), g.vocab, g.lc_rank, f);
+        std::vector<std::uint8_t> lc_out_int4;
+        std::uint64_t lc_rows = 0, lc_cols = 0;
+        if (lc_out_native_int4 && w.pack_int4_g128("logit_correction.out_proj.weight", lc_out_int4, lc_rows, lc_cols) &&
+            lc_rows == g.vocab && lc_cols == g.lc_rank) {
+            p.tensors.push_back(PackTensor{"dfly.lc_out", kGgmlInt4G128, {g.lc_rank, g.vocab}, std::move(lc_out_int4)});
+        } else {
+            put_linear(p, "dfly.lc_out", w.tensor("logit_correction.out_proj.weight"), g.vocab, g.lc_rank, f);
+        }
         put_f32(p, "dfly.lc_slot_scale", slots, g.lc_slots);
     }
     if (g.has_own_lm_head) {

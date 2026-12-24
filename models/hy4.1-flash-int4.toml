@@ -37,15 +37,16 @@ kind = "model"
 [drafter.policy]
 lookup = true
 mtp = false
-# Official Hy4.1-flash INT4 ships DFly2 v4.1 (FP8/INT4 g128 + own FP8 lm_head) in model-00132-of-00132.safetensors.
-# Verified on 1x Strix Halo (gfx1151, ROCm 10.2, ids_equal=1): Code 44.02 / HTML 36.68-37.18 / Reasoning 33.39 /
-# JSON 32.63-33.78 / Summary 29.31-30.74 / Prose(tech) 23.58 tok/s vs ~18.9 plain. Rollback: --dfly off or --no-mtp.
+# Official Hy4.1-flash INT4 ships DFly2 v4.1 (FP8/INT4 g128 + base-provenance FP8 lm_head) in model-00132-of-00132.safetensors.
+# Verified on 1x Strix Halo (gfx1151, ROCm 10.2, ids_equal=1, ROWS_BITWISE 15/15) with full-vocab int4_g128 LC,
+# shared BF16->Q8_0 base lm_head (-394 MB), and confidence head trimming: HTML 42.53 / Code 41.81 / Reasoning 34.63 /
+# JSON 33.05 / Summary 30.17 / Prose-tech 24.47 / Prose-creative 19.31 tok/s vs ~19.0 plain. Rollback: --dfly off.
 block = true
 block_sidecar = "model-00132-of-00132.safetensors"
 block_probe_min_tokens = 2.5
 block_probe_min_tokens_pair = 4.0
 block_wins_ties = true
-block_confidence = false
+block_confidence = true
 block_device_chain = true
 block_first_min_context = 0
 block_sparse = true
