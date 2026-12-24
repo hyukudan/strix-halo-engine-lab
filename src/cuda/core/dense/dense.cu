@@ -370,6 +370,8 @@ cudaError_t dense_bf16_fp32_r1_epilogue(const std::uint16_t* weights, const floa
     case Bf16Fp32Store::softcap:
         if (!(cap > 0.0F) || !std::isfinite(cap)) return cudaErrorInvalidValue;
         return launch_pdl(dense_bf16_fp32_store<Bf16Fp32Store::softcap>, grid, block, stream, args, input, in, cap);
+    case Bf16Fp32Store::identity:
+        return launch_pdl(dense_bf16_fp32_store<Bf16Fp32Store::identity>, grid, block, stream, args, input, in, 0.0F);
     }
     return cudaErrorInvalidValue;
 }
@@ -461,6 +463,10 @@ cudaError_t dense_bf16_fp32_r1_mapped_epilogue(const std::uint16_t* weights, con
         return resident_tail::launch_step(dense_bf16_fp32_r1_mapped<Bf16Fp32Store::softcap>,
             grid, block, 0, stream, weights, input, output, ids, count,
             capacity, rows, in, cap, lanes);
+    case Bf16Fp32Store::identity:
+        return resident_tail::launch_step(dense_bf16_fp32_r1_mapped<Bf16Fp32Store::identity>,
+            grid, block, 0, stream, weights, input, output, ids, count,
+            capacity, rows, in, 0.0F, lanes);
     }
     return cudaErrorInvalidValue;
 }

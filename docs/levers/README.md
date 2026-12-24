@@ -340,6 +340,7 @@ Removal candidates, not proven dead.
 | `STRIX_CALIB_EXPERT_MOMENTS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_CALIB_MOMENTS` | text | site | unclassified | `docs/engine/lowbit-calibration.md` |
 | `STRIX_CASCADE3_PF_WINDOW_RING` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_CASCADE3_SCREENED_LM_HEAD` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_COHORT_AB` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_AB_OFF` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_DRAFT_INTERLEAVE` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
@@ -801,6 +802,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_ROUTES_FAST` | flag | on | unclassified | `docs/models/deepseek-v4.1/batch-rows16.md` |
 | `STRIX_DS41_RTX_BASELINE` | text | site | unclassified | `docs/methodology.es.md` |
 | `STRIX_DS41_SAMPLED_DSPARK` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_SCREENED_LM_HEAD` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_SELECT_V1` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_SERVE_PREFILL_LOG` | text | site | diagnostic | `docs/engine/serving/ds41-prefix-cache-qualification.md` |
 | `STRIX_DS41_SERVE_STEP_TRACE` | text | site | diagnostic | `docs/engine/serving/serving.md` |
@@ -1449,7 +1451,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_Q8_STORE_EPILOGUE` | flag | on | profile | **UNDOCUMENTED** |
 | `STRIX_HY4_ROUTER_BF16` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_ROWS_EXPERT_UNION` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
-| `STRIX_HY4_SCREENED_LM_HEAD` | text | site | unclassified | `docs/models/hy4-flash/README.md` |
+| `STRIX_HY4_SCREENED_LM_HEAD` | flag | off | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_SEAM_BF16` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_SERVE_PROMPT_BAND` | flag | on | unclassified | `docs/models/hy4-flash/README.es.md` |
 | `STRIX_HY4_TP_DEVICE_EXCHANGE` | flag | off | unclassified | `docs/models/hy4-flash/README.md` |

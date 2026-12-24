@@ -744,19 +744,41 @@ void enqueue_decode_body(CudaEngine::Impl& impl, bool compute_logits,
         }
         if constexpr (Profile) log->end(stream);
 
-        if constexpr (Profile) log->begin(&prof->lm_head_ms, stream);
-        C3_CK(launch_linear_gemv_h2(impl.lm_head_w, impl.d_normed_f16, impl.d_normed_f32, impl.d_logits,
-                                    c.vocab, H, GemvEpilogue::none, stream));
-        if constexpr (Profile) log->end(stream);
+#ifdef STRIX_HAS_CUDA_CORE_KERNELS
+        const bool use_screened = impl.screened_head && impl.screened_head->usable() &&
+                                  impl.lm_head_w.quant == WeightQuant::bf16;
+#else
+        constexpr bool use_screened = false;
+#endif
+        if (use_screened) {
+#ifdef STRIX_HAS_CUDA_CORE_KERNELS
+            if constexpr (Profile) log->begin(&prof->lm_head_ms, stream);
+            C3_CK(impl.screened_head->enqueue(
+                impl.d_normed_f32, ::strix::cuda::core::head_argmax::EmitIndexOrNone{impl.d_out_token},
+                stream, 1U, H));
+            if constexpr (Profile) log->end(stream);
+#endif
+        } else {
+            if constexpr (Profile) log->begin(&prof->lm_head_ms, stream);
+            C3_CK(launch_linear_gemv_h2(impl.lm_head_w, impl.d_normed_f16, impl.d_normed_f32, impl.d_logits,
+                                        c.vocab, H, GemvEpilogue::none, stream));
+            if constexpr (Profile) log->end(stream);
 
-        if constexpr (Profile) log->begin(&prof->argmax_ms, stream);
-        C3_CK(launch_argmax_f32(impl.d_logits, c.vocab, impl.d_argmax_vals, impl.d_argmax_ids,
-                                impl.d_out_token, stream));
-        if constexpr (Profile) log->end(stream);
+            if constexpr (Profile) log->begin(&prof->argmax_ms, stream);
+            C3_CK(launch_argmax_f32(impl.d_logits, c.vocab, impl.d_argmax_vals, impl.d_argmax_ids,
+                                    impl.d_out_token, stream));
+            if constexpr (Profile) log->end(stream);
+        }
     }
 }
 
 }  // namespace
+
+void materialize_last_logits(CudaEngine::Impl& impl) {
+    C3_CK(launch_linear_gemv_h2(impl.lm_head_w, impl.d_normed_f16, impl.d_normed_f32, impl.d_logits,
+                                impl.config.vocab, impl.config.hidden, GemvEpilogue::none, impl.stream));
+    impl.last_step_screened = false;
+}
 
 std::uint32_t run_decode_step(CudaEngine::Impl& impl, std::uint32_t token_id, bool compute_logits) {
     if (token_id >= impl.config.vocab) {
@@ -789,11 +811,18 @@ std::uint32_t run_decode_step(CudaEngine::Impl& impl, std::uint32_t token_id, bo
 
     std::uint32_t next_token = 0xFFFFFFFFU;
     if (compute_logits) {
+#ifdef STRIX_HAS_CUDA_CORE_KERNELS
+        impl.last_step_screened = impl.screened_head && impl.screened_head->usable() &&
+                                  impl.lm_head_w.quant == WeightQuant::bf16;
+#else
+        impl.last_step_screened = false;
+#endif
         C3_CK(cudaMemcpyAsync(impl.h_pinned_out_token, impl.d_out_token, sizeof(std::uint32_t),
                               cudaMemcpyDeviceToHost, impl.stream));
         C3_CK(cudaStreamSynchronize(impl.stream));
         next_token = *impl.h_pinned_out_token;
     } else {
+        impl.last_step_screened = false;
         C3_CK(cudaStreamSynchronize(impl.stream));
     }
 

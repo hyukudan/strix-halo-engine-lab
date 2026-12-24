@@ -606,6 +606,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                      : caller == GraphRoute::untracked ? GraphRoute::plain : caller;
     const exec::GraphRouteScope target_route(route);
     const bool run_ahead_step = channel_step && m.run_ahead && !tr && !m.options.layer_timing && sampled_rows == 0U;
+    const bool use_screened_head = m.screened_head && m.screened_head->usable() && !m.distributed() &&
+                                   sampled_rows == 0U && score_slots_ == 0U && !m.options.gather_logits &&
+                                   !m.options.slice_logits && R <= m.screened_head->max_lanes();
     auto* const logit_reply = run_ahead_step ? m.run_ahead_logits.p : m.logits_host.data();
     if (tr) tr->begin(R);
     const auto comm_at_start = m.distributed() ? m.options.communicator->stats() : dist::CommunicatorStats{};
@@ -2326,9 +2329,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         }
         case Op::head: {
             const bool hybrid_head = !m.hybrid_head.empty();
-            // the final norm's A8 only for the Q8 head (the overlay's and the trellis head read the F32 rows)
-            const bool head_a8 = ds41::head_reads_a8(hybrid_head, !m.trellis_head.empty());
-            m.head_rows_valid = ds41::head_rows_form(hybrid_head, !m.trellis_head.empty() && m.headout, R);
+            // the final norm's A8 only for the Q8 head (screened, overlay, and trellis heads read the F32 rows)
+            const bool head_a8 = !use_screened_head && ds41::head_reads_a8(hybrid_head, !m.trellis_head.empty());
+            m.head_rows_valid = !use_screened_head && ds41::head_rows_form(hybrid_head, !m.trellis_head.empty() && m.headout, R);
             // gate runs (gather) and world-1 kept logits read [row][vocab]: rows projected to head_rows go to logits too
             const auto head_rows_to_logits = [&] {
                 if (!m.head_rows_valid || !(m.options.gather_logits || (m.options.slice_logits && !m.distributed()))) return;
@@ -2342,7 +2345,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             };
             const Impl::HeadBinding key{stream_now(), post.on ? post.residual : nullptr, post.on ? post.sub : nullptr,
                 post.on ? post.sub_low : nullptr, post.on ? post.sub_high : nullptr, post.on ? post.mixes : nullptr,
-                R, fuse_hc};
+                R, fuse_hc, use_screened_head};
             const auto enqueue_head = [&] {
                 if (fuse_hc) {
                     enqueue_site(nullptr, nullptr, m.identity_pre ? nullptr : m.mix_ffn.p, m.devf("output_norm.weight"), m.h.p,
@@ -2354,7 +2357,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     if (head_a8)
                         ds41::enqueue_quantize_a8(m.h.p, H, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
                 }
-                if (hybrid_head) {  // the overlay's head, as DeviceForward: integer evaluation of the final-normed FP32 rows
+                if (use_screened_head) {
+                    check(m.screened_head->enqueue_lanes(m.h.p, R, H, m.screened_reply_dev, st, R > 1U),
+                          "screened head");
+                } else if (hybrid_head) {  // the overlay's head, as DeviceForward: integer evaluation of the final-normed FP32 rows
                     const auto target = [&](std::size_t k) {
                         const auto& [sl, slice_head] = m.hybrid_head[k];
                         float* y = m.head_rows_valid ? m.head_rows.p + ds41::head_rows_offset(k, W, sl.count)
@@ -2414,6 +2420,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             break;
         }
         case Op::argmax: {
+            if (use_screened_head) break;
             if (sampled_rows != 0U) {
                 const auto indices = std::span(sample_indices).first(sample_count);
                 if (m.head_rows_valid) {  // HEADOUT and the hybrid head write contiguous slices, not the full-row head buffer.
@@ -2880,9 +2887,17 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                      static_cast<unsigned long long>(m.decode_xport_steps),
                      static_cast<unsigned long long>(m.decode_xport_declined));
     tokens_.resize(R);
-    for (std::uint32_t r = 0; r < R; ++r) {
-        if (m.best_pinned.p[r].finite == 0U) throw std::runtime_error("deepseek41 batch forward: non-finite logits");
-        tokens_[r] = m.best_pinned.p[r].index;
+    if (use_screened_head) {
+        const auto* replies = m.screened_reply_host.get();
+        for (std::uint32_t r = 0; r < R; ++r) {
+            if (replies[r].status != 0U) throw std::runtime_error("deepseek41 batch forward: non-finite logits");
+            tokens_[r] = replies[r].token;
+        }
+    } else {
+        for (std::uint32_t r = 0; r < R; ++r) {
+            if (m.best_pinned.p[r].finite == 0U) throw std::runtime_error("deepseek41 batch forward: non-finite logits");
+            tokens_[r] = m.best_pinned.p[r].index;
+        }
     }
     scored_.assign(score_slots_ != 0U ? R : 0U, 0U);
     scores_.resize(scored_.size());

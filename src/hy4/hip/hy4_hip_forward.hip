@@ -1535,16 +1535,25 @@ struct Forward::Impl {
             return;
         if (!strix::core::screened_head_plan::enabled()) return;
         const auto& tw = t("output.weight");
-        if (tw.type != 8U || tw.dims.size() != 2U || tw.dims[0] != c.hidden || tw.dims[1] != c.vocab)
+        if ((tw.type != 8U && tw.type != 30U) || tw.dims.size() != 2U || tw.dims[0] != c.hidden || tw.dims[1] != c.vocab)
             return;
         if (iu4.sources.count(tw.p) != 0U || q6.sources.count(tw.p) != 0U) return;
-        const std::size_t q8_stride = row_bytes(8U, c.hidden);
-        auto screen = std::make_unique<strix::core::hip_screened_head::ResidentScreen>(
-            tw.p, q8_stride, c.vocab, c.hidden, 0.0F, s,
-            strix::core::screened_head_plan::kQ8PlaneBits, 1U,
-            strix::core::tiered_head::Order::dense16);
+        std::unique_ptr<strix::core::hip_screened_head::ResidentScreen> screen;
+        const char* fmt_tag = "q8_0";
+        if (tw.type == 8U) {
+            const std::size_t q8_stride = row_bytes(8U, c.hidden);
+            screen = std::make_unique<strix::core::hip_screened_head::ResidentScreen>(
+                tw.p, q8_stride, c.vocab, c.hidden, 0.0F, s,
+                strix::core::screened_head_plan::kQ8PlaneBits, 1U,
+                strix::core::tiered_head::Order::dense16);
+        } else {
+            fmt_tag = "bf16";
+            screen = std::make_unique<strix::core::hip_screened_head::ResidentScreen>(
+                reinterpret_cast<const std::uint16_t*>(tw.p), c.vocab, c.hidden, 0.0F, s,
+                strix::core::screened_head_plan::plane_bits(), 1U);
+        }
         if (screen && screen->usable()) {
-            report.queue_line += "decode head screened_lm_head=q8_0 bits=" +
+            report.queue_line += std::string("decode head screened_lm_head=") + fmt_tag + " bits=" +
                                  std::to_string(screen->plane_bits()) +
                                  " device_MiB=" +
                                  std::to_string(static_cast<double>(screen->device_bytes()) / 1048576.0) + "\n";

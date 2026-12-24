@@ -52,6 +52,7 @@
 #include "hip_ds41_prepared_load.hpp"
 
 #include "core/hip_range_weight_loader.hpp"
+#include "core/hip_screened_head.hpp"
 #include "exec/hip_run_ahead.hpp"
 #include "core/tp_join_sum.hpp"
 #include <hip/hip_runtime.h>
@@ -336,9 +337,17 @@ struct BatchForward::Impl {
         const ds41::HcMix* expand;
         unsigned rows;
         bool fused;
+        bool screened = false;
         bool operator==(const HeadBinding&) const = default;
     };
     ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, graph_capacity>> head_graphs;
+    // Opt-in EXACT Cauchy-Schwarz screened greedy LM head (core/hip_screened_head.hpp, STRIX_DS41_SCREENED_LM_HEAD=1).
+    struct HostReplyFree {
+        void operator()(HipGreedyRowsReply* p) const noexcept { if (p) (void)hipHostFree(p); }
+    };
+    std::unique_ptr<core::hip_screened_head::ResidentScreen> screened_head;
+    std::unique_ptr<HipGreedyRowsReply, HostReplyFree> screened_reply_host;
+    HipGreedyRowsReply* screened_reply_dev = nullptr;
     // STRIX_HYBRID_ROT_LUT_PACK (strix/weight/hybrid_rot_lut_overlay.hpp, strix/ds41_hybrid_rot_lut.hpp), as
     // DeviceForward: the vocabulary slices this process computes as row windows of a rot-lut head next to the model's
     // own head, through the one shared launch (HybridDevice::launch). Empty (the default): the head step is the
@@ -625,6 +634,9 @@ struct BatchForward::Impl {
     ~Impl() {
         segment_graphs.reset();
         head_graphs.clear();
+        screened_head.reset();
+        screened_reply_host.reset();
+        screened_reply_dev = nullptr;
         trellis_oa.reset();
         trellis.reset();
     }

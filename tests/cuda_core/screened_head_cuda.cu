@@ -116,7 +116,8 @@ struct FullHead {
     ha::Pick* partial;
     ha::Pick* out;
     cudaError_t enqueue(const std::uint16_t* w, const float* x, unsigned width, float cap, cudaStream_t s) const {
-        if (const auto e = cc::dense_bf16_fp32_r1_epilogue(w, x, y, width, rows, cc::Bf16Fp32Store::softcap, cap, s);
+        const auto store = cap > 0.0F ? cc::Bf16Fp32Store::softcap : cc::Bf16Fp32Store::identity;
+        if (const auto e = cc::dense_bf16_fp32_r1_epilogue(w, x, y, width, rows, store, cap, s);
             e != cudaSuccess)
             return e;
         hp::View v;
@@ -775,6 +776,10 @@ bool run_tests() {
     for (const unsigned width : {2304U, 512U})
         for (const unsigned bits_per_code : {8U, 6U, 4U, 2U})
             for (const auto& c : cases) run(c, width, 30.0F, bits_per_code, rng);
+    // Identity (softcap == 0) BF16 screened head used by Hy4, Cascade3, etc.: exact parity with raw FP32 logits.
+    for (const unsigned width : {2688U, 512U})
+        for (const unsigned bits_per_code : {8U, 4U})
+            for (const auto& c : cases) run(c, width, 0.0F, bits_per_code, rng);
     for (const unsigned lanes : {1U, 2U, 3U, 4U, 8U})
         for (const unsigned bits_per_code : {8U, 6U, 4U, 2U}) lanes_case(lanes, 2304U, bits_per_code, rng);
     for (const unsigned lanes : {33U, 64U}) lanes_case(lanes, 2304U, 8U, rng);

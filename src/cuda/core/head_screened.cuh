@@ -693,9 +693,11 @@ inline cudaError_t launch_pass2(const Launch& a, cudaStream_t stream) {
     if (a.head.q8_data != nullptr) return launch_pass2_q8(a, stream);
     const ::strix::cuda_core::MappedLaneStrides lanes{p.strides.x, p.strides.y, p.strides.ids,
                                                       sizeof(State) / sizeof(std::uint32_t)};
+    const auto store = a.head.softcap > 0.0F ? ::strix::cuda_core::Bf16Fp32Store::softcap
+                                             : ::strix::cuda_core::Bf16Fp32Store::identity;
     return ::strix::cuda_core::dense_bf16_fp32_r1_mapped_epilogue(
         a.head.weights, a.x, p.y, p.ids, &p.state->count, a.capacity, a.head.rows, a.head.width,
-        ::strix::cuda_core::Bf16Fp32Store::softcap, a.head.softcap, geometry.blocks[0], stream, geometry.blocks[1], lanes);
+        store, a.head.softcap, geometry.blocks[0], stream, geometry.blocks[1], lanes);
 }
 
 inline cudaError_t launch_pick_draft(const Launch& a, const std::uint32_t* token_ids, std::uint32_t* out,
@@ -849,11 +851,12 @@ public:
     static constexpr unsigned kCapacity = plan::kCapacity;
 
     // Empty (usable() false) when the shape is unsupported, a weight is non-finite or pass 1 cannot stage one lane:
-    // the caller keeps the full head.
+    // the caller keeps the full head. softcap == 0 selects identity (raw FP32 logits, no softcap).
     ResidentScreen(const std::uint16_t* device_weights, unsigned rows, unsigned width, float softcap,
                    cudaStream_t stream, unsigned bits = 8U, unsigned max_lanes = 1U) {
-        if (!plan::shape_supported(device_weights, rows, width, softcap, bits) || max_lanes == 0U ||
-            max_lanes > plan::kMaxLanes)
+        if (!plan::head_shape_supported(device_weights, rows, width, bits) ||
+            (softcap != 0.0F && !(softcap > 0.0F && std::isfinite(softcap))) ||
+            max_lanes == 0U || max_lanes > plan::kMaxLanes)
             return;
         std::vector<std::uint16_t> host(std::size_t{rows} * width);
         check(cudaMemcpyAsync(host.data(), device_weights, host.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost,

@@ -2706,6 +2706,7 @@ std::uint32_t run_prefill(HipEngine::Impl& impl, std::span<const std::uint32_t> 
     }
 
     std::uint32_t next_token = 0xFFFFFFFFU;
+    impl.last_step_screened = false;
     if (compute_logits) {
         C3_HIP_CK(hipMemcpyAsync(impl.h_pinned_out_token, impl.d_out_token, sizeof(std::uint32_t),
                                  hipMemcpyDeviceToHost, impl.stream));

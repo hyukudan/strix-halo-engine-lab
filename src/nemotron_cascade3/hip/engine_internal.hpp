@@ -10,12 +10,17 @@
 #include "ops/recur/mamba2_step_hip.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+#include "core/hip_screened_head.hpp"
+#include "strix/env_flags.hpp"
+#endif
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -687,6 +692,13 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     std::uint32_t* d_out_token = nullptr;        // [1] uint32
     std::uint32_t* d_token_ids = nullptr;        // [chunk] uint32
     std::uint32_t* d_decode_pos = nullptr;       // [1] uint32
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+    // Opt-in EXACT Cauchy-Schwarz screened greedy LM head (core/hip_screened_head.hpp, STRIX_CASCADE3_SCREENED_LM_HEAD=1).
+    std::unique_ptr<::strix::core::hip_screened_head::ResidentScreen> screened_head;
+    HipGreedyRowsReply* d_screened_reply = nullptr;
+    HipGreedyRowsReply* h_pinned_screened_reply = nullptr;
+#endif
+    mutable bool last_step_screened = false;
 
     // Pinned host buffers for zero-overhead D2H/H2D
     std::uint32_t* h_pinned_out_token = nullptr;
@@ -736,6 +748,10 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
             (void)hipGraphDestroy(decode_graph);
             decode_graph = nullptr;
         }
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+        screened_head.reset();
+        if (h_pinned_screened_reply != nullptr) (void)hipHostFree(h_pinned_screened_reply);
+#endif
         for (int i = 0; i < 2; ++i) {
             if (ev_comp_done[i] != nullptr) {
                 (void)hipEventDestroy(ev_comp_done[i]);
