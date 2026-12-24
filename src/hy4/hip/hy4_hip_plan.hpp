@@ -152,12 +152,14 @@ using PairWindowCost = strix::pair::layers::WindowCost;
 inline constexpr strix::pair::LayerPipeCost kPairPipeCost{267.9, 1.3666, 2.344e-6, 32.0, 140.0 / 2048.0, true, 1.7043, 3.411e-6};
 inline constexpr std::uint32_t kPairWindowRows[] = {1024U, 2048U, 4096U};
 inline constexpr std::uint32_t kPairVirtualStages[] = {1U, 2U, 3U, 4U, 5U};
-// Rows per window and stage map of the pair for a prompt; `width` != 0 keeps that width (the planner picks v only).
-[[nodiscard]] inline strix::pair::StagePlan pair_stage_plan(std::size_t prompt, std::uint32_t layers, std::uint32_t width = 0U) {
+// Rows per window and stage map of the layer pipeline for a prompt; `width` != 0 keeps that width (the planner picks v
+// only). Supports world >= 2 (e.g. world = 3 for 3x Strix prefill stages).
+[[nodiscard]] inline strix::pair::StagePlan pair_stage_plan(std::size_t prompt, std::uint32_t layers, std::uint32_t width = 0U,
+                                                            unsigned world = 2U) {
     const std::uint32_t one[] = {width};
     const std::span<const std::uint32_t> rows = width != 0U ? std::span<const std::uint32_t>(one) : std::span<const std::uint32_t>(kPairWindowRows);
     return strix::pair::plan_stages(prompt, layers, kPairPipeCost, rows, [](std::uint32_t r) { return prompt_window_ok(r); },
-                                    kPairVirtualStages);
+                                    kPairVirtualStages, {}, 4U, {}, world);
 }
 // Rows of the window [p0, p0 + rows) of an indexed layer that attend the causal prefix (slots < 2048); the rest select.
 [[nodiscard]] constexpr std::uint32_t index_dense_rows(std::uint32_t p0, std::uint32_t rows) {

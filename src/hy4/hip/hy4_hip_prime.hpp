@@ -350,6 +350,72 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
     return {end.anchor, std::move(logits)};
 }
 
+// One-node identity emulation of an N-rank stage map (world >= 2, e.g. world = 3 for 3x Strix prefill stages): runs
+// every stage of `map` through layers::prefill_local over host seam frames, then replays teacher rows and prompt tail
+// via prime_end. Bits = the one-node prefill at the same window width.
+inline Prime prime_stages_local(Forward& f, const std::vector<std::uint32_t>& prompt, rows::PromptFeed* mtp,
+                                const strix::pair::StageMap& map, std::uint32_t rows) {
+    namespace layers = strix::pair::layers;
+    const double t0 = detail::now_ms();
+    f.reset();
+    const auto P = static_cast<std::uint32_t>(prompt.size());
+    const std::uint32_t Pw = f.window_rows(P);
+    if (Pw == 0U || rows == 0U)
+        throw std::invalid_argument("stage-map local emulation: prompt needs at least one full --prompt-rows window");
+    const auto chunks = layers::windows(Pw, rows);
+    if (map.stages() > 1U) layers::check_stage_map(map, 0U, true);
+    const auto seam_format = f.seam_format();
+    const std::size_t row_bytes = f.seam_row_bytes();
+    const std::size_t h = f.config().hidden;
+    const bool no_tail = Pw == P;
+    const auto stream = static_cast<hipStream_t>(f.stream_handle());
+    const std::uint64_t identity = layers::fnv(
+        layers::fnv(14695981039346656037ULL, "hy4-local|" + map.text() + "|w" + std::to_string(map.world) + "|" +
+                                                 std::to_string(rows) +
+                                                 (seam_format == layers::SeamFormat::bf16_exact ? "|bf16" : "|fp32")),
+        std::span<const std::uint32_t>(prompt));
+    std::vector<float> hidden;
+    std::vector<float> logits;
+    {
+        detail::ClearPromptHidden clear_hidden{f};
+        if (mtp) {
+            hidden.resize(std::size_t{Pw} * h);
+            f.set_prompt_hidden([&hidden, h, stream](const float* dev_rows, std::uint32_t p0, std::uint32_t n) {
+                if (hipMemcpyAsync(hidden.data() + std::size_t{p0} * h, dev_rows, std::size_t{n} * h * sizeof(float),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess)
+                    throw std::runtime_error("stage-map local emulation: teacher rows read");
+            });
+        }
+        layers::StageOps ops;
+        ops.row_bytes = row_bytes;
+        ops.seam_format = seam_format;
+        ops.range = [&](std::span<const std::uint32_t> tok, const layers::Window& w, std::uint32_t a, std::uint32_t b, bool head) {
+            const auto& l = f.range_window(tok, w.start, a, b, head && no_tail);
+            if (head && no_tail) logits = l;
+        };
+        ops.seam = [&f, stream](strix::pair::PipeFrame& fr, bool save, std::size_t bytes) {
+            if (save) {
+                if (hipMemcpyAsync(fr.payload.data(), f.range_seam(), bytes, hipMemcpyDeviceToHost, stream) != hipSuccess)
+                    throw std::runtime_error("stage-map local emulation: seam download");
+                f.sync();
+            } else {
+                if (hipMemcpyAsync(f.range_seam(), fr.payload.data(), bytes, hipMemcpyHostToDevice, stream) != hipSuccess)
+                    throw std::runtime_error("stage-map local emulation: seam upload");
+            }
+        };
+        ops.fence = [&f] { f.sync(); };
+        (void)layers::prefill_local(map, chunks, std::span<const std::uint32_t>(prompt.data(), Pw), identity, ops);
+        f.sync();
+    }
+    const double t_stages = detail::now_ms();
+    const auto end = prime_end(f, prompt, mtp, Pw, rows, chunks, hidden, logits);
+    const double t_end = detail::now_ms();
+    std::printf("STAGES_LOCAL world %u map %s windows %zu rows %u tail %u: stages %.1f block %.1f tail %.1f total %.1f ms\n",
+                map.world, map.text().c_str(), chunks.size(), rows, P - Pw, t_stages - t0, end.block_ms, end.tail_ms, t_end - t0);
+    return {end.anchor, std::move(logits)};
+}
+
 // The routed prime (stages or ring); Route::one is the caller's own one-node prefill.
 inline Prime run(Route r, Forward& f, const std::vector<std::uint32_t>& prompt, rows::PromptFeed* mtp, const PairPrime& sp) {
     if (r == Route::ring) return prime_ring(f, prompt, mtp, sp);

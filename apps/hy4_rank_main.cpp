@@ -639,7 +639,8 @@ int run(int argc, char** argv) {
     std::uint16_t port = 29755;
     bool timing = false, rows_explicit = false;
     std::optional<bool> pipe_guess;
-    std::string stage_map;  // --stage-map CUTS: interleaved virtual stages of the pair (run_pair_stages)
+    std::string stage_map;  // --stage-map CUTS|auto: interleaved virtual stages (pair or single-node local emulation)
+    unsigned stage_world = 2U;  // --stage-world W (>= 2): rank world for --stage-map (world 3 supported for local emulation)
     // Exact tensor-parallel decode over 2 whole-model ranks (Forward::enable_tp; the shared gather link and planner, as the
     // Qwen dense TP binding): --tp-rank 0|1 [--tp-transport usb4auto|tcp-listen:PORT|tcp-connect:HOST:PORT]
     // --tp-rates GB/s,GB/s [--tp-trip-us U] [--tp-force] [--prefill-route auto|one|stages|ring]. Each rank loads the whole
@@ -720,6 +721,10 @@ int run(int argc, char** argv) {
         else if (a == "--window-costs" && more) window_costs = parse_window_costs(args[++i]);
         else if (a == "--cut" && more) cut = static_cast<std::uint32_t>(std::stoul(args[++i]));
         else if (a == "--stage-map" && more) stage_map = args[++i];
+        else if (a == "--stage-world" && more) {
+            stage_world = static_cast<unsigned>(std::stoul(args[++i]));
+            if (stage_world < 2U) throw std::invalid_argument("--stage-world must be >= 2");
+        }
         else if (a == "--repeat" && more) repeat = static_cast<std::uint32_t>(std::stoul(args[++i]));
         else if (a == "--port" && more) port = static_cast<std::uint16_t>(std::stoul(args[++i]));
         else if (a == "--pair-expected") pair_expected = true;
@@ -1023,6 +1028,8 @@ int run(int argc, char** argv) {
     copy_route.explicit_mtp = pipe_guess.value_or(false);
     const bool layer_copy = pipe_guess.value_or(true) && strix::hy4::speculation(copy_route).enabled;
     if (layer_pair && !stage_map.empty()) {
+        if (stage_world != 2U)
+            throw std::invalid_argument("hy4 rank: multi-node --stage-map requires --stage-world 2 (use single-node --stage-map --stage-world 3 for local emulation)");
         if (cut != 0U || pipe_guess.value_or(false) || !window_costs.empty())
             throw std::invalid_argument("--stage-map replaces --cut; --pipe-guess and --window-costs are two-stage options");
         return run_pair_stages(o, prompt, gen, stage_map, std::max(repeat, 1U), port, layer_copy, pair_vote, profile.fingerprint(), pair_model_identity);
@@ -1162,6 +1169,11 @@ int run(int argc, char** argv) {
         const auto s0 = clock::now();
         if (prime_route != hpr::Route::one) {
             prompt_logits = hpr::run(prime_route, fwd, prompt, prompt_feed, pair_prime).logits;
+        } else if (!stage_map.empty() && tp_rank < 0) {
+            const auto local_map = stage_map == "auto"
+                ? strix::hy4::hipbind::pair_stage_plan(prompt.size(), c.layers, o.prompt_rows, stage_world).map
+                : strix::pair::StageMap::parse(stage_map, c.layers, stage_world);
+            prompt_logits = hpr::prime_stages_local(fwd, prompt, prompt_feed, local_map, o.prompt_rows).logits;
         } else {
             if (prompt_feed) prompt_feed->install(prompt);  // prefill() feeds every prompt row's hidden to the drafters
             prompt_logits = fwd.prefill(prompt);

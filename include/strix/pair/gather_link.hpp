@@ -32,6 +32,12 @@ enum class GatherRoute : std::uint8_t { staged = 0, device_direct = 1, channel =
                                            : "channel (device-waited, no host wait)";
 }
 
+[[nodiscard]] constexpr const char* gather_route_key(GatherRoute r) noexcept {
+    return r == GatherRoute::staged ? "staged"
+         : r == GatherRoute::device_direct ? "device_direct"
+                                           : "channel";
+}
+
 // Largest message a device-direct exchange still carries on its host path: the leading entries of its size table
 // (Routes: entries with up_to, direct, host_percent, ascending up_to, e.g. dist::Communicator::routes()) up to the first
 // pure device entry. 0 = the device exchange from the first byte.

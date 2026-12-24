@@ -311,6 +311,41 @@ void option_tests() {
         check(refused({"--tp2", "--rank", "0"}), "invalid STRIX_HY4_TP_PREFILL_ROUTE refused under --tp2");
         env::set_env("STRIX_HY4_TP_PREFILL_ROUTE", saved_route);
     }
+    // TP2 DeviceExchange opt-in (STRIX_HY4_TP_DEVICE_EXCHANGE): default off preserves incumbent behavior;
+    // opt-in allows --transport usb4gpu for A/B with STRIX_TP_CHANNEL=0 and STRIX_DIST_ROUTE_HOST_MAX_BYTES=0.
+    {
+        namespace env = strix::env_arms;
+        const auto saved_de = [] {
+            const char* v = strix::envcfg::lookup_unrecorded("STRIX_HY4_TP_DEVICE_EXCHANGE");
+            return v ? std::optional<std::string>(v) : std::nullopt;
+        }();
+        env::set_env("STRIX_HY4_TP_DEVICE_EXCHANGE", std::nullopt);
+        const h::PackFacts facts{.context_length = 8192U, .next_token_block = true};
+        const auto tp_off = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"});
+        check(!tp_off.tp_device_exchange, "TP2 DeviceExchange defaults to off");
+        const auto cfg_off = h::effective_config(tp_off, facts);
+        const auto* de_off = cfg_off.find("values")->find("device_exchange");
+        check(de_off && !de_off->find("value")->as_bool() && de_off->find("origin")->as_string() == "builtin",
+              "TP2 effective_config reports builtin off device_exchange");
+        check(refused({"--tp2", "--rank", "0", "--transport", "usb4gpu"}),
+              "--tp2 --transport usb4gpu refused without STRIX_HY4_TP_DEVICE_EXCHANGE=1");
+        check(refused({"--slots", "8", "--pair-cut", "21", "--rank", "0", "--transport", "usb4gpu"}),
+              "--pair-cut refuses --transport usb4gpu");
+        env::set_env("STRIX_HY4_TP_DEVICE_EXCHANGE", std::string("1"));
+        const auto tp_on = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"});
+        check(tp_on.tp_device_exchange && tp_on.transport.empty(), "STRIX_HY4_TP_DEVICE_EXCHANGE=1 enables DeviceExchange");
+        const auto tp_gpu = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "1", "--transport", "usb4gpu"});
+        check(tp_gpu.tp_device_exchange && tp_gpu.transport == "usb4gpu",
+              "STRIX_HY4_TP_DEVICE_EXCHANGE=1 admits --transport usb4gpu");
+        const auto cfg_on = h::effective_config(tp_gpu, facts);
+        const auto* de_on = cfg_on.find("values")->find("device_exchange");
+        check(de_on && de_on->find("value")->as_bool() &&
+                  de_on->find("origin")->as_string() == "env STRIX_HY4_TP_DEVICE_EXCHANGE",
+              "TP2 effective_config reports env STRIX_HY4_TP_DEVICE_EXCHANGE when enabled");
+        check(refused({"--slots", "8", "--pair-cut", "21", "--rank", "0", "--transport", "usb4gpu"}),
+              "--pair-cut still refuses --transport usb4gpu even with STRIX_HY4_TP_DEVICE_EXCHANGE=1");
+        env::set_env("STRIX_HY4_TP_DEVICE_EXCHANGE", saved_de);
+    }
     {
         namespace env = strix::env_arms;
         const auto saved_mtp = [] {

@@ -299,6 +299,25 @@ int main() {
             expect(bits(owner.rec, ref.rec) && bits(owner.hist, ref.hist) && owner.committed[l] == ref.committed[l],
                    "three ranks preserve every owned layer's state bitwise");
         }
+        // One-node local identity emulation (prefill_local) for world=3, both range and inline step forms.
+        const auto ws = layers::windows(prompt.size(), 8U);
+        for (const bool inline_form : {false, true}) {
+            Toy local(m, std::vector<bool>(m.layers, true), 8U);
+            layers::StageOps ops;
+            ops.row_bytes = H * 4U;
+            ops.range = [&](std::span<const std::uint32_t> tok, const layers::Window& w, std::uint32_t a, std::uint32_t b, bool head) {
+                local.range(a, b, tok.data(), w.rows, head);
+            };
+            ops.seam = [&](PipeFrame& f, bool save, std::size_t bytes) {
+                if (save) std::memcpy(f.payload.data(), local.x.data(), bytes);
+                else std::memcpy(local.x.data(), f.payload.data(), bytes);
+            };
+            if (inline_form) bind_inline_seams(ops, local, map, prompt, 1U, ops.row_bytes);
+            std::string error;
+            try { (void)layers::prefill_local(map, ws, prompt, 1U, ops); } catch (const std::exception& e) { error = e.what(); }
+            expect(error.empty() && equal(local.logits, ref.logits),
+                   std::string("world=3 prefill_local ") + (inline_form ? "step" : "range") + " matches single rank bitwise: " + error);
+        }
     }
     const char* maps[] = {"0,6,12", "0,2,7,9,12", "0,1,3,6,8,11,12", "0,5,6,7,8,11,12"};
     struct Case { std::size_t prompt; unsigned width; };

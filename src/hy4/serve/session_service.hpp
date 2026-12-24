@@ -63,6 +63,9 @@ struct Options {
     // --tp2 only: STRIX_HY4_TP_SERVE_SPEC (default on). 0 = the served tensor lane decodes plain while one node keeps
     // its speculative default (the tensor pair's own rollback; --no-mtp / STRIX_MTP=0 still turn every route off).
     bool tp_speculation = true;
+    // --tp2 only: STRIX_HY4_TP_DEVICE_EXCHANGE (default off). 1 = open_device_link(..., true) so DeviceExchange can be
+    // A/B'd cleanly with STRIX_TP_CHANNEL=0 and STRIX_DIST_ROUTE_HOST_MAX_BYTES=0.
+    bool tp_device_exchange = false;
     // --tp2 only: prompt prefill route (auto | one | stages | ring). Default: auto (context-parallel window ring when
     // >= 2 full prompt windows of >= 256 rows, else one-node prefill on each rank). Also STRIX_HY4_TP_PREFILL_ROUTE.
     std::string prefill_route = "auto";
