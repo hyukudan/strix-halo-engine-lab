@@ -128,7 +128,8 @@ struct ApiConfig {
     std::uint32_t default_max_tokens = 4096;
     std::uint32_t planner_max_tokens = 512;
     // Remote skeleton planner SSRF guard: per-request strix.planner_url is restricted to loopback
-    // http:// endpoints unless allow_remote_planner is true or the URL matches configured planner_url.
+    // http:// endpoints unless allow_remote_planner is true (or STRIX_ALLOW_REMOTE_PLANNER=1)
+    // or the URL matches configured planner_url (or STRIX_PLANNER_URL).
     bool allow_remote_planner = false;
     std::string planner_url;
     std::uint32_t http_slots = 0; // resolved capacity; zero leaves engine-specific headers unset

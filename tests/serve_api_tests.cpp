@@ -4,6 +4,7 @@
 // two concurrent clients through the FIFO queue, and cancellation when a client disconnects.
 #include "strix/power/sampler.hpp"
 #include "strix/qwen35/serve_policy.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/constraint_selection.hpp"
@@ -2223,6 +2224,144 @@ int main(int argc, char** argv) try {
                 R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.99:8080/v1/chat/completions"}})",
                 auth + "X-Test-Config: configured-planner\r\n").status == 400,
                 "non-matching remote planner_url rejected even when server has configured planner_url");
+
+            // Env-var opt-in wiring (P1 #2): STRIX_ALLOW_REMOTE_PLANNER + STRIX_PLANNER_URL.
+            struct ScopedEnv {
+                std::string name;
+                bool had = false;
+                std::string prev;
+                static void assign(const char* k, const char* v) {
+#ifdef _WIN32
+                    ::_putenv_s(k, v ? v : "");
+#else
+                    if (v) ::setenv(k, v, 1);
+                    else ::unsetenv(k);
+#endif
+                }
+                ScopedEnv(const char* k, const char* v) : name(k) {
+                    if (const char* cur = strix::envcfg::lookup_unrecorded(k)) {
+                        had = true;
+                        prev = cur;
+                    }
+                    assign(k, v);
+                }
+                ~ScopedEnv() { assign(name.c_str(), had ? prev.c_str() : nullptr); }
+            };
+            struct LocalCapture final : HttpResponseWriter {
+                Reply reply;
+                void send(int status, std::string_view, std::string_view body,
+                          const std::vector<std::pair<std::string, std::string>>& headers) override {
+                    reply.status = status;
+                    reply.body = std::string(body);
+                    for (const auto& [k, v] : headers) reply.headers += k + ": " + v + "\r\n";
+                }
+                bool begin_stream(int status, std::string_view,
+                                  const std::vector<std::pair<std::string, std::string>>&) override {
+                    reply.status = status;
+                    return true;
+                }
+                bool write(std::string_view data) override { reply.body.append(data); return true; }
+                void end_stream() override {}
+                bool client_gone() const override { return false; }
+            };
+            const auto post_local = [&](ApiService& svc, std::string body) {
+                HttpRequest req;
+                req.method = "POST";
+                req.target = req.path = path_chat;
+                req.headers.emplace_back("content-type", "application/json");
+                req.headers.emplace_back("authorization", "Bearer secret");
+                req.body = std::move(body);
+                LocalCapture cap;
+                svc.handle(req, cap);
+                return std::move(cap.reply);
+            };
+            {
+                const ScopedEnv clear_allow("STRIX_ALLOW_REMOTE_PLANNER", nullptr);
+                const ScopedEnv clear_url("STRIX_PLANNER_URL", nullptr);
+                ApiService default_env_api(config, tokenizer, queue, engine.context_tokens(), false);
+                const auto refused = post_local(default_env_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})");
+                check(refused.status == 400 &&
+                      refused.body.find("STRIX_ALLOW_REMOTE_PLANNER=1") != std::string::npos &&
+                      refused.body.find("--allow-remote-planner") != std::string::npos,
+                      "default env refuses non-loopback planner_url and names opt-in controls");
+            }
+            {
+                const ScopedEnv allow_off("STRIX_ALLOW_REMOTE_PLANNER", "false");
+                const ScopedEnv clear_url("STRIX_PLANNER_URL", nullptr);
+                ApiService env_off_api(config, tokenizer, queue, engine.context_tokens(), false);
+                check(post_local(env_off_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})").status == 400,
+                    "STRIX_ALLOW_REMOTE_PLANNER=false refuses non-loopback planner_url");
+            }
+            {
+                const ScopedEnv allow_bad("STRIX_ALLOW_REMOTE_PLANNER", "maybe");
+                bool threw = false;
+                try {
+                    ApiService bad_env_api(config, tokenizer, queue, engine.context_tokens(), false);
+                } catch (const std::invalid_argument& e) {
+                    threw = std::string(e.what()).find("STRIX_ALLOW_REMOTE_PLANNER") != std::string::npos;
+                }
+                check(threw, "invalid STRIX_ALLOW_REMOTE_PLANNER throws std::invalid_argument");
+            }
+            {
+                const ScopedEnv allow_on("STRIX_ALLOW_REMOTE_PLANNER", "1");
+                const ScopedEnv clear_url("STRIX_PLANNER_URL", nullptr);
+                ApiService env_on_api(config, tokenizer, queue, engine.context_tokens(), false);
+                check(post_local(env_on_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})").status == 200,
+                    "STRIX_ALLOW_REMOTE_PLANNER=1 accepts non-loopback http:// planner_url");
+                check(post_local(env_on_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"https://192.168.1.50:8443/v1/chat/completions"}})").status == 400,
+                    "STRIX_ALLOW_REMOTE_PLANNER=1 still rejects https:// planner_url");
+            }
+            {
+                const ScopedEnv clear_allow("STRIX_ALLOW_REMOTE_PLANNER", nullptr);
+                const ScopedEnv env_url("STRIX_PLANNER_URL", "http://192.168.1.50:8080/v1/chat/completions");
+                ApiService env_url_api(config, tokenizer, queue, engine.context_tokens(), false);
+                check(post_local(env_url_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.50:8080/v1/chat/completions"}})").status == 200,
+                    "STRIX_PLANNER_URL accepts matching non-loopback planner_url");
+                check(post_local(env_url_api,
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"strix":{"skeleton":"off","planner_url":"http://192.168.1.99:8080/v1/chat/completions"}})").status == 400,
+                    "STRIX_PLANNER_URL rejects non-matching non-loopback planner_url");
+            }
+            {
+                // End-to-end remote planner execution via STRIX_PLANNER_URL against a loopback mock planner.
+                std::atomic<int> planner_hits{0};
+                HttpServerConfig planner_http_cfg;
+                planner_http_cfg.port = 0;
+                HttpServer planner_srv(planner_http_cfg, [&](const HttpRequest&, HttpResponseWriter& w) {
+                    planner_hits.fetch_add(1);
+                    w.send(200, "application/json",
+                           R"({"choices":[{"message":{"content":"LIST\n1|1. A\n1|2. B\nEND\n"}}],"usage":{"completion_tokens":8}})");
+                });
+                planner_srv.listen();
+                const std::string mock_planner_url =
+                    "http://127.0.0.1:" + std::to_string(planner_srv.port()) + "/v1/chat/completions";
+                std::thread planner_thread([&] { planner_srv.serve(); });
+                {
+                    const ScopedEnv clear_allow("STRIX_ALLOW_REMOTE_PLANNER", nullptr);
+                    const ScopedEnv env_url("STRIX_PLANNER_URL", mock_planner_url.c_str());
+                    ApiService e2e_planner_api(config, tokenizer, queue, engine.context_tokens(), false);
+                    const auto reply = post_local(e2e_planner_api,
+                        R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":512,"strix":{"skeleton":"on","plan":"v2"}})");
+                    check(reply.status == 200 && planner_hits.load() == 1 &&
+                          reply.body.find("skeleton_branches") != std::string::npos,
+                          "STRIX_PLANNER_URL executes remote planner end-to-end");
+                }
+                planner_srv.stop();
+                planner_thread.join();
+            }
+            {
+                const ScopedEnv clear_allow("STRIX_ALLOW_REMOTE_PLANNER", nullptr);
+                const ScopedEnv bad_url("STRIX_PLANNER_URL", "https://127.0.0.1:8443/v1/chat/completions");
+                ApiService bad_url_api(config, tokenizer, queue, engine.context_tokens(), false);
+                const auto reply = post_local(bad_url_api,
+                    R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":512,"strix":{"skeleton":"on"}})");
+                check(reply.status == 500 && reply.body.find("misconfigured server planner_url") != std::string::npos,
+                      "misconfigured https:// STRIX_PLANNER_URL returns 500");
+            }
         }
         // A terminal receipt parse throws inside ApiService after SSE headers. The API must let the server close
         // the connection, rather than swallowing the exception and answering a pipelined request inside the SSE.
