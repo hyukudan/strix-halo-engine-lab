@@ -521,18 +521,6 @@ struct PairAssets {
           backend(layer, slots, rows::kMaxVerifyRows, options.context) {}
 };
 
-// Content-identity file list: expands an HF PackCheckpoint directory (or manifest inside it) to its regular files
-// via pack_content_files(), while keeping exact legacy {0, 1, ...} logical names for GGUF parts.
-std::vector<ModelContentFile> model_content_files(std::span<const std::filesystem::path> parts) {
-    if (parts.size() == 1U && ::strix::hy4::is_hf_checkpoint_path(parts.front())) {
-        return pack_content_files(::strix::hy4::resolve_hf_checkpoint_dir(parts.front()));
-    }
-    std::vector<ModelContentFile> files;
-    files.reserve(parts.size());
-    for (std::size_t i = 0; i < parts.size(); ++i) files.push_back({std::to_string(i), parts[i]});
-    return files;
-}
-
 // Replica router admission (serve::worker_execution_identity): every GGUF part (the pair hello's model identity), the
 // requested profile, the resolution fingerprint and the route, so two workers admit each other only on equal tokens.
 std::string router_identity(const Options& options, const ModelContentIdentity& model, std::uint64_t profile,
