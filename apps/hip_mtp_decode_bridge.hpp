@@ -563,6 +563,8 @@ inline std::string rtx_import_receipt(const PrefixStateCacheRequestStats& q) {
        <<",\"restore_ms\":"<<q.rtx_restore_ms<<",\"verify_ms\":"<<q.rtx_verify_ms<<",\"sha_ok\":"<<(q.rtx_sha_ok?"true":"false")
        <<",\"manifest_sha256\":\""<<q.rtx_manifest_sha256<<"\"";
     if(q.rtx_local_rows) out<<",\"local_rows\":"<<q.rtx_local_rows<<",\"local_bytes\":"<<q.rtx_local_bytes;
+    if(q.rtx_cached) out<<",\"cached\":true";
+    if(q.rtx_cache_hit) out<<",\"cache_hit\":true";
     out<<"}";
     return out.str();
 }

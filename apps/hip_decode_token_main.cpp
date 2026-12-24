@@ -6011,7 +6011,10 @@ static int run_decode_entry(
             parents->serve_batch = options.http_serve
                 ? strix::decode_cli::make_http_batch_serve(options, "native MTP batched decode (" + std::to_string(batch_slots) +
                     " slots), profile " + std::string(optimization_profile.selected) + ", context " + std::to_string(options.context_tokens),
-                    startup_preflight, release_assets, {}, rewarm_before_listen, deployment.callbacks(http_request_contract(options)), scoped, parents->tiled.rtx_import)
+                    startup_preflight, release_assets, {}, rewarm_before_listen, deployment.callbacks(http_request_contract(options)), scoped, parents->tiled.rtx_import,
+                    [p = parents.get()](std::span<const std::uint32_t> prompt) -> std::uint64_t {
+                        return p->tiled.cache ? p->tiled.cache->rtx_cached_prefix_tokens(prompt) : 0U;
+                    })
                 : strix::decode_cli::make_cohort_tiled_run(options, model, std::cout);
         }
         if(strix::decode_cli::mtp_prompt_phase_separation(options)) {
@@ -6067,7 +6070,10 @@ static int run_decode_entry(
         if (options.http_serve && !batch_slots)
             parents->serve = strix::decode_cli::make_http_serve(options, "native MTP greedy decode, profile " +
                 std::string(optimization_profile.selected) + ", context " + std::to_string(options.context_tokens),
-                parents->tiled.rtx_import, startup_preflight, release_assets, rewarm_before_listen, deployment.callbacks(http_request_contract(options)), scoped);
+                parents->tiled.rtx_import, startup_preflight, release_assets, rewarm_before_listen, deployment.callbacks(http_request_contract(options)), scoped, {},
+                [p = parents.get()](std::span<const std::uint32_t> prompt) -> std::uint64_t {
+                    return p->tiled.cache ? p->tiled.cache->rtx_cached_prefix_tokens(prompt) : 0U;
+                });
         setup_phase.reset();
         // --mtp-sample-repeats N: N independent requests (seeds seed..seed+N-1), each from a fresh
         // session over the same loaded model; one receipt per request.

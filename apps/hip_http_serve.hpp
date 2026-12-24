@@ -17,6 +17,7 @@
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "rtx_state_import_routes.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/rtx_prefill_client.hpp"
 #include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/session_api.hpp"
 #include "strix/serve/native_batch_owner.hpp"
@@ -322,9 +323,10 @@ inline bool handle_session_route(bool enabled, const MtpServeRunner& run,
 class QwenHttpService final : public serve::SessionService {
 public:
     QwenHttpService(const Options& options, serve::ApiService& api, serve::SessionRuntime& runtime,
-        bool state_import, std::size_t slots, std::function<bool()> engine_failed)
+        bool state_import, std::size_t slots, std::function<bool()> engine_failed,
+        std::function<void(const serve::HttpServerConfig&, std::uint16_t)> on_listening = {})
         : options_(options), api_(api), runtime_(runtime), state_import_(state_import), slots_(slots),
-          engine_failed_(std::move(engine_failed)) {}
+          engine_failed_(std::move(engine_failed)), on_listening_(std::move(on_listening)) {}
 
     serve::SessionRuntime& runtime() override { return runtime_; }
     void handle(const serve::HttpRequest& request, serve::HttpResponseWriter& writer) override {
@@ -338,6 +340,7 @@ public:
         if (state_import_) config.max_body_bytes = std::max<std::uint64_t>(config.max_body_bytes, 256ULL << 20U);
     }
     void listening(const serve::HttpServerConfig& config, std::uint16_t port) override {
+        if (on_listening_) on_listening_(config, port);
         api_.set_state("ready");
         std::cerr << "strix serve: listening on " << config.bind_address << ':' << port << " model " << options_.http_model_id;
         if (slots_) std::cerr << " batch " << slots_;
@@ -361,7 +364,38 @@ private:
     bool state_import_;
     std::size_t slots_;
     std::function<bool()> engine_failed_;
+    std::function<void(const serve::HttpServerConfig&, std::uint16_t)> on_listening_;
 };
+
+// Wires opt-in --rtx-prefill offload into ApiConfig::prepare_job (strictly OFF when options.rtx_prefill_url is empty).
+inline std::shared_ptr<serve::RtxPrefillClient> bind_qwen_rtx_prefill(const Options& options, serve::ApiConfig& config,
+    const std::shared_ptr<RtxStateImportRegistry>& rtx_import,
+    std::function<std::uint64_t(std::span<const std::uint32_t>)> cached_prefix_probe = {}) {
+    if (options.rtx_prefill_url.empty() || !rtx_import) return {};
+    serve::RtxPrefillOffloadConfig cfg;
+    cfg.url = options.rtx_prefill_url;
+    cfg.min_tokens = options.rtx_prefill_min_tokens;
+    cfg.handoff_url = options.rtx_prefill_handoff;
+    cfg.handoff_api_key = config.api_key;
+    auto client = std::make_shared<serve::RtxPrefillClient>(std::move(cfg));
+    const std::uint32_t align_block = options.prefix_cache_host_bytes
+        ? static_cast<std::uint32_t>(options.prefix_cache_block_rows ? options.prefix_cache_block_rows : options.known_prefix_prefill_rows)
+        : 0U;
+    auto prev = std::move(config.prepare_job);
+    config.prepare_job = [prev = std::move(prev), client, rtx_import, probe = std::move(cached_prefix_probe), align_block](
+                             const serve::HttpRequest& req, const serve::Json& body, serve::GenerationJob& job) {
+        if (prev) prev(req, body, job);
+        if (job.embeds || !job.session_id.empty() || job.constraint || (job.client_gone && job.client_gone())) return;
+        if (job.prompt.size() < client->min_tokens()) return;
+        // Skip if an external caller already parked a state for this prompt.
+        if (rtx_import->parked_prefix_length(job.prompt) > 0U) return;
+        const std::uint64_t cached = probe ? probe(job.prompt) : 0U;
+        const std::uint64_t uncached = job.prompt.size() > cached ? job.prompt.size() - cached : 0U;
+        if (uncached < client->min_tokens()) return;
+        (void)client->try_prefill(job.prompt, uncached, job.max_tokens, align_block);
+    };
+    return client;
+}
 
 // An image job (GenerationJob::embeds) run as one request on this thread: its virtual ids resolve to vocabulary ids and
 // the backend's image prompt opens on this thread for that request only (rows splice, per-row rotary). The bridge's
@@ -547,9 +581,11 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
     std::shared_ptr<RtxStateImportRegistry> rtx_import = {},
     std::optional<StartupPreflight> startup = {}, serve::Json assets = {}, std::function<void()> before_listen = {},
     serve::DeploymentCallbacks deployment = {}, const serve::ServiceFactory::ServeScoped* scoped = nullptr,
-    std::shared_ptr<const serve::BpeTokenizer> supplied_tokenizer = {}) {
+    std::shared_ptr<const serve::BpeTokenizer> supplied_tokenizer = {},
+    std::function<std::uint64_t(std::span<const std::uint32_t>)> cached_prefix_probe = {}) {
     return [&options, engine_description = std::move(engine_description), rtx_import, startup, assets, before_listen,
-        deployment = std::move(deployment), scoped, supplied_tokenizer = std::move(supplied_tokenizer)]
+        deployment = std::move(deployment), scoped, supplied_tokenizer = std::move(supplied_tokenizer),
+        cached_prefix_probe = std::move(cached_prefix_probe)]
         (const MtpServeRunner& run, bool selection_mtp_available) {
         if(options.cache_readiness_recheck) options.cache_readiness_recheck();
         const auto tokenizer = supplied_tokenizer ? supplied_tokenizer : serve::BpeTokenizer::load_gguf(options.model_path);
@@ -664,8 +700,12 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         // Serial native-control binding begin.
         serve::SerialSessionOwner owner(queue, engine);
         // Serial native-control binding end.
+        auto rtx_prefill = bind_qwen_rtx_prefill(options, config, rtx_import, cached_prefix_probe);
         serve::ApiService api(config, tokenizer, queue, options.context_tokens, engine.supports_sampling());
-        QwenHttpService service(options, api, owner.runtime(), bool(rtx_import), 0, [&] { return engine.failed(); });
+        QwenHttpService service(options, api, owner.runtime(), bool(rtx_import), 0, [&] { return engine.failed(); },
+            [rtx_prefill](const serve::HttpServerConfig& bound, std::uint16_t port) {
+                if (rtx_prefill) rtx_prefill->set_default_handoff_origin(bound.bind_address, port, "/admin/rtx-import");
+            });
         run_http_service(options, service, before_listen, scoped);
     };
 }
@@ -721,7 +761,8 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     const std::shared_ptr<const serve::BpeTokenizer>& tokenizer, serve::GenerationQueue& queue, serve::ApiConfig config,
     bool samples, std::atomic<bool>& failed, const std::function<void()>& before_listen,
     const serve::ServiceFactory::ServeScoped* scoped, HttpConstraintRequests& constraints,
-    const std::shared_ptr<RtxStateImportRegistry>& rtx_import) {
+    const std::shared_ptr<RtxStateImportRegistry>& rtx_import,
+    const std::function<std::uint64_t(std::span<const std::uint32_t>)>& cached_prefix_probe = {}) {
     // The startup sampling policy is the private route's: "sample" serves a temperature through the engine's device
     // sampler (HipMtpCohortBackend::bind_sampler), any other policy refuses it in the API as there.
     config.sampling_policy = options.http_sampling_policy;
@@ -924,8 +965,12 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         out.set("resident_draft_runtime", resident_runtime);
         out.set("speculation", drafts);
     };
+    auto rtx_prefill = bind_qwen_rtx_prefill(options, config, rtx_import, cached_prefix_probe);
     serve::ApiService api(config, tokenizer, queue, options.context_tokens, samples);
-    QwenHttpService service(options, api, session.runtime(), bool(rtx_import), runner.slots(), [&] { return failed.load(); });
+    QwenHttpService service(options, api, session.runtime(), bool(rtx_import), runner.slots(), [&] { return failed.load(); },
+        [rtx_prefill](const serve::HttpServerConfig& bound, std::uint16_t port) {
+            if (rtx_prefill) rtx_prefill->set_default_handoff_origin(bound.bind_address, port, "/admin/rtx-import");
+        });
     const std::string regime_map = qwen::format_cohort_regime_summary(regimes);
     std::fprintf(stderr, "http serve route: cohort (shared multi-request decoder; --serve-route %s, wide_verify=%s, "
                          "cohort_regimes=%s, costs_source=%s, regimes=%s)\n",
@@ -938,10 +983,11 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
     std::optional<StartupPreflight> startup = {}, serve::Json assets = {},
     std::shared_ptr<const serve::BpeTokenizer> supplied_tokenizer = {}, std::function<void()> before_listen = {},
     serve::DeploymentCallbacks deployment = {}, const serve::ServiceFactory::ServeScoped* scoped = nullptr,
-    std::shared_ptr<RtxStateImportRegistry> rtx_import = {}) {
+    std::shared_ptr<RtxStateImportRegistry> rtx_import = {},
+    std::function<std::uint64_t(std::span<const std::uint32_t>)> cached_prefix_probe = {}) {
     return [&options, engine_description = std::move(engine_description), startup, assets,
         supplied_tokenizer = std::move(supplied_tokenizer), before_listen, deployment = std::move(deployment), scoped,
-        rtx_import = std::move(rtx_import)](MtpBatchRunner& runner) {
+        rtx_import = std::move(rtx_import), cached_prefix_probe = std::move(cached_prefix_probe)](MtpBatchRunner& runner) {
         if(options.cache_readiness_recheck) options.cache_readiness_recheck();
         const auto tokenizer = supplied_tokenizer ? supplied_tokenizer : serve::BpeTokenizer::load_gguf(options.model_path);
         warm_up_batch_runner(runner, options);
@@ -1041,7 +1087,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
 #endif
         if (serve_route_cohort(options)) {
             serve_http_cohort(options, runner, tokenizer, queue, std::move(config), samples, failed, before_listen, scoped,
-                              constraints, rtx_import);
+                              constraints, rtx_import, cached_prefix_probe);
             return;
         }
         (void)serve::bind_lane_spec_opt_in("STRIX_QWEN_LANE_SPEC", "requires-shared-cohort-route");
@@ -1217,8 +1263,12 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         if (capacity > UINT32_MAX) throw std::invalid_argument("Qwen owner slot capacity overflow");
         serve::NativeBatchOwner owner(queue, options.context_tokens, static_cast<std::uint32_t>(capacity), std::move(native));
         // Qwen native-control binding end.
+        auto rtx_prefill = bind_qwen_rtx_prefill(options, config, rtx_import, cached_prefix_probe);
         serve::ApiService api(config, tokenizer, queue, options.context_tokens, samples);
-        QwenHttpService service(options, api, owner.runtime(), bool(rtx_import), runner.slots(), [&] { return failed.load(); });
+        QwenHttpService service(options, api, owner.runtime(), bool(rtx_import), runner.slots(), [&] { return failed.load(); },
+            [rtx_prefill](const serve::HttpServerConfig& bound, std::uint16_t port) {
+                if (rtx_prefill) rtx_prefill->set_default_handoff_origin(bound.bind_address, port, "/admin/rtx-import");
+            });
         run_http_service(options, service, before_listen, scoped);
     };
 }

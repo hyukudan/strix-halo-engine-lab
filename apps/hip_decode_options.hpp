@@ -882,6 +882,11 @@ struct Options {
     bool rtx_state_import = false;
     std::uint64_t rtx_state_import_position = 0; // CPU-validated CLI prefix boundary.
     std::string rtx_state_import_file;  // CLI canonical JSON/bin pair; shares the import registry.
+    // --rtx-prefill URL: opt-in automatic prefill offload to a remote RTX prefill service (empty: off).
+    // Implies --rtx-state-import. Falls back cleanly to local prefill if unreachable or declined.
+    std::string rtx_prefill_url;
+    std::string rtx_prefill_handoff;
+    std::uint32_t rtx_prefill_min_tokens = 2048;
     // --image-rows FILE (repeatable, prompt order): the images of the prompt (embed rows files of strix-qwen4-vision;
     // the prompt holds their image placeholder runs, see strix-qwen4-vision expand). Eager execution; multi-axis rotary
     // rows (strix/vision/image_prompt.hpp).
@@ -2204,6 +2209,15 @@ inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
         throw std::invalid_argument("--serve-route cohort requires batched HTTP serving without live session control");
     if (o.rtx_state_import && o.rtx_state_import_file.empty() && !o.http_serve)
         throw std::invalid_argument("--rtx-state-import requires --http-serve (the tiled MTP prompt)");
+    if (!o.rtx_prefill_url.empty()) {
+        if (!o.http_serve) throw std::invalid_argument("--rtx-prefill requires --http-serve");
+        if (!o.rtx_prefill_url.starts_with("http://") || o.rtx_prefill_url.size() <= 7U)
+            throw std::invalid_argument("--rtx-prefill URL must start with http://");
+        if (!o.rtx_prefill_handoff.empty() && (!o.rtx_prefill_handoff.starts_with("http://") || o.rtx_prefill_handoff.size() <= 7U))
+            throw std::invalid_argument("--rtx-prefill-handoff URL must start with http://");
+        if (!o.rtx_prefill_min_tokens)
+            throw std::invalid_argument("--rtx-prefill-min-tokens must be positive");
+    }
     if (!o.rtx_state_import_file.empty()) {
         for (const auto& flag : o.supplied_options)
             if (flag.starts_with("--http-") || flag == "--rtx-state-import")
@@ -3399,6 +3413,10 @@ inline qwen_lever::Tier lever_tier(strix::profile::Name tier) noexcept {
         const std::string_view arg(argv[i]);
         if (arg == "--http-serve") o.http_serve = true;
         else if (arg == "--rtx-state-import" || arg == "--rtx-state-import-file") o.rtx_state_import = true;
+        else if (arg == "--rtx-prefill") {
+            o.rtx_state_import = true;
+            if (i + 1 < argc) ++i;
+        }
         else if (arg == "--session-live-control") o.session_live_control = true;
         else if (arg == "--http-batch" || arg.starts_with("--http-batch=")) {
             const auto value = arg == "--http-batch" ? (i + 1 < argc ? std::string_view(argv[++i]) : std::string_view{})

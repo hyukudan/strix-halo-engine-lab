@@ -516,6 +516,17 @@ std::shared_ptr<const RtxStateStaging> RtxStateImportRegistry::take(std::span<co
     return out;
 }
 
+std::uint64_t RtxStateImportRegistry::parked_prefix_length(std::span<const std::uint32_t> prompt) const {
+    const std::lock_guard lock(mutex_);
+    std::uint64_t best = 0;
+    for (const auto& image : parked_) {
+        const auto& tokens = image->request().tokens;
+        if (tokens.size() >= prompt.size() || image->position() <= best) continue;
+        if (std::equal(tokens.begin(), tokens.end(), prompt.begin())) best = image->position();
+    }
+    return best;
+}
+
 std::vector<RtxStateStatusEntry> RtxStateImportRegistry::status() const {
     const std::lock_guard lock(mutex_);
     std::vector<RtxStateStatusEntry> out;

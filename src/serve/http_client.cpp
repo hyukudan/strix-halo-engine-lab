@@ -485,6 +485,7 @@ Socket keepalive_connect(const HttpUrl& u, int timeout_s) {
     enable_keepalive(s);
     const int big = 8 << 20;  // bulk hand-offs stream hundreds of MB
     (void)::setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&big), sizeof(big));
+    (void)::setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&big), sizeof(big));
     wire_set_timeouts(s, timeout_s);
     return s;
 }
@@ -510,12 +511,17 @@ std::pair<int, std::string> HttpKeepAliveClient::request(const std::string& meth
             carry_.clear();
         }
         const auto s = static_cast<Socket>(socket_);
-        std::string head = method + " " + path + " HTTP/1.1\r\nHost: " + origin_.host + ":" + origin_.port +
+        const std::string host_header = origin_.host.find(':') == std::string::npos
+            ? origin_.host : "[" + origin_.host + "]";
+        std::string head = method + " " + path + " HTTP/1.1\r\nHost: " + host_header + ":" + origin_.port +
                            "\r\nConnection: keep-alive\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
         for (const auto& [k, v] : headers) head += k + ": " + v + "\r\n";
         head += "\r\n";
+        constexpr std::size_t kCoalesceMaxBytes = std::size_t{64} << 10U;
+        const bool coalesce = !body.empty() && body.size() <= kCoalesceMaxBytes;
+        if (coalesce) head.append(body.data(), body.size());
         const bool sent = wire_send_all(s, head.data(), head.size()) &&
-                          (body.empty() || wire_send_all(s, body.data(), body.size()));
+                          (body.empty() || coalesce || wire_send_all(s, body.data(), body.size()));
         if (!sent) {
             drop();
             if (reused) continue;

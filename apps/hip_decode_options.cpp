@@ -1026,7 +1026,7 @@ Options parse_options(
             continue;
         }
         if (argument == "--rtx-state-import") {
-            if (options.rtx_state_import) throw std::invalid_argument("duplicate --rtx-state-import");
+            if (options.rtx_state_import && options.rtx_prefill_url.empty()) throw std::invalid_argument("duplicate --rtx-state-import");
             options.rtx_state_import = true;
             continue;
         }
@@ -1036,7 +1036,8 @@ Options parse_options(
             argument == "--http-default-temperature" || argument == "--http-default-top-k" ||
             argument == "--http-default-top-p" || argument == "--http-default-min-p" ||
             argument == "--http-max-queue" || argument == "--http-max-connections" || argument == "--http-batch" ||
-            argument == "--http-slot-build" || argument == "--serve-route" || argument == "--rtx-state-import-decode-threads") {
+            argument == "--http-slot-build" || argument == "--serve-route" || argument == "--rtx-state-import-decode-threads" ||
+            argument == "--rtx-prefill" || argument == "--rtx-prefill-handoff" || argument == "--rtx-prefill-min-tokens") {
             if (index + 1 >= argc || std::string_view(argv[index + 1]).starts_with("--"))
                 throw std::invalid_argument(std::string(argument) + " requires a value");
             const std::string_view value = argv[++index];
@@ -1096,7 +1097,16 @@ Options parse_options(
                 options.http_build_slots_at_admission = value == "admission";
             }
             else if (argument == "--rtx-state-import-decode-threads") options.rtx_state_import_decode_threads = u32("rtx import decode threads");
-            else options.http_max_connections = u32("HTTP connections");
+            else if (argument == "--rtx-prefill") {
+                if (!options.rtx_prefill_url.empty()) throw std::invalid_argument("duplicate --rtx-prefill");
+                options.rtx_prefill_url = value;
+                options.rtx_state_import = true;
+            } else if (argument == "--rtx-prefill-handoff") {
+                if (!options.rtx_prefill_handoff.empty()) throw std::invalid_argument("duplicate --rtx-prefill-handoff");
+                options.rtx_prefill_handoff = value;
+            } else if (argument == "--rtx-prefill-min-tokens") {
+                options.rtx_prefill_min_tokens = u32("rtx prefill min tokens");
+            } else options.http_max_connections = u32("HTTP connections");
             continue;
         }
         if (argument == "--serve-prefix-u32le") {
