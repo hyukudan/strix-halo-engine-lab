@@ -53,6 +53,16 @@ std::vector<std::uint8_t> make_rows(const strix::engram::RowFormat& f, std::uint
             }
             continue;
         }
+        if (f.scale == strix::engram::RowScale::i8_bf16_per_row) {
+            for (std::uint32_t j = 0; j < f.elements; ++j) {
+                const int q = static_cast<int>((g.next() % 255U)) - 127;
+                r[j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+            }
+            const std::uint16_t s = strix::weight::scalar_float::bf16_encode(g.uniform(0.002F, 0.25F));
+            r[f.elements] = static_cast<std::uint8_t>(s & 0xFFU);
+            r[f.elements + 1U] = static_cast<std::uint8_t>(s >> 8U);
+            continue;
+        }
         for (std::uint32_t j = 0; j < f.elements; ++j) {
             auto c = static_cast<std::uint8_t>((i * 37U + j * 11U + (g.next() & 3U)) & 0xFFU);
             if (!nan && (c & 0x7FU) == 0x7FU) c = static_cast<std::uint8_t>(c ^ 1U);
@@ -238,10 +248,12 @@ int main() {
     decode_case(RowScale::none, 96U);         // model-B rows (96 B)
     decode_case(RowScale::f32_per_row, 64U);
     decode_case(RowScale::bf16, 96U);         // HF Hy4.1 BF16 rows (192 B)
+    decode_case(RowScale::i8_bf16_per_row, 96U);  // opt-in FAST 98 B cache rows (96xINT8 + BF16 scale)
     decode_bf16_case(RowScale::e8m0_per32, 256U);
     decode_bf16_case(RowScale::none, 96U);
     decode_bf16_case(RowScale::f32_per_row, 64U);  // the one scale whose products need the rounding
     decode_bf16_case(RowScale::bf16, 96U);
+    decode_bf16_case(RowScale::i8_bf16_per_row, 96U);
     decode_bf16_ds41_exhaustive();
     head_rms_case(96U, 16U, 9U, false);  // model-B geometry
     head_rms_case(96U, 16U, 2U, true);

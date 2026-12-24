@@ -41,22 +41,51 @@ struct ReaderStats {
     std::uint64_t payload_hits = 0, payload_misses = 0, batch_duplicates = 0;
     std::uint64_t payload_hit_bytes = 0, duplicate_bytes = 0, output_bytes = 0;
     std::uint64_t cache_capacity = 0, cache_entries = 0, cache_storage_bytes = 0, cache_evictions = 0;
+    // Commit-gated speculative cache telemetry: rows admitted vs rejected/discarded drafts vs currently staged.
+    std::uint64_t committed_inserts = 0, discarded_spec_misses = 0, staged_spec_misses = 0;
     double busy_seconds = 0.0;  // wall time inside read()
+    [[nodiscard]] double hit_rate() const noexcept {
+        const std::uint64_t unique = payload_hits + payload_misses;
+        return unique != 0U ? static_cast<double>(payload_hits) / static_cast<double>(unique) : 0.0;
+    }
 };
 
 struct ReaderOptions {
-    std::uint32_t row_bytes = 0;            // RowFormat::bytes(), 1 .. 4096
+    std::uint32_t row_bytes = 0;            // on-disk RowFormat::bytes(), 1 .. 4096
     unsigned threads = 16;                  // 1 .. 256 worker threads
     bool direct_io = true;
     std::uint64_t payload_cache_bytes = 0;  // 0: no payload cache
     bool ring_io = true;                    // direct I/O on Linux: one deep read queue
     unsigned ring_depth = 256;              // reads in flight on the queue (0: worker threads)
+    // Opt-in FAST 98 B cache codec for raw BF16 tables (default OFF): reads `row_bytes` (2 * N B) from disk,
+    // transcodes on miss to i8_bf16_per_row (N + 2 B), stores & returns N + 2 B per row (+75% rows/GiB, 50% H2D).
+    bool cache_i8_bf16 = false;
 };
 
-// Shared default CLOCK payload cache budget for Engram row readers: min(MemAvailable / 64, requested MiB),
-// governed by STRIX_ENGRAM_PAYLOAD_CACHE_MIB (default 256 MiB, 0 disables caching, max 8192 MiB).
-// Larger budgets above 2048 MiB opt into using up to MemAvailable.
+struct PayloadCacheBudgetPolicy {
+    std::uint64_t min_bytes = 256ULL << 20U;      // 256 MiB floor once headroom is met
+    std::uint64_t max_bytes = 48ULL << 30U;       // 48 GiB safe auto ceiling
+    std::uint64_t headroom_bytes = 16ULL << 30U;  // >= 16 GiB preserved for OS/UMA safety margin
+    double free_fraction = 0.45;                  // auto target share of available host RAM
+};
+
+// Best-effort query of currently available host RAM in bytes (Linux /proc/meminfo MemAvailable,
+// Windows GlobalMemoryStatusEx ullAvailPhys; 0 when unavailable).
+[[nodiscard]] std::uint64_t available_host_memory_bytes() noexcept;
+
+// Pure auto-sizing helper (used by default_payload_cache_budget and host tests).
+[[nodiscard]] std::uint64_t compute_payload_cache_budget(
+    std::uint64_t available_bytes, std::uint64_t default_mib = 256U,
+    const PayloadCacheBudgetPolicy& policy = {}) noexcept;
+
+// Dynamic free-RAM CLOCK payload cache budget for Engram row readers: preserves >= 16 GiB OS/UMA headroom,
+// scales up to clamp(MemAvailable * 0.45, 256 MiB, 48 GiB) on high-RAM hosts, and falls back to
+// min(MemAvailable / 64, default_mib MiB) on tight hosts. Overridable via STRIX_ENGRAM_PAYLOAD_CACHE_MIB
+// (or STRIX_ENGRAM_CACHE_MIB, 0 disables caching, max 65536 MiB).
 [[nodiscard]] std::uint64_t default_payload_cache_budget(std::uint64_t default_mib = 256U);
+
+// Opt-in FAST 98 B (96xINT8 + BF16 scale) cache codec gate: STRIX_ENGRAM_CACHE_I8 (default OFF).
+[[nodiscard]] bool cache_i8_bf16_enabled();
 
 class RowReader {
 public:
@@ -66,7 +95,21 @@ public:
     RowReader(const RowReader&) = delete;
     RowReader& operator=(const RowReader&) = delete;
     void read(std::span<const RowRequest> requests, std::span<std::uint8_t> out);
-    [[nodiscard]] std::uint32_t row_bytes() const noexcept { return row_bytes_; }
+    // Speculative verify read: serves cache hits and disk misses into `out`, but stages misses in a
+    // probationary queue tagged with `token_base + (request_index / token_stride)` instead of inserting
+    // into PayloadCache immediately. Call commit_speculative* or discard_speculative after verification.
+    void read_speculative(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
+                          std::size_t token_stride, std::uint32_t token_base = 0U);
+    // Admit staged misses with token_index < kept_tokens into PayloadCache and discard rejected drafts.
+    // Optional hot_prefix_cols > 0 marks committed columns < hot_prefix_cols (e.g. order-2 bigrams) as referenced.
+    void commit_speculative(std::uint32_t kept_tokens, std::uint32_t hot_prefix_cols = 0U);
+    // Multi-slot variant: admit staged misses with token_index < keep_token.size() && keep_token[token_index] != 0.
+    void commit_speculative_mask(std::span<const std::uint8_t> keep_token, std::uint32_t hot_prefix_cols = 0U);
+    // Discard all staged speculative misses without touching PayloadCache.
+    void discard_speculative();
+    [[nodiscard]] std::uint32_t row_bytes() const noexcept { return output_row_bytes_; }
+    [[nodiscard]] std::uint32_t disk_row_bytes() const noexcept { return row_bytes_; }
+    [[nodiscard]] bool cache_i8_bf16() const noexcept { return cache_i8_bf16_; }
     [[nodiscard]] std::size_t table_count() const noexcept { return tables_.size(); }
     [[nodiscard]] bool direct_io() const noexcept { return direct_; }
     [[nodiscard]] bool ring_io() const;  // effective backend, serialized with reads
@@ -78,7 +121,16 @@ private:
     struct OpenFile;
     struct RingState;
     struct PayloadCache;
+    struct StagedMiss {
+        std::uint64_t key = 0;
+        std::uint32_t token_index = 0;
+        std::uint32_t column_index = 0;
+        std::size_t payload_offset = 0;
+    };
     void init(const std::filesystem::path* default_file, const ReaderOptions& options);
+    void read_impl(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
+                   bool speculative, std::size_t token_stride, std::uint32_t token_base);
+    void write_decoded_row(const std::uint8_t* disk_src, std::uint8_t* out_dst) const;
     void ensure_workers();
     void worker();
     void read_one(const RowRequest& request, std::uint8_t* out, std::uint8_t* page);
@@ -87,11 +139,15 @@ private:
     std::unique_ptr<RingState> ring_;
     std::vector<std::uint32_t> table_file_;
     bool direct_ = false;
+    bool cache_i8_bf16_ = false;
     unsigned thread_count_ = 0;
-    std::uint32_t row_bytes_ = 0;
+    std::uint32_t row_bytes_ = 0;         // on-disk row bytes
+    std::uint32_t output_row_bytes_ = 0;  // cached & output row bytes (== row_bytes_ unless cache_i8_bf16_)
     std::vector<Table> tables_;
     std::vector<std::thread> threads_;
     std::unique_ptr<PayloadCache> cache_;
+    std::vector<StagedMiss> staged_misses_;
+    std::vector<std::uint8_t> staged_payload_;
     mutable std::mutex read_mutex_;  // serializes callers and statistics, including async reader clients
     mutable std::mutex mutex_;
     std::condition_variable wake_, done_;

@@ -358,7 +358,7 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
         for (std::uint32_t r = 0; r < R; ++r) {
             if (vr.ng > 1U) bind_slot(slot_row_slot[r]);  // the row's own token history (before RowBind saves pos)
             const RowBind bind(*this, r);
-            engram(l, ordinal, vr.x0 + r * n);
+            engram(l, ordinal, vr.x0 + r * n, true, r);
         }
         return;
     }
@@ -372,7 +372,7 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
     if (vr.engram_window_host != nullptr) {
         const std::span<std::uint8_t> host(vr.engram_window_host + std::size_t{ordinal} * vr.max * bytes,
                                            std::size_t{R} * bytes);
-        read_engram_window(*engram_reader, engram_row_requests, std::size_t{R} * eheads, host, [&](auto& requests) {
+        read_engram_window_speculative(*engram_reader, engram_row_requests, std::size_t{R} * eheads, host, eheads, [&](auto& requests) {
             for_groups(R, [&](std::uint32_t, std::uint32_t nr, std::uint32_t p0) {
                 for (std::uint32_t r = 0; r < nr; ++r) request_row(p0 + r, requests);
             });
@@ -385,7 +385,7 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
                 req.clear();
                 request_row(p0 + (r - row0), req);
                 const std::span<std::uint8_t> host(vr.engram_host + r * vr.engram_row_bytes + std::size_t{ordinal} * bytes, bytes);
-                engram_reader->read(req, host);
+                engram_reader->read_speculative(req, host, eheads, r);
                 check(hipMemcpyAsync(vr.erows + r * bytes, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify rows upload");
             }
         });
@@ -1191,6 +1191,7 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         // multi-slot LRU thrashing across varying active lane counts with the same physical row width R.
         programs = vrows_graphs->programs({{WidthGraphKind::verify, R, 1U}, vr.x0, vr.expert_union});
     }
+    if (engram_reader) engram_reader->discard_speculative();
     for (std::uint32_t l = first; l < last; ++l) {
         const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
         if (found != c.engram_layers.end())
@@ -1270,6 +1271,7 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
 void commit_rows(std::uint32_t k) {
     if (vr.rows == 0U) throw std::logic_error("hy4 hip forward: commit_rows without a verify pass");
     if (k > vr.rows) throw std::invalid_argument("hy4 hip forward: commit_rows beyond the pass");
+    if (engram_reader) engram_reader->commit_speculative(k);
     pos = vr.p0 + k;
     tokens.resize(pos);
     vr.rows = 0U;
@@ -1403,6 +1405,7 @@ void reset_slot(std::uint32_t slot) {
                 pos = h.pos0;
                 tokens.resize(pos);
             }
+            if (engram_reader) engram_reader->discard_speculative();
             vr.rows = 0U;
             break;
         }
@@ -1469,6 +1472,7 @@ const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t
             hidden = slot_hidden;
         }
     } catch (...) {
+        if (engram_reader) engram_reader->discard_speculative();
         for (const auto& grp : plan) {
             bind_slot(grp.slot);
             pos = grp.pos0;
@@ -1477,7 +1481,10 @@ const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t
         vr.rows = 0U;
         throw;
     }
-    if (eager == n) vr.rows = 0U;
+    if (eager == n) {
+        if (engram_reader) engram_reader->commit_speculative(R);
+        vr.rows = 0U;
+    }
     book.finish_eager(eager);
     return hidden;
 }
@@ -1538,6 +1545,13 @@ void forward_slot_prompt(const strix::session::SlotRows& piece, const std::uint3
 void commit_slots(const std::uint32_t* accept) {
     book.check_accept(accept);
     const auto pend = book.pending();
+    if (engram_reader && vr.rows != 0U) {
+        std::vector<std::uint8_t> keep(vr.rows, 0U);
+        for (std::size_t i = 0; i < pend.size(); ++i)
+            for (std::uint32_t j = 0; j < accept[i]; ++j)
+                if (pend[i].row0 + j < vr.rows) keep[pend[i].row0 + j] = 1U;
+        engram_reader->commit_speculative_mask(keep);
+    }
     for (std::size_t i = 0; i < pend.size(); ++i) {
         bind_slot(pend[i].slot);
         pos = pend[i].pos0 + accept[i];
