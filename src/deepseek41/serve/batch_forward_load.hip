@@ -1358,7 +1358,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             m.cb4.find("output.weight") == m.cb4.end() && m.uniform.find("output.weight") == m.uniform.end() &&
             c.hidden_size % 32U == 0U) {
             const std::size_t q8_stride = std::size_t{c.hidden_size / 32U} * 34U;
-            const unsigned lanes = std::min<unsigned>(W, core::screened_head_plan::kMaxLanes);
+            const unsigned lanes = std::min<unsigned>(static_cast<unsigned>(W), core::screened_head_plan::kMaxLanes);
             auto sc = std::make_unique<core::hip_screened_head::ResidentScreen>(
                 wit->second.p, q8_stride, c.vocab_size, c.hidden_size, 0.0F, m.stream,
                 core::screened_head_plan::kQ8PlaneBits, lanes, core::tiered_head::Order::dense16);
