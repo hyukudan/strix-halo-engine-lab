@@ -3,7 +3,17 @@ param([Parameter(Mandatory=$true)][string]$BuildDir,[switch]$Fresh,[ValidateRang
 $ErrorActionPreference = 'Stop'
 $build = [IO.Path]::GetFullPath($BuildDir)
 New-Item -ItemType Directory -Force $build,(Join-Path $build 'tmp') | Out-Null
-$cuda = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0'
+$cuda = $env:CUDA_PATH
+if (-not $cuda -or -not (Test-Path (Join-Path $cuda 'bin\nvcc.exe'))) {
+    $cudaRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA'
+    $cuda = if (Test-Path $cudaRoot) {
+        Get-ChildItem -LiteralPath $cudaRoot -Directory -Filter 'v13.*' |
+            Sort-Object { [version]($_.Name -replace '^v','') } -Descending |
+            Where-Object { Test-Path (Join-Path $_.FullName 'bin\nvcc.exe') } |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+}
+if (-not $cuda) { throw 'CUDA Toolkit 13.x not found (set CUDA_PATH or install under C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.*)' }
 $vs = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
 $freshOption = if ($Fresh) { '--fresh' } else { '' }
 # Optional source locations: the tierstream snapshot (else the CMake default) and an
