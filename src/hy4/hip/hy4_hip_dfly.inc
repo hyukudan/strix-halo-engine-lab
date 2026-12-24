@@ -10,7 +10,7 @@
 // Model numerics: BF16-rounded Linear / norm / residual rows as the target's rows forms; the drafter's bits change which
 // tokens are proposed, never an emitted id (the target verifies greedily).
 struct Dfly {
-    bool on = false, sparse = false, device_chain = false, confidence = false;
+    bool on = false, sparse = false, device_chain = false, confidence = false, has_own_lm_head = false;
     spec::BlockPolicy policy = spec::hy4_dfly2();
     spec::block_chain::BlockChainTraits traits{};
     std::uint32_t first = 0, layers = 0, ff = 0, fill = 0, cand = 256, budget = 0, selection_slots = 0;
@@ -75,8 +75,8 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         throw std::runtime_error("hy4 hip forward: DFly2 requires causal attention and post_proj_norm");
     if (!geo.has_hidden_correction && !geo.has_logit_correction)
         throw std::runtime_error("hy4 hip forward: DFly2 shard has neither hidden_correction nor logit_correction");
-    if (geo.has_logit_correction && geo.vocab != c.vocab)
-        throw std::runtime_error("hy4 hip forward: DFly2 logit_correction vocab does not match this pack");
+    if ((geo.has_logit_correction || geo.has_own_lm_head) && geo.vocab != c.vocab)
+        throw std::runtime_error("hy4 hip forward: DFly2 vocab does not match this pack");
 
     auto policy = geo.is_v41() ? spec::hy4_dfly2_v41() : spec::hy4_dfly2();
     policy.block = geo.block;
@@ -116,6 +116,7 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
 
     df.policy = policy;
     df.traits = traits;
+    df.has_own_lm_head = geo.has_own_lm_head;
     df.first = c.layers + 1U;
     df.layers = geo.layers;
     df.ff = geo.ff;
@@ -202,9 +203,9 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     // The uncorrected ranking only chooses the candidate shortlist (and supplies base logits for v4.1 logit correction):
     // it reads a Q8_0 head, the FAST decode copy when present, else a drafter-only copy (shared transcode, ggml Q8_0 rule).
     // Drafter numerics change acceptance only, so EXACT keeps its BF16 decode head and still drafts from the Q8_0 copy.
-    if (head_q8 != nullptr) df.rank_head = head_q8;
+    if (!df.has_own_lm_head && head_q8 != nullptr) df.rank_head = head_q8;
     else {
-        const auto& tw = t("output.weight");
+        const auto& tw = df.has_own_lm_head ? t("dfly.lm_head") : t("output.weight");
         if (tw.type == 8U) df.rank_head = tw.p;
         else {
             if (tw.type != 30U || tw.dims.size() != 2U || tw.dims[0] % 32U) throw std::runtime_error("hy4 dfly: BF16 [K % 32] head");
@@ -220,7 +221,8 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     df.on = true;
     report.queue_line += "dfly2" + std::string(geo.is_v41() ? " v4.1" : " v4.0") + " drafter " + format +
                          (df.traits.fusion == spec::Fusion::fuse012 ? " fuse012" : " slot0") +
-                         (use_lc ? " lc" : " hc") + (df.sparse ? " sparse" : " dense") +
+                         (use_lc ? " lc" : " hc") + (df.has_own_lm_head ? " own-head" : "") +
+                         (df.sparse ? " sparse" : " dense") +
                          (df.device_chain ? " device-chain" : " host-chain") + (df.confidence ? " confidence" : "") +
                          " block=" + std::to_string(df.policy.block) + " blocks " + std::to_string(df.first) + ".." +
                          std::to_string(df.first + df.layers - 1U) + " GiB=" +
@@ -352,14 +354,15 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
     //   - hidden_residual (v4.0): y_j' = bf(y_j + C(y_j, E(prev))), gather full LM head [cand][h], score head . y_j'
     //   - logit_low_rank (v4.1): r_j = LC(y_j, E(prev)) [lc_rank], gather dfly.lc_out [cand][lc_rank],
     //                            score base[id] + slot_scale[j] * bf(lc_out[id] . r_j)
-    const auto& head = t("output.weight");
+    const auto& head = df.has_own_lm_head ? t("dfly.lm_head") : t("output.weight");
     const HipEmbeddingTable gather_table = logit_corr
         ? [&] {
               const auto& lc_out = t("dfly.lc_out");
               return HipEmbeddingTable{lc_out.p, lc_out.type, df.traits.lc_rank, c.vocab};
           }()
-        : (head_q8 != nullptr ? HipEmbeddingTable{head_q8, 8U, c.hidden, c.vocab}
-                              : HipEmbeddingTable{head.p, head.type, c.hidden, c.vocab});
+        : (df.has_own_lm_head ? HipEmbeddingTable{head.p, head.type, c.hidden, c.vocab}
+                              : (head_q8 != nullptr ? HipEmbeddingTable{head_q8, 8U, c.hidden, c.vocab}
+                                                    : HipEmbeddingTable{head.p, head.type, c.hidden, c.vocab}));
     const std::uint32_t gwidth = bc::gather_width(df.traits);
     const HipEmbeddingTable embeddings{te.p, te.type, c.hidden, c.vocab};
     std::uint32_t prev = anchor;

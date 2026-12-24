@@ -47,6 +47,7 @@ struct Geometry {
     std::uint32_t lc_rank = 0;          // dfly_logit_correction_rank (128 in v4.1)
     std::uint32_t lc_slots = 0;         // dfly_logit_correction_num_slots (7 in v4.1)
     bool confidence_with_lc = false;    // dfly_confidence_head_with_lc (proj.weight [1, hidden + lc_rank])
+    bool has_own_lm_head = false;       // dfly_has_own_lm_head (shard carries model.dfly_layers.lm_head.*)
 
     [[nodiscard]] std::uint32_t qk() const { return nope + rope; }
     [[nodiscard]] std::uint32_t latent() const { return kv_lora + rope; }

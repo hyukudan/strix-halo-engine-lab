@@ -157,6 +157,51 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 3. Quantized Hy4.1-flash-INT4 DFly2 v4.1 layout (FP8 block + INT4 g128 packed logit_correction + own FP8 lm_head)
+    {
+        std::string hdr = "{\"__metadata__\":{\"format\":\"pt\"}";
+        std::uint64_t off = 0;
+        const auto add = [&](const char* name, const char* dtype, std::initializer_list<std::uint64_t> shape,
+                             std::uint64_t elem_bytes) {
+            std::uint64_t bytes = elem_bytes;
+            std::string sh;
+            for (const auto d : shape) {
+                bytes *= d;
+                sh += (sh.empty() ? "" : ",") + std::to_string(d);
+            }
+            hdr += std::string(",\"") + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[" + sh +
+                   "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+            off += bytes;
+        };
+        add("model.dfly_layers.0.input_layernorm.weight", "BF16", {128}, 2);
+        add("model.dfly_layers.0.mlp.gate_proj.weight", "F8_E4M3", {256, 128}, 1);
+        add("model.dfly_layers.0.mlp.gate_proj.weight_scale", "BF16", {2, 1}, 2);
+        add("model.dfly_layers.0.self_attn.post_proj_norm.weight", "BF16", {128}, 2);
+        add("model.dfly_layers.mtp_fusion.gate1", "BF16", {128}, 2);
+        add("model.dfly_layers.mtp_fusion.gate2", "BF16", {128}, 2);
+        add("model.dfly_layers.logit_correction.down_proj.weight_packed", "I32", {128, 32}, 4);  // [128, 256/8]
+        add("model.dfly_layers.logit_correction.out_proj.weight_packed", "I32", {1024, 16}, 4);  // [1024, 128/8]
+        add("model.dfly_layers.logit_correction.slot_scale", "BF16", {7}, 2);
+        add("model.dfly_layers.lm_head.weight", "F8_E4M3", {1024, 128}, 1);
+        add("model.dfly_layers.lm_head.weight_scale", "BF16", {8, 1}, 2);
+        add("model.dfly_layers.confidence_head.proj.weight", "BF16", {1, 256}, 2);
+        hdr += "}";
+        std::vector<w::Byte> file(8 + hdr.size() + off, w::Byte{0});
+        const std::uint64_t hlen = hdr.size();
+        for (int i = 0; i < 8; ++i) file[std::size_t(i)] = w::Byte(std::uint8_t(hlen >> (8 * i)));
+        std::memcpy(file.data() + 8, hdr.data(), hdr.size());
+        w::TensorIndex idx;
+        DM_CHECK(bool(w::index_safetensors(w::memory_source(file), idx)), "index quantized v4.1 shard");
+        tmap::Hy4DflyInspection qinfo;
+        std::string qerr;
+        DM_CHECK(tmap::inspect_hy4_dfly2(idx, qinfo, qerr), "inspect quantized v4.1 shard: %s", qerr.c_str());
+        DM_CHECK(qinfo.version == tmap::Hy4DflyVersion::v4_1 && qinfo.layers == 1 && qinfo.hidden == 128 &&
+                 qinfo.ff == 256 && qinfo.fuse012 && qinfo.attn_post_proj_norm && qinfo.has_logit_correction &&
+                 qinfo.lc_rank == 128 && qinfo.lc_ff == 256 && qinfo.lc_slots == 7 && qinfo.vocab == 1024 &&
+                 qinfo.has_own_lm_head && qinfo.confidence_with_lc && qinfo.block_size == 7,
+                 "quantized v4.1 inspection fields");
+    }
+
     if (argc > 1) {  // official shard (v4.0 or v4.1): header only is read (index_safetensors), at full geometry
         std::shared_ptr<const w::Source> src;
         const auto st = w::open_source(argv[1], src);

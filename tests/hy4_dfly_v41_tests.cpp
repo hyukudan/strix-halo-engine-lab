@@ -8,7 +8,10 @@
 #include "ops/glu/glu.hpp"
 #include "ops/norm/norm.hpp"
 #include "strix/ds41_layer.hpp"
+#include "strix/numeric/bf16_bits.hpp"
 #include "strix/spec/block/block_parallel.hpp"
+#include "strix/weight/formats/int4_g128.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/hy4_dfly_map.hpp"
 #include "strix/weight/source.hpp"
 
@@ -70,6 +73,7 @@ public:
         return {lat.data() + (std::size_t{layer} * positions_ + pos) * g_.latent(), g_.latent()};
     }
     void logits(std::span<const float> y, std::vector<float>& out) override {
+        ++logits_calls;
         out.assign(vocab_, 0.0F);
         for (std::size_t r = 0; r < vocab_; ++r)
             for (std::size_t i = 0; i < g_.hidden; ++i) out[r] += head[r * g_.hidden + i] * y[i];
@@ -77,6 +81,7 @@ public:
     std::vector<float> emb, head, lat;
     std::vector<std::uint32_t> embedded;
     std::uint32_t limit = 0;
+    std::uint64_t logits_calls = 0;
 
 private:
     dfly::Geometry g_;
@@ -331,13 +336,272 @@ void config_json_and_index_tests() {
         out << R"({
   "dfly_block_size": 8,
   "dfly_sample_from_anchor": false,
-  "dfly_enable_logit_correction": true
+  "dfly_enable_logit_correction": true,
+  "dfly_has_own_lm_head": true
 })";
     }
     const auto gc_no_anchor = dfly::Geometry::from_config_json(tmp);
     std::filesystem::remove(tmp);
-    check(!gc_no_anchor.sample_from_anchor && gc_no_anchor.block == 8U && gc_no_anchor.lc_slots == 7U,
-          "Geometry::from_config_json keeps block=8 when dfly_sample_from_anchor=false");
+    check(!gc_no_anchor.sample_from_anchor && gc_no_anchor.block == 8U && gc_no_anchor.lc_slots == 7U &&
+              gc_no_anchor.has_own_lm_head,
+          "Geometry::from_config_json keeps block=8 when dfly_sample_from_anchor=false and parses dfly_has_own_lm_head");
+}
+
+struct ShardTensorSpec {
+    std::string name;
+    std::string dtype;
+    std::vector<std::uint64_t> shape;
+    std::vector<std::uint8_t> bytes;
+};
+
+void write_safetensors_file(const std::filesystem::path& path, const std::vector<ShardTensorSpec>& tensors) {
+    std::string hdr = "{\"__metadata__\":{\"format\":\"pt\"}";
+    std::uint64_t off = 0;
+    for (const auto& t : tensors) {
+        std::string sh;
+        for (const auto d : t.shape) sh += (sh.empty() ? "" : ",") + std::to_string(d);
+        hdr += ",\"" + t.name + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":[" + sh + "],\"data_offsets\":[" +
+               std::to_string(off) + "," + std::to_string(off + t.bytes.size()) + "]}";
+        off += t.bytes.size();
+    }
+    hdr += "}";
+    const std::uint64_t hlen = hdr.size();
+    std::uint8_t len_le[8]{};
+    for (int i = 0; i < 8; ++i) len_le[i] = static_cast<std::uint8_t>(hlen >> (8 * i));
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("cannot write temp safetensors shard");
+    out.write(reinterpret_cast<const char*>(len_le), 8);
+    out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    for (const auto& t : tensors) {
+        if (!t.bytes.empty())
+            out.write(reinterpret_cast<const char*>(t.bytes.data()), static_cast<std::streamsize>(t.bytes.size()));
+    }
+}
+
+void quantized_shard_tests() {
+    dfly::Geometry g = dfly::Geometry::tiny_v41();
+    g.hidden = 128; g.heads = 2; g.q_lora = 128; g.kv_lora = 128; g.nope = 64; g.rope = 64; g.v_head = 64;
+    g.ff = 128; g.layers = 1; g.vocab = 128; g.lc_ff = 128; g.lc_rank = 128; g.lc_slots = 7;
+    g.has_own_lm_head = true;
+
+    std::vector<ShardTensorSpec> specs;
+    std::map<std::string, std::vector<float>> expected;
+    std::mt19937_64 rng(77U);
+
+    const auto add_bf16 = [&](const std::string& rel, std::vector<std::uint64_t> shape, float scale) {
+        std::size_t n = 1;
+        for (const auto d : shape) n *= static_cast<std::size_t>(d);
+        std::uniform_real_distribution<float> u(-std::fabs(scale), std::fabs(scale));
+        std::vector<float> ref(n);
+        std::vector<std::uint8_t> bytes(n * 2U);
+        for (std::size_t i = 0; i < n; ++i) {
+            const float val = scale < 0.0F ? 1.0F + 0.1F * u(rng) : u(rng);
+            const std::uint16_t b = strix::numeric::bf16_bits::float_to_bf16(val);
+            std::memcpy(bytes.data() + 2U * i, &b, 2U);
+            ref[i] = strix::numeric::bf16_bits::bf16_to_float(b);
+        }
+        expected[rel] = std::move(ref);
+        specs.push_back({"model.dfly_layers." + rel, "BF16", std::move(shape), std::move(bytes)});
+    };
+
+    const auto add_fp8 = [&](const std::string& rel, std::uint64_t rows, std::uint64_t cols, bool use_inv_scale) {
+        const std::size_t s_rows = static_cast<std::size_t>((rows + 127U) / 128U);
+        const std::size_t s_cols = static_cast<std::size_t>((cols + 127U) / 128U);
+        // Valid finite E4M3 codes (avoid 0x7F and 0xFF NaNs)
+        constexpr std::uint8_t kCodes[] = {0x38, 0x3C, 0x40, 0xB8, 0xBC, 0xC0, 0x30, 0xB0};
+        std::vector<std::uint8_t> code_bytes(static_cast<std::size_t>(rows * cols));
+        for (std::size_t i = 0; i < code_bytes.size(); ++i) code_bytes[i] = kCodes[(i * 7U + rng()) % std::size(kCodes)];
+        std::vector<std::uint8_t> scale_bytes(s_rows * s_cols * 2U);
+        std::vector<float> scales(s_rows * s_cols);
+        for (std::size_t i = 0; i < scales.size(); ++i) {
+            const float s = 0.0625F * static_cast<float>(1U + (i % 5U));
+            const std::uint16_t b = strix::numeric::bf16_bits::float_to_bf16(s);
+            std::memcpy(scale_bytes.data() + 2U * i, &b, 2U);
+            scales[i] = strix::numeric::bf16_bits::bf16_to_float(b);
+        }
+        std::vector<float> ref(static_cast<std::size_t>(rows * cols));
+        for (std::size_t r = 0; r < rows; ++r)
+            for (std::size_t c = 0; c < cols; ++c)
+                ref[r * static_cast<std::size_t>(cols) + c] =
+                    w::scalar_float::e4m3(code_bytes[r * static_cast<std::size_t>(cols) + c]) *
+                    scales[(r / 128U) * s_cols + (c / 128U)];
+        expected[rel] = std::move(ref);
+        specs.push_back({"model.dfly_layers." + rel, "F8_E4M3", {rows, cols}, std::move(code_bytes)});
+        specs.push_back({"model.dfly_layers." + rel + (use_inv_scale ? "_scale_inv" : "_scale"), "BF16",
+                         {s_rows, s_cols}, std::move(scale_bytes)});
+    };
+
+    const auto add_int4 = [&](const std::string& mod_rel, std::uint64_t rows, std::uint64_t cols, bool use_inv_scale) {
+        const std::size_t words_per_row = static_cast<std::size_t>(cols / w::int4_g128::kPackFactor);
+        const std::size_t groups_per_row = static_cast<std::size_t>(cols / w::int4_g128::kGroupSize);
+        std::vector<std::uint8_t> packed_bytes(static_cast<std::size_t>(rows) * words_per_row * 4U);
+        std::vector<std::uint8_t> scale_bytes(static_cast<std::size_t>(rows) * groups_per_row * 2U);
+        std::vector<float> ref(static_cast<std::size_t>(rows * cols));
+        for (std::size_t r = 0; r < rows; ++r) {
+            std::vector<float> row_scales(groups_per_row);
+            for (std::size_t grp = 0; grp < groups_per_row; ++grp) {
+                const float s = 0.03125F * static_cast<float>(1U + ((r + grp) % 7U));
+                const std::uint16_t b = strix::numeric::bf16_bits::float_to_bf16(s);
+                std::memcpy(scale_bytes.data() + (r * groups_per_row + grp) * 2U, &b, 2U);
+                row_scales[grp] = strix::numeric::bf16_bits::bf16_to_float(b);
+            }
+            for (std::size_t wi = 0; wi < words_per_row; ++wi) {
+                int q[8]{};
+                for (unsigned j = 0; j < 8U; ++j) q[j] = static_cast<int>((r * 3U + wi * 5U + j) % 16U) - 8;
+                const std::uint32_t word = w::int4_g128::pack_8_signed(q);
+                w::int4_g128::write_u32_le(packed_bytes.data() + (r * words_per_row + wi) * 4U, word);
+                for (unsigned j = 0; j < 8U; ++j) {
+                    const std::size_t c = wi * 8U + j;
+                    ref[r * static_cast<std::size_t>(cols) + c] =
+                        static_cast<float>(q[j]) * row_scales[c / w::int4_g128::kGroupSize];
+                }
+            }
+        }
+        std::vector<std::uint8_t> shape_bytes(16U);
+        const std::int64_t dims[2] = {static_cast<std::int64_t>(rows), static_cast<std::int64_t>(cols)};
+        std::memcpy(shape_bytes.data(), dims, 16U);
+        expected[mod_rel + ".weight"] = std::move(ref);
+        specs.push_back({"model.dfly_layers." + mod_rel + ".weight_packed", "I32",
+                         {rows, words_per_row}, std::move(packed_bytes)});
+        specs.push_back({"model.dfly_layers." + mod_rel + (use_inv_scale ? ".weight_scale_inv" : ".weight_scale"),
+                         "BF16", {rows, groups_per_row}, std::move(scale_bytes)});
+        specs.push_back({"model.dfly_layers." + mod_rel + ".weight_shape", "I64", {2U}, std::move(shape_bytes)});
+    };
+
+    // Layer 0: exact mixed BF16 + FP8 layout of Hy4.1-flash-INT4
+    add_bf16("0.input_layernorm.weight", {g.hidden}, -0.1F);
+    add_bf16("0.post_attention_layernorm.weight", {g.hidden}, -0.1F);
+    add_bf16("0.self_attn.q_a_proj.weight", {g.q_lora, g.hidden}, 0.2F);
+    add_bf16("0.self_attn.q_a_layernorm.weight", {g.q_lora}, -0.1F);
+    add_fp8("0.self_attn.q_b_proj.weight", std::uint64_t{g.heads} * g.qk(), g.q_lora, false);
+    add_bf16("0.self_attn.kv_a_proj_with_mqa.weight", {g.latent(), g.hidden}, 0.2F);
+    add_bf16("0.self_attn.kv_a_layernorm.weight", {g.kv_lora}, -0.1F);
+    add_bf16("0.self_attn.kv_b_proj.weight", {std::uint64_t{g.heads} * (g.nope + g.v_head), g.kv_lora}, 0.2F);
+    add_bf16("0.self_attn.learnable_sink_param", {g.heads}, 1.0F);
+    add_fp8("0.self_attn.linear_gate.weight", std::uint64_t{g.heads} * g.v_head, g.hidden, true);
+    add_fp8("0.self_attn.o_proj.weight", g.hidden, std::uint64_t{g.heads} * g.v_head, false);
+    add_bf16("0.self_attn.post_proj_norm.weight", {g.hidden}, -0.1F);
+    add_fp8("0.mlp.gate_proj.weight", g.ff, g.hidden, false);
+    add_fp8("0.mlp.up_proj.weight", g.ff, g.hidden, false);
+    add_fp8("0.mlp.down_proj.weight", g.hidden, g.ff, false);
+    // Globals: fusion, final_norm, confidence, FP8 lm_head, INT4 g128 logit_correction
+    add_bf16("mtp_fusion.enorm.weight", {g.hidden}, -0.1F);
+    add_bf16("mtp_fusion.hnorm.weight", {g.hidden}, -0.1F);
+    add_bf16("mtp_fusion.eh_proj.weight", {g.hidden, 2U * g.hidden}, 0.2F);
+    add_bf16("mtp_fusion.gate", {g.hidden}, 0.2F);
+    add_bf16("mtp_fusion.gate1", {g.hidden}, 0.05F);
+    add_bf16("mtp_fusion.gate2", {g.hidden}, 0.05F);
+    add_bf16("final_norm.weight", {g.hidden}, -0.1F);
+    add_bf16("confidence_head.proj.weight", {1U, g.confidence_width()}, 0.2F);
+    add_bf16("confidence_head.proj.bias", {1U}, 0.2F);
+    add_fp8("lm_head.weight", g.vocab, g.hidden, false);
+    add_bf16("logit_correction.embed_norm.weight", {g.hidden}, -0.1F);
+    add_bf16("logit_correction.hidden_norm.weight", {g.hidden}, -0.1F);
+    add_int4("logit_correction.gate_proj", g.lc_ff, 2U * g.hidden, false);
+    add_int4("logit_correction.up_proj", g.lc_ff, 2U * g.hidden, true);
+    add_int4("logit_correction.down_proj", g.lc_rank, g.lc_ff, false);
+    add_int4("logit_correction.out_proj", g.vocab, g.lc_rank, false);
+    add_bf16("logit_correction.slot_scale", {g.lc_slots}, -0.1F);
+
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto shard_path = tmp_dir / "strix_hy4_dfly_v41_quant_test.safetensors";
+    write_safetensors_file(shard_path, specs);
+
+    const auto gs = dfly::Geometry::from_shard(shard_path);
+    check(gs.is_v41() && gs.layers == 1U && gs.hidden == 128U && gs.heads == 2U && gs.q_lora == 128U &&
+              gs.kv_lora == 128U && gs.nope == 64U && gs.rope == 64U && gs.v_head == 64U && gs.ff == 128U &&
+              gs.block == 7U && gs.fuse012 && gs.sample_from_anchor && !gs.has_hidden_correction &&
+              gs.has_logit_correction && gs.lc_ff == 128U && gs.lc_rank == 128U && gs.lc_slots == 7U &&
+              gs.vocab == 128U && gs.confidence_with_lc && gs.has_own_lm_head,
+          "Geometry::from_shard detects quantized FP8 + INT4 g128 + own lm_head v4.1 shard");
+
+    auto sw = dfly::shard_weights(shard_path);
+    bool all_decoded_exact = true;
+    for (const auto& [name, want] : expected) {
+        const auto& got = sw->tensor(name);
+        if (got.size() != want.size() || !same(got, want, want.size())) {
+            all_decoded_exact = false;
+            std::fprintf(stderr, "FAIL: quantized decode mismatch on %s\n", name.c_str());
+        }
+    }
+    check(all_decoded_exact, "ShardWeights decodes BF16, FP8 128x128, and INT4 g128 tensors bit-identically");
+
+    const auto pack_bf16 = dfly::build_pack(gs, *sw, 43U, dfly::PackFormat::bf16, true);
+    check(pack_bf16.has_own_lm_head && pack_bf16.has("dfly.lm_head") &&
+              pack_bf16.at("dfly.lm_head").ggml_type == dfly::kGgmlBf16 &&
+              pack_bf16.at("dfly.lm_head").dims == std::vector<std::uint64_t>{128U, 128U},
+          "build_pack(bf16) packs quantized shard including dfly.lm_head");
+    const auto pack_q8 = dfly::build_pack(gs, *sw, 43U, dfly::PackFormat::q8_0, true);
+    check(pack_q8.has_own_lm_head && pack_q8.has("dfly.lm_head") &&
+              pack_q8.at("dfly.lm_head").ggml_type == dfly::kGgmlQ8_0 &&
+              pack_q8.at("dfly.lm_head").dims == std::vector<std::uint64_t>{128U, 128U} &&
+              pack_q8.at("dfly.lc_out").ggml_type == dfly::kGgmlQ8_0,
+          "build_pack(q8_0) re-encodes FP8 + INT4 g128 + dfly.lm_head to Q8_0");
+
+    // Host reference draft() uses shard's own lm_head instead of target.logits()
+    auto gs_draft = gs;
+    gs_draft.mask_id = 5U;  // within synthetic vocab=128 (from_shard defaults mask_id to official 120009)
+    TinyTarget t(gs_draft, 8, 91U);
+    t.limit = 4;
+    std::vector<float> h(gs_draft.hidden, 0.25F);
+    const auto b_own = dfly::draft(gs_draft, dfly::Variant{}, *sw, t, 3U, 4U, h, gs_draft.block);
+    check(t.logits_calls == 0U && b_own.proposals.size() == 7U, "draft() with own lm_head skips target.logits()");
+    auto g_ext = gs_draft;
+    g_ext.has_own_lm_head = false;
+    t.head = sw->tensor("lm_head.weight");
+    const auto b_ext = dfly::draft(g_ext, dfly::Variant{}, *sw, t, 3U, 4U, h, g_ext.block);
+    check(t.logits_calls == 7U && b_ext.proposals == b_own.proposals &&
+              same(b_ext.confidence, b_own.confidence, b_own.confidence.size()),
+          "draft() with own lm_head matches Target::logits using identical head bitwise");
+
+    // Fail-closed malformed quantized shards
+    const auto expect_throw = [&](const std::vector<ShardTensorSpec>& bad_specs, const std::string& tensor_name,
+                                  const char* label) {
+        const auto bad_path = tmp_dir / "strix_hy4_dfly_v41_bad_quant.safetensors";
+        write_safetensors_file(bad_path, bad_specs);
+        bool threw = false;
+        try {
+            auto bw = dfly::shard_weights(bad_path);
+            (void)bw->tensor(tensor_name);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        std::filesystem::remove(bad_path);
+        check(threw, label);
+    };
+    // 1. Missing FP8 scale
+    expect_throw({{"model.dfly_layers.lm_head.weight", "F8_E4M3", {128U, 128U}, std::vector<std::uint8_t>(128U * 128U, 0x38)}},
+                 "lm_head.weight", "FP8 missing weight_scale refused");
+    // 2. Ambiguous FP8 dual scale
+    expect_throw({{"model.dfly_layers.lm_head.weight", "F8_E4M3", {128U, 128U}, std::vector<std::uint8_t>(128U * 128U, 0x38)},
+                  {"model.dfly_layers.lm_head.weight_scale", "BF16", {1U, 1U}, {0x00, 0x3F}},
+                  {"model.dfly_layers.lm_head.weight_scale_inv", "BF16", {1U, 1U}, {0x00, 0x3F}}},
+                 "lm_head.weight", "FP8 dual scale refused");
+    // 3. FP8 NaN code (0x7F)
+    expect_throw({{"model.dfly_layers.lm_head.weight", "F8_E4M3", {128U, 128U}, std::vector<std::uint8_t>(128U * 128U, 0x7F)},
+                  {"model.dfly_layers.lm_head.weight_scale", "BF16", {1U, 1U}, {0x80, 0x3F}}},
+                 "lm_head.weight", "FP8 NaN code refused");
+    // 4. INT4 mismatched weight_shape
+    {
+        std::vector<std::uint8_t> bad_shape(16U);
+        const std::int64_t wrong[2] = {2, 256};
+        std::memcpy(bad_shape.data(), wrong, 16U);
+        expect_throw({{"model.dfly_layers.logit_correction.down_proj.weight_packed", "I32", {2U, 16U},
+                       std::vector<std::uint8_t>(2U * 16U * 4U, 0x88)},
+                      {"model.dfly_layers.logit_correction.down_proj.weight_scale", "BF16", {2U, 1U}, {0x80, 0x3F, 0x80, 0x3F}},
+                      {"model.dfly_layers.logit_correction.down_proj.weight_shape", "I64", {2U}, bad_shape}},
+                     "logit_correction.down_proj.weight", "INT4 mismatched weight_shape refused");
+    }
+    // 5. INT4 weight_zero_point forbidden
+    expect_throw({{"model.dfly_layers.logit_correction.down_proj.weight_packed", "I32", {2U, 16U},
+                   std::vector<std::uint8_t>(2U * 16U * 4U, 0x88)},
+                  {"model.dfly_layers.logit_correction.down_proj.weight_scale", "BF16", {2U, 1U}, {0x80, 0x3F, 0x80, 0x3F}},
+                  {"model.dfly_layers.logit_correction.down_proj.weight_zero_point", "I32", {2U, 1U},
+                   std::vector<std::uint8_t>(8U, 0)}},
+                 "logit_correction.down_proj.weight", "INT4 weight_zero_point refused");
+
+    sw.reset();
+    std::filesystem::remove(shard_path);
 }
 
 void ref_v41_tests() {
@@ -542,7 +806,7 @@ void ref_v41_tests() {
     check(threw, "missing hidden_correction refuses hc=mask+");
 }
 
-void real_shard_header_test(const std::filesystem::path& shard, const std::filesystem::path* config) {
+void real_shard_header_test(const std::filesystem::path& shard, const std::filesystem::path* config, bool verify_pack) {
     const auto g = dfly::Geometry::from_shard(shard);
     check(g.is_v41() && g.layers == 5U && g.hidden == 3072U && g.heads == 32U && g.q_lora == 1024U &&
               g.kv_lora == 512U && g.nope == 192U && g.rope == 64U && g.v_head == 256U && g.ff == 9216U &&
@@ -557,12 +821,29 @@ void real_shard_header_test(const std::filesystem::path& shard, const std::files
                   gc.has_hidden_correction == g.has_hidden_correction &&
                   gc.has_logit_correction == g.has_logit_correction && gc.lc_rank == g.lc_rank &&
                   gc.lc_ff == g.lc_ff && gc.lc_slots == g.lc_slots && gc.confidence_with_lc == g.confidence_with_lc &&
-                  gc.attn_causal && gc.attn_post_proj_norm,
+                  gc.has_own_lm_head == g.has_own_lm_head && gc.attn_causal && gc.attn_post_proj_norm,
               "real config.json agrees with real shard header");
     }
-    std::printf("real DFly2 v4.1 shard verified (header-only): block=%u sample_from_anchor=%d layers=%u hidden=%u fuse012=%d lc(rank=%u ff=%u slots=%u vocab=%u) conf_w=%u\n",
-                g.block, int(g.sample_from_anchor), g.layers, g.hidden, int(g.fuse012), g.lc_rank, g.lc_ff, g.lc_slots,
-                g.vocab, g.confidence_width());
+    if (verify_pack) {
+        auto sw = dfly::shard_weights(shard);
+        const auto p = dfly::build_pack(g, *sw, 43U, dfly::PackFormat::q8_0, true);
+        const std::size_t expected_tensors = std::size_t{g.layers} * 16U + 16U + (g.has_own_lm_head ? 1U : 0U);
+        check(p.tensors.size() == expected_tensors && p.has_own_lm_head == g.has_own_lm_head,
+              "real shard build_pack(q8_0) packed every expected tensor");
+        check(p.at("dfly.lc_out").ggml_type == dfly::kGgmlQ8_0 &&
+                  p.at("dfly.lc_out").dims == std::vector<std::uint64_t>{128U, 120832U},
+              "real shard dfly.lc_out Q8_0 shape");
+        if (g.has_own_lm_head) {
+            check(p.has("dfly.lm_head") && p.at("dfly.lm_head").ggml_type == dfly::kGgmlQ8_0 &&
+                      p.at("dfly.lm_head").dims == std::vector<std::uint64_t>{3072U, 120832U},
+                  "real shard dfly.lm_head Q8_0 shape");
+        }
+        std::printf("real DFly2 v4.1 shard packed (q8_0, read-only): tensors=%zu total_bytes=%llu own_head=%d\n",
+                    p.tensors.size(), static_cast<unsigned long long>(p.total_bytes()), int(p.has_own_lm_head));
+    }
+    std::printf("real DFly2 v4.1 shard verified (%s): block=%u sample_from_anchor=%d layers=%u hidden=%u fuse012=%d own_head=%d lc(rank=%u ff=%u slots=%u vocab=%u) conf_w=%u\n",
+                verify_pack ? "header+pack" : "header-only", g.block, int(g.sample_from_anchor), g.layers, g.hidden,
+                int(g.fuse012), int(g.has_own_lm_head), g.lc_rank, g.lc_ff, g.lc_slots, g.vocab, g.confidence_width());
 }
 
 }  // namespace
@@ -572,11 +853,20 @@ int main(int argc, char** argv) {
         policy_and_geometry_tests();
         pack_v41_tests();
         config_json_and_index_tests();
+        quantized_shard_tests();
         ref_v41_tests();
         if (argc > 1) {
-            const std::filesystem::path shard = argv[1];
-            const std::filesystem::path cfg = argc > 2 ? std::filesystem::path(argv[2]) : std::filesystem::path{};
-            real_shard_header_test(shard, argc > 2 ? &cfg : nullptr);
+            std::filesystem::path shard;
+            std::filesystem::path cfg;
+            bool has_cfg = false;
+            bool verify_pack = false;
+            for (int i = 1; i < argc; ++i) {
+                const std::string arg = argv[i];
+                if (arg == "--pack") verify_pack = true;
+                else if (shard.empty()) shard = arg;
+                else if (!has_cfg) { cfg = arg; has_cfg = true; }
+            }
+            if (!shard.empty()) real_shard_header_test(shard, has_cfg ? &cfg : nullptr, verify_pack);
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL exception: %s\n", e.what());

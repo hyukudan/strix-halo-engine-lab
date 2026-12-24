@@ -2,9 +2,11 @@
 // v4.0 names/shapes/dtypes match official shard model-00148-of-00148.safetensors (87 BF16 tensors).
 // v4.1 names/shapes/dtypes match official shard model-00132-of-00132.safetensors (91 BF16 tensors).
 #include "strix/weight/hy4_dfly_map.hpp"
+#include "strix/weight/formats/int4_g128.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <limits>
 
 namespace strix::weight::tensor_map {
 namespace {
@@ -144,6 +146,29 @@ Model hy4_dfly2_v41_model() {
 bool inspect_hy4_dfly2(const TensorIndex& index, Hy4DflyInspection& out, std::string& error) {
     out = Hy4DflyInspection{};
     bool has_gate1 = false, has_gate2 = false;
+    bool saw_lc_down_weight = false, saw_lc_down_packed = false;
+    bool saw_lc_out_weight = false, saw_lc_out_packed = false;
+    bool saw_lm_head_weight = false, saw_lm_head_packed = false;
+    std::uint32_t lc_out_rank = 0;
+    std::uint32_t lm_head_vocab = 0, lm_head_hidden = 0;
+    const auto unpack_int4_cols = [&](const RawTensor& t, const char* label, std::uint32_t& dst) -> bool {
+        if (t.wire_dtype != "I32" || t.extents.size() != 2U) {
+            error = std::string(label) + " must be rank-2 I32";
+            return false;
+        }
+        const std::uint64_t packed_cols = t.extents[1];
+        if (packed_cols == 0U || packed_cols > std::numeric_limits<std::uint32_t>::max() / int4_g128::kPackFactor) {
+            error = std::string(label) + " packed column extent out of range";
+            return false;
+        }
+        const std::uint64_t logical_cols = packed_cols * int4_g128::kPackFactor;
+        if (logical_cols % int4_g128::kGroupSize != 0U) {
+            error = std::string(label) + " logical columns must be a multiple of 128";
+            return false;
+        }
+        dst = static_cast<std::uint32_t>(logical_cols);
+        return true;
+    };
     for (const auto& t : index.tensors) {
         std::uint32_t layer = 0;
         std::string_view suffix;
@@ -151,7 +176,7 @@ bool inspect_hy4_dfly2(const TensorIndex& index, Hy4DflyInspection& out, std::st
             out.layers = std::max(out.layers, layer + 1U);
             if (suffix == "input_layernorm.weight" && t.extents.size() == 1U)
                 out.hidden = static_cast<std::uint32_t>(t.extents[0]);
-            else if (suffix == "mlp.gate_proj.weight" && t.extents.size() == 2U)
+            else if ((suffix == "mlp.gate_proj.weight" || suffix == "mlp.gate_proj.weight_packed") && t.extents.size() == 2U)
                 out.ff = static_cast<std::uint32_t>(t.extents[0]);
             else if (suffix == "self_attn.post_proj_norm.weight")
                 out.attn_post_proj_norm = true;
@@ -159,8 +184,11 @@ bool inspect_hy4_dfly2(const TensorIndex& index, Hy4DflyInspection& out, std::st
         }
         if (t.name == "model.dfly_layers.mtp_fusion.gate1") has_gate1 = true;
         else if (t.name == "model.dfly_layers.mtp_fusion.gate2") has_gate2 = true;
-        else if (t.name == "model.dfly_layers.hidden_correction.down_proj.weight") out.has_hidden_correction = true;
+        else if (t.name == "model.dfly_layers.hidden_correction.down_proj.weight" ||
+                 t.name == "model.dfly_layers.hidden_correction.down_proj.weight_packed")
+            out.has_hidden_correction = true;
         else if (t.name == "model.dfly_layers.logit_correction.down_proj.weight") {
+            saw_lc_down_weight = true;
             out.has_logit_correction = true;
             if (t.extents.size() != 2U) {
                 error = "dfly logit_correction.down_proj.weight must be rank 2";
@@ -168,18 +196,49 @@ bool inspect_hy4_dfly2(const TensorIndex& index, Hy4DflyInspection& out, std::st
             }
             out.lc_rank = static_cast<std::uint32_t>(t.extents[0]);
             out.lc_ff = static_cast<std::uint32_t>(t.extents[1]);
+        } else if (t.name == "model.dfly_layers.logit_correction.down_proj.weight_packed") {
+            saw_lc_down_packed = true;
+            out.has_logit_correction = true;
+            std::uint32_t lc_ff = 0;
+            if (!unpack_int4_cols(t, "dfly logit_correction.down_proj.weight_packed", lc_ff)) return false;
+            out.lc_rank = static_cast<std::uint32_t>(t.extents[0]);
+            out.lc_ff = lc_ff;
         } else if (t.name == "model.dfly_layers.logit_correction.out_proj.weight") {
+            saw_lc_out_weight = true;
             if (t.extents.size() != 2U) {
                 error = "dfly logit_correction.out_proj.weight must be rank 2";
                 return false;
             }
             out.vocab = static_cast<std::uint32_t>(t.extents[0]);
+            lc_out_rank = static_cast<std::uint32_t>(t.extents[1]);
+        } else if (t.name == "model.dfly_layers.logit_correction.out_proj.weight_packed") {
+            saw_lc_out_packed = true;
+            std::uint32_t rank = 0;
+            if (!unpack_int4_cols(t, "dfly logit_correction.out_proj.weight_packed", rank)) return false;
+            out.vocab = static_cast<std::uint32_t>(t.extents[0]);
+            lc_out_rank = rank;
         } else if (t.name == "model.dfly_layers.logit_correction.slot_scale") {
             if (t.extents.size() != 1U) {
                 error = "dfly logit_correction.slot_scale must be rank 1";
                 return false;
             }
             out.lc_slots = static_cast<std::uint32_t>(t.extents[0]);
+        } else if (t.name == "model.dfly_layers.lm_head.weight") {
+            saw_lm_head_weight = true;
+            out.has_own_lm_head = true;
+            if (t.extents.size() != 2U) {
+                error = "dfly lm_head.weight must be rank 2";
+                return false;
+            }
+            lm_head_vocab = static_cast<std::uint32_t>(t.extents[0]);
+            lm_head_hidden = static_cast<std::uint32_t>(t.extents[1]);
+        } else if (t.name == "model.dfly_layers.lm_head.weight_packed") {
+            saw_lm_head_packed = true;
+            out.has_own_lm_head = true;
+            std::uint32_t cols = 0;
+            if (!unpack_int4_cols(t, "dfly lm_head.weight_packed", cols)) return false;
+            lm_head_vocab = static_cast<std::uint32_t>(t.extents[0]);
+            lm_head_hidden = cols;
         } else if (t.name == "model.dfly_layers.confidence_head.proj.weight") {
             out.has_confidence_head = true;
             if (t.extents.size() != 2U || t.extents[0] != 1U) {
@@ -189,9 +248,29 @@ bool inspect_hy4_dfly2(const TensorIndex& index, Hy4DflyInspection& out, std::st
             out.confidence_in = static_cast<std::uint32_t>(t.extents[1]);
         }
     }
+    if ((saw_lc_down_weight && saw_lc_down_packed) || (saw_lc_out_weight && saw_lc_out_packed) ||
+        (saw_lm_head_weight && saw_lm_head_packed)) {
+        error = "dfly shard contains ambiguous weight and weight_packed tensors";
+        return false;
+    }
     if (out.layers == 0U || out.hidden == 0U) {
         error = "safetensors index does not contain Hy4 DFly2 draft layers";
         return false;
+    }
+    if (out.has_logit_correction && lc_out_rank > 0U && out.lc_rank > 0U && lc_out_rank != out.lc_rank) {
+        error = "dfly logit_correction.out_proj rank disagrees with down_proj rank";
+        return false;
+    }
+    if (out.has_own_lm_head) {
+        if (lm_head_vocab == 0U || lm_head_hidden != out.hidden) {
+            error = "dfly lm_head shape does not match [vocab, hidden]";
+            return false;
+        }
+        if (out.vocab != 0U && out.vocab != lm_head_vocab) {
+            error = "dfly lm_head vocab disagrees with logit_correction.out_proj vocab";
+            return false;
+        }
+        out.vocab = lm_head_vocab;
     }
     if (has_gate1 != has_gate2) {
         error = "dfly mtp_fusion fuse012 requires both gate1 and gate2";

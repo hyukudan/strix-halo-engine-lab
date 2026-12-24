@@ -86,6 +86,7 @@ Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFo
     p.has_hidden_correction = g.has_hidden_correction;
     p.has_logit_correction = g.has_logit_correction;
     p.confidence_with_lc = g.confidence_with_lc;
+    p.has_own_lm_head = g.has_own_lm_head;
     p.lc_ff = g.lc_ff;
     p.lc_rank = g.lc_rank;
     p.lc_slots = g.lc_slots;
@@ -166,6 +167,10 @@ Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFo
         put_linear(p, "dfly.lc_down", w.tensor("logit_correction.down_proj.weight"), g.lc_rank, g.lc_ff, f);
         put_linear(p, "dfly.lc_out", w.tensor("logit_correction.out_proj.weight"), g.vocab, g.lc_rank, f);
         put_f32(p, "dfly.lc_slot_scale", slots);
+    }
+    if (g.has_own_lm_head) {
+        if (g.vocab == 0U) throw std::runtime_error("dfly pack: invalid lm_head vocab");
+        put_linear(p, "dfly.lm_head", w.tensor("lm_head.weight"), g.vocab, h, f);
     }
     if (confidence) {
         const auto& weights = w.tensor("confidence_head.proj.weight");
