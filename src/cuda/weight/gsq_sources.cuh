@@ -94,6 +94,7 @@ template<unsigned T,class Arch> struct LegacyDownSource {
     static_assert(T==7 || T==8);
     static constexpr unsigned down_wb=T==7?24U:34U,down_ws=T==7?112U:144U;
     static constexpr bool legacy_fast=true;
+    static constexpr bool down_halves=false;
     __host__ __device__ static std::uint64_t down_row_bytes(unsigned k) { return std::uint64_t(k/32)*down_wb; }
     template<unsigned OUTS,unsigned THREADS>
     __device__ static void stage_down(unsigned char* dst,const std::uint8_t* weights,unsigned expert,
@@ -155,8 +156,143 @@ template<unsigned T,class Arch> struct LegacyDownSource {
     }
 };
 
-template<class Arch> struct OperandSource<GgmlTag<12>,SignedA8Tag,Arch,CudaFourChainImma>:LegacyProjectionSource<12,Arch> {};
-template<class Arch> struct OperandSource<GgmlTag<13>,SignedA8Tag,Arch,CudaFourChainImma>:LegacyProjectionSource<13,Arch> {};
+template<unsigned T,class Arch> struct KQuantDownSource {
+    static_assert(T==12 || T==13 || T==14);
+    static constexpr bool down_halves=(T==14);
+    static constexpr unsigned down_wb=T==12?144U:T==13?176U:210U;
+    static constexpr unsigned down_ws=T==12?96U:T==13?128U:112U;
+    __host__ __device__ static std::uint64_t down_row_bytes(unsigned k) { return std::uint64_t(k/256U)*down_wb; }
+    template<unsigned OUTS,unsigned THREADS>
+    __device__ static void stage_down(unsigned char* dst,const std::uint8_t* weights,unsigned expert,
+                                      unsigned out,unsigned hidden,unsigned ffn,unsigned c,unsigned t) {
+        const unsigned b=c>>1,half=c&1U,blocks=ffn/256U;
+        if constexpr(T==14) {
+            constexpr unsigned HW=53U;  // 106 bytes = ql[64] + qh[32] + sc[8] + d[2]
+            for(unsigned i=t;i<OUTS*HW;i+=THREADS) {
+                const unsigned o=i/HW,u=i%HW;
+                const auto* blk=weights+((std::uint64_t(expert)*hidden+out+o)*blocks+b)*210U;
+                const unsigned src_off=u<32U?(64U*half+2U*u)
+                                      :u<48U?(128U+32U*half+2U*(u-32U))
+                                      :u<52U?(192U+8U*half+2U*(u-48U)):208U;
+                *reinterpret_cast<unsigned short*>(dst+o*down_ws+2U*u)=
+                    *reinterpret_cast<const unsigned short*>(blk+src_off);
+            }
+        } else {
+            constexpr unsigned CH=T==13?7U:5U;
+            constexpr unsigned hdr_chunks=T==13?3U:1U;
+            constexpr unsigned half_off=T==13?112U:80U;
+            for(unsigned i=t;i<OUTS*CH;i+=THREADS) {
+                const unsigned o=i/CH,k=i%CH;
+                const auto* blk=weights+((std::uint64_t(expert)*hidden+out+o)*blocks+b)*down_wb;
+                const unsigned src_off=k<hdr_chunks?(16U*k):(16U*k+64U*half);
+                Arch::copy16(dst+o*down_ws+16U*k,blk+src_off);
+                if(k==0U) *reinterpret_cast<unsigned*>(dst+o*down_ws+half_off)=half;
+            }
+        }
+    }
+    __device__ static void down_scales(const unsigned char* row,unsigned j,float& d,float& m) {
+        if constexpr(T==14) {
+            const float dv=Arch::half(*reinterpret_cast<const unsigned short*>(row+104U));
+            const auto* sc=reinterpret_cast<const std::int8_t*>(row+96U);
+            d=__fmul_rn(dv,static_cast<float>(sc[2U*j]));
+            m=__fmul_rn(dv,static_cast<float>(sc[2U*j+1U]));
+        } else {
+            constexpr unsigned half_off=T==13?112U:80U;
+            const uint4 h=*reinterpret_cast<const uint4*>(row);
+            const unsigned grp=4U*(*reinterpret_cast<const unsigned*>(row+half_off))+j;
+            d=__fmul_rn(Arch::half(h.x&65535U),float(Arch::factor(h,grp,false)));
+            m=__fmul_rn(Arch::half(h.x>>16U),float(Arch::factor(h,grp,true)));
+        }
+    }
+    __device__ static void down_words(const unsigned char* row,unsigned j,unsigned q,unsigned& b0,unsigned& b1) {
+        if constexpr(T==14) {
+            const unsigned ql_base=(j&1U)?32U:0U;
+            const unsigned ql0=Arch::load32(row+ql_base+4U*q);
+            const unsigned ql1=Arch::load32(row+ql_base+16U+4U*q);
+            const unsigned qh0=Arch::load32(row+64U+4U*q);
+            const unsigned qh1=Arch::load32(row+64U+16U+4U*q);
+            const unsigned lo0=(j>=2U)?((ql0>>4U)&0x0f0f0f0fU):(ql0&0x0f0f0f0fU);
+            const unsigned lo1=(j>=2U)?((ql1>>4U)&0x0f0f0f0fU):(ql1&0x0f0f0f0fU);
+            const unsigned u0=lo0|(((qh0>>(2U*j))&0x03030303U)<<4U);
+            const unsigned u1=lo1|(((qh1>>(2U*j))&0x03030303U)<<4U);
+            const unsigned s0=(~u0)&0x20202020U,s1=(~u1)&0x20202020U;
+            b0=(u0&0x1f1f1f1fU)|s0|(s0<<1U)|(s0<<2U);
+            b1=(u1&0x1f1f1f1fU)|s1|(s1<<1U)|(s1<<2U);
+        } else {
+            constexpr unsigned qs_off=T==13?48U:16U;
+            const unsigned p=j>>1,G=j&1U;
+            const unsigned w0=Arch::load32(row+qs_off+32U*p+4U*q);
+            const unsigned w1=Arch::load32(row+qs_off+32U*p+16U+4U*q);
+            b0=(w0>>(4U*G))&0x0f0f0f0fU;
+            b1=(w1>>(4U*G))&0x0f0f0f0fU;
+            if constexpr(T==13) {
+                const unsigned grp=4U*(*reinterpret_cast<const unsigned*>(row+112U))+j;
+                const unsigned h0=Arch::load32(row+16U+4U*q);
+                const unsigned h1=Arch::load32(row+32U+4U*q);
+                b0|=((h0>>grp)&0x01010101U)<<4U;
+                b1|=((h1>>grp)&0x01010101U)<<4U;
+            }
+        }
+    }
+    __device__ static A8RowFragment down_row(const std::uint8_t* row,unsigned g,unsigned sub) {
+        const unsigned b=g>>3,j=g&7U;
+        const auto* blk=row+b*down_wb;
+        A8RowFragment r{};
+        if constexpr(T==14) {
+            const unsigned h=j>>2,k=j&3U;
+            const float dv=Arch::half(*reinterpret_cast<const unsigned short*>(blk+208U));
+            const auto* sc=reinterpret_cast<const std::int8_t*>(blk+192U+8U*h);
+            r.scale=__fmul_rn(dv,static_cast<float>(sc[2U*k]));
+            r.offset=__fmul_rn(dv,static_cast<float>(sc[2U*k+1U]));
+            const auto* qlp=reinterpret_cast<const unsigned short*>(blk+64U*h+((k&1U)?32U:0U)+4U*sub);
+            const auto* qhp=reinterpret_cast<const unsigned short*>(blk+128U+32U*h+4U*sub);
+            const unsigned ql=unsigned(qlp[0])|(unsigned(qlp[1])<<16U);
+            const unsigned qh=unsigned(qhp[0])|(unsigned(qhp[1])<<16U);
+            const unsigned lo=(k>=2U)?((ql>>4U)&0x0f0f0f0fU):(ql&0x0f0f0f0fU);
+            const unsigned u=lo|(((qh>>(2U*k))&0x03030303U)<<4U);
+            const unsigned s=(~u)&0x20202020U;
+            r.words[0]=(u&0x1f1f1f1fU)|s|(s<<1U)|(s<<2U);
+        } else {
+            constexpr unsigned qs_off=T==13?48U:16U;
+            const uint4 h=*reinterpret_cast<const uint4*>(blk);
+            r.scale=__fmul_rn(Arch::half(h.x&65535U),float(Arch::factor(h,j,false)));
+            r.offset=__fmul_rn(Arch::half(h.x>>16U),float(Arch::factor(h,j,true)));
+            const unsigned qs=*reinterpret_cast<const unsigned*>(blk+qs_off+32U*(j>>1)+4U*sub);
+            r.words[0]=(j&1U)?((qs>>4U)&0x0f0f0f0fU):(qs&0x0f0f0f0fU);
+            if constexpr(T==13) {
+                const unsigned qh=*reinterpret_cast<const unsigned*>(blk+16U+4U*sub);
+                r.words[0]|=((qh>>j)&0x01010101U)<<4U;
+            }
+        }
+        return r;
+    }
+    __device__ static float down_value(float d,float m,int dot,float sum) {
+        return __fsub_rn(__fmul_rn(d,Arch::group_float(dot)),__fmul_rn(m,sum));
+    }
+    __device__ static float row_down_value(float d,float m,int dot,float sum) {
+        return __fsub_rn(__fmul_rn(d,float(dot)),__fmul_rn(m,sum));
+    }
+    __device__ static float fast_down_acc(int dot,float e,float d,float m,float es,float acc) {
+        const float x=Arch::block_acc(dot,e,d,acc);
+        return __fmaf_rn(-m,es,x);
+    }
+    __device__ static float down_halves_value(float d0,float d1,int dot0,int dot1) {
+        return __fadd_rn(__fmul_rn(d0,Arch::group_float(dot0)),__fmul_rn(d1,Arch::group_float(dot1)));
+    }
+    __device__ static float row_down_halves(float d0,float d1,int dot0,int dot1) {
+        return __fadd_rn(__fmul_rn(d0,float(dot0)),__fmul_rn(d1,float(dot1)));
+    }
+    __device__ static float fast_down_halves_acc(int dot0,int dot1,float e,float d0,float d1,float acc) {
+        const float x=Arch::block_acc(dot0,e,d0,acc);
+        return Arch::block_acc(dot1,e,d1,x);
+    }
+};
+
+template<class Arch> struct OperandSource<GgmlTag<12>,SignedA8Tag,Arch,CudaFourChainImma>:LegacyProjectionSource<12,Arch>,KQuantDownSource<12,Arch> {};
+template<class Arch> struct OperandSource<GgmlTag<13>,SignedA8Tag,Arch,CudaFourChainImma>:LegacyProjectionSource<13,Arch>,KQuantDownSource<13,Arch> {};
+template<class Arch> struct OperandSource<GgmlTag<14>,SignedA8Tag,Arch,CudaFourChainImma>:KQuantDownSource<14,Arch> {
+    static constexpr bool legacy_fast=true;
+};
 template<class Arch> struct OperandSource<GgmlTag<7>,SignedA8Tag,Arch,CudaFourChainImma>:LegacyDownSource<7,Arch> {};
 template<class Arch> struct OperandSource<GgmlTag<8>,SignedA8Tag,Arch,CudaFourChainImma>:LegacyDownSource<8,Arch> {};
 
@@ -170,6 +306,7 @@ struct OperandSource<GgmlTag<T>,SignedA8Tag,Arch,GsqIq3SA8Dot4Cuda> {
     static constexpr unsigned group_k=32,alignment=2,shared_bytes=0;
     static constexpr bool has_input_transform=false,has_output_transform=false;
     static constexpr bool legacy_fast=false;
+    static constexpr bool down_halves=false;
     static constexpr unsigned project_wb=((256/Decode::be*Decode::bb)+15)&~15U;
     static constexpr unsigned down_wb=32,down_ws=160;
     __host__ __device__ static std::uint64_t project_row_bytes(unsigned k) { return std::uint64_t(k/Decode::be)*Decode::bb; }

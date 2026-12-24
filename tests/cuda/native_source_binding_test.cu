@@ -5,8 +5,8 @@
 //  2. every other type binds the runtime-type source (the fallback), so no type the shared decoder covers is lost;
 //  3. a typed source is only ever bound to a type the shared decoder covers (geometry != {0,0});
 //  4. typed and runtime sources agree on row_bytes for every covered type and the widths the native route meets;
-//  5. the DeepSeek-4.1 expert storage types (Q2_K 10, IQ2_XXS 16) have no shared decoder, so the native route's
-//     geometry guard (qwen_moe.cu enqueue_routed) rejects them instead of decoding the runtime switch's zero default.
+//  5. types without a shared decoder (e.g. IQ2_XS 17) have geometry {0,0}, so the native route's geometry guard
+//     (qwen_moe.cu enqueue_routed) rejects them instead of decoding the runtime switch's zero default.
 #include "cuda/weight/gsq_sources.cuh"
 
 #include <cstdint>
@@ -65,12 +65,15 @@ int main() {
                     expect(b.bytes[i] == Runtime::row_bytes(t, kWidths[i]), "typed row_bytes == runtime row_bytes", t);
     }
     expect(typed == 6, "six typed bindings", typed);
-    expect(covered == 16, "shared decoder covers 16 storage types (10 by the runtime fallback)", covered);
-    expect(q::geometry(10).block_elements == 0, "Q2_K has no shared decoder (DeepSeek-4.1 down)", 10);
-    expect(q::geometry(16).block_elements == 0, "IQ2_XXS has no shared decoder (DeepSeek-4.1 gate/up)", 16);
-    expect(bind(10).runtime && bind(16).runtime, "uncovered types reach only the guarded runtime source", 16);
+    expect(covered == 19, "shared decoder covers 19 storage types (13 by the runtime fallback)", covered);
+    expect(q::geometry(10).block_elements == 256 && q::geometry(10).block_bytes == 84, "Q2_K has a shared decoder", 10);
+    expect(q::geometry(11).block_elements == 256 && q::geometry(11).block_bytes == 110, "Q3_K has a shared decoder", 11);
+    expect(q::geometry(16).block_elements == 256 && q::geometry(16).block_bytes == 66, "IQ2_XXS has a shared decoder", 16);
+    expect(bind(10).runtime && bind(11).runtime && bind(16).runtime, "lower-bit K/IQ2 types reach the runtime decoder", 16);
+    expect(q::geometry(17).block_elements == 0, "IQ2_XS has no shared decoder", 17);
+    expect(bind(17).runtime, "uncovered type reaches only the guarded runtime source", 17);
     if (failures) return 1;
-    std::printf("native_source_binding: %u typed, %u covered by the runtime fallback, 2 DeepSeek-4.1 types guarded\n",
+    std::printf("native_source_binding: %u typed, %u covered by the runtime fallback, IQ2_XS guarded\n",
                 typed, covered - typed);
     return 0;
 }
