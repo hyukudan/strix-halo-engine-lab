@@ -1,0 +1,108 @@
+#pragma once
+// Hy4 / Hy4.1 42-layer CUDA forward engine (model-owned host/runtime orchestration — zero __global__ kernels).
+//
+// Wires together:
+//   - Hy4CudaForwardScaffold (hy4_cuda_loader.hpp): streaming 42L resident weights (int4_g128 + Q8_0 + BF16 + F32)
+//     and out-of-core Windows/Linux Engram RowReader (PR-3 dynamic RAM CLOCK cache).
+//   - Shared CUDA core kernels (src/cuda/core/):
+//       * int4_g128.{cuh,cu}       (R=1 decode, R=2..8 verify union, R=9..128 grouped prefill)
+//       * hc_collapse_rms.{cuh,cu} (fused 4-stream HC mix_partial + mix_final + collapse + RMSNorm + expand)
+//       * engram_row_prep.{cuh,cu} (BF16/i8/E4M3 head_rms_bf16 + normalized_bf16 4-stream injection)
+//       * mla_ops.{cuh,cu}         (absorbed MLA + sinks + sliding/indexed + compressed group indexer + Q8 GEMV + router)
+//       * dense/dense.cu, dense_mma.cu (BF16 LM head, BF16 routers, MMA1 Tensor Core Q8_0/BF16 prefill, argmax)
+
+#include "cuda/models/hy4/hy4_cuda_loader.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace strix::hy4::cuda_backend {
+
+struct ForwardOptions {
+    LoaderOptions loader{};
+    std::uint32_t context = 4096U;
+    std::uint32_t max_chunk_rows = 128U;  // Prefill / verify chunk ceiling (clamped to <= 128)
+    bool enable_engram = true;
+    bool engram_direct_io = true;
+    unsigned engram_threads = 16U;
+    std::optional<std::uint64_t> engram_cache_bytes;
+    bool timing = false;
+    bool q8_prefill_mma1 = true;          // Use Tensor Core MMA1 for Q8_0 linears when rows >= 9
+};
+
+struct StepTimingMs {
+    double embed = 0.0;
+    double engram_io = 0.0;
+    double engram_gpu = 0.0;
+    double attention = 0.0;
+    double ffn = 0.0;
+    double head = 0.0;
+    double total = 0.0;
+};
+
+struct MemoryUsageSnapshot {
+    bool nvml_available = false;
+    std::uint64_t nvml_used_bytes = 0;
+    std::uint64_t nvml_free_bytes = 0;
+    std::uint64_t nvml_total_bytes = 0;
+    std::uint64_t kv_cache_bytes = 0;
+    std::uint64_t workspace_bytes = 0;
+    std::uint64_t host_rss_bytes = 0;
+    std::uint64_t host_peak_rss_bytes = 0;
+};
+
+class Hy4CudaForward {
+public:
+    explicit Hy4CudaForward(const ForwardOptions& options);
+    ~Hy4CudaForward();
+    Hy4CudaForward(const Hy4CudaForward&) = delete;
+    Hy4CudaForward& operator=(const Hy4CudaForward&) = delete;
+
+    // Resets sequence position and token history to 0 (caches are overwritten on next pass).
+    void reset() noexcept;
+
+    // Advances the sequence by one token, returning FP32 logits [vocab].
+    const std::vector<float>& step(std::uint32_t token);
+
+    // Advances the sequence by one token and returns the greedy argmax token ID (no logits D2H copy).
+    std::uint32_t step_greedy(std::uint32_t token);
+
+    // Runs a multi-row verify/batch pass of R tokens (1 <= R <= max_chunk_rows) at positions [pos .. pos + R - 1].
+    // Uses R=1 decode, R=2..8 verify expert union, or R=9..128 grouped prefill automatically.
+    // Note: does NOT advance pos_ until commit_rows(k) is called (allowing speculative rollback).
+    void forward_rows(std::span<const std::uint32_t> tokens, bool fetch_logits = false);
+    [[nodiscard]] std::span<const std::uint32_t> rows_greedy() const noexcept;
+    [[nodiscard]] const std::vector<float>& rows_logits() const noexcept;
+    void commit_rows(std::uint32_t accepted);
+
+    // Prefills an arbitrary prompt in chunks of up to `chunk_rows` (0 = options.max_chunk_rows),
+    // projecting the final prompt token through the LM head. Returns greedy next token ID
+    // (and populates last_logits() if `fetch_last_logits` is true).
+    std::uint32_t prefill(std::span<const std::uint32_t> prompt,
+                          std::uint32_t chunk_rows = 0U,
+                          bool fetch_last_logits = false);
+
+    [[nodiscard]] const std::vector<float>& last_logits() const noexcept;
+    [[nodiscard]] const Config& config() const noexcept;
+    [[nodiscard]] std::uint32_t active_layers() const noexcept;
+    [[nodiscard]] std::uint32_t position() const noexcept;
+    [[nodiscard]] std::uint32_t context() const noexcept;
+    [[nodiscard]] const std::vector<std::uint32_t>& token_history() const noexcept;
+    [[nodiscard]] const Hy4CudaForwardScaffold& scaffold() const noexcept;
+    [[nodiscard]] const StepTimingMs& last_timing() const noexcept;
+    void set_timing(bool on) noexcept;
+    [[nodiscard]] MemoryUsageSnapshot query_memory_usage() const;
+    [[nodiscard]] std::optional<engram::ReaderStats> engram_stats() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace strix::hy4::cuda_backend

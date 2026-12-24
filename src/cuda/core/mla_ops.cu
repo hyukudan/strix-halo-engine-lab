@@ -1,0 +1,1175 @@
+// Shared CUDA (sm_120a / sm_89 / sm_86) MLA, Compressed Group Indexer, Q8_0 GEMV, and Router kernels.
+// Compiled with --fmad=false --prec-div=true --prec-sqrt=true --ftz=false for declared-arithmetic parity,
+// with explicit __fmaf_rn inside bandwidth-bound inner dot loops where appropriate.
+
+#include "mla_ops.cuh"
+
+#include "ops/glu/glu.hpp"
+#include "ops/norm/norm.hpp"
+#include "ops/norm/row_reduction.hpp"
+#include "route_pick_ordered.cuh"
+#include "strix/attn/group_indexer.hpp"
+#include "strix/numeric/declared.hpp"
+#include "strix/weight/formats/ieee_half.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+namespace strix::cuda::core::mla_ops {
+namespace {
+
+constexpr std::uint32_t kFullMask = 0xFFFFFFFFU;
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        v = __fadd_rn(v, __shfl_xor_sync(kFullMask, v, d, 32));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float bf16_u16_to_f32(std::uint16_t h) {
+    return __uint_as_float(static_cast<std::uint32_t>(h) << 16U);
+}
+
+__device__ __forceinline__ std::uint16_t f32_to_bf16_u16(float x) {
+    const float r = ::strix::numeric::round_to_bf16(x);
+    return static_cast<std::uint16_t>(__float_as_uint(r) >> 16U);
+}
+
+// ---- 1. Broadcast embedding to 4-stream residual -------------------------------------------------------------------
+
+__global__ __launch_bounds__(256) void broadcast_4stream_kernel(
+    const float* __restrict__ emb, float* __restrict__ stream_x,
+    std::uint32_t rows, std::uint32_t hidden) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(rows) * hidden;
+    if (idx >= total) return;
+    const std::uint32_t r = static_cast<std::uint32_t>(idx / hidden);
+    const std::uint32_t i = static_cast<std::uint32_t>(idx % hidden);
+    const float v = ::strix::numeric::round_to_bf16(emb[idx]);
+    float* dst = stream_x + static_cast<std::size_t>(r) * 4U * hidden + i;
+    dst[0U * hidden] = v;
+    dst[1U * hidden] = v;
+    dst[2U * hidden] = v;
+    dst[3U * hidden] = v;
+}
+
+// ---- 2. RMSNorm with BF16 double rounding (contiguous or strided) --------------------------------------------------
+
+constexpr unsigned kRmsThreads = 256U;
+
+__global__ __launch_bounds__(kRmsThreads) void rmsnorm_bf16_double_kernel(
+    const float* __restrict__ x, std::uint32_t in_stride, const float* __restrict__ gain,
+    float* __restrict__ y, std::uint32_t out_stride, std::uint32_t width, float eps) {
+    __shared__ float sums[kRmsThreads];
+    const std::uint32_t r = blockIdx.x;
+    const float* xr = x + static_cast<std::size_t>(r) * in_stride;
+    float* yr = y + static_cast<std::size_t>(r) * out_stride;
+
+    float a = 0.0F;
+    for (std::uint32_t i = threadIdx.x; i < width; i += kRmsThreads) {
+        const float v = xr[i];
+        a = __fmaf_rn(v, v, a);
+    }
+    const float ss = ::strix::ops::norm::lds_halving_sum<kRmsThreads>(sums, a);
+    const float rr = 1.0F / ::strix::numeric::declared_sqrt(ss / static_cast<float>(width) + eps);
+    const bool has_gain = (gain != nullptr);
+    for (std::uint32_t i = threadIdx.x; i < width; i += kRmsThreads) {
+        const float wi = has_gain ? gain[i] : 1.0F;
+        yr[i] = ::strix::ops::norm::finish<::strix::ops::norm::OutputForm::bf16_double>(xr[i] * rr, wi, has_gain);
+    }
+}
+
+// ---- 3. Interleaved BF16 RoPE --------------------------------------------------------------------------------------
+
+__global__ __launch_bounds__(256) void rope_interleaved_bf16_kernel(
+    float* __restrict__ x, std::uint32_t rows, std::uint32_t heads,
+    std::uint32_t row_stride, std::uint32_t head_stride,
+    std::uint32_t dim_offset, std::uint32_t pairs,
+    const float* __restrict__ cos_table, const float* __restrict__ sin_table,
+    std::uint32_t pos0, const std::uint32_t* __restrict__ positions) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(rows) * heads * pairs;
+    if (idx >= total) return;
+    const std::uint32_t p = static_cast<std::uint32_t>(idx % pairs);
+    const std::size_t rh = idx / pairs;
+    const std::uint32_t h = static_cast<std::uint32_t>(rh % heads);
+    const std::uint32_t r = static_cast<std::uint32_t>(rh / heads);
+    const std::uint32_t pos = positions ? positions[r] : (pos0 + r);
+    const std::size_t t = static_cast<std::size_t>(pos) * pairs + p;
+    const float c = cos_table[t];
+    const float s = sin_table[t];
+    float* ptr = x + static_cast<std::size_t>(r) * row_stride + static_cast<std::size_t>(h) * head_stride + dim_offset;
+    const float a = ptr[2U * p];
+    const float b = ptr[2U * p + 1U];
+    const float ac = a * c;
+    const float bs = b * s;
+    const float as = a * s;
+    const float bc = b * c;
+    ptr[2U * p] = ::strix::numeric::round_to_bf16(ac - bs);
+    ptr[2U * p + 1U] = ::strix::numeric::round_to_bf16(as + bc);
+}
+
+// ---- 4. Pointwise BF16 ops -----------------------------------------------------------------------------------------
+
+__global__ __launch_bounds__(256) void bf16_round_bias_kernel(
+    float* __restrict__ y, const float* __restrict__ bias,
+    std::uint32_t rows, std::uint32_t cols) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(rows) * cols;
+    if (idx >= total) return;
+    float v = y[idx];
+    if (bias != nullptr) v = v + bias[idx % cols];
+    y[idx] = ::strix::numeric::round_to_bf16(v);
+}
+
+__global__ __launch_bounds__(256) void swiglu_bf16_kernel(
+    const float* __restrict__ gate, const float* __restrict__ up,
+    float* __restrict__ out, std::size_t count, float limit) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    out[idx] = ::strix::ops::glu::swiglu<::strix::ops::glu::DeclaredExp, ::strix::ops::glu::Round::bf16>(
+        gate[idx], up[idx], limit);
+}
+
+__global__ __launch_bounds__(256) void sigmoid_gate_bf16_kernel(
+    const float* __restrict__ o, const float* __restrict__ gate,
+    float* __restrict__ out, std::size_t count) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    out[idx] = ::strix::ops::glu::sigmoid_gate<::strix::ops::glu::DeclaredExp, ::strix::ops::glu::Round::bf16>(
+        o[idx], gate[idx]);
+}
+
+__global__ __launch_bounds__(256) void add_bf16_kernel(
+    const float* __restrict__ a, const float* __restrict__ b,
+    float* __restrict__ out, std::size_t count) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    out[idx] = ::strix::numeric::round_to_bf16(a[idx] + b[idx]);
+}
+
+// ---- 5. BF16 cache row store & MLA query pack ----------------------------------------------------------------------
+
+__global__ __launch_bounds__(256) void store_bf16_rows_kernel(
+    const float* __restrict__ src, std::uint32_t src_stride, std::uint16_t* __restrict__ dst,
+    std::uint32_t rows, std::uint32_t width, std::uint32_t pos0, std::uint32_t ring_slots) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(rows) * width;
+    if (idx >= total) return;
+    const std::uint32_t r = static_cast<std::uint32_t>(idx / width);
+    const std::uint32_t c = static_cast<std::uint32_t>(idx % width);
+    const std::uint32_t pos = pos0 + r;
+    const std::uint32_t slot = (ring_slots != 0U)
+        ? (((ring_slots & (ring_slots - 1U)) == 0U) ? (pos & (ring_slots - 1U)) : (pos % ring_slots))
+        : pos;
+    dst[static_cast<std::size_t>(slot) * width + c] =
+        f32_to_bf16_u16(src[static_cast<std::size_t>(r) * src_stride + c]);
+}
+
+__global__ __launch_bounds__(256) void pack_mla_query_bf16_kernel(
+    const float* __restrict__ q_lat, const float* __restrict__ qv, std::uint16_t* __restrict__ qt,
+    std::uint32_t rows, std::uint32_t heads, std::uint32_t kv_lora,
+    std::uint32_t qk_nope, std::uint32_t qk_rope) {
+    const std::uint32_t row_w = kv_lora + qk_rope;
+    const std::uint32_t qk_w = qk_nope + qk_rope;
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(rows) * heads * row_w;
+    if (idx >= total) return;
+    const std::uint32_t c = static_cast<std::uint32_t>(idx % row_w);
+    const std::size_t rh = idx / row_w;
+    float v = 0.0F;
+    if (c < kv_lora) {
+        v = q_lat[rh * kv_lora + c];
+    } else {
+        v = qv[rh * qk_w + qk_nope + (c - kv_lora)];
+    }
+    qt[idx] = f32_to_bf16_u16(v);
+}
+
+// ---- 6. Coalesced Q8_0 linear GEMV/multi-row (FP32 activation, fused bias + BF16 round) ----------------------------
+
+constexpr unsigned kQ8Warps = 8U;
+constexpr unsigned kQ8ChunkBlocks32 = 32U;                     // 32 blocks * 34 B = 1088 B = 68 uint4s (16 B aligned!)
+constexpr unsigned kQ8ChunkPadBytes32 = 1104U;                 // 16-byte aligned SMEM stride per warp (8.8 KB / block)
+constexpr unsigned kQ8ChunkBlocks = 16U;                       // For head_q8_linear (alignment-safe 16-block chunks)
+constexpr unsigned kQ8ChunkPadBytes = 560U;
+
+__device__ __forceinline__ std::uint32_t lds_u32_q8(const std::uint8_t* p) {
+    return *reinterpret_cast<const std::uint32_t*>(p);
+}
+
+__device__ __forceinline__ float dot4_s8_f4(std::uint32_t w4, float4 x4) {
+    const int i = static_cast<int>(w4);
+    const float w0 = static_cast<float>((i << 24) >> 24);
+    const float w1 = static_cast<float>((i << 16) >> 24);
+    const float w2 = static_cast<float>((i << 8) >> 24);
+    const float w3 = static_cast<float>(i >> 24);
+    float s = __fmul_rn(w0, x4.x);
+    s = __fmaf_rn(w1, x4.y, s);
+    s = __fmaf_rn(w2, x4.z, s);
+    s = __fmaf_rn(w3, x4.w, s);
+    return s;
+}
+
+struct Q8MultiKernelArgs {
+    const std::uint8_t* w[kMaxMultiQ8];
+    const float* bias[kMaxMultiQ8];
+    float* y[kMaxMultiQ8];
+    std::uint32_t out[kMaxMultiQ8];
+    std::uint32_t row_end[kMaxMultiQ8];
+    std::uint32_t n;
+    bool round_bf16;
+};
+
+// High-bandwidth 1-lane-per-Q8-block kernel: double-buffered 32-block (1088 B) uint4 streaming loads into SMEM,
+// hardware __half2float scale decode, __funnelshift_r 32-bit weight unpack, and vectorized float4 activation loads.
+template <int R, bool Aligned16>
+__global__ __launch_bounds__(kQ8Warps * 32U) void q8_linear_f32_multi_kernel(
+    Q8MultiKernelArgs ma, const float* __restrict__ x, std::uint32_t in_cols, std::uint32_t rows) {
+    __shared__ __align__(16) std::uint8_t stage[kQ8Warps][kQ8ChunkPadBytes32];
+    const std::uint32_t wib = threadIdx.x >> 5U;
+    const std::uint32_t lane = threadIdx.x & 31U;
+    const std::uint32_t g_row = blockIdx.x * kQ8Warps + wib;
+    if (g_row >= ma.row_end[ma.n - 1U]) return;
+
+    std::uint32_t seg = 0U;
+    while (seg + 1U < ma.n && g_row >= ma.row_end[seg]) ++seg;
+    const std::uint32_t base_row = (seg == 0U) ? 0U : ma.row_end[seg - 1U];
+    const std::uint32_t o = g_row - base_row;
+
+    const std::uint32_t nb = in_cols >> 5U;
+    const std::size_t row_bytes = static_cast<std::size_t>(nb) * 34U;
+    const std::uint8_t* wrow = ma.w[seg] + static_cast<std::size_t>(o) * row_bytes;
+    std::uint8_t* s = stage[wib];
+
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0F;
+
+    uint4 pf[3];
+    auto prefetch_u4 = [&](std::uint32_t b0) {
+        const std::uint32_t nblk = (nb - b0 < kQ8ChunkBlocks32) ? (nb - b0) : kQ8ChunkBlocks32;
+        const std::uint32_t v16 = (nblk * 34U) >> 4U;
+        const uint4* src = reinterpret_cast<const uint4*>(wrow + static_cast<std::size_t>(b0) * 34U);
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            if (lane + 32U * static_cast<std::uint32_t>(k) < v16) {
+                pf[k] = __ldcs(src + lane + 32U * static_cast<std::uint32_t>(k));
+            }
+        }
+    };
+    if constexpr (Aligned16) {
+        prefetch_u4(0U);
+    }
+
+    for (std::uint32_t b0 = 0U; b0 < nb; b0 += kQ8ChunkBlocks32) {
+        const std::uint32_t nblk = (nb - b0 < kQ8ChunkBlocks32) ? (nb - b0) : kQ8ChunkBlocks32;
+        const std::uint32_t bytes = nblk * 34U;
+        if constexpr (Aligned16) {
+            const std::uint32_t v16 = bytes >> 4U;
+            __syncwarp();
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                if (lane + 32U * static_cast<std::uint32_t>(k) < v16) {
+                    reinterpret_cast<uint4*>(s)[lane + 32U * static_cast<std::uint32_t>(k)] = pf[k];
+                }
+            }
+            for (std::uint32_t i = v16 * 8U + lane; i < (bytes >> 1U); i += 32U) {
+                reinterpret_cast<std::uint16_t*>(s)[i] =
+                    __ldcs(reinterpret_cast<const std::uint16_t*>(wrow + static_cast<std::size_t>(b0) * 34U) + i);
+            }
+            __syncwarp();
+            if (b0 + kQ8ChunkBlocks32 < nb) prefetch_u4(b0 + kQ8ChunkBlocks32);
+        } else {
+            __syncwarp();
+            const std::uint32_t nh = bytes >> 1U;
+            const auto* src16 = reinterpret_cast<const std::uint16_t*>(wrow + static_cast<std::size_t>(b0) * 34U);
+            auto* dst16 = reinterpret_cast<std::uint16_t*>(s);
+            for (std::uint32_t i = lane; i < nh; i += 32U) dst16[i] = __ldcs(src16 + i);
+            __syncwarp();
+        }
+
+        if (lane < nblk) {
+            const std::uint32_t off = lane * 34U;
+            const std::uint32_t cstart = off + 2U;
+            const std::uint32_t base = cstart & ~3U;
+            const std::uint32_t sh = (cstart & 3U) * 8U;
+            const std::uint32_t dword = lds_u32_q8(s + (off & ~3U));
+            const auto dbits = static_cast<std::uint16_t>((off & 3U) ? (dword >> 16U) : (dword & 0xFFFFU));
+            const float d = __half2float(__ushort_as_half(dbits));
+
+            std::uint32_t wc[8];
+            std::uint32_t prev = lds_u32_q8(s + base);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const std::uint32_t next = lds_u32_q8(s + base + 4U * static_cast<std::uint32_t>(j + 1));
+                wc[j] = __funnelshift_r(prev, next, sh);
+                prev = next;
+            }
+
+            const std::uint32_t col0 = (b0 + lane) * 32U;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (static_cast<std::uint32_t>(r) < rows) {
+                    const float4* xp = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(r) * in_cols + col0);
+                    float ssum = dot4_s8_f4(wc[0], __ldg(xp + 0));
+                    ssum = __fadd_rn(ssum, dot4_s8_f4(wc[1], __ldg(xp + 1)));
+                    ssum = __fadd_rn(ssum, dot4_s8_f4(wc[2], __ldg(xp + 2)));
+                    ssum = __fadd_rn(ssum, dot4_s8_f4(wc[3], __ldg(xp + 3)));
+                    ssum = __fadd_rn(ssum, dot4_s8_f4(wc[4], __ldg(xp + 4)));
+                    ssum = __fadd_rn(ssum, dot4_s8_f4(wc[5], __ldg(xp + 5)));
+                    ssum = __fadd_rn(ssum, dot4_s8_f4(wc[6], __ldg(xp + 6)));
+                    ssum = __fadd_rn(ssum, dot4_s8_f4(wc[7], __ldg(xp + 7)));
+                    acc[r] = __fmaf_rn(d, ssum, acc[r]);
+                }
+            }
+        }
+    }
+
+    const float b_val = (ma.bias[seg] != nullptr) ? __ldg(ma.bias[seg] + o) : 0.0F;
+    const std::uint32_t out_cols = ma.out[seg];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (static_cast<std::uint32_t>(r) < rows) {
+            float v = warp_sum(acc[r]);
+            if (lane == 0U) {
+                if (ma.bias[seg] != nullptr) v = v + b_val;
+                if (ma.round_bf16) v = ::strix::numeric::round_to_bf16(v);
+                ma.y[seg][static_cast<std::size_t>(r) * out_cols + o] = v;
+            }
+        }
+    }
+}
+
+// Per-head Q8_0 linear kernel (alignment-safe for width=192 -> 204 B/row and width=512 -> 544 B/row).
+template <int R>
+__global__ __launch_bounds__(kQ8Warps * 32U) void head_q8_linear_f32_kernel(
+    const std::uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
+    std::uint32_t rows, std::uint32_t heads, std::uint32_t head_in, std::uint32_t head_out,
+    std::uint32_t x_row_stride, std::uint32_t x_head_stride,
+    std::uint32_t y_row_stride, std::uint32_t y_head_stride, bool round_bf16) {
+    __shared__ __align__(16) std::uint8_t stage[kQ8Warps][kQ8ChunkPadBytes];
+    const std::uint32_t wib = threadIdx.x >> 5U;
+    const std::uint32_t lane = threadIdx.x & 31U;
+    const std::uint32_t o = blockIdx.x * kQ8Warps + wib;
+    const std::uint32_t h = blockIdx.y;
+    if (h >= heads || o >= head_out) return;
+
+    const std::uint32_t nb = head_in >> 5U;
+    const std::size_t row_bytes = static_cast<std::size_t>(nb) * 34U;
+    const std::uint8_t* wrow = w + (static_cast<std::size_t>(h) * head_out + o) * row_bytes;
+    std::uint8_t* s = stage[wib];
+
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0F;
+
+    for (std::uint32_t b0 = 0U; b0 < nb; b0 += kQ8ChunkBlocks) {
+        const std::uint32_t nblk = (nb - b0 < kQ8ChunkBlocks) ? (nb - b0) : kQ8ChunkBlocks;
+        const std::uint32_t nh = nblk * 17U;
+        const auto* src16 = reinterpret_cast<const std::uint16_t*>(wrow + static_cast<std::size_t>(b0) * 34U);
+        auto* dst16 = reinterpret_cast<std::uint16_t*>(s);
+        for (std::uint32_t i = lane; i < nh; i += 32U) dst16[i] = __ldcs(src16 + i);
+        __syncwarp();
+
+#pragma unroll 4
+        for (std::uint32_t bi = 0U; bi < nblk; ++bi) {
+            const std::uint8_t* blk_p = s + bi * 34U;
+            const std::uint16_t d_bits = static_cast<std::uint16_t>(blk_p[0]) |
+                                         (static_cast<std::uint16_t>(blk_p[1]) << 8U);
+            const float d = __half2float(__ushort_as_half(d_bits));
+            const float wv = __fmul_rn(d, static_cast<float>(static_cast<std::int8_t>(blk_p[2U + lane])));
+            const std::uint32_t col = (b0 + bi) * 32U + lane;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (static_cast<std::uint32_t>(r) < rows) {
+                    const float xv = __ldg(x + static_cast<std::size_t>(r) * x_row_stride +
+                                           static_cast<std::size_t>(h) * x_head_stride + col);
+                    acc[r] = __fmaf_rn(wv, xv, acc[r]);
+                }
+            }
+        }
+        __syncwarp();
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (static_cast<std::uint32_t>(r) < rows) {
+            float v = warp_sum(acc[r]);
+            if (lane == 0U) {
+                if (round_bf16) v = ::strix::numeric::round_to_bf16(v);
+                y[static_cast<std::size_t>(r) * y_row_stride + static_cast<std::size_t>(h) * y_head_stride + o] = v;
+            }
+        }
+    }
+}
+
+// ---- 7. Absorbed MLA Attention (multi-head-per-CTA shared KV + Split-KV + learnable sinks) -------------------------
+
+constexpr unsigned kMlaLat = 512U;
+constexpr unsigned kMlaRow = 576U;         // 512 + 64
+constexpr unsigned kMlaHeadsPerCta = 4U;   // 4 warps = 128 threads
+constexpr unsigned kMlaTileK = 8U;         // 8 * 576 * 2 B = 9216 B SMEM
+
+__global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
+    const std::uint16_t* __restrict__ qt, const std::uint16_t* __restrict__ latent,
+    const float* __restrict__ sinks, float* __restrict__ out,
+    float* __restrict__ split_m, float* __restrict__ split_l, float* __restrict__ split_o,
+    const std::uint32_t* __restrict__ sparse_lists, const std::uint32_t* __restrict__ sparse_counts,
+    std::uint32_t list_stride, std::uint32_t heads, std::uint32_t pos0,
+    std::uint32_t window, std::uint32_t ring_mask, std::uint32_t num_splits, float scale) {
+    __shared__ __align__(16) std::uint16_t s_kv[kMlaTileK][kMlaRow];
+    const std::uint32_t wib = threadIdx.x >> 5U;
+    const std::uint32_t lane = threadIdx.x & 31U;
+    const std::uint32_t h = blockIdx.x * kMlaHeadsPerCta + wib;
+    const std::uint32_t sp = blockIdx.y;
+    const std::uint32_t r = blockIdx.z;
+
+    std::uint32_t total_kv = 0U;
+    std::uint32_t win_begin = 0U;
+    if (sparse_lists != nullptr) {
+        total_kv = sparse_counts[r];
+    } else if (window != 0U) {
+        const std::uint32_t pos = pos0 + r;
+        win_begin = (pos + 1U > window) ? (pos + 1U - window) : 0U;
+        total_kv = pos + 1U - win_begin;
+    } else {
+        total_kv = pos0 + r + 1U;
+    }
+
+    const std::uint32_t chunk = (total_kv + num_splits - 1U) / num_splits;
+    const std::uint32_t t_begin = sp * chunk;
+    const std::uint32_t t_end = (t_begin + chunk < total_kv) ? (t_begin + chunk) : total_kv;
+
+    if (t_begin >= t_end) {
+        if (num_splits > 1U && h < heads) {
+            const std::size_t sp_idx = (static_cast<std::size_t>(r) * heads + h) * num_splits + sp;
+            if (lane == 0U) {
+                split_m[sp_idx] = -1e38F;
+                split_l[sp_idx] = 0.0F;
+            }
+            float* dst = split_o + sp_idx * kMlaLat;
+#pragma unroll
+            for (unsigned i = 0U; i < 16U; ++i) dst[lane + i * 32U] = 0.0F;
+        }
+        return;
+    }
+
+    float qreg[18];
+    float oreg[16];
+    if (h < heads) {
+        const std::uint16_t* qptr = qt + (static_cast<std::size_t>(r) * heads + h) * kMlaRow;
+#pragma unroll
+        for (unsigned i = 0U; i < 18U; ++i) {
+            qreg[i] = bf16_u16_to_f32(__ldg(qptr + lane + i * 32U));
+        }
+    } else {
+#pragma unroll
+        for (unsigned i = 0U; i < 18U; ++i) qreg[i] = 0.0F;
+    }
+#pragma unroll
+    for (unsigned i = 0U; i < 16U; ++i) oreg[i] = 0.0F;
+
+    float m = -1e38F;
+    float l = 0.0F;
+    const std::uint32_t* row_list = sparse_lists ? (sparse_lists + static_cast<std::size_t>(r) * list_stride) : nullptr;
+
+    // 576 uint16 = 72 uint4 per row.
+    constexpr unsigned kU4PerRow = kMlaRow / 8U;  // 72
+    for (std::uint32_t t0 = t_begin; t0 < t_end; t0 += kMlaTileK) {
+        const std::uint32_t tk_n = (t_end - t0 < kMlaTileK) ? (t_end - t0) : kMlaTileK;
+        const std::uint32_t total_u4 = tk_n * kU4PerRow;
+        for (std::uint32_t idx = threadIdx.x; idx < total_u4; idx += kMlaHeadsPerCta * 32U) {
+            const std::uint32_t ti = idx / kU4PerRow;
+            const std::uint32_t u4i = idx - ti * kU4PerRow;
+            const std::uint32_t t = t0 + ti;
+            std::uint32_t slot = t;
+            if (row_list != nullptr) {
+                slot = row_list[t];
+            } else if (window != 0U) {
+                slot = (win_begin + t) & ring_mask;
+            }
+            const uint4* src = reinterpret_cast<const uint4*>(latent + static_cast<std::size_t>(slot) * kMlaRow);
+            reinterpret_cast<uint4*>(s_kv[ti])[u4i] = __ldg(src + u4i);
+        }
+        __syncthreads();
+
+        if (h < heads) {
+            for (std::uint32_t ti = 0U; ti < tk_n; ++ti) {
+                const std::uint16_t* kptr = s_kv[ti];
+                float kv_lat[16];
+                float dot = 0.0F;
+#pragma unroll
+                for (unsigned i = 0U; i < 16U; ++i) {
+                    const float kv = bf16_u16_to_f32(kptr[lane + i * 32U]);
+                    kv_lat[i] = kv;
+                    dot = __fmaf_rn(qreg[i], kv, dot);
+                }
+                dot = __fmaf_rn(qreg[16], bf16_u16_to_f32(kptr[lane + 16U * 32U]), dot);
+                dot = __fmaf_rn(qreg[17], bf16_u16_to_f32(kptr[lane + 17U * 32U]), dot);
+
+                const float score = warp_sum(dot) * scale;
+                const float m_new = (score > m) ? score : m;
+                const float alpha = (l > 0.0F) ? ::strix::numeric::declared_exp(m - m_new) : 0.0F;
+                const float p = ::strix::numeric::declared_exp(score - m_new);
+                l = l * alpha + p;
+                m = m_new;
+#pragma unroll
+                for (unsigned i = 0U; i < 16U; ++i) {
+                    oreg[i] = __fmaf_rn(p, kv_lat[i], oreg[i] * alpha);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (h >= heads) return;
+
+    if (num_splits == 1U) {
+        const float sink = sinks[h];
+        const float m_fin = (sink > m) ? sink : m;
+        const float alpha = (l > 0.0F) ? ::strix::numeric::declared_exp(m - m_fin) : 0.0F;
+        const float l_fin = l * alpha + ::strix::numeric::declared_exp(sink - m_fin);
+        const float inv_l = alpha / l_fin;
+        float* dst = out + (static_cast<std::size_t>(r) * heads + h) * kMlaLat;
+#pragma unroll
+        for (unsigned i = 0U; i < 16U; ++i) {
+            dst[lane + i * 32U] = oreg[i] * inv_l;
+        }
+    } else {
+        const std::size_t sp_idx = (static_cast<std::size_t>(r) * heads + h) * num_splits + sp;
+        if (lane == 0U) {
+            split_m[sp_idx] = m;
+            split_l[sp_idx] = l;
+        }
+        float* dst = split_o + sp_idx * kMlaLat;
+#pragma unroll
+        for (unsigned i = 0U; i < 16U; ++i) {
+            dst[lane + i * 32U] = oreg[i];
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void mla_attn_reduce_kernel(
+    const float* __restrict__ split_m, const float* __restrict__ split_l,
+    const float* __restrict__ split_o, const float* __restrict__ sinks,
+    float* __restrict__ out, std::uint32_t heads, std::uint32_t num_splits) {
+    const std::uint32_t h = blockIdx.x;
+    const std::uint32_t r = blockIdx.y;
+    const std::size_t base_sp = (static_cast<std::size_t>(r) * heads + h) * num_splits;
+
+    __shared__ float s_w[64];
+    __shared__ float s_inv_l;
+    if (threadIdx.x == 0U) {
+        float m_fin = sinks[h];
+        for (std::uint32_t sp = 0U; sp < num_splits; ++sp) {
+            const float ms = split_m[base_sp + sp];
+            if (split_l[base_sp + sp] > 0.0F && ms > m_fin) m_fin = ms;
+        }
+        float l_fin = ::strix::numeric::declared_exp(sinks[h] - m_fin);
+        for (std::uint32_t sp = 0U; sp < num_splits; ++sp) {
+            const float ls = split_l[base_sp + sp];
+            if (ls > 0.0F) {
+                const float w = ::strix::numeric::declared_exp(split_m[base_sp + sp] - m_fin);
+                s_w[sp] = w;
+                l_fin = l_fin + ls * w;
+            } else {
+                s_w[sp] = 0.0F;
+            }
+        }
+        s_inv_l = 1.0F / l_fin;
+    }
+    __syncthreads();
+
+    const float inv_l = s_inv_l;
+    float* dst = out + (static_cast<std::size_t>(r) * heads + h) * kMlaLat;
+    for (std::uint32_t d = threadIdx.x; d < kMlaLat; d += 256U) {
+        float acc = 0.0F;
+        for (std::uint32_t sp = 0U; sp < num_splits; ++sp) {
+            const float w = s_w[sp];
+            if (w > 0.0F) {
+                acc = __fmaf_rn(split_o[(base_sp + sp) * kMlaLat + d], w, acc);
+            }
+        }
+        dst[d] = acc * inv_l;
+    }
+}
+
+// ---- 8. Compressed Group Indexer: Pool closed groups & 16-head ReLU score + exact radix top-511 --------------------
+
+constexpr unsigned kIdxDim = 128U;
+constexpr unsigned kIdxRatio = 4U;
+constexpr unsigned kIdxHeads = 16U;
+
+__device__ __forceinline__ float q8_dot_128(const std::uint8_t* wrow, const float* x) {
+    float total = 0.0F;
+#pragma unroll
+    for (unsigned b = 0U; b < 4U; ++b) {
+        const std::uint8_t* bp = wrow + b * 34U;
+        const std::uint16_t db = static_cast<std::uint16_t>(bp[0]) | (static_cast<std::uint16_t>(bp[1]) << 8U);
+        const float d = ::strix::numeric::f16_to_float(db);
+        float s = 0.0F;
+        const float* xb = x + b * 32U;
+#pragma unroll
+        for (unsigned j = 0U; j < 32U; ++j) {
+            s = s + static_cast<float>(static_cast<std::int8_t>(bp[2U + j])) * xb[j];
+        }
+        total = total + d * s;
+    }
+    return total;
+}
+
+__global__ __launch_bounds__(128) void indexer_pool_groups_kernel(
+    const std::uint16_t* __restrict__ token_ring, std::uint32_t ring_slots,
+    const std::uint8_t* __restrict__ w_value_q8, const std::uint8_t* __restrict__ w_gate_q8,
+    const float* __restrict__ ape, const float* __restrict__ norm_w,
+    const float* __restrict__ cos_table, const float* __restrict__ sin_table,
+    std::uint16_t* __restrict__ group_keys, std::uint32_t first_group, float rms_eps) {
+    __shared__ float s_tk[kIdxRatio][kIdxDim];
+    __shared__ float s_pool[kIdxDim];
+    __shared__ float s_sq[128];
+
+    const std::uint32_t g = first_group + blockIdx.x;
+    const std::uint32_t ch = threadIdx.x;  // 0..127
+
+    // Load 4 token keys for group g into SMEM.
+    for (std::uint32_t s = 0U; s < kIdxRatio; ++s) {
+        const std::uint32_t slot = (g * kIdxRatio + s) % ring_slots;
+        s_tk[s][ch] = bf16_u16_to_f32(token_ring[static_cast<std::size_t>(slot) * kIdxDim + ch]);
+    }
+    __syncthreads();
+
+    // Compute value[s][ch] and gate[s][ch] + ape[s][ch] for channel `ch`.
+    constexpr std::size_t kQ8RowBytes128 = 4U * 34U;
+    const std::uint8_t* wv_row = w_value_q8 + static_cast<std::size_t>(ch) * kQ8RowBytes128;
+    const std::uint8_t* wg_row = w_gate_q8 + static_cast<std::size_t>(ch) * kQ8RowBytes128;
+
+    float vals[kIdxRatio];
+    float gates[kIdxRatio];
+    for (std::uint32_t s = 0U; s < kIdxRatio; ++s) {
+        vals[s] = q8_dot_128(wv_row, s_tk[s]);
+        gates[s] = q8_dot_128(wg_row, s_tk[s]) + ape[s * kIdxDim + ch];
+    }
+
+    const float pooled = ::strix::attn::group_indexer::gated_pool_channel<kIdxRatio>(
+        gates, vals, [](float z) { return ::strix::numeric::declared_exp(z); });
+
+    s_sq[ch] = pooled * pooled;
+    __syncthreads();
+    for (unsigned stride = 64U; stride > 0U; stride >>= 1U) {
+        if (ch < stride) s_sq[ch] = s_sq[ch] + s_sq[ch + stride];
+        __syncthreads();
+    }
+    const float rr = 1.0F / ::strix::numeric::declared_sqrt(s_sq[0] / static_cast<float>(kIdxDim) + rms_eps);
+    s_pool[ch] = ::strix::numeric::round_to_bf16(norm_w[ch] * (pooled * rr));
+    __syncthreads();
+
+    // Interleaved BF16 RoPE on trailing half [64..127] (32 pairs) at position g * 4.
+    const std::uint32_t rope_pos = g * kIdxRatio;
+    if (ch < 32U) {
+        const float c = cos_table[static_cast<std::size_t>(rope_pos) * 32U + ch];
+        const float s = sin_table[static_cast<std::size_t>(rope_pos) * 32U + ch];
+        const float a = s_pool[64U + 2U * ch];
+        const float b = s_pool[64U + 2U * ch + 1U];
+        s_pool[64U + 2U * ch] = ::strix::numeric::round_to_bf16(a * c - b * s);
+        s_pool[64U + 2U * ch + 1U] = ::strix::numeric::round_to_bf16(a * s + b * c);
+    }
+    __syncthreads();
+
+    group_keys[static_cast<std::size_t>(g) * kIdxDim + ch] = f32_to_bf16_u16(s_pool[ch]);
+}
+
+__global__ __launch_bounds__(128) void indexer_score_kernel(
+    const std::uint16_t* __restrict__ group_keys, const float* __restrict__ iq,
+    const float* __restrict__ hw, std::uint32_t* __restrict__ score_keys,
+    std::uint32_t pos0, std::uint32_t ratio, std::uint32_t group_cap, float head_scale) {
+    const std::uint32_t r = blockIdx.y;
+    const std::uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
+    const std::uint32_t own = (pos0 + r) / ratio;
+    if (g >= own) return;
+
+    const std::uint16_t* gk = group_keys + static_cast<std::size_t>(g) * kIdxDim;
+    const float* qr = iq + static_cast<std::size_t>(r) * kIdxHeads * kIdxDim;
+    const float* hwr = hw + static_cast<std::size_t>(r) * kIdxHeads;
+
+    float key_f[kIdxDim];
+#pragma unroll
+    for (unsigned i = 0U; i < kIdxDim; ++i) {
+        key_f[i] = bf16_u16_to_f32(__ldg(gk + i));
+    }
+
+    float total = 0.0F;
+    for (unsigned h = 0U; h < kIdxHeads; ++h) {
+        const float* qh = qr + static_cast<std::size_t>(h) * kIdxDim;
+        float dot = 0.0F;
+#pragma unroll
+        for (unsigned i = 0U; i < kIdxDim; ++i) {
+            dot = __fmaf_rn(qh[i], key_f[i], dot);
+        }
+        const float rel = (dot > 0.0F) ? dot : 0.0F;
+        total = __fmaf_rn(hwr[h] * head_scale, rel, total);
+    }
+    score_keys[static_cast<std::size_t>(r) * group_cap + g] = ::strix::attn::group_indexer::score_key(total);
+}
+
+// Exact 4-byte radix threshold + ascending group-ID emission (1 block per row).
+// Guarantees identical selection & ascending group order to strix::attn::group_indexer::select_groups().
+__global__ __launch_bounds__(256) void indexer_radix_select_kernel(
+    const std::uint32_t* __restrict__ score_keys, std::uint32_t* __restrict__ lists,
+    std::uint32_t* __restrict__ counts, std::uint32_t pos0, std::uint32_t group_cap,
+    std::uint32_t pick_groups, std::uint32_t ratio, std::uint32_t list_stride) {
+    __shared__ std::uint32_t hist[256];
+    __shared__ std::uint32_t s_prefix;
+    __shared__ std::uint32_t s_need;
+    __shared__ std::uint32_t s_gt_count;
+    __shared__ std::uint32_t s_out_idx;
+
+    const std::uint32_t r = blockIdx.x;
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t pos = pos0 + r;
+    const std::uint32_t own = pos / ratio;
+    const std::uint32_t* sk = score_keys + static_cast<std::size_t>(r) * group_cap;
+    std::uint32_t* out_list = lists + static_cast<std::size_t>(r) * list_stride;
+
+    // Fallback: if own <= pick_groups (dense row inside a mixed batch), emit [0..pos].
+    if (own <= pick_groups) {
+        const std::uint32_t n = pos + 1U;
+        for (std::uint32_t t = tid; t < n; t += 256U) out_list[t] = t;
+        if (tid == 0U) counts[r] = n;
+        return;
+    }
+
+    if (tid == 0U) {
+        s_prefix = 0U;
+        s_need = pick_groups;
+        s_gt_count = 0U;
+    }
+    __syncthreads();
+
+    // 4 radix byte passes (MSB -> LSB) to locate the exact 32-bit threshold key and gt_count.
+    for (int pass = 0; pass < 4; ++pass) {
+        const unsigned shift = static_cast<unsigned>(24 - pass * 8);
+        const std::uint32_t mask = (pass == 0) ? 0U : (0xFFFFFFFFU << (shift + 8U));
+        const std::uint32_t want = s_prefix;
+        hist[tid] = 0U;
+        __syncthreads();
+
+        for (std::uint32_t g = tid; g < own; g += 256U) {
+            const std::uint32_t k = sk[g];
+            if ((k & mask) == want) {
+                atomicAdd(&hist[(k >> shift) & 0xFFU], 1U);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0U) {
+            std::uint32_t acc = 0U;
+            std::uint32_t chosen_bin = 0U;
+            for (int b = 255; b >= 0; --b) {
+                const std::uint32_t c = hist[b];
+                if (acc + c >= s_need) {
+                    chosen_bin = static_cast<std::uint32_t>(b);
+                    s_gt_count += acc;
+                    s_need -= acc;
+                    break;
+                }
+                acc += c;
+            }
+            s_prefix = want | (chosen_bin << shift);
+        }
+        __syncthreads();
+    }
+
+    // Emit selected groups in ascending group ID order (thread 0 scans chunks? Better: single linear
+    // scan on thread 0 or parallel prefix sum in SMEM! Even for own=8192, a block-parallel prefix scan
+    // over 256-group chunks runs in < 5 us!).
+    const std::uint32_t thresh = s_prefix;
+    const std::uint32_t ties_allowed = pick_groups - s_gt_count;
+
+    __shared__ std::uint32_t s_flag_gt[256];
+    __shared__ std::uint32_t s_flag_eq[256];
+    __shared__ std::uint32_t s_ties_taken;
+    if (tid == 0U) {
+        s_out_idx = 0U;
+        s_ties_taken = 0U;
+    }
+    __syncthreads();
+
+    for (std::uint32_t g0 = 0U; g0 < own; g0 += 256U) {
+        const std::uint32_t g = g0 + tid;
+        std::uint32_t is_gt = 0U;
+        std::uint32_t is_eq = 0U;
+        if (g < own) {
+            const std::uint32_t k = sk[g];
+            is_gt = (k > thresh) ? 1U : 0U;
+            is_eq = (k == thresh) ? 1U : 0U;
+        }
+        s_flag_gt[tid] = is_gt;
+        s_flag_eq[tid] = is_eq;
+        __syncthreads();
+
+        // Exclusive scan on s_flag_eq to know exact ascending tie rank within this 256-chunk.
+        for (unsigned off = 1U; off < 256U; off <<= 1U) {
+            const std::uint32_t ve = (tid >= off) ? s_flag_eq[tid - off] : 0U;
+            __syncthreads();
+            s_flag_eq[tid] += ve;
+            __syncthreads();
+        }
+        const std::uint32_t eq_rank = s_ties_taken + s_flag_eq[tid] - is_eq;
+        const std::uint32_t take = (is_gt != 0U || (is_eq != 0U && eq_rank < ties_allowed)) ? 1U : 0U;
+        s_flag_gt[tid] = take;
+        __syncthreads();
+
+        // Exclusive scan on `take` to get ascending output position.
+        for (unsigned off = 1U; off < 256U; off <<= 1U) {
+            const std::uint32_t vt = (tid >= off) ? s_flag_gt[tid - off] : 0U;
+            __syncthreads();
+            s_flag_gt[tid] += vt;
+            __syncthreads();
+        }
+        if (take != 0U) {
+            const std::uint32_t pos_out = (s_out_idx + s_flag_gt[tid] - 1U) * ratio;
+            for (std::uint32_t j = 0U; j < ratio; ++j) {
+                out_list[pos_out + j] = g * ratio + j;
+            }
+        }
+        __syncthreads();
+        if (tid == 0U) {
+            s_out_idx += s_flag_gt[255];
+            s_ties_taken += s_flag_eq[255];
+        }
+        __syncthreads();
+    }
+
+    // Append own-group tail [own * ratio .. pos].
+    const std::uint32_t tail0 = own * ratio;
+    const std::uint32_t tail_n = pos - tail0 + 1U;
+    if (tid < tail_n) {
+        out_list[pick_groups * ratio + tid] = tail0 + tid;
+    }
+    if (tid == 0U) {
+        counts[r] = pick_groups * ratio + tail_n;
+    }
+}
+
+// ---- 9. Sigmoid + Bias Ordered Top-K Router (ascending expert IDs) -------------------------------------------------
+
+constexpr std::uint32_t kMaxRouterPerLane = 16U;  // up to 512 experts per warp
+
+__global__ __launch_bounds__(32) void sigmoid_route_select_ascending_kernel(
+    const float* __restrict__ logits, std::uint32_t experts, const float* __restrict__ bias,
+    std::uint32_t top_k, float route_scale, std::uint32_t* __restrict__ ids, float* __restrict__ weights) {
+    const std::uint32_t r = blockIdx.x;
+    const std::uint32_t lane = threadIdx.x;
+    const float* lg = logits + static_cast<std::size_t>(r) * experts;
+
+    float score[kMaxRouterPerLane];
+    float key[kMaxRouterPerLane];
+    std::uint32_t taken = 0U;
+#pragma unroll
+    for (std::uint32_t t = 0U; t < kMaxRouterPerLane; ++t) {
+        const std::uint32_t e = lane + 32U * t;
+        if (e < experts) {
+            const float s = ::strix::numeric::declared_sigmoid(lg[e]);
+            score[t] = s;
+            key[t] = s + (bias ? bias[e] : 0.0F);
+        } else {
+            score[t] = 0.0F;
+            key[t] = 0.0F;
+        }
+    }
+
+    std::uint32_t chosen[32];
+    float chosen_score[32];
+    for (std::uint32_t k = 0U; k < top_k; ++k) {
+        const std::uint32_t pick = ::strix::cuda::core::ordered_route_pick(key, experts, taken, lane);
+        const std::uint32_t owner = pick & 31U;
+        const std::uint32_t slot = pick >> 5U;
+        const float sc = __shfl_sync(kFullMask, score[slot], static_cast<int>(owner));
+        chosen[k] = pick;
+        chosen_score[k] = sc;
+        if (owner == lane) taken |= (1U << slot);
+    }
+
+    if (lane == 0U) {
+        // Sort chosen (id, score) pairs in ascending expert ID order (matches Hy4 RouteOrder::ascending_id).
+        for (std::uint32_t i = 1U; i < top_k; ++i) {
+            const std::uint32_t id = chosen[i];
+            const float sc = chosen_score[i];
+            std::uint32_t j = i;
+            while (j > 0U && chosen[j - 1U] > id) {
+                chosen[j] = chosen[j - 1U];
+                chosen_score[j] = chosen_score[j - 1U];
+                --j;
+            }
+            chosen[j] = id;
+            chosen_score[j] = sc;
+        }
+        float sum = 0.0F;
+        for (std::uint32_t k = 0U; k < top_k; ++k) sum = sum + chosen_score[k];
+        const float denom = sum + 1e-20F;
+        for (std::uint32_t k = 0U; k < top_k; ++k) {
+            ids[static_cast<std::size_t>(r) * top_k + k] = chosen[k];
+            weights[static_cast<std::size_t>(r) * top_k + k] =
+                ((top_k > 1U) ? (chosen_score[k] / denom) : chosen_score[k]) * route_scale;
+        }
+    }
+}
+
+}  // namespace
+
+// ---- Host Launchers ------------------------------------------------------------------------------------------------
+
+cudaError_t enqueue_broadcast_4stream(const float* emb, float* stream_x, std::uint32_t rows,
+                                      std::uint32_t hidden, cudaStream_t stream) {
+    if (!emb || !stream_x || rows == 0U || hidden == 0U) return cudaErrorInvalidValue;
+    const std::size_t total = static_cast<std::size_t>(rows) * hidden;
+    const unsigned blocks = static_cast<unsigned>((total + 255U) / 256U);
+    broadcast_4stream_kernel<<<blocks, 256U, 0, stream>>>(emb, stream_x, rows, hidden);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_rmsnorm_bf16_double(const float* x, std::uint32_t in_stride, const float* gain,
+                                        float* y, std::uint32_t out_stride, std::uint32_t rows,
+                                        std::uint32_t width, float eps, cudaStream_t stream) {
+    if (!x || !y || rows == 0U || width == 0U || in_stride < width || out_stride < width) {
+        return cudaErrorInvalidValue;
+    }
+    rmsnorm_bf16_double_kernel<<<rows, kRmsThreads, 0, stream>>>(x, in_stride, gain, y, out_stride, width, eps);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_rope_interleaved_bf16(float* x, std::uint32_t rows, std::uint32_t heads,
+                                          std::uint32_t row_stride, std::uint32_t head_stride,
+                                          std::uint32_t dim_offset, std::uint32_t pairs,
+                                          const float* cos_table, const float* sin_table,
+                                          std::uint32_t pos0, const std::uint32_t* positions,
+                                          cudaStream_t stream) {
+    if (!x || !cos_table || !sin_table || rows == 0U || heads == 0U || pairs == 0U) {
+        return cudaErrorInvalidValue;
+    }
+    const std::size_t total = static_cast<std::size_t>(rows) * heads * pairs;
+    const unsigned blocks = static_cast<unsigned>((total + 255U) / 256U);
+    rope_interleaved_bf16_kernel<<<blocks, 256U, 0, stream>>>(
+        x, rows, heads, row_stride, head_stride, dim_offset, pairs, cos_table, sin_table, pos0, positions);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_bf16_round_bias(float* y, const float* bias, std::uint32_t rows,
+                                    std::uint32_t cols, cudaStream_t stream) {
+    if (!y || rows == 0U || cols == 0U) return cudaErrorInvalidValue;
+    const std::size_t total = static_cast<std::size_t>(rows) * cols;
+    const unsigned blocks = static_cast<unsigned>((total + 255U) / 256U);
+    bf16_round_bias_kernel<<<blocks, 256U, 0, stream>>>(y, bias, rows, cols);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_swiglu_bf16(const float* gate, const float* up, float* out, std::size_t count,
+                                float limit, cudaStream_t stream) {
+    if (!gate || !up || !out || count == 0U) return cudaErrorInvalidValue;
+    const unsigned blocks = static_cast<unsigned>((count + 255U) / 256U);
+    swiglu_bf16_kernel<<<blocks, 256U, 0, stream>>>(gate, up, out, count, limit);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_sigmoid_gate_bf16(const float* o, const float* gate, float* out, std::size_t count,
+                                      cudaStream_t stream) {
+    if (!o || !gate || !out || count == 0U) return cudaErrorInvalidValue;
+    const unsigned blocks = static_cast<unsigned>((count + 255U) / 256U);
+    sigmoid_gate_bf16_kernel<<<blocks, 256U, 0, stream>>>(o, gate, out, count);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_add_bf16(const float* a, const float* b, float* out, std::size_t count,
+                             cudaStream_t stream) {
+    if (!a || !b || !out || count == 0U) return cudaErrorInvalidValue;
+    const unsigned blocks = static_cast<unsigned>((count + 255U) / 256U);
+    add_bf16_kernel<<<blocks, 256U, 0, stream>>>(a, b, out, count);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_store_bf16_rows(const float* src, std::uint32_t src_stride, std::uint16_t* dst,
+                                    std::uint32_t rows, std::uint32_t width, std::uint32_t pos0,
+                                    std::uint32_t ring_slots, cudaStream_t stream) {
+    if (!src || !dst || rows == 0U || width == 0U || src_stride < width) return cudaErrorInvalidValue;
+    const std::size_t total = static_cast<std::size_t>(rows) * width;
+    const unsigned blocks = static_cast<unsigned>((total + 255U) / 256U);
+    store_bf16_rows_kernel<<<blocks, 256U, 0, stream>>>(src, src_stride, dst, rows, width, pos0, ring_slots);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_pack_mla_query_bf16(const float* q_lat, const float* qv, std::uint16_t* qt,
+                                        std::uint32_t rows, std::uint32_t heads, std::uint32_t kv_lora,
+                                        std::uint32_t qk_nope, std::uint32_t qk_rope,
+                                        cudaStream_t stream) {
+    if (!q_lat || !qv || !qt || rows == 0U || heads == 0U || kv_lora == 0U || qk_rope == 0U) {
+        return cudaErrorInvalidValue;
+    }
+    const std::size_t total = static_cast<std::size_t>(rows) * heads * (kv_lora + qk_rope);
+    const unsigned blocks = static_cast<unsigned>((total + 255U) / 256U);
+    pack_mla_query_bf16_kernel<<<blocks, 256U, 0, stream>>>(q_lat, qv, qt, rows, heads, kv_lora, qk_nope, qk_rope);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_q8_linear_f32_multi(const Q8MultiDesc& desc, const float* x, std::uint32_t in_cols,
+                                        std::uint32_t rows, cudaStream_t stream) {
+    if (!x || desc.n == 0U || desc.n > kMaxMultiQ8 || in_cols == 0U || (in_cols % 32U) != 0U || rows == 0U) {
+        return cudaErrorInvalidValue;
+    }
+    Q8MultiKernelArgs ma{};
+    ma.n = desc.n;
+    ma.round_bf16 = desc.round_bf16;
+    const std::size_t row_bytes = static_cast<std::size_t>(in_cols >> 5U) * 34U;
+    bool aligned16 = (row_bytes % 16U) == 0U;
+    std::uint32_t total_out = 0U;
+    for (std::uint32_t i = 0U; i < desc.n; ++i) {
+        if (!desc.w[i] || !desc.y[i] || desc.out[i] == 0U) return cudaErrorInvalidValue;
+        if ((reinterpret_cast<std::uintptr_t>(desc.w[i]) & 15U) != 0U) aligned16 = false;
+        ma.w[i] = desc.w[i];
+        ma.bias[i] = desc.bias[i];
+        ma.y[i] = desc.y[i];
+        ma.out[i] = desc.out[i];
+        total_out += desc.out[i];
+        ma.row_end[i] = total_out;
+    }
+    const unsigned blocks = (total_out + kQ8Warps - 1U) / kQ8Warps;
+
+    for (std::uint32_t r0 = 0U; r0 < rows; r0 += 8U) {
+        const std::uint32_t nr = (rows - r0 < 8U) ? (rows - r0) : 8U;
+        Q8MultiKernelArgs sub = ma;
+        for (std::uint32_t i = 0U; i < desc.n; ++i) {
+            sub.y[i] = desc.y[i] + static_cast<std::size_t>(r0) * desc.out[i];
+        }
+        const float* xr = x + static_cast<std::size_t>(r0) * in_cols;
+        auto dispatch = [&]<bool A16>() {
+            switch (nr) {
+            case 1: q8_linear_f32_multi_kernel<1, A16><<<blocks, kQ8Warps * 32U, 0, stream>>>(sub, xr, in_cols, 1U); break;
+            case 2: q8_linear_f32_multi_kernel<2, A16><<<blocks, kQ8Warps * 32U, 0, stream>>>(sub, xr, in_cols, 2U); break;
+            case 3: q8_linear_f32_multi_kernel<3, A16><<<blocks, kQ8Warps * 32U, 0, stream>>>(sub, xr, in_cols, 3U); break;
+            case 4: q8_linear_f32_multi_kernel<4, A16><<<blocks, kQ8Warps * 32U, 0, stream>>>(sub, xr, in_cols, 4U); break;
+            case 5: q8_linear_f32_multi_kernel<5, A16><<<blocks, kQ8Warps * 32U, 0, stream>>>(sub, xr, in_cols, 5U); break;
+            case 6: q8_linear_f32_multi_kernel<6, A16><<<blocks, kQ8Warps * 32U, 0, stream>>>(sub, xr, in_cols, 6U); break;
+            case 7: q8_linear_f32_multi_kernel<7, A16><<<blocks, kQ8Warps * 32U, 0, stream>>>(sub, xr, in_cols, 7U); break;
+            default: q8_linear_f32_multi_kernel<8, A16><<<blocks, kQ8Warps * 32U, 0, stream>>>(sub, xr, in_cols, 8U); break;
+            }
+        };
+        if (aligned16) dispatch.template operator()<true>();
+        else dispatch.template operator()<false>();
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+}
+
+cudaError_t enqueue_head_q8_linear_f32(const std::uint8_t* w, const float* x, float* y,
+                                       std::uint32_t rows, std::uint32_t heads,
+                                       std::uint32_t head_in, std::uint32_t head_out,
+                                       std::uint32_t x_row_stride, std::uint32_t x_head_stride,
+                                       std::uint32_t y_row_stride, std::uint32_t y_head_stride,
+                                       bool round_bf16, cudaStream_t stream) {
+    if (!w || !x || !y || rows == 0U || heads == 0U || head_in == 0U || (head_in % 32U) != 0U || head_out == 0U) {
+        return cudaErrorInvalidValue;
+    }
+    const dim3 grid((head_out + kQ8Warps - 1U) / kQ8Warps, heads);
+    for (std::uint32_t r0 = 0U; r0 < rows; r0 += 8U) {
+        const std::uint32_t nr = (rows - r0 < 8U) ? (rows - r0) : 8U;
+        const float* xr = x + static_cast<std::size_t>(r0) * x_row_stride;
+        float* yr = y + static_cast<std::size_t>(r0) * y_row_stride;
+        switch (nr) {
+        case 1: head_q8_linear_f32_kernel<1><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 1U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
+        case 2: head_q8_linear_f32_kernel<2><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 2U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
+        case 3: head_q8_linear_f32_kernel<3><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 3U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
+        case 4: head_q8_linear_f32_kernel<4><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 4U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
+        case 5: head_q8_linear_f32_kernel<5><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 5U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
+        case 6: head_q8_linear_f32_kernel<6><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 6U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
+        case 7: head_q8_linear_f32_kernel<7><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 7U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
+        default: head_q8_linear_f32_kernel<8><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 8U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
+        }
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+}
+
+cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stream) {
+    if (!p.qt || !p.latent || !p.sinks || !p.out || p.rows == 0U || p.heads == 0U) {
+        return cudaErrorInvalidValue;
+    }
+    std::uint32_t max_kv = p.pos0 + p.rows;
+    if (p.sparse_lists != nullptr) {
+        max_kv = p.list_stride;
+    } else if (p.window != 0U) {
+        max_kv = std::min(max_kv, p.window);
+    }
+
+    std::uint32_t num_splits = 1U;
+    if (p.rows <= 4U && max_kv >= 128U && p.split_m && p.split_l && p.split_o && p.max_splits > 1U) {
+        const std::uint32_t cap = std::min<std::uint32_t>(p.max_splits, 64U);
+        num_splits = std::clamp((max_kv + 63U) / 64U, 1U, cap);
+    }
+
+    const dim3 split_grid((p.heads + kMlaHeadsPerCta - 1U) / kMlaHeadsPerCta, num_splits, p.rows);
+    mla_attn_split_kernel<<<split_grid, kMlaHeadsPerCta * 32U, 0, stream>>>(
+        p.qt, p.latent, p.sinks, p.out, p.split_m, p.split_l, p.split_o,
+        p.sparse_lists, p.sparse_counts, p.list_stride, p.heads, p.pos0,
+        p.window, p.ring_mask, num_splits, p.scale);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+
+    if (num_splits > 1U) {
+        mla_attn_reduce_kernel<<<dim3(p.heads, p.rows), 256U, 0, stream>>>(
+            p.split_m, p.split_l, p.split_o, p.sinks, p.out, p.heads, num_splits);
+        return cudaGetLastError();
+    }
+    return cudaSuccess;
+}
+
+cudaError_t enqueue_indexer_pool_groups(const IndexerPoolParams& p, cudaStream_t stream) {
+    if (p.num_groups == 0U) return cudaSuccess;
+    if (!p.token_ring || p.ring_slots < kIdxRatio || !p.w_value_q8 || !p.w_gate_q8 ||
+        !p.ape || !p.norm_w || !p.cos_table || !p.sin_table || !p.group_keys) {
+        return cudaErrorInvalidValue;
+    }
+    indexer_pool_groups_kernel<<<p.num_groups, kIdxDim, 0, stream>>>(
+        p.token_ring, p.ring_slots, p.w_value_q8, p.w_gate_q8, p.ape, p.norm_w,
+        p.cos_table, p.sin_table, p.group_keys, p.first_group, p.rms_eps);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_indexer_score_select(const IndexerSelectParams& p, cudaStream_t stream) {
+    if (p.rows == 0U) return cudaSuccess;
+    if (!p.group_keys || !p.iq || !p.hw || !p.score_keys || !p.lists || !p.counts || p.group_cap == 0U) {
+        return cudaErrorInvalidValue;
+    }
+    const std::uint32_t max_own = (p.pos0 + p.rows - 1U) / p.ratio;
+    if (max_own > p.group_cap) return cudaErrorInvalidValue;
+    if (max_own > 0U) {
+        const dim3 score_grid((max_own + 127U) / 128U, p.rows);
+        indexer_score_kernel<<<score_grid, 128U, 0, stream>>>(
+            p.group_keys, p.iq, p.hw, p.score_keys, p.pos0, p.ratio, p.group_cap, p.head_scale);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+    }
+    indexer_radix_select_kernel<<<p.rows, 256U, 0, stream>>>(
+        p.score_keys, p.lists, p.counts, p.pos0, p.group_cap, p.pick_groups, p.ratio, p.list_stride);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_sigmoid_route_select_ascending(std::uint32_t rows, const float* logits,
+                                                   std::uint32_t experts, const float* bias,
+                                                   std::uint32_t top_k, float route_scale,
+                                                   std::uint32_t* ids, float* weights,
+                                                   cudaStream_t stream) {
+    if (!logits || !ids || !weights || rows == 0U || experts == 0U || experts > 512U ||
+        top_k == 0U || top_k > 32U || top_k > experts) {
+        return cudaErrorInvalidValue;
+    }
+    sigmoid_route_select_ascending_kernel<<<rows, 32U, 0, stream>>>(
+        logits, experts, bias, top_k, route_scale, ids, weights);
+    return cudaGetLastError();
+}
+
+}  // namespace strix::cuda::core::mla_ops

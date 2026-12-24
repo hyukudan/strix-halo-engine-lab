@@ -3,6 +3,7 @@
 
 #include "engram_row_prep.cuh"
 
+#include "strix/engram/inject.hpp"
 #include "strix/numeric/declared.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
@@ -151,6 +152,131 @@ cudaError_t enqueue_row_prep(const RowPrepView& v, cudaStream_t stream) {
     case RowScale::f32_per_row: return launch_scale<RowScale::f32_per_row>(v, stream);
     default: return cudaErrorInvalidValue;
     }
+}
+
+namespace {
+
+__device__ __forceinline__ float inject_warp_sum(float v) {
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        v = v + __shfl_xor_sync(0xFFFFFFFFU, v, d, 32);
+    }
+    return v;
+}
+
+__global__ __launch_bounds__(1024) void engram_inject_normalized_bf16_kernel(
+    float* __restrict__ hc_stream, const float* __restrict__ kv,
+    const float* __restrict__ gate_w, const float* __restrict__ hc_scale,
+    const float* __restrict__ pre_gamma, const std::uint8_t* __restrict__ gate_off,
+    unsigned hidden, float eps, float inv_sqrt_hidden) {
+    constexpr unsigned kCopies = 4U;
+    constexpr unsigned kWave = ::strix::engram::inject_wave;    // 32
+    constexpr unsigned kChunk = ::strix::engram::inject_chunk;  // 640
+    if (gate_off != nullptr && gate_off[blockIdx.x] != 0U) return;
+
+    __shared__ float part[3][kCopies][32];
+    __shared__ float scales[2U * kCopies + 1U];  // rq[0..3], rk[0..3], rv
+    __shared__ float gates[kCopies];
+
+    const unsigned chunks = (hidden + kChunk - 1U) / kChunk;
+    const unsigned w = threadIdx.x / kWave;
+    const unsigned l = threadIdx.x % kWave;
+    const unsigned cc = w / chunks;
+    const unsigned c = w % chunks;
+    float* h = hc_stream + static_cast<std::size_t>(blockIdx.x) * kCopies * hidden;
+    const float* row_kv = kv + static_cast<std::size_t>(blockIdx.x) * (kCopies + 1U) * hidden;
+    const float* value = row_kv + kCopies * hidden;
+    const unsigned c0 = c * kChunk;
+    const unsigned end = (c0 + kChunk < hidden) ? (c0 + kChunk) : hidden;
+
+    if (cc < kCopies) {
+        const float* hcp = h + cc * hidden;
+        const float* key = row_kv + cc * hidden;
+        float hh = 0.0F, kk = 0.0F, vv = 0.0F;
+        for (unsigned i = c0 + l; i < end; i += kWave) {
+            hh = hh + hcp[i] * hcp[i];
+            kk = kk + key[i] * key[i];
+            if (cc == 0U) vv = vv + value[i] * value[i];
+        }
+        hh = inject_warp_sum(hh);
+        kk = inject_warp_sum(kk);
+        vv = inject_warp_sum(vv);
+        if (l == 0U) {
+            part[0][cc][c] = hh;
+            part[1][cc][c] = kk;
+            part[2][cc][c] = vv;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x <= kCopies) {
+        const unsigned cp = threadIdx.x;
+        float a = 0.0F, b = 0.0F;
+        for (unsigned j = 0; j < chunks; ++j) {
+            if (cp < kCopies) {
+                a = a + part[0][cp][j];
+                b = b + part[1][cp][j];
+            } else {
+                a = a + part[2][0][j];
+            }
+        }
+        if (cp < kCopies) {
+            scales[cp] = ::strix::numeric::declared_rsqrt(a / static_cast<float>(hidden) + eps);
+            scales[kCopies + cp] = ::strix::numeric::declared_rsqrt(b / static_cast<float>(hidden) + eps);
+        } else {
+            scales[2U * kCopies] = ::strix::numeric::declared_rsqrt(a / static_cast<float>(hidden) + eps);
+        }
+    }
+    __syncthreads();
+    if (cc < kCopies) {
+        const float* hcp = h + cc * hidden;
+        const float* key = row_kv + cc * hidden;
+        const float* gw = gate_w + cc * hidden;
+        const float rq = scales[cc];
+        const float rk = scales[kCopies + cc];
+        float s = 0.0F;
+        for (unsigned i = c0 + l; i < end; i += kWave) {
+            const float kn = ::strix::numeric::round_to_bf16(key[i] * rk);
+            const float qn = ::strix::numeric::round_to_bf16(hcp[i] * rq);
+            s = s + ::strix::numeric::round_to_bf16(::strix::numeric::round_to_bf16(kn * gw[i]) * qn);
+        }
+        s = inject_warp_sum(s);
+        if (l == 0U) part[0][cc][c] = s;
+    }
+    __syncthreads();
+    if (threadIdx.x < kCopies) {
+        const unsigned cp = threadIdx.x;
+        float s = 0.0F;
+        for (unsigned j = 0; j < chunks; ++j) s = s + part[0][cp][j];
+        gates[cp] = ::strix::engram::normalized_gate_of(::strix::numeric::round_to_bf16(s * inv_sqrt_hidden));
+    }
+    __syncthreads();
+    const float rv = scales[2U * kCopies];
+    for (unsigned i = threadIdx.x; i < kCopies * hidden; i += blockDim.x) {
+        const unsigned e = i % hidden;
+        const float m = ::strix::numeric::round_to_bf16(pre_gamma[e] * ::strix::numeric::round_to_bf16(value[e] * rv));
+        const float out = ::strix::numeric::round_to_bf16(
+            ::strix::numeric::round_to_bf16(gates[i / hidden] * m) +
+            ::strix::numeric::round_to_bf16(hc_scale[i] * m));
+        h[i] = ::strix::numeric::round_to_bf16(h[i] + out);
+    }
+}
+
+}  // namespace
+
+cudaError_t enqueue_inject_normalized_bf16(float* stream_x, const float* kv, const float* gate_w,
+                                           const float* hc_scale, const float* pre_gamma,
+                                           const std::uint8_t* gate_off, std::uint32_t rows,
+                                           std::uint32_t hidden, float eps, cudaStream_t stream) {
+    if (!stream_x || !kv || !gate_w || !hc_scale || !pre_gamma || rows == 0U || hidden == 0U) {
+        return cudaErrorInvalidValue;
+    }
+    const unsigned chunks = (hidden + ::strix::engram::inject_chunk - 1U) / ::strix::engram::inject_chunk;
+    const unsigned threads = 4U * chunks * ::strix::engram::inject_wave;
+    if (chunks == 0U || chunks > 32U || threads > 1024U) return cudaErrorInvalidValue;
+    engram_inject_normalized_bf16_kernel<<<rows, threads, 0, stream>>>(
+        stream_x, kv, gate_w, hc_scale, pre_gamma, gate_off, hidden, eps,
+        ::strix::engram::inv_sqrt_hidden_of(hidden));
+    return cudaGetLastError();
 }
 
 }  // namespace strix::cuda::core::engram

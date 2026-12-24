@@ -115,8 +115,9 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/spec_kv_rollback.cu  # device commit by accepted length (session/kv_row_append.hpp)
     ${_cc_root}/src/cuda/core/int4_g128.cu  # native 68 B/group symmetric INT4 g128 MoE decode/union/prefill + A8
     ${_cc_root}/src/cuda/core/hc_collapse_rms.cu  # fused HC mix_partial + mix_final + collapse + RMSNorm + expand
-    ${_cc_root}/src/cuda/core/engram_row_prep.cu  # Engram row_prep (bf16, i8_bf16_per_row, e4m3)
-    ${_cc_root}/src/cuda/core/block_chain.cu)  # parallel block-drafter (DFly2) BF16 fusion & logit correction
+    ${_cc_root}/src/cuda/core/engram_row_prep.cu  # Engram row_prep (bf16, i8_bf16_per_row, e4m3) + normalized_bf16 inject
+    ${_cc_root}/src/cuda/core/block_chain.cu  # parallel block-drafter (DFly2) BF16 fusion & logit correction
+    ${_cc_root}/src/cuda/core/mla_ops.cu)  # absorbed MLA, compressed group indexer, Q8_0 GEMV, ascending sigmoid router
 option(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH "Prefetch dense MMA weights before the PDL wait" OFF)
 if(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH)
     target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH=1)

@@ -22,4 +22,17 @@ namespace strix::cuda::core::engram {
 // Dispatches decode / decode_bf16 / head_rms_bf16 for any valid RowPrepView on CUDA.
 cudaError_t enqueue_row_prep(const ::strix::engram::RowPrepView& view, cudaStream_t stream = nullptr);
 
+// Normalized BF16 4-stream Engram gated injection (CUDA counterpart to src/engram/hip/inject_kernel.hpp
+// InjectForm::normalized_bf16, 0 ULP vs HostRef::engram).
+//   stream_x  : [rows, 4 * hidden] FP32 (in-place update, BF16-rounded)
+//   kv        : [rows, 5 * hidden] FP32 (copies 0..3 keys then value)
+//   gate_w    : [4 * hidden] F32 (folded norm_key * norm_query)
+//   hc_scale  : [4 * hidden] F32
+//   pre_gamma : [hidden] F32
+//   gate_off  : optional [rows] uint8 (non-zero masks out injection for that row, e.g. pad token)
+cudaError_t enqueue_inject_normalized_bf16(float* stream_x, const float* kv, const float* gate_w,
+                                           const float* hc_scale, const float* pre_gamma,
+                                           const std::uint8_t* gate_off, std::uint32_t rows,
+                                           std::uint32_t hidden, float eps, cudaStream_t stream = nullptr);
+
 }  // namespace strix::cuda::core::engram

@@ -12116,7 +12116,7 @@ set_property(SOURCE
     tests/turbo_profile_tests.cpp
     APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src")
 # Shared CUDA core (opt-in).
-if(STRIX_CUDA_CORE)
+if(STRIX_CUDA_CORE OR STRIX_ENABLE_CUDA_HY4)
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/CudaCore.cmake")
 endif()
 # Serving-spec fragments (cmake/servespec/*.cmake): shared serving sources and their host tests. Included after
@@ -12507,6 +12507,38 @@ if((STRIX_ENABLE_CUDA_HY4 OR STRIX_ENABLE_CUDA_RUNTIME OR STRIX_ENABLE_CUDA OR S
     endif()
     if(NOT DEFINED STRIX_WARNINGS_AS_ERRORS OR STRIX_WARNINGS_AS_ERRORS)
         target_compile_options(strix-cuda-hy4-loader-probe PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Werror=all-warnings>)
+    endif()
+
+    if(TARGET strix_cuda_core_kernels)
+        add_library(strix_hy4_cuda_forward STATIC
+            src/cuda/models/hy4/hy4_cuda_forward.cu)
+        target_include_directories(strix_hy4_cuda_forward PUBLIC include PRIVATE src)
+        target_link_libraries(strix_hy4_cuda_forward PUBLIC
+            strix_hy4_cuda_loader strix_cuda_core_kernels CUDA::cudart)
+        target_compile_features(strix_hy4_cuda_forward PUBLIC cxx_std_20 cuda_std_20)
+        target_compile_options(strix_hy4_cuda_forward PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+        if(MSVC)
+            target_compile_options(strix_hy4_cuda_forward PRIVATE
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8,/W4,/wd4068,/wd4324,/wd4702,/wd4244,/wd4267,/wd4389,/wd4459>)
+        endif()
+        if(NOT DEFINED STRIX_WARNINGS_AS_ERRORS OR STRIX_WARNINGS_AS_ERRORS)
+            target_compile_options(strix_hy4_cuda_forward PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Werror=all-warnings>)
+        endif()
+
+        add_executable(strix-hy4-cuda-rank apps/cuda_hy4_rank_main.cu)
+        target_link_libraries(strix-hy4-cuda-rank PRIVATE strix_hy4_cuda_forward strix_hy4_ref)
+        target_include_directories(strix-hy4-cuda-rank PRIVATE include src)
+        target_compile_features(strix-hy4-cuda-rank PRIVATE cxx_std_20 cuda_std_20)
+        target_compile_options(strix-hy4-cuda-rank PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+        if(MSVC)
+            target_compile_options(strix-hy4-cuda-rank PRIVATE
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8,/W4,/wd4068,/wd4324,/wd4702,/wd4244,/wd4267,/wd4389,/wd4459>)
+        endif()
+        if(NOT DEFINED STRIX_WARNINGS_AS_ERRORS OR STRIX_WARNINGS_AS_ERRORS)
+            target_compile_options(strix-hy4-cuda-rank PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Werror=all-warnings>)
+        endif()
     endif()
 endif()
 
