@@ -25,6 +25,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -190,6 +191,140 @@ void test_contract_validation() {
         rejects([&] { a8::validate_down(bad_dq, db); }, "validate_down rejects Q4K identity for int4_g128");
     }
     std::cout << "contract validation: PASS\n";
+}
+
+void test_known_rows_and_ref_refusals(hipStream_t s) {
+    auto rejects_with = [](auto&& fn, std::string_view needle, const std::string& label) {
+        bool threw = false;
+        std::string msg;
+        try {
+            fn();
+        } catch (const std::invalid_argument& e) {
+            threw = true;
+            msg = e.what();
+        }
+        expect(threw && (needle.empty() || msg.find(needle) != std::string::npos),
+               label + (threw ? (" (msg=" + msg + ")") : " (did not throw)"));
+    };
+
+    // P1: known_rows::{preflight,enqueue,enqueue_window} must reject any WeightOperand that differs from
+    // gate_type/up_type (both int4_g128 and q5_k with default gate_type=12), even with otherwise valid bindings,
+    // workspace, window, and eager stream.
+    {
+        constexpr std::uint32_t L = 256, I = 128, E = 4, K = 2, R = 2;
+        const auto csr_layout = strix::q51_known_rows::scratch_layout(R, E, K);
+        std::uintptr_t addr = 0x1000000ULL;
+        auto mk = [&](std::uint64_t bytes, std::uint64_t align = 256ULL) {
+            addr = (addr + align - 1ULL) & ~(align - 1ULL);
+            const a8::DeviceBytes d{addr, bytes};
+            addr += bytes;
+            return d;
+        };
+        const a8::DeviceBytes csr_view = mk(csr_layout.bytes, 256ULL);
+        strix::q51_known_rows::Workspace ws{};
+        ws.owner = std::make_shared<int>(1);
+        ws.memory.arena_base = csr_view.address;
+        ws.memory.arena_bytes = csr_view.bytes;
+        ws.memory.execution_identity = 1ULL;
+        ws.memory.allocation_generation = 1ULL;
+
+        auto make_case = [&](a8::WeightOperand op) {
+            a8::Request rq;
+            rq.enabled = true;
+            rq.gate_operand = op;
+            rq.up_operand = op;
+            rq.gate_type = 12U;
+            rq.up_type = 12U;
+            rq.approved_numerical_identity = a8::numerical_identity_for_gate(op);
+            rq.input = a8::InputKind::fp32;
+            rq.shape = {L, I, E, K, 1U};
+            const std::uint64_t wb = static_cast<std::uint64_t>(E) * I * a8::gate_row_bytes(op, L);
+            const a8::DeviceBytes gate = mk(wb, 16ULL);
+            const a8::DeviceBytes up = mk(wb, 16ULL);
+            std::array<a8::Bindings, R> rows{};
+            kr::WindowRows win{};
+            win.down_type = 0U;
+            for (std::uint32_t r = 0; r < R; ++r) {
+                rows[r] = a8::Bindings{mk(L * 4ULL, 16ULL), gate, up, mk(K * 4ULL, 16ULL),
+                                       mk(L, 16ULL), mk((L / 32U) * 4ULL, 16ULL), mk((L / 32U) * 4ULL, 16ULL),
+                                       mk(4ULL, 16ULL), mk(K * 2ULL * I * 4ULL, 16ULL)};
+                win.route_weights[r] = mk(K * 4ULL, 16ULL);
+                win.clear[r] = mk(L * 4ULL, 16ULL);
+            }
+            return std::tuple{rq, rows, win};
+        };
+
+        for (const auto [op, tag] : std::array<std::pair<a8::WeightOperand, const char*>, 2>{
+                 {{a8::WeightOperand::int4_g128, "int4_g128"}, {a8::WeightOperand::q5_k, "q5_k"}}}) {
+            const auto [rq, rows, win] = make_case(op);
+            rejects_with([&] { kr::preflight(rq, rows, ws, s); }, "gate_type/up_type",
+                         std::string("known_rows::preflight rejects ") + tag + " with gate_type=12");
+            rejects_with([&] { kr::enqueue(rq, rows, ws, s); }, "gate_type/up_type",
+                         std::string("known_rows::enqueue rejects ") + tag + " with gate_type=12");
+            rejects_with([&] { kr::enqueue_window(rq, rows, ws, win, s); }, "gate_type/up_type",
+                         std::string("known_rows::enqueue_window rejects ") + tag + " with gate_type=12");
+        }
+    }
+
+    // P2-1: enqueue_prefill legacy overload rejects mismatched gate_operand/gate_type; WeightOperand overload
+    // rejects unknown operands.
+    {
+        kr::PrefillRows empty_rows{};
+        a8::Request rq;
+        rq.enabled = true;
+        rq.gate_operand = a8::WeightOperand::q5_k;
+        rq.up_operand = a8::WeightOperand::q5_k;
+        rq.gate_type = 12U;
+        rq.up_type = 12U;
+        rq.shape = {256, 256, 4, 2, 16};
+        rejects_with([&] {
+            kr::enqueue_prefill(rq, empty_rows, 16U, 0U, nullptr, nullptr, 8U, nullptr, s, 0);
+        }, "matching gate_type/up_type", "enqueue_prefill legacy overload rejects q5_k operand with gate_type=12");
+        rejects_with([&] {
+            kr::enqueue_prefill(rq, empty_rows, 16U, 0U, nullptr, nullptr, a8::WeightOperand::unknown, nullptr, s, 0);
+        }, "unsupported down WeightOperand", "enqueue_prefill WeightOperand overload rejects unknown down operand");
+    }
+
+    // P2-2: FP32 reference requires status binding and writes NaN on out-of-range routes.
+    {
+        constexpr std::uint32_t L = 128, I = 128, E = 4, K = 2, R = 1;
+        Buffer d_in(L * 4ULL), d_gate(std::uint64_t{E} * I * g128::row_block_bytes(L)),
+            d_up(std::uint64_t{E} * I * g128::row_block_bytes(L)),
+            d_down(std::uint64_t{E} * L * g128::row_block_bytes(I));
+        Buffer d_ids(K * 4ULL), d_rw(K * 4ULL), d_act(std::uint64_t{K} * I * 4ULL),
+            d_raw(std::uint64_t{K} * L * 4ULL), d_out(L * 4ULL), d_status(4);
+        const std::array<std::uint32_t, K> bad_ids{0U, E};  // slot 1 is out of range
+        const std::array<float, K> rw{0.5F, 0.5F};
+        d_ids.upload(bad_ids.data(), d_ids.bytes);
+        d_rw.upload(rw.data(), d_rw.bytes);
+
+        a8::Int4G128Fp32RefBindings ref_b;
+        ref_b.input = d_in.p;
+        ref_b.gate = static_cast<const std::uint8_t*>(d_gate.p);
+        ref_b.up = static_cast<const std::uint8_t*>(d_up.p);
+        ref_b.down = static_cast<const std::uint8_t*>(d_down.p);
+        ref_b.routes = static_cast<const std::uint32_t*>(d_ids.p);
+        ref_b.route_weights = static_cast<const float*>(d_rw.p);
+        ref_b.act_scratch = static_cast<float*>(d_act.p);
+        ref_b.rawdots = static_cast<float*>(d_raw.p);
+        ref_b.combined = static_cast<float*>(d_out.p);
+        ref_b.status = nullptr;
+        rejects_with([&] {
+            a8::enqueue_int4_g128_fp32_reference({L, I, E, K, R}, a8::InputKind::fp32, 10.0F, ref_b, s);
+        }, "missing required device binding", "FP32 reference rejects null status binding");
+
+        ref_b.status = static_cast<std::uint32_t*>(d_status.p);
+        a8::enqueue_int4_g128_fp32_reference({L, I, E, K, R}, a8::InputKind::fp32, 10.0F, ref_b, s);
+        hip_ok(hipStreamSynchronize(s), "fp32 ref invalid route sync");
+        std::uint32_t status = 0;
+        std::memcpy(&status, d_status.host_bytes().data(), 4);
+        expect((status & a8::invalid_route) != 0U, "FP32 reference flags invalid_route on out-of-range expert");
+        const auto raw = d_raw.host_floats();
+        const auto comb = d_out.host_floats();
+        expect(std::isnan(raw[L]) && std::isnan(comb[0]),
+               "FP32 reference writes NaN to rawdots and combined on invalid route");
+    }
+    std::cout << "known_rows & FP32 ref refusals: PASS\n";
 }
 
 void test_fp32_reference_vs_host(std::uint32_t L, std::uint32_t I, std::uint32_t E, std::uint32_t K, std::uint32_t R,
@@ -787,6 +922,7 @@ int main(int argc, char** argv) {
         std::mt19937 rng(20261224U);
 
         test_contract_validation();
+        test_known_rows_and_ref_refusals(s);
 
         // Slow FP32 Chunk<int4_g128> reference vs host project_routed_experts (exact_dequant)
         test_fp32_reference_vs_host(256, 256, 8, 4, 3, 10.0F, a8::InputKind::fp32, rng, s);

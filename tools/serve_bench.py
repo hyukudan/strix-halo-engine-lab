@@ -1039,9 +1039,17 @@ def emit_cohort_regime_costs(incumbent_reports, candidate_reports, *, tier="exac
             identity="unavailable",
             admitted=False,
             reason="ok",
+            rejections=dict(
+                incumbent=list(inc["rejections"]),
+                candidate=list(cand["rejections"]),
+            ),
         )
         if not inc["samples"] or not cand["samples"]:
             record["reason"] = "missing_valid_samples"
+            widths.append(record)
+            continue
+        if inc["rejections"] or cand["rejections"]:
+            record["reason"] = "rejected_bursts"
             widths.append(record)
             continue
         inc_ids = inc["ids"]

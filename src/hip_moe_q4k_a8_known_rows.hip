@@ -2021,6 +2021,9 @@ struct Prepared {
     }
 };
 Prepared prepare(const Request& request,std::span<const Bindings> rows,const q51_known_rows::Workspace& workspace,hipStream_t stream) {
+    if(resolved_gate_operand(request)!=operand_from_ggml_type(request.gate_type)||
+       resolved_up_operand(request)!=operand_from_ggml_type(request.up_type))
+        throw std::invalid_argument("A8 known-window forms take gate_type/up_type only");
     if(rows.size()!=2U&&!moe_core::decode_cohort_union_rows(rows.size(),max_cohort_union_rows))
         throw std::invalid_argument("A8 CSR gate/up requires R2/R4/R8 or a cohort union of 4..128 rows");
     // validate() admits the C1 envelope (I <= 1536, K <= 16); the multi-row forms keep the Qwen bounds: LDS [Rows][max_rows]
@@ -3156,13 +3159,29 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
         detail::enqueue_prefill_int4_g128(request,rows,count,clear_words,gate,up,down_weights,stream,form);
         return;
     }
-    enqueue_prefill(request,rows,count,clear_words,gate,up,ggml_type_of(down_operand),down_weights,stream,form,direct_assets,w4a4);
+    const unsigned down_type=ggml_type_of(down_operand);
+    if(down_type==0U)throw std::invalid_argument("A8 prefill: unsupported down WeightOperand");
+    Request resolved=request;
+    if(request.gate_operand!=WeightOperand::from_ggml_type) {
+        const unsigned gt=ggml_type_of(request.gate_operand);
+        if(gt==0U)throw std::invalid_argument("A8 prefill: unsupported gate WeightOperand");
+        resolved.gate_type=gt;
+    }
+    if(request.up_operand!=WeightOperand::from_ggml_type) {
+        const unsigned ut=ggml_type_of(request.up_operand);
+        if(ut==0U)throw std::invalid_argument("A8 prefill: unsupported up WeightOperand");
+        resolved.up_type=ut;
+    }
+    enqueue_prefill(resolved,rows,count,clear_words,gate,up,down_type,down_weights,stream,form,direct_assets,w4a4);
 }
 void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
     const unsigned char* gate,const unsigned char* up,unsigned down_type,const unsigned char* down_weights,hipStream_t stream,int form,DirectBOperands direct_assets,
     const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4) {
     if(resolved_gate_operand(request)==WeightOperand::int4_g128||resolved_up_operand(request)==WeightOperand::int4_g128)
         throw std::invalid_argument("A8 prefill int4_g128 requires the WeightOperand overload");
+    if(resolved_gate_operand(request)!=operand_from_ggml_type(request.gate_type)||
+       resolved_up_operand(request)!=operand_from_ggml_type(request.up_type))
+        throw std::invalid_argument("A8 prefill legacy overload requires matching gate_type/up_type");
     const bool q5k=request.gate_type==13U,q20=gsq_a8::gate_type(request.gate_type);  // every GSQ gate type: dot4 form
     const bool h32=moe_core::h32::paired(request.gate_type,request.up_type,down_type);
     prefill_scale_reuse_state().ran=false;

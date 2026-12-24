@@ -460,6 +460,51 @@ void negotiated_crc_elided_honored() {
     require(send_error && receive_error && commits == 0,
             "crc_elided() == false must keep seam CRC even when verifies_delivery() == true");
 }
+
+// A transport lacking supports_peer_abort() (or returning false) must fail closed during agree().
+void non_abortable_transport_refused() {
+    struct NoAbortMethodLink {
+        End& inner;
+        void send(std::span<const std::byte> b) { inner.send(b); }
+        void receive(std::span<std::byte> b) { inner.receive(b); }
+        void exchange(std::span<const std::byte> out, std::span<std::byte> in) { inner.exchange(out, in); }
+        void abort(const std::string& why) { inner.abort(why); }
+    };
+    struct AbortFalseLink {
+        End& inner;
+        void send(std::span<const std::byte> b) { inner.send(b); }
+        void receive(std::span<std::byte> b) { inner.receive(b); }
+        void exchange(std::span<const std::byte> out, std::span<std::byte> in) { inner.exchange(out, in); }
+        void abort(const std::string& why) { inner.abort(why); }
+        [[nodiscard]] bool supports_peer_abort() const noexcept { return false; }
+    };
+    const pd::Plan plan(whole, windows, early, logits.size(), 13);
+    Mailboxes boxes;
+    End raw_source(boxes, 0U), raw_dest(boxes, 1U);
+    auto expect_invalid = [](auto&& fn, const char* label) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, label);
+    };
+    NoAbortMethodLink no_src{raw_source}, no_dst{raw_dest};
+    expect_invalid([&] {
+        (void)pd::send(no_src, plan, kRequest, [](auto) {}, [](const auto&, auto) {}, [](auto) {});
+    }, "send rejects transport without supports_peer_abort()");
+    expect_invalid([&] {
+        (void)pd::receive(no_dst, plan, kRequest, [](const auto&, auto) {}, [](auto) {});
+    }, "receive rejects transport without supports_peer_abort()");
+    AbortFalseLink f_src{raw_source}, f_dst{raw_dest};
+    expect_invalid([&] {
+        (void)pd::send(f_src, plan, kRequest, [](auto) {}, [](const auto&, auto) {}, [](auto) {});
+    }, "send rejects transport with supports_peer_abort() == false");
+    expect_invalid([&] {
+        (void)pd::receive(f_dst, plan, kRequest, [](const auto&, auto) {}, [](auto) {});
+    }, "receive rejects transport with supports_peer_abort() == false");
+}
 } // namespace
 
 int main() {
@@ -468,6 +513,7 @@ int main() {
         multi_world_and_piece_compatibility();
         landing_pause_and_retry();
         negotiated_crc_elided_honored();
+        non_abortable_transport_refused();
         for (const auto fault : {Fault::request_fault, Fault::layout, Fault::crc, Fault::producer, Fault::restore, Fault::publish,
                                  Fault::none}) loopback(fault);
     } catch (const std::exception& e) {

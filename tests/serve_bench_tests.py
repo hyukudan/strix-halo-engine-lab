@@ -926,6 +926,14 @@ class CohortRegimeCostsEmitter(unittest.TestCase):
         self.assertEqual(by_w[32]["reason"], "exact_identity_different")
         self.assertFalse(by_w[64]["admitted"])
         self.assertEqual(by_w[64]["reason"], "missing_valid_samples")
+        self.assertEqual(
+            by_w[64]["rejections"],
+            dict(
+                incumbent=["partial_active_lanes", "partial_active_lanes"],
+                candidate=["partial_active_lanes", "partial_active_lanes"],
+            ),
+        )
+        self.assertEqual(by_w[8]["rejections"], dict(incumbent=[], candidate=[]))
 
         # Fast tier does not require exact token-ID identity, so C=32 is admitted.
         fast = sb.emit_cohort_regime_costs(
@@ -937,6 +945,22 @@ class CohortRegimeCostsEmitter(unittest.TestCase):
         cand = self._report([self._burst(8, 80.0, 100, max_tokens=256)])
         with self.assertRaises(ValueError):
             sb.emit_cohort_regime_costs([inc], [cand], tier="exact")
+
+    def test_partial_burst_rejection_refuses_width(self):
+        # One failed burst out of two replicates must fail-closed the width even when the other replicate succeeded.
+        inc1 = self._report([self._burst(8, 100.0, 100), self._burst(16, 100.0, 100)])
+        inc2 = self._report([self._burst(8, 100.0, 100), self._burst(16, 100.0, 100, failed=1)])
+        cand1 = self._report([self._burst(8, 80.0, 100), self._burst(16, 80.0, 100)])
+        cand2 = self._report([self._burst(8, 80.0, 100, failed=1), self._burst(16, 80.0, 100)])
+        out = sb.emit_cohort_regime_costs([inc1, inc2], [cand1, cand2], tier="exact", commit="deadbeef01")
+        self.assertEqual(out["costs"], "")
+        by_w = {row["width"]: row for row in out["widths"]}
+        self.assertFalse(by_w[8]["admitted"])
+        self.assertEqual(by_w[8]["reason"], "rejected_bursts")
+        self.assertEqual(by_w[8]["rejections"], dict(incumbent=[], candidate=["failed_requests"]))
+        self.assertFalse(by_w[16]["admitted"])
+        self.assertEqual(by_w[16]["reason"], "rejected_bursts")
+        self.assertEqual(by_w[16]["rejections"], dict(incumbent=["failed_requests"], candidate=[]))
 
     def test_cli_emit_cohort_regime_costs_writes_json(self):
         inc = self._report([self._burst(8, 100.0, 100), self._burst(64, 120.0, 100)])

@@ -210,12 +210,21 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         else {
             if (tw.type != 30U || tw.dims.size() != 2U || tw.dims[0] % 32U) throw std::runtime_error("hy4 dfly: BF16 [K % 32] head");
             const auto K = static_cast<std::uint32_t>(tw.dims[0]), N = static_cast<std::uint32_t>(tw.dims[1]);
-            auto* d = alloc<std::uint8_t>(row_bytes(8U, K) * N);
+            const std::uint64_t q8_bytes = row_bytes(8U, K) * N;
+            auto* d = alloc<std::uint8_t>(q8_bytes);
             check(strix::core::convert_bf16_q8_0(reinterpret_cast<const std::uint16_t*>(tw.p), static_cast<int>(K), static_cast<int>(N), d, s),
                   "dfly rank head q8 convert");
             check(hipStreamSynchronize(s), "dfly rank head q8 convert sync");
             df.rank_head = d;
-            df.bytes += row_bytes(8U, K) * N;
+            df.bytes += q8_bytes;
+            // For v4.1 logit correction, ranking uses the Q8_0 copy and gather uses dfly.lc_out:
+            // the BF16 upload of dfly.lm_head is unused after conversion, so free it.
+            if (df.has_own_lm_head && use_lc) {
+                const void* bf16_ptr = tw.p;
+                const std::uint64_t bf16_bytes = tw.bytes;
+                w.erase("dfly.lm_head");
+                if (free_device(bf16_ptr) && df.bytes >= bf16_bytes) df.bytes -= bf16_bytes;
+            }
         }
     }
     df.on = true;
@@ -354,15 +363,17 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
     //   - hidden_residual (v4.0): y_j' = bf(y_j + C(y_j, E(prev))), gather full LM head [cand][h], score head . y_j'
     //   - logit_low_rank (v4.1): r_j = LC(y_j, E(prev)) [lc_rank], gather dfly.lc_out [cand][lc_rank],
     //                            score base[id] + slot_scale[j] * bf(lc_out[id] . r_j)
-    const auto& head = df.has_own_lm_head ? t("dfly.lm_head") : t("output.weight");
     const HipEmbeddingTable gather_table = logit_corr
         ? [&] {
               const auto& lc_out = t("dfly.lc_out");
               return HipEmbeddingTable{lc_out.p, lc_out.type, df.traits.lc_rank, c.vocab};
           }()
-        : (df.has_own_lm_head ? HipEmbeddingTable{head.p, head.type, c.hidden, c.vocab}
-                              : (head_q8 != nullptr ? HipEmbeddingTable{head_q8, 8U, c.hidden, c.vocab}
-                                                    : HipEmbeddingTable{head.p, head.type, c.hidden, c.vocab}));
+        : [&] {
+              const auto& head = df.has_own_lm_head ? t("dfly.lm_head") : t("output.weight");
+              return (!df.has_own_lm_head && head_q8 != nullptr)
+                  ? HipEmbeddingTable{head_q8, 8U, c.hidden, c.vocab}
+                  : HipEmbeddingTable{head.p, head.type, c.hidden, c.vocab};
+          }();
     const std::uint32_t gwidth = bc::gather_width(df.traits);
     const HipEmbeddingTable embeddings{te.p, te.type, c.hidden, c.vocab};
     std::uint32_t prev = anchor;

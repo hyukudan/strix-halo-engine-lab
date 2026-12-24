@@ -349,7 +349,7 @@ inline constexpr std::uint64_t magic = 0x5354524958504644ULL; // STRIXPFD
 
 template <class Transport>
 inline void agree(Transport& link, const Plan& plan, const Request& request, std::uint64_t role) {
-    bool peer_abort = true;
+    bool peer_abort = false;
     if constexpr (requires { link.supports_peer_abort(); }) peer_abort = link.supports_peer_abort();
     if (!peer_abort || request.id == 0U || request.binding == state::ImportBinding{})
         throw std::invalid_argument("prefill/decode: request binding and abortable transport are required");

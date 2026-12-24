@@ -71,6 +71,9 @@ struct RequestedOptions {
     bool permit_generation_defaults = true;
     bool paired_prefill = false;
     bool lockstep = false;
+    // Optional runtime HIP gcnArchName (e.g. "gfx1151:sramecc-:xnack-"). When empty (offline inspection /
+    // host tests), CohortRegimes resolution uses the compile-time target arch and marks it as assumed.
+    std::string runtime_gpu_arch{};
 };
 struct PrefillCapabilities {
     bool a8_runtime = false;
@@ -180,6 +183,8 @@ struct EffectiveConfig {
     RotaryIdentity rotary_identity;
     std::shared_ptr<const strix::weight::FamilyPlans> weight_plans{};
     qwen::CohortRegimeResolution cohort_regimes{};
+    std::string cohort_regimes_gpu_arch{};
+    bool cohort_regimes_gpu_arch_assumed = true;
 };
 // Inspection knows resolved arithmetic, not an executed workload or its assets.
 // Native qualification callers may attach their actual compiled lineage.
@@ -3326,9 +3331,17 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
             ? std::string_view{} : std::string_view(mode_it->second);
         const std::string_view costs_env = costs_it == result.environment.end()
             ? std::string_view{} : std::string_view(costs_it->second);
+        // Offline effective-config inspection does not open a HIP device: when no runtime device name was queried,
+        // fall back to the compile-time target arch and record that it is assumed (serving passes runner.gpu_arch()).
+        const bool has_runtime_arch = !request.runtime_gpu_arch.empty();
+        const std::string_view resolved_arch = has_runtime_arch
+            ? qwen::normalize_gpu_arch(request.runtime_gpu_arch)
+            : std::string_view(hip::arch::Tuning::value.name);
+        result.cohort_regimes_gpu_arch = std::string(resolved_arch);
+        result.cohort_regimes_gpu_arch_assumed = !has_runtime_arch;
         result.cohort_regimes = qwen::resolve_cohort_regimes(
             o.baseline || env_is(result.environment, "STRIX_BASELINE", "1"),
-            model.name, o.product_profile.profile, mode_env, costs_env, hip::arch::Tuning::value.name);
+            model.name, o.product_profile.profile, mode_env, costs_env, resolved_arch);
     }
     return result;
 }
@@ -3955,6 +3968,9 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         config.cohort_regimes.regimes.enabled()) {
         out << ",\"cohort_regimes\":{\"mode\":" << serve::Json(std::string(config.cohort_regimes.mode)).dump()
             << ",\"costs_source\":" << serve::Json(std::string(config.cohort_regimes.costs_source)).dump()
+            << ",\"gpu_arch\":" << serve::Json(config.cohort_regimes_gpu_arch).dump()
+            << ",\"gpu_arch_source\":"
+            << serve::Json(std::string(config.cohort_regimes_gpu_arch_assumed ? "compile-time-assumed" : "runtime")).dump()
             << ",\"selected\":" << (config.cohort_regimes.regimes.enabled() ? "true" : "false")
             << ",\"map\":" << serve::Json(qwen::format_cohort_regime_summary(config.cohort_regimes.regimes)).dump() << '}';
     }

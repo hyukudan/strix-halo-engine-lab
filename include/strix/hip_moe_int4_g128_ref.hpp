@@ -33,7 +33,7 @@ struct Int4G128Fp32RefBindings {
     float* act_scratch = nullptr;           // [rows, top_k, intermediate] fp32 SwiGLU activation scratch
     float* rawdots = nullptr;               // [rows, top_k, hidden] fp32 per-slot down outputs
     float* combined = nullptr;              // optional [rows, hidden] fp32 weighted slot sum
-    std::uint32_t* status = nullptr;        // optional sticky status word (sets invalid_route on bad expert id)
+    std::uint32_t* status = nullptr;        // required sticky status word (sets invalid_route on bad expert id)
 };
 
 // Enqueues gate/up + SwiGLU (Chunk<int4_g128>), down (Chunk<int4_g128>), and optional weighted combine.

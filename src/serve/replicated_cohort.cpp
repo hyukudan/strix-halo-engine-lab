@@ -1144,14 +1144,31 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
         bool charged = false;
     };
     std::map<std::uint64_t, LaneEntry> lane_states;
-    std::set<std::uint64_t> lane_given_up;       // handles rank 0 still names whose share went here
-    std::deque<std::uint64_t> lane_report;       // given-up handles not yet in a block
+    std::vector<std::uint64_t> lane_given_up;    // sorted handles rank 0 still names whose share went here
+    std::vector<std::uint64_t> lane_report;      // given-up handles not yet in a block
     std::uint64_t lane_budget = 0, lane_bytes = 0, lane_tick = 0;
     bool lane_refused = false;                   // the install of the message before was declined here
     bool lane_save_failed = false;               // the lane file write of the message before failed here
     bool lane_load_failed = false;               // the lane file read of the message before failed here
+    const auto has_given_up = [&](std::uint64_t handle) noexcept -> bool {
+        return std::binary_search(lane_given_up.begin(), lane_given_up.end(), handle);
+    };
+    const auto erase_given_up = [&](std::uint64_t handle) noexcept -> bool {
+        const auto it = std::lower_bound(lane_given_up.begin(), lane_given_up.end(), handle);
+        if (it == lane_given_up.end() || *it != handle) return false;
+        lane_given_up.erase(it);
+        return true;
+    };
+    // Pre-reserve give_up storage before bad_alloc-guarded paths so recording a failure cannot itself allocate.
+    const auto reserve_give_up = [&](std::size_t extra) {
+        if (lane_given_up.capacity() - lane_given_up.size() < extra)
+            lane_given_up.reserve(lane_given_up.size() + extra);
+        if (lane_report.capacity() - lane_report.size() < extra)
+            lane_report.reserve(lane_report.size() + extra);
+    };
     const auto give_up = [&](std::uint64_t handle) {
-        lane_given_up.insert(handle);
+        const auto it = std::lower_bound(lane_given_up.begin(), lane_given_up.end(), handle);
+        if (it == lane_given_up.end() || *it != handle) lane_given_up.insert(it, handle);
         lane_report.push_back(handle);
     };
     const auto shrink_lane_states = [&](std::uint64_t keep) {
@@ -1172,6 +1189,8 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
             give_up(handle);
             return false;
         }
+        // Reserve capacity for any evictions before mutating lane_states so shrink_lane_states cannot throw.
+        reserve_give_up(lane_states.size() + 1U);
         const std::uint64_t bytes = state.bytes;
         const auto [it, inserted] = lane_states.emplace(handle, LaneEntry{std::move(state), ++lane_tick, charged});
         if (inserted && charged) lane_bytes += bytes;
@@ -1186,10 +1205,10 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
             {
                 const auto listed = static_cast<std::uint32_t>(std::min<std::size_t>(lane_report.size(), kFeedbackHandles));
                 for (std::uint32_t i = 0; i < listed; ++i) {
-                    out[kWInline + 2U * i] = lo(lane_report.front());
-                    out[kWInline + 2U * i + 1U] = hi(lane_report.front());
-                    lane_report.pop_front();
+                    out[kWInline + 2U * i] = lo(lane_report[i]);
+                    out[kWInline + 2U * i + 1U] = hi(lane_report[i]);
                 }
+                if (listed != 0U) lane_report.erase(lane_report.begin(), lane_report.begin() + listed);
                 out[kFHandles] = listed;
                 out[kFFlags] = (lane_report.empty() ? 0U : kFbMore) | (lane_refused ? kFbRefused : 0U) |
                                (lane_save_failed ? kFbSaveFailed : 0U) | (lane_load_failed ? kFbLoadFailed : 0U);
@@ -1394,7 +1413,7 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 } else if (records[at] == kRecLaneCapture) {
                     const auto r = records.subspan(at + 2U, kLaneCaptureWords);
                     const std::uint64_t handle = join(r[4], r[5]);
-                    if (lane_states.count(handle) != 0U || lane_given_up.count(handle) != 0U)
+                    if (lane_states.count(handle) != 0U || has_given_up(handle))
                         throw pair::ProtocolError("cohort replica: lane state handle reused");
                     const auto purpose = static_cast<CohortBackend::LaneStatePurpose>(r[3]);
                     keep_lane_state(handle, local.capture_lane(r[0], join(r[1], r[2]), purpose),
@@ -1412,7 +1431,7 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     // answer goes back in the next block and rank 0 returns its lane to a fresh one. Only a handle rank
                     // 0 never captured is a protocol error.
                     if (it == lane_states.end()) {
-                        if (lane_given_up.count(handle) == 0U)
+                        if (!has_given_up(handle))
                             throw pair::ProtocolError("cohort replica: restore of an unknown lane state");
                         lane_refused = true;
                     } else if (!local.restore_lane(r[0], it->second.state, join(r[1], r[2]))) {
@@ -1425,11 +1444,10 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     const std::size_t n = records[at + 1U];
                     const auto r = records.subspan(at + 2U, n);
                     const std::uint64_t handle = join(r[0], r[1]);
-                    const std::string file = words_path(r) + ".r1";
                     if (records[at] == kRecLaneSave) {
                         const auto it = lane_states.find(handle);
                         if (it == lane_states.end()) {
-                            if (lane_given_up.count(handle) == 0U)
+                            if (!has_given_up(handle))
                                 throw pair::ProtocolError("cohort replica: save of an unknown lane state");
                             lane_save_failed = true;
                         } else {
@@ -1437,17 +1455,21 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                             // rank's share goes under the same path on its own disk. A disk or host allocation error
                             // here reports failure back to rank 0 (which aborts manifest publication) without stopping
                             // the pair.
-                            const std::filesystem::path file_path(file);
-                            const auto parent = file_path.parent_path();
-                            const auto fail_save = [&](const char* what) {
+                            std::string file;
+                            std::filesystem::path file_path;
+                            std::filesystem::path parent;
+                            const auto fail_save = [&](const char* what) noexcept {
                                 std::fprintf(stderr, "cohort replica: rank 1 save_lane_state failed (%s): %s\n",
-                                             file.c_str(), what);
+                                             file.empty() ? "<unbuilt-path>" : file.c_str(), what);
                                 std::error_code ec;
-                                std::filesystem::remove(file_path, ec);
+                                if (!file_path.empty()) std::filesystem::remove(file_path, ec);
                                 if (!parent.empty()) std::filesystem::remove(parent, ec);  // only if empty
                                 lane_save_failed = true;
                             };
                             try {
+                                file = words_path(r) + ".r1";
+                                file_path = std::filesystem::path(file);
+                                parent = file_path.parent_path();
                                 if (!parent.empty()) session::checkpoint_io::create_directories(parent, true);
                                 local.save_lane_state(it->second.state, file);
                                 it->second.used = ++lane_tick;
@@ -1462,29 +1484,21 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                             }
                         }
                     } else {
-                        if (lane_states.count(handle) != 0U || lane_given_up.count(handle) != 0U)
+                        if (lane_states.count(handle) != 0U || has_given_up(handle))
                             throw pair::ProtocolError("cohort replica: lane state handle reused");
-                        session::RankState loaded;
-                        bool loaded_ok = false;
-                        const auto fail_load = [&](const char* what) {
+                        // Reserve give_up storage before entering the bad_alloc-guarded load/keep path so that
+                        // reporting a host allocation failure inside fail_load cannot itself allocate or throw.
+                        reserve_give_up(1U);
+                        std::string file;
+                        const auto fail_load = [&](const char* what) noexcept {
                             std::fprintf(stderr, "cohort replica: rank 1 load_lane_state failed (%s): %s\n",
-                                         file.c_str(), what);
+                                         file.empty() ? "<unbuilt-path>" : file.c_str(), what);
                             give_up(handle);
                             lane_load_failed = true;
                         };
                         try {
-                            loaded = local.load_lane_state(file);
-                            loaded_ok = true;
-                        } catch (const pair::ProtocolError&) {
-                            throw;
-                        } catch (const DeviceAllocationError&) {
-                            throw;
-                        } catch (const std::runtime_error& e) {
-                            fail_load(e.what());
-                        } catch (const std::bad_alloc& e) {
-                            fail_load(e.what());
-                        }
-                        if (loaded_ok) {
+                            file = words_path(r) + ".r1";
+                            auto loaded = local.load_lane_state(file);
                             const std::uint64_t loaded_bytes = loaded.bytes;
                             if (!keep_lane_state(handle, std::move(loaded), true)) {
                                 std::fprintf(stderr,
@@ -1493,6 +1507,14 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                                              static_cast<unsigned long long>(lane_budget));
                                 lane_load_failed = true;
                             }
+                        } catch (const pair::ProtocolError&) {
+                            throw;
+                        } catch (const DeviceAllocationError&) {
+                            throw;
+                        } catch (const std::runtime_error& e) {
+                            fail_load(e.what());
+                        } catch (const std::bad_alloc& e) {
+                            fail_load(e.what());
                         }
                     }
                     at += 2U + n;
@@ -1541,7 +1563,7 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     if (const auto it = lane_states.find(handle); it != lane_states.end()) {
                         if (it->second.charged) lane_bytes -= it->second.state.bytes;
                         lane_states.erase(it);
-                    } else if (lane_given_up.erase(handle) == 0U) {
+                    } else if (!erase_given_up(handle)) {
                         throw pair::ProtocolError("cohort replica: drop of an unknown lane state");
                     }
                     at += 2U + kLaneDropWords;

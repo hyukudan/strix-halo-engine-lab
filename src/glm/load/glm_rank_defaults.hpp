@@ -1033,8 +1033,10 @@ inline void apply_env(const Effective& e, const std::function<void(const char*, 
 }
 
 // Post-transport reconciliation when open_pair() opened a direct DeviceExchange: profile-selected packed prefill/decode
-// wires and pair-run-ahead that require SeqparExchange or XferExchange decline cleanly to FP32 / off with recorded
-// declines, while explicitly requested switches stay armed so Engine::Impl still refuses them.
+// wires that require SeqparExchange or XferExchange decline cleanly to FP32 with recorded declines, while explicitly
+// requested packed wire switches stay armed so Engine::Impl still refuses them. STRIX_GLM_PAIR_RUN_AHEAD=1 is an exact
+// schedule whose contract is to decline cleanly (rather than refuse) on any route without XferExchange, so it declines
+// here to match resolve(direct_available=true) and keep the peer hello / effective config consistent with Engine::Impl.
 inline void apply_direct_route(Effective& e, bool direct_available,
                                const std::function<void(const char*, const char*)>& setenv_overwrite,
                                const EnvGet& env = process_env()) {

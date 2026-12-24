@@ -858,12 +858,25 @@ void test_prefill_wire_seqpar_route() {
         CHECK(overwritten["STRIX_GLM_PF_WIRE_BF16"] == "0");
         CHECK(live.decode_xch.value == "comm" && !live.decode_wire.packed());
         auto live_explicit = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}),
-                                         lookup(Env{{"STRIX_GLM_PF_WIRE_BF16", "1"}, {"STRIX_GLM_XPORT_FMT", "bf16"}}));
+                                         lookup(Env{{"STRIX_GLM_PF_WIRE_BF16", "1"},
+                                                    {"STRIX_GLM_XPORT_FMT", "bf16"},
+                                                    {"STRIX_GLM_PAIR_RUN_AHEAD", "1"}}));
+        CHECK(live_explicit.pair_run_ahead.on);
         overwritten.clear();
         rd::apply_direct_route(live_explicit, true, [&](const char* k, const char* v) { overwritten[k] = v; },
-                               lookup(Env{{"STRIX_GLM_PF_WIRE_BF16", "1"}, {"STRIX_GLM_XPORT_FMT", "bf16"}}));
+                               lookup(Env{{"STRIX_GLM_PF_WIRE_BF16", "1"},
+                                          {"STRIX_GLM_XPORT_FMT", "bf16"},
+                                          {"STRIX_GLM_PAIR_RUN_AHEAD", "1"}}));
         CHECK(live_explicit.wire_bf16_on && !overwritten.contains("STRIX_GLM_PF_WIRE_BF16"));
         CHECK(live_explicit.decode_wire.packed());
+        CHECK(!live_explicit.pair_run_ahead.on &&
+              live_explicit.pair_run_ahead.reason.rfind("declined: ", 0) == 0);
+        // Explicit --decode-xch xfer keeps both decode_xch and pair_run_ahead armed on direct routes.
+        auto live_xfer = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv", "--decode-xch", "xfer"}),
+                                     lookup(Env{{"STRIX_GLM_PAIR_RUN_AHEAD", "1"}}));
+        rd::apply_direct_route(live_xfer, true, [&](const char* k, const char* v) { overwritten[k] = v; },
+                               lookup(Env{{"STRIX_GLM_PAIR_RUN_AHEAD", "1"}}));
+        CHECK(live_xfer.decode_xch.value == "xfer" && live_xfer.pair_run_ahead.on);
     }
     const auto on = rd::resolve(rd::scan({"--profile", "fast", "--prefill", "gemv"}), lookup(Env{}));
     CHECK(on.wire_bf16_on && on.wire_bf16_qualification == "fast-gate-v2-pass");
