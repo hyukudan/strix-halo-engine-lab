@@ -159,6 +159,7 @@ struct HipMtpWindowVerifier::Impl {
     // Min-p controller (D-022): owner cost per cycle (draft included), serial cost per emitted token,
     // per-bin acceptance; host logic in MtpMinPWindowController.
     float min_probability=0.0F;
+    float depth1_min_probability=0.0F;
     // Candidate rows from `external_first` on were proposed by another source (context n-grams) with
     // their own learned acceptance: used to size the next window, never fed to the draft calibration.
     std::size_t external_first=SIZE_MAX;
@@ -395,12 +396,14 @@ struct HipMtpWindowVerifier::Impl {
          maximum_history_intervals(policy.capture.maximum_history_intervals),bounded(policy.bounded_window_rollback),
          require_width_identity(policy.require_width_identity),width_proof(std::move(policy.width_proof)),
          width_identities(std::move(policy.width_identities)),min_probability(policy.min_probability),
+         depth1_min_probability(policy.depth1_min_probability.value_or(policy.min_probability)),
          timing_independent(policy.timing_independent_schedule),agree_window(std::move(policy.agree_window)) {
         require(target && resource_owner && resources.session_state_layout && !w.empty() &&
             resources.session_state_memory==&target->memory_owner()->state() &&
             resources.scratch==&target->memory_owner()->scratch() &&
             resources.model_weights==&target->weights_owner()->binding() &&
-            min_probability>=0.0F && min_probability<=1.0F,"MTP window verifier requires actual target owners");
+            min_probability>=0.0F && min_probability<=1.0F &&
+            depth1_min_probability>=0.0F && depth1_min_probability<=1.0F,"MTP window verifier requires actual target owners");
         for(const auto& candidate:w) require(!!candidate,"MTP window verifier requires actual closed all-row target owners");
         std::sort(w.begin(),w.end(),[](const auto& a,const auto& b){return a->logical_rows()<b->logical_rows();});
         for(const auto& candidate:w) {
@@ -433,13 +436,13 @@ struct HipMtpWindowVerifier::Impl {
             const auto model=cost && std::string_view(cost)=="legacy"?MtpWindowCostEstimate::Model::legacy:MtpWindowCostEstimate::Model::robust;
             std::vector<std::uint32_t> rows;for(const auto& o:owners) rows.push_back(o.rows);
             minp=std::make_unique<MtpMinPWindowController>(std::move(rows),min_probability,model,64,timing_independent,price_draft_steps);
-            if(policy.depth1_min_probability) minp->set_depth1_min_probability(*policy.depth1_min_probability);
+            minp->set_depth1_min_probability(depth1_min_probability);
         }
         if(prefix && mtp_depth_controller_enabled() && !timing_independent) {
             require(!target->token_sampler(),"depth MTP controller requires greedy selection");
             std::vector<std::uint32_t> rows;for(const auto& o:owners)rows.push_back(o.rows);
             depth=std::make_unique<MtpDepthWindowController>(std::move(rows),min_probability,mtp_depth_domain_prior());
-            if(policy.depth1_min_probability) depth->set_depth1_min_probability(*policy.depth1_min_probability);
+            depth->set_depth1_min_probability(depth1_min_probability);
         }
         // The survival controller prices options by measured time: never with a timing-independent schedule.
         survival=prefix && hip_mtp_survival_controller() && !timing_independent;
@@ -791,7 +794,8 @@ std::uint32_t HipMtpWindowVerifier::cohort_rows(const SerialSessionContext& sess
     std::uint32_t want=2U;
     if(i.min_probability>0.0F && probabilities.size()==candidates.size()) {
         std::uint32_t lead=1U;
-        while(lead-1U<probabilities.size() && probabilities[lead-1U]>=i.min_probability) ++lead;
+        while(lead-1U<probabilities.size() &&
+              probabilities[lead-1U]>=(lead-1U==0U?i.depth1_min_probability:i.min_probability)) ++lead;
         want=std::max(want,lead);
     } else want=std::max<std::uint32_t>(want,static_cast<std::uint32_t>(candidates.size())+1U);
     for(const auto& o:i.owners) if(o.rows>=want && i.fits(session,o,candidates.size(),budget)) return o.rows;
@@ -1282,6 +1286,7 @@ void HipMtpWindowVerifier::begin_session() {
         if(i.depth) {
             std::vector<std::uint32_t> rows;for(const auto& o:i.owners)rows.push_back(o.rows);
             i.depth=std::make_unique<MtpDepthWindowController>(std::move(rows),i.min_probability,mtp_depth_domain_prior());
+            i.depth->set_depth1_min_probability(i.depth1_min_probability);
         }
         for(auto& o:i.owners)o.warmed=false;
         for(auto& option:i.options)option=Impl::Option{option.owner,option.active};

@@ -615,10 +615,10 @@ public:
             }
             drafter_ = std::make_unique<sp::dflash::PostMixDrafter>(b);
             proposer_ = drafter_->block_proposer();
-            // When no companion MTP sidecar is loaded, keep burst gears + logistic width_cut active
-            // without wasting SourceArbiter owner-probe cycles yielding to an absent owner drafter.
-            if (b.width_adapt && (!engine.has_mtp() || o.mtp_depth == 0U))
-                (void)proposer_->sampling(0.0, 0ULL, true);
+            // The serve route selects among ContextDraft copy-first, DFlash-2, and MTP externally;
+            // keep burst gears + logistic width_cut active without SourceArbiter misattributing
+            // copy-first / wide-copy cycles to MTP and shutting off DFlash-2.
+            if (b.width_adapt) (void)proposer_->sampling(0.0, 0ULL, true);
             const auto& c = drafter_->config();
             const std::uint32_t model_default_cuda =
                 qx::kShape.name == strix::model_data::qwen4_35b_a3b::name
