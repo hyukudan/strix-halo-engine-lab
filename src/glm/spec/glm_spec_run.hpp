@@ -119,6 +119,7 @@ private:
     std::unique_ptr<strix::spec::ContextProposer> proposer_;  // STRIX_SPEC_ARBITER=1 only
     std::unique_ptr<strix::spec::ArmSelector> selector_;
     bool lookup_available_ = false;
+    bool plain_available_ = false;
     strix::spec::SpecStats stats_;
 };
 }  // namespace strix::glm::spec

@@ -107,6 +107,13 @@ private:
     std::uint32_t trials_[8][8] = {}, successes_[8][8] = {};
 };
 
+// Layer 45 catch-up already paid for seed.draft; a gate-open seed must not be discarded by "plain" probes.
+inline bool has_paid_mtp_seed(bool has_seed, bool adaptive, const CostTable& table,
+                              const Calibration& calibration, float seed_confidence) {
+    if (!has_seed) return false;
+    return !adaptive || window_gate_open(table, calibration.probability(1, seed_confidence));
+}
+
 // ---- KDA rows of one slot with deferred replay (design notes section 3.2).
 // The committed state lags the committed text by the `pending` rows of the last verify (rows 0 .. m). The next verify
 // first applies the pending rows to the committed state (kda_step each, outputs discarded), stores that state once,

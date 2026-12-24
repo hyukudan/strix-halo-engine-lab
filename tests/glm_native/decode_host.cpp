@@ -1,5 +1,6 @@
 // CPU-only decode contract tests: no CUDA runtime, device or model data.
 #include "cuda/models/glm/producer/runtime.hpp"
+#include "cuda/models/glm/producer/spec_policy.hpp"
 #include "cuda/models/glm/dsa_semantics.hpp"
 #include "cuda/models/glm/producer/decode_command.hpp"
 #include "cuda/models/glm/producer/session.hpp"
@@ -1447,9 +1448,126 @@ void glm_tier_policy_tests(){
         check(eff.tier_disk_queue!=disk_queue_regime&&disk_auto_readers(eff)>1,"env disk_queue=auto satisfies landing-blocks gate");
     }
 }
+void glm1_spec_policy_tests(){
+    namespace ss=strix::spec;
+    // 1. DecodeOptions defaults match models/glm-5.3-flash.toml [drafter.policy.rtx].
+    {
+        const DecodeOptions d{};
+        check(d.mtp_spec==::strix::model_data::glm_5_3_flash::drafter::policy::rtx::mtp&&d.mtp_spec,
+              "DecodeOptions::mtp_spec defaults true per glm-5.3-flash.toml");
+        check(d.spec_lookup==::strix::model_data::glm_5_3_flash::drafter::policy::rtx::lookup&&d.spec_lookup,
+              "DecodeOptions::spec_lookup defaults true per glm-5.3-flash.toml");
+        check(d.mtp_draft_k==cuda_spec_max_drafts&&d.mtp_draft_k==3U,
+              "DecodeOptions::mtp_draft_k defaults to 3 (max_lookup_drafts)");
+        check(cuda_plain_step_seeds_draft(true)&&!cuda_plain_step_seeds_draft(false),
+              "plain steps under mtp_spec always keep enqueue_draft active after Layer 45");
+    }
+    // 2. Adaptive MTP chain depth K = 1..3: ramps to 3 on accepts, drops to 1 on reject, clamps to rows-1 & max_k.
+    {
+        MtpChainDepth chain(3U);
+        check(chain.current_k()==2U&&chain.target_k(3U)==2U&&chain.target_k(1U)==1U&&chain.target_k(0U)==0U,
+              "MtpChainDepth starts at min(2, max_k) and clamps to available drafts");
+        chain.observe(2U,2U);
+        check(chain.current_k()==3U&&chain.target_k(3U)==3U,"full acceptance ramps K from 2 to 3");
+        chain.observe(3U,3U);
+        check(chain.current_k()==3U,"K stays capped at max_k=3");
+        chain.observe(3U,1U);
+        check(chain.current_k()==2U,"partial acceptance adjusts K to accepted+1");
+        chain.observe(2U,0U);
+        check(chain.current_k()==1U,"zero acceptance drops immediately back to K=1 (already-paid seed)");
+        chain.observe(1U,1U);
+        check(chain.current_k()==2U,"accepted K=1 seed ramps back to K=2");
+        MtpChainDepth pinned(1U);
+        check(pinned.current_k()==1U&&pinned.target_k(3U)==1U,"max_k=1 pins K=1");
+        pinned.observe(1U,1U);
+        check(pinned.current_k()==1U,"max_k=1 never exceeds 1");
+    }
+    // 3. Death-spiral regression:
+    //    (a) Prefill seeds have_draft=true -> Pass 0 selects mtp_arm directly (never wastes Pass 0 on 1-token seed).
+    //    (b) Cold start with have_draft=false -> mtp_arm unavailable, Pass 0 falls back to plain_arm which re-seeds
+    //        have_draft=true, never corrupting mtp_arm's EWMA with a 1-token seed step.
+    //    (c) If plain_arm wins temporarily during a low-acceptance spell, keeping seed=true (have_draft=true) lets
+    //        mtp_arm draft real tokens on re-probe and win back instead of locking out forever at 0% speculation.
+    {
+        bool have_draft=true;
+        ss::Proposal lookup{};
+        ss::ArmSelector sel;
+        bind_cuda_spec_selector(sel,have_draft,lookup);
+        const auto arm0=select_cuda_spec_arm(sel,false,have_draft,lookup,100U,4U);
+        check(arm0==cuda_mtp_arm,"prefill-seeded have_draft=true selects mtp_arm on Pass 0");
+    }
+    {
+        bool have_draft=false;
+        ss::Proposal lookup{};
+        ss::ArmSelector sel;
+        bind_cuda_spec_selector(sel,have_draft,lookup);
+        const std::array<std::uint32_t,1> one{7U};
+        const std::array<std::uint32_t,2> two{7U,8U};
+        const auto arm0=select_cuda_spec_arm(sel,false,have_draft,lookup,100U,4U);
+        check(arm0==cuda_plain_arm&&sel.stats(cuda_mtp_arm).passes==0U,
+              "have_draft=false gates mtp_arm out on Pass 0 (no wasted 1-token mtp probe)");
+        // plain_arm runs decode_step with seed=true -> restores have_draft=true.
+        have_draft=cuda_plain_step_seeds_draft(true);
+        sel.end_pass(arm0,one,50.0);
+        check(have_draft,"plain step re-seeds have_draft=true");
+        // Subsequent steps: mtp_arm becomes active/probed and wins back because have_draft stays true.
+        unsigned mtp_passes=0;
+        for(unsigned step=1;step<80;++step){
+            const auto arm=select_cuda_spec_arm(sel,false,have_draft,lookup,100U+step,4U);
+            if(arm==cuda_mtp_arm){
+                check(have_draft,"mtp_arm only runs when have_draft is true");
+                ++mtp_passes;
+                sel.end_pass(arm,two,55.0);  // 2 tokens / 55 ms > 1 token / 50 ms
+            }else{
+                have_draft=cuda_plain_step_seeds_draft(true);
+                sel.end_pass(arm,one,50.0);
+            }
+        }
+        check(mtp_passes>=50U&&sel.active()==cuda_mtp_arm,
+              "no death spiral: mtp_arm recovers from cold start and wins active arm");
+    }
+    {
+        // Even when plain_arm wins a low-acceptance regime (e.g. without fast-exit), keeping have_draft=true
+        // lets mtp_arm draft real tokens on re-probe and win back instead of locking out forever.
+        bool have_draft=true;
+        ss::Proposal lookup{};
+        ss::ArmSelectorConfig cfg;
+        cfg.exit_after=0;
+        cfg.retire_after=0;
+        ss::ArmSelector sel(cfg);
+        bind_cuda_spec_selector(sel,have_draft,lookup);
+        const std::array<std::uint32_t,1> one{7U};
+        const std::array<std::uint32_t,3> three{7U,8U,9U};
+        // Low-acceptance spell: mtp emits 1 token slower than plain -> plain wins active arm.
+        for(unsigned step=0;step<30;++step){
+            const auto arm=select_cuda_spec_arm(sel,false,have_draft,lookup,200U+step,4U);
+            if(arm==cuda_mtp_arm) sel.end_pass(arm,one,60.0);
+            else { have_draft=cuda_plain_step_seeds_draft(true); sel.end_pass(arm,one,50.0); }
+        }
+        check(sel.active()==cuda_plain_arm&&have_draft,"plain_arm took over during low acceptance while preserving have_draft=true");
+        // High-acceptance regime returns: when ArmSelector re-probes mtp_arm, have_draft is STILL true so mtp wins back!
+        for(unsigned step=30;step<140;++step){
+            const auto arm=select_cuda_spec_arm(sel,false,have_draft,lookup,200U+step,4U);
+            if(arm==cuda_mtp_arm){
+                check(have_draft,"mtp_arm re-probe has have_draft=true (no permanent lockout)");
+                sel.end_pass(arm,three,60.0);  // 3 tokens / 60 ms >> 1 token / 50 ms
+            }else{
+                have_draft=cuda_plain_step_seeds_draft(true);
+                sel.end_pass(arm,one,50.0);
+            }
+        }
+        check(sel.active()==cuda_mtp_arm,"mtp_arm wins back after re-probe (death spiral eliminated)");
+        // Lookup arm activates when proposal is non-empty and spec_always respects have_draft.
+        lookup.tokens={11U,12U,13U};
+        check(select_cuda_spec_arm(sel,true,false,lookup,350U,4U)==cuda_lookup_arm,"spec_always picks lookup when available");
+        lookup.tokens.clear();
+        check(select_cuda_spec_arm(sel,true,false,lookup,351U,4U)==cuda_plain_arm,"spec_always falls back to plain if have_draft=false");
+        check(select_cuda_spec_arm(sel,true,true,lookup,352U,4U)==cuda_mtp_arm,"spec_always picks mtp when have_draft=true");
+    }
+}
 int main(int argc,char** argv){try{
     if(argc<2||argc>3)throw std::runtime_error("usage: decode_host BUILD_DIR [RECEIPT_ARTIFACT]");
-    dsa_short_skip_tests();session_tests();kda_schedule_tests();head_tests();catalog_tests();extent_tests(argv[1]);slot_tests();
+    dsa_short_skip_tests();glm1_spec_policy_tests();session_tests();kda_schedule_tests();head_tests();catalog_tests();extent_tests(argv[1]);slot_tests();
 #ifdef GLM_TIERSTREAM_LIBRARY
     tier_budget_tests();
 #endif

@@ -38,6 +38,12 @@ public:
     virtual void release(unsigned layer,void* stream)=0;
     // Throws when the token must be discarded (miss/abort/device timeout).
     virtual void end_token()=0;
+    // Single-layer step (between tokens) for MTP draft chaining on Layer 45.
+    virtual bool supports_single_layer_step()const{return false;}
+    virtual void begin_layer_token(unsigned layer,unsigned position){(void)layer;(void)position;throw std::runtime_error("single-layer step unsupported");}
+    virtual void acquire_single_layer(unsigned layer,const std::uint32_t* ids_device,unsigned count,void* stream){(void)layer;(void)ids_device;(void)count;(void)stream;throw std::runtime_error("single-layer step unsupported");}
+    virtual void release_single_layer(unsigned layer,void* stream){(void)layer;(void)stream;throw std::runtime_error("single-layer step unsupported");}
+    virtual void end_layer_token(){throw std::runtime_error("single-layer step unsupported");}
     virtual Json collect_stats()=0;
     virtual void reset_cache(bool open)=0;
     // A failure after begin_token: retire ownership so the next token reports

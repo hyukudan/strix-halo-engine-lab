@@ -1052,11 +1052,12 @@ class WindowTests(unittest.TestCase):
         self.assertIsNone(dw.arguments(['--build', '.', '--model', 'M', '--prompt-dir', 'P']).dsa_short_skip)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             dw.arguments(['--build', '.', '--model', 'M', '--prompt-dir', 'P', '--dsa-short-skip', '2'])
-        # Host-only wiring check: no CUDA compilation. Both decode MTP sites carry the
-        # option; ordinary prefill constructs calls without opting in.
+        # Host-only wiring check: no CUDA compilation. All three decode MTP sites
+        # (decode_step, verify_drafts, chain_mtp_drafts) carry the option; ordinary
+        # prefill constructs calls without opting in.
         runtime = (ROOT/'src/cuda/models/glm/producer/runtime.cu').read_text()
         self.assertIn('v.short_skip=dopt.dsa_short_skip;', runtime)
-        self.assertEqual(runtime.count('m1.dsa_short_skip=dopt.dsa_short_skip;'), 2)
+        self.assertEqual(runtime.count('m1.dsa_short_skip=dopt.dsa_short_skip;'), 3)
         dsa = (ROOT/'src/cuda/models/glm/dsa.cu').read_text()
         self.assertIn('d.short_skip=v.dsa_short_skip;', dsa)
         self.assertIn('dsa_short_skip_eligible(v.short_skip,v.rows,v.first)', dsa)
