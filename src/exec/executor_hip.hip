@@ -66,19 +66,29 @@ struct HipRuntimeOps {
 
             int dev = 0;
             int integrated = 0;
-            if (owns_stream && hipGetDevice(&dev) == hipSuccess &&
-                hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess && integrated != 0) {
-                StepReplayBlock* mapped_host = nullptr;
-                void* mapped_dev = nullptr;
-                if (hipHostMalloc(reinterpret_cast<void**>(&mapped_host), sizeof(StepReplayBlock),
-                                  hipHostMallocMapped) == hipSuccess) {
-                    if (hipHostGetDevicePointer(&mapped_dev, mapped_host, 0) == hipSuccess && mapped_dev != nullptr) {
-                        descriptor_host = mapped_host;
-                        descriptor_dev = static_cast<StepReplayBlock*>(mapped_dev);
-                        std::construct_at(descriptor_host);
-                    } else {
-                        (void)hipHostFree(mapped_host);
+            if (owns_stream) {
+                if (hipGetDevice(&dev) == hipSuccess &&
+                    hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess) {
+                    if (integrated != 0) {
+                        StepReplayBlock* mapped_host = nullptr;
+                        void* mapped_dev = nullptr;
+                        if (hipHostMalloc(reinterpret_cast<void**>(&mapped_host), sizeof(StepReplayBlock),
+                                          hipHostMallocMapped) == hipSuccess) {
+                            if (hipHostGetDevicePointer(&mapped_dev, mapped_host, 0) == hipSuccess &&
+                                mapped_dev != nullptr) {
+                                descriptor_host = mapped_host;
+                                descriptor_dev = static_cast<StepReplayBlock*>(mapped_dev);
+                                std::construct_at(descriptor_host);
+                            } else {
+                                (void)hipHostFree(mapped_host);
+                                (void)hipGetLastError();
+                            }
+                        } else {
+                            (void)hipGetLastError();
+                        }
                     }
+                } else {
+                    (void)hipGetLastError();
                 }
             }
             if (!descriptor_dev) {

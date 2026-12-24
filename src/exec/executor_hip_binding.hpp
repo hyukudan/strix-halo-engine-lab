@@ -136,7 +136,6 @@ public:
             binding_ = std::move(snapshot);
         }
         source_ = &program;
-        binding_source_ = &binding;
         key_ = program.key;
         identity_ = program.identity;
         epoch_ = epoch;
@@ -145,7 +144,7 @@ public:
 
     [[nodiscard]] bool matches(const Program& program, std::uint64_t epoch,
                                const HipProgramBinding& binding) const noexcept {
-        return &program == source_ && &binding == binding_source_ && program.identity == identity_ && epoch == epoch_;
+        return &program == source_ && program.identity == identity_ && epoch == epoch_ && binding == binding_;
     }
 
 private:
@@ -166,7 +165,6 @@ private:
     }
 
     const Program* source_ = nullptr;
-    const HipProgramBinding* binding_source_ = nullptr;
     ProgramKey key_{};
     std::uint64_t identity_ = 0;
     std::uint64_t epoch_ = 0;
@@ -199,7 +197,13 @@ public:
 
     explicit HipExecutorCore(Ops& ops, bool enable_replay)
         : ops_(ops), replay_(enable_replay && hip_graph_replay_env_enabled()) {
-        for (auto& slot : slots_) ops_.allocate_slot(slot);
+        std::size_t allocated = 0;
+        try {
+            for (; allocated < slots_.size(); ++allocated) ops_.allocate_slot(slots_[allocated]);
+        } catch (...) {
+            for (std::size_t j = 0; j <= allocated && j < slots_.size(); ++j) ops_.destroy_slot(slots_[j]);
+            throw;
+        }
     }
 
     ~HipExecutorCore() {
@@ -306,6 +310,7 @@ private:
 
         const bool rebind = action == GraphAction::rebind;
         cached.binding.remember(program, epoch_, false, binding);
+        if (in_flight_ > 0U && cached.exec != GraphExec{}) ops_.sync_streams();
         if (!rebind) ops_.destroy_graph(cached.exec);
         ++cached.stats.captures;
 
