@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -202,12 +203,13 @@ private:
     void save_disk_root(const session::PrefixSnapshot& snap, std::string_view cache_template) noexcept;
     [[nodiscard]] std::shared_ptr<const session::PrefixSnapshot> load_disk_root(
         std::span<const std::uint32_t> prompt, std::uint32_t stable_prefix,
-        std::string_view cache_template) noexcept;
+        std::string_view cache_template, std::string* out_prefix_hash = nullptr) noexcept;
 
     CohortBackend& backend_;
     CohortRetention retention_;
     std::string disk_root_dir_;
     bool disk_root_enabled_ = false;
+    std::set<std::string> disk_root_repair_;  // prefix hashes that failed/refused load and must not skip save
     std::vector<session::KvHandle> lane_handle_;  // per backend lane: its lease while a request holds the lane
     std::vector<std::uint32_t> slot_lane_;        // per store slot: the backend lane of its live lease
     struct ResidentLane {

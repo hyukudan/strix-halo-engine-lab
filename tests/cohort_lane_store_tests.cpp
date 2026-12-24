@@ -160,14 +160,20 @@ public:
         if (fail_save) throw std::runtime_error("device read-back failed");  // after the share reached the disk
     }
     session::RankState load_lane_state(const std::string& file) override {
+        if (on_load_lane_state) on_load_lane_state(file);
         const auto bytes = lane_state_file::read(file, "fake-lane-rows-v1");
+        if (on_after_load_lane_state) on_after_load_lane_state(file);
         auto rows = std::make_shared<Rows>(bytes.size() / sizeof(std::uint32_t));
         if (!bytes.empty()) std::memcpy(rows->data(), bytes.data(), bytes.size());
         ++loads;
-        return {std::shared_ptr<const Rows>(std::move(rows)), bytes.size()};
+        const auto reported_bytes = load_bytes_override != 0U ? load_bytes_override : static_cast<std::uint64_t>(bytes.size());
+        return {std::shared_ptr<const Rows>(std::move(rows)), reported_bytes};
     }
     int saves = 0, loads = 0;
     bool fail_save = false;
+    std::uint64_t load_bytes_override = 0U;
+    std::function<void(const std::string&)> on_load_lane_state;
+    std::function<void(const std::string&)> on_after_load_lane_state;
 
     bool reusable = false, decline = false, fail = false, fail_capture = false;
     std::uint64_t prompt_rows = 0, own_restores = 0, own_captures = 0, restores = 0;
@@ -1601,6 +1607,276 @@ void test_disk_root_persistence() {
     fs::remove_all(dir);
 }
 
+void test_disk_root_fault_containment() {
+    namespace fs = std::filesystem;
+    namespace io = session::checkpoint_io;
+    const auto dir = (fs::temp_directory_path() / "strix-cohort-disk-root-containment-test").string();
+    fs::remove_all(dir);
+    ScopedEnv env("STRIX_SERVE_DISK_ROOT_CACHE", "1");
+
+    const Rows sys = {1, 2, 3, 4, 5, 6, 7, 8};
+    Rows prompt_a = sys;
+    for (std::uint32_t t : {10U, 11U, 12U, 13U, 14U, 15U}) prompt_a.push_back(t);
+    Rows prompt_b = sys;
+    for (std::uint32_t t : {20U, 21U, 22U, 23U, 24U, 25U}) prompt_b.push_back(t);
+
+    const auto make_hooks = [&](std::uint64_t fixed_row_bytes = 0U) {
+        CohortSessionHooks hooks;
+        hooks.retention = retention(false);
+        hooks.retention.disk_root_dir = dir;
+        hooks.retention.fixed_prefill_row_bytes = fixed_row_bytes;
+        return hooks;
+    };
+    CohortConfig cfg = config(nullptr);
+    cfg.prompt_share = 0.0;
+    std::string error;
+
+    // 1. Seed a valid root on disk.
+    {
+        LaneBackend be(2);
+        be.alignment = 4U;
+        GenerationQueue q;
+        CohortSession s(q, be, cfg, make_hooks());
+        GenerationJob j;
+        j.prompt = prompt_a;
+        j.stable_prefix = 8U;
+        j.max_tokens = 4;
+        auto t = q.submit(j);
+        drain_owner(s.runtime(), q);
+        check(finished(t, error) == solo(prompt_a, 4) && error.empty(), "disk root containment: seed == solo");
+        check(s.lane_store()->stats().disk_roots_saved == 1U && be.saves == 1, "disk root containment: seeded once");
+    }
+    fs::path saved_root_dir;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.is_directory() && entry.path().filename().string().rfind("root-", 0) == 0U) {
+            saved_root_dir = entry.path();
+            break;
+        }
+    }
+    check(!saved_root_dir.empty(), "disk root containment: root directory exists");
+    const auto gen1 = generation_of(saved_root_dir.string());
+    const std::string lock_name = "." + saved_root_dir.filename().string() + ".lock";
+
+    // 2. Held shared lock must NOT block save_disk_root (same thread would deadlock if blocking!).
+    {
+        const io::DirectoryLock shared_lock(dir, io::LockMode::nonblocking, lock_name,
+                                            io::LockRange::platform_default, io::LockAccess::shared);
+        LaneBackend be(2);
+        be.alignment = 4U;
+        CohortRetention ret = retention(false);
+        ret.disk_root_dir = dir;
+        CohortLaneStore home(be, ret);
+        CohortRequest req = request(1U, prompt_b, 4U);
+        req.stable_prefix = 8U;
+        req.reuse = false;
+        req.retain = true;
+        check(home.admit(0U, req) == 0U, "disk root shared lock save: cold admit");
+        be.prefill(0U, std::span(prompt_b).first(8U), true);
+        home.prompt_read(0U, req, std::span(prompt_b).first(8U));
+        home.retire(0U, req, prompt_b, true);
+        be.release(0U);
+        check(be.saves == 0 && home.stats().disk_roots_saved == 0U,
+              "disk root shared lock save: skipped immediately without blocking");
+        check(generation_of(saved_root_dir.string()) == gen1,
+              "disk root shared lock save: published generation untouched");
+    }
+
+    // 3. Valid identical already-published root skips redundant rewrite (e.g., after RAM eviction).
+    {
+        LaneBackend be(2);
+        be.alignment = 4U;
+        CohortRetention ret = retention(false);
+        ret.disk_root_dir = dir;
+        CohortLaneStore home(be, ret);
+        CohortRequest req = request(2U, prompt_b, 4U);
+        req.stable_prefix = 8U;
+        req.reuse = false;  // bypasses load so RAM is cold while disk already holds the identical valid root
+        req.retain = true;
+        check(home.admit(0U, req) == 0U, "disk root identical skip: cold admit");
+        be.prefill(0U, std::span(prompt_b).first(8U), true);
+        home.prompt_read(0U, req, std::span(prompt_b).first(8U));
+        home.retire(0U, req, prompt_b, true);
+        be.release(0U);
+        check(be.saves == 0 && home.stats().disk_roots_saved == 0U,
+              "disk root identical skip: skipped rewriting valid published root");
+        check(generation_of(saved_root_dir.string()) == gen1,
+              "disk root identical skip: existing generation preserved");
+    }
+
+    // 4. After a declined restore of a disk-loaded root, save_disk_root MUST NOT skip (repairs disk root).
+    {
+        LaneBackend be(2);
+        be.alignment = 4U;
+        be.decline = true;  // forces peer/backend refusal on restore of disk-loaded snapshot
+        GenerationQueue q;
+        CohortSession s(q, be, cfg, make_hooks());
+        GenerationJob j;
+        j.prompt = prompt_b;
+        j.stable_prefix = 8U;
+        j.max_tokens = 4;
+        auto t = q.submit(j);
+        drain_owner(s.runtime(), q);
+        check(finished(t, error) == solo(prompt_b, 4) && error.empty() && t->stats().cached_tokens == 0U,
+              "disk root declined repair: runs cold with solo ids");
+        check(s.lane_store()->stats().disk_roots_saved == 1U && be.saves == 1,
+              "disk root declined repair: did not skip save after declined disk restore");
+        check(generation_of(saved_root_dir.string()) != gen1,
+              "disk root declined repair: published a repaired generation");
+    }
+
+    // 5. Corrupt cleanup must re-read manifest under exclusive lock and preserve a concurrently republished root.
+    {
+        const auto repub_dir = (fs::temp_directory_path() / "strix-cohort-disk-root-repub-test").string();
+        const auto stage_dir = (fs::temp_directory_path() / "strix-cohort-disk-root-repub-stage").string();
+        fs::remove_all(repub_dir);
+        fs::remove_all(stage_dir);
+
+        // Create G1 in repub_dir and G2 in stage_dir (both valid fixed-row roots for the same prompt).
+        for (const auto* target : {&repub_dir, &stage_dir}) {
+            LaneBackend be(2);
+            be.alignment = 4U;
+            CohortRetention ret = retention(false);
+            ret.disk_root_dir = *target;
+            ret.fixed_prefill_row_bytes = sizeof(std::uint32_t);
+            CohortLaneStore home(be, ret);
+            CohortRequest req = request(1U, prompt_a, 4U);
+            req.stable_prefix = 8U;
+            check(home.admit(0U, req) == 0U, "repub setup: cold admit");
+            be.prefill(0U, std::span(prompt_a).first(8U), true);
+            home.prompt_read(0U, req, std::span(prompt_a).first(8U));
+            home.retire(0U, req, prompt_a, true);
+            be.release(0U);
+        }
+        fs::path root1, root2;
+        for (const auto& entry : fs::directory_iterator(repub_dir))
+            if (entry.is_directory() && entry.path().filename().string().rfind("root-", 0) == 0U) root1 = entry.path();
+        for (const auto& entry : fs::directory_iterator(stage_dir))
+            if (entry.is_directory() && entry.path().filename().string().rfind("root-", 0) == 0U) root2 = entry.path();
+        check(!root1.empty() && !root2.empty() && root1.filename() == root2.filename(),
+              "repub setup: matching root hashes");
+        const auto g1 = generation_of(root1.string());
+        const auto g2 = generation_of(root2.string());
+        check(g1.filename() != g2.filename(), "repub setup: distinct generations");
+
+        // Trigger CorruptGenerationError on G1 while a concurrent republish swaps G2 + manifest into root1.
+        LaneBackend be_race(2);
+        be_race.alignment = 4U;
+        be_race.load_bytes_override = 16U;  // wrong fixed-size byte count -> CorruptGenerationError after reading G1
+        be_race.on_after_load_lane_state = [&](const std::string&) {
+            fs::copy(g2, root1 / g2.filename(), fs::copy_options::recursive);
+            fs::copy_file(root2 / "manifest", root1 / "manifest", fs::copy_options::overwrite_existing);
+            fs::remove_all(g1);
+        };
+        CohortRetention ret_race = retention(false);
+        ret_race.disk_root_dir = repub_dir;
+        ret_race.fixed_prefill_row_bytes = sizeof(std::uint32_t);
+        CohortLaneStore home_race(be_race, ret_race);
+        CohortRequest req = request(2U, prompt_b, 4U);
+        req.stable_prefix = 8U;
+        req.retain = false;
+        check(home_race.admit(0U, req) == 0U && home_race.stats().disk_roots_rejected == 1U,
+              "repub cleanup: G1 rejected as corrupt");
+        check(fs::exists(root1) && generation_of(root1.string()).filename() == g2.filename(),
+              "repub cleanup: concurrently republished G2 was preserved");
+
+        // Reloading G2 cleanly succeeds.
+        LaneBackend be_ok(2);
+        be_ok.alignment = 4U;
+        CohortLaneStore home_ok(be_ok, ret_race);
+        check(home_ok.admit(0U, req) == 8U && home_ok.stats().disk_roots_loaded == 1U,
+              "repub cleanup: preserved G2 loads cleanly");
+
+        // Control: when generation is unchanged under exclusive lock, corrupt root IS deleted.
+        LaneBackend be_unchanged(2);
+        be_unchanged.alignment = 4U;
+        be_unchanged.load_bytes_override = 16U;
+        CohortLaneStore home_unchanged(be_unchanged, ret_race);
+        check(home_unchanged.admit(0U, req) == 0U && home_unchanged.stats().disk_roots_rejected == 1U,
+              "repub cleanup control: unchanged G2 rejected");
+        check(!fs::exists(root1), "repub cleanup control: unchanged corrupt root directory deleted");
+
+        fs::remove_all(repub_dir);
+        fs::remove_all(stage_dir);
+    }
+
+    // 6. load_turn retries once when manifest generation changes concurrently mid-load.
+    {
+        const auto turn_dir = (fs::temp_directory_path() / "strix-cohort-load-turn-retry-test").string();
+        fs::remove_all(turn_dir);
+        auto turn_of = [](const GenerationJob& job) -> std::shared_ptr<const CohortTurn> {
+            if (job.session_id.empty()) return {};
+            auto t = std::make_shared<CohortTurn>();
+            t->metadata = {job.session_id, "chat-v1", "one-node", ""};
+            t->max_state_bytes = 1U << 16;
+            return t;
+        };
+        CohortSessionHooks turn_hooks;
+        turn_hooks.retention = retention(true);
+        turn_hooks.turn = turn_of;
+        CohortTurn turn;
+        turn.metadata = {"retry-conv", "chat-v1", "one-node", ""};
+        turn.max_state_bytes = 1U << 16;
+
+        GenerationJob j1;
+        j1.prompt = prompt_a;
+        j1.max_tokens = 4;
+        j1.session_id = "retry-conv";
+
+        LaneBackend be_a(2), be_b(2);
+        be_a.reusable = be_b.reusable = true;
+        GenerationQueue q_a, q_b;
+        CohortSession s_a(q_a, be_a, cfg, turn_hooks), s_b(q_b, be_b, cfg, turn_hooks);
+        auto ta = q_a.submit(j1);
+        drain_owner(s_a.runtime(), q_a);
+        const auto a_ids = finished(ta, error);
+
+        auto tb1 = q_b.submit(j1);
+        drain_owner(s_b.runtime(), q_b);
+        (void)finished(tb1, error);
+        GenerationJob j2 = j1;
+        j2.prompt.insert(j2.prompt.end(), a_ids.begin(), a_ids.end());
+        j2.prompt.push_back(4U);
+        auto tb2 = q_b.submit(j2);
+        drain_owner(s_b.runtime(), q_b);
+        const auto b_ids = finished(tb2, error);
+
+        const CohortTurnAttachment att_a{"note", {std::byte{'A'}}};
+        const CohortTurnAttachment att_b{"note", {std::byte{'B'}}};
+        check(s_a.lane_store()->save_turn(turn, turn_dir, std::span(&att_a, 1U)),
+              "load_turn retry: turn A published");
+
+        LaneBackend be_loader(2);
+        be_loader.reusable = true;
+        int hook_calls = 0;
+        be_loader.on_load_lane_state = [&](const std::string&) {
+            if (++hook_calls == 1) {
+                // Concurrently publish turn B and remove turn A's generation right before reading A's lane file.
+                check(s_b.lane_store()->save_turn(turn, turn_dir, std::span(&att_b, 1U)),
+                      "load_turn retry: concurrent save of turn B succeeded");
+            }
+        };
+        GenerationQueue q_loader;
+        CohortSession s_loader(q_loader, be_loader, cfg, turn_hooks);
+        std::vector<CohortTurnAttachment> loaded_att;
+        check(s_loader.lane_store()->load_turn(turn, turn_dir, &loaded_att),
+              "load_turn retry: retried once after concurrent generation change and succeeded");
+        check(hook_calls == 2, "load_turn retry: invoked backend load on both attempts");
+        check(loaded_att.size() == 1U && loaded_att.front().bytes == att_b.bytes,
+              "load_turn retry: loaded turn B's attachment");
+        GenerationJob j3 = j2;
+        j3.prompt.insert(j3.prompt.end(), b_ids.begin(), b_ids.end());
+        j3.prompt.push_back(7U);
+        auto tc = q_loader.submit(j3);
+        drain_owner(s_loader.runtime(), q_loader);
+        const auto c_ids = finished(tc, error);
+        check(error.empty() && c_ids == solo(j3.prompt, 4) && s_loader.lane_store()->stats().turn_hits == 1U,
+              "load_turn retry: loaded turn B restored cleanly with solo ids");
+        fs::remove_all(turn_dir);
+    }
+
+    fs::remove_all(dir);
+}
+
 void test_aligned_capture_with_stable_prefix() {
     // 1. aligned_capture_boundary uses prompt_rows = prompt.size() - (whole ? 0 : 1).
     {
@@ -1694,6 +1970,7 @@ int main() {
         test_stable_prefix_root_checkpoint();
         test_conversation_lane_cache_stats();
         test_disk_root_persistence();
+        test_disk_root_fault_containment();
         test_aligned_capture_with_stable_prefix();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: unexpected exception: " << ex.what() << '\n';
