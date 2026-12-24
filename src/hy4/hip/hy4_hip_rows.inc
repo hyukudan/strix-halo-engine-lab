@@ -346,7 +346,111 @@ void select_vrows(std::uint32_t l, std::uint32_t row0, std::uint32_t a, std::uin
 }
 
 
-void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
+[[nodiscard]] strix::engram::StepPrefetch::Scope start_vrows_engram_async(std::uint32_t R, bool& preloaded) {
+    preloaded = false;
+    if (!engram_async || c.engram_layers.empty()) {
+        cancel_bonus_engram();
+        if (engram_reader) engram_reader->discard_speculative();
+        return {};
+    }
+    const auto [ord_begin, ord_count] = local_engram_ordinal_range();
+    if (ord_count == 0U) {
+        cancel_bonus_engram();
+        if (engram_reader) engram_reader->discard_speculative();
+        return {};
+    }
+    ensure_engram_reader();
+    if (!engram_reader) {
+        cancel_bonus_engram();
+        return {};
+    }
+    const std::uint32_t saved_slot = bound;
+    bool any_pad = false;
+    std::vector<std::uint8_t> active(R, 1U);
+    for_groups(R, [&](std::uint32_t row0, std::uint32_t nr, std::uint32_t p0) {
+        for (std::uint32_t i = 0; i < nr; ++i) {
+            if (tokens[std::size_t{p0} + i] == c.pad_token) {
+                active[row0 + i] = 0U;
+                any_pad = true;
+            }
+        }
+    });
+    if (vr.ng > 1U) bind_slot(saved_slot);
+
+    const bool window = R >= 2U && verify_window && !any_pad;
+    const bool use_window_buf = window && vr.engram_window_host != nullptr;
+    const std::uint32_t eheads = c.engram_heads();
+    const std::size_t rb = engram_raw_row_bytes();
+    const std::size_t bytes = std::size_t{eheads} * rb;
+
+    strix::engram::StepPrefetch::StepPlan plan;
+    plan.reader = engram_reader.get();
+    plan.rows = R;
+    plan.heads = eheads;
+    plan.raw_row_bytes = rb;
+    plan.speculative = true;
+    plan.has_inactive_row = any_pad;
+    if (any_pad) plan.row_active = active;
+    plan.ordinals.reserve(ord_count);
+    for (std::uint32_t k = 0; k < ord_count; ++k) {
+        const std::uint32_t ord = ord_begin + k;
+        if (use_window_buf) {
+            plan.ordinals.push_back({ord, vr.engram_window_host + std::size_t{ord} * vr.max * bytes, bytes});
+        } else {
+            plan.ordinals.push_back({ord, vr.engram_host + std::size_t{ord} * bytes, vr.engram_row_bytes});
+        }
+    }
+
+    bool bonus_hit = false;
+    if (vr.ng == 1U && active[0] != 0U) {
+        const auto key = make_engram_bonus_key(
+            vr.p0, std::span<const std::uint32_t>(tokens.data(), vr.p0), tokens[vr.p0], ord_begin, ord_count);
+        bonus_hit = engram_prefetch.consume_bonus(key, plan.ordinals, bytes, engram_reader.get());
+    } else {
+        cancel_bonus_engram();
+    }
+    if (!bonus_hit) {
+        engram_reader->discard_speculative();
+    } else if (R == 1U) {
+        preloaded = true;
+        return {};
+    }
+
+    plan.row_begin = bonus_hit ? 1U : 0U;
+    std::size_t active_tail = 0U;
+    for (std::uint32_t r = plan.row_begin; r < R; ++r)
+        if (active[r] != 0U) ++active_tail;
+    if (active_tail == 0U) {
+        preloaded = true;
+        return {};
+    }
+    plan.stage1_requests.reserve(active_tail * eheads);
+    if (ord_count > 1U) plan.stage2_requests.reserve(active_tail * std::size_t{ord_count - 1U} * eheads);
+
+    auto& row_ids = engram_row_ids;
+    row_ids.resize(eheads);
+    for_groups(R, [&](std::uint32_t row0, std::uint32_t nr, std::uint32_t p0) {
+        for (std::uint32_t i = 0; i < nr; ++i) {
+            const std::uint32_t r = row0 + i;
+            if (r < plan.row_begin || active[r] == 0U) continue;
+            fill_engram_requests(tokens, p0 + i, ord_begin, row_ids, plan.stage1_requests);
+            for (std::uint32_t k = 1U; k < ord_count; ++k)
+                fill_engram_requests(tokens, p0 + i, ord_begin + k, row_ids, plan.stage2_requests);
+        }
+    });
+    if (vr.ng > 1U) bind_slot(saved_slot);
+
+    if (!engram_ready) engram_ready.emplace();
+    preloaded = true;
+    return engram_prefetch.start(
+        std::move(plan),
+        [this](std::uint64_t seq) { engram_ready->publish(seq); },
+        [this] { if (s) (void)hipStreamSynchronize(s); });
+}
+
+void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R,
+                  bool preloaded = false, std::uint64_t wait_seq = 0U) {
+    if (preloaded && wait_seq != 0U) engram_ready->wait_on_stream(s, wait_seq);
     const std::size_t n = 4U * std::size_t{c.hidden};
     // The window form needs every group's rows free of the pad id (each group reads its own slot's token history).
     bool window = R >= 2U && verify_window;
@@ -358,7 +462,7 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
         for (std::uint32_t r = 0; r < R; ++r) {
             if (vr.ng > 1U) bind_slot(slot_row_slot[r]);  // the row's own token history (before RowBind saves pos)
             const RowBind bind(*this, r);
-            engram(l, ordinal, vr.x0 + r * n, true, r);
+            engram(l, ordinal, vr.x0 + r * n, true, r, preloaded, 0U);
         }
         return;
     }
@@ -372,20 +476,24 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
     if (vr.engram_window_host != nullptr) {
         const std::span<std::uint8_t> host(vr.engram_window_host + std::size_t{ordinal} * vr.max * bytes,
                                            std::size_t{R} * bytes);
-        read_engram_window_speculative(*engram_reader, engram_row_requests, std::size_t{R} * eheads, host, eheads, [&](auto& requests) {
-            for_groups(R, [&](std::uint32_t, std::uint32_t nr, std::uint32_t p0) {
-                for (std::uint32_t r = 0; r < nr; ++r) request_row(p0 + r, requests);
+        if (!preloaded) {
+            read_engram_window_speculative(*engram_reader, engram_row_requests, std::size_t{R} * eheads, host, eheads, [&](auto& requests) {
+                for_groups(R, [&](std::uint32_t, std::uint32_t nr, std::uint32_t p0) {
+                    for (std::uint32_t r = 0; r < nr; ++r) request_row(p0 + r, requests);
+                });
             });
-        });
+        }
         check(hipMemcpyAsync(vr.erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify window upload");
     } else {
         for_groups(R, [&](std::uint32_t row0, std::uint32_t nr, std::uint32_t p0) {
             for (std::uint32_t r = row0; r < row0 + nr; ++r) {
-                auto& req = engram_row_requests;
-                req.clear();
-                request_row(p0 + (r - row0), req);
                 const std::span<std::uint8_t> host(vr.engram_host + r * vr.engram_row_bytes + std::size_t{ordinal} * bytes, bytes);
-                engram_reader->read_speculative(req, host, eheads, r);
+                if (!preloaded) {
+                    auto& req = engram_row_requests;
+                    req.clear();
+                    request_row(p0 + (r - row0), req);
+                    engram_reader->read_speculative(req, host, eheads, r);
+                }
                 check(hipMemcpyAsync(vr.erows + r * bytes, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify rows upload");
             }
         });
@@ -1155,6 +1263,8 @@ void enqueue_vrows_greedy(std::uint32_t count_rows, strix::HipGreedyRowsReply* o
 // row's sequence position moves past its rows.
 void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, bool need_device_logits,
                std::chrono::steady_clock::time_point start) {
+    bool vrows_engram_preloaded = false;
+    auto vrows_engram_job = start_vrows_engram_async(R, vrows_engram_preloaded);
     check(hipMemsetAsync(dstatus_all, 0, 8U * c.layers * 4U, s), "expert status clear");
     const std::size_t n = 4U * std::size_t{c.hidden};
     if (first == 0U) {
@@ -1191,11 +1301,12 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         // multi-slot LRU thrashing across varying active lane counts with the same physical row width R.
         programs = vrows_graphs->programs({{WidthGraphKind::verify, R, 1U}, vr.x0, vr.expert_union});
     }
-    if (engram_reader) engram_reader->discard_speculative();
     for (std::uint32_t l = first; l < last; ++l) {
         const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
-        if (found != c.engram_layers.end())
-            engram_vrows(l, static_cast<std::uint32_t>(found - c.engram_layers.begin()), R);
+        if (found != c.engram_layers.end()) {
+            const auto ordinal = static_cast<std::uint32_t>(found - c.engram_layers.begin());
+            engram_vrows(l, ordinal, R, vrows_engram_preloaded, vrows_engram_job.wait_seq(ordinal));
+        }
         enqueue_vrows_site(l, "hc_attn", "attn_norm.weight", R, [&] {
             if (tp.world == 2U) attention_vrows_tp(l, R);
             else attention_vrows(l, R);
@@ -1252,6 +1363,7 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
     check(hipMemcpyAsync(&bad, flag, 4, hipMemcpyDeviceToHost, s), "flag read");
     check(hipMemcpyAsync(stage->status, dstatus_all, 8U * c.layers * 4U, hipMemcpyDeviceToHost, s), "expert status read");
     check(hipStreamSynchronize(s), "verify rows sync");
+    vrows_engram_job.finish();
     times.total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     for (std::uint32_t l = first; l < last; ++l)
         if (stage->status[8U * l] != 0U || stage->status[8U * l + 4U] != 0U)
@@ -1397,6 +1509,7 @@ void configure_slots(std::uint32_t n, std::uint32_t prefill_cap) {
 }
 
 void reset_slot(std::uint32_t slot) {
+    cancel_bonus_engram();
     if (seqs.empty()) throw std::logic_error("hy4 hip forward: configure_slots first");
     for (const auto& grp : book.pending())
         if (grp.slot == slot) {  // the window is dropped (SlotBook::reset): its rows leave every slot of it
@@ -1543,6 +1656,7 @@ void forward_slot_prompt(const strix::session::SlotRows& piece, const std::uint3
 }
 
 void commit_slots(const std::uint32_t* accept) {
+    cancel_bonus_engram();
     book.check_accept(accept);
     const auto pend = book.pending();
     if (engram_reader && vr.rows != 0U) {

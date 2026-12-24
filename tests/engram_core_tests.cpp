@@ -15,6 +15,7 @@
 #include "strix/engram/row_prep.hpp"
 #include "strix/engram/row_reader.hpp"
 #include "strix/engram/spec.hpp"
+#include "strix/engram/step_prefetch.hpp"
 #include "strix/engram/step_worker.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/profile/decline.hpp"
@@ -1960,6 +1961,354 @@ void test_hot_snapshot_comprehensive() {
     }
 }
 
+void test_step_prefetch_async_exactness_and_safety() {
+    using namespace strix::engram;
+    constexpr std::uint32_t kOrds = 4U;
+    constexpr std::uint32_t kHeads = 16U;
+    constexpr std::uint32_t kRowsPerShard = 128U;
+    constexpr std::uint32_t kDiskRowBytes = 192U;
+
+    // Create 4 distinct shard files matching Hy4.1-flash-INT4 layout (4 x 192 B BF16 shards).
+    std::array<std::filesystem::path, kOrds> paths;
+    std::array<std::vector<std::uint8_t>, kOrds> shard_bytes;
+    Lcg g{424242};
+    for (std::uint32_t o = 0; o < kOrds; ++o) {
+        shard_bytes[o].resize(std::size_t{kRowsPerShard} * kDiskRowBytes);
+        for (auto& b : shard_bytes[o]) b = static_cast<std::uint8_t>(g.next());
+        const std::string name = "strix_engram_step_prefetch_shard_" + std::to_string(o) + ".bin";
+        paths[o] = write_file(name.c_str(), shard_bytes[o]);
+    }
+    std::vector<Table> tables;
+    for (std::uint32_t o = 0; o < kOrds; ++o) tables.push_back({0U, kRowsPerShard, paths[o]});
+
+    auto make_reqs_for = [&](std::uint32_t ord, std::uint32_t row_seed) {
+        std::vector<RowRequest> out;
+        out.reserve(kHeads);
+        for (std::uint32_t h = 0; h < kHeads; ++h)
+            out.push_back({ord, (std::uint64_t{row_seed} * 17U + ord * 13U + h * 7U) % kRowsPerShard});
+        return out;
+    };
+
+    // Test both 192 B BF16 (EXACT) and 98 B cache_i8_bf16 codecs.
+    for (const bool use_i8 : {false, true}) {
+        ReaderOptions ro;
+        ro.row_bytes = kDiskRowBytes;
+        ro.threads = 2U;
+        ro.direct_io = false;
+        ro.ring_io = false;
+        ro.payload_cache_bytes = 1ULL << 20U;
+        ro.cache_i8_bf16 = use_i8;
+        RowReader sync_reader(tables, ro);
+        RowReader async_reader(tables, ro);
+        const std::size_t rb = async_reader.row_bytes();
+        const std::size_t heads_bytes = std::size_t{kHeads} * rb;
+
+        StepPrefetch prefetch;
+        std::atomic<std::uint64_t> watermark{0U};
+        std::vector<std::uint64_t> published;
+        std::mutex pub_mu;
+        auto publish = [&](std::uint64_t seq) {
+            watermark.store(seq, std::memory_order_release);
+            std::lock_guard<std::mutex> lk(pub_mu);
+            published.push_back(seq);
+        };
+
+        // 1) R = 1 contiguous step layout (engram_stage [4][heads*rb]).
+        {
+            std::vector<std::uint8_t> sync_buf(std::size_t{kOrds} * heads_bytes, 0xCC);
+            std::vector<std::uint8_t> async_buf(std::size_t{kOrds} * heads_bytes, 0xCC);
+            StepPrefetch::StepPlan plan;
+            plan.reader = &async_reader;
+            plan.rows = 1U;
+            plan.heads = kHeads;
+            plan.raw_row_bytes = rb;
+            plan.speculative = false;
+            for (std::uint32_t o = 0; o < kOrds; ++o) {
+                plan.ordinals.push_back({o, async_buf.data() + std::size_t{o} * heads_bytes, heads_bytes});
+                const auto r = make_reqs_for(o, 1U);
+                sync_reader.read(r, std::span<std::uint8_t>(sync_buf.data() + std::size_t{o} * heads_bytes, heads_bytes));
+                auto& dst_req = (o == 0U) ? plan.stage1_requests : plan.stage2_requests;
+                dst_req.insert(dst_req.end(), r.begin(), r.end());
+            }
+            published.clear();
+            bool unwound = false;
+            auto scope = prefetch.start(std::move(plan), publish, [&] { unwound = true; });
+            expect(scope.active(), "R=1 async StepPrefetch scope active");
+            const auto seq1 = scope.wait_seq(0U);
+            const auto seq2 = scope.wait_seq(1U);
+            expect(seq1 > 0U && seq2 == seq1 + 1U && scope.wait_seq(2U) == seq2 && scope.wait_seq(3U) == seq2,
+                   "stage1 publishes ordinal 0 before stage2 publishes ordinals 1..3");
+            scope.finish();
+            expect(!unwound, "normal finish() does not invoke on_unwind");
+            expect(watermark.load(std::memory_order_acquire) == seq2, "watermark reaches seq2 after finish");
+            expect(published.size() == 2U && published[0] == seq1 && published[1] == seq2,
+                   "watermarks published strictly monotonically (seq1 then seq2)");
+            expect(sync_buf == async_buf, "R=1 async payloads are 100% bit-identical to sync");
+        }
+
+        // 2) R = 8 verify window contiguous layout (vr.engram_window_host [ord][max][heads*rb])
+        //    + exact speculative commit gating across ALL 4 ordinals!
+        {
+            constexpr std::uint32_t kR = 8U;
+            constexpr std::uint32_t kMaxR = 8U;
+            // Use fresh reader without pre-cached rows so commit_speculative counts are deterministic.
+            RowReader spec_sync(tables, ro);
+            RowReader spec_async(tables, ro);
+            std::vector<std::uint8_t> sync_buf(std::size_t{kOrds} * kMaxR * heads_bytes, 0xAA);
+            std::vector<std::uint8_t> async_buf(std::size_t{kOrds} * kMaxR * heads_bytes, 0xAA);
+            StepPrefetch::StepPlan plan;
+            plan.reader = &spec_async;
+            plan.rows = kR;
+            plan.heads = kHeads;
+            plan.raw_row_bytes = rb;
+            plan.speculative = true;
+            for (std::uint32_t o = 0; o < kOrds; ++o)
+                plan.ordinals.push_back({o, async_buf.data() + std::size_t{o} * kMaxR * heads_bytes, heads_bytes});
+            for (std::uint32_t o = 0; o < kOrds; ++o) {
+                std::vector<RowRequest> ord_reqs;
+                for (std::uint32_t r = 0; r < kR; ++r) {
+                    const auto rr = make_reqs_for(o, 10U + r);
+                    ord_reqs.insert(ord_reqs.end(), rr.begin(), rr.end());
+                }
+                spec_sync.read_speculative(
+                    ord_reqs,
+                    std::span<std::uint8_t>(sync_buf.data() + std::size_t{o} * kMaxR * heads_bytes, std::size_t{kR} * heads_bytes),
+                    kHeads, 0U);
+            }
+            for (std::uint32_t r = 0; r < kR; ++r) {
+                const auto r0 = make_reqs_for(0U, 10U + r);
+                plan.stage1_requests.insert(plan.stage1_requests.end(), r0.begin(), r0.end());
+                for (std::uint32_t o = 1U; o < kOrds; ++o) {
+                    const auto ro_req = make_reqs_for(o, 10U + r);
+                    plan.stage2_requests.insert(plan.stage2_requests.end(), ro_req.begin(), ro_req.end());
+                }
+            }
+            auto scope = prefetch.start(std::move(plan), publish);
+            scope.finish();
+            expect(sync_buf == async_buf, "R=8 verify window async payloads are 100% bit-identical to sync");
+
+            // Commit kept = 3 tokens: accepted rows [0..2] across all 4 ordinals admitted; [3..7] discarded!
+            spec_sync.commit_speculative(3U);
+            spec_async.commit_speculative(3U);
+            expect(spec_async.stats().committed_inserts == spec_sync.stats().committed_inserts &&
+                       spec_async.stats().discarded_spec_misses == spec_sync.stats().discarded_spec_misses &&
+                       spec_async.stats().staged_spec_misses == 0U,
+                   "R=8 batched multi-ordinal read_speculative attributes token_index identically to sync");
+        }
+
+        // 3) R = 4 strided layout (vr.engram_host) + masked pad row (row 1 = pad).
+        {
+            constexpr std::uint32_t kR = 4U;
+            const std::size_t row_stride = std::size_t{kOrds} * heads_bytes;
+            std::vector<std::uint8_t> sync_buf(std::size_t{kR} * row_stride, 0x55);
+            std::vector<std::uint8_t> async_buf(std::size_t{kR} * row_stride, 0x55);
+            const std::vector<std::uint8_t> active{1U, 0U, 1U, 1U};
+            StepPrefetch::StepPlan plan;
+            plan.reader = &async_reader;
+            plan.rows = kR;
+            plan.heads = kHeads;
+            plan.raw_row_bytes = rb;
+            plan.speculative = true;
+            plan.has_inactive_row = true;
+            plan.row_active = active;
+            for (std::uint32_t o = 0; o < kOrds; ++o)
+                plan.ordinals.push_back({o, async_buf.data() + std::size_t{o} * heads_bytes, row_stride});
+            for (std::uint32_t r = 0; r < kR; ++r) {
+                if (!active[r]) continue;
+                for (std::uint32_t o = 0; o < kOrds; ++o) {
+                    const auto rr = make_reqs_for(o, 30U + r);
+                    sync_reader.read_speculative(
+                        rr, std::span<std::uint8_t>(sync_buf.data() + std::size_t{r} * row_stride + std::size_t{o} * heads_bytes, heads_bytes),
+                        kHeads, r);
+                    auto& dst_req = (o == 0U) ? plan.stage1_requests : plan.stage2_requests;
+                    dst_req.insert(dst_req.end(), rr.begin(), rr.end());
+                }
+            }
+            auto scope = prefetch.start(std::move(plan), publish);
+            scope.finish();
+            expect(sync_buf == async_buf, "R=4 strided + masked pad row async payloads are 100% bit-identical to sync");
+            // Verify pad row 1 remained untouched sentinel 0x55.
+            bool pad_untouched = true;
+            for (std::size_t b = 0; b < row_stride; ++b)
+                pad_untouched = pad_untouched && (async_buf[row_stride + b] == 0x55U);
+            expect(pad_untouched, "masked pad row staging bytes are untouched");
+            sync_reader.commit_speculative(3U);
+            async_reader.commit_speculative(3U);
+        }
+
+        // 4) Bonus-anchor early prefetch: hit (R=4, row_begin=1) & miss (zero cache pollution).
+        if (!use_i8) {
+            RowReader bonus_sync(tables, ro);
+            RowReader bonus_async(tables, ro);
+            constexpr std::uint32_t kR = 4U;
+            std::vector<std::uint8_t> sync_buf(std::size_t{kOrds} * kR * heads_bytes, 0x00);
+            std::vector<std::uint8_t> async_buf(std::size_t{kOrds} * kR * heads_bytes, 0x00);
+            std::vector<StepPrefetch::OrdinalTarget> ords;
+            for (std::uint32_t o = 0; o < kOrds; ++o)
+                ords.push_back({o, async_buf.data() + std::size_t{o} * kR * heads_bytes, heads_bytes});
+
+            StepPrefetch::BonusKey key{};
+            key.position = 42U;
+            key.ngram_len = 3U;
+            key.tail = {101U, 202U, 303U};
+            key.ord_begin = 0U;
+            key.ord_count = kOrds;
+            std::vector<RowRequest> bonus_reqs;
+            for (std::uint32_t o = 0; o < kOrds; ++o) {
+                const auto r0 = make_reqs_for(o, 50U);
+                bonus_reqs.insert(bonus_reqs.end(), r0.begin(), r0.end());
+            }
+            prefetch.start_bonus(bonus_async, key, kHeads, rb, bonus_reqs);
+            expect(prefetch.bonus_pending(), "bonus prefetch marked pending");
+
+            // Mismatch key test first on a separate bonus: verify discard and zero cache inserts.
+            StepPrefetch::BonusKey wrong_key = key;
+            wrong_key.tail[2] = 999U;
+            const auto stats_before_miss = bonus_async.stats();
+            expect(!prefetch.consume_bonus(wrong_key, ords, heads_bytes, &bonus_async),
+                   "mismatched bonus key returns false");
+            expect(bonus_async.stats().staged_spec_misses == 0U &&
+                       bonus_async.stats().committed_inserts == stats_before_miss.committed_inserts,
+                   "mismatched bonus prefetch discards staged misses without polluting PayloadCache");
+
+            // Now real matching bonus prefetch + R=4 verify window with row_begin=1.
+            prefetch.start_bonus(bonus_async, key, kHeads, rb, bonus_reqs);
+            expect(prefetch.consume_bonus(key, ords, heads_bytes, &bonus_async), "matching bonus key hits");
+
+            StepPrefetch::StepPlan plan;
+            plan.reader = &bonus_async;
+            plan.rows = kR;
+            plan.heads = kHeads;
+            plan.raw_row_bytes = rb;
+            plan.speculative = true;
+            plan.row_begin = 1U;
+            plan.ordinals = ords;
+            for (std::uint32_t o = 0; o < kOrds; ++o) {
+                std::vector<RowRequest> ord_reqs;
+                for (std::uint32_t r = 0; r < kR; ++r) {
+                    const auto rr = make_reqs_for(o, 50U + r);
+                    ord_reqs.insert(ord_reqs.end(), rr.begin(), rr.end());
+                }
+                bonus_sync.read_speculative(
+                    ord_reqs,
+                    std::span<std::uint8_t>(sync_buf.data() + std::size_t{o} * kR * heads_bytes, std::size_t{kR} * heads_bytes),
+                    kHeads, 0U);
+            }
+            for (std::uint32_t r = 1U; r < kR; ++r) {
+                const auto r0 = make_reqs_for(0U, 50U + r);
+                plan.stage1_requests.insert(plan.stage1_requests.end(), r0.begin(), r0.end());
+                for (std::uint32_t o = 1U; o < kOrds; ++o) {
+                    const auto ro_req = make_reqs_for(o, 50U + r);
+                    plan.stage2_requests.insert(plan.stage2_requests.end(), ro_req.begin(), ro_req.end());
+                }
+            }
+            auto scope = prefetch.start(std::move(plan), publish);
+            scope.finish();
+            expect(sync_buf == async_buf, "bonus row-0 + async tail rows 1..3 are 100% bit-identical to sync");
+            bonus_sync.commit_speculative(2U);
+            bonus_async.commit_speculative(2U);
+            expect(bonus_async.stats().committed_inserts == bonus_sync.stats().committed_inserts &&
+                       bonus_async.stats().staged_spec_misses == 0U,
+                   "bonus row-0 + async tail commit_speculative admits exact same rows as sync");
+        }
+
+        // 5) Exception safety: out-of-range row in Stage 1 AND Stage 2 must zero unwritten slices,
+        //    ALWAYS publish final watermark (no GPU deadlock!), and rethrow on finish().
+        if (!use_i8) {
+            for (const bool fail_stage1 : {true, false}) {
+                std::vector<std::uint8_t> buf(std::size_t{kOrds} * heads_bytes, 0xEE);
+                StepPrefetch::StepPlan plan;
+                plan.reader = &async_reader;
+                plan.rows = 1U;
+                plan.heads = kHeads;
+                plan.raw_row_bytes = rb;
+                for (std::uint32_t o = 0; o < kOrds; ++o) {
+                    plan.ordinals.push_back({o, buf.data() + std::size_t{o} * heads_bytes, heads_bytes});
+                    auto rr = make_reqs_for(o, 7U);
+                    if (fail_stage1 && o == 0U) rr[3].row = kRowsPerShard + 99U;
+                    if (!fail_stage1 && o == 2U) rr[5].row = kRowsPerShard + 99U;
+                    auto& dst_req = (o == 0U) ? plan.stage1_requests : plan.stage2_requests;
+                    dst_req.insert(dst_req.end(), rr.begin(), rr.end());
+                }
+                auto scope = prefetch.start(std::move(plan), publish);
+                const auto final_seq = scope.wait_seq(3U);
+                bool threw = false;
+                try {
+                    scope.finish();
+                } catch (const std::out_of_range&) {
+                    threw = true;
+                }
+                expect(threw, fail_stage1 ? "stage1 reader error rethrows on finish()" : "stage2 reader error rethrows on finish()");
+                expect(watermark.load(std::memory_order_acquire) == final_seq,
+                       "final watermark ALWAYS published on error so stream wait never deadlocks");
+                const std::size_t zero_from = fail_stage1 ? 0U : heads_bytes;
+                bool unwritten_zeroed = true;
+                for (std::size_t b = zero_from; b < buf.size(); ++b)
+                    unwritten_zeroed = unwritten_zeroed && (buf[b] == 0U);
+                expect(unwritten_zeroed, "unwritten pinned slices are zeroed on reader error");
+            }
+
+            // 6) Cancel / exception unwind safety: throwing before finish() joins worker first,
+            //    publishes final watermark, runs on_unwind, and leaves worker reusable.
+            {
+                std::vector<std::uint8_t> buf(std::size_t{kOrds} * heads_bytes, 0xCC);
+                StepPrefetch::StepPlan plan;
+                plan.reader = &async_reader;
+                plan.rows = 1U;
+                plan.heads = kHeads;
+                plan.raw_row_bytes = rb;
+                for (std::uint32_t o = 0; o < kOrds; ++o) {
+                    plan.ordinals.push_back({o, buf.data() + std::size_t{o} * heads_bytes, heads_bytes});
+                    const auto rr = make_reqs_for(o, 9U);
+                    auto& dst_req = (o == 0U) ? plan.stage1_requests : plan.stage2_requests;
+                    dst_req.insert(dst_req.end(), rr.begin(), rr.end());
+                }
+                std::uint64_t seq_at_unwind = 0U;
+                std::uint64_t expected_final = 0U;
+                bool unwind_ran = false;
+                try {
+                    auto scope = prefetch.start(std::move(plan), publish, [&] {
+                        unwind_ran = true;
+                        seq_at_unwind = watermark.load(std::memory_order_acquire);
+                    });
+                    expected_final = scope.wait_seq(3U);
+                    throw std::runtime_error("simulated mid-layer exception");
+                } catch (const std::runtime_error&) {}
+                expect(unwind_ran && seq_at_unwind == expected_final,
+                       "Scope unwind joins worker & publishes final watermark BEFORE on_unwind stream sync");
+            }
+
+            // 7) Clean teardown before RowReader / pinned host buffers are freed.
+            {
+                auto local_reader = std::make_unique<RowReader>(tables, ro);
+                auto local_buf = std::make_unique<std::vector<std::uint8_t>>(std::size_t{kOrds} * heads_bytes, 0U);
+                StepPrefetch local_prefetch;
+                StepPrefetch::BonusKey key{};
+                key.position = 5U;
+                key.ngram_len = 1U;
+                key.tail = {77U};
+                key.ord_begin = 0U;
+                key.ord_count = kOrds;
+                std::vector<RowRequest> breq;
+                for (std::uint32_t o = 0; o < kOrds; ++o) {
+                    const auto rr = make_reqs_for(o, 3U);
+                    breq.insert(breq.end(), rr.begin(), rr.end());
+                }
+                local_prefetch.start_bonus(*local_reader, key, kHeads, rb, std::move(breq));
+                expect(local_prefetch.worker_started(), "worker thread started lazily");
+                local_prefetch.stop();
+                expect(!local_prefetch.worker_started() && !local_prefetch.bonus_pending(),
+                       "stop() joins worker and clears pending bonus before buffers/reader are freed");
+                local_buf.reset();
+                local_reader.reset();
+            }
+        }
+        prefetch.stop();
+    }
+
+    for (const auto& p : paths) std::filesystem::remove(p);
+}
+
 } // namespace
 
 int main() {
@@ -1979,6 +2328,7 @@ int main() {
     test_dynamic_payload_cache_sizing();
     test_cache_i8_bf16_codec_and_reader();
     test_hot_snapshot_comprehensive();
+    test_step_prefetch_async_exactness_and_safety();
     if (failures == 0) std::printf("engram core tests: PASS\n");
     return failures == 0 ? 0 : 1;
 }

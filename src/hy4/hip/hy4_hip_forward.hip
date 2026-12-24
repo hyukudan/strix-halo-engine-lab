@@ -43,8 +43,10 @@
 #include "ops/rope/rope_device.hpp"
 #include "strix/a8_row_pitch.hpp"
 #include "strix/ds41_moe.hpp"
+#include "exec/hip_run_ahead.hpp"
 #include "strix/engram/read_ahead.hpp"
 #include "strix/engram/row_reader.hpp"
+#include "strix/engram/step_prefetch.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/hc/hc_contract.hpp"
 #include "strix/hy4/presets.hpp"
@@ -193,6 +195,8 @@ struct Forward::Impl {
     bool pf_trace = strix::envcfg::flag("STRIX_HY4_PF_TRACE", false);
     // Opt-in slow FP32 BASE reference for native int4_g128 routed experts (Chunk<int4_g128>, per-layer verification).
     bool int4_g128_fp32_ref = strix::envcfg::strict_flag("STRIX_HY4_INT4_G128_FP32_REF", false);
+    // STRIX_HY4_ENGRAM_ASYNC: token-time 4-layer async Engram prefetch via StepWorker + HipHostReady (EXACT, 0 = sync).
+    bool engram_async = strix::envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true);
 
     std::vector<DevMem> mem;  // every allocation (weights, caches, workspace)
     std::map<std::string, Tensor> w;
@@ -2072,29 +2076,141 @@ struct Forward::Impl {
         mark = now;
     }
 
+    [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> local_engram_ordinal_range() const noexcept {
+        std::uint32_t begin = static_cast<std::uint32_t>(c.engram_layers.size()), count = 0U;
+        for (std::uint32_t i = 0; i < c.engram_layers.size(); ++i) {
+            if (c.engram_layers[i] >= first && c.engram_layers[i] < last) {
+                if (count == 0U) begin = i;
+                ++count;
+            }
+        }
+        return {begin, count};
+    }
+
+    [[nodiscard]] strix::engram::StepPrefetch::BonusKey make_engram_bonus_key(
+        std::uint32_t position, std::span<const std::uint32_t> prefix_tokens, std::uint32_t tok,
+        std::uint32_t ord_begin, std::uint32_t ord_count) const noexcept {
+        strix::engram::StepPrefetch::BonusKey key{};
+        key.position = position;
+        key.ord_begin = ord_begin;
+        key.ord_count = ord_count;
+        const std::uint32_t max_n = std::min<std::uint32_t>(std::max<std::uint32_t>(1U, c.ngram), 8U);
+        const std::uint32_t n = std::min<std::uint32_t>(position, max_n - 1U) + 1U;
+        key.ngram_len = n;
+        for (std::uint32_t k = 0; k + 1U < n; ++k) {
+            const std::uint32_t idx = position + 1U - n + k;
+            key.tail[k] = idx < prefix_tokens.size() ? prefix_tokens[idx] : c.pad_token;
+        }
+        key.tail[n - 1U] = tok;
+        return key;
+    }
+
+    void cancel_bonus_engram() noexcept {
+        engram_prefetch.cancel_bonus(engram_reader.get());
+    }
+
+    void maybe_prefetch_bonus_engram(std::uint32_t p, std::uint32_t tok) {
+        if (!engram_async || timing || !engram_windows.empty() || vr.rows != 0U ||
+            p != pos || tok >= c.vocab || tok == c.pad_token || c.engram_layers.empty())
+            return;
+        const auto [ord_begin, ord_count] = local_engram_ordinal_range();
+        if (ord_count == 0U) return;
+        ensure_engram_reader();
+        if (!engram_reader) return;
+        const auto key = make_engram_bonus_key(p, tokens, tok, ord_begin, ord_count);
+        const std::uint32_t heads = c.engram_heads();
+        const std::span<const std::uint32_t> tail(key.tail.data(), key.ngram_len);
+        std::vector<std::uint64_t> row_ids(heads);
+        std::vector<strix::engram::RowRequest> req;
+        req.reserve(std::size_t{ord_count} * heads);
+        for (std::uint32_t k = 0; k < ord_count; ++k)
+            fill_engram_requests(tail, key.ngram_len - 1U, ord_begin + k, row_ids, req);
+        engram_prefetch.start_bonus(*engram_reader, key, heads, engram_raw_row_bytes(), std::move(req));
+    }
+
+    [[nodiscard]] strix::engram::StepPrefetch::Scope start_step_engram_async(std::uint32_t q, bool& preloaded) {
+        preloaded = false;
+        if (!engram_async || c.engram_layers.empty() || tokens[q] == c.pad_token) {
+            cancel_bonus_engram();
+            return {};
+        }
+        const auto [ord_begin, ord_count] = local_engram_ordinal_range();
+        if (ord_count == 0U) {
+            cancel_bonus_engram();
+            return {};
+        }
+        ensure_engram_reader();
+        if (!engram_reader) {
+            cancel_bonus_engram();
+            return {};
+        }
+        const std::uint32_t heads = c.engram_heads();
+        const std::size_t rb = engram_raw_row_bytes();
+        const std::size_t slot = std::size_t{heads} * rb;
+        strix::engram::StepPrefetch::StepPlan plan;
+        plan.reader = engram_reader.get();
+        plan.rows = 1U;
+        plan.heads = heads;
+        plan.raw_row_bytes = rb;
+        plan.speculative = false;
+        plan.ordinals.reserve(ord_count);
+        for (std::uint32_t k = 0; k < ord_count; ++k) {
+            const std::uint32_t ord = ord_begin + k;
+            plan.ordinals.push_back({ord, engram_stage + std::size_t{ord} * slot, slot});
+        }
+        const auto key = make_engram_bonus_key(q, std::span<const std::uint32_t>(tokens.data(), q), tokens[q],
+                                               ord_begin, ord_count);
+        if (engram_prefetch.consume_bonus(key, plan.ordinals, slot, engram_reader.get())) {
+            engram_reader->commit_speculative(1U);
+            preloaded = true;
+            return {};
+        }
+        auto& row_ids = engram_row_ids;
+        row_ids.resize(heads);
+        plan.stage1_requests.reserve(heads);
+        fill_engram_requests(tokens, q, ord_begin, row_ids, plan.stage1_requests);
+        if (ord_count > 1U) {
+            plan.stage2_requests.reserve(std::size_t{ord_count - 1U} * heads);
+            for (std::uint32_t k = 1U; k < ord_count; ++k)
+                fill_engram_requests(tokens, q, ord_begin + k, row_ids, plan.stage2_requests);
+        }
+        if (!engram_ready) engram_ready.emplace();
+        preloaded = true;
+        return engram_prefetch.start(
+            std::move(plan),
+            [this](std::uint64_t seq) { engram_ready->publish(seq); },
+            [this] { if (s) (void)hipStreamSynchronize(s); });
+    }
+
     void engram(std::uint32_t l, std::uint32_t ordinal, float* x,
-                bool speculative = false, std::uint32_t spec_token_index = 0U) {
+                bool speculative = false, std::uint32_t spec_token_index = 0U,
+                bool preloaded = false, std::uint64_t wait_seq = 0U) {
         const auto q = pos;
         if (tokens[q] == c.pad_token) return;  // masked position: the Engram output is zero
-        auto& rows = engram_row_ids;
-        auto& req = engram_row_requests;
-        rows.resize(c.engram_heads());
-        req.clear();
-        fill_engram_requests(tokens, q, ordinal, rows, req);
-        // pinned slot of this Engram ordinal: the copy never waits for the stream, so the host read overlaps the GPU's work
         const std::size_t rb = engram_raw_row_bytes();
-        const std::size_t slot = std::size_t{c.engram_heads()} * rb, bytes = rows.size() * rb;
-        if (bytes > slot) throw std::runtime_error("hy4 hip forward: Engram rows exceed the staging slot");
-        const std::span<std::uint8_t> host(engram_stage + std::size_t{ordinal} * slot, bytes);
-        ensure_engram_reader();
-        if (speculative) engram_reader->read_speculative(req, host, c.engram_heads(), spec_token_index);
-        else engram_reader->read(req, host);
+        const std::size_t slot = std::size_t{c.engram_heads()} * rb;
+        const std::span<std::uint8_t> host(engram_stage + std::size_t{ordinal} * slot, slot);
+        if (preloaded) {
+            if (wait_seq != 0U) engram_ready->wait_on_stream(s, wait_seq);
+        } else {
+            auto& rows = engram_row_ids;
+            auto& req = engram_row_requests;
+            rows.resize(c.engram_heads());
+            req.clear();
+            fill_engram_requests(tokens, q, ordinal, rows, req);
+            // pinned slot of this Engram ordinal: the copy never waits for the stream, so the host read overlaps the GPU's work
+            const std::size_t bytes = rows.size() * rb;
+            if (bytes > slot) throw std::runtime_error("hy4 hip forward: Engram rows exceed the staging slot");
+            ensure_engram_reader();
+            if (speculative) engram_reader->read_speculative(req, host, c.engram_heads(), spec_token_index);
+            else engram_reader->read(req, host);
+        }
         check(hipMemcpyAsync(erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram rows upload");
         strix::engram::RowPrepView pv;
         pv.form = strix::engram::RowPrepForm::head_rms_bf16;
         pv.fmt = engram_row_format;
         pv.rows = erows;
-        pv.row_count = rows.size();
+        pv.row_count = c.engram_heads();
         pv.out = e;
         pv.norm_weight = t(blk(l, "engram_lookup_norm.weight")).f();
         pv.heads = c.engram_heads();
@@ -2710,7 +2826,10 @@ struct Forward::Impl {
     }
 
     // The uploads have consumed the window's buffers by the time it is erased.
-    void engram_release_all() noexcept { engram_windows.clear(); }
+    void engram_release_all() noexcept {
+        cancel_bonus_engram();
+        engram_windows.clear();
+    }
 
     void engram_rows_stage(std::uint32_t l, std::uint32_t ordinal, std::uint32_t p0, std::uint32_t R) {
         const std::uint32_t heads = c.engram_heads();
@@ -3102,6 +3221,7 @@ struct Forward::Impl {
             ~PromptScope() { active = false; }
         } projection_scope{window_q8_f16};
         window_q8_f16 = prompt_q8_f16;
+        cancel_bonus_engram();
         engram_submit(p0, R, [this](std::uint32_t q) { return tokens[q]; });  // no-op when prefill() queued it ahead
         struct EngramRelease {  // after the window sync below (or on a throw): the uploads have consumed the rows
             Impl& m;
@@ -3364,6 +3484,8 @@ struct Forward::Impl {
         times = {};
         auto mark = std::chrono::steady_clock::now();
         const auto start = mark;
+        bool step_engram_preloaded = false;
+        auto engram_job = start_step_engram_async(pos, step_engram_preloaded);
         hpos = {pos, pos / kIdxRatio * kIdxRatio, pos / kIdxRatio, 0U};
         stage->pos = hpos;  // pinned: the copy does not wait for the stream
         check(hipMemcpyAsync(dpos, stage->pos.data(), sizeof hpos, hipMemcpyHostToDevice, s), "position upload");
@@ -3390,7 +3512,8 @@ struct Forward::Impl {
         for (std::uint32_t l = first; l < last; ++l) {
             const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
             if (found != c.engram_layers.end()) {
-                engram(l, static_cast<std::uint32_t>(found - c.engram_layers.begin()), x0);
+                const auto ordinal = static_cast<std::uint32_t>(found - c.engram_layers.begin());
+                engram(l, ordinal, x0, false, 0U, step_engram_preloaded, engram_job.wait_seq(ordinal));
                 sync_time(times.engram, mark);
             }
             site(l, "hc_attn", "attn_norm.weight", [&] { attention(l); });
@@ -3445,6 +3568,7 @@ struct Forward::Impl {
         check(hipMemcpyAsync(&bad, flag, 4, hipMemcpyDeviceToHost, s), "flag read");
         check(hipMemcpyAsync(stage->status, dstatus_all, 8U * c.layers * 4U, hipMemcpyDeviceToHost, s), "expert status read");
         check(hipStreamSynchronize(s), "step sync");
+        engram_job.finish();
         sync_time(times.head, mark);
         times.total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         for (std::uint32_t l = first; l < last; ++l)  // the first layer whose A8 probe / down refused (as the per-layer check did)
@@ -4088,6 +4212,10 @@ struct Forward::Impl {
 #include "hy4/hip/hy4_hip_rows.inc"  // verify rows (hy4_rows): forward_rows / commit_rows over the step's helpers
 #include "hy4/hip/hy4_hip_dfly.inc"  // DFly2 block drafter: draft layers as target DSA blocks over the shared latent caches
 
+    // Declared after vr / engram_windows / engram_reader so teardown stops the worker before buffers & reader die.
+    std::optional<strix::exec::HipHostReady> engram_ready;
+    strix::engram::StepPrefetch engram_prefetch;
+
     [[nodiscard]] bool dfly_state_has_selection(std::uint32_t positions) const noexcept {
         return df.on && df.selection_slots != 0U && positions != 0U && !gi::dense(preset::indexer, positions - 1U);
     }
@@ -4172,6 +4300,7 @@ struct Forward::Impl {
     }
 
     ~Impl() {
+        engram_prefetch.stop();
         if (s) {
             (void)hipStreamSynchronize(s);
             if (vrows_graphs) {
@@ -4192,6 +4321,7 @@ struct Forward::Impl {
             mrope.free_all();
             mem.clear();
         }
+        engram_ready.reset();
         if (greedy_reply) { (void)hipHostFree(greedy_reply); greedy_reply = nullptr; }
         if (stage) { (void)hipHostFree(stage); stage = nullptr; }
         if (engram_stage) { (void)hipHostFree(engram_stage); engram_stage = nullptr; }
@@ -4469,6 +4599,7 @@ void Forward::dfly_hidden(const float* device_row, std::uint32_t position) {
 }
 bool Forward::dfly_confidence() const noexcept { return impl_->df.confidence; }
 void Forward::dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals, float* confidence) {
+    impl_->maybe_prefetch_bonus_engram(pos, anchor);
     impl_->dfly_block(anchor, pos, k, proposals, confidence);
 }
 bool Forward::dfly_room(std::uint64_t pos, std::uint32_t rows) const noexcept { return impl_->dfly_room(pos, rows); }
@@ -4482,6 +4613,8 @@ void Forward::set_nextn_tp(bool on) {
 }
 Forward::NextnOut Forward::nextn_rows(const std::uint32_t* tokens, const float* hidden, std::uint32_t rows, std::uint32_t pos0, bool want_top,
                                       std::uint32_t outputs) {
+    if (want_top && rows != 0U && pos0 + rows == impl_->pos)
+        impl_->maybe_prefetch_bonus_engram(impl_->pos, tokens[rows - 1U]);
     // the drafter: one-node form on the rank that runs it, or (set_nextn_tp, both ranks call it) tensor-parallel
     if (impl_->nx.tp) return impl_->nextn_rows(tokens, hidden, rows, pos0, want_top, outputs);
     const Impl::TpOneNode one(impl_->tp);
@@ -4543,6 +4676,7 @@ const Config& Forward::config() const noexcept { return impl_->c; }
 const LoadReport& Forward::load_report() const noexcept { return impl_->report; }
 std::uint32_t Forward::position() const noexcept { return impl_->pos; }
 void Forward::rewind() {
+    impl_->cancel_bonus_engram();
     if (impl_->pos == 0U || impl_->tokens.empty()) throw std::logic_error("hy4 hip forward: rewind before any step");
     --impl_->pos;
     impl_->tokens.pop_back();
@@ -4635,6 +4769,7 @@ std::string Forward::state_layout() const {
 }
 void Forward::save_state(const std::filesystem::path& file) const {
     auto& m = *impl_;
+    m.cancel_bonus_engram();
     if (m.nx.on) throw std::logic_error("hy4 state image: the next-token block's caches are not in the image (nextn off)");
     if (m.seqs.size() > 1U) throw std::logic_error("hy4 state image: one sequence only (slots configured)");
     if (m.vr.rows != 0U) throw std::logic_error("hy4 state image: save between a verify pass and its commit_rows");
@@ -4653,6 +4788,7 @@ void Forward::save_state(const std::filesystem::path& file) const {
 }
 void Forward::load_state(const std::filesystem::path& file) {
     auto& m = *impl_;
+    m.cancel_bonus_engram();
     if (m.nx.on) throw std::logic_error("hy4 state image: the next-token block's caches are not in the image (nextn off)");
     if (m.seqs.size() > 1U) throw std::logic_error("hy4 state image: one sequence only (slots configured)");
     if (m.vr.rows != 0U) throw std::logic_error("hy4 state image: load between a verify pass and its commit_rows");
