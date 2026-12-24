@@ -81,6 +81,7 @@ BlockPolicy hy4_dfly2_v41() {
     p.fusion = Fusion::fuse012;    // dfly_mtp_fusion = "fuse012", dfly_use_mtp_fuse012 = true
     p.correction = false;          // dfly_enable_hidden_correction = false
     p.logit_correction = true;     // dfly_enable_logit_correction = true (rank 128, ff 3072, 7 slots)
+    p.prefix_in_block = envcfg::flag("STRIX_HY4_DFLY_HYBRID", true, EnvFlagMatch::exact);
     return p;
 }
 

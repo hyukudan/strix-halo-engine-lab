@@ -104,7 +104,18 @@ void layout_tests() {
     BP_CHECK(sp::max_drafts(h41) == 7 && h41.block == 7 && h41.anchor_proposes &&
              sp::proposal_row(h41, 0) == 0 && sp::proposal_row(h41, 6) == 6 &&
              h41.mask == sp::BlockMask::causal && h41.fusion == sp::Fusion::fuse012 &&
-             !h41.correction && h41.logit_correction, "dfly2 v4.1 policy");
+             !h41.correction && h41.logit_correction && h41.prefix_in_block, "dfly2 v4.1 policy");
+    {
+        std::vector<std::uint32_t> h41_ids;
+        const std::uint32_t pre41[2] = {55U, 66U};
+        sp::block_ids(h41, 77U, pre41, 5U, h41_ids);
+        BP_CHECK(h41_ids.size() == 7U && h41_ids[0] == 77U && h41_ids[1] == 55U && h41_ids[2] == 66U &&
+                 h41_ids[3] == 120009U && h41_ids[6] == 120009U, "dfly2 v4.1 causal hybrid block_ids");
+        BP_CHECK(sp::max_drafts(h41, 2U) == 5U && sp::rows_needed(h41, 2U, 5U) == 7U &&
+                 sp::rows_needed(h41, 2U, 1U) == 3U, "dfly2 v4.1 causal hybrid rows_needed");
+        const auto h41_cfg = sp::parallel_block_config(h41, 4.5);
+        BP_CHECK(h41_cfg.hybrid && h41_cfg.chain_max_k == 7U, "dfly2 v4.1 parallel_block_config hybrid enabled");
+    }
     BP_CHECK(sp::max_drafts(sp::ds41_dspark()) == 5 && sp::proposal_row(sp::ds41_dspark(), 0) == 0, "dspark rows");
     BP_CHECK(sp::max_drafts(sp::g4_dflash()) == 7, "dflash rows");
     BP_CHECK(h.mask == sp::BlockMask::causal && h.correction, "dfly2 publisher numerics: causal block, hidden_correction chain on");

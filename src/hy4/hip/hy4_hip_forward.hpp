@@ -292,7 +292,8 @@ public:
     [[nodiscard]] const spec::BlockPolicy& dfly_policy() const noexcept;
     void dfly_hidden(const float* device_row, std::uint32_t position);
     [[nodiscard]] bool dfly_confidence() const noexcept;
-    void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals, float* confidence = nullptr);
+    void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals,
+                    float* confidence = nullptr, std::span<const std::uint32_t> prefix = {});
     // Whether a block of `rows` rows (anchor included) at positions pos .. pos + rows - 1 is inside dfly_block's room (the
     // context and the predecessor's selection, if needed). The shared selector uses this to admit the arm.
     [[nodiscard]] bool dfly_room(std::uint64_t pos, std::uint32_t rows) const noexcept;

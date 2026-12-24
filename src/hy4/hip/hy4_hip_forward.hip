@@ -4598,9 +4598,10 @@ void Forward::dfly_hidden(const float* device_row, std::uint32_t position) {
     impl_->dfly_hidden(device_row, position);
 }
 bool Forward::dfly_confidence() const noexcept { return impl_->df.confidence; }
-void Forward::dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals, float* confidence) {
+void Forward::dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals,
+                         float* confidence, std::span<const std::uint32_t> prefix) {
     impl_->maybe_prefetch_bonus_engram(pos, anchor);
-    impl_->dfly_block(anchor, pos, k, proposals, confidence);
+    impl_->dfly_block(anchor, pos, k, proposals, confidence, prefix);
 }
 bool Forward::dfly_room(std::uint64_t pos, std::uint32_t rows) const noexcept { return impl_->dfly_room(pos, rows); }
 std::uint64_t Forward::dfly_blocks() const noexcept { return impl_->df.blocks; }

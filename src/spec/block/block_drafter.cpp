@@ -212,14 +212,15 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
             return plan;
         }
         b.drafts.assign(proposal_.tokens.begin(), proposal_.tokens.begin() + std::ptrdiff_t(d.k));
-        // Hybrid: the copy proposal ended below the window; extend it with the chain when that pays.
+        // Hybrid: the copy proposal ended (or was truncated by the Arbiter) below the window;
+        // extend it with the chain when that pays.
         const std::uint32_t n = d.k;
         const auto limit = draft_depth_for_lanes(config_.arbiter.max_draft_by_live, params.live_lanes,
                                                  params.remaining - 1U);
         const std::uint32_t by_block = config_.max_block - 1 > n ? config_.max_block - 1 - n : 0U;
         const std::uint32_t room = std::min({config_.chain_max_k, by_block, limit > n ? limit - n : 0U,
                                              max_rows - 1 > n ? max_rows - 1 - n : 0U});
-        if (config_.hybrid && use_chain && n == proposal_.tokens.size() && room > 0) {
+        if (config_.hybrid && use_chain && room > 0) {
             double full = 1.0;
             for (std::uint32_t j = 1; j <= n; ++j) full *= arbiter_.survival(Source::lookup, b.bucket, j);
             const double base = d.expected_tokens / std::max(d.expected_ms, 1e-9);
@@ -242,6 +243,51 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
         }
     } else {
         plan.chain_depth = d.k;
+        // Causal hybrid (copy prefix + model continuation): even when a short copy match cannot
+        // beat a full-depth model block alone, placing the proven copy prefix in block[1..n] and
+        // drafting m novel tokens after it can beat the pure-model block.
+        const auto& lk = arbiter_.last_arms()[std::size_t(Source::lookup)];
+        if (config_.hybrid && use_chain && !sam && fixed == 0U && !proposal_.tokens.empty() &&
+            arbiter_.last_arm_scores()[std::size_t(Source::lookup)] > 0.0 && lk.k > 0U &&
+            lk.k <= proposal_.tokens.size()) {
+            const std::uint32_t n = lk.k;
+            const auto limit = draft_depth_for_lanes(config_.arbiter.max_draft_by_live, params.live_lanes,
+                                                     params.remaining - 1U);
+            const std::uint32_t by_block = config_.max_block - 1U > n ? config_.max_block - 1U - n : 0U;
+            const std::uint32_t room = std::min({config_.chain_max_k, by_block, limit > n ? limit - n : 0U,
+                                                 max_rows - 1U > n ? max_rows - 1U - n : 0U});
+            if (room > 0U) {
+                const std::uint32_t bucket = std::min(proposal_.bucket(), lookup_buckets - 1U);
+                double copy_e = 1.0, full = 1.0;
+                for (std::uint32_t j = 1U; j <= n; ++j) {
+                    full *= arbiter_.survival(Source::lookup, bucket, j);
+                    copy_e += full;
+                }
+                const double base = d.expected_tokens / std::max(d.expected_ms, 1e-9);
+                double best = base * config_.hybrid_switch_in, surv = 1.0, gain = 0.0;
+                std::uint32_t pick = 0U;
+                for (std::uint32_t m = 1U; m <= room; ++m) {
+                    const auto& e = ext_[m - 1U];
+                    const double s = arbiter_.survival(Source::model, 0U, m);
+                    surv *= (e[0] + 2.0 * s) / (e[0] + e[1] + 2.0);
+                    gain += full * surv;
+                    const double ms = arbiter_.verify_ms(n + m + 1U, params.context) +
+                                      arbiter_.lookup_ms(n) + chain_ms(n + m);
+                    const double score = (copy_e + gain) / std::max(ms, 1e-9);
+                    if (score > best) {
+                        best = score;
+                        pick = m;
+                    }
+                }
+                if (pick > 0U) {
+                    b.source = Source::lookup;
+                    b.copy = n;
+                    b.bucket = bucket;
+                    b.drafts.assign(proposal_.tokens.begin(), proposal_.tokens.begin() + std::ptrdiff_t(n));
+                    plan.chain_depth = pick;
+                }
+            }
+        }
     }
     return plan;
 }
