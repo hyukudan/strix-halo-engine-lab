@@ -92,7 +92,8 @@ struct ResolvedDrafter {
     if (!request.file.empty()) return {std::string(request.file), DrafterSource::explicit_file, {}};
     if (!request.speculating || file_name.empty()) return {{}, DrafterSource::not_requested, {}};
     std::error_code error;
-    const auto beside = checkpoint.parent_path() / std::filesystem::path(file_name);
+    const auto base = std::filesystem::is_directory(checkpoint, error) ? checkpoint : checkpoint.parent_path();
+    const auto beside = base / std::filesystem::path(file_name);
     if (std::filesystem::is_regular_file(beside, error)) return {beside.string(), DrafterSource::beside_model, {}};
     return {{}, DrafterSource::absent, {}};
 }

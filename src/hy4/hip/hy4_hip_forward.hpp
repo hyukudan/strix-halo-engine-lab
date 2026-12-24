@@ -281,6 +281,7 @@ public:
     };
     static constexpr std::uint32_t kNextnRows = 32;  // widest nextn_rows call
     [[nodiscard]] bool has_nextn() const noexcept;
+    [[nodiscard]] bool has_int4_experts() const noexcept;
     // ---- DFly2 block drafter (ForwardOptions::dfly; hy4_hip_dfly.inc) ----
     // dfly_hidden: the target hidden (output_norm rows, rows_hidden() / the prompt hidden) of the anchor's predecessor, a
     // device row (async copy on the stream). dfly_block: one block of k + 1 rows at positions pos .. pos + k (row 0 =

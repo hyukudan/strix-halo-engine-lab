@@ -549,6 +549,19 @@ void shell_tests(const std::filesystem::path& root) {
             "name = \"custom-alias\"\n[drafter.policy]\nblock = false\nblock_sidecar = \"custom/shard.safetensors\"\n"));
         check(!desc_policy.block && desc_policy.block_sidecar == "custom/shard.safetensors",
               "block_drafter_policy reads [drafter.policy] directly from ModelDescription");
+        const auto int4_policy = hy::block_drafter_policy("hy4.1-flash-int4");
+        check(int4_policy.block && int4_policy.block_sidecar == "model-00132-of-00132.safetensors",
+              "hy4.1-flash-int4 block policy enables auto DFly2 and points to local shard-132");
+        const auto int4_dir = root / "hf_int4_ckpt";
+        std::filesystem::create_directories(int4_dir);
+        const auto int4_shard = int4_dir / int4_policy.block_sidecar;
+        write(int4_shard, "v4.1 int4 discovery fixture");
+        const auto int4_auto = hy::resolve_block_drafter({}, int4_dir, true, int4_policy);
+        check(int4_auto.enabled() && int4_auto.source == DrafterSource::beside_model &&
+                  std::filesystem::path(int4_auto.path) == int4_shard,
+              "hy4.1-flash-int4 auto-discovers model-00132-of-00132.safetensors inside HF checkpoint dir");
+        check(hy::resolve_block_drafter("off", int4_dir, true, int4_policy).source == DrafterSource::off,
+              "hy4.1-flash-int4 rollback via --dfly off");
     }
     {
         const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};

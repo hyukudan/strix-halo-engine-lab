@@ -660,6 +660,7 @@ int run(int argc, char** argv) {
     std::string pair_receipt = strix::envcfg::text("STRIX_PLACEMENT_RECEIPT") ?
         strix::envcfg::text("STRIX_PLACEMENT_RECEIPT") : "";
     std::string pair_model = STRIX_HY4_MODEL_DESCRIPTION;
+    bool pair_model_explicit = false;
     std::optional<md::Form> pair_placement;
     std::vector<double> verify_seeds;
     GateRef gref;           // --gate-ref (long BASE reference in pieces)
@@ -728,7 +729,7 @@ int run(int argc, char** argv) {
         else if (a == "--repeat" && more) repeat = static_cast<std::uint32_t>(std::stoul(args[++i]));
         else if (a == "--port" && more) port = static_cast<std::uint16_t>(std::stoul(args[++i]));
         else if (a == "--pair-expected") pair_expected = true;
-        else if (a == "--pair-model" && more) pair_model = args[++i];
+        else if (a == "--pair-model" && more) { pair_model = args[++i]; pair_model_explicit = true; }
         else if (a == "--pair-receipt" && more) pair_receipt = args[++i];
         else if (a == "--pair-placement" && more) {
             pair_placement = md::parse_form(args[++i]);
@@ -967,8 +968,11 @@ int run(int argc, char** argv) {
                          (o.prompt_rows != 0U || prompt_vrows != 0U);
     if (!dfly_arm.empty() && dfly_arm != "sel" && dfly_arm != "only") throw std::invalid_argument("--dfly-arm sel|only");
     const bool dfly_drafts = spec_on && tp_rank != 1;
-    const auto dfly_policy = (!pair_model.empty() &&
-                              (pair_model != STRIX_HY4_MODEL_DESCRIPTION || std::filesystem::exists(pair_model)))
+    const auto dfly_policy = (!pair_model_explicit && !o.parts.empty() &&
+                              strix::hy4::is_hf_checkpoint_path(o.parts.front()))
+        ? strix::hy4::block_drafter_policy(strix::model_data::hy4_1_flash_int4::name)
+        : (!pair_model.empty() &&
+           (pair_model != STRIX_HY4_MODEL_DESCRIPTION || std::filesystem::exists(pair_model)))
         ? strix::hy4::block_drafter_policy(strix::model_description::load(pair_model))
         : strix::hy4::BlockDrafterPolicy{};
     const auto dfly_file = strix::hy4::resolve_block_drafter(dfly_text, o.parts.front(), dfly_drafts, dfly_policy);
@@ -1285,7 +1289,8 @@ int run(int argc, char** argv) {
         so.max_rows = o.verify_rows;
         // Arbiter seeds: the shared routed-MoE pass model over this topology's plain step (one node = moe_verify_seed_ms;
         // TP: every rank reads half of every weight, plus the pass's gathers at the measured trip)
-        hr::seed_spec_options(so, step_ms.value_or(0.0), tpg ? 2U : 1U, trip_ms, tpg ? fwd.tp_gathers_per_step() : 0U, verify_seeds);
+        hr::seed_spec_options(so, step_ms.value_or(0.0), tpg ? 2U : 1U, trip_ms, tpg ? fwd.tp_gathers_per_step() : 0U,
+                              verify_seeds, fwd.has_int4_experts());
         so.draft_tp = draft_tp;
         if (!verify_seeds.empty()) std::cout << "spec verify seeds explicit\n";
         const auto dso = hr::block_options(so);
