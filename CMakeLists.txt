@@ -4046,6 +4046,11 @@ if(BUILD_TESTING)
     target_link_libraries(strix-hy4-dfly-pack-tests PRIVATE strix_hy4_dfly_ref)
     strix_target_warnings(strix-hy4-dfly-pack-tests)
     add_test(NAME strix-hy4-dfly-pack-tests COMMAND strix-hy4-dfly-pack-tests)
+    # DFly2 v4.1 (Hy4.1-flash): block=8, fuse012, logit_correction (rank 128, ff 3072, 7 slots), LC confidence head, optional hidden_correction.
+    add_executable(strix-hy4-dfly-v41-tests tests/hy4_dfly_v41_tests.cpp)
+    target_link_libraries(strix-hy4-dfly-v41-tests PRIVATE strix_hy4_dfly_ref strix_spec)
+    strix_target_warnings(strix-hy4-dfly-v41-tests)
+    add_test(NAME strix-hy4-dfly-v41-tests COMMAND strix-hy4-dfly-v41-tests)
     # Hy4 HIP binding plan (stage map: every stage a shared entry; cache plan on the shared cache-row layouts).
     add_executable(strix-hy4-hip-plan-tests tests/hy4_hip_plan_tests.cpp)
     target_link_libraries(strix-hy4-hip-plan-tests PRIVATE strix_hy4_ref)

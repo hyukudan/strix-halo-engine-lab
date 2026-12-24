@@ -63,6 +63,12 @@ const PackTensor& Pack::at(const std::string& name) const {
     throw std::runtime_error("dfly pack: no tensor " + name);
 }
 
+bool Pack::has(const std::string& name) const noexcept {
+    for (const auto& t : tensors)
+        if (t.name == name) return true;
+    return false;
+}
+
 std::uint64_t Pack::total_bytes() const {
     std::uint64_t n = 0;
     for (const auto& t : tensors) n += t.bytes.size();
@@ -72,6 +78,16 @@ std::uint64_t Pack::total_bytes() const {
 Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFormat f, bool confidence) {
     Pack p;
     p.first_block = first_block;
+    p.block = g.block;
+    p.attn_causal = g.attn_causal;
+    p.attn_post_proj_norm = g.attn_post_proj_norm;
+    p.fuse012 = g.fuse012;
+    p.has_hidden_correction = g.has_hidden_correction;
+    p.has_logit_correction = g.has_logit_correction;
+    p.confidence_with_lc = g.confidence_with_lc;
+    p.lc_ff = g.lc_ff;
+    p.lc_rank = g.lc_rank;
+    p.lc_slots = g.lc_slots;
     const std::uint64_t h = g.hidden, H = g.heads, kl = g.kv_lora, nope = g.nope, vd = g.v_head, qk = g.qk();
     for (std::uint32_t i = 0; i < g.layers; ++i) {
         const auto name = [&](const char* s) { return block_name(first_block, i, s); };
@@ -96,7 +112,8 @@ Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFo
         }
         put_linear(p, name("attn_gate.weight"), w.tensor(layer(i, "self_attn.linear_gate.weight")), H * vd, h, f);
         put_linear(p, name("attn_output.weight"), w.tensor(layer(i, "self_attn.o_proj.weight")), h, H * vd, f);
-        put_f32(p, name("post_attention_norm.weight"), w.tensor(layer(i, "self_attn.post_proj_norm.weight")));
+        if (g.attn_post_proj_norm)
+            put_f32(p, name("post_attention_norm.weight"), w.tensor(layer(i, "self_attn.post_proj_norm.weight")));
         put_f32(p, name("attn_sinks.weight"), w.tensor(layer(i, "self_attn.learnable_sink_param")));
         put_f32(p, name("ffn_norm.weight"), w.tensor(layer(i, "post_attention_layernorm.weight")));
         put_linear(p, name("ffn_gate.weight"), w.tensor(layer(i, "mlp.gate_proj.weight")), g.ff, h, f);
@@ -105,7 +122,18 @@ Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFo
     }
     put_f32(p, "dfly.enorm", w.tensor("mtp_fusion.enorm.weight"));
     put_f32(p, "dfly.hnorm", w.tensor("mtp_fusion.hnorm.weight"));
-    {
+    if (g.fuse012) {
+        const auto& eh = w.tensor("mtp_fusion.eh_proj.weight");
+        const auto& g0 = w.tensor("mtp_fusion.gate");
+        const auto& g1 = w.tensor("mtp_fusion.gate1");
+        const auto& g2 = w.tensor("mtp_fusion.gate2");
+        if (eh.size() != h * 2U * h || g0.size() != h || g1.size() != h || g2.size() != h)
+            throw std::runtime_error("dfly pack: shape of mtp_fusion fuse012");
+        put_linear(p, "dfly.eh_proj", eh, h, 2U * h, f);
+        put_f32(p, "dfly.fusion_gate0", g0);
+        put_f32(p, "dfly.fusion_gate1", g1);
+        put_f32(p, "dfly.fusion_gate2", g2);
+    } else {
         const auto& eh = w.tensor("mtp_fusion.eh_proj.weight");  // [h][2h]
         const auto& gate = w.tensor("mtp_fusion.gate");          // [h]
         if (eh.size() != h * 2U * h || gate.size() != h) throw std::runtime_error("dfly pack: shape of mtp_fusion");
@@ -115,17 +143,36 @@ Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFo
         put_linear(p, "dfly.eh_proj", folded, h, 2U * h, f);
     }
     put_f32(p, "dfly.final_norm", w.tensor("final_norm.weight"));
-    put_f32(p, "dfly.hc_hnorm", w.tensor("hidden_correction.hidden_norm.weight"));
-    put_f32(p, "dfly.hc_enorm", w.tensor("hidden_correction.embed_norm.weight"));
-    put_linear(p, "dfly.hc_gate", w.tensor("hidden_correction.gate_proj.weight"), h, 2U * h, f);
-    put_linear(p, "dfly.hc_up", w.tensor("hidden_correction.up_proj.weight"), h, 2U * h, f);
-    put_linear(p, "dfly.hc_down", w.tensor("hidden_correction.down_proj.weight"), h, h, f);
+    if (g.has_hidden_correction) {
+        put_f32(p, "dfly.hc_hnorm", w.tensor("hidden_correction.hidden_norm.weight"));
+        put_f32(p, "dfly.hc_enorm", w.tensor("hidden_correction.embed_norm.weight"));
+        put_linear(p, "dfly.hc_gate", w.tensor("hidden_correction.gate_proj.weight"), h, 2U * h, f);
+        put_linear(p, "dfly.hc_up", w.tensor("hidden_correction.up_proj.weight"), h, 2U * h, f);
+        put_linear(p, "dfly.hc_down", w.tensor("hidden_correction.down_proj.weight"), h, h, f);
+    }
+    if (g.has_logit_correction) {
+        if (g.lc_ff == 0U || g.lc_rank == 0U || g.lc_slots == 0U || g.vocab == 0U)
+            throw std::runtime_error("dfly pack: invalid logit_correction geometry");
+        const auto& hnorm = w.tensor("logit_correction.hidden_norm.weight");
+        const auto& enorm = w.tensor("logit_correction.embed_norm.weight");
+        const auto& slots = w.tensor("logit_correction.slot_scale");
+        if (hnorm.size() != h || enorm.size() != h || slots.size() != g.lc_slots)
+            throw std::runtime_error("dfly pack: shape of logit_correction norms/slot_scale");
+        put_f32(p, "dfly.lc_hnorm", hnorm);
+        put_f32(p, "dfly.lc_enorm", enorm);
+        put_linear(p, "dfly.lc_gate", w.tensor("logit_correction.gate_proj.weight"), g.lc_ff, 2U * h, f);
+        put_linear(p, "dfly.lc_up", w.tensor("logit_correction.up_proj.weight"), g.lc_ff, 2U * h, f);
+        put_linear(p, "dfly.lc_down", w.tensor("logit_correction.down_proj.weight"), g.lc_rank, g.lc_ff, f);
+        put_linear(p, "dfly.lc_out", w.tensor("logit_correction.out_proj.weight"), g.vocab, g.lc_rank, f);
+        put_f32(p, "dfly.lc_slot_scale", slots);
+    }
     if (confidence) {
         const auto& weights = w.tensor("confidence_head.proj.weight");
         const auto& bias = w.tensor("confidence_head.proj.bias");
-        if (weights.size() != h || bias.size() != 1U) throw std::runtime_error("dfly pack: confidence head shape");
+        const std::uint64_t cw = g.confidence_width();
+        if (weights.size() != cw || bias.size() != 1U) throw std::runtime_error("dfly pack: confidence head shape");
         put_f32(p, "dfly.confidence.weight", weights);
-        p.tensors.back().dims = {h, 1U};
+        p.tensors.back().dims = {cw, 1U};
         put_f32(p, "dfly.confidence.bias", bias);
     }
     return p;
