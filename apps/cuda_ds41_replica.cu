@@ -229,7 +229,7 @@ struct OnflyPromptScope {
 [[noreturn]] void usage(const char* why) {
     if (g_serving) throw rs::RequestReject(why);
     std::fprintf(stderr, "strix-cuda-ds41-replica: %s\n", why);
-    std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768\n");
+    std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768|auto\n");
     std::fprintf(stderr, "  --residency-seed FILE --residency-save FILE --pin-experts L:E[,L:E...]\n");
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
     std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (default 0, exclusive)\n"
@@ -596,6 +596,7 @@ int main(int argc, char** argv) {
         draft_vocab = "full";
         warmup_graphs = residency_seed = residency_save = "none";
         o.engram_cache_mb = 0;
+        o.engram_cache_auto = false;
         // Respect a caller's explicit load policy, including DG_LOAD_SERIAL=0.
         if (!strix::envcfg::lookup_unrecorded("DG_LOAD_SERIAL")) {
 #ifdef _WIN32
@@ -852,7 +853,20 @@ int main(int argc, char** argv) {
         else if (a == "--cache") cache_kind = next();  // tierstream (the only cache)
         else if (a == "--flush-ready") { flush_ready = true; flush_ready_explicit = true; }
         else if (a == "--no-flush-ready") { flush_ready = false; flush_ready_explicit = true; }
-        else if (a == "--engram-cache-mb") o.engram_cache_mb = u32();  // Engram records kept in RAM (default 512; 0 = off)
+        else if (a == "--engram-cache-mb") {  // Engram records kept in RAM (default 512; 0 = off; auto = dynamic free-RAM)
+            const auto v = next();
+            if (v == "auto") {
+                o.engram_cache_auto = true;
+                o.engram_cache_mb = 0U;
+            } else {
+                o.engram_cache_auto = false;
+                try {
+                    o.engram_cache_mb = static_cast<std::uint32_t>(std::stoul(v));
+                } catch (const std::exception&) {
+                    usage(("bad value of " + a + ": " + v).c_str());
+                }
+            }
+        }
         // every Engram layer's rows of a step in one I/O queue, each layer released as its rows land, and the greedy
         // prefetch issued before the logits download (same bytes; default off pending A/B)
         else if (a == "--engram-device-gate" || a == "--no-engram-device-gate") {
@@ -986,7 +1000,7 @@ int main(int argc, char** argv) {
             else if (lever == "file_tier") file_tier = on;
             else if (lever == "residency_auto") residency_seed = residency_save = on ? "auto" : "none";
             else if (lever == "warmup_graphs") warmup_graphs = on ? "auto" : "none";
-            else if (lever == "engram_cache") o.engram_cache_mb = on ? 512U : 0U;
+            else if (lever == "engram_cache") { o.engram_cache_auto = false; o.engram_cache_mb = on ? 512U : 0U; }
             else return false;
             return true;
         };
@@ -1073,7 +1087,7 @@ int main(int argc, char** argv) {
         prof.name == rprof::Name::fast || prof.name == rprof::Name::turbo || (native && file_tier));
     if (native_fast && (!native || baseline_arena || (prof.name != rprof::Name::fast && prof.name != rprof::Name::turbo)))
         usage("--native-mxfp4-fast needs --native-experts and --profile fast or turbo without baseline");
-    if (o.engram_cache_mb > 32768U) usage("--engram-cache-mb must be in 0..32768");
+    if (!o.engram_cache_auto && o.engram_cache_mb > 32768U) usage("--engram-cache-mb must be in 0..32768 or auto");
     try { if (!native) k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg, model); } catch (const std::exception& e) { usage(e.what()); }
     const bool k2_on = !k2_pack.empty();
     if (k2_mma && !k2_on) usage("--k2-mma requires a K2 expert pack");
@@ -1370,7 +1384,7 @@ int main(int argc, char** argv) {
             if (lever == "warmup_graphs")
                 return warmup_graphs_auto ? (serve_dir.empty() ? "on (serve only)" : "on") : warmup_graphs.empty() ? "off" : "custom";
             if (lever == "engram_cache")
-                return o.engram_cache_mb == 512U ? "on" : o.engram_cache_mb == 0U ? "off" : std::to_string(o.engram_cache_mb);
+                return o.engram_cache_auto ? "auto" : o.engram_cache_mb == 512U ? "on" : o.engram_cache_mb == 0U ? "off" : std::to_string(o.engram_cache_mb);
             if (lever == "fast_attention") return onoff(o.fast_attention);
             if (lever == "fast_index") return onoff(o.fast_index);
             if (lever == "fast_dense") return onoff(o.fast_dense);
@@ -1430,7 +1444,9 @@ int main(int argc, char** argv) {
         field("pressure_free", pressure_free); field("pressure_recent", pressure_recent);
         field("prefetch_layer", pf_layer); field("prefetch_token", pf_token);
         field("host_margin_gib", host_margin_gib); field("max_pinned_gib", max_pinned_gib);
-        str("engram", o.engram); field("engram_cache_mb", o.engram_cache_mb);
+        str("engram", o.engram);
+        if (o.engram_cache_auto) str("engram_cache_mb", "auto");
+        else field("engram_cache_mb", o.engram_cache_mb);
         str("evict", evict); field("census", census);
         field("wb_defer", wb_defer); field("wb_alt", wb_alt); field("flush_ready", flush_ready);
         field("ce_pacing", ce_pacing);

@@ -948,6 +948,21 @@ void test_dynamic_payload_cache_sizing() {
     const auto avail_now = strix::engram::available_host_memory_bytes();
     expect(strix::engram::default_payload_cache_budget(256U) == compute_payload_cache_budget(avail_now, 256U),
            "unset env resolves to dynamic free-RAM budget");
+    // DS41 adapter delegates to dynamic free-RAM sizing when STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB is unset.
+    {
+        ScopedEnv save_ds41_on("STRIX_DS41_ENGRAM_PAYLOAD_CACHE");
+        ScopedEnv save_ds41_mib("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB");
+        set_test_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE", "1");
+        set_test_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", nullptr);
+        const auto ds41_auto = strix::ds41::engram_payload_cache_budget();
+        const auto ref_auto = compute_payload_cache_budget(avail_now, 256U);
+        const auto diff = ds41_auto > ref_auto ? (ds41_auto - ref_auto) : (ref_auto - ds41_auto);
+        expect(diff <= (64ULL * kMiB), "DS41 unset MiB resolves to dynamic free-RAM budget");
+        set_test_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", "320");
+        const auto expect_320 = avail_now != 0U ? std::min<std::uint64_t>(320ULL * kMiB, avail_now) : 320ULL * kMiB;
+        expect(strix::ds41::engram_payload_cache_budget() == expect_320,
+               "DS41 explicit STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB overrides dynamic budget");
+    }
     set_test_env("STRIX_ENGRAM_PAYLOAD_CACHE_MIB", "0");
     expect(strix::engram::default_payload_cache_budget(256U) == 0U, "STRIX_ENGRAM_PAYLOAD_CACHE_MIB=0 disables cache");
     set_test_env("STRIX_ENGRAM_PAYLOAD_CACHE_MIB", "512");

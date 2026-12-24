@@ -2954,6 +2954,8 @@ void test_sot_v2_planner_latency_cut() {
         const std::size_t spent = std::string("LIST\n=Stay concise\n1|Part 1\n1|Part 2\n1|Part 3\nEND\n").size();
         check(b0.job.max_tokens + b1.job.max_tokens + b2.job.max_tokens <= request.max_tokens - spent,
               "early + post-END branch budgets must never exceed remaining request budget");
+        // Ensure tail regime spans measurable wall time after early branches drain.
+        std::this_thread::sleep_for(5ms);
         b2.job.on_tokens(tokenizer.encode("[B2]", false));
         queue.finish(b2, {});
 
@@ -2965,6 +2967,9 @@ void test_sot_v2_planner_latency_cut() {
               "stream-dispatched branches must still emit in strict index order");
         check(extra_value(parent.stats(), "skeleton_early_dispatched") == "2",
               "expected skeleton_early_dispatched=2");
+        const std::string tail_ms_str = extra_value(parent.stats(), "skeleton_tail_ms");
+        check(!tail_ms_str.empty() && std::stod(tail_ms_str) > 0.0,
+              "expected skeleton_tail_ms > 0 when early_dispatched > 0");
     }
 
     // 5. STRIX_SOT_STREAM_DISPATCH=1 fallback safety: if planner fails after early-dispatching

@@ -2222,9 +2222,13 @@ std::string CudaPrefill::describe() const {
     s << ",\"budget\":{\"auto\":" << (m.o.auto_budget || m.o.vram_cap_gib > 0.0 ? "true" : "false") << ",\"vram_cap_gib\":" << m.o.vram_cap_gib
       << ",\"dense_gib\":" << m.dense_gib << ",\"used_before_experts_gib\":" << m.used_before_experts_gib << ",\"free_at_plan_gib\":" << m.free_at_plan_gib
       << ",\"device_expert_gib\":" << m.expert_budget_gib << ",\"host_expert_gib\":" << m.o.host_expert_gib << "}";
-    s << ",\"engram_upload\":\"" << m.o.engram_upload << "\",\"engram_cache_mib\":" << (m.o.decode_only ? m.o.engram_cache_mb : m.o.engram_cache_mib)
+    const std::uint64_t record_cache_mib = m.o.engram_cache_mb != 0U
+        ? std::uint64_t{m.o.engram_cache_mb}
+        : (m.o.engram_cache_auto ? (strix::engram::default_payload_cache_budget(512U) >> 20U) : 0ULL);
+    s << ",\"engram_upload\":\"" << m.o.engram_upload << "\",\"engram_cache_mib\":" << (m.o.decode_only ? record_cache_mib : std::uint64_t{m.o.engram_cache_mib})
       << ",\"engram_page_cache_mib\":" << m.o.engram_cache_mib
-      << ",\"engram_record_cache_mib\":" << m.o.engram_cache_mb
+      << ",\"engram_record_cache_mib\":" << record_cache_mib
+      << ",\"engram_record_cache_auto\":" << (m.o.engram_cache_auto ? "true" : "false")
       << ",\"engram_overlap\":" << (m.o.engram_overlap ? "true" : "false")
       << ",\"engram_device_gate_requested\":" << (m.o.engram_device_gate ? "true" : "false");
     s << weight_io_fields();
@@ -5093,8 +5097,16 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             D.gate.resize((1U + elayers) * sizeof(std::uint64_t), true);
             words = {reinterpret_cast<std::uint64_t*>(D.gate.get()), 1U + elayers};
         }
-        D.engram_io = std::make_unique<EngramIoThread>(*m.engram_reader, std::size_t{o.engram_cache_mb} * (std::size_t{1} << 20) / 264U,
-                                                        o.engram_overlap, words);
+        std::size_t cache_records = 0U;
+        if (o.engram_cache_mb != 0U) {
+            cache_records = std::size_t{o.engram_cache_mb} * (std::size_t{1} << 20) / 264U;
+        } else if (o.engram_cache_auto) {
+            const std::uint64_t cache_bytes = strix::engram::default_payload_cache_budget(512U);
+            // Account for 264 B payload + 8 B key + 1 B ref + open-addressed index words (~288 B/record).
+            cache_records = static_cast<std::size_t>(cache_bytes / 288U);
+        }
+        D.engram_io = std::make_unique<EngramIoThread>(*m.engram_reader, cache_records,
+                                                       o.engram_overlap, words);
     }
     bool prefetched = false, row0 = false;
     if (D.pf_pending) {

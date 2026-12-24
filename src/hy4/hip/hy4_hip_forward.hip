@@ -235,16 +235,34 @@ struct Forward::Impl {
     std::uint8_t* engram_stage = nullptr;  // pinned: Engram n-gram rows, one slot of heads x engram_raw_row_bytes() per Engram ordinal
     std::uint32_t* dstatus_all = nullptr;  // device status words [layers][2][4] (A8 views are 16-byte aligned), zeroed once per step
     strix::engram::RowFormat engram_row_format{96U, strix::engram::RowScale::none};
-    std::unique_ptr<strix::engram::RowReader> engram_reader;
+    EngramTablesDesc engram_tables_desc;
+    bool engram_use_i8_cache = false;
+    mutable std::unique_ptr<strix::engram::RowReader> engram_reader;
     std::vector<std::uint64_t> engram_row_ids;
     std::vector<strix::engram::RowRequest> engram_row_requests;
+
+    // Defer RowReader / PayloadCache allocation until after UMA KV caches and workspaces are allocated
+    // so default_payload_cache_budget() observes real post-KV free memory and preserves >= 16 GiB headroom.
+    void ensure_engram_reader() const {
+        if (engram_reader || engram_tables_desc.empty()) return;
+        const strix::engram::ReaderOptions ro{
+            .row_bytes = engram_tables_desc.row_format.bytes(),
+            .payload_cache_bytes = strix::engram::default_payload_cache_budget(),
+            .cache_i8_bf16 = engram_use_i8_cache};
+        if (engram_tables_desc.tables.size() == 1U) {
+            engram_reader = std::make_unique<strix::engram::RowReader>(
+                engram_tables_desc.tables.front().file, engram_tables_desc.tables, ro);
+        } else {
+            engram_reader = std::make_unique<strix::engram::RowReader>(engram_tables_desc.tables, ro);
+        }
+    }
 
     [[nodiscard]] std::size_t engram_raw_row_bytes() const noexcept {
         return engram_row_format.bytes() != 0U ? static_cast<std::size_t>(engram_row_format.bytes()) : std::size_t{c.engram_dim};
     }
     void fill_engram_requests(std::span<const std::uint32_t> toks, std::uint32_t q, std::uint32_t ordinal,
                               std::vector<std::uint64_t>& row_ids, std::vector<strix::engram::RowRequest>& req) const {
-        const bool multi = engram_reader && engram_reader->table_count() > 1U;
+        const bool multi = engram_reader ? (engram_reader->table_count() > 1U) : (engram_tables_desc.tables.size() > 1U);
         if (multi) engram_hash->at_local(toks, q, ordinal, row_ids);
         else engram_hash->at(toks, q, ordinal, row_ids);
         const std::uint32_t table = multi ? ordinal : 0U;
@@ -879,30 +897,23 @@ struct Forward::Impl {
                 report.queue_line += "tensor_source=" + report.source_identity + "\n";
             }
         }
-        // Bind Engram table(s) after resident weights finish loading so dynamic free-RAM sizing reflects
-        // post-model-load headroom. Opt-in FAST 98 B cache codec (STRIX_ENGRAM_CACHE_I8=1, default OFF)
-        // transcodes raw BF16 tables into 96xINT8 + BF16 scale (+75% rows/GiB, 50% H2D bytes).
+        // Record Engram table metadata and resolve the cache codec now so workspace sizing knows
+        // engram_raw_row_bytes(), but defer RowReader / PayloadCache creation (ensure_engram_reader())
+        // until after UMA KV caches, prompt/verify/DFly workspaces, and slots are allocated.
         const auto& et = source.engram_tables();
         if (!et.empty()) {
-            const bool use_i8_cache = (et.row_format.scale == strix::engram::RowScale::bf16) &&
-                                      strix::engram::cache_i8_bf16_enabled();
-            engram_row_format = use_i8_cache
+            engram_tables_desc = et;
+            engram_use_i8_cache = (et.row_format.scale == strix::engram::RowScale::bf16) &&
+                                  strix::engram::cache_i8_bf16_enabled();
+            engram_row_format = engram_use_i8_cache
                 ? strix::engram::RowFormat{et.row_format.elements, strix::engram::RowScale::i8_bf16_per_row}
                 : et.row_format;
-            const strix::engram::ReaderOptions ro{
-                .row_bytes = et.row_format.bytes(),
-                .payload_cache_bytes = strix::engram::default_payload_cache_budget(),
-                .cache_i8_bf16 = use_i8_cache};
-            if (et.tables.size() == 1U) {
-                engram_reader = std::make_unique<strix::engram::RowReader>(et.tables.front().file, et.tables, ro);
-            } else {
-                engram_reader = std::make_unique<strix::engram::RowReader>(et.tables, ro);
-            }
         }
         report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         bool engram_here = false;
         for (const auto l : c.engram_layers) engram_here = engram_here || (l >= first && l < last);
-        if (engram_here && !engram_reader) throw std::runtime_error("hy4 hip forward: the pack has no Engram table");
+        if (engram_here && engram_tables_desc.empty())
+            throw std::runtime_error("hy4 hip forward: the pack has no Engram table");
     }
 
     void allocate() {
@@ -2069,6 +2080,7 @@ struct Forward::Impl {
         const std::size_t slot = std::size_t{c.engram_heads()} * rb, bytes = rows.size() * rb;
         if (bytes > slot) throw std::runtime_error("hy4 hip forward: Engram rows exceed the staging slot");
         const std::span<std::uint8_t> host(engram_stage + std::size_t{ordinal} * slot, bytes);
+        ensure_engram_reader();
         if (speculative) engram_reader->read_speculative(req, host, c.engram_heads(), spec_token_index);
         else engram_reader->read(req, host);
         check(hipMemcpyAsync(erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram rows upload");
@@ -2671,6 +2683,7 @@ struct Forward::Impl {
     // same requests (the incumbent synchronous read at the layer), so no bit changes; the read overlaps the GPU's
     // layers instead of running after the MoE status sync of the layer before. A window already queued is kept.
     template <class Tok> void engram_submit(std::uint32_t p0, std::uint32_t R, Tok&& tok) {
+        ensure_engram_reader();
         if (!engram_reader || engram_windows.count(p0) != 0U) return;
         if (!engram_ahead) engram_ahead = std::make_unique<strix::engram::ReadAhead>(*engram_reader);
         auto it = engram_windows.try_emplace(p0, R, *engram_ahead, c.engram_layers, first, last, engram_stagger).first;
@@ -4203,6 +4216,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);
 }
 void Forward::forward_rows(std::span<const std::uint32_t> tokens, bool logits, bool device_logits) {
+    impl_->ensure_engram_reader();
     impl_->forward_rows(tokens, logits, device_logits);
 }
 const float* Forward::rows_logits_device() const noexcept { return impl_->vr.logits; }
@@ -4227,7 +4241,10 @@ bool Forward::sample_verify_rows(std::uint32_t row, TokenSampler& sampler, std::
     return true;
 }
 std::uint32_t Forward::max_positions() const noexcept { return impl_->context; }
-void Forward::configure_slots(std::uint32_t n, std::uint32_t prefill_cap) { impl_->configure_slots(n, prefill_cap); }
+void Forward::configure_slots(std::uint32_t n, std::uint32_t prefill_cap) {
+    impl_->configure_slots(n, prefill_cap);
+    impl_->ensure_engram_reader();
+}
 std::uint32_t Forward::slot_count() const noexcept { return static_cast<std::uint32_t>(impl_->seqs.size()); }
 std::uint64_t Forward::slot_bytes() const noexcept { return impl_->slot_cache_bytes; }
 std::uint32_t Forward::slot_committed(std::uint32_t slot) const { return impl_->book.committed(slot); }
@@ -4244,12 +4261,14 @@ void Forward::bind_slot(std::uint32_t slot) {
 }
 const float* Forward::forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens,
                                     std::uint32_t eager) {
+    impl_->ensure_engram_reader();
     return impl_->forward_slots(groups, n, tokens, eager);
 }
 bool Forward::prompt_windows() const noexcept {
     return impl_->rmax != 0U && (impl_->first != 0U || impl_->last != impl_->c.layers);
 }
 void Forward::forward_slot_prompt(const session::SlotRows& piece, const std::uint32_t* tokens, const SeamHand& hand) {
+    impl_->ensure_engram_reader();
     impl_->forward_slot_prompt(piece, tokens, hand);
 }
 void Forward::export_slot_hidden(float* host, std::uint32_t rows) const {
@@ -4676,6 +4695,7 @@ Forward::ExecState Forward::exec_state() const {
     e.engram_stage = m->engram_stage;
     e.engram_read = [m](std::uint32_t ordinal, std::span<const std::uint32_t> tokens, std::uint32_t position,
                         std::span<std::uint8_t> rows) {
+        m->ensure_engram_reader();
         if (!m->engram_hash || !m->engram_reader) throw std::logic_error("hy4 exec state: no Engram table");
         std::vector<std::uint64_t> ids(m->c.engram_heads());
         std::vector<strix::engram::RowRequest> req;

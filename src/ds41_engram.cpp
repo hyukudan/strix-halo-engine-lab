@@ -40,11 +40,7 @@ engram::ReaderOptions reader_options(unsigned threads, bool direct_io, std::uint
 
 std::uint64_t engram_payload_cache_budget() {
     if (!engram_payload_cache_default()) return 0;
-    std::ifstream info("/proc/meminfo");
-    std::string key, unit;
-    std::uint64_t kib = 0, available = 0;
-    while (info >> key >> kib >> unit) if (key == "MemAvailable:") { available = kib * 1024U; break; }
-    std::uint64_t budget = std::min<std::uint64_t>(available / 64U, 256ULL << 20U);
+    const std::uint64_t available = engram::available_host_memory_bytes();
     if (const char* v = ::strix::levers::raw("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB")) {
         char* end = nullptr;
         errno = 0;
@@ -59,9 +55,10 @@ std::uint64_t engram_payload_cache_budget() {
                                     std::cerr);
             return 0;
         }
-        budget = std::min<std::uint64_t>(mib > 256U ? available : budget, mib << 20U);
+        const std::uint64_t requested = mib << 20U;
+        return available != 0U ? std::min<std::uint64_t>(requested, available) : requested;
     }
-    return budget;
+    return engram::default_payload_cache_budget(256U);
 }
 
 
