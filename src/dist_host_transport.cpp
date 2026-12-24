@@ -2106,6 +2106,156 @@ bool tcp_connect_once(tcp_sock_t s, const sockaddr* addr, socklen_t addrlen,
     return !tcp_is_self_connect(s);
 }
 
+constexpr std::array<std::uint8_t, 8> kTcpClientHello{'S', 'T', 'X', 'T', 'C', 'P', 'C', 1};
+constexpr std::array<std::uint8_t, 8> kTcpServerHello{'S', 'T', 'X', 'T', 'C', 'P', 'S', 1};
+constexpr std::chrono::milliseconds kTcpHandshakeCap{500};
+
+bool tcp_wait_ready(tcp_sock_t s, bool write, std::chrono::steady_clock::time_point until, int& out_error) {
+    while (true) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= until) {
+#if defined(_WIN32)
+            out_error = WSAETIMEDOUT;
+#else
+            out_error = ETIMEDOUT;
+#endif
+            return false;
+        }
+#if defined(_WIN32)
+        const auto left_us = std::chrono::duration_cast<std::chrono::microseconds>(until - now).count();
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(s, &set);
+        timeval tv{};
+        tv.tv_sec = static_cast<long>(std::min<long long>(left_us / 1000000LL, std::numeric_limits<long>::max()));
+        tv.tv_usec = static_cast<long>(left_us % 1000000LL);
+        const int ready = ::select(0, write ? nullptr : &set, write ? &set : nullptr, nullptr, &tv);
+        if (ready < 0) {
+            const int err = tcp_last_error();
+            if (err == WSAEINTR) continue;
+            out_error = err;
+            return false;
+        }
+        if (ready == 0) {
+            out_error = WSAETIMEDOUT;
+            return false;
+        }
+        return true;
+#else
+        const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count();
+        const int wait_ms = left_ms <= 0
+            ? 1
+            : static_cast<int>(std::min<long long>(left_ms, std::numeric_limits<int>::max()));
+        pollfd p{s, static_cast<short>(write ? POLLOUT : POLLIN), 0};
+        const int ready = ::poll(&p, 1, wait_ms);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) {
+            out_error = ready == 0 ? ETIMEDOUT : errno;
+            return false;
+        }
+        return true;
+#endif
+    }
+}
+
+bool tcp_send_exact_until(tcp_sock_t s, std::span<const std::uint8_t> data,
+                          std::chrono::steady_clock::time_point until, int& out_error) {
+    std::size_t done = 0;
+    while (done < data.size()) {
+        if (!tcp_wait_ready(s, true, until, out_error)) return false;
+#if defined(_WIN32)
+        const int n = ::send(s, reinterpret_cast<const char*>(data.data() + done),
+                             static_cast<int>(data.size() - done), 0);
+        if (n > 0) {
+            done += static_cast<std::size_t>(n);
+            continue;
+        }
+        const int err = tcp_last_error();
+        if (n < 0 && (err == WSAEINTR || err == WSAEWOULDBLOCK)) continue;
+        out_error = n == 0 ? WSAECONNRESET : err;
+        return false;
+#else
+        const auto n = ::send(s, data.data() + done, data.size() - done, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            done += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        out_error = n == 0 ? ECONNRESET : errno;
+        return false;
+#endif
+    }
+    return true;
+}
+
+bool tcp_recv_exact_until(tcp_sock_t s, std::span<std::uint8_t> data,
+                          std::chrono::steady_clock::time_point until, int& out_error) {
+    std::size_t done = 0;
+    while (done < data.size()) {
+        if (!tcp_wait_ready(s, false, until, out_error)) return false;
+#if defined(_WIN32)
+        const int n = ::recv(s, reinterpret_cast<char*>(data.data() + done),
+                             static_cast<int>(data.size() - done), 0);
+        if (n > 0) {
+            done += static_cast<std::size_t>(n);
+            continue;
+        }
+        const int err = tcp_last_error();
+        if (n < 0 && (err == WSAEINTR || err == WSAEWOULDBLOCK)) continue;
+        out_error = n == 0 ? WSAECONNRESET : err;
+        return false;
+#else
+        const auto n = ::recv(s, data.data() + done, data.size() - done, MSG_DONTWAIT);
+        if (n > 0) {
+            done += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        out_error = n == 0 ? ECONNRESET : errno;
+        return false;
+#endif
+    }
+    return true;
+}
+
+bool tcp_handshake_server(tcp_sock_t s, std::chrono::steady_clock::time_point until) {
+    const int one = 1;
+    (void)::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+#if defined(_WIN32)
+    tcp_set_blocking(s, false);
+#endif
+    int err = 0;
+    std::array<std::uint8_t, 8> got{};
+    const bool ok = tcp_recv_exact_until(s, got, until, err) && got == kTcpClientHello &&
+                    tcp_send_exact_until(s, kTcpServerHello, until, err);
+#if defined(_WIN32)
+    if (ok) tcp_set_blocking(s, true);
+#endif
+    return ok;
+}
+
+bool tcp_handshake_client(tcp_sock_t s, std::chrono::steady_clock::time_point until, int& out_error) {
+    const int one = 1;
+    (void)::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+#if defined(_WIN32)
+    tcp_set_blocking(s, false);
+#endif
+    std::array<std::uint8_t, 8> got{};
+    const bool ok = tcp_send_exact_until(s, kTcpClientHello, until, out_error) &&
+                    tcp_recv_exact_until(s, got, until, out_error) && got == kTcpServerHello;
+    if (!ok && out_error == 0) {
+#if defined(_WIN32)
+        out_error = WSAECONNREFUSED;
+#else
+        out_error = EPROTO;
+#endif
+    }
+#if defined(_WIN32)
+    if (ok) tcp_set_blocking(s, true);
+#endif
+    return ok;
+}
+
 class TcpTransport final : public Transport {
 public:
     TcpTransport(tcp_sock_t fd, std::chrono::milliseconds timeout) : socket_(fd), timeout_(timeout) {
@@ -2688,21 +2838,24 @@ std::unique_ptr<Transport> tcp_listen(std::uint16_t port, std::chrono::milliseco
     TcpSocketGuard server(::socket(AF_INET, SOCK_STREAM, 0));
     if (server.fd == kBadTcpSocket) fail("socket failed: " + tcp_error_text(tcp_last_error()));
     const int one = 1;
+#if defined(_WIN32)
+    (void)::setsockopt(server.fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one));
+#else
     (void)::setsockopt(server.fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+#endif
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons(port);
     if (::bind(server.fd, reinterpret_cast<sockaddr*>(&address), static_cast<socklen_t>(sizeof(address))) != 0 ||
-        ::listen(server.fd, 1) != 0)
+        ::listen(server.fd, 8) != 0)
         fail("bind/listen failed: " + tcp_error_text(tcp_last_error()));
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (true) {
         const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now()).count();
-        const int wait_ms = left_ms <= 0
-            ? 0
-            : static_cast<int>(std::min<long long>(left_ms, std::numeric_limits<int>::max()));
+        if (left_ms < 0) fail("no peer connected before the timeout");
+        const int wait_ms = static_cast<int>(std::min<long long>(left_ms, std::numeric_limits<int>::max()));
 #if defined(_WIN32)
         WSAPOLLFD p{};
         p.fd = server.fd;
@@ -2715,7 +2868,6 @@ std::unique_ptr<Transport> tcp_listen(std::uint16_t port, std::chrono::milliseco
         }
         if (ready == 0) fail("no peer connected before the timeout");
         if ((p.revents & (POLLERR | POLLNVAL)) != 0) fail("listen socket error");
-        break;
 #else
         pollfd p{server.fd, POLLIN, 0};
         const int ready = ::poll(&p, 1, wait_ms);
@@ -2725,13 +2877,28 @@ std::unique_ptr<Transport> tcp_listen(std::uint16_t port, std::chrono::milliseco
         }
         if (ready == 0) fail("no peer connected before the timeout");
         if ((p.revents & (POLLERR | POLLNVAL)) != 0) fail("listen socket error");
-        break;
 #endif
+        TcpSocketGuard client(::accept(server.fd, nullptr, nullptr));
+        if (client.fd == kBadTcpSocket) {
+            const int err = tcp_last_error();
+#if defined(_WIN32)
+            if ((err == WSAEINTR || err == WSAEWOULDBLOCK || err == WSAECONNRESET) &&
+                std::chrono::steady_clock::now() < deadline)
+                continue;
+#else
+            if ((err == EINTR || err == EAGAIN || err == EWOULDBLOCK || err == ECONNABORTED) &&
+                std::chrono::steady_clock::now() < deadline)
+                continue;
+#endif
+            fail("accept failed: " + tcp_error_text(err));
+        }
+        const auto hs_until = std::min(deadline, std::chrono::steady_clock::now() + kTcpHandshakeCap);
+        if (tcp_handshake_server(client.fd, hs_until)) {
+            server.reset();
+            return std::make_unique<TcpTransport>(client.release(), timeout);
+        }
+        // Stray probe or abandoned connect failed handshake: drop it and keep accepting until deadline.
     }
-    const tcp_sock_t fd = ::accept(server.fd, nullptr, nullptr);
-    server.reset();
-    if (fd == kBadTcpSocket) fail("accept failed: " + tcp_error_text(tcp_last_error()));
-    return std::make_unique<TcpTransport>(fd, timeout);
 }
 
 std::unique_ptr<Transport> tcp_connect(const std::string& host, std::uint16_t port, std::chrono::milliseconds timeout) {
@@ -2756,8 +2923,11 @@ std::unique_ptr<Transport> tcp_connect(const std::string& host, std::uint16_t po
             }
             const auto now = std::chrono::steady_clock::now();
             const auto attempt_until = std::min(deadline, now + attempt_cap);
-            if (tcp_connect_once(sock.fd, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen), attempt_until, last_err))
-                return std::make_unique<TcpTransport>(sock.release(), timeout);
+            if (tcp_connect_once(sock.fd, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen), attempt_until, last_err)) {
+                const auto hs_until = std::min(deadline, std::chrono::steady_clock::now() + kTcpHandshakeCap);
+                if (tcp_handshake_client(sock.fd, hs_until, last_err))
+                    return std::make_unique<TcpTransport>(sock.release(), timeout);
+            }
         }
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {

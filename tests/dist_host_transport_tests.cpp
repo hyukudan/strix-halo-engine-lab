@@ -256,6 +256,67 @@ bool test_tcp_timeouts() {
     return true;
 }
 
+bool test_tcp_handshake_and_exclusive_bind() {
+    using namespace std::chrono_literals;
+    // 1. Abandoned connect and bogus probe do not consume tcp_listen's accept; the real tcp_connect still succeeds.
+    {
+        const std::uint16_t port = pick_loopback_port();
+        const std::string addr = "127.0.0.1:" + std::to_string(port);
+        auto listener = std::async(std::launch::async, [port] {
+            return strix::dist::tcp_listen(port, 5s);
+        });
+        // Connect and immediately close (abandoned connect race).
+        {
+            const auto abandoned = strix::dist::stream_connect(addr, 3s, "abandoned-probe");
+            strix::dist::StreamSocket s(abandoned, 1s, strix::dist::StreamTuning{"abandoned-probe"});
+        }
+        // Connect, send invalid handshake bytes, and close.
+        {
+            const auto bogus = strix::dist::stream_connect(addr, 3s, "bogus-probe");
+            strix::dist::StreamSocket s(bogus, 1s, strix::dist::StreamTuning{"bogus-probe"});
+            const std::array<std::uint8_t, 8> junk{'G', 'E', 'T', ' ', '/', ' ', 'H', 'T'};
+            const std::array<std::span<const std::uint8_t>, 1> parts{junk};
+            s.write_gather(parts);
+        }
+        // Real tcp_connect must still succeed and pass payloads cleanly.
+        auto client = strix::dist::tcp_connect("127.0.0.1", port, 5s);
+        auto server = listener.get();
+        if (!check(server && client, "tcp_listen survives abandoned/bogus peers and accepts real tcp_connect"))
+            return false;
+        std::array<std::byte, 16> tx{}, rx{};
+        for (std::size_t i = 0; i < tx.size(); ++i) tx[i] = static_cast<std::byte>(0xa0U + i);
+        std::thread recv_t([&] { client->receive(rx); });
+        server->send(tx);
+        recv_t.join();
+        if (!check(rx == tx, "payload after stray-peer recovery matches")) return false;
+    }
+
+#if defined(_WIN32)
+    // 2. Windows SO_EXCLUSIVEADDRUSE prevents a second listener from hijacking an already-bound port.
+    {
+        strix::dist::StreamListener first("127.0.0.1", 0, "excl-first");
+        bool second_stream_failed = false;
+        try {
+            strix::dist::StreamListener second("127.0.0.1", first.port(), "excl-second");
+        } catch (const std::exception&) {
+            second_stream_failed = true;
+        }
+        if (!check(second_stream_failed, "Windows StreamListener SO_EXCLUSIVEADDRUSE blocks duplicate bind"))
+            return false;
+
+        bool second_tcp_failed = false;
+        try {
+            (void)strix::dist::tcp_listen(first.port(), 200ms);
+        } catch (const std::exception&) {
+            second_tcp_failed = true;
+        }
+        if (!check(second_tcp_failed, "Windows tcp_listen SO_EXCLUSIVEADDRUSE blocks duplicate bind"))
+            return false;
+    }
+#endif
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -265,6 +326,7 @@ int main() {
     if (!test_tcp_loopback_send_recv_and_exchange()) return 1;
     if (!test_tcp_loopback_peer_and_local_abort()) return 1;
     if (!test_tcp_timeouts()) return 1;
+    if (!test_tcp_handshake_and_exclusive_bind()) return 1;
     std::cout << "dist host transport tests passed\n";
     return 0;
 }

@@ -65,6 +65,8 @@ struct CohortRetention {
     std::string disk_root_dir = {};
     // Byte quota for disk_root_dir (0 = consult STRIX_SERVE_DISK_ROOT_MAX_MB, default 4096 MiB).
     std::uint64_t disk_root_max_bytes = 0;
+    // Byte cap for snapshots queued for async disk-root persistence (0 = min(512 MiB, policy.max_bytes)).
+    std::uint64_t disk_root_max_pending_bytes = 0;
 };
 
 // A positional slot's last prefill. Decode/verify advance the live position
@@ -217,6 +219,7 @@ private:
         std::string prefix_hash;
         std::string entry_dir;
         std::string layout;
+        std::uint64_t bytes = 0;
     };
     void save_disk_root(std::shared_ptr<const session::PrefixSnapshot> snap, std::string_view cache_template,
                         const session::PromptLeafKey* leaf_key) noexcept;
@@ -237,9 +240,11 @@ private:
     bool disk_root_enabled_ = false;
     bool disk_root_async_ = false;
     std::uint64_t disk_root_max_bytes_ = 0;
+    std::uint64_t disk_root_max_pending_bytes_ = 0;
     mutable std::mutex disk_root_mutex_;
     std::set<std::string> disk_root_repair_;  // prefix hashes that failed/refused load and must not skip save
     std::deque<DiskRootSaveJob> disk_writer_queue_;
+    std::uint64_t disk_writer_pending_bytes_ = 0;
     std::string disk_writer_active_hash_;
     bool disk_writer_stop_ = false;
     bool disk_writer_active_ = false;

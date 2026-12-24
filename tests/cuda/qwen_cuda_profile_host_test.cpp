@@ -878,6 +878,7 @@ void fp32_residual_binding() {
 }
 
 int main(int argc, char** argv) {
+    try {
     fp32_residual_binding();
     if (argc == 2) {
         qo::Request r;
@@ -909,7 +910,6 @@ int main(int argc, char** argv) {
     fp32_residual_binding();
     drafter_opt_out();
     qwen4_drafter_required();
-    try {
         const Args expert={"--expert-arithmetic","gsq-iq3s-a8-dot4-cuda-v1"};
         same_request("explicit GSQ arithmetic",expert);
         const auto native=one({},qo::Entry::cli);
@@ -992,6 +992,66 @@ int main(int argc, char** argv) {
         effective_config();
         route_governors();
         snapshot_forms();
+        {   // P1-6: CUDA serve execution_identity folds handoff_numerical_id_config + bit-changing levers and uses content-based weights ID.
+            namespace fs = std::filesystem;
+            const Env no_bf16_route{{"STRIX_QPF2K_MOE_ROUTE_BF16", "0"}};
+            const auto exact = one({"--profile", "exact"}, qo::Entry::serve, no_bf16_route);
+            const auto fast_a = one({"--profile", "fast", "--allow-pending", "--hc-mma", "on"}, qo::Entry::serve, no_bf16_route);
+            const auto fast_b = one({"--profile", "fast", "--allow-pending", "--hc-mma", "off"}, qo::Entry::serve, no_bf16_route);
+            const auto bf16_exp = one({"--profile", "exact", "--expert-arithmetic", "gsq-iq-bf16mma-cuda-v1"}, qo::Entry::serve, no_bf16_route);
+            auto kv_fp16 = exact.config;
+            kv_fp16.qsa_kv_fp16 = true;
+            auto res_f32 = exact.config;
+            res_f32.decode_f32_residual = true;
+            auto diag_mtp = exact.config;
+            diag_mtp.diagnostic_bf16_mtp = true;
+            const auto l_exact = qo::serve_execution_levers(exact.config, "pack-a", false, false);
+            const auto l_fa = qo::serve_execution_levers(fast_a.config, "pack-a", false, false);
+            const auto l_fb = qo::serve_execution_levers(fast_b.config, "pack-a", false, false);
+            const auto l_exp = qo::serve_execution_levers(bf16_exp.config, "pack-a", false, false);
+            const auto l_kv = qo::serve_execution_levers(kv_fp16, "pack-a", false, false);
+            const auto l_res = qo::serve_execution_levers(res_f32, "pack-a", false, false);
+            const auto l_diag = qo::serve_execution_levers(diag_mtp, "pack-a", false, false);
+            const auto l_mtp = qo::serve_execution_levers(exact.config, "pack-a", true, false);
+            check(l_exact.find("slots=") == std::string::npos, "serve_execution_levers omits capacity-only slots");
+            check(l_exact.find("num=") != std::string::npos && l_exact.find("nid=") != std::string::npos,
+                  "serve_execution_levers folds handoff_numerical_id_config and numerical_identity");
+            check(l_exact != l_fa && l_fa != l_fb && l_exact != l_exp && l_fa != l_exp,
+                  "bit-changing arithmetic/form options produce distinct serve_execution_levers (even within the same tier)");
+            check(l_exact != l_kv && l_exact != l_res && l_exact != l_diag && l_exact != l_mtp,
+                  "KV fp16, decode residual, diag bf16 mtp, and mtp toggle change serve_execution_levers");
+
+            const auto tmp = fs::temp_directory_path() / "strix-qwen-cuda-weights-id-test";
+            fs::remove_all(tmp);
+            fs::create_directories(tmp / "dir_a");
+            fs::create_directories(tmp / "dir_b");
+            const auto write_bytes = [](const fs::path& p, const std::string& s) {
+                std::ofstream f(p, std::ios::binary);
+                f.write(s.data(), static_cast<std::streamsize>(s.size()));
+            };
+            const auto file_a = tmp / "dir_a" / "model.gguf";
+            const auto file_b = tmp / "dir_b" / "model.gguf";
+            write_bytes(file_a, "weights-version-A");
+            write_bytes(file_b, "weights-version-B");
+            const auto id_a = qo::content_weights_id(file_a.string());
+            const auto id_b = qo::content_weights_id(file_b.string());
+            check(id_a.size() == 64U && id_b.size() == 64U && id_a != id_b,
+                  "different GGUF files with identical filename produce distinct 64-hex content weights IDs");
+            check(qo::content_weights_id("").empty() && qo::content_weights_id((tmp / "missing.gguf").string()).empty(),
+                  "missing or empty model path returns empty content_weights_id (no filename fallback)");
+
+            const auto split1 = tmp / "dir_a" / "split-00001-of-00002.gguf";
+            const auto split2 = tmp / "dir_a" / "split-00002-of-00002.gguf";
+            write_bytes(split1, "part1-v1");
+            check(qo::content_weights_id(split1.string()).empty(), "split GGUF with missing part 2 returns empty");
+            write_bytes(split2, "part2-v1");
+            const auto sid1 = qo::content_weights_id(split1.string());
+            write_bytes(split2, "part2-v2");
+            const auto sid2 = qo::content_weights_id(split1.string());
+            check(sid1.size() == 64U && sid2.size() == 64U && sid1 != sid2,
+                  "split GGUF content_weights_id hashes all parts");
+            fs::remove_all(tmp);
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "exception: %s\n", e.what());
         return 2;
