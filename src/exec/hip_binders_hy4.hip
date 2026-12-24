@@ -88,6 +88,15 @@ void thunk(std::span<const std::byte> bytes, const Grid&, void* stream) {
 }
 
 template <class A>
+constexpr bool reads_host_step(const A& a) noexcept {
+    if constexpr (requires { a.step; }) {
+        return a.step != nullptr;
+    } else {
+        return false;
+    }
+}
+
+template <class A>
 KernelBinding bound(const A& a, const LoweredStage& stage, unsigned kernels = 1U) {
     KernelBinding k;
     k.fn = &thunk<A>;
@@ -96,6 +105,8 @@ KernelBinding bound(const A& a, const LoweredStage& stage, unsigned kernels = 1U
     k.identity = stage.entry ? std::string(stage.entry->identity) : "hip-native-" + stage.stage;
     k.exact_identity = k.identity + "/hy4/" + stage.stage;
     k.predicted.launches = kernels;
+    // Launches that branch on or read per-step host state (HipStepHost) must stay eager until indirected.
+    k.capturable = !reads_host_step(a);
     return k;
 }
 

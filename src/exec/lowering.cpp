@@ -1,5 +1,7 @@
 #include "strix/exec/lowering.hpp"
 
+#include "strix/env_flags.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -83,30 +85,31 @@ constexpr std::uint32_t representative_rows(RowsClass rows) noexcept {
     return 1U;
 }
 
-device::Profile default_cost_profile(device::ArchMask arch) noexcept {
-    using device::ArchMask;
-    device::Profile p{};
-    p.memory_gbytes_ps = 1000.0;
-    const bool rdna35 = (arch & (ArchMask::gfx1150 | ArchMask::gfx1151 | ArchMask::gfx1152 | ArchMask::gfx1153)) !=
-                        ArchMask::none;
-    const bool hip_future =
-        (arch & (ArchMask::gfx1200 | ArchMask::gfx1201 | ArchMask::gfx942 | ArchMask::gfx950)) != ArchMask::none;
-    if (rdna35) {
-        p.peaks = {.fp32 = 1.0, .fp16 = 2.0, .bf16 = 2.0, .fp8 = 0.0, .fp4 = 0.0, .int8 = 2.0};
-    } else if (hip_future) {
-        p.peaks = {.fp32 = 1.0, .fp16 = 4.0, .bf16 = 4.0, .fp8 = 8.0, .fp4 = 16.0, .int8 = 8.0};
-    } else {
-        p.peaks = {.fp32 = 1.0, .fp16 = 4.0, .bf16 = 4.0, .fp8 = 8.0, .fp4 = 16.0, .int8 = 8.0};
+constexpr std::uint64_t format_bits_per_element(Format f) noexcept {
+    switch (f) {
+    case Format::f32: return 32U;
+    case Format::f16:
+    case Format::bf16: return 16U;
+    case Format::q8_0:
+    case Format::mxfp8: return 8U;
+    case Format::q6_k: return 7U;
+    case Format::q4_k:
+    case Format::iu4:
+    case Format::nvfp4: return 4U;
+    case Format::none:
+    default: return 0U;
     }
-    return p;
 }
 
-LaunchSite default_launch_site(RowsClass rows, const graph::StageDecl* stage) noexcept {
+LaunchSite default_launch_site(RowsClass rows, const graph::StageDecl* stage, Format format) noexcept {
     LaunchSite site{};
     site.rows = representative_rows(rows);
     if (stage && stage->operand.rows > 0 && stage->operand.cols > 0) {
-        site.macs = static_cast<std::uint64_t>(site.rows) * static_cast<std::uint64_t>(stage->operand.rows) *
-                    static_cast<std::uint64_t>(stage->operand.cols);
+        const auto elements =
+            static_cast<std::uint64_t>(stage->operand.rows) * static_cast<std::uint64_t>(stage->operand.cols);
+        site.macs = static_cast<std::uint64_t>(site.rows) * elements;
+        const auto bits = format_bits_per_element(format);
+        if (bits > 0U) site.weight_bytes = (elements * bits + 7U) / 8U;
     } else {
         site.macs = static_cast<std::uint64_t>(site.rows) * 4096ULL * 4096ULL;
     }
@@ -117,8 +120,8 @@ double normalized_cost_us(double us) noexcept {
     return std::isnan(us) ? std::numeric_limits<double>::infinity() : us;
 }
 
-bool better_candidate(const KernelEntry* cand, const EntryCost& cand_cost,
-                      const KernelEntry* best, const EntryCost& best_cost,
+bool better_candidate(const KernelEntry* cand, const EntryCost& cand_cost, double cand_peak,
+                      const KernelEntry* best, const EntryCost& best_cost, double best_peak,
                       bool allow_bit_changing) noexcept {
     if (!best) return true;
     if (!allow_bit_changing && cand->exact != best->exact)
@@ -128,13 +131,17 @@ bool better_candidate(const KernelEntry* cand, const EntryCost& cand_cost,
     if (c_us != b_us) return c_us < b_us;
     if (cand_cost.launches > 0 && best_cost.launches > 0 && cand_cost.launches != best_cost.launches)
         return cand_cost.launches < best_cost.launches;
+    // When total roofline time ties (e.g. both memory-bound at the same weight footprint or both unpriced),
+    // prefer higher operand compute throughput, then graph-capturable kernels over graph-breaking ones.
+    if (cand_peak != best_peak) return cand_peak > best_peak;
+    if (cand->capturable != best->capturable) return cand->capturable;
     return false; // deterministic tie-break: keep earlier canonical operand class
 }
 
 const KernelEntry* find(Backend backend, device::ArchMask arch, const Target& t, RowsClass rows,
-                        const graph::StageDecl& stage, LowerOptions options, KernelKey& key) {
+                        const graph::StageDecl& stage, Format format, LowerOptions options, KernelKey& key) {
     return select_kernel(Catalog::builtin(backend), arch, t.op, t.form, t.weight, rows, key,
-                         default_launch_site(rows, &stage), options);
+                         default_launch_site(rows, &stage, format), options);
 }
 
 } // namespace
@@ -161,14 +168,24 @@ weight::FormatId format_id(Format f) noexcept {
     return {"", 0U};
 }
 
+CostCalibration default_cost_calibration() {
+    const bool roofline_enabled = envcfg::flag("STRIX_EXEC_COST_ROOFLINE", true, EnvFlagMatch::exact);
+    CostCalibration cal{};
+    cal.price_unpriced_fallback = roofline_enabled;
+    cal.price_dp4a_from_fp32 = roofline_enabled;
+    return cal;
+}
+
 const KernelEntry* select_kernel(const Catalog& catalog, device::ArchMask arch, graph::Op op, FormId form,
                                  weight::FormatId weight, RowsClass rows, KernelKey& key,
                                  const LaunchSite& site, LowerOptions options) {
     constexpr std::array candidates = {
-        OperandClass::f32_fma, OperandClass::bf16_mma, OperandClass::f16_mma, OperandClass::fp8_mma,
-        OperandClass::fp4_mma, OperandClass::a8_imma,  OperandClass::a4_imma, OperandClass::i8_dp4a};
-    const device::Profile fallback_profile = default_cost_profile(arch);
+        OperandClass::f32_fma, OperandClass::bf16_mma, OperandClass::f16_mma, OperandClass::f16_hilo,
+        OperandClass::fp8_mma, OperandClass::fp4_mma,  OperandClass::a8_imma, OperandClass::a4_imma,
+        OperandClass::i8_dp4a};
+    const device::Profile fallback_profile = default_arch_profile(arch);
     const device::Profile& profile = options.profile ? *options.profile : fallback_profile;
+    const CostCalibration calibration = options.calibration ? *options.calibration : default_cost_calibration();
     LaunchSite eval_site = site;
     if (eval_site.rows == 0U) eval_site.rows = representative_rows(rows);
     if (eval_site.macs == 0U && eval_site.weight_bytes == 0U && eval_site.state_bytes == 0U)
@@ -177,17 +194,20 @@ const KernelEntry* select_kernel(const Catalog& catalog, device::ArchMask arch, 
     const KernelEntry* best = nullptr;
     KernelKey best_key{op, form, weight, OperandClass::f32_fma, rows};
     EntryCost best_cost{std::numeric_limits<double>::infinity(), 0U, 0U, 0U, 0U};
+    double best_peak = 0.0;
 
     for (const auto act : candidates) {
         const KernelKey cand_key{op, form, weight, act, rows};
         const auto found = catalog.find(cand_key, arch);
         if (found.empty()) continue;
         const KernelEntry* cand = found.front();
-        const EntryCost cand_cost = cand->cost(eval_site, profile);
-        if (better_candidate(cand, cand_cost, best, best_cost, options.allow_bit_changing)) {
+        const EntryCost cand_cost = calibrated_cost(*cand, eval_site, profile, calibration);
+        const double cand_peak = operand_peak_tops(act, profile.peaks, calibration.price_dp4a_from_fp32);
+        if (better_candidate(cand, cand_cost, cand_peak, best, best_cost, best_peak, options.allow_bit_changing)) {
             best = cand;
             best_key = cand_key;
             best_cost = cand_cost;
+            best_peak = cand_peak;
         }
     }
     key = best_key;
@@ -218,7 +238,7 @@ Lowering lower(const graph::ModelDecl& model, Backend backend, device::ArchMask 
                 } else if (s.kernels == 0U) {
                     row.kind = LowerKind::fused;
                 } else {
-                    row.entry = find(backend, arch, target(backend, s.op, row.form, row.format), rows, s, options, row.key);
+                    row.entry = find(backend, arch, target(backend, s.op, row.form, row.format), rows, s, row.format, options, row.key);
                     if (!row.entry)
                         out.missing.push_back(g.id + "/" + row.stage + " " + std::string(op_name(s.op)) + ":" + row.form +
                                               "/" + std::string(format_name(row.format)));

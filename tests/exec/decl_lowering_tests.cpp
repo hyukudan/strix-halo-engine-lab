@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -290,6 +291,155 @@ void cost_based_selection() {
                                               ex::RowsClass::r9_32, key, {}, fast_opts);
     check(fast_pick && fast_pick->identity == "test-fast-approx" && key.act == ex::OperandClass::fp8_mma,
           "allow_bit_changing must pick lower-cost kernel");
+
+    // Builtin CUDA r1.bf16_image.group has both f32_fma and bf16_mma registered as unpriced_single_launch.
+    // Calibrated roofline fallback must select bf16_mma instead of silently falling back to f32_fma.
+    const auto* group_pick = ex::select_kernel(cuda, ArchMask::sm120, gr::Op::linear, "r1.bf16_image.group",
+                                               {"plain.bf16", 1U}, ex::RowsClass::r1, key);
+    check(group_pick && key.act == ex::OperandClass::bf16_mma && group_pick->launcher->mode == "mma3",
+          "select_kernel must pick bf16_mma over f32_fma even when both are unpriced_single_launch");
+
+    // Memory-bound tie-break: when both f32_fma and bf16_mma hit the exact same weight_bytes roof,
+    // select_kernel must still prefer higher-throughput bf16_mma.
+    ex::LaunchSite mem_bound{};
+    mem_bound.rows = 1U;
+    mem_bound.weight_bytes = 32ULL * 1024ULL * 1024ULL;
+    mem_bound.macs = 4096ULL * 4096ULL;
+    const auto* mem_pick = ex::select_kernel(cuda, ArchMask::sm120, gr::Op::linear, "rows.multi", {"plain.bf16", 1U},
+                                             ex::RowsClass::r1, key, mem_bound);
+    check(mem_pick && key.act == ex::OperandClass::bf16_mma,
+          "memory-bound tie must prefer higher-throughput bf16_mma over f32_fma");
+
+    // RDNA 3.5 a4_imma (118.8 TOPS) beats a8_imma (59.4 TOPS), and capturable beats non-capturable on a cost tie.
+    static constexpr ex::LauncherRef imma8_ref{"test::a8_imma", "src/exec/lowering.cpp", "a8", 32U};
+    static constexpr ex::LauncherRef imma4_ref{"test::a4_imma", "src/exec/lowering.cpp", "a4", 32U};
+    const auto unpriced_cost = [](const ex::LaunchSite& s, const strix::device::Profile&) -> ex::EntryCost {
+        return {std::numeric_limits<double>::infinity(), s.weight_bytes, s.state_bytes, s.macs, 1U};
+    };
+    const std::array rdna_entries{
+        ex::KernelEntry{.key = {gr::Op::linear, "wmma.test", {"gguf.iu4_g64.strix", 1U}, ex::OperandClass::a8_imma,
+                                ex::RowsClass::r9_32},
+                        .arch = ArchMask::gfx1151,
+                        .identity = "test-rdna-a8",
+                        .exact = Exactness::bitwise,
+                        .cost = unpriced_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &imma8_ref},
+        ex::KernelEntry{.key = {gr::Op::linear, "wmma.test", {"gguf.iu4_g64.strix", 1U}, ex::OperandClass::a4_imma,
+                                ex::RowsClass::r9_32},
+                        .arch = ArchMask::gfx1151,
+                        .identity = "test-rdna-a4",
+                        .exact = Exactness::bitwise,
+                        .cost = unpriced_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &imma4_ref},
+    };
+    ex::Catalog rdna_cat;
+    rdna_cat.add(rdna_entries);
+    const auto* rdna_pick = ex::select_kernel(rdna_cat, ArchMask::gfx1151, gr::Op::linear, "wmma.test",
+                                              {"gguf.iu4_g64.strix", 1U}, ex::RowsClass::r9_32, key);
+    check(rdna_pick && key.act == ex::OperandClass::a4_imma && rdna_pick->identity == "test-rdna-a4",
+          "gfx1151 select_kernel must prefer a4_imma (118.8 TOPS) over a8_imma (59.4 TOPS)");
+
+    // i8_dp4a beats f32_fma when roofline fallback prices DP4A at 4x fp32.
+    static constexpr ex::LauncherRef dp4a_ref{"test::dp4a", "src/exec/lowering.cpp", "dp4a", 32U};
+    const std::array dp4a_entries{
+        ex::KernelEntry{.key = {gr::Op::linear, "dp4a.test", {"gguf.q8_0", 1U}, ex::OperandClass::f32_fma,
+                                ex::RowsClass::r2_8},
+                        .arch = ArchMask::sm120,
+                        .identity = "test-f32",
+                        .exact = Exactness::bitwise,
+                        .cost = unpriced_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &slow_ref},
+        ex::KernelEntry{.key = {gr::Op::linear, "dp4a.test", {"gguf.q8_0", 1U}, ex::OperandClass::i8_dp4a,
+                                ex::RowsClass::r2_8},
+                        .arch = ArchMask::sm120,
+                        .identity = "test-dp4a",
+                        .exact = Exactness::bitwise,
+                        .cost = unpriced_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &dp4a_ref},
+    };
+    ex::Catalog dp4a_cat;
+    dp4a_cat.add(dp4a_entries);
+    const auto* dp4a_pick = ex::select_kernel(dp4a_cat, ArchMask::sm120, gr::Op::linear, "dp4a.test",
+                                              {"gguf.q8_0", 1U}, ex::RowsClass::r2_8, key);
+    check(dp4a_pick && key.act == ex::OperandClass::i8_dp4a && dp4a_pick->identity == "test-dp4a",
+          "select_kernel must prefer i8_dp4a (4x fp32) over f32_fma");
+
+    // Capturable kernel wins over non-capturable kernel when cost and peak tie.
+    const auto flat_cost = [](const ex::LaunchSite& s, const strix::device::Profile&) -> ex::EntryCost {
+        return {5.0, s.weight_bytes, s.state_bytes, s.macs, 1U};
+    };
+    const std::array cap_entries{
+        ex::KernelEntry{.key = {gr::Op::linear, "cap.test", {"plain.bf16", 1U}, ex::OperandClass::f16_mma,
+                                ex::RowsClass::r1},
+                        .arch = ArchMask::sm120,
+                        .identity = "test-noncap",
+                        .exact = Exactness::bitwise,
+                        .cost = flat_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &slow_ref,
+                        .capturable = false},
+        ex::KernelEntry{.key = {gr::Op::linear, "cap.test", {"plain.bf16", 1U}, ex::OperandClass::bf16_mma,
+                                ex::RowsClass::r1},
+                        .arch = ArchMask::sm120,
+                        .identity = "test-cap",
+                        .exact = Exactness::bitwise,
+                        .cost = flat_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &fast_ref,
+                        .capturable = true},
+    };
+    ex::Catalog cap_cat;
+    cap_cat.add(cap_entries);
+    const auto* cap_pick = ex::select_kernel(cap_cat, ArchMask::sm120, gr::Op::linear, "cap.test", {"plain.bf16", 1U},
+                                             ex::RowsClass::r1, key);
+    check(cap_pick && cap_pick->capturable && cap_pick->identity == "test-cap",
+          "capturable kernel must beat non-capturable kernel on equal cost and peak");
+
+    // Rollback option (price_unpriced_fallback=false, price_dp4a_from_fp32=false) restores legacy +inf tie order.
+    ex::LowerOptions rollback_opts{};
+    ex::CostCalibration rollback_cal{};
+    rollback_cal.price_unpriced_fallback = false;
+    rollback_cal.price_dp4a_from_fp32 = false;
+    rollback_opts.calibration = rollback_cal;
+    const auto* rollback_dp4a = ex::select_kernel(dp4a_cat, ArchMask::sm120, gr::Op::linear, "dp4a.test",
+                                                  {"gguf.q8_0", 1U}, ex::RowsClass::r2_8, key, {}, rollback_opts);
+    check(rollback_dp4a && key.act == ex::OperandClass::f32_fma,
+          "rollback calibration must fall back to f32_fma when DP4A pricing is disabled");
+
+    // Verify STRIX_EXEC_COST_ROOFLINE=0 env rollback disables default unpriced/DP4A fallback.
+    {
+        const char* prev = strix::envcfg::lookup_unrecorded("STRIX_EXEC_COST_ROOFLINE");
+        const bool had_prev = prev != nullptr;
+        const std::string saved = had_prev ? prev : std::string{};
+#if defined(_WIN32)
+        (void)_putenv_s("STRIX_EXEC_COST_ROOFLINE", "0");
+#else
+        (void)setenv("STRIX_EXEC_COST_ROOFLINE", "0", 1);
+#endif
+        const auto env_cal = ex::default_cost_calibration();
+        const auto* env_pick = ex::select_kernel(dp4a_cat, ArchMask::sm120, gr::Op::linear, "dp4a.test",
+                                                 {"gguf.q8_0", 1U}, ex::RowsClass::r2_8, key);
+#if defined(_WIN32)
+        (void)_putenv_s("STRIX_EXEC_COST_ROOFLINE", had_prev ? saved.c_str() : "");
+#else
+        if (had_prev) (void)setenv("STRIX_EXEC_COST_ROOFLINE", saved.c_str(), 1);
+        else (void)unsetenv("STRIX_EXEC_COST_ROOFLINE");
+#endif
+        check(!env_cal.price_unpriced_fallback && !env_cal.price_dp4a_from_fp32,
+              "STRIX_EXEC_COST_ROOFLINE=0 must disable default roofline fallback");
+        check(env_pick && key.act == ex::OperandClass::f32_fma,
+              "STRIX_EXEC_COST_ROOFLINE=0 must restore legacy f32_fma selection on unpriced dp4a");
+    }
 }
 
 void models_name_their_spec(const fs::path& root) {

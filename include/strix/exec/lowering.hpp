@@ -8,6 +8,7 @@
 #include "strix/exec/catalog.hpp"
 #include "strix/graph/model_decl.hpp"
 
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -49,9 +50,13 @@ struct Lowering {
 };
 
 struct LowerOptions {
-    const device::Profile* profile = nullptr; // optional device profile for cost comparison; null uses an arch default
-    bool allow_bit_changing = false;          // false: prefer bitwise-exact entries over bit-changing entries
+    const device::Profile* profile = nullptr;       // optional device profile for cost comparison; null uses default_arch_profile
+    bool allow_bit_changing = false;                // false: prefer bitwise-exact entries over bit-changing entries
+    std::optional<CostCalibration> calibration{};   // optional roofline calibration; unset uses default_cost_calibration()
 };
+
+// Default roofline cost calibration, honoring STRIX_EXEC_COST_ROOFLINE (default ON; =0 disables unpriced fallback).
+[[nodiscard]] CostCalibration default_cost_calibration();
 
 [[nodiscard]] std::span<const LowerRule> lowering_rules(Backend) noexcept;
 // The catalogue weight format id of a declared operand format ({"", 0} for none).
