@@ -62,6 +62,10 @@ struct Options {
     // --tp2 only: STRIX_HY4_TP_SERVE_SPEC (default on). 0 = the served tensor lane decodes plain while one node keeps
     // its speculative default (the tensor pair's own rollback; --no-mtp / STRIX_MTP=0 still turn every route off).
     bool tp_speculation = true;
+    // --tp2 only: prompt prefill route (auto | one | stages | ring). Default: auto (context-parallel window ring when
+    // >= 2 full prompt windows of >= 256 rows, else one-node prefill on each rank). Also STRIX_HY4_TP_PREFILL_ROUTE.
+    std::string prefill_route = "auto";
+    bool prefill_route_given = false, prefill_route_from_env = false;
 };
 
 // The family argument parser (argument 0 is NOT a program name). Throws std::invalid_argument on an unknown option,

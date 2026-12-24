@@ -2,10 +2,12 @@
 
 #include "hy4/hip/cohort_backend.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
+#include "hy4/hip/hy4_hip_prime.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_rot_lut.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "hy4/serve/lane_request.hpp"
+#include "strix/profile/split_phase_cost.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/hip_tp_gather.hpp"
@@ -54,12 +56,19 @@ namespace rows = hb::rows;
 class Lane final : public sv::CohortBackend {
 public:
     enum class Role { solo, tensor_lead, tensor_follow };
+    struct TpPrime {
+        sv::HipTpGather* gather = nullptr;
+        unsigned rank = 0;
+        std::string route = "auto";
+        std::string pack;
+    };
     // window_band: the longest prompt that takes the prompt windows (hy4 profile prompt_window_band); a longer one
     // runs the verify rows. Unbounded for every route that resolved its cells at its longest prompt.
     Lane(hb::Forward& forward, const hb::ForwardOptions& options, bool speculative, Role role = Role::solo,
          std::uint64_t window_band = ::strix::hy4::profile::kNoPromptBound, double* cached_solo_step_ms = nullptr)
         : forward_(forward), options_(options), speculative_(speculative), role_(role), window_band_(window_band),
           cached_solo_step_ms_(cached_solo_step_ms) {}
+    void set_tp_prime(TpPrime prime) { tp_prime_ = std::move(prime); }
 
     std::uint32_t lanes() const override { return 1U; }
     std::uint32_t rows_per_forward() const override { return speculative_ ? rows::kMaxVerifyRows : 1U; }
@@ -103,29 +112,16 @@ public:
         return forward_.sample_verify_rows(0U, sampler, first, ids);
     }
 
-    // TP: the prompt's forward is the only collective here. Everything rank-local that can fail (the request's
-    // sampler, the drafters' allocations, the prompt feed) runs before it; a failure after ReplicatedCohort published
-    // the call aborts the link (rank 1 leaves its gathers), and what follows the forward is rank-local.
-    void prefill(std::uint32_t, std::span<const std::uint32_t> tokens, bool first) override {
-        const auto selection = request_.take_prompt();
-        if (!first) throw std::logic_error("Hy4 requires a whole-prompt prefill");
-        forward_.sync();  // the old drafters' device buffers may still have queued work (a cancelled window)
-        make_drafters(selection.target_only());
-        prompt_tokens_ = tokens.size();
-        verified_ = false;
-        forward_.discard_rows();
-        forward_.reset();
-        auto* feed = feed_ ? static_cast<rows::PromptFeed*>(&*feed_)
-                   : mtp_ ? static_cast<rows::PromptFeed*>(&*mtp_) : static_cast<rows::PromptFeed*>(dfly_ ? &*dfly_ : nullptr);
-        if (feed) feed->install(tokens);
-        std::vector<float> exact;
-        const auto* logits = &exact;
-        if (options_.prompt_rows != 0U && tokens.size() <= window_band_)
-            logits = &forward_.prefill({tokens.begin(), tokens.end()});
-        else exact = rows::prefill_verify_rows(forward_, tokens, rows::kMaxVerifyRows, feed != nullptr);
-        request_.remember(selection, *logits);
-        anchor_ = prompt_anchor(*logits, selection.sampler.get(), tokens.size());
-        if (feed) feed->finish_prompt(anchor_);
+    // TP: the prompt's forward is the only collective here (window ring when admitted, else one-node prefill on each
+    // rank). Everything rank-local that can fail (the request's sampler, the drafters' allocations, the prompt feed)
+    // runs before it; a failure after ReplicatedCohort published the call aborts the link (rank 1 leaves its gathers),
+    // while a mid-ring client cancellation unwinds cooperatively over the ring without aborting the pair link.
+    void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+        prefill_impl(lane, tokens, first, nullptr);
+    }
+    void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                         const sv::CohortPrefillScope& scope) override {
+        prefill_impl(lane, tokens, first, scope.cancelled);
     }
 
     void verify(std::span<const sv::CohortGroup> groups, std::span<const std::uint32_t> tokens,
@@ -203,6 +199,61 @@ public:
     }
 
 private:
+    std::optional<std::pair<hb::prime::Route, hb::prime::PairPrime>> routed_prime(
+        std::size_t prompt_len, const std::function<bool()>* cancelled) const {
+        if (!tp_prime_ || tp_prime_->gather == nullptr || options_.prompt_rows == 0U) return std::nullopt;
+        hb::prime::PairPrime sp;
+        sp.host_transport = [g = tp_prime_->gather]() -> dist::Transport& { return g->host_transport(); };
+        sp.rank = tp_prime_->rank;
+        sp.route = tp_prime_->route;
+        sp.pack = tp_prime_->pack;
+        sp.rows = options_.prompt_rows;
+        if (cancelled && *cancelled) sp.cancelled = *cancelled;
+        const auto route = hb::prime::route_for(forward_, prompt_len, sp);
+        if (route == hb::prime::Route::one) return std::nullopt;
+        const std::uint32_t pw = forward_.window_rows(static_cast<std::uint32_t>(prompt_len));
+        if (route == hb::prime::Route::ring && !pair::ring::admits(pw, sp.rows)) return std::nullopt;
+        if (route == hb::prime::Route::stages && pw == 0U) return std::nullopt;
+        return std::make_pair(route, std::move(sp));
+    }
+    void prefill_impl(std::uint32_t, std::span<const std::uint32_t> tokens, bool first,
+                      const std::function<bool()>* cancelled) {
+        const auto selection = request_.take_prompt();
+        if (!first) throw std::logic_error("Hy4 requires a whole-prompt prefill");
+        forward_.sync();  // the old drafters' device buffers may still have queued work (a cancelled window)
+        make_drafters(selection.target_only());
+        prompt_tokens_ = tokens.size();
+        verified_ = false;
+        forward_.discard_rows();
+        forward_.reset();
+        auto* feed = feed_ ? static_cast<rows::PromptFeed*>(&*feed_)
+                   : mtp_ ? static_cast<rows::PromptFeed*>(&*mtp_) : static_cast<rows::PromptFeed*>(dfly_ ? &*dfly_ : nullptr);
+        std::vector<float> exact;
+        const auto* logits = &exact;
+        if (options_.prompt_rows != 0U && tokens.size() <= window_band_) {
+            if (auto prime = routed_prime(tokens.size(), cancelled)) {
+                std::vector<std::uint32_t> prompt(tokens.begin(), tokens.end());
+                auto res = hb::prime::run(prime->first, forward_, prompt, feed, prime->second);
+                if (res.cancelled) {
+                    anchor_ = 0U;
+                    return;
+                }
+                exact = std::move(res.logits);
+            } else {
+                if (feed) feed->install(tokens);
+                logits = &forward_.prefill({tokens.begin(), tokens.end()});
+            }
+        } else {
+            if (feed) feed->install(tokens);
+            exact = rows::prefill_verify_rows(forward_, tokens, rows::kMaxVerifyRows, feed != nullptr);
+        }
+        request_.remember(selection, *logits);
+        anchor_ = prompt_anchor(*logits, selection.sampler.get(), tokens.size());
+        if (feed) {
+            feed->finish_prompt(anchor_);
+            if (mtp_) mtp_->chain().settle_prompt();
+        }
+    }
     void make_drafters(bool target_only) {
         feed_.reset();
         target_.reset();
@@ -243,6 +294,7 @@ private:
     std::uint32_t anchor_ = 0;
     std::uint64_t window_band_ = ::strix::hy4::profile::kNoPromptBound;
     double* cached_solo_step_ms_ = nullptr;
+    std::optional<TpPrime> tp_prime_;
 };
 
 class Engine final : public sv::GenerationEngine {
@@ -542,6 +594,7 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
         auto hello = pair::native_hello(0x48345431U, rank);  // H4T1
         hello.model_sha256 = model.bytes;
         hello.profile = profile;
+        hello.route = md::phase_route_fingerprint(options.prefill_route, "");
         hello.placement = static_cast<std::uint32_t>(md::Form::tensor);
         hello.context = local->lane.max_positions();
         hello.slots = local->lane.lanes();
@@ -552,9 +605,10 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                           envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true), envcfg::flag("STRIX_ENGRAM_WINDOW_READ", true),
                           envcfg::flag("STRIX_INDEX_GROUP_WINDOW", true),
                           // Agree on the pair's route. Only rank 0 needs the drafter weights.
-                          decode.tensor_contract(), use_channel ? 1U : 0U};
+                          decode.tensor_contract(), use_channel ? 1U : 0U, local->options.prompt_window_band};
         (void)pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); });
     }
+    local->lane.set_tp_prime({&*local->gather, rank, options.prefill_route, model_content_identity_hex(model)});
     std::string priced;
     if (speculative) {  // both ranks, the same collectives at the same point: link probe and agreement, then the step
         const auto cost = local->gather->measure_link();
@@ -572,6 +626,7 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
               << " prompt="
               << (local->options.prompt_rows != 0U ? "windows rows=" + std::to_string(local->options.prompt_rows)
                                                    : std::string("verify-rows"))
+              << " prefill_route=" << options.prefill_route
               << " head=" << (local->options.head_q8 ? "q8" : "exact") << '\n';
     SessionAssets assets;
     const sv::ReplicaOptions replica{};  // the TP head already gathers complete logits on both ranks
@@ -604,11 +659,13 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     }
     api.request_timings = true;
     api.strict_context_limit = true;
-    api.capabilities_extra = [common = std::move(api.capabilities_extra), drafters = std::string(local->lane.drafters())](
+    api.capabilities_extra = [common = std::move(api.capabilities_extra), drafters = std::string(local->lane.drafters()),
+                              prefill_route = options.prefill_route](
                                   sv::Json& out) {
         common(out);
         out.set("placement", sv::Json("tensor"));
         out.set("gather_route", sv::Json("staged"));
+        out.set("prefill_route", sv::Json(prefill_route));
         out.set("hy4_drafters", sv::Json(drafters));
     };
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
@@ -709,6 +766,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
             : "--dfly beside is disabled by this model's drafter policy (block=false)");
     native.dfly = drafter.path;
     if (options.tensor_pair) {
+        // Rank 1 runs odd windows in the window ring and exports their teacher hidden rows to rank 0's drafters.
+        native.prompt_hidden = enabled && native.prompt_rows != 0U && options.prefill_route != "one";
         sv::report_serial_prefill_group(sv::PrefillGroupPolicy::from_process_env(), options.slots,
                                        "hy4-tensor-pair-one-slot");
         sv::CohortConfig pair_schedule;

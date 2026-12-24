@@ -13,6 +13,8 @@
 #include "strix/model_family_registry.hpp"
 #include "strix/serve/engine.hpp"
 #include "hy4/serve/lane_request.hpp"
+#include "strix/pair/link_mux.hpp"
+#include "strix/pair/window_ring.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/logit_transform_selection.hpp"
 #include "strix/serve/replicated_cohort.hpp"
@@ -20,6 +22,7 @@
 #include "strix/token_sampling.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -266,6 +269,48 @@ void option_tests() {
     check(h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0", "--dfly", "beside"}).dfly == "beside" &&
               h::parse_options(std::vector<std::string>{"--tp2", "--rank", "1", "--dfly", "beside"}).tensor_pair,
           "the tensor pair admits DFly2 (it drafts on rank 0; rank 1 replays the verify rows)");
+    // TP2 prefill route: auto default (window ring when >= 2 full windows), explicit CLI override, env override, refusal without --tp2.
+    {
+        namespace env = strix::env_arms;
+        const auto saved_route = [] {
+            const char* v = std::getenv("STRIX_HY4_TP_PREFILL_ROUTE");
+            return v ? std::optional<std::string>(v) : std::nullopt;
+        }();
+        env::set_env("STRIX_HY4_TP_PREFILL_ROUTE", std::nullopt);
+        const h::PackFacts facts{.context_length = 8192U, .next_token_block = true};
+        const auto tp_auto = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"});
+        check(tp_auto.prefill_route == "auto" && !tp_auto.prefill_route_given && !tp_auto.prefill_route_from_env,
+              "TP2 defaults prefill_route to auto");
+        const auto cfg_auto = h::effective_config(tp_auto, facts);
+        const auto* pr_auto = cfg_auto.find("values")->find("prefill_route");
+        check(pr_auto && pr_auto->find("value")->as_string() == "auto" && pr_auto->find("origin")->as_string() == "builtin",
+              "TP2 effective_config reports builtin auto prefill_route");
+        for (const auto* r : {"auto", "one", "stages", "ring"}) {
+            const auto tp_r = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "1", "--prefill-route", r});
+            check(tp_r.prefill_route == r && tp_r.prefill_route_given, std::string("--tp2 --prefill-route ") + r);
+            const auto cfg_r = h::effective_config(tp_r, facts);
+            const auto* pr = cfg_r.find("values")->find("prefill_route");
+            check(pr && pr->find("value")->as_string() == r && pr->find("origin")->as_string() == "cli",
+                  std::string("TP2 effective_config reports cli prefill_route ") + r);
+        }
+        check(refused({"--tp2", "--rank", "0", "--prefill-route", "bogus"}), "invalid --prefill-route refused");
+        check(refused({"--prefill-route", "ring"}), "--prefill-route requires --tp2");
+        env::set_env("STRIX_HY4_TP_PREFILL_ROUTE", std::string("one"));
+        const auto tp_env = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"});
+        check(tp_env.prefill_route == "one" && !tp_env.prefill_route_given && tp_env.prefill_route_from_env,
+              "STRIX_HY4_TP_PREFILL_ROUTE overrides default route");
+        const auto cfg_env = h::effective_config(tp_env, facts);
+        const auto* pr_env = cfg_env.find("values")->find("prefill_route");
+        check(pr_env && pr_env->find("value")->as_string() == "one" &&
+                  pr_env->find("origin")->as_string() == "env STRIX_HY4_TP_PREFILL_ROUTE",
+              "effective_config records env origin for STRIX_HY4_TP_PREFILL_ROUTE");
+        const auto tp_cli_wins = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0", "--prefill-route", "ring"});
+        check(tp_cli_wins.prefill_route == "ring" && tp_cli_wins.prefill_route_given && !tp_cli_wins.prefill_route_from_env,
+              "explicit --prefill-route beats STRIX_HY4_TP_PREFILL_ROUTE");
+        env::set_env("STRIX_HY4_TP_PREFILL_ROUTE", std::string("invalid"));
+        check(refused({"--tp2", "--rank", "0"}), "invalid STRIX_HY4_TP_PREFILL_ROUTE refused under --tp2");
+        env::set_env("STRIX_HY4_TP_PREFILL_ROUTE", saved_route);
+    }
     {
         namespace env = strix::env_arms;
         const auto saved_mtp = [] {
@@ -1443,6 +1488,230 @@ void lane_prefill_failure_tests() {
           "tp lane prefill failure: the follower leaves its collective (" + follower_error + ")");
     check(results.size() == 1U && !results.front().error.empty(), "tp lane prefill failure: the request fails");
 }
+
+// End-to-end TP2 served ring prefill + mid-prefill cancellation over the SAME transport shared by ReplicatedCohort:
+// exercises ReplicatedCohort::prefill_request -> CohortPrefillScope::cancelled -> LinkMux -> ring::prefill.
+class FakeRingTpLane final : public sv::CohortBackend {
+public:
+    FakeRingTpLane(strix::dist::Transport& link, unsigned rank, std::uint32_t win_rows, std::uint32_t layers)
+        : link_(link), rank_(rank), win_rows_(win_rows), layers_(layers) {}
+    std::uint32_t lanes() const override { return 1U; }
+    std::uint32_t rows_per_forward() const override { return kLaneRows; }
+    std::uint32_t max_positions() const override { return kLaneContext; }
+    bool prefill_emits_first() const override { return true; }
+    bool supports_final_logits() const override { return true; }
+    bool samples_on_device() const override { return true; }
+    std::uint32_t prefill_top(std::uint32_t) override { return anchor_; }
+    std::uint32_t max_window(std::uint32_t) const override {
+        return h::speculative_window(ctx_.size(), kLaneRows, kLaneContext);
+    }
+    void bind_sampler(std::uint32_t, const std::shared_ptr<strix::TokenSampler>& sampler) override {
+        request_.bind_sampler(sampler);
+    }
+    void bind_score_selection(std::uint32_t) override { request_.bind_score_selection(); }
+    void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+        prefill_impl(lane, tokens, first, nullptr);
+    }
+    void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                         const sv::CohortPrefillScope& scope) override {
+        prefill_impl(lane, tokens, first, scope.cancelled);
+    }
+    void verify(std::span<const sv::CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        if (groups.size() != 1U || pending_) throw std::logic_error("invalid verify state");
+        pending_ = true;
+        verified_ = true;
+        window_.assign(tokens.begin(), tokens.end());
+        auto c = ctx_;
+        for (std::size_t r = 0; r < tokens.size(); ++r) {
+            c.push_back(tokens[r]);
+            top[r] = lane_argmax(c);
+        }
+        scores_ = lane_logits(c);
+        log.push_back("V:" + join_ids(tokens));
+    }
+    std::span<const float> read_final_logits(std::uint32_t) override {
+        return verified_ ? std::span<const float>(scores_) : request_.prompt_logits();
+    }
+    std::uint32_t sample_final(std::uint32_t lane, strix::TokenSampler& sampler, std::uint64_t position) override {
+        return sampler.decide(read_final_logits(lane), position, nullptr).token;
+    }
+    void commit(std::span<const std::uint32_t> keep) override {
+        if (!pending_) throw std::logic_error("commit without verify");
+        ctx_.insert(ctx_.end(), window_.begin(), window_.begin() + keep.front());
+        pending_ = false;
+        log.push_back("C:" + std::to_string(keep.front()));
+    }
+    void discard_verify() override { pending_ = false; }
+    void release(std::uint32_t) override {
+        request_.release();
+        verified_ = false;
+        pending_ = false;
+        log.push_back("R");
+    }
+
+    std::vector<std::string> log;
+    std::uint32_t ring_runs = 0, ring_cancels = 0, one_runs = 0;
+    std::function<void(std::size_t, std::uint32_t)> on_ring_layer;
+
+private:
+    void prefill_impl(std::uint32_t, std::span<const std::uint32_t> tokens, bool first,
+                      const std::function<bool()>* cancelled) {
+        namespace layers_ns = strix::pair::layers;
+        namespace ring = strix::pair::ring;
+        const auto selection = request_.take_prompt();
+        if (!first) throw std::logic_error("whole prompts only");
+        pending_ = false;
+        verified_ = false;
+        const auto ws = layers_ns::windows(tokens.size(), win_rows_);
+        if (ws.size() >= 2U) {
+            const std::uint64_t identity = layers_ns::fnv(14695981039346656037ULL, tokens);
+            std::vector<std::uint32_t> cache(tokens.size(), 0U);
+            ring::Ops ops;
+            ops.run = [&](std::size_t k, const layers_ns::Window& w, std::uint32_t l) {
+                if (on_ring_layer) on_ring_layer(k, l);
+                for (std::uint32_t i = 0; i < w.rows; ++i) cache[w.start + i] = tokens[w.start + i] ^ (l + 1U);
+            };
+            ops.bytes = [](const layers_ns::Window& w, std::uint32_t) { return std::size_t{w.rows} * sizeof(std::uint32_t); };
+            ops.save = [&](const layers_ns::Window& w, std::uint32_t, std::span<std::byte> out) {
+                std::memcpy(out.data(), cache.data() + w.start, out.size());
+            };
+            ops.load = [&](const layers_ns::Window& w, std::uint32_t, std::span<const std::byte> in) {
+                std::memcpy(cache.data() + w.start, in.data(), in.size());
+            };
+            if (cancelled && *cancelled) ops.cancelled = *cancelled;
+            ring::Stats rs;
+            {
+                strix::pair::LinkMux mux(
+                    [this](std::span<const std::byte> d) { link_.send(d); },
+                    [this](std::span<std::byte> d) { link_.receive(d); },
+                    [this](const std::string& why) { link_.abort(why); }, 1U, std::size_t{128});
+                const ring::Link lk{[&mux](std::span<const std::byte> d) { mux.send(0U, d); },
+                                    [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
+                                    [&mux](const std::string& why) { mux.abort(why); }};
+                rs = ring::prefill(ws, layers_, rank_, identity, lk, ops, 2U);
+                mux.close();
+            }
+            if (rs.cancelled) {
+                ++ring_cancels;
+                ctx_.clear();
+                scores_.clear();
+                anchor_ = 0U;
+                log.push_back("P:CANCEL");
+                return;
+            }
+            // Verify every token's cache row arrived intact from both ranks.
+            for (std::size_t i = 0; i < tokens.size(); ++i)
+                if (cache[i] != (tokens[i] ^ layers_)) throw std::runtime_error("ring cache mismatch");
+            ++ring_runs;
+        } else {
+            ++one_runs;
+        }
+        ctx_.assign(tokens.begin(), tokens.end());
+        scores_ = lane_logits(ctx_);
+        request_.remember(selection, scores_);
+        anchor_ = h::prompt_anchor(scores_, selection.sampler.get(), tokens.size());
+        log.push_back("P:" + join_ids(tokens));
+    }
+
+    strix::dist::Transport& link_;
+    unsigned rank_;
+    std::uint32_t win_rows_, layers_;
+    h::LaneRequest request_;
+    std::vector<std::uint32_t> ctx_, window_;
+    std::vector<float> scores_;
+    std::uint32_t anchor_ = 0;
+    bool pending_ = false, verified_ = false;
+};
+
+void lane_ring_prefill_and_cancel_tests() {
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    FakeRingTpLane lead(t0, 0U, 4U, 4U), follow(t1, 1U, 4U, 4U);
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(follow, t1);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+    const std::vector<std::uint32_t> long_prompt1{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U};  // 3 windows of 4
+    const std::vector<std::uint32_t> long_prompt2{11U, 12U, 13U, 14U, 15U, 16U, 17U, 18U};   // 2 windows of 4
+    const std::vector<std::uint32_t> short_prompt{4U, 7U, 2U};                               // 1 window -> Route::one
+    std::vector<sv::CohortResult> results;
+    std::string lead_error;
+    try {
+        sv::ReplicatedCohort replica(lead, t0);
+        sv::CohortConfig config;
+        config.sampled_drafts = false;
+        sv::CohortDecoder decoder(replica, config);
+        decoder.set_fake_clock(1.0);
+
+        // 1. Normal ring prefill + decode
+        decoder.submit(lane_request(1U, long_prompt1, 5U, false));
+        decoder.run();
+        for (auto& r : decoder.take_finished()) results.push_back(std::move(r));
+
+        // 2. Mid-prefill cancellation inside ring::prefill on rank 0 (transport must stay alive!)
+        std::atomic<bool> cancel_flag{false};
+        lead.on_ring_layer = [&](std::size_t, std::uint32_t l) {
+            if (l == 1U) cancel_flag.store(true, std::memory_order_relaxed);
+        };
+        auto req_cancel = lane_request(2U, long_prompt2, 5U, false);
+        req_cancel.cancelled = [&cancel_flag] { return cancel_flag.load(std::memory_order_relaxed); };
+        decoder.submit(std::move(req_cancel));
+        decoder.run();
+        lead.on_ring_layer = nullptr;
+        for (auto& r : decoder.take_finished()) results.push_back(std::move(r));
+
+        // 3. Full ring prefill immediately after mid-prefill cancellation on the SAME pair link
+        decoder.submit(lane_request(3U, long_prompt2, 6U, false));
+        decoder.run();
+        for (auto& r : decoder.take_finished()) results.push_back(std::move(r));
+
+        // 4. Short prompt falls back to Route::one on the same TP lane
+        decoder.submit(lane_request(4U, short_prompt, 4U, false));
+        decoder.run();
+        for (auto& r : decoder.take_finished()) results.push_back(std::move(r));
+
+        // 5. Sampled request over ring prefill matches serial fixed-seed sampler
+        decoder.submit(lane_request(5U, long_prompt1, 5U, true));
+        decoder.run();
+        for (auto& r : decoder.take_finished()) results.push_back(std::move(r));
+
+        replica.close();
+    } catch (const std::exception& e) {
+        lead_error = e.what();
+        t0.abort(lead_error);
+    }
+    follower.join();
+    check(lead_error.empty(), "tp ring serve: lead succeeded (" + lead_error + ")");
+    check(follower_error.empty(), "tp ring serve: follower ended cleanly (" + follower_error + ")");
+    check(!t0.aborted(), "tp ring serve: mid-prefill cancellation kept shared transport alive");
+    check(lead.ring_runs == 3U && follow.ring_runs == 3U, "tp ring serve: both ranks ran 3 ring prefills");
+    check(lead.ring_cancels == 1U && follow.ring_cancels == 1U, "tp ring serve: both ranks cancelled 1 ring prefill cleanly");
+    check(lead.one_runs == 1U && follow.one_runs == 1U, "tp ring serve: both ranks ran 1 fallback one-node prefill");
+    check(lead.log == follow.log, "tp ring serve: lead and follower stayed in exact lockstep across ring + cancel + reuse");
+    check(results.size() == 5U, "tp ring serve: all 5 requests completed");
+    if (results.size() == 5U) {
+        check(results[0].error.empty() && results[0].ids == greedy_ids(long_prompt1, 5U),
+              "tp ring serve: request 1 ring prefill matches single-node greedy");
+        check(results[1].error.empty() && results[1].cancelled && results[1].finish == "cancelled" && results[1].ids.empty(),
+              "tp ring serve: request 2 cancelled mid-prefill cleanly with no tokens emitted");
+        check(results[2].error.empty() && results[2].ids == greedy_ids(long_prompt2, 6U),
+              "tp ring serve: request 3 after cancel matches single-node greedy");
+        check(results[3].error.empty() && results[3].ids == greedy_ids(short_prompt, 4U),
+              "tp ring serve: request 4 short prompt matches single-node greedy");
+        const auto sampled_req = lane_request(5U, long_prompt1, 5U, true);
+        const strix::TokenSampler expected(sampled_req.sampling, sampled_req.sampler_options);
+        auto serial = long_prompt1;
+        for (unsigned i = 0; i < 5U; ++i)
+            serial.push_back(expected.decide_uncounted(lane_logits(serial), serial.size(), nullptr).token);
+        check(results[4].error.empty() && results[4].ids == std::vector<std::uint32_t>(serial.end() - 5, serial.end()),
+              "tp ring serve: request 5 sampled ring prefill matches serial fixed-seed sampler");
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1462,6 +1731,7 @@ int main(int argc, char** argv) {
         lane_request_tests();
         lane_lockstep_tests();
         lane_prefill_failure_tests();
+        lane_ring_prefill_and_cancel_tests();
         std::filesystem::remove_all(root, ignored);
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';

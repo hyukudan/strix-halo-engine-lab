@@ -3654,7 +3654,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (impl_->rmax) impl_->build_router_wmma();
     if (impl_->rmax && impl_->pf_w4a4) impl_->build_w4a4();
     if (impl_->vr.max) impl_->allocate_verify();
-    if (impl_->rmax && (impl_->nx.on || !o.dfly.empty())) impl_->allocate_prompt_hidden();
+    if (impl_->rmax && (impl_->nx.on || !o.dfly.empty() || o.prompt_hidden)) impl_->allocate_prompt_hidden();
     if (impl_->nx.on) impl_->allocate_nextn(o.wide_cohort);
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);
 }
@@ -3992,6 +3992,7 @@ void Forward::reset() noexcept {
     impl_->pos = 0;
     impl_->tokens.clear();
     impl_->res_start = Impl::kNoResident;
+    impl_->engram_release_all();
     impl_->times = {};
 }
 const std::vector<std::uint32_t>& Forward::token_history() const noexcept { return impl_->tokens; }

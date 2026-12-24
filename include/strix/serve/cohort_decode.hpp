@@ -157,6 +157,10 @@ struct CohortPrefillScope {
     // A later piece of this prompt is such a checkpoint (the boundary lies beyond this piece's end). A backend that
     // would open one whole-prompt task on this piece keeps the unbounded schedule's calls up to the checkpoint instead.
     bool checkpoint_ahead = false;
+    // The request's cancel signal (the lane's CohortRequest::cancelled, alive for the call; null or empty = none). A
+    // backend may poll it inside prefill_request (e.g. a TP2 window-ring prefill); if the request is cancelled during
+    // the pass, the decoder ends the lane as cancelled without publishing a first token.
+    const std::function<bool()>* cancelled = nullptr;
 };
 
 [[nodiscard]] bool unified_token_budget_enabled(bool enabled_by_default = true);

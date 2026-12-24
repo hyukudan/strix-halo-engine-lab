@@ -62,6 +62,7 @@ struct ForwardOptions {
     std::uint32_t verify_rows = 0;             // rows of a verify pass; rings sized for them; 0 = none
     bool wide_cohort = false;                 // larger shared verify arena, used by whole-model serving only
     bool nextn = false;                        // also load the pack's next-token (MTP) block: nextn_rows() (whole-model rank)
+    bool prompt_hidden = false;                // allocate prompt-hidden workspace without nextn/dfly (TP2 ring follower)
     NextnHead nextn_head = NextnHead::q4;      // the drafts' head (want_top of nextn_rows)
     // DFly2 block drafter shard (safetensors, model.dfly_layers.*; whole-model rank, verify_rows >= 2): dfly_block()
     std::filesystem::path dfly;
