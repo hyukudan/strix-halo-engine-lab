@@ -667,6 +667,17 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
             if (keep) { chosen = best; reason = RouteReason::prefix; }
             chosen_fraction = fraction(keep ? best : least);
         }
+    } else if (holds && policy && !request.prompt_bytes.empty()) {
+        std::size_t depth = 0, at = 0;
+        for_each_block(request.prompt_bytes, [&](std::uint64_t key) {
+            ++at;
+            const Chain* c = find_chain(key);
+            if (c && ((c->mask >> chosen) & 1U)) depth = at;
+            return true;
+        });
+        if (depth != 0)
+            chosen_fraction = std::min(1.0, static_cast<double>(depth) * static_cast<double>(options_.block_bytes) /
+                                                static_cast<double>(request.prompt_bytes.size()));
     }
     if (chosen == kNoReplica) {
         chosen = least;
