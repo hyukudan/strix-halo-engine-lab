@@ -1,5 +1,4 @@
 #include "strix/device/graph_inspection.hpp"
-#include "strix/env_flags.hpp"
 #include "strix/graph_ple.hpp"
 #include "strix/dist/lockstep_execution_hip.hpp"
 #include "strix/dist/lockstep_witness_hip.hpp"
@@ -13,6 +12,7 @@
 #include "strix/runtime_launchers.hpp"
 #include "strix/dispatch_resources.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/env_flags.hpp"
 #include <array>
 #include <algorithm>
 #include <atomic>

@@ -4,7 +4,6 @@
 #include <numeric>
 #include <iostream>
 #include "strix/ds41_dense_geometry.hpp"
-#include "strix/env_flags.hpp"
 #include "strix/pinned_host.hpp"
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
@@ -73,6 +72,7 @@
 #include "strix/moe/expert_gemm_override.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "strix/lever_cache.hpp"
 

@@ -1,4 +1,3 @@
-#include "strix/env_flags.hpp"
 #include "strix/pinned_host.hpp"
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
@@ -42,6 +41,7 @@
 #include "core/hip_range_weight_loader.hpp"
 #include "core/tp_join_sum.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
 #include <algorithm>
