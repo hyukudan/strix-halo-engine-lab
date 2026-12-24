@@ -61,8 +61,10 @@ inline constexpr double kVerifySeedGbps = 207.0;
 inline constexpr double kVerifySeedInt4Gbps = 265.0;
 inline constexpr std::array<double, 6> kChainSurvival{0.714, 0.633, 0.436, 0.675, 0.256, 0.5};
 // DFly2 block arm seeds (estimated for the Q8_0 drafter and FAST head, refined online):
-// flush = one block pass (embedding, 5 draft layers, the head over the rows), step = one hidden-correction slot.
+// flush = one block pass (embedding, 5 draft layers, the head over the rows), step = one correction slot.
+// DFly2 v4.1 (split W_h/W_e logit correction, MALL-cached W_e + graphed tail) is nearly flat in k.
 inline constexpr double kDflySeedStepMs = draft_data::block_step_ms, kDflySeedFlushMs = draft_data::block_flush_ms;
+inline constexpr double kDflyV41SeedStepMs = 0.05, kDflyV41SeedFlushMs = 5.0;
 inline constexpr double kDflyProbeMinTokens = draft_data::block_probe_min_tokens;
 inline constexpr double kDflyProbeMinTokensPair = draft_data::block_probe_min_tokens_pair;
 // The selector's DFly2 arm starts from this stated confidence (conditional survival by depth, BlockDrafter::
@@ -884,11 +886,21 @@ inline spec::ChainArm block_arm(spec::ChainDrafter& chain, const spec::BlockPoli
     };
     arm.tune = [options, policy](spec::BlockConfig& c) {
         tune_drafter(c, options);
-        c = spec::parallel_block_config(policy, options.chain_flush_ms, std::move(c), options.chain_step_ms);
+        const double flush_ms = policy.logit_correction && options.chain_flush_ms == kDflySeedFlushMs
+            ? kDflyV41SeedFlushMs : options.chain_flush_ms;
+        const double step_ms = policy.logit_correction && options.chain_step_ms == kDflySeedStepMs
+            ? kDflyV41SeedStepMs : options.chain_step_ms;
+        c = spec::parallel_block_config(policy, flush_ms, std::move(c), step_ms);
+        c.learn_chain_costs = true;
     };
-    arm.seed = [options](spec::BlockDrafter& d) {
-        seed_drafter(d, options, options.chain_survival.empty() ? std::span<const double>(kDflySurvival)
-                                                               : std::span<const double>(options.chain_survival));
+    arm.seed = [options, policy](spec::BlockDrafter& d) {
+        auto seeded = options;
+        // DFly2 v4.1 spans low-acceptance prose through high-acceptance code: a light 2-trial prior starts wide enough
+        // to observe deep slots while letting online counts unlock R8 on code and drop to R2/R3 on prose quickly.
+        if (policy.logit_correction && seeded.chain_survival.empty() && seeded.survival_weight == 8.0)
+            seeded.survival_weight = 2.0;
+        seed_drafter(d, seeded, seeded.chain_survival.empty() ? std::span<const double>(kDflySurvival)
+                                                              : std::span<const double>(seeded.chain_survival));
     };
     return arm;
 }

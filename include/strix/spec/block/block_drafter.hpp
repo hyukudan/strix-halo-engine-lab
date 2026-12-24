@@ -170,6 +170,9 @@ struct BlockConfig {
     // never chosen again): measured on CUDA dense 27B, three identical Japanese runs gave 80 / 115 / 99 tok/s and k = 15 /
     // k = 1 / k = 1 where k = 3 was the optimum. false = the previous learned form.
     bool fixed_costs = false;
+    // true: refine warm chain_ms_ online even when fixed_costs pins verify prices (ignored when frozen_prices or
+    // fixed_chain_ms is set). Lets parallel block drafters learn their real flat block wall and unlock deep windows.
+    bool learn_chain_costs = false;
     std::vector<double> fixed_chain_ms{};  // absolute draft costs at depths 1..chain_max_k
     // true: the prices were frozen from a persisted table (fixed_costs with every window and a chain depth priced). The
     // table has no tree price, so no sibling row is bought (place_siblings prices them from this run's walls and rate).

@@ -4357,6 +4357,21 @@ struct Forward::Impl {
                              static_cast<unsigned long long>(graphs.runs()));
                 vrows_graphs.reset();
             }
+            if (df.graphs) {
+                const auto& graphs = *df.graphs;
+                if (graphs.runs() != 0U || graphs.instantiations() != 0U)
+                    std::fprintf(stderr, "hy4 dfly graphs: captures=%u launches=%llu\n",
+                                 graphs.instantiations(), static_cast<unsigned long long>(graphs.runs()));
+                df.graphs.reset();
+            }
+            for (const auto& [src, copy] : df.iu4_copies)
+                strix::q6p::iu4::unregister_tensor(src, static_cast<const unsigned char*>(copy.get()));
+            df.iu4_copies.clear();
+            for (const auto& [src, copy] : df.q6_copies) {
+                strix::q6p::unregister_tensor(src, static_cast<const unsigned char*>(copy));
+                static_cast<void>(hipFree(copy));
+            }
+            df.q6_copies.clear();
             screened_head.reset();
             nx.q8.reset();  // the draft heads synchronise their stream (s) on destruction
             nx.q4.reset();
@@ -4368,6 +4383,14 @@ struct Forward::Impl {
             (void)hipStreamDestroy(s);
             s = nullptr;
         } else {
+            for (const auto& [src, copy] : df.iu4_copies)
+                strix::q6p::iu4::unregister_tensor(src, static_cast<const unsigned char*>(copy.get()));
+            df.iu4_copies.clear();
+            for (const auto& [src, copy] : df.q6_copies) {
+                strix::q6p::unregister_tensor(src, static_cast<const unsigned char*>(copy));
+                static_cast<void>(hipFree(copy));
+            }
+            df.q6_copies.clear();
             mrope.free_all();
             q6.clear();
             iu4.clear();
