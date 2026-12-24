@@ -1,0 +1,1072 @@
+// Focused CUDA (sm_120a) parity & RTX PRO 6000 benchmark suite for Hy4.1-flash-INT4 core kernels:
+//   1. Native 68 B/group symmetric int4_g128 MoE (decode R=1, verify union R=2..8, grouped prefill R=16..128)
+//      vs FP32 host reference (project_routed_experts(..., exact_dequant)), including sub-FP16 BF16 scales (1.4e-8).
+//   2. PR-B bit-exact A8 g32 int4_g128 (quantize_a8_g32, __dp4a decode, IMMA m16n8k32 prefill) -> 0 ULP vs CPU oracle.
+//   3. Fused HC mix_partial + mix_final + collapse + RMSNorm + expand (Hy4 iHC + Sinkhorn mHC) -> 0 ULP vs host oracle.
+//   4. Engram row_prep (bf16 192 B/row, i8_bf16_per_row 98 B/row, e4m3 96 B/row) -> 0 ULP vs row_prep_reference().
+//   5. DFly2 block_chain BF16 fusion, logit-correction combine, concat_scaled -> 0 ULP vs host reference.
+//   6. Real RTX PRO 6000 Blackwell (sm_120a) latency & effective GB/s benchmark at full Hy4.1 dims
+//      (L=1536, I=1536, E=512, K=16, hidden=3072, Engram 16x96).
+
+#include "cuda/core/block_chain.cuh"
+#include "cuda/core/engram_row_prep.cuh"
+#include "cuda/core/hc_collapse_rms.cuh"
+#include "cuda/core/int4_g128.cuh"
+#include "moe_core/grouped_int4_g128.hpp"
+#include "ops/norm/reference.hpp"
+#include "strix/engram/row_prep.hpp"
+#include "strix/hc/hc_ref.hpp"
+#include "strix/hy4/presets.hpp"
+#include "strix/moe/combine.hpp"
+#include "strix/moe_q4k_a8_contract.hpp"
+#include "strix/numeric/declared.hpp"
+#include "strix/weight/formats/int4_g128.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace g128 = strix::weight::int4_g128;
+namespace moe_g128 = strix::moe_core::int4_g128;
+namespace cuda_g128 = strix::cuda::core::int4_g128;
+namespace cuda_hc = strix::cuda::core::hc;
+namespace cuda_engram = strix::cuda::core::engram;
+namespace cuda_bc = strix::cuda::core::block_chain;
+namespace a8 = strix::moe_q4k_a8;
+namespace eu = strix::moe::expert_union;
+
+int g_failures = 0;
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    }
+}
+
+void expect(bool ok, const std::string& msg) {
+    if (!ok) {
+        ++g_failures;
+        std::cerr << "FAIL: " << msg << "\n";
+    }
+}
+
+struct DevBuf {
+    void* ptr = nullptr;
+    std::size_t bytes = 0;
+    explicit DevBuf(std::size_t n) : bytes(n == 0 ? 16 : n) {
+        ck(cudaMalloc(&ptr, bytes), "cudaMalloc");
+        ck(cudaMemset(ptr, 0, bytes), "cudaMemset");
+    }
+    ~DevBuf() {
+        if (ptr) (void)cudaFree(ptr);
+    }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    template <class T>
+    T* as() const noexcept { return static_cast<T*>(ptr); }
+    void upload(const void* src, std::size_t n) const {
+        ck(cudaMemcpy(ptr, src, n, cudaMemcpyHostToDevice), "H2D");
+    }
+    template <class T>
+    std::vector<T> download(std::size_t count) const {
+        std::vector<T> out(count);
+        ck(cudaMemcpy(out.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost), "D2H");
+        return out;
+    }
+};
+
+struct ParityStats {
+    double cosine = 0.0;
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    std::size_t bit_diffs = 0;
+};
+
+ParityStats compare_f32(std::span<const float> ref, std::span<const float> got) {
+    ParityStats st{};
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        const float a = ref[i], b = got[i];
+        if (std::bit_cast<std::uint32_t>(a) != std::bit_cast<std::uint32_t>(b)) ++st.bit_diffs;
+        const double da = static_cast<double>(a), db = static_cast<double>(b);
+        dot += da * db;
+        na += da * da;
+        nb += db * db;
+        const double diff = std::abs(da - db);
+        if (diff > st.max_abs) st.max_abs = diff;
+        const double denom = std::max(1e-6, std::abs(da));
+        if (diff / denom > st.max_rel) st.max_rel = diff / denom;
+    }
+    if (na == 0.0 && nb == 0.0) st.cosine = 1.0;
+    else if (na == 0.0 || nb == 0.0) st.cosine = 0.0;
+    else st.cosine = dot / (std::sqrt(na) * std::sqrt(nb));
+    return st;
+}
+
+// Generates native 68 B/group symmetric INT4 g128 matrix [rows, cols].
+// Injects sub-FP16 BF16 normal scales (~1.4e-8), negative scales, and zero scales when requested.
+std::vector<std::uint8_t> make_g128_blocks(std::size_t rows, std::size_t cols, std::mt19937& rng,
+                                           bool inject_edge_scales = true) {
+    const std::size_t groups = cols / g128::kGroupSize;
+    const std::size_t stride = g128::row_block_bytes(cols);
+    std::vector<std::uint8_t> out(rows * stride);
+    std::uniform_int_distribution<std::uint32_t> u32_dist(0U, 0xFFFFFFFFU);
+    std::uniform_real_distribution<float> scale_dist(0.003F, 0.025F);
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t g = 0; g < groups; ++g) {
+            std::uint8_t* blk = out.data() + r * stride + g * g128::kRowBlockBytes;
+            float s = strix::weight::scalar_float::bf16_round(scale_dist(rng));
+            if (inject_edge_scales) {
+                const std::size_t tag = (r * 7U + g * 13U) % 29U;
+                if (tag == 0U) s = strix::weight::scalar_float::bf16_round(1.4e-8F);    // sub-FP16 BF16 normal
+                else if (tag == 1U) s = -strix::weight::scalar_float::bf16_round(2.9e-8F);
+                else if (tag == 2U) s = 0.0F;
+                else if (tag == 3U) s = -s;
+            }
+            g128::write_u32_le(blk, strix::weight::scalar_float::f2u(s));
+            for (std::size_t w = 0; w < g128::kWordsPerGroup; ++w) {
+                g128::write_u32_le(blk + 4U + w * 4U, u32_dist(rng));
+            }
+        }
+    }
+    return out;
+}
+
+moe_g128::ExpertBank make_expert_bank(std::size_t E, std::size_t L, std::size_t I, std::mt19937& rng,
+                                      bool inject_edge_scales = true) {
+    moe_g128::ExpertBank bank;
+    bank.experts = E;
+    bank.latent = L;
+    bank.intermediate = I;
+    bank.gate_up.rows = E * 2U * I;
+    bank.gate_up.cols = L;
+    bank.gate_up.row_stride = g128::row_block_bytes(L);
+    bank.gate_up.blocks = make_g128_blocks(bank.gate_up.rows, L, rng, inject_edge_scales);
+
+    bank.down.rows = E * L;
+    bank.down.cols = I;
+    bank.down.row_stride = g128::row_block_bytes(I);
+    bank.down.blocks = make_g128_blocks(bank.down.rows, I, rng, inject_edge_scales);
+    return bank;
+}
+
+// ============================================================================================================
+// Test 1: Sub-FP16 scale fidelity & native int4_g128 MoE parity across R=1, 4, 8, 32 at Hy4.1 dims (L=1536)
+// ============================================================================================================
+
+void test_int4_g128_moe_parity(std::mt19937& rng) {
+    // Verify sub-FP16 BF16 normal scale cannot convert losslessly to Q4_0 FP16, confirming native 68 B/group necessity.
+    {
+        const float tiny_bf16 = strix::weight::scalar_float::bf16_round(1.4e-8F);
+        std::uint16_t f16_bits = 0U;
+        expect(!g128::scale_fits_f16_exact(tiny_bf16, f16_bits),
+               "sub-FP16 BF16 scale 1.4e-8 must NOT fit IEEE FP16 losslessly");
+    }
+
+    // 1A: Extreme sub-FP16-only scale stress test (every single group has sub-FP16 BF16 scale ~1.4e-8..4e-7).
+    {
+        constexpr std::uint32_t L = 256, I = 256, E = 4, K = 2, R = 1;
+        moe_g128::ExpertBank bank;
+        bank.experts = E; bank.latent = L; bank.intermediate = I;
+        bank.gate_up.rows = E * 2U * I; bank.gate_up.cols = L; bank.gate_up.row_stride = g128::row_block_bytes(L);
+        bank.gate_up.blocks.resize(bank.gate_up.rows * bank.gate_up.row_stride);
+        bank.down.rows = E * L; bank.down.cols = I; bank.down.row_stride = g128::row_block_bytes(I);
+        bank.down.blocks.resize(bank.down.rows * bank.down.row_stride);
+        std::uniform_int_distribution<std::uint32_t> u32d(0U, 0xFFFFFFFFU);
+        auto fill_tiny = [&](std::vector<std::uint8_t>& buf, std::size_t rows, std::size_t cols) {
+            const std::size_t groups = cols / g128::kGroupSize;
+            const std::size_t stride = g128::row_block_bytes(cols);
+            for (std::size_t r = 0; r < rows; ++r)
+                for (std::size_t g = 0; g < groups; ++g) {
+                    std::uint8_t* blk = buf.data() + r * stride + g * g128::kRowBlockBytes;
+                    float s = strix::weight::scalar_float::bf16_round(((r + g) & 1U) ? 1.4e-8F : -3.7e-8F);
+                    g128::write_u32_le(blk, strix::weight::scalar_float::f2u(s));
+                    for (std::size_t w = 0; w < g128::kWordsPerGroup; ++w)
+                        g128::write_u32_le(blk + 4U + w * 4U, u32d(rng));
+                }
+        };
+        fill_tiny(bank.gate_up.blocks, bank.gate_up.rows, L);
+        fill_tiny(bank.down.blocks, bank.down.rows, I);
+
+        std::vector<float> x(L), rw = {0.65F, 0.35F}, ref_out(L);
+        std::normal_distribution<float> nd(0.0F, 100.0F);
+        for (float& v : x) v = nd(rng);
+        std::vector<std::uint32_t> routes = {1U, 3U};
+        auto st = moe_g128::project_routed_experts(bank, x, routes, rw, R, K, 10.0F, ref_out,
+                                                   moe_g128::DotMode::exact_dequant);
+        expect(static_cast<bool>(st), "host sub-FP16 reference succeeded");
+
+        DevBuf d_x(L * 4ULL), d_gu(bank.gate_up.blocks.size()), d_dn(bank.down.blocks.size()),
+            d_routes(K * 4ULL), d_rw(K * 4ULL), d_act(K * I * 4ULL), d_raw(K * L * 4ULL),
+            d_comb(L * 4ULL), d_status(4ULL);
+        d_x.upload(x.data(), d_x.bytes);
+        d_gu.upload(bank.gate_up.blocks.data(), d_gu.bytes);
+        d_dn.upload(bank.down.blocks.data(), d_dn.bytes);
+        d_routes.upload(routes.data(), d_routes.bytes);
+        d_rw.upload(rw.data(), d_rw.bytes);
+
+        cuda_g128::MoeBindings b{};
+        b.input = d_x.as<float>();
+        b.gate = d_gu.as<std::uint8_t>();
+        b.down = d_dn.as<std::uint8_t>();
+        b.routes = d_routes.as<std::uint32_t>();
+        b.route_weights = d_rw.as<float>();
+        b.act_scratch = d_act.as<float>();
+        b.rawdots = d_raw.as<float>();
+        b.combined = d_comb.as<float>();
+        b.status = d_status.as<std::uint32_t>();
+        b.fused_gate_up = true;
+        b.swiglu_limit = 10.0F;
+        b.combine_mode = cuda_g128::CombineMode::plain_f32;
+
+        ck(cuda_g128::enqueue_moe_decode_r1({L, I, E, K, R}, b), "sub-FP16 decode");
+        ck(cudaDeviceSynchronize(), "sub-FP16 sync");
+        const auto got = d_comb.download<float>(L);
+        const auto ps = compare_f32(ref_out, got);
+        expect(ps.cosine > 0.999999 && ps.max_abs < 1e-12,
+               "sub-FP16 scale stress parity failed (cos=" + std::to_string(ps.cosine) + ")");
+        std::cout << "[PASS] int4_g128 sub-FP16 scale stress (1.4e-8/-3.7e-8): cosine="
+                  << std::setprecision(9) << ps.cosine << " max_abs=" << std::scientific << ps.max_abs << "\n"
+                  << std::fixed;
+    }
+
+    // 1B: Hy4.1 geometry L=1536, I=1536, K=16 across R=1 (decode), R=4 & R=8 (verify union), R=32 (grouped prefill).
+    // Uses E=32 experts in the parity bank so both host reference and GPU verify all 16 active experts + heavy overlap
+    // (exercise BOTH count <= 8 half-warp path AND count in [9..32] TF32 Tensor Core path!).
+    constexpr std::uint32_t L = 1536, I = 1536, E = 32, K = 16;
+    const auto bank = make_expert_bank(E, L, I, rng, true);
+    DevBuf d_gu(bank.gate_up.blocks.size()), d_dn(bank.down.blocks.size());
+    d_gu.upload(bank.gate_up.blocks.data(), d_gu.bytes);
+    d_dn.upload(bank.down.blocks.data(), d_dn.bytes);
+
+    // Also test separate gate / up buffers once on R=1 to verify both layouts.
+    const std::size_t gu_stride = g128::row_block_bytes(L);
+    std::vector<std::uint8_t> sep_gate(std::size_t{E} * I * gu_stride);
+    std::vector<std::uint8_t> sep_up(std::size_t{E} * I * gu_stride);
+    for (std::uint32_t e = 0; e < E; ++e) {
+        std::memcpy(sep_gate.data() + std::size_t{e} * I * gu_stride, bank.gate_row(e, 0), std::size_t{I} * gu_stride);
+        std::memcpy(sep_up.data() + std::size_t{e} * I * gu_stride, bank.up_row(e, 0), std::size_t{I} * gu_stride);
+    }
+    DevBuf d_sep_g(sep_gate.size()), d_sep_u(sep_up.size());
+    d_sep_g.upload(sep_gate.data(), d_sep_g.bytes);
+    d_sep_u.upload(sep_up.data(), d_sep_u.bytes);
+
+    std::normal_distribution<float> nd(0.0F, 1.2F);
+    std::uniform_real_distribution<float> wd(0.02F, 0.25F);
+
+    auto run_r_case = [&](std::uint32_t R, bool skewed_routing, const char* label) {
+        std::vector<float> x(std::size_t{R} * L);
+        for (float& v : x) v = nd(rng);
+        std::vector<std::uint32_t> routes(std::size_t{R} * K);
+        std::vector<float> weights(std::size_t{R} * K);
+        for (std::uint32_t r = 0; r < R; ++r) {
+            for (std::uint32_t k = 0; k < K; ++k) {
+                if (skewed_routing) {
+                    // Experts 0..15 hit by all R rows (forces count=R > 8 TF32 Tensor Core path at R=32).
+                    routes[std::size_t{r} * K + k] = (k < 12U) ? k : (12U + ((r + k) % (E - 12U)));
+                } else {
+                    routes[std::size_t{r} * K + k] = (k * 3U + r * 2U) % E;
+                }
+                // Deduplicate within a row if wrap occurred.
+                for (std::uint32_t p = 0; p < k; ++p) {
+                    if (routes[std::size_t{r} * K + p] == routes[std::size_t{r} * K + k]) {
+                        routes[std::size_t{r} * K + k] = (routes[std::size_t{r} * K + k] + 1U) % E;
+                        p = static_cast<std::uint32_t>(-1);
+                    }
+                }
+                weights[std::size_t{r} * K + k] = wd(rng);
+            }
+        }
+
+        // Host FP32 exact_dequant reference (check first 4 rows for R=32 to keep test snappy, all rows for R<=8).
+        const std::uint32_t ref_rows = (R <= 8U) ? R : 4U;
+        std::vector<float> ref_out(std::size_t{ref_rows} * L);
+        auto st = moe_g128::project_routed_experts(
+            bank, std::span(x).first(std::size_t{ref_rows} * L),
+            std::span(routes).first(std::size_t{ref_rows} * K),
+            std::span(weights).first(std::size_t{ref_rows} * K),
+            ref_rows, K, 10.0F, ref_out, moe_g128::DotMode::exact_dequant);
+        expect(static_cast<bool>(st), std::string(label) + ": host ref ok");
+
+        DevBuf d_x(x.size() * 4ULL), d_routes(routes.size() * 4ULL), d_rw(weights.size() * 4ULL),
+            d_act(std::size_t{R} * K * I * 4ULL), d_raw(std::size_t{R} * K * L * 4ULL),
+            d_comb(std::size_t{R} * L * 4ULL), d_status(4ULL);
+        d_x.upload(x.data(), d_x.bytes);
+        d_routes.upload(routes.data(), d_routes.bytes);
+        d_rw.upload(weights.data(), d_rw.bytes);
+
+        cuda_g128::MoeBindings b{};
+        b.input = d_x.as<float>();
+        b.gate = d_gu.as<std::uint8_t>();
+        b.down = d_dn.as<std::uint8_t>();
+        b.routes = d_routes.as<std::uint32_t>();
+        b.route_weights = d_rw.as<float>();
+        b.act_scratch = d_act.as<float>();
+        b.rawdots = d_raw.as<float>();
+        b.combined = d_comb.as<float>();
+        b.status = d_status.as<std::uint32_t>();
+        b.fused_gate_up = true;
+        b.swiglu_limit = 10.0F;
+        b.combine_mode = cuda_g128::CombineMode::plain_f32;
+
+        if (R == 1U) {
+            ck(cuda_g128::enqueue_moe_decode_r1({L, I, E, K, 1U}, b), "decode R=1");
+            ck(cudaDeviceSynchronize(), "decode R=1 sync");
+            const auto got_fused = d_comb.download<float>(L);
+            const auto ps = compare_f32(ref_out, got_fused);
+            expect(ps.cosine > 0.999999, std::string(label) + ": cosine > 0.999999");
+
+            // Also verify separate gate/up buffers match fused gate_up at 0 ULP!
+            DevBuf d_comb_sep(L * 4ULL);
+            b.fused_gate_up = false;
+            b.gate = d_sep_g.as<std::uint8_t>();
+            b.up = d_sep_u.as<std::uint8_t>();
+            b.combined = d_comb_sep.as<float>();
+            ck(cuda_g128::enqueue_moe_decode_r1({L, I, E, K, 1U}, b), "decode R=1 sep");
+            ck(cudaDeviceSynchronize(), "decode R=1 sep sync");
+            const auto got_sep = d_comb_sep.download<float>(L);
+            const auto ps_sep = compare_f32(got_fused, got_sep);
+            expect(ps_sep.bit_diffs == 0U, std::string(label) + ": separate vs fused gate_up 0 ULP");
+            std::cout << "[PASS] " << label << ": cosine=" << std::setprecision(9) << ps.cosine
+                      << " max_abs=" << std::scientific << ps.max_abs
+                      << " (sep vs fused bit_diffs=" << ps_sep.bit_diffs << ")\n" << std::fixed;
+        } else if (R <= 8U) {
+            DevBuf d_plan(eu::plan_bytes);
+            ck(cuda_g128::enqueue_moe_union({L, I, E, K, R}, b, d_plan.as<eu::Plan>()), "union");
+            ck(cudaDeviceSynchronize(), "union sync");
+            const auto got_union = d_comb.download<float>(std::size_t{R} * L);
+            const auto ps = compare_f32(ref_out, got_union);
+            expect(ps.cosine > 0.999999, std::string(label) + ": union cosine > 0.999999");
+
+            // Compare union against R independent R=1 decode calls -> MUST BE 0 ULP!
+            std::vector<float> got_r1_all(std::size_t{R} * L);
+            DevBuf d_r1_act(K * I * 4ULL), d_r1_raw(K * L * 4ULL), d_r1_comb(L * 4ULL);
+            for (std::uint32_t r = 0; r < R; ++r) {
+                cuda_g128::MoeBindings br = b;
+                br.input = d_x.as<float>() + std::size_t{r} * L;
+                br.routes = d_routes.as<std::uint32_t>() + std::size_t{r} * K;
+                br.route_weights = d_rw.as<float>() + std::size_t{r} * K;
+                br.act_scratch = d_r1_act.as<float>();
+                br.rawdots = d_r1_raw.as<float>();
+                br.combined = d_r1_comb.as<float>();
+                ck(cuda_g128::enqueue_moe_decode_r1({L, I, E, K, 1U}, br), "r1 loop");
+                ck(cudaDeviceSynchronize(), "r1 loop sync");
+                const auto row_out = d_r1_comb.download<float>(L);
+                std::memcpy(got_r1_all.data() + std::size_t{r} * L, row_out.data(), L * sizeof(float));
+            }
+            const auto ps_r1 = compare_f32(got_r1_all, got_union);
+            expect(ps_r1.bit_diffs == 0U, std::string(label) + ": union vs R x R=1 must be 0 ULP (got " +
+                                              std::to_string(ps_r1.bit_diffs) + " diffs)");
+            std::cout << "[PASS] " << label << ": cosine=" << std::setprecision(9) << ps.cosine
+                      << " union_vs_RxR1_bit_diffs=" << ps_r1.bit_diffs << "\n" << std::fixed;
+        } else {
+            const std::size_t csr_bytes = cuda_g128::prefill_csr_workspace_bytes(R, K, E);
+            DevBuf d_csr(csr_bytes);
+            const auto csr = cuda_g128::bind_prefill_csr_plan(d_csr.ptr, R, K, E);
+            ck(cuda_g128::enqueue_moe_prefill({L, I, E, K, R}, b, csr), "prefill");
+            ck(cudaDeviceSynchronize(), "prefill sync");
+            const auto got_pf = d_comb.download<float>(std::size_t{ref_rows} * L);
+            const auto ps = compare_f32(ref_out, got_pf);
+            expect(ps.cosine > 0.99999, std::string(label) + ": prefill cosine > 0.99999 (got " +
+                                            std::to_string(ps.cosine) + ")");
+            std::cout << "[PASS] " << label << ": cosine=" << std::setprecision(9) << ps.cosine
+                      << " max_abs=" << std::scientific << ps.max_abs << "\n" << std::fixed;
+        }
+
+        const auto status_h = d_status.download<std::uint32_t>(1);
+        expect(status_h[0] == 0U, std::string(label) + ": status == 0");
+    };
+
+    run_r_case(1U, false, "int4_g128 MoE decode R=1 (L=1536,I=1536,K=16)");
+    run_r_case(4U, false, "int4_g128 MoE union  R=4 (L=1536,I=1536,K=16)");
+    run_r_case(8U, false, "int4_g128 MoE union  R=8 (L=1536,I=1536,K=16)");
+    run_r_case(32U, false, "int4_g128 MoE prefill R=32 spread (L=1536,I=1536,K=16)");
+    run_r_case(32U, true, "int4_g128 MoE prefill R=32 skewed-TF32 (L=1536,I=1536,K=16)");
+
+    // Also test CombineMode::bf16_steps against host strix::moe::combine_ref at 0 ULP!
+    {
+        constexpr std::uint32_t R = 4, K_c = 16, W_c = 1536;
+        std::vector<float> eo(std::size_t{R} * K_c * W_c), rw(std::size_t{R} * K_c),
+            base(std::size_t{R} * W_c), ref_y(std::size_t{R} * W_c);
+        for (float& v : eo) v = nd(rng);
+        for (float& v : rw) v = wd(rng);
+        for (float& v : base) v = nd(rng);
+        strix::moe::combine_ref(strix::moe::CombineForm::bf16_steps, R, K_c, W_c, rw, eo, base, ref_y);
+
+        DevBuf d_eo(eo.size() * 4ULL), d_rw(rw.size() * 4ULL), d_base(base.size() * 4ULL), d_y(ref_y.size() * 4ULL);
+        d_eo.upload(eo.data(), d_eo.bytes);
+        d_rw.upload(rw.data(), d_rw.bytes);
+        d_base.upload(base.data(), d_base.bytes);
+        ck(cuda_g128::enqueue_moe_combine(R, K_c, W_c, cuda_g128::CombineMode::bf16_steps,
+                                          d_eo.as<float>(), d_rw.as<float>(), d_base.as<float>(), d_y.as<float>()),
+           "combine bf16_steps");
+        ck(cudaDeviceSynchronize(), "combine sync");
+        const auto got_y = d_y.download<float>(ref_y.size());
+        const auto ps = compare_f32(ref_y, got_y);
+        expect(ps.bit_diffs == 0U, "combine bf16_steps must be 0 ULP vs combine_ref");
+        std::cout << "[PASS] moe_combine bf16_steps (R=4,K=16,L=1536): bit_diffs=" << ps.bit_diffs << "\n";
+    }
+}
+
+// ============================================================================================================
+// Test 2: PR-B Bit-Exact A8 g32 int4_g128 (quantize + __dp4a + IMMA m16n8k32 prefill -> 0 ULP vs CPU oracle)
+// ============================================================================================================
+
+void test_prb_a8_int4_g128_parity(std::mt19937& rng) {
+    constexpr std::uint32_t L = 1536, I = 1536, E = 16, K = 4, R = 32;
+    const auto weights_h = make_g128_blocks(std::size_t{E} * I, L, rng, true);
+    const std::size_t row_stride = g128::row_block_bytes(L);
+
+    std::vector<float> x(std::size_t{R} * L);
+    std::normal_distribution<float> nd(0.0F, 1.5F);
+    for (float& v : x) v = nd(rng);
+
+    std::vector<std::uint32_t> routes(std::size_t{R} * K);
+    for (std::uint32_t r = 0; r < R; ++r)
+        for (std::uint32_t k = 0; k < K; ++k) routes[std::size_t{r} * K + k] = (k * 3U + (r & 1U)) % E;
+
+    // CPU reference quantization & row evaluation.
+    std::vector<a8::QuantizedRow> q_rows(R);
+    for (std::uint32_t r = 0; r < R; ++r) {
+        q_rows[r] = a8::quantize_f32(std::span(x).subspan(std::size_t{r} * L, L));
+    }
+
+    DevBuf d_x(x.size() * 4ULL), d_w(weights_h.size()), d_routes(routes.size() * 4ULL),
+        d_codes(std::size_t{R} * L), d_deltas(std::size_t{R} * (L / 32U) * 4ULL),
+        d_sums(std::size_t{R} * (L / 32U) * 4ULL), d_status(4ULL),
+        d_out_dp4a(std::size_t{R} * K * I * 4ULL), d_out_imma(std::size_t{R} * K * I * 4ULL);
+    d_x.upload(x.data(), d_x.bytes);
+    d_w.upload(weights_h.data(), d_w.bytes);
+    d_routes.upload(routes.data(), d_routes.bytes);
+
+    ck(cuda_g128::enqueue_quantize_a8_g32_f32(d_x.as<float>(), R, L, d_codes.as<std::int8_t>(),
+                                              d_deltas.as<float>(), d_sums.as<std::int32_t>(),
+                                              d_status.as<std::uint32_t>()),
+       "quantize_a8_g32_f32");
+    ck(cuda_g128::enqueue_a8_int4_g128_dp4a(d_w.as<std::uint8_t>(), d_codes.as<std::int8_t>(),
+                                            d_deltas.as<float>(), d_sums.as<std::int32_t>(),
+                                            d_routes.as<std::uint32_t>(), R, K, E, L, I,
+                                            d_out_dp4a.as<float>(), d_status.as<std::uint32_t>()),
+       "a8_int4_g128_dp4a");
+
+    DevBuf d_csr(cuda_g128::prefill_csr_workspace_bytes(R, K, E));
+    const auto csr = cuda_g128::bind_prefill_csr_plan(d_csr.ptr, R, K, E);
+    ck(cuda_g128::enqueue_build_prefill_csr(d_routes.as<std::uint32_t>(), R, K, E, csr, d_status.as<std::uint32_t>()),
+       "build_prefill_csr a8");
+    ck(cuda_g128::enqueue_a8_int4_g128_imma_prefill(d_w.as<std::uint8_t>(), d_codes.as<std::int8_t>(),
+                                                    d_deltas.as<float>(), d_sums.as<std::int32_t>(),
+                                                    csr, E, L, I, K, d_out_imma.as<float>()),
+       "a8_int4_g128_imma_prefill");
+    ck(cudaDeviceSynchronize(), "a8 sync");
+
+    // Check quantizer 0 ULP.
+    const auto gpu_codes = d_codes.download<std::int8_t>(std::size_t{R} * L);
+    const auto gpu_deltas = d_deltas.download<float>(std::size_t{R} * (L / 32U));
+    const auto gpu_sums = d_sums.download<std::int32_t>(std::size_t{R} * (L / 32U));
+    std::size_t q_diffs = 0;
+    for (std::uint32_t r = 0; r < R; ++r) {
+        for (std::uint32_t c = 0; c < L; ++c)
+            if (gpu_codes[std::size_t{r} * L + c] != q_rows[r].codes[c]) ++q_diffs;
+        for (std::uint32_t g = 0; g < L / 32U; ++g) {
+            if (std::bit_cast<std::uint32_t>(gpu_deltas[std::size_t{r} * (L / 32U) + g]) !=
+                std::bit_cast<std::uint32_t>(q_rows[r].deltas[g])) ++q_diffs;
+            if (gpu_sums[std::size_t{r} * (L / 32U) + g] != q_rows[r].sums[g]) ++q_diffs;
+        }
+    }
+    expect(q_diffs == 0U, "quantize_a8_g32_f32 must be 0 ULP vs CPU oracle");
+
+    // Check dp4a and IMMA m16n8k32 outputs against CPU oracle evaluate_int4_g128_row -> 0 ULP!
+    const auto gpu_dp4a = d_out_dp4a.download<float>(std::size_t{R} * K * I);
+    const auto gpu_imma = d_out_imma.download<float>(std::size_t{R} * K * I);
+    const auto imma_vs_dp4a = compare_f32(gpu_dp4a, gpu_imma);
+    expect(imma_vs_dp4a.bit_diffs == 0U,
+           "A8 IMMA m16n8k32 vs dp4a must be 0 ULP (got " + std::to_string(imma_vs_dp4a.bit_diffs) + " diffs)");
+
+    std::size_t oracle_diffs = 0;
+    for (std::uint32_t r : {0U, 1U, 15U, 31U}) {
+        for (std::uint32_t k = 0; k < K; ++k) {
+            const std::uint32_t e = routes[std::size_t{r} * K + k];
+            for (std::uint32_t o = 0; o < 128U; ++o) {
+                const auto* wp =
+                    reinterpret_cast<const std::byte*>(weights_h.data() + (std::size_t{e} * I + o) * row_stride);
+                const float ref = a8::evaluate_int4_g128_row({wp, row_stride}, q_rows[r]);
+                const float got = gpu_imma[(std::size_t{r} * K + k) * I + o];
+                if (std::bit_cast<std::uint32_t>(ref) != std::bit_cast<std::uint32_t>(got)) ++oracle_diffs;
+            }
+        }
+    }
+    expect(oracle_diffs == 0U,
+           "A8 int4_g128 IMMA/dp4a vs CPU oracle evaluate_int4_g128_row must be 0 ULP (diffs=" +
+               std::to_string(oracle_diffs) + ")");
+    std::cout << "[PASS] PR-B A8 int4_g128 (L=1536,I=1536,R=32): quant_diffs=" << q_diffs
+              << " imma_vs_dp4a_diffs=" << imma_vs_dp4a.bit_diffs
+              << " oracle_bit_diffs=" << oracle_diffs << "\n";
+}
+
+// ============================================================================================================
+// Test 3: Fused HC mix_partial + mix_final + collapse + RMSNorm + expand (0 ULP vs host oracle)
+// ============================================================================================================
+
+void test_fused_hc_parity(std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.0F, 1.1F);
+
+    auto check_hc = [&](const strix::hc::Spec& spec, strix::ops::norm::OutputForm norm_form,
+                        std::uint32_t R, const char* label) {
+        const std::size_t flat = spec.flat();
+        const std::uint32_t mix_rows = spec.mix_rows();
+        const std::uint32_t sc_cnt = spec.scale_count();
+
+        std::vector<float> stream(std::size_t{R} * flat);
+        std::vector<float> fn_f32(spec.fn == strix::hc::FnType::f32 ? std::size_t{mix_rows} * flat : 0U);
+        std::vector<std::uint16_t> fn_f16(spec.fn == strix::hc::FnType::f16 ? std::size_t{mix_rows} * flat : 0U);
+        std::vector<float> base(mix_rows), scale(sc_cnt), gain(spec.hidden);
+        for (float& v : stream) v = (spec.store == strix::hc::Store::bf16) ? strix::numeric::round_to_bf16(nd(rng)) : nd(rng);
+        for (float& v : fn_f32) v = nd(rng) * 0.05F;
+        for (std::uint16_t& h : fn_f16) {
+            std::uint16_t bits = 0U;
+            strix::weight::ieee_half::encode_finite(nd(rng) * 0.05F, bits);
+            h = bits;
+        }
+        for (float& v : base) v = nd(rng) * 0.2F;
+        for (float& v : scale) v = 0.25F + std::abs(nd(rng)) * 0.1F;
+        for (float& v : gain) v = 0.8F + std::abs(nd(rng)) * 0.4F;
+        const float rms_eps = 1e-5F;
+
+        // Host reference: strix::hc::mixes + strix::hc::collapse + lane_strided_square_sum<256> + ops::norm::finish.
+        std::vector<float> ref_mixes(std::size_t{R} * mix_rows);
+        std::vector<float> ref_collapsed(std::size_t{R} * spec.hidden);
+        std::vector<float> ref_out(std::size_t{R} * spec.hidden);
+        strix::hc::SiteWeights sw;
+        sw.fn_f32 = fn_f32;
+        sw.fn_f16 = fn_f16;
+        sw.base = base;
+        sw.scale = scale;
+        sw.epsilon_position = strix::hc::MixEpsilon::inside_sqrt;
+
+        for (std::uint32_t r = 0; r < R; ++r) {
+            const auto sr = std::span(stream).subspan(std::size_t{r} * flat, flat);
+            const auto mx = strix::hc::mixes(spec, sr, sw);
+            float* mp = ref_mixes.data() + std::size_t{r} * mix_rows;
+            std::copy(mx.pre.begin(), mx.pre.end(), mp);
+            if (!mx.post.empty()) std::copy(mx.post.begin(), mx.post.end(), mp + spec.streams);
+            if (!mx.comb.empty()) std::copy(mx.comb.begin(), mx.comb.end(), mp + 2U * spec.streams);
+
+            const auto col_span = std::span(ref_collapsed).subspan(std::size_t{r} * spec.hidden, spec.hidden);
+            strix::hc::collapse(spec, sr, mx.pre, col_span);
+
+            std::array<float, 256> scratch{};
+            const float ss = strix::ops::norm::lane_strided_square_sum<strix::ops::norm::SquareForm::fma>(
+                col_span.data(), spec.hidden, 256U, scratch.data());
+            const float inv = 1.0F / strix::numeric::declared_sqrt(ss / static_cast<float>(spec.hidden) + rms_eps);
+            float* out_r = ref_out.data() + std::size_t{r} * spec.hidden;
+            for (std::uint32_t i = 0; i < spec.hidden; ++i) {
+                if (norm_form == strix::ops::norm::OutputForm::bf16_double)
+                    out_r[i] = strix::ops::norm::finish<strix::ops::norm::OutputForm::bf16_double>(
+                        col_span[i] * inv, gain[i], true);
+                else if (norm_form == strix::ops::norm::OutputForm::bf16_once)
+                    out_r[i] = strix::ops::norm::finish<strix::ops::norm::OutputForm::bf16_once>(
+                        col_span[i] * inv, gain[i], true);
+                else
+                    out_r[i] = strix::ops::norm::finish<strix::ops::norm::OutputForm::plain>(
+                        col_span[i] * inv, gain[i], true);
+            }
+        }
+
+        DevBuf d_stream(stream.size() * 4ULL),
+            d_fn(spec.fn == strix::hc::FnType::f16 ? fn_f16.size() * 2ULL : fn_f32.size() * 4ULL),
+            d_base(base.size() * 4ULL), d_scale(scale.size() * 4ULL), d_gain(gain.size() * 4ULL),
+            d_part(cuda_hc::mix_partial_floats(spec, R) * 4ULL),
+            d_mixes(ref_mixes.size() * 4ULL), d_col(ref_collapsed.size() * 4ULL), d_out(ref_out.size() * 4ULL);
+        d_stream.upload(stream.data(), d_stream.bytes);
+        if (spec.fn == strix::hc::FnType::f16) d_fn.upload(fn_f16.data(), d_fn.bytes);
+        else d_fn.upload(fn_f32.data(), d_fn.bytes);
+        d_base.upload(base.data(), d_base.bytes);
+        d_scale.upload(scale.data(), d_scale.bytes);
+        d_gain.upload(gain.data(), d_gain.bytes);
+
+        cuda_hc::FusedHcRmsView v{};
+        v.spec = spec;
+        v.mix_epsilon = strix::hc::MixEpsilon::inside_sqrt;
+        v.norm_form = norm_form;
+        v.rows = R;
+        v.stream = d_stream.as<float>();
+        v.fn_f32 = spec.fn == strix::hc::FnType::f32 ? d_fn.as<float>() : nullptr;
+        v.fn_f16 = spec.fn == strix::hc::FnType::f16 ? d_fn.as<std::uint16_t>() : nullptr;
+        v.base = d_base.as<float>();
+        v.scale = d_scale.as<float>();
+        v.gain = d_gain.as<float>();
+        v.rms_eps = rms_eps;
+        v.partial = d_part.as<float>();
+        v.mixes = d_mixes.as<float>();
+        v.output = d_out.as<float>();
+        v.collapsed_out = d_col.as<float>();
+
+        ck(cuda_hc::enqueue_mix_collapse_rms(v), "enqueue_mix_collapse_rms");
+        ck(cudaDeviceSynchronize(), "hc sync");
+
+        const auto got_mixes = d_mixes.download<float>(ref_mixes.size());
+        const auto got_col = d_col.download<float>(ref_collapsed.size());
+        const auto got_out = d_out.download<float>(ref_out.size());
+        const auto pm = compare_f32(ref_mixes, got_mixes);
+        const auto pc = compare_f32(ref_collapsed, got_col);
+        const auto po = compare_f32(ref_out, got_out);
+        expect(pm.bit_diffs == 0U && pc.bit_diffs == 0U && po.bit_diffs == 0U,
+               std::string(label) + ": 0 ULP failed (mix=" + std::to_string(pm.bit_diffs) +
+                   " col=" + std::to_string(pc.bit_diffs) + " out=" + std::to_string(po.bit_diffs) + ")");
+
+        // Also test HC expand for sublayer sites!
+        std::size_t exp_diffs = 0;
+        if (spec.site == strix::hc::Site::sublayer) {
+            std::vector<float> sub(std::size_t{R} * spec.hidden), ref_exp(std::size_t{R} * flat);
+            for (float& x : sub) x = nd(rng);
+            for (std::uint32_t r = 0; r < R; ++r) {
+                strix::hc::Mix mx;
+                const float* mp = ref_mixes.data() + std::size_t{r} * mix_rows;
+                mx.pre.assign(mp, mp + spec.streams);
+                mx.post.assign(mp + spec.streams, mp + 2U * spec.streams);
+                if (spec.comb_rows() != 0U) mx.comb.assign(mp + 2U * spec.streams, mp + mix_rows);
+                strix::hc::expand(spec, std::span(sub).subspan(std::size_t{r} * spec.hidden, spec.hidden),
+                                  std::span(stream).subspan(std::size_t{r} * flat, flat), mx,
+                                  std::span(ref_exp).subspan(std::size_t{r} * flat, flat));
+            }
+            DevBuf d_sub(sub.size() * 4ULL), d_exp(ref_exp.size() * 4ULL);
+            d_sub.upload(sub.data(), d_sub.bytes);
+            ck(cuda_hc::enqueue_hc_expand(spec, R, d_sub.as<float>(), d_stream.as<float>(),
+                                          d_mixes.as<float>(), d_exp.as<float>()),
+               "enqueue_hc_expand");
+            ck(cudaDeviceSynchronize(), "hc expand sync");
+            const auto got_exp = d_exp.download<float>(ref_exp.size());
+            exp_diffs = compare_f32(ref_exp, got_exp).bit_diffs;
+            expect(exp_diffs == 0U, std::string(label) + ": expand 0 ULP failed");
+        }
+        std::cout << "[PASS] " << label << ": mix_diffs=" << pm.bit_diffs << " col_diffs=" << pc.bit_diffs
+                  << " rms_diffs=" << po.bit_diffs << " expand_diffs=" << exp_diffs << "\n";
+    };
+
+    check_hc(strix::hy4::preset::hc_spec(strix::hc::Site::sublayer),
+             strix::ops::norm::OutputForm::bf16_double, 1U, "Fused HC Hy4 sublayer iHC R=1 (hidden=3072)");
+    check_hc(strix::hy4::preset::hc_spec(strix::hc::Site::sublayer),
+             strix::ops::norm::OutputForm::bf16_double, 8U, "Fused HC Hy4 sublayer iHC R=8 (hidden=3072)");
+    check_hc(strix::hy4::preset::hc_spec(strix::hc::Site::head),
+             strix::ops::norm::OutputForm::bf16_double, 4U, "Fused HC Hy4 head iHC R=4 (hidden=3072)");
+
+    strix::hc::Spec sink_spec{};
+    sink_spec.streams = 4;
+    sink_spec.hidden = 3072;
+    sink_spec.site = strix::hc::Site::sublayer;
+    sink_spec.comb = strix::hc::Comb::sinkhorn;
+    sink_spec.sinkhorn_iters = 20;
+    sink_spec.fn = strix::hc::FnType::f16;
+    sink_spec.store = strix::hc::Store::f32;
+    sink_spec.post_magnitude = 2.0F;
+    sink_spec.pre_eps = 1e-6F;
+    sink_spec.post_eps = 0.0F;
+    sink_spec.comb_eps = 1e-6F;
+    sink_spec.norm_eps = 1e-5F;
+    check_hc(sink_spec, strix::ops::norm::OutputForm::plain, 4U, "Fused HC Sinkhorn mHC F16 R=4 (hidden=3072)");
+}
+
+// ============================================================================================================
+// Test 4: Engram row_prep parity (bf16 192 B/row, i8_bf16_per_row 98 B/row, e4m3 96 B/row -> 0 ULP)
+// ============================================================================================================
+
+void test_engram_row_prep_parity(std::mt19937& rng) {
+    using strix::engram::RowFormat;
+    using strix::engram::RowPrepForm;
+    using strix::engram::RowPrepView;
+    using strix::engram::RowScale;
+
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::normal_distribution<float> nd(0.0F, 1.0F);
+    constexpr std::uint32_t kHeads = 16U, kElements = 96U, kTokens = 8U;
+    constexpr std::uint64_t kRows = kTokens * kHeads;
+
+    std::vector<float> norm_w(kHeads * kElements);
+    for (float& w : norm_w) w = strix::numeric::round_to_bf16(0.5F + std::abs(nd(rng)));
+    DevBuf d_w(norm_w.size() * 4ULL);
+    d_w.upload(norm_w.data(), d_w.bytes);
+
+    auto run_case = [&](RowScale scale, RowPrepForm form, const char* label) {
+        const RowFormat fmt{kElements, scale};
+        const std::uint32_t rb = fmt.bytes();
+        std::vector<std::uint8_t> raw(kRows * rb);
+        for (std::uint64_t r = 0; r < kRows; ++r) {
+            std::uint8_t* row = raw.data() + r * rb;
+            if (scale == RowScale::bf16) {
+                for (std::uint32_t j = 0; j < kElements; ++j) {
+                    const std::uint16_t b = strix::weight::scalar_float::bf16_encode(nd(rng));
+                    row[2U * j] = static_cast<std::uint8_t>(b & 0xFFU);
+                    row[2U * j + 1U] = static_cast<std::uint8_t>(b >> 8U);
+                }
+            } else if (scale == RowScale::i8_bf16_per_row) {
+                for (std::uint32_t j = 0; j < kElements; ++j) {
+                    row[j] = static_cast<std::uint8_t>(static_cast<std::int8_t>((byte_dist(rng) % 255) - 127));
+                }
+                const float s = ((r % 11U) == 0U) ? 1.4e-8F : (0.005F + 0.02F * std::abs(nd(rng)));
+                const std::uint16_t sb = strix::weight::scalar_float::bf16_encode(s);
+                row[kElements] = static_cast<std::uint8_t>(sb & 0xFFU);
+                row[kElements + 1U] = static_cast<std::uint8_t>(sb >> 8U);
+            } else {
+                for (std::uint32_t j = 0; j < rb; ++j) {
+                    std::uint8_t b = static_cast<std::uint8_t>(byte_dist(rng));
+                    if ((b & 0x7FU) == 0x7FU) b &= 0xFEU;  // avoid NaN for exact bit check
+                    row[j] = b;
+                }
+            }
+        }
+        std::vector<float> ref_out(kRows * kElements);
+        RowPrepView ref_v{form, fmt, raw.data(), kRows, ref_out.data(), norm_w.data(), kHeads, 1e-5F};
+        strix::engram::row_prep_reference(ref_v);
+
+        DevBuf d_in(raw.size()), d_out(ref_out.size() * 4ULL);
+        d_in.upload(raw.data(), d_in.bytes);
+        RowPrepView dev_v{form, fmt, d_in.as<std::uint8_t>(), kRows, d_out.as<float>(), d_w.as<float>(), kHeads, 1e-5F};
+        ck(cuda_engram::enqueue_row_prep(dev_v), label);
+        ck(cudaDeviceSynchronize(), label);
+        const auto got = d_out.download<float>(ref_out.size());
+        const auto ps = compare_f32(ref_out, got);
+        expect(ps.bit_diffs == 0U, std::string(label) + ": bit_diffs=" + std::to_string(ps.bit_diffs));
+        std::cout << "[PASS] " << label << " (" << rb << " B/row): bit_diffs=" << ps.bit_diffs << "\n";
+    };
+
+    run_case(RowScale::bf16, RowPrepForm::decode, "Engram row_prep bf16 decode");
+    run_case(RowScale::bf16, RowPrepForm::head_rms_bf16, "Engram row_prep bf16 head_rms_bf16");
+    run_case(RowScale::i8_bf16_per_row, RowPrepForm::decode, "Engram row_prep i8_bf16_per_row decode");
+    run_case(RowScale::i8_bf16_per_row, RowPrepForm::decode_bf16, "Engram row_prep i8_bf16_per_row decode_bf16");
+    run_case(RowScale::i8_bf16_per_row, RowPrepForm::head_rms_bf16, "Engram row_prep i8_bf16_per_row head_rms_bf16");
+    run_case(RowScale::none, RowPrepForm::head_rms_bf16, "Engram row_prep e4m3 head_rms_bf16");
+}
+
+// ============================================================================================================
+// Test 5: DFly2 block_chain parity (0 ULP vs host reference)
+// ============================================================================================================
+
+void test_dfly2_block_chain_parity(std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.0F, 1.0F);
+    constexpr std::uint32_t kHidden = 3072U, kSlots = 3U, kLcRank = 128U, kVocab = 120832U, kCand = 256U;
+
+    std::vector<float> x(kSlots * kHidden), eh0(kHidden), g0(kHidden), g1(kHidden), g2(kHidden);
+    for (float& v : x) v = strix::numeric::round_to_bf16(nd(rng));
+    for (float& v : eh0) v = strix::numeric::round_to_bf16(nd(rng));
+    for (float& v : g0) v = strix::numeric::round_to_bf16(nd(rng));
+    for (float& v : g1) v = strix::numeric::round_to_bf16(nd(rng));
+    for (float& v : g2) v = strix::numeric::round_to_bf16(nd(rng));
+
+    std::vector<float> ref_x = x;
+    const float* gates[3] = {g0.data(), g1.data(), g2.data()};
+    for (std::uint32_t s = 0; s < kSlots; ++s)
+        for (std::uint32_t c = 0; c < kHidden; ++c) {
+            const float term = strix::numeric::round_to_bf16(gates[s][c] * eh0[c]);
+            ref_x[s * kHidden + c] = strix::numeric::round_to_bf16(ref_x[s * kHidden + c] + term);
+        }
+
+    DevBuf d_x(x.size() * 4ULL), d_eh0(kHidden * 4ULL), d_g0(kHidden * 4ULL), d_g1(kHidden * 4ULL), d_g2(kHidden * 4ULL);
+    d_x.upload(x.data(), d_x.bytes);
+    d_eh0.upload(eh0.data(), d_eh0.bytes);
+    d_g0.upload(g0.data(), d_g0.bytes);
+    d_g1.upload(g1.data(), d_g1.bytes);
+    d_g2.upload(g2.data(), d_g2.bytes);
+    ck(cuda_bc::enqueue_fuse_slots_bf16(d_x.as<float>(), d_eh0.as<float>(), d_g0.as<float>(),
+                                        d_g1.as<float>(), d_g2.as<float>(), kHidden, kSlots),
+       "fuse_slots_bf16");
+    ck(cudaDeviceSynchronize(), "fuse_slots sync");
+    const auto got_x = d_x.download<float>(x.size());
+    const auto pf = compare_f32(ref_x, got_x);
+    expect(pf.bit_diffs == 0U, "DFly2 fuse_slots_bf16 0 ULP");
+
+    // logit_correction_combine_bf16 + concat_scaled_bf16
+    std::vector<float> base_logits(kVocab), raw_deltas(kCand), ref_scores(kCand);
+    std::vector<std::uint32_t> cand_ids(kCand);
+    for (float& v : base_logits) v = nd(rng) * 5.0F;
+    for (std::uint32_t q = 0; q < kCand; ++q) {
+        cand_ids[q] = (q * 467U) % kVocab;
+        raw_deltas[q] = nd(rng);
+        ref_scores[q] = base_logits[cand_ids[q]] + 0.375F * strix::numeric::round_to_bf16(raw_deltas[q]);
+    }
+    DevBuf d_bl(base_logits.size() * 4ULL), d_ci(cand_ids.size() * 4ULL), d_rd(raw_deltas.size() * 4ULL);
+    d_bl.upload(base_logits.data(), d_bl.bytes);
+    d_ci.upload(cand_ids.data(), d_ci.bytes);
+    d_rd.upload(raw_deltas.data(), d_rd.bytes);
+    ck(cuda_bc::enqueue_logit_correction_combine_bf16(d_bl.as<float>(), d_ci.as<std::uint32_t>(),
+                                                      d_rd.as<float>(), 0.375F, kVocab, kCand, d_rd.as<float>()),
+       "logit_correction_combine");
+    ck(cudaDeviceSynchronize(), "lc combine sync");
+    const auto got_scores = d_rd.download<float>(kCand);
+    const auto pl = compare_f32(ref_scores, got_scores);
+    expect(pl.bit_diffs == 0U, "DFly2 logit_correction_combine_bf16 0 ULP");
+
+    std::vector<float> lc_lat(kLcRank), ref_cat(kHidden + kLcRank);
+    for (float& v : lc_lat) v = nd(rng);
+    std::copy(eh0.begin(), eh0.end(), ref_cat.begin());
+    for (std::uint32_t i = 0; i < kLcRank; ++i)
+        ref_cat[kHidden + i] = strix::numeric::round_to_bf16(0.5F * lc_lat[i]);
+    DevBuf d_lat(kLcRank * 4ULL), d_cat((kHidden + kLcRank) * 4ULL);
+    d_lat.upload(lc_lat.data(), d_lat.bytes);
+    ck(cuda_bc::enqueue_concat_scaled_bf16(d_eh0.as<float>(), d_lat.as<float>(), 0.5F, kHidden, kLcRank, d_cat.as<float>()),
+       "concat_scaled");
+    ck(cudaDeviceSynchronize(), "concat sync");
+    const auto got_cat = d_cat.download<float>(kHidden + kLcRank);
+    const auto pc = compare_f32(ref_cat, got_cat);
+    expect(pc.bit_diffs == 0U, "DFly2 concat_scaled_bf16 0 ULP");
+
+    std::cout << "[PASS] DFly2 block_chain (hidden=3072,lc_rank=128): fuse_diffs=" << pf.bit_diffs
+              << " lc_diffs=" << pl.bit_diffs << " cat_diffs=" << pc.bit_diffs << "\n";
+}
+
+// ============================================================================================================
+// Benchmark: Real RTX PRO 6000 Blackwell (sm_120a) at exact Hy4.1-flash-INT4 geometry
+// ============================================================================================================
+
+template <class Fn>
+double bench_us(Fn&& fn, int warmup = 15, int iters = 60) {
+    for (int i = 0; i < warmup; ++i) fn();
+    ck(cudaDeviceSynchronize(), "bench warmup");
+    cudaEvent_t t0, t1;
+    ck(cudaEventCreate(&t0), "event create");
+    ck(cudaEventCreate(&t1), "event create");
+    ck(cudaEventRecord(t0), "event record");
+    for (int i = 0; i < iters; ++i) fn();
+    ck(cudaEventRecord(t1), "event record");
+    ck(cudaEventSynchronize(t1), "event sync");
+    float ms = 0.0F;
+    ck(cudaEventElapsedTime(&ms, t0, t1), "elapsed");
+    ck(cudaEventDestroy(t0), "destroy");
+    ck(cudaEventDestroy(t1), "destroy");
+    return (static_cast<double>(ms) * 1000.0) / static_cast<double>(iters);
+}
+
+void run_rtx_benchmarks(std::mt19937& rng) {
+    cudaDeviceProp prop{};
+    ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
+    std::cout << "\n=== RTX Blackwell (sm_" << prop.major << prop.minor << ") Hy4.1-flash-INT4 Core Benchmarks ===\n";
+    std::cout << "Device: " << prop.name << " | SMs: " << prop.multiProcessorCount
+              << " | VRAM: " << (prop.totalGlobalMem >> 20) << " MiB | L2: " << (prop.l2CacheSize >> 20) << " MiB\n";
+
+    // Allocate full 512-expert Hy4.1 layer: L=1536, I=1536, E=512, K=16 (~1.925 GB total weights).
+    constexpr std::uint32_t L = 1536, I = 1536, E = 512, K = 16;
+    const std::size_t gu_row_bytes = g128::row_block_bytes(L);  // 816 B
+    const std::size_t dn_row_bytes = g128::row_block_bytes(I);  // 816 B
+    const std::size_t expert_bytes = (2ULL * I * gu_row_bytes) + (std::size_t{L} * dn_row_bytes);  // 3,760,128 B
+    const std::size_t total_gu_bytes = std::size_t{E} * 2U * I * gu_row_bytes;
+    const std::size_t total_dn_bytes = std::size_t{E} * L * dn_row_bytes;
+
+    DevBuf d_gu(total_gu_bytes), d_dn(total_dn_bytes);
+    // Fill with non-zero realistic bit pattern directly on device (fast!).
+    ck(cudaMemset(d_gu.ptr, 0x3C, total_gu_bytes), "memset gu");
+    ck(cudaMemset(d_dn.ptr, 0x3C, total_dn_bytes), "memset dn");
+
+    constexpr std::uint32_t kMaxR = 128;
+    std::vector<float> h_x(std::size_t{kMaxR} * L, 0.25F);
+    std::vector<float> h_rw(std::size_t{kMaxR} * K, 1.0F / K);
+    DevBuf d_x(h_x.size() * 4ULL), d_rw(h_rw.size() * 4ULL),
+        d_act(std::size_t{kMaxR} * K * I * 4ULL), d_raw(std::size_t{kMaxR} * K * L * 4ULL),
+        d_comb(std::size_t{kMaxR} * L * 4ULL), d_routes(std::size_t{kMaxR} * K * 4ULL),
+        d_plan(eu::plan_bytes), d_csr(cuda_g128::prefill_csr_workspace_bytes(kMaxR, K, E)), d_status(4ULL);
+    d_x.upload(h_x.data(), d_x.bytes);
+    d_rw.upload(h_rw.data(), d_rw.bytes);
+
+    auto make_routes = [&](std::uint32_t R, bool skewed) {
+        std::vector<std::uint32_t> r_ids(std::size_t{R} * K);
+        std::vector<std::uint8_t> seen(E, 0);
+        std::uint32_t unique = 0;
+        for (std::uint32_t r = 0; r < R; ++r) {
+            for (std::uint32_t k = 0; k < K; ++k) {
+                std::uint32_t e = skewed ? ((k < 12U) ? k : (12U + ((r * 7U + k * 13U) % (E - 12U))))
+                                         : ((r * 19U + k * 31U) % E);
+                r_ids[std::size_t{r} * K + k] = e;
+                if (!seen[e]) { seen[e] = 1; ++unique; }
+            }
+        }
+        d_routes.upload(r_ids.data(), r_ids.size() * sizeof(std::uint32_t));
+        return unique;
+    };
+
+    cuda_g128::MoeBindings b{};
+    b.input = d_x.as<float>();
+    b.gate = d_gu.as<std::uint8_t>();
+    b.down = d_dn.as<std::uint8_t>();
+    b.routes = d_routes.as<std::uint32_t>();
+    b.route_weights = d_rw.as<float>();
+    b.act_scratch = d_act.as<float>();
+    b.rawdots = d_raw.as<float>();
+    b.combined = d_comb.as<float>();
+    b.status = d_status.as<std::uint32_t>();
+    b.fused_gate_up = true;
+    b.swiglu_limit = 10.0F;
+    b.combine_mode = cuda_g128::CombineMode::bf16_steps;
+
+    std::cout << std::fixed << std::setprecision(2);
+    // R=1 Decode (cold-DRAM: rotate across 32 disjoint 16-expert slices = 512 experts = 1.925 GB >> 128 MiB L2)
+    {
+        constexpr int kSlices = 32;
+        std::vector<std::uint32_t> rot_ids(kSlices * K);
+        for (int s = 0; s < kSlices; ++s)
+            for (std::uint32_t k = 0; k < K; ++k) rot_ids[s * K + k] = static_cast<std::uint32_t>(s * K + k);
+        DevBuf d_rot_routes(rot_ids.size() * 4ULL);
+        d_rot_routes.upload(rot_ids.data(), d_rot_routes.bytes);
+        int slice = 0;
+        const double us = bench_us(
+            [&] {
+                auto br = b;
+                br.routes = d_rot_routes.as<std::uint32_t>() + (slice++ % kSlices) * K;
+                ck(cuda_g128::enqueue_moe_decode_r1({L, I, E, K, 1U}, br), "b r1 cold");
+            },
+            16, 64);
+        const double bytes = static_cast<double>(K) * static_cast<double>(expert_bytes);
+        const double gbps = (bytes / 1e9) / (us * 1e-6);
+        std::cout << "  MoE int4_g128 Decode R=1   (cold-DRAM 16 exp, "
+                  << std::setw(6) << (bytes / 1e6) << " MB): "
+                  << std::setw(7) << us << " us | " << std::setw(7) << gbps << " GB/s ("
+                  << (gbps / 18.0) << "% of 1.8 TB/s)\n";
+
+        // CUDA-Graph captured 32-slice cold-DRAM replay (eliminates host launch latency, true GPU steady-state)
+        cudaStream_t gs = nullptr;
+        ck(cudaStreamCreate(&gs), "graph stream");
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal), "begin capture");
+        for (int s = 0; s < kSlices; ++s) {
+            auto br = b;
+            br.routes = d_rot_routes.as<std::uint32_t>() + s * K;
+            ck(cuda_g128::enqueue_moe_decode_r1({L, I, E, K, 1U}, br, gs), "graph r1");
+        }
+        ck(cudaStreamEndCapture(gs, &graph), "end capture");
+        ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "graph instantiate");
+        const double g_us_all = bench_us([&] { ck(cudaGraphLaunch(exec, gs), "graph launch"); }, 2, 8);
+        const double g_us = g_us_all / static_cast<double>(kSlices);
+        const double g_gbps = (bytes / 1e9) / (g_us * 1e-6);
+        std::cout << "  MoE int4_g128 Decode R=1   (CUDA-Graph cold,  "
+                  << std::setw(6) << (bytes / 1e6) << " MB): "
+                  << std::setw(7) << g_us << " us | " << std::setw(7) << g_gbps << " GB/s ("
+                  << (g_gbps / 18.0) << "% of 1.8 TB/s)\n";
+        ck(cudaGraphExecDestroy(exec), "destroy exec");
+        ck(cudaGraphDestroy(graph), "destroy graph");
+        ck(cudaStreamDestroy(gs), "destroy stream");
+    }
+    // R=4 & R=8 Verify Union
+    for (std::uint32_t R : {4U, 8U}) {
+        const std::uint32_t u = make_routes(R, false);
+        const double us =
+            bench_us([&] { ck(cuda_g128::enqueue_moe_union({L, I, E, K, R}, b, d_plan.as<eu::Plan>()), "b union"); });
+        const double bytes = static_cast<double>(u) * static_cast<double>(expert_bytes);
+        const double gbps = (bytes / 1e9) / (us * 1e-6);
+        std::cout << "  MoE int4_g128 Union  R=" << R << "   (unique=" << std::setw(3) << u << " experts, "
+                  << std::setw(6) << (bytes / 1e6) << " MB): "
+                  << std::setw(7) << us << " us | " << std::setw(7) << gbps << " GB/s ("
+                  << (gbps / 18.0) << "% of 1.8 TB/s)\n";
+    }
+    // R=32, 64, 128 Grouped Prefill (uniform + skewed)
+    for (std::uint32_t R : {32U, 64U, 128U}) {
+        for (bool skewed : {false, true}) {
+            const std::uint32_t u = make_routes(R, skewed);
+            const auto csr = cuda_g128::bind_prefill_csr_plan(d_csr.ptr, R, K, E);
+            const double us = bench_us([&] { ck(cuda_g128::enqueue_moe_prefill({L, I, E, K, R}, b, csr), "b pf"); });
+            const double bytes = static_cast<double>(u) * static_cast<double>(expert_bytes);
+            const double gbps = (bytes / 1e9) / (us * 1e-6);
+            const double flops = static_cast<double>(R) * K * (6.0 * L * I);
+            const double tflops = (flops / 1e12) / (us * 1e-6);
+            std::cout << "  MoE int4_g128 Prefill R=" << std::setw(3) << R << (skewed ? " [skew]" : " [unif]")
+                      << " (unique=" << std::setw(3) << u << " exp): "
+                      << std::setw(8) << us << " us | " << std::setw(7) << gbps << " GB/s | "
+                      << std::setw(5) << tflops << " TFLOP/s\n";
+        }
+    }
+
+    // Fused HC mix_partial + mix_collapse_rms benchmark (hidden=3072, streams=4)
+    {
+        const auto spec = strix::hy4::preset::hc_spec(strix::hc::Site::sublayer);
+        const std::size_t flat = spec.flat();
+        DevBuf d_stream(std::size_t{32} * flat * 4ULL), d_fn(spec.mix_rows() * flat * 4ULL),
+            d_base(spec.mix_rows() * 4ULL), d_scale(spec.scale_count() * 4ULL),
+            d_gain(spec.hidden * 4ULL), d_part(cuda_hc::mix_partial_floats(spec, 32U) * 4ULL),
+            d_mix(32U * spec.mix_rows() * 4ULL), d_out(32U * spec.hidden * 4ULL);
+        for (std::uint32_t R : {1U, 8U, 32U}) {
+            cuda_hc::FusedHcRmsView v{};
+            v.spec = spec;
+            v.rows = R;
+            v.stream = d_stream.as<float>();
+            v.fn_f32 = d_fn.as<float>();
+            v.base = d_base.as<float>();
+            v.scale = d_scale.as<float>();
+            v.gain = d_gain.as<float>();
+            v.rms_eps = 1e-5F;
+            v.partial = d_part.as<float>();
+            v.mixes = d_mix.as<float>();
+            v.output = d_out.as<float>();
+            const double us = bench_us([&] { ck(cuda_hc::enqueue_mix_collapse_rms(v), "b hc"); });
+            std::cout << "  Fused HC mix+collapse+RMSNorm (hidden=3072, R=" << std::setw(2) << R << "): "
+                      << std::setw(6) << us << " us\n";
+        }
+    }
+
+    // Engram row_prep head_rms_bf16 benchmark (16 heads x 96 elements)
+    {
+        DevBuf d_in(32ULL * 16ULL * 192ULL), d_w(16ULL * 96ULL * 4ULL), d_out(32ULL * 16ULL * 96ULL * 4ULL);
+        for (auto sc : {strix::engram::RowScale::bf16, strix::engram::RowScale::i8_bf16_per_row}) {
+            const char* name = (sc == strix::engram::RowScale::bf16) ? "bf16 (192B)" : "i8_bf16 (98B)";
+            for (std::uint32_t R : {1U, 8U, 32U}) {
+                strix::engram::RowPrepView v{strix::engram::RowPrepForm::head_rms_bf16, {96U, sc},
+                                             d_in.as<std::uint8_t>(), R * 16ULL, d_out.as<float>(),
+                                             d_w.as<float>(), 16U, 1e-5F};
+                const double us = bench_us([&] { ck(cuda_engram::enqueue_row_prep(v), "b engram"); });
+                std::cout << "  Engram row_prep head_rms_bf16 " << name << " (R=" << std::setw(2) << R << "): "
+                          << std::setw(6) << us << " us\n";
+            }
+        }
+    }
+    (void)rng;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool check_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--check-only") == 0) check_only = true;
+    }
+
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+        std::cout << "SKIP: no CUDA device available\n";
+        return 77;
+    }
+
+    try {
+        std::mt19937 rng(0x57A11C41U);
+        test_int4_g128_moe_parity(rng);
+        test_prb_a8_int4_g128_parity(rng);
+        test_fused_hc_parity(rng);
+        test_engram_row_prep_parity(rng);
+        test_dfly2_block_chain_parity(rng);
+        if (!check_only) {
+            run_rtx_benchmarks(rng);
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "EXCEPTION: " << e.what() << "\n";
+        return 1;
+    }
+
+    if (g_failures != 0) {
+        std::cerr << "FAILED: " << g_failures << " assertion(s)\n";
+        return 1;
+    }
+    std::cout << "\nALL HY4 CUDA CORE KERNEL TESTS PASSED (0 failures).\n";
+    return 0;
+}
