@@ -35,10 +35,12 @@ struct DecodeOptions {
     // three-tier with at least 70 % of routed units on file. 0 = explicit auto at any file share.
     // Auto bills auto_disk_queue_bound readers; if they fit, the open passes TS_DG_DISK_QUEUE_AUTO, else 1.
     unsigned tier_disk_queue=disk_queue_regime;bool tier_clean_evict=false;
+    bool tier_disk_queue_cli=false;
     // Two-stage file prefetch (tierstream dg_landing_*): predictions of file-homed units are read into
     // landing_blocks pinned blocks (never a GPU slot); a demand copies from there. Needs a file tier and
     // explicit auto or tier_disk_queue > 1; billed as pinned host units. Placement only (same bytes); 0 = off until measured.
     unsigned tier_landing_blocks=0,tier_landing_max_queued=0,tier_landing_ttl=0;
+    bool tier_landing_ttl_cli=false;
     // tierstream dg_landing_chunk (SS_DG_LANDING_YIELD): landing reads run in chunks that yield their reader to a
     // demand read (0 = 4 MiB chunks; 0xFFFFFFFF = whole, unchunked landing reads). Used only with landing blocks.
     std::uint32_t tier_landing_chunk=0;
@@ -64,6 +66,7 @@ struct DecodeOptions {
     // One D2H copy per tile after its kernels (untimed census use; off by default).
     bool routes_prefill=false;
     std::string tier_policy="auto";      // boundary victims: lru | scored | auto (SCORED_AUTO, the DS default)
+    bool tier_policy_cli=false;
     bool tier_predict=false;             // overlapped next-layer prefetch (ss_dg_enqueue_predict), off by default
     // dg_flush_ready: the library flushes its demand stream after each layer's ready
     // signal, so WDDM submits the ready write at once instead of batching it behind

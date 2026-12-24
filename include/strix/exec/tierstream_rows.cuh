@@ -499,6 +499,10 @@ class GatedBank {
         }
         if (!effective_prior_path.empty() && effective_prior_path != "none") {
             prior_bytes = detail::read_binary_file(effective_prior_path);
+            (void)tier::validate_hint_prior(
+                std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(prior_bytes.data()),
+                                              prior_bytes.size()),
+                prior_desc_);
             opt.dg_prior = prior_bytes.data();
             opt.dg_prior_len = uint64_t(prior_bytes.size());
         }

@@ -1083,6 +1083,19 @@ int main(int argc, char **argv) try {
     auto descriptor = [](std::string path) {
         return std::filesystem::is_directory(path) ? path + "/desc.json" : path;
     };
+#ifdef STRIX_ROW_TIERSTREAM
+    if (!capture_hint_prior_path.empty()) {
+#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+        if (!use_fast || force_reference) {
+            throw std::invalid_argument(
+                "--capture-hint-prior requires --fast CUDA execution (unsupported in --reference or non-fast Runner)");
+        }
+#else
+        throw std::invalid_argument(
+            "--capture-hint-prior is only supported on CUDA --fast execution (unsupported on this build)");
+#endif
+    }
+#endif
 #ifdef __HIPCC__
     if (use_fast && !force_reference) {
         if (!prefill_chunk_set) prefill_chunk = 2048;
@@ -1614,6 +1627,10 @@ int main(int argc, char **argv) try {
         }
 
         std::unique_ptr<strix::tier::HintPriorRecorder> hint_recorder;
+        if (!capture_hint_prior_path.empty() && !ts_bank) {
+            throw std::invalid_argument(
+                "--capture-hint-prior requires at least one TierStream-gated layer (all layers were compacted)");
+        }
         if (ts_bank && !capture_hint_prior_path.empty()) {
             const auto &hp_desc = ts_bank->hint_prior_descriptor();
             const uint32_t cap_layers = std::min<uint32_t>(
@@ -1840,11 +1857,12 @@ int main(int argc, char **argv) try {
                 model.ts_slot_offset = ragged_layers;
                 const size_t effective_vram =
                     vram ? (size_t(vram * gib) > compact_bytes ? size_t(vram * gib) - compact_bytes : state + 1) : 0;
-                auto tier_policy = strix::nemochonk::tier_policy(policy_overrides);
+                strix::tier::TierPolicy policy_defaults{};
 #ifdef __HIPCC__
-                if (!policy_overrides.bank_keep) tier_policy.bank_keep = 0;
-                if (!policy_overrides.disk_queue) tier_policy.disk_queue = 8;
+                policy_defaults.bank_keep = 0;
+                policy_defaults.disk_queue = 8U;
 #endif
+                const auto tier_policy = strix::nemochonk::tier_policy(policy_overrides, policy_defaults);
                 options.policy = tier_policy;
                 options.rows = serial ? 1 : 1 + depth;
                 options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);
@@ -1873,11 +1891,12 @@ int main(int argc, char **argv) try {
             }
 #endif
             paths.push_back(descriptor(experts));
-            auto tier_policy = strix::nemochonk::tier_policy(policy_overrides);
+            strix::tier::TierPolicy policy_defaults{};
 #ifdef __HIPCC__
-            if (!policy_overrides.bank_keep) tier_policy.bank_keep = 0;
-            if (!policy_overrides.disk_queue) tier_policy.disk_queue = 8;
+            policy_defaults.bank_keep = 0;
+            policy_defaults.disk_queue = 8U;
 #endif
+            const auto tier_policy = strix::nemochonk::tier_policy(policy_overrides, policy_defaults);
             options.policy = tier_policy;
             options.rows = serial ? 1 : 1 + depth;
             options.landings = tier_policy.landings_per_lookahead * unsigned(ahead);

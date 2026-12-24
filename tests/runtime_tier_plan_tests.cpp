@@ -1,3 +1,4 @@
+#include "core/sha256.hpp"
 #include "strix/ds41_tier_order.hpp"
 #include "strix/glm_tier_order.hpp"
 #include "strix/model_description.hpp"
@@ -451,6 +452,66 @@ prior_pmin = 0.8
             auto other_hash = desc;
             other_hash.gated_layers[0].hash.push_back(0xDEADBEEFCAFEBABEULL);
             rejects([&] { (void)validate_hint_prior(blob, other_hash); });
+        }
+        // 7. Reject non-ascending and duplicate symbols even with a valid SHA-256 checksum.
+        {
+            auto resign = [](std::vector<std::uint8_t>& buf) {
+                strix::core::Sha256 sha;
+                sha.update(buf.data(), buf.size() - 32U);
+                const auto d = sha.finish();
+                for (std::size_t i = 0; i < 32U; ++i) buf[buf.size() - 32U + i] = d[i];
+            };
+            const std::size_t per = 4U + 4U * 2U * 4U;  // 4 + 4 * (layers=2 * k=4)
+            const std::size_t sym0_off = blob.size() - 32U - 2U * per;
+            const std::size_t sym1_off = sym0_off + per;
+
+            // Swap symbol 0 (100) and symbol 1 (200) -> descending order must be rejected.
+            auto unsorted = blob;
+            for (std::size_t b = 0; b < 4U; ++b)
+                std::swap(unsorted[sym0_off + b], unsorted[sym1_off + b]);
+            resign(unsorted);
+            rejects([&] { (void)validate_hint_prior(unsorted, desc); });
+
+            // Duplicate symbol (100, 100) -> must be rejected.
+            auto dup = blob;
+            for (std::size_t b = 0; b < 4U; ++b)
+                dup[sym1_off + b] = dup[sym0_off + b];
+            resign(dup);
+            rejects([&] { (void)validate_hint_prior(dup, desc); });
+        }
+
+        // 8. Model-level defaults < TOML < env < CLI precedence (NemoChonk HIP defaults, DS41, GLM).
+        {
+            TierPolicy hip_defaults{};
+            hip_defaults.bank_keep = 0U;
+            hip_defaults.disk_queue = 8U;
+            // TOML overrides hip_defaults (nemochonk TOML has bank_keep=2, disk_queue="auto")
+            const auto nc_toml = strix::nemochonk::tier_policy({}, hip_defaults);
+            require(nc_toml.bank_keep == 2U && !nc_toml.disk_queue.has_value());
+
+            // Env overrides TOML across NemoChonk, DS41, and GLM
+            ScopedEnv e_evict("STRIX_TIERSTREAM_EVICT", "lru");
+            ScopedEnv e_bk("STRIX_TIERSTREAM_BANK_KEEP", "1");
+            ScopedEnv e_dq("STRIX_TIERSTREAM_DISK_QUEUE", "12");
+            ScopedEnv e_ttl("STRIX_TIERSTREAM_LANDING_TTL", "7");
+            ScopedEnv e_cc("STRIX_TIERSTREAM_CLEAN_COPIES", "4");
+            const auto nc_env = strix::nemochonk::tier_policy({}, hip_defaults);
+            require(nc_env.evict == Evict::lru && nc_env.bank_keep == 1U &&
+                    nc_env.disk_queue == std::optional<unsigned>(12U));
+            const auto ds_env = strix::ds41::tier_policy({}, hip_defaults);
+            require(ds_env.evict == Evict::lru && ds_env.bank_keep == 1U &&
+                    ds_env.disk_queue == std::optional<unsigned>(12U) &&
+                    ds_env.landing_ttl == 7U && ds_env.clean_copies == 4U);
+            const auto glm_env = strix::glm::tier_policy({}, hip_defaults);
+            require(glm_env.evict == Evict::lru && glm_env.disk_queue == std::optional<unsigned>(12U) &&
+                    glm_env.landing_ttl == 7U);
+
+            // Explicit CLI overrides env, leaving unmentioned fields at env
+            Overrides cli{};
+            cli.evict = Evict::scored;
+            const auto glm_cli = strix::glm::tier_policy(cli, hip_defaults);
+            require(glm_cli.evict == Evict::scored && glm_cli.disk_queue == std::optional<unsigned>(12U) &&
+                    glm_cli.landing_ttl == 7U);
         }
 
         fs::remove_all(tmp_dir, ec);

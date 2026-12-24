@@ -3617,7 +3617,7 @@ class FlashFastCudaRunner {
     }
 #endif
 
-    void run_moe(CudaMoE &m, const float *routed_in, unsigned T) {
+    void run_moe(CudaMoE &m, const float *routed_in, unsigned T, const unsigned *token_ids = nullptr) {
         const auto tp0 = std::chrono::steady_clock::now();
         linear_proj(m.down_proj, routed_in, d_z_.ptr, T);
         linear_proj(m.gate, routed_in, d_logits_.ptr, T);
@@ -3650,6 +3650,19 @@ class FlashFastCudaRunner {
         else if (ts_bank_ && m.slot >= ts_slot_offset_) {
             const unsigned ts_slot = m.slot - ts_slot_offset_;
             const int g = ts_bank_->gated_layer(ts_slot);
+            if (hint_prior_recorder_ && token_ids && ts_slot < hint_prior_recorder_->prior_layers()) {
+                const std::size_t n_routes = std::size_t(T) * kTopK;
+                h_capture_routes_.resize(n_routes);
+                gpu::check(cudaMemcpyAsync(h_capture_routes_.data(), d_route_ids_.ptr,
+                                           n_routes * sizeof(unsigned), cudaMemcpyDeviceToHost, stream_));
+                gpu::check(cudaStreamSynchronize(stream_));
+                for (unsigned t = 0; t < T; ++t) {
+                    hint_prior_recorder_->record(
+                        static_cast<std::int32_t>(token_ids[t]), ts_slot,
+                        std::span<const std::uint32_t>(h_capture_routes_.data() + std::size_t(t) * kTopK,
+                                                       kTopK));
+                }
+            }
             if (T == 1U) {
                 if (ts_1pass_open_) {
                     ts_bank_->export_wait_layer(
@@ -4055,7 +4068,7 @@ class FlashFastCudaRunner {
                     wide_read_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
                         d_lanes_.ptr, d_x_.ptr, L.ffn_read, kD, T);
                     do_norm(d_x_.ptr, d_x_.ptr, L.ffn_norm, nullptr, kD, T, 1e-5f);
-                    run_moe(*L.moe, d_shortcut_.ptr, T);
+                    run_moe(*L.moe, d_shortcut_.ptr, T, ids.data());
                     wide_write_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
                         d_lanes_.ptr, d_y_.ptr, L.ffn_write, kD, T);
                 }

@@ -111,6 +111,13 @@
                 null
               ]
             },
+            "cuda_compiler_id": {
+              "enum": [
+                "NVIDIA",
+                "Clang",
+                null
+              ]
+            },
             "compiler_version": {
               "type": [
                 "string",
@@ -118,6 +125,12 @@
               ]
             },
             "hip_compiler_version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cuda_compiler_version": {
               "type": [
                 "string",
                 "null"
@@ -165,8 +178,10 @@
             "dirty",
             "compiler_id",
             "hip_compiler_id",
+            "cuda_compiler_id",
             "compiler_version",
             "hip_compiler_version",
+            "cuda_compiler_version",
             "cmake_version",
             "target_isa",
             "git_sha_source",

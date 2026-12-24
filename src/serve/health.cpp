@@ -57,13 +57,14 @@ Json build(const Json& input) {
     out.set("dirty", dirty && dirty->is_bool() ? *dirty : Json());
     for (const char* key : {"compiler_id", "hip_compiler_id"})
         out.set(key, choice(input.find(key), {"GNU", "Clang", "AppleClang", "MSVC", "AMDClang"}));
-    for (const char* key : {"compiler_version", "hip_compiler_version", "cmake_version"})
+    out.set("cuda_compiler_id", choice(input.find("cuda_compiler_id"), {"NVIDIA", "Clang"}));
+    for (const char* key : {"compiler_version", "hip_compiler_version", "cuda_compiler_version", "cmake_version"})
         out.set(key, version(input.find(key)));
     Json targets;
     if (const auto* list = input.find("target_isa"); list && list->is_array()) {
         targets = Json::array();
         for (const auto& item : list->as_array()) {
-            auto target = choice(&item, {"gfx1151", "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1200", "gfx1201", "gfx942", "gfx90a"});
+            auto target = choice(&item, {"gfx1151", "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1200", "gfx1201", "gfx942", "gfx950", "gfx90a"});
             if (target.is_null()) target = cuda_isa(&item);
             if (!target.is_null()) targets.push(target);
         }

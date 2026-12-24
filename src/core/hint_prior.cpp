@@ -9,7 +9,6 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
-#include <unordered_set>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -320,7 +319,11 @@ HintPriorSummary validate_hint_prior(std::span<const std::uint8_t> bytes, const 
 
     const std::uint64_t lk = std::uint64_t{layers} * k;
     const std::uint64_t per = 4ULL + 4ULL * lk;
-    if (len != at + per * symbols + 32ULL)
+    if (len - at < 32ULL)
+        throw std::invalid_argument("hint-prior: payload size does not match header");
+    const std::uint64_t payload_bytes = len - at - 32ULL;
+    if (symbols == 0U ? (payload_bytes != 0ULL)
+                      : (payload_bytes / symbols != per || payload_bytes % symbols != 0ULL))
         throw std::invalid_argument("hint-prior: payload size does not match header");
 
     core::Sha256 sha;
@@ -329,13 +332,14 @@ HintPriorSummary validate_hint_prior(std::span<const std::uint8_t> bytes, const 
     if (std::memcmp(expected_sha.data(), p + len - 32ULL, 32U) != 0)
         throw std::invalid_argument("hint-prior: checksum mismatch");
 
-    std::unordered_set<std::int32_t> seen;
-    seen.reserve(symbols);
+    std::int32_t prev_sym = 0;
     for (std::uint32_t i = 0U; i < symbols; ++i) {
         const std::uint64_t r = at + per * i;
         const std::int32_t sym = static_cast<std::int32_t>(get32(p + r));
-        if (!seen.insert(sym).second)
-            throw std::invalid_argument("hint-prior: duplicate symbol");
+        if (i > 0U && sym <= prev_sym)
+            throw std::invalid_argument(sym == prev_sym ? "hint-prior: duplicate symbol"
+                                                        : "hint-prior: symbols not in strict ascending order");
+        prev_sym = sym;
         for (std::uint64_t j = 0U; j < lk; ++j) {
             const std::uint16_t u = get16(p + r + 4ULL + 2ULL * j);
             const std::uint32_t g = static_cast<std::uint32_t>(j / k);

@@ -51,10 +51,7 @@ void configure(const TierOpenConfig& c,Handles& h,ts_budget& b,ts_options& o){
 #ifdef TS_DG_DISK_QUEUE
             o.dg_disk_queue=0;
 #endif
-        } else {
-            o.dg_disk_queue=c.disk_queue?c.disk_queue:TS_DG_DISK_QUEUE_AUTO;
         }
-        if(c.landing_blocks)o.dg_landing_ttl=c.landing_ttl;
     } else {
         expert_need(c.policy>=0&&c.policy<=2,"tier policy");o.policy=c.policy==0?TS_POLICY_LRU:c.policy==1?TS_POLICY_SCORED:TS_POLICY_SCORED_AUTO;
     }
