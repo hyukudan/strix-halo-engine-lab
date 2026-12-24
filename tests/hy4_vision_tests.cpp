@@ -187,7 +187,8 @@ std::vector<double> direct_project_f64(const strix::vision::EncoderOutput& h, co
 void check_official_checkpoint(const char* label, const std::filesystem::path& cfg_path,
                                const std::filesystem::path& idx_path) {
     if (!std::filesystem::exists(cfg_path)) {
-        std::cout << "skip " << label << " official config check (not present)\n";
+        std::cerr << "FAIL: explicit checkpoint config not found for " << label << ": " << cfg_path << '\n';
+        ++failures;
         return;
     }
     const auto cfg = strix::hy4::parse_vision_config(read_file(cfg_path));

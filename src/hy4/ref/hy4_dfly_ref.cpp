@@ -227,10 +227,11 @@ Geometry Geometry::official() { return Geometry{}; }
 
 Geometry Geometry::official_v41() {
     Geometry g;
-    g.block = 8;
+    g.block = 7;
     g.attn_causal = true;
     g.attn_post_proj_norm = true;
     g.fuse012 = true;
+    g.sample_from_anchor = true;
     g.has_hidden_correction = false;
     g.has_logit_correction = true;
     g.lc_ff = 3072;
@@ -249,10 +250,11 @@ Geometry Geometry::tiny() {
 
 Geometry Geometry::tiny_v41() {
     Geometry g = Geometry::tiny();
-    g.block = 8;
+    g.block = 7;
     g.attn_causal = true;
     g.attn_post_proj_norm = true;
     g.fuse012 = true;
+    g.sample_from_anchor = true;
     g.has_hidden_correction = false;
     g.has_logit_correction = true;
     g.lc_ff = 32;
@@ -340,13 +342,15 @@ Geometry Geometry::from_config_json(const std::filesystem::path& config_path) {
     }
     u32(root, "dfly_num_hidden_layers", g.layers);
     u32(root, "dfly_intermediate_size", g.ff);
-    u32(root, "dfly_block_size", g.block);
+    std::uint32_t config_block = g.block;
+    const bool has_dfly_block = root.find("dfly_block_size") != nullptr;
+    u32(root, "dfly_block_size", config_block);
     u32(root, "dfly_mask_token_id", g.mask_id);
     u32(root, "dfly_target_index_topk", g.target_index_topk);
     if (const auto* v = root.find("dfly_rms_norm_eps"); v && v->is_number()) g.eps = static_cast<float>(v->as_double());
-    if (const auto* sc = root.find("speculative_config"); sc && sc->is_object() && !root.find("dfly_block_size")) {
+    if (const auto* sc = root.find("speculative_config"); sc && sc->is_object() && !has_dfly_block) {
         if (const auto* ns = sc->find("num_speculative_tokens"); ns && ns->is_number())
-            g.block = static_cast<std::uint32_t>(ns->as_int()) + 1U;
+            config_block = static_cast<std::uint32_t>(ns->as_int()) + 1U;
     }
     if (const auto* kv = root.find("dfly_target_kv_layers"); kv && kv->is_array()) {
         g.target_kv_layers.clear();
@@ -360,12 +364,14 @@ Geometry Geometry::from_config_json(const std::filesystem::path& config_path) {
         if (mf->as_string() == "fuse012") g.fuse012 = true;
         else if (mf->as_string() == "slot0") g.fuse012 = false;
     }
+    flag(root, "dfly_sample_from_anchor", g.sample_from_anchor);
+    g.block = g.sample_from_anchor && config_block > 1U ? config_block - 1U : config_block;
     flag(root, "dfly_enable_hidden_correction", g.has_hidden_correction);
     flag(root, "dfly_enable_logit_correction", g.has_logit_correction);
     if (g.has_logit_correction) {
         g.lc_ff = g.hidden;
         g.lc_rank = 128U;
-        g.lc_slots = g.block > 1U ? g.block - 1U : 0U;
+        g.lc_slots = g.sample_from_anchor ? g.block : (g.block > 1U ? g.block - 1U : 0U);
         u32(root, "dfly_logit_correction_intermediate_size", g.lc_ff);
         u32(root, "dfly_logit_correction_rank", g.lc_rank);
         u32(root, "dfly_logit_correction_num_slots", g.lc_slots);
@@ -405,7 +411,8 @@ std::unique_ptr<Weights> synthetic_weights(const Geometry& g, std::uint64_t seed
 
 Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std::uint32_t anchor, std::uint32_t pos,
             std::span<const float> h_in, std::uint32_t rows) {
-    if (rows < 2U || rows > g.block) throw std::invalid_argument("dfly ref: rows outside 2..block");
+    const std::uint32_t min_rows = g.sample_from_anchor ? 1U : 2U;
+    if (rows < min_rows || rows > g.block) throw std::invalid_argument("dfly ref: rows outside block");
     if (pos == 0U) throw std::invalid_argument("dfly ref: the anchor needs a previous target row");
     if (h_in.size() != g.hidden) throw std::invalid_argument("dfly ref: hidden size");
     const bool use_logit_chain =
@@ -419,7 +426,8 @@ Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std
         throw std::invalid_argument("dfly ref: hidden_correction requested without hidden_correction weights");
     if (use_logit_chain && !g.has_logit_correction)
         throw std::invalid_argument("dfly ref: logit_correction requested without logit_correction weights");
-    if (use_logit_chain && rows - 1U > g.lc_slots)
+    const std::uint32_t proposal_count = g.sample_from_anchor ? rows : rows - 1U;
+    if (use_logit_chain && proposal_count > g.lc_slots)
         throw std::invalid_argument("dfly ref: rows exceed logit_correction slot count");
     const std::size_t H = g.hidden, R = rows, NH = g.heads, qk = g.qk(), kl = g.kv_lora, vd = g.v_head;
     Vec h(h_in.begin(), h_in.end());
@@ -449,9 +457,8 @@ Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std
     }
     for (std::size_t j = 1; j < R; ++j) x[j] = fill;
     if (g.fuse012 && R > 1U) {
-        const auto ehm = linear(eh_w, cat(rms(fill, enorm, g.eps), hn), H);
-        fuse_slot(x[1], fill, ehm, w.tensor("mtp_fusion.gate1"), v.fusion);
-        if (R > 2U) fuse_slot(x[2], fill, ehm, w.tensor("mtp_fusion.gate2"), v.fusion);
+        fuse_slot(x[1], fill, eh0, w.tensor("mtp_fusion.gate1"), v.fusion);
+        if (R > 2U) fuse_slot(x[2], fill, eh0, w.tensor("mtp_fusion.gate2"), v.fusion);
     }
     const float scale = 1.0F / ds41::declared_sqrt(static_cast<float>(qk));
     for (std::uint32_t i = 0; i < g.layers; ++i) {
@@ -541,7 +548,8 @@ Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std
     for (std::size_t j = 0; j < R; ++j) {
         auto y = rms(x[j], w.tensor("final_norm.weight"), g.eps);
         out.final_rows.insert(out.final_rows.end(), y.begin(), y.end());
-        if (j == 0) continue;
+        if (!g.sample_from_anchor && j == 0) continue;
+        const std::size_t slot = g.sample_from_anchor ? j : j - 1U;
         if (use_hidden_chain) {
             if (v.candidates > 0U) target.logits(y, base);
             const auto pe = target.embed(prev);
@@ -549,12 +557,14 @@ Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std
             for (std::size_t i = 0; i < H; ++i) y[i] = bf(y[i] + c[i]);
         }
         Vec lc_lat;
+        float lc_scale = 1.0F;
         std::uint32_t pick = 0;
         if (use_logit_chain) {
             target.logits(y, base);
             const auto pe = target.embed(prev);
             lc_lat = logit_correction_latent(g, w, pe, y);
-            const float slot_s = w.tensor("logit_correction.slot_scale").at(j - 1U);
+            const float slot_s = w.tensor("logit_correction.slot_scale").at(slot);
+            lc_scale = slot_s;
             const auto& out_w = w.tensor("logit_correction.out_proj.weight");
             if (out_w.size() != base.size() * g.lc_rank)
                 throw std::invalid_argument("dfly ref: logit_correction.out_proj.weight vocab/rank mismatch");
@@ -602,8 +612,11 @@ Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std
         }
         out.proposals.push_back(pick);
         if (g.confidence_with_lc) {
-            if (lc_lat.empty()) lc_lat.assign(g.lc_rank, 0.0F);
-            const auto conf_in = cat(y, lc_lat);
+            Vec scaled_lc(g.lc_rank, 0.0F);
+            if (!lc_lat.empty()) {
+                for (std::size_t i = 0; i < g.lc_rank; ++i) scaled_lc[i] = bf(lc_scale * lc_lat[i]);
+            }
+            const auto conf_in = cat(y, scaled_lc);
             out.confidence.push_back(sigmoid(dot(cw.data(), conf_in.data(), conf_in.size()) + cb));
         } else {
             out.confidence.push_back(sigmoid(dot(cw.data(), y.data(), H) + cb));

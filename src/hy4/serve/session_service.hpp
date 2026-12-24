@@ -43,6 +43,10 @@ struct Options {
     bool help = false;                      // --help
     bool no_mtp = false;                    // --no-mtp: the shared speculation opt-out (as the native rank)
     std::string dfly;                       // --dfly FILE|beside|off (empty: discover beside the pack)
+    // Registry-derived [drafter.policy] block settings (populated by strix-serve from the selected model description,
+    // independent of the user-visible --model-id alias).
+    std::optional<bool> block_drafter_policy_enabled;
+    std::string block_drafter_policy_sidecar;
     // --slots N: concurrent requests on one forward (shared slot cohort, every row bitwise its slot alone). 1 = one lane,
     // requests queue. N > 1 keeps the per-lane MTP chain and offers DFly2 when one lane is active.
     std::uint32_t slots = 1;

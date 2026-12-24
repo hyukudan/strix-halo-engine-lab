@@ -82,6 +82,7 @@ Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFo
     p.attn_causal = g.attn_causal;
     p.attn_post_proj_norm = g.attn_post_proj_norm;
     p.fuse012 = g.fuse012;
+    p.sample_from_anchor = g.sample_from_anchor;
     p.has_hidden_correction = g.has_hidden_correction;
     p.has_logit_correction = g.has_logit_correction;
     p.confidence_with_lc = g.confidence_with_lc;

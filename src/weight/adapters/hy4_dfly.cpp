@@ -92,7 +92,6 @@ constexpr auto make_dfly2_table() {
 
 constexpr auto kDfly2 = make_dfly2_table<false, true, false, S::hidden>();
 constexpr auto kDfly2V41 = make_dfly2_table<true, false, true, S::confidence_in>();
-constexpr auto kDfly2V41WithHc = make_dfly2_table<true, true, true, S::confidence_in>();
 
 bool parse_layer_suffix(std::string_view name, std::uint32_t& layer, std::string_view& suffix) {
     constexpr std::string_view kPrefix = "model.dfly_layers.";
@@ -112,7 +111,6 @@ bool parse_layer_suffix(std::string_view name, std::uint32_t& layer, std::string
 
 std::span<const Entry> hy4_dfly2_table() { return kDfly2; }
 std::span<const Entry> hy4_dfly2_v41_table() { return kDfly2V41; }
-std::span<const Entry> hy4_dfly2_v41_with_hc_table() { return kDfly2V41WithHc; }
 
 Model hy4_dfly2_model() {
     Model m;
@@ -201,16 +199,24 @@ bool inspect_hy4_dfly2(const TensorIndex& index, Hy4DflyInspection& out, std::st
     }
     out.fuse012 = has_gate1 && has_gate2;
     out.version = (out.fuse012 || out.has_logit_correction) ? Hy4DflyVersion::v4_1 : Hy4DflyVersion::v4_0;
-    out.confidence_with_lc = out.has_confidence_head && out.has_logit_correction &&
+    if (out.has_confidence_head) {
+        const bool plain = out.confidence_in == out.hidden;
+        const bool with_lc = out.has_logit_correction && out.lc_rank > 0U &&
                              out.confidence_in == out.hidden + out.lc_rank;
-    if (out.has_logit_correction && out.lc_slots > 0U) out.block_size = out.lc_slots + 1U;
-    else out.block_size = out.version == Hy4DflyVersion::v4_1 ? 8U : 6U;
+        if (!plain && !with_lc) {
+            error = "dfly confidence_head.proj.weight width " + std::to_string(out.confidence_in) +
+                    " does not match hidden" + (out.has_logit_correction ? " or hidden + lc_rank" : "");
+            return false;
+        }
+        out.confidence_with_lc = with_lc;
+    }
+    if (out.has_logit_correction && out.lc_slots > 0U) out.block_size = out.lc_slots;
+    else out.block_size = out.version == Hy4DflyVersion::v4_1 ? 7U : 6U;
     return true;
 }
 
 std::span<const Entry> hy4_dfly2_table_for(const Hy4DflyInspection& info) {
-    if (info.version == Hy4DflyVersion::v4_0) return hy4_dfly2_table();
-    return info.has_hidden_correction ? hy4_dfly2_v41_with_hc_table() : hy4_dfly2_v41_table();
+    return info.version == Hy4DflyVersion::v4_0 ? hy4_dfly2_table() : hy4_dfly2_v41_table();
 }
 
 bool safetensors_infos(const TensorIndex& index, std::vector<gguf::TensorInfo>& out, std::string& error) {

@@ -48,6 +48,7 @@ struct Pack {
     bool attn_causal = true;
     bool attn_post_proj_norm = true;
     bool fuse012 = false;
+    bool sample_from_anchor = false;
     bool has_hidden_correction = true;
     bool has_logit_correction = false;
     bool confidence_with_lc = false;

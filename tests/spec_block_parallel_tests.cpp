@@ -99,8 +99,10 @@ void layout_tests() {
     const auto h = sp::hy4_dfly2();
     const auto h41 = sp::hy4_dfly2_v41();
     BP_CHECK(sp::max_drafts(h) == 5 && sp::proposal_row(h, 0) == 1 && sp::proposal_row(h, 4) == 5, "dfly2 rows");
-    BP_CHECK(sp::max_drafts(h41) == 7 && h41.block == 8 && h41.mask == sp::BlockMask::causal &&
-             h41.fusion == sp::Fusion::fuse012 && !h41.correction && h41.logit_correction, "dfly2 v4.1 policy");
+    BP_CHECK(sp::max_drafts(h41) == 7 && h41.block == 7 && h41.anchor_proposes &&
+             sp::proposal_row(h41, 0) == 0 && sp::proposal_row(h41, 6) == 6 &&
+             h41.mask == sp::BlockMask::causal && h41.fusion == sp::Fusion::fuse012 &&
+             !h41.correction && h41.logit_correction, "dfly2 v4.1 policy");
     BP_CHECK(sp::max_drafts(sp::ds41_dspark()) == 5 && sp::proposal_row(sp::ds41_dspark(), 0) == 0, "dspark rows");
     BP_CHECK(sp::max_drafts(sp::g4_dflash()) == 7, "dflash rows");
     BP_CHECK(h.mask == sp::BlockMask::causal && h.correction, "dfly2 publisher numerics: causal block, hidden_correction chain on");

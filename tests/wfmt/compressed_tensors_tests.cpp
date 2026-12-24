@@ -346,7 +346,7 @@ void test_synthetic_tensor_validation(const w::CompressedTensorsConfig& cfg) {
     CT_CHECK(val_inv.scheme == w::CompressedQuantScheme::fp8_b128x128_block &&
                  val_inv.scale_kind == w::CompressedScaleKind::weight_scale_inv &&
                  val_inv.scale_tensor_name == attn + ".weight_scale_inv",
-             "attn fp8 inverted weight_scale_inv metadata");
+             "attn fp8 weight_scale_inv metadata");
 
     // Reject ambiguous FP8 module carrying both weight_scale and weight_scale_inv
     const auto bad_fp8_both = index_synthetic({
