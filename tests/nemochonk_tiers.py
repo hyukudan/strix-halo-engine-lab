@@ -33,10 +33,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 file.write(bytes([116 + (j + matrix) % 3]) * groups)
     part = dict(name="expert", source=0, format="x-nemochonk-mxfp4-e8m0",
                 offset=0, stride=unit, bytes=unit)
+    n_layers = 4 if "--epoch-scale" in sys.argv else 1
     desc.write_text(json.dumps({
         "schema": "strix-stream/desc-v1", "engine": "nemochonk", "unit_align": 256,
         "sources": [dict(path=bank.as_posix(), align=4096)],
-        "layers": [dict(index=0, kind="moe", n_units=512, top_k=10, parts=[part])],
+        "layers": [dict(index=l, kind="moe", n_units=512, top_k=10, parts=[part]) for l in range(n_layers)],
     }), encoding="utf-8")
     if "--ep2" in sys.argv:
         with bank.open("rb") as src:
@@ -65,6 +66,11 @@ with tempfile.TemporaryDirectory() as tmp:
         if any(codes):
             raise SystemExit(f"EP2 ranks exited {codes}")
     else:
-        ops = {"--graphs": "graphs", "--sweep": "sweep-tiers", "--exclusive": "exclusive-tiers"}
+        ops = {
+            "--graphs": "graphs",
+            "--sweep": "sweep-tiers",
+            "--exclusive": "exclusive-tiers",
+            "--epoch-scale": "epoch-scale",
+        }
         op = next((ops[flag] for flag in ops if flag in sys.argv), "tiers")
         subprocess.run([sys.argv[1], op, desc], check=True)

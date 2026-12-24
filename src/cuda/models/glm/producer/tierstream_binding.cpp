@@ -25,7 +25,7 @@ void configure(const TierOpenConfig& c,Handles& h,ts_budget& b,ts_options& o){
     expert_need(p.spare_slots>=1,"the global spare count must be positive");o.dg_max_ids=c.max_ids;o.dg_spare_slots=std::uint32_t(p.spare_slots);
     expert_need(c.disk_queue<=64,"disk queue must be auto (0) or 1..64");
     if(p.three_tier){o.dg_disk_tier=1;o.dg_disk_prefetch=c.disk_prefetch?1u:0u;o.dg_disk_staging=std::uint32_t(p.staging);
-        // Each read in flight holds one staging buffer. Auto resolves at the open to clamp(3 x locations, 4, 8),
+        // Each read in flight holds one staging buffer. Auto resolves at the open to clamp(6 x locations, 8, 24),
         // at most this staging: the plan must have billed a bounce buffer for each of those readers.
         expert_need(c.disk_queue<=std::max<std::uint64_t>(p.staging,1),"disk queue exceeds the staging buffers (raise --tier-staging)");
         expert_need(c.disk_queue||p.disk_readers>=auto_disk_queue_bound(c.weight_dirs,unsigned(std::max<std::uint64_t>(p.staging,1))),"auto disk queue without its reader bounce buffers billed");

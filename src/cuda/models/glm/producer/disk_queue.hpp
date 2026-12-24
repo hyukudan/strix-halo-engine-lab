@@ -1,6 +1,6 @@
 #pragma once
 // The most file reads in flight tierstream's auto queue can pick (dg_auto_disk_queue in dg_layout.cpp):
-// clamp(3 x read locations, 4, 8), at most the staging buffers. The locations are the unit file plus each
+// clamp(6 x read locations, 8, 24), at most the staging buffers (when staging > 0). The locations are the unit file plus each
 // --weight-dirs entry, an upper bound (the library counts only directories that hold the stripe manifest),
 // so the readers billed for it are never fewer than the library starts. Shared by the planner and the binding.
 #include <algorithm>
@@ -18,6 +18,7 @@ inline bool disk_queue_regime_admits(std::uint64_t file_units,std::uint64_t keys
 inline unsigned auto_disk_queue_bound(const std::string& weight_dirs,unsigned staging){
     unsigned locations=1;
     if(!weight_dirs.empty()){locations=2;for(char ch:weight_dirs)if(ch==';')++locations;}
-    return std::min(std::min(8u,std::max(4u,3*locations)),staging);
+    const unsigned q=std::min(24u,std::max(8u,6u*locations));
+    return staging?std::min(q,staging):q;
 }
 }

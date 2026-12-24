@@ -772,6 +772,204 @@ void uma_test() {
     }
     std::cout << "UMA planner fills every share\n";
 }
+// Host planning test: --ragged trims leading layers from the descriptor, so
+// static recipe weights must be sliced from the same front offset rather than
+// truncated from the tail. With 16 compacted layers, layer 0 of the remaining
+// 21-layer descriptor gets weights[16] (100) and MTP (layer 20) keeps 170.
+void ragged_weights_test() {
+    nc::recipe::Limits full;
+    if (full.weights.size() != 37 || full.weights[0] != 165 || full.weights[16] != 100 ||
+        full.weights[32] != 115 || full.weights[36] != 170)
+        throw std::runtime_error("unexpected NemoChonk recipe weight curve");
+
+    const auto sliced = nc::slice_layer_weights(full.weights, 16, 21);
+    if (sliced.size() != 21 || sliced.front() != full.weights[16] || sliced[15] != 100 ||
+        sliced[16] != 115 || sliced.back() != 170)
+        throw std::runtime_error("slice_layer_weights(16, 21) misaligned");
+
+    const auto uncompacted = nc::slice_layer_weights(full.weights, 0, 37);
+    if (uncompacted != full.weights)
+        throw std::runtime_error("slice_layer_weights(0, 37) changed full weights");
+
+    bool threw = false;
+    try {
+        (void)nc::slice_layer_weights(full.weights, 16, 22);
+    } catch (const std::out_of_range &) {
+        threw = true;
+    }
+    if (!threw)
+        throw std::runtime_error("slice_layer_weights did not reject out-of-range offset+layers");
+
+    constexpr unsigned kOffset = 16;
+    constexpr unsigned kRemain = nc::recipe::layers - kOffset; // 21
+    serve::Json::Array sources, layers;
+    for (unsigned l = 0; l < kRemain; ++l) {
+        auto source = serve::Json::object(), part = serve::Json::object(), layer = serve::Json::object();
+        source.set("path", "moe-" + std::to_string(kOffset + l) + ".bin");
+        source.set("align", 4096);
+        part.set("name", "expert");
+        part.set("source", int(l));
+        part.set("format", "x-nemochonk-mxfp4-e8m0");
+        part.set("offset", 0);
+        part.set("stride", std::int64_t(unit));
+        part.set("bytes", std::int64_t(unit));
+        layer.set("index", int(l));
+        layer.set("kind", "moe");
+        layer.set("n_units", int(nc::recipe::experts));
+        layer.set("top_k", int(nc::recipe::top_k));
+        layer.set("parts", serve::Json::Array{part});
+        sources.push_back(source);
+        layers.push_back(layer);
+    }
+    auto doc = serve::Json::object();
+    doc.set("schema", "strix-stream/desc-v1");
+    doc.set("engine", "nemochonk");
+    doc.set("unit_align", 256);
+    doc.set("sources", sources);
+    doc.set("layers", layers);
+    const auto text = doc.dump();
+    ts_desc *d = nullptr;
+    checked(ts_desc_from_json(text.data(), text.size(), &d));
+    std::unique_ptr<ts_desc, decltype(&ts_desc_free)> desc(d, ts_desc_free);
+
+    tierstream::ResidencySeed seed;
+    seed.units.assign(kRemain, nc::recipe::experts);
+    TierOptions opts;
+    opts.explicit_ram = true;
+    ts_budget budget{};
+    ts_options ts_opt{};
+    ts_plan *p = nullptr;
+
+    // Out-of-range offset must be rejected cleanly.
+    if (nc::plan_bank(d, seed, opts, kRemain, 40 * gib, 32 * gib, 0, 1, 1, budget, ts_opt, &p, kOffset + 1) !=
+        TS_E_INVALID)
+        throw std::runtime_error("plan_bank accepted out-of-range layer_offset");
+
+    checked(nc::plan_bank(d, seed, opts, kRemain, 40 * gib, 32 * gib, 0, 1, 1, budget, ts_opt, &p, kOffset));
+    std::unique_ptr<ts_plan, decltype(&ts_plan_free)> plan(p, ts_plan_free);
+    std::vector<unsigned> res(kRemain, 0);
+    for (unsigned l = 0; l < kRemain; ++l)
+        for (unsigned u = 0; u < nc::recipe::experts; ++u)
+            if (ts_plan_unit_tier(p, int(l), int(u)) == TS_TIER_RESIDENT)
+                ++res[l];
+
+    // Bank 16 (index 0, weight 100) < bank 32 (index 16, weight 115) < MTP (index 20, weight 170).
+    if (!(res[0] > 0 && res[0] < res[16] && res[16] < res[20]))
+        throw std::runtime_error("ragged plan resident distribution misaligned: l0=" + std::to_string(res[0]) +
+                                 " l16=" + std::to_string(res[16]) + " l20(MTP)=" + std::to_string(res[20]));
+    // Layers 0..15 all share weight 100 (highest-averages differs by at most 1).
+    for (unsigned l = 1; l < 16; ++l)
+        if (res[l] + 1 < res[0] || res[0] + 1 < res[l])
+            throw std::runtime_error("ragged layers 16..31 did not receive equal weight 100");
+    std::cout << "ragged weights (offset=16, 21 layers): res[bank16]=" << res[0]
+              << " res[bank32]=" << res[16] << " res[MTP36]=" << res[20] << "\n";
+}
+// Verify TierStream decode heat epoch_scale in both 1-token-per-pass (scale=1)
+// and 1-token-per-layer (scale=gated_layers) modes against real DgCore decay.
+void epoch_scale_test(const std::string &path) {
+    static_assert(resolve_epoch_scale(37, true) == 1);
+    static_assert(resolve_epoch_scale(37, false) == 37);
+    static_assert(resolve_epoch_scale(21, true) == 1);
+    static_assert(resolve_epoch_scale(21, false) == 21);
+    static_assert(resolve_epoch_scale(0, true) == 0);
+    static_assert(resolve_epoch_scale(0, false) == 0);
+
+    constexpr unsigned kLayers = 4;
+    constexpr unsigned kDecayTokens = 24; // exact fast_heat half-life
+    auto query_freq = [&](GatedBank &bank, int target_g, int target_u) -> uint64_t {
+        std::vector<ts_dg_unit> keys(kLayers * 512);
+        std::vector<uint64_t> counts(kLayers * 512);
+        uint32_t total = 0;
+        checked(ts_dg_seed_order_counts(bank.context(), keys.data(), counts.data(), uint32_t(keys.size()), &total));
+        for (uint32_t i = 0; i < total; ++i)
+            if (keys[i].gated == target_g && keys[i].unit == target_u)
+                return counts[i];
+        throw std::runtime_error("target resident unit missing from ts_dg_seed_order_counts");
+    };
+
+    Buffer<unsigned> d_u(std::vector<unsigned>{0U});
+    Buffer<unsigned> d_v(std::vector<unsigned>{1U});
+    GateStream stream;
+
+    // 1. Single-pass-per-token mode (ts_1pass): epoch_scale must be 1.
+    uint64_t freq_1pass = 0;
+    uint64_t freq_broken = 0;
+    {
+        TierOptions opts;
+        opts.pinned = 2 * gib;
+        opts.single_pass_tokens = true;
+        auto bank = nc::open_bank(path, opts, kLayers, 4 * gib, 4 * gib);
+        if (bank->gated_layer_count() != kLayers || bank->epoch_scale() != 1U)
+            throw std::runtime_error("1-pass mode expected epoch_scale=1, got " +
+                                     std::to_string(bank->epoch_scale()));
+        // Verify dynamic toggle (used by FlashFastCudaRunner::set_tierstream_bank).
+        if (!bank->set_single_pass_tokens(false) || bank->epoch_scale() != kLayers ||
+            !bank->set_single_pass_tokens(true) || bank->epoch_scale() != 1U)
+            throw std::runtime_error("set_single_pass_tokens toggle failed");
+
+        auto run_pass = [&](const Buffer<unsigned> &route) {
+            bank->begin_pass(stream.stream, kLayers);
+            for (unsigned l = 0; l < kLayers; ++l)
+                bank->export_wait_layer(l, reinterpret_cast<const int32_t *>(route.p), 1, stream.stream);
+            stream.join();
+            bank->end_pass(stream.stream);
+        };
+        run_pass(d_u);
+        for (unsigned step = 0; step < kDecayTokens; ++step)
+            run_pass(d_v);
+        freq_1pass = query_freq(*bank, bank->gated_layer(0), 0);
+        bank->finish();
+    }
+
+    // 2. One-token-per-layer mode: epoch_scale must be gated_layers (4).
+    // 24 model tokens = 24 * 4 = 96 layer tokens -> identical effective decay!
+    uint64_t freq_per_layer = 0;
+    {
+        TierOptions opts;
+        opts.pinned = 2 * gib;
+        opts.single_pass_tokens = false;
+        auto bank = nc::open_bank(path, opts, kLayers, 4 * gib, 4 * gib);
+        if (bank->gated_layer_count() != kLayers || bank->epoch_scale() != kLayers)
+            throw std::runtime_error("per-layer mode expected epoch_scale=" + std::to_string(kLayers) + ", got " +
+                                     std::to_string(bank->epoch_scale()));
+        auto run_layer = [&](unsigned l, const Buffer<unsigned> &route) {
+            bank->begin(l, route, {}, 1U);
+            bank->end();
+        };
+        run_layer(0, d_u);
+        for (unsigned step = 0; step < kDecayTokens * kLayers; ++step)
+            run_layer(step % kLayers, d_v);
+        freq_per_layer = query_freq(*bank, bank->gated_layer(0), 0);
+        bank->finish();
+    }
+
+    // 3. Regression check: 1-pass mode with broken epoch_scale = kLayers decays 4x too slowly.
+    {
+        TierOptions opts;
+        opts.pinned = 2 * gib;
+        opts.single_pass_tokens = false; // deliberately misconfigured for 1-pass
+        auto bank = nc::open_bank(path, opts, kLayers, 4 * gib, 4 * gib);
+        auto run_pass = [&](const Buffer<unsigned> &route) {
+            bank->begin_pass(stream.stream, kLayers);
+            for (unsigned l = 0; l < kLayers; ++l)
+                bank->export_wait_layer(l, reinterpret_cast<const int32_t *>(route.p), 1, stream.stream);
+            stream.join();
+            bank->end_pass(stream.stream);
+        };
+        run_pass(d_u);
+        for (unsigned step = 0; step < kDecayTokens; ++step)
+            run_pass(d_v);
+        freq_broken = query_freq(*bank, bank->gated_layer(0), 0);
+        bank->finish();
+    }
+
+    std::cout << "epoch_scale decay after " << kDecayTokens << " tokens (4 layers): 1-pass(scale=1)=" << freq_1pass
+              << " per-layer(scale=4)=" << freq_per_layer << " misconfigured-1pass(scale=4)=" << freq_broken << "\n";
+    if (!freq_1pass || freq_1pass != freq_per_layer)
+        throw std::runtime_error("1-pass (scale=1) and per-layer (scale=N) half-lives diverged");
+    if (!(freq_1pass < freq_broken))
+        throw std::runtime_error("scale=1 did not decay faster than misconfigured scale=N in 1-pass mode");
+}
 #endif
 int main(int argc, char **argv) {
 #ifdef STRIX_ROW_TIERSTREAM
@@ -793,6 +991,10 @@ int main(int argc, char **argv) {
 #endif
         if (argc == 2 && test == "uma")
             return uma_test(), 0;
+        if (argc == 2 && test == "ragged-weights")
+            return ragged_weights_test(), 0;
+        if (argc == 3 && test == "epoch-scale")
+            return epoch_scale_test(argv[2]), 0;
     } catch (const std::exception &e) {
         std::cerr << e.what() << "\n";
         return 1;

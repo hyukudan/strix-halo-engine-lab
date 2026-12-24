@@ -489,12 +489,12 @@ void tier_budget_tests(){
     {const DecodeOptions d{};auto request=[&](TierBudgetIn t,const DecodeOptions& q){t.staging=q.tier_staging;t.disk_readers=disk_bounce_readers(q);t.disk_readers_auto=disk_auto_readers(q);t.disk_queue_request=q.tier_disk_queue;return tier_budget(t);};
      TierBudgetIn t;t.keys=keys;t.unit_bytes=unit;t.device_bytes=(2000ULL+16+17)*unit;t.host_bytes=(972ULL+8+8)*unit;
      const auto high=request(t,d);auto a=d;a.tier_disk_queue=0;const auto automatic=request(t,a);
-     check(high.refuse.empty()&&high.disk_readers==4&&high.disk==automatic.disk&&high.pinned==automatic.pinned&&resolved_disk_queue(d.tier_disk_queue,high.disk_readers)==0&&high.disk_queue_source=="default: regime auto (file share 76 %)","default at 76 % file share: same plan as explicit auto");
+     check(high.refuse.empty()&&high.disk_readers==8&&high.disk==automatic.disk&&high.pinned==automatic.pinned&&resolved_disk_queue(d.tier_disk_queue,high.disk_readers)==0&&high.disk_queue_source=="default: regime auto (file share 76 %)","default at 76 % file share: same plan as explicit auto");
      auto one=d;one.tier_disk_queue=1;const auto off=request(t,one);check(off.disk==9412&&off.disk_readers==0&&off.disk_queue_source=="explicit"&&resolved_disk_queue(1,off.disk_readers)==1,"explicit 1 at 76 % stays 1");
      auto s=d;s.tier_staging=1;const auto staged=request(t,s);
      check(staged.refuse.empty()&&staged.disk_readers==0&&resolved_disk_queue(s.tier_disk_queue,staged.disk_readers)==1&&staged.disk_queue_source=="default: 1 (file share 76 %, needs --tier-staging >= 2)","default in regime with staging 1 reports the staging limitation");
      auto boundary=t;boundary.keys=10000;boundary.host_bytes=(1000ULL+8+8)*unit;const auto at_cut=request(boundary,d),cut_one=request(boundary,one);
-     check(cut_one.disk==7000&&at_cut.refuse.empty()&&at_cut.disk_readers==4&&at_cut.disk_queue_source=="default: regime auto (file share 70 %)","exactly 70 % of routed units: actual plan admits auto");
+     check(cut_one.disk==7000&&at_cut.refuse.empty()&&at_cut.disk_readers==8&&at_cut.disk_queue_source=="default: regime auto (file share 70 %)","exactly 70 % of routed units: actual plan admits auto");
      boundary.host_bytes+=unit;const auto below_cut=request(boundary,d);
      check(below_cut.refuse.empty()&&below_cut.disk==6999&&below_cut.disk_readers==0&&resolved_disk_queue(d.tier_disk_queue,below_cut.disk_readers)==1&&below_cut.disk_queue_source=="default: 1 (file share 70 %, below 70 %)","one unit below 70 %: actual plan stays queue 1 despite rounded share");
      auto middle=t;middle.host_bytes=(2884ULL+8+8)*unit;const auto mid=request(middle,d);
@@ -503,7 +503,7 @@ void tier_budget_tests(){
      check(two_plan.refuse.empty()&&!two_plan.three_tier&&two_plan.disk_readers==0&&resolved_disk_queue(d.tier_disk_queue,two_plan.disk_readers)==1&&two_plan.disk_queue_source=="default: 1 (file share 0 %, below 70 %)","default two-tier plan: below threshold, queue 1, no readers");
      t.device_bytes=(10000ULL+16+17)*unit;t.host_bytes=(1286ULL+8+8)*unit;const auto low=request(t,d),low_auto=request(t,a);
      check(low.refuse.empty()&&low.disk==1098&&low.disk_readers==0&&resolved_disk_queue(d.tier_disk_queue,low.disk_readers)==1&&low.disk_queue_source=="default: 1 (file share 9 %, below 70 %)","default at synthetic 9 % file share stays 1");
-     check(low_auto.refuse.empty()&&low_auto.disk_readers==4&&low_auto.disk==low.disk+4&&low_auto.disk_queue_source=="auto","explicit auto still bills readers below the regime threshold");
+     check(low_auto.refuse.empty()&&low_auto.disk_readers==8&&low_auto.disk==low.disk+8&&low_auto.disk_queue_source=="auto","explicit auto still bills readers below the regime threshold");
      {auto larger=t;larger.device_bytes-=285*unit;const auto candidate=request(larger,d);
       check(candidate.refuse.empty()&&candidate.disk==low.disk+285&&tile_growth_within(285*unit,low.slots*unit)&&tile_file_admission(low.disk,candidate.disk,keys).admitted,"full-card-like planned 8192: 9% baseline, +2.3% units passes growth and file admission");
       larger.device_bytes=(2000ULL+16+17-285)*unit;larger.host_bytes=(972ULL+8+8)*unit;const auto low_ram=request(larger,d);
@@ -523,13 +523,14 @@ void tier_budget_tests(){
      s.host_bytes=80*unit;const auto edge=tier_budget(s);check(!edge.three_tier&&edge.landing_blocks==0&&edge.host_bytes(unit)==(edge.pinned+edge.host_spares+edge.staging)*unit,"spare-share fallback: two-tier minimum, no blocks billed");}
     auto lib=library_budget(three,unit,keys,8);check(lib.ring_slots==17&&lib.device_bytes>=(three.slots+17)*unit&&lib.host_bytes>=three.host_bytes(unit),"library budget covers arena/ring and pinned blocks");
     // Defaults: regime auto, no stripes, no clean evict.
-    {const DecodeOptions d{};check(disk_bounce_readers(d)==0&&disk_auto_readers(d)==4&&d.weight_dirs.empty()&&d.drive_readers==0&&d.tier_disk_queue==disk_queue_regime&&!d.tier_clean_evict&&!d.routes_prefill&&TierBudgetIn{}.disk_readers==0&&TierBudgetIn{}.disk_readers_auto==0,"defaults: regime auto, other options off");
+    {const DecodeOptions d{};check(disk_bounce_readers(d)==0&&disk_auto_readers(d)==8&&d.weight_dirs.empty()&&d.drive_readers==0&&d.tier_disk_queue==disk_queue_regime&&!d.tier_clean_evict&&!d.routes_prefill&&TierBudgetIn{}.disk_readers==0&&TierBudgetIn{}.disk_readers_auto==0,"defaults: regime auto, other options off");
      check(disk_queue_requested(disk_queue_regime)=="unset: regime"&&disk_queue_requested(0)=="auto"&&disk_queue_requested(1)=="1"&&disk_queue_requested(64)=="64","inspection formats requested regime, auto and numeric policy without planning");
      auto q=d;q.tier_disk_queue=8;check(disk_bounce_readers(q)==8&&disk_auto_readers(q)==0,"queue 8: eight reader bounce buffers, no auto");
-     auto a=d;a.tier_disk_queue=0;check(disk_bounce_readers(a)==0&&disk_auto_readers(a)==4,"auto, one read location: tierstream starts at most 4 readers, 4 billed");
-     auto a2=a;a2.weight_dirs="D:/s";auto a3=a;a3.weight_dirs="D:/s;C:/s";check(disk_auto_readers(a2)==6&&disk_auto_readers(a3)==8,"auto: 6 for two read locations, 8 for three");
+     auto a=d;a.tier_disk_queue=0;check(disk_bounce_readers(a)==0&&disk_auto_readers(a)==8,"auto, one read location: tierstream starts at most 8 readers, 8 billed");
+     auto a24=a;a24.tier_staging=24;auto a2=a24;a2.weight_dirs="D:/s";auto a3=a24;a3.weight_dirs="D:/s;C:/s";auto a4=a24;a4.weight_dirs="D:/s;C:/s;E:/s";
+     check(disk_auto_readers(a24)==8&&disk_auto_readers(a2)==12&&disk_auto_readers(a3)==18&&disk_auto_readers(a4)==24,"auto (staging 24): 8 for one location, 12 for two, 18 for three, 24 for four");
      auto s4=a3;s4.tier_staging=4;auto s1=a;s1.tier_staging=1;check(disk_auto_readers(s4)==4&&disk_auto_readers(s1)==0,"auto readers at most the staging buffers, none below two");
-     check(auto_disk_queue_bound("",8)==4&&auto_disk_queue_bound("a;b;c;d",8)==8&&auto_disk_queue_bound("a",3)==3,"auto bound = clamp(3 x locations, 4, 8), at most the staging");
+     check(auto_disk_queue_bound("",24)==8&&auto_disk_queue_bound("a",24)==12&&auto_disk_queue_bound("a;b",24)==18&&auto_disk_queue_bound("a;b;c;d",24)==24&&auto_disk_queue_bound("a;b;c;d",8)==8&&auto_disk_queue_bound("a",3)==3,"auto bound = clamp(6 x locations, 8, 24), at most the staging");
      check(resolved_disk_queue(0,8)==0&&resolved_disk_queue(0,0)==1&&resolved_disk_queue(1,0)==1&&resolved_disk_queue(16,16)==16,"open queue: library auto when its readers were billed, else 1; explicit as given");
      bool bad=false;for(const char* v:{"",";","D:/s;;C:/s","D:/s;d:\\S\\"," ;D:/s"}){try{check_weight_dirs(v);}catch(...){continue;}bad=true;}
      check(!bad,"--weight-dirs: empty entries and duplicates refused");try{check_weight_dirs("D:/a;C:/b");}catch(...){check(false,"--weight-dirs: two distinct directories accepted");}}
@@ -805,8 +806,8 @@ void production_admission_tests(){
      cfg.disk_queue=resolved_disk_queue(0,cfg.budget.disk_readers);check(cfg.budget.three_tier&&cfg.budget.disk_readers==8&&cfg.disk_queue==0,"auto plan: three-tier, 8 readers billed, library auto");
      auto r=tierstream_admission_probe(cfg);check(r.first==8,("auto disk queue admitted by the library (got "+std::to_string(r.first)+": "+r.second+")").c_str());
      auto unbilled=cfg;unbilled.budget.disk_readers=0;check(tierstream_admission_probe(unbilled).first==-1,"auto disk queue without billed readers refused before the library");
-     auto four=cfg;four.budget.disk_readers=4;auto short3=cfg;short3.budget.disk_readers=3;
-     check(tierstream_admission_probe(four).first==8&&tierstream_admission_probe(short3).first==-1,"unstriped auto open: 4 billed readers admitted (the library starts 4), 3 refused");}
+     auto eight=cfg;eight.budget.disk_readers=8;auto short7=cfg;short7.budget.disk_readers=7;
+     check(tierstream_admission_probe(eight).first==8&&tierstream_admission_probe(short7).first==-1,"unstriped auto open: 8 billed readers admitted (the library starts 8), 7 refused");}
     // Full-card shape with the DS placement: 5% spares, round-robin seed (dg_seed +
     // matching tier array), each boundary policy; all admitted by the library.
     {TierBudgetIn in;in.keys=keys;in.unit_bytes=stride;in.device_bytes=(6262ULL+17)*stride;in.host_bytes=~0ULL>>1;in.spare_permille=50;
