@@ -503,7 +503,7 @@ function renderHistoryView(){
  </div>`;
 }
 function buildCompareDelta(a,b,metric){
- if(a&&a.id===b?.id&&Array.isArray(a.ab)&&a.ab.length)return a.ab;
+ if(a&&a.id===b?.id&&Array.isArray(a.ab)&&a.ab.length)return a.ab.filter(r=>!metric||r.metric===metric);
  const sa=(a?.summary||[]).filter(r=>r.metric===metric);
  const sb=(b?.summary||[]).filter(r=>r.metric===metric);
  const out=[];

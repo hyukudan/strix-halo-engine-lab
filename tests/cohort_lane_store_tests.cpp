@@ -1408,7 +1408,7 @@ void test_disk_root_persistence() {
         check(home_io.admit(0U, req) == 8U, "disk root after transient IO fault: reload succeeds");
         check(home_io.stats().disk_roots_loaded == 1U, "disk root after transient IO fault: loaded once");
 
-        // Contended per-root lock must degrade immediately to a clean cache miss without blocking or deleting.
+        // Contended exclusive per-root lock must degrade immediately to a clean cache miss without blocking or deleting.
         {
             const std::string lock_name = "." + saved_root_dir.filename().string() + ".lock";
             const session::checkpoint_io::DirectoryLock held_lock(
@@ -1423,6 +1423,21 @@ void test_disk_root_persistence() {
                       home_busy.stats().disk_roots_rejected == 0U,
                   "disk root lock busy: zero loads and not counted as corrupt");
             check(fs::exists(saved_root_dir), "disk root lock busy: valid directory preserved");
+        }
+        // Concurrent shared reader lock must NOT block another read-only disk-root load.
+        {
+            const std::string lock_name = "." + saved_root_dir.filename().string() + ".lock";
+            const session::checkpoint_io::DirectoryLock shared_reader(
+                dir, session::checkpoint_io::LockMode::nonblocking, lock_name,
+                session::checkpoint_io::LockRange::platform_default,
+                session::checkpoint_io::LockAccess::shared);
+            LaneBackend be_shared(2);
+            be_shared.alignment = 4U;
+            CohortRetention ret_shared = retention(false);
+            ret_shared.disk_root_dir = dir;
+            CohortLaneStore home_shared(be_shared, ret_shared);
+            check(home_shared.admit(0U, req) == 8U && home_shared.stats().disk_roots_loaded == 1U,
+                  "disk root shared reader: concurrent read-only load succeeds");
         }
         {
             LaneBackend be_after(2);

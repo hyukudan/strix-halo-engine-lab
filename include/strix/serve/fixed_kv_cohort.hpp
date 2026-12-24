@@ -6,6 +6,7 @@
 #include "strix/profile/decline.hpp"
 #include "strix/spec/round_receipt.hpp"
 
+#include "strix/device_allocation_error.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/session/embed_splice.hpp"
@@ -27,6 +28,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -1728,6 +1730,10 @@ public:
             session::RankState state;
             try {
                 state = decoder_->capture_slot_state(src, rows, LaneStatePurpose::prompt);
+            } catch (const std::bad_alloc&) {
+                throw;
+            } catch (const DeviceAllocationError&) {
+                throw;
             } catch (const std::exception&) {
                 return false;
             }

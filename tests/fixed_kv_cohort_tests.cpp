@@ -2654,6 +2654,8 @@ void test_fork_slot_and_shared_prefix() {
             std::vector<std::vector<std::uint32_t>> slots;
             bool state_supported = true;
             bool throw_runtime_on_capture = false;
+            bool throw_bad_alloc_on_capture = false;
+            bool throw_device_oom_on_capture = false;
             std::uint64_t prefill_rows = 0;
             unsigned captures = 0;
             unsigned restores = 0;
@@ -2676,6 +2678,10 @@ void test_fork_slot_and_shared_prefix() {
             [[nodiscard]] bool decode_rows_reusable() const { return false; }
             [[nodiscard]] RankState capture_slot_state(std::uint32_t lane, std::uint64_t rows,
                                                        CohortBackend::LaneStatePurpose) {
+                if (throw_bad_alloc_on_capture)
+                    throw std::bad_alloc();
+                if (throw_device_oom_on_capture)
+                    throw strix::DeviceAllocationError("device malloc: out of memory", 2);
                 if (throw_runtime_on_capture)
                     throw std::runtime_error("backend capture state unavailable");
                 if (slots.at(lane).size() != rows)
@@ -2742,6 +2748,19 @@ void test_fork_slot_and_shared_prefix() {
         // and let CohortDecoder fall back to cold prefill instead of failing the follower request.
         raw->throw_runtime_on_capture = true;
         check(!backend.fork_slot(0U, 1U, 4U), "lane-state fork: std::runtime_error fails closed");
+        raw->throw_runtime_on_capture = false;
+        // Host std::bad_alloc and DeviceAllocationError (device OOM) must propagate, never silently swallow.
+        raw->throw_bad_alloc_on_capture = true;
+        bool caught_bad_alloc = false;
+        try { (void)backend.fork_slot(0U, 1U, 4U); } catch (const std::bad_alloc&) { caught_bad_alloc = true; }
+        check(caught_bad_alloc, "lane-state fork: std::bad_alloc propagates");
+        raw->throw_bad_alloc_on_capture = false;
+        raw->throw_device_oom_on_capture = true;
+        bool caught_device_oom = false;
+        try { (void)backend.fork_slot(0U, 1U, 4U); } catch (const strix::DeviceAllocationError&) { caught_device_oom = true; }
+        check(caught_device_oom, "lane-state fork: DeviceAllocationError propagates");
+        raw->throw_device_oom_on_capture = false;
+        raw->throw_runtime_on_capture = true;
         auto boundary2 = std::make_shared<const std::size_t>(4U);
         for (unsigned i = 0; i < 2U; ++i) {
             CohortRequest req;

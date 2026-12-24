@@ -198,9 +198,27 @@ void io_tests(const std::filesystem::path& root) {
     {
         io::DirectoryLock held(locks,io::LockMode::blocking);
         refuses([&] { io::DirectoryLock contender(locks,io::LockMode::nonblocking); });
+        refuses([&] { io::DirectoryLock reader(locks,io::LockMode::nonblocking,".session.lock",
+            io::LockRange::platform_default,io::LockAccess::shared); });
         // Both real family wrappers use this same persistent lock.
         auto c = minimax(0,1); mm::Cache cache(c.compat,0,1,32U<<20,locks,[](auto s){return mm::Bytes(s.begin(),s.end());});
         refuses([&] { cache.checkpoint(c); });
+    }
+    {
+        // Shared locks allow concurrent readers while excluding writers.
+        io::DirectoryLock reader_a(locks,io::LockMode::nonblocking,".session.lock",
+            io::LockRange::platform_default,io::LockAccess::shared);
+        io::DirectoryLock reader_b(locks,io::LockMode::nonblocking,".session.lock",
+            io::LockRange::platform_default,io::LockAccess::shared);
+        refuses([&] { io::DirectoryLock writer(locks,io::LockMode::nonblocking); });
+    }
+    {
+        // Shared lock on a directory without a lock file does not create one.
+        const auto ro_dir = root/"ro_no_lock";
+        std::filesystem::create_directories(ro_dir);
+        io::DirectoryLock reader(ro_dir,io::LockMode::nonblocking,".missing.lock",
+            io::LockRange::platform_default,io::LockAccess::shared);
+        check(!std::filesystem::exists(ro_dir/".missing.lock"), "shared lock does not create missing lock file");
     }
     check(std::filesystem::exists(locks/".session.lock"), "persistent lock file");
 #ifndef _WIN32

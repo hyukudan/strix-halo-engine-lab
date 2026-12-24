@@ -795,9 +795,11 @@ std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::load_disk_root(
     const auto layout = root_manifest_layout(contract, prefix_hash);
     try {
         namespace io = session::checkpoint_io;
-        // Non-blocking: load_disk_root runs on the admit() path, so writer contention must degrade to a clean
-        // cache miss rather than stalling all active decode lanes.
-        const io::DirectoryLock root_lock(disk_root_dir_, io::LockMode::nonblocking, root_lock_name(prefix_hash));
+        // Non-blocking shared read-only lock: load_disk_root runs on the admit() path, so writer contention
+        // degrades to a clean cache miss while concurrent readers and read-only mounts succeed without writing.
+        std::optional<io::DirectoryLock> root_lock;
+        root_lock.emplace(disk_root_dir_, io::LockMode::nonblocking, root_lock_name(prefix_hash),
+                          io::LockRange::platform_default, io::LockAccess::shared);
         if (!fs::exists(fs::path(entry_dir), exists_ec) || exists_ec) return {};
         try {
             std::vector<std::uint8_t> raw;
@@ -825,10 +827,16 @@ std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::load_disk_root(
             ++stats_.disk_roots_loaded;
             return snap;
         } catch (const CorruptGenerationError&) {
-            // Fail-closed while holding root_lock: remove only verified corrupt or mismatched disk root directories.
+            // Fail-closed: upgrade to a nonblocking exclusive lock before removing verified corrupt or mismatched
+            // disk root directories. On read-only mounts or under contention, leave the directory intact.
             ++stats_.disk_roots_rejected;
-            std::error_code ec;
-            fs::remove_all(fs::path(entry_dir), ec);
+            root_lock.reset();
+            try {
+                const io::DirectoryLock excl_lock(disk_root_dir_, io::LockMode::nonblocking,
+                                                  root_lock_name(prefix_hash));
+                std::error_code ec;
+                fs::remove_all(fs::path(entry_dir), ec);
+            } catch (...) {}
             return {};
         }
     } catch (...) {
