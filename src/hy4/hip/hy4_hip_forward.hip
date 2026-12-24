@@ -649,7 +649,8 @@ struct Forward::Impl {
             }
         }
     } q6;
-    std::vector<std::filesystem::path> part_paths;  // the GGUF parts (decode_iu4: one pack beside each)
+    std::vector<std::filesystem::path> part_paths;  // GGUF parts or normalized HF checkpoint dir (sidecar discovery)
+    strix::hy4::TensorSourceKind source_kind = strix::hy4::TensorSourceKind::gguf;
     bool seam_bf16 = strix::envcfg::flag("STRIX_HY4_SEAM_BF16", true);  // exact BF16 layer-pipeline seam (24,576 B/row)
     void* seam = nullptr;  // [rmax][4][hidden] BF16 (or FP32 when !seam_bf16) X rows of a layer-pipeline window (stage of a layer split only)
     [[nodiscard]] std::size_t seam_fp32_row_bytes() const noexcept { return 4U * std::size_t{c.hidden} * sizeof(float); }
@@ -786,6 +787,7 @@ struct Forward::Impl {
         const auto t0 = std::chrono::steady_clock::now();
         const auto src_parts = source.part_paths();
         part_paths.assign(src_parts.begin(), src_parts.end());
+        source_kind = source.kind();
         report.source_identity = source.identity_tag();
         for (const auto l : c.engram_layers)
             if (l >= first && l < last) engram_w1[l] = alloc<float>(5U * std::size_t{c.hidden});
@@ -1565,7 +1567,22 @@ struct Forward::Impl {
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<std::unique_ptr<strix::lowbit_iu4::ConvertedPack>> packs;
         std::string pack_names;
-        if (!tapping)
+        if (!tapping) {
+            if (source_kind == strix::hy4::TensorSourceKind::pack_checkpoint) {
+                const bool any_admitted = std::ranges::any_of(w, [&](const auto& kv) {
+                    return kv.second.type == 8U && hp::set_admits(set, hp::decode_iu4_class(kv.first));
+                });
+                if (!any_admitted)
+                    throw std::invalid_argument("hy4 decode_iu4: no Q8_0 matrix of the classes " + set);
+                const auto path = hp::decode_iu4_pack(part_paths.at(0).string());
+                if (!std::filesystem::exists(path))
+                    throw std::invalid_argument(
+                        "hy4 decode_iu4: no calibrated pack " + path +
+                        " (offline strix-lowbit-calib-pack required; HF safetensors checkpoints have no calibrated IU4 pack yet)");
+                throw std::invalid_argument(
+                    "hy4 decode_iu4: calibrated pack " + path +
+                    " cannot be bound to an HF safetensors checkpoint yet (LowbitPack currently verifies single-file GGUF digests)");
+            }
             for (const auto& part : part_paths) {
                 // A part that holds no admitted Q8_0 matrix of this rank needs no pack (Hy4: the attention lives in part 1).
                 const auto info = gguf::read_file(part);
@@ -1585,7 +1602,7 @@ struct Forward::Impl {
                 }
                 pack_names += " pack=" + std::filesystem::path(path).filename().string() + ":" + id;
             }
-        else
+        } else
             strix::q6p::iu4::tap_open(tap);
         int device = 0;
         check(hipGetDevice(&device), "iu4 device");
@@ -1745,7 +1762,8 @@ struct Forward::Impl {
             for (std::size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ULL;
             return h;
         };
-        const std::string calib_dir = part_paths.at(0).string() + std::string(hp::decode_q6_calib_suffix);
+        const std::string base_part(hp::sidecar_base_path(part_paths.at(0).string()));
+        const std::string calib_dir = base_part + std::string(hp::decode_q6_calib_suffix);
         // stats of a calibrated copy over the source values (same sums as the requantizer's, from the stored bytes)
         const auto q6_stats = [](const std::vector<std::uint8_t>& src, const std::vector<std::uint8_t>& coded, std::uint32_t N,
                                  std::uint32_t K) {
@@ -1780,7 +1798,7 @@ struct Forward::Impl {
                 moments_layer = layer;
                 moments.reset();
                 factors.clear();
-                const auto path = hp::decode_q6_moments(part_paths.at(0).string(), static_cast<unsigned>(std::stoul(layer)));
+                const auto path = hp::decode_q6_moments(base_part, static_cast<unsigned>(std::stoul(layer)));
                 if (std::filesystem::exists(path)) {
                     moments.emplace(calib::MomentSet::read(path));
                     std::ifstream fin(path, std::ios::binary);
@@ -1870,6 +1888,10 @@ struct Forward::Impl {
             energy += stats.energy;
         }
         if (q6.copies.empty()) throw std::invalid_argument("hy4 decode_q6: no Q8_0 matrix of the classes " + q6_set);
+        if (qs.gptq && calibrated == 0U) {
+            std::fprintf(stderr, "hy4 decode_q6: :gptq requested but no calibration moments found in %s; falling back to RTN Q6P32\n",
+                         calib_dir.c_str());
+        }
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         report.queue_line += "decode q6 set=" + q6_set + " tensors=" + std::to_string(q6.copies.size()) + " other_format=" +
                              std::to_string(other) + " source_GiB=" + std::to_string(static_cast<double>(source_bytes) / 1073741824.0) +

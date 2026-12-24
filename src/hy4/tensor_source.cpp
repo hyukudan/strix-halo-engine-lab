@@ -297,9 +297,12 @@ bool json_f32(const serve::Json& obj, const char* key, float& out) {
 
 std::filesystem::path resolve_checkpoint_dir(const std::filesystem::path& p) {
     std::error_code ec;
-    if (std::filesystem::is_directory(p, ec)) return p;
-    if (p.has_parent_path() && !p.parent_path().empty()) return p.parent_path();
-    return std::filesystem::path(".");
+    std::filesystem::path dir = std::filesystem::is_directory(p, ec)
+        ? p
+        : (p.has_parent_path() && !p.parent_path().empty() ? p.parent_path() : std::filesystem::path("."));
+    auto s = dir.string();
+    while (s.size() > 1U && (s.back() == '/' || s.back() == '\\')) s.pop_back();
+    return std::filesystem::path(std::move(s));
 }
 
 Config parse_hf_config_with_checkpoint(const std::filesystem::path& checkpoint_dir,
@@ -548,8 +551,8 @@ private:
 class PackTensorSource final : public TensorSource {
 public:
     explicit PackTensorSource(const std::filesystem::path& checkpoint_path)
-        : root_paths_{checkpoint_path},
-          checkpoint_dir_(resolve_checkpoint_dir(checkpoint_path)) {
+        : root_paths_{resolve_checkpoint_dir(checkpoint_path)},
+          checkpoint_dir_(root_paths_.front()) {
         if (const auto st = w::PackCheckpoint::open(checkpoint_path.string(), checkpoint_); !st) {
             throw std::runtime_error("hy4 pack source: cannot open checkpoint " + checkpoint_path.string() + ": " + st.detail);
         }
