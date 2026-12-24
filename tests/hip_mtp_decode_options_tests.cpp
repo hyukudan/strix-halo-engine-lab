@@ -721,6 +721,40 @@ void request_draft_head_contract(){
     full.draft_vocab="file";
     const auto file=mtp_request_draft_head(full,prompt,4096,listed,true);
     require(!file.full && file.base_tokens==listed,"a resolved draft vocabulary is kept as the head's base rows");
+
+    // QWEN-2: default draft_context_vocab = 4096 (with =0 rollback) and prompt-token priority ahead of core32k base_tokens.
+    {
+        constexpr std::uint32_t qwen_vocab = 248320U;
+        MtpCliOptions q4;
+        q4.decode_policy.proposal_vocabulary_rows = 32768U;
+        q4.decode_policy.proposal_q4_0 = true;
+        std::vector<std::uint32_t> core32k(32768U);
+        for (std::uint32_t i = 0; i < 32768U; ++i) core32k[i] = i;
+        const std::vector<std::uint32_t> rare_prompt{200001U, 210002U, 240003U, 42U, 200001U};
+        const auto head = mtp_request_draft_head(q4, rare_prompt, qwen_vocab, core32k, false);
+        require(!head.full && head.context_capacity == 4096U,
+            "proposal policy reserves draft_context_vocab = 4096 by default");
+        require(head.base_tokens.size() == 32768U - 4096U,
+            "base rows fill cap - 4096 dynamic context slots");
+        require(head.base_tokens.size() >= 4U &&
+                head.base_tokens[0] == 200001U && head.base_tokens[1] == 210002U &&
+                head.base_tokens[2] == 240003U && head.base_tokens[3] == 42U,
+            "prompt tokens are prepended ahead of core32k base_tokens so rare prompt IDs are not dropped");
+        // Explicit =0 rollback restores zero dynamic context slots.
+        q4.draft_context_vocab = 0U;
+        q4.draft_context_vocab_explicit = true;
+        const auto rollback = mtp_request_draft_head(q4, rare_prompt, qwen_vocab, core32k, false);
+        require(!rollback.full && rollback.context_capacity == 0U && rollback.base_tokens.size() == 32768U &&
+                rollback.base_tokens[0] == 200001U,
+            "explicit draft_context_vocab=0 rolls back dynamic reservation while keeping prompt priority");
+        // Depth-1 confidence cut <= 0.35 preserves free R2 verify while keeping higher R4/R8 threshold.
+        q4.window_rows_set = {2U, 4U, 8U};
+        q4.decode_policy.confidence_cut = 0.75F;
+        q4.decode_policy.depth1_confidence_cut = 0.35F;
+        require(std::abs(mtp_draft_min_probability(q4) - 0.75F) < 1e-6F &&
+                std::abs(mtp_draft_depth1_min_probability(q4) - 0.35F) < 1e-6F,
+            "depth-1 min probability honors lower depth1_confidence_cut <= 0.35");
+    }
 }
 
 // The per-slot draft charge covers every head mtp_request_draft_head can build, for any prompt and either sampler.
@@ -857,6 +891,13 @@ int main(){try{
         "MTP draft vocabulary options require --mtp-draft-chain","draft vocabulary requires the chain");
     reject([]{auto a=request();a.insert(a.end(),{"--mtp-draft-chain","--mtp-draft-context-vocab","0"});return a;}(),
         "zero draft context cap rejected");
+    {
+        auto rb=request();
+        rb.insert(rb.end(),{"--mtp-draft-chain","--mtp-draft-vocab","base.u32","--mtp-draft-context-vocab=0"});
+        const auto parsed=parse(rb);
+        require(parsed.mtp.draft_context_vocab==0U && parsed.mtp.draft_context_vocab_explicit,
+            "explicit --mtp-draft-context-vocab=0 rollback accepted with a draft vocabulary subset");
+    }
     reject([]{auto a=request();a.insert(a.end(),{"--mtp-draft-chain","--mtp-draft-chain"});return a;}(),"duplicate draft chain rejected");
     reject([]{auto a=request();a.push_back("--mtp-draft-chain=1");return a;}(),"draft chain takes no value");
     reject({"decoder","target.gguf","1","--mtp-draft-chain"},"draft chain cannot select MTP");

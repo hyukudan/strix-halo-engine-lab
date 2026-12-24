@@ -259,9 +259,12 @@ struct MtpCliOptions {
     bool ngram_mode_explicit=false,copy_wide_explicit=false;
     // --mtp-draft-profile NAME: a qualified draft (strix/mtp_draft_profiles.hpp) whose identity and
     // provenance pins fill the sidecar options that are not given (a given pin must agree).
+    // Default dynamic context vocabulary reserved for compact/subset MTP draft heads (with explicit =0 rollback).
+    static constexpr std::uint32_t kDefaultDraftContextVocab = 4096U;
     std::string draft_profile;
     std::string draft_vocab;
     std::uint32_t draft_context_vocab=0;
+    bool draft_context_vocab_explicit=false;
     // Tiled MTP prompt (--known-prefix-window with the tiled prefill): the golden covers only the
     // first calibration_rows prompt pairs, replayed serially before the tiled prefill (0: default 8).
     std::uint32_t calibration_rows=0;
@@ -307,6 +310,16 @@ inline float mtp_draft_min_probability(const MtpCliOptions& m) {
     const auto* profile=find_mtp_draft_profile_by_sha256(m.sidecar_sha256);
     return mtp_depth_domain_min_probability(mtp_draft_backend_min_probability(profile,MtpDraftBackend::hip));
 }
+// Depth-1 (k = 1 -> R2 verify) minimum probability: where HIP's R2 verify owner already pads a plain R1
+// row to 2 rows, honor the model policy's lower depth1_confidence_cut (<= 0.35) on implicit min-p runs
+// while keeping confidence_cut (0.75/0.80) for depth >= 2 entering R4/R8.
+inline float mtp_draft_depth1_min_probability(const MtpCliOptions& m) {
+    const float base = mtp_draft_min_probability(m);
+    if (m.decode_policy.depth1_confidence_cut && !m.window_rows_set.empty() &&
+        (m.runtime_automatic || m.spec_min_p < 0.0))
+        return std::min(base, *m.decode_policy.depth1_confidence_cut);
+    return base;
+}
 // Storage of the drafter's projections: the profiled draft's target data (by sidecar SHA-256, like the min-p above),
 // the incumbent Q4_0 copies for any other sidecar; STRIX_MTP_DRAFT_Q4_ALL=0|1 overrides. Every binding of the draft
 // chain (CLI, cohort) and the prefix-state cache identity take this one value.
@@ -324,21 +337,33 @@ inline std::optional<float> mtp_profile_tier_min_probability(const MtpDraftProfi
        !single_request) return std::nullopt;
     return draft.hip_min_probability_fast;
 }
+// Dynamic context slots reserved for a compact/subset MTP draft head: defaults to 4096 when a
+// subset vocabulary or proposal cap is active, unless explicitly rolled back via --mtp-draft-context-vocab=0.
+inline std::uint32_t mtp_effective_draft_context_vocab(const MtpCliOptions& options, bool has_subset) noexcept {
+    if (options.draft_context_vocab_explicit) return options.draft_context_vocab;
+    if (options.draft_context_vocab != 0U) return options.draft_context_vocab;
+    return has_subset ? MtpCliOptions::kDefaultDraftContextVocab : 0U;
+}
 // Bind the shared ranking to the compact proposal head. Its row IDs still
 // address the full target vocabulary and the target head keeps its own storage.
 inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCliOptions& options,
     std::span<const std::uint32_t> prompt, std::uint32_t vocabulary) {
     const auto cap = std::min(vocabulary, options.decode_policy.proposal_vocabulary_rows);
     if (!cap) return;
-    const auto context = std::min(draft.context_capacity, cap - 1U);
+    const std::uint32_t requested_context = options.draft_context_vocab_explicit
+        ? options.draft_context_vocab
+        : (draft.context_capacity != 0U ? draft.context_capacity : mtp_effective_draft_context_vocab(options, true));
+    const auto context = std::min(requested_context, cap - 1U);
     const auto* profile = find_mtp_draft_profile_by_sha256(options.sidecar_sha256);
-    const auto ordered = draft.base_tokens.empty() ? prompt : std::span<const std::uint32_t>(draft.base_tokens);
     std::vector<std::uint32_t> ranked;
     if (profile) {
         const auto& target = profile->target;
         for (auto id = target.draft_control_first; id < target.draft_control_end; ++id) ranked.push_back(id);
     }
-    ranked.insert(ranked.end(), ordered.begin(), ordered.end());
+    // Always prepend prompt tokens ahead of static base_tokens (e.g. core32k.bin) so domain/identifier/CJK
+    // tokens from the prompt are admitted first instead of being truncated by the static subset.
+    ranked.insert(ranked.end(), prompt.begin(), prompt.end());
+    ranked.insert(ranked.end(), draft.base_tokens.begin(), draft.base_tokens.end());
     if (profile && ranked.size() < cap - context) {
         const auto ranked_prefix = std::min(profile->target.draft_prefix_rows, cap);
         for (std::uint32_t id = 0; id < ranked_prefix; ++id) ranked.push_back(id);
@@ -356,9 +381,14 @@ inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCli
 inline HipMtpDraftHeadConfig mtp_request_draft_head(const MtpCliOptions& options, std::span<const std::uint32_t> prompt,
     std::uint32_t vocabulary, std::vector<std::uint32_t> base_tokens, bool sampled_request) {
     HipMtpDraftHeadConfig draft;
-    draft.full = options.draft_vocab.empty() && !options.draft_context_vocab;
+    const bool subset = !options.draft_vocab.empty() || !base_tokens.empty() || options.draft_context_vocab != 0U;
+    draft.full = !subset;
+    const std::uint32_t configured_context = mtp_effective_draft_context_vocab(options, subset);
+    const std::uint32_t room = base_tokens.size() < vocabulary
+        ? static_cast<std::uint32_t>(vocabulary - base_tokens.size())
+        : 0U;
     draft.base_tokens = std::move(base_tokens);
-    draft.context_capacity = options.draft_context_vocab;
+    draft.context_capacity = subset ? std::min(configured_context, room) : 0U;
     draft.q4 = options.draft_q4;
     if (!sampled_request) apply_mtp_proposal_policy(draft, options, prompt, vocabulary);
     return draft;
@@ -370,10 +400,12 @@ inline std::uint64_t mtp_request_draft_head_bytes(const MtpCliOptions& options, 
     std::uint32_t hidden, bool runner_up) {
     const auto row = [&](bool q4) { return static_cast<std::uint64_t>(hidden / 32U) * (q4 ? 18U : 34U); };
     spec::MtpDraftHeadShape configured;
-    configured.full = options.draft_vocab.empty() && !options.draft_context_vocab;
+    const bool subset = !options.draft_vocab.empty() || options.draft_context_vocab != 0U;
+    configured.full = !subset;
     configured.vocabulary = vocabulary; configured.runner_up = runner_up; configured.row_bytes = row(options.draft_q4);
     configured.capacity = std::min<std::uint64_t>(vocabulary,
-        HipMtpDraftHead::vocabulary_capacity_bound(options.draft_vocab, vocabulary) + options.draft_context_vocab);
+        HipMtpDraftHead::vocabulary_capacity_bound(options.draft_vocab, vocabulary) +
+        mtp_effective_draft_context_vocab(options, subset));
     auto bytes = spec::mtp_draft_head_bytes(configured);
     if (const auto cap = std::min(vocabulary, options.decode_policy.proposal_vocabulary_rows)) {
         spec::MtpDraftHeadShape proposal;
@@ -2795,8 +2827,11 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
         throw std::invalid_argument("MTP window HC rows require an actual target window");
     if((m.window_qsa_rows || m.window_prefix) && (!m.window_rows || m.metadata_only))
         throw std::invalid_argument("MTP window QSA rows and prefix acceptance require an actual target window");
-    if((!m.draft_vocab.empty() || m.draft_context_vocab || m.draft_exact || m.draft_q4) && !m.draft_chain)
+    if((!m.draft_vocab.empty() || m.draft_context_vocab || m.draft_context_vocab_explicit || m.draft_exact || m.draft_q4) && !m.draft_chain)
         throw std::invalid_argument("MTP draft vocabulary options require --mtp-draft-chain");
+    if(m.draft_context_vocab_explicit && m.draft_context_vocab==0U && m.draft_vocab.empty() &&
+       !strix::envcfg::flag("STRIX_MTP_DECODE_POLICY",false) && !strix::envcfg::flag("STRIX_MTP_FLASH_POLICY",false))
+        throw std::invalid_argument("MTP draft context vocabulary cap must be 1..uint32");
     if(m.ngram_draft && (!m.draft_chain || !m.window_rows || !m.window_prefix || !mtp_history_sampling_admissible(m) ||
        m.metadata_only || !m.cohort.empty()))
         throw std::invalid_argument("--mtp-ngram-draft requires --mtp-draft-chain, prefix target windows, greedy or rejection sampling, and one request");
@@ -3494,7 +3529,10 @@ inline void resolve_mtp_decode_policies(Options& o, const ModelContract& model) 
     const bool vocabulary = strix::envcfg::flag("STRIX_MTP_DECODE_VOCAB", true) &&
         (!legacy || strix::envcfg::flag("STRIX_MTP_FLASH_VOCAB", true));
     for (auto* policy : {&m.decode_policy, &m.shared_decode_policy}) {
-        if (!confidence) policy->confidence_cut.reset();
+        if (!confidence) {
+            policy->confidence_cut.reset();
+            policy->depth1_confidence_cut.reset();
+        }
         if (!vocabulary) {
             policy->proposal_vocabulary_rows = 0U;
             policy->proposal_q4_0 = false;

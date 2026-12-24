@@ -91,6 +91,7 @@
 #include "strix/profile/drafter.hpp"
 #include "strix/spec/dflash/post_mix_drafter.hpp"
 #include "strix/spec/dflash/post_mix_ledger.hpp"
+#include "strix/spec/mtp/mtp_window_controller.hpp"
 #include "strix/spec/target_tap.hpp"
 #endif
 #include "strix/qwen_weight_packs.hpp"
@@ -313,15 +314,22 @@ Options parse(int argc, char** argv) {
     }
     if (o.dflash_dir.empty() && (!o.dflash_tap.empty() || o.dflash_block != 0U))
         throw std::invalid_argument("--dflash-tap / --dflash-block require --dflash DIR");
-    if (!o.dflash_dir.empty() && request.engine.mtp_sidecar_gguf.empty()) {
-        request.auto_mtp = false;
-        request.no_mtp = true;
-    }
     if (o.mtp_depth == 0 && request.engine.mtp_sidecar_gguf.empty()) request.no_mtp = true;
-    request.auto_mtp = request.auto_mtp && o.mtp_depth != 0U;
+    request.auto_mtp = cuda_qwen_serve::should_enable_auto_mtp(request.no_mtp, o.mtp_depth) && request.auto_mtp;
     if (const char* v = ::strix::levers::raw("STRIX_QRTX_COHORT"); v && v[0] == '0') o.http_slots = 1;
     if (o.http_slots == 0) throw std::invalid_argument("--http-slots must be >= 1");
-    const auto resolved = qo::resolve(request, qo::Entry::serve);
+    const auto resolved = [&] {
+        try {
+            return qo::resolve(request, qo::Entry::serve);
+        } catch (const strix::session::Qwen4DrafterRefusal&) {
+            // Under --dflash without a companion MTP sidecar beside the model, fall back cleanly to
+            // DFlash-2 + ContextDraft lookup rather than refusing startup.
+            if (o.dflash_dir.empty() || !request.engine.mtp_sidecar_gguf.empty()) throw;
+            request.auto_mtp = false;
+            request.no_mtp = true;
+            return qo::resolve(request, qo::Entry::serve);
+        }
+    }();
     o.engine = resolved.config;
     o.resolved_profile = resolved.resolution.profile;
     {
@@ -559,18 +567,66 @@ public:
                 b.pressure = {static_cast<unsigned>(policy::miss_window), static_cast<unsigned>(policy::miss_trigger)};
                 b.shortlist_default = policy::default_on;
             }
+            const std::uint32_t route_cap = std::min<std::uint32_t>(
+                o.dflash_block != 0U ? o.dflash_block : qc::kWindowRows,
+                std::min<std::uint32_t>(engine.window_capacity(),
+                    static_cast<std::uint32_t>(sp::OnlineStepCostModel::kMaxWidthBuckets)));
+            const bool width_adapt = strix::mtp_external_width_adapt_default();
+            const char* const burst_control = strix::levers::raw("STRIX_MTP_BURST_DEPTH");
+            const bool burst_off = burst_control != nullptr && std::string_view(burst_control) == "0";
+            const bool burst_on = burst_control != nullptr && std::string_view(burst_control) != "0";
+            if (qx::kShape.name == strix::model_data::qwen4_35b_a3b::name && route_cap >= 2U) {
+                namespace burst = strix::model_data::qwen4_35b_a3b::drafter::policy::burst;
+                sp::dflash::WidthPlannerConfig cfg;
+                cfg.block = std::min<std::uint32_t>({static_cast<std::uint32_t>(burst::max_block), route_cap, sp::kVerifyOptMaxBlock});
+                cfg.lanes = 1U;
+                cfg.solo_verify_rows = cfg.block;
+                cfg.max_total_rows = route_cap;
+                cfg.context_block_tokens = static_cast<std::uint32_t>(burst::context_block_tokens);
+                cfg.burst.b8_to_b16_promote = static_cast<std::uint32_t>(burst::b8_to_b16_promote);
+                cfg.burst.b16_hold_min = static_cast<std::uint32_t>(burst::b16_hold_min);
+                cfg.burst.b4_enter_ema = burst::b4_enter_ema;
+                cfg.burst.b4_recover_min = static_cast<std::uint32_t>(burst::b4_recover_min);
+                cfg.burst.ema_alpha = burst::ema_alpha;
+                cfg.burst.initial_ema = burst::initial_ema;
+                cfg.micro_tree.max_total_rows = cfg.block;
+                cfg.micro_tree.min_free_rows = cfg.block;
+                cfg.micro_tree.max_branch_rows = cfg.block;
+                cfg.micro_tree.max_log_margin = 1.0;
+                cfg.micro_tree.min_top2_mass = 1.0;
+                cfg.cost.ema_alpha = burst::cost_ema_alpha;
+                cfg.cost.width_bucket_count = route_cap;
+                for (std::uint32_t rows = 1U; rows <= route_cap; ++rows) cfg.cost.width_buckets[rows - 1U] = rows;
+                constexpr std::size_t n_anchors = sizeof(burst::cost_ctx_anchors) / sizeof(burst::cost_ctx_anchors[0]);
+                cfg.cost.ctx_anchor_count = n_anchors;
+                for (std::size_t i = 0; i < n_anchors; ++i)
+                    cfg.cost.ctx_anchors[i] = static_cast<std::uint32_t>(burst::cost_ctx_anchors[i]);
+                cfg.cost.shape_base_ms = burst::cost_shape[0];
+                cfg.cost.shape_per_row_ms = burst::cost_shape[1];
+                cfg.cost.shape_per_ctx_block_ms = burst::cost_shape[2];
+                cfg.cost.draft_ms = burst::cost_shape[3];
+                cfg.cost.overhead_ms = burst::cost_shape[4];
+                cfg.survival.tail_step_slope = burst::tail_step_slope;
+                b.width_planner = cfg;
+                b.pass_max_block = static_cast<std::uint32_t>(burst::max_block);
+                b.width_adapt = width_adapt;
+                b.width_cut = burst_on || (width_adapt && !burst_off);
+                b.pass_carry = b.width_adapt && !burst_off && strix::mtp_external_pass_carry_default();
+            }
             drafter_ = std::make_unique<sp::dflash::PostMixDrafter>(b);
             proposer_ = drafter_->block_proposer();
+            // When no companion MTP sidecar is loaded, keep burst gears + logistic width_cut active
+            // without wasting SourceArbiter owner-probe cycles yielding to an absent owner drafter.
+            if (b.width_adapt && (!engine.has_mtp() || o.mtp_depth == 0U))
+                (void)proposer_->sampling(0.0, 0ULL, true);
             const auto& c = drafter_->config();
-            const std::uint32_t cap = std::min(c.block, engine.window_capacity());
-            std::uint32_t default_block = cap;
-            if (qx::kShape.name == strix::model_data::qwen4_35b_a3b::name && c.block >= 8U) {
-                default_block = std::min<std::uint32_t>(
-                    static_cast<std::uint32_t>(
-                        strix::model_data::qwen4_35b_a3b::drafter::policy::block_default_rows::cuda),
-                    cap);
-            }
-            max_block_ = o.dflash_block != 0U ? std::min(o.dflash_block, cap) : default_block;
+            const std::uint32_t model_default_cuda =
+                qx::kShape.name == strix::model_data::qwen4_35b_a3b::name
+                    ? static_cast<std::uint32_t>(
+                          strix::model_data::qwen4_35b_a3b::drafter::policy::block_default_rows::cuda)
+                    : 0U;
+            max_block_ = cuda_qwen_serve::default_dflash_block_rows(
+                c.block, engine.window_capacity(), model_default_cuda, b.width_cut, o.dflash_block);
             if (max_block_ < 2U)
                 throw std::invalid_argument("--dflash: effective block size must be >= 2");
             std::string taps;
@@ -863,6 +919,15 @@ public:
             return true;
         };
         const bool copy = qc::speculation_enabled() && job.ngram_draft.value_or(qc::context_mode_default() != qc::ContextMode::off);
+        const qc::ContextMode ctx_mode = !job.ngram_draft ? qc::context_mode_default()
+            : !*job.ngram_draft ? qc::ContextMode::off
+            : qc::context_mode_default() != qc::ContextMode::off ? qc::context_mode_default() : qc::ContextMode::first;
+        std::unique_ptr<qc::ContextDraft> dflash_ctx;
+        if (use_dflash && cuda_qwen_serve::should_build_context_draft(
+                sampler.has_value(), qc::speculation_enabled(), ctx_mode != qc::ContextMode::off)) {
+            dflash_ctx = std::make_unique<qc::ContextDraft>(ctx_mode);
+            dflash_ctx->drafter.reset(std::span<const std::uint32_t>(job.prompt.data(), n - 1));
+        }
         QwenGreedyLane lane(e_, pos, mtp ? std::min(depth, qc::kWindowRows - 1U) : 0U, o_.min_p, copy);
         std::optional<serve::LaneSpeculator> speculator;
         serve::CohortConfig::LaneSpeculation lane_config;
@@ -895,22 +960,65 @@ public:
             std::vector<std::uint32_t> rows{pending};
             std::vector<float> probs;
             bool dflash_proposed = false;
+            bool copy_first = false;
+            std::uint32_t model_prefix = 0U;
             // Config::defer_prompt_mtp: the prompt's MTP rows are not computed yet; they only feed drafts, so this step
             // verifies the pending token alone and enqueues them after the verify
             const bool defer_step = mtp && e_.mtp_deferred(0);
-            if (use_dflash) {
-                const auto budget = static_cast<std::uint32_t>(
-                    std::min<std::uint64_t>({cap - pos, job.max_tokens - st.generated_tokens, dflash_->max_block()}));
-                if (budget > 1U) {
+            const auto dflash_budget = use_dflash
+                ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                      {cap - pos, job.max_tokens - st.generated_tokens, dflash_->max_block()}))
+                : 1U;
+            if (dflash_ctx) {
+                dflash_ctx->copy_first = false;
+                std::vector<std::uint32_t> copy_tokens;
+                std::vector<double> acceptance;
+                const auto h0 = Clock::now();
+                if (dflash_budget <= 1U) {
+                    (void)dflash_ctx->drafter.begin_cycle(pending, {}, 0, 0, acceptance, o_.min_p);
+                } else {
+                    const std::uint32_t max_rows_left = static_cast<std::uint32_t>(std::max<std::uint64_t>(
+                        std::min<std::uint64_t>({cap - pos, job.max_tokens - st.generated_tokens,
+                                                 e_.window_capacity(), qc::kMaxWindowRows}), 1U));
+                    const std::uint32_t req_wide = std::min(job.copy_rows ? job.copy_rows : qc::copy_rows_default(),
+                                                            e_.window_capacity());
+                    const std::uint32_t wide_rows = qc::clamp_wide_copy_rows(req_wide, max_rows_left);
+                    const int sw = qc::copy_wide_switch();
+                    const bool wide_on = job.copy_rows ? wide_rows > qc::kWindowRows
+                        : sw < 0 ? qc::copy_wide_pays(wide_rows, qc::copy_wide_model()) : sw == 1;
+                    bool wide = false;
+                    if (wide_on && wide_rows > qc::kWindowRows && dflash_ctx->copy_edit) {
+                        copy_tokens = dflash_ctx->drafter.propose_wide(pending, wide_rows - 1U, qc::copy_wide_accept_default());
+                        wide = !copy_tokens.empty();
+                    }
+                    if (!wide) {
+                        copy_tokens = dflash_ctx->drafter.begin_copy_cycle(
+                            pending, dflash_budget - 1U, acceptance, o_.min_p, dflash_ctx->mtp_expected);
+                        if (copy_tokens.size() > dflash_budget - 1U) copy_tokens.resize(dflash_budget - 1U);
+                    }
+                }
+                dflash_ctx->host_us += std::chrono::duration<double, std::micro>(Clock::now() - h0).count();
+                if (!copy_tokens.empty()) {
+                    copy_first = true;
+                    dflash_ctx->copy_first = true;
+                    ++dflash_ctx->copy_first_steps;
+                    dflash_ctx->context_rows += copy_tokens.size();
+                    rows.insert(rows.end(), copy_tokens.begin(), copy_tokens.end());
+                    st.ngram_rows += copy_tokens.size();
+                }
+            }
+            if (use_dflash && !copy_first) {
+                if (dflash_budget > 1U) {
                     std::vector<std::uint32_t> cand;
-                    dflash_proposed = dflash_->propose(pending, pos, budget - 1U, cand);
+                    dflash_proposed = dflash_->propose(pending, pos, dflash_budget - 1U, cand);
                     if (dflash_proposed) {
                         rows.insert(rows.end(), cand.begin(), cand.end());
+                        model_prefix = static_cast<std::uint32_t>(cand.size());
                         st.proposed += cand.size();
                     }
                 }
             }
-            if (!dflash_proposed && mtp && !defer_step) {
+            if (!copy_first && !dflash_proposed && mtp && !defer_step) {
                 const std::uint32_t want = dh.on() ? dh.plan(depth) : depth;
                 const auto td = Clock::now();
                 const auto d = e_.draft(pending, want, dh.on() ? dh.min_p() : o_.min_p);
@@ -921,17 +1029,39 @@ public:
                     if (probs.size() > d.tokens.size()) probs.resize(d.tokens.size());
                 }
                 rows.insert(rows.end(), d.tokens.begin(), d.tokens.end());
+                model_prefix = static_cast<std::uint32_t>(d.tokens.size());
                 st.proposed += d.tokens.size();
+            }
+            if (dflash_ctx && !copy_first && dflash_budget > 1U) {
+                const auto draft_span = std::span<const std::uint32_t>(rows).subspan(1);
+                std::vector<double> acceptance;
+                const auto h0 = Clock::now();
+                auto ext = dflash_ctx->drafter.begin_cycle(
+                    pending, draft_span, draft_span.size(), dflash_budget - 1U, acceptance, o_.min_p, 0.0);
+                if (!dflash_ctx->deliver_extension) { dflash_ctx->drafter.discard_selection(); ext.clear(); }
+                dflash_ctx->host_us += std::chrono::duration<double, std::micro>(Clock::now() - h0).count();
+                if (!ext.empty()) {
+                    const std::size_t kept = std::min<std::size_t>(dflash_ctx->drafter.kept_drafts(), draft_span.size());
+                    if (kept < draft_span.size()) st.proposed -= draft_span.size() - kept;
+                    rows.resize(1U + kept);
+                    for (std::size_t idx = 0; idx < ext.size() && rows.size() < dflash_budget; ++idx) rows.push_back(ext[idx]);
+                    const std::size_t added = (rows.size() - 1U) - kept;
+                    ++dflash_ctx->extended_steps;
+                    dflash_ctx->context_rows += added;
+                    st.ngram_rows += added;
+                    model_prefix = static_cast<std::uint32_t>(kept);
+                }
             }
             const auto room = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows.size(), cap - pos));
             rows.resize(room);
             bool selected = false;
-            if (!dflash_proposed && dh.on() && !defer_step) {
+            if (!copy_first && !dflash_proposed && dh.on() && !defer_step) {
                 probs.resize(std::min<std::size_t>(probs.size(), rows.size() - 1));
                 if (probs.size() + 1 == rows.size()) {
                     const auto before = rows.size();
                     rows.resize(dh.select(probs));
                     st.proposed -= before - rows.size();
+                    model_prefix = static_cast<std::uint32_t>(rows.size() - 1U);
                     selected = true;
                 }  // 1 = serial step
             }
@@ -966,9 +1096,37 @@ public:
                     std::span<const std::uint32_t>(rows).subspan(1), verified));
             }
             e_.commit(keep);
+            const std::uint32_t verified_drafts = rows.size() > 0U ? static_cast<std::uint32_t>(rows.size() - 1U) : 0U;
+            const std::uint32_t model_verified = std::min(model_prefix, verified_drafts);
+            const std::uint32_t model_accepted = std::min(model_verified, keep - 1U);
+            const std::uint32_t ctx_accepted = (keep - 1U) - model_accepted;
             if (use_dflash) {
+                const bool dflash_cycle = dflash_proposed && model_verified > 0U;
                 dflash_->committed({pending, pos, verified.first(keep),
-                                    static_cast<std::uint32_t>(rows.size() - 1U), keep - 1U, dflash_proposed});
+                                    dflash_cycle ? model_verified : verified_drafts,
+                                    dflash_cycle ? model_accepted : keep - 1U, dflash_cycle});
+            }
+            if (dflash_ctx) {
+                const auto h0 = Clock::now();
+                dflash_ctx->drafter.finish_cycle(verified.first(keep), verified_drafts, keep - 1U);
+                dflash_ctx->host_us += std::chrono::duration<double, std::micro>(Clock::now() - h0).count();
+                if (verified_drafts > 0U) {
+                    dflash_ctx->accept_s = 0.9 * dflash_ctx->accept_s + static_cast<double>(keep - 1U);
+                    dflash_ctx->accept_t = 0.9 * dflash_ctx->accept_t +
+                        static_cast<double>((keep - 1U) + (keep - 1U < verified_drafts ? 1U : 0U));
+                }
+                if (dflash_ctx->copy_first) {
+                    dflash_ctx->context_accepted += keep - 1U;
+                    if (rows.size() > qc::kWindowRows) {
+                        ++dflash_ctx->wide_steps;
+                        dflash_ctx->wide_rows += verified_drafts;
+                        dflash_ctx->wide_accepted += keep - 1U;
+                    }
+                } else if (dflash_budget > 1U) {
+                    dflash_ctx->mtp_expected = dflash_ctx->mtp_expected < 0.0
+                        ? static_cast<double>(model_accepted)
+                        : 0.75 * dflash_ctx->mtp_expected + 0.25 * static_cast<double>(model_accepted);
+                }
             }
             if (chosen.receipt) chosen.receipt->publish();
             if (defer_step) e_.mtp_settle(0);  // no host wait; the next draft reads them in stream order
@@ -978,7 +1136,8 @@ public:
                 else dh.skip();
             }
             ++st.cycles;
-            st.accepted += keep - 1;
+            st.accepted += model_accepted;
+            st.ngram_accepted += ctx_accepted;
             pos += keep;
             pending = verified[keep - 1];
             if (!deliver(verified.first(keep))) break;
@@ -1429,7 +1588,8 @@ private:
         // configured mode (first when the server's is off); unset = the server's mode
         const qc::ContextMode mode = !job.ngram_draft ? context_mode_
             : !*job.ngram_draft ? qc::ContextMode::off : context_mode_ != qc::ContextMode::off ? context_mode_ : qc::ContextMode::first;
-        if (!s.sampler && mtp_ && mode != qc::ContextMode::off) {
+        if (cuda_qwen_serve::should_build_context_draft(
+                s.sampler.has_value(), qc::speculation_enabled(), mode != qc::ContextMode::off)) {
             // the drafter's context is what the session holds; the pending (last prompt) token joins at the first step
             s.ctx_build = std::async(std::launch::async,
                 [mode, prompt = std::vector<std::uint32_t>(job.prompt.begin(), job.prompt.begin() + static_cast<std::ptrdiff_t>(s.n - 1))] {
@@ -1721,16 +1881,75 @@ private:
             std::min<std::uint64_t>({cap - stream.position, remaining, dflash_->max_block()}));
         std::vector<std::uint32_t> rows{stream.pending};
         bool proposed = false;
-        if (room > 1U) {
+        bool copy_first = false;
+        std::uint32_t model_prefix = 0U;
+        if (s.ctx) {
+            s.ctx->copy_first = false;
+            std::vector<std::uint32_t> copy_tokens;
+            std::vector<double> acceptance;
+            const auto h0 = Clock::now();
+            if (room <= 1U) {
+                (void)s.ctx->drafter.begin_cycle(stream.pending, {}, 0, 0, acceptance, o_.min_p);
+            } else {
+                const std::uint32_t max_rows_left = static_cast<std::uint32_t>(std::max<std::uint64_t>(
+                    std::min<std::uint64_t>({cap - stream.position, remaining, e_.window_capacity(), qc::kMaxWindowRows}), 1U));
+                const std::uint32_t req_wide = std::min(stream.copy_rows ? stream.copy_rows : qc::copy_rows_default(),
+                                                        e_.window_capacity());
+                const std::uint32_t wide_rows = qc::clamp_wide_copy_rows(req_wide, max_rows_left);
+                const int sw = qc::copy_wide_switch();
+                const bool wide_on = stream.copy_rows ? wide_rows > qc::kWindowRows
+                    : sw < 0 ? qc::copy_wide_pays(wide_rows, qc::copy_wide_model()) : sw == 1;
+                bool wide = false;
+                if (wide_on && wide_rows > qc::kWindowRows && s.ctx->copy_edit) {
+                    copy_tokens = s.ctx->drafter.propose_wide(stream.pending, wide_rows - 1U, qc::copy_wide_accept_default());
+                    wide = !copy_tokens.empty();
+                }
+                if (!wide) {
+                    copy_tokens = s.ctx->drafter.begin_copy_cycle(
+                        stream.pending, room - 1U, acceptance, o_.min_p, s.ctx->mtp_expected);
+                    if (copy_tokens.size() > room - 1U) copy_tokens.resize(room - 1U);
+                }
+            }
+            s.ctx->host_us += std::chrono::duration<double, std::micro>(Clock::now() - h0).count();
+            if (!copy_tokens.empty()) {
+                copy_first = true;
+                s.ctx->copy_first = true;
+                ++s.ctx->copy_first_steps;
+                s.ctx->context_rows += copy_tokens.size();
+                rows.insert(rows.end(), copy_tokens.begin(), copy_tokens.end());
+            }
+        }
+        if (!copy_first && room > 1U) {
             std::vector<std::uint32_t> cand;
             proposed = dflash_->propose(stream.pending, stream.position, room - 1U, cand);
-            if (proposed) rows.insert(rows.end(), cand.begin(), cand.end());
+            if (proposed) {
+                rows.insert(rows.end(), cand.begin(), cand.end());
+                model_prefix = static_cast<std::uint32_t>(cand.size());
+            }
         }
-        if (!proposed && mtp_ && room > 1U && !e_.mtp_deferred(stream.session)) {
+        if (!copy_first && !proposed && mtp_ && room > 1U && !e_.mtp_deferred(stream.session)) {
             const auto depth = std::min<std::uint32_t>(o_.mtp_depth, std::min(room - 1U, qc::kWindowRows - 1U));
             if (depth > 0U) {
                 const auto d = e_.draft(stream.session, stream.pending, depth, o_.min_p);
                 rows.insert(rows.end(), d.tokens.begin(), d.tokens.end());
+                model_prefix = static_cast<std::uint32_t>(d.tokens.size());
+            }
+        }
+        if (s.ctx && !copy_first && room > 1U) {
+            const auto draft_span = std::span<const std::uint32_t>(rows).subspan(1);
+            std::vector<double> acceptance;
+            const auto h0 = Clock::now();
+            auto ext = s.ctx->drafter.begin_cycle(
+                stream.pending, draft_span, draft_span.size(), room - 1U, acceptance, o_.min_p, 0.0);
+            if (!s.ctx->deliver_extension) { s.ctx->drafter.discard_selection(); ext.clear(); }
+            s.ctx->host_us += std::chrono::duration<double, std::micro>(Clock::now() - h0).count();
+            if (!ext.empty()) {
+                const std::size_t kept = std::min<std::size_t>(s.ctx->drafter.kept_drafts(), draft_span.size());
+                rows.resize(1U + kept);
+                for (std::size_t idx = 0; idx < ext.size() && rows.size() < room; ++idx) rows.push_back(ext[idx]);
+                ++s.ctx->extended_steps;
+                s.ctx->context_rows += (rows.size() - 1U) - kept;
+                model_prefix = static_cast<std::uint32_t>(kept);
             }
         }
         const auto verified_res = e_.verify_cohort(
@@ -1767,12 +1986,41 @@ private:
         }
         e_.commit_cohort({keep});
         if (chosen.receipt) chosen.receipt->publish();
+        const std::uint32_t verified_drafts = rows.size() > 0U ? static_cast<std::uint32_t>(rows.size() - 1U) : 0U;
+        const std::uint32_t model_verified = std::min(model_prefix, verified_drafts);
+        const std::uint32_t model_accepted = std::min(model_verified, keep - 1U);
+        const bool dflash_cycle = proposed && model_verified > 0U;
         dflash_->committed({stream.pending, stream.position, verified.first(keep),
-                            static_cast<std::uint32_t>(rows.size() - 1U), keep - 1U, proposed});
+                            dflash_cycle ? model_verified : verified_drafts,
+                            dflash_cycle ? model_accepted : keep - 1U, dflash_cycle});
         step.tokens.assign(verified.begin(), verified.begin() + keep);
-        step.drafted = static_cast<std::uint32_t>(rows.size() - 1U);
-        step.mtp_proposed = step.drafted;
-        step.mtp_accepted = keep - 1U;
+        step.drafted = model_verified;
+        step.mtp_proposed = model_verified;
+        step.context_proposed = verified_drafts - model_verified;
+        step.mtp_accepted = model_accepted;
+        step.context_accepted = (keep - 1U) - model_accepted;
+        if (s.ctx) {
+            const auto h0 = Clock::now();
+            s.ctx->drafter.finish_cycle(step.tokens, verified_drafts, keep - 1U);
+            s.ctx->host_us += std::chrono::duration<double, std::micro>(Clock::now() - h0).count();
+            if (verified_drafts > 0U) {
+                s.ctx->accept_s = 0.9 * s.ctx->accept_s + static_cast<double>(keep - 1U);
+                s.ctx->accept_t = 0.9 * s.ctx->accept_t +
+                    static_cast<double>((keep - 1U) + (keep - 1U < verified_drafts ? 1U : 0U));
+            }
+            if (s.ctx->copy_first) {
+                s.ctx->context_accepted += keep - 1U;
+                if (rows.size() > qc::kWindowRows) {
+                    ++s.ctx->wide_steps;
+                    s.ctx->wide_rows += verified_drafts;
+                    s.ctx->wide_accepted += keep - 1U;
+                }
+            } else if (room > 1U) {
+                s.ctx->mtp_expected = s.ctx->mtp_expected < 0.0
+                    ? static_cast<double>(model_accepted)
+                    : 0.75 * s.ctx->mtp_expected + 0.25 * static_cast<double>(model_accepted);
+            }
+        }
         stream.position += keep;
         stream.pending = step.tokens.back();
         return step;
@@ -1805,8 +2053,9 @@ private:
         std::vector<qc::StreamStep> r;
         const auto ts = Clock::now();
         try {
-            const bool dflash_lone = dflash_ && live.size() == 1U && live.front() == dflash_owner_ &&
-                !opt.sample_row && !inflight_;
+            const bool dflash_lone = cuda_qwen_serve::can_step_dflash_lone(
+                dflash_ != nullptr, live.size(), live.front() == dflash_owner_,
+                opt.sample_row != nullptr, inflight_ == dflash_owner_);
             const bool lane = !dflash_lone && live.size() == 1U && !opt.sample_row && !inflight_ &&
                 !live.front()->transaction && !streams.front().copy_rows && !streams.front().window_rows &&
                 (mtp_ || live.front()->ctx);
@@ -2195,8 +2444,8 @@ int main(int argc, char** argv) {
             status.set("expert_dispatch", qo::expert_dispatch_json(o.engine, engine.weight_pack_id(), engine.native_experts(), engine.moe_rows()));
             status.set("prefix_cache", serve::parse_json(prefix_cache.stats_json()));
             status.set("device", serve::parse_json(device_json));
-            status.set("speculation", mtp_windows || dflash_windows || (o.http_slots == 1U &&
-                qc::speculation_enabled() && qc::context_mode_default() != qc::ContextMode::off));
+            status.set("speculation", mtp_windows || dflash_windows ||
+                (qc::speculation_enabled() && qc::context_mode_default() != qc::ContextMode::off));
             status.set("lane_speculation", mtp_windows && o.http_slots > 1U && qc::round_cost_enabled());
             if (dflash_ptr) status.set("dflash", serve::parse_json(dflash_ptr->status_json()));
         };

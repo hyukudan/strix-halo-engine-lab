@@ -5374,6 +5374,7 @@ static int run_decode_entry(
                 policy.checkpoint_retained_byte_budget = options.mtp.window_checkpoint_bytes;
                 policy.total_retained_byte_budget = options.mtp.window_total_bytes - retained_total;
                 policy.min_probability = strix::decode_cli::mtp_draft_min_probability(options.mtp);
+                policy.depth1_min_probability = strix::decode_cli::mtp_draft_depth1_min_probability(options.mtp);
                 const char* controller = strix::levers::raw("STRIX_MTP_CONTROLLER");
                 const bool priced = strix::mtp_priced_minp(options.product_profile.is_turbo(),
                     options.baseline,controller?controller:"");
