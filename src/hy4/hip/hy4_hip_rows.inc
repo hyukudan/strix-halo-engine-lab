@@ -61,6 +61,9 @@ struct VerifyRows {
     // the window's routed experts in the union rows form (each distinct expert read once; bitwise == the per-row loop).
     // Default from STRIX_HY4_ROWS_EXPERT_UNION; Forward::set_rows_expert_union overrides.
     bool expert_union = false;
+    // Same-input Q8_0 verify-row attention group (STRIX_HY4_VERIFY_ATTN_GROUP) and paired FFN GLU (STRIX_HY4_VERIFY_Q8_GLU).
+    bool attn_group = true;
+    bool q8_glu = true;
     std::uint8_t* greedy_partials = nullptr;
     std::uint64_t greedy_bytes = 0;
     std::size_t engram_row_bytes = 0;
@@ -87,6 +90,8 @@ void allocate_verify() {
     const std::size_t R = vr.max, h = c.hidden, hmax = 64U * c.v_head, row = c.kv_lora + c.qk_rope, K = c.top_k, L = c.latent;
     const std::size_t qmax = 64U * std::size_t{c.qk_head()};
     vr.expert_union = rows::expert_union_enabled();
+    vr.attn_group = rows::verify_attn_group_enabled();
+    vr.q8_glu = rows::verify_q8_glu_enabled();
     vr.x0 = alloc<float>(R * 4U * h); vr.x1 = alloc<float>(R * 4U * h);
     vr.u = alloc<float>(R * h); vr.xn = alloc<float>(R * h); vr.f = alloc<float>(R * h);
     vr.partial = alloc<float>(std::max(hcc::mix_partial_floats<kSub>(vr.max, c.hidden), hcc::mix_partial_floats<kHead>(vr.max, c.hidden)));
@@ -235,6 +240,36 @@ void linear_vrows_w(const std::uint8_t* weights, std::uint32_t type, const float
     launch_hip_dense_rows(v, s);
     if (round) glu::launch_epilogue<glu::Round::bf16>(y, bias, outputs, total, y, s);
     check(hipGetLastError(), "linear verify rows launch");
+}
+// Same-input Q8_0 verify-row projections (each a rounded linear_vrows / linear_vrows_range call) in ONE launch per
+// <= 8-row window of the shared q8_rows::LinearGroupF32 / LinearGroupRowsF32<R>. Each part writes tight rows
+// [R][p.r.count] starting at p.y (no + p.r.first offset, matching linear_vrows_range). Returns false without launching
+// if any part cannot join the group (rot-lut, IU4, mixed/sliced Q6, non-Q8_0, unaligned count, or switch off).
+bool try_linear_group_vrows(const float* x, std::uint32_t width, std::uint32_t R,
+                            std::initializer_list<GroupPart> parts) {
+    if (!decode_fuse || !store_epilogue || !attn_group || !vr.attn_group || R == 0U || width % 32U != 0U ||
+        parts.size() == 0U || parts.size() > strix::q8_rows::kMaxSegments || strix::q6p::iu4::tap_active())
+        return false;
+    std::array<strix::q8_rows::LinearGroupSegment, strix::q8_rows::kMaxSegments> segs{};
+    std::size_t count = 0U, with_q6 = 0U;
+    bool any_sliced = false;
+    for (const auto& p : parts) {
+        if (rot_dense.count(p.name) != 0U) return false;
+        const auto& weight = t(p.name);
+        if (iu4.sources.count(weight.p) != 0U) return false;
+        if (weight.type != 8U || weight.dims.at(0) != width || weight.bytes != row_bytes(8U, width) * p.outputs ||
+            p.r.first > p.outputs || p.r.count == 0U || p.r.count > p.outputs - p.r.first || p.r.count % 4U != 0U)
+            return false;
+        with_q6 += q6.sources.count(weight.p);
+        any_sliced = any_sliced || p.r.first != 0U || p.r.count != p.outputs;
+        const auto seg_outputs = static_cast<std::uint32_t>(p.r.count);
+        segs[count++] = {weight.p + row_bytes(8U, width) * p.r.first, seg_outputs, p.y, seg_outputs, nullptr, true};
+    }
+    if (with_q6 != 0U && (with_q6 != count || any_sliced)) return false;
+    strix::q8_rows::launch_linear_group_rows_f32(std::span<const strix::q8_rows::LinearGroupSegment>(segs.data(), count),
+                                                 width, x, R, s);
+    check(hipGetLastError(), "q8 verify rows group launch");
+    return true;
 }
 // launch_heads_f32() over R rows: the shared window plan (one launch for the R <= 8 verify rows: the weight read once).
 void absorb_vrows(const std::uint8_t* wt, std::uint32_t heads, std::uint32_t width, std::uint32_t head_outputs, const float* x,
@@ -407,13 +442,22 @@ void index_groups_vrows(std::uint32_t l, GroupKeyWindow groups) {
 // The cache side of attention_vrows: rows vr.p0 .. vr.p0 + R - 1 of layer l's latent (kv_a -> kv norm -> rope -> store) and,
 // indexed, its token / group keys, from vr.xn alone (never from the rows' attention or FFN output). attention_vrows calls
 // it at this point of its launch order; nextn_rows calls it alone for the rows whose outputs the caller never reads.
-void cache_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> latent[l] (+ tkeys[l] / gkeys[l])
+void cache_vrows(std::uint32_t l, std::uint32_t R, bool kv_projected = false, bool ik_projected = false) {  // vr.xn -> latent[l] (+ tkeys[l] / gkeys[l])
     namespace rp = strix::ops::rope;
     namespace dcr = strix::attn_core::cache_rows;
     const std::uint32_t kl = c.kv_lora, rope = c.qk_rope, row = kl + rope;
     const bool idx = indexed_of(l);
     const std::uint32_t* positions = vrows_positions();
-    linear_vrows(blk(l, "attn_kv_a_mqa.weight"), vr.xn, c.hidden, row, R, vr.ckv);
+    const bool want_ik = idx && !dfly_block_id(l) && (R == 1U || verify_window);
+    if (!kv_projected && !ik_projected && want_ik) {
+        const GroupPart kv_part{blk(l, "attn_kv_a_mqa.weight"), row, {0U, row}, vr.ckv};
+        const GroupPart ik_part{blk(l, "indexer.attn_k.weight"), kIdxDim, {0U, kIdxDim}, vr.ik};
+        if (try_linear_group_vrows(vr.xn, c.hidden, R, {kv_part, ik_part})) {
+            kv_projected = true;
+            ik_projected = true;
+        }
+    }
+    if (!kv_projected) linear_vrows(blk(l, "attn_kv_a_mqa.weight"), vr.xn, c.hidden, row, R, vr.ckv);
     const float* kvn = t(blk(l, "attn_kv_a_norm.weight")).f();
     // the R rows' kv norm in one launch (the shared strided row form: each row the bits of norm() on that row)
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(strix::ops::norm::rmsnorm_strided_kernel<NormTraits, 256>), dim3(R), dim3(256), 0, s,
@@ -421,9 +465,9 @@ void cache_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> latent[l] (+ t
     check(hipGetLastError(), "rmsnorm verify rows launch");
     if (vr.ng > 1U) {
         bool any_mrope = false;
-        for (const auto& g : vr.grp) {
-            const auto* img = slot_image(g.slot);
-            if (img && g.pos0 < img->override_until) { any_mrope = true; break; }
+        for (const auto& grp : vr.grp) {
+            const auto* img = slot_image(grp.slot);
+            if (img && grp.pos0 < img->override_until) { any_mrope = true; break; }
         }
         if (!any_mrope) {
             rp::launch<rp::Round::bf16>({vr.ckv, R, 1U, row, row, kl, rope / 2U, idx ? cos_idx : cos_swa, idx ? sin_idx : sin_swa, positions, false}, s);
@@ -443,11 +487,11 @@ void cache_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> latent[l] (+ t
               "latent verify rows store");
     });
     if (idx && !dfly_block_id(l)) {  // a DFly2 block has no indexer: it never writes the KV-share layer's keys
-        if (R >= 2U && verify_window) {
+        if (ik_projected || (R >= 2U && verify_window)) {
             // The R rows' token keys in one launch each (projection, norm: the weight read once over the rows of every
             // group, one block per row, the row's own bits); then per group the ring store into its slot and the group
             // tail for the rows that close a group, in row order.
-            linear_vrows(blk(l, "indexer.attn_k.weight"), vr.xn, c.hidden, kIdxDim, R, vr.ik);
+            if (!ik_projected) linear_vrows(blk(l, "indexer.attn_k.weight"), vr.xn, c.hidden, kIdxDim, R, vr.ik);
             norm_rows(vr.ik, t(blk(l, "indexer.k_norm.weight")).f(), kIdxDim, R, vr.ik);
             for_groups(R, [&](std::uint32_t row0, std::uint32_t n, std::uint32_t p0) {
                 check(dcr::store_rows({vr.ik + std::size_t{row0} * kIdxDim, kIdxDim, iota + p0, 0U, n, tk_rows[l], tkeys[l], flag}, s),
@@ -486,15 +530,28 @@ void attention_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
     const std::uint32_t row = kl + rope;
     const std::size_t qrow = std::size_t{H} * qk, orow = std::size_t{H} * vd, frow = std::size_t{H} * row, lrow = std::size_t{H} * kl;
     const std::uint32_t* positions = vrows_positions();  // positions[r] = p0 + r (one group), else row r's slot position
-    linear_vrows(blk(l, "attn_gate.weight"), vr.xn, h, H * vd, R, vr.gate);
-    linear_vrows(blk(l, "attn_q_a.weight"), vr.xn, h, c.q_lora, R, vr.qa);
+    const bool want_ik = idx && !dfly_block_id(l) && (R == 1U || verify_window);
+    const GroupPart gate_part{blk(l, "attn_gate.weight"), H * vd, {0U, orow}, vr.gate};
+    const GroupPart qa_part{blk(l, "attn_q_a.weight"), c.q_lora, {0U, c.q_lora}, vr.qa};
+    const GroupPart kv_part{blk(l, "attn_kv_a_mqa.weight"), row, {0U, row}, vr.ckv};
+    bool grouped = false;
+    if (want_ik) {
+        const GroupPart ik_part{blk(l, "indexer.attn_k.weight"), kIdxDim, {0U, kIdxDim}, vr.ik};
+        grouped = try_linear_group_vrows(vr.xn, h, R, {gate_part, qa_part, kv_part, ik_part});
+    } else {
+        grouped = try_linear_group_vrows(vr.xn, h, R, {gate_part, qa_part, kv_part});
+    }
+    if (!grouped) {
+        linear_vrows(blk(l, "attn_gate.weight"), vr.xn, h, H * vd, R, vr.gate);
+        linear_vrows(blk(l, "attn_q_a.weight"), vr.xn, h, c.q_lora, R, vr.qa);
+    }
     norm_rows(vr.qa, t(blk(l, "attn_q_a_norm.weight")).f(), c.q_lora, R, vr.qa);
     linear_vrows(blk(l, "attn_q_b.weight"), vr.qa, c.q_lora, H * qk, R, vr.qv);
     if (vr.ng > 1U) {
         bool any_mrope = false;
-        for (const auto& g : vr.grp) {
-            const auto* img = slot_image(g.slot);
-            if (img && g.pos0 < img->override_until) { any_mrope = true; break; }
+        for (const auto& grp : vr.grp) {
+            const auto* img = slot_image(grp.slot);
+            if (img && grp.pos0 < img->override_until) { any_mrope = true; break; }
         }
         if (!any_mrope) {
             const float* cs = idx ? cos_idx : cos_swa;
@@ -510,7 +567,7 @@ void attention_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
         const auto [cs, sn] = rope_tables_for_slot(bound, idx, vr.p0, vr.p0 + R);
         rp::launch<rp::Round::bf16>({vr.qv, R, H, H * qk, qk, c.qk_nope, rope / 2U, cs, sn, positions, false}, s);
     }
-    cache_vrows(l, R);
+    cache_vrows(l, R, grouped, grouped && want_ik);
     const auto& kb = t(blk(l, "attn_k_b.weight"));
     if (kb.type == 8U) absorb_vrows(kb.p, H, c.qk_nope, kl, vr.qv, qk, qrow, vr.qfull, row, frow, R);
     else {  // one grouped launch per row over the H head slices (the step's form; bitwise == one linear() per head)
@@ -656,34 +713,60 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
     a8::enqueue_down_rawdots_union(dq, db, R, plan, s, layout);
 }
 
-// Both weights address rows of the same input and keep the Linear BF16
-// epilogue before SwiGLU. TP changes the output slice only.
+// Same-input Q8_0 verify-row GLU group (optional plain projection + gate/up -> BF16 epilogue + SwiGLU) in ONE launch
+// per <= 8-row window of the shared glu::Q8RowsGluPair. Every (output, row) keeps the exact bits of separate
+// linear_vrows + launch_swiglu. TP changes the gate/up output slice only.
 bool q8_vrows_glu(std::uint32_t l, const char* gate_name, const char* up_name, std::uint32_t ff,
-                  std::size_t first_out, std::size_t count, std::uint32_t R, float* act_out) {
-    static const bool enabled = strix::envcfg::flag("STRIX_HY4_VERIFY_Q8_GLU", true, strix::EnvFlagMatch::exact);
-    if (!enabled || R < 2U || R > strix::decode::kQ8WindowRows || count == 0U || first_out > ff || count > ff - first_out ||
-        c.hidden % 32U != 0U) return false;
-    if (rot_dense.count(blk(l, gate_name)) != 0U || rot_dense.count(blk(l, up_name)) != 0U) return false;
-    const auto& wg = t(blk(l, gate_name));
-    const auto& wu = t(blk(l, up_name));
+                  std::size_t first_out, std::size_t count, std::uint32_t R, float* act_out,
+                  const char* plain_name = nullptr, std::uint32_t plain_outputs = 0U, float* plain_out = nullptr) {
+    if (!decode_fuse || !store_epilogue || !vr.q8_glu || R == 0U || count == 0U || first_out > ff ||
+        count > ff - first_out || c.hidden % 32U != 0U || strix::q6p::iu4::tap_active())
+        return false;
+    if (plain_name != nullptr && (plain_outputs == 0U || plain_outputs % 2U != 0U || plain_out == nullptr))
+        return false;
+    const std::string gn = blk(l, gate_name), un = blk(l, up_name);
+    if (rot_dense.count(gn) != 0U || rot_dense.count(un) != 0U) return false;
+    const auto& wg = t(gn);
+    const auto& wu = t(un);
     const auto pitch = row_bytes(8U, c.hidden);
     if (wg.type != 8U || wu.type != 8U || wg.dims.at(0) != c.hidden || wu.dims.at(0) != c.hidden ||
         wg.bytes != pitch * ff || wu.bytes != pitch * ff ||
-        !strix::decode::original_q8_only(q6.sources, iu4.sources, {wg.p, wu.p})) return false;
+        !strix::decode::original_q8_only(q6.sources, iu4.sources, {wg.p, wu.p}))
+        return false;
+    const std::uint8_t* wp_ptr = nullptr;
+    if (plain_name != nullptr) {
+        const std::string pn = blk(l, plain_name);
+        if (rot_dense.count(pn) != 0U) return false;
+        const auto& wp = t(pn);
+        if (wp.type != 8U || wp.dims.at(0) != c.hidden || wp.bytes != pitch * plain_outputs ||
+            !strix::decode::original_q8_only(q6.sources, iu4.sources, {wp.p}))
+            return false;
+        wp_ptr = wp.p;
+    }
+    const auto* const wg_ptr = wg.p + pitch * first_out;
+    const auto* const wu_ptr = wu.p + pitch * first_out;
+    const auto count_u32 = static_cast<std::uint32_t>(count);
+    std::uint32_t first_row = 0U;
     const auto run = [&]<unsigned Rows>() {
         const auto site = glu::q8_rows_glu_pair<glu::DeclaredExp, glu::Round::bf16, Rows>(
-            vr.xn, c.hidden, nullptr, 0U, nullptr, wg.p + pitch * first_out, wu.p + pitch * first_out,
-            static_cast<std::uint32_t>(count), act_out, glu::no_clamp);
+            vr.xn + std::size_t{first_row} * c.hidden, c.hidden, wp_ptr, plain_outputs,
+            wp_ptr ? plain_out + std::size_t{first_row} * plain_outputs : nullptr,
+            wg_ptr, wu_ptr, count_u32, act_out + std::size_t{first_row} * count, glu::no_clamp);
         strix::q8_rows::launch(site, false, s);
     };
-    switch (R) {
+    while (R - first_row >= strix::decode::kQ8WindowRows) {
+        run.template operator()<strix::decode::kQ8WindowRows>();
+        first_row += strix::decode::kQ8WindowRows;
+    }
+    switch (R - first_row) {
+    case 1U: run.template operator()<1U>(); break;
     case 2U: run.template operator()<2U>(); break;
     case 3U: run.template operator()<3U>(); break;
     case 4U: run.template operator()<4U>(); break;
     case 5U: run.template operator()<5U>(); break;
     case 6U: run.template operator()<6U>(); break;
     case 7U: run.template operator()<7U>(); break;
-    default: run.template operator()<8U>(); break;
+    default: break;
     }
     check(hipGetLastError(), "paired Q8 verify GLU");
     return true;
@@ -703,12 +786,14 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
         linear_vrows(blk(l, "ffn_gate_inp.weight"), vr.xn, h, c.experts, R, vr.rlog, false);
         strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(vr.rlog, t(blk(l, "exp_probs_b.bias")).f(), vr.ids, vr.rw, R, s);
         strix::moe_core::route_tap(l, R, c.top_k, c.experts, vr.ids, vr.rw, s);
-        linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
+        const bool shared_fused = q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, 0U, c.shared_ff,
+                                               R, vr.act, "ffn_routed_down.weight", c.latent, vr.z);
+        if (!shared_fused) linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
         const bool kquant_down = t(blk(l, "ffn_down_exps.weight")).type == 12U || t(blk(l, "ffn_down_exps.weight")).type == 14U;
         const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
         if (rot_moe_active(l))
             experts_rot_lut(l, R, vr.z, vr.ids, vr.rawdots);
-        else if (wg.type == kTypeBf16 || wg.type == 8U || wg.type == 2U)  // next-token block (BF16 or compact Q8_0/Q4_0)
+        else if (wg.type == kTypeBf16 || wg.type == 8U)  // next-token block (BF16 or compact Q8_0)
             for (std::uint32_t r = 0; r < R; ++r)
                 experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), t(blk(l, "ffn_down_exps.weight")), vr.z + r * L, vr.ids + r * K,
                               vr.rawdots + r * K * L);
@@ -731,7 +816,7 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
                 vr.rw, vr.rawdots, nullptr, vr.acc, R, s);
         }
         linear_vrows(blk(l, "ffn_routed_up.weight"), vr.acc, c.latent, h, R, vr.routed);
-        if (!q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, 0U, c.shared_ff, R, vr.act)) {
+        if (!shared_fused && !q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, 0U, c.shared_ff, R, vr.act)) {
             linear_vrows(blk(l, "ffn_gate_shexp.weight"), vr.xn, h, c.shared_ff, R, vr.g);
             linear_vrows(blk(l, "ffn_up_shexp.weight"), vr.xn, h, c.shared_ff, R, vr.up);
             glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, std::size_t{R} * c.shared_ff, glu::no_clamp, vr.act, s);
@@ -816,13 +901,26 @@ void attention_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, t
     // this rank's heads, tight per row: q [R][Hs qk], query image [R][Hs row], latent out [R][Hs kl], o [R][Hs vd]
     const std::size_t qs = std::size_t{Hs} * qk, fs = std::size_t{Hs} * row, ls = std::size_t{Hs} * kl, os = std::size_t{Hs} * vd;
     const std::uint32_t* positions = iota + vr.p0;
-    linear_vrows_range(blk(l, "attn_gate.weight"), vr.xn, h, H * vd, {std::size_t{h0} * vd, os}, R, vr.gate);
-    linear_vrows(blk(l, "attn_q_a.weight"), vr.xn, h, c.q_lora, R, vr.qa);
+    const bool want_ik = idx && !dfly_block_id(l) && (R == 1U || verify_window);
+    const GroupPart gate_part{blk(l, "attn_gate.weight"), H * vd, {std::size_t{h0} * vd, os}, vr.gate};
+    const GroupPart qa_part{blk(l, "attn_q_a.weight"), c.q_lora, {0U, c.q_lora}, vr.qa};
+    const GroupPart kv_part{blk(l, "attn_kv_a_mqa.weight"), row, {0U, row}, vr.ckv};
+    bool grouped = false;
+    if (want_ik) {
+        const GroupPart ik_part{blk(l, "indexer.attn_k.weight"), kIdxDim, {0U, kIdxDim}, vr.ik};
+        grouped = try_linear_group_vrows(vr.xn, h, R, {gate_part, qa_part, kv_part, ik_part});
+    } else {
+        grouped = try_linear_group_vrows(vr.xn, h, R, {gate_part, qa_part, kv_part});
+    }
+    if (!grouped) {
+        linear_vrows_range(blk(l, "attn_gate.weight"), vr.xn, h, H * vd, {std::size_t{h0} * vd, os}, R, vr.gate);
+        linear_vrows(blk(l, "attn_q_a.weight"), vr.xn, h, c.q_lora, R, vr.qa);
+    }
     norm_rows(vr.qa, t(blk(l, "attn_q_a_norm.weight")).f(), c.q_lora, R, vr.qa);
     linear_vrows_range(blk(l, "attn_q_b.weight"), vr.qa, c.q_lora, H * qk, {std::size_t{h0} * qk, qs}, R, vr.qv);
     const auto [cs, sn] = rope_tables_for_slot(bound, idx, vr.p0, vr.p0 + R);
     rp::launch<rp::Round::bf16>({vr.qv, R, Hs, Hs * qk, qk, c.qk_nope, rope / 2U, cs, sn, positions, false}, s);
-    cache_vrows(l, R);
+    cache_vrows(l, R, grouped, grouped && want_ik);
     const auto& kb = t(blk(l, "attn_k_b.weight"));
     const auto kb_head = row_bytes(kb.type, c.qk_nope) * kl;
     if (kb.type == 8U) absorb_vrows(kb.p + h0 * kb_head, Hs, c.qk_nope, kl, vr.qv, qk, qs, vr.qfull, row, fs, R);
@@ -910,10 +1008,6 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
         linear_vrows(blk(l, "ffn_gate_inp.weight"), vr.xn, h, c.experts, R, vr.rlog, false);
         strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(vr.rlog, t(blk(l, "exp_probs_b.bias")).f(), vr.ids, vr.rw, R, s);
         strix::moe_core::route_tap(l, R, c.top_k, c.experts, vr.ids, vr.rw, s);
-        linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
-        const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
-        const auto& wdt = t(blk(l, "ffn_down_exps.weight"));
-        const bool kquant_down = wdt.type == 12U || wdt.type == 14U;
         // this rank's slots (htp::moe: top_k / 2 from slot_first) and shared-expert activations, one join per layer:
         // slot = [R][Ks][L] routed slot rows | [R][shared_ff / 2] activations
         const htp::MoeLayout m = htp::moe(tp.rank, c.top_k, c.latent, c.shared_ff);
@@ -921,8 +1015,14 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
         const auto sr = share(c.shared_ff);
         const std::size_t raw_n = std::size_t{R} * Ks * L, sa = raw_n + std::size_t{R} * sr.count;
         float* const mine = tp_rows_mine(sa);
+        const bool shared_fused = q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, sr.first, sr.count,
+                                               R, mine + raw_n, "ffn_routed_down.weight", c.latent, vr.z);
+        if (!shared_fused) linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
+        const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
+        const auto& wdt = t(blk(l, "ffn_down_exps.weight"));
+        const bool kquant_down = wdt.type == 12U || wdt.type == 14U;
         check(hipMemcpy2DAsync(tp.tids, Ks * 4U, vr.ids + m.slot_first, K * 4U, Ks * 4U, R, hipMemcpyDeviceToDevice, s), "tp slot ids");
-        if (wg.type == kTypeBf16 || wg.type == 8U || wg.type == 2U)  // next-token block (BF16 or compact Q8_0/Q4_0)
+        if (wg.type == kTypeBf16 || wg.type == 8U)  // next-token block (BF16 or compact Q8_0)
             for (std::uint32_t r = 0; r < R; ++r)
                 experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), wdt, vr.z + r * L, tp.tids + r * Ks, mine + std::size_t{r} * Ks * L, Ks);
         else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down) {
@@ -938,7 +1038,7 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
         const bool fuse_tp_combine = !tp.bf16 && !tp.int8_wire && verify_combine_fuse;
         if (!fuse_tp_combine)
             glu::launch_epilogue<glu::Round::bf16>(mine, nullptr, L, raw_n, mine, s);  // each expert's down output
-        if (!q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, sr.first, sr.count, R, mine + raw_n)) {
+        if (!shared_fused && !q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, sr.first, sr.count, R, mine + raw_n)) {
             linear_vrows_range(blk(l, "ffn_gate_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.g);
             linear_vrows_range(blk(l, "ffn_up_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.up);
             glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, std::size_t{R} * sr.count, glu::no_clamp, mine + raw_n, s);
@@ -1026,9 +1126,9 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, four, vr.x0, c.hidden, s);
         glu::launch_epilogue<glu::Round::bf16>(vr.x0, nullptr, n * R, n * R, vr.x0, s);  // the BF16 embedding module's output
         if (vr.ng > 1U) {
-            for (const auto& g : vr.grp)
-                splice_image_embeddings_range(slot_image(g.slot), toks + g.row0, g.pos0, g.rows, 4U,
-                                              vr.x0 + std::size_t{g.row0} * n);
+            for (const auto& grp : vr.grp)
+                splice_image_embeddings_range(slot_image(grp.slot), toks + grp.row0, grp.pos0, grp.rows, 4U,
+                                              vr.x0 + std::size_t{grp.row0} * n);
         } else {
             splice_image_embeddings_range(slot_image(bound), toks, vr.p0, R, 4U, vr.x0);
         }
@@ -1038,9 +1138,9 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
     // FFN stages. The TP path also contains host-driven joins.
     bool vrows_has_image = false;
     if (vr.ng > 1U) {
-        for (const auto& g : vr.grp) {
-            const auto* img = slot_image(g.slot);
-            if (img && g.pos0 < img->override_until) { vrows_has_image = true; break; }
+        for (const auto& grp : vr.grp) {
+            const auto* img = slot_image(grp.slot);
+            if (img && grp.pos0 < img->override_until) { vrows_has_image = true; break; }
         }
     } else {
         const auto* img = slot_image(bound);

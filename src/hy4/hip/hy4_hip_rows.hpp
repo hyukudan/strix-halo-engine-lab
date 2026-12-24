@@ -82,6 +82,18 @@ inline bool tp_verify_split_head_enabled() noexcept {
     return strix::envcfg::flag("STRIX_HY4_TP_VERIFY_SPLIT_HEAD", true);
 }
 
+// Verify-row attention same-input Q8_0 projection group (attn_gate, attn_q_a, attn_kv_a_mqa, indexer.attn_k in one
+// launch per <= 8-row window; bitwise == separate launches). Off switch: STRIX_HY4_VERIFY_ATTN_GROUP=0.
+inline bool verify_attn_group_enabled() noexcept {
+    return strix::envcfg::flag("STRIX_HY4_VERIFY_ATTN_GROUP", true);
+}
+
+// Verify-row FFN Q8_0 paired GLU + optional plain projection (ffn_routed_down + ffn_gate_shexp + ffn_up_shexp, or
+// dense ffn_gate + ffn_up; bitwise == separate launches). Off switch: STRIX_HY4_VERIFY_Q8_GLU=0.
+inline bool verify_q8_glu_enabled() noexcept {
+    return strix::envcfg::flag("STRIX_HY4_VERIFY_Q8_GLU", true, strix::EnvFlagMatch::exact);
+}
+
 // WP-5 suffix-tail extension (default off, opt-in via STRIX_SPEC_SUFFIX_TAIL=1).
 inline bool suffix_tail_enabled() noexcept {
     return strix::envcfg::flag("STRIX_SPEC_SUFFIX_TAIL", false);

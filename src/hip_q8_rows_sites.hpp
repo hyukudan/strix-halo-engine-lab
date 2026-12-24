@@ -5,6 +5,8 @@
 //   dot + bias) applied in the store, the same device function on the same FP32 value as a separate epilogue launch.
 // - LinearRowsF32<R>: the R-row window of LinearF32 (out[r * outputs + o]); R = 4 / 8 run the VOPD coefficient kernels.
 // - LinearGroupF32: up to kMaxSegments same-input LinearF32 projections in one launch, per-segment output and epilogue.
+// - LinearGroupRowsF32<R>: the R-row window of LinearGroupF32 (out[m][r * out_stride[m] + i]); R = 4 / 6 / 7 / 8 run
+//   the VOPD coefficient kernels.
 // - LinearF32 / LinearRowsF32 read a registered IU4 g64 copy of their weights when the process registered one
 //   (hip_q8_rows_iu4.hpp, q6p::iu4): the binding that registers copies chooses the tensors; without copies they are Q8_0.
 // - HeadsF32: H per-head GEMVs in ONE launch (strix/decode_head_rows.hpp head rows), out[(o / head_outputs) * out_stride
@@ -18,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <type_traits>
 
 namespace strix::q8_rows {
@@ -119,6 +122,95 @@ struct LinearGroupF32 : StockQ8Arithmetic {
         out[m][i] = round[m] ? ops::glu::epilogue<ops::glu::Round::bf16>(value, bias[m], bias[m] ? i : 0U) : value;
     }
 };
+
+// LinearGroupF32 over R input rows in one launch (verify windows): row r reads input[r] and segment m stores
+// out[m][r * out_stride[m] + i] with its own epilogue. Every (output, row) value has the bits of LinearRowsF32<R>
+// (and LinearF32) on that segment.
+template <unsigned R>
+struct LinearGroupRowsF32 : StockQ8Arithmetic {
+    using Input = float;
+    static constexpr unsigned rows = R;
+    const void* input[R];
+    Segments segments;
+    std::uint32_t width, outputs;
+    float* out[kMaxSegments];
+    std::uint32_t out_stride[kMaxSegments];
+    const float* bias[kMaxSegments];
+    bool round[kMaxSegments];
+    __device__ void store(std::uint32_t o, unsigned r, float value) const {
+        unsigned m = 0;
+        while (m + 1U < segments.count && o >= segments.first[m + 1U]) ++m;
+        const std::uint32_t i = o - segments.first[m];
+        out[m][std::size_t{r} * out_stride[m] + i] =
+            round[m] ? ops::glu::epilogue<ops::glu::Round::bf16>(value, bias[m], bias[m] ? i : 0U) : value;
+    }
+};
+
+struct LinearGroupSegment {
+    const std::uint8_t* weights = nullptr;
+    std::uint32_t outputs = 0;
+    float* out = nullptr;
+    std::uint32_t out_stride = 0;
+    const float* bias = nullptr;
+    bool round = true;
+};
+
+// Same-input Q8_0 projection group over tight FP32 rows, chunked in <= kQ8WindowRows windows.
+inline void launch_linear_group_rows_f32(std::span<const LinearGroupSegment> parts, std::uint32_t width,
+                                         const float* x, std::uint32_t rows, hipStream_t stream) {
+    if (parts.empty() || parts.size() > kMaxSegments || rows == 0U) return;
+    std::uint32_t first_row = 0U;
+    const auto launch_window = [&]<unsigned R>() {
+        if constexpr (R == 1U) {
+            LinearGroupF32 site{};
+            site.input[0] = x + std::size_t{first_row} * width;
+            site.width = width;
+            site.outputs = 0U;
+            for (const auto& p : parts) {
+                const auto m = site.segments.count++;
+                const auto stride = p.out_stride ? p.out_stride : p.outputs;
+                site.segments.weights[m] = p.weights;
+                site.segments.first[m + 1U] = site.segments.first[m] + p.outputs;
+                site.out[m] = p.out + std::size_t{first_row} * stride;
+                site.bias[m] = p.bias;
+                site.round[m] = p.round;
+                site.outputs += p.outputs;
+            }
+            launch(site, false, stream);
+        } else {
+            LinearGroupRowsF32<R> site{};
+            for (unsigned r = 0; r < R; ++r) site.input[r] = x + std::size_t{first_row + r} * width;
+            site.width = width;
+            site.outputs = 0U;
+            for (const auto& p : parts) {
+                const auto m = site.segments.count++;
+                const auto stride = p.out_stride ? p.out_stride : p.outputs;
+                site.segments.weights[m] = p.weights;
+                site.segments.first[m + 1U] = site.segments.first[m] + p.outputs;
+                site.out[m] = p.out + std::size_t{first_row} * stride;
+                site.out_stride[m] = stride;
+                site.bias[m] = p.bias;
+                site.round[m] = p.round;
+                site.outputs += p.outputs;
+            }
+            launch(site, false, stream);
+        }
+    };
+    while (rows - first_row >= decode::kQ8WindowRows) {
+        launch_window.template operator()<decode::kQ8WindowRows>();
+        first_row += decode::kQ8WindowRows;
+    }
+    switch (rows - first_row) {
+    case 1U: launch_window.template operator()<1U>(); break;
+    case 2U: launch_window.template operator()<2U>(); break;
+    case 3U: launch_window.template operator()<3U>(); break;
+    case 4U: launch_window.template operator()<4U>(); break;
+    case 5U: launch_window.template operator()<5U>(); break;
+    case 6U: launch_window.template operator()<6U>(); break;
+    case 7U: launch_window.template operator()<7U>(); break;
+    default: break;
+    }
+}
 
 // HeadsF32 over R input rows in one launch (R <= 8 on the shared heads kernel: verify windows of MLA absorb projections):
 // row r reads input[r] (head h at + h * input_stride) and stores at out + r * row_stride + head * out_stride + o; each

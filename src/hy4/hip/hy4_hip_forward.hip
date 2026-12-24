@@ -2289,7 +2289,7 @@ struct Forward::Impl {
             const std::uint64_t K = m.slots, L = c.latent;
             if (!par && rot_moe_active(l)) {
                 experts_rot_lut(l, 1U, z, sid, raw);
-            } else if (wg.type == kTypeBf16 || wg.type == 8U || wg.type == 2U) {  // next-token block (BF16 or compact Q8_0/Q4_0)
+            } else if (wg.type == kTypeBf16 || wg.type == 8U) {  // next-token block (BF16 or compact Q8_0)
                 experts_dense(wg, wu, wd, z, sid, raw, static_cast<std::uint32_t>(K));  // a TP rank: its 8 slots into its tp::moe slot
             } else {
                 const std::uint64_t I = c.expert_ff;
