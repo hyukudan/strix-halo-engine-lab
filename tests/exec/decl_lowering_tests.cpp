@@ -235,6 +235,63 @@ void save_block_moves(const fs::path& root) {
     std::cout << "TOMLEXEC inkling2 save_block: x -> residual_bank, conv_attn -> residual\n";
 }
 
+void cost_based_selection() {
+    using strix::device::ArchMask;
+    using strix::lever::Exactness;
+    const auto& cuda = ex::Catalog::builtin(ex::Backend::cuda);
+    ex::KernelKey key{};
+    // Builtin CUDA rows.multi/plain.bf16 has both f32_fma and bf16_mma bitwise entries.
+    // Cost comparison must select the faster bf16_mma entry instead of blindly picking f32_fma.
+    const auto* picked = ex::select_kernel(cuda, ArchMask::sm120, gr::Op::linear, "rows.multi", {"plain.bf16", 1U},
+                                           ex::RowsClass::r2_8, key);
+    check(picked && key.act == ex::OperandClass::bf16_mma && picked->launcher->mode == "mma3",
+          "select_kernel must pick faster bf16_mma over f32_fma when both are bitwise-exact");
+
+    // Exactness preservation: a faster bit_changing entry must NOT displace a bitwise entry unless opted in.
+    static constexpr ex::LauncherRef slow_ref{"test::slow_f32", "src/exec/lowering.cpp", "f32", 32U};
+    static constexpr ex::LauncherRef fast_ref{"test::fast_fp8", "src/exec/lowering.cpp", "fp8", 32U};
+    const auto slow_cost = [](const ex::LaunchSite& s, const strix::device::Profile&) -> ex::EntryCost {
+        return {10.0, s.weight_bytes, s.state_bytes, s.macs, 1U};
+    };
+    const auto fast_cost = [](const ex::LaunchSite& s, const strix::device::Profile&) -> ex::EntryCost {
+        return {2.0, s.weight_bytes, s.state_bytes, s.macs, 1U};
+    };
+    const auto no_ws = [](const ex::LaunchSite&, ex::WorkspaceNeed& n) { n = {}; };
+    const auto no_bind = [](const ex::LaunchSite&, ex::EntryBinder&) { return ex::EntryLaunch{}; };
+    const std::array entries{
+        ex::KernelEntry{.key = {gr::Op::linear, "cost.test", {"plain.bf16", 1U}, ex::OperandClass::f32_fma,
+                                ex::RowsClass::r9_32},
+                        .arch = ArchMask::sm120,
+                        .identity = "test-slow-exact",
+                        .exact = Exactness::bitwise,
+                        .cost = slow_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &slow_ref},
+        ex::KernelEntry{.key = {gr::Op::linear, "cost.test", {"plain.bf16", 1U}, ex::OperandClass::fp8_mma,
+                                ex::RowsClass::r9_32},
+                        .arch = ArchMask::sm120,
+                        .identity = "test-fast-approx",
+                        .exact = Exactness::bit_changing,
+                        .cost = fast_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &fast_ref},
+    };
+    ex::Catalog custom;
+    custom.add(entries);
+    const auto* exact_pick = ex::select_kernel(custom, ArchMask::sm120, gr::Op::linear, "cost.test", {"plain.bf16", 1U},
+                                               ex::RowsClass::r9_32, key);
+    check(exact_pick && exact_pick->identity == "test-slow-exact" && key.act == ex::OperandClass::f32_fma,
+          "default lowering must preserve bitwise exactness over faster bit_changing kernel");
+    ex::LowerOptions fast_opts{};
+    fast_opts.allow_bit_changing = true;
+    const auto* fast_pick = ex::select_kernel(custom, ArchMask::sm120, gr::Op::linear, "cost.test", {"plain.bf16", 1U},
+                                              ex::RowsClass::r9_32, key, {}, fast_opts);
+    check(fast_pick && fast_pick->identity == "test-fast-approx" && key.act == ex::OperandClass::fp8_mma,
+          "allow_bit_changing must pick lower-cost kernel");
+}
+
 void models_name_their_spec(const fs::path& root) {
     for (const std::string_view name : {"hy4-flash", "inkling2-mini"}) {
         const auto desc = md::load((root / "models" / (std::string(name) + ".toml")).string());
@@ -256,6 +313,7 @@ int main(int argc, char** argv) try {
     same_graph(root);
     save_block_moves(root);
     models_name_their_spec(root);
+    cost_based_selection();
     std::cout << "TOMLEXEC PASS hy4 + inkling2 specs lower onto the HIP catalogue\n";
     return 0;
 } catch (const std::exception& error) {

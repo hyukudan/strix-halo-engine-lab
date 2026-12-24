@@ -144,33 +144,41 @@ struct CrossedLinks final : Links {
     }
 };
 
-void crossed_rings(const std::vector<std::size_t>& crossed, bool mismatch, bool rate_mismatch = false) {
+void crossed_rings(const std::vector<std::size_t>& crossed, bool mismatch, bool rate_mismatch = false,
+                   std::array<unsigned, 2> ranks = {0U, 1U}, bool explicit_peer = false) {
     std::barrier both(2);
     std::array<PeerControl, 2> control;
     std::array<CrossedLinks, 2> links;
     std::array<std::string, 2> errors;
-    links[1].remote = crossed;
-    links[0].remote.resize(crossed.size());
-    for (std::size_t j = 0; j < crossed.size(); ++j) links[0].remote.at(crossed[j]) = j;
+    const unsigned lower_side = ranks[0] < ranks[1] ? 0U : 1U;
+    const unsigned higher_side = 1U - lower_side;
+    links[higher_side].remote = crossed;
+    links[lower_side].remote.resize(crossed.size());
+    for (std::size_t j = 0; j < crossed.size(); ++j) links[lower_side].remote.at(crossed[j]) = j;
     // Each side still sees a permutation, but the mappings disagree.
-    if (mismatch) std::swap(links[1].remote[0], links[1].remote[1]);
-    const auto run = [&](unsigned rank) {
-        auto& local = links[rank];
-        local.both = control[rank].both = &both;
-        local.peer = &links[1U - rank];
-        control[rank].peer = &control[1U - rank];
+    if (mismatch) std::swap(links[higher_side].remote[0], links[higher_side].remote[1]);
+    const auto run = [&](unsigned side) {
+        const unsigned rank = ranks[side];
+        const unsigned peer_rank = ranks[1U - side];
+        const bool is_higher = side == higher_side;
+        auto& local = links[side];
+        local.both = control[side].both = &both;
+        local.peer = &links[1U - side];
+        control[side].peer = &control[1U - side];
         std::vector<GpuDirectRing> rings;
         std::vector<std::uint32_t> rates;
         for (std::size_t j = 0; j < crossed.size(); ++j) {
-            const auto physical = rank ? crossed[j] : j;
+            const auto physical = is_higher ? crossed[j] : j;
             const auto wire = std::to_string(physical);
             rates.push_back(physical % 2U ? 20000U : 40000U);
             local.links.emplace_back().name = wire;
-            rings.push_back({wire, "data" + std::to_string(j), rank ? "B" : "A", rank ? "A" : "B"});
+            rings.push_back({wire, "data" + std::to_string(j), is_higher ? "B" : "A", is_higher ? "A" : "B"});
         }
-        if (rank && rate_mismatch) rates.front() = 10000U;
-        try { (void)gpu_direct_bootstrap(local, rank, control[rank], rings, 42, {false, rates}); }
-        catch (const std::exception& e) { errors[rank] = e.what(); }
+        if (is_higher && rate_mismatch) rates.front() = 10000U;
+        GpuDirectBootstrapOptions opts{false, rates};
+        if (explicit_peer) opts.peer_rank = peer_rank;
+        try { (void)gpu_direct_bootstrap(local, rank, control[side], rings, 42, opts); }
+        catch (const std::exception& e) { errors[side] = e.what(); }
         both.arrive_and_drop();
     };
     std::thread peer(run, 1U);
@@ -182,12 +190,12 @@ void crossed_rings(const std::vector<std::size_t>& crossed, bool mismatch, bool 
         return;
     }
     std::string expected = "binding 42";
-    for (auto j : links[0].remote) expected += " " + std::to_string(j);
-    for (unsigned rank : {0U, 1U}) {
-        require(errors[rank].empty() && control[rank].binding == expected, "crossed binding must be rank 0 to rank 1");
+    for (auto j : links[lower_side].remote) expected += " " + std::to_string(j);
+    for (unsigned side : {0U, 1U}) {
+        require(errors[side].empty() && control[side].binding == expected, "crossed binding must be lower rank to higher rank");
         for (std::size_t j = 0; j < crossed.size(); ++j) {
-            require(links[rank].link_name(j) == std::to_string(j), "crossed physical wire reordered incorrectly");
-            require(links[rank].links[j].weight == (rate_mismatch ? 0U : (j % 2U ? 20000U : 40000U)),
+            require(links[side].link_name(j) == std::to_string(j), "crossed physical wire reordered incorrectly");
+            require(links[side].links[j].weight == (rate_mismatch ? 0U : (j % 2U ? 20000U : 40000U)),
                     "rates must be agreed in physical order or disabled on both ranks");
         }
     }
@@ -467,6 +475,9 @@ int main() {
     crossed_rings({1, 2, 0}, false);
     crossed_rings({2, 0, 3, 1}, true);
     crossed_rings({2, 0, 3, 1}, false, true);
+    // N-rank ring edges (e.g., 4x Strix ring edges 2<->3 and wrap-around 3<->0).
+    crossed_rings({2, 0, 3, 1}, false, false, {2U, 3U}, true);
+    crossed_rings({1, 2, 0}, false, false, {3U, 0U}, true);
     driver_state();
     descriptor();
     setup();

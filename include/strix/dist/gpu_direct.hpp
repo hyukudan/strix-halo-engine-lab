@@ -264,8 +264,9 @@ struct GpuDirectRing {
     [[nodiscard]] std::string key_token() const { auto k = name.substr(0, name.find(' ')); return k.empty() ? "-" : k; }
 };
 struct GpuDirectBootstrapOptions {
-    bool spread_cables = false; // spread rank 0's latency order across controllers and cables
+    bool spread_cables = false; // spread lower rank's latency order across controllers and cables
     std::span<const std::uint32_t> rates_mbps{}; // local ring order, empty to keep the exchange's existing weights
+    std::uint32_t peer_rank = ~std::uint32_t{0}; // global peer rank (~0U keeps legacy 2-rank 1U - rank)
 };
 [[nodiscard]] std::string gpu_direct_bootstrap(GpuDirectLinks& exchange, std::uint32_t rank, Transport& control,
                                                const std::vector<GpuDirectRing>& rings, std::uint64_t nonce,

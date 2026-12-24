@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -71,15 +73,68 @@ Target target(Backend backend, Op op, std::string_view form, Format format) {
     return {op, form, format_id(format)};
 }
 
-const KernelEntry* find(Backend backend, device::ArchMask arch, const Target& t, RowsClass rows, KernelKey& key) {
-    const auto& catalog = Catalog::builtin(backend);
-    for (const auto act : {OperandClass::f32_fma, OperandClass::bf16_mma, OperandClass::f16_mma, OperandClass::fp8_mma,
-                           OperandClass::i8_dp4a}) {
-        key = KernelKey{t.op, t.form, t.weight, act, rows};
-        if (const auto found = catalog.find(key, arch); !found.empty()) return found.front();
+constexpr std::uint32_t representative_rows(RowsClass rows) noexcept {
+    switch (rows) {
+    case RowsClass::r1: return 1U;
+    case RowsClass::r2_8: return 4U;
+    case RowsClass::r9_32: return 16U;
+    case RowsClass::tall: return 64U;
     }
-    key = KernelKey{t.op, t.form, t.weight, OperandClass::f32_fma, rows};
-    return nullptr;
+    return 1U;
+}
+
+device::Profile default_cost_profile(device::ArchMask arch) noexcept {
+    using device::ArchMask;
+    device::Profile p{};
+    p.memory_gbytes_ps = 1000.0;
+    const bool rdna35 = (arch & (ArchMask::gfx1150 | ArchMask::gfx1151 | ArchMask::gfx1152 | ArchMask::gfx1153)) !=
+                        ArchMask::none;
+    const bool hip_future =
+        (arch & (ArchMask::gfx1200 | ArchMask::gfx1201 | ArchMask::gfx942 | ArchMask::gfx950)) != ArchMask::none;
+    if (rdna35) {
+        p.peaks = {.fp32 = 1.0, .fp16 = 2.0, .bf16 = 2.0, .fp8 = 0.0, .fp4 = 0.0, .int8 = 2.0};
+    } else if (hip_future) {
+        p.peaks = {.fp32 = 1.0, .fp16 = 4.0, .bf16 = 4.0, .fp8 = 8.0, .fp4 = 16.0, .int8 = 8.0};
+    } else {
+        p.peaks = {.fp32 = 1.0, .fp16 = 4.0, .bf16 = 4.0, .fp8 = 8.0, .fp4 = 16.0, .int8 = 8.0};
+    }
+    return p;
+}
+
+LaunchSite default_launch_site(RowsClass rows, const graph::StageDecl* stage) noexcept {
+    LaunchSite site{};
+    site.rows = representative_rows(rows);
+    if (stage && stage->operand.rows > 0 && stage->operand.cols > 0) {
+        site.macs = static_cast<std::uint64_t>(site.rows) * static_cast<std::uint64_t>(stage->operand.rows) *
+                    static_cast<std::uint64_t>(stage->operand.cols);
+    } else {
+        site.macs = static_cast<std::uint64_t>(site.rows) * 4096ULL * 4096ULL;
+    }
+    return site;
+}
+
+double normalized_cost_us(double us) noexcept {
+    return std::isnan(us) ? std::numeric_limits<double>::infinity() : us;
+}
+
+bool better_candidate(const KernelEntry* cand, const EntryCost& cand_cost,
+                      const KernelEntry* best, const EntryCost& best_cost,
+                      bool allow_bit_changing) noexcept {
+    if (!best) return true;
+    if (!allow_bit_changing && cand->exact != best->exact)
+        return cand->exact == lever::Exactness::bitwise;
+    const double c_us = normalized_cost_us(cand_cost.us);
+    const double b_us = normalized_cost_us(best_cost.us);
+    if (c_us != b_us) return c_us < b_us;
+    if (cand_cost.launches > 0 && best_cost.launches > 0 && cand_cost.launches != best_cost.launches)
+        return cand_cost.launches < best_cost.launches;
+    return false; // deterministic tie-break: keep earlier canonical operand class
+}
+
+const KernelEntry* find(Backend backend, device::ArchMask arch, const Target& t, RowsClass rows,
+                        const graph::StageDecl& stage, LowerOptions options, KernelKey& key) {
+    return select_kernel(Catalog::builtin(backend), arch, t.op, t.form, t.weight, rows, key,
+                         default_launch_site(rows, &stage), options);
 }
 
 } // namespace
@@ -106,7 +161,41 @@ weight::FormatId format_id(Format f) noexcept {
     return {"", 0U};
 }
 
-Lowering lower(const graph::ModelDecl& model, Backend backend, device::ArchMask arch, RowsClass rows) {
+const KernelEntry* select_kernel(const Catalog& catalog, device::ArchMask arch, graph::Op op, FormId form,
+                                 weight::FormatId weight, RowsClass rows, KernelKey& key,
+                                 const LaunchSite& site, LowerOptions options) {
+    constexpr std::array candidates = {
+        OperandClass::f32_fma, OperandClass::bf16_mma, OperandClass::f16_mma, OperandClass::fp8_mma,
+        OperandClass::fp4_mma, OperandClass::a8_imma,  OperandClass::a4_imma, OperandClass::i8_dp4a};
+    const device::Profile fallback_profile = default_cost_profile(arch);
+    const device::Profile& profile = options.profile ? *options.profile : fallback_profile;
+    LaunchSite eval_site = site;
+    if (eval_site.rows == 0U) eval_site.rows = representative_rows(rows);
+    if (eval_site.macs == 0U && eval_site.weight_bytes == 0U && eval_site.state_bytes == 0U)
+        eval_site.macs = static_cast<std::uint64_t>(eval_site.rows) * 4096ULL * 4096ULL;
+
+    const KernelEntry* best = nullptr;
+    KernelKey best_key{op, form, weight, OperandClass::f32_fma, rows};
+    EntryCost best_cost{std::numeric_limits<double>::infinity(), 0U, 0U, 0U, 0U};
+
+    for (const auto act : candidates) {
+        const KernelKey cand_key{op, form, weight, act, rows};
+        const auto found = catalog.find(cand_key, arch);
+        if (found.empty()) continue;
+        const KernelEntry* cand = found.front();
+        const EntryCost cand_cost = cand->cost(eval_site, profile);
+        if (better_candidate(cand, cand_cost, best, best_cost, options.allow_bit_changing)) {
+            best = cand;
+            best_key = cand_key;
+            best_cost = cand_cost;
+        }
+    }
+    key = best_key;
+    return best;
+}
+
+Lowering lower(const graph::ModelDecl& model, Backend backend, device::ArchMask arch, RowsClass rows,
+               LowerOptions options) {
     Lowering out;
     for (const auto& g : model.graphs()) {
         std::set<std::pair<const graph::StageDecl*, Format>> seen;
@@ -129,7 +218,7 @@ Lowering lower(const graph::ModelDecl& model, Backend backend, device::ArchMask 
                 } else if (s.kernels == 0U) {
                     row.kind = LowerKind::fused;
                 } else {
-                    row.entry = find(backend, arch, target(backend, s.op, row.form, row.format), rows, row.key);
+                    row.entry = find(backend, arch, target(backend, s.op, row.form, row.format), rows, s, options, row.key);
                     if (!row.entry)
                         out.missing.push_back(g.id + "/" + row.stage + " " + std::string(op_name(s.op)) + ":" + row.form +
                                               "/" + std::string(format_name(row.format)));
