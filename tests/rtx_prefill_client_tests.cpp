@@ -316,6 +316,162 @@ void test_bounded_inflight_and_cooldown() {
     }
 }
 
+void test_v2_default_protocol_and_auto_v1_fallback() {
+    // 1) Default v2 handoff path sends /admin/import-state/v2 + handoff_protocol="v2".
+    {
+        Listener l;
+        std::vector<std::string> bodies;
+        std::thread server([&] {
+            const Sock s = ::accept(l.fd, nullptr, nullptr);
+            std::string carry;
+            strix::serve::HttpWireMessage m;
+            if (strix::serve::wire_read_message(s, m, 1U << 20U, false, carry).empty()) {
+                bodies.push_back(m.body);
+                const std::string reply = R"({"position":16,"v2":{"acknowledged_payload_bytes":1024}})";
+                const std::string head = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(reply.size()) +
+                    "\r\nConnection: keep-alive\r\n\r\n";
+                strix::serve::wire_send_all(s, head.data(), head.size());
+                strix::serve::wire_send_all(s, reply.data(), reply.size());
+            }
+            close_sock(s);
+        });
+
+        strix::serve::RtxPrefillOffloadConfig cfg;
+        cfg.url = "http://127.0.0.1:" + std::to_string(l.port);
+        cfg.min_tokens = 8;
+        cfg.timeout_s = 10;
+        cfg.handoff_protocol = "v2";
+        cfg.auto_v1_fallback = true;
+        strix::serve::RtxPrefillClient client(cfg);
+        client.set_default_handoff_origin("0.0.0.0", 8080, "/admin/import-state/v2");
+        require(client.handoff_url() == "http://127.0.0.1:8080/admin/import-state/v2",
+            "default DS41 handoff targets /admin/import-state/v2");
+        require(client.handoff_protocol() == "v2", "default DS41 protocol is v2");
+
+        const std::vector<std::uint32_t> prompt(16, 9U);
+        std::string err;
+        require(client.try_prefill(prompt, prompt.size(), 512U, 0U, &err) && err.empty(), "v2 offload succeeded");
+        require(client.offloaded() == 1U && client.v1_fallbacks() == 0U && client.fallbacks() == 0U,
+            "v2 offload counters clean");
+        server.join();
+
+        require(bodies.size() == 1U, "server saw 1 v2 request");
+        const auto parsed = strix::serve::parse_json(bodies[0]);
+        require(parsed.find("handoff")->as_string() == "http://127.0.0.1:8080/admin/import-state/v2",
+            "handoff URL is /admin/import-state/v2");
+        require(parsed.find("handoff_protocol")->as_string() == "v2", "handoff_protocol=v2 sent");
+    }
+
+    // 2) Automatic v1 fallback: v1-only remote answers 502 "handoff: import-state answered HTTP 404";
+    // client automatically downgrades to /admin/import-state, retries on v1, and latches v1 for subsequent calls.
+    {
+        Listener l;
+        std::vector<std::string> bodies;
+        std::thread server([&] {
+            const Sock s = ::accept(l.fd, nullptr, nullptr);
+            std::string carry;
+            const std::vector<std::pair<int, std::string>> replies{
+                {502, R"({"error":"handoff: import-state answered HTTP 404"})"},
+                {200, R"({"position":16,"sha256":"v1ok"})"},
+                {200, R"({"position":16,"sha256":"v1ok2"})"},
+            };
+            for (const auto& [status, reply] : replies) {
+                strix::serve::HttpWireMessage m;
+                if (!strix::serve::wire_read_message(s, m, 1U << 20U, false, carry).empty()) break;
+                bodies.push_back(m.body);
+                const std::string head = "HTTP/1.1 " + std::to_string(status) + " X\r\nContent-Length: " +
+                    std::to_string(reply.size()) + "\r\nConnection: keep-alive\r\n\r\n";
+                strix::serve::wire_send_all(s, head.data(), head.size());
+                strix::serve::wire_send_all(s, reply.data(), reply.size());
+            }
+            close_sock(s);
+        });
+
+        strix::serve::RtxPrefillOffloadConfig cfg;
+        cfg.url = "http://127.0.0.1:" + std::to_string(l.port);
+        cfg.min_tokens = 8;
+        cfg.timeout_s = 10;
+        cfg.handoff_protocol = "v2";
+        cfg.auto_v1_fallback = true;
+        strix::serve::RtxPrefillClient client(cfg);
+        client.set_default_handoff_origin("127.0.0.1", 8080, "/admin/import-state/v2");
+
+        const std::vector<std::uint32_t> prompt(16, 11U);
+        std::string err;
+        require(client.try_prefill(prompt, prompt.size(), 256U, 0U, &err) && err.empty(),
+            "auto v1 fallback recovers cleanly without local fallback");
+        require(client.handoff_url() == "http://127.0.0.1:8080/admin/import-state",
+            "handoff URL latched to v1 after auto fallback");
+        require(client.handoff_protocol().empty(), "handoff_protocol cleared after v1 latch");
+        require(client.v1_fallbacks() == 1U && client.offloaded() == 1U && client.fallbacks() == 0U,
+            "v1 fallback accounted without triggering transport fallback");
+
+        // Second request goes straight to v1 without probing v2 again.
+        require(client.try_prefill(prompt, prompt.size(), 256U, 0U, &err) && err.empty(),
+            "subsequent request succeeds directly on latched v1");
+        require(client.v1_fallbacks() == 1U && client.offloaded() == 2U, "v1 latch avoids repeated v2 failures");
+        server.join();
+
+        require(bodies.size() == 3U, "server saw v2 probe + v1 retry + direct v1 second request");
+        const auto req0 = strix::serve::parse_json(bodies[0]);
+        const auto req1 = strix::serve::parse_json(bodies[1]);
+        const auto req2 = strix::serve::parse_json(bodies[2]);
+        require(req0.find("handoff")->as_string() == "http://127.0.0.1:8080/admin/import-state/v2" &&
+                    req0.find("handoff_protocol")->as_string() == "v2", "first attempt used v2");
+        require(req1.find("handoff")->as_string() == "http://127.0.0.1:8080/admin/import-state" &&
+                    req1.find("handoff_protocol") == nullptr, "retry downgraded cleanly to v1");
+        require(req2.find("handoff")->as_string() == "http://127.0.0.1:8080/admin/import-state" &&
+                    req2.find("handoff_protocol") == nullptr, "latched second request went straight to v1");
+    }
+
+    // 3) Downstream v2 errors ("v2 handoff: ...") or 503 busy MUST NOT downgrade v2 to v1.
+    {
+        Listener l;
+        std::atomic<int> seen{0};
+        std::thread server([&] {
+            const Sock s = ::accept(l.fd, nullptr, nullptr);
+            std::string carry;
+            const std::vector<std::pair<int, std::string>> replies{
+                {502, R"({"error":"v2 handoff: v2 commit HTTP 503: no free slot"})"},
+                {502, R"({"error":"v2 handoff: v2 begin HTTP 409: effective model identity differs"})"},
+            };
+            for (const auto& [status, reply] : replies) {
+                strix::serve::HttpWireMessage m;
+                if (!strix::serve::wire_read_message(s, m, 1U << 20U, false, carry).empty()) break;
+                ++seen;
+                const std::string head = "HTTP/1.1 " + std::to_string(status) + " Bad Gateway\r\nContent-Length: " +
+                    std::to_string(reply.size()) + "\r\nConnection: keep-alive\r\n\r\n";
+                strix::serve::wire_send_all(s, head.data(), head.size());
+                strix::serve::wire_send_all(s, reply.data(), reply.size());
+            }
+            close_sock(s);
+        });
+
+        strix::serve::RtxPrefillOffloadConfig cfg;
+        cfg.url = "http://127.0.0.1:" + std::to_string(l.port);
+        cfg.min_tokens = 8;
+        cfg.timeout_s = 10;
+        cfg.failure_cooldown_ms = 0;
+        cfg.handoff_protocol = "v2";
+        cfg.auto_v1_fallback = true;
+        strix::serve::RtxPrefillClient client(cfg);
+        client.set_default_handoff_origin("127.0.0.1", 8080, "/admin/import-state/v2");
+
+        const std::vector<std::uint32_t> prompt(16, 13U);
+        std::string err;
+        require(!client.try_prefill(prompt, prompt.size(), std::nullopt, 0U, &err) && err == "HTTP 502",
+            "downstream v2 503 error returns local fallback without v1 downgrade");
+        require(!client.try_prefill(prompt, prompt.size(), std::nullopt, 0U, &err) && err == "HTTP 502",
+            "downstream v2 identity mismatch returns local fallback without v1 downgrade");
+        server.join();
+        require(seen.load() == 2 && client.v1_fallbacks() == 0U && client.fallbacks() == 2U,
+            "v2-capable errors never downgraded to v1");
+        require(client.handoff_url() == "http://127.0.0.1:8080/admin/import-state/v2" &&
+                    client.handoff_protocol() == "v2",
+            "handoff remains v2 after downstream v2 errors");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -324,6 +480,7 @@ int main() {
     test_unreachable_fallback();
     test_remote_rtx_refuses_loopback_default_handoff();
     test_bounded_inflight_and_cooldown();
+    test_v2_default_protocol_and_auto_v1_fallback();
     std::printf("rtx prefill client tests passed\n");
     return 0;
 }

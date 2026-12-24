@@ -6,6 +6,7 @@
 #include "strix/ds41_state_transfer_v2.hpp"
 #include "strix/serve/http_client.hpp"
 #include "strix/serve/http_server.hpp"
+#include "strix/serve/rtx_prefill_client.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -472,14 +473,268 @@ void test_http_end_to_end_v2_and_v1_coexistence(const ds::AttentionState& st, co
     }
 }
 
+void test_v2_url_helpers() {
+    require(v2::default_rtx_prefill_handoff_path(/*force_v1=*/false) == "/admin/import-state/v2",
+            "default DS41 --rtx-prefill handoff path is /admin/import-state/v2");
+    require(v2::default_rtx_prefill_handoff_path(/*force_v1=*/true) == "/admin/import-state",
+            "explicit --rtx-prefill-v1 handoff path is /admin/import-state");
+
+    require(v2::handoff_url_uses_v2("http://127.0.0.1:8080/admin/import-state/v2"), "detects /v2 URL");
+    require(v2::handoff_url_uses_v2("http://127.0.0.1:8080/admin/import-state/v2/"), "detects /v2/ URL");
+    require(!v2::handoff_url_uses_v2("http://127.0.0.1:8080/admin/import-state"), "v1 URL is not v2");
+    require(!v2::handoff_url_uses_v2(""), "empty URL is not v2");
+
+    const std::string id = "0123456789abcdef0123456789abcdef";
+    require(v2::state_transfer_v2_base_path("/admin/import-state", id) == "/admin/import-state/v2/" + id + "/",
+            "v1 base path normalizes to /admin/import-state/v2/<id>/");
+    require(v2::state_transfer_v2_base_path("/admin/import-state/v2", id) == "/admin/import-state/v2/" + id + "/",
+            "v2 base path does not duplicate /v2/v2/");
+    require(v2::state_transfer_v2_base_path("/admin/import-state/v2/", id) == "/admin/import-state/v2/" + id + "/",
+            "v2 trailing-slash base path does not duplicate /v2/v2/");
+
+    require(v2::state_transfer_v1_fallback_url("http://192.168.1.10:8080/admin/import-state/v2") ==
+                "http://192.168.1.10:8080/admin/import-state",
+            "v1 fallback strips /v2");
+    require(v2::state_transfer_v1_fallback_url("http://192.168.1.10:8080/admin/import-state/v2/") ==
+                "http://192.168.1.10:8080/admin/import-state",
+            "v1 fallback strips /v2/");
+    require(v2::state_transfer_v1_fallback_url("http://192.168.1.10:8080/admin/import-state").empty(),
+            "v1 URL has empty v1 fallback");
+}
+
+// End-to-end loopback test proving the default DS41 --rtx-prefill path streams chunks through
+// POST /admin/import-state/v2/<id>/{begin,chunk,finalize,validate,commit} into StateTransferV2Store,
+// AND verifying both automatic v1 fallback (against a v1-only prefill service) and explicit --rtx-prefill-v1.
+void test_rtx_prefill_default_v2_streaming_end_to_end(const ds::AttentionState& st, const SplitState& split) {
+    const std::string api_key = "ds41-e2e-secret";
+    std::atomic<int> v1_hits{0};
+    std::atomic<int> v2_commits{0};
+    std::uint64_t committed_digest = 0;
+    std::string committed_sha;
+    std::optional<std::uint32_t> committed_reserve;
+
+    // 1) Decode server exposing BOTH /admin/import-state (v1) and /admin/import-state/v2/<id>/* (StateTransferV2Store).
+    v2::StateTransferV2Store::Config scfg_store;
+    scfg_store.max_context = 65536U;
+    scfg_store.on_validate = [&](std::span<const std::uint8_t> bytes, std::uint32_t position, std::uint32_t next_token) -> std::shared_ptr<void> {
+        auto parsed = std::make_shared<ds::AttentionState>(ds::deserialize_attention_state(bytes));
+        if (parsed->layers.size() != st.layers.size() || parsed->position != position || parsed->next_token != next_token)
+            throw std::invalid_argument("semantic mismatch");
+        return parsed;
+    };
+    scfg_store.on_commit = [&](const v2::StateTransferV2Store::CommitInput& in) {
+        const auto parsed = std::static_pointer_cast<ds::AttentionState>(in.validated_state);
+        committed_digest = parsed->digest();
+        committed_sha = in.sha256;
+        committed_reserve = in.reserve_tokens;
+        ++v2_commits;
+        v2::StateTransferV2Store::CommitOutcome out;
+        out.status = 200;
+        out.body = sv::Json::object();
+        out.body.set("validated", sv::Json(true));
+        out.body.set("committed", sv::Json(true));
+        out.body.set("imported", sv::Json(true));
+        out.body.set("id", sv::Json(in.id));
+        out.body.set("sha256", sv::Json(in.sha256));
+        out.body.set("position", sv::Json(static_cast<std::uint64_t>(in.position)));
+        out.body.set("next_token", sv::Json(static_cast<std::uint64_t>(in.next_token)));
+        out.body.set("slot", sv::Json(static_cast<std::uint64_t>(0)));
+        return out;
+    };
+    v2::StateTransferV2Store store(std::move(scfg_store));
+
+    sv::HttpServerConfig decode_cfg;
+    decode_cfg.bind_address = "127.0.0.1";
+    decode_cfg.port = 0;
+    decode_cfg.reserved_connections = 4U;
+    decode_cfg.reserved_route_prefix = "/admin/import-state";
+    sv::HttpServer decode_server(decode_cfg, [&](const sv::HttpRequest& req, sv::HttpResponseWriter& resp) {
+        if (req.path == "/admin/import-state") {
+            ++v1_hits;
+            if (req.header("authorization") != "Bearer " + api_key) {
+                resp.send(401, "application/json", R"({"error":"unauthorized"})");
+                return;
+            }
+            const auto parsed = ds::deserialize_attention_state(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(req.body.data()), req.body.size()));
+            sv::Json reply = sv::Json::object();
+            reply.set("imported", sv::Json(true));
+            reply.set("position", sv::Json(static_cast<std::uint64_t>(parsed.position)));
+            reply.set("sha256", sv::Json(sha_hex(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(req.body.data()), req.body.size()))));
+            resp.send(200, "application/json", reply.dump());
+            return;
+        }
+        if (v2::handle_state_transfer_v2_route(store, api_key, false, req, resp)) return;
+        resp.send(404, "application/json", R"({"error":"not found"})");
+    });
+    decode_server.listen();
+    std::thread decode_thread([&] { decode_server.serve(); });
+
+    struct ServerGuard {
+        sv::HttpServer& s;
+        std::thread& t;
+        ~ServerGuard() {
+            s.stop();
+            if (t.joinable()) t.join();
+        }
+    } decode_guard{decode_server, decode_thread};
+
+    // 2) Mock v2-capable RTX prefill service (mirrors cuda_ds41_prefill_service_main.cu per-request v2 dispatch).
+    std::atomic<std::size_t> observed_chunks{0};
+    std::string observed_handoff;
+    std::string observed_protocol;
+    sv::HttpServerConfig rtx_v2_cfg;
+    rtx_v2_cfg.bind_address = "127.0.0.1";
+    rtx_v2_cfg.port = 0;
+    sv::HttpServer rtx_v2_server(rtx_v2_cfg, [&](const sv::HttpRequest& req, sv::HttpResponseWriter& resp) {
+        if (req.path != "/v1/prefill") {
+            resp.send(404, "application/json", R"({"error":"not found"})");
+            return;
+        }
+        const auto body = sv::parse_json(req.body);
+        const std::string handoff = body.find("handoff")->as_string();
+        observed_handoff = handoff;
+        if (const auto* proto = body.find("handoff_protocol"); proto && proto->is_string())
+            observed_protocol = proto->as_string();
+        else
+            observed_protocol.clear();
+
+        const bool use_v2 = (observed_protocol == "v2") || v2::handoff_url_uses_v2(handoff);
+        if (!use_v2) {
+            resp.send(400, "application/json", R"({"error":"expected v2"})");
+            return;
+        }
+        v2::StateTransferV2UploadOptions up;
+        up.handoff_url = handoff;
+        if (const auto* k = body.find("api_key"); k && k->is_string()) up.api_key = k->as_string();
+        if (const auto* rt = body.find("reserve_tokens"); rt && rt->is_number())
+            up.reserve_tokens = static_cast<std::uint32_t>(rt->as_int());
+        const auto uploaded = v2::upload_state_transfer_v2(split.raw, up);
+        observed_chunks.store(uploaded.chunks_sent);
+        sv::Json out = sv::Json::object();
+        out.set("position", sv::Json(static_cast<std::uint64_t>(st.position)));
+        out.set("sha256", sv::Json(uploaded.sha256));
+        out.set("import", uploaded.receipt);
+        resp.send(200, "application/json", out.dump());
+    });
+    rtx_v2_server.listen();
+    std::thread rtx_v2_thread([&] { rtx_v2_server.serve(); });
+    ServerGuard rtx_v2_guard{rtx_v2_server, rtx_v2_thread};
+
+    // Drive RtxPrefillClient identically to default DS41 --rtx-prefill wiring.
+    {
+        sv::RtxPrefillOffloadConfig rcfg;
+        rcfg.url = "http://127.0.0.1:" + std::to_string(rtx_v2_server.port());
+        rcfg.min_tokens = 16;
+        rcfg.timeout_s = 30;
+        rcfg.handoff_api_key = api_key;
+        rcfg.handoff_protocol = "v2";
+        rcfg.auto_v1_fallback = true;
+        sv::RtxPrefillClient client(std::move(rcfg));
+        client.set_default_handoff_origin("127.0.0.1", decode_server.port(),
+                                          v2::default_rtx_prefill_handoff_path(/*force_v1=*/false));
+
+        const std::vector<std::uint32_t> prompt(32, 7U);
+        std::string err;
+        require(client.try_prefill(prompt, prompt.size(), 1024U, 0U, &err) && err.empty(),
+                "default DS41 --rtx-prefill offloads via /admin/import-state/v2 end-to-end");
+        require(client.offloaded() == 1U && client.v1_fallbacks() == 0U && client.fallbacks() == 0U,
+                "default v2 offload succeeded without v1 fallback");
+        require(observed_handoff == "http://127.0.0.1:" + std::to_string(decode_server.port()) + "/admin/import-state/v2",
+                "default handoff URL targets /admin/import-state/v2");
+        require(observed_protocol == "v2", "default handoff_protocol is v2");
+        require(v1_hits.load() == 0, "monolithic v1 /admin/import-state was NOT hit on default v2 path");
+        require(v2_commits.load() == 1, "StateTransferV2Store committed streamed state");
+        require(observed_chunks.load() >= 6U, "multi-chunk (>4 MiB) v2 upload streamed multiple chunks");
+        require(committed_digest == st.digest(), "end-to-end v2 committed AttentionState digest exact");
+        require(committed_sha == split.sha256, "end-to-end v2 committed SHA-256 exact");
+        require(committed_reserve.has_value() && *committed_reserve == 1024U, "end-to-end v2 reserve_tokens preserved");
+    }
+
+    // 3) Mock legacy v1-only RTX prefill service: blindly POSTs monolithic body to whatever handoff URL it received.
+    sv::HttpServerConfig rtx_v1_cfg;
+    rtx_v1_cfg.bind_address = "127.0.0.1";
+    rtx_v1_cfg.port = 0;
+    sv::HttpServer rtx_v1_legacy(rtx_v1_cfg, [&](const sv::HttpRequest& req, sv::HttpResponseWriter& resp) {
+        if (req.path != "/v1/prefill") {
+            resp.send(404, "application/json", R"({"error":"not found"})");
+            return;
+        }
+        const auto body = sv::parse_json(req.body);
+        const auto u = sv::parse_http_url(body.find("handoff")->as_string());
+        const std::string origin = "http://" + u.host + ":" + u.port;
+        sv::HttpKeepAliveClient poster(origin, 15);
+        sv::HttpKeepAliveClient::Headers hdrs{
+            {"Content-Type", "application/octet-stream"},
+            {"X-State-Format", "strix/ds41-attention-state-v1"},
+            {"X-State-Sha256", split.sha256},
+        };
+        if (const auto* k = body.find("api_key"); k && k->is_string())
+            hdrs.emplace_back("Authorization", "Bearer " + k->as_string());
+        const auto [status, reply] = poster.post(
+            u.path, hdrs, std::string_view(reinterpret_cast<const char*>(split.raw.data()), split.raw.size()));
+        if (status != 200) {
+            sv::Json err = sv::Json::object();
+            err.set("error", sv::Json("handoff: import-state answered HTTP " + std::to_string(status)));
+            resp.send(502, "application/json", err.dump());
+            return;
+        }
+        resp.send(200, "application/json", reply);
+    });
+    rtx_v1_legacy.listen();
+    std::thread rtx_v1_thread([&] { rtx_v1_legacy.serve(); });
+    ServerGuard rtx_v1_guard{rtx_v1_legacy, rtx_v1_thread};
+
+    // 3a) Default v2 client against legacy v1-only service auto-falls-back to /admin/import-state and succeeds.
+    {
+        sv::RtxPrefillOffloadConfig rcfg;
+        rcfg.url = "http://127.0.0.1:" + std::to_string(rtx_v1_legacy.port());
+        rcfg.min_tokens = 16;
+        rcfg.timeout_s = 30;
+        rcfg.handoff_api_key = api_key;
+        rcfg.handoff_protocol = "v2";
+        rcfg.auto_v1_fallback = true;
+        sv::RtxPrefillClient client(std::move(rcfg));
+        client.set_default_handoff_origin("127.0.0.1", decode_server.port(),
+                                          v2::default_rtx_prefill_handoff_path(/*force_v1=*/false));
+        const std::vector<std::uint32_t> prompt(32, 9U);
+        std::string err;
+        require(client.try_prefill(prompt, prompt.size(), 512U, 0U, &err) && err.empty(),
+                "end-to-end auto v1 fallback succeeds against v1-only prefill service");
+        require(client.v1_fallbacks() == 1U && client.offloaded() == 1U && v1_hits.load() == 1,
+                "auto v1 fallback delivered state to /admin/import-state");
+    }
+
+    // 3b) Explicit --rtx-prefill-v1 flag targets /admin/import-state directly with zero v2 probes.
+    {
+        sv::RtxPrefillOffloadConfig rcfg;
+        rcfg.url = "http://127.0.0.1:" + std::to_string(rtx_v1_legacy.port());
+        rcfg.min_tokens = 16;
+        rcfg.timeout_s = 30;
+        rcfg.handoff_api_key = api_key;
+        sv::RtxPrefillClient client(std::move(rcfg));
+        client.set_default_handoff_origin("127.0.0.1", decode_server.port(),
+                                          v2::default_rtx_prefill_handoff_path(/*force_v1=*/true));
+        const std::vector<std::uint32_t> prompt(32, 11U);
+        std::string err;
+        require(client.try_prefill(prompt, prompt.size(), 512U, 0U, &err) && err.empty(),
+                "explicit --rtx-prefill-v1 hits /admin/import-state directly");
+        require(client.v1_fallbacks() == 0U && client.offloaded() == 1U && v1_hits.load() == 2,
+                "explicit v1 made zero v2 fallback probes");
+    }
+}
+
 }  // namespace
 
 int main() try {
     const auto st = make_valid_state(32768U, 2U);
     const auto split = build_split(st, "fixture-id", 2048U);
+    test_v2_url_helpers();
     test_store_lifecycle_and_errors(st, split);
     test_commit_failure_is_retryable(split);
     test_http_end_to_end_v2_and_v1_coexistence(st, split);
+    test_rtx_prefill_default_v2_streaming_end_to_end(st, split);
     std::printf("PASS ds41_import_state_v2_tests (%d checks)\n", g_checks);
     return 0;
 } catch (const std::exception& e) {

@@ -280,6 +280,7 @@ struct Config {
 struct Handoff {
     std::string url, api_key;
     std::optional<std::uint64_t> reserve_tokens;
+    bool v2 = false;
 };
 
 // Only the opt-in v2 path uses the platform provider. v1 retains its existing seal path.
@@ -299,24 +300,26 @@ strix::ModelContentIdentity transfer_sha256(std::span<const std::byte> bytes) {
 }
 
 void check_transfer_sha256() {
-    constexpr char abc[] = "abc";
-    const auto empty = strix::model_content_identity_hex(transfer_sha256({}));
-    const auto sample = strix::model_content_identity_hex(transfer_sha256(std::as_bytes(std::span(abc, 3))));
-    if (empty != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ||
-        sample != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-        throw std::runtime_error("v2 SHA256 known-answer check failed");
+    static std::once_flag once;
+    std::call_once(once, [] {
+        constexpr char abc[] = "abc";
+        const auto empty = strix::model_content_identity_hex(transfer_sha256({}));
+        const auto sample = strix::model_content_identity_hex(transfer_sha256(std::as_bytes(std::span(abc, 3))));
+        if (empty != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ||
+            sample != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            throw std::runtime_error("v2 SHA256 known-answer check failed");
+    });
 }
 
 class V2StateStream final : public CudaPrefillStateStream {
 public:
     V2StateStream(Handoff handoff, const Config& config) : handoff_(std::move(handoff)), config_(config) {
+        check_transfer_sha256();
         std::random_device random;
         id_ = hex16((std::uint64_t{random()} << 32U) | random()) + hex16((std::uint64_t{random()} << 32U) | random());
         const auto ep = split_http_endpoint(handoff_.url);
         origin_ = ep.origin;
-        base_path_ = ep.path;
-        while (!base_path_.empty() && base_path_.back() == '/') base_path_.pop_back();
-        base_path_ += "/v2/" + id_ + "/";
+        base_path_ = strix::ds41::state_transfer_v2_base_path(ep.path, id_);
         worker_ = std::thread([this] { loop(); });
     }
     ~V2StateStream() override {
@@ -328,7 +331,10 @@ public:
         position_ = position;
         Json manifest = Json::object(), list = Json::array();
         manifest.set("position", Json(std::uint64_t{position}));
-        manifest.set("identity", Json(config_.state_identity));
+        const std::string identity = !config_.state_identity.empty()
+            ? config_.state_identity
+            : std::string(strix::ds41::kDefaultStateTransferV2Identity);
+        manifest.set("identity", Json(identity));
         if (handoff_.reserve_tokens) manifest.set("reserve_tokens", Json(std::uint64_t{*handoff_.reserve_tokens}));
         for (const auto& section : sections) {
             expected_[section.name] = section.bytes;
@@ -729,7 +735,7 @@ private:
     // The import POST; fills out["import"] / out["error"] and seconds transfer / import / handoff. Returns 200 or 502.
     int post_state(const Handoff& h, const std::vector<std::uint8_t>& bytes, const std::string& sha, std::uint32_t position, Json& out,
                    Json& sec, V2StateStream* streaming = nullptr) {
-        if (c_.handoff_v2) {
+        if (c_.handoff_v2 || h.v2) {
             const auto started = Clock::now();
             std::unique_ptr<V2StateStream> local;
             try {
@@ -941,7 +947,8 @@ private:
                 const Job& job = *jobs[0];
                 Clock::time_point t_capture;
                 cap.fa = p_.set_fast_attention(cap.want_fa);
-                if (c_.handoff_v2 && job.handoff) {
+                const bool use_v2 = c_.handoff_v2 || (job.handoff && job.handoff->v2);
+                if (use_v2 && o_.pass_rows != 0U && job.handoff) {
                     cap.streaming = std::make_shared<V2StateStream>(*job.handoff, c_);
                     p_.set_state_stream(cap.streaming);
                 }
@@ -1133,7 +1140,9 @@ private:
             const auto t1 = Clock::now();
             serialize_s = secs(t0, t1);
             const auto view = std::as_bytes(std::span(bytes.data(), bytes.size()));
-            sha = strix::model_content_identity_hex(c_.handoff_v2 ? transfer_sha256(view) : strix::sha256_bytes(view));
+            const bool use_v2 = c_.handoff_v2 || (job.handoff && job.handoff->v2);
+            if (use_v2) check_transfer_sha256();
+            sha = strix::model_content_identity_hex(use_v2 ? transfer_sha256(view) : strix::sha256_bytes(view));
             const auto t2 = Clock::now();
             sha_s = secs(t1, t2);
             digest = hex16(cap.state.digest());
@@ -1299,6 +1308,16 @@ Handoff handoff_from(const Json& body, const Json& url) {
     Handoff h;
     h.url = url.as_string();
     (void)strix::serve::parse_http_url(h.url);
+    const bool url_v2 = strix::ds41::handoff_url_uses_v2(h.url);
+    if (const Json* p = body.find("handoff_protocol"); p != nullptr && !p->is_null()) {
+        if (!p->is_string() || (p->as_string() != "v1" && p->as_string() != "v2"))
+            throw std::invalid_argument("handoff_protocol must be v1 or v2");
+        if (p->as_string() == "v1" && url_v2)
+            throw std::invalid_argument("handoff_protocol v1 cannot target a /v2 handoff URL");
+        h.v2 = (p->as_string() == "v2");
+    } else {
+        h.v2 = url_v2;
+    }
     if (const Json* k = body.find("api_key"); k != nullptr && k->is_string()) h.api_key = k->as_string();
     if (const Json* r = body.find("reserve_tokens"); r != nullptr && !r->is_null()) {
         if (!r->is_number() || r->as_int() < 0) throw std::invalid_argument("reserve_tokens must be a number");
