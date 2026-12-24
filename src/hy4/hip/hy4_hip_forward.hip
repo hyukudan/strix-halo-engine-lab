@@ -28,6 +28,7 @@
 #include "core/wmma_tiled.hpp"
 #include "core/hip_range_weight_loader.hpp"
 #include "core/hip_topk_candidates.hpp"
+#include "spec/block/block_chain_hip.hpp"
 #include "core/q8_0_transpose.hpp"
 #include "engram/hip/inject_kernel.hpp"
 #include "engram/hip/row_kernel.hpp"
@@ -3945,6 +3946,7 @@ Forward::~Forward() {
 const float* Forward::rows_hidden() const noexcept { return impl_->vr.xn; }
 bool Forward::has_nextn() const noexcept { return impl_->nx.on; }
 bool Forward::has_dfly() const noexcept { return impl_->df.on; }
+const spec::BlockPolicy& Forward::dfly_policy() const noexcept { return impl_->df.policy; }
 void Forward::dfly_hidden(const float* device_row, std::uint32_t position) {
     impl_->dfly_hidden(device_row, position);
 }

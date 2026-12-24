@@ -514,6 +514,114 @@ void check_dfly_first() {
     CHECK(arms(room, 0U, false)[0].name == "mtp");    // short prompt: MTP first
     std::printf("dfly first: long prompt starts dfly with the dfly_room predicate shape; refused / pair / short start mtp\n");
 }
+
+// DFly2 v4.1 (block=7, sample_from_anchor=true, logit_correction=true) through DflySource / DflyForward / block_arm /
+// spec_decode: policy auto-detection from Forward::dfly_policy(), rows_needed == k (not k + 1), override bounds,
+// confidence trimming, and exact greedy ID parity against plain decode.
+void check_dfly_v41_source() {
+    struct FakeDflyForward {
+        struct Cfg { std::uint32_t hidden = 4; } cfg;
+        strix::spec::BlockPolicy pol = strix::spec::hy4_dfly2_v41();
+        bool conf_on = true;
+        std::vector<std::uint32_t> hist, greedy;
+        std::vector<float> hidden_rows;
+        std::uint32_t p0 = 0, rows = 0, pred = ~0U;
+        std::uint64_t calls = 0;
+        std::uint32_t max_k_seen = 0;
+        std::function<void(const float*, std::uint32_t, std::uint32_t)> sink;
+
+        static std::uint32_t next(const std::vector<std::uint32_t>& h) {
+            const auto n = static_cast<std::uint32_t>(h.size());
+            if (n % 13U == 0U) return 100U + n % 5U;
+            return (h.back() + 1U) % 11U;
+        }
+        const Cfg& config() const { return cfg; }
+        const strix::spec::BlockPolicy& dfly_policy() const { return pol; }
+        bool dfly_confidence() const { return conf_on; }
+        std::uint32_t position() const { return static_cast<std::uint32_t>(hist.size()); }
+        const float* rows_hidden() const { return hidden_rows.data(); }
+        void set_prompt_hidden(std::function<void(const float*, std::uint32_t, std::uint32_t)> s) { sink = std::move(s); }
+        void dfly_hidden(const float*, std::uint32_t p) { pred = p; }
+        bool dfly_room(std::uint64_t p, std::uint32_t R) const {
+            const std::uint32_t min_r = pol.anchor_proposes ? 1U : 2U;
+            return p > 0U && R >= min_r && R <= hb::rows::kMaxVerifyRows && pred == p - 1U;
+        }
+        void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uint32_t* out, float* conf) {
+            const std::uint32_t R = pol.anchor_proposes ? k : k + 1U;
+            CHECK(dfly_room(p, R));
+            CHECK(p == hist.size());
+            ++calls;
+            max_k_seen = std::max(max_k_seen, k);
+            auto sim = hist;
+            sim.push_back(anchor);
+            for (std::uint32_t j = 0; j < k; ++j) {
+                const std::uint32_t tok = (j < 6U || (p % 5U) != 0U) ? next(sim) : (next(sim) + 1U);
+                out[j] = tok;
+                if (conf) conf[j] = (j < 6U || (p % 5U) != 0U) ? 0.95F : 0.15F;
+                sim.push_back(tok);
+            }
+        }
+        std::uint64_t dfly_blocks() const { return calls; }
+        double dfly_ms() const { return double(calls) * 2.0; }
+        void forward_rows(std::span<const std::uint32_t> toks, bool) {
+            p0 = static_cast<std::uint32_t>(hist.size());
+            rows = static_cast<std::uint32_t>(toks.size());
+            greedy.clear();
+            hidden_rows.assign(rows * cfg.hidden, 1.0F);
+            for (const auto t : toks) {
+                hist.push_back(t);
+                greedy.push_back(next(hist));
+            }
+        }
+        std::span<const std::uint32_t> rows_greedy() const { return greedy; }
+        void commit_rows(std::uint32_t k) {
+            hist.resize(p0 + k);
+            rows = 0;
+        }
+    };
+
+    const std::vector<std::uint32_t> prompt{0, 1, 2, 3, 4, 5, 6, 7};
+    const std::uint32_t n = 120;
+    std::vector<std::uint32_t> plain{FakeDflyForward::next(prompt)};
+    {
+        auto h = prompt;
+        while (plain.size() < n) {
+            h.push_back(plain.back());
+            plain.push_back(FakeDflyForward::next(h));
+        }
+    }
+
+    FakeDflyForward f;
+    // Policy selection & override validation
+    const auto p_default = hb::rows::dfly_policy_for(f, 0U);
+    CHECK(p_default.block == 7U && p_default.anchor_proposes && p_default.logit_correction &&
+          p_default.fusion == strix::spec::Fusion::fuse012);
+    const auto p_sub = hb::rows::dfly_policy_for(f, 5U);
+    CHECK(p_sub.block == 5U && p_sub.anchor_proposes);
+    bool threw_over = false;
+    try { (void)hb::rows::dfly_policy_for(f, 8U); }
+    catch (const std::invalid_argument&) { threw_over = true; }
+    CHECK(threw_over);
+
+    // End-to-end speculative decode with DflySource v4.1 (including k=7 draft block + confidence + exact IDs)
+    hb::rows::DflySource<FakeDflyForward> dsrc(f, 0U);
+    dsrc.install(prompt);
+    f.hist = prompt;
+    std::vector<float> prompt_h(prompt.size() * f.cfg.hidden, 1.0F);
+    f.sink(prompt_h.data(), 0U, static_cast<std::uint32_t>(prompt.size()));
+    dsrc.finish_prompt(plain[0]);
+
+    hb::rows::SpecOptions o;
+    o.max_rows = hb::rows::kMaxVerifyRows;
+    o.copy = false;
+    for (std::uint32_t r = 1; r <= o.max_rows; ++r) o.verify_ms.push_back(50.0 + 12.0 * (r - 1U));
+    const auto res = hb::rows::spec_decode(f, prompt, plain[0], n, hb::rows::block_options(o), dsrc);
+    CHECK(res.ids == plain);
+    CHECK(f.calls > 0U && f.max_k_seen == 7U);
+    CHECK(res.accepted > 0U && res.chain_calls == f.calls);
+    std::printf("dfly v4.1 source: block=7 anchor_proposes ids == plain (%u ids, %llu blocks, max_k=%u, accepted=%llu) PASS\n",
+                n, static_cast<unsigned long long>(f.calls), f.max_k_seen, static_cast<unsigned long long>(res.accepted));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -534,6 +642,7 @@ int main(int argc, char** argv) {
         check_spec_mtp();
         check_survival_seed();
         check_dfly_first();
+        check_dfly_v41_source();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "exception: %s\n", e.what());
         return 1;

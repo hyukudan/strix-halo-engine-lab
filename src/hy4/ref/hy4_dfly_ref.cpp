@@ -6,6 +6,7 @@
 
 #include "strix/ds41_layer.hpp"
 #include "strix/numeric/bf16_bits.hpp"
+#include "strix/spec/block/block_chain.hpp"
 #include "strix/weight/hy4_dfly_map.hpp"
 #include "strix/weight/source.hpp"
 #include "strix/weight_archive.hpp"
@@ -569,24 +570,13 @@ Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std
             if (out_w.size() != base.size() * g.lc_rank)
                 throw std::invalid_argument("dfly ref: logit_correction.out_proj.weight vocab/rank mismatch");
             if (v.candidates > 0U && v.candidates < base.size()) {
-                order.resize(base.size());
-                for (std::uint32_t t = 0; t < order.size(); ++t) order[t] = t;
-                const auto better = [&](std::uint32_t a, std::uint32_t b) { return base[a] > base[b] || (base[a] == base[b] && a < b); };
-                std::partial_sort(order.begin(), order.begin() + v.candidates, order.end(), better);
-                const auto score = [&](std::uint32_t t) {
-                    const float d = bf(dot(out_w.data() + std::size_t{t} * g.lc_rank, lc_lat.data(), g.lc_rank));
-                    return base[t] + slot_s * d;
-                };
-                pick = order[0];
-                float best = score(pick);
-                for (std::uint32_t k = 1; k < v.candidates; ++k) {
-                    const auto t = order[k];
-                    const float sc = score(t);
-                    if (sc > best || (sc == best && t < pick)) {
-                        pick = t;
-                        best = sc;
-                    }
+                spec::block_chain::select_top_candidates(base, v.candidates, order);
+                Vec cand_deltas(order.size());
+                for (std::size_t q = 0; q < order.size(); ++q) {
+                    const auto t = order[q];
+                    cand_deltas[q] = dot(out_w.data() + std::size_t{t} * g.lc_rank, lc_lat.data(), g.lc_rank);
                 }
+                pick = spec::block_chain::pick_logit_corrected_candidate(order, base, cand_deltas, slot_s);
             } else {
                 const auto delta = linear(out_w, lc_lat, base.size());
                 logits.resize(base.size());
@@ -597,29 +587,25 @@ Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std
             target.logits(y, logits);
             if (use_hidden_chain && v.candidates > 0U && v.candidates < base.size()) {
                 // the N best uncorrected ids (value desc., lower id on ties), then the corrected argmax among them
-                order.resize(base.size());
-                for (std::uint32_t t = 0; t < order.size(); ++t) order[t] = t;
-                const auto better = [&](std::uint32_t a, std::uint32_t b) { return base[a] > base[b] || (base[a] == base[b] && a < b); };
-                std::partial_sort(order.begin(), order.begin() + v.candidates, order.end(), better);
-                pick = order[0];
-                for (std::uint32_t k = 1; k < v.candidates; ++k) {
-                    const auto t = order[k];
-                    if (logits[t] > logits[pick] || (logits[t] == logits[pick] && t < pick)) pick = t;
-                }
+                spec::block_chain::select_top_candidates(base, v.candidates, order);
+                Vec cand_scores(order.size());
+                for (std::size_t q = 0; q < order.size(); ++q) cand_scores[q] = logits[order[q]];
+                pick = spec::block_chain::pick_best_candidate(order, cand_scores);
             } else {
                 pick = static_cast<std::uint32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
             }
         }
         out.proposals.push_back(pick);
         if (g.confidence_with_lc) {
-            Vec scaled_lc(g.lc_rank, 0.0F);
+            Vec conf_in(H + g.lc_rank, 0.0F);
             if (!lc_lat.empty()) {
-                for (std::size_t i = 0; i < g.lc_rank; ++i) scaled_lc[i] = bf(lc_scale * lc_lat[i]);
+                spec::block_chain::concat_scaled_bf16(y, lc_lat, lc_scale, conf_in);
+            } else {
+                std::copy(y.begin(), y.end(), conf_in.begin());
             }
-            const auto conf_in = cat(y, scaled_lc);
-            out.confidence.push_back(sigmoid(dot(cw.data(), conf_in.data(), conf_in.size()) + cb));
+            out.confidence.push_back(spec::block_chain::confidence_probability(dot(cw.data(), conf_in.data(), conf_in.size()), cb));
         } else {
-            out.confidence.push_back(sigmoid(dot(cw.data(), y.data(), H) + cb));
+            out.confidence.push_back(spec::block_chain::confidence_probability(dot(cw.data(), y.data(), H), cb));
         }
         prev = pick;
     }

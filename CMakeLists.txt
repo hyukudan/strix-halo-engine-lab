@@ -2918,7 +2918,7 @@ include(cmake/StrixIntelHy4.cmake)
 strix_target_warnings(strix-hy4-ref)
 # DFly2 drafter tools on the oracle: target-state taps of a greedy run (the drafter's KV-share / hidden inputs).
 add_library(strix_hy4_dfly_ref STATIC src/hy4/ref/hy4_dfly_ref.cpp src/hy4/ref/hy4_dfly_pack.cpp)
-target_link_libraries(strix_hy4_dfly_ref PUBLIC strix_hy4_ref)
+target_link_libraries(strix_hy4_dfly_ref PUBLIC strix_hy4_ref strix_spec)
 strix_target_warnings(strix_hy4_dfly_ref)
 add_executable(strix-hy4-dfly apps/hy4_dfly_main.cpp)
 target_link_libraries(strix-hy4-dfly PRIVATE strix_hy4_dfly_ref)

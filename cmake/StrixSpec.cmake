@@ -17,6 +17,7 @@ add_library(strix_spec STATIC
     "${CMAKE_CURRENT_LIST_DIR}/../src/spec/block/block_drafter.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/spec/lookup/mtp_context_draft.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/spec/draft/draft_rows.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/spec/block/block_chain.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/spec/block/block_parallel.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/spec/verify/row_rule.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/spec/draft/draft_reference.cpp"

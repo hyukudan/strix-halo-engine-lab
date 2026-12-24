@@ -3,6 +3,8 @@
 // every policy / accuracy / source mix, ONE forward per draft, anchor position tracked through every step kind), the flat
 // cost config, and the MoE verify pricing used in the HY4 break-even table.
 #include "strix/spec/block_parallel.hpp"
+#include "strix/spec/block/block_chain.hpp"
+#include "strix/numeric/declared.hpp"
 #include "../src/inkling2/inkling2_mini_verify_cost.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
 #include "strix/spec/draft/draft_reference.hpp"
@@ -856,8 +858,121 @@ void replay_tests() {
     std::printf("controller replay: emitted == greedy on every run, prose R 2, determinism, confidence prior PASS\n");
 }
 
+void block_chain_tests() {
+    namespace bc = sp::block_chain;
+    // 1. Traits geometry queries for v4.0 (hidden_residual) and v4.1 (logit_low_rank)
+    bc::BlockChainTraits t40;
+    t40.fusion = sp::Fusion::slot0;
+    t40.correction = bc::ChainCorrection::hidden_residual;
+    t40.anchor_proposes = false;
+    t40.confidence_with_lc = false;
+    t40.hidden = 3072U;
+    t40.vocab = 120832U;
+    t40.candidates = 256U;
+    bc::validate(t40);
+    BP_CHECK(bc::proposal_row_offset(t40) == 1U && bc::min_block_rows(t40) == 2U, "v4.0 row offset/min");
+    BP_CHECK(bc::block_rows_for(t40, 5U) == 6U && bc::max_proposals_for_rows(t40, 8U) == 7U, "v4.0 rows/proposals");
+    BP_CHECK(bc::gather_width(t40) == 3072U && bc::confidence_width(t40) == 3072U && bc::fusion_slots(t40, 6U) == 1U, "v4.0 widths");
+
+    bc::BlockChainTraits t41;
+    t41.fusion = sp::Fusion::fuse012;
+    t41.correction = bc::ChainCorrection::logit_low_rank;
+    t41.anchor_proposes = true;
+    t41.confidence_with_lc = true;
+    t41.hidden = 3072U;
+    t41.vocab = 120832U;
+    t41.candidates = 256U;
+    t41.lc_ff = 3072U;
+    t41.lc_rank = 128U;
+    t41.lc_slots = 7U;
+    bc::validate(t41);
+    BP_CHECK(bc::proposal_row_offset(t41) == 0U && bc::min_block_rows(t41) == 1U, "v4.1 row offset/min");
+    BP_CHECK(bc::block_rows_for(t41, 7U) == 7U && bc::block_rows_for(t41, 1U) == 1U && bc::max_proposals_for_rows(t41, 7U) == 7U, "v4.1 rows/proposals");
+    BP_CHECK(bc::gather_width(t41) == 128U && bc::confidence_width(t41) == 3200U, "v4.1 24x smaller gather + 3200 conf");
+    BP_CHECK(bc::fusion_slots(t41, 1U) == 1U && bc::fusion_slots(t41, 2U) == 2U && bc::fusion_slots(t41, 7U) == 3U, "v4.1 fuse012 slots");
+
+    // Validation failures
+    {
+        auto bad = t41;
+        bad.lc_rank = 0U;
+        bool threw = false;
+        try { bc::validate(bad); } catch (const std::invalid_argument&) { threw = true; }
+        BP_CHECK(threw, "logit_low_rank with lc_rank=0 must throw");
+    }
+    {
+        auto bad = t40;
+        bad.confidence_with_lc = true;
+        bool threw = false;
+        try { bc::validate(bad); } catch (const std::invalid_argument&) { threw = true; }
+        BP_CHECK(threw, "confidence_with_lc without logit_low_rank must throw");
+    }
+
+    // 2. override_block_policy and arm_draft_rows
+    const auto p40_8 = bc::override_block_policy(sp::hy4_dfly2(), 8U, 8U);
+    BP_CHECK(p40_8.block == 8U && !p40_8.anchor_proposes, "v4.0 block override 6 -> 8 allowed");
+    const auto p41_default = bc::override_block_policy(sp::hy4_dfly2_v41(), 0U, 8U);
+    BP_CHECK(p41_default.block == 7U && p41_default.anchor_proposes, "v4.1 default block=7");
+    const auto p41_5 = bc::override_block_policy(sp::hy4_dfly2_v41(), 5U, 8U);
+    BP_CHECK(p41_5.block == 5U && p41_5.anchor_proposes, "v4.1 shrink block=5 allowed");
+    {
+        bool threw = false;
+        try { (void)bc::override_block_policy(sp::hy4_dfly2_v41(), 8U, 8U); } catch (const std::invalid_argument&) { threw = true; }
+        BP_CHECK(threw, "v4.1 block override > 7 (lc_slots) must throw");
+    }
+    BP_CHECK(bc::arm_draft_rows(sp::hy4_dfly2(), 1U) == 0U && bc::arm_draft_rows(sp::hy4_dfly2(), 2U) == 2U &&
+             bc::arm_draft_rows(sp::hy4_dfly2(), 8U) == 6U, "v4.0 arm_draft_rows");
+    BP_CHECK(bc::arm_draft_rows(sp::hy4_dfly2_v41(), 1U) == 0U && bc::arm_draft_rows(sp::hy4_dfly2_v41(), 2U) == 1U &&
+             bc::arm_draft_rows(sp::hy4_dfly2_v41(), 8U) == 7U, "v4.1 arm_draft_rows");
+
+    // 3. select_top_candidates, pick_best_candidate, pick_logit_corrected_candidate (ties + BF16 rounding + NaN rejection)
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> logits{1.0F, 3.0F, nan_v, 3.0F, 2.0F, -1.0F};
+    std::vector<std::uint32_t> top;
+    bc::select_top_candidates(logits, 3U, top);
+    BP_CHECK(top == (std::vector<std::uint32_t>{1U, 3U, 4U}), "top-3 ties prefer lower id and ignore NaN");
+    const std::vector<std::uint32_t> cands{3U, 1U, 4U};
+    const std::vector<float> scores{5.0F, 5.0F, 4.0F};
+    BP_CHECK(bc::pick_best_candidate(cands, scores) == 1U, "pick_best_candidate breaks ties by lower token id");
+    const std::vector<float> base{0.0F, 1.0F, 0.0F, 1.0F, 2.0F, 0.0F};
+    const std::vector<float> deltas{1.5F, 1.5001F, -0.25F};  // 1.5001 rounds to BF16 1.5 -> ties with id 3, picks lower id 1
+    BP_CHECK(bc::pick_logit_corrected_candidate(cands, base, deltas, 2.0F) == 1U,
+             "pick_logit_corrected_candidate rounds delta to BF16 and breaks ties by lower id");
+    {
+        bool threw = false;
+        const std::vector<float> bad_scores{1.0F, nan_v, 2.0F};
+        try { (void)bc::pick_best_candidate(cands, bad_scores); } catch (const std::runtime_error&) { threw = true; }
+        BP_CHECK(threw, "pick_best_candidate rejects NaN");
+    }
+
+    // 4. fuse_slots_bf16 + concat_scaled_bf16 + confidence_probability
+    std::vector<float> x{1.0F, 2.0F, 0.5F, -0.5F, 0.5F, -0.5F, 0.5F, -0.5F};  // 4 rows x hidden=2
+    const std::vector<float> eh0{0.25F, -0.75F};
+    const std::vector<float> g0{2.0F, 1.0F}, g1{0.5F, 2.0F}, g2{-1.0F, 0.5F};
+    bc::fuse_slots_bf16(x, eh0, g0, g1, g2, 2U, 3U);
+    const auto rbf = [](float v) { return strix::numeric::round_to_bf16(v); };
+    BP_CHECK(x[0] == rbf(1.0F + rbf(2.0F * 0.25F)) && x[1] == rbf(2.0F + rbf(1.0F * -0.75F)), "fuse slot 0");
+    BP_CHECK(x[2] == rbf(0.5F + rbf(0.5F * 0.25F)) && x[3] == rbf(-0.5F + rbf(2.0F * -0.75F)), "fuse slot 1");
+    BP_CHECK(x[4] == rbf(0.5F + rbf(-1.0F * 0.25F)) && x[5] == rbf(-0.5F + rbf(0.5F * -0.75F)), "fuse slot 2");
+    BP_CHECK(x[6] == 0.5F && x[7] == -0.5F, "fuse leaves slot 3 untouched");
+
+    const std::vector<float> y{1.25F, -2.5F};
+    const std::vector<float> lc{0.33333334F, -1.75F};
+    std::vector<float> conf_in(4U, 0.0F);
+    bc::concat_scaled_bf16(y, lc, 1.5F, conf_in);
+    BP_CHECK(conf_in[0] == 1.25F && conf_in[1] == -2.5F &&
+             conf_in[2] == rbf(1.5F * lc[0]) && conf_in[3] == rbf(1.5F * lc[1]), "concat_scaled_bf16");
+    BP_CHECK(bc::confidence_probability(0.0F, 0.0F) == 0.5F, "confidence_probability(0,0)=0.5");
+    {
+        bool threw = false;
+        try { (void)bc::confidence_probability(nan_v, 0.0F); } catch (const std::runtime_error&) { threw = true; }
+        BP_CHECK(threw, "confidence_probability rejects NaN");
+    }
+    std::printf("block_chain traits/fusion/scoring/confidence tests PASS\n");
+}
+
 int main() {
     layout_tests();
+    block_chain_tests();
     ernie_draft_layout();
     draft_reference_cases();
     bundled_markov_verify();

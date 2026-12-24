@@ -15,6 +15,7 @@
 #include "strix/pair/gather_fn.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/session/slot_book.hpp"
+#include "strix/spec/block/block_parallel.hpp"
 #include "strix/weight/rot_lut_family.hpp"
 
 #include <cstddef>
@@ -275,6 +276,7 @@ public:
     // the hidden-correction chain over the 256 best uncorrected ids per slot; writes k proposals; synchronises. Writes the
     // target latent rows pos .. pos + k of the KV-share layers (the next verify pass rewrites them before any read).
     [[nodiscard]] bool has_dfly() const noexcept;
+    [[nodiscard]] const spec::BlockPolicy& dfly_policy() const noexcept;
     void dfly_hidden(const float* device_row, std::uint32_t position);
     [[nodiscard]] bool dfly_confidence() const noexcept;
     void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals, float* confidence = nullptr);
