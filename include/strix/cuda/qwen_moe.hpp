@@ -90,6 +90,9 @@ struct Weights {
     // native_mma::kWideMinAvgRows) bind the wide 128-row tile form, bitwise the tile form.
     bool wide_tile = false;
     std::uint32_t wide_min_avg = 0;
+    // FAST/TURBO opt-in: use native CUDA SFU transcendentals/reciprocals in project_activation_tile instead of
+    // gfx1151 lookup-table emulation. Strictly false in EXACT/reference calls.
+    bool native_math = false;
 };
 
 // The single steps (tests) and the whole routed MoE of one layer. Any rows >= 1 is accepted (the HIP entry requires

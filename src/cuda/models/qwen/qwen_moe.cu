@@ -79,8 +79,8 @@ void check(cudaError_t e, const char* what) {
 // Pipeline: cp.async of K block b+1 (codes, raw weight blocks, deltas/sums) while block b computes.
 
 // Serial down_activation_quantize of a tile's g/u values (Gt, Ut: [tile_rows][OUTS] FP32): shared by the exact and the moe_mma
-// project kernels (code motion only: the exact kernel's bytes are unchanged).
-template <unsigned OUTS, unsigned THREADS>
+// project kernels. NativeMath=false preserves exact gfx1151 bit-identity; NativeMath=true uses native CUDA SFU math in FAST/TURBO.
+template <unsigned OUTS, unsigned THREADS, bool NativeMath = false>
 __device__ __forceinline__ void project_activation_tile(const float* Gt, const float* Ut, const Rows& v, const amdmath::Tables& tables,
                                                         const unsigned* row_of, const unsigned* slot_of, unsigned count, unsigned out0) {
     const Csr& csr = v.csr;
@@ -91,8 +91,14 @@ __device__ __forceinline__ void project_activation_tile(const float* Gt, const f
         const unsigned a = job / (OUTS / 32U), quad = job % (OUTS / 32U), r = row_of[a], slot = slot_of[a];
         const unsigned feature = out0 + 32U * quad + lane, at_slot = slot * 2U * ffn + feature;
         const float gv = Gt[a * OUTS + 32U * quad + lane], uv = Ut[a * OUTS + 32U * quad + lane];
-        const float ex = amdmath::amd_expf(tables, -gv);
-        const float hv = __fmul_rn(__fdiv_rn(gv, __fadd_rn(1.0F, ex)), uv);
+        float hv;
+        if constexpr (NativeMath) {
+            const float ex = __expf(-gv);
+            hv = __fmul_rn(__fdividef(gv, __fadd_rn(1.0F, ex)), uv);
+        } else {
+            const float ex = amdmath::amd_expf(tables, -gv);
+            hv = __fmul_rn(__fdiv_rn(gv, __fadd_rn(1.0F, ex)), uv);
+        }
         float* output = write_intermediates ? at(v.intermediates, r) : nullptr;
         if (output) output[at_slot + ffn] = canon(uv);
         const unsigned bad = __ballot_sync(0xffffffffU, !finite(gv) || !finite(uv) || !finite(hv));
@@ -104,8 +110,15 @@ __device__ __forceinline__ void project_activation_tile(const float* Gt, const f
         float x = fabsf(hv);
         for (int s = 16; s != 0; s /= 2) x = fmaxf(x, __shfl_xor_sync(0xffffffffU, x, s));
         const bool tiny = x > 0.0F && x < 0x1p-119F;
-        const float delta = x == 0.0F || tiny ? 1.0F : __fdiv_rn(x, 127.0F);
-        const float rounded = tiny ? 0.0F : rintf(__fdiv_rn(hv, delta));
+        float delta, rounded;
+        if constexpr (NativeMath) {
+            delta = x == 0.0F || tiny ? 1.0F : __fmul_rn(x, 1.0F / 127.0F);
+            const float inv_delta = x == 0.0F || tiny ? 1.0F : __fdividef(1.0F, delta);
+            rounded = tiny ? 0.0F : rintf(__fmul_rn(hv, inv_delta));
+        } else {
+            delta = x == 0.0F || tiny ? 1.0F : __fdiv_rn(x, 127.0F);
+            rounded = tiny ? 0.0F : rintf(__fdiv_rn(hv, delta));
+        }
         const int code = static_cast<int>(fminf(127.0F, fmaxf(-127.0F, rounded)));
         int sum = code;
         for (int s = 16; s != 0; s /= 2) sum += __shfl_xor_sync(0xffffffffU, sum, s);
@@ -124,11 +137,19 @@ struct MoeBinding {
  template<unsigned OUTS,unsigned THREADS>
  __device__ static void activation_tile(const float* g,const float* u,const Rows& v,const Tables& tables,
                                        const unsigned* rows,const unsigned* slots,unsigned count,unsigned out) {
-     project_activation_tile<OUTS,THREADS>(g,u,v,tables,rows,slots,count,out);
+     project_activation_tile<OUTS,THREADS,false>(g,u,v,tables,rows,slots,count,out);
  }
  template<bool BF> __device__ static void route_store(float* p,std::uint64_t index,float v) { moe_route_store<BF>(p,index,v); }
- __device__ static float native_activation(float g,float u) { return g/(1.0F+expf(-g))*u; }
+ __device__ static float native_activation(float g,float u) { return __fmul_rn(__fdividef(g, __fadd_rn(1.0F, __expf(-g))), u); }
 };
+struct NativeMoeBinding : MoeBinding {
+ template<unsigned OUTS,unsigned THREADS>
+ __device__ static void activation_tile(const float* g,const float* u,const Rows& v,const Tables& tables,
+                                       const unsigned* rows,const unsigned* slots,unsigned count,unsigned out) {
+     project_activation_tile<OUTS,THREADS,true>(g,u,v,tables,rows,slots,count,out);
+ }
+};
+bool native_math_enabled() { static const bool on=strix::envcfg::flag("STRIX_QRTX_MOE_NATIVE_MATH",true); return on; }
 using Q4Source=weight::OperandSource<weight::GgmlTag<12>,weight::SignedA8Tag,OperandArch,weight::CudaFourChainImma>;
 using Q5Source=weight::OperandSource<weight::GgmlTag<13>,weight::SignedA8Tag,OperandArch,weight::CudaFourChainImma>;
 using Q6Source=weight::OperandSource<weight::GgmlTag<14>,weight::SignedA8Tag,OperandArch,weight::CudaFourChainImma>;
@@ -228,26 +249,35 @@ void enqueue_project(const Rows& v, std::uint32_t rows, const Weights& w, const 
 
     // Decode-shaped rows: up to core::decode_rows_max() (9..16 rows: the tile loop below runs chunks of 8). Under the FAST
     // moe_mma form the cut stays at kRowsMax, so 9..16-row FAST launches keep the qualified tensor-core form.
+    const bool use_native_math = (moe_mma || w.native_math) && native_math_enabled();
     if (rows <= (moe_mma ? kRowsMax : core::decode_rows_max()) && decode_rows_enabled()) {
         const dim3 grid(csr_sizes(rows).max_tiles, ffn / 32U);
-        if (w.gate_type == type_q5_k) project_rows_kernel<Q5Source, MoeBinding><<<grid, 1024, 0, s>>>(w.gate, w.up, v, tables);
-        else if (w.gate_type == type_q4_k) project_rows_kernel<Q4Source, MoeBinding><<<grid, 1024, 0, s>>>(w.gate, w.up, v, tables);
-        else throw std::invalid_argument("MoE gate type");
+        const auto launch_rows = [&]<class Binding>() {
+            if (w.gate_type == type_q5_k) project_rows_kernel<Q5Source, Binding><<<grid, 1024, 0, s>>>(w.gate, w.up, v, tables);
+            else if (w.gate_type == type_q4_k) project_rows_kernel<Q4Source, Binding><<<grid, 1024, 0, s>>>(w.gate, w.up, v, tables);
+            else throw std::invalid_argument("MoE gate type");
+        };
+        if (use_native_math) launch_rows.template operator()<NativeMoeBinding>();
+        else launch_rows.template operator()<MoeBinding>();
         check(cudaGetLastError(), "MoE gate/up rows");
         return;
     }
     if (moe_mma) {
         constexpr unsigned MT = MOE_FP_MT, NW = MOE_FP_NW;
         const dim3 grid(csr_sizes(rows).max_tiles, ffn / (16U * NW));
-        if (w.gate_type == type_q5_k) {
-            using L = FastProjLayout<Q5Source, MT, NW>;
-            static bool once = (set_smem(project_fast_kernel<Q5Source, MoeBinding, MT, NW>, L::total), true); (void)once;
-            project_fast_kernel<Q5Source, MoeBinding, MT, NW><<<grid, L::THREADS, L::total, s>>>(w.gate, w.up, v, tables);
-        } else if (w.gate_type == type_q4_k) {
-            using L = FastProjLayout<Q4Source, MT, NW>;
-            static bool once = (set_smem(project_fast_kernel<Q4Source, MoeBinding, MT, NW>, L::total), true); (void)once;
-            project_fast_kernel<Q4Source, MoeBinding, MT, NW><<<grid, L::THREADS, L::total, s>>>(w.gate, w.up, v, tables);
-        } else throw std::invalid_argument("MoE gate type");
+        const auto launch_fast = [&]<class Binding>() {
+            if (w.gate_type == type_q5_k) {
+                using L = FastProjLayout<Q5Source, MT, NW>;
+                static bool once = (set_smem(project_fast_kernel<Q5Source, Binding, MT, NW>, L::total), true); (void)once;
+                project_fast_kernel<Q5Source, Binding, MT, NW><<<grid, L::THREADS, L::total, s>>>(w.gate, w.up, v, tables);
+            } else if (w.gate_type == type_q4_k) {
+                using L = FastProjLayout<Q4Source, MT, NW>;
+                static bool once = (set_smem(project_fast_kernel<Q4Source, Binding, MT, NW>, L::total), true); (void)once;
+                project_fast_kernel<Q4Source, Binding, MT, NW><<<grid, L::THREADS, L::total, s>>>(w.gate, w.up, v, tables);
+            } else throw std::invalid_argument("MoE gate type");
+        };
+        if (use_native_math) launch_fast.template operator()<NativeMoeBinding>();
+        else launch_fast.template operator()<MoeBinding>();
         check(cudaGetLastError(), "MoE gate/up moe_mma");
         return;
     }
@@ -417,10 +447,14 @@ template <unsigned G> void launch_turbo_project(const Rows& v, const Weights& w,
                                                 bool decode, cudaStream_t s) {
     namespace mt = core::moe_turbo;
     const dim3 grid(tiles, ffn / mt::kTurboProjectOutputs);
-    if (decode)
-        mt::turbo_project_kernel<G, MoeBinding, native_mma::kDecodeMBlocks, native_mma::kDecodeAhead>
-            <<<grid, mt::kTurboThreads, 0, s>>>(w.gate, w.up, v, tables);
-    else mt::turbo_project_kernel<G, MoeBinding><<<grid, mt::kTurboThreads, 0, s>>>(w.gate, w.up, v, tables);
+    const auto launch = [&]<class Binding>() {
+        if (decode)
+            mt::turbo_project_kernel<G, Binding, native_mma::kDecodeMBlocks, native_mma::kDecodeAhead>
+                <<<grid, mt::kTurboThreads, 0, s>>>(w.gate, w.up, v, tables);
+        else mt::turbo_project_kernel<G, Binding><<<grid, mt::kTurboThreads, 0, s>>>(w.gate, w.up, v, tables);
+    };
+    if (native_math_enabled()) launch.template operator()<NativeMoeBinding>();
+    else launch.template operator()<MoeBinding>();
 }
 template <unsigned D> void launch_turbo_down(const Rows& v, const Weights& w, unsigned tiles, bool decode, cudaStream_t s) {
     namespace mt = core::moe_turbo;

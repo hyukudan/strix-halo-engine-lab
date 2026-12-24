@@ -2389,8 +2389,15 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                     const strix::cuda::recur::DecodeWeights weights{gw.beta, gw.alpha, gw.dt, gw.a, gw.conv, gw.norm,
                         gw.qk_l2_epsilon, gw.rms_epsilon};
                     const auto step = gdn::bind_replay_layer(geometry.gdn_replay, *gdn_replay, row, strides, o, state_type);
+                    static const bool recur_native_flag = strix::envcfg::flag("STRIX_CUDA_RECUR_NATIVE_MATH", true);
+                    const bool fast_or_turbo = cfg.forms.hc_mma || cfg.forms.mtp_mma || cfg.forms.qsa_mma ||
+                                               cfg.forms.moe_mma || cfg.forms.ple_a8 || !cfg.turbo_namespace.empty() ||
+                                               cfg.turbo_onfly_nvfp4;
+                    const auto recur_math = (fast_or_turbo && recur_native_flag)
+                        ? strix::cuda::core::chain::Math::native
+                        : strix::cuda::core::chain::Math::gfx1151_v1;
                     ck(strix::cuda::recur::enqueue_decode_replay_step(geometry.gdn_replay, std::bit_ceil(seg[i].rows),
-                        weights, step, tables, stream),
+                        weights, step, tables, stream, recur_math),
                         "GDN replay step");
                 } else if (window && table_mode)
                     gdn::launch_core_split_ref(hidden + off * geometry.model.hidden, geometry.model.hidden, grs, seg[i].rows,
@@ -2511,6 +2518,8 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         ew.decode_tile = cfg.expert_decode_tile;
         ew.wide_tile = cfg.expert_wide_tile;
         ew.wide_min_avg = cfg.expert_wide_min_rows;
+        ew.native_math = cfg.forms.hc_mma || cfg.forms.mtp_mma || cfg.forms.qsa_mma || cfg.forms.moe_mma ||
+                         cfg.forms.ple_a8 || !cfg.turbo_namespace.empty() || cfg.turbo_onfly_nvfp4;
         ew.gate_type = lw[l].gate_type;
         ew.down_type = lw[l].down_type;
         ew.gate = static_cast<const std::uint8_t*>(lw[l].p[k_ffn_gate_exps_weight]);
