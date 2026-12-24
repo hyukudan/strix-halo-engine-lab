@@ -163,3 +163,32 @@ join = "reduce"
 expert_join = "reduce"
 reduce_reference_world = 0
 drafter = true
+
+# Image tower (config.json vision_config of tencent/Hy4.1-flash; 100% identical to Hy4-flash, 441 vit.* tensors).
+# Reuses the shared vision core via src/hy4/vision/hy4_vision.{hpp,cpp} and src/hy4/serve/hy4_serve_vision.hpp.
+[vision]
+depth = 27
+hidden_size = 1152
+num_heads = 16
+intermediate_size = 4304
+hidden_act = "gelu"
+patch_size = 16
+temporal_patch_size = 1
+spatial_merge_size = 2
+num_channels = 3
+out_hidden_size = 3072
+min_image_size = 512
+max_image_size = 2048
+max_image_tokens = 4096
+max_vit_seq_len = 16384
+projector_type = "rmsnorm_mlp_adapter"
+interpolate_mode = "bilinear"
+rms_norm_eps = 1e-5
+rope_2d_theta = 10000.0
+image_start_token_id = 120118
+image_end_token_id = 120119
+image_token_id = 120120
+image_newline_token_id = 120121
+video_start_token_id = 120122
+video_end_token_id = 120123
+video_token_id = 120124

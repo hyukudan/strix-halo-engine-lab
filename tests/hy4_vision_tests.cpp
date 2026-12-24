@@ -1,5 +1,7 @@
 // Host unit test for strix::hy4::VisionAdapter (src/hy4/vision/hy4_vision.{hpp,cpp}).
 #include "hy4/vision/hy4_vision.hpp"
+#include "strix/model_data/hy4_1_flash.hpp"
+#include "strix/model_data/hy4_flash.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/vision/encoder.hpp"
 
@@ -182,10 +184,10 @@ std::vector<double> direct_project_f64(const strix::vision::EncoderOutput& h, co
     return out;
 }
 
-void test_official_config() {
-    const std::filesystem::path cfg_path = "D:/models/hy4-flash-official/config.json";
+void check_official_checkpoint(const char* label, const std::filesystem::path& cfg_path,
+                               const std::filesystem::path& idx_path) {
     if (!std::filesystem::exists(cfg_path)) {
-        std::cout << "skip official config check (not present)\n";
+        std::cout << "skip " << label << " official config check (not present)\n";
         return;
     }
     const auto cfg = strix::hy4::parse_vision_config(read_file(cfg_path));
@@ -218,7 +220,6 @@ void test_official_config() {
     CHECK(strix::vision::hip_supported(adapter.config(), &why));
     CHECK(adapter.device_options().host_projector);
 
-    const std::filesystem::path idx_path = "D:/models/hy4-flash-official/model.safetensors.index.json";
     if (std::filesystem::exists(idx_path)) {
         const auto idx = strix::serve::parse_json_unique(read_file(idx_path), 4U << 20U, 200000U);
         const auto* wm = idx.find("weight_map");
@@ -234,6 +235,57 @@ void test_official_config() {
             CHECK(vit_names == spec_names);
         }
     }
+}
+
+void test_hy41_model_data_contract() {
+    namespace v40 = strix::model_data::hy4_flash::vision;
+    namespace v41 = strix::model_data::hy4_1_flash::vision;
+    static_assert(strix::model_data::hy4_1_flash::name == "hy4.1-flash");
+    static_assert(v41::depth == v40::depth && v41::depth == 27);
+    static_assert(v41::hidden_size == v40::hidden_size && v41::hidden_size == 1152);
+    static_assert(v41::num_heads == v40::num_heads && v41::num_heads == 16);
+    static_assert(v41::intermediate_size == v40::intermediate_size && v41::intermediate_size == 4304);
+    static_assert(v41::hidden_act == v40::hidden_act && v41::hidden_act == "gelu");
+    static_assert(v41::patch_size == v40::patch_size && v41::patch_size == 16);
+    static_assert(v41::temporal_patch_size == v40::temporal_patch_size && v41::temporal_patch_size == 1);
+    static_assert(v41::spatial_merge_size == v40::spatial_merge_size && v41::spatial_merge_size == 2);
+    static_assert(v41::num_channels == v40::num_channels && v41::num_channels == 3);
+    static_assert(v41::out_hidden_size == v40::out_hidden_size && v41::out_hidden_size == 3072);
+    static_assert(v41::min_image_size == v40::min_image_size && v41::min_image_size == 512);
+    static_assert(v41::max_image_size == v40::max_image_size && v41::max_image_size == 2048);
+    static_assert(v41::max_image_tokens == v40::max_image_tokens && v41::max_image_tokens == 4096);
+    static_assert(v41::max_vit_seq_len == v40::max_vit_seq_len && v41::max_vit_seq_len == 16384);
+    static_assert(v41::projector_type == v40::projector_type && v41::projector_type == "rmsnorm_mlp_adapter");
+    static_assert(v41::interpolate_mode == v40::interpolate_mode && v41::interpolate_mode == "bilinear");
+    static_assert(v41::image_start_token_id == v40::image_start_token_id && v41::image_start_token_id == 120118);
+    static_assert(v41::image_end_token_id == v40::image_end_token_id && v41::image_end_token_id == 120119);
+    static_assert(v41::image_token_id == v40::image_token_id && v41::image_token_id == 120120);
+    static_assert(v41::image_newline_token_id == v40::image_newline_token_id && v41::image_newline_token_id == 120121);
+
+    const strix::hy4::VisionConfig cfg;
+    CHECK(cfg.layers == static_cast<std::uint32_t>(v41::depth));
+    CHECK(cfg.width == static_cast<std::uint32_t>(v41::hidden_size));
+    CHECK(cfg.heads == static_cast<std::uint32_t>(v41::num_heads));
+    CHECK(cfg.mlp_width == static_cast<std::uint32_t>(v41::intermediate_size));
+    CHECK(cfg.out_hidden == static_cast<std::uint32_t>(v41::out_hidden_size));
+    CHECK(cfg.patch == static_cast<std::uint32_t>(v41::patch_size));
+    CHECK(cfg.merge == static_cast<std::uint32_t>(v41::spatial_merge_size));
+    CHECK(cfg.image_token_id == static_cast<std::uint32_t>(v41::image_token_id));
+
+    const strix::hy4::VisionAdapter adapter(cfg, std::string(64, 'e'));
+    std::string why;
+    CHECK(strix::vision::hip_supported(adapter.config(), &why));
+    CHECK(strix::hy4::vision_tensor_specs(cfg).size() == 441U);
+}
+
+void test_official_config() {
+    check_official_checkpoint("hy4-flash", "D:/models/hy4-flash-official/config.json",
+                              "D:/models/hy4-flash-official/model.safetensors.index.json");
+    const std::filesystem::path hy41_cfg = std::filesystem::exists("D:/models/hy4.1-flash-official/config.json")
+                                               ? std::filesystem::path("D:/models/hy4.1-flash-official/config.json")
+                                               : std::filesystem::path("D:/models/hy4.1-flash-int4/config.json");
+    check_official_checkpoint("hy4.1-flash", hy41_cfg,
+                              "D:/models/hy4.1-flash-official/model.safetensors.index.json");
 }
 
 void test_refusals() {
@@ -449,6 +501,7 @@ void test_highres_size_table() {
 }  // namespace
 
 int main() {
+    test_hy41_model_data_contract();
     test_official_config();
     test_refusals();
     test_synthetic_tower(false, true);

@@ -1,5 +1,5 @@
 #pragma once
-// Host-only serving integration for Hy4-flash image input (mirrors src/glm/serve/glm_serve_vision.hpp):
+// Host-only serving integration for Hy4-flash / Hy4.1-flash image input (mirrors src/glm/serve/glm_serve_vision.hpp):
 //   VisionStack   rank 0: VisionConfig + VisionAdapter + shared EncoderWeights + TowerChoice + EncoderBackend
 //                 (FP32 ReferenceEncoder or linked device tower via vision::make_tower_backend) + EmbedCache +
 //                 EmbedInterner + shared vision::ApiMediaBridge (axes = 3 for M-RoPE [12, 10, 10]).
