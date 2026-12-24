@@ -495,16 +495,21 @@ struct Prefill::Impl : BlockFields {
     Config cfg;
     std::uint32_t window_stride = cohort_plan::kMaxWindowRows;
     qwen_route::Policy route_policy;
-    // Stored element of the GDN recurrent matrices (STRIX_RECURRENT_STATE, resolved once in the constructor). gdn_state /
+    // Stored element and rounding cadence of the GDN recurrent matrices (STRIX_RECURRENT_STATE /
+    // STRIX_RECURRENT_STATE_ACCUM, resolved once in the constructor or frozen by qwen_options::resolve). gdn_state /
     // gdn_other keep their float* type but hold 2-byte elements for f16 / bf16: state_layer_floats = float-sized units of one
     // layer's matrix (kMatrixFloats for f32, half of it for 16-bit; kMatrixFloats is even).
     RecurrentStateType state_type = RecurrentStateType::f32;
+    RecurrentStateCadence state_cadence = RecurrentStateCadence::row;
     std::uint64_t state_layer_floats = gdn::kMatrixFloats;
     [[nodiscard]] std::uint64_t state_bytes(std::uint64_t layers) const {
         return recurrent_state_bytes(layers * gdn::kMatrixFloats, state_type);
     }
-    // per_row: decode / window / commit-replay launches narrow the state after every row; prefill narrows once at the store
-    [[nodiscard]] gdn::Tuning gdn_tuning(bool per_row) const { return gdn::Tuning{4, state_type, per_row}; }
+    // row cadence (FAST): narrow in-register after every row (schedule-independent & prefix-cache-invariant across
+    // prefill, decode, verify and commit replay); window cadence (TURBO): FP32 register carry, single RNE narrow on store.
+    [[nodiscard]] gdn::Tuning gdn_tuning() const {
+        return gdn::Tuning{4, state_type, recurrent_state_rounds_each_row(state_type, state_cadence)};
+    }
     std::uint64_t snapshot_binding = qwen_route::new_engine_binding();
     cudaStream_t copy_stream = nullptr;                    // release_by_layer: per-layer D2H
     cudaStream_t side_stream = nullptr;                    // decode: the shared expert beside the routed MoE
@@ -631,7 +636,10 @@ struct Prefill::Impl : BlockFields {
     gdn::ReplayWindow* gdn_replay = nullptr;
     gdn::ReplayWindow* gdn_replay_pinned = nullptr;
     bool uses_gdn_replay(const Segment* seg, std::uint32_t count) const noexcept {
-        return gdn_replay && count == 1 && seg[0].rows <= gdn::kMaxReplayRows;
+        // recur_decode.cu stores pending_matrix after every row (row cadence); window cadence uses launch_core_split
+        // (recurrence_dec_kernel) which keeps FP32 state in registers across the window and narrows once on store.
+        return gdn_replay && count == 1 && seg[0].rows <= gdn::kMaxReplayRows &&
+               !(state_type != RecurrentStateType::f32 && state_cadence == RecurrentStateCadence::window);
     }
     bool graph_table = true;                       // STRIX_QRTX_GRAPH_TABLE=0: graphs bake session pointers (keyed by session)
     bool table_mode = false;                       // run_block / window_prologue emit table-relative launches (capture)
@@ -1734,8 +1742,12 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
     s.per_position = (geometry.model.qsa_layers() + (mtp ? 1ULL : 0ULL)) * (geometry.kv_row_bytes() + geometry.index_row_bytes());
     s.per_group = (geometry.model.qsa_layers() + (mtp ? 1ULL : 0ULL)) * qsa::kIndexDim * 4;
     s.group_size = 4;
+    const RecurrentStateType planned_state = config.recurrent_state_resolved
+        ? config.recurrent_state
+        : (config.recurrent_state != RecurrentStateType::f32 ? config.recurrent_state : recurrent_state_policy().type);
     s.fixed = (config.decode ? 2ULL : 1ULL) *
-        (geometry.model.gdn_layers() * gdn::kMatrixFloats * sizeof(float) + geometry.model.gdn_layers() * geometry.gdn_conv_layer_bytes() + geometry.ple_conv_bytes());
+        (recurrent_state_bytes(geometry.model.gdn_layers() * gdn::kMatrixFloats, planned_state) +
+         geometry.model.gdn_layers() * geometry.gdn_conv_layer_bytes() + geometry.ple_conv_bytes());
     if (mtp && config.decode) s.fixed += geometry.model.expanded() * 2;
     s.margin = 512ULL << 20;
     s.sessions = 1;
@@ -1820,10 +1832,18 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>(read_model
     if (m.cfg.qsa_kv_fp16 && (!m.cfg.decode || m.cfg.export_state || m.cfg.forms.qsa_mma))
         throw std::invalid_argument("FP16 QSA K/V requires resident decode and FP32 attention");
     m.route_policy = *m.cfg.route_policy; // frozen before device work; no second environment lookup
-    m.state_type = recurrent_state_policy().type;
-    // Typed prefill currently rounds at call boundaries. Reject before device or
-    // cache setup until rounding is independent of scheduling and prefix history.
-    require_f32_recurrent_state(m.state_type, "CUDA application (schedule-independent prefill and prefix reuse unqualified)");
+    if (m.cfg.recurrent_state_resolved || m.cfg.recurrent_state != RecurrentStateType::f32) {
+        m.state_type = m.cfg.recurrent_state;
+        m.state_cadence = m.cfg.recurrent_state_cadence;
+    } else {
+        const auto policy = recurrent_state_policy();
+        m.state_type = policy.type;
+        m.state_cadence = policy.cadence;
+    }
+    // Keep v1 state export fail-closed on f32 until the handoff wire protocol negotiates the producer state codec;
+    // resident CUDA decode/serve admits typed 16-bit recurrent state (row cadence for FAST, window cadence for TURBO).
+    if (m.cfg.export_state)
+        require_f32_recurrent_state(m.state_type, "CUDA state export (node handoff has no producer state contract)");
     m.state_layer_floats = recurrent_state_bytes(gdn::kMatrixFloats, m.state_type) / sizeof(float);
     const auto* diagnostic_graphs = ::strix::levers::raw("STRIX_QRTX_GRAPHS");
     qwen_mtp_diagnostic::admission(config.diagnostic_bf16_mtp, m.route_policy.enabled,
@@ -1978,7 +1998,8 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>(read_model
     }
     if (m.state_type != RecurrentStateType::f32) {
         m.describe.pop_back();
-        m.describe += std::string(",\"recurrent_state\":\"") + recurrent_state_type_name(m.state_type) + "\"}";
+        m.describe += std::string(",\"recurrent_state\":\"") + recurrent_state_type_name(m.state_type) +
+            "\",\"recurrent_state_cadence\":\"" + recurrent_state_cadence_name(m.state_cadence) + "\"}";
     }
     if (!m.block_fit_note.empty()) {  // only when the fit reduced the capacity: other receipts keep their bytes
         m.describe.pop_back();
@@ -2372,7 +2393,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                     }
                 }
                 gdn::launch_core_multi(hidden, geometry.model.hidden, gr, sg, win_raw + std::uint64_t{o} * window_stride * gdn::kConvWidth, gdn_scratch,
-                    gw, tables, stream, gdn_tuning(true));
+                    gw, tables, stream, gdn_tuning());
             } else
             for (std::uint32_t i = 0; i < count; ++i) {
                 const std::uint64_t off = seg[i].offset;
@@ -2405,16 +2426,16 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                         gdn::DevRef<float>{nullptr, &seg_table[i].gdn_state, std::uint64_t{o} * state_layer_floats},
                         gdn::DevRef<float>{nullptr, &seg_table[i].gdn_other, std::uint64_t{o} * state_layer_floats},
                         win_raw + (std::uint64_t{o} * window_stride + off) * gdn::kConvWidth, gdn_scratch, gw, tables, stream,
-                        nullptr, gdn_tuning(true));
+                        nullptr, gdn_tuning());
                 else if (window)
                     gdn::launch_core_split(hidden + off * geometry.model.hidden, geometry.model.hidden, grs, seg[i].rows, ss.gdn_conv + o * gdn::kConvStateHalfs,
                         ss.gdn_state + o * state_layer_floats, ss.gdn_other + o * state_layer_floats,
                         win_raw + (std::uint64_t{o} * window_stride + off) * gdn::kConvWidth, gdn_scratch, gw, tables, stream,
-                        nullptr, gdn_tuning(true));
+                        nullptr, gdn_tuning());
                 else
                     gdn::launch_core(hidden + off * geometry.model.hidden, geometry.model.hidden, grs, seg[i].rows, ss.gdn_conv + o * gdn::kConvStateHalfs,
                                      ss.gdn_state + o * state_layer_floats, gdn_scratch, gw, tables, stream, nullptr,
-                                     gdn_tuning(false));
+                                     gdn_tuning());
             }
             sp.end();
             nv.pop();
@@ -2988,7 +3009,7 @@ void Prefill::Impl::commit_one(SessionState& s, std::uint32_t keep) {
             const gdn::Rows gr{base, base + geometry.gdn_offset_z(), base + geometry.gdn_offset_beta(), base + geometry.gdn_offset_gate(), base + geometry.gdn_offset_core(), gdn_stride};
             gdn::launch_commit_replay(gr, keep, s.gdn_state + o * state_layer_floats, s.gdn_other + o * state_layer_floats,
                 win_raw + (std::uint64_t{o} * window_stride + off) * gdn::kConvWidth, s.conv_before + o * gdn::kConvStateHalfs,
-                s.gdn_conv + o * gdn::kConvStateHalfs, gdn_scratch, tables, stream, gdn_tuning(true));
+                s.gdn_conv + o * gdn::kConvStateHalfs, gdn_scratch, tables, stream, gdn_tuning());
         }
         pm::launch_ple_conv_rollback(s.ple_before, ple_keys + off * pm::kExpanded, pm::kExpanded, keep, s.ple_conv, stream);
         s.ngram[0] = s.ngram_before[0];

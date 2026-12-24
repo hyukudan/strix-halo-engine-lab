@@ -322,6 +322,9 @@ set_tests_properties(qwen_gdn_state16 PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVIC
 add_executable(qwen_cuda_profile_host_test tests/cuda/qwen_cuda_profile_host_test.cpp src/gguf_reader.cpp)
 target_link_libraries(qwen_cuda_profile_host_test PRIVATE strix_qwen_prefix)
 add_test(NAME qwen_cuda_profile_host COMMAND qwen_cuda_profile_host_test)
+add_executable(qwen_recurrent_state_tier_host_test tests/cuda/qwen_recurrent_state_tier_host_test.cpp src/gguf_reader.cpp)
+target_link_libraries(qwen_recurrent_state_tier_host_test PRIVATE strix_qwen_prefix)
+add_test(NAME qwen_recurrent_state_tier_host COMMAND qwen_recurrent_state_tier_host_test)
 # FAST hc_mma model admission: the FP16 range bound on HC norm / inject weights (host-only).
 add_executable(qwen_hc_fp16_range_host_test tests/cuda/qwen_hc_fp16_range_host_test.cpp)
 target_include_directories(qwen_hc_fp16_range_host_test PRIVATE ${PROJECT_SOURCE_DIR}/include)

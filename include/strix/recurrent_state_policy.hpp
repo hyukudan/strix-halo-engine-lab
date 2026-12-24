@@ -136,7 +136,10 @@ inline void require_recurrent_state_tier(RecurrentStateType type, RecurrentState
 [[nodiscard]] inline RecurrentStatePolicy recurrent_state_policy_for_tier(profile::Name tier, bool baseline) {
     const char* raw = envcfg::text("STRIX_RECURRENT_STATE");
     const char* raw_accum = envcfg::text("STRIX_RECURRENT_STATE_ACCUM");
-    return recurrent_state_policy_for_tier(tier, baseline, raw, raw_accum);
+    const auto resolved = recurrent_state_policy_for_tier(tier, baseline, raw, raw_accum);
+    envcfg::record(kRecurrentStateEnv, raw, recurrent_state_type_name(resolved.type));
+    envcfg::record(kRecurrentStateAccumEnv, raw_accum, recurrent_state_cadence_name(resolved.cadence));
+    return resolved;
 }
 
 // Admission of a route under the window cadence: only kernels that keep the window in FP32 registers and narrow once

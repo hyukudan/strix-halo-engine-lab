@@ -8,6 +8,7 @@
 #include "strix/profiles/qwen_cuda.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/recurrent_state_policy.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/lever.hpp"
 #include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
@@ -319,6 +320,20 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
     }
     c.route_policy.reset(); // a new request resolves its supplied environment once
     c = resolve_route(std::move(c), r.inputs.env);
+    {
+        const auto get_env = [&](const char* key) {
+            return r.inputs.env ? r.inputs.env(key) : ::strix::envcfg::text(key);
+        };
+        const char* baseline_raw = get_env("STRIX_BASELINE");
+        const bool baseline = baseline_raw && baseline_raw[0] == '1';
+        const auto rstate_policy = r.inputs.env
+            ? ::strix::recurrent_state_policy_for_tier(profile, baseline, get_env("STRIX_RECURRENT_STATE"),
+                                                       get_env("STRIX_RECURRENT_STATE_ACCUM"))
+            : ::strix::recurrent_state_policy_for_tier(profile, baseline);
+        c.recurrent_state = rstate_policy.type;
+        c.recurrent_state_cadence = rstate_policy.cadence;
+        c.recurrent_state_resolved = true;
+    }
     out.choice.moe_route_bf16 = c.route_policy->enabled;
     if (c.route_policy->requested && !c.route_policy->enabled) {
         for (auto& row : out.resolution.entries) if (row.lever->name == "moe_route_bf16") {
@@ -464,6 +479,8 @@ inline std::string effective_config_json(const Resolved& r) {
     auto out = J::object();
     out.set("entry", J(entry_name(r.entry)));
     out.set("profile", J(pr::name(r.resolution.profile)));
+    out.set("gdn_recurrent_state", J(std::string(::strix::recurrent_state_type_name(c.recurrent_state))));
+    out.set("gdn_recurrent_state_cadence", J(std::string(::strix::recurrent_state_cadence_name(c.recurrent_state_cadence))));
     out.set("kv", ::strix::serve::parse_json(r.kv.json()));
     out.set("arithmetic_contract", J(r.contract));
     out.set("expert_arithmetic",J(std::string(qwen_packs::expert_arithmetic_name(c.expert_arithmetic))));
@@ -666,6 +683,9 @@ inline ::strix::cuda::qwen_route::Identity numerical_identity(const qp::Config& 
     if (has_turbo_identity(c)) {
         id.hash = route::hash_part(id.hash, turbo_identity(c));
     }
+    if (c.recurrent_state != ::strix::RecurrentStateType::f32) {
+        id.hash = route::hash_part(id.hash, ::strix::recurrent_state_contract(c.recurrent_state, c.recurrent_state_cadence));
+    }
     return id;
 }
 // Hand-off producer id: the exact CUDA path keeps its historical id bytes; a FAST arithmetic folds its contract in, so an
@@ -675,7 +695,8 @@ inline std::uint64_t handoff_numerical_id(std::string_view exact_name, const cp:
     return fnv64(std::string(exact_name) + "|" + cp::arithmetic_contract(choice) + "|" + cp::form_identities(choice));
 }
 inline std::uint64_t handoff_numerical_id_config(std::string_view exact_name,const qp::Config& config) {
-    if(config.expert_arithmetic==qwen_packs::ExpertArithmetic::incumbent && !has_turbo_identity(config))
+    if(config.expert_arithmetic==qwen_packs::ExpertArithmetic::incumbent && !has_turbo_identity(config) &&
+       config.recurrent_state == ::strix::RecurrentStateType::f32)
         return handoff_numerical_id(exact_name,choice_of(config));
     std::string id = std::string(exact_name)+"|"+cp::arithmetic_contract(choice_of(config))+"|"+
                      cp::form_identities(choice_of(config));
@@ -684,6 +705,8 @@ inline std::uint64_t handoff_numerical_id_config(std::string_view exact_name,con
               std::string(qwen_packs::expert_arithmetic_name(config.expert_arithmetic)));
     if(has_turbo_identity(config))
         id += "|"+turbo_identity(config);
+    if(config.recurrent_state != ::strix::RecurrentStateType::f32)
+        id += "|"+std::string(::strix::recurrent_state_contract(config.recurrent_state, config.recurrent_state_cadence));
     return fnv64(id);
 }
 
@@ -746,6 +769,10 @@ inline std::string serve_execution_levers(const qp::Config& config, std::string_
     levers += nid_hex;
     if (config.qsa_kv_fp16) levers += ",kv=fp16";
     if (config.decode_f32_residual) levers += ",res=f32";
+    if (config.recurrent_state != ::strix::RecurrentStateType::f32) {
+        levers += ",rstate=" + std::string(::strix::recurrent_state_type_name(config.recurrent_state));
+        if (config.recurrent_state_cadence == ::strix::RecurrentStateCadence::window) levers += "-window";
+    }
     if (config.diagnostic_bf16_mtp) levers += ",diag_bf16_mtp=1";
     if (mtp_windows) levers += ",mtp=on";
     if (dflash_windows) levers += ",dflash=on";
