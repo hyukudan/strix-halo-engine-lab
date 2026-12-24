@@ -3,6 +3,7 @@
 #include "moe_core/expert_batch_decode_plan.hpp"
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/moe/expert_union.hpp"
+#include "strix/weight/formats/int4_g128.hpp"
 #if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
 #error "Q4K A8G32 requires nonfinite checks and strict floating-point semantics"
 #endif
@@ -137,17 +138,89 @@ float evaluate_row(std::span<const std::byte> weights, const QuantizedRow& row) 
     const float left = accum[0]+accum[1], right = accum[2]+accum[3]; const float value = left+right;
     check(std::isfinite(left) && std::isfinite(right) && std::isfinite(value), "Q4K A8 combine overflow/nonfinite"); return value;
 }
-std::string_view numerical_identity_for_gate_type(std::uint32_t gate_type) {
-    if (gate_type == 12) return numerical_identity;
-    if (gate_type == 13) return q5k_numerical_identity;
-    if (gate_type == 42 && q20_a8_enabled()) return q20_numerical_identity;
+std::string_view numerical_identity_for_gate(WeightOperand op) {
+    if (op == WeightOperand::q4_k) return numerical_identity;
+    if (op == WeightOperand::q5_k) return q5k_numerical_identity;
+    if (op == WeightOperand::int4_g128) return int4_g128_numerical_identity;
+    if (op == WeightOperand::q2_0 && q20_a8_enabled()) return q20_numerical_identity;
     if (q20_a8_enabled()) {
-        if (gate_type == 22) return iq2s_numerical_identity;
-        if (gate_type == 18) return iq3xxs_numerical_identity;
-        if (gate_type == 21) return iq3s_numerical_identity;
-        if (gate_type == 23) return iq4xs_numerical_identity;
+        if (op == WeightOperand::iq2_s) return iq2s_numerical_identity;
+        if (op == WeightOperand::iq3_xxs) return iq3xxs_numerical_identity;
+        if (op == WeightOperand::iq3_s) return iq3s_numerical_identity;
+        if (op == WeightOperand::iq4_xs) return iq4xs_numerical_identity;
     }
-    throw std::invalid_argument("A8 gate/up requires type12 or type13 (or type42 with STRIX_GSQ_Q20_A8=1)");
+    throw std::invalid_argument("A8 gate/up requires Q4_K, Q5_K or int4_g128 (or GSQ with STRIX_GSQ_Q20_A8=1)");
+}
+std::string_view numerical_identity_for_gate_type(std::uint32_t gate_type) {
+    return numerical_identity_for_gate(operand_from_ggml_type(gate_type));
+}
+std::uint64_t gate_row_bytes(WeightOperand op, std::uint32_t hidden) {
+    if (op == WeightOperand::int4_g128) {
+        check(hidden >= weight::int4_g128::kGroupSize && hidden % weight::int4_g128::kGroupSize == 0U,
+              "int4_g128 row width must be a positive multiple of 128");
+        return weight::int4_g128::row_block_bytes(hidden);
+    }
+    check(hidden >= 256U && hidden % 256U == 0U, "A8 gate/up row width must be a positive multiple of 256");
+    const std::uint64_t block_bytes =
+        op == WeightOperand::q5_k ? 176U :
+        op == WeightOperand::q2_0 ? 72U :
+        op == WeightOperand::iq2_s ? 82U :
+        op == WeightOperand::iq3_xxs ? 98U :
+        op == WeightOperand::iq3_s ? 110U :
+        op == WeightOperand::iq4_xs ? 136U :
+        op == WeightOperand::q4_k ? 144U : 0U;
+    check(block_bytes != 0U, "unsupported A8 gate/up weight operand");
+    return static_cast<std::uint64_t>(hidden / 256U) * block_bytes;
+}
+float evaluate_int4_g128_row(std::span<const std::byte> weights, const QuantizedRow& row) {
+    namespace g128 = weight::int4_g128;
+    require_f32_environment();
+    check(!row.codes.empty() && row.codes.size() <= max_hidden && row.codes.size() % g128::kGroupSize == 0U,
+          "int4_g128 A8 row width must divide 128 within 128..2560");
+    check(row.deltas.size() == row.codes.size() / 32U && row.sums.size() == row.deltas.size(),
+          "int4_g128 A8 group metadata size mismatch");
+    const std::size_t groups128 = row.codes.size() / g128::kGroupSize;
+    check(weights.size() == groups128 * g128::kRowBlockBytes, "int4_g128 packed row size mismatch");
+    const auto* raw_bytes = reinterpret_cast<const std::uint8_t*>(weights.data());
+    std::array<float, 2> accum{};
+    for (std::size_t g128_idx = 0; g128_idx < groups128; ++g128_idx) {
+        const std::uint8_t* block = raw_bytes + g128_idx * g128::kRowBlockBytes;
+        const float scale = weight::scalar_float::u2f(g128::read_u32_le(block));
+        check(std::isfinite(scale), "int4_g128 A8 scale must be finite");
+        std::array<float, 4> sub_terms{};
+        for (unsigned sub = 0; sub < 4U; ++sub) {
+            const std::size_t g32 = g128_idx * 4U + sub;
+            check(std::isfinite(row.deltas[g32]) && row.deltas[g32] > 0.0F, "int4_g128 A8 delta must be finite positive");
+            std::int64_t raw_dot = 0;
+            std::int32_t sum = 0;
+            for (unsigned w = 0; w < 4U; ++w) {
+                const std::uint32_t word = g128::read_u32_le(block + 4U + (sub * 4U + w) * 4U);
+                for (unsigned j = 0; j < 8U; ++j) {
+                    const auto code = row.codes[g32 * 32U + w * 8U + j];
+                    check(code != -128, "int4_g128 A8 code -128 is forbidden");
+                    const unsigned nibble = (word >> (4U * j)) & 0xFU;
+                    raw_dot += static_cast<std::int64_t>(nibble) * code;
+                    sum += code;
+                }
+            }
+            check(sum == row.sums[g32], "int4_g128 A8 sum differs from codes");
+            const std::int64_t diff = raw_dot - 8LL * sum;
+            check(std::abs(diff) <= 32512, "int4_g128 A8 integer bound violated");
+            const float term = row.deltas[g32] * static_cast<float>(static_cast<std::int32_t>(diff));
+            check(std::isfinite(term), "int4_g128 A8 sub-group term nonfinite");
+            sub_terms[sub] = term;
+        }
+        const float s01 = sub_terms[0] + sub_terms[1];
+        const float s23 = sub_terms[2] + sub_terms[3];
+        const float sum4 = s01 + s23;
+        const float group_term = scale * sum4;
+        accum[g128_idx & 1U] = accum[g128_idx & 1U] + group_term;
+        check(std::isfinite(sum4) && std::isfinite(group_term) && std::isfinite(accum[g128_idx & 1U]),
+              "int4_g128 A8 accumulation outside qualified finite scope");
+    }
+    const float result = accum[0] + accum[1];
+    check(std::isfinite(result), "int4_g128 A8 combine overflow/nonfinite");
+    return result;
 }
 std::array<std::uint8_t,32> decode_q5k_codes(std::span<const std::byte> block, std::uint32_t group) {
     check(block.size() == 176 && group < 8, "Q5K block/group invalid");
@@ -340,24 +413,25 @@ float evaluate_gsq_row(std::uint32_t type, std::span<const std::byte> weights, c
     return result;
 }
 void validate(const Request& request, const Bindings& b) {
-    check(request.enabled && request.approved_numerical_identity == numerical_identity_for_gate_type(request.gate_type),
+    const WeightOperand gate_op = resolved_gate_operand(request);
+    const WeightOperand up_op = resolved_up_operand(request);
+    check(request.enabled && request.approved_numerical_identity == numerical_identity_for_gate(gate_op),
         "Q4K A8 probe requires explicit matching numerical identity approval");
     const auto s = request.shape;
-    check(s.hidden >= 256 && s.hidden <= max_hidden && s.hidden%256U == 0 && s.rows > 0 &&
+    const std::uint32_t hidden_align = gate_op == WeightOperand::int4_g128 ? 128U : 256U;
+    check(s.hidden >= hidden_align && s.hidden <= max_hidden && s.hidden % hidden_align == 0U && s.rows > 0 &&
         s.rows <= c1_max_rows && s.rows%32U == 0 && s.experts > 0 && s.experts <= max_experts &&
         s.top_k > 0 && s.top_k <= c1_max_top_k && s.logical_rows == 1, "Q4K A8 probe admits bounded C1 dimensions only");
     check(request.input == InputKind::bf16 || request.input == InputKind::fp32, "Q4K A8 input storage unsupported");
-    check(request.gate_type == request.up_type && !request.fused_gate_up,
-        "A8 prototype requires separate matching type12 or type13 gate/up tensors");
-    const std::uint64_t block_bytes = request.gate_type == 13 ? 176U : request.gate_type == 42 ? 72U :  // per 256
-        request.gate_type == 22 ? 82U : request.gate_type == 18 ? 98U : request.gate_type == 21 ? 110U :
-        request.gate_type == 23 ? 136U : 144U;
-    const std::uint64_t weight_bytes = static_cast<std::uint64_t>(s.experts)*s.rows*(s.hidden/256U)*block_bytes;
+    check(gate_op == up_op && !request.fused_gate_up,
+        "A8 prototype requires separate matching gate/up weight operands");
+    const std::uint64_t weight_bytes = static_cast<std::uint64_t>(s.experts) * s.rows * gate_row_bytes(gate_op, s.hidden);
     const std::uint64_t output_bytes = static_cast<std::uint64_t>(s.top_k)*2U*s.rows*4U;
     const std::array<DeviceBytes,9> views{b.input,b.gate,b.up,b.routes,b.codes,b.deltas,b.sums,b.status,b.output};
     const std::array<std::uint64_t,9> required{static_cast<std::uint64_t>(s.hidden)*(request.input==InputKind::bf16?2U:4U),
         weight_bytes,weight_bytes,s.top_k*4ULL,s.hidden,s.hidden/32U*4ULL,s.hidden/32U*4ULL,4,output_bytes};
-    const std::array<std::uint64_t,9> alignments{16,16,16,16,16,16,16,16,16};
+    const std::uint64_t weight_align = gate_op == WeightOperand::int4_g128 ? 4U : 16U;
+    const std::array<std::uint64_t,9> alignments{16,weight_align,weight_align,16,16,16,16,16,16};
     for (std::size_t i = 0; i < views.size(); ++i) {
         check(views[i].address != 0 && views[i].address%alignments[i] == 0 && views[i].bytes == required[i] &&
             views[i].bytes <= std::numeric_limits<std::uintptr_t>::max()-views[i].address,
@@ -378,11 +452,13 @@ std::uint64_t compact_union_plan_bytes(unsigned rows, unsigned top_k, unsigned e
 void validate_union(const Request& request, const Bindings& b, DeviceBytes plan, UnionPlanLayout layout) {
     namespace eu = strix::moe::expert_union;
     const auto s = request.shape;
+    const WeightOperand gate_op = resolved_gate_operand(request);
     const auto bytes = layout == UnionPlanLayout::compact
         ? compact_union_plan_bytes(s.logical_rows, s.top_k, s.experts)
         : eu::admits(s.logical_rows, s.top_k) ? eu::plan_bytes : 0U;
-    check(bytes != 0U && request.gate_type == 12U && s.hidden <= c1_max_rows,
-        "Q4K A8 union rows admit a bounded plan, Q4_K gate/up and hidden <= 1536 only");
+    check(bytes != 0U && (gate_op == WeightOperand::q4_k || gate_op == WeightOperand::int4_g128) &&
+          s.hidden <= c1_max_rows,
+        "Q4K A8 union rows admit a bounded plan, Q4_K / int4_g128 gate/up and hidden <= 1536 only");
     const std::uint64_t rows = s.logical_rows;
     const std::array<DeviceBytes, 6> per_row{b.input, b.routes, b.codes, b.deltas, b.sums, b.output};
     for (const auto& v : per_row) {
