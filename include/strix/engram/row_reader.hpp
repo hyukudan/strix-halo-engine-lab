@@ -8,12 +8,15 @@
 // read() blocks until every row of the batch is in `out` (request i at out[i * row_bytes]) and throws on any short
 // or failed read. Row size comes from the family's RowFormat (strix/engram/spec.hpp).
 
+#include "strix/engram/hot_snapshot.hpp"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -43,6 +46,8 @@ struct ReaderStats {
     std::uint64_t cache_capacity = 0, cache_entries = 0, cache_storage_bytes = 0, cache_evictions = 0;
     // Commit-gated speculative cache telemetry: rows admitted vs rejected/discarded drafts vs currently staged.
     std::uint64_t committed_inserts = 0, discarded_spec_misses = 0, staged_spec_misses = 0;
+    // Persistent hot-set snapshot telemetry (STRXEHS1).
+    std::uint64_t snapshot_loaded_entries = 0, snapshot_saved_entries = 0;
     double busy_seconds = 0.0;  // wall time inside read()
     [[nodiscard]] double hit_rate() const noexcept {
         const std::uint64_t unique = payload_hits + payload_misses;
@@ -60,6 +65,10 @@ struct ReaderOptions {
     // Opt-in FAST 98 B cache codec for raw BF16 tables (default OFF): reads `row_bytes` (2 * N B) from disk,
     // transcodes on miss to i8_bf16_per_row (N + 2 B), stores & returns N + 2 B per row (+75% rows/GiB, 50% H2D).
     bool cache_i8_bf16 = false;
+    // On-disk row scale format (used to tag cached rows in persistent hot-set snapshots when cache_i8_bf16 == false).
+    RowScale disk_row_scale = RowScale::none;
+    // Optional explicit persistent hot-set snapshot configuration (overrides STRIX_ENGRAM_SNAPSHOT* env vars).
+    std::optional<SnapshotOptions> snapshot;
 };
 
 struct PayloadCacheBudgetPolicy {
@@ -107,6 +116,11 @@ public:
     void commit_speculative_mask(std::span<const std::uint8_t> keep_token, std::uint32_t hot_prefix_cols = 0U);
     // Discard all staged speculative misses without touching PayloadCache.
     void discard_speculative();
+    // Persistent hot-set snapshot (STRXEHS1): explicit load into PayloadCache and atomic save of hottest rows.
+    SnapshotLoadResult load_snapshot(const std::filesystem::path& path,
+                                     std::optional<std::uint64_t> max_bytes = std::nullopt);
+    SnapshotSaveResult save_snapshot(const std::filesystem::path& path,
+                                     std::optional<std::uint64_t> max_bytes = std::nullopt);
     [[nodiscard]] std::uint32_t row_bytes() const noexcept { return output_row_bytes_; }
     [[nodiscard]] std::uint32_t disk_row_bytes() const noexcept { return row_bytes_; }
     [[nodiscard]] bool cache_i8_bf16() const noexcept { return cache_i8_bf16_; }
@@ -128,6 +142,9 @@ private:
         std::size_t payload_offset = 0;
     };
     void init(const std::filesystem::path* default_file, const ReaderOptions& options);
+    SnapshotGeometry snapshot_geometry() const;
+    SnapshotLoadResult load_snapshot_unlocked(const std::filesystem::path& path, std::uint64_t max_bytes) noexcept;
+    SnapshotSaveResult save_snapshot_unlocked(const std::filesystem::path& path, std::uint64_t max_bytes) noexcept;
     void read_impl(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
                    bool speculative, std::size_t token_stride, std::uint32_t token_base);
     void write_decoded_row(const std::uint8_t* disk_src, std::uint8_t* out_dst) const;
@@ -140,6 +157,8 @@ private:
     std::vector<std::uint32_t> table_file_;
     bool direct_ = false;
     bool cache_i8_bf16_ = false;
+    RowScale disk_row_scale_ = RowScale::none;
+    SnapshotOptions snapshot_opts_{};
     unsigned thread_count_ = 0;
     std::uint32_t row_bytes_ = 0;         // on-disk row bytes
     std::uint32_t output_row_bytes_ = 0;  // cached & output row bytes (== row_bytes_ unless cache_i8_bf16_)

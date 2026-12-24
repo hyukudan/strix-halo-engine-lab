@@ -6,9 +6,11 @@
 //   document start; ids at or past the reference table size read the pad; e4m3 decode of all 256 codes; 96-byte rows.
 // - Read-ahead: blocks read on the worker equal RowReader::read of the same requests byte for byte (direct and plain),
 //   in any wait order; a failed block rethrows on wait and does not stop the blocks after it; release frees.
+#include "strix/crc32c.hpp"
 #include "strix/ds41_engram.hpp"
 #include "strix/ds41_formats.hpp"
 #include "strix/engram/hasher.hpp"
+#include "strix/engram/hot_snapshot.hpp"
 #include "strix/engram/read_ahead.hpp"
 #include "strix/engram/row_prep.hpp"
 #include "strix/engram/row_reader.hpp"
@@ -23,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1154,6 +1157,809 @@ void test_ds41_lazy_engram_reader() {
     std::filesystem::remove(path);
 }
 
+void test_hot_snapshot_comprehensive() {
+    using namespace strix::engram;
+    namespace fs = std::filesystem;
+
+    // Isolated temp directory for all snapshot test files.
+    const fs::path root =
+        fs::temp_directory_path() / ("strix_engram_hot_snap_test_" +
+                                     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(root);
+    struct DirGuard {
+        fs::path p;
+        ~DirGuard() {
+            std::error_code ec;
+            fs::remove_all(p, ec);
+        }
+    } cleanup{root};
+
+    auto write_blob = [&](const fs::path& p, const std::vector<std::uint8_t>& data) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        expect(static_cast<bool>(out), "write test data file");
+    };
+    auto read_all_bytes = [&](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary | std::ios::ate);
+        const std::streamoff sz = static_cast<std::streamoff>(in.tellg());
+        in.seekg(0, std::ios::beg);
+        std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz > 0 ? sz : std::streamoff{0}));
+        if (!buf.empty()) in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        return buf;
+    };
+    auto has_tmp_leaks = [&](const fs::path& dir) {
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (entry.path().filename().string().find(".tmp.") != std::string::npos) return true;
+        }
+        return false;
+    };
+    auto recompute_snapshot_crcs = [&](std::vector<std::uint8_t>& buf) {
+        SnapshotHeader hdr{};
+        std::memcpy(&hdr, buf.data(), sizeof(hdr));
+        const auto layout = compute_snapshot_layout(hdr.table_count, hdr.entry_count, hdr.payload_row_bytes,
+                                                    hdr.crc_block_shift);
+        std::memset(buf.data() + offsetof(SnapshotHeader, directory_crc32c), 0, sizeof(hdr.directory_crc32c));
+        const std::uint32_t dir_crc = strix::crc32c::compute(
+            std::span<const std::byte>(reinterpret_cast<const std::byte*>(buf.data()),
+                                       static_cast<std::size_t>(layout.payload_offset)));
+        std::memcpy(buf.data() + offsetof(SnapshotHeader, directory_crc32c), &dir_crc, sizeof(dir_crc));
+        const std::uint32_t file_crc = strix::crc32c::compute(
+            std::span<const std::byte>(reinterpret_cast<const std::byte*>(buf.data()),
+                                       static_cast<std::size_t>(layout.trailer_offset + 8ULL)));
+        std::memcpy(buf.data() + static_cast<std::size_t>(layout.trailer_offset + 8ULL), &file_crc, sizeof(file_crc));
+    };
+
+    // Guard against inherited STRIX_ENGRAM_SNAPSHOT* env vars during explicit tests.
+    ScopedEnv env_snap("STRIX_ENGRAM_SNAPSHOT");
+    ScopedEnv env_load("STRIX_ENGRAM_SNAPSHOT_LOAD");
+    ScopedEnv env_save("STRIX_ENGRAM_SNAPSHOT_SAVE");
+    ScopedEnv env_max("STRIX_ENGRAM_SNAPSHOT_MAX_MIB");
+    set_test_env("STRIX_ENGRAM_SNAPSHOT", nullptr);
+    set_test_env("STRIX_ENGRAM_SNAPSHOT_LOAD", nullptr);
+    set_test_env("STRIX_ENGRAM_SNAPSHOT_SAVE", nullptr);
+    set_test_env("STRIX_ENGRAM_SNAPSHOT_MAX_MIB", nullptr);
+
+    // -------------------------------------------------------------------------
+    // 1. Multi-shard round-trip across all 3 production formats (192 B, 98 B, 264 B)
+    //    + 2. Cross-path & shifted-offset portability.
+    // -------------------------------------------------------------------------
+    {
+        constexpr std::size_t kShards = 4U;
+        constexpr std::uint64_t kRowsPerShard = 80U;
+        std::array<std::vector<std::uint8_t>, kShards> blobs;
+        std::vector<Table> tables_a, tables_b;
+        Lcg g{20261224ULL};
+        for (std::size_t s = 0U; s < kShards; ++s) {
+            blobs[s].resize(4096U + kRowsPerShard * 192U + 128U);
+            for (auto& b : blobs[s]) b = static_cast<std::uint8_t>(g.next());
+            const auto pa = root / ("hy4_a_" + std::to_string(s) + ".bin");
+            write_blob(pa, blobs[s]);
+            tables_a.push_back(Table{64U + s * 32U, kRowsPerShard, pa});
+
+            // Copy to different filenames + shifted file offset (portable logical keys!).
+            std::vector<std::uint8_t> shifted(256U, 0x5AU);
+            shifted.insert(shifted.end(), blobs[s].begin(), blobs[s].end());
+            const auto pb = root / ("hy4_b_moved_" + std::to_string(s) + ".bin");
+            write_blob(pb, shifted);
+            tables_b.push_back(Table{256U + 64U + s * 32U, kRowsPerShard, pb});
+        }
+
+        std::vector<RowRequest> hot_reqs;
+        for (std::uint32_t s = 0U; s < kShards; ++s) {
+            for (std::uint64_t r = 0U; r < 15U; ++r) hot_reqs.push_back({s, r * 4U});
+        }
+        const std::size_t K = hot_reqs.size();
+
+        // 1a. 4-shard 192 B RowScale::bf16 (Hy4.1 default) + cross-path reload.
+        {
+            const auto snap_path = root / "hy4_bf16.ehs";
+            std::vector<std::uint8_t> ref_out(K * 192U);
+            {
+                ReaderOptions o;
+                o.row_bytes = 192U;
+                o.threads = 2U;
+                o.direct_io = false;
+                o.payload_cache_bytes = 256ULL << 10U;
+                o.disk_row_scale = RowScale::bf16;
+                o.snapshot = SnapshotOptions{.load_path = {}, .save_path = snap_path, .max_bytes = 16ULL << 20U};
+                RowReader r(tables_a, o);
+                // Read twice so rows become hot (hits >= 1).
+                r.read(hot_reqs, ref_out);
+                r.read(hot_reqs, ref_out);
+            }
+            expect(fs::exists(snap_path) && !has_tmp_leaks(root), "192 B snapshot written atomically with zero tmp leak");
+
+            // Reload against moved paths & shifted base offsets!
+            ReaderOptions o2;
+            o2.row_bytes = 192U;
+            o2.threads = 2U;
+            o2.direct_io = false;
+            o2.payload_cache_bytes = 256ULL << 10U;
+            o2.disk_row_scale = RowScale::bf16;
+            o2.snapshot = SnapshotOptions{.load_path = snap_path, .save_path = {}, .max_bytes = 16ULL << 20U};
+            RowReader r2(tables_b, o2);
+            expect(r2.stats().snapshot_loaded_entries == K && r2.stats().cache_entries == K,
+                   "192 B cross-path snapshot preloaded all K entries");
+            std::vector<std::uint8_t> got_out(K * 192U, 0U);
+            r2.read(hot_reqs, got_out);
+            const auto st2 = r2.stats();
+            expect(st2.page_reads == 0U && st2.payload_hits == K && st2.payload_misses == 0U && got_out == ref_out,
+                   "192 B cross-path snapshot served 100% cache hits with bit-identical bytes");
+        }
+
+        // 1b. 4-shard 98 B RowScale::i8_bf16_per_row (Hy4.1 FAST cache codec) + format mismatch check.
+        {
+            const auto snap_i8 = root / "hy4_i8.ehs";
+            std::vector<std::uint8_t> ref_i8(K * 98U);
+            {
+                ReaderOptions o;
+                o.row_bytes = 192U;
+                o.threads = 2U;
+                o.direct_io = false;
+                o.payload_cache_bytes = 256ULL << 10U;
+                o.cache_i8_bf16 = true;
+                o.disk_row_scale = RowScale::bf16;
+                o.snapshot = SnapshotOptions{.load_path = {}, .save_path = snap_i8, .max_bytes = 16ULL << 20U};
+                RowReader r(tables_a, o);
+                r.read(hot_reqs, ref_i8);
+                r.read(hot_reqs, ref_i8);
+            }
+            {
+                ReaderOptions o;
+                o.row_bytes = 192U;
+                o.threads = 2U;
+                o.direct_io = false;
+                o.payload_cache_bytes = 256ULL << 10U;
+                o.cache_i8_bf16 = true;
+                o.disk_row_scale = RowScale::bf16;
+                o.snapshot = SnapshotOptions{.load_path = snap_i8, .save_path = {}, .max_bytes = 16ULL << 20U};
+                RowReader r(tables_b, o);
+                std::vector<std::uint8_t> got(K * 98U, 0U);
+                r.read(hot_reqs, got);
+                const auto st = r.stats();
+                expect(st.snapshot_loaded_entries == K && st.page_reads == 0U && st.payload_hits == K && got == ref_i8,
+                       "98 B i8_bf16 snapshot round-trip 100% hits and exact bytes");
+            }
+            // Format mismatch: 98 B i8 snapshot loaded by 192 B bf16 reader (and vice versa) -> graceful fallback!
+            {
+                ReaderOptions o_bf;
+                o_bf.row_bytes = 192U;
+                o_bf.threads = 2U;
+                o_bf.direct_io = false;
+                o_bf.payload_cache_bytes = 256ULL << 10U;
+                o_bf.cache_i8_bf16 = false;
+                o_bf.disk_row_scale = RowScale::bf16;
+                o_bf.snapshot = SnapshotOptions{.load_path = snap_i8, .save_path = {}, .max_bytes = 16ULL << 20U};
+                RowReader r_bf(tables_a, o_bf);
+                expect(r_bf.stats().snapshot_loaded_entries == 0U && r_bf.stats().cache_entries == 0U,
+                       "98 B snapshot gracefully ignored by 192 B bf16 reader");
+                std::vector<std::uint8_t> out(192U);
+                r_bf.read(std::vector<RowRequest>{{0U, 0U}}, out);
+                expect(std::memcmp(out.data(), blobs[0].data() + tables_a[0].file_offset, 192U) == 0,
+                       "192 B reader serves exact disk bytes after ignoring 98 B snapshot");
+            }
+            {
+                ReaderOptions o_i8;
+                o_i8.row_bytes = 192U;
+                o_i8.threads = 2U;
+                o_i8.direct_io = false;
+                o_i8.payload_cache_bytes = 256ULL << 10U;
+                o_i8.cache_i8_bf16 = true;
+                o_i8.disk_row_scale = RowScale::bf16;
+                o_i8.snapshot = SnapshotOptions{.load_path = root / "hy4_bf16.ehs", .save_path = {},
+                                                .max_bytes = 16ULL << 20U};
+                RowReader r_i8(tables_a, o_i8);
+                expect(r_i8.stats().snapshot_loaded_entries == 0U && r_i8.stats().cache_entries == 0U,
+                       "192 B bf16 snapshot gracefully ignored by 98 B i8 reader");
+            }
+        }
+
+        // 1c. 2-table 264 B RowScale::e8m0_per32 (DS41).
+        {
+            std::vector<std::uint8_t> ds_blob(4096U + 200U * 264U);
+            for (auto& b : ds_blob) b = static_cast<std::uint8_t>(g.next());
+            const auto ds_path = root / "ds41_264.bin";
+            write_blob(ds_path, ds_blob);
+            const std::vector<Table> ds_tables{{128U, 90U}, {128U + 90U * 264U, 110U}};
+            const auto ds_snap = root / "ds41_264.ehs";
+            std::vector<RowRequest> ds_reqs;
+            for (std::uint64_t i = 0U; i < 20U; ++i) {
+                ds_reqs.push_back({0U, i * 3U});
+                ds_reqs.push_back({1U, i * 4U});
+            }
+            std::vector<std::uint8_t> ref_ds(ds_reqs.size() * 264U);
+            {
+                ReaderOptions o;
+                o.row_bytes = 264U;
+                o.threads = 2U;
+                o.direct_io = false;
+                o.payload_cache_bytes = 256ULL << 10U;
+                o.disk_row_scale = RowScale::e8m0_per32;
+                o.snapshot = SnapshotOptions{.load_path = {}, .save_path = ds_snap, .max_bytes = 16ULL << 20U};
+                RowReader r(ds_path, ds_tables, o);
+                r.read(ds_reqs, ref_ds);
+                r.read(ds_reqs, ref_ds);
+            }
+            {
+                ReaderOptions o;
+                o.row_bytes = 264U;
+                o.threads = 2U;
+                o.direct_io = false;
+                o.payload_cache_bytes = 256ULL << 10U;
+                o.disk_row_scale = RowScale::e8m0_per32;
+                o.snapshot = SnapshotOptions{.load_path = ds_snap, .save_path = {}, .max_bytes = 16ULL << 20U};
+                RowReader r(ds_path, ds_tables, o);
+                std::vector<std::uint8_t> got(ds_reqs.size() * 264U);
+                r.read(ds_reqs, got);
+                const auto st = r.stats();
+                expect(st.snapshot_loaded_entries == ds_reqs.size() && st.page_reads == 0U &&
+                           st.payload_hits == ds_reqs.size() && got == ref_ds,
+                       "264 B DS41 e8m0_per32 snapshot round-trip 100% hits and exact bytes");
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Top-K Zipf ranking, 0-hit exclusion, & CLOCK-sweep aging.
+    // -------------------------------------------------------------------------
+    {
+        constexpr std::uint32_t kRow = 192U;
+        constexpr std::uint64_t kTotalRows = 64U;
+        std::vector<std::uint8_t> blob(kTotalRows * kRow);
+        for (std::size_t i = 0U; i < blob.size(); ++i) blob[i] = static_cast<std::uint8_t>((i * 41U + 7U) & 0xFFU);
+        const auto bin = root / "zipf.bin";
+        write_blob(bin, blob);
+        const std::vector<Table> tbls{{0U, kTotalRows}};
+        const auto snap = root / "zipf_topk.ehs";
+
+        // Cap snapshot so exactly 8 entries fit (64+16 + 8*8 + 4 -> 192 + 8*192 + 16 = 1744 B).
+        const std::uint64_t exact_8_bytes = compute_snapshot_layout(1U, 8ULL, kRow).total_file_bytes;
+        expect(snapshot_max_entries_for_budget(exact_8_bytes, 1U, kRow) == 8ULL,
+               "snapshot_max_entries_for_budget exact boundary");
+
+        {
+            ReaderOptions o;
+            o.row_bytes = kRow;
+            o.threads = 2U;
+            o.direct_io = false;
+            o.payload_cache_bytes = 128ULL << 10U;
+            o.disk_row_scale = RowScale::bf16;
+            RowReader r(bin, tbls, o);
+            std::vector<std::uint8_t> tmp(kRow);
+            // Rows 0..19: 0-hit cold misses (read once -> score == 0, must NEVER be written!).
+            for (std::uint64_t row = 0U; row < 20U; ++row) r.read(std::vector<RowRequest>{{0U, row}}, tmp);
+            // Rows 20..25: 1-hit warm rows (read twice -> hits == 1).
+            for (std::uint64_t row = 20U; row < 26U; ++row) {
+                r.read(std::vector<RowRequest>{{0U, row}}, tmp);
+                r.read(std::vector<RowRequest>{{0U, row}}, tmp);
+            }
+            // Rows 30..34: 20-hit super-hot rows (read 21 times -> hits == 20).
+            for (std::uint64_t row = 30U; row < 35U; ++row) {
+                for (int k = 0; k < 21; ++k) r.read(std::vector<RowRequest>{{0U, row}}, tmp);
+            }
+            const auto sr = r.save_snapshot(snap, exact_8_bytes);
+            expect(sr.ok && sr.saved_entries == 8ULL, "Top-K save selected exactly 8 hottest rows");
+
+            // Also verify explicit save when cache ONLY has 0-hit cold misses writes 0 entries.
+            ReaderOptions o_cold = o;
+            RowReader r_cold(bin, tbls, o_cold);
+            for (std::uint64_t row = 0U; row < 10U; ++row) r_cold.read(std::vector<RowRequest>{{0U, row}}, tmp);
+            const auto sr_cold = r_cold.save_snapshot(root / "only_cold.ehs", 1ULL << 20U);
+            expect(sr_cold.ok && sr_cold.saved_entries == 0ULL, "0-hit unreferenced probationary rows are never written");
+        }
+        // Inspect the saved keys directly to verify descending heat order & tie-breaking!
+        {
+            const auto raw = read_all_bytes(snap);
+            const auto layout = compute_snapshot_layout(1U, 8ULL, kRow);
+            std::vector<std::uint64_t> saved_keys(8U);
+            std::memcpy(saved_keys.data(), raw.data() + static_cast<std::size_t>(layout.keys_offset), 8U * 8U);
+            bool top5_hot = true;
+            for (std::size_t i = 0U; i < 5U; ++i) {
+                top5_hot = top5_hot && (unpack_snapshot_row(saved_keys[i]) == 30ULL + i) &&
+                           (unpack_snapshot_heat(saved_keys[i]) == 20U);
+            }
+            bool next3_warm = true;
+            for (std::size_t i = 5U; i < 8U; ++i) {
+                const std::uint64_t rw = unpack_snapshot_row(saved_keys[i]);
+                next3_warm = next3_warm && (rw >= 20ULL && rw < 26ULL) && (unpack_snapshot_heat(saved_keys[i]) == 1U);
+            }
+            expect(top5_hot && next3_warm, "Top-K snapshot sorted hottest-first (20-hit rows, then 1-hit rows, 0 cold rows)");
+        }
+
+        // CLOCK-sweep aging: an early burst row that endures multiple CLOCK sweeps ages below a freshly hot row.
+        {
+            // row_bytes = 96 -> entry_bytes = 112 + 16 = 128 B/entry -> budget 512 B => capacity == 4.
+            const std::vector<Table> tbl96{{0U, 64U}};
+            ReaderOptions o;
+            o.row_bytes = 96U;
+            o.threads = 2U;
+            o.direct_io = false;
+            o.payload_cache_bytes = 512U;
+            o.disk_row_scale = RowScale::none;
+            RowReader r(bin, tbl96, o);
+            expect(r.stats().cache_capacity == 4U, "aging test cache capacity == 4");
+            std::vector<std::uint8_t> tmp(96U);
+            // Warm row 0 with 16 hits, then keep hitting it gently between cold waves so it sweeps & ages!
+            for (int k = 0; k < 17; ++k) r.read(std::vector<RowRequest>{{0U, 0U}}, tmp);
+            // Drive 4 full CLOCK revolutions with cold misses on rows 10..39 while re-touching row 0 once per wave.
+            for (std::uint64_t wave = 0U; wave < 4U; ++wave) {
+                for (std::uint64_t c = 0U; c < 4U; ++c) {
+                    r.read(std::vector<RowRequest>{{0U, 10U + wave * 4U + c}}, tmp);
+                }
+                r.read(std::vector<RowRequest>{{0U, 0U}}, tmp);  // keep row 0 alive across sweeps
+            }
+            // Now freshly warm row 1 with 16 hits (un-aged).
+            for (int k = 0; k < 17; ++k) r.read(std::vector<RowRequest>{{0U, 1U}}, tmp);
+            const auto snap_age = root / "aged.ehs";
+            const auto one_entry_budget = compute_snapshot_layout(1U, 1ULL, 96U).total_file_bytes;
+            const auto sr = r.save_snapshot(snap_age, one_entry_budget);
+            expect(sr.ok && sr.saved_entries == 1ULL, "aging Top-1 save succeeded");
+            const auto raw = read_all_bytes(snap_age);
+            const auto lay = compute_snapshot_layout(1U, 1ULL, 96U);
+            std::uint64_t top_key = 0U;
+            std::memcpy(&top_key, raw.data() + static_cast<std::size_t>(lay.keys_offset), sizeof(top_key));
+            expect(unpack_snapshot_row(top_key) == 1ULL && unpack_snapshot_heat(top_key) == 16U,
+                   "CLOCK-sweep aging decayed early burst row 0 below fresh hot row 1");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Pinning (referenced = true) on reload.
+    // -------------------------------------------------------------------------
+    {
+        constexpr std::uint32_t kRow = 96U;
+        std::vector<std::uint8_t> blob(32U * kRow);
+        for (std::size_t i = 0U; i < blob.size(); ++i) blob[i] = static_cast<std::uint8_t>((i * 19U + 3U) & 0xFFU);
+        const auto bin = root / "pin.bin";
+        write_blob(bin, blob);
+        const std::vector<Table> tbls{{0U, 32U}};
+        const auto snap = root / "pin.ehs";
+
+        // Capacity == 4 (budget = 512 B for 96 B rows). Save 4 hot rows (0, 1, 2, 3).
+        {
+            ReaderOptions o;
+            o.row_bytes = kRow;
+            o.threads = 2U;
+            o.direct_io = false;
+            o.payload_cache_bytes = 512U;
+            o.snapshot = SnapshotOptions{.load_path = {}, .save_path = snap, .max_bytes = 64ULL << 10U};
+            RowReader r(bin, tbls, o);
+            std::vector<std::uint8_t> tmp(kRow);
+            for (std::uint64_t row = 0U; row < 4U; ++row) {
+                r.read(std::vector<RowRequest>{{0U, row}}, tmp);
+                r.read(std::vector<RowRequest>{{0U, row}}, tmp);
+            }
+        }
+        // Reload the 4 pinned rows into a capacity-4 cache.
+        {
+            ReaderOptions o;
+            o.row_bytes = kRow;
+            o.threads = 2U;
+            o.direct_io = false;
+            o.payload_cache_bytes = 512U;
+            o.snapshot = SnapshotOptions{.load_path = snap, .save_path = {}, .max_bytes = 64ULL << 10U};
+            RowReader r(bin, tbls, o);
+            expect(r.stats().snapshot_loaded_entries == 4U && r.stats().cache_capacity == 4U,
+                   "pinning test preloaded full capacity 4");
+            std::vector<std::uint8_t> tmp(kRow);
+            // 1 cold miss (row 10) sweeps all 4 pinned entries (ref: 1->0), evicts slot 0 (row 0), inserts cold row 10 (ref=0).
+            r.read(std::vector<RowRequest>{{0U, 10U}}, tmp);
+            // Re-hit warm loaded rows 1, 2, 3 (promoting them back to ref=1).
+            const auto before_rehit = r.stats();
+            r.read(std::vector<RowRequest>{{0U, 1U}}, tmp);
+            r.read(std::vector<RowRequest>{{0U, 2U}}, tmp);
+            r.read(std::vector<RowRequest>{{0U, 3U}}, tmp);
+            const auto after_rehit = r.stats();
+            expect(after_rehit.payload_hits == before_rehit.payload_hits + 3U &&
+                       after_rehit.payload_misses == before_rehit.payload_misses,
+                   "pinned loaded rows 1..3 survived first cold miss");
+            // Now issue cold 1-shot miss 11: sweeps hot rows 1..3 (ref 1->0) and evicts cold row 10 in slot 0!
+            r.read(std::vector<RowRequest>{{0U, 11U}}, tmp);
+            const auto before_check = r.stats();
+            r.read(std::vector<RowRequest>{{0U, 1U}}, tmp);
+            r.read(std::vector<RowRequest>{{0U, 2U}}, tmp);
+            r.read(std::vector<RowRequest>{{0U, 3U}}, tmp);
+            const auto after_check = r.stats();
+            expect(after_check.payload_hits == before_check.payload_hits + 3U &&
+                       after_check.payload_misses == before_check.payload_misses,
+                   "re-hit pinned rows survived cold miss 11 (evicting cold row 10)");
+            // Cold miss 12 again evicts cold row 11 in slot 0 while preserving hot rows 1, 2, 3!
+            r.read(std::vector<RowRequest>{{0U, 12U}}, tmp);
+            const auto before_check2 = r.stats();
+            r.read(std::vector<RowRequest>{{0U, 1U}}, tmp);
+            r.read(std::vector<RowRequest>{{0U, 2U}}, tmp);
+            r.read(std::vector<RowRequest>{{0U, 3U}}, tmp);
+            const auto after_check2 = r.stats();
+            expect(after_check2.payload_hits == before_check2.payload_hits + 3U &&
+                       after_check2.payload_misses == before_check2.payload_misses,
+                   "re-hit pinned rows preserved while cold 1-shot misses churn");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Bounded prefix load of oversized snapshot (both single-block 4096->512
+    //    AND multi-block 17000->16500 partial-block CRC32C verification!).
+    // -------------------------------------------------------------------------
+    {
+        constexpr std::uint32_t kRow = 98U;  // also tests odd non-8B-aligned payload width!
+        constexpr std::uint64_t kRows = 17000U;
+        std::vector<std::uint8_t> slab(static_cast<std::size_t>(kRows) * kRow);
+        Lcg g{555123ULL};
+        for (auto& b : slab) b = static_cast<std::uint8_t>(g.next());
+
+        // Write a 17,000-entry snapshot directly using write_hot_snapshot (2 CRC blocks: 16,384 + 616).
+        SnapshotGeometry geom{};
+        geom.disk_row_bytes = 192U;
+        geom.payload_row_bytes = kRow;
+        geom.row_scale = RowScale::i8_bf16_per_row;
+        geom.tables.push_back(SnapshotTableView{kRows, 0U});
+        std::vector<SnapshotWinner> winners(kRows);
+        for (std::uint64_t i = 0U; i < kRows; ++i) {
+            const std::uint8_t heat = static_cast<std::uint8_t>(std::clamp<std::uint64_t>(255U - (i / 100U), 1U, 255U));
+            winners[static_cast<std::size_t>(i)] =
+                SnapshotWinner{pack_snapshot_key(heat, 0U, kRows - 1U - i), static_cast<std::uint32_t>(i),
+                               static_cast<std::uint16_t>(heat * 2U + 1U)};
+        }
+        const auto big_snap = root / "multiblock_17000.ehs";
+        const auto wr = write_hot_snapshot(big_snap, geom, winners, slab.data(), kRows);
+        expect(wr.ok && wr.saved_entries == kRows, "17,000-entry multi-block 98 B snapshot written");
+
+        // 5a. Prefix load of first 512 entries (mid-block 0 partial-block CRC32C!).
+        {
+            std::vector<std::uint8_t> out_slab(512U * kRow, 0U);
+            std::vector<std::uint64_t> got_keys;
+            struct Ctx {
+                std::uint8_t* p;
+                std::vector<std::uint64_t>* k;
+            } ctx{out_slab.data(), &got_keys};
+            auto prep = [](void* c, std::span<const std::uint64_t> ks) -> std::uint8_t* {
+                auto* x = static_cast<Ctx*>(c);
+                x->k->assign(ks.begin(), ks.end());
+                return x->p;
+            };
+            const auto lr = read_hot_snapshot(big_snap, geom, 512ULL, 64ULL << 20U, prep, &ctx);
+            expect(lr.ok && lr.file_entries == kRows && lr.loaded_entries == 512ULL &&
+                       got_keys.size() == 512U &&
+                       std::memcmp(out_slab.data(), slab.data(), 512U * kRow) == 0,
+                   "bounded prefix load (cache_capacity=512) verified mid-block 0 CRC32C with exact bytes");
+        }
+        // 5b. Prefix load via max_bytes budget capping at 512 entries.
+        {
+            const std::uint64_t budget_512 = compute_snapshot_layout(1U, 512ULL, kRow).total_file_bytes;
+            std::vector<std::uint8_t> out_slab(512U * kRow, 0U);
+            auto prep = [](void* c, std::span<const std::uint64_t>) -> std::uint8_t* {
+                return static_cast<std::uint8_t*>(c);
+            };
+            const auto lr = read_hot_snapshot(big_snap, geom, kRows, budget_512, prep, out_slab.data());
+            expect(lr.ok && lr.loaded_entries == 512ULL &&
+                       std::memcmp(out_slab.data(), slab.data(), 512U * kRow) == 0,
+                   "bounded prefix load (max_bytes budget=512) loaded top 512 exact bytes");
+        }
+        // 5c. Prefix load of 16,500 entries (full block 0 + partial block 1 CRC32C!).
+        {
+            std::vector<std::uint8_t> out_slab(16500U * kRow, 0U);
+            auto prep = [](void* c, std::span<const std::uint64_t>) -> std::uint8_t* {
+                return static_cast<std::uint8_t*>(c);
+            };
+            const auto lr = read_hot_snapshot(big_snap, geom, 16500ULL, 64ULL << 20U, prep, out_slab.data());
+            expect(lr.ok && lr.loaded_entries == 16500ULL &&
+                       std::memcmp(out_slab.data(), slab.data(), 16500U * kRow) == 0,
+                   "bounded prefix load across 16K block boundary (16500/17000) verified block 0 + partial block 1 CRC32C");
+            // Corrupt a byte in the UNLOADED tail of block 1 (row 16900) and verify partial-block CRC catches it!
+            auto bad_buf = read_all_bytes(big_snap);
+            const auto lay = compute_snapshot_layout(1U, kRows, kRow);
+            bad_buf[static_cast<std::size_t>(lay.payload_offset + 16900ULL * kRow + 5U)] ^= 0x01U;
+            const auto bad_tail = root / "multiblock_bad_tail.ehs";
+            write_blob(bad_tail, bad_buf);
+            const auto lr_bad = read_hot_snapshot(bad_tail, geom, 16500ULL, 64ULL << 20U, prep, out_slab.data());
+            expect(!lr_bad.ok, "partial-block CRC32C detects corruption in unloaded tail of final loaded block");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Geometry/digest/key mismatch & 7. Corruption/truncation resilience.
+    // -------------------------------------------------------------------------
+    {
+        constexpr std::uint32_t kRow = 192U;
+        constexpr std::uint64_t kRows = 40U;
+        std::vector<std::uint8_t> blob(kRows * kRow);
+        for (std::size_t i = 0U; i < blob.size(); ++i) blob[i] = static_cast<std::uint8_t>((i * 29U + 5U) & 0xFFU);
+        const auto bin = root / "corrupt.bin";
+        write_blob(bin, blob);
+        const std::vector<Table> tbls{{0U, kRows}};
+        const std::array<std::uint8_t, 16> digest_a{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        const std::array<std::uint8_t, 16> digest_b{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 99};
+        const auto good_snap = root / "good_base.ehs";
+        {
+            ReaderOptions o;
+            o.row_bytes = kRow;
+            o.threads = 2U;
+            o.direct_io = false;
+            o.payload_cache_bytes = 64ULL << 10U;
+            o.disk_row_scale = RowScale::bf16;
+            o.snapshot = SnapshotOptions{.load_path = {}, .save_path = good_snap, .max_bytes = 1ULL << 20U,
+                                         .model_digest = digest_a};
+            RowReader r(bin, tbls, o);
+            std::vector<RowRequest> reqs;
+            for (std::uint64_t i = 0U; i < 12U; ++i) reqs.push_back({0U, i});
+            std::vector<std::uint8_t> out(reqs.size() * kRow);
+            r.read(reqs, out);
+            r.read(reqs, out);
+        }
+
+        auto verify_ignored_and_serves_disk = [&](const fs::path& p, const std::vector<Table>& t,
+                                                  std::optional<std::array<std::uint8_t, 16>> d, const char* label) {
+            ReaderOptions o;
+            o.row_bytes = kRow;
+            o.threads = 2U;
+            o.direct_io = false;
+            o.payload_cache_bytes = 64ULL << 10U;
+            o.disk_row_scale = RowScale::bf16;
+            o.snapshot = SnapshotOptions{.load_path = p, .save_path = {}, .max_bytes = 1ULL << 20U, .model_digest = d};
+            RowReader r(bin, t, o);
+            const auto st0 = r.stats();
+            std::vector<std::uint8_t> out(kRow);
+            r.read(std::vector<RowRequest>{{0U, 0U}}, out);
+            expect(st0.snapshot_loaded_entries == 0U && st0.cache_entries == 0U &&
+                       std::memcmp(out.data(), blob.data(), kRow) == 0,
+                   label);
+        };
+
+        // 6a. Geometry & digest mismatches.
+        verify_ignored_and_serves_disk(good_snap, tbls, digest_b, "wrong model_digest gracefully ignored");
+        verify_ignored_and_serves_disk(good_snap, std::vector<Table>{{0U, kRows - 1U}}, digest_a,
+                                       "wrong table row count gracefully ignored");
+        verify_ignored_and_serves_disk(good_snap, std::vector<Table>{{0U, 20U}, {20U * kRow, 20U}}, digest_a,
+                                       "wrong table_count gracefully ignored");
+
+        const auto good_bytes = read_all_bytes(good_snap);
+        const auto lay = compute_snapshot_layout(1U, 12ULL, kRow);
+
+        // 6b. Crafted valid-CRC file with out-of-range row_id.
+        {
+            auto crafted = good_bytes;
+            const std::uint64_t bad_key = pack_snapshot_key(5U, 0U, kRows + 7U);
+            std::memcpy(crafted.data() + static_cast<std::size_t>(lay.keys_offset), &bad_key, sizeof(bad_key));
+            recompute_snapshot_crcs(crafted);
+            const auto p = root / "bad_rowid.ehs";
+            write_blob(p, crafted);
+            verify_ignored_and_serves_disk(p, tbls, digest_a, "out-of-range row_id rejected cleanly");
+        }
+        // 6c. Crafted valid-CRC file with duplicate (table, row) key.
+        {
+            auto crafted = good_bytes;
+            std::uint64_t k0 = 0U;
+            std::memcpy(&k0, crafted.data() + static_cast<std::size_t>(lay.keys_offset), sizeof(k0));
+            std::memcpy(crafted.data() + static_cast<std::size_t>(lay.keys_offset + 8ULL), &k0, sizeof(k0));
+            recompute_snapshot_crcs(crafted);
+            const auto p = root / "dup_key.ehs";
+            write_blob(p, crafted);
+            verify_ignored_and_serves_disk(p, tbls, digest_a, "duplicate (table, row) key rejected cleanly");
+        }
+
+        // 7. Bit flips, truncation, trailing garbage, and 0-byte file.
+        struct CorruptCase {
+            const char* name;
+            std::vector<std::uint8_t> bytes;
+        };
+        std::vector<CorruptCase> cases;
+        {
+            auto b = good_bytes; b[10] ^= 0x01U;
+            cases.push_back({"header bit flip detected", std::move(b)});
+        }
+        {
+            auto b = good_bytes; b[static_cast<std::size_t>(lay.keys_offset + 3ULL)] ^= 0x80U;
+            cases.push_back({"keys bit flip detected", std::move(b)});
+        }
+        {
+            auto b = good_bytes; b[static_cast<std::size_t>(lay.payload_offset + 5U * kRow + 17U)] ^= 0x04U;
+            cases.push_back({"payload middle bit flip detected", std::move(b)});
+        }
+        {
+            auto b = good_bytes; b[b.size() - 6U] ^= 0x02U;
+            cases.push_back({"trailer bit flip detected", std::move(b)});
+        }
+        {
+            auto b = good_bytes; b.resize(b.size() - 8U);
+            cases.push_back({"truncated snapshot (-8 B) detected", std::move(b)});
+        }
+        {
+            auto b = good_bytes; b.insert(b.end(), 8U, 0xEEU);
+            cases.push_back({"appended garbage (+8 B) detected", std::move(b)});
+        }
+        {
+            cases.push_back({"0-byte empty file handled gracefully", {}});
+        }
+        for (std::size_t idx = 0U; idx < cases.size(); ++idx) {
+            const auto p = root / ("corrupt_" + std::to_string(idx) + ".ehs");
+            write_blob(p, cases[idx].bytes);
+            verify_ignored_and_serves_disk(p, tbls, digest_a, cases[idx].name);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Atomic overwrite, zero temp-file leak, non-existent dir no-throw, & dirty=0 no-op.
+    // -------------------------------------------------------------------------
+    {
+        constexpr std::uint32_t kRow = 192U;
+        std::vector<std::uint8_t> blob(32U * kRow);
+        for (std::size_t i = 0U; i < blob.size(); ++i) blob[i] = static_cast<std::uint8_t>((i * 53U + 1U) & 0xFFU);
+        const auto bin = root / "atomic.bin";
+        write_blob(bin, blob);
+        const std::vector<Table> tbls{{0U, 32U}};
+        const auto snap = root / "atomic_replace.ehs";
+
+        // Save v1 (rows 0..3), then overwrite with v2 (rows 4..11).
+        {
+            ReaderOptions o;
+            o.row_bytes = kRow;
+            o.threads = 2U;
+            o.direct_io = false;
+            o.payload_cache_bytes = 64ULL << 10U;
+            o.disk_row_scale = RowScale::bf16;
+            RowReader r(bin, tbls, o);
+            std::vector<std::uint8_t> tmp(kRow);
+            for (std::uint64_t row = 0U; row < 4U; ++row) {
+                r.read(std::vector<RowRequest>{{0U, row}}, tmp);
+                r.read(std::vector<RowRequest>{{0U, row}}, tmp);
+            }
+            expect(r.save_snapshot(snap).ok && r.stats().snapshot_saved_entries == 4U, "atomic save v1");
+            for (std::uint64_t row = 4U; row < 12U; ++row) {
+                r.read(std::vector<RowRequest>{{0U, row}}, tmp);
+                r.read(std::vector<RowRequest>{{0U, row}}, tmp);
+            }
+            expect(r.save_snapshot(snap).ok && r.stats().snapshot_saved_entries == 12U, "atomic overwrite v2");
+            expect(!has_tmp_leaks(root), "atomic overwrite leaves zero .tmp.* files");
+        }
+
+        // Dirty=0 no-op on destructor when load_path == save_path and committed_inserts == 0 && payload_misses == 0.
+        {
+            const auto old_time = fs::last_write_time(snap) - std::chrono::seconds(120);
+            fs::last_write_time(snap, old_time);
+            const auto mtime_before = fs::last_write_time(snap);
+            {
+                ReaderOptions o;
+                o.row_bytes = kRow;
+                o.threads = 2U;
+                o.direct_io = false;
+                o.payload_cache_bytes = 64ULL << 10U;
+                o.disk_row_scale = RowScale::bf16;
+                o.snapshot = SnapshotOptions{.load_path = snap, .save_path = snap, .max_bytes = 1ULL << 20U};
+                RowReader r(bin, tbls, o);
+                expect(r.stats().snapshot_loaded_entries == 12U, "dirty=0 test loaded 12 entries");
+                std::vector<std::uint8_t> tmp(kRow);
+                // Only cache hits (0 misses, 0 committed inserts).
+                r.read(std::vector<RowRequest>{{0U, 0U}}, tmp);
+                r.read(std::vector<RowRequest>{{0U, 5U}}, tmp);
+                expect(r.stats().payload_misses == 0U && r.stats().committed_inserts == 0U, "dirty=0 hit-only session");
+            }
+            expect(fs::last_write_time(snap) == mtime_before,
+                   "destructor skips redundant atomic rewrite when dirty=0 (same path, 0 misses/inserts)");
+
+            // Now incur 1 new miss -> destructor MUST rewrite updated snapshot!
+            {
+                ReaderOptions o;
+                o.row_bytes = kRow;
+                o.threads = 2U;
+                o.direct_io = false;
+                o.payload_cache_bytes = 64ULL << 10U;
+                o.disk_row_scale = RowScale::bf16;
+                o.snapshot = SnapshotOptions{.load_path = snap, .save_path = snap, .max_bytes = 1ULL << 20U};
+                RowReader r(bin, tbls, o);
+                std::vector<std::uint8_t> tmp(kRow);
+                r.read(std::vector<RowRequest>{{0U, 20U}}, tmp);
+                r.read(std::vector<RowRequest>{{0U, 20U}}, tmp);
+            }
+            expect(fs::last_write_time(snap) != mtime_before,
+                   "destructor rewrites snapshot when dirty (new miss/insert occurred)");
+        }
+
+        // Unwritable / non-existent parent directory: destructor logs without throwing and leaves zero tmp leaks.
+        {
+            const auto bad_dir = root / "nonexistent_subdir_xyz" / "snap.ehs";
+            bool threw = false;
+            try {
+                ReaderOptions o;
+                o.row_bytes = kRow;
+                o.threads = 2U;
+                o.direct_io = false;
+                o.payload_cache_bytes = 64ULL << 10U;
+                o.disk_row_scale = RowScale::bf16;
+                o.snapshot = SnapshotOptions{.load_path = {}, .save_path = bad_dir, .max_bytes = 1ULL << 20U};
+                RowReader r(bin, tbls, o);
+                std::vector<std::uint8_t> tmp(kRow);
+                r.read(std::vector<RowRequest>{{0U, 0U}}, tmp);
+                r.read(std::vector<RowRequest>{{0U, 0U}}, tmp);
+            } catch (...) {
+                threw = true;
+            }
+            expect(!threw && !fs::exists(bad_dir) && !has_tmp_leaks(root),
+                   "save to non-existent parent directory never throws and leaks zero temp files");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. strix::envcfg governance (STRIX_ENGRAM_SNAPSHOT, _LOAD, _SAVE, _MAX_MIB).
+    // -------------------------------------------------------------------------
+    {
+        set_test_env("STRIX_ENGRAM_SNAPSHOT", nullptr);
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_LOAD", nullptr);
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_SAVE", nullptr);
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_MAX_MIB", nullptr);
+
+        const auto def = resolve_snapshot_options();
+        expect(def.load_path.empty() && def.save_path.empty() && def.max_bytes == (512ULL << 20U),
+               "STRIX_ENGRAM_SNAPSHOT* defaults OFF with 512 MiB cap");
+
+        const auto snap_env = root / "env_unified.ehs";
+        const auto snap_env_str = snap_env.string();
+        set_test_env("STRIX_ENGRAM_SNAPSHOT", snap_env_str.c_str());
+        const auto uni = resolve_snapshot_options(128ULL << 20U);
+        expect(uni.load_path == snap_env && uni.save_path == snap_env && uni.max_bytes == (128ULL << 20U),
+               "STRIX_ENGRAM_SNAPSHOT sets both load/save and caps by cache budget");
+
+        // Read-only warm start: SAVE=none disables disk writes while keeping LOAD.
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_SAVE", "none");
+        const auto ro = resolve_snapshot_options();
+        expect(ro.load_path == snap_env && ro.save_path.empty(),
+               "STRIX_ENGRAM_SNAPSHOT_SAVE=none enables read-only warm load");
+
+        // Cold start + save: LOAD=none forces cold start while saving to SAVE.
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_LOAD", "none");
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_SAVE", snap_env_str.c_str());
+        const auto wo = resolve_snapshot_options();
+        expect(wo.load_path.empty() && wo.save_path == snap_env,
+               "STRIX_ENGRAM_SNAPSHOT_LOAD=none forces cold start with save enabled");
+
+        // Kill-switch: MAX_MIB=0 disables both load and save.
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_LOAD", nullptr);
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_MAX_MIB", "0");
+        const auto off = resolve_snapshot_options();
+        expect(off.load_path.empty() && off.save_path.empty() && off.max_bytes == 0ULL,
+               "STRIX_ENGRAM_SNAPSHOT_MAX_MIB=0 disables both load and save");
+
+        // Invalid MAX_MIB throws std::invalid_argument.
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_MAX_MIB", "abc");
+        expect(throws([] { (void)resolve_snapshot_options(); }),
+               "invalid STRIX_ENGRAM_SNAPSHOT_MAX_MIB=abc throws std::invalid_argument");
+
+        // Clean env for end-to-end env-driven RowReader test.
+        set_test_env("STRIX_ENGRAM_SNAPSHOT", snap_env_str.c_str());
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_LOAD", nullptr);
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_SAVE", nullptr);
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_MAX_MIB", "64");
+
+        std::vector<std::uint8_t> blob(16U * 192U, 0x3CU);
+        const auto bin = root / "env_e2e.bin";
+        write_blob(bin, blob);
+        const std::vector<Table> tbls{{0U, 16U}};
+        {
+            ReaderOptions o;
+            o.row_bytes = 192U;
+            o.threads = 2U;
+            o.direct_io = false;
+            o.payload_cache_bytes = 64ULL << 10U;
+            o.disk_row_scale = RowScale::bf16;
+            RowReader r(bin, tbls, o);
+            std::vector<std::uint8_t> tmp(192U);
+            r.read(std::vector<RowRequest>{{0U, 2U}}, tmp);
+            r.read(std::vector<RowRequest>{{0U, 2U}}, tmp);
+        }
+        expect(fs::exists(snap_env), "env-configured RowReader persisted snapshot on close");
+        set_test_env("STRIX_ENGRAM_SNAPSHOT_SAVE", "none");
+        {
+            ReaderOptions o;
+            o.row_bytes = 192U;
+            o.threads = 2U;
+            o.direct_io = false;
+            o.payload_cache_bytes = 64ULL << 10U;
+            o.disk_row_scale = RowScale::bf16;
+            RowReader r(bin, tbls, o);
+            expect(r.stats().snapshot_loaded_entries == 1U, "env-configured read-only RowReader preloaded snapshot");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1172,6 +1978,7 @@ int main() {
     test_speculative_commit_gating();
     test_dynamic_payload_cache_sizing();
     test_cache_i8_bf16_codec_and_reader();
+    test_hot_snapshot_comprehensive();
     if (failures == 0) std::printf("engram core tests: PASS\n");
     return failures == 0 ? 0 : 1;
 }

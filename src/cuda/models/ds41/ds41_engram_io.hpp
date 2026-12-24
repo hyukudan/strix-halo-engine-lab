@@ -3,16 +3,21 @@
 // state). Header-only so the host tests exercise the same class the driver runs.
 
 #include "strix/ds41_file_reader.hpp"
+#include "strix/engram/hot_snapshot.hpp"
+#include "strix/engram/row_reader.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <thread>
@@ -37,16 +42,36 @@ namespace strix::ds41::cuda {
 class EngramIoThread {
 public:
     explicit EngramIoThread(FileReader& reader, std::size_t cache_records = 0, bool issue_all = false,
-                            std::span<std::uint64_t> gate = {})
-        : reader_(reader), cache_(cache_records), published_cache_stats_{.capacity = cache_.cap},
-          issue_all_(issue_all), gate_(gate), th_([this] { loop(); }) {}
+                            std::span<std::uint64_t> gate = {},
+                            std::span<const strix::engram::Table> tables = {},
+                            std::optional<strix::engram::SnapshotOptions> snapshot = std::nullopt)
+        : reader_(reader), cache_(cache_records), tables_(tables.begin(), tables.end()),
+          issue_all_(issue_all), gate_(gate) {
+        init_snapshot(snapshot);
+        published_cache_stats_ = snapshot_cache_stats_unlocked();
+        th_ = std::thread([this] { loop(); });
+    }
     ~EngramIoThread() {
         {
             std::lock_guard<std::mutex> g(mu_);
             stop_ = true;
         }
         cv_.notify_all();
-        th_.join();
+        if (th_.joinable()) th_.join();
+        if (cache_.cap != 0U && !tables_.empty() && !snapshot_opts_.save_path.empty() &&
+            snapshot_opts_.max_bytes != 0ULL) {
+            const bool clean_same_path = (snapshot_opts_.load_path == snapshot_opts_.save_path) &&
+                                         (snapshot_loaded_entries_ > 0ULL) &&
+                                         (cache_committed_ == 0ULL) &&
+                                         (cache_misses_ == 0ULL);
+            if (!clean_same_path && cache_.used > 0U) {
+                const auto saved = save_snapshot_unlocked(snapshot_opts_.save_path, snapshot_opts_.max_bytes);
+                if (!saved.ok) {
+                    std::fprintf(stderr, "engram_hot_snapshot action=save_failed path=%s reason=\"%s\"\n",
+                                 snapshot_opts_.save_path.string().c_str(), saved.error.c_str());
+                }
+            }
+        }
     }
     EngramIoThread(const EngramIoThread&) = delete;
     EngramIoThread& operator=(const EngramIoThread&) = delete;
@@ -65,6 +90,7 @@ public:
         std::uint64_t hits = 0, misses = 0, evictions = 0;
         std::uint64_t entries = 0, capacity = 0;
         std::uint64_t committed_inserts = 0, discarded_spec_misses = 0, staged_spec_misses = 0;
+        std::uint64_t snapshot_loaded_entries = 0, snapshot_saved_entries = 0;
     };
 
     // offsets[i] of the records of layer i into outs[i] (the previous job must be complete: wait_idle_checked when its
@@ -108,6 +134,31 @@ public:
     [[nodiscard]] CacheStats cache_stats() {
         std::lock_guard<std::mutex> g(mu_);
         return published_cache_stats_;
+    }
+    // Persistent hot-set snapshot (STRXEHS1): caller must wait_idle_checked() first so no job is in flight.
+    strix::engram::SnapshotLoadResult load_snapshot(const std::filesystem::path& path,
+                                                    std::optional<std::uint64_t> max_bytes = std::nullopt) {
+        std::lock_guard<std::mutex> g(mu_);
+        if (busy_) throw std::logic_error("ds41 cuda decode: load_snapshot while Engram job is in flight");
+        const std::uint64_t budget = max_bytes.has_value()
+            ? *max_bytes
+            : (snapshot_opts_.max_bytes != 0ULL ? snapshot_opts_.max_bytes
+                                                : (strix::engram::kSnapshotDefaultMaxMiB << 20U));
+        const auto res = load_snapshot_unlocked(path, budget);
+        published_cache_stats_ = snapshot_cache_stats_unlocked();
+        return res;
+    }
+    strix::engram::SnapshotSaveResult save_snapshot(const std::filesystem::path& path,
+                                                    std::optional<std::uint64_t> max_bytes = std::nullopt) {
+        std::lock_guard<std::mutex> g(mu_);
+        if (busy_) throw std::logic_error("ds41 cuda decode: save_snapshot while Engram job is in flight");
+        const std::uint64_t budget = max_bytes.has_value()
+            ? *max_bytes
+            : (snapshot_opts_.max_bytes != 0ULL ? snapshot_opts_.max_bytes
+                                                : (strix::engram::kSnapshotDefaultMaxMiB << 20U));
+        const auto res = save_snapshot_unlocked(path, budget);
+        published_cache_stats_ = snapshot_cache_stats_unlocked();
+        return res;
     }
     // the job's layer i is in (wait on condition variable when not yet published)
     void wait_layer(std::uint32_t i, bool /*spin*/) {
@@ -203,7 +254,8 @@ private:
             while (index[p] != 0U) {
                 const std::size_t slot = static_cast<std::size_t>(index[p] - 1U);
                 if (key[slot] == off) {
-                    ref[slot] = 1U;
+                    const std::uint8_t s = ref[slot];
+                    ref[slot] = static_cast<std::uint8_t>(((s < 0xFEU) ? static_cast<std::uint8_t>(s + 2U) : s) | 1U);
                     std::memcpy(out, rows.get() + slot * kRecord, kRecord);
                     return true;
                 }
@@ -233,7 +285,8 @@ private:
             while (index[probe] != 0U) {
                 const std::size_t slot = static_cast<std::size_t>(index[probe] - 1U);
                 if (key[slot] == off) {
-                    ref[slot] = 1U;
+                    const std::uint8_t s = ref[slot];
+                    ref[slot] = static_cast<std::uint8_t>(((s < 0xFEU) ? static_cast<std::uint8_t>(s + 2U) : s) | 1U);
                     return false;
                 }
                 probe = (probe + 1U) & mask;
@@ -242,8 +295,10 @@ private:
             if (used < cap) {
                 slot = used++;
             } else {
-                while (ref[hand] != 0U) {
-                    ref[hand] = 0U;
+                while ((ref[hand] & 1U) != 0U) {
+                    const std::uint8_t h = static_cast<std::uint8_t>(ref[hand] >> 1U);
+                    ref[hand] = static_cast<std::uint8_t>(
+                        (h > 1U ? static_cast<unsigned>((h + 1U) >> 1U) : static_cast<unsigned>(h)) << 1U);
                     hand = (hand + 1U) % cap;
                 }
                 slot = hand;
@@ -252,12 +307,17 @@ private:
                 ++evictions;
             }
             key[slot] = off;
-            ref[slot] = 0U;  // cold insert starts probationary (referenced = false)
+            ref[slot] = 0U;  // cold insert starts probationary (referenced = false, hits = 0)
             std::memcpy(rows.get() + slot * kRecord, rec, kRecord);
             std::size_t p = bucket(off);
             while (index[p] != 0U) p = (p + 1U) & mask;
             index[p] = static_cast<std::uint32_t>(slot + 1U);
             return true;
+        }
+        void clear() noexcept {
+            std::fill(index.begin(), index.end(), 0U);
+            used = 0U;
+            hand = 0U;
         }
     };
     struct StagedMiss {
@@ -437,6 +497,166 @@ private:
     std::uint64_t generation_ = 0;
     bool busy_ = false, stop_ = false;
     double last_seconds_ = 0.0, last_issue_seconds_ = 0.0;
+    void init_snapshot(const std::optional<strix::engram::SnapshotOptions>& snapshot) {
+        if (snapshot.has_value()) {
+            snapshot_opts_ = *snapshot;
+            if (snapshot_opts_.max_bytes == 0ULL) {
+                snapshot_opts_.load_path.clear();
+                snapshot_opts_.save_path.clear();
+            }
+        } else if (!tables_.empty()) {
+            const std::uint64_t cache_budget_bytes = static_cast<std::uint64_t>(cache_.cap) * 288ULL;
+            snapshot_opts_ = strix::engram::resolve_snapshot_options(cache_budget_bytes);
+        }
+        if (cache_.cap != 0U && !tables_.empty() && !snapshot_opts_.load_path.empty() &&
+            snapshot_opts_.max_bytes != 0ULL) {
+            const auto loaded = load_snapshot_unlocked(snapshot_opts_.load_path, snapshot_opts_.max_bytes);
+            if (!loaded.ok && !loaded.missing) {
+                std::fprintf(stderr, "engram_hot_snapshot action=ignore path=%s reason=\"%s\"\n",
+                             snapshot_opts_.load_path.string().c_str(), loaded.error.c_str());
+            }
+        }
+    }
+
+    strix::engram::SnapshotGeometry snapshot_geometry() const {
+        strix::engram::SnapshotGeometry g{};
+        g.disk_row_bytes = static_cast<std::uint32_t>(kRecord);
+        g.payload_row_bytes = static_cast<std::uint32_t>(kRecord);
+        g.row_scale = strix::engram::RowScale::e8m0_per32;
+        g.tables.reserve(tables_.size());
+        for (std::size_t t = 0U; t < tables_.size(); ++t) {
+            g.tables.push_back(strix::engram::SnapshotTableView{tables_[t].rows, static_cast<std::uint32_t>(t)});
+        }
+        g.model_digest = snapshot_opts_.model_digest;
+        return g;
+    }
+
+    strix::engram::SnapshotLoadResult load_snapshot_unlocked(const std::filesystem::path& path,
+                                                             std::uint64_t max_bytes) noexcept {
+        strix::engram::SnapshotLoadResult res{};
+        if (cache_.cap == 0U) {
+            res.error = "row cache disabled";
+            return res;
+        }
+        if (tables_.empty()) {
+            res.error = "no Engram table geometry configured";
+            return res;
+        }
+        try {
+            struct PrepareCtx {
+                EngramIoThread* self = nullptr;
+                bool prepared = false;
+            } ctx{this, false};
+
+            auto prepare_fn = [](void* raw_ctx, std::span<const std::uint64_t> packed_keys) -> std::uint8_t* {
+                auto* c = static_cast<PrepareCtx*>(raw_ctx);
+                auto* self = c->self;
+                auto& cache = self->cache_;
+                if (packed_keys.size() > cache.cap) return nullptr;
+
+                cache.clear();
+                c->prepared = true;
+                const std::size_t mask = cache.index.size() - 1U;
+                for (std::size_t i = 0U; i < packed_keys.size(); ++i) {
+                    const std::uint64_t pk = packed_keys[i];
+                    const std::uint8_t tbl = strix::engram::unpack_snapshot_table(pk);
+                    const std::uint64_t row = strix::engram::unpack_snapshot_row(pk);
+                    const std::uint8_t heat = strix::engram::unpack_snapshot_heat(pk);
+                    const std::uint64_t off = self->tables_[tbl].file_offset + row * static_cast<std::uint64_t>(kRecord);
+                    std::size_t p = cache.bucket(off);
+                    while (cache.index[p] != 0U) {
+                        if (cache.key[cache.index[p] - 1U] == off) {
+                            cache.clear();
+                            return nullptr;
+                        }
+                        p = (p + 1U) & mask;
+                    }
+                    cache.key[i] = off;
+                    cache.ref[i] = static_cast<std::uint8_t>(
+                        (std::clamp<unsigned>(static_cast<unsigned>(heat) >> 1U, 1U, 127U) << 1U) | 1U);
+                    cache.index[p] = static_cast<std::uint32_t>(i + 1U);
+                }
+                cache.used = packed_keys.size();
+                cache.hand = 0U;
+                return cache.rows.get();
+            };
+
+            const auto geom = snapshot_geometry();
+            res = strix::engram::read_hot_snapshot(path, geom, static_cast<std::uint64_t>(cache_.cap), max_bytes,
+                                                   prepare_fn, &ctx);
+            if (!res.ok) {
+                if (ctx.prepared) cache_.clear();
+            } else {
+                snapshot_loaded_entries_ = res.loaded_entries;
+            }
+        } catch (const std::exception& e) {
+            cache_.clear();
+            res.ok = false;
+            res.error = e.what();
+        } catch (...) {
+            cache_.clear();
+            res.ok = false;
+            res.error = "unknown exception loading hot snapshot";
+        }
+        return res;
+    }
+
+    strix::engram::SnapshotSaveResult save_snapshot_unlocked(const std::filesystem::path& path,
+                                                             std::uint64_t max_bytes) noexcept {
+        strix::engram::SnapshotSaveResult res{};
+        if (cache_.cap == 0U) {
+            res.error = "row cache disabled";
+            return res;
+        }
+        if (tables_.empty()) {
+            res.error = "no Engram table geometry configured";
+            return res;
+        }
+        if (max_bytes == 0ULL) {
+            res.error = "snapshot budget is zero";
+            return res;
+        }
+        try {
+            const auto geom = snapshot_geometry();
+            const std::uint64_t max_entries = strix::engram::snapshot_max_entries_for_budget(
+                max_bytes, static_cast<std::uint32_t>(tables_.size()), static_cast<std::uint32_t>(kRecord));
+            const std::size_t cap_entries =
+                static_cast<std::size_t>(std::min<std::uint64_t>(max_entries, cache_.used));
+
+            auto score_of = [&](std::size_t slot) noexcept -> std::uint16_t {
+                return static_cast<std::uint16_t>(cache_.ref[slot]);
+            };
+            auto key_of = [&](std::size_t slot, std::uint64_t& packed_out) noexcept -> bool {
+                const std::uint64_t off = cache_.key[slot];
+                for (std::size_t t = 0U; t < tables_.size(); ++t) {
+                    const std::uint64_t base = tables_[t].file_offset;
+                    const std::uint64_t span_bytes = tables_[t].rows * static_cast<std::uint64_t>(kRecord);
+                    if (off >= base && (off - base) < span_bytes && ((off - base) % kRecord) == 0ULL) {
+                        const std::uint64_t row = (off - base) / kRecord;
+                        const std::uint8_t heat = static_cast<std::uint8_t>(
+                            std::clamp<unsigned>(static_cast<unsigned>(cache_.ref[slot]) >> 1U, 1U, 127U));
+                        packed_out = strix::engram::pack_snapshot_key(heat, static_cast<std::uint8_t>(t), row);
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            const auto winners = strix::engram::select_hot_snapshot_winners(cache_.used, cap_entries, score_of, key_of);
+            res = strix::engram::write_hot_snapshot(path, geom, winners, cache_.rows.get(), cache_.cap);
+            if (res.ok) {
+                snapshot_saved_entries_ = res.saved_entries;
+            }
+        } catch (const std::exception& e) {
+            res.ok = false;
+            res.error = e.what();
+        } catch (...) {
+            res.ok = false;
+            res.error = "unknown exception saving hot snapshot";
+        }
+        return res;
+    }
+
     CacheStats snapshot_cache_stats_unlocked() const noexcept {
         return CacheStats{
             .hits = cache_hits_,
@@ -447,11 +667,16 @@ private:
             .committed_inserts = cache_committed_,
             .discarded_spec_misses = cache_discarded_,
             .staged_spec_misses = staged_misses_.size(),
+            .snapshot_loaded_entries = snapshot_loaded_entries_,
+            .snapshot_saved_entries = snapshot_saved_entries_,
         };
     }
     RowCache cache_;
+    std::vector<strix::engram::Table> tables_;
+    strix::engram::SnapshotOptions snapshot_opts_{};
     CacheStats published_cache_stats_{};
     std::uint64_t cache_hits_ = 0, cache_misses_ = 0, cache_committed_ = 0, cache_discarded_ = 0;
+    std::uint64_t snapshot_loaded_entries_ = 0, snapshot_saved_entries_ = 0;
     std::vector<StagedMiss> staged_misses_;
     std::vector<std::uint8_t> staged_payload_;
     std::vector<std::size_t> miss_at_;

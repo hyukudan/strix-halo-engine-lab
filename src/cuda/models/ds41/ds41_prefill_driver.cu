@@ -5122,7 +5122,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             cache_records = static_cast<std::size_t>(cache_bytes / 288U);
         }
         D.engram_io = std::make_unique<EngramIoThread>(*m.engram_reader, cache_records,
-                                                       o.engram_overlap, words);
+                                                       o.engram_overlap, words, m.engram_tables);
         m.engram_record_cache_bytes = cache_bytes;
         m.engram_record_cache_records = cache_records;
         m.engram_record_cache_allocated = true;

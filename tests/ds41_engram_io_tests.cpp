@@ -299,6 +299,147 @@ int main() try {
         check(churn_io.cache_stats().evictions > 100U && churn_io.cache_stats().entries == 16U,
               "flat cache churn exercised evictions");
     }
+    {
+        // Persistent hot-set snapshot (STRXEHS1): EngramIoThread round-trip, dirty=0 no-op, corruption fallback,
+        // and bidirectional cross-reader portability with strix::engram::RowReader (DS41 264 B e8m0_per32).
+        const std::vector<strix::engram::Table> ds_tables{
+            strix::engram::Table{4096U, 600U},
+            strix::engram::Table{4096U + 600U * kRecord, 700U},
+        };
+        const auto snap_io = temp.path / "ds41_io_roundtrip.ehs";
+        const auto snap_cross = temp.path / "ds41_cross_reader.ehs";
+
+        std::vector<std::uint64_t> offs_l1, offs_l14;
+        for (std::uint64_t i = 0U; i < 12U; ++i) {
+            offs_l1.push_back(ds_tables[0].file_offset + (i * 11U) * kRecord);
+            offs_l14.push_back(ds_tables[1].file_offset + (i * 13U) * kRecord);
+        }
+        const std::size_t kHotCount = offs_l1.size() + offs_l14.size();
+        std::vector<std::uint8_t> out_l1(offs_l1.size() * kRecord), out_l14(offs_l14.size() * kRecord);
+
+        // 1. EngramIoThread warm-up & auto-save on destructor.
+        {
+            FileReader reader(path, false, 2);
+            strix::engram::SnapshotOptions sopts{.load_path = {}, .save_path = snap_io, .max_bytes = 4ULL << 20U};
+            EngramIoThread io(reader, 128U, true, {}, ds_tables, sopts);
+            // Submit twice so rows get hits >= 1 (score >= 1).
+            io.submit({offs_l1, offs_l14}, {out_l1.data(), out_l14.data()});
+            io.wait_idle_checked();
+            io.submit({offs_l1, offs_l14}, {out_l1.data(), out_l14.data()});
+            io.wait_idle_checked();
+            // Add a 0-hit cold miss that must NOT be persisted.
+            std::uint8_t cold_buf[kRecord]{};
+            io.submit({{ds_tables[0].file_offset + 599U * kRecord}}, {cold_buf});
+            io.wait_idle_checked();
+        }
+        check(fs::exists(snap_io), "EngramIoThread persisted snapshot on destructor");
+
+        // 2. Fresh EngramIoThread auto-load -> 100% cache hits (0 misses) + dirty=0 no-op rewrite check.
+        const auto old_time = fs::last_write_time(snap_io) - std::chrono::seconds(120);
+        fs::last_write_time(snap_io, old_time);
+        const auto mtime_before = fs::last_write_time(snap_io);
+        {
+            FileReader reader(path, false, 2);
+            strix::engram::SnapshotOptions sopts{.load_path = snap_io, .save_path = snap_io, .max_bytes = 4ULL << 20U};
+            EngramIoThread io(reader, 128U, true, {}, ds_tables, sopts);
+            check(io.cache_stats().snapshot_loaded_entries == kHotCount && io.cache_stats().entries == kHotCount,
+                  "EngramIoThread preloaded exact hot count (excluding 0-hit cold miss)");
+            std::vector<std::uint8_t> got_l1(offs_l1.size() * kRecord, 0U);
+            std::vector<std::uint8_t> got_l14(offs_l14.size() * kRecord, 0U);
+            io.submit({offs_l1, offs_l14}, {got_l1.data(), got_l14.data()});
+            io.wait_idle_checked();
+            const auto st = io.cache_stats();
+            check(st.hits == kHotCount && st.misses == 0U && got_l1 == out_l1 && got_l14 == out_l14,
+                  "EngramIoThread snapshot reload served 100% cache hits with exact bytes");
+        }
+        check(fs::last_write_time(snap_io) == mtime_before,
+              "EngramIoThread destructor skipped rewrite when dirty=0");
+
+        // 3. Cross-reader portability: EngramIoThread snapshot -> strix::engram::RowReader!
+        {
+            strix::engram::ReaderOptions ro;
+            ro.row_bytes = static_cast<std::uint32_t>(kRecord);
+            ro.threads = 2U;
+            ro.direct_io = false;
+            ro.payload_cache_bytes = 256ULL << 10U;
+            ro.disk_row_scale = strix::engram::RowScale::e8m0_per32;
+            ro.snapshot = strix::engram::SnapshotOptions{.load_path = snap_io, .save_path = {},
+                                                         .max_bytes = 4ULL << 20U};
+            strix::engram::RowReader rr(path, ds_tables, ro);
+            check(rr.stats().snapshot_loaded_entries == kHotCount,
+                  "RowReader loaded snapshot written by CUDA EngramIoThread");
+            std::vector<strix::engram::RowRequest> reqs;
+            for (std::uint64_t i = 0U; i < 12U; ++i) {
+                reqs.push_back({0U, i * 11U});
+                reqs.push_back({1U, i * 13U});
+            }
+            std::vector<std::uint8_t> got(reqs.size() * kRecord, 0U);
+            rr.read(reqs, got);
+            const auto st = rr.stats();
+            check(st.page_reads == 0U && st.payload_hits == kHotCount && st.payload_misses == 0U,
+                  "RowReader served 100% hits from EngramIoThread snapshot");
+            for (std::size_t i = 0U; i < 12U; ++i) {
+                check(std::memcmp(got.data() + (2U * i) * kRecord, out_l1.data() + i * kRecord, kRecord) == 0 &&
+                          std::memcmp(got.data() + (2U * i + 1U) * kRecord, out_l14.data() + i * kRecord, kRecord) == 0,
+                      "RowReader bytes from EngramIoThread snapshot match bit-for-bit");
+            }
+        }
+
+        // 4. Reverse cross-reader portability: strix::engram::RowReader snapshot -> EngramIoThread!
+        {
+            strix::engram::ReaderOptions ro;
+            ro.row_bytes = static_cast<std::uint32_t>(kRecord);
+            ro.threads = 2U;
+            ro.direct_io = false;
+            ro.payload_cache_bytes = 256ULL << 10U;
+            ro.disk_row_scale = strix::engram::RowScale::e8m0_per32;
+            ro.snapshot = strix::engram::SnapshotOptions{.load_path = {}, .save_path = snap_cross,
+                                                         .max_bytes = 4ULL << 20U};
+            strix::engram::RowReader rr(path, ds_tables, ro);
+            std::vector<strix::engram::RowRequest> reqs;
+            for (std::uint64_t i = 0U; i < 12U; ++i) {
+                reqs.push_back({0U, i * 11U});
+                reqs.push_back({1U, i * 13U});
+            }
+            std::vector<std::uint8_t> tmp_out(reqs.size() * kRecord);
+            rr.read(reqs, tmp_out);
+            rr.read(reqs, tmp_out);
+        }
+        {
+            FileReader reader(path, false, 2);
+            strix::engram::SnapshotOptions sopts{.load_path = snap_cross, .save_path = {}, .max_bytes = 4ULL << 20U};
+            EngramIoThread io(reader, 128U, true, {}, ds_tables, sopts);
+            check(io.cache_stats().snapshot_loaded_entries == kHotCount,
+                  "EngramIoThread loaded snapshot written by RowReader");
+            std::vector<std::uint8_t> got_l1(offs_l1.size() * kRecord, 0U);
+            std::vector<std::uint8_t> got_l14(offs_l14.size() * kRecord, 0U);
+            io.submit({offs_l1, offs_l14}, {got_l1.data(), got_l14.data()});
+            io.wait_idle_checked();
+            const auto st = io.cache_stats();
+            check(st.hits == kHotCount && st.misses == 0U && got_l1 == out_l1 && got_l14 == out_l14,
+                  "EngramIoThread served 100% hits with exact bytes from RowReader snapshot");
+        }
+
+        // 5. Corrupt snapshot graceful fallback in EngramIoThread (no throw, serves disk).
+        {
+            const auto bad_snap = temp.path / "ds41_corrupt.ehs";
+            {
+                std::ofstream out(bad_snap, std::ios::binary | std::ios::trunc);
+                const char junk[96] = "STRXEHS1_CORRUPT_DATA";
+                out.write(junk, sizeof(junk));
+            }
+            FileReader reader(path, false, 2);
+            strix::engram::SnapshotOptions sopts{.load_path = bad_snap, .save_path = {}, .max_bytes = 4ULL << 20U};
+            EngramIoThread io(reader, 64U, false, {}, ds_tables, sopts);
+            check(io.cache_stats().snapshot_loaded_entries == 0U && io.cache_stats().entries == 0U,
+                  "EngramIoThread gracefully ignored corrupt snapshot");
+            std::uint8_t one[kRecord]{};
+            io.submit({{offs_l1[0]}}, {one});
+            io.wait_idle_checked();
+            check(std::memcmp(one, out_l1.data(), kRecord) == 0,
+                  "EngramIoThread serves exact disk bytes after ignoring corrupt snapshot");
+        }
+    }
     std::cout << "EngramIoThread checks passed (" << cases << " cases)\n";
     return 0;
 } catch (const std::exception& e) {

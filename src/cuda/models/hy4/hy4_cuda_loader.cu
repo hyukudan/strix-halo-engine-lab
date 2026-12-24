@@ -892,6 +892,7 @@ void Hy4CudaForwardScaffold::init_engram_reader(bool direct_io,
         .ring_io = true,
         .ring_depth = 256U,
         .cache_i8_bf16 = false,
+        .disk_row_scale = engram_tables_.row_format.scale,
     };
     if (engram_tables_.tables.size() == 1U) {
         engram_reader_ = std::make_unique<engram::RowReader>(engram_tables_.tables.front().file, engram_tables_.tables, ro);

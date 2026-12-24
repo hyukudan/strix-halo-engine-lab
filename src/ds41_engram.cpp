@@ -30,6 +30,7 @@ engram::ReaderOptions reader_options(unsigned threads, bool direct_io, std::uint
     o.threads = threads;
     o.direct_io = direct_io;
     o.payload_cache_bytes = payload_cache_bytes;
+    o.disk_row_scale = engram::RowScale::e8m0_per32;
     // Resolved before the shared reader opens the descriptor: invalid governed settings must not leak it.
     o.ring_io = envcfg::flag("STRIX_DS41_ENGRAM_URING", true, EnvFlagMatch::exact);
     o.ring_depth = envcfg::number<unsigned>("STRIX_DS41_ENGRAM_URING_DEPTH", 256U, 0U, 4096U);

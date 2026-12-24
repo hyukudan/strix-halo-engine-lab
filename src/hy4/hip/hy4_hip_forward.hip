@@ -248,7 +248,8 @@ struct Forward::Impl {
         const strix::engram::ReaderOptions ro{
             .row_bytes = engram_tables_desc.row_format.bytes(),
             .payload_cache_bytes = strix::engram::default_payload_cache_budget(),
-            .cache_i8_bf16 = engram_use_i8_cache};
+            .cache_i8_bf16 = engram_use_i8_cache,
+            .disk_row_scale = engram_tables_desc.row_format.scale};
         if (engram_tables_desc.tables.size() == 1U) {
             engram_reader = std::make_unique<strix::engram::RowReader>(
                 engram_tables_desc.tables.front().file, engram_tables_desc.tables, ro);
