@@ -56,6 +56,33 @@ void check_tp_verify_split_head_switch() {
     strix::env_arms::set_env(key, saved);
 }
 
+void check_verify_fusion_switches() {
+    {
+        const char* key = "STRIX_HY4_VERIFY_ATTN_GROUP";
+        const char* raw = strix::envcfg::text(key);
+        const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+        strix::env_arms::set_env(key, std::nullopt);
+        CHECK(hb::rows::verify_attn_group_enabled());
+        strix::env_arms::set_env(key, "0");
+        CHECK(!hb::rows::verify_attn_group_enabled());
+        strix::env_arms::set_env(key, "1");
+        CHECK(hb::rows::verify_attn_group_enabled());
+        strix::env_arms::set_env(key, saved);
+    }
+    {
+        const char* key = "STRIX_HY4_VERIFY_Q8_GLU";
+        const char* raw = strix::envcfg::text(key);
+        const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+        strix::env_arms::set_env(key, std::nullopt);
+        CHECK(hb::rows::verify_q8_glu_enabled());
+        strix::env_arms::set_env(key, "0");
+        CHECK(!hb::rows::verify_q8_glu_enabled());
+        strix::env_arms::set_env(key, "1");
+        CHECK(hb::rows::verify_q8_glu_enabled());
+        strix::env_arms::set_env(key, saved);
+    }
+}
+
 void check_rows_target_device_logits() {
     struct ThreeArgForward {
         struct Cfg { std::uint32_t vocab = 8; } cfg;
@@ -634,6 +661,7 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::filesystem::exists(argv[1])) check_rings(strix::hy4::Config::from_gguf(argv[1]), "pack");
         check_expert_union_switch();
         check_tp_verify_split_head_switch();
+        check_verify_fusion_switches();
         check_rows_target_device_logits();
         check_words();
         check_window_groups();
