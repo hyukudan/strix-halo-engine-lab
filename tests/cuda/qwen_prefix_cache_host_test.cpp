@@ -428,6 +428,12 @@ void root_checkpoint() {
     check(px::capture_points(22, 4, 8, 0, 10) == std::vector<std::uint64_t>{20}, "restored at root does not re-emit root");
     check(px::capture_points(22, 4, 0, 4, 10, 0U) == std::vector<std::uint64_t>({8, 20}),
           "bounded max_intermediate=0 still selects root mark");
+    check(px::capture_points(22, 4, 0, 0, 10, {}, {}, 0U, true, 18) == std::vector<std::uint64_t>({8, 16, 20}),
+          "both stable_prefix and ephemeral_prefix marks are preserved");
+    check(px::capture_points(22, 4, 0, 4, 10, 0U, {}, 0U, true, 18) == std::vector<std::uint64_t>({8, 16, 20}),
+          "bounded max_intermediate=0 preserves both stable_prefix and ephemeral_prefix marks");
+    check(px::capture_points(22, 4, 0, 0, 10, {}, {}, 0U, true, 10) == std::vector<std::uint64_t>({8, 20}),
+          "equal stable_prefix and ephemeral_prefix deduplicate");
     check(strix::session::root_mark(10, 22, 4, 2) == 8, "root_mark identifies non-intermediate root");
 
     // 3. Root capture, sibling restore, and mismatch rejection (MTP on).

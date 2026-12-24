@@ -32,7 +32,7 @@ struct Control {
     std::uint32_t commits = 0;  // DSpark windows: the count of commit[] below
     std::uint32_t pbudget = 0;  // STRIX_DS41_SERVE_SCHED=interleave: the prefill_unit budget
     std::uint64_t pkey = 0;
-    std::uint32_t reserved_prefill[3]{};  // step: [0] is the high 32 bits of the sampled row mask
+    std::uint32_t reserved_prefill[3]{};  // step: [0] is the high 32 bits of the sampled row mask; prefill: [1] is ephemeral_prefix in cache blocks
     std::uint32_t pend = 0;  // STRIX_DS41_SERVE_SCHED=interleave: the prefill_unit end row; step: prompt-lookup window slots
     std::uint64_t prefix_bytes = 0;  // prefill_group: sampled members by index
     // Session snapshots (step/prefill/heartbeat: snaps = slots whose state at a

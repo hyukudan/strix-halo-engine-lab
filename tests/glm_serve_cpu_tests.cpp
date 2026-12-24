@@ -2041,10 +2041,11 @@ void prefix_root_sibling() {
         gs::Lead<FakeEng> lead(e0, c0, queue, lc, stop);
         std::thread driver([&] {
             try {
-                const auto run = [&](const std::vector<std::uint32_t>& prompt, std::uint32_t stable) {
+                const auto run = [&](const std::vector<std::uint32_t>& prompt, std::uint32_t stable, std::uint32_t ephemeral = 0) {
                     sv::GenerationJob job;
                     job.prompt = prompt;
                     job.stable_prefix = stable;
+                    job.ephemeral_prefix = ephemeral;
                     job.max_tokens = 12;
                     job.stop_tokens = gs::default_stop_ids();
                     auto t = queue.submit(std::move(job));
@@ -2064,10 +2065,26 @@ void prefix_root_sibling() {
                 CHECK(s.prefix_hits == 1 && s.prefix_hit_tokens_prompt == 2048);  // restored at the root
                 CHECK(s.prefix_root_stores == 1 && s.prefix_stores == 3);         // reached the root: no second root
                 lead.clear_prefix_cache();
+                // Dual-mark check: stable_prefix (1100 -> 1024) AND ephemeral_prefix (2100 -> 2048) are both stored,
+                // so a sibling sharing only the system prompt [0, 1100) hits 1024 while a branch sharing the
+                // ephemeral prefix [0, 2100) hits 2048!
+                std::vector<std::uint32_t> sys_sib = a;
+                for (std::size_t i = 1100; i < sys_sib.size(); ++i) sys_sib[i] = 11000U + static_cast<std::uint32_t>(i);
+                const auto dual_prod = run(a, 1100, 2100);
+                s = lead.stats();
+                CHECK(s.prefix_root_stores == 3 && s.prefix_root_refused == 0);  // +2 root stores (1024 and 2048)
+                const auto dual_sys_sib = run(sys_sib, 1100, 2100);
+                s = lead.stats();
+                CHECK(s.prefix_hits == 2 && s.prefix_hit_tokens_prompt == 3072);  // system sibling hits 1024 (+1024)
+                const auto dual_eph_sib = run(b, 1100, 2100);
+                s = lead.stats();
+                CHECK(s.prefix_hits == 3 && s.prefix_hit_tokens_prompt == 5120);  // ephemeral branch hits 2048 (+2048)
+                CHECK(dual_prod == producer && dual_eph_sib == sibling && !dual_sys_sib.empty());
+                lead.clear_prefix_cache();
                 const auto sibling_cold = run(b, 0);  // no stable prefix: no root, cold prefill
                 const auto producer_cold = run(a, 0);
                 s = lead.stats();
-                CHECK(s.prefix_root_stores == 1 && s.prefix_hits == 1);
+                CHECK(s.prefix_root_stores == 4 && s.prefix_hits == 3);  // sys_sib stored its own 2048 ephemeral mark (+1)
                 CHECK(!sibling.empty() && sibling == sibling_cold);
                 CHECK(!producer.empty() && producer == producer_cold);
             } catch (const std::exception& e) {
