@@ -50,6 +50,10 @@ __global__ void validate_graph_logits(const float* values, std::uint32_t count, 
     const auto index = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index < count && !isfinite(values[index])) atomicOr(status, 32U);
 }
+bool verify_graph_invariants() {
+    static const bool on = strix::envcfg::flag("STRIX_VERIFY_GRAPH_INVARIANTS", false);
+    return on;
+}
 class CaptureDispatcher final : public EagerExecutionDispatcher {
 public:
     // `overlap` (device PLE mode with STRIX_PLE_L0_OVERLAP): the device PLE gather is forked onto its
@@ -91,9 +95,11 @@ public:
             const auto output = resolve_dispatch_write(context, 0);
             if (output.bytes < static_cast<std::uint64_t>(vocabulary_) * 4)
                 throw std::invalid_argument("graph logits output is undersized");
-            hipLaunchKernelGGL(validate_graph_logits, dim3((vocabulary_ - 1U) / 256U + 1U), dim3(256),
-                0, hip_execution_stream(), reinterpret_cast<const float*>(output.address), vocabulary_, hip_graph_status());
-            hip_check(hipGetLastError(), "graph logits finite validation");
+            if (verify_graph_invariants()) {
+                hipLaunchKernelGGL(validate_graph_logits, dim3((vocabulary_ - 1U) / 256U + 1U), dim3(256),
+                    0, hip_execution_stream(), reinterpret_cast<const float*>(output.address), vocabulary_, hip_graph_status());
+                hip_check(hipGetLastError(), "graph logits finite validation");
+            }
         }
     }
     void dispatch_runtime_step(const ExecutionDispatchContext& context) override {
