@@ -434,8 +434,7 @@ int main(int argc, char** argv) {
         return total_bytes >= k96GiB ? 24U : 8U;
     }();   // --disk-staging N: pinned staging buffers of the file reads
     // --disk-queue auto|N: file reads in flight (0 = library default, 1 = one at a time). Default auto = the library's
-    // clamp(3 x read locations, 4, 8): one drive 4 (measured at 24+32 on tierstream's serialization fixes: 4 in flight
-    // +20 % plain / +26 % DSpark vs one at a time, 16 = 4, identical bytes; one drive saturates at 4), two 6, three or more 8;
+    // clamp(6 x read locations, 8, 24) capped by --disk-staging: one drive 8, two 12, three 18, four or more 24;
     // a library without the auto value gets 4. STRIX_DS41_DISK_QUEUE=auto|N sets it, --disk-queue 1 / --baseline = one at a time.
     const char* disk_queue_env = ::strix::levers::raw("STRIX_DS41_DISK_QUEUE");
     std::uint32_t disk_queue = disk_queue_env && std::string(disk_queue_env) != "auto"

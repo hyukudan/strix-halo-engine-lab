@@ -1573,6 +1573,7 @@ int main(int argc, char **argv) try {
             options.rows = serial ? 1 : 1 + depth;
             options.landings = 16 * unsigned(ahead);
             options.explicit_ram = (ram != 0);
+            options.single_pass_tokens = fast_model.ts_1pass_enabled();
             if (stats) {
                 std::cerr << "flash_fast_cuda budgets: dense=" << fast_model.dense_gib()
                           << " GiB head=" << fast_model.head_gib()
@@ -1582,7 +1583,7 @@ int main(int argc, char **argv) try {
                           << " GiB ts_layers=" << remaining_ts_layers << "\n";
             }
             ts_bank = open_bank(ts_desc_path, options, unsigned(remaining_ts_layers),
-                                ts_vram, ts_ram, 0, 1, 1);
+                                ts_vram, ts_ram, 0, 1, 1, ts_slot_offset);
             if (!temp_desc_path.empty()) {
                 std::error_code ec;
                 std::filesystem::remove(temp_desc_path, ec);
@@ -1844,7 +1845,7 @@ int main(int argc, char **argv) try {
             throw std::runtime_error("inconsistent EP2 descriptors");
         model.site->banks.push_back(open_bank(paths[i], options, model.banks, split.device_per_rank,
                                               split.host_per_rank, paired ? unsigned(pair_rank) : i, world,
-                                              unsigned(paths.size())));
+                                              unsigned(paths.size()), model.ts_slot_offset));
     }
     if (model.site) {
         model.deferred_admits.clear();

@@ -106,6 +106,16 @@ inline std::string read_binary_file(const std::string &path) {
 }
 } // namespace detail
 
+// Decode heat epoch scale: 1 when the caller opens one TierStream token per
+// full forward pass (begin_pass / end_pass), or gated_layers for legacy
+// one-token-per-layer callers (begin / end). Returns 0 when there are no gated
+// layers.
+inline constexpr uint32_t resolve_epoch_scale(uint32_t gated_layers, bool single_pass_tokens) noexcept {
+    if (!gated_layers)
+        return 0;
+    return single_pass_tokens ? 1U : gated_layers;
+}
+
 struct TierOptions {
     std::string dirs, seed, save;
     // Optional tierstream/hint-prior-v1 and scored-eviction profile files.
@@ -117,6 +127,9 @@ struct TierOptions {
     unsigned rows = 1, landings = 0;
     // Device units that may keep a clean host copy. Negative keeps the recipe's value.
     int clean_copies = -1;
+    // True for 1-token-per-pass callers (epoch_scale = 1); false for legacy
+    // 1-token-per-layer callers (epoch_scale = gated_layers).
+    bool single_pass_tokens = false;
 };
 
 // Gauges and counters of one bank, read between tokens.
@@ -234,6 +247,7 @@ class GatedBank {
     tierstream::ResidencySeed seed;
     std::string save, dirs;
     unsigned first, units;
+    uint32_t gated_layers_ = 0, epoch_scale_ = 0;
     std::vector<uint32_t> rows;
     std::unique_ptr<Buffer<unsigned>> local;
     int g = -1;
@@ -337,12 +351,11 @@ class GatedBank {
         ts_ctx *c = nullptr;
         checked(ts_open(d, &budget, p, &opt, &c));
         ctx.reset(c);
-        uint32_t gated_layers = 0;
+        gated_layers_ = 0;
         for (unsigned layer = 0; layer < rows.size(); ++layer)
             if (ts_dg_gated_index(c, int(layer)) >= 0)
-                ++gated_layers;
-        if (gated_layers > 0)
-            (void)detail::try_set_epoch_scale(c, gated_layers);
+                ++gated_layers_;
+        (void)set_epoch_scale(resolve_epoch_scale(gated_layers_, options.single_pass_tokens));
         checked(ts_dg_get_device_view(c, &view));
         if (view.n_parts != 1 || view.parts[0].bytes != bytes || bytes % sizeof(uint4))
             throw std::runtime_error("invalid DG unit");
@@ -359,6 +372,19 @@ class GatedBank {
     ts_ctx *context() const noexcept { return ctx.get(); }
     unsigned first_unit() const noexcept { return first; }
     unsigned unit_count() const noexcept { return units; }
+    uint32_t gated_layer_count() const noexcept { return gated_layers_; }
+    uint32_t epoch_scale() const noexcept { return epoch_scale_; }
+    bool set_epoch_scale(uint32_t scale) {
+        if (!ctx || !scale)
+            return false;
+        const bool ok = detail::try_set_epoch_scale(ctx.get(), scale);
+        if (ok)
+            epoch_scale_ = scale;
+        return ok;
+    }
+    bool set_single_pass_tokens(bool single_pass) {
+        return set_epoch_scale(resolve_epoch_scale(gated_layers_, single_pass));
+    }
     int gated_layer(unsigned layer) const { return gated(layer); }
     void sync_rows() { gate.join_rows(); }
     bool owns(unsigned id) const { return id - first < units; }

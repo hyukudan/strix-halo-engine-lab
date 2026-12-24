@@ -142,16 +142,28 @@ inline std::string rank_file(const std::string &path, unsigned rank, unsigned wo
     return path.empty() || world == 1 ? path : path + ".rank" + std::to_string(rank);
 }
 
+// Slice static recipe weights for a descriptor whose leading `layer_offset`
+// layers were omitted (e.g. compacted into RaggedExpertBank by --ragged).
+inline std::vector<uint32_t> slice_layer_weights(const std::vector<uint32_t> &full_weights,
+                                                 unsigned layer_offset, unsigned layers) {
+    if (size_t(layer_offset) + layers > full_weights.size())
+        throw std::out_of_range("layer_offset + layers exceeds recipe weights");
+    return std::vector<uint32_t>(full_weights.begin() + layer_offset,
+                                 full_weights.begin() + layer_offset + layers);
+}
+
 // Place the units of one rank in the memory that rank was given. Host
 // planning only: the same call sizes a bank before it opens and in tests.
 // local counts the ranks this process keeps on one device.
 inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &seed,
                            const gpu::TierOptions &options, unsigned layers, uint64_t device, uint64_t host,
                            unsigned rank, unsigned world, unsigned local, ts_budget &b, ts_options &o,
-                           ts_plan **p) {
+                           ts_plan **p, unsigned layer_offset = 0) {
     recipe::Limits limits;
+    if (size_t(layer_offset) + layers > limits.weights.size())
+        return TS_E_INVALID;
     limits.layers = layers;
-    limits.weights.resize(layers);
+    limits.weights = slice_layer_weights(limits.weights, layer_offset, layers);
     limits.max_pinned_bytes = options.pinned;
     limits.vram_total_bytes = device;
     limits.ram_total_bytes = options.explicit_ram ? host : 0;
@@ -189,14 +201,15 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
 
 inline std::unique_ptr<gpu::GatedBank> open_bank(const std::string &path, gpu::TierOptions options,
                                                 unsigned layers, uint64_t device, uint64_t host,
-                                                unsigned rank = 0, unsigned world = 1, unsigned local = 1) {
+                                                unsigned rank = 0, unsigned world = 1, unsigned local = 1,
+                                                unsigned layer_offset = 0) {
     options.seed = rank_file(options.seed, rank, world);
     options.save = rank_file(options.save, rank, world);
     unsigned units = recipe::experts / world;
     return std::make_unique<gpu::GatedBank>(
         path, options, rank * units, units, recipe::unit_bytes,
         [&](const ts_desc *d, const tierstream::ResidencySeed &seed, ts_budget &b, ts_options &o, ts_plan **p) {
-            return plan_bank(d, seed, options, layers, device, host, rank, world, local, b, o, p);
+            return plan_bank(d, seed, options, layers, device, host, rank, world, local, b, o, p, layer_offset);
         });
 }
 } // namespace strix::nemochonk

@@ -4193,11 +4193,14 @@ class FlashFastCudaRunner {
     }
 
 #ifdef STRIX_ROW_TIERSTREAM
+    bool ts_1pass_enabled() const noexcept { return ts_1pass_enabled_; }
     void set_tierstream_bank(gpu::GatedBank *bank) {
         destroy_decode_graph();
         ts_bank_ = bank;
-        if (bank)
+        if (bank) {
+            (void)bank->set_single_pass_tokens(ts_1pass_enabled_);
             gpu::checked(ts_dg_get_device_view(bank->context(), &ts_view_));
+        }
     }
 #endif
 
