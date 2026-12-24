@@ -201,7 +201,7 @@ template <int Bits, int R, unsigned KPS, bool Store>
 __device__ __forceinline__ void wide_core(const Exl3 w, unsigned output, unsigned k0, unsigned k1, unsigned col0,
                                           const _Float16* xs, unsigned xs_stride, unsigned nrows, unsigned wave,
                                           unsigned lane, WideV4* rowbuf_all, float* part0, std::size_t row_stride,
-                                          float* fin, unsigned fin_stride, unsigned fin_col0) {
+                                          float* fin, unsigned fin_stride, unsigned fin_col0, unsigned split_base = 0U) {
     constexpr unsigned runU = 8U * Bits, UPL = (runU + 31U) / 32U;
     static_assert(runU <= kRowbufU && KPS % kWideDepth == 0, "row buffer size; split boundaries on ring boundaries");
     WideV4* rowbuf = rowbuf_all + wave * kRowbufU;
@@ -239,8 +239,8 @@ __device__ __forceinline__ void wide_core(const Exl3 w, unsigned output, unsigne
                         pr[8] = v1;
                     } else {
                         float* pf = fin + static_cast<unsigned>(r) * fin_stride + (fin_col0 + c) * 16 + lane / 4;
-                        pf[0] = split == 0 ? 0.0F + v0 : pf[0] + v0;
-                        pf[8] = split == 0 ? 0.0F + v1 : pf[8] + v1;
+                        pf[0] = (split_base + split) == 0U ? 0.0F + v0 : pf[0] + v0;
+                        pf[8] = (split_base + split) == 0U ? 0.0F + v1 : pf[8] + v1;
                     }
                 }
                 sums[c][r][0] = sums[c][r][1] = 0.0F;
@@ -300,7 +300,7 @@ template <int Bits, int R, unsigned KPS, bool Store>
 __device__ __forceinline__ void wide_core_pipe(const Exl3 w, unsigned output, unsigned k0, unsigned k1, unsigned col0,
                                           const _Float16* xs, unsigned xs_stride, unsigned nrows, unsigned wave,
                                           unsigned lane, WideV4* rowbuf_all, float* part0, std::size_t row_stride,
-                                          float* fin, unsigned fin_stride, unsigned fin_col0) {
+                                          float* fin, unsigned fin_stride, unsigned fin_col0, unsigned split_base = 0U) {
     constexpr unsigned runU = 8U * Bits, UPL = (runU + 31U) / 32U;
     static_assert(runU <= kRowbufU && KPS % kWideDepth == 0, "row buffer size; split boundaries on ring boundaries");
     static_assert(UPL * 32U <= kRowbufStride<true>, "unconditional padded LDS stores stay wave-private");
@@ -339,8 +339,8 @@ __device__ __forceinline__ void wide_core_pipe(const Exl3 w, unsigned output, un
                         pr[8] = v1;
                     } else {
                         float* pf = fin + static_cast<unsigned>(r) * fin_stride + (fin_col0 + c) * 16 + lane / 4;
-                        pf[0] = split == 0 ? 0.0F + v0 : pf[0] + v0;
-                        pf[8] = split == 0 ? 0.0F + v1 : pf[8] + v1;
+                        pf[0] = (split_base + split) == 0U ? 0.0F + v0 : pf[0] + v0;
+                        pf[8] = (split_base + split) == 0U ? 0.0F + v1 : pf[8] + v1;
                     }
                 }
                 sums[c][r][0] = sums[c][r][1] = 0.0F;
@@ -410,16 +410,16 @@ __device__ __forceinline__ void wide_core_pipe(const Exl3 w, unsigned output, un
 template <int MaxR, unsigned KPS, bool Store, bool Pipe>
 __device__ __forceinline__ void wide_rows(const Exl3 w, unsigned output, unsigned k0, unsigned k1, unsigned col0, const _Float16* xs,
                           unsigned xs_stride, unsigned nrows, unsigned wave, unsigned lane, WideV4* rowbuf, float* part0,
-                          std::size_t row_stride, float* fin, unsigned fin_stride, unsigned fin_col0) {
+                          std::size_t row_stride, float* fin, unsigned fin_stride, unsigned fin_col0, unsigned split_base = 0U) {
     auto run = [&](auto bits_tag) {
         constexpr int Bits = decltype(bits_tag)::value;
 #define GLM_WIDE(R) core(std::integral_constant<int, R>{})
         auto core = [&](auto rows_tag) {
             constexpr int R = decltype(rows_tag)::value;
             if constexpr (Pipe) wide_core_pipe<Bits, R, KPS, Store>(w, output, k0, k1, col0, xs, xs_stride, nrows, wave, lane, rowbuf, part0,
-                                                                  row_stride, fin, fin_stride, fin_col0);
+                                                                  row_stride, fin, fin_stride, fin_col0, split_base);
             else wide_core<Bits, R, KPS, Store>(w, output, k0, k1, col0, xs, xs_stride, nrows, wave, lane, rowbuf, part0,
-                                                               row_stride, fin, fin_stride, fin_col0);
+                                                               row_stride, fin, fin_stride, fin_col0, split_base);
         };
         if (nrows == 1 || MaxR == 1) GLM_WIDE(1);
         else if (nrows == 2 || MaxR == 2) GLM_WIDE(2);
@@ -545,17 +545,20 @@ using DecodeCore = strix::moe_core::Decode<DecodeTraits>;
 
 // ---------------------------------------------------------------- gate + up (+ R15 + down input transform)
 // CTA = 4 waves x 4 columns (2 output blocks) of matrix m over SG library splits starting at split sg * SG.
-template <int MaxR, unsigned SG, bool Pipe> constexpr std::size_t kGuSmem = std::size_t{MaxR} * SG * kSplitCh * 2 + 4 * kRowbufStride<Pipe> * 16;
+// When SG == kGateSplits (Split-K = 1), xs holds 1 split and is reused across the kGateSplits loop while fin holds sums.
+template <int MaxR, unsigned SG, bool Pipe>
+constexpr std::size_t kGuSmem = std::size_t{MaxR} * (SG == kGateSplits ? 1U : SG) * kSplitCh * 2 + 4 * kRowbufStride<Pipe> * 16;
 // grid (kGuGroups x 32 / SG, slots, 2 matrices); FirstSlot 0 (shared included) or 1 (routed only).
 template <int MaxR, unsigned SG, unsigned FirstSlot, bool Pipe, bool I4 = false>
 __global__ __launch_bounds__(128) void gate_up_kernel(Args a) {
     alignas(16) __shared__ unsigned char smem[kGuSmem<MaxR, SG, Pipe>];
+    __shared__ float fin[SG == kGateSplits ? MaxR * 256 : 1];
     __shared__ SlotInfo si;
     __shared__ std::uint32_t ids[kMaxRows * kTopE], mask[kMaskWords];
     const unsigned slot = blockIdx.y + FirstSlot;
     slot_info(a, slot, true, si, ids, mask);
     if (!si.active) return;
-    DecodeCore::gate_up4_body<MaxR, SG, Pipe, I4>(a, si, slot, blockIdx.x % kGuGroups, blockIdx.x / kGuGroups, blockIdx.z, smem);
+    DecodeCore::gate_up4_body<MaxR, SG, Pipe, I4>(a, si, slot, blockIdx.x % kGuGroups, blockIdx.x / kGuGroups, blockIdx.z, smem, fin);
 }
 
 // ---------------------------------------------------------------- router (R1 logits, R14 / R5) + shared gate/up
@@ -748,14 +751,20 @@ Args make_args(const MoeView& v, bool router) {
 
 // SG (library splits per gate_up CTA; bitwise at every value). Default = the measurement (node 0, cold synthetic
 // layers, ABA x3): SG1 fastest at R1-2 (gate_up R1 183 vs 217 us at SG4), SG2 fastest at R4 (650 vs 682) and tied at
-// R8 (1199 vs 1221); SG4 / SG8 never fastest. STRIX_GLM_MOE_SG overrides for every row count.
-unsigned split_group(unsigned max_rows) {
+// R8 (1199 vs 1221); SG4 / SG8 never fastest. SG32 = Split-K=1 (when grid fills 40 CUs >= 3.2x and STRIX_MOE_EXL3_SPLITK1=1).
+// STRIX_GLM_MOE_SG overrides for every row count.
+unsigned forced_split_group() {
     static const unsigned forced = [] {
         const char* s = ::strix::levers::raw("STRIX_GLM_MOE_SG");
         const unsigned v = s != nullptr && *s != '\0' ? static_cast<unsigned>(std::stoul(s)) : 0U;
-        if (v != 0 && v != 1 && v != 2 && v != 4 && v != 8) throw std::invalid_argument("STRIX_GLM_MOE_SG must be 1, 2, 4 or 8");
+        if (v != 0 && v != 1 && v != 2 && v != 4 && v != 8 && v != kGateSplits)
+            throw std::invalid_argument("STRIX_GLM_MOE_SG must be 1, 2, 4, 8 or 32");
         return v;
     }();
+    return forced;
+}
+unsigned split_group(unsigned max_rows) {
+    const unsigned forced = forced_split_group();
     return forced != 0 ? forced : default_split_group(max_rows);
 }
 
@@ -776,15 +785,17 @@ void enqueue_grouped_routes(const Args& a, hipStream_t stream) {
 template <int MaxR, unsigned SG, bool Pipe>
 void launch_rows_sg(const Args& a, bool router, hipStream_t stream, hipEvent_t* marks, const MoeSplit* sp) {
     const unsigned routed = routed_slots(a.rows);
+    constexpr unsigned kSharedSG = SG == kGateSplits ? default_split_group(static_cast<unsigned>(MaxR)) : SG;
+    constexpr bool kGuPipe = Pipe && !(MaxR == 8 && SG == kGateSplits);
     if (router) {
-        STRIX_HIP_LAUNCH(Rdna3Layout, router_shared_kernel<MaxR, SG, Pipe><<<kRouterCtas + kGuGroups * (kGateSplits / SG) * 2, 128, 0, stream>>>(a));
+        STRIX_HIP_LAUNCH(Rdna3Layout, router_shared_kernel<MaxR, kSharedSG, Pipe><<<kRouterCtas + kGuGroups * (kGateSplits / kSharedSG) * 2, 128, 0, stream>>>(a));
         check_launch("router_shared");
         if (marks != nullptr) (void)hipEventRecord(marks[0], stream);
         enqueue_grouped_routes(a, stream);
-        STRIX_HIP_LAUNCH(Rdna3Layout, gate_up_kernel<MaxR, SG, 1, Pipe><<<dim3(kGuGroups * (kGateSplits / SG), routed, 2), 128, 0, stream>>>(a));
+        STRIX_HIP_LAUNCH(Rdna3Layout, gate_up_kernel<MaxR, SG, 1, kGuPipe><<<dim3(kGuGroups * (kGateSplits / SG), routed, 2), 128, 0, stream>>>(a));
     } else {
         enqueue_grouped_routes(a, stream);
-        STRIX_HIP_LAUNCH(Rdna3Layout, gate_up_kernel<MaxR, SG, 0, Pipe><<<dim3(kGuGroups * (kGateSplits / SG), routed + 1, 2), 128, 0, stream>>>(a));
+        STRIX_HIP_LAUNCH(Rdna3Layout, gate_up_kernel<MaxR, SG, 0, kGuPipe><<<dim3(kGuGroups * (kGateSplits / SG), routed + 1, 2), 128, 0, stream>>>(a));
     }
     check_launch("gate_up");
     if (marks != nullptr) (void)hipEventRecord(marks[router ? 1 : 0], stream);
@@ -837,10 +848,16 @@ template <int MaxR, bool Pipe> void launch_rows(const Args& a, bool router, hipS
         else launch_rows_i4<MaxR, 2>(a, router, stream, marks);
         return;
     }
-    switch (split_group(static_cast<unsigned>(MaxR))) {
+    const unsigned forced = forced_split_group();
+    const unsigned gu_slots = router ? routed_slots(a.rows) : routed_slots(a.rows) + 1U;
+    const bool auto_splitk1 = forced == 0U && strix::moe_core::decode_splitk1_enabled() &&
+                              strix::moe_core::decode_splitk1_fills_device(kGuGroups * gu_slots * 2U);
+    const unsigned sg = auto_splitk1 ? kGateSplits : split_group(static_cast<unsigned>(MaxR));
+    switch (sg) {
     case 1: launch_rows_sg<MaxR, 1, Pipe>(a, router, stream, marks, sp); break;
     case 2: launch_rows_sg<MaxR, 2, Pipe>(a, router, stream, marks, sp); break;
     case 8: launch_rows_sg<MaxR, 8, Pipe>(a, router, stream, marks, sp); break;
+    case kGateSplits: launch_rows_sg<MaxR, kGateSplits, Pipe>(a, router, stream, marks, sp); break;
     default: launch_rows_sg<MaxR, 4, Pipe>(a, router, stream, marks, sp); break;
     }
 }

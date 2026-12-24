@@ -28,7 +28,28 @@ enum class DecodeCohortUnionBody : unsigned char { none, wmma_window, csr };
 
 inline constexpr unsigned kDecodeDownVectorHalves = 8U;
 
+// Split-K = 1 admission for EXL3/Trellis MoE decode on gfx1151 (40 CUs):
+// when the Split-K = 1 grid already fills the device >= 3.2x (128 CTAs on 40 CUs),
+// running all library splits sequentially inside one CTA (preserving ascending split
+// accumulation order) eliminates FP32 split-partial global roundtrips, split arrival
+// atomics, and agent-scope spin-sleeps with bitwise identical outputs.
+inline constexpr unsigned kDecodeSplitK1DefaultCus = 40U;
+inline constexpr unsigned kDecodeSplitK1MinNum = 16U;
+inline constexpr unsigned kDecodeSplitK1MinDen = 5U;  // 16 / 5 = 3.2x
+
+[[nodiscard]] constexpr bool decode_splitk1_fills_device(unsigned splitk1_ctas,
+                                                         unsigned compute_units = kDecodeSplitK1DefaultCus) {
+    return compute_units > 0U &&
+           std::uint64_t{splitk1_ctas} * kDecodeSplitK1MinDen >=
+               std::uint64_t{compute_units} * kDecodeSplitK1MinNum;
+}
+
 #if defined(__HIPCC__)
+inline bool decode_splitk1_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_MOE_EXL3_SPLITK1", true, strix::EnvFlagMatch::exact);
+    return on;
+}
+
 inline bool decode_wide_down_stage(unsigned rows) {
     // Single-row default-on candidate for the integrated gfx1151 measurement.
     static const bool on = strix::envcfg::flag("STRIX_MOE_EXL3_DOWN_V128", true, strix::EnvFlagMatch::exact);
