@@ -414,4 +414,121 @@ cudaError_t enqueue_mxfp4(Mxfp4Routes v, cudaStream_t st, bool fast) {
     else grouped<false,false><<<down,128,0,st>>>(v);
     return cudaGetLastError();
 }
+
+namespace {
+
+__global__ void publish_subset_routes_kernel(
+    Mxfp4Routes v,
+    const std::uint8_t* const* gpu_ptrs,
+    const std::uint8_t* const* vram_ptrs,
+    const std::uint32_t* abort_flag,
+    unsigned experts,
+    std::uint32_t seq,
+    SubsetRouteMailbox* mailbox) {
+    __shared__ unsigned s_ids[SubsetRouteMailbox::kMaxExperts];
+    __shared__ unsigned s_count;
+    __shared__ unsigned s_err;
+    if (!threadIdx.x) {
+        const unsigned aborted = abort_flag ? *abort_flag : 0U;
+        const unsigned count = *v.counts;
+        const bool bad = aborted != 0U || count == 0U || count > v.groups || count > SubsetRouteMailbox::kMaxExperts;
+        s_count = bad ? 0U : count;
+        s_err = bad ? 1U : 0U;
+    }
+    __syncthreads();
+    const unsigned n = s_count;
+    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
+        const unsigned id = v.experts[j];
+        s_ids[j] = id;
+        if (id >= experts) atomicOr(&s_err, 2U);
+        else mailbox->ids[j] = id;
+    }
+    __syncthreads();
+    if (!threadIdx.x) {
+        unsigned vram_misses = 0U;
+        unsigned io_misses = 0U;
+        if (s_err == 0U) {
+            for (unsigned j = 0; j < n; ++j) {
+                const unsigned id = s_ids[j];
+                if (vram_ptrs && vram_ptrs[id] == nullptr) ++vram_misses;
+                if (gpu_ptrs[id] == nullptr) mailbox->io_miss_groups[io_misses++] = j;
+            }
+        }
+        mailbox->count = n;
+        mailbox->vram_misses = vram_misses;
+        mailbox->io_misses = io_misses;
+        mailbox->error = s_err;
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&mailbox->seq), "r"(seq) : "memory");
+    }
+}
+
+template<bool Gate, bool Fast>
+__global__ void grouped_ptrs_kernel(
+    const __grid_constant__ Mxfp4Routes v,
+    const std::uint8_t* const* expert_ptrs,
+    unsigned experts,
+    const std::uint32_t* abort_flag) {
+    if (abort_flag && *abort_flag) return;
+    const unsigned count = *v.counts;
+    const unsigned group = v.first + blockIdx.y;
+    if (group >= count || count > v.groups) return;
+    const unsigned id = v.experts[group];
+    if (id >= experts) return;
+    const auto* base = expert_ptrs[id];
+    if (!base) return;
+    const unsigned size = v.hidden * v.inter;
+    Plane w{base + (Gate ? 0 : size/2), base + 3*size/2 + (Gate ? 0 : size/32)};
+    const unsigned out = (blockIdx.x * 4 + threadIdx.x/32) * (Fast ? 16 : 1);
+    const unsigned end = v.begins[group + 1];
+    for (unsigned i = v.begins[group]; i < end; i += 8) {
+        if constexpr (Fast) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+            mma_tile<Gate, false, false>(v, w, i, end, out);
+#else
+            __trap();
+#endif
+        } else if (end - i == 1) {
+            fma_tile<Gate, 1>(v, w, i, end, out);
+        } else {
+            fma_tile<Gate, 8>(v, w, i, end, out);
+        }
+    }
+}
+
+} // namespace
+
+cudaError_t enqueue_mxfp4_subset_publish(
+    Mxfp4Routes v,
+    const std::uint8_t* const* gpu_ptrs,
+    const std::uint8_t* const* vram_ptrs,
+    const std::uint32_t* abort_flag,
+    unsigned experts,
+    std::uint32_t seq,
+    SubsetRouteMailbox* mailbox,
+    cudaStream_t st) {
+    if (!gpu_ptrs || !mailbox || !v.experts || !v.counts || !experts || experts > SubsetRouteMailbox::kMaxExperts)
+        return cudaErrorInvalidValue;
+    publish_subset_routes_kernel<<<1, 128, 0, st>>>(v, gpu_ptrs, vram_ptrs, abort_flag, experts, seq, mailbox);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_mxfp4_ptrs(
+    Mxfp4Routes v,
+    const std::uint8_t* const* expert_ptrs,
+    unsigned experts,
+    const std::uint32_t* abort_flag,
+    cudaStream_t st,
+    bool fast) {
+    if (!expert_ptrs || !v.groups || !v.hidden || !v.inter || v.hidden % 64 || v.inter % 64 ||
+        !v.input || !experts)
+        return cudaErrorInvalidValue;
+    const unsigned tile = fast ? 64 : 4;
+    const dim3 gate(v.inter / tile, v.groups), down(v.hidden / tile, v.groups);
+    if (fast) grouped_ptrs_kernel<true, true><<<gate, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
+    else grouped_ptrs_kernel<true, false><<<gate, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
+    if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
+    if (fast) grouped_ptrs_kernel<false, true><<<down, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
+    else grouped_ptrs_kernel<false, false><<<down, 128, 0, st>>>(v, expert_ptrs, experts, abort_flag);
+    return cudaGetLastError();
+}
 } // namespace strix::cuda::core

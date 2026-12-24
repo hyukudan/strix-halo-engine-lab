@@ -35,11 +35,13 @@
 #include "strix/serve/json.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <iomanip>
 #include <future>
 #include <atomic>
 #include <deque>
 #include <random>
+#include <thread>
 #include <type_traits>
 #include <sstream>
 #include <stdexcept>
@@ -182,15 +184,142 @@ struct TierSite::Impl {
     std::vector<::strix::moe::SubsetSource> sources_by_layer;
     std::deque<Handle<unsigned char*, cudaFreeHost>> pinned_layers;
     std::vector<const unsigned char*> pinned_table;
+    std::vector<const unsigned char*> pinned_dev_table;
     std::uint64_t pinned_bytes = 0;
     std::vector<TierLayer> subset_layers;
     Handle<unsigned*, cudaFreeHost> subset_routes;
     Handle<int*, cudaFreeHost> subset_slots;
+    std::vector<int> subset_host_slots;
+    DeviceBuffer<const std::uint8_t*> subset_decode_ptrs;
+    DeviceBuffer<const std::uint8_t*> subset_vram_ptrs;
+    std::vector<std::uint8_t> subset_layer_has_disk;
+    std::vector<std::uint8_t> subset_layer_has_non_vram;
+    Handle<::strix::cuda::core::SubsetRouteMailbox*, cudaFreeHost> subset_mailboxes;
+    ::strix::cuda::core::SubsetRouteMailbox* subset_mailboxes_dev = nullptr;
+    std::vector<std::uint32_t> subset_layer_seq;
+    bool subset_can_map_host = false;
+    bool subset_zero_sync = false;
+
+    void refresh_subset_tables() {
+        if (!subsets) return;
+        const std::size_t total = std::size_t{L} * s.experts;
+        subset_host_slots.resize(total);
+        std::uint32_t aborted = 0;
+        STRIX_CUDA_CHECK(cudaMemcpy(&aborted, v.abort, sizeof(aborted), cudaMemcpyDeviceToHost));
+        if (aborted) throw std::runtime_error("invalid native subset union");
+        STRIX_CUDA_CHECK(cudaMemcpy(subset_host_slots.data(), v.slot_of, total * sizeof(int), cudaMemcpyDeviceToHost));
+        const auto* arena = static_cast<const std::uint8_t*>(v.parts[0].base);
+        std::vector<const std::uint8_t*> dec_ptrs(total, nullptr);
+        std::vector<const std::uint8_t*> vram_ptrs(total, nullptr);
+        subset_layer_has_disk.assign(L, 0U);
+        subset_layer_has_non_vram.assign(L, 0U);
+        for (unsigned l = 0; l < L; ++l) {
+            for (unsigned e = 0; e < s.experts; ++e) {
+                const std::size_t idx = std::size_t{l} * s.experts + e;
+                const int slot = subset_host_slots[idx];
+                if (slot >= 0) {
+                    if (unsigned(slot) >= v.slots || unsigned(slot) == v.guard_slot)
+                        throw std::runtime_error("invalid native subset slot");
+                    const auto* ptr = arena + std::size_t{static_cast<unsigned>(slot)} * s.expert_bytes();
+                    dec_ptrs[idx] = ptr;
+                    vram_ptrs[idx] = ptr;
+                } else {
+                    subset_layer_has_non_vram[l] = 1U;
+                    if (subset_can_map_host && idx < pinned_dev_table.size() && pinned_dev_table[idx] != nullptr) {
+                        dec_ptrs[idx] = pinned_dev_table[idx];
+                    } else {
+                        subset_layer_has_disk[l] = 1U;
+                    }
+                }
+            }
+        }
+        subset_decode_ptrs.resize(total);
+        subset_vram_ptrs.resize(total);
+        subset_decode_ptrs.upload(dec_ptrs.data(), dec_ptrs.size());
+        subset_vram_ptrs.upload(vram_ptrs.data(), vram_ptrs.size());
+    }
 
     // Outside a DG transaction the slot table is stationary. Keep the union
     // and its original contribution indices intact for both stages and combine.
     void native_subsets(unsigned layer, ::strix::cuda::core::Mxfp4Routes view, cudaStream_t stream,
                         const std::function<void(cudaStream_t)>& shared, cudaEvent_t shared_join) {
+        if (subset_zero_sync && subset_mailboxes_dev) {
+            cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+            STRIX_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
+            const bool capturing = capture_status != cudaStreamCaptureStatusNone;
+            const bool use_mapped_pinned = in_token || capturing || view.groups <= 32U;
+            const auto* gpu_ptrs = (use_mapped_pinned ? subset_decode_ptrs.get() : subset_vram_ptrs.get()) +
+                                   std::size_t{layer} * s.experts;
+            const auto* vram_ptrs = subset_vram_ptrs.get() + std::size_t{layer} * s.experts;
+            const bool has_io = use_mapped_pinned ? (subset_layer_has_disk[layer] != 0U)
+                                                  : (subset_layer_has_non_vram[layer] != 0U);
+            if (capturing && has_io)
+                throw std::logic_error("ds41 native_subsets graph capture requires all layer experts in VRAM or mapped pinned RAM");
+
+            if (!has_io) {
+                // Zero-sync, CUDA-Graph-capturable GPU-resolved path: every expert
+                // in this layer lives in VRAM or mapped pinned DDR5.
+                if (shared && !shared_join) shared(stream);
+                STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4_subset_publish(
+                    view, gpu_ptrs, vram_ptrs, v.abort, s.experts, 1U, subset_mailboxes_dev + layer, stream));
+                STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4_ptrs(
+                    view, gpu_ptrs, s.experts, v.abort, stream, o.native_mxfp4_fast));
+                return;
+            }
+
+            // Hybrid 3-tier / large-prompt path: zero blocking cudaEventSynchronize.
+            // Publish only disk-miss metadata to mapped host mailbox, launch shared +
+            // all GPU-accessible hits immediately on `stream`, and poll mailbox
+            // asynchronously with a bounded deadline so NVMe I/O overlaps GPU work.
+            auto& box = subset_mailboxes.value[layer];
+            std::uint32_t seq = ++subset_layer_seq[layer];
+            if (seq == 0U) {
+                seq = subset_layer_seq[layer] = 1U;
+                std::atomic_ref<std::uint32_t>(box.seq).store(0U, std::memory_order_release);
+            }
+            STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4_subset_publish(
+                view, gpu_ptrs, vram_ptrs, v.abort, s.experts, seq, subset_mailboxes_dev + layer, stream));
+            STRIX_CUDA_CHECK(cudaEventRecord(ev_fork[layer], stream));
+            if (shared && !shared_join) shared(stream);
+            STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4_ptrs(
+                view, gpu_ptrs, s.experts, v.abort, stream, o.native_mxfp4_fast));
+            // Kick WDDM command buffer submission without blocking.
+            const cudaError_t kick = cudaEventQuery(ev_fork[layer]);
+            if (kick != cudaSuccess && kick != cudaErrorNotReady) STRIX_CUDA_CHECK(kick);
+
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            unsigned spins = 0;
+            for (;;) {
+                if (std::atomic_ref<std::uint32_t>(box.seq).load(std::memory_order_acquire) == seq) break;
+                if ((++spins & 0x3FFU) == 0U) {
+                    const cudaError_t q = cudaEventQuery(ev_fork[layer]);
+                    if (q != cudaSuccess && q != cudaErrorNotReady) STRIX_CUDA_CHECK(q);
+                    if (std::chrono::steady_clock::now() >= deadline)
+                        throw std::runtime_error("ds41 native_subsets mailbox timeout");
+                    std::this_thread::yield();
+                }
+            }
+            if (box.error & 1U) throw std::runtime_error("invalid native subset union");
+            if (box.error & 2U) throw std::runtime_error("invalid native subset id");
+            if (in_token) {
+                subset_layers[layer].ids = box.count;
+                subset_layers[layer].misses = box.vram_misses;
+                last.lookups += box.count;
+                last.misses += box.vram_misses;
+                last.miss_layers += (box.vram_misses != 0U);
+            }
+            if (box.io_misses != 0U) {
+                std::vector<unsigned> misses(box.io_miss_groups, box.io_miss_groups + box.io_misses);
+                const auto launch = [&](unsigned group, const unsigned char* base, bool gate) {
+                    view.first = group;
+                    view.arena = base;
+                    STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4_stage(view, stream, o.native_mxfp4_fast, gate));
+                };
+                auto* pinned = pinned_table.data() + std::size_t{layer} * s.experts;
+                subsets->run(sources_by_layer.at(layer), box.ids, misses, pinned, stream, launch, [] {});
+            }
+            return;
+        }
         auto* ids = subset_routes.value;
         auto* slots = subset_slots.value;
         auto& count = ids[s.experts];
@@ -837,11 +966,28 @@ struct TierSite::Impl {
             // DG has no host-block borrow API. Transfer ownership of the
             // planned pinned keys to immutable per-layer slabs. Never pay
             // for a second pinned copy or move live weights under a reader.
+            int dev = 0;
+            cudaDeviceProp props{};
+            STRIX_CUDA_CHECK(cudaGetDevice(&dev));
+            STRIX_CUDA_CHECK(cudaGetDeviceProperties(&props, dev));
+            subset_can_map_host = props.canMapHostMemory != 0;
+            subset_zero_sync = ::strix::envcfg::strict_flag("STRIX_CUDA_DS41_SUBSET_ZERO_SYNC", true);
             STRIX_CUDA_CHECK(cudaMallocHost(&subset_routes.value, (E+2)*sizeof(unsigned)));
             STRIX_CUDA_CHECK(cudaMallocHost(&subset_slots.value, E*sizeof(int)));
             subset_layers.resize(L);
-            pinned_table.resize(tiers.size());
+            pinned_table.resize(tiers.size(), nullptr);
+            pinned_dev_table.resize(tiers.size(), nullptr);
             pinned_layers.resize(L);
+            if (subset_can_map_host && subset_zero_sync) {
+                STRIX_CUDA_CHECK(cudaHostAlloc(
+                    &subset_mailboxes.value,
+                    std::size_t{L} * sizeof(::strix::cuda::core::SubsetRouteMailbox),
+                    cudaHostAllocMapped));
+                std::memset(subset_mailboxes.value, 0,
+                            std::size_t{L} * sizeof(::strix::cuda::core::SubsetRouteMailbox));
+                STRIX_CUDA_CHECK(cudaHostGetDevicePointer(&subset_mailboxes_dev, subset_mailboxes.value, 0));
+                subset_layer_seq.assign(L, 0U);
+            }
             const auto bytes = s.expert_bytes();
             for (unsigned l = 0; l < L; ++l) {
                 auto first = tiers.begin() + l*E;
@@ -849,8 +995,14 @@ struct TierSite::Impl {
                 if (!n) continue;
                 pinned_bytes += n*bytes;
                 if (pinned_bytes + 2*bytes > o.host_bytes) throw std::runtime_error("subset pinned budget");
-                STRIX_CUDA_CHECK(cudaMallocHost(&pinned_layers[l].value, n*bytes));
+                STRIX_CUDA_CHECK(cudaHostAlloc(
+                    &pinned_layers[l].value, n*bytes,
+                    subset_can_map_host ? cudaHostAllocMapped : cudaHostAllocDefault));
+                unsigned char* dev_base = nullptr;
+                if (subset_can_map_host)
+                    STRIX_CUDA_CHECK(cudaHostGetDevicePointer(&dev_base, pinned_layers[l].value, 0));
                 auto* dst = pinned_layers[l].value;
+                auto* dev_dst = dev_base;
                 const auto& src = sources_by_layer[l];
                 for (unsigned e = 0; e < E; ++e) {
                     if (first[e] != TS_TIER_PINNED) continue;
@@ -858,6 +1010,10 @@ struct TierSite::Impl {
                     ts_check(ts_mfile_pread(src.file.get(), dst, bytes, src.offset + e*src.stride, &got), "pin subset");
                     if (got != bytes) throw std::runtime_error("short pinned expert");
                     pinned_table[l*E+e] = dst;
+                    if (dev_dst) {
+                        pinned_dev_table[l*E+e] = dev_dst;
+                        dev_dst += bytes;
+                    }
                     dst += bytes;
                     first[e] = TS_TIER_DISK;
                 }
@@ -1069,6 +1225,7 @@ struct TierSite::Impl {
         STRIX_CUDA_CHECK(cudaMemcpy(unit_base.data(), v.unit_base, (L + 1U) * sizeof(std::uint32_t), cudaMemcpyDeviceToHost));
         for (std::uint32_t l = 0; l <= L; ++l)
             if (unit_base[l] != l * E) throw std::runtime_error("ds41 tier site: unit_base");
+        if (subsets) refresh_subset_tables();
 
         ev_fork.resize(L);
         ev_join.resize(L);
@@ -1836,7 +1993,21 @@ void TierSite::begin_token(cudaStream_t stream) {
         m.next_hint = 2;
         for (unsigned g = 2; g < m.L; ++g) m.hints.value[g].count = 0;
     }
-    if (m.subsets) { m.last = {}; m.subset_layers.assign(m.L, {}); }
+    if (m.subsets) {
+        m.last = {};
+        m.subset_layers.assign(m.L, {});
+        if (m.subset_zero_sync && m.subset_mailboxes.value) {
+            for (unsigned l = 0; l < m.L; ++l) {
+                if (!m.subset_layer_has_disk[l]) {
+                    auto& box = m.subset_mailboxes.value[l];
+                    box.seq = 0U;
+                    box.error = 0U;
+                    box.count = 0U;
+                    box.vram_misses = 0U;
+                }
+            }
+        }
+    }
     if (!m.resident() && !m.subsets) {
         if (m.deferred_ids.value) {
             if (m.deferred_admit.active()) m.deferred_admit.discard(m.c.value);
@@ -1907,6 +2078,20 @@ void TierSite::end_token(std::uint32_t rows) {
     auto& m = *impl_;
     if (!m.in_token || !m.fenced) throw std::logic_error("ds41 tier site: incomplete token");
     if (m.resident() || m.subsets) {
+        if (m.subsets && m.subset_zero_sync && m.subset_mailboxes.value) {
+            for (unsigned l = 0; l < m.L; ++l) {
+                if (m.subset_layer_has_disk[l]) continue;
+                auto& box = m.subset_mailboxes.value[l];
+                if (std::atomic_ref<std::uint32_t>(box.seq).load(std::memory_order_acquire) == 0U) continue;
+                if (box.error & 1U) { m.in_token = false; throw std::runtime_error("invalid native subset union"); }
+                if (box.error & 2U) { m.in_token = false; throw std::runtime_error("invalid native subset id"); }
+                m.subset_layers[l].ids = box.count;
+                m.subset_layers[l].misses = box.vram_misses;
+                m.last.lookups += box.count;
+                m.last.misses += box.vram_misses;
+                m.last.miss_layers += (box.vram_misses != 0U);
+            }
+        }
         if (!m.subsets) m.last.lookups = m.L * rows * m.K;
         m.in_token = false;
         return;
@@ -2476,6 +2661,7 @@ void TierSite::reset_cache() {
 #ifdef SS_DG_RESET_OPEN
     ts_check(ts_dg_reset_open(m.c), "reset_open");
     m.protect_fixed();
+    if (m.subsets) m.refresh_subset_tables();
     ts_check(ts_stats_dg(m.c, &m.before), "stats");  // the per-token deltas start from the rebased counters
     m.last = TierTokenStats{};
 #else
