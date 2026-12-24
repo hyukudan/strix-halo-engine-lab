@@ -181,9 +181,11 @@ public:
     [[nodiscard]] const float* rows_logits_device() const { return logits_.data(); }
     [[nodiscard]] const std::vector<float>& slot_prompt_logits() const { return slot_last_; }
     bool nextn = true, dfly = false;
+    strix::spec::BlockPolicy dfly_pol = strix::spec::hy4_dfly2();
     std::vector<std::uint32_t> block_slots;
     [[nodiscard]] bool has_nextn() const { return nextn; }
     [[nodiscard]] bool has_dfly() const { return dfly; }
+    [[nodiscard]] const strix::spec::BlockPolicy& dfly_policy() const noexcept { return dfly_pol; }
     [[nodiscard]] bool dfly_confidence() const { return false; }
     [[nodiscard]] std::uint32_t position() const { return static_cast<std::uint32_t>(hist_.at(bound).size()); }
     [[nodiscard]] const float* rows_hidden() const { return hidden_.data(); }
@@ -194,11 +196,13 @@ public:
     void set_prompt_hidden(std::function<void(const float*, std::uint32_t, std::uint32_t)>) {}
     [[nodiscard]] std::uint32_t slot_committed(std::uint32_t lane) const { return book_.committed(lane); }
     [[nodiscard]] bool dfly_room(std::uint64_t position, std::uint32_t width) const {
-        return dfly && width >= 2U && width <= kVerifyRows && position != 0U &&
+        const std::uint32_t min_rows = dfly_pol.anchor_proposes ? 1U : 2U;
+        return dfly && width >= min_rows && width <= kVerifyRows && position != 0U &&
                position == hist_.at(bound).size() && dfly_pred_.at(bound) == position - 1U && position + width <= kContext;
     }
     void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* tokens, float*) {
-        CHECK(dfly_room(pos, k + 1U));
+        const std::uint32_t R = strix::spec::rows_needed(dfly_pol, 0U, k);
+        CHECK(dfly_room(pos, R));
         auto history = hist_.at(bound);
         CHECK(anchor == model_next(history));
         // Verify restored/live DFly2 predecessor hidden matches the target hidden at pos - 1.
@@ -394,9 +398,10 @@ struct PricedDrafts : Drafts {
     }
 };
 
-void block_after_drain(bool with_mtp) {
+void block_after_drain(bool with_mtp, strix::spec::BlockPolicy policy = strix::spec::hy4_dfly2()) {
     FakeForward f;
     f.dfly = true;
+    f.dfly_pol = policy;
     f.nextn = with_mtp;
     Engine engine(f,kPromptRows);
     sv::PackedSlotCohort<Engine, PricedDrafts> be(engine, 4U, kVerifyRows, kContext,
@@ -699,12 +704,104 @@ void one_node_retention_mtp_dfly_tests() {
     }
 }
 
+void block_v41_cohort() {
+    // Direct arm test: v4.1 policy (anchor_proposes=true, k rows instead of k+1) must match DflyForward without throwing.
+    {
+        FakeForward f;
+        f.dfly = true;
+        f.dfly_pol = strix::spec::hy4_dfly2_v41();
+        Engine engine(f, kPromptRows);
+        Backend be(engine, 4U, kVerifyRows, kContext, Drafts::Declared{FakeForward::kNextnRows, kArms});
+        const std::vector<std::uint32_t> prompt{11, 22, 33};
+        be.prefill(1U, prompt, true);
+        const auto anchor = be.prefill_top(1U);
+        const auto arms = be.lane_chain_arms(1U, anchor, prompt.size());
+        CHECK(arms.size() == 2U && arms[0].name == "mtp" && arms[1].name == "dfly");
+        CHECK(arms[1].available(prompt.size(), 2U));
+        std::vector<std::uint32_t> proposed;
+        arms[1].chain->draft({}, 2U, proposed);
+        CHECK(proposed.size() == 2U && f.block_slots.size() == 1U && f.block_slots.back() == 1U);
+        be.release(1U);
+    }
+    // Multi-slot drain + resume with v4.1 policy (both without and with MTP).
+    block_after_drain(false, strix::spec::hy4_dfly2_v41());
+    block_after_drain(true, strix::spec::hy4_dfly2_v41());
+
+    // Prefix-cache retention cohort with v4.1 DFly2 active (restore + leaf replay).
+    {
+        using RetEngine = strix::hy4::hipbind::RetainingSlotEngine<FakeForward>;
+        using RetDrafts = strix::hy4::hipbind::CohortDrafts<FakeForward, RetEngine>;
+        struct PricedRetDrafts : RetDrafts {
+            using RetDrafts::RetDrafts;
+            std::vector<strix::spec::ChainArm> lane_chain_arms(std::uint32_t slot, std::uint32_t anchor) {
+                auto arms = RetDrafts::lane_chain_arms(slot, anchor);
+                for (auto& arm : arms) {
+                    arm.tune = [tune = arm.tune](strix::spec::BlockConfig& c) {
+                        if (tune) tune(c);
+                        c.fixed_costs = true;
+                        c.chain_seed_step_ms = c.chain_seed_flush_ms = 0.01;
+                    };
+                    arm.seed = [](strix::spec::BlockDrafter& d) {
+                        for (std::uint32_t r = 1U; r <= kVerifyRows; ++r) d.seed_verify_ms(r, 100.0 + 0.01 * r);
+                        std::array<double, kVerifyRows> survival;
+                        survival.fill(0.99);
+                        d.seed_chain_survival(survival, 1024.0);
+                    };
+                }
+                return arms;
+            }
+        };
+        using RetBackend = sv::PackedSlotCohort<RetEngine, PricedRetDrafts>;
+
+        FakeForward f;
+        f.nextn = false;
+        f.dfly = true;
+        f.dfly_pol = strix::spec::hy4_dfly2_v41();
+        RetEngine engine(f, kContext);
+        RetBackend be(engine, 2U, kVerifyRows, kContext, PricedRetDrafts::Declared{FakeForward::kNextnRows, kArms});
+        be.set_prompt_passes({kContext, 1U, false});
+        sv::CohortRetention retention;
+        retention.identity = {"hy4-test", "exact", "hy4-ret-dfly-v41", 1U};
+        retention.policy.max_entries = 8U;
+        retention.policy.max_bytes = 32ULL << 20U;
+        sv::CohortLaneStore home(be, retention);
+
+        sv::CohortConfig cfg;
+        cfg.context_draft = true;
+        cfg.lane_speculation.enabled = true;
+        cfg.lane_speculation.select_by_live = true;
+        double clock = 0.0;
+        cfg.lane_speculation.arm_selector.clock_ms = [&clock] { return ++clock; };
+        cfg.prompt_slice = kContext;
+        cfg.prompt_leaf_replay = true;
+        cfg.lane_home = &home;
+        sv::CohortDecoder dec(be, cfg);
+        dec.set_fake_clock(1.0);
+
+        const std::vector<std::uint32_t> prefix{5, 11, 17, 23, 29, 31, 37, 41};
+        const auto expected = reference(prefix, 32U);
+        dec.submit({10, prefix, 32, {}});
+        dec.run();
+        const auto r1 = dec.take_finished();
+        CHECK(r1.size() == 1U && r1[0].error.empty() && r1[0].ids == expected && !f.block_slots.empty());
+        const auto blocks_before = f.block_slots.size();
+
+        dec.submit({11, prefix, 32, {}});
+        dec.run();
+        const auto r2 = dec.take_finished();
+        CHECK(r2.size() == 1U && r2[0].error.empty() && r2[0].ids == expected &&
+              r2[0].restored == prefix.size() && r2[0].leaf_replayed && f.block_slots.size() > blocks_before);
+    }
+    std::printf("hy4 dfly v4.1 cohort tests: PASS\n");
+}
+
 }  // namespace
 
 int main() {
     block_liveness();
     block_after_drain(false);
     block_after_drain(true);
+    block_v41_cohort();
     one_node_retention_mtp_dfly_tests();
     prompt_passes_contract();
     grouped_prompt_and_continuous_admission();

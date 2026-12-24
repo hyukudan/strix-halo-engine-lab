@@ -757,8 +757,24 @@ void test_hy4_hf_tensor_map_synthetic() {
                       m.expected_shape == std::vector<std::uint64_t>({165008942ULL, 96ULL}),
                   "L31 Engram table mapping");
     }
+    {
+        const auto m0 = hf::map_hy4_hf_tensor(cfg, "model.layers.0.mlp.post_fc2_norm.weight");
+        PR9_CHECK(m0.matched && m0.role == hf::Hy4HfRole::norm && m0.layer == 0 &&
+                      m0.canonical_name == "blk.0.post_ffw_norm.weight" &&
+                      m0.expect_f32_or_float && m0.expected_shape == std::vector<std::uint64_t>({3072U}),
+                  "L0 dense post_fc2_norm mapping");
+        const auto m1 = hf::map_hy4_hf_tensor(cfg, "model.layers.1.mlp.combine_output_norm.weight");
+        PR9_CHECK(m1.matched && m1.role == hf::Hy4HfRole::norm && m1.layer == 1 &&
+                      m1.canonical_name == "blk.1.post_ffw_norm.weight" &&
+                      m1.expect_f32_or_float && m1.expected_shape == std::vector<std::uint64_t>({3072U}),
+                  "L1 MoE combine_output_norm mapping");
+    }
 
-    // Reject SWA layer carrying compressed_indexer, non-Engram layer carrying engram_layer, or unknown tensor.
+    // Reject dense/MoE norm mismatches, SWA layer carrying compressed_indexer, non-Engram layer carrying engram_layer, or unknown tensor.
+    PR9_CHECK(!hf::map_hy4_hf_tensor(cfg, "model.layers.1.mlp.post_fc2_norm.weight").matched,
+              "MoE layer 1 must not claim post_fc2_norm");
+    PR9_CHECK(!hf::map_hy4_hf_tensor(cfg, "model.layers.0.mlp.combine_output_norm.weight").matched,
+              "dense layer 0 must not claim combine_output_norm");
     PR9_CHECK(!hf::map_hy4_hf_tensor(cfg, "model.layers.2.self_attn.compressed_indexer.key_norm.weight").matched,
               "SWA layer 2 must not claim compressed_indexer");
     PR9_CHECK(!hf::map_hy4_hf_tensor(cfg, "model.layers.2.engram_layer.unified_pre_gamma").matched,
@@ -774,14 +790,16 @@ void test_hy4_hf_tensor_map_synthetic() {
         raw.push_back(std::move(t));
     };
     push_raw("model.layers.0.self_attn.q_b_proj.weight", "BF16", {8192U, 1024U});
+    push_raw("model.layers.0.mlp.post_fc2_norm.weight", "BF16", {3072U});
     push_raw("model.layers.1.self_attn.q_b_proj.weight", "F8_E4M3", {8192U, 1024U});
     push_raw("model.layers.1.self_attn.q_b_proj.weight_scale", "BF16", {64U, 8U});
+    push_raw("model.layers.1.mlp.combine_output_norm.weight", "BF16", {3072U});
     push_raw("model.layers.14.mlp.experts.gate_up_proj_packed", "I32", {512U, 3072U, 192U});
     push_raw("model.layers.14.mlp.experts.gate_up_proj_scale", "BF16", {512U, 3072U, 12U});
     push_raw("vit.layers.0.self_attn.q_proj.weight", "BF16", {1152U, 1152U});
 
     const auto good_rep = hf::validate_hy4_hf_tensors(cfg, raw);
-    PR9_CHECK(good_rep.ok() && good_rep.text_tensors == 5U && good_rep.fp8_weights == 1U &&
+    PR9_CHECK(good_rep.ok() && good_rep.text_tensors == 7U && good_rep.fp8_weights == 1U &&
                   good_rep.int4_fused_banks == 1U && good_rep.vision_tensors == 1U,
               "good synthetic shard validation failed");
 
@@ -798,7 +816,7 @@ void test_hy4_hf_tensor_map_synthetic() {
 
     // Inject wrong dtype on FP8 layer -> must report error.
     auto bad_dtype = raw;
-    bad_dtype[1].wire_dtype = "BF16";
+    bad_dtype[2].wire_dtype = "BF16";
     PR9_CHECK(!hf::validate_hy4_hf_tensors(cfg, bad_dtype).ok(), "must reject BF16 on FP8 attention layer");
 }
 

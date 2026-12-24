@@ -19,6 +19,7 @@
 #include "strix/serve/hip_tp_gather.hpp"
 #include "strix/hy4/profile_options.hpp"
 #include "strix/pair/handshake_hip.hpp"
+#include "strix/pair/int8_g256_wire.hpp"
 #include "strix/pair/link.hpp"
 #include "strix/pair/tp_inputs.hpp"
 #include "strix/serve/packed_layer_stage.hpp"
@@ -666,7 +667,9 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                           envcfg::flag("STRIX_INDEX_GROUP_WINDOW", true),
                           // Agree on the pair's route. Only rank 0 needs the drafter weights.
                           decode.tensor_contract(),
-                          (use_channel ? 1ULL : 0ULL) | (direct_open ? 2ULL : 0ULL),
+                          (use_channel ? 1ULL : 0ULL) | (direct_open ? 2ULL : 0ULL) |
+                              (hb::rows::tp_verify_split_head_enabled() ? 4ULL : 0ULL) |
+                              (pair::int8_g256_wire::int8_wire_enabled(false) ? 8ULL : 0ULL),
                           local->options.prompt_window_band};
         (void)pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); });
     }

@@ -1401,9 +1401,17 @@ const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t
     }
     if (prompt) {
         bind_slot(plan.front().slot);
-        const float* hidden = slot_prompt(toks, R);
-        book.finish(true);
-        return hidden;
+        try {
+            const float* hidden = slot_prompt(toks, R);
+            book.finish(true);
+            return hidden;
+        } catch (...) {
+            bind_slot(plan.front().slot);
+            pos = plan.front().pos0;
+            tokens.resize(pos);
+            vr.rows = 0U;
+            throw;
+        }
     }
     const float* hidden = vr.xn;
     try {
@@ -1450,7 +1458,7 @@ void forward_slot_prompt(const strix::session::SlotRows& piece, const std::uint3
     const std::uint32_t p_start = pos;
     if (p_start != plan.front().pos0) throw std::logic_error("hy4 hip forward: slot position out of step with the slot book");
     try {
-        if (prompt_window_band == 0U || R <= prompt_window_band) {
+        if (prompt_window_band == 0U || std::uint64_t{p_start} + R <= prompt_window_band) {
             const auto& last_logits = prefill_range(std::vector<std::uint32_t>(toks, toks + R), &hand);
             if (last == c.layers) slot_last = last_logits;
         } else {
@@ -1482,6 +1490,7 @@ void forward_slot_prompt(const strix::session::SlotRows& piece, const std::uint3
     } catch (...) {  // the slot keeps its committed rows; the cohort resets it before reuse
         pos = p_start;
         tokens.resize(pos);
+        vr.rows = 0U;
         throw;
     }
     if (pos != p_start + R) throw std::logic_error("hy4 hip forward: slot prompt position");

@@ -393,7 +393,12 @@ Hy4HfTensorMapping map_hy4_hf_tensor(const Hy4HfModelConfig& config, std::string
     if (tail == "self_attn.q_a_layernorm.weight") return make_direct(Hy4HfRole::norm, blk(layer, "attn_q_a_norm.weight"), {config.q_lora_rank}, layer_i32);
     if (tail == "self_attn.kv_a_layernorm.weight") return make_direct(Hy4HfRole::norm, blk(layer, "attn_kv_a_norm.weight"), {config.kv_lora_rank}, layer_i32);
     if (tail == "self_attn.post_proj_norm.weight") return make_direct(Hy4HfRole::norm, blk(layer, "post_attention_norm.weight"), {h}, layer_i32);
-    if (tail == "mlp.combine_output_norm.weight") return make_direct(Hy4HfRole::norm, blk(layer, "post_ffw_norm.weight"), {h}, layer_i32);
+    if (tail == "mlp.post_fc2_norm.weight" && config.is_dense_at(layer)) {
+        return make_direct(Hy4HfRole::norm, blk(layer, "post_ffw_norm.weight"), {h}, layer_i32);
+    }
+    if (tail == "mlp.combine_output_norm.weight" && !config.is_dense_at(layer)) {
+        return make_direct(Hy4HfRole::norm, blk(layer, "post_ffw_norm.weight"), {h}, layer_i32);
+    }
 
     // Hyper-connections.
     const std::uint64_t hc_mix = std::uint64_t{2U} * config.hc_mult;

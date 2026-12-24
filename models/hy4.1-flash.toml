@@ -38,7 +38,8 @@ kind = "model"
 [drafter.policy]
 lookup = true
 mtp = true
-# Disabled until DFly2 v4.1 fuse012 / logit_correction is implemented in src/hy4/.
+# DFly2 v4.1 (fuse012 / logit_correction) is implemented in src/hy4/ (PR-5); kept off by default
+# pending one-node and TP2 A/B measurement and v4.1 threshold/survival-prior calibration.
 block = false
 block_sidecar = "official/model-00132-of-00132.safetensors"
 block_probe_min_tokens = 2.5
