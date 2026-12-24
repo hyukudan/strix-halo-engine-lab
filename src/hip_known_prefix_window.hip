@@ -3758,7 +3758,7 @@ struct HipKnownPrefixWindow::Impl {
                 return run.publish();
             };
             const bool graph=resident && !config.moe_expansion.active() && spec::mtp_window_graph_enabled() && !hooks.before_step &&
-                !resources.qsa_committed_pool && !qsa_config.window_pool && !ple_window;
+                !hooks.after_step && !window_observer && !resources.qsa_committed_pool && !qsa_config.window_pool && !ple_window;
             const bool paired=pair_execution && capture && !prefill;
             auto result=(graph || paired) ? execute_resident_graph() : prefill ? execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,tokens,
                 launch_plans.front(),r2_entries,rows_entries,hooks,prefill_entries) :

@@ -72,6 +72,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -581,6 +582,7 @@ public:
                       << " context_rows=" << drafter_->context_rows()
                       << " embedding=" << sp::dflash::post_mix_table_name(embed.ggml_type) << "-in-place"
                       << " head=" << sp::dflash::post_mix_table_name(head.ggml_type) << "-in-place\n";
+            publish_status_snapshot();
         } catch (...) {
             proposer_.reset();
             drafter_.reset();
@@ -643,11 +645,15 @@ public:
         block_rows_tapped_ += rows - plan.first;
     }
     void commit_through(std::uint64_t end) override { (void)drafter_->commit_through(end); }
-    void rollback(std::uint64_t) noexcept override { proposer_->abandoned(); }
+    void rollback(std::uint64_t) noexcept override {
+        proposer_->abandoned();
+        try { publish_status_snapshot(); } catch (...) {}
+    }
 
     void start_request(std::span<const std::uint32_t> prompt) {
         begin_sequence(prompt.size() > 0U ? prompt.size() - 1U : 0U);
         drafter_->context_tokens(prompt);
+        publish_status_snapshot();
     }
     [[nodiscard]] bool propose(std::uint32_t pending, std::uint64_t position, std::uint32_t max_candidates,
                                std::vector<std::uint32_t>& out) {
@@ -659,22 +665,37 @@ public:
         out = proposal_.tokens;
         return !out.empty();
     }
-    void committed(const sp::BlockCycle& cycle) { proposer_->committed(cycle); }
-    void abandoned() noexcept { proposer_->abandoned(); }
+    void committed(const sp::BlockCycle& cycle) {
+        proposer_->committed(cycle);
+        publish_status_snapshot();
+    }
+    void abandoned() noexcept {
+        proposer_->abandoned();
+        try { publish_status_snapshot(); } catch (...) {}
+    }
     [[nodiscard]] std::uint32_t max_block() const noexcept { return max_block_; }
     [[nodiscard]] std::string status_json() const {
-        return std::string("{\"enabled\":true,\"block\":") + std::to_string(max_block_) +
-               ",\"tap_point\":\"" + sp::target_tap_point_name(drafter_->tap_point()) +
-               "\",\"stats\":" + drafter_->block_stats().json() + ",\"head\":" + drafter_->head_json() + "}";
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        return status_snapshot_;
     }
 
 private:
+    void publish_status_snapshot() {
+        auto json = std::string("{\"enabled\":true,\"block\":") + std::to_string(max_block_) +
+                    ",\"tap_point\":\"" + sp::target_tap_point_name(drafter_->tap_point()) +
+                    "\",\"stats\":" + drafter_->block_stats().json() + ",\"head\":" + drafter_->head_json() + "}";
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        status_snapshot_ = std::move(json);
+    }
+
     std::uint32_t hidden_ = 0U, streams_ = 0U, max_block_ = 2U;
     std::uint64_t prompt_floor_ = 0U, block_rows_tapped_ = 0U;
     cudaStream_t stream_ = nullptr;
     std::unique_ptr<sp::dflash::PostMixDrafter> drafter_;
     std::shared_ptr<sp::BlockProposer> proposer_;
     sp::BlockProposal proposal_;
+    mutable std::mutex status_mutex_;
+    std::string status_snapshot_;
 };
 #else
 class CudaQwenDflash final : public qp::TapObserver {
