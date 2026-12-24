@@ -7,11 +7,15 @@
 #include "strix/ds41_layer.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "strix/spec/block/block_chain.hpp"
+#include "strix/weight/compressed_tensors.hpp"
+#include "strix/weight/formats/fp8_block.hpp"
+#include "strix/weight/formats/int4_g128.hpp"
 #include "strix/weight/hy4_dfly_map.hpp"
 #include "strix/weight/source.hpp"
 #include "strix/weight_archive.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -20,6 +24,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 namespace strix::hy4::dfly {
 namespace {
@@ -38,13 +43,16 @@ float dot(const float* a, const float* b, std::size_t n) {
     return s;
 }
 
-// y[r] = bf(W[r] . x) for every row of W [rows][x.size()], rows split over the host threads (order-free per row).
-Vec linear(const Vec& w, std::span<const float> x, std::size_t rows) {
+// y[r] = bf(W[r] . x) (or unrounded FP32 when round_bf16 == false) for every row of W [rows][x.size()].
+Vec linear_impl(const Vec& w, std::span<const float> x, std::size_t rows, bool round_bf16) {
     const std::size_t cols = x.size();
     if (w.size() != rows * cols) throw std::invalid_argument("dfly ref: linear shape");
     Vec y(rows);
     const auto work = [&](std::size_t first, std::size_t last) {
-        for (std::size_t r = first; r < last; ++r) y[r] = bf(dot(w.data() + r * cols, x.data(), cols));
+        for (std::size_t r = first; r < last; ++r) {
+            const float d = dot(w.data() + r * cols, x.data(), cols);
+            y[r] = round_bf16 ? bf(d) : d;
+        }
     };
     const std::size_t threads = rows * cols >= (std::size_t{1} << 20) ? std::max(1U, std::thread::hardware_concurrency()) : 1U;
     if (threads == 1) {
@@ -57,6 +65,9 @@ Vec linear(const Vec& w, std::span<const float> x, std::size_t rows) {
     for (auto& t : pool) t.join();
     return y;
 }
+
+Vec linear(const Vec& w, std::span<const float> x, std::size_t rows) { return linear_impl(w, x, rows, true); }
+Vec linear_fp32(const Vec& w, std::span<const float> x, std::size_t rows) { return linear_impl(w, x, rows, false); }
 
 // RMSNorm with the model's double rounding: bf(w * bf(x * r)).
 Vec rms(std::span<const float> x, const Vec& w, float eps) {
@@ -125,30 +136,182 @@ void fuse_slot(Vec& dst, std::span<const float> base, const Vec& eh, const Vec& 
 
 std::string layer(std::uint32_t i, const char* name) { return std::to_string(i) + "." + name; }
 
+weight::CompressedScaleDtype parse_scale_dtype(std::string_view dtype) noexcept {
+    if (dtype == "F32") return weight::CompressedScaleDtype::f32;
+    if (dtype == "BF16") return weight::CompressedScaleDtype::bf16;
+    if (dtype == "F16") return weight::CompressedScaleDtype::f16;
+    return weight::CompressedScaleDtype::none;
+}
+
+bool is_fp8_e4m3_dtype(std::string_view dtype) noexcept {
+    return dtype == "F8_E4M3" || dtype == "F8_E4M3FN";
+}
+
 class ShardWeights final : public Weights {
 public:
-    explicit ShardWeights(const std::filesystem::path& path) : file_(weights::read_safetensors(path)) {}
+    explicit ShardWeights(const std::filesystem::path& path) : file_(weights::read_safetensors(path)) {
+        by_name_.reserve(file_.index.tensors.size());
+        for (const auto& t : file_.index.tensors) by_name_.emplace(t.name, &t);
+    }
     const Vec& tensor(const std::string& name) override {
         if (const auto it = cache_.find(name); it != cache_.end()) return it->second;
         const std::string full = kPrefix + name;
-        for (const auto& t : file_.tensors) {
-            if (t.name != full) continue;
-            if (t.dtype != "BF16") throw std::runtime_error("dfly shard: not BF16: " + full);
-            Vec v(static_cast<std::size_t>(t.bytes / 2U));
-            const auto* src = file_.storage->data() + t.offset;
-            for (std::size_t i = 0; i < v.size(); ++i) {
-                std::uint16_t lo = 0;
-                std::memcpy(&lo, src + 2U * i, 2U);
-                v[i] = numeric::bf16_bits::bf16_to_float(lo);
-            }
-            return cache_.emplace(name, std::move(v)).first->second;
+        const auto* direct = find(full);
+        const bool is_weight_name = full.ends_with(".weight");
+        const std::string module = is_weight_name ? full.substr(0, full.size() - 7U) : std::string{};
+        const auto* packed = is_weight_name ? find(module + ".weight_packed") : nullptr;
+        if (direct != nullptr && packed != nullptr)
+            throw std::runtime_error("dfly shard: ambiguous weight and weight_packed for " + full);
+        if (direct != nullptr) {
+            return cache_.emplace(name, decode_direct(*direct, full)).first->second;
+        }
+        if (packed != nullptr) {
+            return cache_.emplace(name, decode_int4(*packed, module, full)).first->second;
         }
         throw std::runtime_error("dfly shard: missing tensor " + full);
     }
     Vec row(const std::string&, std::uint64_t) override { throw std::logic_error("dfly shard: row() unused"); }
 
 private:
+    const weight::RawTensor* find(std::string_view name) const {
+        const auto it = by_name_.find(name);
+        return it == by_name_.end() ? nullptr : it->second;
+    }
+
+    const weight::RawTensor* resolve_scale(const std::string& direct_name,
+                                           const std::string& inv_name,
+                                           const std::string& ctx,
+                                           weight::CompressedScaleKind& kind_out,
+                                           weight::CompressedScaleDtype& dtype_out) const {
+        const auto* s_direct = find(direct_name);
+        const auto* s_inv = find(inv_name);
+        if (s_direct != nullptr && s_inv != nullptr)
+            throw std::runtime_error("dfly shard: ambiguous scale tensors (" + direct_name + " and " + inv_name + ")");
+        const auto* chosen = s_direct != nullptr ? s_direct : s_inv;
+        if (chosen == nullptr)
+            throw std::runtime_error("dfly shard: missing scale tensor for " + ctx + " (" + direct_name + " or " + inv_name + ")");
+        kind_out = s_direct != nullptr ? weight::CompressedScaleKind::weight_scale : weight::CompressedScaleKind::weight_scale_inv;
+        dtype_out = parse_scale_dtype(chosen->wire_dtype);
+        if (dtype_out == weight::CompressedScaleDtype::none)
+            throw std::runtime_error("dfly shard: unsupported scale dtype " + chosen->wire_dtype + " for " + chosen->name);
+        return chosen;
+    }
+
+    Vec decode_direct(const weight::RawTensor& t, const std::string& full) const {
+        const std::uint64_t off = t.payload.range.offset;
+        const std::uint64_t bytes = t.payload.range.bytes;
+        if (off > file_.storage->size() || bytes > file_.storage->size() - off)
+            throw std::runtime_error("dfly shard: payload out of range for " + full);
+        const auto* src = file_.storage->data() + off;
+        if (t.wire_dtype == "BF16") {
+            if (bytes % 2U != 0U) throw std::runtime_error("dfly shard: odd BF16 byte size for " + full);
+            Vec v(static_cast<std::size_t>(bytes / 2U));
+            for (std::size_t i = 0; i < v.size(); ++i) {
+                std::uint16_t lo = 0;
+                std::memcpy(&lo, src + 2U * i, 2U);
+                v[i] = numeric::bf16_bits::bf16_to_float(lo);
+            }
+            return v;
+        }
+        if (t.wire_dtype == "F32") {
+            if (bytes % 4U != 0U) throw std::runtime_error("dfly shard: misaligned F32 byte size for " + full);
+            Vec v(static_cast<std::size_t>(bytes / 4U));
+            if (!v.empty()) std::memcpy(v.data(), src, static_cast<std::size_t>(bytes));
+            return v;
+        }
+        if (t.wire_dtype == "F16") {
+            if (bytes % 2U != 0U) throw std::runtime_error("dfly shard: odd F16 byte size for " + full);
+            Vec v(static_cast<std::size_t>(bytes / 2U));
+            for (std::size_t i = 0; i < v.size(); ++i)
+                v[i] = weight::int4_g128::decode_scale(src + 2U * i, weight::int4_g128::ScaleDtype::f16);
+            return v;
+        }
+        if (is_fp8_e4m3_dtype(t.wire_dtype)) {
+            if (t.extents.size() != 2U || t.extents[0] == 0U || t.extents[1] == 0U)
+                throw std::runtime_error("dfly shard: FP8 tensor must be non-empty rank 2: " + full);
+            const std::uint64_t rows = t.extents[0];
+            const std::uint64_t cols = t.extents[1];
+            weight::CompressedScaleKind scale_kind = weight::CompressedScaleKind::none;
+            weight::CompressedScaleDtype scale_dtype = weight::CompressedScaleDtype::none;
+            const auto* scale = resolve_scale(full + "_scale", full + "_scale_inv", full, scale_kind, scale_dtype);
+            using Block = weight::BlockScaledE4M3<128, 128, float>;
+            const std::uint64_t s_rows = Block::scale_rows(static_cast<std::size_t>(rows));
+            const std::uint64_t s_cols = Block::scale_columns(static_cast<std::size_t>(cols));
+            if (scale->extents.size() != 2U || scale->extents[0] != s_rows || scale->extents[1] != s_cols)
+                throw std::runtime_error("dfly shard: FP8 128x128 block scale shape mismatch for " + full);
+            weight::CompressedFp8MatrixView view{};
+            view.rows = static_cast<std::size_t>(rows);
+            view.cols = static_cast<std::size_t>(cols);
+            view.codes = t.payload;
+            view.scales = scale->payload;
+            view.scale_kind = scale_kind;
+            view.scale_dtype = scale_dtype;
+            view.weight_name = full;
+            view.scale_name = scale->name;
+            Vec v;
+            if (const auto st = weight::decode_compressed_fp8_matrix(view, v); !st)
+                throw std::runtime_error("dfly shard: FP8 decode failed for " + full + ": " + st.detail);
+            return v;
+        }
+        throw std::runtime_error("dfly shard: unsupported dtype " + t.wire_dtype + " for " + full);
+    }
+
+    Vec decode_int4(const weight::RawTensor& packed, const std::string& module, const std::string& full) const {
+        if (find(module + ".weight_g_idx") != nullptr)
+            throw std::runtime_error("dfly shard: weight_g_idx (activation ordering) is unsupported: " + module);
+        if (find(module + ".weight_zero_point") != nullptr)
+            throw std::runtime_error("dfly shard: symmetric INT4 g128 forbids weight_zero_point: " + module);
+        if (packed.wire_dtype != "I32" || packed.extents.size() != 2U || packed.extents[0] == 0U || packed.extents[1] == 0U)
+            throw std::runtime_error("dfly shard: INT4 weight_packed must be non-empty rank-2 I32: " + packed.name);
+        const std::uint64_t rows = packed.extents[0];
+        const std::uint64_t packed_cols = packed.extents[1];
+        if (packed_cols > std::numeric_limits<std::uint64_t>::max() / weight::int4_g128::kPackFactor)
+            throw std::runtime_error("dfly shard: INT4 packed columns overflow: " + packed.name);
+        const std::uint64_t cols = packed_cols * weight::int4_g128::kPackFactor;
+        if (cols % weight::int4_g128::kGroupSize != 0U)
+            throw std::runtime_error("dfly shard: INT4 g128 requires logical columns divisible by 128: " + packed.name);
+        weight::CompressedScaleKind scale_kind = weight::CompressedScaleKind::none;
+        weight::CompressedScaleDtype scale_dtype = weight::CompressedScaleDtype::none;
+        const auto* scale =
+            resolve_scale(module + ".weight_scale", module + ".weight_scale_inv", full, scale_kind, scale_dtype);
+        if (scale->extents.size() != 2U || scale->extents[0] != rows ||
+            scale->extents[1] != cols / weight::int4_g128::kGroupSize) {
+            throw std::runtime_error("dfly shard: INT4 g128 scale shape mismatch for " + full);
+        }
+        const auto* shape = find(module + ".weight_shape");
+        if (shape != nullptr) {
+            if (shape->wire_dtype != "I64" || shape->extents.size() != 1U || shape->extents[0] != 2U ||
+                shape->payload.range.bytes != 16U) {
+                throw std::runtime_error("dfly shard: malformed I64[2] weight_shape for " + full);
+            }
+            std::array<weight::Byte, 16> raw{};
+            if (const auto st = weight::read_slice(shape->payload, raw); !st)
+                throw std::runtime_error("dfly shard: failed reading weight_shape for " + full + ": " + st.detail);
+            std::int64_t dims[2]{};
+            std::memcpy(dims, raw.data(), sizeof(dims));
+            if (dims[0] < 0 || dims[1] < 0 || static_cast<std::uint64_t>(dims[0]) != rows ||
+                static_cast<std::uint64_t>(dims[1]) != cols) {
+                throw std::runtime_error("dfly shard: weight_shape disagrees with weight_packed for " + full);
+            }
+        }
+        weight::CompressedInt4MatrixView view{};
+        view.rows = static_cast<std::size_t>(rows);
+        view.cols = static_cast<std::size_t>(cols);
+        view.codes = packed.payload;
+        view.scales = scale->payload;
+        view.scale_kind = scale_kind;
+        view.scale_dtype = scale_dtype;
+        view.packed_name = packed.name;
+        view.scale_name = scale->name;
+        view.has_weight_shape = (shape != nullptr);
+        Vec v;
+        if (const auto st = weight::decode_compressed_int4_matrix(view, v); !st)
+            throw std::runtime_error("dfly shard: INT4 g128 decode failed for " + full + ": " + st.detail);
+        return v;
+    }
+
     weights::SafeFile file_;
+    std::unordered_map<std::string_view, const weight::RawTensor*> by_name_;
     std::map<std::string, Vec> cache_;
 };
 
@@ -206,6 +369,10 @@ public:
             add("logit_correction.down_proj.weight", lr * lff, 0.2F);
             add("logit_correction.out_proj.weight", v * lr, 0.2F);
             add("logit_correction.slot_scale", ls, -0.1F);
+        }
+        if (g.has_own_lm_head) {
+            if (g.vocab == 0U) throw std::invalid_argument("dfly synthetic: has_own_lm_head requires nonzero vocab");
+            add("lm_head.weight", std::size_t{g.vocab} * h, 0.2F);
         }
         add("confidence_head.proj.weight", g.confidence_width(), 0.2F);
         add("confidence_head.proj.bias", 1, 0.2F);
@@ -283,6 +450,7 @@ Geometry Geometry::from_index(const weight::TensorIndex& index) {
     g.lc_slots = info.lc_slots;
     if (info.vocab != 0U) g.vocab = info.vocab;
     g.confidence_with_lc = info.confidence_with_lc;
+    g.has_own_lm_head = info.has_own_lm_head;
     g.block = info.block_size;
     // Derive per-layer MLA dimensions directly from layer 0 so custom / tiny shards round-trip accurately too.
     const auto find_t = [&](std::string_view name) -> const decltype(index.tensors)::value_type* {
@@ -299,14 +467,25 @@ Geometry Geometry::from_index(const weight::TensorIndex& index) {
     if (const auto* t = find_t("model.dfly_layers.0.self_attn.kv_a_proj_with_mqa.weight");
         t && t->extents.size() == 2U && t->extents[0] > g.kv_lora)
         g.rope = static_cast<std::uint32_t>(t->extents[0] - g.kv_lora);
+    else if (const auto* tp = find_t("model.dfly_layers.0.self_attn.kv_a_proj_with_mqa.weight_packed");
+             tp && tp->extents.size() == 2U && tp->extents[0] > g.kv_lora)
+        g.rope = static_cast<std::uint32_t>(tp->extents[0] - g.kv_lora);
     if (const auto* t = find_t("model.dfly_layers.0.self_attn.q_b_proj.weight");
         t && t->extents.size() == 2U && g.heads > 0U && t->extents[0] % g.heads == 0U) {
         const auto qk = static_cast<std::uint32_t>(t->extents[0] / g.heads);
+        if (qk > g.rope) g.nope = qk - g.rope;
+    } else if (const auto* tp = find_t("model.dfly_layers.0.self_attn.q_b_proj.weight_packed");
+               tp && tp->extents.size() == 2U && g.heads > 0U && tp->extents[0] % g.heads == 0U) {
+        const auto qk = static_cast<std::uint32_t>(tp->extents[0] / g.heads);
         if (qk > g.rope) g.nope = qk - g.rope;
     }
     if (const auto* t = find_t("model.dfly_layers.0.self_attn.o_proj.weight");
         t && t->extents.size() == 2U && g.heads > 0U && t->extents[1] % g.heads == 0U)
         g.v_head = static_cast<std::uint32_t>(t->extents[1] / g.heads);
+    else if (const auto* tp = find_t("model.dfly_layers.0.self_attn.o_proj.weight_packed");
+             tp && tp->extents.size() == 2U && g.heads > 0U &&
+             (tp->extents[1] * weight::int4_g128::kPackFactor) % g.heads == 0U)
+        g.v_head = static_cast<std::uint32_t>((tp->extents[1] * weight::int4_g128::kPackFactor) / g.heads);
     return g;
 }
 
@@ -378,6 +557,7 @@ Geometry Geometry::from_config_json(const std::filesystem::path& config_path) {
         u32(root, "dfly_logit_correction_num_slots", g.lc_slots);
     }
     flag(root, "dfly_confidence_head_with_lc", g.confidence_with_lc);
+    flag(root, "dfly_has_own_lm_head", g.has_own_lm_head);
     return g;
 }
 
@@ -546,13 +726,24 @@ Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std
     std::uint32_t prev = anchor;
     Vec base;
     std::vector<std::uint32_t> order;
+    const Vec* own_lm_head = nullptr;
+    if (g.has_own_lm_head) {
+        if (g.vocab == 0U) throw std::invalid_argument("dfly ref: has_own_lm_head requires nonzero vocab");
+        own_lm_head = &w.tensor("lm_head.weight");
+        if (own_lm_head->size() != std::size_t{g.vocab} * H)
+            throw std::invalid_argument("dfly ref: lm_head.weight vocab/hidden mismatch");
+    }
+    const auto compute_logits = [&](std::span<const float> y, Vec& out_logits) {
+        if (own_lm_head != nullptr) out_logits = linear_fp32(*own_lm_head, y, g.vocab);
+        else target.logits(y, out_logits);
+    };
     for (std::size_t j = 0; j < R; ++j) {
         auto y = rms(x[j], w.tensor("final_norm.weight"), g.eps);
         out.final_rows.insert(out.final_rows.end(), y.begin(), y.end());
         if (!g.sample_from_anchor && j == 0) continue;
         const std::size_t slot = g.sample_from_anchor ? j : j - 1U;
         if (use_hidden_chain) {
-            if (v.candidates > 0U) target.logits(y, base);
+            if (v.candidates > 0U) compute_logits(y, base);
             const auto pe = target.embed(prev);
             const auto c = correction(g, w, pe, y);
             for (std::size_t i = 0; i < H; ++i) y[i] = bf(y[i] + c[i]);
@@ -561,7 +752,7 @@ Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std
         float lc_scale = 1.0F;
         std::uint32_t pick = 0;
         if (use_logit_chain) {
-            target.logits(y, base);
+            compute_logits(y, base);
             const auto pe = target.embed(prev);
             lc_lat = logit_correction_latent(g, w, pe, y);
             const float slot_s = w.tensor("logit_correction.slot_scale").at(slot);
@@ -584,7 +775,7 @@ Block draft(const Geometry& g, const Variant& v, Weights& w, Target& target, std
                 pick = static_cast<std::uint32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
             }
         } else {
-            target.logits(y, logits);
+            compute_logits(y, logits);
             if (use_hidden_chain && v.candidates > 0U && v.candidates < base.size()) {
                 // the N best uncorrected ids (value desc., lower id on ties), then the corrected argmax among them
                 spec::block_chain::select_top_candidates(base, v.candidates, order);

@@ -19,6 +19,7 @@
 //     dfly.hc_hnorm / dfly.hc_enorm / dfly.hc_gate / dfly.hc_up / dfly.hc_down.
 //   - logit_correction (DFly2 v4.1, when Geometry::has_logit_correction):
 //     dfly.lc_hnorm / dfly.lc_enorm / dfly.lc_gate / dfly.lc_up / dfly.lc_down / dfly.lc_out / dfly.lc_slot_scale.
+//   - optional private LM head (when Geometry::has_own_lm_head, e.g. Hy4.1-flash-INT4): dfly.lm_head ({hidden, vocab}).
 //   - optional confidence head: dfly.confidence.weight ({hidden, 1} for v4.0; {hidden + lc_rank, 1} for v4.1 with LC)
 //     and dfly.confidence.bias ({1}).
 // Norms and sinks are F32 (the device reads them as FP32 vectors); Linears BF16 (the shard's bits) or Q8_0 (strix/q8_0_rule.hpp
@@ -52,6 +53,7 @@ struct Pack {
     bool has_hidden_correction = true;
     bool has_logit_correction = false;
     bool confidence_with_lc = false;
+    bool has_own_lm_head = false;
     std::uint32_t lc_ff = 0, lc_rank = 0, lc_slots = 0;
     std::vector<PackTensor> tensors;
     [[nodiscard]] const PackTensor& at(const std::string& name) const;

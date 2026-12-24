@@ -26,6 +26,7 @@ struct Hy4DflyInspection {
     bool has_confidence_head = false;    // confidence_head.proj.{weight,bias}
     bool confidence_with_lc = false;     // confidence_head.proj.weight width == hidden + lc_rank
     bool attn_post_proj_norm = false;    // self_attn.post_proj_norm.weight present
+    bool has_own_lm_head = false;        // lm_head.{weight,weight_packed} present on the shard
     std::uint32_t layers = 0;
     std::uint32_t hidden = 0;
     std::uint32_t ff = 0;

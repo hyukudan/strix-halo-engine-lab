@@ -136,6 +136,22 @@ void q8_rows() {
     }
     check(bad_width, "q8 refuses a width that is not a multiple of 32");
     check(dfly::parse_pack_format("q8") == dfly::PackFormat::q8_0 && dfly::parse_pack_format("bf16") == dfly::PackFormat::bf16, "format names");
+
+    // Own lm_head packing (BF16 and Q8_0)
+    g.has_own_lm_head = true;
+    g.vocab = 32;
+    auto w_head = dfly::synthetic_weights(g, 13U);
+    const auto p_bf16 = dfly::build_pack(g, *w_head, 5U, dfly::PackFormat::bf16);
+    const auto p_q8 = dfly::build_pack(g, *w_head, 5U, dfly::PackFormat::q8_0);
+    check(p_bf16.has_own_lm_head && p_bf16.has("dfly.lm_head") &&
+              p_bf16.at("dfly.lm_head").ggml_type == dfly::kGgmlBf16 &&
+              p_bf16.at("dfly.lm_head").dims == std::vector<std::uint64_t>{g.hidden, g.vocab},
+          "bf16 pack includes dfly.lm_head");
+    check(p_q8.has_own_lm_head && p_q8.has("dfly.lm_head") &&
+              p_q8.at("dfly.lm_head").ggml_type == dfly::kGgmlQ8_0 &&
+              p_q8.at("dfly.lm_head").dims == std::vector<std::uint64_t>{g.hidden, g.vocab} &&
+              p_q8.at("dfly.lm_head").bytes.size() == std::size_t{g.vocab} * (g.hidden / 32U) * 34U,
+          "q8 pack includes dfly.lm_head");
 }
 
 }  // namespace
