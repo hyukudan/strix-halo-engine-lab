@@ -386,9 +386,7 @@ inline bool quantise_act_block_w4a8_host(
     return acc0 + acc1;
 }
 
-#if defined(__HIPCC__)
-
-// --- Device structures & kernels ---
+// --- Resident weight bank & EP2 expert-range sharding helpers ---
 
 struct W4A4Matrix {
     const std::uint8_t* codes = nullptr;  // [E, ntiles, blocks, 4, 16, 16B]
@@ -403,6 +401,104 @@ struct W4A4ExpertBank {
     unsigned hidden = 0U;
     unsigned inter = 0U;
 };
+
+// Optional global expert ID interval [first, end) owned by this rank for EP2 / expert-range sharding.
+// When inactive (default `{0, 0, 0}`), all experts [0, bank.experts) are owned and single-node / TP2
+// paths execute bit-identically untouched. When active, `bank.experts == (end - first)` holds only the
+// rank-local expert slice, routes carry global IDs in [0, total_experts), peer-owned slots are skipped
+// without touching unowned weights or stale peer intermediates, and rank-local plan entries index the
+// sharded bank in [0, end - first).
+struct ExpertRange {
+    unsigned first = 0U;
+    unsigned end = 0U;
+    unsigned total_experts = 0U;
+
+    [[nodiscard]] STRIX_G128_W4A4_HD constexpr bool active() const noexcept {
+        return first != 0U || end != 0U || total_experts != 0U;
+    }
+
+    [[nodiscard]] STRIX_G128_W4A4_HD constexpr unsigned local_experts() const noexcept {
+        return end > first ? (end - first) : 0U;
+    }
+
+    [[nodiscard]] STRIX_G128_W4A4_HD constexpr bool valid_for(unsigned bank_experts) const noexcept {
+        if (!active()) return true;
+        return total_experts > 0U && first < end && end <= total_experts && (end - first) == bank_experts;
+    }
+};
+
+struct ExpertRangeBytes {
+    std::size_t gate_codes = 0U;
+    std::size_t gate_steps = 0U;
+    std::size_t up_codes = 0U;
+    std::size_t up_steps = 0U;
+    std::size_t down_codes = 0U;
+    std::size_t down_steps = 0U;
+    std::size_t total_bytes = 0U;
+};
+
+[[nodiscard]] STRIX_G128_W4A4_HD constexpr ExpertRangeBytes expert_range_bytes(
+    unsigned expert_count, unsigned hidden, unsigned inter) noexcept {
+    ExpertRangeBytes b{};
+    b.gate_codes = std::size_t{expert_count} * matrix_code_bytes(inter, hidden);
+    b.gate_steps = std::size_t{expert_count} * matrix_step_bytes(inter, hidden);
+    b.up_codes = b.gate_codes;
+    b.up_steps = b.gate_steps;
+    b.down_codes = std::size_t{expert_count} * matrix_code_bytes(hidden, inter);
+    b.down_steps = std::size_t{expert_count} * matrix_step_bytes(hidden, inter);
+    b.total_bytes = b.gate_codes + b.gate_steps + b.up_codes + b.up_steps + b.down_codes + b.down_steps;
+    return b;
+}
+
+// Returns true iff an expert bank with `total_experts` of shape `(hidden, inter)` can be sharded to the
+// contiguous expert range `[expert_first, expert_first + expert_count)` (overflow-safe).
+[[nodiscard]] STRIX_G128_W4A4_HD constexpr bool supported_ep2_shard(
+    unsigned total_experts, unsigned hidden, unsigned inter,
+    unsigned expert_first, unsigned expert_count) noexcept {
+    return supported_shape(hidden, inter) &&
+           total_experts > 0U &&
+           expert_count > 0U &&
+           expert_first <= total_experts &&
+           expert_count <= (total_experts - expert_first);
+}
+
+[[nodiscard]] STRIX_G128_W4A4_HD constexpr bool supported_ep2_shard(
+    const W4A4ExpertBank& bank, unsigned expert_first, unsigned expert_count) noexcept {
+    return bank.gate.codes != nullptr && bank.gate.steps != nullptr &&
+           bank.up.codes != nullptr && bank.up.steps != nullptr &&
+           bank.down.codes != nullptr && bank.down.steps != nullptr &&
+           supported_ep2_shard(bank.experts, bank.hidden, bank.inter, expert_first, expert_count);
+}
+
+// Advances a W4A4Matrix pointer pair to expert `expert_first` within an `[E, n, k]` expert matrix.
+[[nodiscard]] STRIX_G128_W4A4_HD constexpr W4A4Matrix slice_matrix_expert_range(
+    const W4A4Matrix& m, unsigned n, unsigned k, unsigned expert_first) noexcept {
+    return W4A4Matrix{
+        m.codes ? (m.codes + std::size_t{expert_first} * matrix_code_bytes(n, k)) : nullptr,
+        m.steps ? (m.steps + std::size_t{expert_first} * matrix_step_count(n, k)) : nullptr,
+    };
+}
+
+// Returns a zero-copy view over experts `[expert_first, expert_first + expert_count)` inside `bank`, or an
+// empty bank (`experts == 0`, nullptrs) if the bank or range is invalid. Callers that want to reclaim
+// unowned expert RAM (e.g. -36.75 GiB/node under STRIX_HY4_TP_EP2=1) should copy the slice via
+// `enqueue_copy_matrix_expert_range` / `enqueue_copy_expert_range` and free the full source buffers.
+[[nodiscard]] STRIX_G128_W4A4_HD constexpr W4A4ExpertBank shard_expert_range(
+    const W4A4ExpertBank& bank, unsigned expert_first, unsigned expert_count) noexcept {
+    if (!supported_ep2_shard(bank, expert_first, expert_count)) return W4A4ExpertBank{};
+    return W4A4ExpertBank{
+        slice_matrix_expert_range(bank.gate, bank.inter, bank.hidden, expert_first),
+        slice_matrix_expert_range(bank.up, bank.inter, bank.hidden, expert_first),
+        slice_matrix_expert_range(bank.down, bank.hidden, bank.inter, expert_first),
+        expert_count,
+        bank.hidden,
+        bank.inter,
+    };
+}
+
+#if defined(__HIPCC__)
+
+// --- Device structures & kernels ---
 
 struct CsrView {
     const unsigned* summary = nullptr;  // summary[2] = num_batches
@@ -650,11 +746,35 @@ __global__ __launch_bounds__(256) void quantise_input_fwht128_kernel(
 }
 
 // --- 3. 1-Phase 64-Row LDS Stage & v_wmma_i32_16x16x16_iu4 Inner Loop ---
-// For PhaseBlocks = 12 (K = 1536):
-//   a:    12 * 4 * 4 * 16 * 16 B = 49,152 B (48.0 KiB)
-//   u:    12 * 4 * 16 * 4 B      =  3,072 B ( 3.0 KiB)
-//   base: 12 * 4 * 16 * 4 B      =  3,072 B ( 3.0 KiB)
-// Total = 55,296 B (54.0 KiB) -> 1 phase for K <= 1536, ZERO mid-K __syncthreads()!
+// Exact LDS byte math per (PhaseBlocks, BatchCap = 16 * SubBatches), 72 B / (block * row):
+//   a:    PhaseBlocks * 4 * SubBatches * 16 * 16 B = PhaseBlocks * BatchCap * 64 B
+//   u:    PhaseBlocks * SubBatches * 16 * 4 B      = PhaseBlocks * BatchCap *  4 B
+//   base: PhaseBlocks * SubBatches * 16 * 4 B      = PhaseBlocks * BatchCap *  4 B
+//   stage_bytes = PhaseBlocks * BatchCap * 72 B
+//
+// kBatchCap = 64 vs 128 hardware limit study on gfx1151 (64 KiB = 65,536 B max LDS/CU, 16 waves = 8 waves/SIMD):
+//   - kBatchCap = 64, PhaseBlocks = 12 (1-phase K = 1536, 0 mid-K __syncthreads()):
+//       stage  = 12 * 64 * 72 = 55,296 B (54.00 KiB: a=49,152 B, u=3,072 B, base=3,072 B)
+//       project total = 55,296 + 256 (row_of[64])             = 55,552 B (54.25 KiB <= 65,536 B)
+//       down    total = 55,296 + 512 (row_of[64]+slot_of[64]) = 55,808 B (54.50 KiB <= 65,536 B)
+//       hipcc gfx1151: 161-162 VGPRs, 0 VGPR spills, 0 B scratch (private_segment_fixed_size = 0).
+//   - kBatchCap = 128, PhaseBlocks = 12 (1-phase K = 1536):
+//       stage  = 12 * 128 * 72 = 110,592 B (108.00 KiB: a=98,304 B alone > 65,536 B!)
+//       project total = 110,592 +   512 = 111,104 B (108.50 KiB, +45,568 B over 64 KiB cap)
+//       down    total = 110,592 + 1,024 = 111,616 B (109.00 KiB, +46,080 B over 64 KiB cap)
+//   - kBatchCap = 128, PhaseBlocks = 6 (2-phase K = 1536, +1 mid-K __syncthreads()):
+//       stage  = 6 * 128 * 72 = 55,296 B -> project 55,808 B / down 56,320 B (fits <= 65,536 B LDS),
+//       HOWEVER doubling SubBatches 4->8 doubles live acc[8][8] (64 VGPRs) + t[8] (64 VGPRs) + ub[8]:
+//       hipcc gfx1151 w/ amdgpu_waves_per_eu(8,8): 192 VGPRs, 140 VGPR spills, 560 B/lane scratch;
+//       even without waves_per_eu(8,8): 237 VGPRs (breaks 8 waves/SIMD fit) + 272 B/lane scratch!
+//   Therefore kBatchCap = 64 is the exact hardware ceiling on gfx1151 for 0-spill 1-phase W4A4 prefill.
+inline constexpr std::size_t kMaxHardwareLdsBytes = 65536U;
+
+[[nodiscard]] STRIX_G128_W4A4_HD constexpr std::size_t wmma_stage_lds_bytes(
+    unsigned phase_blocks, unsigned batch_cap) noexcept {
+    return std::size_t{phase_blocks} * batch_cap * 72U;
+}
+
 template <unsigned PhaseBlocks>
 struct WmmaRowsStage64Iu4 {
     I4 a[PhaseBlocks][kGroupsPerBlock][4U][16U];
@@ -663,6 +783,12 @@ struct WmmaRowsStage64Iu4 {
 };
 
 static_assert(sizeof(WmmaRowsStage64Iu4<kPhaseBlocks>) == 55296U);
+static_assert(sizeof(WmmaRowsStage64Iu4<kPhaseBlocks>) == wmma_stage_lds_bytes(kPhaseBlocks, kBatchCap));
+static_assert(wmma_stage_lds_bytes(kPhaseBlocks, kBatchCap) + 2U * kBatchCap * sizeof(unsigned) == 55808U &&
+              wmma_stage_lds_bytes(kPhaseBlocks, kBatchCap) + 2U * kBatchCap * sizeof(unsigned) <= kMaxHardwareLdsBytes);
+static_assert(wmma_stage_lds_bytes(kPhaseBlocks, 128U) == 110592U &&
+              wmma_stage_lds_bytes(kPhaseBlocks, 128U) > kMaxHardwareLdsBytes,
+              "1-phase K=1536 at kBatchCap=128 exceeds 64 KiB hardware LDS");
 
 template <unsigned PhaseBlocks, class CodesRow, class URow, class BaseRow>
 __device__ __forceinline__ void stage_rows64_iu4(
@@ -1280,6 +1406,80 @@ __global__ __launch_bounds__(256) void swiglu_quantise_w4a8_fwht128_kernel(
         out.deltas + g_base, out.sums + g_base, down_status);
 }
 
+// Range-filtered SwiGLU + fwht128 W4A8 quantize for EP2-sharded expert banks:
+// Validates global routes[rs] < total_experts (flagging kInvalidRouteFlag on down_status if out of range),
+// and skips peer-owned slots (outside [expert_first, expert_end)) without reading stale pout or writing inner_a8.
+template <bool Clamp>
+__global__ __launch_bounds__(256) void swiglu_quantise_w4a8_fwht128_range_kernel(
+    const float* __restrict__ pout,
+    const unsigned* __restrict__ routes,
+    unsigned assignments,
+    unsigned inter,
+    unsigned total_experts,
+    unsigned expert_first,
+    unsigned expert_end,
+    float swiglu_limit,
+    const unsigned* gate_status,
+    ActImageA8 out,
+    unsigned* down_status) {
+#pragma clang fp contract(off)
+    if (gate_status && *gate_status != 0U) {
+        if (blockIdx.x == 0U && threadIdx.x == 0U && down_status && down_status != gate_status)
+            atomicOr(down_status, *gate_status);
+        return;
+    }
+    const unsigned blocks = inter / kBlock;
+    const std::size_t total_blocks = std::size_t{assignments} * blocks;
+    const std::size_t blk_idx = std::size_t{blockIdx.x} * 16U + (threadIdx.x >> 4U);
+    const unsigned sub = threadIdx.x & 15U;
+    const bool live_blk = blk_idx < total_blocks;
+    const unsigned rs = live_blk ? static_cast<unsigned>(blk_idx / blocks) : 0U;
+    const unsigned b = live_blk ? static_cast<unsigned>(blk_idx % blocks) : 0U;
+    bool live = live_blk;
+    if (live_blk) {
+        const unsigned e = routes[rs];
+        if (e >= total_experts) {
+            if (sub == 0U && down_status) atomicOr(down_status, kInvalidRouteFlag);
+            live = false;
+        } else if (e < expert_first || e >= expert_end) {
+            live = false;
+        }
+    }
+
+    float v[8];
+    bool local_bad = false;
+    if (live) {
+        const std::size_t base_g = (std::size_t{rs} * 2U) * inter + std::size_t{b} * kBlock + sub * 8U;
+        const std::size_t base_u = base_g + inter;
+        const float4* gp = reinterpret_cast<const float4*>(pout + base_g);
+        const float4* up = reinterpret_cast<const float4*>(pout + base_u);
+        const float4 g0 = gp[0], g1 = gp[1];
+        const float4 u0 = up[0], u1 = up[1];
+        const float g_arr[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+        const float u_arr[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+        for (unsigned j = 0U; j < 8U; ++j) {
+            float gv = g_arr[j], uv = u_arr[j];
+            if constexpr (Clamp) {
+                const auto cl = ::strix::moe::swiglu_clamp(gv, uv, swiglu_limit);
+                gv = cl.gate;
+                uv = cl.up;
+            }
+            const float hv = (gv / (1.0F + expf(-gv))) * uv;
+            local_bad = local_bad || !isfinite(g_arr[j]) || !isfinite(u_arr[j]) || !isfinite(hv);
+            v[j] = hv;
+        }
+    } else {
+#pragma unroll
+        for (unsigned j = 0U; j < 8U; ++j) v[j] = 0.0F;
+    }
+    const std::size_t g_base = (std::size_t{rs} * blocks + b) * kGroupsPerBlock;
+    quantise_halfwave_w4a8(
+        v, local_bad, live, sub,
+        out.codes + std::size_t{rs} * inter + std::size_t{b} * kBlock,
+        out.deltas + g_base, out.sums + g_base, down_status);
+}
+
 __device__ __forceinline__ void unpack_w4_group_off8(I4 raw, unsigned (&u_even)[4], unsigned (&u_odd)[4]) noexcept {
 #pragma unroll
     for (unsigned w = 0U; w < 4U; ++w) {
@@ -1300,28 +1500,20 @@ __device__ __forceinline__ int dot_w4a8_group_unpacked(
     return r;
 }
 
-// Single-row (R=1) W4A8 decode GEMV directly from W4A4Matrix.
-// Waves = 4 (128 threads = 4 N-tiles = 64 output cols/CTA). 512B coalesced weight loads, 1.9 KiB LDS.
+// Single-row (R=1) W4A8 decode GEMV body directly from W4A4Matrix (shared by unsharded and EP2 range kernels
+// for guaranteed 0-ULP bit-identical arithmetic).
 template <unsigned Waves, bool IsProject>
-__global__ __launch_bounds__(32U * Waves) void gemv_w4a8_single_kernel(
+__device__ __forceinline__ void gemv_w4a8_single_body(
     W4A4Matrix m0,
     W4A4Matrix m1,
     ActImageA8 in_a8,
-    const unsigned* __restrict__ routes,
     float* __restrict__ out,
-    unsigned* __restrict__ status,
-    unsigned experts,
+    unsigned slot,
+    unsigned expert,
     unsigned n_out,
     unsigned k_in) {
 #pragma clang fp contract(off)
     constexpr unsigned kThreads = 32U * Waves;
-    if (status && *status != 0U) return;
-    const unsigned slot = blockIdx.z;
-    const unsigned expert = routes[slot];
-    if (expert >= experts) {
-        if (threadIdx.x == 0U && status) atomicOr(status, kInvalidRouteFlag);
-        return;
-    }
 
     __shared__ __attribute__((aligned(16))) int s_codes[kDecodeStageBlocks * kGroupsPerBlock][8U];
     __shared__ float s_deltas[kDecodeStageBlocks * kGroupsPerBlock];
@@ -1400,6 +1592,150 @@ __global__ __launch_bounds__(32U * Waves) void gemv_w4a8_single_kernel(
             out[std::size_t{slot} * n_out + col] = acc;
         }
     }
+}
+
+// Single-row (R=1) W4A8 decode GEMV directly from W4A4Matrix.
+// Waves = 4 (128 threads = 4 N-tiles = 64 output cols/CTA). 512B coalesced weight loads, 1.9 KiB LDS.
+template <unsigned Waves, bool IsProject>
+__global__ __launch_bounds__(32U * Waves) void gemv_w4a8_single_kernel(
+    W4A4Matrix m0,
+    W4A4Matrix m1,
+    ActImageA8 in_a8,
+    const unsigned* __restrict__ routes,
+    float* __restrict__ out,
+    unsigned* __restrict__ status,
+    unsigned experts,
+    unsigned n_out,
+    unsigned k_in) {
+#pragma clang fp contract(off)
+    if (status && *status != 0U) return;
+    const unsigned slot = blockIdx.z;
+    const unsigned expert = routes[slot];
+    if (expert >= experts) {
+        if (threadIdx.x == 0U && status) atomicOr(status, kInvalidRouteFlag);
+        return;
+    }
+    gemv_w4a8_single_body<Waves, IsProject>(m0, m1, in_a8, out, slot, expert, n_out, k_in);
+}
+
+// Range-filtered single-row (R=1) W4A8 decode GEMV for EP2-sharded W4A4ExpertBank:
+// validates global route in [0, total_experts), skips peer-owned slots outside [expert_first, expert_end),
+// and indexes the rank-local sharded W4A4Matrix at (raw_expert - expert_first).
+template <unsigned Waves, bool IsProject>
+__global__ __launch_bounds__(32U * Waves) void gemv_w4a8_single_range_kernel(
+    W4A4Matrix m0,
+    W4A4Matrix m1,
+    ActImageA8 in_a8,
+    const unsigned* __restrict__ routes,
+    float* __restrict__ out,
+    unsigned* __restrict__ status,
+    unsigned total_experts,
+    unsigned expert_first,
+    unsigned expert_end,
+    unsigned n_out,
+    unsigned k_in) {
+#pragma clang fp contract(off)
+    if (status && *status != 0U) return;
+    const unsigned slot = blockIdx.z;
+    const unsigned raw_expert = routes[slot];
+    if (raw_expert >= total_experts) {
+        if (threadIdx.x == 0U && status) atomicOr(status, kInvalidRouteFlag);
+        return;
+    }
+    if (raw_expert < expert_first || raw_expert >= expert_end) return;
+    gemv_w4a8_single_body<Waves, IsProject>(
+        m0, m1, in_a8, out, slot, raw_expert - expert_first, n_out, k_in);
+}
+
+// Range-filtered compact union plan builder for EP2-sharded W4A4ExpertBank:
+// validates every route against [0, total_experts) (fail-closed on out-of-range or duplicate within a row),
+// then delegates to expert_batch_decode::build_compact over [routes.first, routes.end) with
+// out.expert_base = routes.first so emitted tile experts are rank-local [0, end - first).
+template <unsigned Experts, unsigned Threads, unsigned InvalidRoute>
+__global__ __launch_bounds__(Threads) void checked_compact_tiles_range(
+    ::strix::moe_core::expert_batch_decode::CompactRoutes routes,
+    ::strix::moe_core::expert_batch_decode::CompactOutput out,
+    unsigned total_experts,
+    unsigned* status) {
+    namespace grouped = ::strix::moe_core::expert_batch_decode;
+    __shared__ unsigned invalid;
+    if (threadIdx.x == 0U) invalid = 0U;
+    __syncthreads();
+    for (unsigned a = threadIdx.x; a < routes.assignments; a += Threads) {
+        if (!grouped::valid_route_assignment(routes.ids, a, routes.top_k, 0U, total_experts))
+            atomicOr(&invalid, InvalidRoute);
+    }
+    __syncthreads();
+    if (invalid != 0U) {
+        if (threadIdx.x == 0U) {
+            *out.count = 0U;
+            out.begins[0] = 0U;
+            atomicOr(status, invalid);
+        }
+        return;
+    }
+    grouped::build_compact<Experts, Threads>(routes, out);
+}
+
+// Range-filtered row-mask union plan builder for EP2-sharded W4A4ExpertBank:
+// validates every route against [0, total_experts) and emits entries only for owned experts in
+// [expert_first, expert_end) with rank-local index (expert - expert_first).
+template <unsigned InvalidRoute>
+__global__ __launch_bounds__(::strix::moe_core::expert_batch_decode::row_mask::max_assignments)
+void row_mask_tiles_range(
+    const unsigned* ids,
+    unsigned rows,
+    unsigned top_k,
+    unsigned total_experts,
+    unsigned expert_first,
+    unsigned expert_end,
+    ::strix::moe_core::expert_batch_decode::row_mask::Plan* plan,
+    unsigned* status) {
+    namespace grouped = ::strix::moe_core::expert_batch_decode;
+    namespace rm = grouped::row_mask;
+    __shared__ unsigned firsts[rm::max_assignments], offsets[rm::max_assignments], invalid;
+    __shared__ rm::Entry entries[rm::max_assignments];
+    const unsigned tid = threadIdx.x, assignments = rows * top_k;
+    if (tid == 0U) invalid = 0U;
+    __syncthreads();
+    if (tid < assignments && !grouped::valid_route_assignment(ids, tid, top_k, 0U, total_experts))
+        atomicOr(&invalid, InvalidRoute);
+    __syncthreads();
+    if (invalid != 0U) {
+        if (tid == 0U) {
+            plan->header = {0U, rows, top_k, 0U};
+            atomicOr(status, invalid);
+        }
+        return;
+    }
+    entries[tid].expert = 0U;
+    for (unsigned r = 0U; r < rm::max_rows; ++r) entries[tid].slot[r] = rm::no_slot;
+    const bool owned = tid < assignments && ids[tid] >= expert_first && ids[tid] < expert_end;
+    unsigned first = tid;
+    firsts[tid] = 0U;
+    if (owned) {
+        for (unsigned a = 0U; a < tid; ++a) {
+            if (ids[a] != ids[tid]) continue;
+            first = a;
+            break;
+        }
+        firsts[tid] = (first == tid) ? 1U : 0U;
+    }
+    __syncthreads();
+    unsigned prefix = 0U;
+    if (tid < assignments) {
+        for (unsigned a = 0U; a < tid; ++a) prefix += firsts[a];
+        offsets[tid] = prefix;
+    }
+    __syncthreads();
+    if (owned) {
+        auto& entry = entries[offsets[first]];
+        if (first == tid) entry.expert = ids[tid] - expert_first;
+        entry.slot[tid / top_k] = static_cast<std::uint8_t>(tid % top_k);
+    }
+    if (tid == assignments - 1U) plan->header = {prefix + firsts[tid], rows, top_k, 0U};
+    __syncthreads();
+    plan->entries[tid] = entries[tid];
 }
 
 // Multi-row union (R>=2) W4A8 decode GEMV directly from W4A4Matrix (reads each unique expert ONCE per <=8-row chunk).
@@ -1688,6 +2024,76 @@ inline hipError_t enqueue_prefill_w4a4_stage64(const PrefillLaunchArgs& args, hi
     return hipGetLastError();
 }
 
+// Async D2D copy of experts `[expert_first, expert_first + expert_count)` from a resident W4A4Matrix into
+// caller-allocated destination buffers (`dst_codes`, `dst_steps`), populating `out_matrix`. Callers can invoke
+// this matrix-by-matrix (synchronizing and freeing each full source buffer immediately) to shard resident W4A4
+// banks for STRIX_HY4_TP_EP2=1 with single-matrix peak headroom and -50% steady-state expert RAM (-36.75 GiB/node).
+inline hipError_t enqueue_copy_matrix_expert_range(
+    const W4A4Matrix& src,
+    unsigned total_experts,
+    unsigned n,
+    unsigned k,
+    unsigned expert_first,
+    unsigned expert_count,
+    std::uint8_t* dst_codes,
+    float* dst_steps,
+    W4A4Matrix& out_matrix,
+    hipStream_t stream) {
+    out_matrix = W4A4Matrix{};
+    if (!src.codes || !src.steps || !dst_codes || !dst_steps ||
+        total_experts == 0U || expert_count == 0U ||
+        expert_first > total_experts || expert_count > (total_experts - expert_first) ||
+        n == 0U || (n % kTileCols) != 0U || k == 0U || (k % kBlock) != 0U) {
+        return hipErrorInvalidValue;
+    }
+    const W4A4Matrix slice = slice_matrix_expert_range(src, n, k, expert_first);
+    const std::size_t copy_code_bytes = std::size_t{expert_count} * matrix_code_bytes(n, k);
+    const std::size_t copy_step_bytes = std::size_t{expert_count} * matrix_step_bytes(n, k);
+    hipError_t e = hipMemcpyAsync(dst_codes, slice.codes, copy_code_bytes, hipMemcpyDeviceToDevice, stream);
+    if (e != hipSuccess) return e;
+    e = hipMemcpyAsync(dst_steps, slice.steps, copy_step_bytes, hipMemcpyDeviceToDevice, stream);
+    if (e != hipSuccess) return e;
+    out_matrix = W4A4Matrix{dst_codes, dst_steps};
+    return hipSuccess;
+}
+
+// Async D2D copy of experts `[expert_first, expert_first + expert_count)` from `src` into caller-allocated
+// shard buffers (`expert_range_bytes(expert_count, src.hidden, src.inter)`), writing the sharded bank into
+// `out_shard`. Fail-closed (`out_shard` zeroed on any error).
+inline hipError_t enqueue_copy_expert_range(
+    const W4A4ExpertBank& src,
+    unsigned expert_first,
+    unsigned expert_count,
+    std::uint8_t* dst_gate_codes,
+    float* dst_gate_steps,
+    std::uint8_t* dst_up_codes,
+    float* dst_up_steps,
+    std::uint8_t* dst_down_codes,
+    float* dst_down_steps,
+    W4A4ExpertBank& out_shard,
+    hipStream_t stream) {
+    out_shard = W4A4ExpertBank{};
+    if (!supported_ep2_shard(src, expert_first, expert_count)) return hipErrorInvalidValue;
+    W4A4ExpertBank tmp{};
+    hipError_t e = enqueue_copy_matrix_expert_range(
+        src.gate, src.experts, src.inter, src.hidden, expert_first, expert_count,
+        dst_gate_codes, dst_gate_steps, tmp.gate, stream);
+    if (e != hipSuccess) return e;
+    e = enqueue_copy_matrix_expert_range(
+        src.up, src.experts, src.inter, src.hidden, expert_first, expert_count,
+        dst_up_codes, dst_up_steps, tmp.up, stream);
+    if (e != hipSuccess) return e;
+    e = enqueue_copy_matrix_expert_range(
+        src.down, src.experts, src.hidden, src.inter, expert_first, expert_count,
+        dst_down_codes, dst_down_steps, tmp.down, stream);
+    if (e != hipSuccess) return e;
+    tmp.experts = expert_count;
+    tmp.hidden = src.hidden;
+    tmp.inter = src.inter;
+    out_shard = tmp;
+    return hipSuccess;
+}
+
 // Quantizes FP32 [rows, hidden] activations into fwht128 per-32-group W4A8 format.
 inline hipError_t enqueue_quantise_input_w4a8(
     const float* input,
@@ -1713,7 +2119,7 @@ inline hipError_t enqueue_quantise_input_w4a8(
 struct DecodeRowArgs {
     const W4A4ExpertBank* bank = nullptr;
     const float* input = nullptr;                 // [1, hidden] FP32
-    const unsigned* routes = nullptr;             // [top_k] expert ids
+    const unsigned* routes = nullptr;             // [top_k] expert ids (local if !expert_range.active(), global otherwise)
     unsigned top_k = 0U;
     float swiglu_limit = ::strix::moe::kSwigluNoClamp;
     ActImageA8 tok_a8{};                          // [1, hidden]
@@ -1722,9 +2128,13 @@ struct DecodeRowArgs {
     float* rawdots = nullptr;                     // [top_k, hidden] FP32
     unsigned* gate_status = nullptr;              // single u32 status word (optional)
     unsigned* down_status = nullptr;              // single u32 status word (optional; defaults to gate_status)
+    ExpertRange expert_range{};                   // optional EP2 owned global expert interval [first, end)
 };
 
 // Executes single-row (R=1) routed MoE decode directly from W4A4ExpertBank (HIP-graph-capturable, 4 launches).
+// When `args.expert_range.active()`, `bank` holds only `[first, end)`, routes carry global IDs in
+// `[0, total_experts)`, owned slots produce 0-ULP bit-identical outputs vs the unsharded bank, and peer-owned
+// slots are skipped without reading unowned weights or touching peer `pout`/`rawdots` slices.
 inline hipError_t enqueue_decode_w4a8_row(const DecodeRowArgs& args, hipStream_t stream) {
     if (!args.bank || !args.input || !args.routes || !args.pout || !args.rawdots ||
         !args.tok_a8.codes || !args.tok_a8.deltas || !args.tok_a8.sums ||
@@ -1734,7 +2144,8 @@ inline hipError_t enqueue_decode_w4a8_row(const DecodeRowArgs& args, hipStream_t
     }
     const auto& bank = *args.bank;
     if (!bank.gate.codes || !bank.gate.steps || !bank.up.codes || !bank.up.steps ||
-        !bank.down.codes || !bank.down.steps || bank.experts == 0U || !supported_shape(bank.hidden, bank.inter)) {
+        !bank.down.codes || !bank.down.steps || bank.experts == 0U || !supported_shape(bank.hidden, bank.inter) ||
+        !args.expert_range.valid_for(bank.experts)) {
         return hipErrorInvalidValue;
     }
     const std::size_t act_blocks = std::size_t{args.top_k} * (bank.inter / kBlock);
@@ -1748,15 +2159,38 @@ inline hipError_t enqueue_decode_w4a8_row(const DecodeRowArgs& args, hipStream_t
     constexpr unsigned kWaves = 4U;
     constexpr unsigned kColsPerCta = kWaves * kTileCols;  // 64 (divides any multiple of 128)
     const dim3 proj_grid(bank.inter / kColsPerCta, 2U, args.top_k);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_single_kernel<kWaves, true>),
-                         proj_grid, dim3(32U * kWaves), 0, stream,
-                         bank.gate, bank.up, args.tok_a8, args.routes, args.pout, args.gate_status,
-                         bank.experts, bank.inter, bank.hidden);
+    const bool range_active = args.expert_range.active();
+    if (range_active) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_single_range_kernel<kWaves, true>),
+                             proj_grid, dim3(32U * kWaves), 0, stream,
+                             bank.gate, bank.up, args.tok_a8, args.routes, args.pout, args.gate_status,
+                             args.expert_range.total_experts, args.expert_range.first, args.expert_range.end,
+                             bank.inter, bank.hidden);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_single_kernel<kWaves, true>),
+                             proj_grid, dim3(32U * kWaves), 0, stream,
+                             bank.gate, bank.up, args.tok_a8, args.routes, args.pout, args.gate_status,
+                             bank.experts, bank.inter, bank.hidden);
+    }
     if ((e = hipGetLastError()) != hipSuccess) return e;
 
     unsigned* const down_status = args.down_status ? args.down_status : args.gate_status;
     const dim3 swiglu_grid(static_cast<unsigned>(swiglu_blocks));
-    if (args.swiglu_limit != ::strix::moe::kSwigluNoClamp) {
+    if (range_active) {
+        if (args.swiglu_limit != ::strix::moe::kSwigluNoClamp) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_range_kernel<true>),
+                                 swiglu_grid, dim3(256U), 0, stream,
+                                 args.pout, args.routes, args.top_k, bank.inter,
+                                 args.expert_range.total_experts, args.expert_range.first, args.expert_range.end,
+                                 args.swiglu_limit, args.gate_status, args.inner_a8, down_status);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_range_kernel<false>),
+                                 swiglu_grid, dim3(256U), 0, stream,
+                                 args.pout, args.routes, args.top_k, bank.inter,
+                                 args.expert_range.total_experts, args.expert_range.first, args.expert_range.end,
+                                 0.0F, args.gate_status, args.inner_a8, down_status);
+        }
+    } else if (args.swiglu_limit != ::strix::moe::kSwigluNoClamp) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_kernel<true>),
                              swiglu_grid, dim3(256U), 0, stream,
                              args.pout, args.top_k, bank.inter, args.swiglu_limit, args.gate_status,
@@ -1770,17 +2204,25 @@ inline hipError_t enqueue_decode_w4a8_row(const DecodeRowArgs& args, hipStream_t
     if ((e = hipGetLastError()) != hipSuccess) return e;
 
     const dim3 down_grid(bank.hidden / kColsPerCta, 1U, args.top_k);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_single_kernel<kWaves, false>),
-                         down_grid, dim3(32U * kWaves), 0, stream,
-                         bank.down, bank.down, args.inner_a8, args.routes, args.rawdots, down_status,
-                         bank.experts, bank.hidden, bank.inter);
+    if (range_active) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_single_range_kernel<kWaves, false>),
+                             down_grid, dim3(32U * kWaves), 0, stream,
+                             bank.down, bank.down, args.inner_a8, args.routes, args.rawdots, down_status,
+                             args.expert_range.total_experts, args.expert_range.first, args.expert_range.end,
+                             bank.hidden, bank.inter);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_single_kernel<kWaves, false>),
+                             down_grid, dim3(32U * kWaves), 0, stream,
+                             bank.down, bank.down, args.inner_a8, args.routes, args.rawdots, down_status,
+                             bank.experts, bank.hidden, bank.inter);
+    }
     return hipGetLastError();
 }
 
 struct DecodeUnionArgs {
     const W4A4ExpertBank* bank = nullptr;
     const float* input = nullptr;                 // [rows, hidden] FP32
-    const unsigned* routes = nullptr;             // [rows, top_k] expert ids
+    const unsigned* routes = nullptr;             // [rows, top_k] expert ids (local if !expert_range.active(), global otherwise)
     unsigned rows = 0U;
     unsigned top_k = 0U;
     float swiglu_limit = ::strix::moe::kSwigluNoClamp;
@@ -1793,10 +2235,12 @@ struct DecodeUnionArgs {
     bool compact_plan = true;
     unsigned* gate_status = nullptr;              // single u32 status word (required)
     unsigned* down_status = nullptr;              // single u32 status word (optional; defaults to gate_status)
+    ExpertRange expert_range{};                   // optional EP2 owned global expert interval [first, end)
 };
 
 // Executes multi-row union (R>=1) routed MoE decode/verify directly from W4A4ExpertBank (HIP-graph-capturable, 5 launches).
-// Bit-identical (0 ULP) to calling enqueue_decode_w4a8_row() for each row independently.
+// Bit-identical (0 ULP) to calling enqueue_decode_w4a8_row() for each row independently, both unsharded and under
+// EP2 expert-range sharding (`args.expert_range.active()`).
 inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStream_t stream) {
     namespace grouped = ::strix::moe_core::expert_batch_decode;
     if (!args.bank || !args.input || !args.routes || !args.pout || !args.rawdots || !args.plan_buf ||
@@ -1808,7 +2252,7 @@ inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStre
     const auto& bank = *args.bank;
     if (!bank.gate.codes || !bank.gate.steps || !bank.up.codes || !bank.up.steps ||
         !bank.down.codes || !bank.down.steps || bank.experts == 0U || bank.experts > 1024U ||
-        !supported_shape(bank.hidden, bank.inter)) {
+        !supported_shape(bank.hidden, bank.inter) || !args.expert_range.valid_for(bank.experts)) {
         return hipErrorInvalidValue;
     }
     const std::uint64_t assignments64 = std::uint64_t{args.rows} * args.top_k;
@@ -1838,18 +2282,37 @@ inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStre
         }
     }
 
+    const bool range_active = args.expert_range.active();
     grouped::CompactOutput compact_out{};
     auto* mask_plan = static_cast<grouped::row_mask::Plan*>(args.plan_buf);
     if (args.compact_plan) {
         compact_out = grouped::compact_tile_output(static_cast<unsigned*>(args.plan_buf), args.rows, args.top_k, bank.experts);
-        const grouped::CompactRoutes routes{args.routes, nullptr, assignments, args.top_k, 0U, bank.experts};
-        if (bank.experts <= 512U) {
-            STRIX_HIP_LAUNCH(Wave32, grouped::checked_compact_tiles<512U, 512U, kInvalidRouteFlag>
-                <<<1U, 512U, 0, stream>>>(routes, compact_out, args.gate_status));
+        if (range_active) {
+            compact_out.expert_base = args.expert_range.first;
+            const grouped::CompactRoutes routes{args.routes, nullptr, assignments, args.top_k,
+                                                args.expert_range.first, args.expert_range.end};
+            if (bank.experts <= 512U) {
+                STRIX_HIP_LAUNCH(Wave32, detail::checked_compact_tiles_range<512U, 512U, kInvalidRouteFlag>
+                    <<<1U, 512U, 0, stream>>>(routes, compact_out, args.expert_range.total_experts, args.gate_status));
+            } else {
+                STRIX_HIP_LAUNCH(Wave32, detail::checked_compact_tiles_range<1024U, 1024U, kInvalidRouteFlag>
+                    <<<1U, 1024U, 0, stream>>>(routes, compact_out, args.expert_range.total_experts, args.gate_status));
+            }
         } else {
-            STRIX_HIP_LAUNCH(Wave32, grouped::checked_compact_tiles<1024U, 1024U, kInvalidRouteFlag>
-                <<<1U, 1024U, 0, stream>>>(routes, compact_out, args.gate_status));
+            const grouped::CompactRoutes routes{args.routes, nullptr, assignments, args.top_k, 0U, bank.experts};
+            if (bank.experts <= 512U) {
+                STRIX_HIP_LAUNCH(Wave32, grouped::checked_compact_tiles<512U, 512U, kInvalidRouteFlag>
+                    <<<1U, 512U, 0, stream>>>(routes, compact_out, args.gate_status));
+            } else {
+                STRIX_HIP_LAUNCH(Wave32, grouped::checked_compact_tiles<1024U, 1024U, kInvalidRouteFlag>
+                    <<<1U, 1024U, 0, stream>>>(routes, compact_out, args.gate_status));
+            }
         }
+    } else if (range_active) {
+        STRIX_HIP_LAUNCH(Wave32, detail::row_mask_tiles_range<kInvalidRouteFlag>
+            <<<1U, grouped::row_mask::max_assignments, 0, stream>>>(
+                args.routes, args.rows, args.top_k, args.expert_range.total_experts,
+                args.expert_range.first, args.expert_range.end, mask_plan, args.gate_status));
     } else {
         STRIX_HIP_LAUNCH(Wave32, grouped::row_mask_tiles<kInvalidRouteFlag>
             <<<1U, grouped::row_mask::max_assignments, 0, stream>>>(
@@ -1878,7 +2341,21 @@ inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStre
 
     unsigned* const down_status = args.down_status ? args.down_status : args.gate_status;
     const dim3 swiglu_grid(static_cast<unsigned>(swiglu_blocks));
-    if (args.swiglu_limit != ::strix::moe::kSwigluNoClamp) {
+    if (range_active) {
+        if (args.swiglu_limit != ::strix::moe::kSwigluNoClamp) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_range_kernel<true>),
+                                 swiglu_grid, dim3(256U), 0, stream,
+                                 args.pout, args.routes, assignments, bank.inter,
+                                 args.expert_range.total_experts, args.expert_range.first, args.expert_range.end,
+                                 args.swiglu_limit, args.gate_status, args.inner_a8, down_status);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_range_kernel<false>),
+                                 swiglu_grid, dim3(256U), 0, stream,
+                                 args.pout, args.routes, assignments, bank.inter,
+                                 args.expert_range.total_experts, args.expert_range.first, args.expert_range.end,
+                                 0.0F, args.gate_status, args.inner_a8, down_status);
+        }
+    } else if (args.swiglu_limit != ::strix::moe::kSwigluNoClamp) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_kernel<true>),
                              swiglu_grid, dim3(256U), 0, stream,
                              args.pout, assignments, bank.inter, args.swiglu_limit, args.gate_status,
