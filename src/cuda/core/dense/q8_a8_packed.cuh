@@ -27,9 +27,20 @@ struct PackedQ8A8Rows {
 };
 cudaError_t launch_packed_q8_a8(const PackedQ8A8Rows& v, cudaStream_t stream);
 
+// Optional multi-output scatter descriptor for fusing sibling projections sharing the same A8 activation
+// (e.g., [attn_gate; attn_q_a; attn_kv_a_mqa; indexer_attn_k] or [ffn_routed_down; ffn_gate_shexp; ffn_up_shexp])
+// into a single Q8SplitPack IMMA GEMM launch.
+struct Q8A8MultiOut {
+    static constexpr std::uint32_t kMaxOuts = 4U;
+    float* out[kMaxOuts]{};
+    std::uint32_t out_stride[kMaxOuts]{};
+    std::uint32_t row_end[kMaxOuts]{};  // strictly increasing cumulative output-row bounds; row_end[n-1] == count
+    std::uint32_t n = 0U;               // 0 => single out/out_stride; 2..4 => scatter epilogue to sibling buffers
+};
+
 // Wide-tile SMEM-tiled raw Q8_0 x A8 IMMA (m16n8k32.s8) prefill GEMM:
 //   - Reads raw 34 B/block Q8_0 weights directly (no weight repack!), supports batched per_group (e.g. MLA k_b/v_b),
-//     and fuses optional broadcast bias + BF16 output rounding in the store epilogue.
+//     and fuses optional broadcast bias + BF16 output rounding (or direct BF16 u16 strided-group store) in the epilogue.
 //   - Dispatches BM=128xBN=128 (or BM=128xBN=64 / BM=64xBN={64,128}) 3-stage cp.async.cg + ldmatrix.x4 when aligned.
 //   - Requirements: width % 64 == 0, (per_group == count || per_group % 64 == 0), count > 0, rows > 0.
 struct RawQ8A8GemmDesc {
@@ -46,6 +57,8 @@ struct RawQ8A8GemmDesc {
     float* out = nullptr;
     std::uint32_t out_stride = 0;
     bool round_bf16 = false;
+    std::uint16_t* out_bf16 = nullptr;   // optional direct BF16 u16 output (ignores float `out` when non-null)
+    std::uint32_t out_group_stride = 0;  // optional per-group column stride when per_group < count (0 => per_group)
 };
 cudaError_t launch_q8_0_a8_gemm_prefill(const RawQ8A8GemmDesc& v, cudaStream_t stream);
 
@@ -76,9 +89,12 @@ struct SplitQ8A8GemmDesc {
     const float* deltas = nullptr;            // [rows, x_stride/32] A8 FP32 deltas
     std::uint32_t rows = 0;
     std::uint32_t x_stride = 0;               // multiple of 32
-    float* out = nullptr;                     // [rows, out_stride]
+    float* out = nullptr;                     // [rows, out_stride] (ignored if out_bf16 != nullptr or multi_out.n >= 2)
     std::uint32_t out_stride = 0;
     bool round_bf16 = false;
+    std::uint16_t* out_bf16 = nullptr;        // optional direct BF16 u16 output (ignores float `out` when non-null)
+    std::uint32_t out_group_stride = 0;       // optional per-group column stride when per_group < count (0 => per_group)
+    Q8A8MultiOut multi_out{};                 // optional sibling output scatter (requires single group & out_bf16 == nullptr)
 };
 cudaError_t launch_q8_0_split_a8_gemm_prefill(const SplitQ8A8GemmDesc& v, cudaStream_t stream);
 

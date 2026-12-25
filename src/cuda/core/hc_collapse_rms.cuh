@@ -63,8 +63,11 @@ struct FusedHcRmsView {
     float rms_eps = 1e-5F;                 // RMSNorm epsilon
     float* partial = nullptr;              // scratch [mix_partial_floats(spec, rows)]
     float* mixes = nullptr;                // [rows, mix_rows] packed (pre[4], [post[4]], [comb[16]])
-    float* output = nullptr;               // [rows, hidden] normalized output
+    float* output = nullptr;               // [rows, hidden] normalized output (optional if a8_codes != nullptr)
     float* collapsed_out = nullptr;        // optional [rows, hidden] collapsed row before RMSNorm
+    std::int8_t* a8_codes = nullptr;       // optional [rows, hidden] A8 g32 int8 codes (requires hidden % 32 == 0)
+    float* a8_deltas = nullptr;            // optional [rows, hidden / 32] A8 g32 FP32 deltas
+    std::int32_t* a8_sums = nullptr;       // optional [rows, hidden / 32] A8 g32 int32 sums
 };
 
 // Enqueues standalone HC mix_partial on `cuda_stream`, writing `view.partial` from `view.stream`.

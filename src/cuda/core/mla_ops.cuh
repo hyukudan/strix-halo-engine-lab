@@ -19,13 +19,18 @@ cudaError_t enqueue_broadcast_4stream(const float* emb, float* stream_x, std::ui
                                       std::uint32_t hidden, cudaStream_t stream = nullptr);
 
 // RMSNorm with BF16 double rounding: y[r, i] = bf16(gain[i] * bf16(x[r, i] * r)),
-// where r = 1 / declared_sqrt(ss / width + eps). Supports contiguous or strided rows (in-place allowed).
+// where r = 1 / declared_sqrt(ss / width + eps). Supports contiguous or strided rows (in-place allowed),
+// plus optional fused A8 g32 store (requires width % 32 == 0 and a8_deltas != nullptr).
 cudaError_t enqueue_rmsnorm_bf16_double(const float* x, std::uint32_t in_stride, const float* gain,
                                         float* y, std::uint32_t out_stride, std::uint32_t rows,
-                                        std::uint32_t width, float eps, cudaStream_t stream = nullptr);
+                                        std::uint32_t width, float eps, cudaStream_t stream = nullptr,
+                                        std::int8_t* a8_codes = nullptr, float* a8_deltas = nullptr,
+                                        std::int32_t* a8_sums = nullptr);
 
 // Interleaved-pair BF16 RoPE (pairs (2j, 2j+1) at dim_offset within each head of [rows, heads, head_stride]).
 // Uses positions[r] if non-null, else (*d_pos0 + r) if d_pos0 != nullptr, else (pos0 + r).
+// When dst_bf16 != nullptr, writes BF16-rounded rotated pairs directly into dst_bf16 at
+// (dst_row_stride, dst_head_stride, dst_dim_offset) instead of writing back to FP32 x.
 // Matches strix::ops::rope::reference_apply(..., Round::bf16).
 cudaError_t enqueue_rope_interleaved_bf16(float* x, std::uint32_t rows, std::uint32_t heads,
                                           std::uint32_t row_stride, std::uint32_t head_stride,
@@ -33,7 +38,11 @@ cudaError_t enqueue_rope_interleaved_bf16(float* x, std::uint32_t rows, std::uin
                                           const float* cos_table, const float* sin_table,
                                           std::uint32_t pos0, const std::uint32_t* positions,
                                           cudaStream_t stream = nullptr,
-                                          const std::uint32_t* d_pos0 = nullptr);
+                                          const std::uint32_t* d_pos0 = nullptr,
+                                          std::uint16_t* dst_bf16 = nullptr,
+                                          std::uint32_t dst_row_stride = 0U,
+                                          std::uint32_t dst_head_stride = 0U,
+                                          std::uint32_t dst_dim_offset = 0U);
 
 // In-place BF16 rounding with optional broadcast bias [cols]: y[r, c] = bf16(y[r, c] + (bias ? bias[c] : 0)).
 cudaError_t enqueue_bf16_round_bias(float* y, const float* bias, std::uint32_t rows,
@@ -41,12 +50,18 @@ cudaError_t enqueue_bf16_round_bias(float* y, const float* bias, std::uint32_t r
 
 // SwiGLU with declared_exp and BF16 output rounding: out = bf16(silu(gate) * up) with optional clamp limit.
 // Pass +inf (strix::ops::glu::no_clamp) for unclamped SwiGLU.
+// Optional fused A8 g32 store (requires count % 32 == 0 and a8_deltas != nullptr; out may be nullptr when fused).
 cudaError_t enqueue_swiglu_bf16(const float* gate, const float* up, float* out, std::size_t count,
-                                float limit, cudaStream_t stream = nullptr);
+                                float limit, cudaStream_t stream = nullptr,
+                                std::int8_t* a8_codes = nullptr, float* a8_deltas = nullptr,
+                                std::int32_t* a8_sums = nullptr);
 
 // Elementwise sigmoid gate with declared_exp and BF16 rounding: out = bf16(o * sigmoid(gate)).
+// Optional fused A8 g32 store (requires count % 32 == 0 and a8_deltas != nullptr; out may be nullptr when fused).
 cudaError_t enqueue_sigmoid_gate_bf16(const float* o, const float* gate, float* out, std::size_t count,
-                                      cudaStream_t stream = nullptr);
+                                      cudaStream_t stream = nullptr,
+                                      std::int8_t* a8_codes = nullptr, float* a8_deltas = nullptr,
+                                      std::int32_t* a8_sums = nullptr);
 
 // Elementwise BF16-rounded sum: out[i] = bf16(a[i] + b[i]).
 cudaError_t enqueue_add_bf16(const float* a, const float* b, float* out, std::size_t count,
@@ -133,6 +148,9 @@ struct MlaAttentionParams {
     const std::uint32_t* d_pos0 = nullptr;       // optional device pointer to pos0 (graph-capturable; ignores scalar pos0 when non-null)
     std::uint32_t split_max_kv = 0U;             // optional static KV upper bound for fixed num_splits when d_pos0 != nullptr (0 => max_pos+1 / window / max_splits)
     bool fast_flash_prefill = false;             // opt-in BF16 Tensor Core multi-query FlashMLA for dense/sliding (R >= 32) and indexed sparse (R > 8) prefill chunks
+    std::int8_t* out_a8_codes = nullptr;         // optional fused A8 g32 output [rows * heads, 512]
+    float* out_a8_deltas = nullptr;              // optional fused A8 g32 deltas [rows * heads, 16]
+    bool out_a8_only = false;                    // when true and FlashMLA v2 runs with out_a8_codes, skip writing FP32 `out`
 };
 
 cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stream = nullptr);

@@ -4,6 +4,8 @@
 
 #include "mla_ops.cuh"
 
+#include "dense/a8_helpers.cuh"
+#include "dense/q8_a8_packed.cuh"
 #include "launch_smem.hpp"
 #include "ops/glu/glu.hpp"
 #include "ops/norm/norm.hpp"
@@ -67,13 +69,15 @@ __global__ __launch_bounds__(256) void broadcast_4stream_kernel(
 
 constexpr unsigned kRmsThreads = 256U;
 
+template <bool StoreA8 = false>
 __global__ __launch_bounds__(kRmsThreads) void rmsnorm_bf16_double_kernel(
     const float* __restrict__ x, std::uint32_t in_stride, const float* __restrict__ gain,
-    float* __restrict__ y, std::uint32_t out_stride, std::uint32_t width, float eps) {
+    float* __restrict__ y, std::uint32_t out_stride, std::uint32_t width, float eps,
+    std::int8_t* __restrict__ a8_codes, float* __restrict__ a8_deltas, std::int32_t* __restrict__ a8_sums) {
     __shared__ float sums[kRmsThreads];
     const std::uint32_t r = blockIdx.x;
     const float* xr = x + static_cast<std::size_t>(r) * in_stride;
-    float* yr = y + static_cast<std::size_t>(r) * out_stride;
+    float* yr = y ? (y + static_cast<std::size_t>(r) * out_stride) : nullptr;
 
     float a = 0.0F;
     for (std::uint32_t i = threadIdx.x; i < width; i += kRmsThreads) {
@@ -83,9 +87,23 @@ __global__ __launch_bounds__(kRmsThreads) void rmsnorm_bf16_double_kernel(
     const float ss = ::strix::ops::norm::lds_halving_sum<kRmsThreads>(sums, a);
     const float rr = 1.0F / ::strix::numeric::declared_sqrt(ss / static_cast<float>(width) + eps);
     const bool has_gain = (gain != nullptr);
-    for (std::uint32_t i = threadIdx.x; i < width; i += kRmsThreads) {
-        const float wi = has_gain ? gain[i] : 1.0F;
-        yr[i] = ::strix::ops::norm::finish<::strix::ops::norm::OutputForm::bf16_double>(xr[i] * rr, wi, has_gain);
+    if constexpr (StoreA8) {
+        const std::uint32_t warp = threadIdx.x >> 5U;
+        const std::uint32_t lane = threadIdx.x & 31U;
+        const std::uint32_t groups = width >> 5U;
+        for (std::uint32_t g = warp; g < groups; g += (kRmsThreads >> 5U)) {
+            const std::uint32_t i = g * 32U + lane;
+            const float wi = has_gain ? gain[i] : 1.0F;
+            const float val = ::strix::ops::norm::finish<::strix::ops::norm::OutputForm::bf16_double>(xr[i] * rr, wi, has_gain);
+            if (yr != nullptr) yr[i] = val;
+            dense::detail::store_a8_group(val, a8_codes, a8_deltas, a8_sums,
+                                          static_cast<std::size_t>(r) * groups + g, lane);
+        }
+    } else {
+        for (std::uint32_t i = threadIdx.x; i < width; i += kRmsThreads) {
+            const float wi = has_gain ? gain[i] : 1.0F;
+            yr[i] = ::strix::ops::norm::finish<::strix::ops::norm::OutputForm::bf16_double>(xr[i] * rr, wi, has_gain);
+        }
     }
 }
 
@@ -97,7 +115,9 @@ __global__ __launch_bounds__(256) void rope_interleaved_bf16_kernel(
     std::uint32_t dim_offset, std::uint32_t pairs,
     const float* __restrict__ cos_table, const float* __restrict__ sin_table,
     std::uint32_t pos0_arg, const std::uint32_t* __restrict__ positions,
-    const std::uint32_t* __restrict__ d_pos0) {
+    const std::uint32_t* __restrict__ d_pos0,
+    std::uint16_t* __restrict__ dst_bf16, std::uint32_t dst_row_stride,
+    std::uint32_t dst_head_stride, std::uint32_t dst_dim_offset) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t total = static_cast<std::size_t>(rows) * heads * pairs;
     if (idx >= total) return;
@@ -117,8 +137,23 @@ __global__ __launch_bounds__(256) void rope_interleaved_bf16_kernel(
     const float bs = b * s;
     const float as = a * s;
     const float bc = b * c;
-    ptr[2U * p] = ::strix::numeric::round_to_bf16(ac - bs);
-    ptr[2U * p + 1U] = ::strix::numeric::round_to_bf16(as + bc);
+    const float out0 = ::strix::numeric::round_to_bf16(ac - bs);
+    const float out1 = ::strix::numeric::round_to_bf16(as + bc);
+    if (dst_bf16 != nullptr) {
+        std::uint16_t* dptr = dst_bf16 + static_cast<std::size_t>(r) * dst_row_stride +
+                              static_cast<std::size_t>(h) * dst_head_stride + dst_dim_offset + 2U * p;
+        const std::uint32_t lo = __float_as_uint(out0) >> 16U;
+        const std::uint32_t hi = __float_as_uint(out1) >> 16U;
+        if ((reinterpret_cast<std::uintptr_t>(dptr) & 3U) == 0U) {
+            *reinterpret_cast<std::uint32_t*>(dptr) = lo | (hi << 16U);
+        } else {
+            dptr[0] = static_cast<std::uint16_t>(lo);
+            dptr[1] = static_cast<std::uint16_t>(hi);
+        }
+    } else {
+        ptr[2U * p] = out0;
+        ptr[2U * p + 1U] = out1;
+    }
 }
 
 // ---- 4. Pointwise BF16 ops -----------------------------------------------------------------------------------------
@@ -143,6 +178,20 @@ __global__ __launch_bounds__(256) void swiglu_bf16_kernel(
         gate[idx], up[idx], limit);
 }
 
+__global__ __launch_bounds__(256) void swiglu_bf16_a8_kernel(
+    const float* __restrict__ gate, const float* __restrict__ up,
+    float* __restrict__ out, std::size_t groups, float limit,
+    std::int8_t* __restrict__ a8_codes, float* __restrict__ a8_deltas, std::int32_t* __restrict__ a8_sums) {
+    const std::size_t warp = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5U;
+    const unsigned lane = threadIdx.x & 31U;
+    if (warp >= groups) return;
+    const std::size_t idx = warp * 32U + lane;
+    const float val = ::strix::ops::glu::swiglu<::strix::ops::glu::DeclaredExp, ::strix::ops::glu::Round::bf16>(
+        gate[idx], up[idx], limit);
+    if (out != nullptr) out[idx] = val;
+    dense::detail::store_a8_group(val, a8_codes, a8_deltas, a8_sums, warp, lane);
+}
+
 __global__ __launch_bounds__(256) void sigmoid_gate_bf16_kernel(
     const float* __restrict__ o, const float* __restrict__ gate,
     float* __restrict__ out, std::size_t count) {
@@ -150,6 +199,20 @@ __global__ __launch_bounds__(256) void sigmoid_gate_bf16_kernel(
     if (idx >= count) return;
     out[idx] = ::strix::ops::glu::sigmoid_gate<::strix::ops::glu::DeclaredExp, ::strix::ops::glu::Round::bf16>(
         o[idx], gate[idx]);
+}
+
+__global__ __launch_bounds__(256) void sigmoid_gate_bf16_a8_kernel(
+    const float* __restrict__ o, const float* __restrict__ gate,
+    float* __restrict__ out, std::size_t groups,
+    std::int8_t* __restrict__ a8_codes, float* __restrict__ a8_deltas, std::int32_t* __restrict__ a8_sums) {
+    const std::size_t warp = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5U;
+    const unsigned lane = threadIdx.x & 31U;
+    if (warp >= groups) return;
+    const std::size_t idx = warp * 32U + lane;
+    const float val = ::strix::ops::glu::sigmoid_gate<::strix::ops::glu::DeclaredExp, ::strix::ops::glu::Round::bf16>(
+        o[idx], gate[idx]);
+    if (out != nullptr) out[idx] = val;
+    dense::detail::store_a8_group(val, a8_codes, a8_deltas, a8_sums, warp, lane);
 }
 
 __global__ __launch_bounds__(256) void add_bf16_kernel(
@@ -1516,6 +1579,44 @@ __device__ __forceinline__ void st_global_cs_f2(float* ptr, float x, float y) {
     asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};\n" :: "l"(ptr), "f"(x), "f"(y));
 }
 
+// Quad-shuffle register-to-A8 epilogue helper for FlashMLA v2 (zero SMEM, zero barriers, 0-ULP vs launch_quantize_a8).
+// Four lanes (tig = 0..3, same gid) collectively hold 32 contiguous latent columns [32*grp .. 32*grp+31] across 4 oi pairs.
+__device__ __forceinline__ void flash_mla_store_a8_group32(
+    const float vals[8], bool valid, std::size_t q_row, std::uint32_t grp_idx, unsigned tig,
+    std::int8_t* __restrict__ out_a8_codes, float* __restrict__ out_a8_deltas) {
+    float amax = 0.0F;
+#pragma unroll
+    for (unsigned k = 0U; k < 8U; ++k) {
+        const float a = fabsf(vals[k]);
+        amax = (a > amax) ? a : amax;
+    }
+    {
+        const float o1 = __shfl_xor_sync(kFullMask, amax, 1U);
+        amax = (o1 > amax) ? o1 : amax;
+        const float o2 = __shfl_xor_sync(kFullMask, amax, 2U);
+        amax = (o2 > amax) ? o2 : amax;
+    }
+    if (!valid) return;
+    const bool tiny = (amax > 0.0F) && (amax < 0x1p-119F);
+    const float delta = (amax == 0.0F || tiny) ? 1.0F : (amax / 127.0F);
+    std::int8_t* c_dst = out_a8_codes + (q_row * 16U + grp_idx) * 32U;
+#pragma unroll
+    for (unsigned j = 0U; j < 4U; ++j) {
+        const float r0 = tiny ? 0.0F : rintf(vals[2U * j + 0U] / delta);
+        const float l0 = (-127.0F < r0) ? r0 : -127.0F;
+        const auto q0 = static_cast<std::uint8_t>(static_cast<std::int8_t>(l0 < 127.0F ? l0 : 127.0F));
+        const float r1 = tiny ? 0.0F : rintf(vals[2U * j + 1U] / delta);
+        const float l1 = (-127.0F < r1) ? r1 : -127.0F;
+        const auto q1 = static_cast<std::uint8_t>(static_cast<std::int8_t>(l1 < 127.0F ? l1 : 127.0F));
+        const std::uint32_t col = j * 8U + 2U * tig;
+        *reinterpret_cast<std::uint16_t*>(c_dst + col) =
+            static_cast<std::uint16_t>(q0) | (static_cast<std::uint16_t>(q1) << 8U);
+    }
+    if (tig == 0U) {
+        out_a8_deltas[q_row * 16U + grp_idx] = delta;
+    }
+}
+
 // SparseMode:
 //   0 = dense causal / sliding window ring (BM=64 flattened queries x BN=32 keys, reverse-CTA causal balance)
 //   1 = shared sparse list (BM=64 flattened queries x BN=32 keys, sparse_lists[0..cnt-1] + causal suffix pos0..pos0+r)
@@ -1527,7 +1628,8 @@ __global__ __launch_bounds__(256, 1) void mla_attn_flash_bf16_v2_kernel(
     const std::uint32_t* __restrict__ sparse_lists, const std::uint32_t* __restrict__ sparse_counts,
     std::uint32_t list_stride, std::uint32_t rows, std::uint32_t heads, std::uint32_t pos0_arg,
     std::uint32_t window, std::uint32_t ring_mask, float scale,
-    const std::uint32_t* __restrict__ d_pos0, bool swa_align) {
+    const std::uint32_t* __restrict__ d_pos0, bool swa_align,
+    std::int8_t* __restrict__ out_a8_codes, float* __restrict__ out_a8_deltas, bool out_a8_only) {
     const std::uint32_t total_q = rows * heads;
     std::uint32_t q_idx0 = 0U;
     std::uint32_t row_id = 0U;
@@ -1972,6 +2074,26 @@ __global__ __launch_bounds__(256, 1) void mla_attn_flash_bf16_v2_kernel(
     };
     const float sc_lo = v_lo ? finish_scale(r_lo, sinks[h_lo]) : 0.0F;
     const float sc_hi = v_hi ? finish_scale(r_hi, sinks[h_hi]) : 0.0F;
+
+    if (out_a8_codes != nullptr) {
+        const std::uint32_t g_base = wd * 8U;
+#pragma unroll
+        for (unsigned g = 0U; g < 8U; ++g) {
+            float vlo[8], vhi[8];
+#pragma unroll
+            for (unsigned j = 0U; j < 4U; ++j) {
+                const unsigned oi = g * 4U + j;
+                vlo[2U * j + 0U] = o_acc[oi][0] * sc_lo;
+                vlo[2U * j + 1U] = o_acc[oi][1] * sc_lo;
+                vhi[2U * j + 0U] = o_acc[oi][2] * sc_hi;
+                vhi[2U * j + 1U] = o_acc[oi][3] * sc_hi;
+            }
+            flash_mla_store_a8_group32(vlo, v_lo, q_lo, g_base + g, tig, out_a8_codes, out_a8_deltas);
+            flash_mla_store_a8_group32(vhi, v_hi, q_hi, g_base + g, tig, out_a8_codes, out_a8_deltas);
+        }
+        if (out_a8_only || out == nullptr) return;
+    }
+
     float* dst_lo = v_lo ? (out + static_cast<std::size_t>(q_lo) * kMlaLat) : nullptr;
     float* dst_hi = v_hi ? (out + static_cast<std::size_t>(q_hi) * kMlaLat) : nullptr;
 
@@ -2011,7 +2133,8 @@ __global__ __launch_bounds__(256, 1) void mla_attn_flash_bf16_v2_sparse32_kernel
     const std::uint16_t* __restrict__ qt, const std::uint16_t* __restrict__ latent,
     const float* __restrict__ sinks, float* __restrict__ out,
     const std::uint32_t* __restrict__ sparse_lists, const std::uint32_t* __restrict__ sparse_counts,
-    std::uint32_t list_stride, std::uint32_t rows, std::uint32_t heads, float scale) {
+    std::uint32_t list_stride, std::uint32_t rows, std::uint32_t heads, float scale,
+    std::int8_t* __restrict__ out_a8_codes, float* __restrict__ out_a8_deltas, bool out_a8_only) {
     const std::uint32_t row = blockIdx.x;
     if (row >= rows) return;
 
@@ -2298,6 +2421,26 @@ __global__ __launch_bounds__(256, 1) void mla_attn_flash_bf16_v2_sparse32_kernel
     const float sc_lo = v_lo ? finish_scale(r_lo, sinks[r_lo]) : 0.0F;
     const float sc_hi = v_hi ? finish_scale(r_hi, sinks[r_hi]) : 0.0F;
     const std::size_t out_row_base = static_cast<std::size_t>(row) * heads;
+
+    if (out_a8_codes != nullptr) {
+        const std::uint32_t g_base = wd * 4U;
+#pragma unroll
+        for (unsigned g = 0U; g < 4U; ++g) {
+            float vlo[8], vhi[8];
+#pragma unroll
+            for (unsigned j = 0U; j < 4U; ++j) {
+                const unsigned oi = g * 4U + j;
+                vlo[2U * j + 0U] = o_acc[oi][0] * sc_lo;
+                vlo[2U * j + 1U] = o_acc[oi][1] * sc_lo;
+                vhi[2U * j + 0U] = o_acc[oi][2] * sc_hi;
+                vhi[2U * j + 1U] = o_acc[oi][3] * sc_hi;
+            }
+            flash_mla_store_a8_group32(vlo, v_lo, out_row_base + r_lo, g_base + g, tig, out_a8_codes, out_a8_deltas);
+            flash_mla_store_a8_group32(vhi, v_hi, out_row_base + r_hi, g_base + g, tig, out_a8_codes, out_a8_deltas);
+        }
+        if (out_a8_only || out == nullptr) return;
+    }
+
     float* dst_lo = v_lo ? (out + (out_row_base + r_lo) * kMlaLat) : nullptr;
     float* dst_hi = v_hi ? (out + (out_row_base + r_hi) * kMlaLat) : nullptr;
 
@@ -2867,11 +3010,20 @@ cudaError_t enqueue_broadcast_4stream(const float* emb, float* stream_x, std::ui
 
 cudaError_t enqueue_rmsnorm_bf16_double(const float* x, std::uint32_t in_stride, const float* gain,
                                         float* y, std::uint32_t out_stride, std::uint32_t rows,
-                                        std::uint32_t width, float eps, cudaStream_t stream) {
-    if (!x || !y || rows == 0U || width == 0U || in_stride < width || out_stride < width) {
+                                        std::uint32_t width, float eps, cudaStream_t stream,
+                                        std::int8_t* a8_codes, float* a8_deltas, std::int32_t* a8_sums) {
+    if (!x || (!y && !a8_codes) || rows == 0U || width == 0U || in_stride < width ||
+        (y && out_stride < width)) {
         return cudaErrorInvalidValue;
     }
-    rmsnorm_bf16_double_kernel<<<rows, kRmsThreads, 0, stream>>>(x, in_stride, gain, y, out_stride, width, eps);
+    if (a8_codes != nullptr) {
+        if (!a8_deltas || (width % 32U) != 0U) return cudaErrorInvalidValue;
+        rmsnorm_bf16_double_kernel<true><<<rows, kRmsThreads, 0, stream>>>(
+            x, in_stride, gain, y, out_stride, width, eps, a8_codes, a8_deltas, a8_sums);
+    } else {
+        rmsnorm_bf16_double_kernel<false><<<rows, kRmsThreads, 0, stream>>>(
+            x, in_stride, gain, y, out_stride, width, eps, nullptr, nullptr, nullptr);
+    }
     return cudaGetLastError();
 }
 
@@ -2880,14 +3032,17 @@ cudaError_t enqueue_rope_interleaved_bf16(float* x, std::uint32_t rows, std::uin
                                           std::uint32_t dim_offset, std::uint32_t pairs,
                                           const float* cos_table, const float* sin_table,
                                           std::uint32_t pos0, const std::uint32_t* positions,
-                                          cudaStream_t stream, const std::uint32_t* d_pos0) {
+                                          cudaStream_t stream, const std::uint32_t* d_pos0,
+                                          std::uint16_t* dst_bf16, std::uint32_t dst_row_stride,
+                                          std::uint32_t dst_head_stride, std::uint32_t dst_dim_offset) {
     if (!x || !cos_table || !sin_table || rows == 0U || heads == 0U || pairs == 0U) {
         return cudaErrorInvalidValue;
     }
     const std::size_t total = static_cast<std::size_t>(rows) * heads * pairs;
     const unsigned blocks = static_cast<unsigned>((total + 255U) / 256U);
     rope_interleaved_bf16_kernel<<<blocks, 256U, 0, stream>>>(
-        x, rows, heads, row_stride, head_stride, dim_offset, pairs, cos_table, sin_table, pos0, positions, d_pos0);
+        x, rows, heads, row_stride, head_stride, dim_offset, pairs, cos_table, sin_table, pos0, positions, d_pos0,
+        dst_bf16, dst_row_stride, dst_head_stride, dst_dim_offset);
     return cudaGetLastError();
 }
 
@@ -2901,18 +3056,34 @@ cudaError_t enqueue_bf16_round_bias(float* y, const float* bias, std::uint32_t r
 }
 
 cudaError_t enqueue_swiglu_bf16(const float* gate, const float* up, float* out, std::size_t count,
-                                float limit, cudaStream_t stream) {
-    if (!gate || !up || !out || count == 0U) return cudaErrorInvalidValue;
-    const unsigned blocks = static_cast<unsigned>((count + 255U) / 256U);
-    swiglu_bf16_kernel<<<blocks, 256U, 0, stream>>>(gate, up, out, count, limit);
+                                float limit, cudaStream_t stream,
+                                std::int8_t* a8_codes, float* a8_deltas, std::int32_t* a8_sums) {
+    if (!gate || !up || (!out && !a8_codes) || count == 0U) return cudaErrorInvalidValue;
+    if (a8_codes != nullptr) {
+        if (!a8_deltas || (count % 32U) != 0U) return cudaErrorInvalidValue;
+        const std::size_t groups = count >> 5U;
+        const unsigned blocks = static_cast<unsigned>((groups + 7U) / 8U);
+        swiglu_bf16_a8_kernel<<<blocks, 256U, 0, stream>>>(gate, up, out, groups, limit, a8_codes, a8_deltas, a8_sums);
+    } else {
+        const unsigned blocks = static_cast<unsigned>((count + 255U) / 256U);
+        swiglu_bf16_kernel<<<blocks, 256U, 0, stream>>>(gate, up, out, count, limit);
+    }
     return cudaGetLastError();
 }
 
 cudaError_t enqueue_sigmoid_gate_bf16(const float* o, const float* gate, float* out, std::size_t count,
-                                      cudaStream_t stream) {
-    if (!o || !gate || !out || count == 0U) return cudaErrorInvalidValue;
-    const unsigned blocks = static_cast<unsigned>((count + 255U) / 256U);
-    sigmoid_gate_bf16_kernel<<<blocks, 256U, 0, stream>>>(o, gate, out, count);
+                                      cudaStream_t stream,
+                                      std::int8_t* a8_codes, float* a8_deltas, std::int32_t* a8_sums) {
+    if (!o || !gate || (!out && !a8_codes) || count == 0U) return cudaErrorInvalidValue;
+    if (a8_codes != nullptr) {
+        if (!a8_deltas || (count % 32U) != 0U) return cudaErrorInvalidValue;
+        const std::size_t groups = count >> 5U;
+        const unsigned blocks = static_cast<unsigned>((groups + 7U) / 8U);
+        sigmoid_gate_bf16_a8_kernel<<<blocks, 256U, 0, stream>>>(o, gate, out, groups, a8_codes, a8_deltas, a8_sums);
+    } else {
+        const unsigned blocks = static_cast<unsigned>((count + 255U) / 256U);
+        sigmoid_gate_bf16_kernel<<<blocks, 256U, 0, stream>>>(o, gate, out, count);
+    }
     return cudaGetLastError();
 }
 
@@ -3063,9 +3234,17 @@ cudaError_t enqueue_head_q8_linear_f32(const std::uint8_t* w, const float* x, fl
 }
 
 cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stream) {
-    if (!p.qt || !p.latent || !p.sinks || !p.out || p.rows == 0U || p.heads == 0U) {
+    if (!p.qt || !p.latent || !p.sinks || (!p.out && !p.out_a8_codes) || p.rows == 0U || p.heads == 0U) {
         return cudaErrorInvalidValue;
     }
+    if (p.out_a8_codes != nullptr && p.out_a8_deltas == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    auto finish_fallback_a8 = [&](cudaError_t err) -> cudaError_t {
+        if (err != cudaSuccess || p.out_a8_codes == nullptr) return err;
+        return dense::launch_quantize_a8(p.out, p.rows * p.heads, kMlaLat / 32U, kMlaLat,
+                                         p.out_a8_codes, p.out_a8_deltas, nullptr, kMlaLat, stream);
+    };
     if (p.fast_flash_prefill && p.positions == nullptr && p.slot_ids == nullptr) {
         const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(p.latent) & 15U) == 0U) &&
                                ((reinterpret_cast<std::uintptr_t>(p.qt) & 3U) == 0U);
@@ -3079,14 +3258,16 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
                 const dim3 grid((total_q + 63U) / 64U, 1U, 1U);
                 mla_attn_flash_bf16_v2_kernel<0><<<grid, 256U, sizeof(FlashMlaV2Smem), stream>>>(
                     p.qt, p.latent, p.sinks, p.out, nullptr, nullptr, 0U,
-                    p.rows, p.heads, p.pos0, p.window, p.ring_mask, p.scale, p.d_pos0, swa_align);
+                    p.rows, p.heads, p.pos0, p.window, p.ring_mask, p.scale, p.d_pos0, swa_align,
+                    p.out_a8_codes, p.out_a8_deltas, p.out_a8_only);
                 return cudaGetLastError();
             }
+            if (!p.out) return cudaErrorInvalidValue;
             const dim3 grid((p.rows + 31U) / 32U, p.heads);
             mla_attn_flash_bf16_kernel<<<grid, 256U, 0, stream>>>(
                 p.qt, p.latent, p.sinks, p.out, p.rows, p.heads, p.pos0, p.window, p.ring_mask, p.scale, p.d_pos0,
                 swa_align);
-            return cudaGetLastError();
+            return finish_fallback_a8(cudaGetLastError());
         }
         if (p.sparse_lists != nullptr && p.sparse_counts != nullptr && p.rows > 8U && aligned16 &&
             sparse_flash_mla_enabled()) {
@@ -3098,7 +3279,8 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
                     const dim3 grid((total_q + 63U) / 64U, 1U, 1U);
                     mla_attn_flash_bf16_v2_kernel<1><<<grid, 256U, sizeof(FlashMlaV2Smem), stream>>>(
                         p.qt, p.latent, p.sinks, p.out, p.sparse_lists, p.sparse_counts, p.list_stride,
-                        p.rows, p.heads, p.pos0, 0U, 0U, p.scale, p.d_pos0, false);
+                        p.rows, p.heads, p.pos0, 0U, 0U, p.scale, p.d_pos0, false,
+                        p.out_a8_codes, p.out_a8_deltas, p.out_a8_only);
                     return cudaGetLastError();
                 }
             } else if (p.heads <= 32U) {
@@ -3108,7 +3290,7 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
                     const dim3 grid(p.rows, 1U, 1U);
                     mla_attn_flash_bf16_v2_sparse32_kernel<<<grid, 256U, sizeof(FlashMlaSparse32Smem), stream>>>(
                         p.qt, p.latent, p.sinks, p.out, p.sparse_lists, p.sparse_counts, p.list_stride,
-                        p.rows, p.heads, p.scale);
+                        p.rows, p.heads, p.scale, p.out_a8_codes, p.out_a8_deltas, p.out_a8_only);
                     return cudaGetLastError();
                 }
             } else {
@@ -3118,12 +3300,14 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
                     const dim3 grid(p.rows, (p.heads + 63U) / 64U, 1U);
                     mla_attn_flash_bf16_v2_kernel<2><<<grid, 256U, sizeof(FlashMlaV2Smem), stream>>>(
                         p.qt, p.latent, p.sinks, p.out, p.sparse_lists, p.sparse_counts, p.list_stride,
-                        p.rows, p.heads, p.pos0, 0U, 0U, p.scale, p.d_pos0, false);
+                        p.rows, p.heads, p.pos0, 0U, 0U, p.scale, p.d_pos0, false,
+                        p.out_a8_codes, p.out_a8_deltas, p.out_a8_only);
                     return cudaGetLastError();
                 }
             }
         }
     }
+    if (!p.out) return cudaErrorInvalidValue;
     // Keep sliding-window wrapping rows (and d_pos0 SWA graphs) on mla_attn_split_kernel so 64-key split
     // boundaries stay row-invariant (0-ULP vs R=1) across window wraparound.
     const bool swa_wraps =
@@ -3206,9 +3390,9 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
             mla_attn_reduce_kernel<false><<<dim3(p.heads, p.rows), 128U, 0, stream>>>(
                 p.split_m, p.split_l, p.split_o, p.sinks, p.out, p.heads, num_splits);
         }
-        return cudaGetLastError();
+        return finish_fallback_a8(cudaGetLastError());
     }
-    return cudaSuccess;
+    return finish_fallback_a8(cudaSuccess);
 }
 
 cudaError_t enqueue_indexer_pool_groups(const IndexerPoolParams& p, cudaStream_t stream) {

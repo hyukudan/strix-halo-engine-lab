@@ -3,6 +3,7 @@
 
 #include "hc_collapse_rms.cuh"
 
+#include "dense/a8_helpers.cuh"
 #include "ops/norm/row_reduction.hpp"
 #include "strix/numeric/declared.hpp"
 
@@ -81,14 +82,15 @@ __global__ __launch_bounds__(32U * (MixRows + 1U)) void hc_mix_partial_kernel(
 }
 
 template <unsigned Streams, bool HasPost, bool HasComb, ::strix::hc::Store CollapseStore,
-          ::strix::hc::MixEpsilon MixEps, ::strix::ops::norm::OutputForm NormForm>
+          ::strix::hc::MixEpsilon MixEps, ::strix::ops::norm::OutputForm NormForm, bool StoreA8 = false>
 __global__ __launch_bounds__(kRmsLanes) void hc_mix_collapse_rms_kernel(
     const float* __restrict__ stream, const float* __restrict__ partial,
     const float* __restrict__ base, const float* __restrict__ scale,
     unsigned hidden, unsigned chunks, unsigned sinkhorn_iters,
     float pre_eps, float post_eps, float comb_eps, float post_mag,
     float mix_norm_eps, const float* __restrict__ gain, float rms_eps,
-    float* __restrict__ mixes, float* __restrict__ output, float* __restrict__ collapsed_out) {
+    float* __restrict__ mixes, float* __restrict__ output, float* __restrict__ collapsed_out,
+    std::int8_t* __restrict__ a8_codes, float* __restrict__ a8_deltas, std::int32_t* __restrict__ a8_sums) {
     constexpr unsigned post_rows = HasPost ? Streams : 0U;
     constexpr unsigned comb_rows = (HasPost && HasComb) ? (Streams * Streams) : 0U;
     constexpr unsigned mix_rows = Streams + post_rows + comb_rows;
@@ -170,15 +172,30 @@ __global__ __launch_bounds__(kRmsLanes) void hc_mix_collapse_rms_kernel(
         a = __fmaf_rn(v, v, a);
     }
 
-    // Stage 3: 256-lane LDS halving tree + declared 1 / sqrt(ss / hidden + rms_eps) + OutputForm store.
+    // Stage 3: 256-lane LDS halving tree + declared 1 / sqrt(ss / hidden + rms_eps) + OutputForm store (+ optional A8Store).
     const float ss = ::strix::ops::norm::lds_halving_sum<kRmsLanes>(sums, a);
     const float r = 1.0F / ::strix::numeric::declared_sqrt(ss / static_cast<float>(hidden) + rms_eps);
-    float* row_out = output + static_cast<std::size_t>(row) * hidden;
+    float* row_out = output ? (output + static_cast<std::size_t>(row) * hidden) : nullptr;
     const bool has_gain = (gain != nullptr);
-    for (unsigned i = threadIdx.x; i < hidden; i += kRmsLanes) {
-        const float v = collapsed[i];
-        const float wi = has_gain ? gain[i] : 1.0F;
-        row_out[i] = ::strix::ops::norm::finish<NormForm>(v * r, wi, has_gain);
+    if constexpr (StoreA8) {
+        const unsigned warp = threadIdx.x >> 5U;
+        const unsigned lane = threadIdx.x & 31U;
+        const unsigned groups = hidden >> 5U;
+        for (unsigned g = warp; g < groups; g += (kRmsLanes >> 5U)) {
+            const unsigned i = g * 32U + lane;
+            const float v = collapsed[i];
+            const float wi = has_gain ? gain[i] : 1.0F;
+            const float out_v = ::strix::ops::norm::finish<NormForm>(v * r, wi, has_gain);
+            if (row_out != nullptr) row_out[i] = out_v;
+            dense::detail::store_a8_group(out_v, a8_codes, a8_deltas, a8_sums,
+                                          static_cast<std::size_t>(row) * groups + g, lane);
+        }
+    } else {
+        for (unsigned i = threadIdx.x; i < hidden; i += kRmsLanes) {
+            const float v = collapsed[i];
+            const float wi = has_gain ? gain[i] : 1.0F;
+            row_out[i] = ::strix::ops::norm::finish<NormForm>(v * r, wi, has_gain);
+        }
     }
 }
 
@@ -308,11 +325,21 @@ cudaError_t launch_collapse_rms_typed(const FusedHcRmsView& v, cudaStream_t s) {
     const unsigned flat = kStreams * v.spec.hidden;
     const unsigned chunks = (flat + kChunk - 1U) / kChunk;
     const std::size_t smem = static_cast<std::size_t>(v.spec.hidden) * sizeof(float);
-    hc_mix_collapse_rms_kernel<kStreams, HasPost, HasComb, CollapseStore, MixEps, NormForm>
-        <<<dim3(v.rows), dim3(kRmsLanes), smem, s>>>(
-            v.stream, v.partial, v.base, v.scale, v.spec.hidden, chunks, v.spec.sinkhorn_iters,
-            v.spec.pre_eps, v.spec.post_eps, v.spec.comb_eps, v.spec.post_magnitude,
-            v.spec.norm_eps, v.gain, v.rms_eps, v.mixes, v.output, v.collapsed_out);
+    if (v.a8_codes != nullptr) {
+        hc_mix_collapse_rms_kernel<kStreams, HasPost, HasComb, CollapseStore, MixEps, NormForm, true>
+            <<<dim3(v.rows), dim3(kRmsLanes), smem, s>>>(
+                v.stream, v.partial, v.base, v.scale, v.spec.hidden, chunks, v.spec.sinkhorn_iters,
+                v.spec.pre_eps, v.spec.post_eps, v.spec.comb_eps, v.spec.post_magnitude,
+                v.spec.norm_eps, v.gain, v.rms_eps, v.mixes, v.output, v.collapsed_out,
+                v.a8_codes, v.a8_deltas, v.a8_sums);
+    } else {
+        hc_mix_collapse_rms_kernel<kStreams, HasPost, HasComb, CollapseStore, MixEps, NormForm, false>
+            <<<dim3(v.rows), dim3(kRmsLanes), smem, s>>>(
+                v.stream, v.partial, v.base, v.scale, v.spec.hidden, chunks, v.spec.sinkhorn_iters,
+                v.spec.pre_eps, v.spec.post_eps, v.spec.comb_eps, v.spec.post_magnitude,
+                v.spec.norm_eps, v.gain, v.rms_eps, v.mixes, v.output, v.collapsed_out,
+                nullptr, nullptr, nullptr);
+    }
     return cudaGetLastError();
 }
 
@@ -386,7 +413,10 @@ bool valid_fused_rms_view(const FusedHcRmsView& v) {
     if (!v.spec.valid() || v.spec.streams != 4U || v.spec.hidden == 0U || v.spec.hidden > 8192U ||
         (v.spec.flat() % kWave) != 0U || v.rows == 0U ||
         v.stream == nullptr || v.base == nullptr || v.scale == nullptr ||
-        v.partial == nullptr || v.mixes == nullptr || v.output == nullptr) {
+        v.partial == nullptr || v.mixes == nullptr || (v.output == nullptr && v.a8_codes == nullptr)) {
+        return false;
+    }
+    if (v.a8_codes != nullptr && (v.a8_deltas == nullptr || (v.spec.hidden % 32U) != 0U)) {
         return false;
     }
     if (v.spec.fn == ::strix::hc::FnType::f16 && v.fn_f16 == nullptr) return false;

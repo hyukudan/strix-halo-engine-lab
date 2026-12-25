@@ -4539,6 +4539,397 @@ void test_q8_a8_prefill_c1_parity(std::mt19937& rng) {
     }
 }
 
+void test_rtx_c1_phase2_fusions_parity(std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.0F, 0.5F);
+
+    // 1. Q8SplitPack Q8A8MultiOut sibling scatter (4 siblings with mixed tile boundaries + odd tail) -> 0-ULP vs single.
+    {
+        const std::uint32_t R = 133U, width = 256U;
+        const std::array<std::uint32_t, 4> segs{256U, 192U, 96U, 64U};  // total = 608 (crosses BN=128 tiles!)
+        const std::uint32_t total_out = segs[0] + segs[1] + segs[2] + segs[3];
+        const std::size_t row_bytes = static_cast<std::size_t>(width / 32U) * 34U;
+        const auto w_h = make_q8_0_matrix(total_out, width, rng);
+        std::vector<float> x_h(static_cast<std::size_t>(R) * width);
+        for (float& v : x_h) v = nd(rng);
+
+        DevBuf d_w(w_h.size()), d_x(x_h.size() * 4ULL),
+            d_codes(static_cast<std::size_t>(R) * width),
+            d_deltas(static_cast<std::size_t>(R) * (width / 32U) * 4ULL),
+            d_wc(cuda_q8a8::q8_split_code_bytes(total_out, width)),
+            d_ws(cuda_q8a8::q8_split_scale_count(total_out, width) * sizeof(std::uint16_t)),
+            d_ref(static_cast<std::size_t>(R) * total_out * 4ULL);
+        d_w.upload(w_h.data(), d_w.bytes);
+        d_x.upload(x_h.data(), d_x.bytes);
+        ck(cuda_q8a8::launch_quantize_a8(d_x.as<float>(), R, width / 32U, width,
+                                         d_codes.as<std::int8_t>(), d_deltas.as<float>(), nullptr, width, nullptr),
+           "c1p2 multi quant");
+        ck(cuda_q8a8::launch_q8_0_split_pack(d_w.as<std::uint8_t>(), row_bytes, total_out, width,
+                                             d_wc.as<std::int8_t>(), d_ws.as<std::uint16_t>(), nullptr),
+           "c1p2 multi split_pack");
+
+        cuda_q8a8::SplitQ8A8GemmDesc ref_d{};
+        ref_d.w_codes = d_wc.as<std::int8_t>();
+        ref_d.w_scales = d_ws.as<std::uint16_t>();
+        ref_d.count = total_out;
+        ref_d.per_group = total_out;
+        ref_d.width = width;
+        ref_d.codes = d_codes.as<std::int8_t>();
+        ref_d.deltas = d_deltas.as<float>();
+        ref_d.rows = R;
+        ref_d.x_stride = width;
+        ref_d.out = d_ref.as<float>();
+        ref_d.out_stride = total_out;
+        ref_d.round_bf16 = true;
+        ck(cuda_q8a8::launch_q8_0_split_a8_gemm_prefill(ref_d, nullptr), "c1p2 multi ref");
+
+        std::array<DevBuf, 4> d_ys = {
+            DevBuf(static_cast<std::size_t>(R) * segs[0] * 4ULL),
+            DevBuf(static_cast<std::size_t>(R) * segs[1] * 4ULL),
+            DevBuf(static_cast<std::size_t>(R) * segs[2] * 4ULL),
+            DevBuf(static_cast<std::size_t>(R) * segs[3] * 4ULL),
+        };
+        cuda_q8a8::SplitQ8A8GemmDesc md = ref_d;
+        md.out = nullptr;
+        md.multi_out.n = 4U;
+        std::uint32_t acc_o = 0U;
+        for (std::uint32_t s = 0U; s < 4U; ++s) {
+            acc_o += segs[s];
+            md.multi_out.out[s] = d_ys[s].as<float>();
+            md.multi_out.out_stride[s] = segs[s];
+            md.multi_out.row_end[s] = acc_o;
+        }
+        ck(cuda_q8a8::launch_q8_0_split_a8_gemm_prefill(md, nullptr), "c1p2 multi fused");
+        ck(cudaDeviceSynchronize(), "c1p2 multi sync");
+
+        const auto h_ref = d_ref.download<float>(static_cast<std::size_t>(R) * total_out);
+        std::size_t diffs = 0U;
+        std::uint32_t base = 0U;
+        for (std::uint32_t s = 0U; s < 4U; ++s) {
+            const auto hy = d_ys[s].download<float>(static_cast<std::size_t>(R) * segs[s]);
+            for (std::uint32_t r = 0U; r < R; ++r) {
+                for (std::uint32_t c = 0U; c < segs[s]; ++c) {
+                    const float a = h_ref[static_cast<std::size_t>(r) * total_out + base + c];
+                    const float b = hy[static_cast<std::size_t>(r) * segs[s] + c];
+                    if (std::bit_cast<std::uint32_t>(a) != std::bit_cast<std::uint32_t>(b)) ++diffs;
+                }
+            }
+            base += segs[s];
+        }
+        expect(diffs == 0U, "C1P2 Q8SplitPack MultiOut 4-way bit_diffs=" + std::to_string(diffs));
+        std::cout << "[PASS] C1P2 Q8SplitPack MultiOut 4-way (R=133, 256+192+96+64): bit_diffs=0\n";
+    }
+
+    // 2. Direct BF16 strided-group attn_k_b -> qt + fused RoPE dst_bf16 -> 0-ULP vs FP32 q_lat + pack_mla_query_bf16.
+    {
+        const std::uint32_t R = 131U, H = 4U, qk_nope = 192U, qk_rope = 64U, qk = 256U, kl = 512U, row_w = 576U;
+        const std::size_t row_bytes = static_cast<std::size_t>(qk_nope / 32U) * 34U;
+        const auto w_h = make_q8_0_matrix(H * kl, qk_nope, rng);
+        std::vector<float> qv_h(static_cast<std::size_t>(R) * H * qk);
+        for (float& v : qv_h) v = strix::numeric::round_to_bf16(nd(rng));
+        std::vector<float> cos_h(static_cast<std::size_t>(R + 16U) * (qk_rope / 2U));
+        std::vector<float> sin_h(cos_h.size());
+        for (std::size_t i = 0; i < cos_h.size(); ++i) {
+            const float ang = 0.01F * static_cast<float>(i);
+            cos_h[i] = strix::numeric::round_to_bf16(std::cos(ang));
+            sin_h[i] = strix::numeric::round_to_bf16(std::sin(ang));
+        }
+
+        DevBuf d_w(w_h.size()), d_qv_ref(qv_h.size() * 4ULL), d_qv_dir(qv_h.size() * 4ULL),
+            d_cos(cos_h.size() * 4ULL), d_sin(sin_h.size() * 4ULL),
+            d_codes(static_cast<std::size_t>(R) * H * qk_nope),
+            d_deltas(static_cast<std::size_t>(R) * H * (qk_nope / 32U) * 4ULL),
+            d_wc(cuda_q8a8::q8_split_code_bytes(H * kl, qk_nope)),
+            d_ws(cuda_q8a8::q8_split_scale_count(H * kl, qk_nope) * sizeof(std::uint16_t)),
+            d_qlat(static_cast<std::size_t>(R) * H * kl * 4ULL),
+            d_qt_ref(static_cast<std::size_t>(R) * H * row_w * 2ULL),
+            d_qt_split(static_cast<std::size_t>(R) * H * row_w * 2ULL),
+            d_qt_raw(static_cast<std::size_t>(R) * H * row_w * 2ULL);
+        d_w.upload(w_h.data(), d_w.bytes);
+        d_qv_ref.upload(qv_h.data(), d_qv_ref.bytes);
+        d_qv_dir.upload(qv_h.data(), d_qv_dir.bytes);
+        d_cos.upload(cos_h.data(), d_cos.bytes);
+        d_sin.upload(sin_h.data(), d_sin.bytes);
+        ck(cuda_q8a8::launch_q8_0_split_pack(d_w.as<std::uint8_t>(), row_bytes, H * kl, qk_nope,
+                                             d_wc.as<std::int8_t>(), d_ws.as<std::uint16_t>(), nullptr),
+           "c1p2 kb split_pack");
+        ck(cuda_q8a8::launch_quantize_a8(d_qv_ref.as<float>(), R * H, qk_nope / 32U, qk,
+                                         d_codes.as<std::int8_t>(), d_deltas.as<float>(), nullptr, qk_nope, nullptr),
+           "c1p2 kb quant");
+
+        // Reference: in-place RoPE + FP32 q_lat + pack_mla_query_bf16.
+        ck(cuda_mla::enqueue_rope_interleaved_bf16(d_qv_ref.as<float>(), R, H, H * qk, qk, qk_nope, qk_rope / 2U,
+                                                   d_cos.as<float>(), d_sin.as<float>(), 7U, nullptr, nullptr),
+           "c1p2 rope ref");
+        cuda_q8a8::SplitQ8A8GemmDesc sd{};
+        sd.w_codes = d_wc.as<std::int8_t>();
+        sd.w_scales = d_ws.as<std::uint16_t>();
+        sd.count = H * kl;
+        sd.per_group = kl;
+        sd.width = qk_nope;
+        sd.codes = d_codes.as<std::int8_t>();
+        sd.deltas = d_deltas.as<float>();
+        sd.rows = R;
+        sd.x_stride = H * qk_nope;
+        sd.out = d_qlat.as<float>();
+        sd.out_stride = H * kl;
+        sd.round_bf16 = true;
+        ck(cuda_q8a8::launch_q8_0_split_a8_gemm_prefill(sd, nullptr), "c1p2 kb ref");
+        ck(cuda_mla::enqueue_pack_mla_query_bf16(d_qlat.as<float>(), d_qv_ref.as<float>(), d_qt_ref.as<std::uint16_t>(),
+                                                 R, H, kl, qk_nope, qk_rope, nullptr),
+           "c1p2 pack ref");
+
+        // Fused Split: RoPE direct dst_bf16 -> qt + SplitQ8A8 direct out_bf16 -> qt (zero q_lat, zero pack!).
+        ck(cuda_mla::enqueue_rope_interleaved_bf16(d_qv_dir.as<float>(), R, H, H * qk, qk, qk_nope, qk_rope / 2U,
+                                                   d_cos.as<float>(), d_sin.as<float>(), 7U, nullptr, nullptr, nullptr,
+                                                   d_qt_split.as<std::uint16_t>(), H * row_w, row_w, kl),
+           "c1p2 rope dir split");
+        cuda_q8a8::SplitQ8A8GemmDesc sd_dir = sd;
+        sd_dir.out = nullptr;
+        sd_dir.out_bf16 = d_qt_split.as<std::uint16_t>();
+        sd_dir.out_stride = H * row_w;
+        sd_dir.out_group_stride = row_w;
+        ck(cuda_q8a8::launch_q8_0_split_a8_gemm_prefill(sd_dir, nullptr), "c1p2 kb dir split");
+
+        // Fused Raw: RoPE direct dst_bf16 -> qt + RawQ8A8 direct out_bf16 -> qt.
+        ck(cuda_mla::enqueue_rope_interleaved_bf16(d_qv_dir.as<float>(), R, H, H * qk, qk, qk_nope, qk_rope / 2U,
+                                                   d_cos.as<float>(), d_sin.as<float>(), 7U, nullptr, nullptr, nullptr,
+                                                   d_qt_raw.as<std::uint16_t>(), H * row_w, row_w, kl),
+           "c1p2 rope dir raw");
+        cuda_q8a8::RawQ8A8GemmDesc rd_dir{};
+        rd_dir.weight = d_w.as<std::uint8_t>();
+        rd_dir.weight_row_bytes = row_bytes;
+        rd_dir.count = H * kl;
+        rd_dir.per_group = kl;
+        rd_dir.width = qk_nope;
+        rd_dir.codes = d_codes.as<std::int8_t>();
+        rd_dir.deltas = d_deltas.as<float>();
+        rd_dir.rows = R;
+        rd_dir.x_stride = H * qk_nope;
+        rd_dir.out_bf16 = d_qt_raw.as<std::uint16_t>();
+        rd_dir.out_stride = H * row_w;
+        rd_dir.out_group_stride = row_w;
+        rd_dir.round_bf16 = true;
+        ck(cuda_q8a8::launch_q8_0_a8_gemm_prefill(rd_dir, nullptr), "c1p2 kb dir raw");
+        ck(cudaDeviceSynchronize(), "c1p2 kb dir sync");
+
+        const std::size_t n_qt = static_cast<std::size_t>(R) * H * row_w;
+        const auto h_ref = d_qt_ref.download<std::uint16_t>(n_qt);
+        const auto h_spl = d_qt_split.download<std::uint16_t>(n_qt);
+        const auto h_raw = d_qt_raw.download<std::uint16_t>(n_qt);
+        std::size_t spl_diffs = 0U, raw_diffs = 0U;
+        for (std::size_t i = 0; i < n_qt; ++i) {
+            if (h_ref[i] != h_spl[i]) ++spl_diffs;
+            if (h_ref[i] != h_raw[i]) ++raw_diffs;
+        }
+        expect(spl_diffs == 0U && raw_diffs == 0U,
+               "C1P2 direct BF16 qt diffs: split=" + std::to_string(spl_diffs) + " raw=" + std::to_string(raw_diffs));
+        std::cout << "[PASS] C1P2 direct BF16 qt (attn_k_b + RoPE, R=131, H=4): split_diffs=0 raw_diffs=0\n";
+    }
+
+    // 3. Producer-side A8Store 0-ULP parity: HC collapse+RMSNorm, RMSNorm in-place, sigmoid_gate, swiglu, FlashMLA v2 (dense + sparse32).
+    {
+        const std::uint32_t R = 67U, hidden = 512U, groups = hidden / 32U;
+        std::vector<float> stream_h(static_cast<std::size_t>(R) * 4U * hidden);
+        std::vector<float> fn_h(8U * 4U * hidden), base_h(8U), scale_h(2U, 0.25F), gain_h(hidden);
+        std::vector<float> a_h(static_cast<std::size_t>(R) * hidden), b_h(static_cast<std::size_t>(R) * hidden);
+        for (float& v : stream_h) v = nd(rng);
+        for (float& v : fn_h) v = nd(rng) * 0.1F;
+        for (float& v : base_h) v = nd(rng) * 0.1F;
+        for (float& v : gain_h) v = 1.0F + nd(rng) * 0.1F;
+        for (float& v : a_h) v = nd(rng);
+        for (float& v : b_h) v = nd(rng);
+
+        strix::hc::Spec spec{};
+        spec.streams = 4U;
+        spec.hidden = hidden;
+        spec.site = strix::hc::Site::sublayer;
+        spec.comb = strix::hc::Comb::identity;
+        spec.fn = strix::hc::FnType::f32;
+        spec.store = strix::hc::Store::bf16;
+        spec.pre_eps = spec.post_eps = 1e-6F;
+        spec.norm_eps = 1e-5F;
+
+        DevBuf d_stream(stream_h.size() * 4ULL), d_fn(fn_h.size() * 4ULL), d_base(base_h.size() * 4ULL),
+            d_scale(scale_h.size() * 4ULL), d_gain(gain_h.size() * 4ULL),
+            d_part(cuda_hc::mix_partial_floats(spec, R) * 4ULL),
+            d_mix(static_cast<std::size_t>(R) * 8U * 4ULL),
+            d_y_ref(static_cast<std::size_t>(R) * hidden * 4ULL),
+            d_y_fus(static_cast<std::size_t>(R) * hidden * 4ULL),
+            d_c_ref(static_cast<std::size_t>(R) * hidden),
+            d_d_ref(static_cast<std::size_t>(R) * groups * 4ULL),
+            d_c_fus(static_cast<std::size_t>(R) * hidden),
+            d_d_fus(static_cast<std::size_t>(R) * groups * 4ULL),
+            d_a(a_h.size() * 4ULL), d_b(b_h.size() * 4ULL);
+        d_stream.upload(stream_h.data(), d_stream.bytes);
+        d_fn.upload(fn_h.data(), d_fn.bytes);
+        d_base.upload(base_h.data(), d_base.bytes);
+        d_scale.upload(scale_h.data(), d_scale.bytes);
+        d_gain.upload(gain_h.data(), d_gain.bytes);
+        d_a.upload(a_h.data(), d_a.bytes);
+        d_b.upload(b_h.data(), d_b.bytes);
+
+        auto check_a8_exact = [&](const char* label, std::size_t n_elems) {
+            const auto cr = d_c_ref.download<std::int8_t>(n_elems);
+            const auto cf = d_c_fus.download<std::int8_t>(n_elems);
+            const auto dr = d_d_ref.download<float>(n_elems / 32U);
+            const auto df = d_d_fus.download<float>(n_elems / 32U);
+            std::size_t cdiff = 0U, ddiff = 0U;
+            for (std::size_t i = 0; i < n_elems; ++i)
+                if (cr[i] != cf[i]) ++cdiff;
+            for (std::size_t i = 0; i < n_elems / 32U; ++i)
+                if (std::bit_cast<std::uint32_t>(dr[i]) != std::bit_cast<std::uint32_t>(df[i])) ++ddiff;
+            expect(cdiff == 0U && ddiff == 0U,
+                   std::string(label) + ": cdiff=" + std::to_string(cdiff) + " ddiff=" + std::to_string(ddiff));
+            std::cout << "[PASS] C1P2 A8Store " << label << ": code_diffs=0 delta_diffs=0\n";
+        };
+
+        // 3a. HC mix_collapse_rms A8Store
+        cuda_hc::FusedHcRmsView hv{};
+        hv.spec = spec;
+        hv.rows = R;
+        hv.stream = d_stream.as<float>();
+        hv.fn_f32 = d_fn.as<float>();
+        hv.base = d_base.as<float>();
+        hv.scale = d_scale.as<float>();
+        hv.gain = d_gain.as<float>();
+        hv.rms_eps = 1e-5F;
+        hv.partial = d_part.as<float>();
+        hv.mixes = d_mix.as<float>();
+        hv.output = d_y_ref.as<float>();
+        ck(cuda_hc::enqueue_mix_collapse_rms(hv, nullptr), "c1p2 hc ref");
+        ck(cuda_q8a8::launch_quantize_a8(d_y_ref.as<float>(), R, groups, hidden,
+                                         d_c_ref.as<std::int8_t>(), d_d_ref.as<float>(), nullptr, hidden, nullptr),
+           "c1p2 hc q ref");
+        hv.output = d_y_fus.as<float>();
+        hv.a8_codes = d_c_fus.as<std::int8_t>();
+        hv.a8_deltas = d_d_fus.as<float>();
+        ck(cuda_hc::enqueue_mix_collapse_rms(hv, nullptr), "c1p2 hc fus");
+        ck(cudaDeviceSynchronize(), "c1p2 hc sync");
+        expect(compare_f32(d_y_ref.download<float>(std::size_t{R} * hidden),
+                           d_y_fus.download<float>(std::size_t{R} * hidden)).bit_diffs == 0U,
+               "C1P2 HC f32 out diffs");
+        check_a8_exact("hc_mix_collapse_rms", std::size_t{R} * hidden);
+
+        // 3b. RMSNorm in-place A8Store
+        d_y_ref.upload(a_h.data(), d_y_ref.bytes);
+        d_y_fus.upload(a_h.data(), d_y_fus.bytes);
+        ck(cuda_mla::enqueue_rmsnorm_bf16_double(d_y_ref.as<float>(), hidden, d_gain.as<float>(),
+                                                 d_y_ref.as<float>(), hidden, R, hidden, 1e-5F, nullptr),
+           "c1p2 rms ref");
+        ck(cuda_q8a8::launch_quantize_a8(d_y_ref.as<float>(), R, groups, hidden,
+                                         d_c_ref.as<std::int8_t>(), d_d_ref.as<float>(), nullptr, hidden, nullptr),
+           "c1p2 rms q ref");
+        ck(cuda_mla::enqueue_rmsnorm_bf16_double(d_y_fus.as<float>(), hidden, d_gain.as<float>(),
+                                                 d_y_fus.as<float>(), hidden, R, hidden, 1e-5F, nullptr,
+                                                 d_c_fus.as<std::int8_t>(), d_d_fus.as<float>()),
+           "c1p2 rms fus");
+        ck(cudaDeviceSynchronize(), "c1p2 rms sync");
+        expect(compare_f32(d_y_ref.download<float>(std::size_t{R} * hidden),
+                           d_y_fus.download<float>(std::size_t{R} * hidden)).bit_diffs == 0U,
+               "C1P2 rms in-place f32 diffs");
+        check_a8_exact("rmsnorm_bf16_double(in-place)", std::size_t{R} * hidden);
+
+        // 3c. sigmoid_gate_bf16 A8Store (out = nullptr)
+        ck(cuda_mla::enqueue_sigmoid_gate_bf16(d_a.as<float>(), d_b.as<float>(), d_y_ref.as<float>(),
+                                               std::size_t{R} * hidden, nullptr),
+           "c1p2 sig ref");
+        ck(cuda_q8a8::launch_quantize_a8(d_y_ref.as<float>(), R, groups, hidden,
+                                         d_c_ref.as<std::int8_t>(), d_d_ref.as<float>(), nullptr, hidden, nullptr),
+           "c1p2 sig q ref");
+        ck(cuda_mla::enqueue_sigmoid_gate_bf16(d_a.as<float>(), d_b.as<float>(), nullptr,
+                                               std::size_t{R} * hidden, nullptr,
+                                               d_c_fus.as<std::int8_t>(), d_d_fus.as<float>()),
+           "c1p2 sig fus");
+        ck(cudaDeviceSynchronize(), "c1p2 sig sync");
+        check_a8_exact("sigmoid_gate_bf16(out=null)", std::size_t{R} * hidden);
+
+        // 3d. swiglu_bf16 A8Store (out = nullptr)
+        const float glu_no_clamp = std::numeric_limits<float>::infinity();
+        ck(cuda_mla::enqueue_swiglu_bf16(d_a.as<float>(), d_b.as<float>(), d_y_ref.as<float>(),
+                                         std::size_t{R} * hidden, glu_no_clamp, nullptr),
+           "c1p2 glu ref");
+        ck(cuda_q8a8::launch_quantize_a8(d_y_ref.as<float>(), R, groups, hidden,
+                                         d_c_ref.as<std::int8_t>(), d_d_ref.as<float>(), nullptr, hidden, nullptr),
+           "c1p2 glu q ref");
+        ck(cuda_mla::enqueue_swiglu_bf16(d_a.as<float>(), d_b.as<float>(), nullptr,
+                                         std::size_t{R} * hidden, glu_no_clamp, nullptr,
+                                         d_c_fus.as<std::int8_t>(), d_d_fus.as<float>()),
+           "c1p2 glu fus");
+        ck(cudaDeviceSynchronize(), "c1p2 glu sync");
+        check_a8_exact("swiglu_bf16(out=null)", std::size_t{R} * hidden);
+    }
+
+    // 3e. FlashMLA v2 (dense/SWA + sparse32) A8Store 0-ULP parity vs FP32 out + launch_quantize_a8.
+    {
+        const std::uint32_t R = 37U, H = 32U, kl = 512U, row_w = 576U, kv_len = 128U;
+        std::vector<std::uint16_t> h_qt(static_cast<std::size_t>(R) * H * row_w);
+        std::vector<std::uint16_t> h_lat(static_cast<std::size_t>(kv_len) * row_w);
+        std::vector<float> h_sinks(H, 0.1F);
+        std::vector<std::uint32_t> h_lists(static_cast<std::size_t>(R) * kv_len);
+        std::vector<std::uint32_t> h_counts(R, 97U);
+        for (auto& v : h_qt) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.4F);
+        for (auto& v : h_lat) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.4F);
+        for (std::uint32_t r = 0U; r < R; ++r) {
+            for (std::uint32_t j = 0U; j < kv_len; ++j) h_lists[static_cast<std::size_t>(r) * kv_len + j] = j;
+        }
+        const std::size_t n_out = static_cast<std::size_t>(R) * H * kl;
+        DevBuf d_qt(h_qt.size() * 2ULL), d_lat(h_lat.size() * 2ULL), d_sinks(H * 4ULL),
+            d_lists(h_lists.size() * 4ULL), d_counts(R * 4ULL),
+            d_out(n_out * 4ULL), d_c_ref(n_out), d_d_ref((n_out / 32U) * 4ULL),
+            d_c_fus(n_out), d_d_fus((n_out / 32U) * 4ULL);
+        d_qt.upload(h_qt.data(), d_qt.bytes);
+        d_lat.upload(h_lat.data(), d_lat.bytes);
+        d_sinks.upload(h_sinks.data(), d_sinks.bytes);
+        d_lists.upload(h_lists.data(), d_lists.bytes);
+        d_counts.upload(h_counts.data(), d_counts.bytes);
+
+        auto verify_flash_a8 = [&](const char* label, bool sparse) {
+            cuda_mla::MlaAttentionParams ap{};
+            ap.qt = d_qt.as<std::uint16_t>();
+            ap.latent = d_lat.as<std::uint16_t>();
+            ap.sinks = d_sinks.as<float>();
+            ap.out = d_out.as<float>();
+            ap.rows = R;
+            ap.heads = H;
+            ap.pos0 = 64U;
+            ap.window = sparse ? 0U : 64U;
+            ap.ring_mask = sparse ? 0U : (kv_len - 1U);
+            ap.scale = 0.0625F;
+            ap.fast_flash_prefill = true;
+            if (sparse) {
+                ap.sparse_lists = d_lists.as<std::uint32_t>();
+                ap.sparse_counts = d_counts.as<std::uint32_t>();
+                ap.list_stride = kv_len;
+            }
+            ck(cuda_mla::enqueue_mla_attention(ap, nullptr), "c1p2 mla ref");
+            ck(cuda_q8a8::launch_quantize_a8(d_out.as<float>(), R * H, kl / 32U, kl,
+                                             d_c_ref.as<std::int8_t>(), d_d_ref.as<float>(), nullptr, kl, nullptr),
+               "c1p2 mla q ref");
+
+            ap.out_a8_codes = d_c_fus.as<std::int8_t>();
+            ap.out_a8_deltas = d_d_fus.as<float>();
+            ap.out_a8_only = true;
+            ck(cuda_mla::enqueue_mla_attention(ap, nullptr), "c1p2 mla fus");
+            ck(cudaDeviceSynchronize(), "c1p2 mla sync");
+
+            const auto cr = d_c_ref.download<std::int8_t>(n_out);
+            const auto cf = d_c_fus.download<std::int8_t>(n_out);
+            const auto dr = d_d_ref.download<float>(n_out / 32U);
+            const auto df = d_d_fus.download<float>(n_out / 32U);
+            std::size_t cdiff = 0U, ddiff = 0U;
+            for (std::size_t i = 0; i < n_out; ++i)
+                if (cr[i] != cf[i]) ++cdiff;
+            for (std::size_t i = 0; i < n_out / 32U; ++i)
+                if (std::bit_cast<std::uint32_t>(dr[i]) != std::bit_cast<std::uint32_t>(df[i])) ++ddiff;
+            expect(cdiff == 0U && ddiff == 0U,
+                   std::string(label) + ": cdiff=" + std::to_string(cdiff) + " ddiff=" + std::to_string(ddiff));
+            std::cout << "[PASS] C1P2 A8Store " << label << ": code_diffs=0 delta_diffs=0\n";
+        };
+        verify_flash_a8("FlashMLA v2 SWA(H=32,R=37)", false);
+        verify_flash_a8("FlashMLA v2 sparse32(H=32,R=37)", true);
+    }
+}
+
 void run_q8_a8_prefill_r2048_benchmarks(std::mt19937& rng) {
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
@@ -5045,6 +5436,52 @@ void test_int4_g128_moe_imma_c2_parity(std::mt19937& rng) {
     } else {
         std::cout << "[PASS] C2 int4_g128 MoE IMMA v2 (L=1536,I=1536,E=8,K=4,R=73): raw_diffs=" << raw_diffs
                   << " comb_diffs=" << comb_diffs << "\n";
+        // Also verify policy-driven MoeBindings::raw_bf16=true when STRIX_CUDA_INT4_RAW_BF16 is unset.
+        const char* raw_env = ::strix::envcfg::lookup_unrecorded("STRIX_CUDA_INT4_RAW_BF16");
+        if (raw_env == nullptr || raw_env[0] == '\0') {
+            mb.raw_bf16 = true;
+            ck(cuda_g128::enqueue_moe_prefill_a8_imma(ms, mb, csr, a8s), "c2 moe prefill a8 imma raw_bf16");
+            ck(cudaDeviceSynchronize(), "c2 moe raw_bf16 sync");
+            const auto gpu_comb_bf16 = d_comb.download<float>(std::size_t{R} * L);
+            std::size_t bf16_diffs = 0U;
+            std::vector<float> got_bf16_all;
+            for (const std::uint32_t r : sample_rows) {
+                const auto qx = a8::quantize_f32(std::span(x).subspan(std::size_t{r} * L, L));
+                std::vector<std::vector<float>> slot_raw(K, std::vector<float>(L));
+                for (std::uint32_t k = 0U; k < K; ++k) {
+                    const std::uint32_t e = routes[std::size_t{r} * K + k];
+                    for (std::uint32_t i = 0U; i < I; ++i) {
+                        const std::uint8_t* gr = gate_h.data() + (std::size_t{e} * I + i) * row_stride_l;
+                        const std::uint8_t* ur = up_h.data() + (std::size_t{e} * I + i) * row_stride_l;
+                        const float gv = a8_int4_g128_fma_oracle_row(gr, L, qx.codes.data(), qx.deltas.data(), qx.sums.data());
+                        const float uv = a8_int4_g128_fma_oracle_row(ur, L, qx.codes.data(), qx.deltas.data(), qx.sums.data());
+                        act_f[i] = strix::moe::declared_math::swiglu_clamped(gv, uv, 10.0F);
+                    }
+                    const auto qa = a8::quantize_f32(act_f);
+                    for (std::uint32_t d = 0U; d < L; ++d) {
+                        const std::uint8_t* dr = down_h.data() + (std::size_t{e} * L + d) * row_stride_i;
+                        slot_raw[k][d] = a8_int4_g128_fma_oracle_row(dr, I, qa.codes.data(), qa.deltas.data(), qa.sums.data());
+                    }
+                }
+                for (std::uint32_t d = 0U; d < L; ++d) {
+                    float acc_bf16 = 0.0F;
+                    for (std::uint32_t k = 0U; k < K; ++k) {
+                        const float w = rweights[std::size_t{r} * K + k];
+                        const float term_b = strix::numeric::round_to_bf16(strix::numeric::round_to_bf16(slot_raw[k][d]) * w);
+                        acc_bf16 = strix::numeric::round_to_bf16(acc_bf16 + term_b);
+                    }
+                    const float got_c = gpu_comb_bf16[std::size_t{r} * L + d];
+                    got_bf16_all.push_back(got_c);
+                    if (std::bit_cast<std::uint32_t>(acc_bf16) != std::bit_cast<std::uint32_t>(got_c)) ++bf16_diffs;
+                }
+            }
+            const auto mb_m = compare_f32(ref_comb_all, got_bf16_all);
+            expect(bf16_diffs == 0U && mb_m.cosine > 0.99999,
+                   "C2 MoeBindings::raw_bf16=true parity failed: diffs=" + std::to_string(bf16_diffs));
+            std::cout << "[PASS] C2 int4_g128 MoE IMMA v2 (MoeBindings::raw_bf16=true): bf16_oracle_diffs="
+                      << bf16_diffs << " vs_f32_raw_cos=" << std::setprecision(9) << mb_m.cosine
+                      << " max_abs=" << mb_m.max_abs << "\n";
+        }
     }
 }
 
@@ -5233,6 +5670,7 @@ int main(int argc, char** argv) {
             run_c2_imma_r2048_benchmarks(rng);
         } else if (q8_prefill_only) {
             test_q8_a8_prefill_c1_parity(rng);
+            test_rtx_c1_phase2_fusions_parity(rng);
             run_q8_a8_prefill_r2048_benchmarks(rng);
         } else if (sparse_flashmla_only) {
             test_sparse_flashmla_and_indexer_parity(rng);
@@ -5255,6 +5693,7 @@ int main(int argc, char** argv) {
             test_sparse_flashmla_and_indexer_parity(rng);
             test_int4_g128_prefill_r2048_scaling(rng);
             test_q8_a8_prefill_c1_parity(rng);
+            test_rtx_c1_phase2_fusions_parity(rng);
             test_int4_g128_moe_imma_c2_parity(rng);
             test_int4_g128_linear_rows_parity(rng);
             if (!check_only) {
