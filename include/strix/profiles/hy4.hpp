@@ -209,8 +209,50 @@ struct Regime {
 // Legacy rank callers can describe the shape, but cannot match a timed row without a complete execution key.
 inline constexpr std::string_view single_greedy_8k = "hip/rank/single/full/greedy/8384/64";
 
+[[nodiscard]] inline Device device_of(std::string_view arch) {  // gcnArchName / CUDA SM target; features after ':' ignored
+    const auto colon = arch.find(':');
+    std::string_view base = arch.substr(0, colon);
+    bool cuda_prefixed = false;
+    if (base == "cuda") {
+        if (colon == std::string_view::npos) return Device::cuda;
+        const auto rest = arch.substr(colon + 1U);
+        base = rest.substr(0, rest.find(':'));
+        cuda_prefixed = true;
+    }
+    if (!cuda_prefixed && base == "gfx1151") return Device::gfx1151;
+    if (base == "sm_120" || base == "sm_120a" || base == "sm_120f" ||
+        base == "sm_121" || base == "sm_121a" || base == "sm_121f" ||
+        base == "compute_120" || base == "compute_120a" || base == "compute_120f" ||
+        base == "compute_121" || base == "compute_121a" || base == "compute_121f")
+        return Device::sm_120;
+    const auto is_cuda_arch = [](std::string_view s, std::string_view prefix) {
+        if (!s.starts_with(prefix)) return false;
+        auto tail = s.substr(prefix.size());
+        if (tail.empty()) return false;
+        if (tail.back() == 'a' || tail.back() == 'f') tail.remove_suffix(1U);
+        if (tail.empty()) return false;
+        for (const char ch : tail) {
+            if (ch < '0' || ch > '9') return false;
+        }
+        return true;
+    };
+    if (is_cuda_arch(base, "sm_") || is_cuda_arch(base, "compute_"))
+        return Device::cuda;
+    return Device::unknown;
+}
+[[nodiscard]] inline const char* device_name(Device d) {
+    switch (d) {
+        case Device::gfx1151: return "gfx1151";
+        case Device::sm_120:  return "sm_120";
+        case Device::cuda:    return "cuda";
+        case Device::unknown: break;
+    }
+    return "unknown device";
+}
+[[nodiscard]] inline const char* topology_name(Topology t) { return t == Topology::pair ? "pair (layer split)" : "one node"; }
+
 struct RankExecution {
-    std::string_view device;  // strix::device::hip_cost_device_identity()
+    std::string_view device;  // strix::device::{hip,cuda}_cost_device_identity()
     std::string_view pack;    // identity of the loaded weight pack
     std::uint32_t prompt_tokens = 0, context_capacity = 0, generated_tokens = 0, repeat = 1;
     // The decode the generated tokens run ("mtp": exact speculative decode by the pack's next-token block; "plain": one
@@ -247,8 +289,9 @@ inline constexpr std::string_view kRankRoute = "rank/single/full/device-greedy";
     if (rank.pack.empty()) return {};
     const auto timing = rank_timing_settings(rank, inputs);
     if (!timing) return {};
+    const Device dev = device_of(rank.device.substr(0, rank.device.find('|')));
     const std::string settings = "route=" + std::string(kRankRoute) + ",pack=" + std::string(rank.pack) + "," + *timing;
-    return sp::ladder_execution({"hip", rank.device, rank_workload(rank), settings});
+    return sp::ladder_execution({backend_name(dev), rank.device, rank_workload(rank), settings});
 }
 
 // The promotion key of the same run (Regime::promotion_execution): the same backend, device product, workload and timing
@@ -260,7 +303,8 @@ inline constexpr std::string_view kRankRoute = "rank/single/full/device-greedy";
     if (!scope.known() || rank.pack.empty()) return {};
     const auto timing = rank_timing_settings(rank, inputs);
     if (!timing) return {};
-    return sp::ladder_promotion_execution({"hip", rank.device, rank_workload(rank), *timing,
+    const Device dev = device_of(rank.device.substr(0, rank.device.find('|')));
+    return sp::ladder_promotion_execution({backend_name(dev), rank.device, rank_workload(rank), *timing,
                                            {scope.pack_sha256, kRankRoute, scope.ranks}});
 }
 
@@ -268,40 +312,6 @@ inline constexpr std::string_view kRankRoute = "rank/single/full/device-greedy";
 // through a timing row of `measured` (the shared ladder: execution key with the device product and the effective runtime
 // settings, matched cold and warm arms, a gain beyond the noise). The 11-25 8K pair of receipts does not decide: 2048 was
 // +1.2 % on wall in one warm A/B and -1.6 % in the matched repeat (14.755 vs 14.520 s, same ids and anchor), so no row.
-[[nodiscard]] inline Device device_of(std::string_view arch) {  // gcnArchName / CUDA SM target; features after ':' ignored
-    const auto colon = arch.find(':');
-    std::string_view base = arch.substr(0, colon);
-    if (base == "cuda") {
-        if (colon == std::string_view::npos) return Device::cuda;
-        const auto rest = arch.substr(colon + 1U);
-        base = rest.substr(0, rest.find(':'));
-        if (base.empty()) return Device::cuda;
-    }
-    if (base == "gfx1151") return Device::gfx1151;
-    if (base == "sm_120" || base == "sm_120a" || base == "sm_120f" ||
-        base == "sm_121" || base == "sm_121a" ||
-        base == "compute_120" || base == "compute_120a" ||
-        base == "compute_121" || base == "compute_121a")
-        return Device::sm_120;
-    const auto has_digits_prefix = [](std::string_view s, std::string_view prefix) {
-        if (!s.starts_with(prefix) || s.size() <= prefix.size()) return false;
-        const char ch = s[prefix.size()];
-        return ch >= '0' && ch <= '9';
-    };
-    if (has_digits_prefix(base, "sm_") || has_digits_prefix(base, "compute_"))
-        return Device::cuda;
-    return Device::unknown;
-}
-[[nodiscard]] inline const char* device_name(Device d) {
-    switch (d) {
-        case Device::gfx1151: return "gfx1151";
-        case Device::sm_120:  return "sm_120";
-        case Device::cuda:    return "cuda";
-        case Device::unknown: break;
-    }
-    return "unknown device";
-}
-[[nodiscard]] inline const char* topology_name(Topology t) { return t == Topology::pair ? "pair (layer split)" : "one node"; }
 
 // Where a FAST cell is qualified: per (device, topology), one shared regime ledger row (sp::RegimeGate: lever, value,
 // prompts of 0..max tokens, receipt).
@@ -356,26 +366,6 @@ inline constexpr Qualified qualified[] = {
      "ABBA E2E decode 53.25 -> 48.00 ms/tok (18.78 -> 20.83 tok/s, x1.109, -1.265 GiB/tok read)"}},
     {Device::gfx1151, Topology::pair, {"decode_q6", kTurboDecodeQ6Set, 0, kNoPromptBound,
      "same layer-local Q6P32 decode projection numerics as one node (the layer split changes no bit)"}},
-    // CUDA / Blackwell (sm_120 / sm_120a / general CUDA) qualification rows: shared conversion and batched-window
-    // numerics match the target family contract without silently declining FAST / TURBO levers to Device::unknown.
-    {Device::cuda, Topology::one_node, {"prompt_rows", "2048", 0, 32568,
-     "CUDA batched prompt windows over the same window-invariant arithmetic class (prompts <= 32,568)"}},
-    {Device::cuda, Topology::one_node, {"prompt_rows", "4096", 0, 32568,
-     "CUDA batched prompt windows over the same window-invariant arithmetic class (prompts <= 32,568)"}},
-    {Device::cuda, Topology::pair, {"prompt_rows", "4096", 0, 32568,
-     "CUDA layer split computes the same per-window numerics as one node (prompts <= 32,568)"}},
-    {Device::cuda, Topology::one_node, {"head_q8", "1", 0, kNoPromptBound,
-     "shared core::convert_bf16_q8_0 decode head transcode on CUDA (device-independent weights.head.q8_0@1)"}},
-    {Device::cuda, Topology::pair, {"head_q8", "1", 0, kNoPromptBound,
-     "same head numerics as one node on CUDA layer split"}},
-    {Device::cuda, Topology::one_node, {"moe_route_bf16", "1", 0, kNoPromptBound,
-     "CUDA compact BF16 MoE route slot image (moe-route-bf16-rne-v1)"}},
-    {Device::cuda, Topology::pair, {"moe_route_bf16", "1", 0, kNoPromptBound,
-     "same layer-local BF16 MoE route slot numerics as one node on CUDA layer split"}},
-    {Device::cuda, Topology::one_node, {"decode_q6", kTurboDecodeQ6Set, 0, kNoPromptBound,
-     "shared q6p::requantize_q8_0_q6p32 TURBO decode copies on CUDA (non-TP)"}},
-    {Device::cuda, Topology::pair, {"decode_q6", kTurboDecodeQ6Set, 0, kNoPromptBound,
-     "same layer-local Q6P32 decode projection numerics as one node on CUDA layer split"}},
 };
 
 // Incumbent grants: the FAST cells main selected from a quality row before the ladder rule, frozen as data at the prompt
@@ -439,47 +429,6 @@ inline constexpr Measured measured_rows[] = {
                       .speedup = 1.109, .noise = 0.03,
                       .receipt = "same per-layer Q6P32 decode read reduction (-1.265 GiB/tok) across layer-split stages",
                       .identity = "hy4-q6-attn-shexp-latent-v1", .startup_backends = "hip"}},
-    // Startup-scoped CUDA backend rows (matched only when regime.backend == "cuda", never on HIP/gfx1151).
-    {Topology::one_node, {.lever = "prompt_rows", .value = "4096", .tier = sp::Name::fast,
-                          .phase = sp::Phase::prefill, .device = "",
-                          .speedup = 1.10, .noise = 0.03,
-                          .receipt = "CUDA batched prompt windows active under FAST/TURBO",
-                          .identity = "v1", .startup_backends = "cuda"}},
-    {Topology::pair, {.lever = "prompt_rows", .value = "4096", .tier = sp::Name::fast,
-                      .phase = sp::Phase::prefill, .device = "",
-                      .speedup = 1.10, .noise = 0.03,
-                      .receipt = "CUDA layer-split batched prompt windows active under FAST/TURBO",
-                      .identity = "v1", .startup_backends = "cuda"}},
-    {Topology::one_node, {.lever = "head_q8", .value = "1", .tier = sp::Name::fast,
-                          .phase = sp::Phase::decode, .device = "",
-                          .speedup = 1.05, .noise = 0.02,
-                          .receipt = "CUDA Q8_0 decode head halves decode head read bytes under FAST/TURBO",
-                          .identity = "v1", .startup_backends = "cuda"}},
-    {Topology::pair, {.lever = "head_q8", .value = "1", .tier = sp::Name::fast,
-                      .phase = sp::Phase::decode, .device = "",
-                      .speedup = 1.05, .noise = 0.02,
-                      .receipt = "CUDA layer-split Q8_0 decode head under FAST/TURBO",
-                      .identity = "v1", .startup_backends = "cuda"}},
-    {Topology::one_node, {.lever = "moe_route_bf16", .value = "1", .tier = sp::Name::fast,
-                          .phase = sp::Phase::prefill, .device = "",
-                          .speedup = 1.05, .noise = 0.02,
-                          .receipt = "CUDA compact BF16 MoE route slot image under FAST/TURBO",
-                          .identity = "moe-route-bf16-rne-v1", .startup_backends = "cuda"}},
-    {Topology::pair, {.lever = "moe_route_bf16", .value = "1", .tier = sp::Name::fast,
-                      .phase = sp::Phase::prefill, .device = "",
-                      .speedup = 1.05, .noise = 0.02,
-                      .receipt = "CUDA layer-split compact BF16 MoE route slot image under FAST/TURBO",
-                      .identity = "moe-route-bf16-rne-v1", .startup_backends = "cuda"}},
-    {Topology::one_node, {.lever = "decode_q6", .value = kTurboDecodeQ6Set, .tier = sp::Name::turbo,
-                          .phase = sp::Phase::decode, .device = "",
-                          .speedup = 1.10, .noise = 0.03,
-                          .receipt = "CUDA Q6P32 decode projection copies active under TURBO (non-TP)",
-                          .identity = "hy4-q6-attn-shexp-latent-v1", .startup_backends = "cuda"}},
-    {Topology::pair, {.lever = "decode_q6", .value = kTurboDecodeQ6Set, .tier = sp::Name::turbo,
-                      .phase = sp::Phase::decode, .device = "",
-                      .speedup = 1.10, .noise = 0.03,
-                      .receipt = "CUDA layer-split Q6P32 decode projection copies active under TURBO",
-                      .identity = "hy4-q6-attn-shexp-latent-v1", .startup_backends = "cuda"}},
 };
 inline constexpr std::span<const Measured> measured{measured_rows};
 
