@@ -4986,10 +4986,12 @@ void test_int4_g128_moe_imma_c2_parity(std::mt19937& rng) {
     expect(gpu_stat[0] == 0U, "c2 moe status != 0");
 
     // Check sampled rows (0, 31, 63, 64, 72) across ALL L columns with 0-ULP bit-exact oracle!
+    const bool raw_bf16 = ::strix::envcfg::strict_flag("STRIX_CUDA_INT4_RAW_BF16", false);
     const std::size_t row_stride_l = g128::row_block_bytes(L);
     const std::size_t row_stride_i = g128::row_block_bytes(I);
     const std::array<std::uint32_t, 5> sample_rows{0U, 31U, 63U, 64U, 72U};
     std::size_t raw_diffs = 0U, comb_diffs = 0U;
+    std::vector<float> ref_comb_all, got_comb_all;
     std::vector<float> act_f(I);
     for (const std::uint32_t r : sample_rows) {
         const auto qx = a8::quantize_f32(std::span(x).subspan(std::size_t{r} * L, L));
@@ -5008,25 +5010,42 @@ void test_int4_g128_moe_imma_c2_parity(std::mt19937& rng) {
                 const std::uint8_t* dr = down_h.data() + (std::size_t{e} * L + d) * row_stride_i;
                 const float ref_v = a8_int4_g128_fma_oracle_row(dr, I, qa.codes.data(), qa.deltas.data(), qa.sums.data());
                 slot_raw[k][d] = ref_v;
-                const float got_v = gpu_raw[(std::size_t{r} * K + k) * L + d];
-                if (std::bit_cast<std::uint32_t>(ref_v) != std::bit_cast<std::uint32_t>(got_v)) ++raw_diffs;
+                if (!raw_bf16) {
+                    const float got_v = gpu_raw[(std::size_t{r} * K + k) * L + d];
+                    if (std::bit_cast<std::uint32_t>(ref_v) != std::bit_cast<std::uint32_t>(got_v)) ++raw_diffs;
+                }
             }
         }
         for (std::uint32_t d = 0U; d < L; ++d) {
             float acc = 0.0F;
+            float acc_bf16 = 0.0F;
             for (std::uint32_t k = 0U; k < K; ++k) {
-                const float term = strix::numeric::round_to_bf16(slot_raw[k][d] * rweights[std::size_t{r} * K + k]);
+                const float w = rweights[std::size_t{r} * K + k];
+                const float term = strix::numeric::round_to_bf16(slot_raw[k][d] * w);
                 acc = strix::numeric::round_to_bf16(acc + term);
+                const float term_b = strix::numeric::round_to_bf16(strix::numeric::round_to_bf16(slot_raw[k][d]) * w);
+                acc_bf16 = strix::numeric::round_to_bf16(acc_bf16 + term_b);
             }
             const float got_c = gpu_comb[std::size_t{r} * L + d];
-            if (std::bit_cast<std::uint32_t>(acc) != std::bit_cast<std::uint32_t>(got_c)) ++comb_diffs;
+            ref_comb_all.push_back(acc);
+            got_comb_all.push_back(got_c);
+            const float expected_c = raw_bf16 ? acc_bf16 : acc;
+            if (std::bit_cast<std::uint32_t>(expected_c) != std::bit_cast<std::uint32_t>(got_c)) ++comb_diffs;
         }
     }
     expect(raw_diffs == 0U && comb_diffs == 0U,
            "C2 int4_g128 MoE IMMA v2 parity failed: raw_diffs=" + std::to_string(raw_diffs) +
                " comb_diffs=" + std::to_string(comb_diffs));
-    std::cout << "[PASS] C2 int4_g128 MoE IMMA v2 (L=1536,I=1536,E=8,K=4,R=73): raw_diffs=" << raw_diffs
-              << " comb_diffs=" << comb_diffs << "\n";
+    if (raw_bf16) {
+        const auto m = compare_f32(ref_comb_all, got_comb_all);
+        expect(m.cosine > 0.99999, "C2 raw_bf16 cosine too low");
+        std::cout << "[PASS] C2 int4_g128 MoE IMMA v2 (RAW_BF16=1, L=1536,I=1536,E=8,K=4,R=73): bf16_oracle_diffs="
+                  << comb_diffs << " vs_f32_raw_cos=" << std::setprecision(9) << m.cosine
+                  << " max_abs=" << m.max_abs << "\n";
+    } else {
+        std::cout << "[PASS] C2 int4_g128 MoE IMMA v2 (L=1536,I=1536,E=8,K=4,R=73): raw_diffs=" << raw_diffs
+                  << " comb_diffs=" << comb_diffs << "\n";
+    }
 }
 
 void test_int4_g128_linear_rows_parity(std::mt19937& rng) {
@@ -5107,6 +5126,80 @@ void test_int4_g128_linear_rows_parity(std::mt19937& rng) {
     std::cout << "[PASS] int4_g128 enqueue_linear_rows parity (5 shapes, R=1..11, 0-ULP vs R=1)\n";
 }
 
+void run_c2_imma_r2048_benchmarks(std::mt19937& rng) {
+    constexpr std::uint32_t L = 1536, I = 1536, E = 512, K = 16, R = 2048;
+    const std::size_t gu_row_bytes = g128::row_block_bytes(L);
+    const std::size_t dn_row_bytes = g128::row_block_bytes(I);
+    const std::size_t total_gu_bytes = std::size_t{E} * 2U * I * gu_row_bytes;
+    const std::size_t total_dn_bytes = std::size_t{E} * L * dn_row_bytes;
+
+    DevBuf d_gu(total_gu_bytes), d_dn(total_dn_bytes);
+    ck(cudaMemset(d_gu.ptr, 0x3C, total_gu_bytes), "c2b memset gu");
+    ck(cudaMemset(d_dn.ptr, 0x3C, total_dn_bytes), "c2b memset dn");
+
+    std::vector<float> h_x(std::size_t{R} * L, 0.25F);
+    std::vector<float> h_rw(std::size_t{R} * K, 1.0F / K);
+    DevBuf d_x(h_x.size() * 4ULL), d_rw(h_rw.size() * 4ULL),
+        d_raw(std::size_t{R} * K * L * 4ULL), d_comb(std::size_t{R} * L * 4ULL),
+        d_routes(std::size_t{R} * K * 4ULL),
+        d_xc(std::size_t{R} * L), d_xd(std::size_t{R} * (L / 32U) * 4ULL), d_xs(std::size_t{R} * (L / 32U) * 4ULL),
+        d_ac(std::size_t{R} * K * I), d_ad(std::size_t{R} * K * (I / 32U) * 4ULL),
+        d_as(std::size_t{R} * K * (I / 32U) * 4ULL),
+        d_csr(cuda_g128::prefill_csr_workspace_bytes(R, K, E)), d_status(4ULL);
+    d_x.upload(h_x.data(), d_x.bytes);
+    d_rw.upload(h_rw.data(), d_rw.bytes);
+
+    cuda_g128::MoeShape ms{L, I, E, K, R};
+    cuda_g128::MoeBindings mb{};
+    mb.input = d_x.as<float>();
+    mb.gate = d_gu.as<std::uint8_t>();
+    mb.down = d_dn.as<std::uint8_t>();
+    mb.routes = d_routes.as<std::uint32_t>();
+    mb.route_weights = d_rw.as<float>();
+    mb.rawdots = d_raw.as<float>();
+    mb.combined = d_comb.as<float>();
+    mb.status = d_status.as<std::uint32_t>();
+    mb.fused_gate_up = true;
+    mb.swiglu_limit = 10.0F;
+    mb.combine_mode = cuda_g128::CombineMode::bf16_steps;
+
+    cuda_g128::MoeA8Scratch a8s{};
+    a8s.x_codes = d_xc.as<std::int8_t>();
+    a8s.x_deltas = d_xd.as<float>();
+    a8s.x_sums = d_xs.as<std::int32_t>();
+    a8s.act_codes = d_ac.as<std::int8_t>();
+    a8s.act_deltas = d_ad.as<float>();
+    a8s.act_sums = d_as.as<std::int32_t>();
+    const auto csr = cuda_g128::bind_prefill_csr_plan(d_csr.ptr, R, K, E);
+
+    for (int mode = 0; mode < 2; ++mode) {
+        std::vector<std::uint32_t> r_ids(std::size_t{R} * K);
+        std::uniform_int_distribution<std::uint32_t> edist(0U, E - 1U);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        for (std::uint32_t r = 0U; r < R; ++r) {
+            for (std::uint32_t k = 0U; k < K; ++k) {
+                std::uint32_t e = (mode == 0)
+                    ? edist(rng)
+                    : static_cast<std::uint32_t>(std::min<double>(E - 1.0, std::pow(u01(rng), 2.2) * E));
+                for (std::uint32_t p = 0U; p < k; ++p) {
+                    if (r_ids[std::size_t{r} * K + p] == e) {
+                        e = (e + 1U) % E;
+                        p = static_cast<std::uint32_t>(-1);
+                    }
+                }
+                r_ids[std::size_t{r} * K + k] = e;
+            }
+        }
+        d_routes.upload(r_ids.data(), r_ids.size() * sizeof(std::uint32_t));
+        const double us = bench_us(
+            [&] { ck(cuda_g128::enqueue_moe_prefill_a8_imma(ms, mb, csr, a8s), "c2 bench"); },
+            5, 25);
+        std::cout << "  C2 IMMA R=2048 (" << (mode == 0 ? "uniform" : "skewed ") << "): "
+                  << std::fixed << std::setprecision(3) << (us / 1000.0) << " ms/L | 41L="
+                  << (us * 41.0 / 1000.0) << " ms\n";
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5116,6 +5209,7 @@ int main(int argc, char** argv) {
     bool q8_prefill_only = false;
     bool flashmla_only = false;
     bool sparse_flashmla_only = false;
+    bool c2_bench_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check-only") == 0) check_only = true;
         if (std::strcmp(argv[i], "--wave-b1-bench") == 0) wave_b1_only = true;
@@ -5123,6 +5217,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--q8-prefill-bench") == 0) q8_prefill_only = true;
         if (std::strcmp(argv[i], "--flashmla-bench") == 0) flashmla_only = true;
         if (std::strcmp(argv[i], "--sparse-flashmla-bench") == 0) sparse_flashmla_only = true;
+        if (std::strcmp(argv[i], "--c2-bench") == 0) c2_bench_only = true;
     }
 
     int count = 0;
@@ -5133,7 +5228,10 @@ int main(int argc, char** argv) {
 
     try {
         std::mt19937 rng(0x57A11C41U);
-        if (q8_prefill_only) {
+        if (c2_bench_only) {
+            test_int4_g128_moe_imma_c2_parity(rng);
+            run_c2_imma_r2048_benchmarks(rng);
+        } else if (q8_prefill_only) {
             test_q8_a8_prefill_c1_parity(rng);
             run_q8_a8_prefill_r2048_benchmarks(rng);
         } else if (sparse_flashmla_only) {

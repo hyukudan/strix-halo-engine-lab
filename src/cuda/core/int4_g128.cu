@@ -135,6 +135,26 @@ __device__ __forceinline__ void st_global_cs_f2(float* p, float a, float b) {
     asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};\n" :: "l"(p), "f"(a), "f"(b));
 }
 
+__device__ __forceinline__ std::uint32_t pack_f32x2_to_bf16x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    std::uint32_t out;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(a), "f"(b));
+    return out;
+#else
+    const std::uint32_t lo = __float_as_uint(::strix::numeric::round_to_bf16(a)) >> 16U;
+    const std::uint32_t hi = __float_as_uint(::strix::numeric::round_to_bf16(b)) >> 16U;
+    return lo | (hi << 16U);
+#endif
+}
+
+__device__ __forceinline__ void cp_async16_addr(std::uint32_t dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src));
+}
+
+__device__ __forceinline__ void cp_async16_l2_128b(std::uint32_t dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(dst), "l"(src));
+}
+
 __device__ __forceinline__ void resolve_gate_up_rows(
     const std::uint8_t* gate, const std::uint8_t* up, bool fused_gate_up,
     std::uint32_t expert, std::uint32_t intermediate, std::uint32_t o, std::size_t row_stride,
@@ -907,6 +927,71 @@ __global__ __launch_bounds__(256) void moe_combine_vec4_kernel(
             a1 = a1 + (w * e.y);
             a2 = a2 + (w * e.z);
             a3 = a3 + (w * e.w);
+        }
+    }
+    const float4 b = base ? reinterpret_cast<const float4*>(base)[idx4] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    float4 out{};
+    if constexpr (Mode == CombineMode::f32_steps_bf16) {
+        out.x = ::strix::numeric::round_to_bf16(base ? (a0 + b.x) : a0);
+        out.y = ::strix::numeric::round_to_bf16(base ? (a1 + b.y) : a1);
+        out.z = ::strix::numeric::round_to_bf16(base ? (a2 + b.z) : a2);
+        out.w = ::strix::numeric::round_to_bf16(base ? (a3 + b.w) : a3);
+    } else if constexpr (Mode == CombineMode::bf16_steps) {
+        out.x = base ? ::strix::numeric::round_to_bf16(a0 + b.x) : a0;
+        out.y = base ? ::strix::numeric::round_to_bf16(a1 + b.y) : a1;
+        out.z = base ? ::strix::numeric::round_to_bf16(a2 + b.z) : a2;
+        out.w = base ? ::strix::numeric::round_to_bf16(a3 + b.w) : a3;
+    } else {
+        out.x = base ? (a0 + b.x) : a0;
+        out.y = base ? (a1 + b.y) : a1;
+        out.z = base ? (a2 + b.z) : a2;
+        out.w = base ? (a3 + b.w) : a3;
+    }
+    reinterpret_cast<float4*>(combined)[idx4] = out;
+}
+
+template <CombineMode Mode>
+__global__ __launch_bounds__(256) void moe_combine_bf16_vec4_kernel(
+    const std::uint16_t* __restrict__ rawdots_bf16, const float* __restrict__ route_weights,
+    const float* __restrict__ base, std::uint32_t rows, std::uint32_t top_k, std::uint32_t hidden,
+    float* __restrict__ combined) {
+    const std::uint32_t hidden4 = hidden >> 2U;
+    const std::size_t idx4 = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total4 = static_cast<std::size_t>(rows) * hidden4;
+    if (idx4 >= total4) return;
+    const std::uint32_t r = static_cast<std::uint32_t>(idx4 / hidden4);
+    const std::uint32_t d4 = static_cast<std::uint32_t>(idx4 - static_cast<std::size_t>(r) * hidden4);
+    const float* rw = route_weights ? (route_weights + static_cast<std::size_t>(r) * top_k) : nullptr;
+    const auto* eo_base =
+        reinterpret_cast<const uint2*>(rawdots_bf16 + static_cast<std::size_t>(r) * top_k * hidden) + d4;
+
+    float a0 = 0.0F, a1 = 0.0F, a2 = 0.0F, a3 = 0.0F;
+    for (std::uint32_t k = 0U; k < top_k; ++k) {
+        const uint2 p = eo_base[static_cast<std::size_t>(k) * hidden4];
+        const float e0 = __uint_as_float(p.x << 16U);
+        const float e1 = __uint_as_float(p.x & 0xFFFF0000U);
+        const float e2 = __uint_as_float(p.y << 16U);
+        const float e3 = __uint_as_float(p.y & 0xFFFF0000U);
+        const float w = rw ? __ldg(rw + k) : 1.0F;
+        if constexpr (Mode == CombineMode::fma_f32) {
+            a0 = __fmaf_rn(w, e0, a0);
+            a1 = __fmaf_rn(w, e1, a1);
+            a2 = __fmaf_rn(w, e2, a2);
+            a3 = __fmaf_rn(w, e3, a3);
+        } else if constexpr (Mode == CombineMode::bf16_steps) {
+            const float t0 = rw ? ::strix::numeric::round_to_bf16(e0 * w) : e0;
+            const float t1 = rw ? ::strix::numeric::round_to_bf16(e1 * w) : e1;
+            const float t2 = rw ? ::strix::numeric::round_to_bf16(e2 * w) : e2;
+            const float t3 = rw ? ::strix::numeric::round_to_bf16(e3 * w) : e3;
+            a0 = ::strix::numeric::round_to_bf16(a0 + t0);
+            a1 = ::strix::numeric::round_to_bf16(a1 + t1);
+            a2 = ::strix::numeric::round_to_bf16(a2 + t2);
+            a3 = ::strix::numeric::round_to_bf16(a3 + t3);
+        } else {
+            a0 = a0 + (w * e0);
+            a1 = a1 + (w * e1);
+            a2 = a2 + (w * e2);
+            a3 = a3 + (w * e3);
         }
     }
     const float4 b = base ? reinterpret_cast<const float4*>(base)[idx4] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
@@ -2685,7 +2770,8 @@ __global__ __launch_bounds__(256) void a8_int4_g128_imma_down_kernel(
     }
 }
 
-// C2 v2: 5x16B cp.async.cg L2::evict_first + XOR-swizzled ldmatrix.x4 + pipelined mma_s8 gate/up + SwiGLU + A8 quant.
+// C2 v2: 5x16B cp.async.cg.L2::128B (no L2::evict_first) + hoisted row pointers + XOR-swizzled ldmatrix.x4
+// + pipelined mma_s8 gate/up + SwiGLU + A8 quant.
 // Requires 16B-aligned gate/up/x_codes and hidden % 512 == 0 (row_stride % 16 == 0 => 0 OOB bytes on 5x16B = 80B loads).
 // Static SMEM = 40.5 KiB (< 48 KiB -> 2 CTAs/SM), 0-ULP bit-exact vs v1!
 __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant_v2_kernel(
@@ -2743,42 +2829,67 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant
     const bool active_m0 = (wm * 32U < count) && (out0 + wn_pair * 16U < intermediate);
     const bool active_m1 = (wm * 32U + 16U < count) && (out0 + wn_pair * 16U < intermediate);
 
-    const std::uint64_t evict_pol = ptx::cp_async_streaming_policy();
+    const std::int8_t* a_base[2];
+    std::uint32_t a_dst0[2];
+#pragma unroll
+    for (unsigned k = 0U; k < 2U; ++k) {
+        const unsigned idx = t + k * 256U;
+        const unsigned r = idx >> 3U;
+        const unsigned w4 = idx & 7U;
+        a_base[k] = x_codes + static_cast<std::size_t>(s_rows[r]) * hidden + w4 * 16U;
+        a_dst0[k] = ptx::smem_addr(&sm.main.a[0][r][w4 ^ (r & 7U)]);
+    }
+    const float4* delta_base = nullptr;
+    const int4* sum_base = nullptr;
+    if (t < kImmaTileM) {
+        const std::size_t row_g4 = static_cast<std::size_t>(s_rows[t]) * (groups32 >> 2U);
+        delta_base = reinterpret_cast<const float4*>(x_deltas) + row_g4;
+        sum_base = reinterpret_cast<const int4*>(x_sums) + row_g4;
+    }
+    const std::uint8_t* w_base[3] = {nullptr, nullptr, nullptr};
+    std::uint32_t w_dst0[3] = {0U, 0U, 0U};
+#pragma unroll
+    for (unsigned p = 0U; p < 3U; ++p) {
+        const unsigned i = t + p * 256U;
+        if (i < 640U) {
+            const unsigned row_id = i / 5U;
+            const unsigned c5 = i - row_id * 5U;
+            const unsigned mi = row_id >> 6U;
+            const unsigned oi = row_id & 63U;
+            const std::uint32_t o = out0 + oi;
+            w_dst0[p] = ptx::smem_addr(&sm.main.w[0][mi][oi][c5 * 4U]);
+            if (o < intermediate) {
+                const std::uint8_t* g_row = nullptr;
+                const std::uint8_t* u_row = nullptr;
+                resolve_gate_up_rows(gate, up, fused_gate_up, expert, intermediate, o, row_stride, g_row, u_row);
+                w_base[p] = (mi ? u_row : g_row) + static_cast<std::size_t>(c5) * 16ULL;
+            }
+        }
+    }
+    constexpr std::uint32_t kAStrideBytes = static_cast<std::uint32_t>(sizeof(sm.main.a[0]));
+    constexpr std::uint32_t kWStrideBytes = static_cast<std::uint32_t>(sizeof(sm.main.w[0]));
 
     auto issue_stage = [&](unsigned grp, unsigned buf) {
+        const std::size_t a_off = static_cast<std::size_t>(grp) * kGroupSize;
+        const std::uint32_t a_buf_off = buf ? kAStrideBytes : 0U;
 #pragma unroll
         for (unsigned k = 0U; k < 2U; ++k) {
-            const unsigned idx = t + k * 256U;
-            const unsigned r = idx >> 3U;
-            const unsigned w4 = idx & 7U;
-            const auto* src = x_codes + static_cast<std::size_t>(s_rows[r]) * hidden +
-                              static_cast<std::size_t>(grp) * kGroupSize + w4 * 16U;
-            ptx::cp_async16(&sm.main.a[buf][r][w4 ^ (r & 7U)], src);
+            cp_async16_addr(a_dst0[k] + a_buf_off, a_base[k] + a_off);
         }
         if (t < kImmaTileM) {
-            const std::size_t idx4 = static_cast<std::size_t>(s_rows[t]) * (groups32 >> 2U) + grp;
-            ptx::cp_async16(sm.main.delta[buf][t], reinterpret_cast<const float4*>(x_deltas) + idx4);
-            ptx::cp_async16(sm.main.sum[buf][t], reinterpret_cast<const int4*>(x_sums) + idx4);
+            ptx::cp_async16(sm.main.delta[buf][t], delta_base + grp);
+            ptx::cp_async16(sm.main.sum[buf][t], sum_base + grp);
         }
         const std::size_t aligned_g_off =
             static_cast<std::size_t>(grp) * kBlockBytes - static_cast<std::size_t>(grp & 3U) * 4ULL;
+        const std::uint32_t w_buf_off = buf ? kWStrideBytes : 0U;
 #pragma unroll
         for (unsigned p = 0U; p < 3U; ++p) {
             const unsigned i = t + p * 256U;
             if (i < 640U) {
-                const unsigned row_id = i / 5U;
-                const unsigned c5 = i - row_id * 5U;
-                const unsigned mi = row_id >> 6U;
-                const unsigned oi = row_id & 63U;
-                const std::uint32_t o = out0 + oi;
-                const std::uint32_t dst = ptx::smem_addr(&sm.main.w[buf][mi][oi][c5 * 4U]);
-                if (o < intermediate) {
-                    const std::uint8_t* g_row = nullptr;
-                    const std::uint8_t* u_row = nullptr;
-                    resolve_gate_up_rows(gate, up, fused_gate_up, expert, intermediate, o, row_stride, g_row, u_row);
-                    const std::uint8_t* src =
-                        (mi ? u_row : g_row) + aligned_g_off + static_cast<std::size_t>(c5) * 16ULL;
-                    ptx::cp_async16_streaming(dst, src, evict_pol);
+                const std::uint32_t dst = w_dst0[p] + w_buf_off;
+                if (w_base[p] != nullptr) {
+                    cp_async16_l2_128b(dst, w_base[p] + aligned_g_off);
                 } else {
                     ptx::cp_async16_zfill(dst, nullptr, false);
                 }
@@ -2948,13 +3059,15 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant
 }
 
 // C2 v2: BM=64 x BN=128 A8 g32 IMMA down projection (2x fewer CTAs & 2x fewer act_codes reloads vs BN=64!),
-// 5x16B cp.async.cg L2::evict_first, XOR-swizzled ldmatrix.x4, pipelined mma_s8, and st.global.cs.v2.f32!
-// Static SMEM = 40.25 KiB (< 48 KiB -> 2 CTAs/SM), 0-ULP bit-exact vs v1!
+// 5x16B cp.async.cg.L2::128B (no L2::evict_first), hoisted row pointers, XOR-swizzled ldmatrix.x4, pipelined mma_s8,
+// and optional BF16 rawdots (STRIX_CUDA_INT4_RAW_BF16=1).
+// Static SMEM = 40.25 KiB (< 48 KiB -> 2 CTAs/SM), 0-ULP bit-exact vs v1 (RawBf16=false)!
+template <bool RawBf16>
 __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
     const std::int8_t* __restrict__ act_codes, const float* __restrict__ act_deltas,
     const std::int32_t* __restrict__ act_sums, const std::uint8_t* __restrict__ down,
     PrefillCsrPlan csr, std::uint32_t hidden, std::uint32_t intermediate, std::uint32_t top_k,
-    float* __restrict__ rawdots) {
+    void* __restrict__ rawdots_void) {
     const std::uint32_t tid = blockIdx.y;
     if (tid >= *csr.tile_count) return;
     const std::uint32_t begin = csr.tile_begins[tid];
@@ -2993,38 +3106,63 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
     const bool active_m0 = (wm * 32U < count) && (out0 + wn * 32U < hidden);
     const bool active_m1 = (wm * 32U + 16U < count) && (out0 + wn * 32U < hidden);
 
-    const std::uint64_t evict_pol = ptx::cp_async_streaming_policy();
+    const std::int8_t* a_base[2];
+    std::uint32_t a_dst0[2];
+#pragma unroll
+    for (unsigned k = 0U; k < 2U; ++k) {
+        const unsigned idx = t + k * 256U;
+        const unsigned r = idx >> 3U;
+        const unsigned w4 = idx & 7U;
+        a_base[k] = act_codes + static_cast<std::size_t>(s_assign[r]) * intermediate + w4 * 16U;
+        a_dst0[k] = ptx::smem_addr(&smem_a[0][r][w4 ^ (r & 7U)]);
+    }
+    const float4* delta_base = nullptr;
+    const int4* sum_base = nullptr;
+    if (t < kImmaTileM) {
+        const std::size_t row_g4 = static_cast<std::size_t>(s_assign[t]) * (groups32 >> 2U);
+        delta_base = reinterpret_cast<const float4*>(act_deltas) + row_g4;
+        sum_base = reinterpret_cast<const int4*>(act_sums) + row_g4;
+    }
+    const std::uint8_t* w_base[3] = {nullptr, nullptr, nullptr};
+    std::uint32_t w_dst0[3] = {0U, 0U, 0U};
+#pragma unroll
+    for (unsigned p = 0U; p < 3U; ++p) {
+        const unsigned i = t + p * 256U;
+        if (i < 640U) {
+            const unsigned oi = i / 5U;
+            const unsigned c5 = i - oi * 5U;
+            const std::uint32_t o = out0 + oi;
+            w_dst0[p] = ptx::smem_addr(&smem_w[0][oi][c5 * 4U]);
+            if (o < hidden) {
+                w_base[p] = down + (static_cast<std::size_t>(expert) * hidden + o) * row_stride +
+                            static_cast<std::size_t>(c5) * 16ULL;
+            }
+        }
+    }
+    constexpr std::uint32_t kAStrideBytes = static_cast<std::uint32_t>(sizeof(smem_a[0]));
+    constexpr std::uint32_t kWStrideBytes = static_cast<std::uint32_t>(sizeof(smem_w[0]));
 
     auto issue_stage = [&](unsigned grp, unsigned buf) {
+        const std::size_t a_off = static_cast<std::size_t>(grp) * kGroupSize;
+        const std::uint32_t a_buf_off = buf ? kAStrideBytes : 0U;
 #pragma unroll
         for (unsigned k = 0U; k < 2U; ++k) {
-            const unsigned idx = t + k * 256U;
-            const unsigned r = idx >> 3U;
-            const unsigned w4 = idx & 7U;
-            const auto* src = act_codes + static_cast<std::size_t>(s_assign[r]) * intermediate +
-                              static_cast<std::size_t>(grp) * kGroupSize + w4 * 16U;
-            ptx::cp_async16(&smem_a[buf][r][w4 ^ (r & 7U)], src);
+            cp_async16_addr(a_dst0[k] + a_buf_off, a_base[k] + a_off);
         }
         if (t < kImmaTileM) {
-            const std::size_t idx4 = static_cast<std::size_t>(s_assign[t]) * (groups32 >> 2U) + grp;
-            ptx::cp_async16(smem_delta[buf][t], reinterpret_cast<const float4*>(act_deltas) + idx4);
-            ptx::cp_async16(smem_sum[buf][t], reinterpret_cast<const int4*>(act_sums) + idx4);
+            ptx::cp_async16(smem_delta[buf][t], delta_base + grp);
+            ptx::cp_async16(smem_sum[buf][t], sum_base + grp);
         }
         const std::size_t aligned_g_off =
             static_cast<std::size_t>(grp) * kBlockBytes - static_cast<std::size_t>(grp & 3U) * 4ULL;
+        const std::uint32_t w_buf_off = buf ? kWStrideBytes : 0U;
 #pragma unroll
         for (unsigned p = 0U; p < 3U; ++p) {
             const unsigned i = t + p * 256U;
             if (i < 640U) {
-                const unsigned oi = i / 5U;
-                const unsigned c5 = i - oi * 5U;
-                const std::uint32_t o = out0 + oi;
-                const std::uint32_t dst = ptx::smem_addr(&smem_w[buf][oi][c5 * 4U]);
-                if (o < hidden) {
-                    const std::uint8_t* src =
-                        down + (static_cast<std::size_t>(expert) * hidden + o) * row_stride +
-                        aligned_g_off + static_cast<std::size_t>(c5) * 16ULL;
-                    ptx::cp_async16_streaming(dst, src, evict_pol);
+                const std::uint32_t dst = w_dst0[p] + w_buf_off;
+                if (w_base[p] != nullptr) {
+                    cp_async16_l2_128b(dst, w_base[p] + aligned_g_off);
                 } else {
                     ptx::cp_async16_zfill(dst, nullptr, false);
                 }
@@ -3118,27 +3256,49 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
     }
 
     if (active_m0) {
-        const bool aligned8 = ((reinterpret_cast<std::uintptr_t>(rawdots) & 7U) == 0U) && ((hidden & 1U) == 0U);
         const unsigned r0 = wm * 32U + g_lane;
+        if constexpr (RawBf16) {
+            auto* rawdots_bf16 = static_cast<std::uint16_t*>(rawdots_void);
 #pragma unroll
-        for (unsigned nt = 0U; nt < 4U; ++nt) {
-            const std::uint32_t o0 = out0 + wn * 32U + nt * 8U + 2U * q_lane;
-            auto emit_row = [&](unsigned r, float v0, float v1) {
-                if (r < count) {
-                    const std::size_t assign = s_assign[r];
-                    if (aligned8 && o0 + 1U < hidden) {
-                        st_global_cs_f2(rawdots + assign * hidden + o0, v0, v1);
-                    } else {
-                        if (o0 < hidden) rawdots[assign * hidden + o0] = v0;
-                        if (o0 + 1U < hidden) rawdots[assign * hidden + o0 + 1U] = v1;
+            for (unsigned nt = 0U; nt < 4U; ++nt) {
+                const std::uint32_t o0 = out0 + wn * 32U + nt * 8U + 2U * q_lane;
+                auto emit_row = [&](unsigned r, float v0, float v1) {
+                    if (r < count && o0 + 1U < hidden) {
+                        const std::size_t assign = s_assign[r];
+                        *reinterpret_cast<std::uint32_t*>(rawdots_bf16 + assign * hidden + o0) =
+                            pack_f32x2_to_bf16x2(v0, v1);
                     }
+                };
+                emit_row(r0, acc[0][nt][0], acc[0][nt][1]);
+                emit_row(r0 + 8U, acc[0][nt][2], acc[0][nt][3]);
+                if (active_m1) {
+                    emit_row(r0 + 16U, acc[1][nt][0], acc[1][nt][1]);
+                    emit_row(r0 + 24U, acc[1][nt][2], acc[1][nt][3]);
                 }
-            };
-            emit_row(r0, acc[0][nt][0], acc[0][nt][1]);
-            emit_row(r0 + 8U, acc[0][nt][2], acc[0][nt][3]);
-            if (active_m1) {
-                emit_row(r0 + 16U, acc[1][nt][0], acc[1][nt][1]);
-                emit_row(r0 + 24U, acc[1][nt][2], acc[1][nt][3]);
+            }
+        } else {
+            auto* rawdots = static_cast<float*>(rawdots_void);
+            const bool aligned8 = ((reinterpret_cast<std::uintptr_t>(rawdots) & 7U) == 0U) && ((hidden & 1U) == 0U);
+#pragma unroll
+            for (unsigned nt = 0U; nt < 4U; ++nt) {
+                const std::uint32_t o0 = out0 + wn * 32U + nt * 8U + 2U * q_lane;
+                auto emit_row = [&](unsigned r, float v0, float v1) {
+                    if (r < count) {
+                        const std::size_t assign = s_assign[r];
+                        if (aligned8 && o0 + 1U < hidden) {
+                            st_global_cs_f2(rawdots + assign * hidden + o0, v0, v1);
+                        } else {
+                            if (o0 < hidden) rawdots[assign * hidden + o0] = v0;
+                            if (o0 + 1U < hidden) rawdots[assign * hidden + o0 + 1U] = v1;
+                        }
+                    }
+                };
+                emit_row(r0, acc[0][nt][0], acc[0][nt][1]);
+                emit_row(r0 + 8U, acc[0][nt][2], acc[0][nt][3]);
+                if (active_m1) {
+                    emit_row(r0 + 16U, acc[1][nt][0], acc[1][nt][1]);
+                    emit_row(r0 + 24U, acc[1][nt][2], acc[1][nt][3]);
+                }
             }
         }
     }
@@ -3147,6 +3307,39 @@ __global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
 bool int4_moe_prefill_v2_enabled() {
     static const bool on = ::strix::envcfg::strict_flag("STRIX_CUDA_INT4_MOE_PREFILL_V2", true);
     return on;
+}
+
+bool int4_moe_raw_bf16_enabled() {
+    static const bool on = ::strix::envcfg::strict_flag("STRIX_CUDA_INT4_RAW_BF16", false);
+    return on;
+}
+
+cudaError_t enqueue_moe_combine_bf16(std::uint32_t rows, std::uint32_t top_k, std::uint32_t hidden,
+                                     CombineMode mode, const std::uint16_t* rawdots_bf16, const float* route_weights,
+                                     const float* base, float* combined, cudaStream_t stream) {
+    const std::size_t total4 = static_cast<std::size_t>(rows) * (hidden >> 2U);
+    const unsigned blocks4 = static_cast<unsigned>((total4 + 255U) / 256U);
+    switch (mode) {
+    case CombineMode::plain_f32:
+        moe_combine_bf16_vec4_kernel<CombineMode::plain_f32><<<blocks4, 256, 0, stream>>>(
+            rawdots_bf16, route_weights, base, rows, top_k, hidden, combined);
+        break;
+    case CombineMode::bf16_steps:
+        moe_combine_bf16_vec4_kernel<CombineMode::bf16_steps><<<blocks4, 256, 0, stream>>>(
+            rawdots_bf16, route_weights, base, rows, top_k, hidden, combined);
+        break;
+    case CombineMode::f32_steps_bf16:
+        moe_combine_bf16_vec4_kernel<CombineMode::f32_steps_bf16><<<blocks4, 256, 0, stream>>>(
+            rawdots_bf16, route_weights, base, rows, top_k, hidden, combined);
+        break;
+    case CombineMode::fma_f32:
+        moe_combine_bf16_vec4_kernel<CombineMode::fma_f32><<<blocks4, 256, 0, stream>>>(
+            rawdots_bf16, route_weights, base, rows, top_k, hidden, combined);
+        break;
+    default:
+        return cudaErrorInvalidValue;
+    }
+    return cudaGetLastError();
 }
 
 bool valid_moe_shape_bindings(const MoeShape& s, const MoeBindings& b) noexcept {
@@ -3507,10 +3700,20 @@ cudaError_t enqueue_moe_prefill_a8_imma(const MoeShape& s, const MoeBindings& b,
     const bool dn_v2_ok = v2_on && (s.hidden >= 128U) && ((s.intermediate % 512U) == 0U) &&
                           ((reinterpret_cast<std::uintptr_t>(b.down) & 15U) == 0U) &&
                           ((reinterpret_cast<std::uintptr_t>(a8.act_codes) & 15U) == 0U);
+    const bool raw_bf16_ok = dn_v2_ok && (b.combined != nullptr) && int4_moe_raw_bf16_enabled() &&
+                             ((s.hidden & 3U) == 0U) &&
+                             ((reinterpret_cast<std::uintptr_t>(b.rawdots) & 15U) == 0U) &&
+                             ((reinterpret_cast<std::uintptr_t>(b.combined) & 15U) == 0U) &&
+                             (b.base == nullptr || ((reinterpret_cast<std::uintptr_t>(b.base) & 15U) == 0U));
     if (dn_v2_ok) {
         const dim3 dn_grid128((s.hidden + 127U) / 128U, launch_tiles64);
-        a8_int4_g128_imma_down_bn128_kernel<<<dn_grid128, 256, 0, stream>>>(
-            a8.act_codes, a8.act_deltas, a8.act_sums, b.down, csr, s.hidden, s.intermediate, s.top_k, b.rawdots);
+        if (raw_bf16_ok) {
+            a8_int4_g128_imma_down_bn128_kernel<true><<<dn_grid128, 256, 0, stream>>>(
+                a8.act_codes, a8.act_deltas, a8.act_sums, b.down, csr, s.hidden, s.intermediate, s.top_k, b.rawdots);
+        } else {
+            a8_int4_g128_imma_down_bn128_kernel<false><<<dn_grid128, 256, 0, stream>>>(
+                a8.act_codes, a8.act_deltas, a8.act_sums, b.down, csr, s.hidden, s.intermediate, s.top_k, b.rawdots);
+        }
     } else {
         const dim3 dn_grid((s.hidden + 63U) / 64U, launch_tiles64);
         a8_int4_g128_imma_down_kernel<<<dn_grid, 256, 0, stream>>>(
@@ -3519,6 +3722,11 @@ cudaError_t enqueue_moe_prefill_a8_imma(const MoeShape& s, const MoeBindings& b,
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
 
     if (b.combined != nullptr) {
+        if (raw_bf16_ok) {
+            return enqueue_moe_combine_bf16(s.rows, s.top_k, s.hidden, b.combine_mode,
+                                            reinterpret_cast<const std::uint16_t*>(b.rawdots),
+                                            b.route_weights, b.base, b.combined, stream);
+        }
         return enqueue_moe_combine(s.rows, s.top_k, s.hidden, b.combine_mode, b.rawdots, b.route_weights, b.base,
                                    b.combined, stream);
     }
