@@ -649,6 +649,10 @@ void RowReader::read_speculative(std::span<const RowRequest> requests, std::span
 void RowReader::read_speculative(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
                                  std::size_t token_stride, std::span<const std::uint32_t> token_indices) {
     require(token_stride != 0U, "Engram speculative token stride");
+    if (!requests.empty()) {
+        const std::size_t need_tokens = ((requests.size() - 1U) / token_stride) + 1U;
+        require(token_indices.size() >= need_tokens, "Engram speculative token_indices too short");
+    }
     read_impl(requests, out, true, token_stride, 0U, token_indices);
 }
 
@@ -658,7 +662,7 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
     std::lock_guard<std::mutex> caller(read_mutex_);
     require(out.size() == requests.size() * output_row_bytes_, "Engram read output size");
     if (speculative && !token_indices.empty()) {
-        const std::size_t need_tokens = (requests.size() + token_stride - 1U) / token_stride;
+        const std::size_t need_tokens = requests.empty() ? 0U : (((requests.size() - 1U) / token_stride) + 1U);
         require(token_indices.size() >= need_tokens, "Engram speculative token_indices too short");
     }
     if (requests.empty()) return;
@@ -757,9 +761,9 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
                 const std::size_t avail_stage =
                     (old_misses_sz < kMaxStagedMisses) ? (kMaxStagedMisses - old_misses_sz) : 0U;
                 const std::size_t to_stage = std::min(avail_stage, todo.size());
-                staged_misses_.resize(old_misses_sz + to_stage);
-                staged_payload_.resize(old_payload_sz + to_stage * output_row_bytes_);
                 try {
+                    staged_misses_.resize(old_misses_sz + to_stage);
+                    staged_payload_.resize(old_payload_sz + to_stage * output_row_bytes_);
                     ring_->fetcher->fetch_staged(
                         rows, stage_ends,
                         [&](std::uint32_t i, const std::uint8_t* p) {
