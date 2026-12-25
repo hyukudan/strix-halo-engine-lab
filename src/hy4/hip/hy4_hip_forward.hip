@@ -562,6 +562,7 @@ struct Forward::Impl {
         bool expert_union;
         std::uint32_t world = 1U;
         bool ar85 = false;
+        bool ep2 = false;
         bool operator==(const VrowsGraphKey&) const = default;
     };
     using VrowsGraphs = strix::serve::ForwardGraphs<VrowsGraphKey, 2U * strix::exec::kWidthGraphCacheEntries>;
@@ -608,6 +609,13 @@ struct Forward::Impl {
         float* ar85_f32 = nullptr;
         strix::pair::WireRing<std::uint32_t> ar85_i8;
         float* trw = nullptr;
+        // TP2/EP2 expert-ID sharding (IdEp2Plan: Rank 0 -> [0, experts/2), Rank 1 -> [experts/2, experts)).
+        // Gated behind STRIX_HY4_TP_EP2=1 (default false); frees half of trunk MoE expert weights per node.
+        htp::IdEp2Plan ep2{};
+        bool ep2_sharded = false;          // true once trunk MoE expert tensors hold only [expert_first, expert_end)
+        std::int32_t ep2_loaded_rank = -1; // rank if sharded at load() time, else -1
+        std::uint64_t ep2_saved_bytes = 0; // bytes saved on this rank (either skipped at load or freed at enable_tp)
+        std::uint8_t* ep2_plan = nullptr;  // R=1 union plan scratch for step() / run_step_ffn_tp() under EP2
         // Split TP2 verify head for greedy passes (STRIX_HY4_TP_VERIFY_SPLIT_HEAD, default on; both ranks must agree).
         bool verify_split_head = true;
         // Segmented HIP graphs around TP2 collective boundaries (STRIX_HY4_TP_WIDTH_GRAPHS, default on; 0 rollback).
@@ -868,7 +876,7 @@ struct Forward::Impl {
     [[nodiscard]] bool indexed_of(std::uint32_t l) const { return l < c.layers ? c.indexed[l] != 0U : l == c.layers ? c.nextn_indexed != 0U : true; }
     [[nodiscard]] bool dense_of(std::uint32_t l) const { return l < c.layers && c.dense[l] != 0U; }
 
-    void load(const strix::hy4::TensorSource& source) {
+    void load(const strix::hy4::TensorSource& source, std::int32_t load_ep2_rank = -1) {
         const auto t0 = std::chrono::steady_clock::now();
         const auto src_parts = source.part_paths();
         part_paths.assign(src_parts.begin(), src_parts.end());
@@ -876,6 +884,40 @@ struct Forward::Impl {
         report.source_identity = source.identity_tag();
         for (const auto l : c.engram_layers)
             if (l >= first && l < last) engram_w1[l] = alloc<float>(5U * std::size_t{c.hidden});
+
+        const bool try_load_ep2 = (load_ep2_rank == 0 || load_ep2_rank == 1) && rmax == 0U && first == 0U &&
+                                  last == c.layers && !int4_g128_fp32_ref && c.experts >= 2U && (c.experts % 2U == 0U) &&
+                                  rows::tp_ep2_enabled();
+        const htp::IdEp2Plan load_ep2 =
+            htp::make_id_ep2_plan(c.experts, try_load_ep2 ? static_cast<std::uint32_t>(load_ep2_rank) : 0U,
+                                  try_load_ep2 ? 2U : 1U, try_load_ep2);
+        const auto ep2_load_slice = [&](const std::string& name, std::uint32_t type,
+                                        const std::vector<std::uint64_t>& dims, std::uint64_t byte_size,
+                                        std::uint64_t& slice_off, std::uint64_t& slice_bytes,
+                                        std::vector<std::uint64_t>& sharded_dims) -> bool {
+            if (!load_ep2.active || dims.size() != 3U || dims[2] != c.experts || (byte_size % c.experts) != 0U)
+                return false;
+            if (name.rfind("blk.", 0) != 0) return false;
+            const auto dot = name.find('.', 4);
+            if (dot == std::string::npos) return false;
+            const auto layer = static_cast<std::uint32_t>(std::stoul(name.substr(4, dot - 4)));
+            if (layer >= c.layers || dense_of(layer)) return false;
+            const std::string_view suffix = std::string_view(name).substr(dot + 1U);
+            const a8::WeightOperand op = weight_operand_of(type);
+            const bool gate_up = (suffix == "ffn_gate_exps.weight" || suffix == "ffn_up_exps.weight") &&
+                                 (op == a8::WeightOperand::q4_k || op == a8::WeightOperand::int4_g128);
+            const bool down = (suffix == "ffn_down_exps.weight") &&
+                              (op == a8::WeightOperand::q4_k || op == a8::WeightOperand::q6_k ||
+                               op == a8::WeightOperand::int4_g128);
+            if (!gate_up && !down) return false;
+            const std::uint64_t per_expert = byte_size / c.experts;
+            slice_off = std::uint64_t{load_ep2.expert_first} * per_expert;
+            slice_bytes = std::uint64_t{load_ep2.local_experts} * per_expert;
+            sharded_dims = dims;
+            sharded_dims[2] = load_ep2.local_experts;
+            return true;
+        };
+        std::size_t ep2_load_sharded_tensors = 0U;
 
         const auto alloc_dst_for = [&](const std::string& name, std::uint64_t byte_size) -> std::uint8_t* {
             const auto dot = name.find(".engram_");
@@ -931,10 +973,18 @@ struct Forward::Impl {
                     }
                     ++declined;
                 }
-                std::uint8_t* dst = alloc_dst_for(desc.name, desc.byte_size);
-                loader->load(loc->absolute_offset, desc.byte_size, dst);
-                w[desc.name] = Tensor{dst, desc.ggml_type, desc.dims, desc.byte_size};
-                report.bytes += desc.byte_size;
+                std::uint64_t slice_off = 0U, slice_bytes = desc.byte_size;
+                std::vector<std::uint64_t> sharded_dims;
+                const bool sharded = ep2_load_slice(desc.name, desc.ggml_type, desc.dims, desc.byte_size,
+                                                    slice_off, slice_bytes, sharded_dims);
+                std::uint8_t* dst = alloc_dst_for(desc.name, slice_bytes);
+                loader->load(loc->absolute_offset + slice_off, slice_bytes, dst);
+                w[desc.name] = Tensor{dst, desc.ggml_type, sharded ? sharded_dims : desc.dims, slice_bytes};
+                report.bytes += slice_bytes;
+                if (sharded) {
+                    tp.ep2_saved_bytes += (desc.byte_size - slice_bytes);
+                    ++ep2_load_sharded_tensors;
+                }
                 ++report.tensors;
             }
             for (auto& l : loaders) {
@@ -949,20 +999,47 @@ struct Forward::Impl {
             // Streaming PackCheckpoint loader: bounded host chunks uploaded directly to device memory.
             for (const auto& desc : source.tensors()) {
                 if (!wanted(desc.name)) continue;
-                std::uint8_t* dst = alloc_dst_for(desc.name, desc.byte_size);
+                std::uint64_t slice_off = 0U, slice_bytes = desc.byte_size;
+                std::vector<std::uint64_t> sharded_dims;
+                const bool sharded = ep2_load_slice(desc.name, desc.ggml_type, desc.dims, desc.byte_size,
+                                                    slice_off, slice_bytes, sharded_dims);
+                std::uint8_t* dst = alloc_dst_for(desc.name, slice_bytes);
+                const std::uint64_t slice_end = slice_off + slice_bytes;
                 source.stream_tensor(desc.name, [&](std::uint64_t offset, std::span<const std::uint8_t> chunk) {
-                    if (!chunk.empty()) {
+                    if (chunk.empty()) return;
+                    if (!sharded) {
                         check(hipMemcpy(dst + offset, chunk.data(), chunk.size(), hipMemcpyHostToDevice),
                               "pack tensor stream upload");
+                        return;
+                    }
+                    const std::uint64_t c_end = offset + chunk.size();
+                    const std::uint64_t lo = std::max(offset, slice_off);
+                    const std::uint64_t hi = std::min(c_end, slice_end);
+                    if (lo < hi) {
+                        check(hipMemcpy(dst + (lo - slice_off), chunk.data() + (lo - offset),
+                                        static_cast<std::size_t>(hi - lo), hipMemcpyHostToDevice),
+                              "pack tensor ep2 slice upload");
                     }
                 });
-                w[desc.name] = Tensor{dst, desc.ggml_type, desc.dims, desc.byte_size};
-                report.bytes += desc.byte_size;
+                w[desc.name] = Tensor{dst, desc.ggml_type, sharded ? sharded_dims : desc.dims, slice_bytes};
+                report.bytes += slice_bytes;
+                if (sharded) {
+                    tp.ep2_saved_bytes += (desc.byte_size - slice_bytes);
+                    ++ep2_load_sharded_tensors;
+                }
                 ++report.tensors;
             }
             if (!report.source_identity.empty()) {
                 report.queue_line += "tensor_source=" + report.source_identity + "\n";
             }
+        }
+        if (ep2_load_sharded_tensors != 0U) {
+            tp.ep2_sharded = true;
+            tp.ep2_loaded_rank = load_ep2_rank;
+            report.queue_line += "ep2 load_sharded rank=" + std::to_string(load_ep2_rank) + " experts=[" +
+                                 std::to_string(load_ep2.expert_first) + "," + std::to_string(load_ep2.expert_end) +
+                                 ") tensors=" + std::to_string(ep2_load_sharded_tensors) + " saved_GiB=" +
+                                 std::to_string(static_cast<double>(tp.ep2_saved_bytes) / 1073741824.0) + "\n";
         }
         // Record Engram table metadata and resolve the cache codec now so workspace sizing knows
         // engram_raw_row_bytes(), but defer RowReader / PayloadCache creation (ensure_engram_reader())
@@ -2355,6 +2432,10 @@ struct Forward::Impl {
                 tp.ar85_i8.bind(alloc<std::uint32_t>(4U * ar_i8_slot), ar_i8_slot);
             }
         }
+        if (tp.ep2.active && tp.ep2_plan == nullptr) {
+            const std::uint64_t cb = a8::compact_union_plan_bytes(1U, c.top_k, tp.ep2.local_experts);
+            tp.ep2_plan = alloc<std::uint8_t>(std::max<std::size_t>(cb, strix::moe::expert_union::plan_bytes));
+        }
         if (tp.engram_shard && !c.engram_layers.empty()) {
             const std::size_t max_ord_bytes = max_rows * std::size_t{c.engram_heads()} * engram_raw_row_bytes();
             const std::size_t max_base_bytes = wire_slot * 4U;
@@ -2421,6 +2502,124 @@ struct Forward::Impl {
             tp.ar85_ffn_down[l] = slice_one(blk(l, lp.dense ? "ffn_down.weight" : "ffn_down_shexp.weight"), lp.ffn_down);
         }
         check(hipStreamSynchronize(s), "ar85 col split sync");
+    }
+    bool ep2_weights_compatible(const htp::IdEp2Plan& plan) const {
+        if (!plan.active || int4_g128_fp32_ref) return false;
+        bool any_moe = false;
+        for (std::uint32_t l = 0; l < c.layers; ++l) {
+            if (c.dense[l] != 0U) continue;
+            if (rot_moe_active(l)) return false;
+            const auto itg = w.find(blk(l, "ffn_gate_exps.weight"));
+            const auto itu = w.find(blk(l, "ffn_up_exps.weight"));
+            const auto itd = w.find(blk(l, "ffn_down_exps.weight"));
+            if (itg == w.end() || itu == w.end() || itd == w.end()) return false;
+            if (!itg->second.p || !itu->second.p || !itd->second.p) return false;
+            const a8::WeightOperand gate_op = weight_operand_of(itg->second.type);
+            const a8::WeightOperand up_op = weight_operand_of(itu->second.type);
+            const a8::WeightOperand down_op = weight_operand_of(itd->second.type);
+            const bool gate_ok = (gate_op == a8::WeightOperand::q4_k || gate_op == a8::WeightOperand::int4_g128) &&
+                                 up_op == gate_op;
+            const bool down_ok = down_op == a8::WeightOperand::q4_k || down_op == a8::WeightOperand::q6_k ||
+                                 down_op == a8::WeightOperand::int4_g128;
+            if (!gate_ok || !down_ok) return false;
+            const std::uint64_t g_exp = std::uint64_t{c.expert_ff} * a8::gate_row_bytes(gate_op, c.latent);
+            const std::uint64_t d_exp = std::uint64_t{c.latent} * a8::down_row_bytes(down_op, c.expert_ff);
+            const auto ok_size = [&](const Tensor& tw, std::uint64_t per_exp) {
+                return tw.bytes == per_exp * c.experts || tw.bytes == per_exp * plan.local_experts;
+            };
+            if (!ok_size(itg->second, g_exp) || !ok_size(itu->second, g_exp) || !ok_size(itd->second, d_exp))
+                return false;
+            any_moe = true;
+        }
+        return any_moe;
+    }
+    // Slice trunk MoE expert banks [0, total_experts) -> [expert_first, expert_end) one tensor at a time,
+    // freeing each full 512-expert buffer immediately so peak overhead is one tensor (~150 MiB) and
+    // steady-state savings are -36.75 GiB/node on Hy4.1-INT4. No-op per tensor if already load-sharded.
+    void shard_ep2_experts() {
+        if (!tp.ep2.active) return;
+        for (std::uint32_t l = 0; l < c.layers; ++l) {
+            if (c.dense[l] != 0U) continue;
+            for (const char* suffix : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                const std::string name = blk(l, suffix);
+                auto& tw = w.at(name);
+                if (tw.dims.size() == 3U && tw.dims[2] == tp.ep2.local_experts) continue;  // already sharded at load
+                const std::uint64_t per_expert = tw.bytes / c.experts;
+                const std::uint64_t slice_off = std::uint64_t{tp.ep2.expert_first} * per_expert;
+                const std::uint64_t slice_bytes = std::uint64_t{tp.ep2.local_experts} * per_expert;
+                auto* dst = alloc<std::uint8_t>(static_cast<std::size_t>(slice_bytes));
+                check(hipMemcpyAsync(dst, tw.p + slice_off, static_cast<std::size_t>(slice_bytes),
+                                     hipMemcpyDeviceToDevice, s),
+                      "ep2 expert shard copy");
+                check(hipStreamSynchronize(s), "ep2 expert shard sync");
+                const std::uint8_t* old_p = tw.p;
+                const std::uint64_t old_bytes = tw.bytes;
+                auto new_dims = tw.dims;
+                if (new_dims.size() == 3U) new_dims[2] = tp.ep2.local_experts;
+                tw = Tensor{dst, tw.type, std::move(new_dims), slice_bytes};
+                (void)free_device(old_p);
+                tp.ep2_saved_bytes += (old_bytes - slice_bytes);
+            }
+        }
+        tp.ep2_sharded = true;
+    }
+    // Execute R rows of EP2-sharded trunk routed experts [tp.ep2.expert_first, tp.ep2.expert_end) using the
+    // shared range-filtered union path. Supports R=1 (step/per-row) and R=2..8 (verify union) with identical bits.
+    void expert_rows_ep2(std::uint32_t l, std::uint32_t R, const std::uint32_t* row_ids, float* raw_out,
+                         const float* input, bool use_step_scratch) {
+        const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
+        const auto& wu = t(blk(l, "ffn_up_exps.weight"));
+        const auto& wd = t(blk(l, "ffn_down_exps.weight"));
+        const a8::WeightOperand gate_op = weight_operand_of(wg.type);
+        const a8::WeightOperand up_op = weight_operand_of(wu.type);
+        const a8::WeightOperand down_op = weight_operand_of(wd.type);
+        std::uint32_t* const ps = dstatus_all + 8U * std::size_t{l};
+        std::uint32_t* const ds = ps + 4;
+        const auto dev = [](const void* p, std::uint64_t bytes) {
+            return a8::DeviceBytes{reinterpret_cast<std::uintptr_t>(p), bytes};
+        };
+        const std::uint32_t nk = c.top_k;
+        const std::uint32_t local_e = tp.ep2.local_experts;
+        const std::uint64_t K = nk, I = c.expert_ff, L = c.latent, n = R;
+        const bool compact = strix::moe_core::expert_batch_decode::selected();
+        const auto layout = compact ? a8::UnionPlanLayout::compact : a8::UnionPlanLayout::row_mask;
+        const a8::ExpertRange range{tp.ep2.expert_first, tp.ep2.expert_end, c.experts};
+        void* const plan_ptr = use_step_scratch ? static_cast<void*>(tp.ep2_plan) : static_cast<void*>(vr.uplan);
+        const auto plan = dev(plan_ptr, compact ? a8::compact_union_plan_bytes(R, nk, local_e)
+                                                : strix::moe::expert_union::plan_bytes);
+        void* const codes_p = use_step_scratch ? static_cast<void*>(pcodes) : static_cast<void*>(vr.ucodes);
+        void* const deltas_p = use_step_scratch ? static_cast<void*>(pdeltas) : static_cast<void*>(vr.udeltas);
+        void* const sums_p = use_step_scratch ? static_cast<void*>(psums) : static_cast<void*>(vr.usums);
+        void* const pout_p = use_step_scratch ? static_cast<void*>(pout) : static_cast<void*>(vr.upout);
+        void* const dcodes_p = use_step_scratch ? static_cast<void*>(dcodes) : static_cast<void*>(vr.udcodes);
+        void* const ddeltas_p = use_step_scratch ? static_cast<void*>(ddeltas) : static_cast<void*>(vr.uddeltas);
+        void* const dsums_p = use_step_scratch ? static_cast<void*>(dsums) : static_cast<void*>(vr.udsums);
+        a8::Request rq;
+        rq.enabled = true;
+        rq.approved_numerical_identity = a8::numerical_identity_for_gate(gate_op);
+        rq.input = a8::InputKind::fp32;
+        rq.shape = {c.latent, c.expert_ff, local_e, nk, R};
+        rq.gate_type = a8::ggml_type_of(gate_op);
+        rq.up_type = a8::ggml_type_of(up_op);
+        rq.gate_operand = gate_op;
+        rq.up_operand = up_op;
+        a8::Bindings b{dev(input, n * L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(row_ids, n * K * 4U),
+                       dev(codes_p, n * L), dev(deltas_p, n * (L / 32U) * 4U), dev(sums_p, n * (L / 32U) * 4U),
+                       dev(ps, 4U), dev(pout_p, n * K * 2U * I * 4U)};
+        a8::enqueue_probe_union(rq, b, plan, s, layout, range);
+        a8::DownRequest dq;
+        dq.enabled = true;
+        dq.approved_numerical_identity = a8::down_numerical_identity(down_op);
+        dq.shape = {c.latent, c.expert_ff, local_e, nk};
+        dq.weight_type = a8::ggml_type_of(down_op);
+        dq.weight_operand = down_op;
+        dq.swiglu_limit = c.swiglu_limit;
+        dq.allow_graph_capture = true;
+        a8::DownBindings db{dev(pout_p, n * K * 2U * I * 4U), dev(wd.p, wd.bytes), dev(row_ids, n * K * 4U),
+                            dev(dcodes_p, n * K * I), dev(ddeltas_p, n * K * (I / 32U) * 4U),
+                            dev(dsums_p, n * K * (I / 32U) * 4U), dev(raw_out, n * K * L * 4U), dev(ds, 4U), {0U, 0U}};
+        a8::enqueue_down_activation_quantize_union(dq, db, R, plan, s, layout, range);
+        a8::enqueue_down_rawdots_union(dq, db, R, plan, s, layout);
     }
 
     void sync_time(double& slot, std::chrono::steady_clock::time_point& mark) {
@@ -2874,6 +3073,7 @@ struct Forward::Impl {
         const std::uint32_t h = c.hidden;
         const bool par = tp.world == 2U;
         const bool ar85 = par && tp.ar85.active && l < c.layers;
+        const bool ep2 = par && tp.ep2.active && l < c.layers;
         if (dense_of(l)) {
             const auto fr = share(c.dense_ff), hr = share(h);
             if (!par) {  // one node: gate / up -> act in one launch (ffn_input_group)
@@ -2905,6 +3105,44 @@ struct Forward::Impl {
             if (par) linear(blk(l, "ffn_routed_down.weight"), xn, h, c.latent, z);
             // one node: latent down -> z and the shared expert's gate / up -> act, one launch (the shared swiglu moves here)
             else ffn_input_group(l, "ffn_routed_down.weight", c.latent, z, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff);
+            if (ep2) {
+                expert_rows_ep2(l, 1U, ids, rawdots, z, true);
+                const auto sr = share(c.shared_ff);
+                if (ar85) {
+                    a8::enqueue_combine_owned_bf16(rw, rawdots, ids, acc, 1U, c.top_k, c.latent,
+                                                   tp.ep2.expert_first, tp.ep2.expert_end, true, s);
+                    linear(blk(l, "ffn_routed_up.weight"), acc, c.latent, h, routed);
+                    linear_rows(blk(l, "ffn_gate_shexp.weight"), xn, h, c.shared_ff, sr, g);
+                    linear_rows(blk(l, "ffn_up_shexp.weight"), xn, h, c.shared_ff, sr, up);
+                    glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + sr.first, up + sr.first, sr.count, glu::no_clamp, act, s);
+                    linear_col_split(tp.ar85_ffn_down[l], act, 1U, shared);
+                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(nullptr, routed, shared, f, 1U, s);
+                    const std::size_t next_b = (l + 1U < last) ? tp_ar85_bytes(1U) : 0U;
+                    tp_allreduce_hidden(f, f, 1U, static_cast<int>(l), next_b);
+                } else {
+                    const std::size_t ep2_slot = std::size_t{c.latent} + sr.count;
+                    float* const acc_mine = tp.moe + std::size_t{tp.rank} * ep2_slot;
+                    float* const act_mine = acc_mine + c.latent;
+                    a8::enqueue_combine_owned_bf16(rw, rawdots, ids, acc_mine, 1U, c.top_k, c.latent,
+                                                   tp.ep2.expert_first, tp.ep2.expert_end, true, s);
+                    linear_rows(blk(l, "ffn_gate_shexp.weight"), xn, h, c.shared_ff, sr, g);
+                    linear_rows(blk(l, "ffn_up_shexp.weight"), xn, h, c.shared_ff, sr, up);
+                    glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + sr.first, up + sr.first, sr.count, glu::no_clamp,
+                                                                           act_mine, s);
+                    tp_join_layer(tp.moe, ep2_slot, l);
+                    check(hipMemcpy2DAsync(act, sr.count * 4U, tp.moe + c.latent, ep2_slot * 4U, sr.count * 4U, 2U,
+                                           hipMemcpyDeviceToDevice, s),
+                          "shared activation join (ep2)");
+                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 1536U>(
+                        nullptr, tp.moe, tp.moe + ep2_slot, acc, 1U, s);
+                    linear(blk(l, "ffn_routed_up.weight"), acc, c.latent, h, routed);
+                    linear(blk(l, "ffn_down_shexp.weight"), act, c.shared_ff, h, shared);
+                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(nullptr, routed, shared, f, 1U, s);
+                }
+                norm(f, t(blk(l, "post_ffw_norm.weight")).f(), h, c.rms_eps, f);
+                check(hipGetLastError(), "ffn launch (ep2)");
+                return;
+            }
             const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
             const auto& wu = t(blk(l, "ffn_up_exps.weight"));
             const auto& wd = t(blk(l, "ffn_down_exps.weight"));
@@ -3069,6 +3307,53 @@ struct Forward::Impl {
         }
         const htp::MoeLayout m = htp::moe(tp.rank, c.top_k, c.latent, c.shared_ff);
         const auto sr = share(c.shared_ff);
+        const bool ep2 = tp.ep2.active && l < c.layers;
+        if (ep2) {
+            const std::size_t ep2_slot = std::size_t{c.latent} + sr.count;
+            float* const acc_mine = ar85 ? acc : (tp.moe + std::size_t{tp.rank} * ep2_slot);
+            float* const act_mine = ar85 ? act : (acc_mine + c.latent);
+            run_vrows_stage(programs, pre_stage, [&] {
+                hc_in();
+                linear(blk(l, "ffn_gate_inp.weight"), xn, h, c.experts, rlog, false);
+                strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(
+                    rlog, t(blk(l, "exp_probs_b.bias")).f(), ids, rw, 1U, s);
+                strix::moe_core::route_tap(l, 1U, c.top_k, c.experts, ids, rw, s);
+                linear(blk(l, "ffn_routed_down.weight"), xn, h, c.latent, z);
+                expert_rows_ep2(l, 1U, ids, rawdots, z, true);
+                a8::enqueue_combine_owned_bf16(rw, rawdots, ids, acc_mine, 1U, c.top_k, c.latent,
+                                               tp.ep2.expert_first, tp.ep2.expert_end, true, s);
+                linear_rows(blk(l, "ffn_gate_shexp.weight"), xn, h, c.shared_ff, sr, g);
+                linear_rows(blk(l, "ffn_up_shexp.weight"), xn, h, c.shared_ff, sr, up);
+                glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + sr.first, up + sr.first, sr.count,
+                                                                       glu::no_clamp, act_mine, s);
+                if (ar85) {
+                    linear(blk(l, "ffn_routed_up.weight"), acc, c.latent, h, routed);
+                    linear_col_split(tp.ar85_ffn_down[l], act, 1U, shared);
+                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(
+                        nullptr, routed, shared, f, 1U, s);
+                }
+            });
+            if (ar85) {
+                const std::size_t next_b = (l + 1U < last) ? tp_ar85_bytes(1U) : 0U;
+                tp_allreduce_hidden(f, f, 1U, static_cast<int>(l), next_b);
+                run_vrows_stage(programs, post_stage, hc_out);
+                return;
+            }
+            tp_join_layer(tp.moe, ep2_slot, l);
+            run_vrows_stage(programs, post_stage, [&] {
+                check(hipMemcpy2DAsync(act, sr.count * 4U, tp.moe + c.latent, ep2_slot * 4U, sr.count * 4U, 2U,
+                                       hipMemcpyDeviceToDevice, s),
+                      "shared activation join (ep2)");
+                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 1536U>(
+                    nullptr, tp.moe, tp.moe + ep2_slot, acc, 1U, s);
+                linear(blk(l, "ffn_routed_up.weight"), acc, c.latent, h, routed);
+                linear(blk(l, "ffn_down_shexp.weight"), act, c.shared_ff, h, shared);
+                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(
+                    nullptr, routed, shared, f, 1U, s);
+                hc_out();
+            });
+            return;
+        }
         run_vrows_stage(programs, pre_stage, [&] {
             hc_in();
             linear(blk(l, "ffn_gate_inp.weight"), xn, h, c.experts, rlog, false);
@@ -3713,6 +3998,11 @@ struct Forward::Impl {
     // K-quant FP16/A8 envelope or native int4_g128 A8 iu8 WMMA form 71): raw slot dots pr.rawdots [R][top_k][latent].
     // Returns true when each raw slot dot has already been rounded to BF16 by the down kernel's store epilogue.
     bool experts_rows(std::uint32_t l, std::uint32_t R) {
+        if (tp.ep2_sharded) {
+            throw std::logic_error(
+                "hy4 hip forward: batched prefill requires all 512 experts resident "
+                "(STRIX_HY4_TP_EP2=1 sharded trunk experts to rank-local half; run prefill before enable_tp or use --prompt-rows 0)");
+        }
         namespace kr = strix::moe_q4k_a8::known_rows;
         const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
         const auto& wu = t(blk(l, "ffn_up_exps.weight"));
@@ -4151,6 +4441,10 @@ struct Forward::Impl {
     }
 
     const std::vector<float>& step(std::uint32_t token, std::vector<float>& state, bool greedy = false) {
+        if (tp.ep2_sharded && (tp.world != 2U || !tp.ep2.active)) {
+            throw std::logic_error(
+                "hy4 hip forward: EP2-sharded trunk experts require active TP2 (all 512 experts not resident)");
+        }
         if (pos >= context) throw std::runtime_error("hy4 hip forward: context full");
         if (token >= c.vocab) throw std::invalid_argument("hy4 hip forward: token outside the vocabulary");
         tokens.push_back(token);
@@ -4182,7 +4476,7 @@ struct Forward::Impl {
         if (vrows_graphs && (tp.world == 1U || tp.width_graphs) && !timing && !strix::moe_core::route_tap_active() &&
             (!step_img || pos >= step_img->override_until)) {
             using strix::exec::WidthGraphKind;
-            programs = vrows_graphs->programs({{WidthGraphKind::decode, 1U, greedy ? 1U : 2U}, x0, false, tp.world, tp.ar85.active});
+            programs = vrows_graphs->programs({{WidthGraphKind::decode, 1U, greedy ? 1U : 2U}, x0, false, tp.world, tp.ar85.active, tp.ep2.active});
         }
         bool attn_ready = false;
         bool head_ready = false;
@@ -5102,7 +5396,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (o.nextn && (impl_->first != 0U || impl_->last != impl_->c.layers || impl_->c.nextn != 1U))
         throw std::invalid_argument("hy4 hip forward: the next-token block needs a whole-model rank of a pack that carries it");
     check(hipStreamCreateWithFlags(&impl_->s, hipStreamNonBlocking), "stream");
-    impl_->load(*source);
+    impl_->load(*source, o.tp_ep2_rank);
     impl_->compact_nextn_experts();
     impl_->allocate();
     impl_->build_rot_lut();
@@ -5315,8 +5609,18 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather, bool turbo) {
     if (im.tp.ar85.active && !im.ar85_weights_compatible()) {
         im.tp.ar85 = htp::make_allreduce_85_plan(c, rank, 2U, false);
     }
+    const bool want_ep2 = rows::tp_ep2_enabled();
+    if (im.tp.ep2_loaded_rank >= 0 && (!want_ep2 || im.tp.ep2_loaded_rank != static_cast<std::int32_t>(rank))) {
+        throw std::logic_error("hy4 hip forward: EP2 load-sharded rank disagrees with enable_tp");
+    }
+    im.tp.ep2 = htp::make_id_ep2_plan(c.experts, rank, 2U, want_ep2);
+    if (im.tp.ep2.active && !im.ep2_weights_compatible(im.tp.ep2)) {
+        if (im.tp.ep2_sharded) throw std::logic_error("hy4 hip forward: load-sharded EP2 weights incompatible");
+        im.tp.ep2 = htp::make_id_ep2_plan(c.experts, rank, 2U, false);
+    }
     im.allocate_tp();
     im.build_ar85_col_splits();
+    im.shard_ep2_experts();
     im.tp.rank = rank;
     im.tp.world = 2U;
     im.tp.gather = gather;
@@ -5336,16 +5640,29 @@ bool Forward::tp_allreduce85_active() const noexcept {
 bool Forward::tp_int8_wire_active() const noexcept {
     return impl_->tp.world == 2U && impl_->tp.int8_wire;
 }
+bool Forward::tp_ep2_active() const noexcept {
+    return impl_->tp.world == 2U && impl_->tp.ep2.active;
+}
+std::uint64_t Forward::tp_ep2_saved_bytes() const noexcept {
+    return impl_->tp.ep2_saved_bytes;
+}
 std::string Forward::tp_receipt() const {
     if (impl_->tp.world != 2U) return "hy4 tp: off (one node)";
     const auto eshard = impl_->tp_engram_shard_plan();
+    const std::string ep2_tag = impl_->tp.ep2.active
+        ? ", id-ep2 [" + std::to_string(impl_->tp.ep2.expert_first) + "," +
+              std::to_string(impl_->tp.ep2.expert_end) + ") saved=" +
+              std::to_string(static_cast<double>(impl_->tp.ep2_saved_bytes) / 1073741824.0) + " GiB"
+        : std::string{};
     if (impl_->tp.ar85.active) {
         const auto wb = impl_->tp.ar85.wire_budget(1U);
         const std::uint64_t sent = impl_->tp.int8_wire ? wb.int8_total_bytes
                                  : impl_->tp.bf16      ? wb.bf16_total_bytes
                                                        : std::uint64_t{wb.hidden_allreduces} * wb.elems_per_allreduce * 4U + wb.head_pick_bytes;
         return "hy4 tp: rank " + std::to_string(impl_->tp.rank) +
-               " of 2 (allreduce85 col-split attn_output/ffn_down/shexp_down, routed slots 8 + 8 local pre-combine, vocab halves" +
+               " of 2 (allreduce85 col-split attn_output/ffn_down/shexp_down, " +
+               (impl_->tp.ep2.active ? "routed id-ep2 local pre-combine" : "routed slots 8 + 8 local pre-combine") +
+               ", vocab halves" + ep2_tag +
                (eshard.active ? ", engram ordinal shard" : "") +
                (impl_->df.tp ? ", dfly vocab shard" : "") + "); " +
                std::to_string(wb.collectives) + " collectives per step, " + std::to_string(sent / 1024U) +
@@ -5358,13 +5675,20 @@ std::string Forward::tp_receipt() const {
     const std::uint64_t sent = impl_->tp.int8_wire ? (n.bytes - logits) / 4U + logits
                              : impl_->tp.bf16      ? (n.bytes - logits) / 2U + logits
                                                    : n.bytes;
-    return "hy4 tp: rank " + std::to_string(impl_->tp.rank) + " of 2 (heads, o_proj / FFN / shared rows, routed slots 8 + 8, vocab halves" +
+    return "hy4 tp: rank " + std::to_string(impl_->tp.rank) + " of 2 (heads, o_proj / FFN / shared rows, " +
+           (impl_->tp.ep2.active ? "routed id-ep2 local pre-combine" : "routed slots 8 + 8") +
+           ", vocab halves" + ep2_tag +
            (eshard.active ? ", engram ordinal shard" : "") +
            (impl_->df.tp ? ", dfly vocab shard" : "") + "); " +
            std::to_string(n.gathers) + " gathers per step, " + std::to_string(sent / 1024U) + " KiB sent per rank per step (joins " +
            (impl_->tp.int8_wire ? "int8_g256 wire" : impl_->tp.bf16 ? "bf16 exact wire" : "f32") + "); " + std::to_string(impl_->tp.calls) + " gathers so far";
 }
 const std::vector<float>& Forward::prefill(const std::vector<std::uint32_t>& prompt) {
+    if (impl_->tp.ep2_sharded) {
+        throw std::logic_error(
+            "hy4 hip forward: prefill() requires all 512 experts resident "
+            "(STRIX_HY4_TP_EP2=1 sharded trunk experts to rank-local half; run prefill before enable_tp or use --prompt-rows 0)");
+    }
     const Impl::TpOneNode one(impl_->tp);  // each TP rank runs the whole prompt
     return impl_->prefill(prompt);
 }
@@ -5501,6 +5825,11 @@ std::uint32_t Forward::window_rows(std::uint32_t prompt) const { return impl_->w
 void* Forward::range_seam() { return impl_->range_seam(); }
 const std::vector<float>& Forward::range_window(std::span<const std::uint32_t> tokens, std::uint32_t start, std::uint32_t first_layer,
                                                 std::uint32_t last_layer, bool head, bool resident) {
+    if (impl_->tp.ep2_sharded) {
+        throw std::logic_error(
+            "hy4 hip forward: range_window() requires all 512 experts resident "
+            "(STRIX_HY4_TP_EP2=1 sharded trunk experts to rank-local half; run prefill before enable_tp or use --prompt-rows 0)");
+    }
     const Impl::TpOneNode one(impl_->tp);  // the stage form: one-node work on this rank's layer range, no gather
     return impl_->range_window(tokens, start, first_layer, last_layer, head, resident);
 }

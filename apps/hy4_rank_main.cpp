@@ -1094,7 +1094,8 @@ int run(int argc, char** argv) {
             (timing ? 65536U : 0U) |
             (strix::q6p::kernels_enabled() ? 131072U : 0U) |
             (hr::tp_allreduce85_enabled(tp_turbo) ? 262144U : 0U) |
-            (hr::tp_dfly_shard_enabled() ? 524288U : 0U);  // both ranks agree on verify split head, engram TP shard, async/i8 format, timing, Q6P kernel gate, ar85, dfly TP shard, and pricing probe bypass
+            (hr::tp_dfly_shard_enabled() ? 524288U : 0U) |
+            (hr::tp_ep2_enabled() ? 1048576U : 0U);  // both ranks agree on verify split head, engram TP shard, async/i8 format, timing, Q6P kernel gate, ar85, dfly TP shard, EP2, and pricing probe bypass
         const auto route_agreement = md::phase_route_fingerprint(prefill_route, phase_cost_text);
         agree_hy4_pair(*opened.host, static_cast<std::uint32_t>(tp_rank), pair_vote, profile.fingerprint(), pair_model_identity, o, prompt,
                        gen, repeat, route_agreement, flags, tp_trip_us, tp_rates, teacher);

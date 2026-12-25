@@ -310,6 +310,19 @@ void validate(const Request& request, const Bindings& bindings);
 // The compact layout groups token and slot indices into bounded expert tiles.
 enum class UnionPlanLayout { row_mask, compact };
 
+// Optional global expert ID interval [first, end) owned by this rank for EP2/expert-sharded union execution.
+// When end == 0 (inactive), all experts [0, shape.experts) are owned and union execution is bitwise unchanged.
+// When active, shape.experts equals (end - first) (local resident expert count), routes carry global IDs in
+// [0, total_experts), peer-owned slots are skipped without reading missing weights, and local plan entries hold
+// rank-local expert indices [0, end - first).
+struct ExpertRange {
+    std::uint32_t first = 0U;
+    std::uint32_t end = 0U;
+    std::uint32_t total_experts = 0U;
+
+    [[nodiscard]] constexpr bool active() const noexcept { return end != 0U; }
+};
+
 [[nodiscard]] std::uint64_t compact_union_plan_bytes(unsigned rows, unsigned top_k, unsigned experts) noexcept;
 void validate_union(const Request& request, const Bindings& bindings, DeviceBytes plan,
                     UnionPlanLayout layout = UnionPlanLayout::row_mask);

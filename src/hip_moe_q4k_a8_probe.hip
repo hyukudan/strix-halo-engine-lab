@@ -1241,6 +1241,81 @@ __global__ __launch_bounds__(256) void project_union_int4_g128(const unsigned ch
         if(c==0) output[static_cast<unsigned long long>(r)*out_row+(slot*2U+which)*rows+row]=acc;
     }
 }
+// Range-filtered compact plan builder for EP2 expert-ID sharding: validates every route against [0, total_experts)
+// (fail-closed on out-of-range or duplicate within a row), then delegates to grouped::build_compact over
+// [routes.first, routes.end) with out.expert_base = routes.first so emitted tile experts are rank-local [0, end-first).
+template<unsigned Experts, unsigned Threads, unsigned InvalidRoute>
+__global__ __launch_bounds__(Threads) void checked_compact_tiles_range(
+    grouped::CompactRoutes routes, grouped::CompactOutput out, unsigned total_experts, unsigned* status) {
+    __shared__ unsigned invalid;
+    if (threadIdx.x == 0U) invalid = 0U;
+    __syncthreads();
+    for (unsigned a = threadIdx.x; a < routes.assignments; a += Threads)
+        if (!grouped::valid_route_assignment(routes.ids, a, routes.top_k, 0U, total_experts))
+            atomicOr(&invalid, InvalidRoute);
+    __syncthreads();
+    if (invalid != 0U) {
+        if (threadIdx.x == 0U) {
+            *out.count = 0U;
+            out.begins[0] = 0U;
+            atomicOr(status, invalid);
+        }
+        return;
+    }
+    grouped::build_compact<Experts, Threads>(routes, out);
+}
+// Range-filtered row-mask plan builder for EP2 expert-ID sharding: validates all routes in [0, total_experts),
+// emits entries only for experts in [expert_first, expert_end) with rank-local index (expert - expert_first).
+template<unsigned InvalidRoute>
+__global__ __launch_bounds__(grouped::row_mask::max_assignments)
+void row_mask_tiles_range(const unsigned* ids, unsigned rows, unsigned top_k, unsigned total_experts,
+                          unsigned expert_first, unsigned expert_end,
+                          grouped::row_mask::Plan* plan, unsigned* status) {
+    namespace rm = grouped::row_mask;
+    __shared__ unsigned firsts[rm::max_assignments], offsets[rm::max_assignments], invalid;
+    __shared__ rm::Entry entries[rm::max_assignments];
+    const unsigned tid = threadIdx.x, assignments = rows * top_k;
+    if (tid == 0U) invalid = 0U;
+    __syncthreads();
+    if (tid < assignments && !grouped::valid_route_assignment(ids, tid, top_k, 0U, total_experts))
+        atomicOr(&invalid, InvalidRoute);
+    __syncthreads();
+    if (invalid != 0U) {
+        if (tid == 0U) {
+            plan->header = {0U, rows, top_k, 0U};
+            atomicOr(status, invalid);
+        }
+        return;
+    }
+    entries[tid].expert = 0U;
+    for (unsigned r = 0; r < rm::max_rows; ++r) entries[tid].slot[r] = rm::no_slot;
+    const bool owned = tid < assignments && ids[tid] >= expert_first && ids[tid] < expert_end;
+    unsigned first = tid;
+    firsts[tid] = 0U;
+    if (owned) {
+        for (unsigned a = 0; a < tid; ++a) {
+            if (ids[a] != ids[tid]) continue;
+            first = a;
+            break;
+        }
+        firsts[tid] = first == tid ? 1U : 0U;
+    }
+    __syncthreads();
+    unsigned prefix = 0U;
+    if (tid < assignments) {
+        for (unsigned a = 0; a < tid; ++a) prefix += firsts[a];
+        offsets[tid] = prefix;
+    }
+    __syncthreads();
+    if (owned) {
+        auto& entry = entries[offsets[first]];
+        if (first == tid) entry.expert = ids[tid] - expert_first;
+        entry.slot[tid / top_k] = static_cast<std::uint8_t>(tid % top_k);
+    }
+    if (tid == assignments - 1U) plan->header = {prefix + firsts[tid], rows, top_k, 0U};
+    __syncthreads();
+    plan->entries[tid] = entries[tid];
+}
 // down_activation_body for row blockIdx.z at its C1 extents.
 template<bool Clamp>
 __global__ void down_activation_rows(float* intermediates,const unsigned* routes,signed char* codes,float* deltas,int* sums,
@@ -1248,6 +1323,51 @@ __global__ void down_activation_rows(float* intermediates,const unsigned* routes
     const unsigned long long r=blockIdx.z,k=top_k;
     down_activation_body<Clamp>(intermediates+r*k*2ULL*width,routes+r*k,codes+r*k*width,deltas+r*k*(width/32U),
         sums+r*k*(width/32U),status,aggregate,width,experts,limit);
+}
+// Range-filtered down_activation_rows for EP2: validates global route against total_experts, skips peer-owned slots.
+template<bool Clamp>
+__global__ void down_activation_rows_range(float* intermediates,const unsigned* routes,signed char* codes,float* deltas,int* sums,
+    unsigned* status,unsigned* aggregate,unsigned width,unsigned total_experts,unsigned expert_first,unsigned expert_end,
+    unsigned top_k,float limit) {
+    if(*status!=0U) return;
+    const unsigned long long r=blockIdx.z,k=top_k;
+    const unsigned slot=blockIdx.y;
+    const unsigned e=routes[r*k+slot];
+    if(e>=total_experts) {if(threadIdx.x==0U) down_error(status,aggregate,down_invalid_route);return;}
+    if(e<expert_first || e>=expert_end) return;
+    down_activation_body<Clamp>(intermediates+r*k*2ULL*width,routes+r*k,codes+r*k*width,deltas+r*k*(width/32U),
+        sums+r*k*(width/32U),status,aggregate,width,total_experts,limit);
+}
+__device__ __forceinline__ float ep2_combine_bf16(float x) {
+    const std::uint32_t bits = __builtin_bit_cast(std::uint32_t, x);
+    if ((bits & 0x7f800000U) == 0x7f800000U && (bits & 0x7fffffU)) return x;
+    return __builtin_bit_cast(float, (bits + 0x7fffU + ((bits >> 16U) & 1U)) & 0xffff0000U);
+}
+// Owned-slot masked BF16-steps combine for EP2: matches moe_core::combine_body<CombineForm::bf16_steps> on owned slots.
+template<bool RoundEo>
+__global__ void combine_owned_slots_bf16_kernel(const float* w, const float* eo, const unsigned* routes, float* y,
+                                                unsigned top_k, unsigned width,
+                                                unsigned expert_first, unsigned expert_end) {
+    const unsigned r = blockIdx.y, d = blockIdx.x * 256U + threadIdx.x;
+    if (d >= width) return;
+    float acc = 0.0F;
+    for (unsigned k = 0U; k < top_k; ++k) {
+        const std::size_t slot = static_cast<std::size_t>(r) * top_k + k;
+        const unsigned e = routes[slot];
+        if (e < expert_first || e >= expert_end) continue;
+        const std::size_t at = slot * width + d;
+        const float v = RoundEo ? ep2_combine_bf16(eo[at]) : eo[at];
+        const float term = w == nullptr ? v : ep2_combine_bf16(v * w[slot]);
+        acc = ep2_combine_bf16(acc + term);
+    }
+    y[static_cast<std::size_t>(r) * width + d] = acc;
+}
+void validate_expert_range(const ExpertRange& range, unsigned local_experts) {
+    if (!range.active()) return;
+    if (range.total_experts == 0U || range.total_experts > max_experts ||
+        range.first >= range.end || range.end > range.total_experts ||
+        (range.end - range.first) != local_experts)
+        throw std::invalid_argument("A8 union expert range invalid for local expert count");
 }
 // down_rawdots_kq of every plan entry: weights staged once, then each row that chose the expert runs the staged chain on
 // the codes of its (row, slot).
@@ -1443,8 +1563,9 @@ DownBindings union_row0(const DownBindings& b,std::uint32_t rows) {
 }
 } // namespace
 void enqueue_probe_union(const Request& request,const Bindings& b,DeviceBytes plan,hipStream_t stream,
-                         UnionPlanLayout layout) {
+                         UnionPlanLayout layout,ExpertRange range) {
     validate_union(request,b,plan,layout);
+    validate_expert_range(range,request.shape.experts);
     hip_check(hipPeekAtLastError(),"Q4K A8 union pre-enqueue stale error");
     const unsigned rows=request.shape.logical_rows,top_k=request.shape.top_k,hidden=request.shape.hidden;
     auto* status=reinterpret_cast<unsigned*>(b.status.address);
@@ -1456,10 +1577,20 @@ void enqueue_probe_union(const Request& request,const Bindings& b,DeviceBytes pl
     const bool compact = layout == UnionPlanLayout::compact;
     grouped::CompactOutput compact_plan{};
     if (compact) {
-        const grouped::CompactRoutes routes{ids, nullptr, rows * top_k, top_k, 0U, request.shape.experts};
         compact_plan = grouped::compact_tile_output(plan_words, rows, top_k, request.shape.experts);
-        STRIX_HIP_LAUNCH(Wave32, grouped::checked_compact_tiles<max_experts, max_experts, invalid_route>
-            <<<1U, max_experts, 0, stream>>>(routes, compact_plan, status));
+        if (range.active()) {
+            const grouped::CompactRoutes routes{ids, nullptr, rows * top_k, top_k, range.first, range.end};
+            compact_plan.expert_base = range.first;
+            STRIX_HIP_LAUNCH(Wave32, checked_compact_tiles_range<max_experts, max_experts, invalid_route>
+                <<<1U, max_experts, 0, stream>>>(routes, compact_plan, range.total_experts, status));
+        } else {
+            const grouped::CompactRoutes routes{ids, nullptr, rows * top_k, top_k, 0U, request.shape.experts};
+            STRIX_HIP_LAUNCH(Wave32, grouped::checked_compact_tiles<max_experts, max_experts, invalid_route>
+                <<<1U, max_experts, 0, stream>>>(routes, compact_plan, status));
+        }
+    } else if (range.active()) {
+        STRIX_HIP_LAUNCH(Wave32, row_mask_tiles_range<invalid_route><<<1U, grouped::row_mask::max_assignments, 0, stream>>>(
+            ids, rows, top_k, range.total_experts, range.first, range.end, mask_plan, status));
     } else {
         STRIX_HIP_LAUNCH(Wave32, grouped::row_mask_tiles<invalid_route><<<1U, grouped::row_mask::max_assignments, 0, stream>>>(
             ids, rows, top_k, request.shape.experts, mask_plan, status));
@@ -1486,20 +1617,47 @@ void enqueue_probe_union(const Request& request,const Bindings& b,DeviceBytes pl
     hip_check(hipGetLastError(),"Q4K A8 union projection enqueue");
 }
 void enqueue_down_activation_quantize_union(const DownRequest& r,const DownBindings& b,std::uint32_t rows,DeviceBytes plan,
-    hipStream_t stream,UnionPlanLayout layout) {
+    hipStream_t stream,UnionPlanLayout layout,ExpertRange range) {
     validate_down_union(r,b,rows,plan,layout);
+    validate_expert_range(range,r.shape.experts);
     down_admit(r,union_row0(b,rows),stream);
     const dim3 grid((r.shape.intermediate/32U+7U)/8U,r.shape.top_k,rows);
     const auto go=[&]<bool Clamp>() {
-        STRIX_HIP_LAUNCH(Wave32, down_activation_rows<Clamp><<<grid,256,0,stream>>>(
-            reinterpret_cast<float*>(b.intermediates.address),reinterpret_cast<const unsigned*>(b.routes.address),
-            reinterpret_cast<signed char*>(b.codes.address),reinterpret_cast<float*>(b.deltas.address),
-            reinterpret_cast<int*>(b.sums.address),reinterpret_cast<unsigned*>(b.status.address),
-            reinterpret_cast<unsigned*>(b.aggregate_status.address),r.shape.intermediate,r.shape.experts,r.shape.top_k,
-            Clamp?r.swiglu_limit:0.0F));
+        if (range.active()) {
+            STRIX_HIP_LAUNCH(Wave32, down_activation_rows_range<Clamp><<<grid,256,0,stream>>>(
+                reinterpret_cast<float*>(b.intermediates.address),reinterpret_cast<const unsigned*>(b.routes.address),
+                reinterpret_cast<signed char*>(b.codes.address),reinterpret_cast<float*>(b.deltas.address),
+                reinterpret_cast<int*>(b.sums.address),reinterpret_cast<unsigned*>(b.status.address),
+                reinterpret_cast<unsigned*>(b.aggregate_status.address),r.shape.intermediate,
+                range.total_experts,range.first,range.end,r.shape.top_k,Clamp?r.swiglu_limit:0.0F));
+        } else {
+            STRIX_HIP_LAUNCH(Wave32, down_activation_rows<Clamp><<<grid,256,0,stream>>>(
+                reinterpret_cast<float*>(b.intermediates.address),reinterpret_cast<const unsigned*>(b.routes.address),
+                reinterpret_cast<signed char*>(b.codes.address),reinterpret_cast<float*>(b.deltas.address),
+                reinterpret_cast<int*>(b.sums.address),reinterpret_cast<unsigned*>(b.status.address),
+                reinterpret_cast<unsigned*>(b.aggregate_status.address),r.shape.intermediate,r.shape.experts,r.shape.top_k,
+                Clamp?r.swiglu_limit:0.0F));
+        }
     };
     if(r.swiglu_limit!=moe::kSwigluNoClamp) go.template operator()<true>(); else go.template operator()<false>();
     hip_check(hipGetLastError(),"A8 down union activation/quantization enqueue");
+}
+void enqueue_combine_owned_bf16(const float* route_weights, const float* eo, const std::uint32_t* routes, float* y,
+                                std::uint32_t rows, std::uint32_t top_k, std::uint32_t width,
+                                std::uint32_t expert_first, std::uint32_t expert_end, bool round_eo,
+                                hipStream_t stream) {
+    if (rows == 0U) return;
+    if (!eo || !routes || !y || top_k == 0U || width == 0U || expert_first >= expert_end)
+        throw std::invalid_argument("A8 EP2 owned-slot combine bindings invalid");
+    const dim3 grid((width + 255U) / 256U, rows);
+    if (round_eo) {
+        STRIX_HIP_LAUNCH(Wave32, combine_owned_slots_bf16_kernel<true><<<grid, 256, 0, stream>>>(
+            route_weights, eo, routes, y, top_k, width, expert_first, expert_end));
+    } else {
+        STRIX_HIP_LAUNCH(Wave32, combine_owned_slots_bf16_kernel<false><<<grid, 256, 0, stream>>>(
+            route_weights, eo, routes, y, top_k, width, expert_first, expert_end));
+    }
+    hip_check(hipGetLastError(), "A8 EP2 owned-slot combine enqueue");
 }
 void enqueue_down_rawdots_union(const DownRequest& r,const DownBindings& b,std::uint32_t rows,DeviceBytes plan,
                                 hipStream_t stream,UnionPlanLayout layout) {
