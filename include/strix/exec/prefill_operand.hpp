@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -200,7 +201,7 @@ template <class Lookup>
     PrefillOperandOverrides ov{};
     ov.imma = detail::parse_optional_env_bool(names.imma, raw_imma, names.legacy_imma, raw_legacy_imma);
     ov.q8_imma = detail::parse_optional_env_bool(names.q8_imma, raw_q8, names.legacy_q8_imma, raw_legacy_q8);
-    ov.min_rows = detail::parse_optional_env_u32(names.min_rows, raw_min_rows, 1U, 65536U);
+    ov.min_rows = detail::parse_optional_env_u32(names.min_rows, raw_min_rows, 9U, 65536U);
 
     const PrefillOperandPolicy resolved = resolve_prefill_operand_policy(tier, ov);
 
@@ -264,10 +265,34 @@ template <class Lookup>
     return (policy.imma_enabled || policy.q8_imma_enabled) && (max_chunk_rows >= policy.min_rows);
 }
 
-[[nodiscard]] constexpr std::size_t align_up_bytes(std::size_t bytes, std::size_t alignment) noexcept {
-    if (alignment <= 1U) return bytes;
+namespace detail {
+[[nodiscard]] constexpr bool checked_mul(std::size_t a, std::size_t b, std::size_t& out) noexcept {
+    if (a != 0U && b > (std::numeric_limits<std::size_t>::max() / a)) return false;
+    out = a * b;
+    return true;
+}
+[[nodiscard]] constexpr bool checked_add(std::size_t a, std::size_t b, std::size_t& out) noexcept {
+    if (b > (std::numeric_limits<std::size_t>::max() - a)) return false;
+    out = a + b;
+    return true;
+}
+[[nodiscard]] constexpr bool checked_align_up(std::size_t bytes, std::size_t alignment, std::size_t& out) noexcept {
+    if (alignment <= 1U) {
+        out = bytes;
+        return true;
+    }
     const std::size_t rem = bytes % alignment;
-    return rem == 0U ? bytes : (bytes + (alignment - rem));
+    if (rem == 0U) {
+        out = bytes;
+        return true;
+    }
+    return checked_add(bytes, alignment - rem, out);
+}
+}  // namespace detail
+
+[[nodiscard]] constexpr std::size_t align_up_bytes(std::size_t bytes, std::size_t alignment) noexcept {
+    std::size_t out = 0U;
+    return detail::checked_align_up(bytes, alignment, out) ? out : std::numeric_limits<std::size_t>::max();
 }
 
 // Byte offsets for aliasing A8 g32 MoE SwiGLU activation buffers (`codes`, `deltas`, `sums`)
@@ -293,15 +318,28 @@ struct MoeA8ScratchAliasLayout {
     if (rows == 0U || top_k == 0U || intermediate == 0U || (intermediate % kPrefillA8GroupSize) != 0U) {
         return out;
     }
-    const std::size_t assign = static_cast<std::size_t>(rows) * static_cast<std::size_t>(top_k);
-    const std::size_t codes_bytes = align_up_bytes(assign * static_cast<std::size_t>(intermediate), alignment);
-    const std::size_t groups = assign * static_cast<std::size_t>(intermediate / kPrefillA8GroupSize);
-    const std::size_t deltas_bytes = align_up_bytes(groups * sizeof(float), alignment);
-    const std::size_t sums_bytes = align_up_bytes(groups * sizeof(std::int32_t), alignment);
+    if (alignment < alignof(float) || (alignment & (alignment - 1U)) != 0U) {
+        return out;
+    }
+    std::size_t assign = 0U, codes_raw = 0U, codes_bytes = 0U;
+    std::size_t groups = 0U, deltas_raw = 0U, deltas_bytes = 0U;
+    std::size_t sums_raw = 0U, sums_bytes = 0U, sums_off = 0U, total = 0U;
+    if (!detail::checked_mul(rows, top_k, assign) ||
+        !detail::checked_mul(assign, intermediate, codes_raw) ||
+        !detail::checked_align_up(codes_raw, alignment, codes_bytes) ||
+        !detail::checked_mul(assign, intermediate / kPrefillA8GroupSize, groups) ||
+        !detail::checked_mul(groups, sizeof(float), deltas_raw) ||
+        !detail::checked_align_up(deltas_raw, alignment, deltas_bytes) ||
+        !detail::checked_mul(groups, sizeof(std::int32_t), sums_raw) ||
+        !detail::checked_align_up(sums_raw, alignment, sums_bytes) ||
+        !detail::checked_add(codes_bytes, deltas_bytes, sums_off) ||
+        !detail::checked_add(sums_off, sums_bytes, total)) {
+        return out;
+    }
     out.codes_offset = 0U;
     out.deltas_offset = codes_bytes;
-    out.sums_offset = codes_bytes + deltas_bytes;
-    out.total_bytes = codes_bytes + deltas_bytes + sums_bytes;
+    out.sums_offset = sums_off;
+    out.total_bytes = total;
     out.valid = true;
     return out;
 }
@@ -322,20 +360,38 @@ struct PrefillImmaScratchPlan {
     bool include_q8_tiled = true) noexcept {
     PrefillImmaScratchPlan out{};
     if (max_rows == 0U) return out;
-    const std::size_t in_aligned =
-        align_up_bytes(max_in_width < kPrefillA8GroupSize ? kPrefillA8GroupSize : max_in_width, kPrefillA8GroupSize);
-    out.a8_max_elems = static_cast<std::size_t>(max_rows) * in_aligned;
-    out.a8_groups = out.a8_max_elems / kPrefillA8GroupSize;
-    out.total_bytes = out.a8_max_elems * sizeof(std::int8_t) +
-                      out.a8_groups * (sizeof(float) + sizeof(std::int32_t));
+    std::size_t in_aligned = 0U, a8_elems = 0U, a8_codes_b = 0U, a8_deltas_b = 0U, a8_sums_b = 0U, total = 0U;
+    const std::size_t in_base = max_in_width < kPrefillA8GroupSize ? kPrefillA8GroupSize : max_in_width;
+    if (!detail::checked_align_up(in_base, kPrefillA8GroupSize, in_aligned) ||
+        !detail::checked_mul(max_rows, in_aligned, a8_elems)) {
+        return out;
+    }
+    const std::size_t a8_groups = a8_elems / kPrefillA8GroupSize;
+    if (!detail::checked_align_up(a8_elems, kPrefillA8ScratchAlign, a8_codes_b) ||
+        !detail::checked_align_up(a8_groups * sizeof(float), kPrefillA8ScratchAlign, a8_deltas_b) ||
+        !detail::checked_align_up(a8_groups * sizeof(std::int32_t), kPrefillA8ScratchAlign, a8_sums_b) ||
+        !detail::checked_add(a8_codes_b, a8_deltas_b, total) ||
+        !detail::checked_add(total, a8_sums_b, total)) {
+        return out;
+    }
+    out.a8_max_elems = a8_elems;
+    out.a8_groups = a8_groups;
     if (include_q8_tiled) {
         const std::size_t q8_base =
             max_q8_weight_elems < kPrefillQ8TiledAlign ? kPrefillQ8TiledAlign : max_q8_weight_elems;
-        out.q8_tiled_elems = align_up_bytes(q8_base, kPrefillQ8TiledAlign);
-        out.q8_tiled_groups = out.q8_tiled_elems / kPrefillA8GroupSize;
-        out.total_bytes += out.q8_tiled_elems * sizeof(std::uint8_t) +
-                           out.q8_tiled_groups * sizeof(std::uint16_t);
+        std::size_t q8_elems = 0U, q8_codes_b = 0U, q8_scales_b = 0U;
+        if (!detail::checked_align_up(q8_base, kPrefillQ8TiledAlign, q8_elems) ||
+            !detail::checked_align_up(q8_elems, kPrefillA8ScratchAlign, q8_codes_b) ||
+            !detail::checked_align_up((q8_elems / kPrefillA8GroupSize) * sizeof(std::uint16_t),
+                                      kPrefillA8ScratchAlign, q8_scales_b) ||
+            !detail::checked_add(total, q8_codes_b, total) ||
+            !detail::checked_add(total, q8_scales_b, total)) {
+            return PrefillImmaScratchPlan{};
+        }
+        out.q8_tiled_elems = q8_elems;
+        out.q8_tiled_groups = q8_elems / kPrefillA8GroupSize;
     }
+    out.total_bytes = total;
     return out;
 }
 
@@ -349,9 +405,10 @@ struct PrefillImmaScratchPlan {
     std::size_t a8_max_elems,
     std::size_t act_scratch_bytes,
     MoeA8ScratchAliasLayout* layout_out = nullptr) noexcept {
-    if (!decision.int4_moe_imma || rows == 0U || hidden == 0U) return false;
-    if ((hidden % kPrefillA8GroupSize) != 0U) return false;
-    if (static_cast<std::size_t>(rows) * static_cast<std::size_t>(hidden) > a8_max_elems) return false;
+    if (!decision.int4_moe_imma || rows == 0U || rows > 4096U || hidden == 0U || intermediate == 0U) return false;
+    if ((hidden % 128U) != 0U || (intermediate % 128U) != 0U) return false;
+    std::size_t input_elems = 0U;
+    if (!detail::checked_mul(rows, hidden, input_elems) || input_elems > a8_max_elems) return false;
     const MoeA8ScratchAliasLayout layout = plan_moe_a8_scratch_alias(rows, top_k, intermediate);
     if (!layout.fits(act_scratch_bytes)) return false;
     if (layout_out != nullptr) *layout_out = layout;
@@ -384,11 +441,14 @@ struct PrefillImmaScratchPlan {
     std::size_t q8_tiled_max_elems) noexcept {
     if (!decision.q8_a8_imma || rows == 0U || groups == 0U || group_in == 0U || group_out == 0U) return false;
     if ((group_in % kPrefillA8GroupSize) != 0U || (group_out % kPrefillQ8OutMultiple) != 0U) return false;
-    const std::size_t total_in = static_cast<std::size_t>(groups) * static_cast<std::size_t>(group_in);
-    const std::size_t total_out = static_cast<std::size_t>(groups) * static_cast<std::size_t>(group_out);
-    if (static_cast<std::size_t>(rows) * total_in > a8_max_elems) return false;
-    if (total_out * static_cast<std::size_t>(group_in) > q8_tiled_max_elems) return false;
-    return true;
+    std::size_t total_in = 0U, total_out = 0U, act_elems = 0U, wt_elems = 0U;
+    if (!detail::checked_mul(groups, group_in, total_in) ||
+        !detail::checked_mul(groups, group_out, total_out) ||
+        !detail::checked_mul(rows, total_in, act_elems) ||
+        !detail::checked_mul(total_out, group_in, wt_elems)) {
+        return false;
+    }
+    return act_elems <= a8_max_elems && wt_elems <= q8_tiled_max_elems;
 }
 
 enum class Q8A8ImmaDispatch : std::uint8_t {
