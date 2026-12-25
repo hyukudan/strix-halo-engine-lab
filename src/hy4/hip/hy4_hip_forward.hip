@@ -1849,6 +1849,8 @@ struct Forward::Impl {
         if (pf_router_bf16_hilo && R > 16U) {
             const auto& tw = t(name);
             if (tw.type == kTypeBf16 &&
+                tw.dims.size() == 2U && tw.dims[0] == c.hidden && tw.dims[1] == c.experts &&
+                tw.bytes == std::size_t{c.hidden} * c.experts * 2U &&
                 strix::moe_core::router_bf16_hilo_wmma::hip::supported(R, c.hidden, c.experts)) {
                 a8_drop(y);
                 strix::moe_core::router_bf16_hilo_wmma::hip::logits(
@@ -4046,7 +4048,7 @@ struct Forward::Impl {
         v.rows = R;
         v.x_stride = pre.pitch;
         v.out_stride = ff;
-        if (!q8::supported(v)) return false;
+        if (!q8::supported_a8(v)) return false;
         a8_drop(pr.g);
         a8_drop(pr.up);
         a8_drop(pr.act);

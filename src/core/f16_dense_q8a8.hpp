@@ -451,6 +451,11 @@ inline bool supported(const View& v) {
            (v.round_bf16 == 0U ? v.bias == nullptr : v.batch <= 1U || v.bias == nullptr);  // bias: store epilogue, one product
 }
 
+inline bool supported_a8(const View& v) {
+    // kernel_a8 stages 128-k panels (kA8Form = ... | kStage32 | kLate) without accumulation.
+    return supported(v) && v.in % 128U == 0U && v.accumulate == 0U;
+}
+
 // Rows per weight read = 16 * waves (the same bits either way). waves 0 = the rule: STRIX_F16_Q8A8_WAVES (8 or 16) when
 // set, else the measured one (gfx1151, ms per call 128-row / 256-row CTAs): in 1024: 512 rows 0.186 / 0.165, 1024 rows
 // equal, 2048-4096 rows 1.48 / 1.72 and 3.48 / 3.91; in 8192: 2048 rows 1.70 / 1.30. So 256-row CTAs for wide inputs
@@ -939,10 +944,13 @@ inline void launch_multi(MultiView v, unsigned sched, hipStream_t stream) {
     const unsigned full = (tiles + 15U) / 16U;
     const unsigned gx = (v.rows + 16U * Waves - 1U) / (16U * Waves);
     v.tile0 = 0U;
-    const MultiIn in_v{v.w0, v.w1, v.w2, v.w3, v.end0, v.end1, v.end2,
+    const std::uint32_t end0 = v.seg_count > 1U ? v.end0 : ~0U;
+    const std::uint32_t end1 = v.seg_count > 2U ? v.end1 : ~0U;
+    const std::uint32_t end2 = v.seg_count > 3U ? v.end2 : ~0U;
+    const MultiIn in_v{v.w0, v.w1, v.w2, v.w3, end0, end1, end2,
                        v.codes, v.deltas, v.row_bytes, v.k_bytes, v.count, v.x_stride, 0U};
     const MultiOut out_v{v.out0, v.out1, v.out2, v.out3,
-                         v.stride0, v.stride1, v.stride2, v.stride3, v.end0, v.end1, v.end2, v.count, 0U};
+                         v.stride0, v.stride1, v.stride2, v.stride3, end0, end1, end2, v.count, 0U};
     if (v.round_bf16 != 0U) {
         with_schedule_k64<Waves, Form>(sched, [&]<unsigned F>() {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_multi<16, Waves, F, true>), full_grid<F>(gx, full, 1U), dim3(32U * Waves), 0, stream, in_v, out_v, v.in, v.rows);
