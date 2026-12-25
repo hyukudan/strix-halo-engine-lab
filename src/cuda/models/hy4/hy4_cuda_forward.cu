@@ -3,6 +3,7 @@
 #include "cuda/models/hy4/hy4_cuda_forward.hpp"
 
 #include "cuda/core/block_chain.cuh"
+#include "cuda/core/dense/q8_a8_packed.cuh"
 #include "cuda/core/engram_row_prep.cuh"
 #include "cuda/core/hc_collapse_rms.cuh"
 #include "cuda/core/head_screened.cuh"
@@ -54,6 +55,7 @@ namespace strix::hy4::cuda_backend {
 namespace {
 
 namespace mla = ::strix::cuda::core::mla_ops;
+namespace q8a8 = ::strix::cuda::core::dense;
 namespace i4 = ::strix::cuda::core::int4_g128;
 namespace hck = ::strix::cuda::core::hc;
 namespace eng = ::strix::cuda::core::engram;
@@ -345,6 +347,11 @@ struct Hy4CudaForward::Impl {
     void* csr_ws = nullptr;
     i4::PrefillCsrPlan csr_plan{};
     std::uint32_t* moe_status = nullptr;
+    // R=1 Q8_0 x A8 (__dp4a) activation quantization scratch (opt-in/gated via STRIX_HY4_CUDA_R1_DP4A).
+    std::int8_t* d_a8_codes = nullptr;
+    float* d_a8_deltas = nullptr;
+    std::int32_t* d_a8_sums = nullptr;
+    std::uint32_t a8_max_elems = 0U;
 
     // Engram scratch & persistent async read-ahead worker (overlaps NVMe Engram reads with GPU layers 0..30).
     static constexpr std::size_t kMaxEngramOrdinals = 8U;
@@ -395,8 +402,12 @@ struct Hy4CudaForward::Impl {
     std::vector<std::uint32_t> host_greedy;
     bool timing = false;
     bool graphs_enabled = true;
+    bool mma1_r2_enabled = true;
+    bool dfly_lm_head_mma1_enabled = true;
+    bool r1_dp4a_enabled = false;
+    bool fused_hc_expand_enabled = true;
     StepTimingMs last_time{};
-    // Opt-in EXACT Cauchy-Schwarz screened greedy LM head (cuda/core/head_screened.cuh, STRIX_HY4_SCREENED_LM_HEAD=1).
+    // Auto-enabled EXACT Cauchy-Schwarz screened greedy LM head when free VRAM allows (rollback: STRIX_HY4_SCREENED_LM_HEAD=0).
     bool screened_head_on = false;
     std::unique_ptr<::strix::cuda::core::head_screened::ResidentScreen> screened_bf16;
     std::unique_ptr<::strix::cuda::core::head_screened::ResidentQ8Screen> screened_q8;
@@ -405,6 +416,7 @@ struct Hy4CudaForward::Impl {
     struct TrunkGraphKey {
         std::uint32_t R = 0U;
         bool use_mma = false;
+        bool fuse_head_hc = false;
         bool operator==(const TrunkGraphKey&) const = default;
     };
     SegmentedGraphPool<TrunkGraphKey> trunk_graphs;
@@ -413,10 +425,13 @@ struct Hy4CudaForward::Impl {
         std::uint32_t R = 0U;
         bool head_all = false;
         bool use_mma = false;
+        bool screened = false;
+        bool hc_done = false;
         bool operator==(const HeadGraphKey&) const = default;
     };
     SegmentedGraphPool<HeadGraphKey> head_graphs;
-    std::uint32_t active_mma_min_rows = 9U;
+    std::uint32_t mma1_min_rows_cfg = 1U;
+    std::uint32_t active_mma_min_rows = 1U;
 
     // DFly2 v4.1 parallel block drafter state.
     struct DflyState {
@@ -505,6 +520,10 @@ struct Hy4CudaForward::Impl {
 
         // 1. Load resident weights via Phase 1 streaming loader.
         scaffold = Hy4CudaForwardScaffold::load(opts.loader);
+        if (scaffold->moe_split_scales()) {
+            throw std::runtime_error(
+                "hy4 cuda forward: STRIX_HY4_MOE_SPLIT_SCALES=1 is not yet supported by 68 B/group MoE kernels");
+        }
         check_cuda(cudaSetDevice(opts.loader.device_index), "cudaSetDevice");
         check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
 
@@ -560,6 +579,15 @@ struct Hy4CudaForward::Impl {
 
         // 2. Allocate KV + indexer caches and workspace buffers FIRST so Engram PR-3 RAM sizing sees final RSS.
         graphs_enabled = opts.enable_cuda_graphs && ::strix::envcfg::flag("STRIX_HY4_CUDA_GRAPHS", true);
+        const bool env_mma1_r2 = ::strix::envcfg::flag("STRIX_HY4_CUDA_MMA1_R2", true);
+        mma1_r2_enabled = opts.q8_prefill_mma1 && env_mma1_r2;
+        dfly_lm_head_mma1_enabled = opts.dfly_lm_head_mma1 && env_mma1_r2;
+        r1_dp4a_enabled = ::strix::envcfg::flag("STRIX_HY4_CUDA_R1_DP4A", false);
+        fused_hc_expand_enabled = ::strix::envcfg::flag("STRIX_HY4_FUSED_HC_EXPAND", true);
+        mma1_min_rows_cfg = mma1_r2_enabled
+            ? ::strix::envcfg::number<std::uint32_t>("STRIX_HY4_CUDA_MMA1_MIN_ROWS", 1U, 1U, 128U)
+            : 9U;
+        active_mma_min_rows = mma1_min_rows_cfg;
         allocate_caches();
         allocate_workspaces();
         build_rope_tables();
@@ -1000,6 +1028,16 @@ struct Hy4CudaForward::Impl {
         moe_status = alloc_ws<std::uint32_t>(4U);
         check_cuda(cudaMemsetAsync(moe_status, 0, 4U * sizeof(std::uint32_t), stream), "clear moe_status");
 
+        const std::size_t dfly_ff_w = scaffold->has_dfly() ? std::size_t{scaffold->dfly()->geometry.ff} : 0U;
+        const std::size_t dfly_lc_w = scaffold->has_dfly() ? std::size_t{scaffold->dfly()->geometry.lc_ff} : 0U;
+        const std::size_t max_in = std::max<std::size_t>({
+            H, 2U * H, ff, max_heads * kl, max_heads * vd, std::size_t{cfg.q_lora},
+            std::size_t{cfg.engram_heads()} * cfg.engram_dim, L, dfly_ff_w, dfly_lc_w, 32U});
+        a8_max_elems = static_cast<std::uint32_t>((max_in + 31U) & ~std::size_t{31U});
+        d_a8_codes = alloc_ws<std::int8_t>(a8_max_elems);
+        d_a8_deltas = alloc_ws<float>(a8_max_elems / 32U);
+        d_a8_sums = alloc_ws<std::int32_t>(a8_max_elems / 32U);
+
         // Engram scratch (one pinned host slot per active Engram ordinal for async read-ahead).
         const std::size_t eheads = cfg.engram_heads();
         const std::size_t raw_row_b = scaffold->has_engram() ? scaffold->engram_tables().row_format.bytes() : 192U;
@@ -1041,32 +1079,65 @@ struct Hy4CudaForward::Impl {
     void build_screened_head() {
         screened_bf16.reset();
         screened_q8.reset();
-        screened_head_on = ::strix::envcfg::flag("STRIX_HY4_SCREENED_LM_HEAD", false);
-        if (!screened_head_on || !::strix::core::screened_head_plan::enabled()) return;
+        screened_head_on = false;
+        const bool allow_screen = ::strix::envcfg::flag("STRIX_HY4_SCREENED_LM_HEAD", true);
+        if (!allow_screen || !::strix::core::screened_head_plan::enabled()) return;
         const auto* out = scaffold->globals().output;
         if (!out || !out->data) return;
         namespace hs = ::strix::cuda::core::head_screened;
         namespace plan = ::strix::core::screened_head_plan;
-        const unsigned lanes = std::min<unsigned>(max_head_rows, plan::kMaxLanes);
+        // Guard against head_screened.cuh's 48 KiB exact-equality threshold when pass1_lanes * hidden * 4 == 49152
+        // (+ static __shared__ nxs[Lanes] > 48 KiB without cudaFuncSetAttribute): keep dynamic smem strictly < 48 KiB.
+        unsigned lanes = std::min<unsigned>(max_head_rows, plan::kMaxLanes);
+        while (lanes > 1U &&
+               std::size_t{plan::pass1_lanes(cfg.hidden, lanes, 48U * 1024U)} * cfg.hidden * sizeof(float) >=
+                   48U * 1024U) {
+            lanes /= 2U;
+        }
         const auto fmt = to_cc_format(*out);
-        if (fmt == cc::WeightFormat::q8_0) {
-            if (cfg.hidden % 32U != 0U) return;
-            const std::size_t q8_stride = std::size_t{cfg.hidden / 32U} * 34U;
-            auto sc = std::make_unique<hs::ResidentQ8Screen>(
-                static_cast<const std::uint8_t*>(out->data), q8_stride, cfg.vocab, cfg.hidden,
-                0.0F, stream, plan::kQ8PlaneBits, lanes);
-            if (sc && sc->usable()) {
-                ws_bytes += sc->device_bytes();
-                screened_q8 = std::move(sc);
+
+        std::uint64_t free_vram = 0ULL;
+        const auto nvml = query_nvml_by_pci(scaffold->summary().pci_bus_id);
+        if (nvml.ok) {
+            free_vram = nvml.free;
+        } else {
+            std::size_t f_b = 0U, t_b = 0U;
+            if (cudaMemGetInfo(&f_b, &t_b) == cudaSuccess) free_vram = static_cast<std::uint64_t>(f_b);
+        }
+        const std::uint64_t est_plane_bytes = (fmt == cc::WeightFormat::bf16)
+            ? (std::uint64_t{cfg.vocab} * cfg.hidden * 2ULL)
+            : (std::uint64_t{cfg.vocab} * cfg.hidden / 2ULL);
+        const std::uint64_t est_scratch_bytes =
+            static_cast<std::uint64_t>(plan::lanes_layout(cfg.vocab, hs::ResidentScreen::kCapacity, lanes).bytes);
+        constexpr std::uint64_t kMinVramHeadroomBytes = 1ULL << 30U;
+        if (free_vram < est_plane_bytes + est_scratch_bytes + kMinVramHeadroomBytes) return;
+
+        try {
+            if (fmt == cc::WeightFormat::q8_0) {
+                if (cfg.hidden % 32U != 0U) return;
+                const std::size_t q8_stride = std::size_t{cfg.hidden / 32U} * 34U;
+                auto sc = std::make_unique<hs::ResidentQ8Screen>(
+                    static_cast<const std::uint8_t*>(out->data), q8_stride, cfg.vocab, cfg.hidden,
+                    0.0F, stream, plan::kQ8PlaneBits, lanes);
+                if (sc && sc->usable()) {
+                    ws_bytes += sc->device_bytes();
+                    screened_q8 = std::move(sc);
+                    screened_head_on = true;
+                }
+            } else if (fmt == cc::WeightFormat::bf16) {
+                auto sc = std::make_unique<hs::ResidentScreen>(
+                    static_cast<const std::uint16_t*>(out->data), cfg.vocab, cfg.hidden,
+                    0.0F, stream, plan::plane_bits(), lanes);
+                if (sc && sc->usable()) {
+                    ws_bytes += sc->device_bytes();
+                    screened_bf16 = std::move(sc);
+                    screened_head_on = true;
+                }
             }
-        } else if (fmt == cc::WeightFormat::bf16) {
-            auto sc = std::make_unique<hs::ResidentScreen>(
-                static_cast<const std::uint16_t*>(out->data), cfg.vocab, cfg.hidden,
-                0.0F, stream, plan::plane_bits(), lanes);
-            if (sc && sc->usable()) {
-                ws_bytes += sc->device_bytes();
-                screened_bf16 = std::move(sc);
-            }
+        } catch (const std::exception&) {
+            screened_bf16.reset();
+            screened_q8.reset();
+            screened_head_on = false;
         }
     }
 
@@ -1247,15 +1318,16 @@ struct Hy4CudaForward::Impl {
         if (k == 0U || k > ::strix::spec::max_drafts(df.policy, n) || R > df.max_rows) {
             throw std::invalid_argument("hy4 cuda forward: DFly2 block rows outside max_rows");
         }
-        if (k > df.traits.lc_slots) {
-            throw std::invalid_argument("hy4 cuda forward: DFly2 proposals exceed logit_correction slots");
+        if (n > df.traits.lc_slots || k > df.traits.lc_slots - n ||
+            static_cast<std::size_t>(n) + k > scaffold->dfly()->lc_slot_scale_host.size()) {
+            throw std::invalid_argument("hy4 cuda forward: DFly2 prefix + proposals exceed logit_correction slots");
         }
         if (!dfly_room_check(p, R)) {
             throw std::invalid_argument("hy4 cuda forward: DFly2 block position or predecessor not ready");
         }
 
         const auto t0 = std::chrono::steady_clock::now();
-        active_mma_min_rows = 9U;
+        active_mma_min_rows = mma1_min_rows_cfg;
         const auto& dw = *scaffold->dfly();
         const auto& gl = scaffold->globals();
         const std::uint32_t H = cfg.hidden;
@@ -1426,7 +1498,8 @@ struct Hy4CudaForward::Impl {
         const std::size_t row0_off = std::size_t{bc::proposal_row_offset(df.traits) + n} * H;
         const DeviceTensor* head_t = (dw.lm_head != nullptr) ? dw.lm_head : gl.output;
         const auto head_w = make_dense_weight(head_t, H, cfg.vocab);
-        const cc::DenseArith head_arith = opts.dfly_lm_head_mma1 ? cc::DenseArith::mma1 : cc::DenseArith::fp32;
+        const cc::DenseArith head_arith =
+            (dfly_lm_head_mma1_enabled && k >= 2U) ? cc::DenseArith::mma1 : cc::DenseArith::fp32;
         const bcc::LogitCorrWeightFormat lc_out_fmt = [&] {
             if (dw.lc_out->encoding == TensorEncoding::int4_g128 || dw.lc_out->ggml_type == dfly::kGgmlInt4G128)
                 return bcc::LogitCorrWeightFormat::int4_g128;
@@ -1555,6 +1628,31 @@ struct Hy4CudaForward::Impl {
                           std::uint32_t in_cols, std::uint32_t out_rows, std::uint32_t R,
                           bool round_bf16, const float* bias = nullptr) {
         if (tw->encoding == TensorEncoding::q8_0 || tw->ggml_type == 8U) {
+            if (R == 1U && r1_dp4a_enabled && (in_cols % 32U == 0U) && in_cols <= a8_max_elems && out_rows >= 64U) {
+                check_cuda(q8a8::launch_quantize_a8(x, 1U, in_cols / 32U, in_cols,
+                                                    d_a8_codes, d_a8_deltas, d_a8_sums, in_cols, stream),
+                           "r1 quantize_a8");
+                q8a8::PackedQ8A8Rows pv{};
+                pv.weight = static_cast<const std::uint8_t*>(tw->data);
+                pv.weight_row_bytes = std::size_t{in_cols / 32U} * 34U;
+                pv.first = 0U;
+                pv.count = out_rows;
+                pv.per_group = out_rows;
+                pv.k_offset = 0U;
+                pv.width = in_cols;
+                pv.codes = d_a8_codes;
+                pv.deltas = d_a8_deltas;
+                pv.rows = 1U;
+                pv.x_stride = in_cols;
+                pv.out = y;
+                pv.out_stride = out_rows;
+                pv.accumulate = false;
+                check_cuda(q8a8::launch_packed_q8_a8(pv, stream), "r1 packed_q8_a8");
+                if (round_bf16 || bias != nullptr) {
+                    check_cuda(mla::enqueue_bf16_round_bias(y, bias, 1U, out_rows, stream), "r1 dp4a bf16_round_bias");
+                }
+                return;
+            }
             if (R >= active_mma_min_rows && opts.q8_prefill_mma1 && (in_cols % 32U == 0U) && (out_rows % 16U == 0U)) {
                 const auto w = make_dense_weight(tw, in_cols, out_rows);
                 check_cuda(cc::dense_rows(w, x, y, R, nullptr, stream, cc::DenseArith::mma1), "dense_rows q8 mma1");
@@ -1593,6 +1691,33 @@ struct Hy4CudaForward::Impl {
             all_q8 = all_q8 && is_q8;
             all_mma_ok = all_mma_ok && ((outs[i] % 16U) == 0U);
         }
+        if (all_q8 && R == 1U && r1_dp4a_enabled && (in_cols % 32U == 0U) && in_cols <= a8_max_elems) {
+            check_cuda(q8a8::launch_quantize_a8(x, 1U, in_cols / 32U, in_cols,
+                                                d_a8_codes, d_a8_deltas, d_a8_sums, in_cols, stream),
+                       "r1 multi quantize_a8");
+            for (std::uint32_t i = 0U; i < count; ++i) {
+                q8a8::PackedQ8A8Rows pv{};
+                pv.weight = static_cast<const std::uint8_t*>(tws[i]->data);
+                pv.weight_row_bytes = std::size_t{in_cols / 32U} * 34U;
+                pv.first = 0U;
+                pv.count = outs[i];
+                pv.per_group = outs[i];
+                pv.k_offset = 0U;
+                pv.width = in_cols;
+                pv.codes = d_a8_codes;
+                pv.deltas = d_a8_deltas;
+                pv.rows = 1U;
+                pv.x_stride = in_cols;
+                pv.out = ys[i];
+                pv.out_stride = outs[i];
+                pv.accumulate = false;
+                check_cuda(q8a8::launch_packed_q8_a8(pv, stream), "r1 multi packed_q8_a8");
+                if (round_bf16) {
+                    check_cuda(mla::enqueue_bf16_round_bias(ys[i], nullptr, 1U, outs[i], stream), "r1 multi bf16_round");
+                }
+            }
+            return;
+        }
         if (all_q8 && all_mma_ok) {
             cc::DenseWeight ws[4]{};
             float* yp[4]{};
@@ -1624,6 +1749,45 @@ struct Hy4CudaForward::Impl {
         for (std::uint32_t i = 0U; i < count; ++i) {
             linear_q8_single(tws[i], x, ys[i], in_cols, outs[i], R, round_bf16);
         }
+    }
+
+    void head_q8_linear(const DeviceTensor* tw, const float* x, float* y,
+                        std::uint32_t R, std::uint32_t heads,
+                        std::uint32_t head_in, std::uint32_t head_out,
+                        std::uint32_t x_row_stride, std::uint32_t x_head_stride,
+                        std::uint32_t y_row_stride, std::uint32_t y_head_stride,
+                        bool round_bf16, const char* what) {
+        if (R == 1U && r1_dp4a_enabled && (head_in % 32U == 0U) &&
+            std::size_t{heads} * head_in <= a8_max_elems && y_head_stride == head_out) {
+            check_cuda(q8a8::launch_quantize_a8(x, heads, head_in / 32U, x_head_stride,
+                                                d_a8_codes, d_a8_deltas, d_a8_sums, head_in, stream),
+                       "r1 head quantize_a8");
+            q8a8::PackedQ8A8Rows pv{};
+            pv.weight = static_cast<const std::uint8_t*>(tw->data);
+            pv.weight_row_bytes = std::size_t{head_in / 32U} * 34U;
+            pv.first = 0U;
+            pv.count = heads * head_out;
+            pv.per_group = head_out;
+            pv.k_offset = 0U;
+            pv.width = head_in;
+            pv.codes = d_a8_codes;
+            pv.deltas = d_a8_deltas;
+            pv.rows = 1U;
+            pv.x_stride = heads * head_in;
+            pv.out = y;
+            pv.out_stride = heads * head_out;
+            pv.accumulate = false;
+            check_cuda(q8a8::launch_packed_q8_a8(pv, stream), what);
+            if (round_bf16) {
+                check_cuda(mla::enqueue_bf16_round_bias(y, nullptr, 1U, heads * head_out, stream), "r1 head bf16_round");
+            }
+            return;
+        }
+        check_cuda(mla::enqueue_head_q8_linear_f32(
+                       static_cast<const std::uint8_t*>(tw->data), x, y,
+                       R, heads, head_in, head_out, x_row_stride, x_head_stride,
+                       y_row_stride, y_head_stride, round_bf16, stream),
+                   what);
     }
 
     // ---- Stage runners ---------------------------------------------------------------------------------------------
@@ -1686,9 +1850,9 @@ struct Hy4CudaForward::Impl {
         }
     }
 
-    void run_hc_collapse_rms(const ::strix::hc::Spec& spec, const float* stream_in,
-                             const DeviceTensor* fn, const DeviceTensor* base, const DeviceTensor* scale,
-                             const DeviceTensor* norm_w, std::uint32_t R, float* out_normed) {
+    hck::FusedHcRmsView make_hc_rms_view(const ::strix::hc::Spec& spec, const float* stream_in,
+                                         const DeviceTensor* fn, const DeviceTensor* base, const DeviceTensor* scale,
+                                         const DeviceTensor* norm_w, std::uint32_t R, float* out_normed) const noexcept {
         hck::FusedHcRmsView v{};
         v.spec = spec;
         v.mix_epsilon = ::strix::hc::MixEpsilon::inside_sqrt;
@@ -1703,19 +1867,36 @@ struct Hy4CudaForward::Impl {
         v.partial = hc_partial;
         v.mixes = hc_mix;
         v.output = out_normed;
+        return v;
+    }
+
+    void run_hc_collapse_rms(const ::strix::hc::Spec& spec, const float* stream_in,
+                             const DeviceTensor* fn, const DeviceTensor* base, const DeviceTensor* scale,
+                             const DeviceTensor* norm_w, std::uint32_t R, float* out_normed) {
+        const auto v = make_hc_rms_view(spec, stream_in, fn, base, scale, norm_w, R, out_normed);
         check_cuda(hck::enqueue_mix_collapse_rms(v, stream), "hc_mix_collapse_rms");
+    }
+
+    void run_hc_expand_collapse_rms(const ::strix::hc::Spec& expand_spec, const float* sub,
+                                    const float* residual, float* stream_out,
+                                    const hck::FusedHcRmsView& next_view) {
+        check_cuda(hck::enqueue_hc_expand_mix_collapse_rms(expand_spec, sub, residual, hc_mix, stream_out, next_view,
+                                                           stream),
+                   "hc_expand_mix_collapse_rms");
     }
 
     // Split attention/FFN helpers keeping x0 fixed as the live residual across every layer boundary
     // (attn hc_expand writes x0 -> x1; ffn reads x1 and writes x1 -> x0) so CUDA Graph captures stay invariant.
-    void run_attn_pre_rope(const Hy4CudaLayerWeights& lw, std::uint32_t R) {
+    void run_attn_pre_rope(const Hy4CudaLayerWeights& lw, std::uint32_t R, bool hc_done = false) {
         const std::uint32_t H = lw.heads;
         const std::uint32_t qk = cfg.qk_head();       // 256
         const std::uint32_t kl = cfg.kv_lora;         // 512
         const std::uint32_t row_w = kl + cfg.qk_rope; // 576
         const std::uint32_t vd = cfg.v_head;          // 256
 
-        run_hc_collapse_rms(hc_sub, x0, lw.hc_attn_fn, lw.hc_attn_base, lw.hc_attn_scale, lw.attn_norm, R, xn);
+        if (!hc_done) {
+            run_hc_collapse_rms(hc_sub, x0, lw.hc_attn_fn, lw.hc_attn_base, lw.hc_attn_scale, lw.attn_norm, R, xn);
+        }
         if (lw.indexed) {
             linear_q8_multi({lw.attn_gate, lw.attn_q_a, lw.attn_kv_a_mqa, lw.indexer_attn_k},
                             {gate, qa, ckv, ik},
@@ -1747,34 +1928,37 @@ struct Hy4CudaForward::Impl {
         const std::uint32_t qk = cfg.qk_head();
         const std::uint32_t kl = cfg.kv_lora;
         const std::uint32_t rope = cfg.qk_rope;
-        check_cuda(mla::enqueue_head_q8_linear_f32(
-                       static_cast<const std::uint8_t*>(lw.attn_k_b->data), qv, q_lat,
-                       R, H, cfg.qk_nope, kl, H * qk, qk, H * kl, kl, true, stream),
-                   "attn_k_b absorb");
+        head_q8_linear(lw.attn_k_b, qv, q_lat, R, H, cfg.qk_nope, kl, H * qk, qk, H * kl, kl, true, "attn_k_b absorb");
         check_cuda(mla::enqueue_pack_mla_query_bf16(q_lat, qv, qt, R, H, kl, cfg.qk_nope, rope, stream),
                    "pack_mla_query_bf16");
     }
 
-    void run_attn_post_mla(const Hy4CudaLayerWeights& lw, std::uint32_t R) {
+    void run_attn_post_mla(const Hy4CudaLayerWeights& lw, std::uint32_t R, bool fuse_ffn_hc = false) {
         const std::uint32_t H = lw.heads;
         const std::uint32_t kl = cfg.kv_lora;
         const std::uint32_t vd = cfg.v_head;
-        check_cuda(mla::enqueue_head_q8_linear_f32(
-                       static_cast<const std::uint8_t*>(lw.attn_v_b->data), o_lat, o,
-                       R, H, kl, vd, H * kl, kl, H * vd, vd, true, stream),
-                   "attn_v_b expand");
+        head_q8_linear(lw.attn_v_b, o_lat, o, R, H, kl, vd, H * kl, kl, H * vd, vd, true, "attn_v_b expand");
         check_cuda(mla::enqueue_sigmoid_gate_bf16(o, gate, o, std::size_t{R} * H * vd, stream), "attn sigmoid gate");
         linear_q8_single(lw.attn_output, o, f, H * vd, cfg.hidden, R, true);
         check_cuda(mla::enqueue_rmsnorm_bf16_double(
                        f, cfg.hidden, static_cast<const float*>(lw.post_attention_norm->data),
                        f, cfg.hidden, R, cfg.hidden, cfg.rms_eps, stream),
                    "post_attention_norm");
-        check_cuda(hck::enqueue_hc_expand(hc_sub, R, f, x0, hc_mix, x1, stream), "attn hc_expand");
+        if (fuse_ffn_hc) {
+            const auto ffn_v = make_hc_rms_view(hc_sub, x1, lw.hc_ffn_fn, lw.hc_ffn_base, lw.hc_ffn_scale,
+                                                lw.ffn_norm, R, xn);
+            run_hc_expand_collapse_rms(hc_sub, f, x0, x1, ffn_v);
+        } else {
+            check_cuda(hck::enqueue_hc_expand(hc_sub, R, f, x0, hc_mix, x1, stream), "attn hc_expand");
+        }
     }
 
-    void run_ffn_body(const Hy4CudaLayerWeights& lw, std::uint32_t R) {
+    void run_ffn_body(const Hy4CudaLayerWeights& lw, std::uint32_t R, bool ffn_hc_done = false,
+                      const Hy4CudaLayerWeights* next_attn_lw = nullptr, bool fuse_head_hc = false) {
         // Reads live residual from x1 (written by attn hc_expand) and writes updated residual back to x0!
-        run_hc_collapse_rms(hc_sub, x1, lw.hc_ffn_fn, lw.hc_ffn_base, lw.hc_ffn_scale, lw.ffn_norm, R, xn);
+        if (!ffn_hc_done) {
+            run_hc_collapse_rms(hc_sub, x1, lw.hc_ffn_fn, lw.hc_ffn_base, lw.hc_ffn_scale, lw.ffn_norm, R, xn);
+        }
 
         if (lw.dense) {
             linear_q8_multi({lw.ffn_gate, lw.ffn_up, nullptr, nullptr},
@@ -1786,9 +1970,13 @@ struct Hy4CudaForward::Impl {
             linear_q8_single(lw.ffn_down, act, f, cfg.dense_ff, cfg.hidden, R, true);
         } else {
             const auto router_w = make_dense_weight(lw.ffn_gate_inp, cfg.hidden, cfg.experts);
-            const cc::DenseArith r_arith =
-                (R >= active_mma_min_rows && opts.q8_prefill_mma1) ? cc::DenseArith::mma1 : cc::DenseArith::fp32;
-            check_cuda(cc::dense_rows(router_w, xn, rlog, R, nullptr, stream, r_arith), "router dense_rows");
+            if (R >= active_mma_min_rows && opts.q8_prefill_mma1) {
+                check_cuda(cc::dense_rows(router_w, xn, rlog, R, nullptr, stream, cc::DenseArith::mma1),
+                           "router dense_rows mma1");
+            } else {
+                check_cuda(cc::dense_fp32_rows_grid(router_w, xn, rlog, R, stream),
+                           "router dense_fp32_rows_grid");
+            }
             check_cuda(mla::enqueue_sigmoid_route_select_ascending(
                            R, rlog, cfg.experts, static_cast<const float*>(lw.exp_probs_b->data),
                            cfg.top_k, cfg.routed_scale, routes, rweights, stream),
@@ -1843,7 +2031,18 @@ struct Hy4CudaForward::Impl {
                        f, cfg.hidden, static_cast<const float*>(lw.post_ffw_norm->data),
                        f, cfg.hidden, R, cfg.hidden, cfg.rms_eps, stream),
                    "post_ffw_norm");
-        check_cuda(hck::enqueue_hc_expand(hc_sub, R, f, x1, hc_mix, x0, stream), "ffn hc_expand");
+        if (next_attn_lw != nullptr) {
+            const auto next_v = make_hc_rms_view(hc_sub, x0, next_attn_lw->hc_attn_fn, next_attn_lw->hc_attn_base,
+                                                 next_attn_lw->hc_attn_scale, next_attn_lw->attn_norm, R, xn);
+            run_hc_expand_collapse_rms(hc_sub, f, x1, x0, next_v);
+        } else if (fuse_head_hc) {
+            const auto& gl = scaffold->globals();
+            const auto head_v = make_hc_rms_view(hc_head, x0, gl.output_hc_fn, gl.output_hc_base,
+                                                 gl.output_hc_scale, gl.output_norm, R, d_rows_hidden);
+            run_hc_expand_collapse_rms(hc_sub, f, x1, x0, head_v);
+        } else {
+            check_cuda(hck::enqueue_hc_expand(hc_sub, R, f, x1, hc_mix, x0, stream), "ffn hc_expand");
+        }
     }
 
     // Position-dependent middle of attention: RoPE, KV store, compressed indexer (+ DFly2 sparse capture),
@@ -2170,10 +2369,12 @@ struct Hy4CudaForward::Impl {
         kick_engram_prefetch(slot, pos0, R, speculative);
 
         // Use segmented CUDA Graphs for R <= 8 decode/verify when not doing per-stage timing.
-        active_mma_min_rows = 9U;
+        active_mma_min_rows = mma1_min_rows_cfg;
         const bool chunk_mma = (R >= active_mma_min_rows && opts.q8_prefill_mma1);
+        const bool fuse_hc = fused_hc_expand_enabled && !timing;
+        const bool fuse_head_hc = fuse_hc && (head_all || (head_last && R == 1U)) && (R <= max_head_rows);
         const bool use_graphs = graphs_enabled && !timing && (R <= i4::kMaxUnionRows);
-        auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{R, chunk_mma}) : nullptr;
+        auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{R, chunk_mma, fuse_head_hc}) : nullptr;
         const auto& layers = scaffold->layers();
 
         // 1. Embedding + 4-stream broadcast (and fused with layer 0 pre_rope when graphed and L0 has no Engram).
@@ -2189,7 +2390,7 @@ struct Hy4CudaForward::Impl {
             check_cuda(cc::embedding_rows(emb_w, d_tok_ids, xn, R, stream), "embedding_rows");
             check_cuda(mla::enqueue_broadcast_4stream(xn, x0, R, cfg.hidden, stream), "broadcast_4stream");
             if (fuse_l0_pre) {
-                run_attn_pre_rope(layers[0], R);
+                run_attn_pre_rope(layers[0], R, false);
             }
         });
         if (timing) {
@@ -2198,9 +2399,10 @@ struct Hy4CudaForward::Impl {
         }
 
         // 2. 42 trunk layers.
-        // When graphed, post_mla_ffn[l] fuses with pre_rope[l+1] whenever layer l+1 is not an Engram layer,
-        // cutting 42L launch count from ~1,260 WDDM submissions down to ~215!
+        // Fuses hc_expand + next hc_mix_collapse_rms across all sublayer, non-Engram layer, and final-head boundaries
+        // (0 ULP exact), and when graphed fuses post_mla_ffn[l] with pre_rope[l+1] across non-Engram boundaries.
         bool pre_rope_done = fuse_l0_pre;
+        bool attn_hc_done = false;
         for (std::uint32_t l = 0U; l < active_layers; ++l) {
             const auto& lw = layers[l];
             const std::size_t st_base = 1U + 3U * static_cast<std::size_t>(l);
@@ -2211,31 +2413,35 @@ struct Hy4CudaForward::Impl {
             const auto t_a0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (!pre_rope_done) {
                 SegmentedGraphPool<TrunkGraphKey>::run_stage(tg, st_base + 0U, stream, [&] {
-                    run_attn_pre_rope(lw, R);
+                    run_attn_pre_rope(lw, R, attn_hc_done);
                 });
             }
             run_attn_pos_and_mla(lw, slot, pos0, R, tg, st_base + 1U);
 
-            const bool fuse_next_pre =
-                (tg != nullptr) && (l + 1U < active_layers) && (engram_ordinals[l + 1U] == UINT32_MAX);
+            const bool next_is_plain = (l + 1U < active_layers) && (engram_ordinals[l + 1U] == UINT32_MAX);
+            const bool fuse_next_pre = (tg != nullptr) && next_is_plain;
+            const Hy4CudaLayerWeights* next_hc_lw = (fuse_hc && next_is_plain) ? &layers[l + 1U] : nullptr;
+            const bool fuse_last_head = fuse_head_hc && (l + 1U == active_layers);
             if (timing) {
-                run_attn_post_mla(lw, R);
+                run_attn_post_mla(lw, R, false);
                 check_cuda(cudaStreamSynchronize(stream), "attn timing sync");
                 tm.attention += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_a0).count();
                 const auto t_f0 = std::chrono::steady_clock::now();
-                run_ffn_body(lw, R);
+                run_ffn_body(lw, R, false, nullptr, false);
                 check_cuda(cudaStreamSynchronize(stream), "ffn timing sync");
                 tm.ffn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_f0).count();
                 pre_rope_done = false;
+                attn_hc_done = false;
             } else {
                 SegmentedGraphPool<TrunkGraphKey>::run_stage(tg, st_base + 2U, stream, [&] {
-                    run_attn_post_mla(lw, R);
-                    run_ffn_body(lw, R);
+                    run_attn_post_mla(lw, R, fuse_hc);
+                    run_ffn_body(lw, R, fuse_hc, next_hc_lw, fuse_last_head);
                     if (fuse_next_pre) {
-                        run_attn_pre_rope(layers[l + 1U], R);
+                        run_attn_pre_rope(layers[l + 1U], R, next_hc_lw != nullptr);
                     }
                 });
                 pre_rope_done = fuse_next_pre;
+                attn_hc_done = !fuse_next_pre && (next_hc_lw != nullptr);
                 if ((l & 3U) == 0U) (void)cudaStreamQuery(stream);
             }
         }
@@ -2254,26 +2460,36 @@ struct Hy4CudaForward::Impl {
                                          head_rows <= screened_q8->max_lanes();
             const bool use_screened_bf16 = !copy_logits_to_host && !use_screened_q8 && screened_bf16 &&
                                            screened_bf16->usable() && head_rows <= screened_bf16->max_lanes();
-            if (use_screened_q8 || use_screened_bf16) {
-                run_hc_collapse_rms(hc_head, x_head, gl.output_hc_fn, gl.output_hc_base, gl.output_hc_scale,
-                                    gl.output_norm, head_rows, d_rows_hidden);
-                if (use_screened_q8) {
-                    check_cuda(screened_q8->enqueue(d_rows_hidden, hp::EmitIndexOrNone{d_argmax_out}, stream,
-                                                    head_rows, cfg.hidden),
-                               "lm_head screened q8");
-                } else {
-                    check_cuda(screened_bf16->enqueue(d_rows_hidden, hp::EmitIndexOrNone{d_argmax_out}, stream,
-                                                      head_rows, cfg.hidden),
-                               "lm_head screened bf16");
-                }
+            const bool use_screened = use_screened_q8 || use_screened_bf16;
+            const cc::DenseArith lm_arith =
+                (head_rows >= active_mma_min_rows && opts.q8_prefill_mma1) ? cc::DenseArith::mma1 : cc::DenseArith::fp32;
+            auto* hg = use_graphs
+                ? head_graphs.find_or_create(HeadGraphKey{R, head_all || R == 1U, lm_arith == cc::DenseArith::mma1,
+                                                          use_screened, fuse_head_hc})
+                : nullptr;
+            if (use_screened) {
+                SegmentedGraphPool<HeadGraphKey>::run_stage(hg, 0U, stream, [&] {
+                    if (!fuse_head_hc) {
+                        run_hc_collapse_rms(hc_head, x_head, gl.output_hc_fn, gl.output_hc_base, gl.output_hc_scale,
+                                            gl.output_norm, head_rows, d_rows_hidden);
+                    }
+                    if (use_screened_q8) {
+                        check_cuda(screened_q8->enqueue(d_rows_hidden, hp::EmitIndexOrNone{d_argmax_out}, stream,
+                                                        head_rows, cfg.hidden),
+                                   "lm_head screened q8");
+                    } else {
+                        check_cuda(screened_bf16->enqueue(d_rows_hidden, hp::EmitIndexOrNone{d_argmax_out}, stream,
+                                                          head_rows, cfg.hidden),
+                                   "lm_head screened bf16");
+                    }
+                });
             } else {
                 const auto lm_w = make_dense_weight(gl.output, cfg.hidden, cfg.vocab);
-                const cc::DenseArith lm_arith =
-                    (head_rows >= active_mma_min_rows && opts.q8_prefill_mma1) ? cc::DenseArith::mma1 : cc::DenseArith::fp32;
-                auto* hg = use_graphs ? head_graphs.find_or_create(HeadGraphKey{R, head_all || R == 1U, chunk_mma}) : nullptr;
                 SegmentedGraphPool<HeadGraphKey>::run_stage(hg, 0U, stream, [&] {
-                    run_hc_collapse_rms(hc_head, x_head, gl.output_hc_fn, gl.output_hc_base, gl.output_hc_scale,
-                                        gl.output_norm, head_rows, d_rows_hidden);
+                    if (!fuse_head_hc) {
+                        run_hc_collapse_rms(hc_head, x_head, gl.output_hc_fn, gl.output_hc_base, gl.output_hc_scale,
+                                            gl.output_norm, head_rows, d_rows_hidden);
+                    }
                     check_cuda(cc::dense_rows(lm_w, d_rows_hidden, d_logits, head_rows, nullptr, stream, lm_arith),
                                "lm_head dense_rows");
                     check_cuda(cc::argmax_rows(d_logits, cfg.vocab, head_rows, d_argmax_out, d_argmax_ws, stream),
@@ -2396,12 +2612,13 @@ struct Hy4CudaForward::Impl {
                        "cohort pool groups H2D");
         }
 
-        // Use Blackwell Tensor Core MMA1 for cohort sizes >= 4 (when opts.q8_prefill_mma1 is enabled):
-        // Hy4.1 activations entering every Q8_0 linear are BF16-rounded, so MMA1 is lossless and ~2x faster than scalar GEMV.
-        active_mma_min_rows = 4U;
+        // Use Blackwell Tensor Core MMA1 for cohort sizes >= mma1_min_rows_cfg (fallback >= 4 when mma1_r2 off).
+        active_mma_min_rows = mma1_r2_enabled ? mma1_min_rows_cfg : 4U;
         const bool cohort_mma = (N >= active_mma_min_rows && opts.q8_prefill_mma1);
+        const bool fuse_hc = fused_hc_expand_enabled && !timing;
+        const bool fuse_head_hc = fuse_hc;
         const bool use_graphs = graphs_enabled && !timing && (N <= max_head_rows);
-        auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{N, cohort_mma}) : nullptr;
+        auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{N, cohort_mma, fuse_head_hc}) : nullptr;
         const auto& layers = scaffold->layers();
 
         const auto emb_w = make_dense_weight(scaffold->globals().token_embd, cfg.hidden, cfg.vocab);
@@ -2410,7 +2627,7 @@ struct Hy4CudaForward::Impl {
             check_cuda(cc::embedding_rows(emb_w, d_tok_ids, xn, N, stream), "cohort embedding_rows");
             check_cuda(mla::enqueue_broadcast_4stream(xn, x0, N, cfg.hidden, stream), "cohort broadcast_4stream");
             if (fuse_l0_pre) {
-                run_attn_pre_rope(layers[0], N);
+                run_attn_pre_rope(layers[0], N, false);
             }
         });
         if (timing) {
@@ -2420,6 +2637,7 @@ struct Hy4CudaForward::Impl {
 
         // 2. 42 trunk layers — weights read ONCE across all N cohort slots!
         bool pre_rope_done = fuse_l0_pre;
+        bool attn_hc_done = false;
         for (std::uint32_t l = 0U; l < active_layers; ++l) {
             const auto& lw = layers[l];
             const std::size_t st_base = 1U + 3U * static_cast<std::size_t>(l);
@@ -2430,31 +2648,35 @@ struct Hy4CudaForward::Impl {
             const auto t_a0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (!pre_rope_done) {
                 SegmentedGraphPool<TrunkGraphKey>::run_stage(tg, st_base + 0U, stream, [&] {
-                    run_attn_pre_rope(lw, N);
+                    run_attn_pre_rope(lw, N, attn_hc_done);
                 });
             }
             run_attn_pos_and_mla_cohort(lw, N, max_pos, any_sparse, pool_count, slot0_row, slot0_pos, tg, st_base + 1U);
 
-            const bool fuse_next_pre =
-                (tg != nullptr) && (l + 1U < active_layers) && (engram_ordinals[l + 1U] == UINT32_MAX);
+            const bool next_is_plain = (l + 1U < active_layers) && (engram_ordinals[l + 1U] == UINT32_MAX);
+            const bool fuse_next_pre = (tg != nullptr) && next_is_plain;
+            const Hy4CudaLayerWeights* next_hc_lw = (fuse_hc && next_is_plain) ? &layers[l + 1U] : nullptr;
+            const bool fuse_last_head = fuse_head_hc && (l + 1U == active_layers);
             if (timing) {
-                run_attn_post_mla(lw, N);
+                run_attn_post_mla(lw, N, false);
                 check_cuda(cudaStreamSynchronize(stream), "cohort attn timing sync");
                 tm.attention += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_a0).count();
                 const auto t_f0 = std::chrono::steady_clock::now();
-                run_ffn_body(lw, N);
+                run_ffn_body(lw, N, false, nullptr, false);
                 check_cuda(cudaStreamSynchronize(stream), "cohort ffn timing sync");
                 tm.ffn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_f0).count();
                 pre_rope_done = false;
+                attn_hc_done = false;
             } else {
                 SegmentedGraphPool<TrunkGraphKey>::run_stage(tg, st_base + 2U, stream, [&] {
-                    run_attn_post_mla(lw, N);
-                    run_ffn_body(lw, N);
+                    run_attn_post_mla(lw, N, fuse_hc);
+                    run_ffn_body(lw, N, fuse_hc, next_hc_lw, fuse_last_head);
                     if (fuse_next_pre) {
-                        run_attn_pre_rope(layers[l + 1U], N);
+                        run_attn_pre_rope(layers[l + 1U], N, next_hc_lw != nullptr);
                     }
                 });
                 pre_rope_done = fuse_next_pre;
+                attn_hc_done = !fuse_next_pre && (next_hc_lw != nullptr);
                 if ((l & 3U) == 0U) (void)cudaStreamQuery(stream);
             }
         }
@@ -2467,26 +2689,36 @@ struct Hy4CudaForward::Impl {
                                      N <= screened_q8->max_lanes();
         const bool use_screened_bf16 = !copy_logits_to_host && !use_screened_q8 && screened_bf16 &&
                                        screened_bf16->usable() && N <= screened_bf16->max_lanes();
-        if (use_screened_q8 || use_screened_bf16) {
-            run_hc_collapse_rms(hc_head, x0, gl.output_hc_fn, gl.output_hc_base, gl.output_hc_scale,
-                                gl.output_norm, N, d_rows_hidden);
-            if (use_screened_q8) {
-                check_cuda(screened_q8->enqueue(d_rows_hidden, hp::EmitIndexOrNone{d_argmax_out}, stream,
-                                                N, cfg.hidden),
-                           "cohort lm_head screened q8");
-            } else {
-                check_cuda(screened_bf16->enqueue(d_rows_hidden, hp::EmitIndexOrNone{d_argmax_out}, stream,
-                                                  N, cfg.hidden),
-                           "cohort lm_head screened bf16");
-            }
+        const bool use_screened = use_screened_q8 || use_screened_bf16;
+        const cc::DenseArith lm_arith =
+            (N >= active_mma_min_rows && opts.q8_prefill_mma1) ? cc::DenseArith::mma1 : cc::DenseArith::fp32;
+        auto* hg = use_graphs
+            ? head_graphs.find_or_create(HeadGraphKey{N, true, lm_arith == cc::DenseArith::mma1,
+                                                      use_screened, fuse_head_hc})
+            : nullptr;
+        if (use_screened) {
+            SegmentedGraphPool<HeadGraphKey>::run_stage(hg, 0U, stream, [&] {
+                if (!fuse_head_hc) {
+                    run_hc_collapse_rms(hc_head, x0, gl.output_hc_fn, gl.output_hc_base, gl.output_hc_scale,
+                                        gl.output_norm, N, d_rows_hidden);
+                }
+                if (use_screened_q8) {
+                    check_cuda(screened_q8->enqueue(d_rows_hidden, hp::EmitIndexOrNone{d_argmax_out}, stream,
+                                                    N, cfg.hidden),
+                               "cohort lm_head screened q8");
+                } else {
+                    check_cuda(screened_bf16->enqueue(d_rows_hidden, hp::EmitIndexOrNone{d_argmax_out}, stream,
+                                                      N, cfg.hidden),
+                               "cohort lm_head screened bf16");
+                }
+            });
         } else {
             const auto lm_w = make_dense_weight(gl.output, cfg.hidden, cfg.vocab);
-            const cc::DenseArith lm_arith =
-                (N >= active_mma_min_rows && opts.q8_prefill_mma1) ? cc::DenseArith::mma1 : cc::DenseArith::fp32;
-            auto* hg = use_graphs ? head_graphs.find_or_create(HeadGraphKey{N, true, cohort_mma}) : nullptr;
             SegmentedGraphPool<HeadGraphKey>::run_stage(hg, 0U, stream, [&] {
-                run_hc_collapse_rms(hc_head, x0, gl.output_hc_fn, gl.output_hc_base, gl.output_hc_scale,
-                                    gl.output_norm, N, d_rows_hidden);
+                if (!fuse_head_hc) {
+                    run_hc_collapse_rms(hc_head, x0, gl.output_hc_fn, gl.output_hc_base, gl.output_hc_scale,
+                                        gl.output_norm, N, d_rows_hidden);
+                }
                 check_cuda(cc::dense_rows(lm_w, d_rows_hidden, d_logits, N, nullptr, stream, lm_arith),
                            "cohort lm_head dense_rows");
                 check_cuda(cc::argmax_rows(d_logits, cfg.vocab, N, d_argmax_out, d_argmax_ws, stream),
@@ -2750,6 +2982,7 @@ std::uint32_t Hy4CudaForward::prefill_slot(std::uint32_t slot,
         impl_->slot_tokens[slot].insert(impl_->slot_tokens[slot].end(), sub.begin(), sub.end());
         impl_->run_chunk(slot, sub, p0, false, is_last, is_last && fetch_last_logits, false);
         impl_->slot_pos[slot] = p0 + static_cast<std::uint32_t>(n);
+        if (slot == 0U) impl_->df.can_rewind = false;
         rollback.commit();
         off += n;
     }
@@ -2779,6 +3012,10 @@ const std::vector<std::uint32_t>& Hy4CudaForward::token_history(std::uint32_t sl
     return impl_->slot_tokens[slot];
 }
 const Hy4CudaForwardScaffold& Hy4CudaForward::scaffold() const noexcept { return *impl_->scaffold; }
+bool Hy4CudaForward::screened_head_active() const noexcept { return impl_->screened_head_on; }
+bool Hy4CudaForward::r1_dp4a_active() const noexcept { return impl_->r1_dp4a_enabled; }
+bool Hy4CudaForward::mma1_r2_active() const noexcept { return impl_->mma1_r2_enabled; }
+bool Hy4CudaForward::fused_hc_expand_active() const noexcept { return impl_->fused_hc_expand_enabled; }
 const StepTimingMs& Hy4CudaForward::last_timing() const noexcept { return impl_->last_time; }
 void Hy4CudaForward::set_timing(bool on) noexcept { impl_->timing = on; }
 

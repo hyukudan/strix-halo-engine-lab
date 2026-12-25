@@ -35,9 +35,9 @@ struct ForwardOptions {
     unsigned engram_threads = 16U;
     std::optional<std::uint64_t> engram_cache_bytes;
     bool timing = false;
-    bool q8_prefill_mma1 = true;          // Use Tensor Core MMA1 for Q8_0 linears when rows >= 9
+    bool q8_prefill_mma1 = true;          // Use Tensor Core MMA1 for Q8_0 linears & BF16 router (rows >= 1 for 0-ULP R=1..8 parity; rollback: --no-mma1 / STRIX_HY4_CUDA_MMA1_R2=0)
     bool enable_cuda_graphs = true;       // Segmented CUDA Graphs for R=1..8 decode/verify, cohort decode & DFly2 block steps
-    bool dfly_lm_head_mma1 = false;       // Use BF16 MMA1 for DFly2 base LM head (default FP32: faster & exact for k<=7)
+    bool dfly_lm_head_mma1 = true;        // Use BF16 MMA1 for DFly2 base LM head when k >= 2 (default ON; rollback: --no-dfly-mma1 / --no-mma1)
 };
 
 using Hy4CudaOptions = ForwardOptions;
@@ -138,6 +138,10 @@ public:
     [[nodiscard]] const std::vector<std::uint32_t>& token_history() const noexcept;
     [[nodiscard]] const std::vector<std::uint32_t>& token_history(std::uint32_t slot) const;
     [[nodiscard]] const Hy4CudaForwardScaffold& scaffold() const noexcept;
+    [[nodiscard]] bool screened_head_active() const noexcept;
+    [[nodiscard]] bool r1_dp4a_active() const noexcept;
+    [[nodiscard]] bool mma1_r2_active() const noexcept;
+    [[nodiscard]] bool fused_hc_expand_active() const noexcept;
     [[nodiscard]] const StepTimingMs& last_timing() const noexcept;
     void set_timing(bool on) noexcept;
     [[nodiscard]] MemoryUsageSnapshot query_memory_usage() const;
