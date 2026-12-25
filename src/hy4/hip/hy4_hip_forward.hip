@@ -276,7 +276,11 @@ struct Forward::Impl {
     // Opt-in W4A4 iu4 (fwht128, v_wmma_i32_16x16x16_iu4 @ 118.8 TOPS) MoE prefill for native int4_g128 checkpoints.
     bool pf_w4a4_int4 = strix::envcfg::strict_flag("STRIX_HY4_PF_W4A4_INT4", false);
     // STRIX_HY4_PF_CONCAT: 0-ULP zero-copy sibling Q8A8 projection concatenation (0=off, 1=all attn siblings, 2=small siblings only).
-    int pf_concat = strix::envcfg::integer("STRIX_HY4_PF_CONCAT", 2);
+    // Any value outside {0, 1, 2} is normalized to 0 (off).
+    int pf_concat = []() {
+        const int v = strix::envcfg::integer("STRIX_HY4_PF_CONCAT", 2);
+        return (v == 0 || v == 1 || v == 2) ? v : 0;
+    }();
     // STRIX_HY4_PF_GLU_A8: 0-ULP fused gate+up+SwiGLU(bf16)+A8 StoreA8<true, true> for shared/dense FFN prefill.
     bool pf_glu_a8 = strix::envcfg::flag("STRIX_HY4_PF_GLU_A8", true);
     // STRIX_HY4_PF_GATE_BF16: 0-ULP BF16 pr.gate storage + fused attn_v_b StoreSigmoidGateA8 / SigmoidGateBf16.
@@ -1312,7 +1316,7 @@ struct Forward::Impl {
         pr.codes = alloc<std::int8_t>(layout.a8_bytes);
         pr.deltas = alloc<float>(layout.a8_bytes / 32U);
         pr.sums = alloc<std::int32_t>(layout.a8_bytes / 32U);
-        bool all_gate_bf16 = pf_gate_bf16 && pf_concat != 1 && pf_store_epilogue && pf_a8_producer && !prompt_q8_f16;
+        bool all_gate_bf16 = pf_gate_bf16 && (pf_concat == 0 || pf_concat == 2) && pf_store_epilogue && pf_a8_producer && !prompt_q8_f16;
         for (std::uint32_t l = first; all_gate_bf16 && l < last; ++l) {
             const auto gn = blk(l, "attn_gate.weight"), on = blk(l, "attn_output.weight");
             const auto& gw = t(gn);
@@ -4282,7 +4286,8 @@ struct Forward::Impl {
         const auto out_name = blk(l, "attn_output.weight");
         const auto& gw = t(gate_name);
         const auto& ow = t(out_name);
-        const bool use_gate_bf16 = pf_gate_bf16 && pr.gate_bf16 != nullptr && pf_concat != 1 &&
+        const int concat_mode = (pf_concat == 0 || pf_concat == 1 || pf_concat == 2) ? pf_concat : 0;
+        const bool use_gate_bf16 = pf_gate_bf16 && pr.gate_bf16 != nullptr && (concat_mode == 0 || concat_mode == 2) &&
                                    pf_store_epilogue && pf_a8_producer && !window_q8_f16 &&
                                    R <= rmax && (H * vd) % 32U == 0U &&
                                    rot_dense.count(gate_name) == 0U && rot_dense.count(out_name) == 0U &&
@@ -4294,9 +4299,8 @@ struct Forward::Impl {
             {blk(l, "attn_kv_a_mqa.weight"), row, pr.ckv},
             {blk(l, "indexer.attn_k.weight"), kIdxDim, pr.ik},
         }};
-        const bool small_only = pf_concat == 2;
         bool attn_fused = false;
-        if (small_only) {
+        if (concat_mode == 2) {
             if (use_gate_bf16) {
                 q8a8_rows(gw.p, c.hidden, H * vd, R, pr.xn, c.hidden, nullptr, H * vd, 1U, 0U, 0U, false, nullptr, pr.gate_bf16, false);
             } else {
@@ -4304,19 +4308,19 @@ struct Forward::Impl {
             }
             attn_fused = linear_rows_multi(std::span<const MultiSpec>(attn_specs.data() + 1U, idx ? 3U : 2U), pr.xn, c.hidden, R);
             if (!attn_fused) linear_rows(blk(l, "attn_q_a.weight"), pr.xn, c.hidden, c.q_lora, R, pr.qa);
-        } else if (pf_concat == 0) {
+        } else if (concat_mode == 1) {
+            attn_fused = linear_rows_multi(std::span<const MultiSpec>(attn_specs.data(), idx ? 4U : 3U), pr.xn, c.hidden, R);
+            if (!attn_fused) {
+                linear_rows(gate_name, pr.xn, c.hidden, H * vd, R, pr.gate);
+                linear_rows(blk(l, "attn_q_a.weight"), pr.xn, c.hidden, c.q_lora, R, pr.qa);
+            }
+        } else {
             if (use_gate_bf16) {
                 q8a8_rows(gw.p, c.hidden, H * vd, R, pr.xn, c.hidden, nullptr, H * vd, 1U, 0U, 0U, false, nullptr, pr.gate_bf16, false);
             } else {
                 linear_rows(gate_name, pr.xn, c.hidden, H * vd, R, pr.gate);
             }
             linear_rows(blk(l, "attn_q_a.weight"), pr.xn, c.hidden, c.q_lora, R, pr.qa);
-        } else {
-            attn_fused = linear_rows_multi(std::span<const MultiSpec>(attn_specs.data(), idx ? 4U : 3U), pr.xn, c.hidden, R);
-            if (!attn_fused) {
-                linear_rows(gate_name, pr.xn, c.hidden, H * vd, R, pr.gate);
-                linear_rows(blk(l, "attn_q_a.weight"), pr.xn, c.hidden, c.q_lora, R, pr.qa);
-            }
         }
         norm_rows(pr.qa, t(blk(l, "attn_q_a_norm.weight")).f(), c.q_lora, R, pr.qa, &a8_qa);
         linear_rows(blk(l, "attn_q_b.weight"), pr.qa, c.q_lora, H * qk, R, pr.qv);
