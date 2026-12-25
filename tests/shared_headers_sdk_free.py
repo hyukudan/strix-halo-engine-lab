@@ -147,6 +147,7 @@ NATIVE_HEADERS = {
     "src/attn_core/select_radix3.hpp",
     "src/attn_core/select_threshold.hpp",
     "src/attn_core/selected_exact_mla.hpp",
+    "src/attn_core/absorbed_mla_flash_prefill.hpp",  # HIP multi-query absorbed FlashMLA prefill kernel and launcher.
     "src/attn_core/sparse_flash_keys.hpp",
     "src/attn_core/sparse_flash_keysplit.hpp",
     "src/attn_core/sparse_flash_rowgroup.hpp",

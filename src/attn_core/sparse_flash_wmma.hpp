@@ -64,6 +64,7 @@
 //   static __device__ float sink(const Args&, unsigned row, unsigned head)
 //                                 learned sink logit (natural units, unscaled) in the denominator; out() / out_op() only
 // Launch: flash_rows_kernel<P, T><<<rows, Geometry<P::kHeads, P::kDim, T>::kThreads, 0, stream>>>(args).
+#include "attn_core/absorbed_mla_flash_prefill.hpp"
 #include "attn_core/flash_pf_policy.hpp"
 #include "attn_core/flash_tile.hpp"
 #include "strix/env_arms.hpp"
@@ -423,6 +424,20 @@ template <class Base> struct SameKV : Base {
 };
 
 template <class P, unsigned T> inline void launch_flash_rows(const typename P::Args& a, unsigned grid, hipStream_t s, unsigned max_keys = ~0U) {
+    if constexpr (absorbed::PolicyAbsorbedMla<P> && !PolicyPostHead<P>) {
+        const absorbed::Dispatch d = absorbed::select_dispatch<P, T>(a, grid);
+        if constexpr (!PolicyRawState<P>) {
+            if (d == absorbed::Dispatch::Mq128 || d == absorbed::Dispatch::Mq64) {
+                if (absorbed::launch_absorbed_mla_mq<P>(a, grid, s, d)) return;
+            }
+        }
+        if constexpr (T == 32U) {
+            if (d == absorbed::Dispatch::T16) {
+                launch_flash_rows<P, 16U>(a, grid, s, max_keys);
+                return;
+            }
+        }
+    }
     constexpr unsigned threads = RowGeometry<P, T>::kThreads;
     static std::atomic<int> shown{-1};  // print the decision (and its reason) whenever it changes
     const bool pf = flash_pf_enabled(max_keys, T);
