@@ -110,10 +110,10 @@ inline std::uint32_t q8_window_max_rows() {
     return max_rows;
 }
 
-inline bool q8_wide_window_admitted(const std::uint8_t* w) {
+inline bool q8_wide_window_admitted(const std::uint8_t* w, std::uint32_t outputs, std::uint32_t width) {
     if (q6p::iu4::tap_active()) return false;
     if (q6p::iu4::count() && !q6p::iu4::suspended() && q6p::iu4::find_rows(w)) return false;
-    if (q6p::registered_count() && q6p::find(w)) return false;
+    if (q6p::registered_count() && q6p::find_q6p32_slice(w, outputs, width, false)) return false;
     return true;
 }
 
@@ -153,7 +153,8 @@ inline void for_q8_site_windows(std::uint32_t rows, std::uint32_t max_window, Ru
 inline void launch_linear_rows_f32(const std::uint8_t* w, std::uint32_t width, std::uint32_t outputs,
                                    const float* x, float* y, std::uint32_t rows, bool round,
                                    const float* bias, hipStream_t stream) {
-    const std::uint32_t max_window = q8_wide_window_admitted(w) ? q8_window_max_rows() : decode::kQ8WindowRows;
+    const std::uint32_t max_window =
+        (rows >= 16U && q8_wide_window_admitted(w, outputs, width)) ? q8_window_max_rows() : decode::kQ8WindowRows;
     for_q8_site_windows(rows, max_window, [&]<unsigned R>(std::uint32_t first_row) {
         const float* xr = x + std::size_t{first_row} * width;
         float* yr = y + std::size_t{first_row} * outputs;
@@ -228,11 +229,13 @@ struct LinearGroupSegment {
 inline void launch_linear_group_rows_f32(std::span<const LinearGroupSegment> parts, std::uint32_t width,
                                          const float* x, std::uint32_t rows, hipStream_t stream) {
     if (parts.empty() || parts.size() > kMaxSegments || rows == 0U) return;
-    bool wide_ok = true;
-    for (const auto& p : parts) {
-        if (!q8_wide_window_admitted(p.weights)) {
-            wide_ok = false;
-            break;
+    bool wide_ok = rows >= 16U;
+    if (wide_ok) {
+        for (const auto& p : parts) {
+            if (!q8_wide_window_admitted(p.weights, p.outputs, width)) {
+                wide_ok = false;
+                break;
+            }
         }
     }
     const std::uint32_t max_window = wide_ok ? q8_window_max_rows() : decode::kQ8WindowRows;
@@ -308,7 +311,7 @@ inline void launch_heads_f32(const std::uint8_t* w, std::uint32_t heads, std::ui
 }
 
 // launch_heads_f32 over `rows` input rows (row r: x + r * x_row in, y + r * y_row out): ONE launch per window of up to
-// kHeadRowsMax rows, so a verify window reads the head weights once instead of once per row (or per pair of rows).
+// q8_window_max_rows() (32/16/8) rows, so a verify or cohort window reads the head weights once instead of once per row.
 // Every (output, row) value has the bits of launch_heads_f32 on that row (launch_heads).
 inline constexpr std::uint32_t kHeadRowsMax = decode::kQ8WindowRows;
 template <unsigned R>
