@@ -65,7 +65,8 @@ __device__ __forceinline__ void rmsnorm_emit(const typename Traits::Scale* w, ty
 // Register form of rmsnorm_row (n <= L * Regs): a lane's row values are all loaded before its FMA chain and its weights
 // before the reduction, so one block pays about two memory round trips instead of 2 n / L dependent ones (the loop form
 // waits for each load before its FMA). The FMA chain, the tree and every expression are the loop form's: the same bits.
-template <class Traits, unsigned L, bool Residual, unsigned Regs, class Store>
+template <class Traits, unsigned L, bool Residual, unsigned Regs, class Store,
+          ResidualForm ResForm = ResidualForm::plain, bool WriteResidual = true>
 __device__ __forceinline__ void rmsnorm_row_regs(float* s, const float* xr, float* xw, const float* rr,
                                                  const typename Traits::Scale* w, typename Traits::ScaleFormat wt, unsigned n,
                                                  float eps, float* yr, std::size_t base, const Store& store) {
@@ -76,7 +77,7 @@ __device__ __forceinline__ void rmsnorm_row_regs(float* s, const float* xr, floa
         const unsigned i = threadIdx.x + k * L;
         v[k] = 0.0F;
         if (i < n) {
-            if constexpr (Residual) v[k] = xr[i] + rr[i];
+            if constexpr (Residual) v[k] = residual_combine<ResForm>(xr[i], rr[i]);
             else v[k] = xr[i];
         }
     }
@@ -85,7 +86,7 @@ __device__ __forceinline__ void rmsnorm_row_regs(float* s, const float* xr, floa
     for (unsigned k = 0; k < Regs; ++k) {
         const unsigned i = threadIdx.x + k * L;
         if (i < n) {
-            if constexpr (Residual) xw[i] = v[k];
+            if constexpr (Residual && WriteResidual) xw[i] = v[k];
             a = square_step<square_form_of<Traits>()>(a, v[k]);
         }
     }
@@ -125,22 +126,24 @@ inline constexpr unsigned kRowRegs = 32;
 // prepared FP16 rows of dense_iu4) is produced here instead of by its own launch. NoStore = the plain norm.
 // Rows up to L * Regs values take the register form (same bits); Regs = 0 keeps the loop form for every width (the
 // identity test compares the two).
-template <class Traits, unsigned L, bool Residual, class Store, unsigned Regs = kRowRegs>
+template <class Traits, unsigned L, bool Residual, class Store, unsigned Regs = kRowRegs,
+          ResidualForm ResForm = ResidualForm::plain, bool WriteResidual = true>
 __device__ __forceinline__ void rmsnorm_row_strided(float* s, const float* xr, float* xw, const float* rr,
                                                     const typename Traits::Scale* w, typename Traits::ScaleFormat wt, unsigned n,
                                                     float eps, float* yr, std::size_t base, const Store& store) {
     static_assert(Traits::reduction_order == ReductionOrder::lane_strided_fma_lds_halving);
     if constexpr (Regs > 0U) {
         if (n <= L * Regs) {
-            rmsnorm_row_regs<Traits, L, Residual, Regs>(s, xr, xw, rr, w, wt, n, eps, yr, base, store);
+            rmsnorm_row_regs<Traits, L, Residual, Regs, Store, ResForm, WriteResidual>(
+                s, xr, xw, rr, w, wt, n, eps, yr, base, store);
             return;
         }
     }
     float a = 0.0F;
     if constexpr (Residual) {
         for (unsigned i = threadIdx.x; i < n; i += L) {
-            const float v = xr[i] + rr[i];
-            xw[i] = v;
+            const float v = residual_combine<ResForm>(xr[i], rr[i]);
+            if constexpr (WriteResidual) xw[i] = v;
             a = square_step<square_form_of<Traits>()>(a, v);
         }
     } else {
@@ -150,7 +153,11 @@ __device__ __forceinline__ void rmsnorm_row_strided(float* s, const float* xr, f
     const float r = Traits::inv_sqrt(ss / static_cast<float>(n) + eps);
     constexpr bool weighted = !requires(float x, typename Traits::ScaleFormat f) { Traits::finish(x, f); };
     for (unsigned i = threadIdx.x; i < n; i += L) {
-        const float v = Residual ? xw[i] : xr[i];  // this thread's own store of the first loop
+        const float v = [&] {
+            if constexpr (Residual && WriteResidual) return xw[i];  // this thread's own store of the first loop
+            else if constexpr (Residual) return residual_combine<ResForm>(xr[i], rr[i]);
+            else return xr[i];
+        }();
         float wi = 1.0F;
         if constexpr (weighted) wi = w ? Traits::load(w, wt, i) : 1.0F;
         rmsnorm_emit<Traits>(w, wt, yr, base, store, i, v, r, wi);
@@ -177,7 +184,8 @@ __device__ __forceinline__ float wave_butterfly_sum(float v) {
 // chunks as s holds floats. Residual: x[i] = x[i] + r[i] is stored by the lane that sums i, before the barrier. The output
 // loop is the lane-strided loop of rmsnorm_row_strided (thread t owns i = t + k L), so the factor, the output expression
 // and Store are the same as the other order's.
-template <class Traits, unsigned L, bool Residual, class Store>
+template <class Traits, unsigned L, bool Residual, class Store,
+          ResidualForm ResForm = ResidualForm::plain, bool WriteResidual = true>
 __device__ __forceinline__ void rmsnorm_row_chunked(float* s, const float* xr, float* xw, const float* rr,
                                                     const typename Traits::Scale* w, typename Traits::ScaleFormat wt, unsigned n,
                                                     float eps, float* yr, std::size_t base, const Store& store) {
@@ -193,8 +201,8 @@ __device__ __forceinline__ void rmsnorm_row_chunked(float* s, const float* xr, f
         for (unsigned i = first + lane; i < end; i += kWaveLanes) {
             float v = 0.0F;
             if constexpr (Residual) {
-                v = xr[i] + rr[i];
-                xw[i] = v;
+                v = residual_combine<ResForm>(xr[i], rr[i]);
+                if constexpr (WriteResidual) xw[i] = v;
             } else {
                 v = xr[i];
             }
@@ -210,7 +218,11 @@ __device__ __forceinline__ void rmsnorm_row_chunked(float* s, const float* xr, f
     const float r = Traits::inv_sqrt(ss / static_cast<float>(n) + eps);
     constexpr bool weighted = !requires(float x, typename Traits::ScaleFormat f) { Traits::finish(x, f); };
     for (unsigned i = threadIdx.x; i < n; i += lanes) {
-        const float v = Residual ? xw[i] : xr[i];  // stored before the barrier (possibly by another lane)
+        const float v = [&] {
+            if constexpr (Residual && WriteResidual) return xw[i];  // stored before the barrier (possibly by another lane)
+            else if constexpr (Residual) return residual_combine<ResForm>(xr[i], rr[i]);
+            else return xr[i];
+        }();
         float wi = 1.0F;
         if constexpr (weighted) wi = w ? Traits::load(w, wt, i) : 1.0F;
         rmsnorm_emit<Traits>(w, wt, yr, base, store, i, v, r, wi);
@@ -219,14 +231,17 @@ __device__ __forceinline__ void rmsnorm_row_chunked(float* s, const float* xr, f
 
 // One row of the norm in Traits::reduction_order (norm.hpp ReductionOrder): the lane-strided body above (default, every
 // existing binding) or the wave-chunk body.
-template <class Traits, unsigned L, bool Residual, class Store, unsigned Regs = kRowRegs>
+template <class Traits, unsigned L, bool Residual, class Store, unsigned Regs = kRowRegs,
+          ResidualForm ResForm = ResidualForm::plain, bool WriteResidual = true>
 __device__ __forceinline__ void rmsnorm_row(float* s, const float* xr, float* xw, const float* rr,
                                             const typename Traits::Scale* w, typename Traits::ScaleFormat wt, unsigned n,
                                             float eps, float* yr, std::size_t base, const Store& store) {
     if constexpr (Traits::reduction_order == ReductionOrder::wave_chunk_serial)
-        rmsnorm_row_chunked<Traits, L, Residual>(s, xr, xw, rr, w, wt, n, eps, yr, base, store);
+        rmsnorm_row_chunked<Traits, L, Residual, Store, ResForm, WriteResidual>(
+            s, xr, xw, rr, w, wt, n, eps, yr, base, store);
     else
-        rmsnorm_row_strided<Traits, L, Residual, Store, Regs>(s, xr, xw, rr, w, wt, n, eps, yr, base, store);
+        rmsnorm_row_strided<Traits, L, Residual, Store, Regs, ResForm, WriteResidual>(
+            s, xr, xw, rr, w, wt, n, eps, yr, base, store);
 }
 
 // One block per row.
@@ -390,6 +405,48 @@ __global__ void rmsnorm_fused_kernel(float* x, const float* r, const typename Tr
     const std::size_t base = static_cast<std::size_t>(blockIdx.x) * n;
     rmsnorm_row<Traits, L, Residual>(s, x + base, x + base, Residual ? r + base : nullptr, w, wt, n, eps, y + base, base,
                                      store);
+}
+
+// 2-input fused residual RMSNorm: v = residual_combine<ResForm>(a, b), optional sum_out = v (when WriteSum),
+// then RMSNorm(v) -> y and optional store(row * n + i, y). When WriteSum is false, a and b are strictly read-only.
+template <class Traits, unsigned L, ResidualForm ResForm = ResidualForm::plain, class Store = NoStore,
+          bool WriteSum = false>
+__global__ void rmsnorm_residual_kernel(const typename Traits::Input* a, const typename Traits::Input* b,
+                                        typename Traits::Output* sum_out, const typename Traits::Scale* w,
+                                        typename Traits::ScaleFormat wt, unsigned n, float eps,
+                                        typename Traits::Output* y, Store store = {}) {
+    static_assert(std::is_same_v<typename Traits::Input, float>);
+    static_assert(std::is_same_v<typename Traits::Output, float>);
+    __shared__ float s[L];
+    const std::size_t base = static_cast<std::size_t>(blockIdx.x) * n;
+    rmsnorm_row<Traits, L, true, Store, kRowRegs, ResForm, WriteSum>(
+        s, a + base, WriteSum ? sum_out + base : nullptr, b + base, w, wt, n, eps,
+        y ? y + base : nullptr, base, store);
+}
+
+// Launch 2-input fused residual RMSNorm from a ResidualNormView<Traits> (a + b -> rmsnorm).
+// Preserves existing 1-input rmsnorm callers bit-identically; when view.sum_out == nullptr, a and b are not written.
+template <class Traits, unsigned L = 256U, ResidualForm ResForm = ResidualForm::plain, class Store = NoStore>
+inline core::pointwise::Status enqueue_rmsnorm_residual(const ResidualNormView<Traits>& view,
+                                                        core::pointwise::Stream stream,
+                                                        const Store& store = {}) {
+    static_assert(std::is_same_v<typename Traits::Input, float>);
+    static_assert(std::is_same_v<typename Traits::Output, float>);
+    static_assert(L > 0U && (L & (L - 1U)) == 0U);
+    if (view.rows == 0U) return core::pointwise::Status{};
+    constexpr auto max_elements = std::numeric_limits<std::size_t>::max() / sizeof(float);
+    if (!view.a || !view.b || view.n == 0U || view.rows > 0x7FFFFFFFU ||
+        view.rows > max_elements / view.n || (!replaces_row_store<Store> && !view.y)) {
+        return core::pointwise::invalid;
+    }
+    if (view.sum_out != nullptr) {
+        rmsnorm_residual_kernel<Traits, L, ResForm, Store, true><<<dim3(view.rows), dim3(L), 0, stream>>>(
+            view.a, view.b, view.sum_out, view.w, view.wt, view.n, view.eps, view.y, store);
+    } else {
+        rmsnorm_residual_kernel<Traits, L, ResForm, Store, false><<<dim3(view.rows), dim3(L), 0, stream>>>(
+            view.a, view.b, nullptr, view.w, view.wt, view.n, view.eps, view.y, store);
+    }
+    return core::pointwise::last_error();
 }
 
 struct LogPositionScale {

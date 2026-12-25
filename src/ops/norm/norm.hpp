@@ -41,6 +41,43 @@ STRIX_OPS_NORM_HD inline float finish(float xr, float scale, bool has_scale) {
     }
 }
 
+// How a 2-input residual pair (a, b) is combined before RMSNorm:
+//   plain:      v = a + b (FP32 addition, matching a separate residual add + rmsnorm);
+//   bf16_sum:   v = R(a + b), R = BF16 RNE (matching a BF16 add + rmsnorm);
+//   bf16_steps: v = R(R(+0.0F + a) + b) (matching moe_core::combine_body<bf16_steps, TopK=1>(nullptr, a, b) + rmsnorm).
+enum class ResidualForm { plain, bf16_sum, bf16_steps };
+
+template <ResidualForm R = ResidualForm::plain>
+STRIX_OPS_NORM_HD inline float residual_combine(float a, float b) {
+    if constexpr (R == ResidualForm::plain) {
+        return a + b;
+    } else if constexpr (R == ResidualForm::bf16_sum) {
+        return ::strix::numeric::round_to_bf16(a + b);
+    } else {
+        const float acc = ::strix::numeric::round_to_bf16(0.0F + a);
+        return ::strix::numeric::round_to_bf16(acc + b);
+    }
+}
+
+// 2-input fused residual view (a + b -> rmsnorm):
+//   a, b:    contiguous [rows][n] read-only inputs;
+//   sum_out: optional [rows][n] destination for the combined residual value v (nullptr leaves a and b untouched;
+//            may alias a or b when row shapes match);
+//   w:       optional [n] scale weights (nullptr for unit scale);
+//   y:       [rows][n] normalized output (may alias a or b).
+template <class Traits>
+struct ResidualNormView {
+    const typename Traits::Input* a = nullptr;
+    const typename Traits::Input* b = nullptr;
+    typename Traits::Output* sum_out = nullptr;
+    const typename Traits::Scale* w = nullptr;
+    typename Traits::ScaleFormat wt{};
+    unsigned n = 0U;
+    float eps = 0.0F;
+    typename Traits::Output* y = nullptr;
+    unsigned rows = 0U;
+};
+
 // Contiguous [rows][n] RMSNorm, shared scale[n] (or null for unit scale),
 // no persistent state. Input/output may alias. The engine owns launch/error
 // handling, scale decoding and the declared reciprocal-square-root operation.
@@ -63,6 +100,11 @@ struct Norm {
     static void run(const Input* x, const Scale* w, ScaleFormat wt, unsigned n,
                     float eps, Output* y, unsigned rows, Stream stream) {
         Traits::launch(x, w, wt, n, eps, y, rows, stream);
+    }
+
+    // 2-input fused residual overload (a + b -> rmsnorm); existing 1-input callers remain bit-identical.
+    static void run(const ResidualNormView<Traits>& view, Stream stream) {
+        Traits::launch_residual(view, stream);
     }
 };
 

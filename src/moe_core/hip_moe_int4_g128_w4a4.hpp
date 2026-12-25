@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #if defined(__HIPCC__)
@@ -1548,7 +1549,8 @@ inline hipError_t enqueue_convert_int4_g128_to_w4a4(
     float* dst_steps,
     hipStream_t stream) {
     if (!src_g128 || !dst_codes || !dst_steps || experts == 0U || experts > 65535U ||
-        n == 0U || (n % kTileCols) != 0U || k == 0U || (k % kBlock) != 0U || k > rot::kMaxInputs) {
+        n == 0U || (n % kTileCols) != 0U || (n / kTileCols) > 0x7FFFFFFFU ||
+        k == 0U || (k % kBlock) != 0U || k > rot::kMaxInputs || (k / kBlock) > 65535U) {
         return hipErrorInvalidValue;
     }
     const dim3 grid(n / kTileCols, k / kBlock, experts);
@@ -1576,7 +1578,11 @@ inline hipError_t enqueue_quantise_input(
         return hipErrorInvalidValue;
     }
     const std::size_t total_blocks = std::size_t{rows} * (hidden / kBlock);
-    const dim3 grid(static_cast<unsigned>((total_blocks + 15U) / 16U));
+    const std::size_t grid_x = (total_blocks + 15U) / 16U;
+    if (grid_x == 0U || grid_x > 0x7FFFFFFFU) {
+        return hipErrorInvalidValue;
+    }
+    const dim3 grid(static_cast<unsigned>(grid_x));
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::quantise_input_fwht128_kernel<InputBf16>),
                          grid, dim3(256U), 0, stream, input, input_row_stride_bytes, rows, hidden, out, status);
     return hipGetLastError();
@@ -1694,7 +1700,11 @@ inline hipError_t enqueue_quantise_input_w4a8(
         return hipErrorInvalidValue;
     }
     const std::size_t total_blocks = std::size_t{rows} * (hidden / kBlock);
-    const dim3 grid(static_cast<unsigned>((total_blocks + 15U) / 16U));
+    const std::size_t grid_x = (total_blocks + 15U) / 16U;
+    if (grid_x == 0U || grid_x > 0x7FFFFFFFU) {
+        return hipErrorInvalidValue;
+    }
+    const dim3 grid(static_cast<unsigned>(grid_x));
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, detail::quantise_input_w4a8_fwht128_kernel,
                          grid, dim3(256U), 0, stream, input, rows, hidden, out, status);
     return hipGetLastError();
@@ -1718,12 +1728,18 @@ struct DecodeRowArgs {
 inline hipError_t enqueue_decode_w4a8_row(const DecodeRowArgs& args, hipStream_t stream) {
     if (!args.bank || !args.input || !args.routes || !args.pout || !args.rawdots ||
         !args.tok_a8.codes || !args.tok_a8.deltas || !args.tok_a8.sums ||
-        !args.inner_a8.codes || !args.inner_a8.deltas || !args.inner_a8.sums || args.top_k == 0U) {
+        !args.inner_a8.codes || !args.inner_a8.deltas || !args.inner_a8.sums ||
+        args.top_k == 0U || args.top_k > 65535U) {
         return hipErrorInvalidValue;
     }
     const auto& bank = *args.bank;
     if (!bank.gate.codes || !bank.gate.steps || !bank.up.codes || !bank.up.steps ||
         !bank.down.codes || !bank.down.steps || bank.experts == 0U || !supported_shape(bank.hidden, bank.inter)) {
+        return hipErrorInvalidValue;
+    }
+    const std::size_t act_blocks = std::size_t{args.top_k} * (bank.inter / kBlock);
+    const std::size_t swiglu_blocks = (act_blocks + 15U) / 16U;
+    if (swiglu_blocks == 0U || swiglu_blocks > 0x7FFFFFFFU) {
         return hipErrorInvalidValue;
     }
     hipError_t e = enqueue_quantise_input_w4a8(args.input, 1U, bank.hidden, args.tok_a8, args.gate_status, stream);
@@ -1739,8 +1755,7 @@ inline hipError_t enqueue_decode_w4a8_row(const DecodeRowArgs& args, hipStream_t
     if ((e = hipGetLastError()) != hipSuccess) return e;
 
     unsigned* const down_status = args.down_status ? args.down_status : args.gate_status;
-    const std::size_t act_blocks = std::size_t{args.top_k} * (bank.inter / kBlock);
-    const dim3 swiglu_grid(static_cast<unsigned>((act_blocks + 15U) / 16U));
+    const dim3 swiglu_grid(static_cast<unsigned>(swiglu_blocks));
     if (args.swiglu_limit != ::strix::moe::kSwigluNoClamp) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_kernel<true>),
                              swiglu_grid, dim3(256U), 0, stream,
@@ -1796,7 +1811,23 @@ inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStre
         !supported_shape(bank.hidden, bank.inter)) {
         return hipErrorInvalidValue;
     }
-    const unsigned assignments = args.rows * args.top_k;
+    const std::uint64_t assignments64 = std::uint64_t{args.rows} * args.top_k;
+    if (assignments64 == 0U || assignments64 > std::numeric_limits<unsigned>::max()) {
+        return hipErrorInvalidValue;
+    }
+    const unsigned assignments = static_cast<unsigned>(assignments64);
+    const unsigned tiles = args.compact_plan
+        ? grouped::tile_capacity(args.rows, args.top_k, bank.experts)
+        : assignments;
+    if (tiles == 0U || tiles > 65535U) {
+        return hipErrorInvalidValue;
+    }
+    const std::size_t tok_blocks = std::size_t{args.rows} * (bank.hidden / kBlock);
+    const std::size_t act_blocks = std::size_t{assignments} * (bank.inter / kBlock);
+    const std::size_t swiglu_blocks = (act_blocks + 15U) / 16U;
+    if ((tok_blocks + 15U) / 16U > 0x7FFFFFFFU || swiglu_blocks == 0U || swiglu_blocks > 0x7FFFFFFFU) {
+        return hipErrorInvalidValue;
+    }
     if (args.compact_plan) {
         if (args.plan_bytes < grouped::compact_tile_bytes(args.rows, args.top_k, bank.experts)) {
             return hipErrorInvalidValue;
@@ -1832,9 +1863,6 @@ inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStre
 
     constexpr unsigned kWaves = 4U;
     constexpr unsigned kColsPerCta = kWaves * kTileCols;  // 64
-    const unsigned tiles = args.compact_plan
-        ? grouped::tile_capacity(args.rows, args.top_k, bank.experts)
-        : assignments;
     if (args.compact_plan) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, true, grouped::CompactOutput>),
                              dim3(bank.inter / kColsPerCta, 2U, tiles), dim3(32U * kWaves), 0, stream,
@@ -1849,8 +1877,7 @@ inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStre
     if ((e = hipGetLastError()) != hipSuccess) return e;
 
     unsigned* const down_status = args.down_status ? args.down_status : args.gate_status;
-    const std::size_t act_blocks = std::size_t{assignments} * (bank.inter / kBlock);
-    const dim3 swiglu_grid(static_cast<unsigned>((act_blocks + 15U) / 16U));
+    const dim3 swiglu_grid(static_cast<unsigned>(swiglu_blocks));
     if (args.swiglu_limit != ::strix::moe::kSwigluNoClamp) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_kernel<true>),
                              swiglu_grid, dim3(256U), 0, stream,
