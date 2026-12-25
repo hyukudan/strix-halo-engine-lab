@@ -3849,6 +3849,7 @@ if(BUILD_TESTING)
     target_compile_features(strix-auto-verify-pricing-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-auto-verify-pricing-tests)
     add_test(NAME strix-auto-verify-pricing-tests COMMAND strix-auto-verify-pricing-tests)
+    set_tests_properties(strix-auto-verify-pricing-tests PROPERTIES LABELS "cpu;spec" TIMEOUT 30)
     # Block drafter: split-half attention over the clean ring, the shortlist head (hot-rare table, fallback policy,
     # fused top-k), the width planner on the drafter's lanes, the target tap contract and the drafter's lever rows
     # (split-half, shortlist head, ragged head). Host oracles, bitwise.
