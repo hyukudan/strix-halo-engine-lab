@@ -185,6 +185,7 @@ public:
         verified_ = false;
         active_.store(false, std::memory_order_release);
         request_id_ = 0U;
+        prompt_digest_ = 0U;
         last_top_ = 0U;
     }
     // Retires rank 1's duplicate shadow replica strictly after ClusterOwnership::local publication (noexcept).
@@ -192,6 +193,7 @@ public:
         active_.store(false, std::memory_order_release);
         verified_ = false;
         request_id_ = 0U;
+        prompt_digest_ = 0U;
         last_top_ = 0U;
         forward_.reset();
     }
@@ -223,11 +225,12 @@ public:
         return mtp_ ? &mtp_->chain() : nullptr;
     }
     std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t, std::uint32_t anchor, std::uint64_t) override {
-        if (role_ == Role::solo) price_step(anchor);  // TP: priced once at start-up (a rank 0 query runs no collective)
-        if (!dfly_) return {};
-        const auto block_prices = rows::block_options(prices_);
-        dfly_->price_confidence(block_prices.verify_ms, block_prices.chain_flush_ms);
         const bool pair = role_ != Role::solo && forward_.tp_world() == 2U;
+        if (!pair) price_step(anchor);  // TP2: priced once at start-up; one-node / DP2: priced once and cached
+        if (!dfly_) return {};
+        const auto& prices = active_prices();
+        const auto block_prices = rows::block_options(prices);
+        dfly_->price_confidence(block_prices.verify_ms, block_prices.chain_flush_ms);
         auto block = rows::block_arm(dfly_->chain(), dfly_->chain().policy(), block_prices,
             [this](std::uint64_t position, std::uint32_t width) { return forward_.dfly_room(position, width); },
             mtp_.has_value(), pair);
@@ -238,10 +241,11 @@ public:
         return {block, rows::block_lookup_fallback(block)};
     }
     void tune_lane_speculation(spec::BlockConfig& config) const override {
-        rows::tune_drafter(config, prices_);
+        rows::tune_drafter(config, active_prices());
     }
     void seed_lane_speculation(spec::BlockDrafter& drafter) const override {
-        rows::seed_drafter(drafter, prices_, mtp_ ? std::span<const double>(prices_.chain_survival) : std::span<const double>{});
+        const auto& prices = active_prices();
+        rows::seed_drafter(drafter, prices, mtp_ ? std::span<const double>(prices.chain_survival) : std::span<const double>{});
     }
 
     // TP (both ranks, the same point, before the service starts): the Arbiter's verify seeds from the plain step and
@@ -316,8 +320,8 @@ private:
         request_.remember(selection, *logits);
         anchor_ = prompt_anchor(*logits, selection.sampler.get(), tokens.size());
         last_top_ = selection.sampler ? prompt_anchor(*logits, nullptr, tokens.size()) : anchor_;
-        ++prefill_seq_;
-        std::uint64_t pd = 14695981039346656037ULL ^ prefill_seq_;
+        const std::uint64_t seq = forward_.tp_world() == 2U ? ++joint_prefill_seq_ : ++local_prefill_seq_;
+        std::uint64_t pd = 14695981039346656037ULL ^ seq;
         pd *= 1099511628211ULL;
         for (const auto tok : tokens) {
             pd ^= tok;
@@ -341,6 +345,9 @@ private:
         if (mtp_ && dfly_) feed_.emplace(forward_, *mtp_, *dfly_);
         target_.emplace(forward_, mtp_ ? &mtp_->chain() : nullptr);
     }
+    [[nodiscard]] const rows::SpecOptions& active_prices() const noexcept {
+        return (role_ != Role::solo && forward_.tp_world() == 2U) ? prices_ : solo_prices_;
+    }
     // One node: the Arbiter's verify seeds from the plain step measured once per service (cached across HTTP requests).
     void price_step(std::uint32_t anchor) {
         double step_ms = 0.0;
@@ -350,7 +357,7 @@ private:
             step_ms = spec::probe_verify_step(forward_, anchor).value();
             if (cached_solo_step_ms_ != nullptr) *cached_solo_step_ms_ = step_ms;
         }
-        rows::seed_spec_options(prices_, step_ms, 1U, 0.0, 0U, {}, forward_.has_int4_experts());
+        rows::seed_spec_options(solo_prices_, step_ms, 1U, 0.0, 0U, {}, forward_.has_int4_experts());
     }
 
     hb::Forward& forward_;
@@ -362,6 +369,7 @@ private:
     std::optional<rows::ArmsFeed<hb::Forward>> feed_;
     std::optional<rows::RowsTarget<hb::Forward>> target_;
     rows::SpecOptions prices_;
+    rows::SpecOptions solo_prices_;
     std::vector<std::uint32_t> greedy_;
     LaneRequest request_;
     bool verified_ = false;
@@ -369,7 +377,8 @@ private:
     std::uint32_t last_row_ = 0;
     std::uint64_t prompt_tokens_ = 0;
     std::uint64_t request_id_ = 0;
-    std::uint64_t prefill_seq_ = 0;
+    std::uint64_t joint_prefill_seq_ = 0;
+    std::uint64_t local_prefill_seq_ = 0;
     std::uint64_t prompt_digest_ = 0;
     std::uint32_t anchor_ = 0;
     std::uint32_t last_top_ = 0;
@@ -700,8 +709,8 @@ struct TensorAssets {
     hb::ForwardOptions options;
     hb::Forward forward;
     std::optional<sv::HipTpGather> gather;
-    Lane lane;
     double cached_solo_step_ms = 0.0;
+    Lane lane;
     std::optional<Lane> local_lane;
     std::atomic<bool> slot_reserved{false};
     std::atomic<std::uint64_t> local_live{0};
@@ -711,7 +720,8 @@ struct TensorAssets {
     TensorAssets(hb::ForwardOptions native, bool speculative, std::uint32_t r, std::uint64_t window_band,
                  bool dual_role)
         : rank(r), options(std::move(native)), forward(options),
-          lane(forward, options, speculative, r == 0U ? Lane::Role::tensor_lead : Lane::Role::tensor_follow, window_band) {
+          lane(forward, options, speculative, r == 0U ? Lane::Role::tensor_lead : Lane::Role::tensor_follow,
+               window_band, &cached_solo_step_ms) {
         if (dual_role && r == 1U)
             local_lane.emplace(forward, options, speculative, Lane::Role::solo, window_band, &cached_solo_step_ms);
     }
@@ -943,13 +953,17 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
         handoff_hooks.quiesce = [local, rank, exec_fp, layout_fp](sv::ClusterOwnership target)
             -> std::optional<sv::ClusterCheckpoint> {
             if (rank == 1U && target == sv::ClusterOwnership::joint) {
-                if (local->local_live.load(std::memory_order_acquire) != 0U ||
+                if (local->slot_reserved.load(std::memory_order_acquire) ||
+                    local->local_live.load(std::memory_order_acquire) != 0U ||
                     (local->local_lane && local->local_lane->active()))
                     return std::nullopt;
                 local->forward.sync();
                 if (local->forward.tp_ep2_active()) return std::nullopt;
                 return sv::ClusterCheckpoint{0U, 0U, exec_fp, layout_fp};
             }
+            if (rank == 0U && target == sv::ClusterOwnership::local &&
+                local->slot_reserved.load(std::memory_order_acquire) && !local->lane.active())
+                return std::nullopt;
             local->forward.sync();
             return local->lane.checkpoint(exec_fp, layout_fp);
         };

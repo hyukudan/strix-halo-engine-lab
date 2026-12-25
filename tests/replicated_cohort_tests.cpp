@@ -17,6 +17,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/lane_state_file.hpp"
+#include "strix/serve/pair_cohort_service.hpp"
 #endif
 
 #ifdef STRIX_TEST_REPLICA_TRANSPORTS
@@ -2757,9 +2758,16 @@ void run_hy4_tp2_dual_role_handoff() {
         bool active_lane = false;
         bool local_running = false;
         std::atomic<bool> slot_reserved{false};
+        std::uint64_t joint_prefill_seq = 0;
+        std::uint64_t local_prefill_seq = 0;
+        std::uint64_t active_prefill_seq = 0;
         std::uint32_t rank = 0;
         DeploymentCallbacks endpoint;
         ReplicaOptions options;
+
+        void record_prefill() {
+            active_prefill_seq = (tp.world == 2U) ? ++joint_prefill_seq : ++local_prefill_seq;
+        }
 
         void enable_tp_once(bool ep2) {
             if (tp.tp_configured) throw std::logic_error("enable_tp is not a runtime toggle");
@@ -2869,6 +2877,8 @@ void run_hy4_tp2_dual_role_handoff() {
         r1.rank = 1;
         r0.enable_tp_once(/*ep2=*/false);
         r1.enable_tp_once(/*ep2=*/false);
+        r0.device.on_prefill = [&] { r0.record_prefill(); };
+        r1.device.on_prefill = [&] { r1.record_prefill(); };
         r0.device.on_verify = [&] { r0.record_forward_graph(); };
         r1.device.on_verify = [&] { r1.record_forward_graph(); };
 
@@ -2886,12 +2896,22 @@ void run_hy4_tp2_dual_role_handoff() {
             ClusterHandoffHooks hooks;
             hooks.quiesce = [&node](Owner target) -> std::optional<ClusterCheckpoint> {
                 if (node.tp.ep2_active) return std::nullopt;
-                if (node.rank == 1U && target == Owner::joint && node.local_running) return std::nullopt;
+                if (node.rank == 1U && target == Owner::joint &&
+                    (node.slot_reserved.load(std::memory_order_acquire) || node.local_running))
+                    return std::nullopt;
                 const auto& ctx = node.device.state().front();
+                if (node.rank == 0U && target == Owner::local &&
+                    node.slot_reserved.load(std::memory_order_acquire) && ctx.empty())
+                    return std::nullopt;
                 if (ctx.empty()) return ClusterCheckpoint{0, 0, kExecFp, kLayoutFp};
+                std::uint64_t pd = (14695981039346656037ULL ^ node.active_prefill_seq) * 1099511628211ULL;
                 std::uint64_t digest = 1;
-                for (auto v : ctx) digest = 37 * digest + v;
-                return ClusterCheckpoint{42, ctx.size(), kExecFp, kLayoutFp, digest, 1U + next_id(ctx, 23), 1};
+                for (auto v : ctx) {
+                    pd = (pd ^ v) * 1099511628211ULL;
+                    digest = 37 * digest + v;
+                }
+                if (pd == 0U) pd = 1U;
+                return ClusterCheckpoint{pd, ctx.size(), kExecFp, kLayoutFp, digest, 1U + next_id(ctx, 23), 1};
             };
             hooks.stage = [&node](Owner target, std::uint64_t ep) {
                 // Verify world has NOT flipped yet during stage (flip happens in noexcept publish!).
@@ -2969,12 +2989,30 @@ void run_hy4_tp2_dual_role_handoff() {
             CohortSession session0(queue0, rep, cfg, std::move(session_hooks));
             session0.set_fake_clock(1.0);
 
-            const auto jobs = requests(3, 23);
+            const auto jobs = requests(5, 23);
 
             // --- Phase 1: C=1 (joint, TP2 world=2, epoch=0) ---
             auto lease_a = r0.endpoint.cluster->acquire(true, "rank1-inst", {});
             check(lease_a && lease_a.epoch == 0U && r0.tp.world == 2U && r1.tp.world == 2U,
                   "C=1 joint acquires epoch 0 with world=2 on both ranks");
+            // Before prefill runs, rank 0's slot is reserved while lane is still inactive: split must decline
+            // rather than expiring the admitted joint lease.
+            {
+                std::atomic<bool> early_split_done{false};
+                bool early_split_ok = true;
+                std::thread early_split([&] {
+                    early_split_ok = r0.options.handoff->request(Owner::local, 40ms);
+                    early_split_done.store(true, std::memory_order_release);
+                });
+                const auto wait_end = std::chrono::steady_clock::now() + 2s;
+                while (!r0.options.handoff->pending() && !early_split_done.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < wait_end)
+                    std::this_thread::yield();
+                session0.runtime().step(false);
+                early_split.join();
+                check(!early_split_ok && lease_a && r0.options.handoff->ownership() == Owner::joint,
+                      "rank 0 quiesce(local) declines split-before-prefill when slot_reserved && !active");
+            }
             GenerationJob job_a;
             job_a.prompt = jobs[0].prompt;
             job_a.max_tokens = jobs[0].max_tokens;
@@ -3039,12 +3077,58 @@ void run_hy4_tp2_dual_role_handoff() {
                       !r0.captured_graphs.contains({2U, 0U}) && !r1.captured_graphs.contains({2U, 0U}),
                   "local DP2 captured fresh (world=1, epoch=1) graphs without stale replays");
 
-            // --- Phase 3: C=0 -> release leases, then C=1 arrives -> 2-phase ClusterHandoff local -> joint (epoch=2, world=2) ---
+            // --- Phase 2b: Rank 0 serves a fresh local request during ClusterOwnership::local (epoch=1) ---
+            // Must increment ONLY local_prefill_seq on rank 0 so joint_prefill_seq stays aligned with rank 1.
             session0.runtime().step(false);  // mirror SessionRuntime::run() top-of-loop sweep of completed lanes
             lease_a = {};
             lease_b = {};
+            {
+                auto lease_r0_local = r0.endpoint.cluster->acquire(false, "rank1-inst", {});
+                check(lease_r0_local && lease_r0_local.epoch == 1U && r0.tp.world == 1U,
+                      "rank 0 acquires local lease in epoch 1");
+                GenerationJob job_local_r0;
+                job_local_r0.prompt = jobs[3].prompt;
+                job_local_r0.max_tokens = jobs[3].max_tokens;
+                job_local_r0.stop_tokens = jobs[3].stop;
+                job_local_r0.cluster_lease = lease_r0_local;
+                auto ticket_local_r0 = queue0.submit(std::move(job_local_r0));
+                for (int tick = 0; tick < 200 && session0.runtime().live() + queue0.snapshot().queued > 0; ++tick)
+                    session0.runtime().step(false);
+                bool done_local_r0 = false;
+                const auto ids_local_r0 = ticket_local_r0->wait(0ms, done_local_r0, false);
+                check(done_local_r0 && ticket_local_r0->error().empty() && ids_local_r0 == solo(jobs[3], 23),
+                      "rank 0 local prefill+decode in epoch 1 produced exact solo IDs");
+                check(wire_tx_bytes.load() == wire_after_split && rep.rounds() == rounds_after_split,
+                      "rank 0 local prefill+decode in epoch 1 used 0 B wire");
+                check(r0.local_prefill_seq == 1U && r0.joint_prefill_seq == 1U && r1.joint_prefill_seq == 1U,
+                      "rank 0 local prefill incremented local_prefill_seq without drifting joint_prefill_seq");
+                session0.runtime().step(false);
+                lease_r0_local = {};
+            }
+
+            // --- Phase 3: C=0 -> release leases, then C=1 arrives -> 2-phase ClusterHandoff local -> joint (epoch=2, world=2) ---
             check(session0.runtime().live() == 0U && !r0.slot_reserved.load() && !r1.slot_reserved.load(),
                   "C=0 both ranks idle with zero active leases");
+
+            // While rank 1 has slot_reserved (even before local_running), rank 1 quiesce(joint) must decline.
+            {
+                r1.slot_reserved.store(true, std::memory_order_release);
+                std::atomic<bool> blocked_join_done{false};
+                bool blocked_join_ok = true;
+                std::thread blocked_join([&] {
+                    blocked_join_ok = r0.options.handoff->request(Owner::joint, 40ms);
+                    blocked_join_done.store(true, std::memory_order_release);
+                });
+                const auto wait_end = std::chrono::steady_clock::now() + 2s;
+                while (!r0.options.handoff->pending() && !blocked_join_done.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < wait_end)
+                    std::this_thread::yield();
+                session0.runtime().step(false);
+                blocked_join.join();
+                r1.slot_reserved.store(false, std::memory_order_release);
+                check(!blocked_join_ok && r0.options.handoff->ownership() == Owner::local,
+                      "rank 1 quiesce(joint) declines while slot_reserved is set");
+            }
 
             ClusterLease lease_c;
             std::thread incoming_c([&] {
@@ -3064,41 +3148,228 @@ void run_hy4_tp2_dual_role_handoff() {
                       r0.graph_invalidations == 2U && r1.graph_invalidations == 2U,
                   "stage invalidated (world=1, epoch=1) graphs before rejoin to epoch 2");
 
-            // Run Request C in joint (world=2, epoch=2).
+            // Start Request C in joint (world=2, epoch=2), decode 1 step, then perform a SECOND active
+            // joint -> local split (epoch=3, world=1). Because joint_prefill_seq never drifted during
+            // Phase 2b's rank 0 local prefill, both ranks compute identical prompt_digest -> zero ProtocolError!
             GenerationJob job_c;
             job_c.prompt = jobs[2].prompt;
             job_c.max_tokens = jobs[2].max_tokens;
             job_c.stop_tokens = jobs[2].stop;
             job_c.cluster_lease = lease_c;
             auto ticket_c = queue0.submit(std::move(job_c));
-            for (int tick = 0; tick < 200 && session0.runtime().live() + queue0.snapshot().queued > 0; ++tick)
-                session0.runtime().step(false);
+            session0.runtime().step(false);
+            session0.runtime().step(false);
+            check(session0.runtime().live() == 1U && r0.joint_prefill_seq == 2U && r1.joint_prefill_seq == 2U &&
+                      r0.captured_graphs.contains({2U, 2U}) && r1.captured_graphs.contains({2U, 2U}) &&
+                      !r0.captured_graphs.contains({2U, 0U}) && !r1.captured_graphs.contains({2U, 0U}),
+                  "rejoined joint captured fresh (world=2, epoch=2) graphs with aligned joint_prefill_seq=2");
+
+            // --- Phase 4: Second active joint -> local split (epoch=3, world=1) after prior rank 0 local prefill ---
+            ClusterLease lease_d;
+            std::thread incoming_d([&] {
+                lease_d = r1.endpoint.cluster->acquire(false, "rank0-inst", {});
+            });
+            const auto until_split2 = std::chrono::steady_clock::now() + 5s;
+            while (!r0.options.handoff->pending() && std::chrono::steady_clock::now() < until_split2)
+                std::this_thread::yield();
+            session0.runtime().step(false);
+            incoming_d.join();
+            check(lease_d && lease_d.epoch == 3U && r0.options.handoff->ownership() == Owner::local &&
+                      r1.options.handoff->ownership() == Owner::local && r0.tp.world == 1U && r1.tp.world == 1U,
+                  "second active joint -> local split succeeded at epoch 3 with zero prefill_seq drift / ProtocolError");
+
+            const auto wire_after_split2 = wire_tx_bytes.load();
+            const auto rounds_after_split2 = rep.rounds();
+            r1.device.release(0);
+            r1.local_running = true;
+            CohortDecoder peer_local2(r1.device, cfg);
+            peer_local2.submit(jobs[4]);
+            for (int tick = 0; tick < 200 && (session0.runtime().live() || !peer_local2.idle()); ++tick) {
+                if (session0.runtime().live()) session0.runtime().step(false);
+                if (!peer_local2.idle()) peer_local2.step();
+            }
             bool done_c = false;
             const auto ids_c = ticket_c->wait(0ms, done_c, false);
+            const auto res_d = peer_local2.take_finished();
+            r1.local_running = false;
+            r1.device.release(0);
             check(done_c && ticket_c->error().empty() && ids_c == solo(jobs[2], 23),
-                  "Request C completed in rejoined C=1 joint (world=2, epoch=2) with exact solo IDs");
-            check(r0.captured_graphs.contains({2U, 2U}) && r1.captured_graphs.contains({2U, 2U}) &&
-                      !r0.captured_graphs.contains({2U, 0U}) && !r1.captured_graphs.contains({2U, 0U}),
-                  "rejoined joint captured fresh (world=2, epoch=2) graphs and never replayed epoch 0");
+                  "Request C completed locally with exact solo IDs across second active joint -> local split");
+            check(res_d.size() == 1U && res_d[0].ids == solo(jobs[4], 23),
+                  "Request D completed on rank 1 locally with exact solo IDs in epoch 3");
+            check(wire_tx_bytes.load() == wire_after_split2 && rep.rounds() == rounds_after_split2,
+                  "epoch 3 DP2 decode on both ranks used 0 B wire");
 
             // Verify 0 weight reloads, single enable_tp, single shared execution_identity, and clean receipt.
             check(r0.enable_tp_calls == 1U && r1.enable_tp_calls == 1U &&
                       r0.weight_reloads == 0U && r1.weight_reloads == 0U,
-                  "0 weight reloads and single startup enable_tp across full C=1 -> C=2 -> C=0 -> C=1 cycle");
+                  "0 weight reloads and single startup enable_tp across full multi-split cycle");
             check(r0.endpoint.execution_identity() == shared_identity &&
                       r1.endpoint.execution_identity() == shared_identity,
                   "local and joint share one execution_identity on both ranks");
             const auto st0 = r0.options.handoff->status();
-            check(st0.find("splits")->as_int() == 1 && st0.find("joins")->as_int() == 1 &&
-                      st0.find("epoch")->as_int() == 2 && st0.find("state_tx_bytes")->as_int() == 0,
-                  "handoff receipt records 1 split, 1 join, epoch 2, 0 state_tx_bytes");
+            check(st0.find("splits")->as_int() == 2 && st0.find("joins")->as_int() == 1 &&
+                      st0.find("epoch")->as_int() == 3 && st0.find("state_tx_bytes")->as_int() == 0,
+                  "handoff receipt records 2 splits, 1 join, epoch 3, 0 state_tx_bytes");
 
             lease_c = {};
+            lease_d = {};
             queue0.shutdown();
             rep.close();
         }
         follower.thread.join();
-        check(follower.error.empty(), "hy4 dual-role follower closed cleanly");
+        check(follower.error.empty() && !follower.protocol_error, "hy4 dual-role follower closed cleanly");
+    }
+}
+
+void run_pair_cohort_dual_follower_lifecycle() {
+    using namespace std::chrono_literals;
+    using Owner = ClusterOwnership;
+
+    const auto make_handoff = [](std::uint32_t rank, QueueTransport& wire) {
+        ClusterHandoffHooks hooks;
+        hooks.quiesce = [](Owner) -> std::optional<ClusterCheckpoint> {
+            return ClusterCheckpoint{0, 0, 11, 12};
+        };
+        hooks.stage = [](Owner, std::uint64_t) {};
+        hooks.publish = [](void*, Owner, std::uint64_t) noexcept {};
+        hooks.abort = [&wire] { wire.abort("dual follower lifecycle abort"); };
+        return std::make_shared<ClusterHandoff>(rank, 777, ClusterReplicaPlan{11, 12, true, true, true}, wire,
+                                                std::move(hooks));
+    };
+
+    // 1. Clean shutdown on kOpStop: runtime().run() exits promptly without any stop_requested() poller
+    //    (covers both owner_on_caller == false and owner_on_caller == true), and stopped() succeeds cleanly.
+    {
+        Pair link;
+        FakeBackend be0(1, 4, 23), joint1(1, 4, 23), local1(1, 4, 23);
+        ReplicaOptions opt0, opt1;
+        opt0.handoff = make_handoff(0, link.t0);
+        opt1.handoff = make_handoff(1, link.t1);
+
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        CohortSessionHooks hooks;
+        hooks.arrival_gather = 0us;
+        ApiConfig api;
+        PairCohortDualFollower dual(joint1, local1, link.t1, cfg, std::move(hooks), opt1, std::move(api),
+                                    std::shared_ptr<const BpeTokenizer>{}, 8U);
+
+        std::promise<void> exited;
+        auto exited_fut = exited.get_future();
+        std::thread owner([&] {
+            dual.runtime().run();
+            exited.set_value();
+        });
+        std::this_thread::sleep_for(20ms);
+        {
+            ReplicatedCohort rep(be0, link.t0, opt0);
+            rep.close();  // sends kOpStop to follower_thread_
+        }
+        const bool finished = exited_fut.wait_for(3s) == std::future_status::ready;
+        if (!finished) {
+            dual.runtime().shutdown();
+            dual.shutdown();
+        }
+        owner.join();
+        check(finished && dual.stop_requested(), "PairCohortDualFollower: kOpStop shuts down runtime().run() without hanging");
+        bool threw = false;
+        try {
+            dual.stopped();
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(!threw, "PairCohortDualFollower: clean kOpStop stopped() does not throw");
+    }
+
+    // 2. Follower exception propagation: a protocol error in follow_cohort() shuts down runtime().run()
+    //    promptly (never hangs!) and rethrows the captured ProtocolError from stopped().
+    {
+        Pair link;
+        FakeBackend be0(1, 4, 23), joint1(1, 4, 23), local1(1, 4, 23);
+        // Corrupt the round word of the first control block so follow_cohort() throws ProtocolError.
+        link.t0.tamper = [](std::vector<std::byte>& m, std::uint64_t index) {
+            if (index == 0U && m.size() == strix::serve::kReplicaBlockWords * 4U) m[2U * 4U] ^= std::byte{1};
+        };
+        ReplicaOptions opt0, opt1;
+        opt0.handoff = make_handoff(0, link.t0);
+        opt1.handoff = make_handoff(1, link.t1);
+
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        CohortSessionHooks hooks;
+        hooks.arrival_gather = 0us;
+        ApiConfig api;
+        PairCohortDualFollower dual(joint1, local1, link.t1, cfg, std::move(hooks), opt1, std::move(api),
+                                    std::shared_ptr<const BpeTokenizer>{}, 8U);
+
+        std::promise<void> exited;
+        auto exited_fut = exited.get_future();
+        std::thread owner([&] {
+            dual.runtime().run();
+            exited.set_value();
+        });
+        std::this_thread::sleep_for(20ms);
+        {
+            ReplicatedCohort rep(be0, link.t0, opt0);
+            const std::vector<std::uint32_t> prompt{1, 2, 3};
+            try {
+                rep.prefill(0, prompt, true);
+                rep.close();
+            } catch (const std::exception&) {
+            }
+        }
+        const bool finished = exited_fut.wait_for(3s) == std::future_status::ready;
+        if (!finished) {
+            dual.runtime().shutdown();
+            dual.shutdown();
+        }
+        owner.join();
+        check(finished && dual.stop_requested() && opt1.handoff->ownership() == Owner::failed,
+              "PairCohortDualFollower: protocol error shuts down runtime().run() promptly and fails handoff");
+        bool caught_protocol_error = false;
+        try {
+            dual.stopped();
+        } catch (const strix::pair::ProtocolError&) {
+            caught_protocol_error = true;
+        } catch (const std::exception&) {
+        }
+        check(caught_protocol_error, "PairCohortDualFollower: stopped() propagates captured ProtocolError");
+    }
+
+    // 3. Clean local shutdown before kOpStop (e.g., SIGINT on rank 1) joins cleanly without false error throw.
+    {
+        Pair link;
+        FakeBackend joint1(1, 4, 23), local1(1, 4, 23);
+        ReplicaOptions opt1;
+        opt1.handoff = make_handoff(1, link.t1);
+
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        CohortSessionHooks hooks;
+        hooks.arrival_gather = 0us;
+        ApiConfig api;
+        PairCohortDualFollower dual(joint1, local1, link.t1, cfg, std::move(hooks), opt1, std::move(api),
+                                    std::shared_ptr<const BpeTokenizer>{}, 8U);
+
+        std::promise<void> exited;
+        auto exited_fut = exited.get_future();
+        std::thread owner([&] {
+            dual.runtime().run();
+            exited.set_value();
+        });
+        std::this_thread::sleep_for(20ms);
+        dual.runtime().shutdown();
+        dual.shutdown();
+        const bool finished = exited_fut.wait_for(3s) == std::future_status::ready;
+        owner.join();
+        bool threw = false;
+        try {
+            dual.stopped();
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(finished && !threw, "PairCohortDualFollower: local shutdown joins cleanly without false throw");
     }
 }
 #endif
@@ -3242,6 +3513,7 @@ int main() {
     run_idle_handoff();
     run_session_split();
     run_hy4_tp2_dual_role_handoff();
+    run_pair_cohort_dual_follower_lifecycle();
 #endif
     run_join_admission_race();
     run_handoff(true);

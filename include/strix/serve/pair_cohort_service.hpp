@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <exception>
+#include <mutex>
 #include <span>
 #include <thread>
 #include <utility>
@@ -139,10 +141,14 @@ public:
             try {
                 (void)follow_cohort(joint_backend_, link_, replica_options_);
             } catch (...) {
+                if (!local_abort_.load(std::memory_order_acquire)) {
+                    const std::lock_guard lock(follower_error_mutex_);
+                    follower_error_ = std::current_exception();
+                }
                 if (replica_options_.handoff) replica_options_.handoff->fail();
             }
-            follower_done_.store(true);
-            queue_.wake_control();
+            follower_done_.store(true, std::memory_order_release);
+            queue_.shutdown();
         });
     }
 
@@ -153,11 +159,19 @@ public:
     ServiceRole role() const noexcept override { return ServiceRole::leader; }
     SessionRuntime& runtime() override { return session_.runtime(); }
     bool stop_requested() const noexcept override {
-        return follower_done_.load() || (stopping_ && stopping_());
+        return follower_done_.load(std::memory_order_acquire) || (stopping_ && stopping_());
     }
-    void shutdown() noexcept override { join_follower(!follower_done_.load()); }
+    void shutdown() noexcept override { join_follower(!follower_done_.load(std::memory_order_acquire)); }
     void failed() noexcept override { join_follower(true); }
-    void stopped() override { join_follower(!follower_done_.load()); }
+    void stopped() override {
+        join_follower(!follower_done_.load(std::memory_order_acquire));
+        std::exception_ptr error;
+        {
+            const std::lock_guard lock(follower_error_mutex_);
+            error = std::exchange(follower_error_, nullptr);
+        }
+        if (error) std::rethrow_exception(error);
+    }
     void configure_listener(HttpServerConfig& http) const override {
         http.max_connections = std::max(http.max_connections, std::max<std::uint32_t>(4U, 2U * local_backend_.lanes()));
     }
@@ -176,7 +190,8 @@ private:
     }
 
     void join_follower(bool abort_link_first) noexcept {
-        if (abort_link_first && !follower_done_.load()) {
+        if (abort_link_first && !follower_done_.load(std::memory_order_acquire)) {
+            local_abort_.store(true, std::memory_order_release);
             if (replica_options_.handoff) replica_options_.handoff->fail();
             try { link_.abort("dual-role follower stopped"); } catch (...) {}
         }
@@ -193,6 +208,9 @@ private:
     ApiService api_;
     std::function<bool()> stopping_;
     std::atomic<bool> follower_done_{false};
+    std::atomic<bool> local_abort_{false};
+    std::mutex follower_error_mutex_;
+    std::exception_ptr follower_error_;
     std::thread follower_thread_;
 };
 
