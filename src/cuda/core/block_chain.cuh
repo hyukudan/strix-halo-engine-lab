@@ -13,7 +13,7 @@
 
 namespace strix::cuda::core::block_chain {
 
-inline constexpr std::uint32_t kFullLogitCorrMaxBlocks = 256U;
+inline constexpr std::uint32_t kFullLogitCorrMaxBlocks = 564U;  // 3 x 188 SMs on RTX PRO 6000 Blackwell (full waves)
 
 enum class LogitCorrWeightFormat : std::uint8_t { bf16 = 0, q8_0 = 1, int4_g128 = 2 };
 

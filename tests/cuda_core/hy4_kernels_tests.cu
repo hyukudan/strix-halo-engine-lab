@@ -12,6 +12,7 @@
 #include "cuda/core/engram_row_prep.cuh"
 #include "cuda/core/hc_collapse_rms.cuh"
 #include "cuda/core/int4_g128.cuh"
+#include "cuda/core/mla_ops.cuh"
 #include "moe_core/grouped_int4_g128.hpp"
 #include "ops/norm/reference.hpp"
 #include "strix/engram/row_prep.hpp"
@@ -49,6 +50,7 @@ namespace cuda_g128 = strix::cuda::core::int4_g128;
 namespace cuda_hc = strix::cuda::core::hc;
 namespace cuda_engram = strix::cuda::core::engram;
 namespace cuda_bc = strix::cuda::core::block_chain;
+namespace cuda_mla = strix::cuda::core::mla_ops;
 namespace a8 = strix::moe_q4k_a8;
 namespace eu = strix::moe::expert_union;
 
@@ -958,6 +960,334 @@ void test_dfly2_block_chain_parity(std::mt19937& rng) {
 }
 
 // ============================================================================================================
+// Test 6: MLA ops parity (q8_linear_f32_multi, head_q8_linear_f32, mla_attention dense / SWA / sparse)
+// ============================================================================================================
+
+std::vector<std::uint8_t> make_q8_blocks(std::size_t rows, std::size_t cols, std::mt19937& rng) {
+    const std::size_t nb = cols / 32U;
+    const std::size_t stride = nb * 34U;
+    std::vector<std::uint8_t> out(rows * stride);
+    std::uniform_real_distribution<float> sd(0.004F, 0.03F);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t b = 0; b < nb; ++b) {
+            std::uint8_t* bp = out.data() + r * stride + b * 34U;
+            std::uint16_t db = 0U;
+            strix::weight::ieee_half::encode_finite(((r + b) % 13U == 0U) ? -sd(rng) : sd(rng), db);
+            bp[0] = static_cast<std::uint8_t>(db & 0xFFU);
+            bp[1] = static_cast<std::uint8_t>(db >> 8U);
+            for (std::size_t j = 0; j < 32U; ++j) {
+                bp[2U + j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(qd(rng)));
+            }
+        }
+    }
+    return out;
+}
+
+float ref_q8_dot(const std::uint8_t* wrow, const float* x, std::uint32_t cols) {
+    const std::uint32_t nb = cols / 32U;
+    double total = 0.0;
+    for (std::uint32_t b = 0; b < nb; ++b) {
+        const std::uint8_t* bp = wrow + std::size_t{b} * 34U;
+        const std::uint16_t db = static_cast<std::uint16_t>(bp[0]) | (static_cast<std::uint16_t>(bp[1]) << 8U);
+        const double d = static_cast<double>(strix::weight::ieee_half::decode(db));
+        double s = 0.0;
+        for (std::uint32_t j = 0; j < 32U; ++j) {
+            s += static_cast<double>(static_cast<std::int8_t>(bp[2U + j])) * static_cast<double>(x[b * 32U + j]);
+        }
+        total += d * s;
+    }
+    return static_cast<float>(total);
+}
+
+void test_mla_ops_parity(std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.0F, 0.8F);
+
+    // 6A: q8_linear_f32_multi (Aligned16 single-chunk, Aligned16 multi-chunk multi-desc, and unaligned partial-CTA)
+    {
+        auto check_q8_multi = [&](std::uint32_t in_cols, std::uint32_t out0, std::uint32_t out1,
+                                  std::uint32_t R, bool with_bias, bool round_bf16, const char* label) {
+            const auto w0 = make_q8_blocks(out0, in_cols, rng);
+            const auto w1 = (out1 > 0U) ? make_q8_blocks(out1, in_cols, rng) : std::vector<std::uint8_t>{};
+            std::vector<float> x(std::size_t{R} * in_cols), b0(out0), b1(out1);
+            for (float& v : x) v = nd(rng);
+            for (float& v : b0) v = nd(rng) * 0.25F;
+            for (float& v : b1) v = nd(rng) * 0.25F;
+
+            const std::size_t stride = (in_cols / 32U) * 34U;
+            std::vector<float> ref0(std::size_t{R} * out0), ref1(std::size_t{R} * out1);
+            for (std::uint32_t r = 0; r < R; ++r) {
+                for (std::uint32_t o = 0; o < out0; ++o) {
+                    float v = ref_q8_dot(w0.data() + o * stride, x.data() + std::size_t{r} * in_cols, in_cols);
+                    if (with_bias) v += b0[o];
+                    if (round_bf16) v = strix::numeric::round_to_bf16(v);
+                    ref0[std::size_t{r} * out0 + o] = v;
+                }
+                for (std::uint32_t o = 0; o < out1; ++o) {
+                    float v = ref_q8_dot(w1.data() + o * stride, x.data() + std::size_t{r} * in_cols, in_cols);
+                    if (with_bias) v += b1[o];
+                    if (round_bf16) v = strix::numeric::round_to_bf16(v);
+                    ref1[std::size_t{r} * out1 + o] = v;
+                }
+            }
+
+            DevBuf d_w0(w0.size()), d_w1(w1.size()), d_x(x.size() * 4ULL),
+                d_b0(b0.size() * 4ULL), d_b1(b1.size() * 4ULL),
+                d_y0(ref0.size() * 4ULL), d_y1(ref1.size() * 4ULL);
+            d_w0.upload(w0.data(), w0.size());
+            if (!w1.empty()) d_w1.upload(w1.data(), w1.size());
+            d_x.upload(x.data(), d_x.bytes);
+            if (with_bias) {
+                d_b0.upload(b0.data(), d_b0.bytes);
+                if (out1 > 0U) d_b1.upload(b1.data(), d_b1.bytes);
+            }
+
+            cuda_mla::Q8MultiDesc desc{};
+            desc.w[0] = d_w0.as<std::uint8_t>();
+            desc.bias[0] = with_bias ? d_b0.as<float>() : nullptr;
+            desc.y[0] = d_y0.as<float>();
+            desc.out[0] = out0;
+            desc.n = 1U;
+            if (out1 > 0U) {
+                desc.w[1] = d_w1.as<std::uint8_t>();
+                desc.bias[1] = with_bias ? d_b1.as<float>() : nullptr;
+                desc.y[1] = d_y1.as<float>();
+                desc.out[1] = out1;
+                desc.n = 2U;
+            }
+            desc.round_bf16 = round_bf16;
+
+            ck(cuda_mla::enqueue_q8_linear_f32_multi(desc, d_x.as<float>(), in_cols, R), label);
+            ck(cudaDeviceSynchronize(), label);
+            const auto got0 = d_y0.download<float>(ref0.size());
+            const auto p0 = compare_f32(ref0, got0);
+            expect(p0.cosine > 0.999999, std::string(label) + ": seg0 cosine failed");
+
+            std::size_t r1_diffs = 0U;
+            if (R > 1U) {
+                DevBuf d_y0_r1(out0 * 4ULL), d_y1_r1(out1 * 4ULL);
+                for (std::uint32_t r = 0; r < R; ++r) {
+                    auto dr = desc;
+                    dr.y[0] = d_y0_r1.as<float>();
+                    if (out1 > 0U) dr.y[1] = d_y1_r1.as<float>();
+                    ck(cuda_mla::enqueue_q8_linear_f32_multi(dr, d_x.as<float>() + std::size_t{r} * in_cols, in_cols, 1U),
+                       "q8 multi r1 check");
+                    ck(cudaDeviceSynchronize(), "q8 multi r1 sync");
+                    const auto row0 = d_y0_r1.download<float>(out0);
+                    r1_diffs += compare_f32(row0, std::span(got0).subspan(std::size_t{r} * out0, out0)).bit_diffs;
+                }
+                expect(r1_diffs == 0U, std::string(label) + ": R>1 vs R=1 bit_diffs=" + std::to_string(r1_diffs));
+            }
+            if (out1 > 0U) {
+                const auto got1 = d_y1.download<float>(ref1.size());
+                const auto p1 = compare_f32(ref1, got1);
+                expect(p1.cosine > 0.999999, std::string(label) + ": seg1 cosine failed");
+            }
+            std::cout << "[PASS] " << label << ": cosine=" << std::setprecision(9) << p0.cosine
+                      << " r_vs_r1_diffs=" << r1_diffs << "\n" << std::fixed;
+        };
+
+        check_q8_multi(1024U, 256U, 0U, 1U, false, false, "q8_linear_multi aligned16 1-chunk (1024->256, R=1)");
+        check_q8_multi(1536U, 512U, 256U, 4U, true, true, "q8_linear_multi aligned16 2-seg (1536->512+256, R=4)");
+        check_q8_multi(3072U, 389U, 131U, 8U, true, false, "q8_linear_multi aligned16 partial-CTA (3072->389+131, R=8)");
+        check_q8_multi(576U, 133U, 0U, 5U, false, false, "q8_linear_multi unaligned (576->133, R=5)");
+    }
+
+    // 6B: head_q8_linear_f32 (k_b 192->512 strided, v_b 512->192, and multi-chunk unaligned 640->37)
+    {
+        auto check_head_q8 = [&](std::uint32_t R, std::uint32_t H, std::uint32_t hin, std::uint32_t hout,
+                                 std::uint32_t x_hstride, std::uint32_t y_hstride, bool round_bf16, const char* label) {
+            const std::uint32_t x_rstride = H * x_hstride;
+            const std::uint32_t y_rstride = H * y_hstride;
+            const auto w = make_q8_blocks(std::size_t{H} * hout, hin, rng);
+            std::vector<float> x(std::size_t{R} * x_rstride);
+            for (float& v : x) v = nd(rng);
+
+            const std::size_t stride = (hin / 32U) * 34U;
+            std::vector<float> ref(std::size_t{R} * y_rstride, 0.0F);
+            for (std::uint32_t r = 0; r < R; ++r) {
+                for (std::uint32_t h = 0; h < H; ++h) {
+                    const float* xh = x.data() + std::size_t{r} * x_rstride + std::size_t{h} * x_hstride;
+                    for (std::uint32_t o = 0; o < hout; ++o) {
+                        float v = ref_q8_dot(w.data() + (std::size_t{h} * hout + o) * stride, xh, hin);
+                        if (round_bf16) v = strix::numeric::round_to_bf16(v);
+                        ref[std::size_t{r} * y_rstride + std::size_t{h} * y_hstride + o] = v;
+                    }
+                }
+            }
+
+            DevBuf d_w(w.size()), d_x(x.size() * 4ULL), d_y(ref.size() * 4ULL);
+            d_w.upload(w.data(), w.size());
+            d_x.upload(x.data(), d_x.bytes);
+            ck(cuda_mla::enqueue_head_q8_linear_f32(d_w.as<std::uint8_t>(), d_x.as<float>(), d_y.as<float>(),
+                                                    R, H, hin, hout, x_rstride, x_hstride, y_rstride, y_hstride,
+                                                    round_bf16),
+               label);
+            ck(cudaDeviceSynchronize(), label);
+            const auto got = d_y.download<float>(ref.size());
+            const auto ps = compare_f32(ref, got);
+            expect(ps.cosine > 0.999999, std::string(label) + ": cosine failed");
+
+            std::size_t r1_diffs = 0U;
+            if (R > 1U) {
+                DevBuf d_y1(std::size_t{y_rstride} * 4ULL);
+                for (std::uint32_t r = 0; r < R; ++r) {
+                    ck(cuda_mla::enqueue_head_q8_linear_f32(d_w.as<std::uint8_t>(),
+                                                            d_x.as<float>() + std::size_t{r} * x_rstride,
+                                                            d_y1.as<float>(), 1U, H, hin, hout,
+                                                            x_rstride, x_hstride, y_rstride, y_hstride, round_bf16),
+                       "head_q8 r1");
+                    ck(cudaDeviceSynchronize(), "head_q8 r1 sync");
+                    const auto row = d_y1.download<float>(y_rstride);
+                    r1_diffs += compare_f32(row, std::span(got).subspan(std::size_t{r} * y_rstride, y_rstride)).bit_diffs;
+                }
+                expect(r1_diffs == 0U, std::string(label) + ": R>1 vs R=1 bit_diffs=" + std::to_string(r1_diffs));
+            }
+            std::cout << "[PASS] " << label << ": cosine=" << std::setprecision(9) << ps.cosine
+                      << " r_vs_r1_diffs=" << r1_diffs << "\n" << std::fixed;
+        };
+
+        check_head_q8(8U, 16U, 192U, 512U, 256U, 512U, false, "head_q8 k_b (H=16, 192->512, R=8)");
+        check_head_q8(8U, 16U, 512U, 192U, 512U, 192U, true, "head_q8 v_b (H=16, 512->192, R=8)");
+        check_head_q8(3U, 5U, 640U, 37U, 640U, 37U, false, "head_q8 multi-chunk tail (H=5, 640->37, R=3)");
+    }
+
+    // 6C: mla_attention parity (dense causal, sliding window ring, shared_sparse_list, per-row sparse)
+    {
+        constexpr std::uint32_t kLat = 512U, kRow = 576U;
+        auto check_mla = [&](std::uint32_t R, std::uint32_t H, std::uint32_t pos0, std::uint32_t window,
+                             std::uint32_t cache_slots, bool use_sparse, bool shared_sparse,
+                             std::uint32_t sparse_cnt, const char* label) {
+            std::vector<std::uint16_t> qt(std::size_t{R} * H * kRow);
+            std::vector<std::uint16_t> latent(std::size_t{cache_slots} * kRow);
+            std::vector<float> sinks(H);
+            for (auto& v : qt) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.5F);
+            for (auto& v : latent) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.5F);
+            for (float& s : sinks) s = nd(rng) * 0.5F;
+
+            const std::uint32_t list_stride = 256U;
+            std::vector<std::uint32_t> sp_lists(use_sparse ? std::size_t{shared_sparse ? 1U : R} * list_stride : 0U, 0U);
+            std::vector<std::uint32_t> sp_counts(use_sparse ? (shared_sparse ? 1U : R) : 0U, sparse_cnt);
+            if (use_sparse) {
+                for (std::uint32_t rr = 0; rr < (shared_sparse ? 1U : R); ++rr) {
+                    const std::uint32_t cnt = shared_sparse ? sparse_cnt : (sparse_cnt - rr);
+                    sp_counts[rr] = cnt;
+                    for (std::uint32_t i = 0; i < cnt; ++i) {
+                        sp_lists[std::size_t{rr} * list_stride + i] = (i * 3U + rr) % pos0;
+                    }
+                }
+            }
+
+            const float scale = 0.0625F;
+            const std::uint32_t ring_mask = (window != 0U) ? (cache_slots - 1U) : 0U;
+
+            // CPU FP64 reference
+            std::vector<float> ref(std::size_t{R} * H * kLat, 0.0F);
+            for (std::uint32_t r = 0; r < R; ++r) {
+                std::vector<std::uint32_t> slots;
+                if (use_sparse) {
+                    if (shared_sparse) {
+                        for (std::uint32_t i = 0; i < sp_counts[0]; ++i) slots.push_back(sp_lists[i]);
+                        for (std::uint32_t i = 0; i <= r; ++i) slots.push_back(pos0 + i);
+                    } else {
+                        for (std::uint32_t i = 0; i < sp_counts[r]; ++i)
+                            slots.push_back(sp_lists[std::size_t{r} * list_stride + i]);
+                    }
+                } else if (window != 0U) {
+                    const std::uint32_t pos = pos0 + r;
+                    const std::uint32_t wb = (pos + 1U > window) ? (pos + 1U - window) : 0U;
+                    for (std::uint32_t t = wb; t <= pos; ++t) slots.push_back(t & ring_mask);
+                } else {
+                    for (std::uint32_t t = 0; t <= pos0 + r; ++t) slots.push_back(t);
+                }
+                for (std::uint32_t h = 0; h < H; ++h) {
+                    const std::uint16_t* qh = qt.data() + (std::size_t{r} * H + h) * kRow;
+                    std::vector<double> scores(slots.size());
+                    double m = static_cast<double>(sinks[h]);
+                    for (std::size_t s = 0; s < slots.size(); ++s) {
+                        const std::uint16_t* kh = latent.data() + std::size_t{slots[s]} * kRow;
+                        double dot = 0.0;
+                        for (std::uint32_t d = 0; d < kRow; ++d) {
+                            const float qf = std::bit_cast<float>(static_cast<std::uint32_t>(qh[d]) << 16U);
+                            const float kf = std::bit_cast<float>(static_cast<std::uint32_t>(kh[d]) << 16U);
+                            dot += static_cast<double>(qf) * static_cast<double>(kf);
+                        }
+                        scores[s] = dot * static_cast<double>(scale);
+                        if (scores[s] > m) m = scores[s];
+                    }
+                    double l = std::exp(static_cast<double>(sinks[h]) - m);
+                    std::vector<double> acc(kLat, 0.0);
+                    for (std::size_t s = 0; s < slots.size(); ++s) {
+                        const double p = std::exp(scores[s] - m);
+                        l += p;
+                        const std::uint16_t* kh = latent.data() + std::size_t{slots[s]} * kRow;
+                        for (std::uint32_t d = 0; d < kLat; ++d) {
+                            const float vf = std::bit_cast<float>(static_cast<std::uint32_t>(kh[d]) << 16U);
+                            acc[d] += p * static_cast<double>(vf);
+                        }
+                    }
+                    float* dst = ref.data() + (std::size_t{r} * H + h) * kLat;
+                    for (std::uint32_t d = 0; d < kLat; ++d) dst[d] = static_cast<float>(acc[d] / l);
+                }
+            }
+
+            constexpr std::uint32_t kMaxSplits = 16U;
+            DevBuf d_qt(qt.size() * 2ULL), d_lat(latent.size() * 2ULL), d_sinks(H * 4ULL),
+                d_out(ref.size() * 4ULL),
+                d_sm(std::size_t{R} * H * kMaxSplits * 4ULL),
+                d_sl(std::size_t{R} * H * kMaxSplits * 4ULL),
+                d_so(std::size_t{R} * H * kMaxSplits * kLat * 4ULL),
+                d_spl(std::max<std::size_t>(1U, sp_lists.size()) * 4ULL),
+                d_spc(std::max<std::size_t>(1U, sp_counts.size()) * 4ULL);
+            d_qt.upload(qt.data(), d_qt.bytes);
+            d_lat.upload(latent.data(), d_lat.bytes);
+            d_sinks.upload(sinks.data(), d_sinks.bytes);
+            if (use_sparse) {
+                d_spl.upload(sp_lists.data(), sp_lists.size() * 4ULL);
+                d_spc.upload(sp_counts.data(), sp_counts.size() * 4ULL);
+            }
+
+            cuda_mla::MlaAttentionParams ap{};
+            ap.qt = d_qt.as<std::uint16_t>();
+            ap.latent = d_lat.as<std::uint16_t>();
+            ap.sinks = d_sinks.as<float>();
+            ap.out = d_out.as<float>();
+            ap.split_m = d_sm.as<float>();
+            ap.split_l = d_sl.as<float>();
+            ap.split_o = d_so.as<float>();
+            ap.sparse_lists = use_sparse ? d_spl.as<std::uint32_t>() : nullptr;
+            ap.sparse_counts = use_sparse ? d_spc.as<std::uint32_t>() : nullptr;
+            ap.list_stride = list_stride;
+            ap.rows = R;
+            ap.heads = H;
+            ap.pos0 = pos0;
+            ap.window = window;
+            ap.ring_mask = ring_mask;
+            ap.max_splits = kMaxSplits;
+            ap.scale = scale;
+            ap.shared_sparse_list = shared_sparse;
+
+            ck(cuda_mla::enqueue_mla_attention(ap), label);
+            ck(cudaDeviceSynchronize(), label);
+            const auto got = d_out.download<float>(ref.size());
+            const auto ps = compare_f32(ref, got);
+            expect(ps.cosine > 0.999999 && ps.max_abs < 2e-5,
+                   std::string(label) + ": parity failed (cos=" + std::to_string(ps.cosine) +
+                       " max_abs=" + std::to_string(ps.max_abs) + ")");
+            std::cout << "[PASS] " << label << ": cosine=" << std::setprecision(9) << ps.cosine
+                      << " max_abs=" << std::scientific << ps.max_abs << "\n" << std::fixed;
+        };
+
+        check_mla(4U, 32U, 20U, 0U, 256U, false, false, 0U, "mla_attn dense 1-split (H=32, pos0=20, R=4)");
+        check_mla(8U, 32U, 150U, 0U, 256U, false, false, 0U, "mla_attn dense multi-split (H=32, pos0=150, R=8)");
+        check_mla(2U, 64U, 100U, 64U, 64U, false, false, 0U, "mla_attn SWA ring (H=64, win=64, pos0=100, R=2)");
+        check_mla(8U, 64U, 100U, 64U, 64U, false, false, 0U, "mla_attn SWA ring (H=64, win=64, pos0=100, R=8)");
+        check_mla(7U, 32U, 200U, 0U, 256U, true, true, 140U, "mla_attn shared_sparse DFly2 (H=32, cnt=140, R=7)");
+        check_mla(4U, 32U, 200U, 0U, 256U, true, false, 140U, "mla_attn per-row sparse (H=32, cnt=140, R=4)");
+    }
+}
+
+// ============================================================================================================
 // Benchmark: Real RTX PRO 6000 Blackwell (sm_120a) at exact Hy4.1-flash-INT4 geometry
 // ============================================================================================================
 
@@ -1087,17 +1417,20 @@ void run_rtx_benchmarks(std::mt19937& rng) {
         ck(cudaGraphDestroy(graph), "destroy graph");
         ck(cudaStreamDestroy(gs), "destroy stream");
     }
-    // R=4 & R=8 Verify Union
+    // R=4 & R=8 Verify Union (uniform m==1 AND skewed m>=2)
     for (std::uint32_t R : {4U, 8U}) {
-        const std::uint32_t u = make_routes(R, false);
-        const double us =
-            bench_us([&] { ck(cuda_g128::enqueue_moe_union({L, I, E, K, R}, b, d_plan.as<eu::Plan>()), "b union"); });
-        const double bytes = static_cast<double>(u) * static_cast<double>(expert_bytes);
-        const double gbps = (bytes / 1e9) / (us * 1e-6);
-        std::cout << "  MoE int4_g128 Union  R=" << R << "   (unique=" << std::setw(3) << u << " experts, "
-                  << std::setw(6) << (bytes / 1e6) << " MB): "
-                  << std::setw(7) << us << " us | " << std::setw(7) << gbps << " GB/s ("
-                  << (gbps / 18.0) << "% of 1.8 TB/s)\n";
+        for (bool skewed : {false, true}) {
+            const std::uint32_t u = make_routes(R, skewed);
+            const double us =
+                bench_us([&] { ck(cuda_g128::enqueue_moe_union({L, I, E, K, R}, b, d_plan.as<eu::Plan>()), "b union"); });
+            const double bytes = static_cast<double>(u) * static_cast<double>(expert_bytes);
+            const double gbps = (bytes / 1e9) / (us * 1e-6);
+            std::cout << "  MoE int4_g128 Union  R=" << R << (skewed ? " [skew]" : " [unif]")
+                      << " (unique=" << std::setw(3) << u << " exp, "
+                      << std::setw(6) << (bytes / 1e6) << " MB): "
+                      << std::setw(7) << us << " us | " << std::setw(7) << gbps << " GB/s ("
+                      << (gbps / 18.0) << "% of 1.8 TB/s)\n";
+        }
     }
     // R=32, 64, 128 Grouped Prefill (uniform + skewed)
     for (std::uint32_t R : {32U, 64U, 128U}) {
@@ -1158,6 +1491,152 @@ void run_rtx_benchmarks(std::mt19937& rng) {
             }
         }
     }
+
+    // Wave-A Benchmarks: Q8_0 linear multi, head_q8_linear, MLA attention, DFly2 full_vocab_lc_argmax
+    {
+        // 1. Q8_0 linear multi (cold-DRAM rotating across 4x 53.5 MB SWA attn_output 16384->3072 = 214 MB >> 128 MiB L2)
+        constexpr std::uint32_t kIn = 16384U, kOut = 3072U, kCopies = 4U;
+        const std::size_t mat_bytes = std::size_t{kOut} * (kIn / 32U) * 34U;
+        DevBuf d_w(mat_bytes * kCopies), d_x(8ULL * kIn * 4ULL), d_y(8ULL * kOut * 4ULL);
+        ck(cudaMemset(d_w.ptr, 0x3C, d_w.bytes), "memset q8w");
+        ck(cudaMemset(d_x.ptr, 0x3C, d_x.bytes), "memset q8x");
+        for (std::uint32_t R : {1U, 4U, 8U}) {
+            int idx = 0;
+            const double us = bench_us([&] {
+                cuda_mla::Q8MultiDesc d{};
+                d.w[0] = d_w.as<std::uint8_t>() + (idx++ % kCopies) * mat_bytes;
+                d.y[0] = d_y.as<float>();
+                d.out[0] = kOut;
+                d.n = 1U;
+                d.round_bf16 = true;
+                ck(cuda_mla::enqueue_q8_linear_f32_multi(d, d_x.as<float>(), kIn, R), "b q8 swa");
+            }, 8, 32);
+            const double gbps = (static_cast<double>(mat_bytes) / 1e9) / (us * 1e-6);
+            std::cout << "  Q8_0 linear SWA out (16384->3072, cold " << (mat_bytes / 1e6) << " MB, R=" << R << "): "
+                      << std::setw(7) << us << " us | " << std::setw(7) << gbps << " GB/s\n";
+        }
+    }
+    {
+        // 2. Q8_0 linear multi (cold-DRAM 1536->3072, 32 copies = 160 MB >> 128 MiB L2)
+        constexpr std::uint32_t kIn = 1536U, kOut = 3072U, kCopies = 32U;
+        const std::size_t mat_bytes = std::size_t{kOut} * (kIn / 32U) * 34U;
+        DevBuf d_w(mat_bytes * kCopies), d_x(8ULL * kIn * 4ULL), d_y(8ULL * kOut * 4ULL);
+        ck(cudaMemset(d_w.ptr, 0x3C, d_w.bytes), "memset q8w2");
+        ck(cudaMemset(d_x.ptr, 0x3C, d_x.bytes), "memset q8x2");
+        for (std::uint32_t R : {1U, 4U, 8U}) {
+            int idx = 0;
+            const double us = bench_us([&] {
+                cuda_mla::Q8MultiDesc d{};
+                d.w[0] = d_w.as<std::uint8_t>() + (idx++ % kCopies) * mat_bytes;
+                d.y[0] = d_y.as<float>();
+                d.out[0] = kOut;
+                d.n = 1U;
+                d.round_bf16 = true;
+                ck(cuda_mla::enqueue_q8_linear_f32_multi(d, d_x.as<float>(), kIn, R), "b q8 moe");
+            }, 16, 64);
+            const double gbps = (static_cast<double>(mat_bytes) / 1e9) / (us * 1e-6);
+            std::cout << "  Q8_0 linear MoE/sh  ( 1536->3072, cold " << std::setw(5) << (mat_bytes / 1e6) << " MB, R=" << R << "): "
+                      << std::setw(7) << us << " us | " << std::setw(7) << gbps << " GB/s\n";
+        }
+    }
+    {
+        // 3. Head Q8_0 linear (k_b H=64 192->512 and v_b H=64 512->192, cold-DRAM 24 copies = 160 MB)
+        constexpr std::uint32_t kH = 64U, kCopies = 24U;
+        for (bool is_kb : {true, false}) {
+            const std::uint32_t hin = is_kb ? 192U : 512U;
+            const std::uint32_t hout = is_kb ? 512U : 192U;
+            const std::size_t mat_bytes = std::size_t{kH} * hout * (hin / 32U) * 34U;
+            DevBuf d_w(mat_bytes * kCopies), d_x(8ULL * kH * hin * 4ULL), d_y(8ULL * kH * hout * 4ULL);
+            ck(cudaMemset(d_w.ptr, 0x3C, d_w.bytes), "memset hq8w");
+            ck(cudaMemset(d_x.ptr, 0x3C, d_x.bytes), "memset hq8x");
+            for (std::uint32_t R : {1U, 4U, 8U}) {
+                int idx = 0;
+                const double us = bench_us([&] {
+                    ck(cuda_mla::enqueue_head_q8_linear_f32(
+                           d_w.as<std::uint8_t>() + (idx++ % kCopies) * mat_bytes,
+                           d_x.as<float>(), d_y.as<float>(), R, kH, hin, hout,
+                           kH * hin, hin, kH * hout, hout, false),
+                       "b head_q8");
+                }, 16, 64);
+                const double gbps = (static_cast<double>(mat_bytes) / 1e9) / (us * 1e-6);
+                std::cout << "  Head Q8_0 " << (is_kb ? "k_b (64x192->512" : "v_b (64x512->192")
+                          << ", cold " << (mat_bytes / 1e6) << " MB, R=" << R << "): "
+                          << std::setw(7) << us << " us | " << std::setw(7) << gbps << " GB/s\n";
+            }
+        }
+    }
+    {
+        // 4. MLA attention (SWA H=64 win=512, DSA dense H=32 pos0=1024, DSA shared-sparse H=32 cnt=2048)
+        constexpr std::uint32_t kLat = 512U, kRow = 576U, kMaxSplits = 16U, kCache = 4096U;
+        DevBuf d_qt(8ULL * 64ULL * kRow * 2ULL), d_lat(std::size_t{kCache} * kRow * 2ULL),
+            d_sinks(64ULL * 4ULL), d_out(8ULL * 64ULL * kLat * 4ULL),
+            d_sm(8ULL * 64ULL * kMaxSplits * 4ULL), d_sl(8ULL * 64ULL * kMaxSplits * 4ULL),
+            d_so(8ULL * 64ULL * kMaxSplits * kLat * 4ULL),
+            d_spl(2048ULL * 4ULL), d_spc(4ULL);
+        ck(cudaMemset(d_qt.ptr, 0x3C, d_qt.bytes), "memset mla qt");
+        ck(cudaMemset(d_lat.ptr, 0x3C, d_lat.bytes), "memset mla lat");
+        std::vector<std::uint32_t> h_spl(2048U);
+        for (std::uint32_t i = 0; i < 2048U; ++i) h_spl[i] = i;
+        std::uint32_t h_cnt = 2048U;
+        d_spl.upload(h_spl.data(), d_spl.bytes);
+        d_spc.upload(&h_cnt, 4ULL);
+
+        for (std::uint32_t R : {1U, 4U, 8U}) {
+            cuda_mla::MlaAttentionParams ap{};
+            ap.qt = d_qt.as<std::uint16_t>();
+            ap.latent = d_lat.as<std::uint16_t>();
+            ap.sinks = d_sinks.as<float>();
+            ap.out = d_out.as<float>();
+            ap.split_m = d_sm.as<float>();
+            ap.split_l = d_sl.as<float>();
+            ap.split_o = d_so.as<float>();
+            ap.rows = R;
+            ap.heads = 64U;
+            ap.pos0 = 1024U;
+            ap.window = 512U;
+            ap.ring_mask = 511U;
+            ap.max_splits = kMaxSplits;
+            ap.scale = 0.0625F;
+            const double us_swa = bench_us([&] { ck(cuda_mla::enqueue_mla_attention(ap), "b mla swa"); });
+            std::cout << "  MLA Attn SWA (H=64, win=512, R=" << R << "): " << std::setw(7) << us_swa << " us\n";
+
+            ap.heads = 32U;
+            ap.window = 0U;
+            ap.ring_mask = 0U;
+            ap.pos0 = 1024U;
+            const double us_dsa = bench_us([&] { ck(cuda_mla::enqueue_mla_attention(ap), "b mla dsa"); });
+            std::cout << "  MLA Attn DSA (H=32, pos=1024, R=" << R << "): " << std::setw(7) << us_dsa << " us\n";
+
+            ap.sparse_lists = d_spl.as<std::uint32_t>();
+            ap.sparse_counts = d_spc.as<std::uint32_t>();
+            ap.list_stride = 2048U;
+            ap.pos0 = 2048U;
+            ap.shared_sparse_list = true;
+            const double us_sp = bench_us([&] { ck(cuda_mla::enqueue_mla_attention(ap), "b mla sp"); });
+            std::cout << "  MLA Attn SharedSparse (H=32, cnt=2048, R=" << R << "): " << std::setw(7) << us_sp << " us\n";
+        }
+    }
+    {
+        // 5. DFly2 full_vocab_lc_argmax (V=120832, lc_rank=128, int4_g128 = 8.22 MB L2-resident)
+        constexpr std::uint32_t kV = 120832U, kRank = 128U;
+        const std::size_t i4_bytes = std::size_t{kV} * g128::row_block_bytes(kRank);
+        DevBuf d_base(std::size_t{kV} * 4ULL), d_lc(i4_bytes), d_lat(kRank * 4ULL),
+            d_part(cuda_bc::kFullLogitCorrMaxBlocks * sizeof(strix::head_argmax::Pick)),
+            d_tok(4ULL), d_stat(4ULL);
+        ck(cudaMemset(d_base.ptr, 0x3C, d_base.bytes), "memset lc base");
+        ck(cudaMemset(d_lc.ptr, 0x3C, d_lc.bytes), "memset lc w");
+        ck(cudaMemset(d_lat.ptr, 0x3C, d_lat.bytes), "memset lc lat");
+        const double us = bench_us([&] {
+            ck(cuda_bc::enqueue_full_vocab_lc_argmax(d_base.as<float>(), d_lc.as<std::uint8_t>(),
+                                                     cuda_bc::LogitCorrWeightFormat::int4_g128,
+                                                     d_lat.as<float>(), 0.5F, kV, kRank,
+                                                     d_part.as<strix::head_argmax::Pick>(),
+                                                     d_tok.as<std::uint32_t>(), d_stat.as<std::uint32_t>()),
+               "b lc argmax");
+        }, 20, 100);
+        std::cout << "  DFly2 full_vocab_lc_argmax int4_g128 (V=120832, R=128, 8.22 MB): "
+                  << std::setw(7) << us << " us\n";
+    }
     (void)rng;
 }
 
@@ -1182,6 +1661,7 @@ int main(int argc, char** argv) {
         test_fused_hc_parity(rng);
         test_engram_row_prep_parity(rng);
         test_dfly2_block_chain_parity(rng);
+        test_mla_ops_parity(rng);
         if (!check_only) {
             run_rtx_benchmarks(rng);
         }
