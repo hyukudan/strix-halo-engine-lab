@@ -652,6 +652,7 @@ struct Forward::Impl {
         std::uint32_t world = 1U;
         bool ar85 = false;
         bool ep2 = false;
+        std::uint64_t epoch = 0U;
         bool operator==(const VrowsGraphKey&) const = default;
     };
     using VrowsGraphs = strix::serve::ForwardGraphs<VrowsGraphKey, 2U * strix::exec::kWidthGraphCacheEntries>;
@@ -719,6 +720,8 @@ struct Forward::Impl {
         std::size_t engram_remote_stride = 0;
         std::uint8_t* rows_piggy_buf = nullptr; // active piggyback buffer for tp_rows_place (null = regular path)
         std::size_t rows_piggy_stride = 0;      // per-rank byte stride in rows_piggy_buf
+        std::uint64_t ownership_epoch = 0;      // ClusterHandoff epoch for graph keying across world flips
+        std::uint64_t staged_epoch = 0;
     } tp;
     struct TpEngramExchange {
         bool active = false;
@@ -747,16 +750,19 @@ struct Forward::Impl {
         TpEngramExchangeGuard(const TpEngramExchangeGuard&) = delete;
         TpEngramExchangeGuard& operator=(const TpEngramExchangeGuard&) = delete;
     };
-    // The one-node form inside a TP rank for a scope: prefill (each rank runs the whole prompt) and the next-token block
-    // (the drafter, rank 0 only). Both ranks hold the whole pack; no gather runs in the scope.
+    // The one-node form inside a TP rank for a scope: prefill (each rank runs the whole prompt), the next-token block
+    // (the drafter), and dual-role ClusterHandoff local ownership (DP2, 0 B wire, 0 weight reload). Both ranks hold
+    // the whole pack; no gather runs in the scope.
     struct TpOneNode {
         Tp& t;
         std::uint32_t world;
-        explicit TpOneNode(Tp& state) : t(state), world(state.world) { t.world = 1U; }
-        ~TpOneNode() { t.world = world; }
+        explicit TpOneNode(Tp& state) noexcept : t(state), world(state.world) { t.world = 1U; }
+        ~TpOneNode() noexcept { t.world = world; }
         TpOneNode(const TpOneNode&) = delete;
         TpOneNode& operator=(const TpOneNode&) = delete;
     };
+    // Persistent TpOneNode scope held across ClusterOwnership::local epochs (destroyed before `tp`).
+    std::optional<TpOneNode> tp_local_scope;
 
     // batched prompt (prompt_rows > 0): [rows][...] workspaces of one window; attn_k_b re-laid 256 wide per layer
     std::uint32_t rmax = 0;
@@ -4865,7 +4871,9 @@ struct Forward::Impl {
         if (vrows_graphs && (tp.world == 1U || tp.width_graphs) && !timing && !strix::moe_core::route_tap_active() &&
             (!step_img || pos >= step_img->override_until)) {
             using strix::exec::WidthGraphKind;
-            programs = vrows_graphs->programs({{WidthGraphKind::decode, 1U, greedy ? 1U : 2U}, x0, false, tp.world, tp.ar85.active, tp.ep2.active});
+            programs = vrows_graphs->programs({{WidthGraphKind::decode, 1U, greedy ? 1U : 2U}, x0, false, tp.world,
+                                               tp.world == 2U && tp.ar85.active, tp.world == 2U && tp.ep2.active,
+                                               tp.ownership_epoch});
         }
         bool attn_ready = false;
         bool head_ready = false;
@@ -5974,6 +5982,7 @@ std::uint64_t Forward::tensor_bytes(const std::string& name) const noexcept {
 void Forward::enable_tp(std::uint32_t rank, TpGather gather, bool turbo, bool fast) {
     auto& im = *impl_;
     const Config& c = im.c;
+    if (im.tp.gather.fn != nullptr) throw std::logic_error("hy4 hip forward: enable_tp already configured (use stage/publish_tp_world to toggle)");
     if (rank > 1U || gather.fn == nullptr) throw std::invalid_argument("hy4 hip forward: tensor parallelism needs rank 0|1 and a gather");
     if (im.first != 0U || im.last != c.layers) throw std::logic_error("hy4 hip forward: tensor parallelism needs a whole-model rank");
     if (!im.iu4.copies.empty())  // the rank's row shares are not the registered whole tensors: they would read Q8_0 silently
@@ -6018,6 +6027,46 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather, bool turbo, bool fa
     // both ranks must agree (the wire halves the message: a disagreement fails at the first gather's size check)
     im.tp.verify_split_head = rows::tp_verify_split_head_enabled();
     im.tp.width_graphs = strix::envcfg::flag("STRIX_HY4_TP_WIDTH_GRAPHS", true);
+    if (im.vrows_graphs) im.vrows_graphs->clear();
+    if (im.df.graphs) im.df.graphs->clear();
+}
+void Forward::stage_tp_world(bool local_one_node, std::uint64_t epoch) {
+    auto& im = *impl_;
+    if (im.tp.gather.fn == nullptr)
+        throw std::logic_error("hy4 hip forward: tp world switch requires enable_tp at startup");
+    if (local_one_node && (im.tp.ep2_sharded || im.tp.ep2.active))
+        throw std::logic_error("hy4 hip forward: cannot switch to local one-node mode when tp_ep2_active()");
+    if (im.vr.rows != 0U)
+        throw std::logic_error("hy4 hip forward: cannot switch tp world with uncommitted verify rows");
+    sync();
+    im.cancel_bonus_engram();
+    if (im.vrows_graphs) im.vrows_graphs->clear();
+    if (im.df.graphs) im.df.graphs->clear();
+    if (!local_one_node) {
+        im.tp.flip = 0U;
+        im.tp.engram_wire_flip = 0U;
+    }
+    im.tp.staged_epoch = epoch;
+}
+void Forward::publish_tp_world(bool local_one_node, std::uint64_t epoch) noexcept {
+    auto& im = *impl_;
+    if (local_one_node) {
+        if (!im.tp_local_scope) im.tp_local_scope.emplace(im.tp);
+    } else {
+        im.tp_local_scope.reset();
+    }
+    im.tp.ownership_epoch = epoch;
+}
+std::uint32_t Forward::tp_world() const noexcept { return impl_->tp.world; }
+std::uint64_t Forward::tp_ownership_epoch() const noexcept { return impl_->tp.ownership_epoch; }
+std::uint64_t Forward::dfly_bytes() const noexcept { return impl_->df.bytes; }
+std::uint64_t Forward::nextn_bytes() const noexcept {
+    if (!impl_->nx.on) return 0U;
+    const std::string prefix = "blk." + std::to_string(impl_->c.layers) + ".";
+    std::uint64_t total = 0U;
+    for (const auto& [name, tensor] : impl_->w)
+        if (name.starts_with(prefix)) total += tensor.bytes;
+    return total;
 }
 std::uint32_t Forward::tp_gathers_per_step() const noexcept {
     if (impl_->tp.world != 2U) return 0U;
@@ -6031,7 +6080,7 @@ bool Forward::tp_int8_wire_active() const noexcept {
     return impl_->tp.world == 2U && impl_->tp.int8_wire;
 }
 bool Forward::tp_ep2_active() const noexcept {
-    return impl_->tp.world == 2U && impl_->tp.ep2.active;
+    return impl_->tp.ep2_sharded || (impl_->tp.world == 2U && impl_->tp.ep2.active);
 }
 std::uint64_t Forward::tp_ep2_saved_bytes() const noexcept {
     return impl_->tp.ep2_saved_bytes;

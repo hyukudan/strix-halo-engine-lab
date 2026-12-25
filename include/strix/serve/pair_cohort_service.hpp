@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <span>
+#include <thread>
 #include <utility>
 
 namespace strix::serve {
@@ -24,7 +26,8 @@ public:
                       CohortSessionHooks hooks, ReplicaOptions options, ApiConfig api,
                       Tokenizer tokenizer, std::size_t max_queue,
                       std::function<bool()> stopping = {}, std::shared_ptr<void> owner = {})
-        : owner_(std::move(owner)), replica_(backend, link, with_lane_budget(std::move(options), hooks)), queue_(max_queue),
+        : owner_(std::move(owner)), has_handoff_(static_cast<bool>(options.handoff)),
+          replica_(backend, link, with_lane_budget(std::move(options), hooks)), queue_(max_queue),
           session_(queue_, replica_, std::move(scheduling), with_heartbeat(std::move(hooks))),
           api_(configure(std::move(api)), std::move(tokenizer), queue_, backend.max_positions(),
                backend.supports_final_logits() || backend.samples_on_device()),
@@ -63,6 +66,7 @@ private:
     }
 
     CohortSessionHooks with_heartbeat(CohortSessionHooks hooks) {
+        if (has_handoff_) replica_.bind_handoff(hooks, queue_);
         hooks.idle = [this, idle = std::move(hooks.idle)] {
             replica_.keepalive();
             if (idle) idle();
@@ -80,6 +84,7 @@ private:
     }
 
     std::shared_ptr<void> owner_;
+    bool has_handoff_ = false;
     ReplicatedCohort replica_;
     GenerationQueue queue_;
     CohortSession session_;
@@ -109,6 +114,86 @@ private:
     CohortBackend& backend_;
     dist::Transport& link_;
     ReplicaOptions options_;
+};
+
+// Dual-role rank 1 HTTP owner for a detachable pair (ClusterHandoff): runs follow_cohort() on
+// joint_backend in a background thread while serving independent local requests on local_backend
+// through the shared HTTP listener, strictly fenced by ClusterHandoff and deployment.cpp ownership checks.
+class PairCohortDualFollower final : public SessionService {
+public:
+    template <class Tokenizer>
+    PairCohortDualFollower(CohortBackend& joint_backend, CohortBackend& local_backend,
+                           dist::Transport& link, CohortConfig local_scheduling,
+                           CohortSessionHooks local_hooks, ReplicaOptions replica_options,
+                           ApiConfig api, Tokenizer tokenizer, std::size_t max_queue,
+                           std::function<bool()> stopping = {}, std::shared_ptr<void> owner = {})
+        : owner_(std::move(owner)), joint_backend_(joint_backend), local_backend_(local_backend),
+          link_(link), replica_options_(std::move(replica_options)), queue_(max_queue),
+          session_(queue_, local_backend_, std::move(local_scheduling), std::move(local_hooks)),
+          api_(configure(std::move(api)), std::move(tokenizer), queue_, local_backend_.max_positions(),
+               local_backend_.supports_final_logits() || local_backend_.samples_on_device()),
+          stopping_(std::move(stopping)) {
+        if (!replica_options_.handoff || replica_options_.handoff->rank() != 1U)
+            throw std::invalid_argument("dual-role follower requires rank 1 ClusterHandoff");
+        follower_thread_ = std::thread([this] {
+            try {
+                (void)follow_cohort(joint_backend_, link_, replica_options_);
+            } catch (...) {
+                if (replica_options_.handoff) replica_options_.handoff->fail();
+            }
+            follower_done_.store(true);
+            queue_.wake_control();
+        });
+    }
+
+    ~PairCohortDualFollower() override { join_follower(true); }
+    PairCohortDualFollower(const PairCohortDualFollower&) = delete;
+    PairCohortDualFollower& operator=(const PairCohortDualFollower&) = delete;
+
+    ServiceRole role() const noexcept override { return ServiceRole::leader; }
+    SessionRuntime& runtime() override { return session_.runtime(); }
+    bool stop_requested() const noexcept override {
+        return follower_done_.load() || (stopping_ && stopping_());
+    }
+    void shutdown() noexcept override { join_follower(!follower_done_.load()); }
+    void failed() noexcept override { join_follower(true); }
+    void stopped() override { join_follower(!follower_done_.load()); }
+    void configure_listener(HttpServerConfig& http) const override {
+        http.max_connections = std::max(http.max_connections, std::max<std::uint32_t>(4U, 2U * local_backend_.lanes()));
+    }
+    void handle(const HttpRequest& request, HttpResponseWriter& response) override {
+        api_.handle(request, response);
+    }
+
+private:
+    ApiConfig configure(ApiConfig api) {
+        session_.configure_api(api);
+        api.capabilities_extra = [describe = std::move(api.capabilities_extra)](Json& out) {
+            if (describe) describe(out);
+            out.set("ranks", Json(2));
+        };
+        return api;
+    }
+
+    void join_follower(bool abort_link_first) noexcept {
+        if (abort_link_first && !follower_done_.load()) {
+            if (replica_options_.handoff) replica_options_.handoff->fail();
+            try { link_.abort("dual-role follower stopped"); } catch (...) {}
+        }
+        if (follower_thread_.joinable()) follower_thread_.join();
+    }
+
+    std::shared_ptr<void> owner_;
+    CohortBackend& joint_backend_;
+    CohortBackend& local_backend_;
+    dist::Transport& link_;
+    ReplicaOptions replica_options_;
+    GenerationQueue queue_;
+    CohortSession session_;
+    ApiService api_;
+    std::function<bool()> stopping_;
+    std::atomic<bool> follower_done_{false};
+    std::thread follower_thread_;
 };
 
 // Both ranks enter after model load, before serving or following. Require a

@@ -20,8 +20,11 @@
 #include "strix/profile/split_phase_cost.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/q6p_registry.hpp"
+#include "strix/serve/cluster_handoff.hpp"
 #include "strix/serve/co_forward_policy.hpp"
+#include "strix/serve/deployment.hpp"
 #include "strix/serve/hip_tp_gather.hpp"
+#include "strix/serve/http_client.hpp"
 #include "strix/hy4/profile_options.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #include "strix/pair/int8_g256_wire.hpp"
@@ -39,10 +42,12 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -91,14 +96,17 @@ public:
     bool reads_window_rows() const override { return true; }
     bool samples_on_device() const override { return true; }
     std::uint32_t prefill_top(std::uint32_t) override { return anchor_; }
+    void bind_lane(std::uint32_t, std::uint64_t request_id, std::span<const std::uint32_t>) override {
+        request_id_ = request_id;
+    }
     void bind_sampler(std::uint32_t, const std::shared_ptr<TokenSampler>& sampler) override {
         request_.bind_sampler(sampler);
     }
     void bind_score_selection(std::uint32_t) override { request_.bind_score_selection(); }
-    // TP: the lane's speculative route is fixed for its life, so the end-of-context guard of the one-node Engine
-    // (available - length >= kMaxVerifyRows) becomes a per-position window cap (lane_request.hpp speculative_window).
+    // TP / persistent local: the lane's speculative route is fixed for its life, so the end-of-context guard of the
+    // one-node Engine (available - length >= kMaxVerifyRows) becomes a per-position window cap (speculative_window).
     std::uint32_t max_window(std::uint32_t lane) const override {
-        if (role_ == Role::solo || !speculative_) return CohortBackend::max_window(lane);
+        if (!speculative_) return CohortBackend::max_window(lane);
         return speculative_window(forward_.position(), rows::kMaxVerifyRows, options_.context);
     }
     std::span<const float> read_final_logits(std::uint32_t) override {
@@ -148,11 +156,15 @@ public:
             std::ranges::copy(greedy_, top.begin());
         } else {
             top.front() = forward_.step_greedy(tokens.front());
+            last_top_ = top.front();
         }
     }
 
     void commit(std::span<const std::uint32_t> keep) override {
-        if (verified_) target_->commit(keep.front());
+        if (verified_) {
+            if (keep.front() > 0U && keep.front() <= greedy_.size()) last_top_ = greedy_[keep.front() - 1U];
+            target_->commit(keep.front());
+        }
         verified_ = false;
     }
     // A failed decision after a verify (or a lane released mid-window) leaves no pending rows for the next pass. Rank 1
@@ -163,8 +175,48 @@ public:
     }
     void release(std::uint32_t) override {
         request_.release();
+        forward_.sync();
+        feed_.reset();
+        target_.reset();
+        dfly_.reset();
+        mtp_.reset();
         forward_.discard_rows();
+        forward_.reset();
         verified_ = false;
+        active_.store(false, std::memory_order_release);
+        request_id_ = 0U;
+        last_top_ = 0U;
+    }
+    // Retires rank 1's duplicate shadow replica strictly after ClusterOwnership::local publication (noexcept).
+    void retire_shadow() noexcept {
+        active_.store(false, std::memory_order_release);
+        verified_ = false;
+        request_id_ = 0U;
+        last_top_ = 0U;
+        forward_.reset();
+    }
+    [[nodiscard]] bool active() const noexcept { return active_.load(std::memory_order_acquire); }
+    [[nodiscard]] std::optional<sv::ClusterCheckpoint> checkpoint(
+        std::uint64_t execution_fp, std::uint64_t layout_fp) const {
+        if (verified_ || forward_.tp_ep2_active()) return std::nullopt;
+        if (!active()) return sv::ClusterCheckpoint{0U, 0U, execution_fp, layout_fp};
+        const auto frontier = forward_.position();
+        if (frontier == 0U) return std::nullopt;
+        const auto fnv_mix = [](std::uint64_t h, std::uint64_t v) noexcept {
+            h ^= v;
+            h *= 1099511628211ULL;
+            return h;
+        };
+        std::uint64_t state = fnv_mix(14695981039346656037ULL, layout_fp);
+        for (const auto tok : forward_.token_history()) state = fnv_mix(state, tok);
+        if (state == 0U) state = 1U;
+        std::uint64_t cont = fnv_mix(14695981039346656037ULL, last_top_);
+        cont = fnv_mix(cont, frontier);
+        cont = fnv_mix(cont, speculative_ ? 1ULL : 0ULL);
+        if (cont == 0U) cont = 1U;
+        const std::uint64_t req = request_id_ != 0U ? request_id_ : prompt_digest_;
+        if (req == 0U) return std::nullopt;
+        return sv::ClusterCheckpoint{req, frontier, execution_fp, layout_fp, state, cont, 1U};
     }
 
     spec::ChainDrafter* lane_chain_drafter(std::uint32_t, std::uint32_t, std::uint64_t) override {
@@ -175,7 +227,7 @@ public:
         if (!dfly_) return {};
         const auto block_prices = rows::block_options(prices_);
         dfly_->price_confidence(block_prices.verify_ms, block_prices.chain_flush_ms);
-        const bool pair = role_ != Role::solo;
+        const bool pair = role_ != Role::solo && forward_.tp_world() == 2U;
         auto block = rows::block_arm(dfly_->chain(), dfly_->chain().policy(), block_prices,
             [this](std::uint64_t position, std::uint32_t width) { return forward_.dfly_room(position, width); },
             mtp_.has_value(), pair);
@@ -214,6 +266,7 @@ public:
 private:
     std::optional<std::pair<hb::prime::Route, hb::prime::PairPrime>> routed_prime(
         std::size_t prompt_len, const std::function<bool()>* cancelled) const {
+        if (forward_.tp_world() != 2U) return std::nullopt;
         if (!tp_prime_ || tp_prime_->gather == nullptr || options_.prompt_rows == 0U) return std::nullopt;
         hb::prime::PairPrime sp;
         sp.host_transport = [g = tp_prime_->gather]() -> dist::Transport& { return g->host_transport(); };
@@ -262,6 +315,16 @@ private:
         }
         request_.remember(selection, *logits);
         anchor_ = prompt_anchor(*logits, selection.sampler.get(), tokens.size());
+        last_top_ = selection.sampler ? prompt_anchor(*logits, nullptr, tokens.size()) : anchor_;
+        ++prefill_seq_;
+        std::uint64_t pd = 14695981039346656037ULL ^ prefill_seq_;
+        pd *= 1099511628211ULL;
+        for (const auto tok : tokens) {
+            pd ^= tok;
+            pd *= 1099511628211ULL;
+        }
+        prompt_digest_ = pd != 0U ? pd : 1U;
+        active_.store(true, std::memory_order_release);
         if (feed) {
             feed->finish_prompt(anchor_);
             if (mtp_) mtp_->chain().settle_prompt();
@@ -302,9 +365,14 @@ private:
     std::vector<std::uint32_t> greedy_;
     LaneRequest request_;
     bool verified_ = false;
+    std::atomic<bool> active_{false};
     std::uint32_t last_row_ = 0;
     std::uint64_t prompt_tokens_ = 0;
+    std::uint64_t request_id_ = 0;
+    std::uint64_t prefill_seq_ = 0;
+    std::uint64_t prompt_digest_ = 0;
     std::uint32_t anchor_ = 0;
+    std::uint32_t last_top_ = 0;
     std::uint64_t window_band_ = ::strix::hy4::profile::kNoPromptBound;
     double* cached_solo_step_ms_ = nullptr;
     std::optional<TpPrime> tp_prime_;
@@ -624,24 +692,77 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
 }
 // One whole-model lane on each rank. PairCohortService owns the queue and
 // ReplicatedCohort sends the same work to the follower before joins can start.
+// Under dual-role (--cluster-group), rank 1 also owns an independent solo Lane
+// sharing the exact same Forward (with full TURBO + DFly2 + MTP drafters) for
+// C=2 (DP2, 0 B wire, 0 weight reload) epochs fenced by ClusterHandoff.
 struct TensorAssets {
+    std::uint32_t rank = 0;
     hb::ForwardOptions options;
     hb::Forward forward;
     std::optional<sv::HipTpGather> gather;
     Lane lane;
+    double cached_solo_step_ms = 0.0;
+    std::optional<Lane> local_lane;
+    std::atomic<bool> slot_reserved{false};
+    std::atomic<std::uint64_t> local_live{0};
+    std::atomic<std::uint64_t> published_epoch{0};
+    std::atomic<sv::ClusterOwnership> published_ownership{sv::ClusterOwnership::joint};
 
-    TensorAssets(hb::ForwardOptions native, bool speculative, std::uint32_t rank, std::uint64_t window_band)
-        : options(std::move(native)), forward(options),
-          lane(forward, options, speculative, rank == 0U ? Lane::Role::tensor_lead : Lane::Role::tensor_follow, window_band) {}
+    TensorAssets(hb::ForwardOptions native, bool speculative, std::uint32_t r, std::uint64_t window_band,
+                 bool dual_role)
+        : rank(r), options(std::move(native)), forward(options),
+          lane(forward, options, speculative, r == 0U ? Lane::Role::tensor_lead : Lane::Role::tensor_follow, window_band) {
+        if (dual_role && r == 1U)
+            local_lane.emplace(forward, options, speculative, Lane::Role::solo, window_band, &cached_solo_step_ms);
+    }
 };
+
+std::uint64_t fnv1a_nonzero(std::string_view text) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char ch : text) {
+        h ^= ch;
+        h *= 1099511628211ULL;
+    }
+    return h != 0U ? h : 1U;
+}
+
+std::pair<std::uint64_t, std::uint64_t> pack_instance_id(std::string_view hex) {
+    if (hex.size() != 32U) throw std::logic_error("worker_instance_id must be 32 hex chars");
+    const auto parse_half = [](std::string_view s) {
+        std::uint64_t v = 0;
+        for (const char c : s) {
+            v <<= 4U;
+            if (c >= '0' && c <= '9') v |= static_cast<std::uint64_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= static_cast<std::uint64_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= static_cast<std::uint64_t>(c - 'A' + 10);
+            else throw std::logic_error("worker_instance_id contains non-hex char");
+        }
+        return v;
+    };
+    return {parse_half(hex.substr(0U, 16U)), parse_half(hex.substr(16U, 16U))};
+}
+
+std::string unpack_instance_id(std::uint64_t hi, std::uint64_t lo) {
+    char buf[33]{};
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                  static_cast<unsigned long long>(hi), static_cast<unsigned long long>(lo));
+    return std::string(buf);
+}
+
+std::uint64_t random_nonzero_u64() {
+    std::random_device rd;
+    std::uint64_t v = (static_cast<std::uint64_t>(rd()) << 32U) | static_cast<std::uint64_t>(rd());
+    return v != 0U ? v : 1U;
+}
 
 SessionAssets load_tensor_service(const Options& options, const PackFacts& pack, hb::ForwardOptions native,
                                   std::uint64_t profile, ::strix::profile::Name profile_tier, const ServedDecode& decode,
                                   std::uint64_t window_band) {
     const bool speculative = decode.speculation.enabled;
     const auto rank = options.pair_rank.value();
+    const bool dual_role = !options.cluster_group.empty();
     const auto model = build_model_content_identity(::strix::hy4::hy4_model_content_files(native.parts));
-    auto local = std::make_shared<TensorAssets>(std::move(native), speculative, rank, window_band);
+    auto local = std::make_shared<TensorAssets>(std::move(native), speculative, rank, window_band, dual_role);
     if (!options.peer.empty()) pair::set_env("HY4_SERVE_PEER", options.peer.c_str());
     if (!options.transport.empty()) pair::set_env("HY4_SERVE_TRANSPORT", options.transport.c_str());
     else if (options.tp_device_exchange) pair::set_env("HY4_SERVE_TRANSPORT", "usb4gpu");
@@ -654,6 +775,8 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     const dist::PairAbortOnUnwind abort(&transport, rank);
     const bool tp_turbo = profile_tier == ::strix::profile::Name::turbo;
     const bool tp_fast = profile_tier == ::strix::profile::Name::fast || tp_turbo;
+    std::string peer_instance;
+    std::uint64_t cluster_generation = 0;
     {
         if (!transport.supports_peer_abort()) throw std::invalid_argument("TP2 serving requires peer cancellation");
         auto hello = pair::native_hello(0x48345431U, rank);  // H4T1
@@ -665,12 +788,16 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
         hello.slots = local->lane.lanes();
         hello.max_rows = local->lane.rows_per_forward();
         hello.transport_capabilities = transport.verifies_delivery() ? 0x80000000U : 0U;
+        const std::uint64_t group_contract = dual_role ? (fnv1a_nonzero(options.cluster_group) << 2ULL) : 0ULL;
+        const std::uint64_t dual_bits = dual_role
+            ? (1024ULL | (local->forward.has_nextn() ? 2048ULL : 0ULL) | (local->forward.has_dfly() ? 4096ULL : 0ULL))
+            : 0ULL;
         hello.contract = {local->options.prompt_rows, local->options.verify_rows,
                           envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true), hb::rows::expert_union_enabled(),
                           envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true), envcfg::flag("STRIX_ENGRAM_WINDOW_READ", true),
                           envcfg::flag("STRIX_INDEX_GROUP_WINDOW", true),
-                          // Agree on the pair's route. Only rank 0 needs the drafter weights.
-                          decode.tensor_contract(),
+                          // Agree on the pair's route. Classic TP2 loads drafters on rank 0; dual-role loads on both.
+                          decode.tensor_contract() | group_contract,
                           (use_channel ? 1ULL : 0ULL) | (direct_open ? 2ULL : 0ULL) |
                               (hb::rows::tp_verify_split_head_enabled() ? 4ULL : 0ULL) |
                               (hb::rows::tp_int8_wire_enabled(tp_turbo) ? 8ULL : 0ULL) |
@@ -679,9 +806,21 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                               (engram::cache_i8_bf16_enabled() ? 64ULL : 0ULL) |
                               (::strix::q6p::kernels_enabled() ? 128ULL : 0ULL) |
                               (hb::rows::tp_allreduce85_enabled(tp_fast) ? 256ULL : 0ULL) |
-                              (hb::rows::tp_ep2_enabled() ? 512ULL : 0ULL),
+                              (hb::rows::tp_ep2_enabled() ? 512ULL : 0ULL) | dual_bits,
                           local->options.prompt_window_band};
-        (void)pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); });
+        if (dual_role) {
+            const auto [id_hi, id_lo] = pack_instance_id(sv::worker_instance_id());
+            hello.offers[0] = id_hi;
+            hello.offers[1] = id_lo;
+            hello.offers[2] = rank == 0U ? random_nonzero_u64() : 0U;
+        }
+        const auto peer_hello = pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); });
+        if (dual_role) {
+            peer_instance = unpack_instance_id(peer_hello.offers[0], peer_hello.offers[1]);
+            cluster_generation = rank == 0U ? hello.offers[2] : peer_hello.offers[2];
+            if (peer_instance.empty() || peer_instance == sv::worker_instance_id() || cluster_generation == 0U)
+                throw std::runtime_error("hy4 serve tp2 dual-role: invalid peer instance or cluster generation");
+        }
     }
     local->lane.set_tp_prime({&*local->gather, rank, options.prefill_route, model_content_identity_hex(model)});
     std::string priced;
@@ -698,18 +837,27 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     }
     const auto gather_route_key = std::string(pair::gather_route_key(local->gather->route()));
     const auto gather_route_label = local->gather->route_label();
+    const std::uint64_t nextn_mib = local->forward.nextn_bytes() >> 20U;
+    const std::uint64_t dfly_mib = local->forward.dfly_bytes() >> 20U;
+    const char* active_drafters = (dual_role && rank == 1U && local->local_lane)
+        ? local->local_lane->drafters() : local->lane.drafters();
     std::cout << "hy4 serve tp2 rank=" << rank << " route=" << gather_route_label
               << (transport_receipt.empty() ? std::string{} : " transport=" + transport_receipt)
               << " slots=1 speculation="
-              << (speculative ? "on drafters=" + std::string(local->lane.drafters()) : std::string("off")) << priced
+              << (speculative ? "on drafters=" + std::string(active_drafters) : std::string("off")) << priced
               << " prompt="
               << (local->options.prompt_rows != 0U ? "windows rows=" + std::to_string(local->options.prompt_rows)
                                                    : std::string("verify-rows"))
               << " prefill_route=" << options.prefill_route
-              << " head=" << (local->options.head_q8 ? "q8" : "exact") << '\n';
+              << " head=" << (local->options.head_q8 ? "q8" : "exact")
+              << (dual_role ? " cluster_group=" + options.cluster_group +
+                              " drafter_mib=" + std::to_string(nextn_mib + dfly_mib) +
+                              " (mtp=" + std::to_string(nextn_mib) + " dfly=" + std::to_string(dfly_mib) + ")"
+                            : std::string{})
+              << '\n';
     SessionAssets assets;
-    const sv::ReplicaOptions replica{};  // the TP head already gathers complete logits on both ranks
-    if (rank == 1U) {
+    sv::ReplicaOptions replica{};  // the TP head already gathers complete logits on both ranks
+    if (!dual_role && rank == 1U) {
         assets.pair = std::make_unique<sv::PairCohortFollower>(local->lane, transport, replica, local);
         return assets;
     }
@@ -730,25 +878,180 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     };
     sv::ApiConfig api;
     bind_api(api, options, pack);
-    api.engine_description = "HIP Hy4 tensor pair";
+    api.engine_description = dual_role ? "HIP Hy4 dual-role tensor/DP pair" : "HIP Hy4 tensor pair";
     api.status_slots = 1U;
-    {
-        const auto id = router_identity(options, model, profile, "tensor");
-        api.deployment.execution_identity = [id] { return id; };
-    }
+    const auto execution_id = router_identity(options, model, profile, "tensor");
+    api.deployment.execution_identity = [execution_id] { return execution_id; };
     api.request_timings = true;
     api.strict_context_limit = true;
-    api.capabilities_extra = [common = std::move(api.capabilities_extra), drafters = std::string(local->lane.drafters()),
-                              prefill_route = options.prefill_route, gather_route_key, gather_route_label](
-                                  sv::Json& out) {
+    api.capabilities_extra = [common = std::move(api.capabilities_extra), drafters = std::string(active_drafters),
+                              prefill_route = options.prefill_route, gather_route_key, gather_route_label,
+                              dual_role, nextn_bytes = local->forward.nextn_bytes(),
+                              dfly_bytes = local->forward.dfly_bytes()](sv::Json& out) {
         common(out);
         out.set("placement", sv::Json("tensor"));
         out.set("gather_route", sv::Json(gather_route_key));
         out.set("gather_route_label", sv::Json(gather_route_label));
         out.set("prefill_route", sv::Json(prefill_route));
         out.set("hy4_drafters", sv::Json(drafters));
+        if (dual_role) {
+            out.set("dual_role", sv::Json(true));
+            out.set("drafter_nextn_bytes", sv::Json(nextn_bytes));
+            out.set("drafter_dfly_bytes", sv::Json(dfly_bytes));
+        }
     };
+    if (dual_role) {
+        const auto exec_fp = fnv1a_nonzero(execution_id);
+        const auto layout_fp = fnv1a_nonzero(local->forward.state_layout());
+        const auto resident = hy4_tp_replica_plan(exec_fp, layout_fp, local->forward.tp_ep2_active());
+        if (!resident.complete()) {
+            throw std::invalid_argument(
+                "hy4 serve tp2 dual-role: refused because tp_ep2_active() sharded trunk experts "
+                "(whole local weights required for C=1 TP2 <-> C=2 DP2 switching)");
+        }
+        const bool whole_drafter = hy4_tp_whole_drafter(
+            speculative, decode.mtp, local->forward.has_nextn(),
+            !local->options.dfly.empty(), local->forward.has_dfly());
+        const std::uint64_t kv_per_slot = local->forward.slot_state_bytes(local->options.context);
+        hooks.live_requests = [local](std::uint64_t live) {
+            local->local_live.store(live, std::memory_order_release);
+        };
+        api.deployment.capacity_provider = [local, rank, kv_per_slot]() -> sv::ServeCapacity {
+            if (rank == 0U) {
+                const std::uint64_t busy =
+                    (local->slot_reserved.load(std::memory_order_acquire) ||
+                     local->local_live.load(std::memory_order_acquire) != 0U) ? 1U : 0U;
+                return sv::fixed_slot_capacity(1U, busy, 0U, kv_per_slot);
+            }
+            const auto epoch_before = local->published_epoch.load(std::memory_order_acquire);
+            const auto own = local->published_ownership.load(std::memory_order_acquire);
+            const bool shadow = (own == sv::ClusterOwnership::joint) && local->lane.active();
+            const auto epoch_after = local->published_epoch.load(std::memory_order_acquire);
+            if (own == sv::ClusterOwnership::joint && shadow && epoch_before == epoch_after) {
+                auto cap = sv::fixed_slot_capacity(1U, 1U, 0U, kv_per_slot);
+                cap.shadow_slots = 1U;
+                cap.shadow_kv_bytes = kv_per_slot;
+                cap.shadow_epoch = epoch_before;
+                return cap;
+            }
+            const std::uint64_t busy =
+                (local->slot_reserved.load(std::memory_order_acquire) ||
+                 local->local_live.load(std::memory_order_acquire) != 0U) ? 1U : 0U;
+            return sv::fixed_slot_capacity(1U, busy, 0U, kv_per_slot);
+        };
+        sv::ClusterHandoffHooks handoff_hooks;
+        handoff_hooks.quiesce = [local, rank, exec_fp, layout_fp](sv::ClusterOwnership target)
+            -> std::optional<sv::ClusterCheckpoint> {
+            if (rank == 1U && target == sv::ClusterOwnership::joint) {
+                if (local->local_live.load(std::memory_order_acquire) != 0U ||
+                    (local->local_lane && local->local_lane->active()))
+                    return std::nullopt;
+                local->forward.sync();
+                if (local->forward.tp_ep2_active()) return std::nullopt;
+                return sv::ClusterCheckpoint{0U, 0U, exec_fp, layout_fp};
+            }
+            local->forward.sync();
+            return local->lane.checkpoint(exec_fp, layout_fp);
+        };
+        handoff_hooks.stage = [local](sv::ClusterOwnership target, std::uint64_t epoch) {
+            local->forward.stage_tp_world(target == sv::ClusterOwnership::local, epoch);
+        };
+        handoff_hooks.context = local.get();
+        handoff_hooks.publish = [](void* ctx, sv::ClusterOwnership target, std::uint64_t epoch) noexcept {
+            auto* ta = static_cast<TensorAssets*>(ctx);
+            const bool to_local = target == sv::ClusterOwnership::local;
+            ta->forward.publish_tp_world(to_local, epoch);
+            if (ta->rank == 1U && to_local) ta->lane.retire_shadow();
+            ta->published_epoch.store(epoch, std::memory_order_release);
+            ta->published_ownership.store(target, std::memory_order_release);
+        };
+        handoff_hooks.abort = [local] {
+            if (local->gather) local->gather->host_transport().abort("hy4 tp2 cluster handoff aborted");
+        };
+
+        sv::ClusterAdmission admission;
+        admission.peer_instance = peer_instance;
+        admission.timeout = std::chrono::seconds(10);
+        admission.reserve = [local](sv::ClusterOwnership, const sv::HttpRequest&) -> std::shared_ptr<void> {
+            bool expected = false;
+            if (!local->slot_reserved.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+                return {};
+            return std::shared_ptr<void>(local.get(), [local](void*) noexcept {
+                local->slot_reserved.store(false, std::memory_order_release);
+            });
+        };
+        if (rank == 1U) {
+            const auto leader_url = sv::parse_http_url(options.cluster_leader_url);
+            const std::uint16_t leader_port = static_cast<std::uint16_t>(std::stoul(leader_url.port));
+            const std::string group = options.cluster_group;
+            const std::string self_id = sv::worker_instance_id();
+            admission.request_split = [leader_host = leader_url.host, leader_port, group, self_id](
+                                          std::chrono::milliseconds timeout) -> bool {
+                sv::HttpClientRequest req;
+                req.host = leader_host;
+                req.port = leader_port;
+                req.method = "POST";
+                req.target = "/admin/cluster/split";
+                req.headers.emplace_back("Content-Type", "application/json");
+                const int ms = static_cast<int>(std::clamp<std::int64_t>(timeout.count(), 100, 60000));
+                req.connect_timeout_ms = std::min(ms, 3000);
+                req.idle_timeout_ms = ms;
+                sv::Json payload = sv::Json::object();
+                payload.set("peer", sv::Json(self_id));
+                payload.set("group", sv::Json(group));
+                payload.set("timeout_ms", sv::Json(static_cast<std::uint64_t>(ms)));
+                const std::string body = payload.dump();
+                req.body = body;
+                std::string reply;
+                const auto res = sv::http_fetch(req, reply, 65536U);
+                return res.ok && res.head.status == 200;
+            };
+        }
+        sv::ClusterWorker worker{
+            options.cluster_group, rank, 1U, profile_tier,
+            profile_tier == ::strix::profile::Name::standard, true};
+        sv::CohortReplicaOwner owner{
+            api.deployment, std::move(worker), cluster_generation, resident,
+            std::move(handoff_hooks), std::move(admission), whole_drafter};
+        sv::bind_cohort_ownership(replica, transport, std::move(owner), rank, 1U, speculative, execution_id);
+        if (rank == 0U) {
+            const auto handoff = replica.handoff;
+            const std::string expected_peer = peer_instance;
+            const std::string expected_group = options.cluster_group;
+            api.engine_routes = [handoff, expected_peer, expected_group](
+                                    const sv::HttpRequest& req, sv::HttpResponseWriter& res) -> bool {
+                if (req.method != "POST" || req.path != "/admin/cluster/split") return false;
+                try {
+                    const auto parsed = sv::parse_json(req.body);
+                    const auto* peer = parsed.find("peer");
+                    const auto* group = parsed.find("group");
+                    if (!peer || !peer->is_string() || peer->as_string() != expected_peer ||
+                        !group || !group->is_string() || group->as_string() != expected_group) {
+                        res.send(403, "application/json", "{\"ok\":false,\"error\":\"peer or group mismatch\"}");
+                        return true;
+                    }
+                    std::int64_t timeout_ms = 10000;
+                    if (const auto* t = parsed.find("timeout_ms"); t && t->is_number())
+                        timeout_ms = std::clamp<std::int64_t>(t->as_int(), 100, 60000);
+                    const bool ok = handoff->request(sv::ClusterOwnership::local, std::chrono::milliseconds(timeout_ms));
+                    sv::Json out = sv::Json::object();
+                    out.set("ok", sv::Json(ok));
+                    out.set("epoch", sv::Json(handoff->epoch()));
+                    res.send(ok ? 200 : 409, "application/json", out.dump());
+                } catch (const std::exception&) {
+                    res.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid split control request\"}");
+                }
+                return true;
+            };
+        }
+    }
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(::strix::hy4::load_hy4_tokenizer(options.gguf));
+    if (dual_role && rank == 1U) {
+        assets.pair = std::make_unique<sv::PairCohortDualFollower>(
+            local->lane, *local->local_lane, transport, schedule, std::move(hooks), replica,
+            std::move(api), sv::ApiTokenizerBinding(std::move(tokenizer)), 64U, std::function<bool()>{}, local);
+        return assets;
+    }
     auto service = std::make_unique<sv::PairCohortService>(local->lane, transport, schedule, std::move(hooks), replica,
                         std::move(api), sv::ApiTokenizerBinding(std::move(tokenizer)), 64U, std::function<bool()>{}, local);
     if (!options.prompt_u32.empty())

@@ -432,6 +432,51 @@ void option_tests() {
         env::set_env("STRIX_HY4_TP_SERVE_SPEC", saved_tp);
         env::set_env(strix::session::speculation_environment, saved_mtp);
     }
+    // Dual-role TP2 (--cluster-group / --cluster-leader-url): full TURBO + DFly2/MTP drafters on BOTH ranks,
+    // tp_ep2_active() refusal via ClusterReplicaPlan::complete(), and strict CLI validation.
+    {
+        check(refused({"--cluster-group", "hy4-tp2"}), "--cluster-group refused without --tp2");
+        check(refused({"--tp2", "--rank", "0", "--cluster-group", ""}), "empty --cluster-group refused");
+        check(refused({"--tp2", "--rank", "1", "--cluster-group", "hy4-tp2"}),
+              "--cluster-group on rank 1 requires --cluster-leader-url");
+        check(refused({"--tp2", "--rank", "0", "--cluster-group", "hy4-tp2", "--cluster-leader-url", "http://127.0.0.1:8080"}),
+              "--cluster-leader-url refused on rank 0");
+        check(refused({"--tp2", "--rank", "1", "--cluster-group", "hy4-tp2", "--cluster-leader-url", "ftp://127.0.0.1:8080"}),
+              "invalid --cluster-leader-url scheme refused");
+
+        const h::PackFacts facts{.context_length = 8192U, .next_token_block = true};
+        const auto r0 = h::parse_options(std::vector<std::string>{
+            "--tp2", "--rank", "0", "--profile", "turbo", "--cluster-group", "hy4-tp2"});
+        const auto r1 = h::parse_options(std::vector<std::string>{
+            "--tp2", "--rank", "1", "--profile", "turbo", "--cluster-group", "hy4-tp2",
+            "--cluster-leader-url", "http://10.0.0.1:8080"});
+        const auto d0 = h::served_decode(r0, facts);
+        const auto d1 = h::served_decode(r1, facts);
+        check(d0.drafts_here && d1.drafts_here && d0.load_mtp() && d1.load_mtp(),
+              "dual-role --tp2 loads full MTP + DFly2 drafters on BOTH rank 0 and rank 1");
+        const auto cfg1 = h::effective_config(r1, facts);
+        const auto* spec1 = cfg1.find("speculation");
+        check(spec1 && spec1->find("drafter_rank")->as_string() == "both" &&
+                  spec1->find("whole_drafter_required")->as_bool() && spec1->find("mtp_resident")->as_bool(),
+              "dual-role rank 1 effective_config publishes drafter_rank=both and mtp_resident=true");
+        check(cfg1.find("values")->find("cluster_group")->find("value")->as_string() == "hy4-tp2",
+              "dual-role effective_config publishes cluster_group");
+
+        // Guard ClusterReplicaPlan::complete() cleanly against tp_ep2_active().
+        const auto plan_ok = h::hy4_tp_replica_plan(0x11ULL, 0x22ULL, /*tp_ep2_active=*/false);
+        const auto plan_ep2 = h::hy4_tp_replica_plan(0x11ULL, 0x22ULL, /*tp_ep2_active=*/true);
+        check(plan_ok.complete() && plan_ok.whole_weights, "full weights replica plan is complete");
+        check(!plan_ep2.whole_weights && !plan_ep2.complete(),
+              "tp_ep2_active() marks ClusterReplicaPlan incomplete (refuses dual-role)");
+        check(h::hy4_tp_whole_drafter(true, true, true, true, true),
+              "whole_drafter admits full MTP + DFly2 on both ranks");
+        check(!h::hy4_tp_whole_drafter(true, true, false, true, true),
+              "whole_drafter refuses missing MTP when expected");
+        check(!h::hy4_tp_whole_drafter(true, true, true, true, false),
+              "whole_drafter refuses missing DFly2 when expected");
+        check(h::hy4_tp_whole_drafter(false, false, false, false, false),
+              "whole_drafter admits plain decode when speculation is off");
+    }
     // One node: lane retention (--prefix-cache-mb / --sessions) is supported; pair flags stay refused by name.
     const auto refusal = [](std::vector<std::string> a) -> std::string {
         try { (void)h::parse_options(a); } catch (const std::invalid_argument& error) { return error.what(); }
