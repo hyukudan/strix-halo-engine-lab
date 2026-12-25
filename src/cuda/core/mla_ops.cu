@@ -1193,7 +1193,7 @@ __global__ __launch_bounds__(256) void mla_attn_flash_bf16_kernel(
     const float* __restrict__ sinks, float* __restrict__ out,
     std::uint32_t rows, std::uint32_t heads, std::uint32_t pos0_arg,
     std::uint32_t window, std::uint32_t ring_mask, float scale,
-    const std::uint32_t* __restrict__ d_pos0) {
+    const std::uint32_t* __restrict__ d_pos0, bool swa_align) {
     const std::uint32_t q_row0 = blockIdx.x * 32U;
     const std::uint32_t h = blockIdx.y;
     if (q_row0 >= rows || h >= heads) return;
@@ -1203,7 +1203,9 @@ __global__ __launch_bounds__(256) void mla_attn_flash_bf16_kernel(
     const std::uint32_t q_pos_first = pos0 + q_row0;
     const std::uint32_t q_pos_last = q_pos_first + q_count - 1U;
     const std::uint32_t kv_end = q_pos_last + 1U;
-    const std::uint32_t kv_begin = (window > 0U && q_pos_first + 1U > window) ? (q_pos_first + 1U - window) : 0U;
+    const std::uint32_t kv_begin_raw =
+        (window > 0U && q_pos_first + 1U > window) ? (q_pos_first + 1U - window) : 0U;
+    const std::uint32_t kv_begin = (window > 0U && swa_align) ? (kv_begin_raw & ~31U) : kv_begin_raw;
 
     __shared__ __align__(16) std::uint16_t s_q[32][584];
     union KvOrScores {
@@ -1260,7 +1262,7 @@ __global__ __launch_bounds__(256) void mla_attn_flash_bf16_kernel(
                 const unsigned c8 = t & 7U;
                 const std::uint32_t tk = t0 + ti;
                 uint4 v = make_uint4(0U, 0U, 0U, 0U);
-                if (tk < kv_end) {
+                if (tk >= kv_begin_raw && tk < kv_end) {
                     const std::uint32_t slot = (window > 0U) ? (tk & ring_mask) : tk;
                     v = __ldg(reinterpret_cast<const uint4*>(
                                   latent + static_cast<std::size_t>(slot) * kMlaRow + d0) +
@@ -1352,7 +1354,7 @@ __global__ __launch_bounds__(256) void mla_attn_flash_bf16_kernel(
                 const unsigned c8 = t & 7U;
                 const std::uint32_t tk = t0 + ti;
                 uint4 v = make_uint4(0U, 0U, 0U, 0U);
-                if (tk < kv_end) {
+                if (tk >= kv_begin_raw && tk < kv_end) {
                     const std::uint32_t slot = (window > 0U) ? (tk & ring_mask) : tk;
                     v = __ldg(reinterpret_cast<const uint4*>(
                                   latent + static_cast<std::size_t>(slot) * kMlaRow + d0) +
@@ -1425,15 +1427,6 @@ __global__ __launch_bounds__(256) void mla_attn_flash_bf16_kernel(
     }
 }
 
-// BF16 Tensor Core Multi-Query FlashMLA Prefill Kernel v2 (BM=64 flattened queries x BN=32 keys, 16 warps = 4M x 4D):
-//   - Flattens (row, head) into contiguous query rows so H=64 packs 1 token x 64 heads (0% mask waste) and H=32 packs
-//     2 tokens x 32 heads (0.05% mask waste) with 100% contiguous Q reads & O writes and reverse-CTA causal balancing.
-//   - Holds Q permanently in registers (36 regs/thread = 0 B s_q SMEM) and O in registers (64 regs/thread).
-//   - Double-buffers the entire [32 keys x 576 dims] latent tile once per tile via 16B cp.async.cg into XOR-swizzled
-//     SMEM (zero Phase-3 global KV reload, 100% memory-compute overlap).
-//   - Uses ldmatrix.x4 (K & P) and ldmatrix.x4.trans (V) with bank-conflict-free swizzles across kv, red, and p.
-//   - Slashes full-CTA __syncthreads() from 36 -> 1 per 32 keys (plus 3 lightweight 4-warp named barriers per M-group).
-//   - Supports d_pos0 != nullptr natively (CUDA Graph capturable) + causal dense + SWA ring + learnable sinks.
 // BF16 Tensor Core Multi-Query FlashMLA Prefill Kernel v2 (BM=64 flattened queries x BN=32 keys, 8 warps = 4M x 2D):
 //   - Flattens (row, head) into contiguous query rows so H=64 packs 1 token x 64 heads (0% mask waste) and H=32 packs
 //     2 tokens x 32 heads (0.05% mask waste) with contiguous Q reads & streaming O writes and reverse-CTA causal balance.
@@ -1534,7 +1527,7 @@ __global__ __launch_bounds__(256, 1) void mla_attn_flash_bf16_v2_kernel(
     const std::uint32_t* __restrict__ sparse_lists, const std::uint32_t* __restrict__ sparse_counts,
     std::uint32_t list_stride, std::uint32_t rows, std::uint32_t heads, std::uint32_t pos0_arg,
     std::uint32_t window, std::uint32_t ring_mask, float scale,
-    const std::uint32_t* __restrict__ d_pos0) {
+    const std::uint32_t* __restrict__ d_pos0, bool swa_align) {
     const std::uint32_t total_q = rows * heads;
     std::uint32_t q_idx0 = 0U;
     std::uint32_t row_id = 0U;
@@ -1556,6 +1549,7 @@ __global__ __launch_bounds__(256, 1) void mla_attn_flash_bf16_v2_kernel(
 
     const std::uint32_t pos0 = (d_pos0 != nullptr) ? *d_pos0 : pos0_arg;
     std::uint32_t kv_begin = 0U;
+    std::uint32_t kv_begin_raw = 0U;
     std::uint32_t kv_end = 0U;
     std::uint32_t cta_max_rmin = 0U;
     std::uint32_t cta_min_rmax = 0U;
@@ -1566,7 +1560,16 @@ __global__ __launch_bounds__(256, 1) void mla_attn_flash_bf16_v2_kernel(
         const std::uint32_t r_first = q_idx0 / heads;
         const std::uint32_t r_last = (q_idx0 + q_count - 1U) / heads;
         kv_end = pos0 + r_last + 1U;
-        kv_begin = (window > 0U && pos0 + r_first + 1U > window) ? (pos0 + r_first + 1U - window) : 0U;
+        kv_begin_raw = (window > 0U && pos0 + r_first + 1U > window) ? (pos0 + r_first + 1U - window) : 0U;
+        // Chunk-invariant SWA tile start:
+        //   - When (heads & 63U) == 0U (e.g., Hy4.1 SWA H=64), every BM=64 CTA owns a single token row
+        //     (r_first == r_last == q_pos - pos0), so kv_begin_raw = max(0, q_pos + 1 - window) is already an
+        //     exact chunk-invariant absolute key boundary (keeping 16 unmasked tiles at W=512, zero extra tiles).
+        //   - When (heads & 63U) != 0U (multi-row CTAs such as H=32, 48, 13), CTA row packing phase depends on
+        //     (pos0 * heads) % 64; aligning kv_begin = kv_begin_raw & ~31U pins every 32-key tile to absolute
+        //     key boundaries [32*k .. 32*k + 31] regardless of chunk size or pos0.
+        const bool need_align = swa_align && ((heads & 63U) != 0U);
+        kv_begin = (window > 0U && need_align) ? (kv_begin_raw & ~31U) : kv_begin_raw;
         cta_max_rmin = (window > 0U && pos0 + r_last + 1U > window) ? (pos0 + r_last + 1U - window) : 0U;
         cta_min_rmax = (q_count == 64U) ? (pos0 + r_first + 1U) : 0U;
     } else if constexpr (SparseMode == 1) {
@@ -1632,9 +1635,9 @@ __global__ __launch_bounds__(256, 1) void mla_attn_flash_bf16_v2_kernel(
     const unsigned cp_swz = cp_sub ^ (cp_row & 7U);
     const std::uint32_t cp_row_off = (cp_row * 8U + cp_swz) * 16U;
 
-    auto issue_kv_stage = [&](unsigned stage, std::uint32_t tile_t0) {
+    auto issue_kv_stage = [&](unsigned stage, std::uint32_t tile_t0, std::uint32_t min_valid_tk) {
         const std::uint32_t tk = tile_t0 + cp_row;
-        const bool valid = (tk < kv_end);
+        const bool valid = (tk >= min_valid_tk) && (tk < kv_end);
         std::uint32_t slot = 0U;
         if (valid) {
             if constexpr (SparseMode == 0) {
@@ -1658,7 +1661,7 @@ __global__ __launch_bounds__(256, 1) void mla_attn_flash_bf16_v2_kernel(
 
     // Kick off KV tile 0 asynchronously BEFORE loading Q into registers (free prologue overlap!).
     if (num_tiles > 0U) {
-        issue_kv_stage(0U, kv_begin);
+        issue_kv_stage(0U, kv_begin, kv_begin_raw);
     }
 
     // 2. Load Q permanently into registers (18 K-tiles x 4 = 72 regs/thread; 0 B s_q SMEM).
@@ -1738,7 +1741,7 @@ __global__ __launch_bounds__(256, 1) void mla_attn_flash_bf16_v2_kernel(
         __syncthreads();
 
         if (tile + 1U < num_tiles) {
-            issue_kv_stage(nxt, t0 + 32U);
+            issue_kv_stage(nxt, t0 + 32U, 0U);
         }
 
         const std::uint32_t stage_off = cur * kKvStageBytes;
@@ -2329,6 +2332,11 @@ bool flash_mla_v2_enabled() {
 
 bool sparse_flash_mla_enabled() {
     static const bool enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_SPARSE_FLASH_MLA", true);
+    return enabled;
+}
+
+bool flash_mla_swa_align_enabled() {
+    static const bool enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_FLASH_MLA_SWA_ALIGN", true);
     return enabled;
 }
 
@@ -3062,6 +3070,7 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
         const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(p.latent) & 15U) == 0U) &&
                                ((reinterpret_cast<std::uintptr_t>(p.qt) & 3U) == 0U);
         if (p.sparse_lists == nullptr && p.rows >= 32U) {
+            const bool swa_align = flash_mla_swa_align_enabled();
             if (flash_mla_v2_enabled() && aligned16 &&
                 ::strix::cuda_core::launch_smem::ensure_smem(
                     reinterpret_cast<const void*>(mla_attn_flash_bf16_v2_kernel<0>), sizeof(FlashMlaV2Smem)) ==
@@ -3070,12 +3079,13 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
                 const dim3 grid((total_q + 63U) / 64U, 1U, 1U);
                 mla_attn_flash_bf16_v2_kernel<0><<<grid, 256U, sizeof(FlashMlaV2Smem), stream>>>(
                     p.qt, p.latent, p.sinks, p.out, nullptr, nullptr, 0U,
-                    p.rows, p.heads, p.pos0, p.window, p.ring_mask, p.scale, p.d_pos0);
+                    p.rows, p.heads, p.pos0, p.window, p.ring_mask, p.scale, p.d_pos0, swa_align);
                 return cudaGetLastError();
             }
             const dim3 grid((p.rows + 31U) / 32U, p.heads);
             mla_attn_flash_bf16_kernel<<<grid, 256U, 0, stream>>>(
-                p.qt, p.latent, p.sinks, p.out, p.rows, p.heads, p.pos0, p.window, p.ring_mask, p.scale, p.d_pos0);
+                p.qt, p.latent, p.sinks, p.out, p.rows, p.heads, p.pos0, p.window, p.ring_mask, p.scale, p.d_pos0,
+                swa_align);
             return cudaGetLastError();
         }
         if (p.sparse_lists != nullptr && p.sparse_counts != nullptr && p.rows > 8U && aligned16 &&
@@ -3088,7 +3098,7 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
                     const dim3 grid((total_q + 63U) / 64U, 1U, 1U);
                     mla_attn_flash_bf16_v2_kernel<1><<<grid, 256U, sizeof(FlashMlaV2Smem), stream>>>(
                         p.qt, p.latent, p.sinks, p.out, p.sparse_lists, p.sparse_counts, p.list_stride,
-                        p.rows, p.heads, p.pos0, 0U, 0U, p.scale, p.d_pos0);
+                        p.rows, p.heads, p.pos0, 0U, 0U, p.scale, p.d_pos0, false);
                     return cudaGetLastError();
                 }
             } else if (p.heads <= 32U) {
@@ -3108,7 +3118,7 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
                     const dim3 grid(p.rows, (p.heads + 63U) / 64U, 1U);
                     mla_attn_flash_bf16_v2_kernel<2><<<grid, 256U, sizeof(FlashMlaV2Smem), stream>>>(
                         p.qt, p.latent, p.sinks, p.out, p.sparse_lists, p.sparse_counts, p.list_stride,
-                        p.rows, p.heads, p.pos0, 0U, 0U, p.scale, p.d_pos0);
+                        p.rows, p.heads, p.pos0, 0U, 0U, p.scale, p.d_pos0, false);
                     return cudaGetLastError();
                 }
             }
