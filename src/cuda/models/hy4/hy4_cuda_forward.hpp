@@ -157,6 +157,8 @@ public:
     [[nodiscard]] const ::strix::exec::PrefillOperandPolicy& prefill_policy() const noexcept;
     [[nodiscard]] bool prefill_imma_active() const noexcept;
     [[nodiscard]] bool prefill_q8_imma_active() const noexcept;
+    [[nodiscard]] bool prefill_q8_split_pack_active() const noexcept;
+    [[nodiscard]] std::size_t q8_split_pack_tensors() const noexcept;
     void set_prefill_imma(bool on) noexcept;
     [[nodiscard]] bool parallel_csr_active() const noexcept;
     [[nodiscard]] std::uint32_t csr_max_blocks() const noexcept;

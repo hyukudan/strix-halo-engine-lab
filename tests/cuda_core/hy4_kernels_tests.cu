@@ -4003,6 +4003,146 @@ void run_flashmla_p2048_benchmarks(std::mt19937& rng) {
               << std::setprecision(2);
 }
 
+// ============================================================================================================
+// Test 11 (C2): Fused A8 g32 IMMA int4_g128 MoE Prefill v2 (5x16B cp.async.cg + ldmatrix.x4 + BN=128 down +
+//               vec4 combine) 0-ULP Parity vs CPU FMA Oracle
+// ============================================================================================================
+
+float a8_int4_g128_fma_oracle_row(const std::uint8_t* w_row, std::uint32_t width,
+                                  const std::int8_t* codes, const float* deltas, const std::int32_t* sums) {
+    const std::uint32_t groups128 = width / 128U;
+    float acc = 0.0F;
+    for (std::uint32_t grp = 0U; grp < groups128; ++grp) {
+        const std::uint8_t* blk = w_row + static_cast<std::size_t>(grp) * 68U;
+        float sc = 0.0F;
+        std::memcpy(&sc, blk, sizeof(float));
+        for (std::uint32_t sub = 0U; sub < 4U; ++sub) {
+            const std::uint32_t g32 = grp * 4U + sub;
+            int dot = 0;
+            for (std::uint32_t j = 0U; j < 32U; ++j) {
+                const std::uint32_t col = sub * 32U + j;
+                const std::uint8_t byte = blk[4U + (col >> 1U)];
+                const int nib = static_cast<int>((col & 1U) ? (byte >> 4U) : (byte & 0xFU));
+                dot += nib * static_cast<int>(codes[static_cast<std::size_t>(g32) * 32U + j]);
+            }
+            acc = std::fmaf(sc * deltas[g32], static_cast<float>(dot - 8 * sums[g32]), acc);
+        }
+    }
+    return acc;
+}
+
+void test_int4_g128_moe_imma_c2_parity(std::mt19937& rng) {
+    constexpr std::uint32_t L = 1536, I = 1536, E = 8, K = 4, R = 73;
+    const auto gate_h = make_g128_blocks(std::size_t{E} * I, L, rng, true);
+    const auto up_h = make_g128_blocks(std::size_t{E} * I, L, rng, true);
+    const auto down_h = make_g128_blocks(std::size_t{E} * L, I, rng, true);
+
+    std::normal_distribution<float> nd(0.0F, 0.8F);
+    std::uniform_real_distribution<float> wd(0.1F, 1.5F);
+    std::vector<float> x(std::size_t{R} * L);
+    for (float& v : x) v = nd(rng);
+    std::vector<std::uint32_t> routes(std::size_t{R} * K);
+    std::vector<float> rweights(std::size_t{R} * K);
+    for (std::uint32_t r = 0U; r < R; ++r) {
+        for (std::uint32_t k = 0U; k < K; ++k) {
+            // Skew expert 0 to >64 assignments (73 -> splits into 64 + 9 tiles!) while spreading others.
+            routes[std::size_t{r} * K + k] = (k == 0U) ? 0U : (1U + ((r + k * 2U) % (E - 1U)));
+            rweights[std::size_t{r} * K + k] = wd(rng);
+        }
+    }
+
+    DevBuf d_x(x.size() * 4ULL), d_gate(gate_h.size()), d_up(up_h.size()), d_down(down_h.size()),
+        d_routes(routes.size() * 4ULL), d_rw(rweights.size() * 4ULL),
+        d_rawdots(std::size_t{R} * K * L * 4ULL), d_comb(std::size_t{R} * L * 4ULL),
+        d_status(4ULL),
+        d_xc(std::size_t{R} * L), d_xd(std::size_t{R} * (L / 32U) * 4ULL), d_xs(std::size_t{R} * (L / 32U) * 4ULL),
+        d_ac(std::size_t{R} * K * I), d_ad(std::size_t{R} * K * (I / 32U) * 4ULL),
+        d_as(std::size_t{R} * K * (I / 32U) * 4ULL),
+        d_csr(cuda_g128::prefill_csr_workspace_bytes(R, K, E));
+    d_x.upload(x.data(), d_x.bytes);
+    d_gate.upload(gate_h.data(), d_gate.bytes);
+    d_up.upload(up_h.data(), d_up.bytes);
+    d_down.upload(down_h.data(), d_down.bytes);
+    d_routes.upload(routes.data(), d_routes.bytes);
+    d_rw.upload(rweights.data(), d_rw.bytes);
+    ck(cudaMemset(d_status.ptr, 0, 4ULL), "c2 clear status");
+
+    const auto csr = cuda_g128::bind_prefill_csr_plan(d_csr.ptr, R, K, E);
+    cuda_g128::MoeShape ms{L, I, E, K, R};
+    cuda_g128::MoeBindings mb{};
+    mb.input = d_x.as<float>();
+    mb.gate = d_gate.as<std::uint8_t>();
+    mb.up = d_up.as<std::uint8_t>();
+    mb.down = d_down.as<std::uint8_t>();
+    mb.routes = d_routes.as<std::uint32_t>();
+    mb.route_weights = d_rw.as<float>();
+    mb.rawdots = d_rawdots.as<float>();
+    mb.combined = d_comb.as<float>();
+    mb.status = d_status.as<std::uint32_t>();
+    mb.fused_gate_up = false;
+    mb.swiglu_limit = 10.0F;
+    mb.combine_mode = cuda_g128::CombineMode::bf16_steps;
+
+    cuda_g128::MoeA8Scratch a8s{};
+    a8s.x_codes = d_xc.as<std::int8_t>();
+    a8s.x_deltas = d_xd.as<float>();
+    a8s.x_sums = d_xs.as<std::int32_t>();
+    a8s.act_codes = d_ac.as<std::int8_t>();
+    a8s.act_deltas = d_ad.as<float>();
+    a8s.act_sums = d_as.as<std::int32_t>();
+
+    ck(cuda_g128::enqueue_moe_prefill_a8_imma(ms, mb, csr, a8s), "c2 moe prefill a8 imma");
+    ck(cudaDeviceSynchronize(), "c2 moe sync");
+
+    const auto gpu_raw = d_rawdots.download<float>(std::size_t{R} * K * L);
+    const auto gpu_comb = d_comb.download<float>(std::size_t{R} * L);
+    const auto gpu_stat = d_status.download<std::uint32_t>(1U);
+    expect(gpu_stat[0] == 0U, "c2 moe status != 0");
+
+    // Check sampled rows (0, 31, 63, 64, 72) across ALL L columns with 0-ULP bit-exact oracle!
+    const std::size_t row_stride_l = g128::row_block_bytes(L);
+    const std::size_t row_stride_i = g128::row_block_bytes(I);
+    const std::array<std::uint32_t, 5> sample_rows{0U, 31U, 63U, 64U, 72U};
+    std::size_t raw_diffs = 0U, comb_diffs = 0U;
+    std::vector<float> act_f(I);
+    for (const std::uint32_t r : sample_rows) {
+        const auto qx = a8::quantize_f32(std::span(x).subspan(std::size_t{r} * L, L));
+        std::vector<std::vector<float>> slot_raw(K, std::vector<float>(L));
+        for (std::uint32_t k = 0U; k < K; ++k) {
+            const std::uint32_t e = routes[std::size_t{r} * K + k];
+            for (std::uint32_t i = 0U; i < I; ++i) {
+                const std::uint8_t* gr = gate_h.data() + (std::size_t{e} * I + i) * row_stride_l;
+                const std::uint8_t* ur = up_h.data() + (std::size_t{e} * I + i) * row_stride_l;
+                const float gv = a8_int4_g128_fma_oracle_row(gr, L, qx.codes.data(), qx.deltas.data(), qx.sums.data());
+                const float uv = a8_int4_g128_fma_oracle_row(ur, L, qx.codes.data(), qx.deltas.data(), qx.sums.data());
+                act_f[i] = strix::moe::declared_math::swiglu_clamped(gv, uv, 10.0F);
+            }
+            const auto qa = a8::quantize_f32(act_f);
+            for (std::uint32_t d = 0U; d < L; ++d) {
+                const std::uint8_t* dr = down_h.data() + (std::size_t{e} * L + d) * row_stride_i;
+                const float ref_v = a8_int4_g128_fma_oracle_row(dr, I, qa.codes.data(), qa.deltas.data(), qa.sums.data());
+                slot_raw[k][d] = ref_v;
+                const float got_v = gpu_raw[(std::size_t{r} * K + k) * L + d];
+                if (std::bit_cast<std::uint32_t>(ref_v) != std::bit_cast<std::uint32_t>(got_v)) ++raw_diffs;
+            }
+        }
+        for (std::uint32_t d = 0U; d < L; ++d) {
+            float acc = 0.0F;
+            for (std::uint32_t k = 0U; k < K; ++k) {
+                const float term = strix::numeric::round_to_bf16(slot_raw[k][d] * rweights[std::size_t{r} * K + k]);
+                acc = strix::numeric::round_to_bf16(acc + term);
+            }
+            const float got_c = gpu_comb[std::size_t{r} * L + d];
+            if (std::bit_cast<std::uint32_t>(acc) != std::bit_cast<std::uint32_t>(got_c)) ++comb_diffs;
+        }
+    }
+    expect(raw_diffs == 0U && comb_diffs == 0U,
+           "C2 int4_g128 MoE IMMA v2 parity failed: raw_diffs=" + std::to_string(raw_diffs) +
+               " comb_diffs=" + std::to_string(comb_diffs));
+    std::cout << "[PASS] C2 int4_g128 MoE IMMA v2 (L=1536,I=1536,E=8,K=4,R=73): raw_diffs=" << raw_diffs
+              << " comb_diffs=" << comb_diffs << "\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4045,6 +4185,7 @@ int main(int argc, char** argv) {
             test_mla_ops_dpos0_graph_parity(rng);
             test_int4_g128_prefill_r2048_scaling(rng);
             test_q8_a8_prefill_c1_parity(rng);
+            test_int4_g128_moe_imma_c2_parity(rng);
             if (!check_only) {
                 if (prefill_r2048_only) {
                     run_prefill_r2048_benchmarks(rng);

@@ -8,6 +8,7 @@
 #include "int4_g128.cuh"
 
 #include "ptx.cuh"
+#include "strix/env_flags.hpp"
 #include "strix/moe/declared_exp.hpp"
 #include "strix/numeric/declared.hpp"
 
@@ -124,9 +125,14 @@ __device__ __forceinline__ void unpack_word_u8x4(std::uint32_t packed, std::uint
 }
 
 __device__ __forceinline__ std::uint32_t unpack4_nibbles_u8x4(std::uint32_t packed, unsigned hi_half) {
-    const std::uint32_t h = hi_half ? (packed >> 16U) : packed;
-    return (h & 0xFU) | (((h >> 4U) & 0xFU) << 8U) |
-           (((h >> 8U) & 0xFU) << 16U) | (((h >> 12U) & 0xFU) << 24U);
+    constexpr std::uint32_t kMask = 0x0F0F0F0FU;
+    const std::uint32_t even = packed & kMask;
+    const std::uint32_t odd = (packed >> 4U) & kMask;
+    return hi_half ? __byte_perm(even, odd, 0x7362U) : __byte_perm(even, odd, 0x5140U);
+}
+
+__device__ __forceinline__ void st_global_cs_f2(float* p, float a, float b) {
+    asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};\n" :: "l"(p), "f"(a), "f"(b));
 }
 
 __device__ __forceinline__ void resolve_gate_up_rows(
@@ -862,6 +868,67 @@ __global__ __launch_bounds__(kDecodeThreads) void moe_union_down_kernel(
 // ============================================================================================================
 // 3. Deterministic Weighted Combine Epilogue
 // ============================================================================================================
+
+template <CombineMode Mode>
+__global__ __launch_bounds__(256) void moe_combine_vec4_kernel(
+    const float* __restrict__ rawdots, const float* __restrict__ route_weights,
+    const float* __restrict__ base, std::uint32_t rows, std::uint32_t top_k, std::uint32_t hidden,
+    float* __restrict__ combined) {
+    const std::uint32_t hidden4 = hidden >> 2U;
+    const std::size_t idx4 = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total4 = static_cast<std::size_t>(rows) * hidden4;
+    if (idx4 >= total4) return;
+    const std::uint32_t r = static_cast<std::uint32_t>(idx4 / hidden4);
+    const std::uint32_t d4 = static_cast<std::uint32_t>(idx4 - static_cast<std::size_t>(r) * hidden4);
+    const float* rw = route_weights ? (route_weights + static_cast<std::size_t>(r) * top_k) : nullptr;
+    const auto* eo_base =
+        reinterpret_cast<const float4*>(rawdots + static_cast<std::size_t>(r) * top_k * hidden) + d4;
+
+    float a0 = 0.0F, a1 = 0.0F, a2 = 0.0F, a3 = 0.0F;
+    for (std::uint32_t k = 0U; k < top_k; ++k) {
+        const float4 e = __ldcs(eo_base + static_cast<std::size_t>(k) * hidden4);
+        const float w = rw ? __ldg(rw + k) : 1.0F;
+        if constexpr (Mode == CombineMode::fma_f32) {
+            a0 = __fmaf_rn(w, e.x, a0);
+            a1 = __fmaf_rn(w, e.y, a1);
+            a2 = __fmaf_rn(w, e.z, a2);
+            a3 = __fmaf_rn(w, e.w, a3);
+        } else if constexpr (Mode == CombineMode::bf16_steps) {
+            const float t0 = rw ? ::strix::numeric::round_to_bf16(e.x * w) : e.x;
+            const float t1 = rw ? ::strix::numeric::round_to_bf16(e.y * w) : e.y;
+            const float t2 = rw ? ::strix::numeric::round_to_bf16(e.z * w) : e.z;
+            const float t3 = rw ? ::strix::numeric::round_to_bf16(e.w * w) : e.w;
+            a0 = ::strix::numeric::round_to_bf16(a0 + t0);
+            a1 = ::strix::numeric::round_to_bf16(a1 + t1);
+            a2 = ::strix::numeric::round_to_bf16(a2 + t2);
+            a3 = ::strix::numeric::round_to_bf16(a3 + t3);
+        } else {
+            a0 = a0 + (w * e.x);
+            a1 = a1 + (w * e.y);
+            a2 = a2 + (w * e.z);
+            a3 = a3 + (w * e.w);
+        }
+    }
+    const float4 b = base ? reinterpret_cast<const float4*>(base)[idx4] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    float4 out{};
+    if constexpr (Mode == CombineMode::f32_steps_bf16) {
+        out.x = ::strix::numeric::round_to_bf16(base ? (a0 + b.x) : a0);
+        out.y = ::strix::numeric::round_to_bf16(base ? (a1 + b.y) : a1);
+        out.z = ::strix::numeric::round_to_bf16(base ? (a2 + b.z) : a2);
+        out.w = ::strix::numeric::round_to_bf16(base ? (a3 + b.w) : a3);
+    } else if constexpr (Mode == CombineMode::bf16_steps) {
+        out.x = base ? ::strix::numeric::round_to_bf16(a0 + b.x) : a0;
+        out.y = base ? ::strix::numeric::round_to_bf16(a1 + b.y) : a1;
+        out.z = base ? ::strix::numeric::round_to_bf16(a2 + b.z) : a2;
+        out.w = base ? ::strix::numeric::round_to_bf16(a3 + b.w) : a3;
+    } else {
+        out.x = base ? (a0 + b.x) : a0;
+        out.y = base ? (a1 + b.y) : a1;
+        out.z = base ? (a2 + b.z) : a2;
+        out.w = base ? (a3 + b.w) : a3;
+    }
+    reinterpret_cast<float4*>(combined)[idx4] = out;
+}
 
 template <CombineMode Mode>
 __global__ __launch_bounds__(256) void moe_combine_kernel(
@@ -2618,6 +2685,470 @@ __global__ __launch_bounds__(256) void a8_int4_g128_imma_down_kernel(
     }
 }
 
+// C2 v2: 5x16B cp.async.cg L2::evict_first + XOR-swizzled ldmatrix.x4 + pipelined mma_s8 gate/up + SwiGLU + A8 quant.
+// Requires 16B-aligned gate/up/x_codes and hidden % 512 == 0 (row_stride % 16 == 0 => 0 OOB bytes on 5x16B = 80B loads).
+// Static SMEM = 40.5 KiB (< 48 KiB -> 2 CTAs/SM), 0-ULP bit-exact vs v1!
+__global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_gate_up_swiglu_quant_v2_kernel(
+    const std::int8_t* __restrict__ x_codes, const float* __restrict__ x_deltas,
+    const std::int32_t* __restrict__ x_sums, const std::uint8_t* __restrict__ gate,
+    const std::uint8_t* __restrict__ up, PrefillCsrPlan csr, std::uint32_t hidden,
+    std::uint32_t intermediate, std::uint32_t top_k, bool fused_gate_up, float swiglu_limit,
+    std::int8_t* __restrict__ act_codes, float* __restrict__ act_deltas,
+    std::int32_t* __restrict__ act_sums, std::uint32_t* __restrict__ status) {
+    const std::uint32_t tid = blockIdx.y;
+    if (tid >= *csr.tile_count) return;
+    const std::uint32_t begin = csr.tile_begins[tid];
+    const std::uint32_t end = csr.tile_begins[tid + 1U];
+    const std::uint32_t count = end - begin;
+    if (count == 0U) return;
+
+    const std::uint32_t expert = csr.tile_experts[tid];
+    const std::uint32_t out0 = blockIdx.x * 64U;
+    const unsigned groups128 = hidden / kGroupSize;
+    const unsigned groups32 = hidden >> 5U;
+    const unsigned out_groups32 = intermediate >> 5U;
+    const std::size_t row_stride = static_cast<std::size_t>(groups128) * kBlockBytes;
+
+    union Smem {
+        struct {
+            __align__(16) uint4 a[2][kImmaTileM][8];          // 16,384 B (XOR-swizzled: w4 ^ (r & 7))
+            __align__(16) std::uint32_t w[2][2][64][20];      // 20,480 B (5x16B cp.async.cg, scales inline!)
+            __align__(16) float delta[2][kImmaTileM][4];      //  2,048 B
+            __align__(16) std::int32_t sum[2][kImmaTileM][4]; //  2,048 B
+        } main;
+        float act[kImmaTileM][65];                            // 16,640 B
+    };
+    __shared__ Smem sm;
+    __shared__ std::uint32_t s_rows[kImmaTileM];
+    __shared__ std::uint32_t s_slots[kImmaTileM];
+
+    const unsigned t = threadIdx.x;
+    if (t < count) {
+        s_rows[t] = csr.sorted_rows[begin + t];
+        s_slots[t] = csr.sorted_slots[begin + t];
+    } else if (t < kImmaTileM) {
+        s_rows[t] = csr.sorted_rows[begin];
+        s_slots[t] = csr.sorted_slots[begin];
+    }
+    __syncthreads();
+
+    const unsigned warp = t >> 5U;
+    const unsigned lane = t & 31U;
+    const unsigned wm = warp >> 2U;
+    const unsigned wn_pair = warp & 3U;
+    const unsigned g_lane = lane >> 2U;
+    const unsigned q_lane = lane & 3U;
+    const unsigned a_lane_row = lane & 15U;
+    const unsigned a_lane_c16 = lane >> 4U;
+    const bool active_m0 = (wm * 32U < count) && (out0 + wn_pair * 16U < intermediate);
+    const bool active_m1 = (wm * 32U + 16U < count) && (out0 + wn_pair * 16U < intermediate);
+
+    const std::uint64_t evict_pol = ptx::cp_async_streaming_policy();
+
+    auto issue_stage = [&](unsigned grp, unsigned buf) {
+#pragma unroll
+        for (unsigned k = 0U; k < 2U; ++k) {
+            const unsigned idx = t + k * 256U;
+            const unsigned r = idx >> 3U;
+            const unsigned w4 = idx & 7U;
+            const auto* src = x_codes + static_cast<std::size_t>(s_rows[r]) * hidden +
+                              static_cast<std::size_t>(grp) * kGroupSize + w4 * 16U;
+            ptx::cp_async16(&sm.main.a[buf][r][w4 ^ (r & 7U)], src);
+        }
+        if (t < kImmaTileM) {
+            const std::size_t idx4 = static_cast<std::size_t>(s_rows[t]) * (groups32 >> 2U) + grp;
+            ptx::cp_async16(sm.main.delta[buf][t], reinterpret_cast<const float4*>(x_deltas) + idx4);
+            ptx::cp_async16(sm.main.sum[buf][t], reinterpret_cast<const int4*>(x_sums) + idx4);
+        }
+        const std::size_t aligned_g_off =
+            static_cast<std::size_t>(grp) * kBlockBytes - static_cast<std::size_t>(grp & 3U) * 4ULL;
+#pragma unroll
+        for (unsigned p = 0U; p < 3U; ++p) {
+            const unsigned i = t + p * 256U;
+            if (i < 640U) {
+                const unsigned row_id = i / 5U;
+                const unsigned c5 = i - row_id * 5U;
+                const unsigned mi = row_id >> 6U;
+                const unsigned oi = row_id & 63U;
+                const std::uint32_t o = out0 + oi;
+                const std::uint32_t dst = ptx::smem_addr(&sm.main.w[buf][mi][oi][c5 * 4U]);
+                if (o < intermediate) {
+                    const std::uint8_t* g_row = nullptr;
+                    const std::uint8_t* u_row = nullptr;
+                    resolve_gate_up_rows(gate, up, fused_gate_up, expert, intermediate, o, row_stride, g_row, u_row);
+                    const std::uint8_t* src =
+                        (mi ? u_row : g_row) + aligned_g_off + static_cast<std::size_t>(c5) * 16ULL;
+                    ptx::cp_async16_streaming(dst, src, evict_pol);
+                } else {
+                    ptx::cp_async16_zfill(dst, nullptr, false);
+                }
+            }
+        }
+        ptx::cp_async_commit();
+    };
+
+    float acc_g[2][2][4];
+    float acc_u[2][2][4];
+#pragma unroll
+    for (unsigned mt = 0U; mt < 2U; ++mt)
+#pragma unroll
+        for (unsigned nt = 0U; nt < 2U; ++nt)
+#pragma unroll
+            for (unsigned el = 0U; el < 4U; ++el) {
+                acc_g[mt][nt][el] = 0.0F;
+                acc_u[mt][nt][el] = 0.0F;
+            }
+
+    issue_stage(0U, 0U);
+
+    for (unsigned grp = 0U; grp < groups128; ++grp) {
+        const unsigned cur = grp & 1U;
+        if (grp + 1U < groups128) {
+            issue_stage(grp + 1U, cur ^ 1U);
+            ptx::cp_async_wait<1>();
+        } else {
+            ptx::cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        if (active_m0) {
+            const unsigned n_base = wn_pair * 16U;
+            const unsigned w_shift = grp & 3U;
+            float sc_g0[2], sc_g1[2], sc_u0[2], sc_u1[2];
+#pragma unroll
+            for (unsigned nt = 0U; nt < 2U; ++nt) {
+                const unsigned c = n_base + nt * 8U + 2U * q_lane;
+                sc_g0[nt] = __uint_as_float(sm.main.w[cur][0][c][w_shift]);
+                sc_g1[nt] = __uint_as_float(sm.main.w[cur][0][c + 1U][w_shift]);
+                sc_u0[nt] = __uint_as_float(sm.main.w[cur][1][c][w_shift]);
+                sc_u1[nt] = __uint_as_float(sm.main.w[cur][1][c + 1U][w_shift]);
+            }
+            const unsigned r0 = wm * 32U + g_lane;
+            const unsigned r1 = r0 + 16U;
+            const unsigned r_ld0 = wm * 32U + a_lane_row;
+            const unsigned r_ld1 = r_ld0 + 16U;
+#pragma unroll
+            for (unsigned sub = 0U; sub < 4U; ++sub) {
+                const unsigned c16 = sub * 2U + a_lane_c16;
+                unsigned af0[4];
+                ptx::ldsm_x4(af0, &sm.main.a[cur][r_ld0][c16 ^ (r_ld0 & 7U)]);
+                const uint4 a0 = make_uint4(af0[0], af0[1], af0[2], af0[3]);
+                const float d0_0 = sm.main.delta[cur][r0][sub], d0_1 = sm.main.delta[cur][r0 + 8U][sub];
+                const int sum0_0 = 8 * sm.main.sum[cur][r0][sub], sum0_1 = 8 * sm.main.sum[cur][r0 + 8U][sub];
+                uint4 a1{};
+                float d1_0 = 0.0F, d1_1 = 0.0F;
+                int sum1_0 = 0, sum1_1 = 0;
+                if (active_m1) {
+                    unsigned af1[4];
+                    ptx::ldsm_x4(af1, &sm.main.a[cur][r_ld1][c16 ^ (r_ld1 & 7U)]);
+                    a1 = make_uint4(af1[0], af1[1], af1[2], af1[3]);
+                    d1_0 = sm.main.delta[cur][r1][sub];
+                    d1_1 = sm.main.delta[cur][r1 + 8U][sub];
+                    sum1_0 = 8 * sm.main.sum[cur][r1][sub];
+                    sum1_1 = 8 * sm.main.sum[cur][r1 + 8U][sub];
+                }
+                const unsigned w_lo_idx = w_shift + 1U + sub * 4U + (q_lane >> 1U);
+                const unsigned w_hi_idx = w_lo_idx + 2U;
+                const unsigned ql1 = q_lane & 1U;
+#pragma unroll
+                for (unsigned nt = 0U; nt < 2U; ++nt) {
+                    const unsigned wrow = n_base + nt * 8U + g_lane;
+                    const std::uint32_t bg0 = unpack4_nibbles_u8x4(sm.main.w[cur][0][wrow][w_lo_idx], ql1);
+                    const std::uint32_t bg1 = unpack4_nibbles_u8x4(sm.main.w[cur][0][wrow][w_hi_idx], ql1);
+                    const std::uint32_t bu0 = unpack4_nibbles_u8x4(sm.main.w[cur][1][wrow][w_lo_idx], ql1);
+                    const std::uint32_t bu1 = unpack4_nibbles_u8x4(sm.main.w[cur][1][wrow][w_hi_idx], ql1);
+                    int rg0[4], rg1[4], ru0[4], ru1[4];
+                    ptx::mma_s8(a0, static_cast<int>(bg0), static_cast<int>(bg1), rg0);
+                    ptx::mma_s8(a0, static_cast<int>(bu0), static_cast<int>(bu1), ru0);
+                    if (active_m1) {
+                        ptx::mma_s8(a1, static_cast<int>(bg0), static_cast<int>(bg1), rg1);
+                        ptx::mma_s8(a1, static_cast<int>(bu0), static_cast<int>(bu1), ru1);
+                    }
+                    const float sg0 = sc_g0[nt], sg1 = sc_g1[nt];
+                    const float su0 = sc_u0[nt], su1 = sc_u1[nt];
+                    acc_g[0][nt][0] = __fmaf_rn(sg0 * d0_0, static_cast<float>(rg0[0] - sum0_0), acc_g[0][nt][0]);
+                    acc_g[0][nt][1] = __fmaf_rn(sg1 * d0_0, static_cast<float>(rg0[1] - sum0_0), acc_g[0][nt][1]);
+                    acc_g[0][nt][2] = __fmaf_rn(sg0 * d0_1, static_cast<float>(rg0[2] - sum0_1), acc_g[0][nt][2]);
+                    acc_g[0][nt][3] = __fmaf_rn(sg1 * d0_1, static_cast<float>(rg0[3] - sum0_1), acc_g[0][nt][3]);
+                    acc_u[0][nt][0] = __fmaf_rn(su0 * d0_0, static_cast<float>(ru0[0] - sum0_0), acc_u[0][nt][0]);
+                    acc_u[0][nt][1] = __fmaf_rn(su1 * d0_0, static_cast<float>(ru0[1] - sum0_0), acc_u[0][nt][1]);
+                    acc_u[0][nt][2] = __fmaf_rn(su0 * d0_1, static_cast<float>(ru0[2] - sum0_1), acc_u[0][nt][2]);
+                    acc_u[0][nt][3] = __fmaf_rn(su1 * d0_1, static_cast<float>(ru0[3] - sum0_1), acc_u[0][nt][3]);
+                    if (active_m1) {
+                        acc_g[1][nt][0] = __fmaf_rn(sg0 * d1_0, static_cast<float>(rg1[0] - sum1_0), acc_g[1][nt][0]);
+                        acc_g[1][nt][1] = __fmaf_rn(sg1 * d1_0, static_cast<float>(rg1[1] - sum1_0), acc_g[1][nt][1]);
+                        acc_g[1][nt][2] = __fmaf_rn(sg0 * d1_1, static_cast<float>(rg1[2] - sum1_1), acc_g[1][nt][2]);
+                        acc_g[1][nt][3] = __fmaf_rn(sg1 * d1_1, static_cast<float>(rg1[3] - sum1_1), acc_g[1][nt][3]);
+                        acc_u[1][nt][0] = __fmaf_rn(su0 * d1_0, static_cast<float>(ru1[0] - sum1_0), acc_u[1][nt][0]);
+                        acc_u[1][nt][1] = __fmaf_rn(su1 * d1_0, static_cast<float>(ru1[1] - sum1_0), acc_u[1][nt][1]);
+                        acc_u[1][nt][2] = __fmaf_rn(su0 * d1_1, static_cast<float>(ru1[2] - sum1_1), acc_u[1][nt][2]);
+                        acc_u[1][nt][3] = __fmaf_rn(su1 * d1_1, static_cast<float>(ru1[3] - sum1_1), acc_u[1][nt][3]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active_m0) {
+        const unsigned r0 = wm * 32U + g_lane;
+#pragma unroll
+        for (unsigned nt = 0U; nt < 2U; ++nt) {
+            const unsigned c0 = wn_pair * 16U + nt * 8U + 2U * q_lane;
+            sm.act[r0][c0] = swiglu_clamped(acc_g[0][nt][0], acc_u[0][nt][0], swiglu_limit);
+            sm.act[r0][c0 + 1U] = swiglu_clamped(acc_g[0][nt][1], acc_u[0][nt][1], swiglu_limit);
+            sm.act[r0 + 8U][c0] = swiglu_clamped(acc_g[0][nt][2], acc_u[0][nt][2], swiglu_limit);
+            sm.act[r0 + 8U][c0 + 1U] = swiglu_clamped(acc_g[0][nt][3], acc_u[0][nt][3], swiglu_limit);
+            if (active_m1) {
+                sm.act[r0 + 16U][c0] = swiglu_clamped(acc_g[1][nt][0], acc_u[1][nt][0], swiglu_limit);
+                sm.act[r0 + 16U][c0 + 1U] = swiglu_clamped(acc_g[1][nt][1], acc_u[1][nt][1], swiglu_limit);
+                sm.act[r0 + 24U][c0] = swiglu_clamped(acc_g[1][nt][2], acc_u[1][nt][2], swiglu_limit);
+                sm.act[r0 + 24U][c0 + 1U] = swiglu_clamped(acc_g[1][nt][3], acc_u[1][nt][3], swiglu_limit);
+            }
+        }
+    }
+    __syncthreads();
+
+    const unsigned n_out_groups = (out0 + 32U < intermediate) ? 2U : 1U;
+    const unsigned total_work = count * n_out_groups;
+    for (unsigned idx = warp; idx < total_work; idx += 8U) {
+        const unsigned a = (n_out_groups == 2U) ? (idx >> 1U) : idx;
+        const unsigned og = (n_out_groups == 2U) ? (idx & 1U) : 0U;
+        const float v = sm.act[a][og * 32U + lane];
+        const bool bad = !isfinite(v);
+        if (__any_sync(0xFFFFFFFFU, bad)) {
+            if (lane == 0U && status != nullptr) atomicOr(status, 2U);
+        }
+        float amax = fabsf(v);
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const float other = __shfl_xor_sync(0xFFFFFFFFU, amax, d, 32);
+            amax = other > amax ? other : amax;
+        }
+        const float delta = (amax == 0.0F) ? 1.0F : __fdiv_rn(amax, 127.0F);
+        const float divided = __fdiv_rn(v, delta);
+        const float rounded = rintf(divided);
+        const float clamped = fminf(127.0F, fmaxf(-127.0F, rounded));
+        const std::int8_t q = static_cast<std::int8_t>(static_cast<int>(clamped));
+
+        const std::size_t assign = static_cast<std::size_t>(s_rows[a]) * top_k + s_slots[a];
+        act_codes[assign * intermediate + out0 + og * 32U + lane] = q;
+
+        int sum = static_cast<int>(q);
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            sum += __shfl_xor_sync(0xFFFFFFFFU, sum, d, 32);
+        }
+        if (lane == 0U) {
+            const std::size_t g_idx = assign * out_groups32 + (out0 >> 5U) + og;
+            act_deltas[g_idx] = delta;
+            act_sums[g_idx] = sum;
+        }
+    }
+}
+
+// C2 v2: BM=64 x BN=128 A8 g32 IMMA down projection (2x fewer CTAs & 2x fewer act_codes reloads vs BN=64!),
+// 5x16B cp.async.cg L2::evict_first, XOR-swizzled ldmatrix.x4, pipelined mma_s8, and st.global.cs.v2.f32!
+// Static SMEM = 40.25 KiB (< 48 KiB -> 2 CTAs/SM), 0-ULP bit-exact vs v1!
+__global__ __launch_bounds__(256, 2) void a8_int4_g128_imma_down_bn128_kernel(
+    const std::int8_t* __restrict__ act_codes, const float* __restrict__ act_deltas,
+    const std::int32_t* __restrict__ act_sums, const std::uint8_t* __restrict__ down,
+    PrefillCsrPlan csr, std::uint32_t hidden, std::uint32_t intermediate, std::uint32_t top_k,
+    float* __restrict__ rawdots) {
+    const std::uint32_t tid = blockIdx.y;
+    if (tid >= *csr.tile_count) return;
+    const std::uint32_t begin = csr.tile_begins[tid];
+    const std::uint32_t end = csr.tile_begins[tid + 1U];
+    const std::uint32_t count = end - begin;
+    if (count == 0U) return;
+
+    const std::uint32_t expert = csr.tile_experts[tid];
+    const std::uint32_t out0 = blockIdx.x * 128U;
+    const unsigned groups128 = intermediate / kGroupSize;
+    const unsigned groups32 = intermediate >> 5U;
+    const std::size_t row_stride = static_cast<std::size_t>(groups128) * kBlockBytes;
+
+    __shared__ __align__(16) uint4 smem_a[2][kImmaTileM][8];        // 16,384 B (XOR-swizzled: w4 ^ (r & 7))
+    __shared__ __align__(16) std::uint32_t smem_w[2][128][20];      // 20,480 B (5x16B cp.async.cg, scales inline!)
+    __shared__ __align__(16) float smem_delta[2][kImmaTileM][4];    //  2,048 B
+    __shared__ __align__(16) std::int32_t smem_sum[2][kImmaTileM][4]; // 2,048 B
+    __shared__ std::uint32_t s_assign[kImmaTileM];
+
+    const unsigned t = threadIdx.x;
+    if (t < count) {
+        s_assign[t] = csr.sorted_rows[begin + t] * top_k + csr.sorted_slots[begin + t];
+    } else if (t < kImmaTileM) {
+        s_assign[t] = csr.sorted_rows[begin] * top_k + csr.sorted_slots[begin];
+    }
+    __syncthreads();
+
+    const unsigned warp = t >> 5U;
+    const unsigned lane = t & 31U;
+    const unsigned wm = warp >> 2U;      // 0: rows 0..31, 1: rows 32..63
+    const unsigned wn = warp & 3U;       // 0..3: cols 0..31, 32..63, 64..95, 96..127 (4 N-tiles/warp!)
+    const unsigned g_lane = lane >> 2U;
+    const unsigned q_lane = lane & 3U;
+    const unsigned a_lane_row = lane & 15U;
+    const unsigned a_lane_c16 = lane >> 4U;
+    const bool active_m0 = (wm * 32U < count) && (out0 + wn * 32U < hidden);
+    const bool active_m1 = (wm * 32U + 16U < count) && (out0 + wn * 32U < hidden);
+
+    const std::uint64_t evict_pol = ptx::cp_async_streaming_policy();
+
+    auto issue_stage = [&](unsigned grp, unsigned buf) {
+#pragma unroll
+        for (unsigned k = 0U; k < 2U; ++k) {
+            const unsigned idx = t + k * 256U;
+            const unsigned r = idx >> 3U;
+            const unsigned w4 = idx & 7U;
+            const auto* src = act_codes + static_cast<std::size_t>(s_assign[r]) * intermediate +
+                              static_cast<std::size_t>(grp) * kGroupSize + w4 * 16U;
+            ptx::cp_async16(&smem_a[buf][r][w4 ^ (r & 7U)], src);
+        }
+        if (t < kImmaTileM) {
+            const std::size_t idx4 = static_cast<std::size_t>(s_assign[t]) * (groups32 >> 2U) + grp;
+            ptx::cp_async16(smem_delta[buf][t], reinterpret_cast<const float4*>(act_deltas) + idx4);
+            ptx::cp_async16(smem_sum[buf][t], reinterpret_cast<const int4*>(act_sums) + idx4);
+        }
+        const std::size_t aligned_g_off =
+            static_cast<std::size_t>(grp) * kBlockBytes - static_cast<std::size_t>(grp & 3U) * 4ULL;
+#pragma unroll
+        for (unsigned p = 0U; p < 3U; ++p) {
+            const unsigned i = t + p * 256U;
+            if (i < 640U) {
+                const unsigned oi = i / 5U;
+                const unsigned c5 = i - oi * 5U;
+                const std::uint32_t o = out0 + oi;
+                const std::uint32_t dst = ptx::smem_addr(&smem_w[buf][oi][c5 * 4U]);
+                if (o < hidden) {
+                    const std::uint8_t* src =
+                        down + (static_cast<std::size_t>(expert) * hidden + o) * row_stride +
+                        aligned_g_off + static_cast<std::size_t>(c5) * 16ULL;
+                    ptx::cp_async16_streaming(dst, src, evict_pol);
+                } else {
+                    ptx::cp_async16_zfill(dst, nullptr, false);
+                }
+            }
+        }
+        ptx::cp_async_commit();
+    };
+
+    float acc[2][4][4];
+#pragma unroll
+    for (unsigned mt = 0U; mt < 2U; ++mt)
+#pragma unroll
+        for (unsigned nt = 0U; nt < 4U; ++nt)
+#pragma unroll
+            for (unsigned el = 0U; el < 4U; ++el) acc[mt][nt][el] = 0.0F;
+
+    issue_stage(0U, 0U);
+
+    for (unsigned grp = 0U; grp < groups128; ++grp) {
+        const unsigned cur = grp & 1U;
+        if (grp + 1U < groups128) {
+            issue_stage(grp + 1U, cur ^ 1U);
+            ptx::cp_async_wait<1>();
+        } else {
+            ptx::cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        if (active_m0) {
+            const unsigned n_base = wn * 32U;
+            const unsigned w_shift = grp & 3U;
+            float sc0[4], sc1[4];
+#pragma unroll
+            for (unsigned nt = 0U; nt < 4U; ++nt) {
+                const unsigned c = n_base + nt * 8U + 2U * q_lane;
+                sc0[nt] = __uint_as_float(smem_w[cur][c][w_shift]);
+                sc1[nt] = __uint_as_float(smem_w[cur][c + 1U][w_shift]);
+            }
+            const unsigned r0 = wm * 32U + g_lane;
+            const unsigned r1 = r0 + 16U;
+            const unsigned r_ld0 = wm * 32U + a_lane_row;
+            const unsigned r_ld1 = r_ld0 + 16U;
+#pragma unroll
+            for (unsigned sub = 0U; sub < 4U; ++sub) {
+                const unsigned c16 = sub * 2U + a_lane_c16;
+                unsigned af0[4];
+                ptx::ldsm_x4(af0, &smem_a[cur][r_ld0][c16 ^ (r_ld0 & 7U)]);
+                const uint4 a0 = make_uint4(af0[0], af0[1], af0[2], af0[3]);
+                const float d0_0 = smem_delta[cur][r0][sub], d0_1 = smem_delta[cur][r0 + 8U][sub];
+                const int sum0_0 = 8 * smem_sum[cur][r0][sub], sum0_1 = 8 * smem_sum[cur][r0 + 8U][sub];
+                uint4 a1{};
+                float d1_0 = 0.0F, d1_1 = 0.0F;
+                int sum1_0 = 0, sum1_1 = 0;
+                if (active_m1) {
+                    unsigned af1[4];
+                    ptx::ldsm_x4(af1, &smem_a[cur][r_ld1][c16 ^ (r_ld1 & 7U)]);
+                    a1 = make_uint4(af1[0], af1[1], af1[2], af1[3]);
+                    d1_0 = smem_delta[cur][r1][sub];
+                    d1_1 = smem_delta[cur][r1 + 8U][sub];
+                    sum1_0 = 8 * smem_sum[cur][r1][sub];
+                    sum1_1 = 8 * smem_sum[cur][r1 + 8U][sub];
+                }
+                const unsigned w_lo_idx = w_shift + 1U + sub * 4U + (q_lane >> 1U);
+                const unsigned w_hi_idx = w_lo_idx + 2U;
+                const unsigned ql1 = q_lane & 1U;
+#pragma unroll
+                for (unsigned nt = 0U; nt < 4U; ++nt) {
+                    const unsigned wrow = n_base + nt * 8U + g_lane;
+                    const std::uint32_t b0 = unpack4_nibbles_u8x4(smem_w[cur][wrow][w_lo_idx], ql1);
+                    const std::uint32_t b1 = unpack4_nibbles_u8x4(smem_w[cur][wrow][w_hi_idx], ql1);
+                    int raw0[4], raw1[4];
+                    ptx::mma_s8(a0, static_cast<int>(b0), static_cast<int>(b1), raw0);
+                    if (active_m1) {
+                        ptx::mma_s8(a1, static_cast<int>(b0), static_cast<int>(b1), raw1);
+                    }
+                    const float s0 = sc0[nt], s1 = sc1[nt];
+                    acc[0][nt][0] = __fmaf_rn(s0 * d0_0, static_cast<float>(raw0[0] - sum0_0), acc[0][nt][0]);
+                    acc[0][nt][1] = __fmaf_rn(s1 * d0_0, static_cast<float>(raw0[1] - sum0_0), acc[0][nt][1]);
+                    acc[0][nt][2] = __fmaf_rn(s0 * d0_1, static_cast<float>(raw0[2] - sum0_1), acc[0][nt][2]);
+                    acc[0][nt][3] = __fmaf_rn(s1 * d0_1, static_cast<float>(raw0[3] - sum0_1), acc[0][nt][3]);
+                    if (active_m1) {
+                        acc[1][nt][0] = __fmaf_rn(s0 * d1_0, static_cast<float>(raw1[0] - sum1_0), acc[1][nt][0]);
+                        acc[1][nt][1] = __fmaf_rn(s1 * d1_0, static_cast<float>(raw1[1] - sum1_0), acc[1][nt][1]);
+                        acc[1][nt][2] = __fmaf_rn(s0 * d1_1, static_cast<float>(raw1[2] - sum1_1), acc[1][nt][2]);
+                        acc[1][nt][3] = __fmaf_rn(s1 * d1_1, static_cast<float>(raw1[3] - sum1_1), acc[1][nt][3]);
+                    }
+                }
+            }
+        }
+        if (grp + 1U < groups128) __syncthreads();
+    }
+
+    if (active_m0) {
+        const bool aligned8 = ((reinterpret_cast<std::uintptr_t>(rawdots) & 7U) == 0U) && ((hidden & 1U) == 0U);
+        const unsigned r0 = wm * 32U + g_lane;
+#pragma unroll
+        for (unsigned nt = 0U; nt < 4U; ++nt) {
+            const std::uint32_t o0 = out0 + wn * 32U + nt * 8U + 2U * q_lane;
+            auto emit_row = [&](unsigned r, float v0, float v1) {
+                if (r < count) {
+                    const std::size_t assign = s_assign[r];
+                    if (aligned8 && o0 + 1U < hidden) {
+                        st_global_cs_f2(rawdots + assign * hidden + o0, v0, v1);
+                    } else {
+                        if (o0 < hidden) rawdots[assign * hidden + o0] = v0;
+                        if (o0 + 1U < hidden) rawdots[assign * hidden + o0 + 1U] = v1;
+                    }
+                }
+            };
+            emit_row(r0, acc[0][nt][0], acc[0][nt][1]);
+            emit_row(r0 + 8U, acc[0][nt][2], acc[0][nt][3]);
+            if (active_m1) {
+                emit_row(r0 + 16U, acc[1][nt][0], acc[1][nt][1]);
+                emit_row(r0 + 24U, acc[1][nt][2], acc[1][nt][3]);
+            }
+        }
+    }
+}
+
+bool int4_moe_prefill_v2_enabled() {
+    static const bool on = ::strix::envcfg::strict_flag("STRIX_CUDA_INT4_MOE_PREFILL_V2", true);
+    return on;
+}
+
 bool valid_moe_shape_bindings(const MoeShape& s, const MoeBindings& b) noexcept {
     if (s.hidden == 0U || s.intermediate == 0U || (s.hidden % kGroupSize) != 0U ||
         (s.intermediate % kGroupSize) != 0U || s.experts == 0U || s.top_k == 0U || s.rows == 0U) {
@@ -2687,6 +3218,35 @@ cudaError_t enqueue_moe_combine(std::uint32_t rows, std::uint32_t top_k, std::ui
                                 const float* base, float* combined, cudaStream_t stream) {
     if (rows == 0U || top_k == 0U || hidden == 0U || rawdots == nullptr || combined == nullptr) {
         return cudaErrorInvalidValue;
+    }
+    const bool vec4_ok = ((hidden & 3U) == 0U) &&
+                         ((reinterpret_cast<std::uintptr_t>(rawdots) & 15U) == 0U) &&
+                         ((reinterpret_cast<std::uintptr_t>(combined) & 15U) == 0U) &&
+                         (base == nullptr || ((reinterpret_cast<std::uintptr_t>(base) & 15U) == 0U));
+    if (vec4_ok) {
+        const std::size_t total4 = static_cast<std::size_t>(rows) * (hidden >> 2U);
+        const unsigned blocks4 = static_cast<unsigned>((total4 + 255U) / 256U);
+        switch (mode) {
+        case CombineMode::plain_f32:
+            moe_combine_vec4_kernel<CombineMode::plain_f32><<<blocks4, 256, 0, stream>>>(
+                rawdots, route_weights, base, rows, top_k, hidden, combined);
+            break;
+        case CombineMode::bf16_steps:
+            moe_combine_vec4_kernel<CombineMode::bf16_steps><<<blocks4, 256, 0, stream>>>(
+                rawdots, route_weights, base, rows, top_k, hidden, combined);
+            break;
+        case CombineMode::f32_steps_bf16:
+            moe_combine_vec4_kernel<CombineMode::f32_steps_bf16><<<blocks4, 256, 0, stream>>>(
+                rawdots, route_weights, base, rows, top_k, hidden, combined);
+            break;
+        case CombineMode::fma_f32:
+            moe_combine_vec4_kernel<CombineMode::fma_f32><<<blocks4, 256, 0, stream>>>(
+                rawdots, route_weights, base, rows, top_k, hidden, combined);
+            break;
+        default:
+            return cudaErrorInvalidValue;
+        }
+        return cudaGetLastError();
     }
     const std::size_t total = static_cast<std::size_t>(rows) * hidden;
     const unsigned blocks = static_cast<unsigned>((total + 255U) / 256U);
@@ -2927,15 +3487,35 @@ cudaError_t enqueue_moe_prefill_a8_imma(const MoeShape& s, const MoeBindings& b,
     const auto bound64 = static_cast<std::uint32_t>(assign < tight64 ? assign : tight64);
     const std::uint32_t launch_tiles64 = (bound64 < csr.max_tiles) ? bound64 : csr.max_tiles;
 
+    const bool v2_on = int4_moe_prefill_v2_enabled();
+    const bool gu_v2_ok = v2_on && ((s.hidden % 512U) == 0U) &&
+                          ((reinterpret_cast<std::uintptr_t>(b.gate) & 15U) == 0U) &&
+                          (b.fused_gate_up || ((reinterpret_cast<std::uintptr_t>(b.up) & 15U) == 0U)) &&
+                          ((reinterpret_cast<std::uintptr_t>(a8.x_codes) & 15U) == 0U);
     const dim3 gu_grid((s.intermediate + 63U) / 64U, launch_tiles64);
-    a8_int4_g128_imma_gate_up_swiglu_quant_kernel<<<gu_grid, 256, 0, stream>>>(
-        a8.x_codes, a8.x_deltas, a8.x_sums, b.gate, b.up, csr, s.hidden, s.intermediate, s.top_k,
-        b.fused_gate_up, b.swiglu_limit, a8.act_codes, a8.act_deltas, a8.act_sums, b.status);
+    if (gu_v2_ok) {
+        a8_int4_g128_imma_gate_up_swiglu_quant_v2_kernel<<<gu_grid, 256, 0, stream>>>(
+            a8.x_codes, a8.x_deltas, a8.x_sums, b.gate, b.up, csr, s.hidden, s.intermediate, s.top_k,
+            b.fused_gate_up, b.swiglu_limit, a8.act_codes, a8.act_deltas, a8.act_sums, b.status);
+    } else {
+        a8_int4_g128_imma_gate_up_swiglu_quant_kernel<<<gu_grid, 256, 0, stream>>>(
+            a8.x_codes, a8.x_deltas, a8.x_sums, b.gate, b.up, csr, s.hidden, s.intermediate, s.top_k,
+            b.fused_gate_up, b.swiglu_limit, a8.act_codes, a8.act_deltas, a8.act_sums, b.status);
+    }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
 
-    const dim3 dn_grid((s.hidden + 63U) / 64U, launch_tiles64);
-    a8_int4_g128_imma_down_kernel<<<dn_grid, 256, 0, stream>>>(
-        a8.act_codes, a8.act_deltas, a8.act_sums, b.down, csr, s.hidden, s.intermediate, s.top_k, b.rawdots);
+    const bool dn_v2_ok = v2_on && (s.hidden >= 128U) && ((s.intermediate % 512U) == 0U) &&
+                          ((reinterpret_cast<std::uintptr_t>(b.down) & 15U) == 0U) &&
+                          ((reinterpret_cast<std::uintptr_t>(a8.act_codes) & 15U) == 0U);
+    if (dn_v2_ok) {
+        const dim3 dn_grid128((s.hidden + 127U) / 128U, launch_tiles64);
+        a8_int4_g128_imma_down_bn128_kernel<<<dn_grid128, 256, 0, stream>>>(
+            a8.act_codes, a8.act_deltas, a8.act_sums, b.down, csr, s.hidden, s.intermediate, s.top_k, b.rawdots);
+    } else {
+        const dim3 dn_grid((s.hidden + 63U) / 64U, launch_tiles64);
+        a8_int4_g128_imma_down_kernel<<<dn_grid, 256, 0, stream>>>(
+            a8.act_codes, a8.act_deltas, a8.act_sums, b.down, csr, s.hidden, s.intermediate, s.top_k, b.rawdots);
+    }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
 
     if (b.combined != nullptr) {
