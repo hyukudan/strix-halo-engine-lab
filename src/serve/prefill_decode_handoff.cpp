@@ -415,10 +415,10 @@ HandoffOutcome PrefillDecodeReceiver::receive(dist::Transport& link,
                 }
                 if (check.state == DedupState::committed && check.record) {
                     published_slot_id = check.record->committed_slot_id;
-                    duplicate_committed = true;
-                    lease->published = true;
-                    return;
                 }
+                duplicate_committed = true;
+                lease->published = true;
+                return;
             }
             // Final atomic dedup guard before calling backend publish_landing().
             const auto existing = ledger_.lookup(req.id, req.binding);

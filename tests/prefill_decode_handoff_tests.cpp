@@ -1000,6 +1000,72 @@ void test_midstream_cancellation_releases_lease() {
             "stats JSON must report committed=1");
 }
 
+// ------------------------------------------------------------------------------------------------
+// Test 6: Wire-level duplicate discard lease survives FIFO dedup-ledger eviction between reserve()
+// and publish() without falling through to publish_landing(..., nullptr, ...).
+// ------------------------------------------------------------------------------------------------
+void test_duplicate_discard_after_fifo_eviction() {
+    MockWorker worker_p("worker-P", 4, make_model_pieces());
+    MockWorker worker_d("worker-D", 4, make_model_pieces());
+    serve::PrefillDecodeSender sender(worker_p);
+    serve::PrefillDecodeReceiver receiver(worker_d, /*dedup_capacity=*/2);
+
+    const serve::PrefillDecodeHandoffJob job1{6001, {1, 2, 3, 4, 5, 6, 7, 8}, {4, 8}, 2};
+    const serve::PrefillDecodeHandoffJob job2{6002, {9, 10, 11, 12, 13, 14, 15, 16}, {4, 8}, 2};
+    const serve::PrefillDecodeHandoffJob job3{6003, {17, 18, 19, 20, 21, 22, 23, 24}, {4, 8}, 2};
+
+    const auto run_transfer = [&](const serve::PrefillDecodeHandoffJob& j, serve::HandoffOutcome& recv_out) {
+        Mailboxes boxes;
+        LoopbackEnd lp(boxes, 0), ld(boxes, 1);
+        std::thread td([&] { recv_out = receiver.receive(ld, j, &worker_p.contract()); });
+        const auto send_out = sender.send(lp, j, &worker_d.contract());
+        td.join();
+        return send_out;
+    };
+
+    // 1. Commit job1 initially.
+    serve::HandoffOutcome recv1;
+    const auto send1 = run_transfer(job1, recv1);
+    require(send1.status == serve::HandoffStatus::committed && recv1.status == serve::HandoffStatus::committed,
+            "initial job1 commit must succeed");
+    const auto slot1 = recv1.committed_slot_id;
+    require(slot1 != 0U && worker_d.publish_count.load() == 1U, "job1 published exactly once");
+
+    // 2. Start a wire-level duplicate of job1. Once worker_p enters advance_layers(), worker_d's
+    //    reserve() has already returned an is_duplicate_discard lease (lease->slot == nullptr)
+    //    with published_slot_id == slot1. Evict job1 from the capacity-2 FIFO dedup ledger by
+    //    committing job2 and job3 BEFORE job1's duplicate reaches publish()!
+    std::atomic<bool> evicted{false};
+    worker_p.on_advance_layers = [&](std::uint64_t, std::uint64_t) {
+        if (evicted.exchange(true)) return;
+        serve::HandoffOutcome r2, r3;
+        const auto s2 = run_transfer(job2, r2);
+        const auto s3 = run_transfer(job3, r3);
+        require(s2.status == serve::HandoffStatus::committed && r2.status == serve::HandoffStatus::committed,
+                "job2 commit during duplicate stream must succeed");
+        require(s3.status == serve::HandoffStatus::committed && r3.status == serve::HandoffStatus::committed,
+                "job3 commit during duplicate stream must succeed");
+        const auto binding1 = serve::make_prefill_decode_binding(
+            worker_d.contract(), job1.prompt_tokens, job1.lookahead_rows);
+        require(receiver.lookup_committed(job1.request_id, binding1).state == serve::DedupState::unknown,
+                "job1 must be FIFO-evicted from capacity-2 dedup ledger before duplicate publish()");
+    };
+
+    serve::HandoffOutcome dup_recv;
+    const auto dup_send = run_transfer(job1, dup_recv);
+    worker_p.on_advance_layers = {};
+
+    require(evicted.load(), "FIFO eviction hook must have executed during duplicate stream");
+    require(dup_send.status == serve::HandoffStatus::committed,
+            "duplicate sender must still receive clean commit ACK after FIFO eviction");
+    require(dup_recv.status == serve::HandoffStatus::deduplicated && dup_recv.deduplicated,
+            "is_duplicate_discard must return deduplicated even after FIFO eviction");
+    require(dup_recv.committed_slot_id == slot1,
+            "is_duplicate_discard must preserve committed_slot_id captured at reserve()");
+    require(worker_d.publish_count.load() == 3U,
+            "is_duplicate_discard must never fall through to publish_landing(..., nullptr, ...)");
+}
+
 } // namespace
 
 int main() {
@@ -1009,6 +1075,7 @@ int main() {
         test_uncertain_ack_and_request_id_deduplication();
         test_fail_closed_mismatches();
         test_midstream_cancellation_releases_lease();
+        test_duplicate_discard_after_fifo_eviction();
     } catch (const std::exception& e) {
         std::cerr << "prefill_decode_handoff_tests: FAILED: " << e.what() << '\n';
         return 1;
