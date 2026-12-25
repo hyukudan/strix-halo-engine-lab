@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 
 #include <cerrno>
@@ -124,10 +125,12 @@ void close_fd(int fd) { ::close(fd); }
 struct RowReader::OpenFile {
     std::filesystem::path path;
     int fd = -1;
+    int buffered_fd = -1;
     bool direct = false;
     std::uint64_t file_bytes = 0;
     OpenFile() = default;
     ~OpenFile() {
+        if (buffered_fd >= 0) close_fd(buffered_fd);
         if (fd >= 0) close_fd(fd);
     }
     OpenFile(const OpenFile&) = delete;
@@ -366,6 +369,10 @@ void RowReader::init(const std::filesystem::path* default_file, const ReaderOpti
     // A row spans at most two pages of the direct path's page buffer.
     require(threads >= 1 && threads <= 256 && !tables_.empty() && row_bytes_ >= 1U && row_bytes_ <= page_size,
             "Engram reader configuration");
+    require(std::isfinite(options.adaptive_direct.min_misses_per_page) &&
+                options.adaptive_direct.min_misses_per_page >= 0.0,
+            "Engram adaptive direct policy configuration");
+    adaptive_direct_ = options.adaptive_direct;
     cache_i8_bf16_ = options.cache_i8_bf16;
     disk_row_scale_ = options.disk_row_scale;
     if (options.snapshot.has_value()) {
@@ -480,6 +487,87 @@ void RowReader::ensure_workers() {
     worker_thread_count_.store(threads_.size(), std::memory_order_release);
 }
 
+bool RowReader::ensure_buffered_fds(std::span<const RowRequest> todo) noexcept {
+    for (const auto& r : todo) {
+        OpenFile& f = *files_[table_file_[r.table]];
+        if (!f.direct || f.buffered_fd >= 0) continue;
+#if defined(_WIN32)
+        f.buffered_fd = open_rows_file(f.path, false);
+#else
+        f.buffered_fd = ::open(f.path.c_str(), O_RDONLY | O_CLOEXEC);
+#endif
+        if (f.buffered_fd < 0) return false;
+    }
+    return true;
+}
+
+bool RowReader::classify_buffered_batch(std::span<const RowRequest> todo,
+                                        std::span<const std::uint64_t> unique_keys) {
+    if (adaptive_direct_.mode != DirectIoMode::adaptive) return false;
+    if (todo.size() < adaptive_direct_.min_unique_misses) return false;
+    bool any_direct = false;
+    for (const auto& r : todo) {
+        if (files_[table_file_[r.table]]->direct) {
+            any_direct = true;
+            break;
+        }
+    }
+    if (!any_direct) return false;
+
+    adaptive_keys_.clear();
+    if (!unique_keys.empty()) {
+        adaptive_keys_.assign(unique_keys.begin(), unique_keys.end());
+    } else {
+        adaptive_keys_.reserve(todo.size());
+        for (const auto& r : todo) {
+            adaptive_keys_.push_back(make_cache_key(table_file_[r.table], offset_of(r)));
+        }
+    }
+    std::sort(adaptive_keys_.begin(), adaptive_keys_.end());
+    if (unique_keys.empty()) {
+        adaptive_keys_.erase(std::unique(adaptive_keys_.begin(), adaptive_keys_.end()), adaptive_keys_.end());
+    }
+    const std::size_t unique_misses = adaptive_keys_.size();
+    if (unique_misses < adaptive_direct_.min_unique_misses) return false;
+
+    // Keys are sorted by (file_index, offset) and row_bytes_ <= 4096 is constant across all rows,
+    // so each row's 4 KiB page span [p0, p1] has non-decreasing endpoints; one linear pass counts
+    // the exact number of distinct 4 KiB pages touched by O_DIRECT.
+    std::size_t distinct_pages = 0U;
+    std::uint32_t prev_fi = 0xFFFFFFFFU;
+    std::uint64_t prev_page = 0ULL;
+    for (const std::uint64_t key : adaptive_keys_) {
+        const std::uint32_t fi = static_cast<std::uint32_t>(key >> 56U);
+        const std::uint64_t off = key & 0x00FFFFFFFFFFFFFFULL;
+        const std::uint64_t p0 = off >> 12U;
+        const std::uint64_t p1 = (off + static_cast<std::uint64_t>(row_bytes_) - 1ULL) >> 12U;
+        if (fi != prev_fi) {
+            prev_fi = fi;
+            ++distinct_pages;
+            prev_page = p0;
+            if (p1 > prev_page) {
+                ++distinct_pages;
+                prev_page = p1;
+            }
+        } else {
+            if (p0 > prev_page) {
+                ++distinct_pages;
+                prev_page = p0;
+            }
+            if (p1 > prev_page) {
+                ++distinct_pages;
+                prev_page = p1;
+            }
+        }
+    }
+    const AdaptiveBatchMetrics metrics{
+        .unique_misses = unique_misses,
+        .distinct_pages = distinct_pages,
+        .row_bytes = row_bytes_,
+    };
+    return should_use_buffered_read(adaptive_direct_, metrics);
+}
+
 RowReader::~RowReader() {
     if (prefetcher_) {
         prefetcher_->stop();
@@ -554,15 +642,17 @@ void RowReader::write_decoded_row(const std::uint8_t* disk_src, std::uint8_t* ou
                                row_bytes_ / 2U);
 }
 
-void RowReader::read_one(const RowRequest& r, std::uint8_t* out, std::uint8_t* page) {
+void RowReader::read_one(const RowRequest& r, std::uint8_t* out, std::uint8_t* page, bool force_buffered) {
     if (r.table >= tables_.size() || r.row >= tables_[r.table].rows) throw std::out_of_range("Engram row out of range");
     const OpenFile& f = *files_[table_file_[r.table]];
     const std::uint64_t offset = tables_[r.table].file_offset + r.row * row_bytes_;
-    if (!f.direct) {
+    const bool use_direct = f.direct && !(force_buffered && f.buffered_fd >= 0);
+    if (!use_direct) {
+        const int fd = f.direct ? f.buffered_fd : f.fd;
         std::uint8_t* const dst = cache_i8_bf16_ ? page : out;
         std::size_t got = 0;
         while (got < row_bytes_) {
-            const auto n = read_at(f.fd, dst + got, row_bytes_ - got, offset + got);
+            const auto n = read_at(fd, dst + got, row_bytes_ - got, offset + got);
             if (n <= 0) throw std::runtime_error("Engram row read failed");
             got += static_cast<std::size_t>(n);
         }
@@ -601,6 +691,7 @@ void RowReader::worker() {
     for (;;) {
         std::span<const RowRequest> batch;
         std::uint8_t* out = nullptr;
+        bool buffered = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             // A late worker must not capture an already completed, empty batch: its next_
@@ -610,6 +701,7 @@ void RowReader::worker() {
             seen = generation_;
             batch = batch_;
             out = out_;
+            buffered = batch_buffered_;
             ++active_;
         }
         std::size_t done = 0;
@@ -619,7 +711,7 @@ void RowReader::worker() {
             if (i >= batch.size()) break;
             try {
                 const auto dest = destinations_.empty() ? i : destinations_[i];
-                read_one(batch[i], out + dest * output_row_bytes_, page);
+                read_one(batch[i], out + dest * output_row_bytes_, page, buffered);
             } catch (const std::exception& e) {
                 if (error.empty()) error = e.what();
             }
@@ -694,12 +786,25 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
     constexpr std::size_t kMaxStagedMisses = 65536U;
     bool fetched = false;
     bool ring_cache_handled = false;
+    bool use_buffered = false;
+    bool batch_has_direct = false;
     if (!todo.empty()) {
         bool can_ring = ring_ && ring_->fetcher && ring_->fetcher->usable();
         for (std::size_t i = 0; i < todo.size(); ++i) {
             const auto& r = todo[i];
             if (r.table >= tables_.size() || r.row >= tables_[r.table].rows) throw std::out_of_range("Engram row out of range");
-            if (can_ring && !files_[table_file_[r.table]]->direct) can_ring = false;
+            const bool f_direct = files_[table_file_[r.table]]->direct;
+            batch_has_direct = batch_has_direct || f_direct;
+            if (can_ring && !f_direct) can_ring = false;
+        }
+        if (batch_has_direct && adaptive_direct_.mode == DirectIoMode::adaptive) {
+            const std::span<const std::uint64_t> unique_keys =
+                cache_ ? std::span<const std::uint64_t>(cache_->scratch_miss_keys)
+                       : std::span<const std::uint64_t>{};
+            if (classify_buffered_batch(todo, unique_keys) && ensure_buffered_fds(todo)) {
+                use_buffered = true;
+                can_ring = false;
+            }
         }
         if (can_ring) {
             auto& rows = ring_->rows;
@@ -829,25 +934,30 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
             fetched = true;
         }
     }
-    std::unique_lock<std::mutex> lock(mutex_);
-    batch_ = fetched ? std::span<const RowRequest>() : todo;
-    destinations_ = dest_span;
-    out_ = out.data();
-    finished_ = 0;
-    failed_ = false;
-    error_.clear();
-    next_.store(0, std::memory_order_relaxed);
-    if (!batch_.empty()) {
-        ensure_workers();
-        ++generation_;
-        wake_.notify_all();
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const auto pending = fetched ? std::span<const RowRequest>() : todo;
+        if (!pending.empty()) {
+            ensure_workers();
+            batch_ = pending;
+            destinations_ = dest_span;
+            out_ = out.data();
+            batch_buffered_ = use_buffered;
+            finished_ = 0;
+            failed_ = false;
+            error_.clear();
+            next_.store(0, std::memory_order_relaxed);
+            ++generation_;
+            wake_.notify_all();
+            // Every request is counted once, and no worker may still hold this batch when read() returns.
+            done_.wait(lock, [&] { return finished_ == batch_.size() && active_ == 0; });
+            batch_ = {};
+            destinations_ = {};
+            out_ = nullptr;
+            batch_buffered_ = false;
+            if (failed_) throw std::runtime_error("Engram batch read failed: " + error_);
+        }
     }
-    // Every request is counted once, and no worker may still hold this batch when read() returns.
-    done_.wait(lock, [&] { return finished_ == batch_.size() && active_ == 0; });
-    batch_ = {};
-    destinations_ = {};
-    out_ = nullptr;
-    if (failed_) throw std::runtime_error("Engram batch read failed: " + error_);
     std::size_t miss_count = 0U;
     if (cache_) {
         const auto& misses = cache_->scratch_misses;
@@ -896,6 +1006,13 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
     stats_.payload_misses += miss_count;
     stats_.batch_duplicates += duplicates;
     ++stats_.batches;
+    if (!todo.empty()) {
+        if (use_buffered) {
+            ++stats_.adaptive_buffered_batches;
+        } else if (batch_has_direct) {
+            ++stats_.adaptive_direct_batches;
+        }
+    }
     stats_.output_bytes += out.size();
     stats_.busy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     publish_stats_locked();
@@ -1257,6 +1374,38 @@ bool cache_i8_bf16_enabled() {
 
 bool async_prefetch_enabled() {
     return ::strix::envcfg::strict_flag("STRIX_ENGRAM_ASYNC_PREFETCH", true);
+}
+
+bool should_use_buffered_read(const AdaptiveDirectPolicy& policy,
+                              const AdaptiveBatchMetrics& metrics) noexcept {
+    if (policy.mode != DirectIoMode::adaptive) return false;
+    if (metrics.unique_misses == 0U || metrics.row_bytes == 0U) return false;
+    if (metrics.unique_misses < policy.min_unique_misses) return false;
+    const std::size_t pages = std::max<std::size_t>(metrics.distinct_pages, 1U);
+    const double misses_per_page =
+        static_cast<double>(metrics.unique_misses) / static_cast<double>(pages);
+    if (policy.min_misses_per_page > 0.0 && misses_per_page >= policy.min_misses_per_page) {
+        return true;
+    }
+    if (policy.cold_sweep_misses != 0U && metrics.unique_misses >= policy.cold_sweep_misses &&
+        metrics.row_bytes < page_size) {
+        return true;
+    }
+    return false;
+}
+
+AdaptiveDirectPolicy default_adaptive_direct_policy() {
+    AdaptiveDirectPolicy p{};
+    if (::strix::envcfg::strict_flag("STRIX_ENGRAM_ADAPTIVE_DIRECT", false)) {
+        p.mode = DirectIoMode::adaptive;
+    }
+    p.min_unique_misses = ::strix::envcfg::number<std::size_t>(
+        "STRIX_ENGRAM_ADAPTIVE_MIN_MISSES", p.min_unique_misses, 1U, 1048576U);
+    p.min_misses_per_page = ::strix::envcfg::number<double>(
+        "STRIX_ENGRAM_ADAPTIVE_MIN_DENSITY", p.min_misses_per_page, 0.0, 4096.0);
+    p.cold_sweep_misses = ::strix::envcfg::number<std::size_t>(
+        "STRIX_ENGRAM_ADAPTIVE_COLD_SWEEP_MISSES", p.cold_sweep_misses, 0U, 16777216U);
+    return p;
 }
 
 } // namespace strix::engram
