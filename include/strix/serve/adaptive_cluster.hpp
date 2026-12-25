@@ -28,6 +28,19 @@ struct CliqueCurve {
     std::vector<double> step_ms;
 };
 
+// Measured window_ring prefill duration (ms) for a (world N, windows K, window width W) tuple.
+// When supplied in ClusterCurve::ring_curves, choose_cluster_mode() evaluates decoupled ring
+// prefill from measured (N, K, W) entries (K >= 2, slowest participating rank, odd-window
+// ceil(K / N) ceiling, setup/prefix cost, and peer opportunity cost) instead of the linear
+// pair_prefill_ms_per_ktok fallback.
+struct RingCurve {
+    std::uint32_t world = 0;       // N >= 2 participating ring ranks
+    std::uint32_t windows = 0;     // K >= 2 prompt windows (ceil(prompt_tokens / width))
+    std::uint32_t width = 0;       // W > 0 tokens per window
+    double ring_ms = 0;            // measured total ring prefill time in ms (> 0)
+    std::uint64_t member_mask = 0; // optional clique mask (0 = generic N-rank calibration)
+};
+
 // Index = live lanes - 1. Prices are per user, per committed token (including
 // speculation, padding and repeated passes). Never extrapolate pair support.
 struct ClusterCurve {
@@ -35,6 +48,7 @@ struct ClusterCurve {
     std::vector<double> lockstep_ms;  // 0 or absent at this width = no qualified price
     std::vector<std::vector<double>> worker_local_ms{}; // optional per-worker local curves [r][w - 1]
     std::vector<CliqueCurve> tp_cliques{};              // optional per-clique TP(K) curves
+    std::vector<RingCurve> ring_curves{};               // optional measured (N, K, W) ring prefill table
 };
 
 struct ClusterPolicy {
@@ -52,6 +66,7 @@ struct ClusterPolicy {
     bool allow_ring_prefill_dp_decode = false; // decouple ring prefill from lockstep decode when peer is idle
     std::uint32_t rejoin_dwell_ms = 100; // minimum time after a confirmed split
     std::uint32_t arrival_gather_ms = 0; // optional bounded lookahead at an idle, detachable pair
+    double ring_peer_opportunity_ms = 0; // optional per-borrowed-peer opportunity cost (ms) for ring prefill
 };
 
 [[nodiscard]] ClusterPolicy parse_cluster_policy(const Json& value);
@@ -145,6 +160,7 @@ struct ClusterDemand {
     std::uint64_t decode_busy_mask = 0;       // workers running active decode lanes for HYBRID_PD hint
     std::vector<double> worker_prefill_ms_per_ktok{};
     std::vector<std::uint64_t> worker_inflight{};
+    double ring_peer_opportunity_ms = 0; // optional dynamic peer opportunity cost (ms) for ring prefill
 
     [[nodiscard]] std::uint64_t priced_width() const noexcept {
         const auto extra = batch_size > 1 ? batch_size - 1 : 0;
@@ -173,6 +189,10 @@ struct ClusterDecision {
     std::size_t fastest_single = 0;   // fastest single local worker index r_fast
     std::uint32_t worker_count = 0;   // number of workers considered in dp_lanes
     std::array<std::uint32_t, kMaxClusterWorkers> dp_lanes{};
+    std::uint32_t ring_world = 0;     // selected ring world N when prefill_ring is true from RingCurve
+    std::uint32_t ring_windows = 0;   // selected window count K = ceil(prompt_tokens / ring_width)
+    std::uint32_t ring_width = 0;     // selected window width W (tokens)
+    double ring_ms = 0;               // effective ring prefill total cost (ms) when prefill_ring is true
 };
 
 // Fresh-cohort crossover. The caller intersects it with live ownership,

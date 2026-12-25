@@ -2182,10 +2182,13 @@ struct ApiService::Impl {
         }
         // A stateful session, structured decoder or family parser owns a
         // single continuation. Preserve its original admission and output.
-        const std::uint32_t effective_skeleton_slots =
-            (config.skeleton_branch_dispatch && config.skeleton_cluster_slots > config.http_slots)
-                ? config.skeleton_cluster_slots
-                : config.http_slots;
+        std::uint32_t effective_skeleton_slots = config.http_slots;
+        if (mode != SkeletonMode::off && config.skeleton_branch_dispatch) {
+            const std::uint32_t cluster_slots = config.skeleton_cluster_slots_provider
+                ? config.skeleton_cluster_slots_provider()
+                : config.skeleton_cluster_slots;
+            if (cluster_slots > effective_skeleton_slots) effective_skeleton_slots = cluster_slots;
+        }
         if (mode != SkeletonMode::off) {
             api_request_scope->skeleton_requested = mode == SkeletonMode::on ? "on" : "auto";
             auto& reason = api_request_scope->skeleton_decline;

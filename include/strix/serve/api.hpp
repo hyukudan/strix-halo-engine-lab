@@ -302,6 +302,11 @@ struct ApiConfig {
     // Optional cluster-wide slot capacity when skeleton_branch_dispatch fans out across workers
     // (0 = use http_slots).
     std::uint32_t skeleton_cluster_slots = 0;
+    // Optional dynamic provider for cluster-wide skeleton slot capacity (e.g., returning healthy
+    // cluster slots when >= 2 replicas are healthy and 0 when degraded to single-node so
+    // effective_skeleton_slots falls back cleanly to local http_slots). When unset, static
+    // skeleton_cluster_slots is used.
+    std::function<std::uint32_t()> skeleton_cluster_slots_provider = {};
 };
 
 // Bind the serial CLI sampling contract to a generation service. A temperature
