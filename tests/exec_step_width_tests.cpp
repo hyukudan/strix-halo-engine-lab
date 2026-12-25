@@ -204,6 +204,17 @@ void test_policy_and_refusals() {
     transfer.clear({&descriptor, sizeof(std::uint32_t), 0});
     refuses([&] { (void)transfer.compile({.rows = 4}, CudaReadback::executor); },
             "CUDA recipe width unsupported at clear/0: requested R=4, bound R=1");
+
+    // Tall prefill programs (> 32 rows) compile through CudaProgramRecipe and pass
+    // PrefillChunkDesc validation while decode/verify remain capped at <= 32.
+    const PrefillChunkLimits limits{.max_rows = 2048U, .max_context = 4096U, .max_slots = 4U};
+    for (const std::uint32_t rows : {64U, 128U, 512U, 2048U}) {
+        const auto tall = lower(descriptor, {.phase = Phase::prefill, .rows = rows});
+        check_launches(tall, descriptor, rows);
+        cuda_detail::validate_prefill_chunk_program(tall.program, {0U, rows, 0U, 0U}, tall.binding, limits);
+    }
+    refuses([&] { (void)lower(descriptor, {.phase = Phase::decode, .rows = 64U}); },
+            "unsupported CUDA step width R=64");
 }
 
 }  // namespace

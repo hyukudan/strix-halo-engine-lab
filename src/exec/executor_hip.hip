@@ -54,6 +54,8 @@ struct HipRuntimeOps {
     bool owns_stream = false;
     StepReplayBlock* descriptor_dev = nullptr;
     StepReplayBlock* descriptor_host = nullptr; // non-null only when UMA-mapped and owns_stream
+    PrefillChunkDesc* prefill_chunk_dev = nullptr;
+    PrefillChunkDesc* prefill_chunk_host = nullptr; // non-null only when UMA-mapped and owns_stream
     HipStepOut* output_dev = nullptr;
 
     explicit HipRuntimeOps(void* external) : stream(static_cast<hipStream_t>(external)) {
@@ -94,6 +96,28 @@ struct HipRuntimeOps {
             if (!descriptor_dev) {
                 check(hipMalloc(reinterpret_cast<void**>(&descriptor_dev), sizeof(StepReplayBlock)), "allocate descriptor");
             }
+            if (owns_stream && integrated != 0) {
+                PrefillChunkDesc* mapped_chunk_host = nullptr;
+                void* mapped_chunk_dev = nullptr;
+                if (hipHostMalloc(reinterpret_cast<void**>(&mapped_chunk_host), sizeof(PrefillChunkDesc),
+                                  hipHostMallocMapped) == hipSuccess) {
+                    if (hipHostGetDevicePointer(&mapped_chunk_dev, mapped_chunk_host, 0) == hipSuccess &&
+                        mapped_chunk_dev != nullptr) {
+                        prefill_chunk_host = mapped_chunk_host;
+                        prefill_chunk_dev = static_cast<PrefillChunkDesc*>(mapped_chunk_dev);
+                        std::construct_at(prefill_chunk_host);
+                    } else {
+                        (void)hipHostFree(mapped_chunk_host);
+                        (void)hipGetLastError();
+                    }
+                } else {
+                    (void)hipGetLastError();
+                }
+            }
+            if (!prefill_chunk_dev) {
+                check(hipMalloc(reinterpret_cast<void**>(&prefill_chunk_dev), sizeof(PrefillChunkDesc)),
+                      "allocate prefill chunk descriptor");
+            }
             check(hipMalloc(reinterpret_cast<void**>(&output_dev), sizeof(HipStepOut) * hip_detail::max_rows),
                   "allocate output");
         } catch (...) {
@@ -115,6 +139,14 @@ struct HipRuntimeOps {
             (void)hipFree(output_dev);
             output_dev = nullptr;
         }
+        if (prefill_chunk_host) {
+            (void)hipHostFree(prefill_chunk_host);
+            prefill_chunk_host = nullptr;
+            prefill_chunk_dev = nullptr;
+        } else if (prefill_chunk_dev) {
+            (void)hipFree(prefill_chunk_dev);
+            prefill_chunk_dev = nullptr;
+        }
         if (descriptor_host) {
             (void)hipHostFree(descriptor_host);
             descriptor_host = nullptr;
@@ -135,6 +167,8 @@ struct HipRuntimeOps {
 
     [[nodiscard]] StepReplayBlock* descriptor() const noexcept { return descriptor_dev; }
     [[nodiscard]] StepReplayBlock* uma_direct_descriptor() const noexcept { return descriptor_host; }
+    [[nodiscard]] PrefillChunkDesc* prefill_chunk_descriptor() const noexcept { return prefill_chunk_dev; }
+    [[nodiscard]] PrefillChunkDesc* uma_direct_prefill_chunk() const noexcept { return prefill_chunk_host; }
     [[nodiscard]] HipStepOut* output() const noexcept { return output_dev; }
 
     template <class Slot>
@@ -278,11 +312,17 @@ HipExecutor::HipExecutor(void* stream, bool replay) : impl_(std::make_unique<Imp
 HipExecutor::~HipExecutor() = default;
 
 session::StepReplayBlock* HipExecutor::descriptor() const noexcept { return impl_->ops.descriptor(); }
+PrefillChunkDesc* HipExecutor::prefill_chunk_descriptor() const noexcept { return impl_->ops.prefill_chunk_descriptor(); }
 HipStepOut* HipExecutor::output() const noexcept { return impl_->ops.output(); }
 void* HipExecutor::stream() const noexcept { return impl_->ops.stream; }
 
 HipTicket HipExecutor::submit(const Program& program, const HipStepIn& input, const HipProgramBinding& binding) {
     return impl_->core.submit(program, input, binding);
+}
+
+HipTicket HipExecutor::submit_prefill_chunk(const Program& program, const PrefillChunkDesc& chunk,
+                                            const HipProgramBinding& binding, const PrefillChunkLimits& limits) {
+    return impl_->core.submit_prefill_chunk(program, chunk, binding, limits);
 }
 
 bool HipExecutor::poll(HipTicket ticket, std::span<HipStepOut> out) { return impl_->core.poll(ticket, out); }

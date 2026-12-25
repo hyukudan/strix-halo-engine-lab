@@ -75,6 +75,7 @@ struct Trace {
     const st::CpuState* state = nullptr;
     std::map<ex::ProgramKey, std::uint32_t> compiled;
     std::vector<std::uint32_t> widths;
+    std::vector<ex::PrefillChunkDesc> chunks;
     bool fail_decode_epilogue = false;
 };
 
@@ -87,6 +88,24 @@ struct ScriptArgs {
 void script(std::span<const std::byte> raw, const ex::Grid&, const ex::CpuLaunchContext& ctx) {
     const auto args = read<ScriptArgs>(raw);
     args.trace->widths.push_back(ctx.step.h.rows);
+    if (ctx.prefill_chunk != nullptr) {
+        const auto& chunk = *ctx.prefill_chunk;
+        args.trace->chunks.push_back(chunk);
+        check(ctx.prefill_tokens.size() == chunk.rows && ctx.picks.size() == 1U, "tall prefill context shape");
+        std::uint32_t previous = 0;
+        if (chunk.pos0 != 0U) {
+            previous = read<std::uint32_t>(args.trace->state->committed_row(0, chunk.slot, chunk.pos0 - 1U));
+        }
+        std::uint32_t next = 0;
+        for (std::uint32_t i = 0; i < chunk.rows; ++i) {
+            const auto position = ex::prefill_chunk_row_pos(chunk, i);
+            next = (previous * 3U + ctx.prefill_tokens[i] + position + args.bias) % vocabulary;
+            std::memcpy(ctx.arena_row(args.output, i).data(), &next, sizeof(next));
+            previous = next;
+        }
+        ctx.picks[0] = {(next + args.bias) % vocabulary, static_cast<float>(next), 0.0F, ex::RowStatus::picked};
+        return;
+    }
     for (std::uint32_t i = 0; i < ctx.step.h.rows; ++i) {
         if (!ex::step_row_valid(ctx.step, i)) continue;
         const auto& row = ctx.step.row[i];
@@ -109,7 +128,7 @@ struct Fixture {
     Trace trace;
     std::unique_ptr<ex::GenericEngine> engine;
 
-    explicit Fixture(std::uint32_t context = 8) {
+    explicit Fixture(std::uint32_t context = 8, std::uint32_t prefill_chunk_rows = 0, std::uint32_t attention_window = 0) {
         gr::ModelDecl decl;
         decl.name = "scripted-conformance";
         decl.identity = 0x5855;
@@ -122,6 +141,8 @@ struct Fixture {
         ex::GenericEngine::CpuBinding binding;
         binding.context = context;
         binding.slots = 3;
+        binding.prefill_chunk_rows = prefill_chunk_rows;
+        binding.attention_window = attention_window;
         binding.load.sites.push_back({1, "bias", f32, {{1, 0, 0, 0}, 1},
                                       {wt::memory_source(bytes), {0, bytes.size()}}});
         binding.load.images.push_back({"bias", {f32, f32, bytes.size(), "stored.v1"}, {0}});
@@ -370,6 +391,59 @@ void owner_transcript() {
           stats_b.generated_tokens == 1, "owner preserves a cancelled request's previously published token");
 }
 
+void tall_prefill_chunks() {
+    // Legacy binding (prefill_chunk_rows == 0) keeps the 32-row context cap.
+    rejects([&] { Fixture legacy_too_wide(64U); }, "legacy binding must still reject context > 32");
+
+    constexpr std::uint32_t max_chunk = 2048U;
+    constexpr std::uint32_t context = 4096U;
+    constexpr std::uint32_t window = 512U;
+    Fixture f(context, max_chunk, window);
+    auto& e = *f.engine;
+    check(e.caps().max_context == context, "tall prefill binding exposes lifted context");
+    auto lane = e.store().acquire();
+    auto peer = e.store().acquire();
+
+    std::vector<std::uint32_t> expected_history;
+    std::uint32_t prev = 0;
+    std::uint32_t pos = 0;
+    for (const std::uint32_t rows : {64U, 128U, 512U, 2048U}) {
+        std::vector<std::uint32_t> prompt(rows);
+        for (std::uint32_t i = 0; i < rows; ++i) {
+            prompt[i] = (pos + i * 7U + 5U) % vocabulary;
+            prev = (prev * 3U + prompt[i] + pos + i + 3U) % vocabulary;
+            expected_history.push_back(prev);
+        }
+        e.prefill(prompt, lane);
+        check(!f.trace.chunks.empty() &&
+              f.trace.chunks.back() == ex::PrefillChunkDesc{pos, rows, window, lane.slot},
+              "tall prefill chunk descriptor fields mismatch");
+        pos += rows;
+    }
+    f.history(lane, expected_history);
+    check(f.trace.widths == std::vector({64U, 128U, 512U, 2048U}), "tall prefill widths mismatch");
+
+    // Subsequent decode step uses legacy <= 32 StepBlock path seamlessly after 2752-row tall prefill.
+    ss::SamplerState s;
+    s.max_tokens = 4;
+    const auto first = e.decode(lane, s);
+    const std::uint32_t expected_pick = (prev + 3U) % vocabulary;
+    check(first.tokens == std::vector{expected_pick} && first.after == ss::Frontier{pos, expected_pick},
+          "decode anchor after tall prefill mismatch");
+    const auto second = e.decode(lane, s);
+    const std::uint32_t next_hist = (prev * 3U + expected_pick + pos + 3U) % vocabulary;
+    const std::uint32_t second_pick = (next_hist + 3U) % vocabulary;
+    check(second.tokens == std::vector{second_pick} && second.after == ss::Frontier{pos + 1U, second_pick},
+          "post-tall-prefill decode step mismatch");
+
+    // Explicit chunk capacity limit rejects > prefill_chunk_rows before executing any row.
+    const auto widths_before = f.trace.widths.size();
+    std::vector<std::uint32_t> too_big(max_chunk + 1U, 1U);
+    rejects([&] { e.prefill(too_big, peer); }, "prefill exceeding chunk capacity must fail");
+    check(f.trace.widths.size() == widths_before && e.store().consumed(peer) == 0U,
+          "over-capacity tall prefill must not execute or mutate state");
+}
+
 }  // namespace
 
 int main() {
@@ -383,6 +457,8 @@ int main() {
         std::cout << "PASS generic cancel/resume, prevalidation and rollback\n";
         owner_transcript();
         std::cout << "PASS generic SessionRuntime stop/cancel transcript\n";
+        tall_prefill_chunks();
+        std::cout << "PASS generic tall prefill chunks (64, 128, 512, 2048) and <=32 backward compatibility\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

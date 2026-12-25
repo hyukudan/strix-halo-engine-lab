@@ -33,6 +33,10 @@ inline void validate_step_width(const ProgramKey& key) {
         throw std::invalid_argument("unsupported CUDA step width R=" + std::to_string(key.rows));
 }
 
+[[nodiscard]] inline bool is_tall_prefill(const ProgramKey& key) noexcept {
+    return key.phase == Phase::prefill && key.rows > kStepMaskRows;
+}
+
 inline void validate_step_feed(std::uint32_t valid, std::uint32_t feed, std::uint32_t steps) {
     if ((feed & ~valid) != 0 || (steps > 1 && feed == 0))
         throw std::invalid_argument("invalid CUDA step feed mask");
@@ -88,6 +92,23 @@ inline void validate_plan(const Program& program, const CudaProgramBinding& bind
                 throw std::invalid_argument("programmatic CUDA edge crosses an opted-out destination");
         }
     }
+}
+
+// Validate non-graph tall prefill chunk admission against explicit capacity limits.
+// Keeps existing <= 32 decode/verify step-replay validation unchanged.
+inline void validate_prefill_chunk_program(const Program& program, const PrefillChunkDesc& chunk,
+                                           const CudaProgramBinding& binding = empty_binding,
+                                           const PrefillChunkLimits& limits = {}) {
+    if (program.key.phase != Phase::prefill)
+        throw std::invalid_argument("CUDA prefill chunk submission requires a prefill program");
+    if (program.key.rows == 0U || program.descriptor.rows != program.key.rows)
+        throw std::invalid_argument("invalid CUDA prefill program dimensions");
+    validate_prefill_chunk(chunk, limits);
+    if (program.key.rows > limits.max_rows)
+        throw std::invalid_argument("CUDA prefill program width exceeds chunk capacity");
+    if (chunk.rows > program.key.rows)
+        throw std::invalid_argument("CUDA prefill chunk rows exceed program width");
+    validate_plan(program, binding);
 }
 
 // Launch order is topological and is also the eager order. Explicit lists

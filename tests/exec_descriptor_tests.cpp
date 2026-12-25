@@ -41,6 +41,26 @@ static_assert(layout_words());
 static_assert(std::string_view{exec::kStepLayoutId} == "strix.exec.step.v2");
 static_assert(std::bit_cast<std::array<std::uint32_t, 4>>(exec::RowOut{9, 1.0F, -0.0F, exec::RowStatus::stop}) ==
               std::array<std::uint32_t, 4>{9, 0x3f800000U, 0x80000000U, 2});
+static_assert(std::string_view{exec::kPrefillChunkLayoutId} == "strix.exec.prefill_chunk.v1");
+static_assert(std::bit_cast<std::array<std::uint32_t, 4>>(exec::PrefillChunkDesc{128U, 512U, 4096U, 3U}) ==
+              std::array<std::uint32_t, 4>{128U, 512U, 4096U, 3U});
+static_assert(exec::prefill_chunk_valid({0U, 64U, 0U, 0U}));
+static_assert(exec::prefill_chunk_valid({64U, 128U, 256U, 1U}, {.max_rows = 2048U, .max_context = 4096U, .max_slots = 4U}));
+static_assert(exec::prefill_chunk_valid({0U, 512U, 0U, 2U}, {.max_rows = 2048U, .max_context = 4096U, .max_slots = 4U}));
+static_assert(exec::prefill_chunk_valid({2048U, 2048U, 1024U, 3U}, {.max_rows = 2048U, .max_context = 4096U, .max_slots = 4U}));
+static_assert(exec::prefill_chunk_row_pos({100U, 64U, 0U, 0U}, 63U) == 163U);
+static_assert(exec::prefill_chunk_end_pos({100U, 64U, 0U, 0U}) == 164U);
+static_assert(exec::prefill_chunk_visible_start({100U, 64U, 0U, 0U}, 10U) == 0U);
+static_assert(exec::prefill_chunk_visible_start({100U, 64U, 128U, 0U}, 10U) == 0U);
+static_assert(exec::prefill_chunk_visible_start({100U, 64U, 64U, 0U}, 10U) == 47U);
+static_assert(exec::check_prefill_chunk({0U, 0U, 0U, 0U}) == exec::PrefillChunkError::zero_rows);
+static_assert(exec::check_prefill_chunk({0U, 2049U, 0U, 0U}, {.max_rows = 2048U}) == exec::PrefillChunkError::exceeds_capacity);
+static_assert(exec::check_prefill_chunk({std::numeric_limits<std::uint32_t>::max() - 10U, 64U, 0U, 0U}) ==
+              exec::PrefillChunkError::position_overflow);
+static_assert(exec::check_prefill_chunk({3585U, 512U, 0U, 0U}, {.max_rows = 2048U, .max_context = 4096U}) ==
+              exec::PrefillChunkError::exceeds_context);
+static_assert(exec::check_prefill_chunk({0U, 64U, 0U, 4U}, {.max_rows = 2048U, .max_context = 4096U, .max_slots = 4U}) ==
+              exec::PrefillChunkError::invalid_slot);
 
 void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -264,6 +284,35 @@ void invalid_advance() {
                                            "active row committed with a masked readback");
 }
 
+void prefill_chunk_validation() {
+    const exec::PrefillChunkLimits limits{.max_rows = 2048U, .max_context = 4096U, .max_slots = 8U};
+    for (const std::uint32_t rows : {1U, 16U, 32U, 64U, 128U, 512U, 2048U}) {
+        const exec::PrefillChunkDesc full{0U, rows, 0U, 0U};
+        exec::validate_prefill_chunk(full, limits);
+        check(exec::prefill_chunk_end_pos(full) == rows, "prefill chunk end position mismatch");
+        check(exec::prefill_chunk_visible_start(full, rows - 1U) == 0U, "full causal window start mismatch");
+        const exec::PrefillChunkDesc windowed{2048U, rows, 256U, 7U};
+        exec::validate_prefill_chunk(windowed, limits);
+        check(exec::prefill_chunk_row_pos(windowed, rows - 1U) == 2048U + rows - 1U, "prefill chunk row pos mismatch");
+        check(exec::prefill_chunk_visible_start(windowed, 0U) == 2048U - 256U + 1U, "sliding window start mismatch");
+    }
+    const auto rejects_chunk = [&](const exec::PrefillChunkDesc& chunk, const exec::PrefillChunkLimits& lim,
+                                   const char* message) {
+        try {
+            exec::validate_prefill_chunk(chunk, lim);
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        throw std::runtime_error(message);
+    };
+    rejects_chunk({0U, 0U, 0U, 0U}, limits, "zero-row prefill chunk accepted");
+    rejects_chunk({0U, 2049U, 0U, 0U}, limits, "over-capacity prefill chunk accepted");
+    rejects_chunk({0U, 64U, 0U, 0U}, {.max_rows = 0U}, "zero-capacity limit accepted");
+    rejects_chunk({std::numeric_limits<std::uint32_t>::max(), 1U, 0U, 0U}, {}, "overflowing prefill chunk accepted");
+    rejects_chunk({3969U, 128U, 0U, 0U}, limits, "out-of-context prefill chunk accepted");
+    rejects_chunk({0U, 64U, 0U, 8U}, limits, "out-of-range slot prefill chunk accepted");
+}
+
 }  // namespace
 
 int main() {
@@ -273,6 +322,7 @@ int main() {
         row_invariance();
         terminal_row();
         invalid_advance();
+        prefill_chunk_validation();
         std::cout << "row_invariance PASS layout=strix.exec.step.v1 readback_bytes_per_row=16\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

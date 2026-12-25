@@ -118,6 +118,7 @@ public:
     // Each kernel thunk enqueues one kernel.
     [[nodiscard]] session::StepReplayBlock* descriptor() const noexcept;
     [[nodiscard]] StepBlock* step_descriptor() const noexcept;
+    [[nodiscard]] PrefillChunkDesc* prefill_chunk_descriptor() const noexcept;
     [[nodiscard]] CudaStepOut* output() const noexcept;
     [[nodiscard]] std::span<CudaStepOut> output_span() const noexcept;
 
@@ -132,6 +133,12 @@ public:
     [[nodiscard]] CudaTicket submit_x3(const Program& program, const StepBlock& input, CudaSubmitOptions options = {});
     [[nodiscard]] CudaTicket submit_x3_chain(const Program& program, const StepBlock& first, std::uint32_t steps,
                                             CudaSubmitOptions options = {});
+    // Non-graph eager admission for contiguous prefill chunks (including tall > 32 rows)
+    // using PrefillChunkDesc with explicit capacity validation. Executor readback returns
+    // one summary/last-row pick; bound readback returns zero executor-staged elements.
+    [[nodiscard]] CudaTicket submit_prefill_chunk(const Program& program, const PrefillChunkDesc& chunk,
+                                                  CudaSubmitOptions options = {},
+                                                  const PrefillChunkLimits& limits = {});
     // Optionally verify and install the graph before submitting other work.
     void prepare_resident(const Program& program, const CudaProgramBinding& binding);
     // In resident layout, install the kernel-only graph before invoking prepare.
@@ -140,6 +147,11 @@ public:
     // The stream owner drains it before destroying the executor or its bindings.
     void submit_resident(const Program& program, const CudaProgramBinding& binding, void* resident_stream,
                          const std::function<void()>& prepare);
+    // Non-graph eager resident admission for contiguous prefill chunks (including tall > 32 rows).
+    void submit_prefill_chunk_resident(const Program& program, const PrefillChunkDesc& chunk,
+                                       const CudaProgramBinding& binding, void* resident_stream,
+                                       const std::function<void()>& prepare,
+                                       const PrefillChunkLimits& limits = {});
     // Both consume a completed ticket. There are eight staging slots. The
     // result span must be rows * steps elements.
     [[nodiscard]] bool poll(CudaTicket ticket, std::span<CudaStepOut> out);

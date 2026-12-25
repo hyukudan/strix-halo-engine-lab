@@ -68,10 +68,16 @@ public:
 
     // Stable device addresses to bind into Program::args (token / position rows in, greedy pick out).
     [[nodiscard]] session::StepReplayBlock* descriptor() const noexcept;
+    [[nodiscard]] PrefillChunkDesc* prefill_chunk_descriptor() const noexcept;
     [[nodiscard]] HipStepOut* output() const noexcept;
     [[nodiscard]] void* stream() const noexcept;
 
     [[nodiscard]] HipTicket submit(const Program& program, const HipStepIn& input, const HipProgramBinding& binding = {});
+    // Non-graph eager admission for contiguous prefill chunks (including tall > 32 rows).
+    // Consume the returned ticket with a 1-element HipStepOut span for the chunk's final pick.
+    [[nodiscard]] HipTicket submit_prefill_chunk(const Program& program, const PrefillChunkDesc& chunk,
+                                                 const HipProgramBinding& binding = {},
+                                                 const PrefillChunkLimits& limits = {});
     // Consume a completed ticket; `out` holds program.key.rows elements. Up to eight tickets may be in flight.
     [[nodiscard]] bool poll(HipTicket ticket, std::span<HipStepOut> out);
     void wait(HipTicket ticket, std::span<HipStepOut> out);

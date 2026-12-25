@@ -53,8 +53,11 @@ struct GenericEngine::Impl {
     Impl(graph::ModelDecl model, CpuBinding binding, const profile::Resolution& resolution)
         : declaration(std::move(model)), vocabulary(declaration.symbols.value[vocab_index]),
           images(std::move(binding.images)), tier(resolution.profile),
-          state_rows(std::move(binding.state_rows)) {
-        if (!binding.context || binding.context > kStepMaskRows || !binding.slots ||
+          state_rows(std::move(binding.state_rows)),
+          prefill_chunk_rows(binding.prefill_chunk_rows),
+          attention_window(binding.attention_window) {
+        const bool context_over_legacy = prefill_chunk_rows == 0U && binding.context > kStepMaskRows;
+        if (!binding.context || context_over_legacy || prefill_chunk_rows > kPrefillChunkMaxRows || !binding.slots ||
             !vocabulary || vocabulary > session::kEmbedIdBit || declaration.stages.select_after ||
             declaration.stages.group || !images || !binding.kernels || !binding.buffers || !binding.plan ||
             !state_rows || (resolution.is_turbo() && !resolution.engine))
@@ -67,7 +70,9 @@ struct GenericEngine::Impl {
         for (const auto& image : loaded.images) load_identity += ":" + profile::hex_identity(image.crc32c);
 
         state::LayoutOptions options;
-        options.max_pending = binding.context;
+        options.max_pending = prefill_chunk_rows != 0U
+            ? std::min(binding.context, std::max(prefill_chunk_rows, kStepMaskRows))
+            : binding.context;
         physical = std::make_unique<state::CpuState>(
             state::layout(binding.states, declaration, binding.context, binding.slots, options), binding.updates);
         CompilerOptions compile_options;
@@ -146,6 +151,9 @@ struct GenericEngine::Impl {
                 throw std::invalid_argument("generic CPU prompt exceeds context or vocabulary");
 
             w.decode = mode == Mode::mixed && item.prompt.empty();
+            if (!w.decode && prefill_chunk_rows != 0U &&
+                item.prompt.size() + (before.pending.has_value() ? 1U : 0U) > prefill_chunk_rows)
+                throw std::invalid_argument("generic CPU prefill exceeds chunk capacity");
             if (w.decode && lane.needs_fresh_cancel && item.sampler.cancellation.stop_requested())
                 throw std::invalid_argument("generic CPU resume requires a fresh cancellation source");
             result.rows = {0, 0, 0};
@@ -183,6 +191,19 @@ struct GenericEngine::Impl {
     }
 
     void run_phase(std::span<Work> work, bool decoding, Mode mode) {
+        if (!decoding && prefill_chunk_rows != 0U) {
+            for (auto& w : work) {
+                auto& out = w.result->output;
+                if (w.decode || out.finish != FinishReason::none || w.input.empty()) continue;
+                if (mode == Mode::mixed && cancelled(*w.item)) {
+                    out.finish = FinishReason::cancelled;
+                    w.input.clear();
+                    continue;
+                }
+                submit_prefill_chunk(w);
+            }
+            return;
+        }
         std::array<Work*, kStepMaskRows> group{};
         std::size_t size = 0, rows = 0;
         for (auto& w : work) {
@@ -207,6 +228,43 @@ struct GenericEngine::Impl {
         if (size) submit(std::span(group).first(size), static_cast<std::uint32_t>(rows), decoding);
     }
 
+    std::span<std::byte> align_arena(const Program& program) {
+        if (program.arena.total_bytes > workspace.max_size() - program.arena.alignment)
+            throw std::length_error("generic CPU arena exceeds host capacity");
+        const auto bytes = static_cast<std::size_t>(program.arena.total_bytes);
+        const auto alignment = static_cast<std::size_t>(program.arena.alignment);
+        if (workspace.size() < bytes + alignment) workspace.resize(bytes + alignment);
+        void* address = workspace.data();
+        auto space = workspace.size();
+        return std::span(static_cast<std::byte*>(std::align(alignment, bytes, address, space)), bytes);
+    }
+
+    void submit_prefill_chunk(Work& w) {
+        const auto width = static_cast<std::uint32_t>(w.input.size());
+        const PrefillChunkDesc chunk{static_cast<std::uint32_t>(w.result->output.before.consumed_tokens),
+                                     width, attention_window, w.item->state.slot};
+        const PrefillChunkLimits limits{prefill_chunk_rows, context(), slots()};
+        const ProgramKey key{.phase = Phase::prefill, .rows = width, .tier = tier};
+        const auto& program = compiler->get(key);
+        const auto arena = align_arena(program);
+        CpuExecutor executor(arena);
+        RowOut pick{};
+        const auto ticket = executor.submit_prefill_chunk(program, {chunk, w.input, limits});
+        executor.wait(ticket, std::span(&pick, 1));
+        if ((pick.status != RowStatus::picked && pick.status != RowStatus::stop) || pick.id >= vocabulary)
+            throw std::runtime_error("generic CPU program did not emit a valid last-row pick");
+        w.pick = pick.id;
+        std::vector<state::Row> epilogues(physical->plan().instances.size());
+        w.transaction = std::make_unique<state::Txn>(*physical, w.item->state.slot);
+        w.transaction->begin(width);
+        for (std::uint32_t row = 0; row < width; ++row) {
+            std::ranges::fill(epilogues, state::Row{});
+            state_rows(program, arena, row, epilogues);
+            w.transaction->append(epilogues);
+        }
+        w.result->rows.padding_rows = 0;
+    }
+
     void submit(std::span<Work* const> group, std::uint32_t width, bool decoding) {
         const ProgramKey key{.phase = decoding ? Phase::decode : Phase::prefill,
                              .rows = decoding ? std::bit_ceil(width) : width, .tier = tier};
@@ -226,14 +284,7 @@ struct GenericEngine::Impl {
                 ++index;
             }
         }
-        if (program.arena.total_bytes > workspace.max_size() - program.arena.alignment)
-            throw std::length_error("generic CPU arena exceeds host capacity");
-        const auto bytes = static_cast<std::size_t>(program.arena.total_bytes);
-        const auto alignment = static_cast<std::size_t>(program.arena.alignment);
-        if (workspace.size() < bytes + alignment) workspace.resize(bytes + alignment);
-        void* address = workspace.data();
-        auto space = workspace.size();
-        const auto arena = std::span(static_cast<std::byte*>(std::align(alignment, bytes, address, space)), bytes);
+        const auto arena = align_arena(program);
         CpuExecutor executor(arena);
         std::array<RowOut, kStepMaskRows> picks{};
         const auto ticket = executor.submit(program, {std::span(rows).first(width)});
@@ -294,6 +345,8 @@ struct GenericEngine::Impl {
     std::unique_ptr<weight::ImageSink> images;
     profile::Name tier;
     decltype(CpuBinding::state_rows) state_rows;
+    std::uint32_t prefill_chunk_rows = 0;
+    std::uint32_t attention_window = 0;
     std::unique_ptr<state::CpuState> physical;
     std::unique_ptr<Compiler> compiler;
     std::vector<std::byte> workspace;
