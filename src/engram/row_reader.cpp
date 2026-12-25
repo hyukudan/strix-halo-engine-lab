@@ -77,11 +77,26 @@ long long read_at(int fd, std::uint8_t* out, std::size_t bytes, std::uint64_t of
     at.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<std::uintptr_t>(ev.h) | std::uintptr_t{1});
     DWORD got = 0;
     const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+    if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return -1;
     if (!::ReadFile(handle, out, static_cast<DWORD>(bytes), nullptr, &at)) {
         const DWORD err = ::GetLastError();
         if (err == ERROR_HANDLE_EOF) return 0;
         if (err != ERROR_IO_PENDING) return -1;
-        if (::WaitForSingleObject(ev.h, INFINITE) != WAIT_OBJECT_0) return -1;
+        if (::WaitForSingleObject(ev.h, INFINITE) != WAIT_OBJECT_0) {
+            (void)::CancelIoEx(handle, &at);
+            DWORD dummy = 0U;
+            unsigned spins = 0U;
+            while (!HasOverlappedIoCompleted(&at)) {
+                (void)::GetOverlappedResult(handle, &at, &dummy, FALSE);
+                if (HasOverlappedIoCompleted(&at)) break;
+                if (++spins < 64U) {
+                    ::SwitchToThread();
+                } else {
+                    ::Sleep(1U);
+                }
+            }
+            return -1;
+        }
     }
     if (!::GetOverlappedResult(handle, &at, &got, FALSE)) {
         if (::GetLastError() == ERROR_HANDLE_EOF) return static_cast<long long>(got);

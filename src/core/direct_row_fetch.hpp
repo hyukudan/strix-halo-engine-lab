@@ -62,6 +62,8 @@ public:
     static constexpr std::uint32_t slot_pages = 2;
 
     // null: no async queue on this system. depth: reads in flight (a power of two is not required).
+    // Lifetime contract: any fd bound via make(), prepare_fd(), or fetch()/fetch_staged() must remain
+    // open and outlive this DirectRowFetcher (never closed or recycled while the fetcher exists).
     static std::unique_ptr<DirectRowFetcher> make(int fd, unsigned depth) {
 #ifdef STRIX_DIRECT_ROW_FETCH_ACTIVE
         if (fd < 0 || depth == 0U || depth > 4096U) return nullptr;
@@ -100,6 +102,7 @@ public:
     // Pre-validate and bind an fd to the async queue (multi-FD setup). On Windows IOCP this verifies
     // FILE_FLAG_OVERLAPPED and associates the handle with the completion port once; returns false if the
     // handle is unsuitable so the caller can fall back before issuing I/O.
+    // The caller must keep every bound fd open for the entire lifetime of this DirectRowFetcher.
     [[nodiscard]] bool prepare_fd(int fd) noexcept {
 #if defined(STRIX_DIRECT_ROW_FETCH_WIN_IOCP)
         if (!ring_ready() || fd < 0) return false;
@@ -443,6 +446,12 @@ private:
     unsigned* sq_array_ = nullptr;
     unsigned sq_mask_ = 0, cq_mask_ = 0, tail_ = 0;
 #elif defined(STRIX_DIRECT_ROW_FETCH_WIN_IOCP)
+    enum class HandleMode : std::uint8_t {
+        unsupported = 0,
+        disk_sync = 1,
+        disk_overlapped = 2,
+    };
+
     struct BoundHandle {
         int fd = -1;
         HANDLE handle = INVALID_HANDLE_VALUE;
@@ -450,10 +459,37 @@ private:
         bool overlapped = false;
     };
 
-    // Query NT FileModeInformation (class 16) via ntdll.dll (no link dependency) to verify FILE_FLAG_OVERLAPPED.
-    static bool is_overlapped_disk_handle(HANDLE h) noexcept {
-        if (h == nullptr || h == INVALID_HANDLE_VALUE) return false;
-        if (::GetFileType(h) != FILE_TYPE_DISK) return false;
+    // Wait until a specific OVERLAPPED IRP's IO_STATUS_BLOCK leaves STATUS_PENDING.
+    // Unlike GetOverlappedResult(..., TRUE) with ov.hEvent == nullptr (which waits on the file handle and
+    // can return as soon as any unrelated IRP on that handle completes), this guarantees this exact IRP
+    // has finished touching its OVERLAPPED and DMA buffer before they are freed or unwound.
+    static void drain_overlapped(HANDLE h, OVERLAPPED& ov) noexcept {
+        if (h == nullptr || h == INVALID_HANDLE_VALUE) return;
+        DWORD dummy = 0U;
+        unsigned spins = 0U;
+        while (!HasOverlappedIoCompleted(&ov)) {
+            (void)::GetOverlappedResult(h, &ov, &dummy, FALSE);
+            if (HasOverlappedIoCompleted(&ov)) break;
+            if (++spins < 64U) {
+                ::SwitchToThread();
+            } else {
+                ::Sleep(1U);
+            }
+        }
+    }
+
+    static void cancel_and_drain_overlapped(HANDLE h, OVERLAPPED& ov) noexcept {
+        if (h == nullptr || h == INVALID_HANDLE_VALUE) return;
+        (void)::CancelIoEx(h, &ov);
+        drain_overlapped(h, ov);
+    }
+
+    // Query NT FileModeInformation (class 16) via ntdll.dll (no link dependency) to classify disk handles.
+    // Returns HandleMode::unsupported (fail closed) for non-disk handles or whenever probing fails, so an
+    // overlapped handle can never be misclassified as synchronous and handed an undrained stack OVERLAPPED.
+    static HandleMode probe_handle_mode(HANDLE h) noexcept {
+        if (h == nullptr || h == INVALID_HANDLE_VALUE) return HandleMode::unsupported;
+        if (::GetFileType(h) != FILE_TYPE_DISK) return HandleMode::unsupported;
         struct IoStatusBlock {
             union {
                 long status;
@@ -475,18 +511,19 @@ private:
             std::memcpy(&fn, &raw, sizeof(fn));
             return fn;
         }();
-        if (!query_fn) return false;
+        if (!query_fn) return HandleMode::unsupported;
         IoStatusBlock iosb{};
         FileModeInfo info{};
         constexpr unsigned long kFileModeInformation = 16UL;
         constexpr unsigned long kFileSynchronousIoAlert = 0x00000010UL;
         constexpr unsigned long kFileSynchronousIoNonalert = 0x00000020UL;
         const long st = query_fn(h, &iosb, &info, static_cast<unsigned long>(sizeof(info)), kFileModeInformation);
-        if (st < 0) return false;
-        return (info.mode & (kFileSynchronousIoAlert | kFileSynchronousIoNonalert)) == 0UL;
+        if (st < 0) return HandleMode::unsupported;
+        const bool is_sync = (info.mode & (kFileSynchronousIoAlert | kFileSynchronousIoNonalert)) != 0UL;
+        return is_sync ? HandleMode::disk_sync : HandleMode::disk_overlapped;
     }
 
-    // Aligned synchronous positional fallback for short/failed IOCP reads or non-overlapped handles.
+    // Aligned synchronous positional fallback for short/failed IOCP reads or verified synchronous disk handles.
     // Preserves 4 KiB offset, length, and buffer alignment required by FILE_FLAG_NO_BUFFERING.
     static bool read_group_sync(const BoundHandle& bh, std::uint8_t* data, const Group& g) noexcept {
         if (bh.handle == nullptr || bh.handle == INVALID_HANDLE_VALUE) return false;
@@ -517,7 +554,10 @@ private:
                     const DWORD err = ::GetLastError();
                     if (err == ERROR_HANDLE_EOF) break;
                     if (err != ERROR_IO_PENDING) return got >= g.min_bytes;
-                    if (::WaitForSingleObject(ev.h, INFINITE) != WAIT_OBJECT_0) return false;
+                    if (::WaitForSingleObject(ev.h, INFINITE) != WAIT_OBJECT_0) {
+                        cancel_and_drain_overlapped(bh.handle, ov);
+                        return false;
+                    }
                 }
                 if (!::GetOverlappedResult(bh.handle, &ov, &n, FALSE)) {
                     const DWORD err = ::GetLastError();
@@ -541,7 +581,13 @@ private:
             ov.OffsetHigh = static_cast<DWORD>(off >> 32U);
             DWORD n = 0U;
             if (!::ReadFile(bh.handle, data + got, static_cast<DWORD>(g.length - got), &n, &ov)) {
-                if (::GetLastError() == ERROR_HANDLE_EOF) break;
+                const DWORD err = ::GetLastError();
+                if (err == ERROR_HANDLE_EOF) break;
+                if (err == ERROR_IO_PENDING) {
+                    // Defense-in-depth: never unwind stack OVERLAPPED if a recycled handle is overlapped.
+                    cancel_and_drain_overlapped(bh.handle, ov);
+                    return false;
+                }
                 return got >= g.min_bytes;
             }
             if (n == 0U) break;
@@ -550,26 +596,39 @@ private:
         return got >= g.min_bytes;
     }
 
+    // Resolve and cache the OS handle + IOCP binding for `fd`.
+    // Contract: every bound `fd` must outlive this DirectRowFetcher. Windows aggressively recycles both CRT
+    // fd numbers and OS HANDLE values after close, so comparing (fd, handle) only detects reuse onto a
+    // different OS HANDLE value and cannot detect closing an fd and reopening a new file on the same HANDLE.
+    // Fails closed (returns nullptr) for non-disk handles or whenever NtQueryInformationFile probing fails.
     const BoundHandle* resolve_bound(int fd) noexcept {
         if (fd < 0) return nullptr;
         const auto h = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
         if (h == nullptr || h == INVALID_HANDLE_VALUE) return nullptr;
-        for (auto& entry : bound_) {
-            if (entry.fd == fd) {
-                if (entry.handle == h) return &entry;
-                // Same CRT fd number reopened on a different OS handle: re-probe and re-associate.
-                const bool ov = is_overlapped_disk_handle(h);
+        for (std::size_t i = 0U; i < bound_.size(); ++i) {
+            if (bound_[i].fd == fd) {
+                if (bound_[i].handle == h) return &bound_[i];
+                // Best-effort guard when a CRT fd number is reopened on a distinct OS handle value.
+                const HandleMode mode = probe_handle_mode(h);
+                if (mode == HandleMode::unsupported) {
+                    bound_[i] = bound_.back();
+                    bound_.pop_back();
+                    return nullptr;
+                }
+                const bool ov = (mode == HandleMode::disk_overlapped);
                 bool bound_ok = false;
                 if (ov && iocp_ != nullptr) {
                     const HANDLE res = ::CreateIoCompletionPort(
                         h, iocp_, static_cast<ULONG_PTR>(static_cast<std::uintptr_t>(fd)), 0U);
                     bound_ok = (res != nullptr);
                 }
-                entry = BoundHandle{fd, h, bound_ok, ov};
-                return &entry;
+                bound_[i] = BoundHandle{fd, h, bound_ok, ov};
+                return &bound_[i];
             }
         }
-        const bool ov = is_overlapped_disk_handle(h);
+        const HandleMode mode = probe_handle_mode(h);
+        if (mode == HandleMode::unsupported) return nullptr;
+        const bool ov = (mode == HandleMode::disk_overlapped);
         bool bound_ok = false;
         if (ov && iocp_ != nullptr) {
             const HANDLE res = ::CreateIoCompletionPort(
@@ -685,7 +744,8 @@ private:
             if (!::GetQueuedCompletionStatusEx(iocp_, completions_.data(), want_max, &removed, INFINITE, FALSE)) {
                 const DWORD err = ::GetLastError();
                 if (err == WAIT_TIMEOUT || err == WAIT_IO_COMPLETION) continue;
-                // Fatal IOCP failure: cancel and wait for every in-flight IRP before releasing buffers_ / overlapped_.
+                // Fatal IOCP failure: cancel every in-flight IRP first, then drain each slot until
+                // HasOverlappedIoCompleted(&overlapped_[slot]) is true before releasing buffers_ / overlapped_.
                 for (std::size_t slot = 0U; slot < groups_.size(); ++slot) {
                     if (slot_handle_[slot] != INVALID_HANDLE_VALUE) {
                         (void)::CancelIoEx(slot_handle_[slot], &overlapped_[slot]);
@@ -693,8 +753,7 @@ private:
                 }
                 for (std::size_t slot = 0U; slot < groups_.size(); ++slot) {
                     if (slot_handle_[slot] != INVALID_HANDLE_VALUE) {
-                        DWORD dummy = 0U;
-                        (void)::GetOverlappedResult(slot_handle_[slot], &overlapped_[slot], &dummy, TRUE);
+                        drain_overlapped(slot_handle_[slot], overlapped_[slot]);
                         slot_handle_[slot] = INVALID_HANDLE_VALUE;
                     }
                 }
