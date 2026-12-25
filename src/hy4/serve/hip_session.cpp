@@ -713,6 +713,7 @@ struct TensorAssets {
     Lane lane;
     std::optional<Lane> local_lane;
     std::atomic<bool> slot_reserved{false};
+    std::atomic<bool> joint_reserved{false};
     std::atomic<std::uint64_t> local_live{0};
     std::atomic<std::uint64_t> published_epoch{0};
     std::atomic<sv::ClusterOwnership> published_ownership{sv::ClusterOwnership::joint};
@@ -962,7 +963,7 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                 return sv::ClusterCheckpoint{0U, 0U, exec_fp, layout_fp};
             }
             if (rank == 0U && target == sv::ClusterOwnership::local &&
-                local->slot_reserved.load(std::memory_order_acquire) && !local->lane.active())
+                local->joint_reserved.load(std::memory_order_acquire) && !local->lane.active())
                 return std::nullopt;
             local->forward.sync();
             return local->lane.checkpoint(exec_fp, layout_fp);
@@ -986,11 +987,13 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
         sv::ClusterAdmission admission;
         admission.peer_instance = peer_instance;
         admission.timeout = std::chrono::seconds(10);
-        admission.reserve = [local](sv::ClusterOwnership, const sv::HttpRequest&) -> std::shared_ptr<void> {
+        admission.reserve = [local](sv::ClusterOwnership reserved_for, const sv::HttpRequest&) -> std::shared_ptr<void> {
             bool expected = false;
             if (!local->slot_reserved.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
                 return {};
+            local->joint_reserved.store(reserved_for == sv::ClusterOwnership::joint, std::memory_order_release);
             return std::shared_ptr<void>(local.get(), [local](void*) noexcept {
+                local->joint_reserved.store(false, std::memory_order_release);
                 local->slot_reserved.store(false, std::memory_order_release);
             });
         };

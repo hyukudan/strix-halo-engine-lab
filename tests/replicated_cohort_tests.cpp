@@ -2758,6 +2758,7 @@ void run_hy4_tp2_dual_role_handoff() {
         bool active_lane = false;
         bool local_running = false;
         std::atomic<bool> slot_reserved{false};
+        std::atomic<bool> joint_reserved{false};
         std::uint64_t joint_prefill_seq = 0;
         std::uint64_t local_prefill_seq = 0;
         std::uint64_t active_prefill_seq = 0;
@@ -2901,7 +2902,7 @@ void run_hy4_tp2_dual_role_handoff() {
                     return std::nullopt;
                 const auto& ctx = node.device.state().front();
                 if (node.rank == 0U && target == Owner::local &&
-                    node.slot_reserved.load(std::memory_order_acquire) && ctx.empty())
+                    node.joint_reserved.load(std::memory_order_acquire) && ctx.empty())
                     return std::nullopt;
                 if (ctx.empty()) return ClusterCheckpoint{0, 0, kExecFp, kLayoutFp};
                 std::uint64_t pd = (14695981039346656037ULL ^ node.active_prefill_seq) * 1099511628211ULL;
@@ -2930,11 +2931,14 @@ void run_hy4_tp2_dual_role_handoff() {
             return hooks;
         };
         const auto make_reserve = [](Hy4TpNode& node) {
-            return [&node](Owner, const HttpRequest&) -> std::shared_ptr<void> {
+            return [&node](Owner reserved_for, const HttpRequest&) -> std::shared_ptr<void> {
                 bool expected = false;
-                if (!node.slot_reserved.compare_exchange_strong(expected, true)) return {};
+                if (!node.slot_reserved.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return {};
+                node.joint_reserved.store(reserved_for == Owner::joint, std::memory_order_release);
                 return std::shared_ptr<void>(&node, [](void* p) noexcept {
-                    static_cast<Hy4TpNode*>(p)->slot_reserved.store(false);
+                    auto* n = static_cast<Hy4TpNode*>(p);
+                    n->joint_reserved.store(false, std::memory_order_release);
+                    n->slot_reserved.store(false, std::memory_order_release);
                 });
             };
         };
@@ -3011,7 +3015,7 @@ void run_hy4_tp2_dual_role_handoff() {
                 session0.runtime().step(false);
                 early_split.join();
                 check(!early_split_ok && lease_a && r0.options.handoff->ownership() == Owner::joint,
-                      "rank 0 quiesce(local) declines split-before-prefill when slot_reserved && !active");
+                      "rank 0 quiesce(local) declines split-before-prefill when joint_reserved && !active");
             }
             GenerationJob job_a;
             job_a.prompt = jobs[0].prompt;
@@ -3214,6 +3218,61 @@ void run_hy4_tp2_dual_role_handoff() {
 
             lease_c = {};
             lease_d = {};
+
+            // --- Phase 5: Rank 0 acquires a local lease while idle in Owner::joint ---
+            // admission.reserve(Owner::local) sets slot_reserved=true and joint_reserved=false, so
+            // handoff->request(Owner::local) must NOT self-block in quiesce(local) and splits immediately.
+            session0.runtime().step(false);
+            check(session0.runtime().live() == 0U && r0.device.state().front().empty() &&
+                      !r0.slot_reserved.load(std::memory_order_acquire) &&
+                      !r0.joint_reserved.load(std::memory_order_acquire) &&
+                      !r1.slot_reserved.load(std::memory_order_acquire),
+                  "both ranks idle before returning to idle Owner::joint");
+            {
+                std::atomic<bool> rejoin_done{false};
+                bool rejoined_idle = false;
+                std::thread rejoin_idle([&] {
+                    rejoined_idle = r0.options.handoff->request(Owner::joint, 5s);
+                    rejoin_done.store(true, std::memory_order_release);
+                });
+                const auto until_rejoin_idle = std::chrono::steady_clock::now() + 5s;
+                while (!r0.options.handoff->pending() && !rejoin_done.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < until_rejoin_idle)
+                    std::this_thread::yield();
+                session0.runtime().step(false);
+                rejoin_idle.join();
+                check(rejoined_idle && r0.options.handoff->ownership() == Owner::joint &&
+                          r1.options.handoff->ownership() == Owner::joint && r0.options.handoff->epoch() == 4U &&
+                          r0.tp.world == 2U && r1.tp.world == 2U,
+                      "returned to idle Owner::joint at epoch 4");
+
+                std::atomic<bool> split_done{false};
+                ClusterLease lease_r0_idle_local;
+                const auto t0 = std::chrono::steady_clock::now();
+                std::thread r0_idle_split([&] {
+                    lease_r0_idle_local = r0.endpoint.cluster->acquire(false, "rank1-inst", {});
+                    split_done.store(true, std::memory_order_release);
+                });
+                const auto until_idle_split = std::chrono::steady_clock::now() + 5s;
+                while (!r0.options.handoff->pending() && !split_done.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < until_idle_split)
+                    std::this_thread::yield();
+                session0.runtime().step(false);
+                r0_idle_split.join();
+                const auto elapsed = std::chrono::steady_clock::now() - t0;
+                check(lease_r0_idle_local && lease_r0_idle_local.epoch == 5U && elapsed < 2s &&
+                          r0.options.handoff->ownership() == Owner::local &&
+                          r1.options.handoff->ownership() == Owner::local &&
+                          r0.tp.world == 1U && r1.tp.world == 1U &&
+                          r0.slot_reserved.load(std::memory_order_acquire) &&
+                          !r0.joint_reserved.load(std::memory_order_acquire),
+                      "rank 0 acquire(false) while idle in Owner::joint splits cleanly and immediately");
+                lease_r0_idle_local = {};
+                check(!r0.slot_reserved.load(std::memory_order_acquire) &&
+                          !r0.joint_reserved.load(std::memory_order_acquire),
+                      "releasing rank 0 local lease clears slot_reserved and joint_reserved");
+            }
+
             queue0.shutdown();
             rep.close();
         }
