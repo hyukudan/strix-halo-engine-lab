@@ -247,8 +247,9 @@ Options parse_options(std::span<const std::string> arguments) {
     if (o.pair_cut != 0U) {
         if (o.transport == "usb4gpu")
             throw std::invalid_argument("--transport usb4gpu requires --tp2");
-        if (!o.pair_rank || o.slots < 2U || o.slots > hipbind::rows::kMaxVerifyRows)
-            throw std::invalid_argument("Hy4 pair requires --rank 0|1 and --slots 2..8");
+        const auto max_pair_slots = o.lane_speculation ? hipbind::rows::kMaxServeSlots : hipbind::rows::kMaxVerifyRows;
+        if (!o.pair_rank || o.slots < 2U || o.slots > max_pair_slots)
+            throw std::invalid_argument("Hy4 pair requires --rank 0|1 and --slots 2.." + std::to_string(max_pair_slots));
         if (!exact_tier && !lossy_tier)
             throw std::invalid_argument("Hy4 pair requires --profile exact, fast or turbo");
         // EXACT keeps the verify rows; FAST / TURBO admit the prompt windows (profile pair_prompt_rows).
@@ -354,9 +355,11 @@ ServedDecode served_decode(const Options& options, const PackFacts& pack) {
     const auto decision = served_speculation(options, pack);
     // Disabling drafts can decline mixed speculation. It cannot shrink an
     // admitted target-only batch below the number of independent anchors.
-    const bool wide = options.lane_speculation && options.slots > 1U && options.pair_cut == 0U &&
-        (!options.mixed_rounds.requested || decision.enabled || options.slots > hipbind::rows::kMaxVerifyRows);
-    const auto rows = wide ? hipbind::rows::serve_verify_rows(options.slots) : hipbind::rows::kMaxVerifyRows;
+    const bool pair_wide = options.pair_cut != 0U && options.slots > hipbind::rows::kMaxVerifyRows;
+    const bool wide = pair_wide || (options.lane_speculation && options.slots > 1U && options.pair_cut == 0U &&
+        (!options.mixed_rounds.requested || decision.enabled || options.slots > hipbind::rows::kMaxVerifyRows));
+    const auto rows = pair_wide ? options.slots
+                    : wide ? hipbind::rows::serve_verify_rows(options.slots) : hipbind::rows::kMaxVerifyRows;
     if (options.slots > rows) throw std::invalid_argument("Hy4 slots exceed the resolved verify capacity");
     return {decision, rows, wide, decision.enabled && pack.next_token_block && draft_data::mtp,
             !options.tensor_pair || options.pair_rank.value_or(0U) == 0U};
@@ -562,10 +565,10 @@ const char* usage() {
            "  --no-mtp                  plain decode instead of the exact speculative default (also STRIX_MTP=0)\n"
            "  --dfly FILE|beside|off    override automatic DFly2 discovery beside the pack\n"
            "  --slots N                 concurrent requests on one forward (default 1, DFly2 with one active lane)\n"
-           "  STRIX_HY4_LANE_SPEC=1     up to 32 slots with shared MTP and verify rows on one node\n"
+           "  STRIX_HY4_LANE_SPEC=1     up to 64 slots with shared MTP and verify rows (one node and layer pair)\n"
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
-           "  --pair-cut L --rank 0|1   layer pair with 2..8 slots and the exact head: verify-row prefill, or prompt\n"
-           "                            windows under --profile fast|turbo with --prompt-rows N\n"
+           "  --pair-cut L --rank 0|1   layer pair with 2..8 slots (up to 64 with STRIX_HY4_LANE_SPEC=1) and exact head:\n"
+           "                            verify-row prefill, or prompt windows under --profile fast|turbo with --prompt-rows N\n"
            "  --tp2 --rank 0|1          tensor pair with one slot: exact speculative decode, drafters on rank 0\n"
            "                            (--profile, --prompt-rows, --head-q8 and --dfly as on one node;\n"
            "                            --prefill-route auto|one|stages|ring, also STRIX_HY4_TP_PREFILL_ROUTE;\n"

@@ -4601,7 +4601,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
         throw std::invalid_argument("hy4 hip forward: layer range / context");
     if (o.prompt_rows != 0U && !prompt_window_ok(o.prompt_rows))
         throw std::invalid_argument("hy4 hip forward: prompt rows must be a multiple of 8, at least 16");
-    const auto verify_limit = o.wide_cohort && impl_->first == 0U && impl_->last == impl_->c.layers
+    const auto verify_limit = o.wide_cohort
         ? rows::serve_verify_rows(rows::kMaxServeSlots) : rows::kMaxVerifyRows;
     if (o.verify_rows > verify_limit) throw std::invalid_argument("hy4 hip forward: verify rows exceed the arena");
     impl_->vr.max = o.verify_rows;
