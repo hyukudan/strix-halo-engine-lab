@@ -59,7 +59,7 @@ enum class PrefillChunkError : std::uint8_t {
     const PrefillChunkDesc& chunk, const PrefillChunkLimits& limits = {}) noexcept {
     if (chunk.rows == 0U) return PrefillChunkError::zero_rows;
     if (limits.max_rows == 0U || chunk.rows > limits.max_rows) return PrefillChunkError::exceeds_capacity;
-    if (chunk.pos0 > std::numeric_limits<std::uint32_t>::max() - chunk.rows)
+    if (chunk.pos0 > 0xffffffffU - chunk.rows)
         return PrefillChunkError::position_overflow;
     if (limits.max_context != 0U &&
         (chunk.pos0 >= limits.max_context || chunk.rows > limits.max_context - chunk.pos0))

@@ -125,7 +125,10 @@ inline void count_binding_kinds(const Program& program, const HipProgramBinding&
 }
 
 inline void fill_step_block(session::StepReplayBlock& block, const Program& program, const HipStepIn& input) {
-    if (input.rows.size() > program.key.rows) throw std::invalid_argument("invalid HIP step row count");
+    if (program.key.rows == 0U || program.key.rows > max_rows || input.rows.size() > max_rows ||
+        input.rows.size() > program.key.rows) {
+        throw std::invalid_argument("invalid HIP step row count");
+    }
     block = {};
     block.header.rows = program.key.rows;
     block.header.step = input.step;
