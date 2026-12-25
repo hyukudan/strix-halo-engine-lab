@@ -289,6 +289,8 @@ public:
     // the hidden-correction chain over the 256 best uncorrected ids per slot; writes k proposals; synchronises. Writes the
     // target latent rows pos .. pos + k of the KV-share layers (the next verify pass rewrites them before any read).
     [[nodiscard]] bool has_dfly() const noexcept;
+    [[nodiscard]] bool dfly_supports_tp_shard() const noexcept;
+    void set_dfly_tp(bool on);
     [[nodiscard]] const spec::BlockPolicy& dfly_policy() const noexcept;
     void dfly_hidden(const float* device_row, std::uint32_t position);
     [[nodiscard]] bool dfly_confidence() const noexcept;

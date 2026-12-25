@@ -3,6 +3,7 @@
 // Shared HIP device primitives for parallel block-drafter fusion, low-rank logit correction scoring, and
 // scaled confidence input assembly (home: src/spec/block, shared across block-drafting families).
 // Arithmetic matches the host reference (strix/spec/block/block_chain.hpp) using strix::numeric::round_to_bf16.
+#include "core/tp_join.hpp"
 #include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_argmax_core.hpp"
 #include "strix/numeric/declared.hpp"
@@ -92,11 +93,26 @@ inline constexpr std::uint32_t kFullLogitCorrMaxBlocks = 256U;
 
 enum class LogitCorrWeightFormat : std::uint8_t { bf16 = 0, q8_0 = 1, int4_g128 = 2 };
 
+[[nodiscard]] inline std::size_t lc_out_row_bytes(LogitCorrWeightFormat format, std::uint32_t lc_rank) {
+    if (format == LogitCorrWeightFormat::int4_g128) {
+        if ((lc_rank % ::strix::weight::int4_g128::kGroupSize) != 0U)
+            throw std::invalid_argument("block_chain_hip: int4_g128 lc_rank must be divisible by 128");
+        return (std::size_t{lc_rank} / ::strix::weight::int4_g128::kGroupSize) *
+               ::strix::weight::int4_g128::kRowBlockBytes;
+    }
+    if (format == LogitCorrWeightFormat::q8_0) {
+        if ((lc_rank % 32U) != 0U)
+            throw std::invalid_argument("block_chain_hip: q8_0 lc_rank must be divisible by 32");
+        return (std::size_t{lc_rank} / 32U) * 34U;
+    }
+    return std::size_t{lc_rank} * 2U;
+}
+
 template <LogitCorrWeightFormat Fmt>
 __global__ __launch_bounds__(256) void full_vocab_lc_argmax_partials_kernel(
     const float* __restrict__ base_logits_row, const std::uint8_t* __restrict__ lc_out,
     const float* __restrict__ lc_lat, float slot_scale, std::uint32_t vocab, std::uint32_t lc_rank,
-    ::strix::argmax::Partial* __restrict__ partials) {
+    ::strix::argmax::Partial* __restrict__ partials, std::uint32_t token_offset = 0U) {
     constexpr unsigned kThreads = 256U;
     constexpr unsigned kGroupLanes = 16U;
     constexpr unsigned kRowsPerBlock = kThreads / kGroupLanes;
@@ -172,7 +188,7 @@ __global__ __launch_bounds__(256) void full_vocab_lc_argmax_partials_kernel(
         if (lane == 0U) {
             const float delta = ::strix::numeric::round_to_bf16(acc);
             const float score = base_logits_row[row] + slot_scale * delta;
-            best = ::strix::argmax::choose(best, ::strix::argmax::load(score, row));
+            best = ::strix::argmax::choose(best, ::strix::argmax::load(score, token_offset + row));
         }
     }
 
@@ -197,37 +213,70 @@ __global__ __launch_bounds__(256) void full_vocab_lc_argmax_finish_kernel(
     if (lane == 0U) *out_reply = ::strix::HipGreedyRowsReply{best.token, ::strix::argmax::status(best)};
 }
 
-inline void launch_full_vocab_logit_correction_argmax(
+// Reduces block partials of a vocab shard [token_offset, token_offset + local_vocab) into the shared 8 B
+// tp_join::FinitePick wire format so TP2 ranks exchange 8 B/slot and join bitwise identically to full-vocab argmax.
+__global__ __launch_bounds__(256) void full_vocab_lc_argmax_finish_pick_kernel(
+    const ::strix::argmax::Partial* __restrict__ partials, std::uint32_t count,
+    float* __restrict__ out_pick2) {
+    __shared__ ::strix::argmax::Partial values[256];
+    const unsigned lane = static_cast<unsigned>(threadIdx.x);
+    const auto best =
+        ::strix::argmax::block_argmax_partials<256>(values, lane, partials, count, ::strix::argmax::empty());
+    if (lane == 0U) {
+        ::strix::core::tp_join::encode_finite_pick(
+            ::strix::core::tp_join::FinitePick{best.value, best.token, best.bad, best.valid}, out_pick2);
+    }
+}
+
+inline std::uint32_t launch_full_vocab_logit_correction_partials(
     const float* base_logits_row, const std::uint8_t* lc_out, LogitCorrWeightFormat format, const float* lc_lat,
-    float slot_scale, std::uint32_t vocab, std::uint32_t lc_rank, ::strix::argmax::Partial* partials,
-    ::strix::HipGreedyRowsReply* out_reply, hipStream_t stream) {
-    if (vocab == 0U || lc_rank == 0U || !base_logits_row || !lc_out || !lc_lat || !partials || !out_reply)
+    float slot_scale, std::uint32_t vocab, std::uint32_t token_offset, std::uint32_t lc_rank,
+    ::strix::argmax::Partial* partials, hipStream_t stream) {
+    if (vocab == 0U || lc_rank == 0U || !base_logits_row || !lc_out || !lc_lat || !partials)
         throw std::invalid_argument("block_chain_hip: invalid full-vocab logit correction arguments");
-    if (format == LogitCorrWeightFormat::int4_g128 && (lc_rank % ::strix::weight::int4_g128::kGroupSize) != 0U)
-        throw std::invalid_argument("block_chain_hip: int4_g128 lc_rank must be divisible by 128");
-    if (format == LogitCorrWeightFormat::q8_0 && (lc_rank % 32U) != 0U)
-        throw std::invalid_argument("block_chain_hip: q8_0 lc_rank must be divisible by 32");
+    (void)lc_out_row_bytes(format, lc_rank);
     const std::uint32_t needed = (vocab + 15U) / 16U;
     const std::uint32_t blocks = needed < kFullLogitCorrMaxBlocks ? needed : kFullLogitCorrMaxBlocks;
     switch (format) {
     case LogitCorrWeightFormat::int4_g128:
         hipLaunchKernelGGL(full_vocab_lc_argmax_partials_kernel<LogitCorrWeightFormat::int4_g128>, dim3(blocks),
                            dim3(256U), 0, stream, base_logits_row, lc_out, lc_lat, slot_scale, vocab, lc_rank,
-                           partials);
+                           partials, token_offset);
         break;
     case LogitCorrWeightFormat::q8_0:
         hipLaunchKernelGGL(full_vocab_lc_argmax_partials_kernel<LogitCorrWeightFormat::q8_0>, dim3(blocks),
                            dim3(256U), 0, stream, base_logits_row, lc_out, lc_lat, slot_scale, vocab, lc_rank,
-                           partials);
+                           partials, token_offset);
         break;
     case LogitCorrWeightFormat::bf16:
         hipLaunchKernelGGL(full_vocab_lc_argmax_partials_kernel<LogitCorrWeightFormat::bf16>, dim3(blocks),
                            dim3(256U), 0, stream, base_logits_row, lc_out, lc_lat, slot_scale, vocab, lc_rank,
-                           partials);
+                           partials, token_offset);
         break;
     }
+    return blocks;
+}
+
+inline void launch_full_vocab_logit_correction_argmax(
+    const float* base_logits_row, const std::uint8_t* lc_out, LogitCorrWeightFormat format, const float* lc_lat,
+    float slot_scale, std::uint32_t vocab, std::uint32_t lc_rank, ::strix::argmax::Partial* partials,
+    ::strix::HipGreedyRowsReply* out_reply, hipStream_t stream) {
+    if (!out_reply) throw std::invalid_argument("block_chain_hip: null full-vocab logit correction reply");
+    const std::uint32_t blocks = launch_full_vocab_logit_correction_partials(
+        base_logits_row, lc_out, format, lc_lat, slot_scale, vocab, 0U, lc_rank, partials, stream);
     hipLaunchKernelGGL(full_vocab_lc_argmax_finish_kernel, dim3(1U), dim3(256U), 0, stream, partials, blocks,
                        out_reply);
+}
+
+inline void launch_full_vocab_logit_correction_pick(
+    const float* base_logits_row, const std::uint8_t* lc_out, LogitCorrWeightFormat format, const float* lc_lat,
+    float slot_scale, std::uint32_t local_vocab, std::uint32_t token_offset, std::uint32_t lc_rank,
+    ::strix::argmax::Partial* partials, float* out_pick2, hipStream_t stream) {
+    if (!out_pick2) throw std::invalid_argument("block_chain_hip: null sharded logit correction pick output");
+    const std::uint32_t blocks = launch_full_vocab_logit_correction_partials(
+        base_logits_row, lc_out, format, lc_lat, slot_scale, local_vocab, token_offset, lc_rank, partials, stream);
+    hipLaunchKernelGGL(full_vocab_lc_argmax_finish_pick_kernel, dim3(1U), dim3(256U), 0, stream, partials, blocks,
+                       out_pick2);
 }
 
 }  // namespace strix::spec::block_chain

@@ -977,7 +977,8 @@ int run(int argc, char** argv) {
     const bool spec_on = spec_decision.enabled && gen > 1U && spec_room && o.verify_rows != 1U &&
                          (o.prompt_rows != 0U || prompt_vrows != 0U);
     if (!dfly_arm.empty() && dfly_arm != "sel" && dfly_arm != "only") throw std::invalid_argument("--dfly-arm sel|only");
-    const bool dfly_drafts = spec_on && tp_rank != 1;
+    const bool dfly_tp_want = tp_rank >= 0 && hr::tp_dfly_shard_enabled();
+    const bool dfly_drafts = spec_on && (tp_rank != 1 || dfly_tp_want);
     const auto dfly_policy = (!pair_model_explicit && !o.parts.empty() &&
                               strix::hy4::is_hf_checkpoint_path(o.parts.front()))
         ? strix::hy4::block_drafter_policy(strix::model_data::hy4_1_flash_int4::name)
@@ -1092,7 +1093,8 @@ int run(int argc, char** argv) {
             (strix::engram::cache_i8_bf16_enabled() ? 32768U : 0U) |
             (timing ? 65536U : 0U) |
             (strix::q6p::kernels_enabled() ? 131072U : 0U) |
-            (hr::tp_allreduce85_enabled(tp_turbo) ? 262144U : 0U);  // both ranks agree on verify split head, engram TP shard, async/i8 format, timing, Q6P kernel gate, ar85, and pricing probe bypass
+            (hr::tp_allreduce85_enabled(tp_turbo) ? 262144U : 0U) |
+            (hr::tp_dfly_shard_enabled() ? 524288U : 0U);  // both ranks agree on verify split head, engram TP shard, async/i8 format, timing, Q6P kernel gate, ar85, dfly TP shard, and pricing probe bypass
         const auto route_agreement = md::phase_route_fingerprint(prefill_route, phase_cost_text);
         agree_hy4_pair(*opened.host, static_cast<std::uint32_t>(tp_rank), pair_vote, profile.fingerprint(), pair_model_identity, o, prompt,
                        gen, repeat, route_agreement, flags, tp_trip_us, tp_rates, teacher);
@@ -1303,13 +1305,15 @@ int run(int argc, char** argv) {
             };
         }
         const auto step_ms = strix::spec::probe_verify_step(fwd, anchor, verify_seeds);
+        const bool dfly_tp = tp_rank >= 0 && dfly && hr::tp_dfly_shard_enabled() && fwd.dfly_supports_tp_shard();
         if (tp_rank == 1) {  // rank 1: rank 0's rounds until its end message (position checked)
             const auto s0 = clock::now();
-            const auto fr = mtp ? hr::spec_follow(fwd, pair_ex, *mtp) : hr::spec_follow(fwd, pair_ex);
+            const auto fr = mtp ? hr::spec_follow(fwd, pair_ex, *mtp, dfly_tp) : hr::spec_follow(fwd, pair_ex, dfly_tp);
             gen_ms = prime_ms + std::chrono::duration<double, std::milli>(clock::now() - s0).count();
             tpg->finish();
             std::cout << "spec follow rounds " << fr.rounds << " passes " << fr.passes << " rows " << fr.rows << " committed " << fr.committed
-                      << " drafts " << fr.drafts << (mtp ? " (block on both ranks, draft ids cross-checked)" : "") << "\nids (rank 0 emits)\n"
+                      << " drafts " << fr.drafts
+                      << ((mtp || dfly_tp) ? " (drafter on both ranks, draft ids cross-checked)" : "") << "\nids (rank 0 emits)\n"
                       << std::setprecision(1) << "time prompt_ms=" << prompt_ms << " gen_ms=" << gen_ms
                       << " total_ms=" << std::chrono::duration<double, std::milli>(clock::now() - t0).count() << "\n";
             return 0;
@@ -1322,6 +1326,7 @@ int run(int argc, char** argv) {
         hr::seed_spec_options(so, step_ms.value_or(0.0), tpg ? 2U : 1U, trip_ms, tpg ? fwd.tp_gathers_per_step() : 0U,
                               verify_seeds, fwd.has_int4_experts());
         so.draft_tp = draft_tp;
+        so.dfly_tp = dfly_tp;
         if (!verify_seeds.empty()) std::cout << "spec verify seeds explicit\n";
         const auto dso = hr::block_options(so);
         const auto* pex = tpg ? &pair_ex : nullptr;
