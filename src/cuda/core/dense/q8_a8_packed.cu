@@ -1,6 +1,7 @@
 #include "q8_a8_packed.cuh"
 #include "a8_helpers.cuh"
 #include "../common.cuh"
+#include "../ptx.cuh"
 #include "../../arch/capability.hpp"
 
 #include "strix/numeric/declared.hpp"
@@ -180,6 +181,217 @@ cudaError_t launch_q8(const PackedQ8A8Rows& v, std::uint32_t row0,
         codes, deltas, v.x_stride, out, v.out_stride, v.accumulate);
 }
 
+// ---- 2-stage cp.async SMEM-tiled Raw Q8_0 x A8 IMMA (m16n8k32.s8) Prefill GEMM -------------------------------------
+// Computes BM=64 activation rows x BN in {64, 128} output rows across BK=64 (2 Q8_0 blocks) per stage.
+// 8 warps = 2 warp-rows (32 rows/warp = 2 M-tiles) x 4 warp-cols (BN/4 outputs/warp = (BN/32) N-tiles):
+//   - BN=128: acc[2][4][4] (32 regs -> 3 CTAs/SM), 28.6 KB 2-stage SMEM, 16 IMMA ops/stage, 2x X reuse!
+//   - BN=64:  acc[2][2][4] (16 regs -> 4-5 CTAs/SM), 20.0 KB 2-stage SMEM, for count < 128 or per_group % 128 != 0.
+// Zero integer div-by-17: 16-word half-warp coalesced cp.async.ca + 1-word tail; bank-conflict-free s_x[2][64][20]
+// (16B-aligned for cp.async.cg) and s_raw[2][BN][17]; inline hardware __half2float scale decode (zero s_ws SMEM).
+template <unsigned BN, bool RoundBf16, bool HasBias>
+__global__ __launch_bounds__(256) void q8_0_a8_gemm_tiled_kernel(
+    const std::uint8_t* __restrict__ weight, const float* __restrict__ bias,
+    std::size_t weight_row_bytes, std::uint32_t count, std::uint32_t per_group, std::uint32_t width,
+    const std::int8_t* __restrict__ codes, const float* __restrict__ deltas,
+    std::uint32_t rows, std::uint32_t x_stride, float* __restrict__ out, std::uint32_t out_stride,
+    std::uint32_t tiles_x, std::uint32_t tiles_y, std::uint32_t group_sz) {
+    static_assert(BN == 64U || BN == 128U);
+    constexpr unsigned kWarpN = BN / 4U;
+    constexpr unsigned kNTiles = kWarpN / 8U;
+    constexpr unsigned kRawPasses = (BN * 16U) / 256U;
+
+    const std::uint32_t per = group_sz * tiles_y;
+    const std::uint32_t grp = blockIdx.x / per;
+    const std::uint32_t rem = blockIdx.x - grp * per;
+    const std::uint32_t gsz = min(group_sz, tiles_x - grp * group_sz);
+    const std::uint32_t ty = rem / gsz;
+    const std::uint32_t tx = grp * group_sz + (rem - ty * gsz);
+
+    const std::uint32_t o0 = tx * BN;
+    const std::uint32_t r0 = ty * 64U;
+    const std::uint32_t xg = o0 / per_group;
+    const std::size_t xoff = std::size_t{xg} * width;
+    const std::uint32_t num_steps = width >> 6U;  // width / 64
+
+    __shared__ __align__(16) std::uint32_t s_x[2][64][20];    // stride 20 -> 16B-aligned & bank-conflict-free
+    __shared__ __align__(16) std::uint32_t s_raw[2][BN][17];  // stride 17 -> bank-conflict-free
+    __shared__ __align__(8) float s_xd[2][64][2];
+
+    const unsigned t = threadIdx.x;
+    const unsigned warp = t >> 5U;
+    const unsigned lane = t & 31U;
+    const unsigned wm = warp >> 2U;     // 0: rows 0..31, 1: rows 32..63
+    const unsigned wn = warp & 3U;      // 0..3: outs wn*kWarpN .. (wn+1)*kWarpN-1
+    const unsigned gid = lane >> 2U;
+    const unsigned tig = lane & 3U;
+
+    const unsigned x_ri = t >> 2U;
+    const unsigned x_c4 = t & 3U;
+    const std::uint32_t x_rr = r0 + x_ri;
+    const bool x_valid = (x_rr < rows);
+    const std::int8_t* x_row_base = codes + static_cast<std::size_t>(x_rr) * x_stride + xoff + x_c4 * 16U;
+
+    const std::uint32_t d_rr = r0 + t;
+    const bool d_valid = (d_rr < rows);
+    const float* d_row_base = deltas + (static_cast<std::size_t>(d_rr) * x_stride + xoff) / 32U;
+
+    auto issue_stage = [&](std::uint32_t g0, unsigned buf) {
+        ptx::cp_async16_zfill(ptx::smem_addr(&s_x[buf][x_ri][x_c4 * 4U]),
+                              x_row_base + static_cast<std::size_t>(g0) * 32U, x_valid);
+        if (t < 64U) {
+            ptx::cp_async4_zfill(ptx::smem_addr(&s_xd[buf][t][0]), d_row_base + g0, d_valid);
+            ptx::cp_async4_zfill(ptx::smem_addr(&s_xd[buf][t][1]), d_row_base + g0 + 1U, d_valid);
+        }
+        const std::size_t g_off = static_cast<std::size_t>(g0) * 34U;
+#pragma unroll
+        for (unsigned p = 0U; p < kRawPasses; ++p) {
+            const unsigned idx = t + p * 256U;
+            const unsigned oi = idx >> 4U;
+            const unsigned wi = idx & 15U;
+            const std::uint32_t oo = o0 + oi;
+            const auto* wp = reinterpret_cast<const std::uint32_t*>(
+                weight + static_cast<std::size_t>(oo) * weight_row_bytes + g_off) + wi;
+            ptx::cp_async4_zfill(ptx::smem_addr(&s_raw[buf][oi][wi]), wp, oo < count);
+        }
+        if (t < BN) {
+            const std::uint32_t oo = o0 + t;
+            const auto* wp = reinterpret_cast<const std::uint32_t*>(
+                weight + static_cast<std::size_t>(oo) * weight_row_bytes + g_off) + 16U;
+            ptx::cp_async4_zfill(ptx::smem_addr(&s_raw[buf][t][16]), wp, oo < count);
+        }
+        ptx::cp_async_commit();
+    };
+
+    float acc[2][kNTiles][4];
+#pragma unroll
+    for (unsigned mt = 0U; mt < 2U; ++mt)
+#pragma unroll
+        for (unsigned nt = 0U; nt < kNTiles; ++nt)
+#pragma unroll
+            for (unsigned el = 0U; el < 4U; ++el) acc[mt][nt][el] = 0.0F;
+
+    issue_stage(0U, 0U);
+
+    for (std::uint32_t step = 0U; step < num_steps; ++step) {
+        const unsigned cur = step & 1U;
+        if (step + 1U < num_steps) {
+            issue_stage((step + 1U) * 2U, cur ^ 1U);
+            ptx::cp_async_wait<1>();
+        } else {
+            ptx::cp_async_wait<0>();
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (unsigned sub = 0U; sub < 2U; ++sub) {
+            const unsigned xw = sub * 8U;
+            uint4 a_frag[2];
+            float d0[2], d1[2];
+#pragma unroll
+            for (unsigned mt = 0U; mt < 2U; ++mt) {
+                const unsigned ra = wm * 32U + mt * 16U + gid;
+                a_frag[mt] = make_uint4(
+                    s_x[cur][ra][xw + tig], s_x[cur][ra + 8U][xw + tig],
+                    s_x[cur][ra][xw + 4U + tig], s_x[cur][ra + 8U][xw + 4U + tig]);
+                d0[mt] = s_xd[cur][ra][sub];
+                d1[mt] = s_xd[cur][ra + 8U][sub];
+            }
+#pragma unroll
+            for (unsigned nt = 0U; nt < kNTiles; ++nt) {
+                const unsigned nb = wn * kWarpN + nt * 8U;
+                const unsigned ob = nb + gid;
+                std::uint32_t b0, b1;
+                if (sub == 0U) {
+                    b0 = __funnelshift_r(s_raw[cur][ob][tig], s_raw[cur][ob][tig + 1U], 16U);
+                    b1 = __funnelshift_r(s_raw[cur][ob][4U + tig], s_raw[cur][ob][5U + tig], 16U);
+                } else {
+                    b0 = s_raw[cur][ob][9U + tig];
+                    b1 = s_raw[cur][ob][13U + tig];
+                }
+                const unsigned sw_word = (sub == 0U) ? 0U : 8U;
+                const std::uint32_t w_sc0 = s_raw[cur][nb + 2U * tig][sw_word];
+                const std::uint32_t w_sc1 = s_raw[cur][nb + 2U * tig + 1U][sw_word];
+                const float sc0 = __half2float(__ushort_as_half(
+                    static_cast<std::uint16_t>((sub == 0U) ? (w_sc0 & 0xFFFFU) : (w_sc0 >> 16U))));
+                const float sc1 = __half2float(__ushort_as_half(
+                    static_cast<std::uint16_t>((sub == 0U) ? (w_sc1 & 0xFFFFU) : (w_sc1 >> 16U))));
+#pragma unroll
+                for (unsigned mt = 0U; mt < 2U; ++mt) {
+                    int c[4];
+                    ptx::mma_s8(a_frag[mt], static_cast<int>(b0), static_cast<int>(b1), c);
+                    acc[mt][nt][0] = __fmaf_rn(static_cast<float>(c[0]), sc0 * d0[mt], acc[mt][nt][0]);
+                    acc[mt][nt][1] = __fmaf_rn(static_cast<float>(c[1]), sc1 * d0[mt], acc[mt][nt][1]);
+                    acc[mt][nt][2] = __fmaf_rn(static_cast<float>(c[2]), sc0 * d1[mt], acc[mt][nt][2]);
+                    acc[mt][nt][3] = __fmaf_rn(static_cast<float>(c[3]), sc1 * d1[mt], acc[mt][nt][3]);
+                }
+            }
+        }
+        if (step + 1U < num_steps) __syncthreads();
+    }
+
+    // Coalesced epilogue with fused optional bias + BF16 rounding.
+#pragma unroll
+    for (unsigned nt = 0U; nt < kNTiles; ++nt) {
+        const std::uint32_t o_lo = o0 + wn * kWarpN + nt * 8U + 2U * tig;
+        const std::uint32_t o_hi = o_lo + 1U;
+        const bool v_lo = (o_lo < count);
+        const bool v_hi = (o_hi < count);
+        float b_lo = 0.0F, b_hi = 0.0F;
+        if constexpr (HasBias) {
+            if (v_lo) b_lo = __ldg(bias + o_lo);
+            if (v_hi) b_hi = __ldg(bias + o_hi);
+        }
+#pragma unroll
+        for (unsigned mt = 0U; mt < 2U; ++mt) {
+            const std::uint32_t r_lo = r0 + wm * 32U + mt * 16U + gid;
+            const std::uint32_t r_hi = r_lo + 8U;
+            auto finish = [](float v, float b) -> float {
+                if constexpr (HasBias) v = v + b;
+                if constexpr (RoundBf16) v = numeric::round_to_bf16(v);
+                return v;
+            };
+            if (r_lo < rows) {
+                float* yr = out + static_cast<std::size_t>(r_lo) * out_stride;
+                if (v_lo) yr[o_lo] = finish(acc[mt][nt][0], b_lo);
+                if (v_hi) yr[o_hi] = finish(acc[mt][nt][1], b_hi);
+            }
+            if (r_hi < rows) {
+                float* yr = out + static_cast<std::size_t>(r_hi) * out_stride;
+                if (v_lo) yr[o_lo] = finish(acc[mt][nt][2], b_lo);
+                if (v_hi) yr[o_hi] = finish(acc[mt][nt][3], b_hi);
+            }
+        }
+    }
+}
+
+template <unsigned BN>
+cudaError_t launch_gemm_tiled_bn(const RawQ8A8GemmDesc& v, std::uint32_t per_group, std::uint32_t out_stride,
+                                 cudaStream_t stream) {
+    const std::uint32_t tiles_x = (v.count + BN - 1U) / BN;
+    const std::uint32_t tiles_y = (v.rows + 63U) / 64U;
+    const std::uint32_t group_sz = (tiles_x < 8U) ? tiles_x : 8U;
+    const unsigned grid = tiles_x * tiles_y;
+    const bool has_bias = (v.bias != nullptr);
+    if (v.round_bf16 && has_bias) {
+        q8_0_a8_gemm_tiled_kernel<BN, true, true><<<grid, 256U, 0, stream>>>(
+            v.weight, v.bias, v.weight_row_bytes, v.count, per_group, v.width,
+            v.codes, v.deltas, v.rows, v.x_stride, v.out, out_stride, tiles_x, tiles_y, group_sz);
+    } else if (v.round_bf16) {
+        q8_0_a8_gemm_tiled_kernel<BN, true, false><<<grid, 256U, 0, stream>>>(
+            v.weight, nullptr, v.weight_row_bytes, v.count, per_group, v.width,
+            v.codes, v.deltas, v.rows, v.x_stride, v.out, out_stride, tiles_x, tiles_y, group_sz);
+    } else if (has_bias) {
+        q8_0_a8_gemm_tiled_kernel<BN, false, true><<<grid, 256U, 0, stream>>>(
+            v.weight, v.bias, v.weight_row_bytes, v.count, per_group, v.width,
+            v.codes, v.deltas, v.rows, v.x_stride, v.out, out_stride, tiles_x, tiles_y, group_sz);
+    } else {
+        q8_0_a8_gemm_tiled_kernel<BN, false, false><<<grid, 256U, 0, stream>>>(
+            v.weight, nullptr, v.weight_row_bytes, v.count, per_group, v.width,
+            v.codes, v.deltas, v.rows, v.x_stride, v.out, out_stride, tiles_x, tiles_y, group_sz);
+    }
+    return cudaGetLastError();
+}
+
 }  // namespace
 
 cudaError_t launch_quantize_a8(const float* x, std::uint32_t rows, std::uint32_t groups, std::uint32_t x_stride,
@@ -207,6 +419,26 @@ cudaError_t launch_packed_q8_a8(const PackedQ8A8Rows& v, cudaStream_t stream) {
         if (status != cudaSuccess) return status;
     }
     return cudaSuccess;
+}
+
+cudaError_t launch_q8_0_a8_gemm_prefill(const RawQ8A8GemmDesc& v, cudaStream_t stream) {
+    if (!v.weight || !v.codes || !v.deltas || !v.out || v.count == 0U || v.rows == 0U ||
+        v.width == 0U || (v.width % 64U) != 0U || (v.weight_row_bytes % 4U) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(v.weight) & 3U) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(v.codes) & 15U) != 0U ||
+        (v.x_stride % 32U) != 0U) {
+        return cudaErrorInvalidValue;
+    }
+    const std::uint32_t per_group = (v.per_group != 0U) ? v.per_group : v.count;
+    if (per_group != v.count && ((per_group % 64U) != 0U || (v.count % per_group) != 0U)) {
+        return cudaErrorInvalidValue;
+    }
+    const std::uint32_t out_stride = (v.out_stride != 0U) ? v.out_stride : v.count;
+    const bool use_bn128 = (v.count >= 128U) && (per_group == v.count || (per_group % 128U) == 0U);
+    if (use_bn128) {
+        return launch_gemm_tiled_bn<128U>(v, per_group, out_stride, stream);
+    }
+    return launch_gemm_tiled_bn<64U>(v, per_group, out_stride, stream);
 }
 
 }  // namespace strix::cuda::core::dense

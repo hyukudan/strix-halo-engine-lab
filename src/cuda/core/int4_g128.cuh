@@ -157,6 +157,24 @@ cudaError_t enqueue_a8_int4_g128_imma_prefill(const std::uint8_t* w_experts, con
                                               std::uint32_t top_k, float* output,
                                               cudaStream_t stream = nullptr);
 
+// Caller-owned A8 g32 activation scratch for fused IMMA MoE prefill (enqueue_moe_prefill_a8_imma).
+// Note: act_codes/act_deltas/act_sums total ~1.25 * R * top_k * intermediate bytes and may alias an unused FP32
+// act_scratch buffer [R, top_k, intermediate] (4 * R * top_k * intermediate bytes) when 256 B-aligned non-overlapping.
+struct MoeA8Scratch {
+    std::int8_t* x_codes = nullptr;       // [R, hidden]
+    float* x_deltas = nullptr;            // [R, hidden / 32]
+    std::int32_t* x_sums = nullptr;       // [R, hidden / 32]
+    std::int8_t* act_codes = nullptr;     // [R * top_k, intermediate]
+    float* act_deltas = nullptr;          // [R * top_k, intermediate / 32]
+    std::int32_t* act_sums = nullptr;     // [R * top_k, intermediate / 32]
+};
+
+// Full fused PR-B A8 g32 IMMA (m16n8k32.s8.s8) MoE prefill pipeline:
+//   CSR build -> A8 quantize input -> fused gate/up + SwiGLU + A8 quantize -> 64-out/CTA IMMA down -> weighted combine.
+// Bit-exact (0 ULP) against PR-B A8 g32 evaluate_int4_g128_row + swiglu_clamped + quantize_a8_g32 + combine_ref.
+cudaError_t enqueue_moe_prefill_a8_imma(const MoeShape& shape, const MoeBindings& b, const PrefillCsrPlan& csr,
+                                        const MoeA8Scratch& a8, cudaStream_t stream = nullptr);
+
 // Standalone GPU CSR builder (for callers driving custom prefill stages such as A8 IMMA).
 cudaError_t enqueue_build_prefill_csr(const std::uint32_t* routes, std::uint32_t rows, std::uint32_t top_k,
                                       std::uint32_t experts, const PrefillCsrPlan& csr,

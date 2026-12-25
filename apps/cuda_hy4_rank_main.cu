@@ -745,12 +745,12 @@ int main(int argc, char** argv) {
                     to_mib(mem0.kv_cache_bytes), to_mib(mem0.workspace_bytes),
                     to_gib(mem0.nvml_used_bytes), to_gib(mem0.nvml_total_bytes), to_gib(mem0.nvml_free_bytes),
                     to_mib(mem0.host_rss_bytes));
-        std::printf("features: mma1_r2=%d dfly_head_mma1=%d screened_head=%d r1_dp4a=%d fused_hc=%d parallel_csr=%d(blocks=%u) graphs=%d whole_graphs=%d\n",
+        std::printf("features: mma1_r2=%d dfly_head_mma1=%d screened_head=%d r1_dp4a=%d fused_hc=%d parallel_csr=%d(blocks=%u) prefill_imma=%d graphs=%d whole_graphs=%d\n",
                     fwd.mma1_r2_active() ? 1 : 0, opts.dfly_lm_head_mma1 ? 1 : 0,
                     fwd.screened_head_active() ? 1 : 0, fwd.r1_dp4a_active() ? 1 : 0,
                     fwd.fused_hc_expand_active() ? 1 : 0, fwd.parallel_csr_active() ? 1 : 0,
-                    fwd.csr_max_blocks(), opts.enable_cuda_graphs ? 1 : 0,
-                    fwd.whole_graphs_active() ? 1 : 0);
+                    fwd.csr_max_blocks(), fwd.prefill_imma_active() ? 1 : 0,
+                    opts.enable_cuda_graphs ? 1 : 0, fwd.whole_graphs_active() ? 1 : 0);
         if (fwd.has_dfly()) {
             std::printf("dfly: %s\n", fwd.dfly_summary_line().c_str());
         } else {
@@ -1357,6 +1357,7 @@ int main(int argc, char** argv) {
                 const std::uint32_t tok_warm = fwd.prefill(synth, chunk_sz, true);
                 const double warm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
                 const std::vector<float> warm_logits = fwd.last_logits();
+                const auto warm_tm = fwd.last_timing();
                 const auto e2 = fwd.engram_stats();
 
                 const auto cmp = compare_logits(cold_logits.data(), warm_logits.data(), fwd.config().vocab);
@@ -1374,7 +1375,21 @@ int main(int argc, char** argv) {
                 if (tok_cold != tok_warm || cmp.max_abs > 0.0) {
                     std::printf(" [cold=%u cos=%.8f max_abs=%.6f]", tok_cold, cmp.cosine, cmp.max_abs);
                 }
-                if (verify_exact && chunk_sz > 128U) {
+                if (verify_exact && fwd.prefill_imma_active()) {
+                    fwd.set_prefill_imma(false);
+                    fwd.reset();
+                    const auto ti0 = std::chrono::steady_clock::now();
+                    const std::uint32_t tok_base = fwd.prefill(synth, chunk_sz, true);
+                    const double base_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
+                    const auto cmp_base = compare_logits(warm_logits.data(), fwd.last_logits().data(), fwd.config().vocab);
+                    const double base_tps = base_ms > 0.0 ? (1000.0 * static_cast<double>(len) / base_ms) : 0.0;
+                    fwd.set_prefill_imma(true);
+                    std::printf(" | vs_no_imma: %7.2f ms (%7.1f tok/s, %.2fx) next=%u(%s) cos=%.7f max_abs=%.5f mean_abs=%.6f",
+                                base_ms, base_tps, warm_ms > 0.0 ? (base_ms / warm_ms) : 0.0,
+                                tok_base, (tok_base == tok_warm) ? "MATCH" : "DIFF",
+                                cmp_base.cosine, cmp_base.max_abs, cmp_base.mean_abs);
+                } else if (verify_exact && chunk_sz > 128U) {
                     fwd.reset();
                     const auto tr0 = std::chrono::steady_clock::now();
                     const std::uint32_t tok_128 = fwd.prefill(synth, 128U, true);
@@ -1388,6 +1403,14 @@ int main(int argc, char** argv) {
                                 cmp128.cosine, cmp128.max_abs, cmp128.mean_abs);
                 }
                 std::printf("\n");
+                if (opts.timing) {
+                    std::printf("    timing_ms: total=%.2f | embed=%.2f engram_io=%.2f engram_gpu=%.2f | "
+                                "attn=%.2f (proj=%.2f head_q8=%.2f mla=%.2f) | "
+                                "ffn=%.2f (moe=%.2f dense=%.2f) | head=%.2f\n",
+                                warm_tm.total, warm_tm.embed, warm_tm.engram_io, warm_tm.engram_gpu,
+                                warm_tm.attention, warm_tm.attn_proj, warm_tm.attn_head_q8, warm_tm.attn_mla,
+                                warm_tm.ffn, warm_tm.ffn_moe, warm_tm.ffn_dense, warm_tm.head);
+                }
                 std::fflush(stdout);
             }
         }
