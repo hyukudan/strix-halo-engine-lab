@@ -17,12 +17,14 @@
 #include "strix/cuda/core/dense.hpp"
 #include "strix/cuda_core/dense.hpp"
 #include "strix/cuda_core/dense_big.hpp"
+#include "strix/engram/hasher.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/head_argmax.hpp"
 #include "strix/hy4/presets.hpp"
 #include "strix/model_data/hy4_1_flash_int4.hpp"
 #include "strix/spec/block/block_chain.hpp"
 #include "strix/spec/block/block_parallel.hpp"
+#include "strix/vision/mrope.hpp"
 
 #include <cuda_runtime.h>
 
@@ -329,8 +331,49 @@ struct Hy4CudaForward::Impl {
     // Precomputed BF16-valued RoPE tables [context, 32].
     float *cos_idx = nullptr, *sin_idx = nullptr, *cos_swa = nullptr, *sin_swa = nullptr;
 
+    // Multimodal per-slot image rows & KV-aligned M-RoPE table overrides (null / unallocated on text-only paths).
+    struct SlotImage {
+        struct Span {
+            std::uint64_t first = 0;
+            std::uint32_t count = 0;
+            std::uint64_t row = 0;
+        };
+        std::uint64_t generation = 0;
+        std::uint32_t native_from = 0;
+        std::uint32_t override_until = 0;
+        std::uint32_t token = 0;
+        std::uint32_t row_count = 0;
+        std::vector<Span> spans;
+        std::uint16_t* rows = nullptr;  // device BF16 [row_count][hidden]
+        std::vector<float> cos_idx, sin_idx, cos_swa, sin_swa;  // host [override_until][32]
+        SlotImage() = default;
+        SlotImage(const SlotImage&) = delete;
+        SlotImage& operator=(const SlotImage&) = delete;
+        ~SlotImage() {
+            if (rows) (void)cudaFree(rows);
+        }
+    };
+    struct MropeTables {
+        float *cos_idx = nullptr, *sin_idx = nullptr, *cos_swa = nullptr, *sin_swa = nullptr;
+        std::uint32_t capacity = 0;
+        std::uint32_t dirty = 0;
+        std::uint64_t loaded_gen = 0;
+        void free_all() noexcept {
+            if (cos_idx) (void)cudaFree(cos_idx);
+            if (sin_idx) (void)cudaFree(sin_idx);
+            if (cos_swa) (void)cudaFree(cos_swa);
+            if (sin_swa) (void)cudaFree(sin_swa);
+            cos_idx = sin_idx = cos_swa = sin_swa = nullptr;
+            capacity = dirty = 0;
+            loaded_gen = 0;
+        }
+    } mrope;
+    std::vector<std::shared_ptr<SlotImage>> slot_images;
+    std::uint64_t next_image_gen = 1ULL;
+
     // Activation & scratch buffers (sized for max_rows).
     std::uint32_t* d_tok_ids = nullptr;
+    std::uint32_t* d_img_row_ids = nullptr;
     std::uint32_t* d_pos0 = nullptr;
     std::uint32_t *d_cohort_slots = nullptr, *d_cohort_pos = nullptr;
     std::uint32_t *d_pool_slots = nullptr, *d_pool_groups = nullptr;
@@ -401,6 +444,7 @@ struct Hy4CudaForward::Impl {
     std::array<std::vector<PinnedBuf>, kEngramStageBanks> h_engram_stage;
     PinnedBuf h_gate_off_pin;
     PinnedBuf h_tok_pin;
+    PinnedBuf h_img_row_ids_pin;
     PinnedBuf h_pos0_pin;
     PinnedBuf h_argmax_pin;
     PinnedBuf h_cohort_slots_pin;
@@ -607,6 +651,7 @@ struct Hy4CudaForward::Impl {
         slot_pos.assign(num_slots, 0U);
         slot_pending_rows.assign(num_slots, 0U);
         slot_tokens.resize(num_slots);
+        slot_images.resize(num_slots);
 
         // 1. Load resident weights via Phase 1 streaming loader.
         // Promote compact int4_g128 DFly2 draft head under FAST/TURBO (lossless under greedy verify;
@@ -741,6 +786,8 @@ struct Hy4CudaForward::Impl {
         whole_trunk_graphs.clear();
         head_graphs.clear();
         trunk_graphs.clear();
+        slot_images.clear();
+        mrope.free_all();
         if (stream) {
             (void)cudaStreamDestroy(stream);
             stream = nullptr;
@@ -1015,7 +1062,230 @@ struct Hy4CudaForward::Impl {
         }
     }
 
-    [[nodiscard]] AsyncEngram::RowTail snapshot_row_tail(std::span<const std::uint32_t> toks,
+    [[nodiscard]] const SlotImage* slot_image(std::uint32_t slot) const noexcept {
+        return slot < slot_images.size() ? slot_images[slot].get() : nullptr;
+    }
+
+    void clear_slot_image(std::uint32_t slot) {
+        if (slot >= slot_images.size() || !slot_images[slot]) return;
+        wait_engram_idle();
+        if (stream) check_cuda(cudaStreamSynchronize(stream), "slot image clear sync");
+        if (mrope.loaded_gen == slot_images[slot]->generation) mrope.loaded_gen = 0ULL;
+        slot_images[slot].reset();
+    }
+
+    void bind_slot_image(std::uint32_t slot, const ::strix::vision::ImagePromptPlan& plan,
+                         const std::array<std::uint8_t, 32>& axis) {
+        validate_slot(slot);
+        if (slot_images.size() < num_slots) slot_images.resize(num_slots);
+        clear_slot_image(slot);
+        if (plan.empty()) return;
+        if (plan.width != cfg.hidden || plan.token >= cfg.vocab) {
+            throw std::invalid_argument("hy4 cuda forward: image plan width or token disagrees with model");
+        }
+        if (cfg.qk_rope != 64U) {
+            throw std::invalid_argument("hy4 cuda forward: M-RoPE binding expects qk_rope == 64");
+        }
+        for (unsigned j = 0U; j < 32U; ++j) {
+            if (axis[j] > 2U) throw std::invalid_argument("hy4 cuda forward: M-RoPE axis out of range");
+        }
+        const std::uint64_t native_from = plan.native_from();
+        const std::uint64_t until = std::min<std::uint64_t>(plan.override_until(cfg.index_ratio), opts.context);
+        if (native_from > opts.context || until > opts.context) {
+            throw std::invalid_argument("hy4 cuda forward: image prompt exceeds forward context");
+        }
+        if (plan.positions.size() < until) {
+            throw std::invalid_argument("hy4 cuda forward: image plan lacks KV-aligned M-RoPE positions");
+        }
+        const std::size_t total_rows = plan.rows.size() / plan.width;
+        if (total_rows == 0U || plan.rows.size() != total_rows * plan.width) {
+            throw std::invalid_argument("hy4 cuda forward: invalid image row buffer");
+        }
+        for (const auto& sp : plan.spans) {
+            if (sp.first > native_from || sp.count > native_from - sp.first ||
+                sp.row > total_rows || sp.count > total_rows - sp.row) {
+                throw std::invalid_argument("hy4 cuda forward: image span out of bounds");
+            }
+        }
+
+        std::uint64_t max_coord = 0ULL;
+        for (std::uint64_t p = 0ULL; p < until; ++p) {
+            for (const auto v : plan.positions[static_cast<std::size_t>(p)]) {
+                if (v < 0 || static_cast<std::uint64_t>(v) >= opts.context) {
+                    throw std::invalid_argument("hy4 cuda forward: M-RoPE position outside forward context");
+                }
+                max_coord = std::max<std::uint64_t>(max_coord, static_cast<std::uint64_t>(v));
+            }
+        }
+        auto img = std::make_shared<SlotImage>();
+        img->generation = next_image_gen++;
+        img->native_from = static_cast<std::uint32_t>(native_from);
+        img->override_until = static_cast<std::uint32_t>(until);
+        img->token = plan.token;
+        img->row_count = static_cast<std::uint32_t>(total_rows);
+        img->spans.reserve(plan.spans.size());
+        for (const auto& sp : plan.spans) img->spans.push_back({sp.first, sp.count, sp.row});
+
+        const std::uint32_t pairs = cfg.qk_rope / 2U;
+        const auto native_extent = static_cast<std::uint32_t>(max_coord + 1ULL);
+        const std::span<const std::array<std::int64_t, 3>> pos_span(plan.positions.data(), img->override_until);
+        const auto gather_pair = [&](float theta, std::vector<float>& out_cos, std::vector<float>& out_sin) {
+            std::vector<float> nc(std::size_t{native_extent} * pairs), ns(std::size_t{native_extent} * pairs);
+            ::strix::ops::rope::build_native_table(theta, pairs, 0U, native_extent,
+                                                   ::strix::ops::rope::Round::bf16, nc.data(), ns.data());
+            out_cos.resize(std::size_t{img->override_until} * pairs);
+            out_sin.resize(std::size_t{img->override_until} * pairs);
+            ::strix::vision::mrope_gather_split_rows<32>(nc, ns, pos_span, axis, out_cos, out_sin);
+        };
+        gather_pair(cfg.rope_theta_indexed, img->cos_idx, img->sin_idx);
+        gather_pair(cfg.rope_theta_sliding, img->cos_swa, img->sin_swa);
+
+        const std::size_t row_bytes = plan.rows.size() * sizeof(std::uint16_t);
+        check_cuda(cudaMalloc(&img->rows, row_bytes), "hy4 slot image rows alloc");
+        check_cuda(cudaMemcpyAsync(img->rows, plan.rows.data(), row_bytes, cudaMemcpyHostToDevice, stream),
+                   "hy4 slot image rows upload");
+        check_cuda(cudaStreamSynchronize(stream), "hy4 slot image upload sync");
+        slot_images[slot] = std::move(img);
+    }
+
+    void ensure_mrope_loaded(const SlotImage& img, std::uint32_t min_rows) {
+        const std::uint32_t pairs = cfg.qk_rope / 2U;
+        const std::uint32_t want = std::min(opts.context, std::max(img.override_until, min_rows));
+        if (want > mrope.capacity) {
+            check_cuda(cudaStreamSynchronize(stream), "mrope grow sync");
+            mrope.free_all();
+            const std::uint32_t cap = std::min(opts.context, std::max(want, std::min(opts.context, 4096U)));
+            const std::size_t bytes = std::size_t{cap} * pairs * sizeof(float);
+            try {
+                check_cuda(cudaMalloc(&mrope.cos_idx, bytes), "mrope cos_idx alloc");
+                check_cuda(cudaMalloc(&mrope.sin_idx, bytes), "mrope sin_idx alloc");
+                check_cuda(cudaMalloc(&mrope.cos_swa, bytes), "mrope cos_swa alloc");
+                check_cuda(cudaMalloc(&mrope.sin_swa, bytes), "mrope sin_swa alloc");
+                check_cuda(cudaMemcpyAsync(mrope.cos_idx, cos_idx, bytes, cudaMemcpyDeviceToDevice, stream),
+                           "mrope cos_idx init");
+                check_cuda(cudaMemcpyAsync(mrope.sin_idx, sin_idx, bytes, cudaMemcpyDeviceToDevice, stream),
+                           "mrope sin_idx init");
+                check_cuda(cudaMemcpyAsync(mrope.cos_swa, cos_swa, bytes, cudaMemcpyDeviceToDevice, stream),
+                           "mrope cos_swa init");
+                check_cuda(cudaMemcpyAsync(mrope.sin_swa, sin_swa, bytes, cudaMemcpyDeviceToDevice, stream),
+                           "mrope sin_swa init");
+            } catch (...) {
+                mrope.free_all();
+                throw;
+            }
+            mrope.capacity = cap;
+            mrope.dirty = 0U;
+            mrope.loaded_gen = 0ULL;
+        }
+        if (mrope.loaded_gen == img.generation) return;
+        if (mrope.dirty > img.override_until) {
+            const std::size_t off = std::size_t{img.override_until} * pairs;
+            const std::size_t bytes = std::size_t{mrope.dirty - img.override_until} * pairs * sizeof(float);
+            check_cuda(cudaMemcpyAsync(mrope.cos_idx + off, cos_idx + off, bytes, cudaMemcpyDeviceToDevice, stream),
+                       "mrope cos_idx restore");
+            check_cuda(cudaMemcpyAsync(mrope.sin_idx + off, sin_idx + off, bytes, cudaMemcpyDeviceToDevice, stream),
+                       "mrope sin_idx restore");
+            check_cuda(cudaMemcpyAsync(mrope.cos_swa + off, cos_swa + off, bytes, cudaMemcpyDeviceToDevice, stream),
+                       "mrope cos_swa restore");
+            check_cuda(cudaMemcpyAsync(mrope.sin_swa + off, sin_swa + off, bytes, cudaMemcpyDeviceToDevice, stream),
+                       "mrope sin_swa restore");
+        }
+        if (img.override_until != 0U) {
+            const std::size_t bytes = std::size_t{img.override_until} * pairs * sizeof(float);
+            check_cuda(cudaMemcpyAsync(mrope.cos_idx, img.cos_idx.data(), bytes, cudaMemcpyHostToDevice, stream),
+                       "mrope cos_idx upload");
+            check_cuda(cudaMemcpyAsync(mrope.sin_idx, img.sin_idx.data(), bytes, cudaMemcpyHostToDevice, stream),
+                       "mrope sin_idx upload");
+            check_cuda(cudaMemcpyAsync(mrope.cos_swa, img.cos_swa.data(), bytes, cudaMemcpyHostToDevice, stream),
+                       "mrope cos_swa upload");
+            check_cuda(cudaMemcpyAsync(mrope.sin_swa, img.sin_swa.data(), bytes, cudaMemcpyHostToDevice, stream),
+                       "mrope sin_swa upload");
+        }
+        mrope.dirty = img.override_until;
+        mrope.loaded_gen = img.generation;
+    }
+
+    [[nodiscard]] std::pair<const float*, const float*> rope_tables_for_slot(std::uint32_t slot, bool idx,
+                                                                             std::uint32_t first_pos,
+                                                                             std::uint32_t end_pos) {
+        const auto* img = slot_image(slot);
+        if (!img || first_pos >= img->override_until) {
+            return idx ? std::pair<const float*, const float*>{cos_idx, sin_idx}
+                       : std::pair<const float*, const float*>{cos_swa, sin_swa};
+        }
+        ensure_mrope_loaded(*img, std::max(img->override_until, end_pos));
+        return idx ? std::pair<const float*, const float*>{mrope.cos_idx, mrope.sin_idx}
+                   : std::pair<const float*, const float*>{mrope.cos_swa, mrope.sin_swa};
+    }
+
+    [[nodiscard]] static std::optional<std::uint32_t> find_image_row(const SlotImage& img,
+                                                                     std::uint32_t position) noexcept {
+        for (const auto& sp : img.spans) {
+            if (position >= sp.first && position - sp.first < sp.count) {
+                return static_cast<std::uint32_t>(sp.row + (position - sp.first));
+            }
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] bool is_image_position(std::uint32_t slot, std::uint32_t position) const noexcept {
+        const auto* img = slot_image(slot);
+        return img != nullptr && position < img->native_from && find_image_row(*img, position).has_value();
+    }
+
+    [[nodiscard]] std::uint32_t engram_token_at(std::uint32_t slot, std::uint32_t position,
+                                                std::uint32_t tok) const noexcept {
+        return is_image_position(slot, position) ? ::strix::engram::dead_token(tok) : tok;
+    }
+
+    [[nodiscard]] bool engram_position_off(std::uint32_t slot, std::uint32_t position,
+                                           std::uint32_t tok) const noexcept {
+        return tok == cfg.pad_token || is_image_position(slot, position);
+    }
+
+    // Overwrites any rows in `dst` [count, hidden] (FP32) whose position lies in `img->spans` with the slot's
+    // BF16 image rows widened to FP32 via the shared cc::embedding_rows (zero new kernels; no-op when img == nullptr).
+    void splice_image_embeddings_range(const SlotImage* img, const std::uint32_t* toks, std::uint32_t pos0,
+                                       std::uint32_t count, float* dst, std::uint32_t scratch_row_offset = 0U) {
+        if (!img || count == 0U || pos0 >= img->native_from) return;
+        if (scratch_row_offset > max_rows || count > max_rows - scratch_row_offset) {
+            throw std::out_of_range("hy4 cuda forward: image splice scratch offset out of range");
+        }
+        cc::DenseWeight img_table{};
+        img_table.data = img->rows;
+        img_table.format = cc::WeightFormat::bf16;
+        img_table.in = cfg.hidden;
+        img_table.out = img->row_count;
+        auto* h_ids = h_img_row_ids_pin.as<std::uint32_t>() + scratch_row_offset;
+        auto* d_ids = d_img_row_ids + scratch_row_offset;
+        for (std::uint32_t r = 0U; r < count;) {
+            const auto row = find_image_row(*img, pos0 + r);
+            if (!row) {
+                ++r;
+                continue;
+            }
+            const std::uint32_t r0 = r;
+            while (r < count) {
+                const auto cur = find_image_row(*img, pos0 + r);
+                if (!cur) break;
+                if (toks && toks[r] != img->token) {
+                    throw std::invalid_argument(
+                        "hy4 cuda forward: replaced image position does not carry image token");
+                }
+                h_ids[r] = *cur;
+                ++r;
+            }
+            const std::uint32_t run_len = r - r0;
+            check_cuda(cudaMemcpyAsync(d_ids + r0, h_ids + r0, std::size_t{run_len} * sizeof(std::uint32_t),
+                                       cudaMemcpyHostToDevice, stream),
+                       "image row ids H2D");
+            check_cuda(cc::embedding_rows(img_table, d_ids + r0, dst + std::size_t{r0} * cfg.hidden, run_len, stream),
+                       "splice image embedding_rows");
+        }
+    }
+
+    [[nodiscard]] AsyncEngram::RowTail snapshot_row_tail(std::uint32_t slot,
+                                                         std::span<const std::uint32_t> toks,
                                                          std::uint32_t pos_idx) const {
         const std::uint32_t ngram_w = std::max<std::uint32_t>(1U, cfg.ngram);
         if (ngram_w > AsyncEngram::kMaxNgramTail) {
@@ -1028,12 +1298,14 @@ struct Hy4CudaForward::Impl {
         AsyncEngram::RowTail tail{};
         tail.len = len;
         for (std::uint32_t k = 0U; k < len; ++k) {
-            tail.tokens[k] = toks[pos_idx + 1U - len + k];
+            const std::uint32_t src_pos = pos_idx + 1U - len + k;
+            tail.tokens[k] = engram_token_at(slot, src_pos, toks[src_pos]);
         }
         return tail;
     }
 
-    [[nodiscard]] AsyncEngram::RowTail snapshot_row_tail_with_next(std::span<const std::uint32_t> prefix_toks,
+    [[nodiscard]] AsyncEngram::RowTail snapshot_row_tail_with_next(std::uint32_t slot,
+                                                                   std::span<const std::uint32_t> prefix_toks,
                                                                    std::span<const std::uint32_t> next_chunk,
                                                                    std::uint32_t next_pos0,
                                                                    std::uint32_t r) const {
@@ -1050,7 +1322,8 @@ struct Hy4CudaForward::Impl {
         tail.len = len;
         for (std::uint32_t k = 0U; k < len; ++k) {
             const std::uint32_t src_pos = abs_pos + 1U - len + k;
-            tail.tokens[k] = (src_pos < next_pos0) ? prefix_toks[src_pos] : next_chunk[src_pos - next_pos0];
+            const std::uint32_t raw_tok = (src_pos < next_pos0) ? prefix_toks[src_pos] : next_chunk[src_pos - next_pos0];
+            tail.tokens[k] = engram_token_at(slot, src_pos, raw_tok);
         }
         return tail;
     }
@@ -1068,7 +1341,7 @@ struct Hy4CudaForward::Impl {
             const std::uint32_t bank = async_engram.lookahead_bank;
             async_engram.lookahead_active = false;
             for (std::uint32_t r = 0U; r < R; ++r) {
-                gate_off_h[r] = (toks[pos0 + r] == cfg.pad_token) ? 1U : 0U;
+                gate_off_h[r] = engram_position_off(slot, pos0 + r, toks[pos0 + r]) ? 1U : 0U;
             }
             check_cuda(cudaMemcpyAsync(d_gate_off, gate_off_h, R, cudaMemcpyHostToDevice, stream),
                        "engram gate_off H2D");
@@ -1078,9 +1351,9 @@ struct Hy4CudaForward::Impl {
         wait_engram_idle();
         bool any_active = false;
         for (std::uint32_t r = 0U; r < R; ++r) {
-            const bool is_pad = (toks[pos0 + r] == cfg.pad_token);
-            gate_off_h[r] = is_pad ? 1U : 0U;
-            if (!is_pad) any_active = true;
+            const bool is_off = engram_position_off(slot, pos0 + r, toks[pos0 + r]);
+            gate_off_h[r] = is_off ? 1U : 0U;
+            if (!is_off) any_active = true;
         }
         if (!any_active) return 0U;
 
@@ -1093,7 +1366,7 @@ struct Hy4CudaForward::Impl {
             async_engram.job.speculative = speculative;
             async_engram.job.row_tails.resize(R);
             for (std::uint32_t r = 0U; r < R; ++r) {
-                async_engram.job.row_tails[r] = snapshot_row_tail(toks, pos0 + r);
+                async_engram.job.row_tails[r] = snapshot_row_tail(slot, toks, pos0 + r);
             }
             async_engram.error = nullptr;
             for (std::uint32_t ord = 0U; ord < active_engram_ordinals; ++ord) {
@@ -1119,7 +1392,7 @@ struct Hy4CudaForward::Impl {
         const auto next_R = static_cast<std::uint32_t>(next_chunk.size());
         bool any_active = false;
         for (std::uint32_t r = 0U; r < next_R; ++r) {
-            if (next_chunk[r] != cfg.pad_token) {
+            if (!engram_position_off(slot, next_pos0 + r, next_chunk[r])) {
                 any_active = true;
                 break;
             }
@@ -1139,7 +1412,7 @@ struct Hy4CudaForward::Impl {
             async_engram.job.speculative = false;
             async_engram.job.row_tails.resize(next_R);
             for (std::uint32_t r = 0U; r < next_R; ++r) {
-                async_engram.job.row_tails[r] = snapshot_row_tail_with_next(prefix_toks, next_chunk, next_pos0, r);
+                async_engram.job.row_tails[r] = snapshot_row_tail_with_next(slot, prefix_toks, next_chunk, next_pos0, r);
             }
             async_engram.error = nullptr;
             for (std::uint32_t ord = 0U; ord < active_engram_ordinals; ++ord) {
@@ -1169,9 +1442,9 @@ struct Hy4CudaForward::Impl {
         auto* gate_off_h = h_gate_off_pin.as<std::uint8_t>();
         bool any_active = false;
         for (std::uint32_t r = 0U; r < R; ++r) {
-            const bool is_pad = (toks_in[r] == cfg.pad_token);
-            gate_off_h[r] = is_pad ? 1U : 0U;
-            if (!is_pad) any_active = true;
+            const bool is_off = engram_position_off(slots_in[r], pos_in[r], toks_in[r]);
+            gate_off_h[r] = is_off ? 1U : 0U;
+            if (!is_off) any_active = true;
         }
         if (!any_active) return;
 
@@ -1184,7 +1457,7 @@ struct Hy4CudaForward::Impl {
             async_engram.job.speculative = false;
             async_engram.job.row_tails.resize(R);
             for (std::uint32_t r = 0U; r < R; ++r) {
-                async_engram.job.row_tails[r] = snapshot_row_tail(slot_tokens[slots_in[r]], pos_in[r]);
+                async_engram.job.row_tails[r] = snapshot_row_tail(slots_in[r], slot_tokens[slots_in[r]], pos_in[r]);
             }
             async_engram.error = nullptr;
             for (std::uint32_t ord = 0U; ord < active_engram_ordinals; ++ord) {
@@ -1248,7 +1521,7 @@ struct Hy4CudaForward::Impl {
         const std::uint64_t raw_row_b = scaffold->has_engram() ? scaffold->engram_tables().row_format.bytes() : 192ULL;
 
         std::uint64_t bytes = 0ULL;
-        bytes += R * (5ULL * sizeof(std::uint32_t));
+        bytes += R * (6ULL * sizeof(std::uint32_t));
         bytes += R * (8ULL * H + 2ULL * H + 8ULL) * sizeof(float);
         bytes += std::max(hck::mix_partial_floats(hc_sub, cand_rows),
                           hck::mix_partial_floats(hc_head, static_cast<std::uint32_t>(head_rows))) *
@@ -1363,6 +1636,7 @@ struct Hy4CudaForward::Impl {
         const std::size_t I = cfg.expert_ff;
 
         d_tok_ids = alloc_ws<std::uint32_t>(R);
+        d_img_row_ids = alloc_ws<std::uint32_t>(R);
         d_pos0 = alloc_ws<std::uint32_t>(1U);
         d_cohort_slots = alloc_ws<std::uint32_t>(R);
         d_cohort_pos = alloc_ws<std::uint32_t>(R);
@@ -1476,6 +1750,7 @@ struct Hy4CudaForward::Impl {
         }
         h_gate_off_pin = PinnedBuf(R);
         h_tok_pin = PinnedBuf(R * sizeof(std::uint32_t));
+        h_img_row_ids_pin = PinnedBuf(R * sizeof(std::uint32_t));
         h_pos0_pin = PinnedBuf(sizeof(std::uint32_t));
         h_argmax_pin = PinnedBuf(max_head_rows * sizeof(std::uint32_t));
         h_cohort_slots_pin = PinnedBuf(R * sizeof(std::uint32_t));
@@ -1969,7 +2244,9 @@ struct Hy4CudaForward::Impl {
 
         const bool want_conf = (confidence != nullptr);
         const bool pred_dense = gi::dense(preset::indexer, p - 1U);
-        const bool use_dfly_whole = whole_graphs_enabled && !timing && pred_dense;
+        const auto* slot_img = slot_image(0U);
+        const bool has_image = (slot_img != nullptr && p < slot_img->override_until);
+        const bool use_dfly_whole = whole_graphs_enabled && !timing && pred_dense && !has_image;
 
         const auto emb_w = make_dense_weight(gl.token_embd, H, cfg.vocab);
         const std::size_t row0_off = std::size_t{bc::proposal_row_offset(df.traits) + n} * H;
@@ -1995,6 +2272,9 @@ struct Hy4CudaForward::Impl {
         auto emit_stage0 = [&] {
             check_cuda(cc::embedding_rows(emb_w, df.block_toks_dev, df.x, R, stream), "dfly emb");
             check_cuda(mla::enqueue_bf16_round_bias(df.x, nullptr, R, H, stream), "dfly emb bf16");
+            if (has_image) {
+                splice_image_embeddings_range(slot_img, &anchor, p, 1U, df.x, 0U);
+            }
             check_cuda(mla::enqueue_rmsnorm_bf16_double(
                            df.x, H, static_cast<const float*>(dw.enorm->data),
                            df.cat, H, 1U, H, cfg.rms_eps, stream),
@@ -2109,6 +2389,9 @@ struct Hy4CudaForward::Impl {
                 const std::uint32_t* tok_dev = (j == 0U) ? df.anchor_dev : (df.picks_dev + (j - 1U));
                 check_cuda(cc::embedding_rows(emb_w, tok_dev, df.e, 1U, stream), "dfly lc emb");
                 check_cuda(mla::enqueue_bf16_round_bias(df.e, nullptr, 1U, H, stream), "dfly lc emb bf16");
+                if (j == 0U && has_image) {
+                    splice_image_embeddings_range(slot_img, h_anc, p + n, 1U, df.e, 1U);
+                }
                 check_cuda(mla::enqueue_rmsnorm_bf16_double(
                                df.e, H, static_cast<const float*>(dw.lc_enorm->data),
                                df.cat, H, 1U, H, cfg.rms_eps, stream),
@@ -2222,7 +2505,7 @@ struct Hy4CudaForward::Impl {
                 emit_final_stage();
             });
         } else {
-            auto* g_entry = (graphs_enabled && !timing)
+            auto* g_entry = (graphs_enabled && !timing && !has_image)
                 ? df.graphs.find_or_create(DflyState::DflyGraphKey{k, n, want_conf})
                 : nullptr;
             auto run_stage = [&](std::size_t idx, auto&& fn) {
@@ -2242,11 +2525,12 @@ struct Hy4CudaForward::Impl {
                 run_stage(base_stage + 0U, [&] { emit_layer_a(i); });
 
                 // Position-dependent RoPE + shared KV latent store at p .. p + R - 1.
+                const auto [df_cos_idx, df_sin_idx] = rope_tables_for_slot(0U, true, p, p + R);
                 check_cuda(mla::enqueue_rope_interleaved_bf16(
-                               qv, R, heads, heads * qk, qk, cfg.qk_nope, rope / 2U, cos_idx, sin_idx, p, nullptr, stream),
+                               qv, R, heads, heads * qk, qk, cfg.qk_nope, rope / 2U, df_cos_idx, df_sin_idx, p, nullptr, stream),
                            "dfly q rope");
                 check_cuda(mla::enqueue_rope_interleaved_bf16(
-                               ckv, R, 1U, row_w, row_w, kl, rope / 2U, cos_idx, sin_idx, p, nullptr, stream),
+                               ckv, R, 1U, row_w, row_w, kl, rope / 2U, df_cos_idx, df_sin_idx, p, nullptr, stream),
                            "dfly k rope");
                 check_cuda(mla::enqueue_store_bf16_rows(ckv, row_w, latent[share_l], R, row_w, p, 0U, stream),
                            "dfly store latent");
@@ -3284,8 +3568,7 @@ struct Hy4CudaForward::Impl {
         const std::uint32_t kl = cfg.kv_lora;         // 512
         const std::uint32_t rope = cfg.qk_rope;       // 64
         const std::uint32_t row_w = kl + rope;        // 576
-        const float* cos_t = lw.indexed ? cos_idx : cos_swa;
-        const float* sin_t = lw.indexed ? sin_idx : sin_swa;
+        const auto [cos_t, sin_t] = rope_tables_for_slot(slot, lw.indexed, pos0, pos0 + R);
         std::uint16_t* lat_ptr = slot_latent(l, slot);
         const bool direct_qt = (g_entry == nullptr) && can_direct_bf16_qt(lw, R);
 
@@ -3312,6 +3595,8 @@ struct Hy4CudaForward::Impl {
             const std::uint32_t g_first = pos0 / cfg.index_ratio;
             const std::uint32_t g_end = (pos0 + R) / cfg.index_ratio;
             if (g_end > g_first) {
+                const auto [cs_idx_pool, sn_idx_pool] = rope_tables_for_slot(
+                    slot, true, g_first * cfg.index_ratio, (g_end - 1U) * cfg.index_ratio + 1U);
                 mla::IndexerPoolParams pp{};
                 pp.token_ring = tk_ptr;
                 pp.ring_slots = token_ring_slots;
@@ -3319,8 +3604,8 @@ struct Hy4CudaForward::Impl {
                 pp.w_gate_q8 = static_cast<const std::uint8_t*>(lw.indexer_compressor_gate->data);
                 pp.ape = static_cast<const float*>(lw.indexer_ape->data);
                 pp.norm_w = static_cast<const float*>(lw.indexer_compressor_norm->data);
-                pp.cos_table = cos_idx;
-                pp.sin_table = sin_idx;
+                pp.cos_table = cs_idx_pool;
+                pp.sin_table = sn_idx_pool;
                 pp.group_keys = gk_ptr;
                 pp.first_group = g_first;
                 pp.num_groups = g_end - g_first;
@@ -3335,10 +3620,11 @@ struct Hy4CudaForward::Impl {
                 linear_q8_single(lw.indexer_attn_q_b, qa + std::size_t{dense_n} * cfg.q_lora, iq,
                                  cfg.q_lora, cfg.index_heads * cfg.index_dim, sparse_n, true, nullptr,
                                  qa_a8_ready, dense_n);
+                const auto [cs_idx_q, sn_idx_q] = rope_tables_for_slot(slot, true, pos0 + dense_n, pos0 + R);
                 check_cuda(mla::enqueue_rope_interleaved_bf16(
                                iq, sparse_n, cfg.index_heads, cfg.index_heads * cfg.index_dim,
                                cfg.index_dim, cfg.index_dim / 2U, cfg.index_dim / 4U,
-                               cos_idx, sin_idx, pos0 + dense_n, nullptr, stream),
+                               cs_idx_q, sn_idx_q, pos0 + dense_n, nullptr, stream),
                            "indexer q rope");
                 if (!hw_ready) {
                     linear_q8_single(lw.indexer_proj, xn + std::size_t{dense_n} * cfg.hidden, hw,
@@ -3479,6 +3765,8 @@ struct Hy4CudaForward::Impl {
     void run_attn_pos_and_mla_cohort(const Hy4CudaLayerWeights& lw, std::uint32_t N, std::uint32_t max_pos,
                                      bool any_sparse, std::uint32_t pool_count,
                                      std::uint32_t slot0_row, std::uint32_t slot0_pos,
+                                     bool any_mrope, const std::uint32_t* h_slots, const std::uint32_t* h_pos,
+                                     const std::uint32_t* h_pslots, const std::uint32_t* h_pgroups,
                                      SegmentedGraphPool<TrunkGraphKey>::Entry* g_entry, std::size_t absorb_stage) {
         const std::uint32_t l = lw.layer;
         const std::uint32_t H = lw.heads;
@@ -3489,12 +3777,26 @@ struct Hy4CudaForward::Impl {
         const float* cos_t = lw.indexed ? cos_idx : cos_swa;
         const float* sin_t = lw.indexed ? sin_idx : sin_swa;
 
-        check_cuda(mla::enqueue_rope_interleaved_bf16(
-                       qv, N, H, H * qk, qk, cfg.qk_nope, rope / 2U, cos_t, sin_t, 0U, d_cohort_pos, stream),
-                   "cohort q rope");
-        check_cuda(mla::enqueue_rope_interleaved_bf16(
-                       ckv, N, 1U, row_w, row_w, kl, rope / 2U, cos_t, sin_t, 0U, d_cohort_pos, stream),
-                   "cohort k rope");
+        if (!any_mrope) {
+            check_cuda(mla::enqueue_rope_interleaved_bf16(
+                           qv, N, H, H * qk, qk, cfg.qk_nope, rope / 2U, cos_t, sin_t, 0U, d_cohort_pos, stream),
+                       "cohort q rope");
+            check_cuda(mla::enqueue_rope_interleaved_bf16(
+                           ckv, N, 1U, row_w, row_w, kl, rope / 2U, cos_t, sin_t, 0U, d_cohort_pos, stream),
+                       "cohort k rope");
+        } else {
+            for (std::uint32_t r = 0U; r < N; ++r) {
+                const auto [cs, sn] = rope_tables_for_slot(h_slots[r], lw.indexed, h_pos[r], h_pos[r] + 1U);
+                check_cuda(mla::enqueue_rope_interleaved_bf16(
+                               qv + std::size_t{r} * H * qk, 1U, H, H * qk, qk, cfg.qk_nope, rope / 2U,
+                               cs, sn, h_pos[r], nullptr, stream),
+                           "cohort mrope q rope");
+                check_cuda(mla::enqueue_rope_interleaved_bf16(
+                               ckv + std::size_t{r} * row_w, 1U, 1U, row_w, row_w, kl, rope / 2U,
+                               cs, sn, h_pos[r], nullptr, stream),
+                           "cohort mrope k rope");
+            }
+        }
         check_cuda(mla::enqueue_store_bf16_rows_batched(
                        ckv, row_w, latent[l], N, row_w, d_cohort_slots, d_cohort_pos,
                        latent_slot_stride[l], latent_ring[l], stream),
@@ -3507,33 +3809,67 @@ struct Hy4CudaForward::Impl {
                        "cohort store tkeys");
 
             if (pool_count > 0U) {
-                mla::IndexerPoolParams pp{};
-                pp.token_ring = tkeys[l];
-                pp.ring_slots = token_ring_slots;
-                pp.w_value_q8 = static_cast<const std::uint8_t*>(lw.indexer_compressor_value->data);
-                pp.w_gate_q8 = static_cast<const std::uint8_t*>(lw.indexer_compressor_gate->data);
-                pp.ape = static_cast<const float*>(lw.indexer_ape->data);
-                pp.norm_w = static_cast<const float*>(lw.indexer_compressor_norm->data);
-                pp.cos_table = cos_idx;
-                pp.sin_table = sin_idx;
-                pp.group_keys = gkeys[l];
-                pp.first_group = 0U;
-                pp.num_groups = pool_count;
-                pp.rms_eps = cfg.rms_eps;
-                pp.slot_ids = d_pool_slots;
-                pp.group_ids = d_pool_groups;
-                pp.token_slot_stride = tkeys_slot_stride;
-                pp.group_slot_stride = gkeys_slot_stride;
-                check_cuda(mla::enqueue_indexer_pool_groups(pp, stream), "cohort indexer pool groups");
+                if (!any_mrope) {
+                    mla::IndexerPoolParams pp{};
+                    pp.token_ring = tkeys[l];
+                    pp.ring_slots = token_ring_slots;
+                    pp.w_value_q8 = static_cast<const std::uint8_t*>(lw.indexer_compressor_value->data);
+                    pp.w_gate_q8 = static_cast<const std::uint8_t*>(lw.indexer_compressor_gate->data);
+                    pp.ape = static_cast<const float*>(lw.indexer_ape->data);
+                    pp.norm_w = static_cast<const float*>(lw.indexer_compressor_norm->data);
+                    pp.cos_table = cos_idx;
+                    pp.sin_table = sin_idx;
+                    pp.group_keys = gkeys[l];
+                    pp.first_group = 0U;
+                    pp.num_groups = pool_count;
+                    pp.rms_eps = cfg.rms_eps;
+                    pp.slot_ids = d_pool_slots;
+                    pp.group_ids = d_pool_groups;
+                    pp.token_slot_stride = tkeys_slot_stride;
+                    pp.group_slot_stride = gkeys_slot_stride;
+                    check_cuda(mla::enqueue_indexer_pool_groups(pp, stream), "cohort indexer pool groups");
+                } else {
+                    for (std::uint32_t k = 0U; k < pool_count; ++k) {
+                        const std::uint32_t ps = h_pslots[k];
+                        const std::uint32_t pg = h_pgroups[k];
+                        const auto [cs_p, sn_p] = rope_tables_for_slot(
+                            ps, true, pg * cfg.index_ratio, pg * cfg.index_ratio + 1U);
+                        mla::IndexerPoolParams pp{};
+                        pp.token_ring = slot_tkeys(l, ps);
+                        pp.ring_slots = token_ring_slots;
+                        pp.w_value_q8 = static_cast<const std::uint8_t*>(lw.indexer_compressor_value->data);
+                        pp.w_gate_q8 = static_cast<const std::uint8_t*>(lw.indexer_compressor_gate->data);
+                        pp.ape = static_cast<const float*>(lw.indexer_ape->data);
+                        pp.norm_w = static_cast<const float*>(lw.indexer_compressor_norm->data);
+                        pp.cos_table = cs_p;
+                        pp.sin_table = sn_p;
+                        pp.group_keys = slot_gkeys(l, ps);
+                        pp.first_group = pg;
+                        pp.num_groups = 1U;
+                        pp.rms_eps = cfg.rms_eps;
+                        check_cuda(mla::enqueue_indexer_pool_groups(pp, stream), "cohort mrope indexer pool group");
+                    }
+                }
             }
 
             if (any_sparse) {
                 linear_q8_single(lw.indexer_attn_q_b, qa, iq, cfg.q_lora, cfg.index_heads * cfg.index_dim, N, true);
-                check_cuda(mla::enqueue_rope_interleaved_bf16(
-                               iq, N, cfg.index_heads, cfg.index_heads * cfg.index_dim,
-                               cfg.index_dim, cfg.index_dim / 2U, cfg.index_dim / 4U,
-                               cos_idx, sin_idx, 0U, d_cohort_pos, stream),
-                           "cohort indexer q rope");
+                if (!any_mrope) {
+                    check_cuda(mla::enqueue_rope_interleaved_bf16(
+                                   iq, N, cfg.index_heads, cfg.index_heads * cfg.index_dim,
+                                   cfg.index_dim, cfg.index_dim / 2U, cfg.index_dim / 4U,
+                                   cos_idx, sin_idx, 0U, d_cohort_pos, stream),
+                               "cohort indexer q rope");
+                } else {
+                    for (std::uint32_t r = 0U; r < N; ++r) {
+                        const auto [cs_q, sn_q] = rope_tables_for_slot(h_slots[r], true, h_pos[r], h_pos[r] + 1U);
+                        check_cuda(mla::enqueue_rope_interleaved_bf16(
+                                       iq + std::size_t{r} * cfg.index_heads * cfg.index_dim, 1U, cfg.index_heads,
+                                       cfg.index_heads * cfg.index_dim, cfg.index_dim, cfg.index_dim / 2U,
+                                       cfg.index_dim / 4U, cs_q, sn_q, h_pos[r], nullptr, stream),
+                                   "cohort mrope indexer q rope");
+                    }
+                }
                 linear_q8_single(lw.indexer_proj, xn, hw, cfg.hidden, cfg.index_heads, N, false);
 
                 mla::IndexerSelectParams sp{};
@@ -3658,11 +3994,14 @@ struct Hy4CudaForward::Impl {
                                    cudaMemcpyHostToDevice, stream),
                    "token ids H2D");
 
+        const auto* slot_img = slot_image(slot);
+        const bool has_image_override = (slot_img != nullptr && pos0 < slot_img->override_until);
         const bool all_dense = gi::dense(preset::indexer, pos0 + R - 1U);
         const bool all_sparse = !gi::dense(preset::indexer, pos0);
         const bool whole_pos_ok = all_dense || (all_sparse && !df.on);
         const bool use_whole_graphs =
-            whole_graphs_enabled && !timing && (slot == 0U) && (R <= i4::kMaxUnionRows) && whole_pos_ok;
+            whole_graphs_enabled && !timing && (slot == 0U) && (R <= i4::kMaxUnionRows) && whole_pos_ok &&
+            !has_image_override;
 
         if (use_whole_graphs) {
             upload_pos0(pos0);
@@ -3821,15 +4160,18 @@ struct Hy4CudaForward::Impl {
             return;
         }
 
-        // Segmented / eager fallback path (prefill R > 8, timing, slot > 0, straddling 2048, sparse DFly2, or STRIX_HY4_CUDA_WHOLE_GRAPHS=0).
-        const bool use_graphs = graphs_enabled && !timing && (R <= i4::kMaxUnionRows);
+        // Segmented / eager fallback path (prefill R > 8, timing, slot > 0, straddling 2048, sparse DFly2, image override, or STRIX_HY4_CUDA_WHOLE_GRAPHS=0).
+        const bool use_graphs = graphs_enabled && !timing && (R <= i4::kMaxUnionRows) && !has_image_override;
         auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{R, chunk_mma, fuse_head_hc}) : nullptr;
 
-        // 1. Embedding + 4-stream broadcast (and fused with layer 0 pre_rope when graphed and L0 has no Engram).
+        // 1. Embedding + optional image splice + 4-stream broadcast (and fused with layer 0 pre_rope when graphed and L0 has no Engram).
         const auto t_emb0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const bool fuse_l0_pre = (tg != nullptr) && (engram_ordinals[0] == UINT32_MAX);
         SegmentedGraphPool<TrunkGraphKey>::run_stage(tg, 0U, stream, [&] {
             check_cuda(cc::embedding_rows(emb_w, d_tok_ids, xn, R, stream), "embedding_rows");
+            if (has_image_override) {
+                splice_image_embeddings_range(slot_img, chunk.data(), pos0, R, xn);
+            }
             check_cuda(mla::enqueue_broadcast_4stream(xn, x0, R, cfg.hidden, stream), "broadcast_4stream");
             if (fuse_l0_pre) {
                 run_attn_pre_rope(layers[0], R, false);
@@ -4086,11 +4428,19 @@ struct Hy4CudaForward::Impl {
         }
 
         // Use Blackwell Tensor Core MMA1 for cohort sizes >= mma1_min_rows_cfg (fallback >= 4 when mma1_r2 off).
+        bool any_image_override = false;
+        for (std::uint32_t r = 0U; r < N; ++r) {
+            const auto* img = slot_image(h_slots[r]);
+            if (img != nullptr && h_pos[r] < img->override_until) {
+                any_image_override = true;
+                break;
+            }
+        }
         active_mma_min_rows = mma1_r2_enabled ? mma1_min_rows_cfg : 4U;
         const bool cohort_mma = (N >= active_mma_min_rows && opts.q8_prefill_mma1);
         const bool fuse_hc = fused_hc_expand_enabled;
         const bool fuse_head_hc = fuse_hc;
-        const bool use_graphs = graphs_enabled && !timing && (N <= max_head_rows);
+        const bool use_graphs = graphs_enabled && !timing && (N <= max_head_rows) && !any_image_override;
         auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{N, cohort_mma, fuse_head_hc}) : nullptr;
         const auto& layers = scaffold->layers();
 
@@ -4098,6 +4448,12 @@ struct Hy4CudaForward::Impl {
         const bool fuse_l0_pre = (tg != nullptr) && (engram_ordinals[0] == UINT32_MAX);
         SegmentedGraphPool<TrunkGraphKey>::run_stage(tg, 0U, stream, [&] {
             check_cuda(cc::embedding_rows(emb_w, d_tok_ids, xn, N, stream), "cohort embedding_rows");
+            if (any_image_override) {
+                for (std::uint32_t r = 0U; r < N; ++r) {
+                    splice_image_embeddings_range(slot_image(h_slots[r]), &toks_in[r], h_pos[r], 1U,
+                                                  xn + std::size_t{r} * cfg.hidden, r);
+                }
+            }
             check_cuda(mla::enqueue_broadcast_4stream(xn, x0, N, cfg.hidden, stream), "cohort broadcast_4stream");
             if (fuse_l0_pre) {
                 run_attn_pre_rope(layers[0], N, false);
@@ -4124,7 +4480,8 @@ struct Hy4CudaForward::Impl {
                     run_attn_pre_rope(lw, N, attn_hc_done);
                 });
             }
-            run_attn_pos_and_mla_cohort(lw, N, max_pos, any_sparse, pool_count, slot0_row, slot0_pos, tg, st_base + 1U);
+            run_attn_pos_and_mla_cohort(lw, N, max_pos, any_sparse, pool_count, slot0_row, slot0_pos,
+                                        any_image_override, h_slots, h_pos, h_pslots, h_pgroups, tg, st_base + 1U);
 
             const bool next_is_plain = (l + 1U < active_layers) && (engram_ordinals[l + 1U] == UINT32_MAX);
             const bool fuse_next_pre = (tg != nullptr) && next_is_plain;
@@ -4272,6 +4629,20 @@ void Hy4CudaForward::reset_slot(std::uint32_t slot) {
     impl_->slot_pos[slot] = 0U;
     impl_->slot_pending_rows[slot] = 0U;
     impl_->slot_tokens[slot].clear();
+    impl_->clear_slot_image(slot);
+}
+
+void Hy4CudaForward::bind_slot_image(std::uint32_t slot, const ::strix::vision::ImagePromptPlan& plan,
+                                     const std::array<std::uint8_t, 32>& axis) {
+    impl_->bind_slot_image(slot, plan, axis);
+}
+
+void Hy4CudaForward::clear_slot_image(std::uint32_t slot) {
+    impl_->clear_slot_image(slot);
+}
+
+bool Hy4CudaForward::has_slot_image(std::uint32_t slot) const noexcept {
+    return impl_->slot_image(slot) != nullptr;
 }
 
 const std::vector<float>& Hy4CudaForward::step(std::uint32_t token) {
