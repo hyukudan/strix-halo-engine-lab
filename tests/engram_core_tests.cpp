@@ -23,6 +23,11 @@
 #if defined(STRIX_ENGRAM_HY4)
 #include "strix/hy4/engram_spec.hpp"
 #endif
+#if defined(_WIN32)
+#include "../src/core/direct_row_fetch.hpp"
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -2438,6 +2443,271 @@ void test_step_prefetch_tp2_parity_shard() {
     for (const auto& p : paths) std::filesystem::remove(p);
 }
 
+#if defined(_WIN32)
+void test_win_iocp_direct_row_fetch() {
+    using strix::core::DirectRowFetcher;
+    using strix::core::RowFetch;
+    using strix::core::RowFetchStats;
+
+    // Two non-4K-multiple files (~2.4 MiB each, 600 full 4 KiB pages + 777-byte partial EOF page).
+    constexpr std::size_t kPages = 600U;
+    constexpr std::size_t kTailBytes = 777U;
+    constexpr std::size_t kFileBytes = kPages * DirectRowFetcher::page + kTailBytes;
+    std::array<std::vector<std::uint8_t>, 2> blobs;
+    std::array<std::filesystem::path, 2> paths;
+    Lcg g{20261225ULL};
+    for (std::size_t f = 0U; f < 2U; ++f) {
+        blobs[f].resize(kFileBytes);
+        for (auto& b : blobs[f]) b = static_cast<std::uint8_t>(g.next());
+        const std::string name = "strix_win_iocp_fetch_" + std::to_string(f) + ".bin";
+        paths[f] = write_file(name.c_str(), blobs[f]);
+    }
+
+    auto open_win_fd = [](const std::filesystem::path& p, bool overlapped, bool no_buffering) -> int {
+        const DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS |
+                            (overlapped ? FILE_FLAG_OVERLAPPED : 0U) |
+                            (no_buffering ? FILE_FLAG_NO_BUFFERING : 0U);
+        const HANDLE h = ::CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return -1;
+        const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+        if (fd < 0) ::CloseHandle(h);
+        return fd;
+    };
+
+    const int fd0 = open_win_fd(paths[0], true, true);
+    const int fd1 = open_win_fd(paths[1], true, true);
+    const int fd0_single = open_win_fd(paths[0], true, true);
+    const int sync_direct_fd = open_win_fd(paths[0], false, true);
+    const int sync_buf_fd = open_win_fd(paths[0], false, false);
+    expect(fd0 >= 0 && fd1 >= 0 && fd0_single >= 0 && sync_direct_fd >= 0 && sync_buf_fd >= 0,
+           "Win IOCP test files opened");
+
+    {
+        // 1. Non-overlapped handle rejection on single-FD make() and prepare_fd().
+        expect(DirectRowFetcher::make(sync_direct_fd, 64U) == nullptr,
+               "Win IOCP single-FD make rejects non-overlapped FILE_FLAG_NO_BUFFERING handle");
+        expect(DirectRowFetcher::make(sync_buf_fd, 64U) == nullptr,
+               "Win IOCP single-FD make rejects non-overlapped buffered handle");
+
+        // 2. Multi-FD IOCP fetcher: LBA coalescing, cross-FD isolation, and EOF partial page.
+        auto multi = DirectRowFetcher::make(256U);
+        expect(multi != nullptr && multi->usable() && multi->capacity() == 256U, "Win IOCP multi-FD QD=256 setup");
+        expect(multi->prepare_fd(fd0) && multi->prepare_fd(fd1), "Win IOCP prepare_fd succeeds for overlapped handles");
+        expect(multi->prepare_fd(fd0), "Win IOCP prepare_fd is idempotent on already-bound fd");
+        expect(!multi->prepare_fd(sync_direct_fd) && !multi->prepare_fd(sync_buf_fd),
+               "Win IOCP prepare_fd rejects non-overlapped handles");
+
+        constexpr std::uint32_t kRowBytes = 264U;
+        const std::uint64_t eof_row_off = kFileBytes - kRowBytes;
+        // Deliberately unsorted across fd0 and fd1:
+        // - fd0 page 1+2 (4096..12288): 4 rows coalesced into ONE 8 KiB read (1 read, 3 shared)
+        // - fd1 page 1 (4096..8192): identical offset on fd1 -> separate 4 KiB read (no cross-FD merge)
+        // - fd0 EOF partial page: 1 read covering [eof_row_off, kFileBytes)
+        const std::array<RowFetch, 6> coal_rows{{
+            {8192U + 128U, kRowBytes, fd0},
+            {4096U + 10U, kRowBytes, fd1},
+            {eof_row_off, kRowBytes, fd0},
+            {4096U + 3900U, kRowBytes, fd0},  // crosses 4 KiB boundary into page 2
+            {4096U + 500U, kRowBytes, fd0},
+            {4096U + 10U, kRowBytes, fd0},
+        }};
+        std::array<bool, 6> coal_seen{};
+        bool coal_parity = true;
+        RowFetchStats coal_stats{};
+        multi->fetch(coal_rows, [&](std::uint32_t i, const std::uint8_t* p) {
+            expect(i < coal_rows.size() && !coal_seen[i], "Win IOCP coalesced row index unique");
+            coal_seen[i] = true;
+            const auto& blob = (coal_rows[i].fd == fd0) ? blobs[0] : blobs[1];
+            coal_parity = coal_parity && (std::memcmp(p, blob.data() + coal_rows[i].offset, coal_rows[i].bytes) == 0);
+        }, &coal_stats);
+        for (bool ok : coal_seen) expect(ok, "Win IOCP coalesced row delivered");
+        expect(coal_parity, "Win IOCP coalesced + cross-FD + EOF partial page exact byte parity");
+        expect(coal_stats.reads == 3U && coal_stats.shared == 3U && coal_stats.rows == 6U &&
+                   coal_stats.read_bytes == 16384U,
+               "Win IOCP LBA coalescing stats (1x8KiB + 2x4KiB = 3 reads, 3 shared)");
+
+        // 3. QD > 16 (512 disjoint pages across both FDs, scrambled offsets) on QD=256 and QD=64 recycling.
+        constexpr std::size_t kWideCount = 512U;
+        std::vector<RowFetch> wide_rows;
+        wide_rows.reserve(kWideCount);
+        for (std::size_t i = 0U; i < kWideCount; ++i) {
+            // Bijective permutation of page indices so every page is distinct & out-of-order before LBA sort.
+            const std::size_t page_idx = (i * 197U + 53U) % kPages;
+            const int rfd = (i % 2U == 0U) ? fd0 : fd1;
+            const std::uint64_t off = std::uint64_t{page_idx} * DirectRowFetcher::page + ((i * 31U) % 3000U);
+            wide_rows.push_back(RowFetch{off, 192U, rfd});
+        }
+        std::vector<std::uint8_t> wide_seen(kWideCount, 0U);
+        bool wide_parity = true;
+        RowFetchStats wide_stats{};
+        multi->fetch(wide_rows, [&](std::uint32_t i, const std::uint8_t* p) {
+            if (i < kWideCount) {
+                ++wide_seen[i];
+                const auto& blob = (wide_rows[i].fd == fd0) ? blobs[0] : blobs[1];
+                wide_parity = wide_parity && (std::memcmp(p, blob.data() + wide_rows[i].offset, wide_rows[i].bytes) == 0);
+            }
+        }, &wide_stats);
+        bool all_once = true;
+        for (auto c : wide_seen) all_once = all_once && (c == 1U);
+        expect(all_once && wide_parity && wide_stats.rows == kWideCount && wide_stats.reads > 16U,
+               "Win IOCP QD=256 wide 512-row fetch exact byte parity and unique delivery");
+
+        // Already-bound handle cannot bind to a second IOCP -> make() must return nullptr cleanly.
+        expect(DirectRowFetcher::make(fd0, 64U) == nullptr,
+               "Win IOCP single-FD make returns nullptr when handle is already bound to another IOCP");
+
+        // Single-FD QD=64 slot recycling (> 64 disjoint reads across 300 pages, non-contiguous offsets).
+        auto single64 = DirectRowFetcher::make(fd0_single, 64U);
+        expect(single64 != nullptr && single64->usable() && single64->capacity() == 64U,
+               "Win IOCP single-FD QD=64 setup");
+        std::vector<RowFetch> recycle_rows;
+        recycle_rows.reserve(300U);
+        for (std::size_t i = 0U; i < 300U; ++i) {
+            const std::size_t p_idx = (i * 29U + 7U) % 300U;
+            // Stride by 2 pages so adjacent pages never touch -> strictly 300 distinct 4 KiB reads!
+            recycle_rows.push_back(RowFetch{std::uint64_t{p_idx} * 2U * DirectRowFetcher::page + 64U, 192U, -1});
+        }
+        std::vector<std::uint8_t> rec_seen(300U, 0U);
+        bool rec_parity = true;
+        RowFetchStats rec_stats{};
+        single64->fetch(recycle_rows, [&](std::uint32_t i, const std::uint8_t* p) {
+            if (i < 300U) {
+                ++rec_seen[i];
+                rec_parity = rec_parity &&
+                             (std::memcmp(p, blobs[0].data() + recycle_rows[i].offset, recycle_rows[i].bytes) == 0);
+            }
+        }, &rec_stats);
+        bool rec_once = true;
+        for (auto c : rec_seen) rec_once = rec_once && (c == 1U);
+        expect(rec_once && rec_parity && rec_stats.reads == 300U && rec_stats.shared == 0U &&
+                   rec_stats.read_bytes == 300ULL * DirectRowFetcher::page,
+               "Win IOCP QD=64 recycling 300 disjoint pages exact parity & read count");
+
+        // 4. fetch_staged: ascending stage callbacks (including empty stages) + callback/sink exception draining.
+        const std::array<std::size_t, 5> stage_ends{0U, 128U, 128U, 320U, kWideCount};
+        std::vector<std::uint8_t> staged_delivered(kWideCount, 0U);
+        std::vector<std::size_t> stage_order;
+        bool staged_parity = true;
+        bool stage_complete_before_cb = true;
+        multi->fetch_staged(
+            wide_rows, stage_ends,
+            [&](std::uint32_t i, const std::uint8_t* p) {
+                staged_delivered[i] = 1U;
+                const auto& blob = (wide_rows[i].fd == fd0) ? blobs[0] : blobs[1];
+                staged_parity = staged_parity && (std::memcmp(p, blob.data() + wide_rows[i].offset, wide_rows[i].bytes) == 0);
+            },
+            [&](std::size_t s) {
+                const std::size_t lo = s ? stage_ends[s - 1U] : 0U;
+                for (std::size_t k = lo; k < stage_ends[s]; ++k)
+                    stage_complete_before_cb = stage_complete_before_cb && (staged_delivered[k] == 1U);
+                stage_order.push_back(s);
+            });
+        expect(staged_parity && stage_complete_before_cb &&
+                   stage_order == std::vector<std::size_t>({0U, 1U, 2U, 3U, 4U}),
+               "Win IOCP fetch_staged delivers all stage rows before ascending stage_done callbacks");
+
+        // Sink exception while >100 reads are in flight drains cleanly and leaves fetcher reusable.
+        unsigned calls_before_throw = 0U;
+        bool sink_caught = false;
+        try {
+            multi->fetch(wide_rows, [&](std::uint32_t, const std::uint8_t*) {
+                ++calls_before_throw;
+                if (calls_before_throw == 5U) throw 4242;
+            });
+        } catch (int v) {
+            sink_caught = (v == 4242);
+        }
+        expect(sink_caught && calls_before_throw == 5U && multi->usable(),
+               "Win IOCP sink exception drains in-flight reads, suppresses further delivery, stays usable");
+
+        // Stage callback exception stops later stages, drains cleanly, and leaves fetcher reusable.
+        stage_order.clear();
+        bool stage_caught = false;
+        try {
+            multi->fetch_staged(
+                wide_rows, stage_ends, [](std::uint32_t, const std::uint8_t*) {},
+                [&](std::size_t s) {
+                    stage_order.push_back(s);
+                    if (s == 1U) throw 9191;
+                });
+        } catch (int v) {
+            stage_caught = (v == 9191);
+        }
+        expect(stage_caught && stage_order == std::vector<std::size_t>({0U, 1U}) && multi->usable(),
+               "Win IOCP stage callback exception drains cleanly and stays usable");
+
+        // 5. Safe synchronous fallback when a multi-FD caller passes a non-overlapped fd,
+        //    followed by continued IOCP reuse on overlapped fd0.
+        const std::array<RowFetch, 3> fallback_rows{{
+            {4096U + 16U, 192U, sync_direct_fd},
+            {12288U + 32U, 192U, sync_buf_fd},
+            {20480U + 64U, 192U, fd0},
+        }};
+        std::array<bool, 3> fb_seen{};
+        bool fb_parity = true;
+        multi->fetch(fallback_rows, [&](std::uint32_t i, const std::uint8_t* p) {
+            fb_seen[i] = true;
+            fb_parity = fb_parity &&
+                        (std::memcmp(p, blobs[0].data() + fallback_rows[i].offset, fallback_rows[i].bytes) == 0);
+        });
+        expect(fb_seen[0] && fb_seen[1] && fb_seen[2] && fb_parity && multi->usable(),
+               "Win IOCP multi-FD safely falls back for non-overlapped handles alongside IOCP handles");
+    }
+    // Fetchers destroyed above; close CRT fds now (clean IOCP + handle teardown).
+    if (fd0 >= 0) ::_close(fd0);
+    if (fd1 >= 0) ::_close(fd1);
+    if (fd0_single >= 0) ::_close(fd0_single);
+    if (sync_direct_fd >= 0) ::_close(sync_direct_fd);
+    if (sync_buf_fd >= 0) ::_close(sync_buf_fd);
+
+    // 6. End-to-end RowReader on Windows with direct_io + ring_io (QD=256) vs plain buffered RowReader.
+    {
+        const std::vector<strix::engram::Table> tables{
+            {128U, (kFileBytes - 128U) / 192U, paths[0]},
+            {64U, (kFileBytes - 64U) / 192U, paths[1]},
+        };
+        strix::engram::ReaderOptions ring_opt;
+        ring_opt.row_bytes = 192U;
+        ring_opt.threads = 16U;
+        ring_opt.direct_io = true;
+        ring_opt.ring_io = true;
+        ring_opt.ring_depth = 256U;
+        strix::engram::RowReader ring_reader(tables, ring_opt);
+        expect(ring_reader.direct_io() && ring_reader.ring_io() && ring_reader.worker_threads() == 0U,
+               "Win RowReader activates IOCP QD=256 ring with zero idle fallback workers");
+
+        strix::engram::ReaderOptions plain_opt = ring_opt;
+        plain_opt.direct_io = false;
+        plain_opt.ring_io = false;
+        strix::engram::RowReader plain_reader(tables, plain_opt);
+
+        std::vector<strix::engram::RowRequest> reqs;
+        reqs.reserve(400U);
+        for (std::size_t i = 0U; i < 398U; ++i) {
+            const std::uint32_t t = static_cast<std::uint32_t>(i % 2U);
+            const std::uint64_t r = (i * 53U + 17U) % tables[t].rows;
+            reqs.push_back({t, r});
+        }
+        // Include final row of each table (exercising partial EOF page in RowReader).
+        reqs.push_back({0U, tables[0].rows - 1U});
+        reqs.push_back({1U, tables[1].rows - 1U});
+
+        std::vector<std::uint8_t> ring_out(reqs.size() * 192U, 0xCC);
+        std::vector<std::uint8_t> plain_out(reqs.size() * 192U, 0xAA);
+        ring_reader.read(reqs, ring_out);
+        plain_reader.read(reqs, plain_out);
+        expect(ring_out == plain_out && ring_reader.worker_threads() == 0U,
+               "Win RowReader IOCP QD=256 matches plain buffered RowReader bit-for-bit");
+    }
+
+    // Successful removal on Windows verifies zero leaked file handles remain open.
+    std::error_code ec0, ec1;
+    const bool rm0 = std::filesystem::remove(paths[0], ec0);
+    const bool rm1 = std::filesystem::remove(paths[1], ec1);
+    expect(rm0 && rm1 && !ec0 && !ec1, "Win IOCP clean handle teardown allows temp file deletion");
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -2459,6 +2729,9 @@ int main() {
     test_hot_snapshot_comprehensive();
     test_step_prefetch_async_exactness_and_safety();
     test_step_prefetch_tp2_parity_shard();
+#if defined(_WIN32)
+    test_win_iocp_direct_row_fetch();
+#endif
     if (failures == 0) std::printf("engram core tests: PASS\n");
     return failures == 0 ? 0 : 1;
 }

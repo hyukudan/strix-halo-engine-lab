@@ -73,17 +73,19 @@ long long read_at(int fd, std::uint8_t* out, std::size_t bytes, std::uint64_t of
     OVERLAPPED at{};
     at.Offset = static_cast<DWORD>(offset & 0xffffffffU);
     at.OffsetHigh = static_cast<DWORD>(offset >> 32U);
-    at.hEvent = ev.h;
+    // Set bit 0 on hEvent so a fallback read on a handle bound to an IOCP never posts a stale completion packet.
+    at.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<std::uintptr_t>(ev.h) | std::uintptr_t{1});
     DWORD got = 0;
     const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
-    if (!::ReadFile(handle, out, static_cast<DWORD>(bytes), &got, &at)) {
+    if (!::ReadFile(handle, out, static_cast<DWORD>(bytes), nullptr, &at)) {
         const DWORD err = ::GetLastError();
         if (err == ERROR_HANDLE_EOF) return 0;
         if (err != ERROR_IO_PENDING) return -1;
-        if (!::GetOverlappedResult(handle, &at, &got, TRUE)) {
-            if (::GetLastError() == ERROR_HANDLE_EOF) return static_cast<long long>(got);
-            return -1;
-        }
+        if (::WaitForSingleObject(ev.h, INFINITE) != WAIT_OBJECT_0) return -1;
+    }
+    if (!::GetOverlappedResult(handle, &at, &got, FALSE)) {
+        if (::GetLastError() == ERROR_HANDLE_EOF) return static_cast<long long>(got);
+        return -1;
     }
     return static_cast<long long>(got);
 }
@@ -409,8 +411,17 @@ void RowReader::init(const std::filesystem::path* default_file, const ReaderOpti
     }
     if (any_direct && ring && depth != 0U) {
         if (auto fetcher = core::DirectRowFetcher::make(depth)) {
-            ring_ = std::make_unique<RingState>();
-            ring_->fetcher = std::move(fetcher);
+            bool prepared = true;
+            for (const auto& f : files_) {
+                if (f->direct && !fetcher->prepare_fd(f->fd)) {
+                    prepared = false;
+                    break;
+                }
+            }
+            if (prepared) {
+                ring_ = std::make_unique<RingState>();
+                ring_->fetcher = std::move(fetcher);
+            }
         }
     }
     const bool all_ring = direct_ && ring_ && ring_->fetcher && ring_->fetcher->usable();
