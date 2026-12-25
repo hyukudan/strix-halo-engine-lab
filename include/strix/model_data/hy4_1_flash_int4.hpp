@@ -60,8 +60,8 @@ namespace legacy_env {
 inline constexpr std::string_view STRIX_HY4_TP_DRAFT = "forms.tensor.draft_placement";
 inline constexpr std::string_view STRIX_HY4_TP_JOIN_BF16 = "forms.tensor.wire";
 } // namespace legacy_env
-inline constexpr std::string_view order[] = {"concurrent", "measured_decode", "pair_prefill", "pair_decode_fast",
-    "pair_decode"};
+inline constexpr std::string_view order[] = {"concurrent", "measured_decode", "pair_prefill_fast", "pair_prefill",
+    "pair_decode_fast", "pair_decode"};
 namespace partition {
 inline constexpr std::int64_t dense_units = 1;
 inline constexpr bool drafter = false;
@@ -101,8 +101,13 @@ inline constexpr std::string_view prefer[] = {"tensor"};
 } // namespace pair_decode_fast
 namespace pair_prefill {
 inline constexpr std::string_view phase = "prefill";
-inline constexpr std::string_view prefer[] = {"ring"};
+inline constexpr std::string_view prefer[] = {"layers"};
 } // namespace pair_prefill
+namespace pair_prefill_fast {
+inline constexpr std::string_view min_tier = "fast";
+inline constexpr std::string_view phase = "prefill";
+inline constexpr std::string_view prefer[] = {"ring"};
+} // namespace pair_prefill_fast
 } // namespace regimes
 inline constexpr std::int64_t version = 1;
 } // namespace multi_device

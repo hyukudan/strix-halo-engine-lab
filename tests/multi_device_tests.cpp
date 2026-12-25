@@ -570,6 +570,20 @@ void registered_models(const std::filesystem::path& root) {
             require(strix::profile::resolve_replica_router(description, {}, 2).placement.rule == "regime:concurrent",
                     "hy4-flash: the router's endpoints are concurrent requests");
         }
+        if (entry.name == "hy4.1-flash-int4") {
+            const auto exact_pf = md::select(p, query(Name::standard, 2, md::Phase::prefill, 4096, 1));
+            require(exact_pf.form == md::Form::layers && exact_pf.rule == "regime:pair_prefill",
+                    "hy4.1-flash-int4: EXACT prefill keeps layers");
+            for (Name tier : {Name::fast, Name::turbo}) {
+                const auto fast_pf = md::select(p, query(tier, 2, md::Phase::prefill, 4096, 1));
+                require(fast_pf.form == md::Form::ring && fast_pf.rule == "regime:pair_prefill_fast",
+                        "hy4.1-flash-int4: FAST/TURBO prefill resolves ring");
+                md::admit(fast_pf, md::Executor::rank_engine);
+            }
+            const auto exact_dec = md::select(p, query(Name::standard, 2, md::Phase::decode, 4096, 1));
+            require(exact_dec.form == md::Form::layers && exact_dec.rule == "regime:pair_decode",
+                    "hy4.1-flash-int4: EXACT decode keeps layers");
+        }
         const bool expert_pair = entry.name == "inkling2-mini" || entry.name == "qwen3.8-flash-next" ||
             entry.name == "qwen4-35b-a3b" || entry.name == "deepseek-v4.1-flash" ||
             entry.name == "minimax-m3.1-flash" || entry.name == "glm-5.3-flash";

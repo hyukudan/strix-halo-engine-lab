@@ -75,7 +75,7 @@ block_flush_ms = 8.0
 
 [multi_device]
 version = 1
-order = ["concurrent", "measured_decode", "pair_prefill", "pair_decode_fast", "pair_decode"]
+order = ["concurrent", "measured_decode", "pair_prefill_fast", "pair_prefill", "pair_decode_fast", "pair_decode"]
 
 [multi_device.forms.layers]
 ranks = 2
@@ -109,9 +109,14 @@ prefer = ["tensor"]
 lever = "hy4_tp_mtp_decode"
 measured = true
 
+[multi_device.regimes.pair_prefill_fast]
+phase = "prefill"
+min_tier = "fast"
+prefer = ["ring"]
+
 [multi_device.regimes.pair_prefill]
 phase = "prefill"
-prefer = ["ring"]
+prefer = ["layers"]
 
 [multi_device.regimes.pair_decode_fast]
 phase = "decode"
