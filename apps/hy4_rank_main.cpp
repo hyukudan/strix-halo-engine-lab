@@ -1251,7 +1251,7 @@ int run(int argc, char** argv) {
         const bool want_ar85 = hr::tp_allreduce85_enabled(tp_fast);
         const bool want_i8 = hr::tp_int8_wire_enabled(tp_turbo);
         auto stages = want_ar85
-            ? strix::hy4::tp::decode_stages_allreduce_85(c, [&](const std::string& n) { return fwd.tensor_bytes(n); }, false, want_i8)
+            ? strix::hy4::tp::decode_stages_allreduce_85(c, [&](const std::string& n) { return fwd.tensor_bytes(n); }, hr::tp_ep2_enabled(), want_i8)
             : strix::hy4::tp::decode_stages(c, [&](const std::string& n) { return fwd.tensor_bytes(n); });
         std::vector<double> bpms;
         for (const double g : tp_rates) bpms.push_back(g * 1e6);  // GB/s -> bytes/ms

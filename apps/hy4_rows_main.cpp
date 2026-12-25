@@ -455,7 +455,8 @@ int main(int argc, char** argv) {
                 (want_dfly_tp_shard ? 1U : 0U) |
                 (local_dfly_tp ? 2U : 0U) |
                 (f.tp_allreduce85_active() ? 4U : 0U) |
-                (f.tp_int8_wire_active() ? 8U : 0U);
+                (f.tp_int8_wire_active() ? 8U : 0U) |
+                (f.tp_ep2_active() ? 16U : 0U);
             std::uint32_t peer_tp_cfg = 0U;
             tpg->exchange_control(&local_tp_cfg, &peer_tp_cfg, sizeof(local_tp_cfg), 0U);
             if (local_tp_cfg != peer_tp_cfg) {
