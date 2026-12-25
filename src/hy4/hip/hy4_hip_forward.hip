@@ -3013,23 +3013,25 @@ struct Forward::Impl {
         check(hipGetLastError(), "ffn launch");
     }
 
-    // Segmented TP2 step FFN site: captures pre-collective (hc_ffn + norm + router/experts/shexp) and post-collective
-    // (combine + routed_up + shexp_down + post_ffw_norm + hc_expand) as separate HIP graphs around the live collective
-    // boundary (compatible with Channel, usb4gpu, and L0/L10 Engram piggybacks; bit-identical to eager TP2 ffn()).
+    // Segmented TP2 step FFN site: captures pre-collective (fused attn->ffn HC boundary + router/experts/shexp) and
+    // post-collective (combine + routed_up + shexp_down + post_ffw_norm + fused ffn->next HC boundary) as separate HIP
+    // graphs around the live collective boundary (compatible with Channel, usb4gpu, and L0/L10 Engram piggybacks;
+    // bit-identical to eager TP2 ffn()).
     void run_step_ffn_tp(std::uint32_t l, VrowsGraphs::Programs* programs) {
         const std::size_t pre_stage = 2U * std::size_t{l - first};
         const std::size_t post_stage = pre_stage + 1U;
         const std::uint32_t h = c.hidden;
         const auto hc_in = [&] {
-            hc_mix_collapse_norm<kSub>(x0, t(blk(l, "hc_ffn_fn.weight")).f(),
-                                       t(blk(l, "hc_ffn_base.weight")).f(),
-                                       t(blk(l, "hc_ffn_scale.weight")).f(),
-                                       t(blk(l, "ffn_norm.weight")).f(), 1U, mix, partial, u, xn, "hc site");
+            hc_expand_mix_collapse_norm<kSub, kSub>(f, x0, mix, t(blk(l, "hc_ffn_fn.weight")).f(),
+                                                    t(blk(l, "hc_ffn_base.weight")).f(),
+                                                    t(blk(l, "hc_ffn_scale.weight")).f(),
+                                                    t(blk(l, "ffn_norm.weight")).f(), 1U, x1, mix, partial, u, xn,
+                                                    "hc expand+ffn");
         };
         const auto hc_out = [&] {
             norm(f, t(blk(l, "post_ffw_norm.weight")).f(), h, c.rms_eps, f);
             check(hipGetLastError(), "ffn launch");
-            check(hcc::enqueue_expand<kSub>(hcc::SubSum{f, nullptr, nullptr}, x0, mix, 1U, h, x1, s), "hc expand");
+            hc_step_ffn_out(l);
         };
         const bool ar85 = tp.ar85.active && l < c.layers;
         if (dense_of(l)) {
@@ -3214,22 +3216,67 @@ struct Forward::Impl {
         else norm_rows(tmp_u, gain, c.hidden, rows, out, emit);
     }
 
-    // one hyper-connection site without the host-side buffer swap (graph-capture safe: caller swaps x0/x1 outside).
-    template <class Sub>
-    void enqueue_site(std::uint32_t l, const char* prefix, const char* norm_name, Sub&& sub) {
-        const std::string p(prefix);
-        hc_mix_collapse_norm<kSub>(x0, t(blk(l, (p + "_fn.weight").c_str())).f(),
-                                   t(blk(l, (p + "_base.weight").c_str())).f(),
-                                   t(blk(l, (p + "_scale.weight").c_str())).f(), t(blk(l, norm_name)).f(), 1U, mix,
-                                   partial, u, xn, "hc site");
-        sub();
-        check(hcc::enqueue_expand<kSub>(hcc::SubSum{f, nullptr, nullptr}, x0, mix, 1U, c.hidden, x1, s), "hc expand");
+    [[nodiscard]] bool is_engram_layer(std::uint32_t l) const noexcept {
+        return std::find(c.engram_layers.begin(), c.engram_layers.end(), l) != c.engram_layers.end();
     }
-    // one hyper-connection site: mixes, collapse, norm -> xn; then the sublayer; then expand (x0 <- expand)
-    template <class Sub>
-    void site(std::uint32_t l, const char* prefix, const char* norm_name, Sub&& sub) {
-        enqueue_site(l, prefix, norm_name, std::forward<Sub>(sub));
-        std::swap(x0, x1);
+
+    // Shared fused HC boundary (Strix S4: expand + next mix_partial + mix_final + collapse + RMSNorm,
+    // core/hc_collapse_rms.hpp). Honors both STRIX_HY4_FUSED_HC (fused_hc) and STRIX_HIP_FUSED_HC (inside
+    // enqueue_expand_mix_collapse_rms): 0-ULP identical to enqueue_expand + hc_mix_collapse_norm (with optional
+    // ops/a8 NormStore emit). Graph-capture safe.
+    template <hcs::Spec ExpandS, hcs::Spec NextS, class MPrev, class MNext>
+    void hc_expand_mix_collapse_norm(const float* sub, const float* residual, const MPrev* prev_mixes,
+                                     const float* next_fn, const float* next_base, const float* next_scale,
+                                     const float* gain, unsigned rows, float* stream_out, MNext* next_mixes,
+                                     float* part_buf, float* tmp_u, float* out, const char* tag,
+                                     A8Slot* emit = nullptr) {
+        a8_drop(out);
+        const bool emit_a8 =
+            emit != nullptr && pf_a8_producer && c.hidden % 32U == 0U && c.hidden <= emit->a8.pitch && rows <= rmax;
+        if (fused_hc && c.hidden == NextS.hidden) {
+            if (emit_a8) {
+                const strix::ops::a8::NormStore st{emit->a8, NextS.hidden};
+                check(hcc::enqueue_expand_mix_collapse_rms<ExpandS, NextS, NextS.store, NormTraits, NextS.hidden>(
+                          hcc::SubSum{sub, nullptr, nullptr}, residual, prev_mixes, next_fn, next_base, next_scale,
+                          rows, 1U, c.hc_eps, c.rms_eps, gain, c.rms_eps, stream_out, part_buf, next_mixes, out, s, st),
+                      tag);
+                emit->x = out;
+                emit->rows = rows;
+                emit->width = c.hidden;
+                return;
+            }
+            check(hcc::enqueue_expand_mix_collapse_rms<ExpandS, NextS, NextS.store, NormTraits, NextS.hidden>(
+                      hcc::SubSum{sub, nullptr, nullptr}, residual, prev_mixes, next_fn, next_base, next_scale, rows,
+                      1U, c.hc_eps, c.rms_eps, gain, c.rms_eps, stream_out, part_buf, next_mixes, out, s),
+                  tag);
+            return;
+        }
+        check(hcc::enqueue_expand<ExpandS>(hcc::SubSum{sub, nullptr, nullptr}, residual, prev_mixes, rows, c.hidden,
+                                           stream_out, s),
+              tag);
+        hc_mix_collapse_norm<NextS>(stream_out, next_fn, next_base, next_scale, gain, rows, next_mixes, part_buf, tmp_u,
+                                    out, tag, emit);
+    }
+
+    // Post-FFN HC boundary for step (R=1): expands f + x1 (post-attn stream) -> x0, fusing with either next layer's
+    // hc_attn (when l+1 < last and not an Engram layer) or the output head (when l+1 == last == c.layers).
+    void hc_step_ffn_out(std::uint32_t l) {
+        if (l + 1U < last && !is_engram_layer(l + 1U)) {
+            hc_expand_mix_collapse_norm<kSub, kSub>(f, x1, mix, t(blk(l + 1U, "hc_attn_fn.weight")).f(),
+                                                    t(blk(l + 1U, "hc_attn_base.weight")).f(),
+                                                    t(blk(l + 1U, "hc_attn_scale.weight")).f(),
+                                                    t(blk(l + 1U, "attn_norm.weight")).f(), 1U, x0, mix, partial, u, xn,
+                                                    "hc expand+next_attn");
+            return;
+        }
+        if (l + 1U == last && last == c.layers) {
+            hc_expand_mix_collapse_norm<kSub, kHead>(f, x1, mix, t("output_hc_fn.weight").f(),
+                                                     t("output_hc_base.weight").f(),
+                                                     t("output_hc_scale.weight").f(), t("output_norm.weight").f(), 1U,
+                                                     x0, mixh, partial, u, xn, "hc expand+head");
+            return;
+        }
+        check(hcc::enqueue_expand<kSub>(hcc::SubSum{f, nullptr, nullptr}, x1, mix, 1U, c.hidden, x0, s), "hc expand");
     }
 
     // ---- batched prompt: the same stages over a window of R rows (row r = position p0 + r) -----------------------
@@ -3808,18 +3855,6 @@ struct Forward::Impl {
         check(hipGetLastError(), "ffn rows launch");
     }
 
-    template <class Sub>
-    void site_rows(std::uint32_t l, const char* prefix, const char* norm_name, std::uint32_t R, Sub&& sub) {
-        const std::string p(prefix);
-        hc_mix_collapse_norm<kSub>(pr.x0, t(blk(l, (p + "_fn.weight").c_str())).f(),
-                                   t(blk(l, (p + "_base.weight").c_str())).f(),
-                                   t(blk(l, (p + "_scale.weight").c_str())).f(), t(blk(l, norm_name)).f(), R,
-                                   pr.mix, pr.partial, pr.u, pr.xn, "hc site rows", &a8_xn);
-        sub();
-        check(hcc::enqueue_expand<kSub>(hcc::SubSum{pr.f, nullptr, nullptr}, pr.x0, pr.mix, R, c.hidden, pr.x1, s), "hc expand rows");
-        std::swap(pr.x0, pr.x1);
-    }
-
     // One window [p0, p0 + R) whose tokens are already in `tokens`; head = the last row's logits.
     // resident: X rows stay in pr.x0 across consecutive layer ranges of one window (no seam copies); keep_engram: the
     // window's Engram rows stay queued for its later ranges (released by the last range or engram_release_all).
@@ -3866,6 +3901,7 @@ struct Forward::Impl {
             }
         }
         sync_time(times.embed, mark);
+        bool attn_ready = false;
         for (std::uint32_t l = first; l < last; ++l) {
             const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
             if (found != c.engram_layers.end()) {
@@ -3879,9 +3915,37 @@ struct Forward::Impl {
                 if (prefetch_next && reads.final_layer(ordinal)) prefetch_next();
                 sync_time(times.engram, mark);
             }
-            site_rows(l, "hc_attn", "attn_norm.weight", R, [&] { attention_rows(l, p0, R); });
+            if (!attn_ready) {
+                hc_mix_collapse_norm<kSub>(pr.x0, t(blk(l, "hc_attn_fn.weight")).f(),
+                                           t(blk(l, "hc_attn_base.weight")).f(),
+                                           t(blk(l, "hc_attn_scale.weight")).f(),
+                                           t(blk(l, "attn_norm.weight")).f(), R, pr.mix, pr.partial, pr.u, pr.xn,
+                                           "hc site rows", &a8_xn);
+            }
+            attention_rows(l, p0, R);
+            hc_expand_mix_collapse_norm<kSub, kSub>(pr.f, pr.x0, pr.mix, t(blk(l, "hc_ffn_fn.weight")).f(),
+                                                    t(blk(l, "hc_ffn_base.weight")).f(),
+                                                    t(blk(l, "hc_ffn_scale.weight")).f(),
+                                                    t(blk(l, "ffn_norm.weight")).f(), R, pr.x1, pr.mix, pr.partial,
+                                                    pr.u, pr.xn, "hc expand+ffn rows", &a8_xn);
+            std::swap(pr.x0, pr.x1);
             sync_time(times.attention, mark);
-            site_rows(l, "hc_ffn", "ffn_norm.weight", R, [&] { ffn_rows(l, R); });
+            ffn_rows(l, R);
+            if (l + 1U < last && !is_engram_layer(l + 1U)) {
+                hc_expand_mix_collapse_norm<kSub, kSub>(pr.f, pr.x0, pr.mix,
+                                                        t(blk(l + 1U, "hc_attn_fn.weight")).f(),
+                                                        t(blk(l + 1U, "hc_attn_base.weight")).f(),
+                                                        t(blk(l + 1U, "hc_attn_scale.weight")).f(),
+                                                        t(blk(l + 1U, "attn_norm.weight")).f(), R, pr.x1, pr.mix,
+                                                        pr.partial, pr.u, pr.xn, "hc expand+next_attn rows", &a8_xn);
+                attn_ready = true;
+            } else {
+                check(hcc::enqueue_expand<kSub>(hcc::SubSum{pr.f, nullptr, nullptr}, pr.x0, pr.mix, R, c.hidden,
+                                                pr.x1, s),
+                      "hc expand rows");
+                attn_ready = false;
+            }
+            std::swap(pr.x0, pr.x1);
             sync_time(times.ffn, mark);
         }
         std::uint32_t bad = 0;
@@ -4120,6 +4184,8 @@ struct Forward::Impl {
             using strix::exec::WidthGraphKind;
             programs = vrows_graphs->programs({{WidthGraphKind::decode, 1U, greedy ? 1U : 2U}, x0, false, tp.world, tp.ar85.active});
         }
+        bool attn_ready = false;
+        bool head_ready = false;
         for (std::uint32_t l = first; l < last; ++l) {
             const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
             if (found != c.engram_layers.end()) {
@@ -4127,16 +4193,29 @@ struct Forward::Impl {
                 engram(l, ordinal, x0, false, 0U, step_engram_preloaded, engram_wait_seq(engram_job, ordinal));
                 sync_time(times.engram, mark);
             }
-            site(l, "hc_attn", "attn_norm.weight", [&] { attention(l); });
+            if (!attn_ready) {
+                hc_mix_collapse_norm<kSub>(x0, t(blk(l, "hc_attn_fn.weight")).f(),
+                                           t(blk(l, "hc_attn_base.weight")).f(),
+                                           t(blk(l, "hc_attn_scale.weight")).f(),
+                                           t(blk(l, "attn_norm.weight")).f(), 1U, mix, partial, u, xn, "hc site");
+            }
+            attention(l);
             sync_time(times.attention, mark);
             if (tp.world == 2U) {
                 run_step_ffn_tp(l, programs);
             } else {
                 run_vrows_stage(programs, l - first, [&] {
-                    enqueue_site(l, "hc_ffn", "ffn_norm.weight", [&] { ffn(l); });
+                    hc_expand_mix_collapse_norm<kSub, kSub>(f, x0, mix, t(blk(l, "hc_ffn_fn.weight")).f(),
+                                                            t(blk(l, "hc_ffn_base.weight")).f(),
+                                                            t(blk(l, "hc_ffn_scale.weight")).f(),
+                                                            t(blk(l, "ffn_norm.weight")).f(), 1U, x1, mix, partial, u,
+                                                            xn, "hc expand+ffn");
+                    ffn(l);
+                    hc_step_ffn_out(l);
                 });
             }
-            std::swap(x0, x1);
+            attn_ready = (l + 1U < last && !is_engram_layer(l + 1U));
+            if (l + 1U == last && last == c.layers) head_ready = true;
             sync_time(times.ffn, mark);
         }
         ++pos;
@@ -4145,9 +4224,11 @@ struct Forward::Impl {
             const auto vocab_rows = share(c.vocab);  // enable_tp: this rank's vocabulary rows, then the logits joined
             if (tp.world == 2U) {
                 run_vrows_stage(programs, 2U * std::size_t{last - first}, [&] {
-                    hc_mix_collapse_norm<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
-                                                t("output_hc_scale.weight").f(), t("output_norm.weight").f(), 1U, mixh,
-                                                partial, u, xn, "head site");
+                    if (!head_ready) {
+                        hc_mix_collapse_norm<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
+                                                    t("output_hc_scale.weight").f(), t("output_norm.weight").f(), 1U,
+                                                    mixh, partial, u, xn, "head site");
+                    }
                     linear_rows("output.weight", xn, c.hidden, c.vocab, vocab_rows, logits_d, false);
                     if (greedy) {
                         // Exact 8 B split argmax across TP2 ranks (241.7 KB -> 8 B wire): bitwise identical to full gather +
@@ -4168,9 +4249,11 @@ struct Forward::Impl {
                 }
             } else {
                 const auto run_head = [&] {
-                    hc_mix_collapse_norm<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
-                                                t("output_hc_scale.weight").f(), t("output_norm.weight").f(), 1U, mixh,
-                                                partial, u, xn, "head site");
+                    if (!head_ready) {
+                        hc_mix_collapse_norm<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
+                                                    t("output_hc_scale.weight").f(), t("output_norm.weight").f(), 1U,
+                                                    mixh, partial, u, xn, "head site");
+                    }
                     if (greedy && screened_head && screened_head->usable()) {
                         check(screened_head->enqueue(xn, greedy_device_reply, s), "screened head");
                     } else {

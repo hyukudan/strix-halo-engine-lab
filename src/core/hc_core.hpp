@@ -991,10 +991,10 @@ __global__ __launch_bounds__(kFusedRmsLanes) void mix_collapse_rms_core_kernel(
 template <Spec ExpandS, Spec NextS, Store CollapseStore, RmsOutputForm RmsForm, MixEpsilon Epsilon, unsigned RowTile,
           class MPrev, class MNext, class Sub, bool Packed = false>
 __global__ __launch_bounds__(kFusedRmsLanes) void expand_mix_collapse_rms_single_kernel(
-    Sub sub, const float* residual, const MPrev* __restrict__ prev_mixes, const FnElem<NextS>* __restrict__ next_fn,
+    Sub sub, const float* residual, const MPrev* prev_mixes, const FnElem<NextS>* __restrict__ next_fn,
     const float* __restrict__ next_base, const float* __restrict__ next_scale, const float* __restrict__ gain,
     unsigned rows, unsigned hidden, unsigned chunks, unsigned next_iters, float next_hc_eps, float next_mix_eps,
-    float rms_eps, float* stream_out, MNext* __restrict__ next_mixes, float* __restrict__ output,
+    float rms_eps, float* stream_out, MNext* next_mixes, float* __restrict__ output,
     float* __restrict__ collapsed_out) {
     static_assert(ExpandS.post_rows() != 0U, "expansion needs a sublayer site");
     static_assert(ExpandS.streams == NextS.streams, "stream count must match across HC boundary");
