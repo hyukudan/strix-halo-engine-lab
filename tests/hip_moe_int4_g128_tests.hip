@@ -1108,6 +1108,19 @@ int main(int argc, char** argv) {
             test_prefill_vs_c1(L, I, E, K, 160U, d_gate, d_up, d_down, rng, s);
         }
 
+        // Stage64 multi-K-phase & odd-group parity check (L=2048 -> 3 K-phases 6+6+4; I=384 -> 1 odd K-phase of 3)
+        {
+            constexpr std::uint32_t L = 2048, I = 384, E = 8, K = 4;
+            const auto gate_h = make_g128_matrix(std::size_t{E} * I, L, rng, true);
+            const auto up_h = make_g128_matrix(std::size_t{E} * I, L, rng, true);
+            const auto down_h = make_g128_matrix(std::size_t{E} * L, I, rng, true);
+            Buffer d_gate(gate_h.size()), d_up(up_h.size()), d_down(down_h.size());
+            d_gate.upload(gate_h.data(), gate_h.size());
+            d_up.upload(up_h.data(), up_h.size());
+            d_down.upload(down_h.data(), down_h.size());
+            test_prefill_vs_c1(L, I, E, K, 160U, d_gate, d_up, d_down, rng, s);
+        }
+
         if (do_bench) run_bench(s);
 
         hip_ok(hipStreamDestroy(s), "stream destroy");
