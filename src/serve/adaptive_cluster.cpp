@@ -115,8 +115,16 @@ void validate_cluster_policy(const ClusterPolicy& p) {
         for (double price : clique.step_ms)
             if (!price_valid(price, true)) invalid("tp_cliques");
     }
+    if (!p.memory_fit_single_node && !p.curve.ring_curves.empty()) invalid("ring_curves");
+    for (const auto& rc : p.curve.ring_curves) {
+        if (rc.world < 2U || rc.world > kMaxClusterWorkers || rc.windows < 2U || rc.width == 0U ||
+            !price_valid(rc.ring_ms) ||
+            (rc.member_mask != 0U && static_cast<std::uint32_t>(std::popcount(rc.member_mask)) != rc.world))
+            invalid("ring_curves");
+    }
     if (!price_valid(p.prefill_ms_per_ktok)) invalid("prefill_ms_per_ktok");
     if (!price_valid(p.pair_setup_ms, true)) invalid("pair_setup_ms");
+    if (!price_valid(p.ring_peer_opportunity_ms, true)) invalid("ring_peer_opportunity_ms");
     if (!price_valid(p.pair_prefill_ms_per_ktok, true) ||
         (!p.memory_fit_single_node && p.pair_prefill_ms_per_ktok > 0)) invalid("pair_prefill_ms_per_ktok");
     if (!(p.min_gain >= 0 && p.min_gain < 1)) invalid("min_gain");
@@ -131,9 +139,9 @@ void validate_cluster_policy(const ClusterPolicy& p) {
 
 ClusterPolicy parse_cluster_policy(const Json& j) {
     fields(j, {"version", "execution_identity", "profile", "memory_fit_single_node", "local_ms", "lockstep_ms",
-               "worker_local_ms", "tp_cliques", "prefill_ms_per_ktok", "long_prefill_tokens", "prefix_credit",
-               "min_gain", "pair_setup_ms", "pair_prefill_ms_per_ktok", "defer_unprotected_prefill",
-               "allow_ring_prefill_dp_decode", "arrival_gather_ms", "rejoin_dwell_ms"});
+               "worker_local_ms", "tp_cliques", "ring_curves", "prefill_ms_per_ktok", "long_prefill_tokens",
+               "prefix_credit", "min_gain", "pair_setup_ms", "pair_prefill_ms_per_ktok", "defer_unprotected_prefill",
+               "allow_ring_prefill_dp_decode", "ring_peer_opportunity_ms", "arrival_gather_ms", "rejoin_dwell_ms"});
     if (count(j, "version") != 1) invalid("version");
     ClusterPolicy p;
     p.execution_identity = field(j, "execution_identity").as_string();
@@ -158,6 +166,18 @@ ClusterPolicy parse_cluster_policy(const Json& j) {
             p.curve.tp_cliques.push_back(std::move(clique));
         }
     }
+    if (const auto* rings = j.find("ring_curves")) {
+        for (const auto& item : rings->as_array()) {
+            fields(item, {"world", "windows", "width", "ring_ms", "member_mask"});
+            RingCurve rc;
+            rc.world = count(item, "world");
+            rc.windows = count(item, "windows");
+            rc.width = count(item, "width");
+            rc.ring_ms = field(item, "ring_ms").as_double();
+            if (item.find("member_mask")) rc.member_mask = mask_u64(item, "member_mask");
+            p.curve.ring_curves.push_back(rc);
+        }
+    }
     p.prefill_ms_per_ktok = field(j, "prefill_ms_per_ktok").as_double();
     p.long_prefill_tokens = count(j, "long_prefill_tokens");
     if (j.find("rejoin_dwell_ms")) p.rejoin_dwell_ms = count(j, "rejoin_dwell_ms");
@@ -168,6 +188,7 @@ ClusterPolicy parse_cluster_policy(const Json& j) {
     if (const auto* v = j.find("pair_prefill_ms_per_ktok")) p.pair_prefill_ms_per_ktok = v->as_double();
     if (const auto* v = j.find("defer_unprotected_prefill")) p.defer_unprotected_prefill = v->as_bool();
     if (const auto* v = j.find("allow_ring_prefill_dp_decode")) p.allow_ring_prefill_dp_decode = v->as_bool();
+    if (const auto* v = j.find("ring_peer_opportunity_ms")) p.ring_peer_opportunity_ms = v->as_double();
     validate_cluster_policy(p);
     return p;
 }
@@ -183,6 +204,7 @@ Json cluster_policy_json(const ClusterPolicy& p) {
         {"pair_prefill_ms_per_ktok", p.pair_prefill_ms_per_ktok},
         {"defer_unprotected_prefill", p.defer_unprotected_prefill}};
     if (p.allow_ring_prefill_dp_decode) out.emplace_back("allow_ring_prefill_dp_decode", true);
+    if (p.ring_peer_opportunity_ms > 0) out.emplace_back("ring_peer_opportunity_ms", p.ring_peer_opportunity_ms);
     if (!p.curve.worker_local_ms.empty()) {
         auto workers = Json::array();
         for (const auto& row : p.curve.worker_local_ms) workers.push(prices(row));
@@ -194,6 +216,16 @@ Json cluster_policy_json(const ClusterPolicy& p) {
             cliques.push(Json::Object{{"member_mask", clique.member_mask}, {"step_ms", prices(clique.step_ms)}});
         }
         out.emplace_back("tp_cliques", std::move(cliques));
+    }
+    if (!p.curve.ring_curves.empty()) {
+        auto rings = Json::array();
+        for (const auto& rc : p.curve.ring_curves) {
+            Json::Object row{{"world", std::uint64_t{rc.world}}, {"windows", std::uint64_t{rc.windows}},
+                             {"width", std::uint64_t{rc.width}}, {"ring_ms", rc.ring_ms}};
+            if (rc.member_mask != 0U) row.emplace_back("member_mask", rc.member_mask);
+            rings.push(std::move(row));
+        }
+        out.emplace_back("ring_curves", std::move(rings));
     }
     return out;
 }
@@ -569,25 +601,189 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
         return decide(Mode::asymmetric_dp_with_prefill_offload, "protect_decode");
     }
 
-    // Advisory decoupled window_ring prefill check (independent of decode rejoin).
-    // ReplicaProxy::place still dispatches local until the worker execution protocol
-    // supports reserving the peer for ring prefill with independent decode.
+    // Decoupled window_ring prefill check (independent of decode rejoin).
+    // When measured (N, K, W) ring_curves are supplied, evaluate using the exact Opus formula:
+    // K = ceil(prompt_tokens / W) >= 2, slowest participating rank pacing, odd-window ceil(K / N)
+    // ceiling penalty, setup + prefix cost, and peer opportunity cost. When ring_curves is empty,
+    // fall back cleanly to the linear pair_prefill_ms_per_ktok rule.
+    const bool has_ring_table = !p.curve.ring_curves.empty();
     const bool has_lockstep_w1 = (!p.curve.lockstep_ms.empty() && p.curve.lockstep_ms.front() > 0) ||
         std::any_of(p.curve.tp_cliques.begin(), p.curve.tp_cliques.end(),
                     [](const CliqueCurve& c) { return !c.step_ms.empty() && c.step_ms.front() > 0; });
     const bool ring_eligible = p.allow_ring_prefill_dp_decode && d.requests == 1 && !multiple &&
-        d.prompt_tokens >= p.long_prefill_tokens && p.pair_prefill_ms_per_ktok > 0 &&
-        has_lockstep_w1 &&
+        d.prompt_tokens >= p.long_prefill_tokens &&
+        (has_ring_table ? true : (p.pair_prefill_ms_per_ktok > 0 && has_lockstep_w1)) &&
         (d.ring_prefill_capable || d.lockstep_capable) &&
         (p.tier != profile::Name::standard || d.lockstep_exact) && d.can_split;
     const double local_prefill = d.local_prefill_ms_per_ktok > 0 ? d.local_prefill_ms_per_ktok : p.prefill_ms_per_ktok;
     const double pair_prefill = p.pair_prefill_ms_per_ktok > 0 ? p.pair_prefill_ms_per_ktok : local_prefill;
+    const auto worker_prefill_rate = [&](std::size_t r) -> double {
+        if (r < d.worker_prefill_ms_per_ktok.size() && d.worker_prefill_ms_per_ktok[r] > 0.0)
+            return d.worker_prefill_ms_per_ktok[r];
+        return local_prefill;
+    };
     const auto maybe_ring_prefill = [&]() -> bool {
         if (!ring_eligible) return false;
-        const double local_prefill_ms = local_prefill * d.prompt_tokens / 1000;
-        const double ring_prefill_ms = (d.pair_active ? 0 : p.pair_setup_ms) + d.prefix_saved_ms +
-            pair_prefill * d.prompt_tokens / 1000;
-        return ring_prefill_ms * (1 + p.min_gain) < local_prefill_ms;
+        if (!(d.prompt_tokens > 0.0) || !std::isfinite(d.prompt_tokens)) return false;
+        if (!std::isfinite(d.ring_peer_opportunity_ms)) return false;
+        const double dynamic_opp_ms = std::max(0.0, d.ring_peer_opportunity_ms);
+        if (!has_ring_table) {
+            const double local_prefill_ms = local_prefill * d.prompt_tokens / 1000.0;
+            const double ring_prefill_ms = (d.pair_active ? 0.0 : p.pair_setup_ms) + d.prefix_saved_ms +
+                pair_prefill * d.prompt_tokens / 1000.0 + p.ring_peer_opportunity_ms + dynamic_opp_ms;
+            if (ring_prefill_ms * (1.0 + p.min_gain) < local_prefill_ms) {
+                result.ring_ms = ring_prefill_ms;
+                return true;
+            }
+            return false;
+        }
+        const std::uint64_t ring_pool_mask = d.lockstep_eligible_mask
+            ? (d.lockstep_eligible_mask & active_mask)
+            : active_mask;
+        const std::uint32_t ring_pool_count = static_cast<std::uint32_t>(std::popcount(ring_pool_mask));
+        if (ring_pool_count < 2U) return false;
+
+        double best_local_rate = local_prefill;
+        if (!d.worker_prefill_ms_per_ktok.empty() && !local_ranks.empty()) {
+            best_local_rate = std::numeric_limits<double>::infinity();
+            for (const std::size_t r : local_ranks) {
+                best_local_rate = std::min(best_local_rate, worker_prefill_rate(r));
+            }
+            if (!std::isfinite(best_local_rate) || !(best_local_rate > 0.0)) best_local_rate = local_prefill;
+        }
+        const double local_prefill_ms = best_local_rate * d.prompt_tokens / 1000.0;
+        if (!(local_prefill_ms > 0.0)) return false;
+
+        const double ref_prefill = p.prefill_ms_per_ktok > 0.0 ? p.prefill_ms_per_ktok : best_local_rate;
+        std::vector<double> pool_rates;
+        pool_rates.reserve(ring_pool_count);
+        for (std::size_t r = 0; r < n; ++r) {
+            if ((ring_pool_mask >> r) & 1U) pool_rates.push_back(worker_prefill_rate(r));
+        }
+        std::sort(pool_rates.begin(), pool_rates.end());
+
+        struct RingSeriesKey {
+            std::uint32_t world = 0;
+            std::uint32_t width = 0;
+            std::uint64_t member_mask = 0;
+            bool operator==(const RingSeriesKey&) const = default;
+        };
+        std::vector<RingSeriesKey> seen_keys;
+        seen_keys.reserve(p.curve.ring_curves.size());
+
+        bool found = false;
+        double best_total_ms = 0.0;
+        std::uint32_t best_world = 0, best_windows = 0, best_width = 0;
+
+        for (const auto& seed : p.curve.ring_curves) {
+            const RingSeriesKey key{seed.world, seed.width, seed.member_mask};
+            if (std::find(seen_keys.begin(), seen_keys.end(), key) != seen_keys.end()) continue;
+            seen_keys.push_back(key);
+
+            if (key.world < 2U || key.width == 0U) continue;
+            if (key.member_mask != 0U) {
+                if ((key.member_mask & ring_pool_mask) != key.member_mask) continue;
+                if (d.lockstep_eligible_mask != 0U && key.member_mask != ring_pool_mask) continue;
+            } else {
+                if (key.world > ring_pool_count || key.world > pool_rates.size()) continue;
+                if (d.lockstep_eligible_mask != 0U && key.world != ring_pool_count) continue;
+            }
+
+            const double windows_d = std::ceil(d.prompt_tokens / static_cast<double>(key.width));
+            if (!(windows_d >= 2.0) || windows_d > static_cast<double>(std::numeric_limits<std::uint32_t>::max()))
+                continue;
+            const std::uint64_t k_windows = static_cast<std::uint64_t>(windows_d);
+
+            // Look up exact (N, K, W) measurement, or bracket/scale in ceil(K / N) rounds-space so
+            // odd-window imbalance ceil(K / N) is always charged faithfully.
+            bool exact_found = false;
+            double exact_ms = 0.0;
+            std::uint32_t k_lo = 0, k_hi = 0;
+            double ms_lo = 0.0, ms_hi = 0.0;
+            for (const auto& entry : p.curve.ring_curves) {
+                if (entry.world != key.world || entry.width != key.width || entry.member_mask != key.member_mask)
+                    continue;
+                if (entry.windows == k_windows) {
+                    if (!exact_found || entry.ring_ms < exact_ms) {
+                        exact_found = true;
+                        exact_ms = entry.ring_ms;
+                    }
+                } else if (entry.windows < k_windows) {
+                    if (entry.windows > k_lo) {
+                        k_lo = entry.windows;
+                        ms_lo = entry.ring_ms;
+                    }
+                } else {
+                    if (k_hi == 0U || entry.windows < k_hi) {
+                        k_hi = entry.windows;
+                        ms_hi = entry.ring_ms;
+                    }
+                }
+            }
+
+            const auto rounds_of = [&](std::uint64_t k) -> std::uint64_t {
+                return (k + key.world - 1U) / key.world;
+            };
+            double base_ring_ms = 0.0;
+            if (exact_found) {
+                base_ring_ms = exact_ms;
+            } else if (k_lo == 0U) {
+                continue; // never extrapolate below the smallest measured K
+            } else if (k_hi != 0U) {
+                const std::uint64_t r_lo = rounds_of(k_lo);
+                const std::uint64_t r_hi = rounds_of(k_hi);
+                const std::uint64_t r_k = rounds_of(k_windows);
+                const double t = (r_hi > r_lo)
+                    ? (static_cast<double>(r_k - r_lo) / static_cast<double>(r_hi - r_lo))
+                    : (static_cast<double>(k_windows - k_lo) / static_cast<double>(k_hi - k_lo));
+                base_ring_ms = ms_lo + t * (ms_hi - ms_lo);
+            } else {
+                const std::uint64_t r_lo = rounds_of(k_lo);
+                const std::uint64_t r_k = rounds_of(k_windows);
+                base_ring_ms = ms_lo * (static_cast<double>(r_k) / static_cast<double>(r_lo));
+            }
+            if (!(base_ring_ms > 0.0)) continue;
+
+            // Slowest participating rank paces the ring pipeline.
+            double slowest_rate = ref_prefill;
+            if (!d.worker_prefill_ms_per_ktok.empty()) {
+                if (key.member_mask != 0U) {
+                    slowest_rate = 0.0;
+                    for (std::size_t r = 0; r < n; ++r) {
+                        if ((key.member_mask >> r) & 1U) {
+                            slowest_rate = std::max(slowest_rate, worker_prefill_rate(r));
+                        }
+                    }
+                } else {
+                    slowest_rate = pool_rates[static_cast<std::size_t>(key.world - 1U)];
+                }
+            }
+            const double slowest_factor = ref_prefill > 0.0 ? std::max(1.0, slowest_rate / ref_prefill) : 1.0;
+            const double paced_ring_ms = base_ring_ms * slowest_factor;
+            const double opportunity_ms =
+                static_cast<double>(key.world - 1U) * p.ring_peer_opportunity_ms + dynamic_opp_ms;
+            const double total_ring_ms = (d.pair_active ? 0.0 : p.pair_setup_ms) + d.prefix_saved_ms +
+                paced_ring_ms + opportunity_ms;
+
+            if (total_ring_ms * (1.0 + p.min_gain) < local_prefill_ms) {
+                const bool better = !found || total_ring_ms < best_total_ms ||
+                    (total_ring_ms == best_total_ms && (key.world < best_world ||
+                     (key.world == best_world && key.width > best_width)));
+                if (better) {
+                    found = true;
+                    best_total_ms = total_ring_ms;
+                    best_world = key.world;
+                    best_windows = static_cast<std::uint32_t>(k_windows);
+                    best_width = key.width;
+                }
+            }
+        }
+        if (!found) return false;
+        result.ring_world = best_world;
+        result.ring_windows = best_windows;
+        result.ring_width = best_width;
+        result.ring_ms = best_total_ms;
+        return true;
     };
     if (!d.lockstep_capable) {
         if (maybe_ring_prefill()) {
@@ -599,13 +795,23 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
     if (p.tier == profile::Name::standard && !d.lockstep_exact) return decide(independent, "exact_required");
     if (!d.can_split) return decide(independent, "unbound_split");
     if (ramp_rejected && !best_clique_curve) return decide(independent, "unqualified_ramp");
-    if (result.dp_tokens_s <= 0 || result.pair_ms <= 0 || fastest_unbounded <= 0 || !best_clique_curve)
+    if (result.dp_tokens_s <= 0 || result.pair_ms <= 0 || fastest_unbounded <= 0 || !best_clique_curve) {
+        if (has_ring_table && maybe_ring_prefill()) {
+            result.prefill_ring = true;
+            return decide(independent, "ring_prefill_dp_decode");
+        }
         return decide(independent, "unpriced_width");
+    }
     // A burst may reach the backend one admission at a time. Never use a
     // projected win to cross a missing or losing single-worker price.
     if (!ramp_ok(*best_clique_curve)) return decide(independent, "unqualified_ramp");
-    if (d.prompt_tokens >= p.long_prefill_tokens && p.pair_prefill_ms_per_ktok <= 0)
+    if (d.prompt_tokens >= p.long_prefill_tokens && p.pair_prefill_ms_per_ktok <= 0) {
+        if (maybe_ring_prefill()) {
+            result.prefill_ring = true;
+            return decide(independent, "ring_prefill_dp_decode");
+        }
         return decide(independent, "unpriced_long_prefill");
+    }
 
     // Odd DP cohorts progress asynchronously. Compare against both their
     // aggregate rate and their slowest user, and against a single full cohort.
@@ -671,7 +877,15 @@ Json ClusterCounters::json() const {
         {"dp_worst_ms", last.dp_worst_ms}, {"pair_ms", last.pair_ms}, {"prefix_saved_ms", last.prefix_saved_ms},
         {"independent_marginal_ms", last.marginal_ms}, {"uncached_tokens", last.uncached_tokens},
         {"selected", static_cast<std::uint64_t>(last.selected)}};
-    if (last.prefill_ring) last_obj.emplace_back("prefill_ring", true);
+    if (last.prefill_ring) {
+        last_obj.emplace_back("prefill_ring", true);
+        if (last.ring_width > 0U) {
+            last_obj.emplace_back("ring_world", std::uint64_t{last.ring_world});
+            last_obj.emplace_back("ring_windows", std::uint64_t{last.ring_windows});
+            last_obj.emplace_back("ring_width", std::uint64_t{last.ring_width});
+            last_obj.emplace_back("ring_ms", last.ring_ms);
+        }
+    }
     if (last.tp_mask) {
         last_obj.emplace_back("tp_mask", last.tp_mask);
         last_obj.emplace_back("tp_size", std::uint64_t{last.tp_size});

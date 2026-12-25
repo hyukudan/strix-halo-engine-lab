@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace strix::serve {
 namespace {
@@ -737,8 +738,20 @@ ReplicaProxy::Placed ReplicaProxy::place(RouteRequest& route, std::uint64_t excl
         placed.stale = true;
         return placed;
     }
-    placed.replica = router_.place(route, states_, excluded, drain);
+    const std::uint64_t effective_excluded = excluded | (route.holds_slot ? ring_leased_mask_ : 0U);
+    placed.replica = router_.place(route, states_, effective_excluded, drain);
     placed.reason = router_.last_reason();
+    if (placed.replica == kNoReplica && placed.reason == RouteReason::none &&
+        route.holds_slot && ring_leased_mask_ != 0U) {
+        for (std::size_t r = 0; r < states_.size() && r < 64U; ++r) {
+            const std::uint64_t bit = 1ULL << r;
+            if ((ring_leased_mask_ & bit) != 0U && (excluded & bit) == 0U && states_[r].healthy) {
+                placed.reason = RouteReason::saturated;
+                if (drain) drain->requested |= bit;
+                break;
+            }
+        }
+    }
     if (placed.replica != kNoReplica) {
         route.kv_bytes_required = estimated_kv_bytes(route, states_[placed.replica]);
         // The ledger is charged. Keep rollback under the placement lock
@@ -1238,6 +1251,104 @@ std::uint32_t ReplicaProxy::healthy_slots() const {
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(total, UINT32_MAX));
 }
 
+std::uint32_t ReplicaProxy::skeleton_cluster_slots() const {
+    const std::lock_guard lock(mutex_);
+    std::size_t healthy_count = 0;
+    std::uint64_t total = 0;
+    for (const auto& s : states_) {
+        if (s.healthy) {
+            ++healthy_count;
+            total += s.capacity.slots_total;
+        }
+    }
+    if (healthy_count < 2U) return 0U;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(total, UINT32_MAX));
+}
+
+RingLeaseGuard::RingLeaseGuard(ReplicaProxy* proxy, std::size_t primary, std::size_t peer,
+                               std::uint64_t primary_gen, std::uint64_t peer_gen) noexcept
+    : proxy_(proxy), primary_(primary), peer_(peer),
+      primary_generation_(primary_gen), peer_generation_(peer_gen),
+      held_mask_((proxy && primary < 64U && peer < 64U) ? ((1ULL << primary) | (1ULL << peer)) : 0U) {}
+
+RingLeaseGuard::RingLeaseGuard(RingLeaseGuard&& other) noexcept
+    : proxy_(std::exchange(other.proxy_, nullptr)),
+      primary_(std::exchange(other.primary_, kNoReplica)),
+      peer_(std::exchange(other.peer_, kNoReplica)),
+      primary_generation_(std::exchange(other.primary_generation_, 0U)),
+      peer_generation_(std::exchange(other.peer_generation_, 0U)),
+      held_mask_(std::exchange(other.held_mask_, 0U)) {}
+
+RingLeaseGuard& RingLeaseGuard::operator=(RingLeaseGuard&& other) noexcept {
+    if (this == &other) return *this;
+    release();
+    proxy_ = std::exchange(other.proxy_, nullptr);
+    primary_ = std::exchange(other.primary_, kNoReplica);
+    peer_ = std::exchange(other.peer_, kNoReplica);
+    primary_generation_ = std::exchange(other.primary_generation_, 0U);
+    peer_generation_ = std::exchange(other.peer_generation_, 0U);
+    held_mask_ = std::exchange(other.held_mask_, 0U);
+    return *this;
+}
+
+RingLeaseGuard::~RingLeaseGuard() {
+    release();
+}
+
+bool RingLeaseGuard::release_peer() noexcept {
+    if (!proxy_ || peer_ >= 64U) return false;
+    const std::uint64_t bit = 1ULL << peer_;
+    if ((held_mask_ & bit) == 0U) return false;
+    held_mask_ &= ~bit;
+    proxy_->release_ring_lease_bits(bit);
+    if (held_mask_ == 0U) proxy_ = nullptr;
+    return true;
+}
+
+void RingLeaseGuard::release() noexcept {
+    if (!proxy_ || held_mask_ == 0U) {
+        proxy_ = nullptr;
+        held_mask_ = 0U;
+        return;
+    }
+    const std::uint64_t mask = std::exchange(held_mask_, 0U);
+    ReplicaProxy* proxy = std::exchange(proxy_, nullptr);
+    proxy->release_ring_lease_bits(mask);
+}
+
+void ReplicaProxy::release_ring_lease_bits(std::uint64_t mask) noexcept {
+    if (mask == 0U) return;
+    const std::lock_guard lock(mutex_);
+    if ((ring_leased_mask_ & mask) == 0U) return;
+    ring_leased_mask_ &= ~mask;
+    capacity_changed();
+}
+
+RingLeaseGuard ReplicaProxy::try_acquire_ring_lease(std::size_t primary, std::size_t peer) {
+    if (primary == peer || primary >= 64U || peer >= 64U) return {};
+    const std::uint64_t pair_mask = (1ULL << primary) | (1ULL << peer);
+    const std::lock_guard lock(mutex_);
+    if (primary >= states_.size() || peer >= states_.size()) return {};
+    if ((ring_leased_mask_ & pair_mask) != 0U) return {};
+    const auto node_idle = [&](std::size_t r) {
+        const auto& s = states_[r];
+        if (!s.healthy || s.capacity.slots_total == 0U) return false;
+        if (router_.inflight(r) != 0U) return false;
+        const std::uint64_t external_busy = s.routed_at_probe
+            ? (s.capacity.slots_busy > *s.routed_at_probe ? s.capacity.slots_busy - *s.routed_at_probe : 0U)
+            : s.capacity.slots_busy;
+        return external_busy == 0U && s.capacity.queue_depth == 0U;
+    };
+    if (!node_idle(primary) || !node_idle(peer)) return {};
+    ring_leased_mask_ |= pair_mask;
+    return RingLeaseGuard(this, primary, peer, generations_[primary], generations_[peer]);
+}
+
+std::uint64_t ReplicaProxy::ring_leased_mask() const noexcept {
+    const std::lock_guard lock(mutex_);
+    return ring_leased_mask_;
+}
+
 BranchDispatchFn make_cluster_branch_dispatch(ClusterBranchDispatchOptions options) {
     struct Shared {
         explicit Shared(ClusterBranchDispatchOptions o) : opts(std::move(o)) {}
@@ -1432,6 +1543,7 @@ BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
         auto snapshot_target_locked = [this](std::size_t r) -> TargetMetadata {
             TargetMetadata m;
             if (r >= config_.replicas.size() || r >= states_.size() || !states_[r].healthy) return m;
+            if (r < 64U && ((ring_leased_mask_ >> r) & 1U) != 0U) return m;
             m.ok = true;
             m.endpoint = config_.replicas[r];
             m.generation = r < generations_.size() ? generations_[r] : 0U;
@@ -1453,9 +1565,13 @@ BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
         };
 
         TargetMetadata initial_target;
+        std::size_t initial_healthy = 0;
         {
             const std::lock_guard lock(mutex_);
             initial_target = snapshot_target_locked(replica);
+            for (const auto& s : states_) {
+                if (s.healthy) ++initial_healthy;
+            }
         }
         if (!initial_target.ok) return nullptr;
 
@@ -1482,7 +1598,7 @@ BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
 
         auto owner = std::make_shared<HttpBranchOwner>();
         auto state = owner->state;
-        owner->thread = std::thread([this, &tokenizer, state, replica,
+        owner->thread = std::thread([this, &tokenizer, state, replica, initial_healthy,
                                      target = std::move(initial_target),
                                      snapshot_target_locked = std::move(snapshot_target_locked),
                                      req_body = std::move(req_body),
@@ -1517,17 +1633,26 @@ BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
 
             std::size_t cur_replica = replica;
             std::uint64_t excluded = 0;
-            bool retried_in_worker = false;
+            std::size_t failover_hops = 0;
+            const std::size_t max_failover_hops = initial_healthy > 1U ? initial_healthy - 1U : 0U;
             bool emitted_any = false;
 
             const auto try_failover = [&]() -> bool {
-                if (retried_in_worker || emitted_any || state->ticket->cancelled()) return false;
+                if (emitted_any || state->ticket->cancelled() || failover_hops >= max_failover_hops) return false;
                 if (cur_replica < 64U) excluded |= (1ULL << cur_replica);
                 std::size_t next_replica = kNoReplica;
                 TargetMetadata next_target;
                 {
                     const std::lock_guard lock(mutex_);
-                    next_replica = router_.place(retry_route, states_, excluded);
+                    // Release any prior in-thread failover slot before placing the next hop so
+                    // multi-hop failover never leaks intermediate router slots.
+                    if (failover_slot.replica != kNoReplica) {
+                        const std::size_t prev = failover_slot.replica;
+                        failover_slot.replica = kNoReplica;
+                        router_.finished(prev, retry_route);
+                        capacity_changed();
+                    }
+                    next_replica = router_.place(retry_route, states_, excluded | ring_leased_mask_);
                     if (next_replica != kNoReplica) {
                         next_target = snapshot_target_locked(next_replica);
                         if (!next_target.ok) {
@@ -1541,7 +1666,7 @@ BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
                 failover_slot.arm(next_replica);
                 cur_replica = next_replica;
                 target = std::move(next_target);
-                retried_in_worker = true;
+                ++failover_hops;
                 ++retried_;
                 return true;
             };
@@ -1574,6 +1699,7 @@ BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
                 bool event_stream = false;
                 bool refused = false;
                 bool ownership_declined = false;
+                bool ownership_verified = false;
                 bool unverified = false;
                 bool unverified_ownership = false;
                 std::string stream_error;
@@ -1604,6 +1730,8 @@ BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
                     status = head.status;
                     if (status == 409 && head.header(kRefusalHeader) == kRefusalClusterOwnership) {
                         ownership_declined = true;
+                        ownership_verified = !target.cluster_group.empty() && !target.expect_worker.empty() &&
+                            head.header(kAdmittedWorkerHeader) == target.expect_worker;
                         return true;
                     }
                     if (status == 409 && head.header(kRefusalHeader) == kRefusalWorkerIdentity) {
@@ -1676,11 +1804,16 @@ BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
                 if (refused || ownership_declined) {
                     {
                         const std::lock_guard lock(mutex_);
-                        (void)quarantine(cur_replica, target.generation);
+                        if (refused || !ownership_verified) {
+                            (void)quarantine(cur_replica, target.generation);
+                        }
                         if (refused) {
                             if (cur_replica < counters_.size()) ++counters_[cur_replica].refused;
                         } else {
                             ++ownership_declines_;
+                            if (!ownership_verified && cur_replica < counters_.size()) {
+                                ++counters_[cur_replica].refused;
+                            }
                         }
                     }
                     if (try_failover()) continue;

@@ -2732,6 +2732,544 @@ void skeleton_cluster_fanout_http() {
     }
 }
 
+void ring_lease_guard_tests() {
+    // 1. 3-node non-blocking atomic 2-node RingLeaseGuard: exclusivity, isolation, early peer release,
+    //    move semantics, exception/cancel RAII release, and multi-threaded deadlock-freedom.
+    {
+        FakeReplica w0("W0"), w1("W1"), w2("W2");
+        w0.worker_id = "ring-0"; w1.worker_id = "ring-1"; w2.worker_id = "ring-2";
+        ReplicaProxyConfig cfg;
+        cfg.replicas = {{"127.0.0.1", w0.served.port}, {"127.0.0.1", w1.served.port}, {"127.0.0.1", w2.served.port}};
+        cfg.slot_cap = true;
+        ReplicaProxy proxy(cfg);
+        proxy.admit_distinct_workers();
+        Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+
+        // Invalid pairs are rejected without side effects.
+        require(!proxy.try_acquire_ring_lease(0, 0).active(), "same-node ring lease must fail");
+        require(!proxy.try_acquire_ring_lease(0, 99).active(), "out-of-bounds ring lease must fail");
+        require(proxy.ring_leased_mask() == 0U, "failed acquire must not mutate ring_leased_mask");
+
+        {
+            auto g1 = proxy.try_acquire_ring_lease(0, 1);
+            require(g1 && g1.holds_primary() && g1.holds_peer() && g1.primary() == 0U && g1.peer() == 1U,
+                    "idle pair (0,1) must acquire ring lease atomically");
+            require(proxy.ring_leased_mask() == 0b011ULL, "ring_leased_mask must hold bits 0 and 1");
+
+            // Overlapping non-blocking tries immediately decline without partial reservation.
+            require(!proxy.try_acquire_ring_lease(0, 1), "duplicate (0,1) lease must decline non-blocking");
+            require(!proxy.try_acquire_ring_lease(1, 0), "reversed (1,0) lease must decline non-blocking");
+            require(!proxy.try_acquire_ring_lease(1, 2), "overlapping (1,2) lease must decline without reserving 2");
+            require(proxy.ring_leased_mask() == 0b011ULL, "failed overlapping acquire must not reserve node 2");
+
+            // Live generation traffic must skip ring-leased {0,1} and route to idle node 2.
+            std::string body;
+            const auto gen = http_fetch(to(front.port, "POST", "/v1/chat/completions",
+                R"({"model":"m","messages":[{"role":"user","content":"hi"}]})"), body);
+            require(gen.ok && gen.head.status == 200 && gen.head.header("x-strix-replica") == "2",
+                    "generation request must avoid ring-leased {0,1} and route to idle node 2");
+
+            // Move semantics preserve ownership cleanly.
+            RingLeaseGuard g2 = std::move(g1);
+            require(!g1.active() && g2.active() && proxy.ring_leased_mask() == 0b011ULL,
+                    "moving RingLeaseGuard must transfer ownership without releasing");
+
+            // Early release_peer() frees peer 1 while keeping primary 0 leased.
+            require(g2.release_peer() && !g2.holds_peer() && g2.holds_primary(),
+                    "release_peer must release only peer 1");
+            require(!g2.release_peer(), "release_peer must be idempotent");
+            require(proxy.ring_leased_mask() == 0b001ULL, "ring_leased_mask must retain only primary 0");
+
+            // Peer 1 is now free to form a lease with idle node 2!
+            auto g3 = proxy.try_acquire_ring_lease(1, 2);
+            require(g3 && proxy.ring_leased_mask() == 0b111ULL,
+                    "released peer 1 must be immediately re-leasable with node 2");
+        }
+        // Scope exit releases all guards cleanly.
+        require(proxy.ring_leased_mask() == 0U, "RAII destruction must release all ring lease bits");
+
+        // Exception unwind releases both nodes cleanly.
+        try {
+            auto g_err = proxy.try_acquire_ring_lease(0, 1);
+            require(g_err && proxy.ring_leased_mask() == 0b011ULL, "lease active before throw");
+            throw std::runtime_error("simulated ring prefill error");
+        } catch (const std::runtime_error&) {
+            require(proxy.ring_leased_mask() == 0U, "exception unwind must release both ring-leased nodes");
+        }
+
+        // Busy node check: non-zero reported busy slots decline atomically.
+        w1.busy = 1;
+        proxy.refresh();
+        require(!proxy.try_acquire_ring_lease(0, 1) && proxy.ring_leased_mask() == 0U,
+                "busy peer must decline ring lease without reserving primary");
+        w1.busy = 0;
+        proxy.refresh();
+
+        // Multi-threaded opposite-order contention: (0,1) vs (1,0) — non-blocking, zero deadlock.
+        std::atomic<int> acquired_a{0}, acquired_b{0}, live_leases{0};
+        std::atomic<bool> overlap_seen{false};
+        auto contend = [&](std::size_t first, std::size_t second, std::atomic<int>& counter) {
+            for (int i = 0; i < 200; ++i) {
+                auto guard = proxy.try_acquire_ring_lease(first, second);
+                if (guard) {
+                    if (live_leases.fetch_add(1) != 0) overlap_seen.store(true);
+                    counter.fetch_add(1);
+                    std::this_thread::yield();
+                    live_leases.fetch_sub(1);
+                }
+            }
+        };
+        std::thread t0(contend, 0, 1, std::ref(acquired_a));
+        std::thread t1(contend, 1, 0, std::ref(acquired_b));
+        t0.join();
+        t1.join();
+        require(!overlap_seen.load() && acquired_a.load() + acquired_b.load() > 0 && proxy.ring_leased_mask() == 0U,
+                "concurrent opposite-order try_acquire_ring_lease must be mutually exclusive and deadlock-free");
+    }
+
+    // 2. 2-node AdmissionQueue integration: generation request parks while both nodes are ring-leased
+    //    and wakes immediately on RingLeaseGuard::release().
+    {
+        FakeReplica a("A"), b("B");
+        a.worker_id = "ring2-a"; b.worker_id = "ring2-b";
+        ReplicaProxyConfig cfg;
+        cfg.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+        cfg.slot_cap = true;
+        cfg.queue_timeout_ms = 5000;
+        ReplicaProxy proxy(cfg);
+        proxy.admit_distinct_workers();
+        Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+
+        auto lease = proxy.try_acquire_ring_lease(0, 1);
+        require(lease && proxy.ring_leased_mask() == 0b11ULL, "2-node ring lease acquired");
+
+        auto pending = std::async(std::launch::async, [&] {
+            std::string body;
+            return http_fetch(to(front.port, "POST", "/v1/chat/completions",
+                R"({"model":"m","messages":[{"role":"user","content":"wake"}]})"), body);
+        });
+        require(eventually([&] { return proxy.status().find("queued")->as_int() == 1; }),
+                "request must park in admission queue while both nodes hold ring lease");
+        lease.release();
+        const auto res = pending.get();
+        require(res.ok && res.head.status == 200 && proxy.ring_leased_mask() == 0U,
+                "releasing RingLeaseGuard must wake queued request and let it complete");
+    }
+}
+
+void skeleton_p3_fixes() {
+    struct ByteTok final : ApiTokenizer {
+        std::vector<std::uint32_t> encode(std::string_view s, bool) const override { return {s.begin(), s.end()}; }
+        std::string decode(std::span<const std::uint32_t> ids, bool) const override { return {ids.begin(), ids.end()}; }
+        std::string token_bytes(std::uint32_t id) const override { return {static_cast<char>(id)}; }
+        std::size_t vocab_size() const override { return 256; }
+        std::uint32_t find(std::string_view) const override { return UINT32_MAX; }
+    } tokenizer;
+
+    auto branch_index_from_body = [&](std::string_view body_str) -> int {
+        const Json body = parse_json(body_str);
+        const auto* prompt = body.find("prompt");
+        if (!prompt || !prompt->is_array()) return -1;
+        std::vector<std::uint32_t> ids;
+        for (const auto& v : prompt->as_array()) ids.push_back(static_cast<std::uint32_t>(v.as_int()));
+        const std::string text = tokenizer.decode(ids, false);
+        if (text.find("section 1 (Alpha)") != std::string::npos) return 0;
+        if (text.find("section 2 (Beta)") != std::string::npos) return 1;
+        if (text.find("section 3 (Gamma)") != std::string::npos) return 2;
+        if (text.find("section 4 (Delta)") != std::string::npos) return 3;
+        return -1;
+    };
+
+    // 1. Carbon 4569c99a P3 #2: Multi-hop DP3 in-thread pre-emission failover (W0 -> W1 -> W2).
+    {
+        std::atomic<bool> refuse_w0{false};
+        auto make_dp3 = [&](int id) {
+            return [&, id](const HttpRequest& req, HttpResponseWriter& res) {
+                if (req.path == "/api/status") {
+                    res.send(200, "application/json",
+                        "{\"state\":\"ready\",\"worker_instance_id\":\"dp3-" + std::to_string(id) + "\","
+                        "\"capacity\":{\"slots_total\":4,\"slots_busy\":0,\"queue_depth\":0}}");
+                    return;
+                }
+                if (req.path == "/v1/completions") {
+                    if (id == 0 && refuse_w0.load()) {
+                        send_dispatch_refusal(res, "worker_instance_id differs");
+                        return;
+                    }
+                    const int b = branch_index_from_body(req.body);
+                    require(b >= 0 && b < 4, "DP3 recognized section branch");
+                    res.begin_stream(200, "text/event-stream",
+                        {{std::string(kAdmittedWorkerHeader), "dp3-" + std::to_string(id)}});
+                    const std::string tag = "[W" + std::to_string(id) + ":B" + std::to_string(b) + "]";
+                    res.write("data: {\"choices\":[{\"index\":0,\"text\":\"" + tag + "\",\"finish_reason\":null}]}\n\n");
+                    res.write("data: {\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n");
+                    res.write("data: [DONE]\n\n");
+                    res.end_stream();
+                    return;
+                }
+                res.send(404, "application/json", "{}");
+            };
+        };
+
+        Served w0(make_dp3(0)), w1(make_dp3(1)), w2(make_dp3(2));
+        ReplicaProxyConfig cfg;
+        cfg.replicas = {{"127.0.0.1", w0.port}, {"127.0.0.1", w1.port}, {"127.0.0.1", w2.port}};
+        cfg.slot_cap = true;
+        ReplicaProxy proxy(cfg);
+        proxy.admit_distinct_workers();
+        require(proxy.skeleton_cluster_slots() == 12U, "DP3 skeleton_cluster_slots must sum all 3 healthy replicas");
+
+        // Fail W0 with 409 identity refusal AND stop W1 (connect refusal) so branches starting on W0
+        // must hop W0 -> W1 -> W2 (2 failover hops inside the branch thread).
+        refuse_w0.store(true);
+        w1.stop();
+
+        auto dispatch = proxy.make_skeleton_branch_dispatch(tokenizer);
+        GenerationJob job;
+        job.prompt = tokenizer.encode("section 1 (Alpha)", false);
+        job.max_tokens = 64;
+        auto ticket = dispatch(0, std::move(job));
+        require(ticket != nullptr, "DP3 branch dispatch must return ticket");
+        std::vector<std::uint32_t> out;
+        bool done = false;
+        while (!done) {
+            auto ids = ticket->wait(50ms, done);
+            out.insert(out.end(), ids.begin(), ids.end());
+        }
+        require(ticket->error().empty(), "multi-hop DP3 failover (W0->W1->W2) must succeed without error");
+        require(tokenizer.decode(out, false).find("[W2:B0]") != std::string::npos,
+                "multi-hop DP3 failover must deliver branch from healthy W2");
+        ticket.reset();
+
+        const auto st = proxy.states();
+        require(!st[0].healthy && !st[1].healthy && st[2].healthy,
+                "DP3 multi-hop failover must quarantine failed W0 and W1 while keeping W2 healthy");
+        const auto pst = proxy.status();
+        const auto& reps = pst.find("replicas")->as_array();
+        require(pst.find("retried_before_send")->as_int() >= 2,
+                "DP3 multi-hop failover must record at least 2 in-thread retries");
+        require(reps[0].find("inflight")->as_int() == 0 &&
+                reps[1].find("inflight")->as_int() == 0 &&
+                reps[2].find("inflight")->as_int() == 0,
+                "DP3 multi-hop failover must release all intermediate and final router slots");
+        require(proxy.skeleton_cluster_slots() == 0U,
+                "skeleton_cluster_slots must degrade to 0 when healthy replicas drop below 2");
+    }
+
+    // 2. Carbon 4569c99a P3 #1: Verified 409 kRefusalClusterOwnership on grouped rank must NOT quarantine
+    //    the rank (transient local decline) and fails over cleanly to a healthy standalone replica,
+    //    whereas unverified/spoofed 409 MUST quarantine the violating replica.
+    {
+        std::atomic<bool> decline_g0_verified{true};
+        std::atomic<bool> decline_g0_spoofed{false};
+        auto make_grouped = [&](unsigned rank) {
+            return [&, rank](const HttpRequest& req, HttpResponseWriter& res) {
+                const std::string id = "sot-own-" + std::to_string(rank);
+                const ClusterWorker worker{"sot-own-grp", rank, 4, strix::profile::Name::standard, true, true};
+                if (req.path == "/api/status") {
+                    Json status = Json::Object{
+                        {"state", "ready"},
+                        {"worker_instance_id", id},
+                        {"execution_identity", "sot-own-exec"},
+                        {"capacity", Json::Object{{"slots_total", 4}, {"slots_busy", 0}, {"queue_depth", 0}}},
+                        {"cluster", cluster_worker_json(worker)},
+                        {"cluster_status", Json::Object{{"ownership", "local"}, {"epoch", 1}}}
+                    };
+                    res.send(200, "application/json", status.dump());
+                    return;
+                }
+                if (req.path == "/v1/completions") {
+                    if (rank == 0 && decline_g0_verified.load()) {
+                        res.send(409, "application/json", "{\"error\":{\"message\":\"transient local decline\"}}", {
+                            {std::string(kRefusalHeader), std::string(kRefusalClusterOwnership)},
+                            {std::string(kAdmittedWorkerHeader), id}
+                        });
+                        return;
+                    }
+                    if (rank == 0 && decline_g0_spoofed.load()) {
+                        res.send(409, "application/json", "{\"error\":{\"message\":\"spoofed decline\"}}", {
+                            {std::string(kRefusalHeader), std::string(kRefusalClusterOwnership)},
+                            {std::string(kAdmittedWorkerHeader), "wrong-worker-id"}
+                        });
+                        return;
+                    }
+                    res.begin_stream(200, "text/event-stream", {
+                        {std::string(kAdmittedWorkerHeader), id},
+                        {std::string(kAdmittedOwnershipHeader), "local"}
+                    });
+                    res.write("data: {\"choices\":[{\"index\":0,\"text\":\"[G" + std::to_string(rank) + "]\",\"finish_reason\":null}]}\n\n");
+                    res.write("data: {\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n");
+                    res.write("data: [DONE]\n\n");
+                    res.end_stream();
+                    return;
+                }
+                res.send(404, "application/json", "{}");
+            };
+        };
+        auto make_standalone = []() {
+            return [](const HttpRequest& req, HttpResponseWriter& res) {
+                const std::string id = "sot-own-standalone";
+                if (req.path == "/api/status") {
+                    Json status = Json::Object{
+                        {"state", "ready"},
+                        {"worker_instance_id", id},
+                        {"execution_identity", "sot-own-exec"},
+                        {"capacity", Json::Object{{"slots_total", 4}, {"slots_busy", 0}, {"queue_depth", 0}}}
+                    };
+                    res.send(200, "application/json", status.dump());
+                    return;
+                }
+                if (req.path == "/v1/completions") {
+                    res.begin_stream(200, "text/event-stream", {
+                        {std::string(kAdmittedWorkerHeader), id}
+                    });
+                    res.write("data: {\"choices\":[{\"index\":0,\"text\":\"[S2]\",\"finish_reason\":null}]}\n\n");
+                    res.write("data: {\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n");
+                    res.write("data: [DONE]\n\n");
+                    res.end_stream();
+                    return;
+                }
+                res.send(404, "application/json", "{}");
+            };
+        };
+
+        Served g0(make_grouped(0)), g1(make_grouped(1)), s2(make_standalone());
+        ReplicaProxyConfig gcfg;
+        gcfg.replicas = {{"127.0.0.1", g0.port}, {"127.0.0.1", g1.port}, {"127.0.0.1", s2.port}};
+        gcfg.work = WorkPolicy::priced;
+        gcfg.slot_cap = true;
+        ClusterPolicy policy;
+        policy.execution_identity = "sot-own-exec";
+        policy.curve.local_ms = {10, 12, 14, 16};
+        policy.curve.worker_local_ms = {
+            {10, 12, 14, 16},
+            {14, 16, 18, 20},
+            {16, 18, 20, 22},
+        };
+        policy.curve.tp_cliques = {{0b011ULL, {7, 11, 13, 16}}};
+        policy.prefill_ms_per_ktok = 100;
+        policy.long_prefill_tokens = 4096;
+        policy.rejoin_dwell_ms = 0;
+        gcfg.cluster = policy;
+
+        ReplicaProxy gproxy(gcfg);
+        gproxy.admit_distinct_workers();
+
+        auto dispatch = gproxy.make_skeleton_branch_dispatch(tokenizer);
+        {
+            // G0 is the fastest local worker (10 ms), so dispatch lands on G0 first, receives verified
+            // transient ownership 409, keeps G0 healthy, and fails over cleanly to standalone S2!
+            GenerationJob job;
+            job.prompt = tokenizer.encode("section 1 (Alpha)", false);
+            job.max_tokens = 64;
+            auto ticket = dispatch(0, std::move(job));
+            require(ticket != nullptr, "transient ownership test dispatch returned ticket");
+            std::vector<std::uint32_t> out;
+            bool done = false;
+            while (!done) {
+                auto ids = ticket->wait(50ms, done);
+                out.insert(out.end(), ids.begin(), ids.end());
+            }
+            require(ticket->error().empty() && tokenizer.decode(out, false).find("[S2]") != std::string::npos,
+                    "verified transient ownership 409 on G0 must fail over cleanly to standalone S2");
+            ticket.reset();
+
+            const auto gst = gproxy.states();
+            require(gst[0].healthy && gst[1].healthy && gst[2].healthy,
+                    "verified transient ownership 409 must NOT quarantine rank 0");
+            const auto status_j = gproxy.status();
+            const auto& reps = status_j.find("replicas")->as_array();
+            require(status_j.find("adaptive_cluster")->find("ownership_declines")->as_int() >= 1 &&
+                    reps[0].find("refused_at_dispatch")->as_int() == 0,
+                    "verified transient ownership 409 must count ownership_declines without refused_at_dispatch");
+            require(reps[0].find("inflight")->as_int() == 0 &&
+                    reps[1].find("inflight")->as_int() == 0 &&
+                    reps[2].find("inflight")->as_int() == 0,
+                    "transient ownership 409 failover must release all inflight slots");
+        }
+
+        // Once G0's transient condition clears, it is immediately usable without needing refresh().
+        decline_g0_verified.store(false);
+        {
+            GenerationJob job;
+            job.prompt = tokenizer.encode("section 1 (Alpha)", false);
+            job.max_tokens = 64;
+            auto ticket = dispatch(0, std::move(job));
+            require(ticket != nullptr, "post-transient dispatch returned ticket");
+            std::vector<std::uint32_t> out;
+            bool done = false;
+            while (!done) {
+                auto ids = ticket->wait(50ms, done);
+                out.insert(out.end(), ids.begin(), ids.end());
+            }
+            require(ticket->error().empty() && tokenizer.decode(out, false).find("[G0]") != std::string::npos,
+                    "non-quarantined rank 0 must serve traffic immediately once transient ownership decline clears");
+            ticket.reset();
+        }
+
+        // Now send a spoofed/unverified ownership 409 from G0 -> MUST quarantine G0 and fail over to S2!
+        decline_g0_spoofed.store(true);
+        {
+            GenerationJob job;
+            job.prompt = tokenizer.encode("section 1 (Alpha)", false);
+            job.max_tokens = 64;
+            auto ticket = dispatch(0, std::move(job));
+            require(ticket != nullptr, "spoofed ownership test dispatched branch");
+            std::vector<std::uint32_t> out;
+            bool done = false;
+            while (!done) {
+                auto ids = ticket->wait(50ms, done);
+                out.insert(out.end(), ids.begin(), ids.end());
+            }
+            require(ticket->error().empty() && tokenizer.decode(out, false).find("[S2]") != std::string::npos,
+                    "spoofed ownership 409 on G0 must fail over cleanly to S2");
+            ticket.reset();
+
+            const auto gst = gproxy.states();
+            require(!gst[0].healthy && gst[2].healthy,
+                    "unverified/spoofed ownership 409 must quarantine rank 0");
+            const auto status_j = gproxy.status();
+            const auto& reps = status_j.find("replicas")->as_array();
+            require(reps[0].find("refused_at_dispatch")->as_int() >= 1,
+                    "unverified/spoofed ownership 409 must count refused_at_dispatch");
+        }
+    }
+
+    // 3. Carbon 63e7616a P3 #4: Dynamic skeleton_cluster_slots degradation via ApiConfig::skeleton_cluster_slots_provider.
+    {
+        auto make_worker = [&](int id) {
+            return [&, id](const HttpRequest& req, HttpResponseWriter& res) {
+                if (req.path == "/api/status") {
+                    res.send(200, "application/json",
+                        "{\"state\":\"ready\",\"worker_instance_id\":\"dyn-sot-" + std::to_string(id) + "\","
+                        "\"capacity\":{\"slots_total\":4,\"slots_busy\":0,\"queue_depth\":0}}");
+                    return;
+                }
+                if (req.path == "/v1/completions") {
+                    const int b = branch_index_from_body(req.body);
+                    res.begin_stream(200, "text/event-stream",
+                        {{std::string(kAdmittedWorkerHeader), "dyn-sot-" + std::to_string(id)}});
+                    res.write("data: {\"choices\":[{\"index\":0,\"text\":\"[D" + std::to_string(id) + ":B" +
+                              std::to_string(b) + "]\",\"finish_reason\":null}]}\n\n");
+                    res.write("data: {\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n");
+                    res.write("data: [DONE]\n\n");
+                    res.end_stream();
+                    return;
+                }
+                res.send(404, "application/json", "{}");
+            };
+        };
+
+        Served d0(make_worker(0)), d1(make_worker(1));
+        ReplicaProxyConfig cfg;
+        cfg.replicas = {{"127.0.0.1", d0.port}, {"127.0.0.1", d1.port}};
+        cfg.slot_cap = true;
+        ReplicaProxy proxy(cfg);
+        proxy.admit_distinct_workers();
+        require(proxy.skeleton_cluster_slots() == 8U, "2 healthy replicas expose 8 cluster skeleton slots");
+
+        GenerationQueue local_queue(4);
+        auto tok_ptr = std::make_shared<ByteTok>();
+        ApiConfig api_cfg;
+        api_cfg.http_slots = 1; // local node alone has only 1 slot (< 2 -> declines Skeleton)
+        api_cfg.default_thinking = false;
+        api_cfg.stop_tokens = {0};
+        api_cfg.skeleton_branch_dispatch = proxy.make_skeleton_branch_dispatch(*tok_ptr, &local_queue);
+        api_cfg.skeleton_cluster_slots_provider = [&proxy] { return proxy.skeleton_cluster_slots(); };
+        ApiService api(std::move(api_cfg), ApiTokenizerBinding(tok_ptr), local_queue, 8192, false);
+        api.set_state("ready");
+
+        struct CaptureWriter final : HttpResponseWriter {
+            int status = 0;
+            std::string body;
+            void send(int s, std::string_view, std::string_view b,
+                      const std::vector<std::pair<std::string, std::string>>& = {}) override { status = s; body = b; }
+            bool begin_stream(int s, std::string_view,
+                              const std::vector<std::pair<std::string, std::string>>& = {}) override { status = s; return true; }
+            bool write(std::string_view b) override { body += b; return true; }
+            void end_stream() override {}
+            bool client_gone() const override { return false; }
+        };
+
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/chat/completions";
+        req.target = req.path;
+        req.body = R"({"model":"any-model","messages":[{"role":"user","content":"Compare 2 engines"}],"max_tokens":1200,"strix":{"skeleton":"on"}})";
+
+        // Phase 1: 2 healthy replicas -> provider returns 8 > http_slots(1) -> Skeleton runs!
+        {
+            CaptureWriter writer;
+            std::jthread call([&] { api.handle(req, writer); });
+            auto plan = local_queue.take(true).value();
+            plan.job.on_tokens(tok_ptr->encode("1. Alpha\n2. Beta\n", false));
+            local_queue.finish(plan, {});
+            call.join();
+            require(writer.status == 200, "2-replica dynamic skeleton_cluster_slots request must return 200");
+            const Json reply = parse_json(writer.body);
+            const auto* strix = reply.find("strix");
+            const auto* skel = strix ? strix->find("skeleton") : nullptr;
+            require(skel && skel->find("effective") && skel->find("effective")->as_string() == "on" &&
+                    skel->find("reason") && skel->find("reason")->as_string() == "parallel",
+                    "with 2 healthy replicas, dynamic skeleton_cluster_slots_provider must enable parallel skeleton");
+        }
+
+        // Phase 2: Stop d0 and refresh -> healthy_replicas == 1 (< 2) -> provider returns 0 ->
+        // effective_skeleton_slots degrades to local http_slots (1) -> Skeleton declines with reason="slots"!
+        d0.stop();
+        proxy.refresh();
+        require(proxy.healthy_slots() == 4U && proxy.skeleton_cluster_slots() == 0U,
+                "single-node degradation must report skeleton_cluster_slots == 0");
+        {
+            CaptureWriter writer;
+            std::jthread call([&] { api.handle(req, writer); });
+            auto plain_job = local_queue.take(true).value();
+            plain_job.job.on_tokens(tok_ptr->encode("direct local answer", false));
+            local_queue.finish(plain_job, {});
+            call.join();
+            require(writer.status == 200, "degraded single-node request must still return 200");
+            const Json reply = parse_json(writer.body);
+            const auto* strix = reply.find("strix");
+            const auto* skel = strix ? strix->find("skeleton") : nullptr;
+            require(skel && skel->find("effective") && skel->find("effective")->as_string() == "off" &&
+                    skel->find("reason") && skel->find("reason")->as_string() == "slots",
+                    "with < 2 healthy replicas, dynamic skeleton_cluster_slots_provider must decline with reason=slots");
+        }
+
+        // Phase 3: Static skeleton_cluster_slots remains backwards-compatible when provider is unset.
+        {
+            ApiConfig static_cfg;
+            static_cfg.http_slots = 1;
+            static_cfg.default_thinking = false;
+            static_cfg.stop_tokens = {0};
+            static_cfg.skeleton_cluster_slots = 4;
+            static_cfg.skeleton_branch_dispatch = [&](std::size_t, GenerationJob job) {
+                return local_queue.submit(std::move(job));
+            };
+            ApiService static_api(std::move(static_cfg), ApiTokenizerBinding(tok_ptr), local_queue, 8192, false);
+            static_api.set_state("ready");
+            CaptureWriter writer;
+            std::jthread call([&] { static_api.handle(req, writer); });
+            auto plan = local_queue.take(true).value();
+            plan.job.on_tokens(tok_ptr->encode("1. Alpha\n2. Beta\n", false));
+            local_queue.finish(plan, {});
+            for (int i = 0; i < 2; ++i) {
+                auto b = local_queue.take(true).value();
+                b.job.on_tokens(tok_ptr->encode("ok", false));
+                local_queue.finish(b, {});
+            }
+            call.join();
+            require(writer.status == 200, "static skeleton_cluster_slots backwards-compat must return 200");
+            const Json reply = parse_json(writer.body);
+            const auto* skel = reply.find("strix")->find("skeleton");
+            require(skel && skel->find("effective") && skel->find("effective")->as_string() == "on" &&
+                    skel->find("reason") && skel->find("reason")->as_string() == "parallel",
+                    "static skeleton_cluster_slots must remain backwards-compatible when provider is unset");
+        }
+        local_queue.shutdown();
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2751,7 +3289,8 @@ int main(int argc, char** argv) {
             selected != "sse-token-events" && selected != "prefill-comments" && selected != "queue-order" &&
             selected != "session-fanout" && selected != "preset-kv" && selected != "adaptive" &&
             selected != "heterogeneous-admission" && selected != "heterogeneous-grouped" &&
-            selected != "prefix-eviction-sync" && selected != "skeleton-fanout"))
+            selected != "prefix-eviction-sync" && selected != "skeleton-fanout" &&
+            selected != "ring-lease" && selected != "skeleton-p3"))
             throw std::invalid_argument("unknown replica proxy test selector");
         if (selected.empty() || selected == "scoped-alias") scoped_alias();
         if (selected.empty() || selected == "scoped-uri") scoped_uri();
@@ -2780,6 +3319,8 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "preset-kv") preset_published_kv();
         if (selected.empty() || selected == "session-fanout") session_delete_fanout();
         if (selected.empty() || selected == "skeleton-fanout") skeleton_cluster_fanout_http();
+        if (selected.empty() || selected == "ring-lease") ring_lease_guard_tests();
+        if (selected.empty() || selected == "skeleton-p3") skeleton_p3_fixes();
         if (selected.empty()) run();
     } catch (const std::exception& e) {
         std::cerr << "replica_proxy_tests: " << e.what() << "\n";

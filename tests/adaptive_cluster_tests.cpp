@@ -1690,6 +1690,148 @@ void router_p2_and_rejoin_tests() {
         router.finished(placed_excl, req);
     }
 }
+
+void ring_curve_table_tests() {
+    auto p = policy();
+    p.curve.lockstep_ms.clear(); // measured RingCurve qualifies ring prefill independent of lockstep decode
+    p.prefill_ms_per_ktok = 100.0;
+    p.pair_prefill_ms_per_ktok = 0.0;
+    p.long_prefill_tokens = 2048;
+    p.min_gain = 0.03;
+    p.pair_setup_ms = 50.0;
+    p.ring_peer_opportunity_ms = 40.0;
+    p.allow_ring_prefill_dp_decode = true;
+    p.curve.ring_curves = {
+        {2U, 2U, 2048U, 260.0, 0ULL}, // N=2, K=2, W=2048 (1 round)
+        {2U, 4U, 2048U, 520.0, 0ULL}, // N=2, K=4, W=2048 (2 rounds)
+    };
+    validate_cluster_policy(p);
+
+    // JSON round-trip preserves ring_curves and ring_peer_opportunity_ms; empty/zero omits them.
+    {
+        const auto j = cluster_policy_json(p);
+        require(j.find("ring_curves") && j.find("ring_peer_opportunity_ms"),
+                "ring_curves / ring_peer_opportunity_ms missing from policy JSON");
+        const auto parsed = parse_cluster_policy(parse_json_unique(j.dump()));
+        require(cluster_policy_json(parsed).dump() == j.dump(), "RingCurve policy JSON round trip");
+        require(parsed.curve.ring_curves.size() == 2U &&
+                parsed.curve.ring_curves[0].world == 2U &&
+                parsed.curve.ring_curves[0].windows == 2U &&
+                parsed.curve.ring_curves[0].width == 2048U &&
+                std::abs(parsed.curve.ring_curves[0].ring_ms - 260.0) < 1e-9 &&
+                std::abs(parsed.ring_peer_opportunity_ms - 40.0) < 1e-9,
+                "RingCurve fields corrupted after JSON round trip");
+
+        auto plain = policy();
+        const auto plain_j = cluster_policy_json(plain);
+        require(!plain_j.find("ring_curves") && !plain_j.find("ring_peer_opportunity_ms"),
+                "empty ring_curves / zero ring_peer_opportunity_ms leaked into JSON");
+
+        // Reject invalid RingCurve entries and invalid ring_peer_opportunity_ms.
+        const auto must_reject = [](ClusterPolicy bad, const char* msg) {
+            bool threw = false;
+            try { validate_cluster_policy(bad); } catch (const std::invalid_argument&) { threw = true; }
+            require(threw, msg);
+        };
+        auto bad = p; bad.curve.ring_curves[0].world = 1U; must_reject(bad, "world < 2 admitted");
+        bad = p; bad.curve.ring_curves[0].windows = 1U; must_reject(bad, "windows < 2 admitted");
+        bad = p; bad.curve.ring_curves[0].width = 0U; must_reject(bad, "width == 0 admitted");
+        bad = p; bad.curve.ring_curves[0].ring_ms = 0.0; must_reject(bad, "ring_ms == 0 admitted");
+        bad = p; bad.curve.ring_curves[0].member_mask = 0b111ULL; must_reject(bad, "member_mask popcount != world admitted");
+        bad = p; bad.ring_peer_opportunity_ms = -1.0; must_reject(bad, "negative ring_peer_opportunity_ms admitted");
+        bad = p; bad.memory_fit_single_node = false; must_reject(bad, "ring_curves with sharded_required admitted");
+    }
+
+    ClusterDemand d{1, false, true, false, true};
+    d.ring_prefill_capable = true;
+    d.output_tokens = 64;
+
+    // 1. K >= 2 gate: prompt = 2048 with W = 2048 yields K = 1 -> ring rejected.
+    d.prompt_tokens = 2048;
+    const auto k1 = choose_cluster_mode(p, d);
+    require(k1.mode == Mode::local_single && !k1.prefill_ring, "K=1 must not select ring prefill");
+
+    // 2. Even K=2 (prompt = 4096): total = 50 + 260 + 40 = 350, 350 * 1.03 = 360.5 < local 409.6 -> ring wins!
+    d.prompt_tokens = 4096;
+    const auto k2 = choose_cluster_mode(p, d);
+    require(k2.mode == Mode::local_single && k2.prefill_ring &&
+            k2.reason == "ring_prefill_dp_decode" &&
+            k2.ring_world == 2U && k2.ring_windows == 2U && k2.ring_width == 2048U,
+            "even K=2 measured RingCurve must select prefill_ring");
+    near(k2.ring_ms, 350.0);
+    ClusterCounters cc;
+    cc.record(k2);
+    const auto cc_j = cc.json();
+    const auto* last_j = cc_j.find("last");
+    require(last_j && last_j->find("prefill_ring")->as_bool() &&
+            last_j->find("ring_world")->as_int() == 2 &&
+            last_j->find("ring_windows")->as_int() == 2 &&
+            last_j->find("ring_width")->as_int() == 2048,
+            "ClusterCounters JSON must emit measured ring_world/ring_windows/ring_width");
+
+    // 3. Odd-window penalty at K=3 (prompt = 6144, W=2048): ceil(3/2)=2 rounds -> base 520 ms.
+    //    total = 50 + 520 + 40 = 610, 610 * 1.03 = 628.3 > local 614.4 -> rejected!
+    d.prompt_tokens = 6144;
+    const auto k3_odd = choose_cluster_mode(p, d);
+    require(k3_odd.mode == Mode::local_single && !k3_odd.prefill_ring,
+            "odd K=3 window must pay ceil(K/N) odd-window penalty and stay local");
+
+    // 4. Even K=4 (prompt = 8192, W=2048): total = 50 + 520 + 40 = 610, 610 * 1.03 = 628.3 < local 819.2 -> wins!
+    d.prompt_tokens = 8192;
+    const auto k4_even = choose_cluster_mode(p, d);
+    require(k4_even.mode == Mode::local_single && k4_even.prefill_ring &&
+            k4_even.ring_windows == 4U && k4_even.ring_width == 2048U,
+            "even K=4 measured RingCurve must select prefill_ring");
+
+    // 5. Multi-width choice: adding W=1024 at K=6 (even) rescues prompt = 6144 where W=2048 (K=3 odd) lost!
+    auto p_multi_w = p;
+    p_multi_w.curve.ring_curves.push_back({2U, 6U, 1024U, 420.0, 0ULL});
+    d.prompt_tokens = 6144;
+    const auto k6_alt = choose_cluster_mode(p_multi_w, d);
+    require(k6_alt.mode == Mode::local_single && k6_alt.prefill_ring &&
+            k6_alt.ring_width == 1024U && k6_alt.ring_windows == 6U,
+            "smaller width W=1024 with even K=6 must beat odd K=3 at W=2048");
+
+    // 6. Slowest-rank pacing: fast local node (100 ms/ktok) paired with slow peer (180 ms/ktok) loses!
+    d.prompt_tokens = 4096;
+    d.worker_prefill_ms_per_ktok = {100.0, 180.0};
+    const auto slow_peer = choose_cluster_mode(p, d);
+    require(slow_peer.mode == Mode::local_single && !slow_peer.prefill_ring,
+            "slowest-rank pacing must reject ring prefill when slow peer drags ring past local");
+
+    // 7. 3-node heterogeneous {100, 100, 200}: world=2 uses fast pair {0,1} (factor 1.0) and beats world=3 (factor 2.0).
+    auto p_n3 = p;
+    p_n3.curve.ring_curves.push_back({3U, 3U, 2048U, 210.0, 0ULL});
+    p_n3.curve.ring_curves.push_back({3U, 6U, 2048U, 410.0, 0ULL});
+    ClusterDemand d3{1, false, true, false, true};
+    d3.ring_prefill_capable = true;
+    d3.local_limits = {4, 4, 4};
+    d3.prompt_tokens = 8192;
+    d3.worker_prefill_ms_per_ktok = {100.0, 100.0, 200.0};
+    const auto n3_choice = choose_cluster_mode(p_n3, d3);
+    require(n3_choice.mode == Mode::local_single && n3_choice.prefill_ring && n3_choice.ring_world == 2U,
+            "3-node heterogeneous ring must pick world=2 fast pair over slow-rank-paced world=3");
+
+    // 8. Dynamic peer opportunity cost tips borderline win back to local.
+    d.worker_prefill_ms_per_ktok.clear();
+    d.prompt_tokens = 4096;
+    d.ring_peer_opportunity_ms = 50.0; // total = 50 + 260 + 40 + 50 = 400 -> 400 * 1.03 = 412 > 409.6
+    const auto high_opp = choose_cluster_mode(p, d);
+    require(high_opp.mode == Mode::local_single && !high_opp.prefill_ring,
+            "peer opportunity cost must reject borderline ring prefill");
+
+    // 9. Clean fallback to linear pair_prefill_ms_per_ktok when ring_curves is empty.
+    auto p_lin = policy();
+    p_lin.curve.lockstep_ms[0] = 10.1;
+    p_lin.pair_prefill_ms_per_ktok = 50.0;
+    p_lin.allow_ring_prefill_dp_decode = true;
+    ClusterDemand d_lin{1, true, true, false, true};
+    d_lin.prompt_tokens = 8192;
+    d_lin.output_tokens = 64;
+    const auto lin = choose_cluster_mode(p_lin, d_lin);
+    require(lin.mode == Mode::local_single && lin.prefill_ring && lin.ring_width == 0U,
+            "empty ring_curves must fall back cleanly to linear pair_prefill_ms_per_ktok");
+}
 } // namespace
 
 int main() try {
@@ -1709,6 +1851,7 @@ int main() try {
     n_node_decisions_and_hybrid_pd();
     n_node_router_placement();
     router_p2_and_rejoin_tests();
+    ring_curve_table_tests();
     std::cout << "adaptive cluster tests passed\n";
     return 0;
 } catch (const std::exception& e) {

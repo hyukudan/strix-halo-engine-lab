@@ -85,6 +85,53 @@ struct ReplicaProxyConfig {
     std::optional<ClusterPolicy> cluster{};
 };
 
+class ReplicaProxy;
+
+// Non-blocking RAII reservation lease holding two idle replicas for decoupled ring_prefill.
+// Acquired atomically via ReplicaProxy::try_acquire_ring_lease(); releases both replicas on
+// completion, cancellation, error, or scope exit (or releases the peer early via release_peer()).
+class RingLeaseGuard {
+public:
+    RingLeaseGuard() noexcept = default;
+    RingLeaseGuard(const RingLeaseGuard&) = delete;
+    RingLeaseGuard& operator=(const RingLeaseGuard&) = delete;
+    RingLeaseGuard(RingLeaseGuard&& other) noexcept;
+    RingLeaseGuard& operator=(RingLeaseGuard&& other) noexcept;
+    ~RingLeaseGuard();
+
+    [[nodiscard]] explicit operator bool() const noexcept { return active(); }
+    [[nodiscard]] bool active() const noexcept { return proxy_ != nullptr && held_mask_ != 0U; }
+    [[nodiscard]] bool holds_primary() const noexcept {
+        return proxy_ != nullptr && primary_ < 64U && ((held_mask_ >> primary_) & 1U) != 0U;
+    }
+    [[nodiscard]] bool holds_peer() const noexcept {
+        return proxy_ != nullptr && peer_ < 64U && ((held_mask_ >> peer_) & 1U) != 0U;
+    }
+    [[nodiscard]] std::size_t primary() const noexcept { return primary_; }
+    [[nodiscard]] std::size_t peer() const noexcept { return peer_; }
+    [[nodiscard]] std::uint64_t primary_generation() const noexcept { return primary_generation_; }
+    [[nodiscard]] std::uint64_t peer_generation() const noexcept { return peer_generation_; }
+    [[nodiscard]] std::uint64_t held_mask() const noexcept { return held_mask_; }
+
+    // Releases only the peer node (e.g., when ring prefill finishes and decode stays on primary).
+    // Idempotent; returns true if the peer was held and released by this call.
+    bool release_peer() noexcept;
+    // Releases all remaining held nodes (primary and peer). Idempotent.
+    void release() noexcept;
+
+private:
+    friend class ReplicaProxy;
+    RingLeaseGuard(ReplicaProxy* proxy, std::size_t primary, std::size_t peer,
+                   std::uint64_t primary_gen, std::uint64_t peer_gen) noexcept;
+
+    ReplicaProxy* proxy_ = nullptr;
+    std::size_t primary_ = kNoReplica;
+    std::size_t peer_ = kNoReplica;
+    std::uint64_t primary_generation_ = 0;
+    std::uint64_t peer_generation_ = 0;
+    std::uint64_t held_mask_ = 0;
+};
+
 class ReplicaProxy {
 public:
     explicit ReplicaProxy(ReplicaProxyConfig config);
@@ -121,6 +168,16 @@ public:
     [[nodiscard]] std::string metrics() const;
     // Total generation slots across currently healthy replicas (for sizing SkeletonOrchestrator::slots).
     [[nodiscard]] std::uint32_t healthy_slots() const;
+    // Cluster-wide skeleton slot capacity when >= 2 replicas are healthy, or 0 when degraded to
+    // single-node (< 2 healthy replicas) so ApiConfig::skeleton_cluster_slots_provider falls back
+    // cleanly to local http_slots.
+    [[nodiscard]] std::uint32_t skeleton_cluster_slots() const;
+    // Non-blocking atomic 2-node reservation for decoupled ring_prefill. Succeeds only when both
+    // `primary` and `peer` are distinct, healthy, idle, and not already ring-leased; otherwise
+    // returns an inactive RingLeaseGuard without blocking or partial reservation.
+    [[nodiscard]] RingLeaseGuard try_acquire_ring_lease(std::size_t primary, std::size_t peer);
+    // Bitmask of replicas currently held by active RingLeaseGuard reservations.
+    [[nodiscard]] std::uint64_t ring_leased_mask() const noexcept;
     // Builds a SkeletonOrchestrator::BranchDispatchFn that fans out independent branches across
     // healthy DP2/DPN replicas over HTTP (/v1/completions with exact token IDs, SSE streaming,
     // strix.skeleton="off", and socket-close cancellation). Falls back to local_queue when fewer
@@ -131,6 +188,8 @@ public:
         std::size_t local_replica = kNoReplica);
 
 private:
+    friend class RingLeaseGuard;
+    void release_ring_lease_bits(std::uint64_t mask) noexcept;
     struct Counters {
         std::uint64_t forwarded = 0, failed = 0, by_session = 0, by_prefix = 0, by_load = 0, refused = 0, unverified = 0;
         std::uint64_t by_fanout = 0;   // session deletes sent here as one of every healthy replica
@@ -184,6 +243,7 @@ private:
     AdmissionQueue queue_;
     std::array<std::uint64_t, static_cast<std::size_t>(ClusterExecutionMode::count)> acknowledged_{};
     std::uint64_t ownership_declines_ = 0;
+    std::uint64_t ring_leased_mask_ = 0;
     std::atomic<std::uint64_t> retried_{0}, unplaced_{0}, queued_total_{0}, queue_timeouts_{0}, queue_rejected_{0},
         unmeasured_{0};
 };
