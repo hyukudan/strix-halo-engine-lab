@@ -5,7 +5,7 @@
 //   - Hy4CudaForwardScaffold (hy4_cuda_loader.hpp): streaming 42L resident weights (int4_g128 + Q8_0 + BF16 + F32)
 //     and out-of-core Windows/Linux Engram RowReader (PR-3 dynamic RAM CLOCK cache).
 //   - Shared CUDA core kernels (src/cuda/core/):
-//       * int4_g128.{cuh,cu}       (R=1 decode, R=2..8 verify union, R=9..128 grouped prefill)
+//       * int4_g128.{cuh,cu}       (R=1 decode, R=2..8 verify union, R=9..2048 grouped prefill + parallel CSR)
 //       * hc_collapse_rms.{cuh,cu} (fused 4-stream HC mix_partial + mix_final + collapse + RMSNorm + expand)
 //       * engram_row_prep.{cuh,cu} (BF16/i8/E4M3 head_rms_bf16 + normalized_bf16 4-stream injection)
 //       * mla_ops.{cuh,cu}         (absorbed MLA + sinks + sliding/indexed + compressed group indexer + Q8 GEMV + router)
@@ -25,10 +25,12 @@
 
 namespace strix::hy4::cuda_backend {
 
+inline constexpr std::uint32_t kMaxChunkRows = 2048U;
+
 struct ForwardOptions {
     LoaderOptions loader{};
     std::uint32_t context = 4096U;
-    std::uint32_t max_chunk_rows = 128U;  // Prefill / verify chunk ceiling (clamped to <= 128)
+    std::uint32_t max_chunk_rows = 0U;    // Prefill chunk ceiling: 0 = auto from free physical VRAM (up to 2048), else clamped to 1..2048
     std::uint32_t slots = 1U;             // Concurrent KV/indexer slots (default 1 preserves C1 behavior & CUDA Graphs)
     bool enable_engram = true;
     bool engram_direct_io = true;
@@ -132,6 +134,7 @@ public:
     [[nodiscard]] const Config& config() const noexcept;
     [[nodiscard]] std::uint32_t active_layers() const noexcept;
     [[nodiscard]] std::uint32_t slots() const noexcept;
+    [[nodiscard]] std::uint32_t max_chunk_rows() const noexcept;
     [[nodiscard]] std::uint32_t position() const noexcept;
     [[nodiscard]] std::uint32_t position(std::uint32_t slot) const;
     [[nodiscard]] std::uint32_t context() const noexcept;
@@ -142,6 +145,8 @@ public:
     [[nodiscard]] bool r1_dp4a_active() const noexcept;
     [[nodiscard]] bool mma1_r2_active() const noexcept;
     [[nodiscard]] bool fused_hc_expand_active() const noexcept;
+    [[nodiscard]] bool parallel_csr_active() const noexcept;
+    [[nodiscard]] std::uint32_t csr_max_blocks() const noexcept;
     [[nodiscard]] const StepTimingMs& last_timing() const noexcept;
     void set_timing(bool on) noexcept;
     [[nodiscard]] MemoryUsageSnapshot query_memory_usage() const;
