@@ -15,8 +15,6 @@
 #include <stdexcept>
 #include <string>
 
-#include <unordered_map>
-
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -156,6 +154,63 @@ struct RowReader::PayloadCache {
     std::size_t used = 0, hand = 0;
     std::uint64_t evictions = 0;
 
+    // Reusable per-batch flat open-addressed dedupe table & scratch buffers (serialized by RowReader::read_mutex_).
+    // Generation-stamped O(1) reset eliminates per-batch heap allocations & memset on hot decode/verify batches.
+    struct DedupeSlot {
+        std::uint64_t key = 0;
+        std::size_t first_idx = 0;
+        std::uint32_t gen = 0;
+    };
+    static constexpr std::size_t kMinDedupeTable = 1024U;
+    std::vector<DedupeSlot> dedupe_table;
+    std::uint32_t dedupe_gen = 0;
+    std::vector<RowRequest> scratch_misses;
+    std::vector<std::size_t> scratch_destinations;
+    std::vector<std::size_t> scratch_canonical;
+
+    static std::size_t hash_key(std::uint64_t k) noexcept {
+        k ^= k >> 30U; k *= 0xbf58476d1ce4e5b9ULL;
+        k ^= k >> 27U; k *= 0x94d049bb133111ebULL;
+        k ^= k >> 31U;
+        return static_cast<std::size_t>(k);
+    }
+
+    void prepare_dedupe(std::size_t n) {
+        const std::size_t need = std::max(kMinDedupeTable, n * 2U);
+        if (dedupe_table.size() < need) {
+            std::size_t sz = kMinDedupeTable;
+            while (sz < need) sz <<= 1U;
+            dedupe_table.assign(sz, DedupeSlot{});
+            dedupe_gen = 0U;
+        }
+        if (++dedupe_gen == 0U) {
+            for (auto& sl : dedupe_table) sl.gen = 0U;
+            dedupe_gen = 1U;
+        }
+        scratch_misses.clear();
+        scratch_destinations.clear();
+        scratch_canonical.resize(n);
+    }
+
+    std::pair<std::size_t, bool> dedupe_insert(std::uint64_t key, std::size_t idx) noexcept {
+        const std::size_t mask = dedupe_table.size() - 1U;
+        std::size_t p = hash_key(key) & mask;
+        const std::uint32_t g = dedupe_gen;
+        for (;;) {
+            auto& sl = dedupe_table[p];
+            if (sl.gen != g) {
+                sl.key = key;
+                sl.first_idx = idx;
+                sl.gen = g;
+                return {idx, true};
+            }
+            if (sl.key == key) {
+                return {sl.first_idx, false};
+            }
+            p = (p + 1U) & mask;
+        }
+    }
+
     // Budgeted bytes of one entry: offset, payload and flag, 8-byte aligned (a {u64, row, bool} record).
     static std::size_t entry_bytes(std::size_t row) { return (sizeof(std::uint64_t) + row + 1U + 7U) & ~std::size_t{7}; }
     std::uint8_t* bytes(std::size_t slot) { return payload.get() + slot * row_bytes; }
@@ -170,6 +225,10 @@ struct RowReader::PayloadCache {
         entries.resize(capacity);
         payload = std::unique_ptr<std::uint8_t[]>(new std::uint8_t[capacity * row]);
         index.resize(size);
+        dedupe_table.resize(kMinDedupeTable);
+        scratch_misses.reserve(512U);
+        scratch_destinations.reserve(512U);
+        scratch_canonical.reserve(512U);
     }
     std::size_t bucket(std::uint64_t offset) const {
         // Mix all offset bits; row-sized strides otherwise leave the low bits unbalanced.
@@ -528,27 +587,29 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
     require(out.size() == requests.size() * output_row_bytes_, "Engram read output size");
     if (requests.empty()) return;
     const auto start = std::chrono::steady_clock::now();
-    std::vector<RowRequest> misses;
-    std::vector<std::size_t> destinations, canonical;
     std::uint64_t hits = 0, duplicates = 0;
+    std::span<const RowRequest> todo = requests;
+    std::span<const std::size_t> dest_span{};
     if (cache_) {
-        std::unordered_map<std::uint64_t, std::size_t> seen;
-        seen.reserve(requests.size());
-        canonical.resize(requests.size());
         // Validate before consulting the cache or waking workers, including cached table aliases.
         for (const auto& r : requests)
             if (r.table >= tables_.size() || r.row >= tables_[r.table].rows) throw std::out_of_range("Engram row out of range");
+        cache_->prepare_dedupe(requests.size());
+        auto& misses = cache_->scratch_misses;
+        auto& destinations = cache_->scratch_destinations;
+        auto& canonical = cache_->scratch_canonical;
         for (std::size_t i = 0; i < requests.size(); ++i) {
             const auto& r = requests[i];
             const std::uint64_t key = make_cache_key(table_file_[r.table], tables_[r.table].file_offset + r.row * row_bytes_);
-            const auto [it, unique] = seen.emplace(key, i);
-            canonical[i] = it->second;
+            const auto [first_idx, unique] = cache_->dedupe_insert(key, i);
+            canonical[i] = first_idx;
             if (!unique) { ++duplicates; continue; }
             if (cache_->get(key, out.data() + i * output_row_bytes_)) ++hits;
             else { misses.push_back(r); destinations.push_back(i); }
         }
+        todo = std::span<const RowRequest>(misses);
+        dest_span = std::span<const std::size_t>(destinations);
     }
-    const std::span<const RowRequest> todo = cache_ ? std::span<const RowRequest>(misses) : requests;
     bool fetched = false;
     if (!todo.empty()) {
         bool can_ring = ring_ && ring_->fetcher && ring_->fetcher->usable();
@@ -569,7 +630,7 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
             core::RowFetchStats fs;
             try {
                 ring_->fetcher->fetch(rows, [&](std::uint32_t i, const std::uint8_t* p) {
-                    write_decoded_row(p, out.data() + (destinations.empty() ? i : destinations[i]) * output_row_bytes_);
+                    write_decoded_row(p, out.data() + (dest_span.empty() ? i : dest_span[i]) * output_row_bytes_);
                 }, &fs);
             } catch (const std::runtime_error& e) {
                 throw std::runtime_error(std::string("Engram batch read failed: ") + e.what());
@@ -581,7 +642,7 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
     }
     std::unique_lock<std::mutex> lock(mutex_);
     batch_ = fetched ? std::span<const RowRequest>() : todo;
-    destinations_ = destinations;
+    destinations_ = dest_span;
     out_ = out.data();
     finished_ = 0;
     failed_ = false;
@@ -598,7 +659,12 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
     destinations_ = {};
     out_ = nullptr;
     if (failed_) throw std::runtime_error("Engram batch read failed: " + error_);
+    std::size_t miss_count = 0U;
     if (cache_) {
+        const auto& misses = cache_->scratch_misses;
+        const auto& destinations = cache_->scratch_destinations;
+        const auto& canonical = cache_->scratch_canonical;
+        miss_count = misses.size();
         if (!speculative) {
             for (std::size_t j = 0; j < misses.size(); ++j) {
                 const auto& r = misses[j];
@@ -624,12 +690,14 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
                 staged_misses_.push_back(StagedMiss{key, tok_idx, col_idx, pay_off});
             }
         }
-        for (std::size_t i = 0; i < requests.size(); ++i)
-            if (canonical[i] != i) std::memcpy(out.data() + i * output_row_bytes_, out.data() + canonical[i] * output_row_bytes_, output_row_bytes_);
+        if (duplicates != 0U) {
+            for (std::size_t i = 0; i < requests.size(); ++i)
+                if (canonical[i] != i) std::memcpy(out.data() + i * output_row_bytes_, out.data() + canonical[i] * output_row_bytes_, output_row_bytes_);
+        }
     }
     stats_.requests += requests.size();
     stats_.payload_hits += hits;
-    stats_.payload_misses += misses.size();
+    stats_.payload_misses += miss_count;
     stats_.batch_duplicates += duplicates;
     ++stats_.batches;
     stats_.output_bytes += out.size();

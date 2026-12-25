@@ -213,11 +213,34 @@ __global__ __launch_bounds__(256) void pack_mla_query_bf16_kernel(
 
 // ---- 6. Coalesced Q8_0 linear GEMV/multi-row (FP32 activation, fused bias + BF16 round) ----------------------------
 
-constexpr unsigned kQ8Warps = 8U;
+constexpr unsigned kQ8Warps = 4U;                              // 4 warps = 128 threads/CTA (768 CTAs on out=3072 -> <2% wave tail on 188 SMs)
 constexpr unsigned kQ8ChunkBlocks32 = 32U;                     // 32 blocks * 34 B = 1088 B = 68 uint4s (16 B aligned!)
-constexpr unsigned kQ8ChunkPadBytes32 = 1104U;                 // 16-byte aligned SMEM stride per warp (8.8 KB / block)
-constexpr unsigned kQ8ChunkBlocks = 16U;                       // For head_q8_linear (alignment-safe 16-block chunks)
+constexpr unsigned kQ8ChunkPadBytes32 = 1104U;                 // 16-byte aligned SMEM stride per warp
+constexpr unsigned kHeadQ8Warps = 8U;                          // 8 warps = 256 threads/CTA for per-head k_b/v_b
+constexpr unsigned kQ8ChunkBlocks = 16U;                       // 16 blocks * 34 B = 544 B/row (512 elems)
 constexpr unsigned kQ8ChunkPadBytes = 560U;
+
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const std::uint32_t smem_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem_ptr) = __ldcs(reinterpret_cast<const uint4*>(glob_ptr));
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#endif
+}
 
 __device__ __forceinline__ std::uint32_t lds_u32_q8(const std::uint8_t* p) {
     return *reinterpret_cast<const std::uint32_t*>(p);
@@ -246,97 +269,164 @@ struct Q8MultiKernelArgs {
     bool round_bf16;
 };
 
-// High-bandwidth 1-lane-per-Q8-block kernel: double-buffered 32-block (1088 B) uint4 streaming loads into SMEM,
-// hardware __half2float scale decode, __funnelshift_r 32-bit weight unpack, and vectorized float4 activation loads.
+// High-bandwidth 1-lane-per-Q8-block kernel:
+//   - R == 1: 3-stage cp.async.cg.shared.global pipeline (3 x 1088 B/warp in flight, zero Chunk-0 stall,
+//             no cross-warp __syncthreads) + hardware __half2float + __funnelshift_r + float4 __ldg on x.
+//   - R >= 2: 2-stage cp.async.cg.shared.global pipeline + CTA-shared conflict-free SMEM x staging
+//             (36-float padded block stride -> zero LDS.128 bank conflicts) + unpack-once across all R rows.
+// 0-ULP bit-exact with single-row execution across all R=1..8.
 template <int R, bool Aligned16>
 __global__ __launch_bounds__(kQ8Warps * 32U) void q8_linear_f32_multi_kernel(
     Q8MultiKernelArgs ma, const float* __restrict__ x, std::uint32_t in_cols, std::uint32_t rows) {
-    __shared__ __align__(16) std::uint8_t stage[kQ8Warps][kQ8ChunkPadBytes32];
-    const std::uint32_t wib = threadIdx.x >> 5U;
-    const std::uint32_t lane = threadIdx.x & 31U;
+    constexpr unsigned kStages = (R == 1 && Aligned16) ? 3U : (Aligned16 ? 2U : 1U);
+    __shared__ __align__(16) std::uint8_t stage[kStages][kQ8Warps][kQ8ChunkPadBytes32];
+    // For R >= 2, stage up to 4 rows at a time into conflict-free SMEM [<=4][32 blocks][36 floats]
+    // (<= 18.4 KB + 8.8 KB stage = 27.3 KB total -> 3 CTAs/SM even at R=8, zero register spill!).
+    constexpr int kSxTileR = (R > 4) ? 4 : R;
+    constexpr unsigned kSxRows = (R > 1) ? static_cast<unsigned>(kSxTileR) : 1U;
+    constexpr unsigned kSxFloatsPerRow = (R > 1) ? (kQ8ChunkBlocks32 * 36U) : 4U;
+    __shared__ __align__(16) float sx[kSxRows][kSxFloatsPerRow];
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wib = tid >> 5U;
+    const std::uint32_t lane = tid & 31U;
     const std::uint32_t g_row = blockIdx.x * kQ8Warps + wib;
-    if (g_row >= ma.row_end[ma.n - 1U]) return;
+    const bool active_row = (g_row < ma.row_end[ma.n - 1U]);
+    if constexpr (R == 1) {
+        if (!active_row) return;
+    }
 
     std::uint32_t seg = 0U;
-    while (seg + 1U < ma.n && g_row >= ma.row_end[seg]) ++seg;
-    const std::uint32_t base_row = (seg == 0U) ? 0U : ma.row_end[seg - 1U];
-    const std::uint32_t o = g_row - base_row;
-
+    std::uint32_t o = 0U;
     const std::uint32_t nb = in_cols >> 5U;
     const std::size_t row_bytes = static_cast<std::size_t>(nb) * 34U;
-    const std::uint8_t* wrow = ma.w[seg] + static_cast<std::size_t>(o) * row_bytes;
-    std::uint8_t* s = stage[wib];
+    const std::uint8_t* wrow = nullptr;
+    if (active_row) {
+        while (seg + 1U < ma.n && g_row >= ma.row_end[seg]) ++seg;
+        const std::uint32_t base_row = (seg == 0U) ? 0U : ma.row_end[seg - 1U];
+        o = g_row - base_row;
+        wrow = ma.w[seg] + static_cast<std::size_t>(o) * row_bytes;
+    }
 
     float acc[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.0F;
 
-    uint4 pf[3];
-    auto prefetch_u4 = [&](std::uint32_t b0) {
+    const std::uint32_t num_chunks = (nb + kQ8ChunkBlocks32 - 1U) / kQ8ChunkBlocks32;
+    auto issue_chunk_async = [&](std::uint32_t chunk_idx, unsigned buf_idx) {
+        const std::uint32_t b0 = chunk_idx * kQ8ChunkBlocks32;
         const std::uint32_t nblk = (nb - b0 < kQ8ChunkBlocks32) ? (nb - b0) : kQ8ChunkBlocks32;
+        // When Aligned16 is true, row_bytes % 16 == 0 => nb % 8 == 0 => nblk % 8 == 0 => (nblk * 34) % 16 == 0.
         const std::uint32_t v16 = (nblk * 34U) >> 4U;
         const uint4* src = reinterpret_cast<const uint4*>(wrow + static_cast<std::size_t>(b0) * 34U);
+        uint4* dst = reinterpret_cast<uint4*>(stage[buf_idx][wib]);
 #pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            if (lane + 32U * static_cast<std::uint32_t>(k) < v16) {
-                pf[k] = __ldcs(src + lane + 32U * static_cast<std::uint32_t>(k));
+        for (unsigned k = 0U; k < 3U; ++k) {
+            const std::uint32_t idx = lane + 32U * k;
+            if (idx < v16) {
+                cp_async_cg_16(dst + idx, src + idx);
             }
         }
+        cp_async_commit();
     };
-    if constexpr (Aligned16) {
-        prefetch_u4(0U);
-    }
 
-    for (std::uint32_t b0 = 0U; b0 < nb; b0 += kQ8ChunkBlocks32) {
-        const std::uint32_t nblk = (nb - b0 < kQ8ChunkBlocks32) ? (nb - b0) : kQ8ChunkBlocks32;
-        const std::uint32_t bytes = nblk * 34U;
-        if constexpr (Aligned16) {
-            const std::uint32_t v16 = bytes >> 4U;
-            __syncwarp();
+    if constexpr (Aligned16) {
+        if (active_row) {
 #pragma unroll
-            for (int k = 0; k < 3; ++k) {
-                if (lane + 32U * static_cast<std::uint32_t>(k) < v16) {
-                    reinterpret_cast<uint4*>(s)[lane + 32U * static_cast<std::uint32_t>(k)] = pf[k];
+            for (unsigned p = 0U; p < kStages; ++p) {
+                if (p < num_chunks) {
+                    issue_chunk_async(p, p);
                 }
             }
-            for (std::uint32_t i = v16 * 8U + lane; i < (bytes >> 1U); i += 32U) {
-                reinterpret_cast<std::uint16_t*>(s)[i] =
-                    __ldcs(reinterpret_cast<const std::uint16_t*>(wrow + static_cast<std::size_t>(b0) * 34U) + i);
+        }
+    }
+
+    for (std::uint32_t c = 0U; c < num_chunks; ++c) {
+        const std::uint32_t b0 = c * kQ8ChunkBlocks32;
+        const std::uint32_t nblk = (nb - b0 < kQ8ChunkBlocks32) ? (nb - b0) : kQ8ChunkBlocks32;
+        const unsigned buf_idx = (kStages == 3U) ? (c % 3U) : (c & (kStages - 1U));
+        std::uint8_t* s = stage[buf_idx][wib];
+
+        // For R >= 2, cooperatively stage first half of x[0..kSxTileR-1][b0*32 .. (b0+nblk)*32] while W streams in!
+        if constexpr (R > 1) {
+            const std::uint32_t f4_per_row = nblk * 8U;  // 8 float4 per Q8 block
+            const std::uint32_t total_f4 = static_cast<std::uint32_t>(kSxTileR) * f4_per_row;
+            for (std::uint32_t idx = tid; idx < total_f4; idx += kQ8Warps * 32U) {
+                const std::uint32_t r = idx / f4_per_row;
+                const std::uint32_t f4_in_row = idx - r * f4_per_row;
+                const std::uint32_t blk = f4_in_row >> 3U;
+                const std::uint32_t sub4 = f4_in_row & 7U;
+                float4 xv = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+                if (r < rows) {
+                    xv = __ldg(reinterpret_cast<const float4*>(
+                                   x + static_cast<std::size_t>(r) * in_cols + static_cast<std::size_t>(b0) * 32U) +
+                               f4_in_row);
+                }
+                reinterpret_cast<float4*>(sx[r])[blk * 9U + sub4] = xv;
             }
-            __syncwarp();
-            if (b0 + kQ8ChunkBlocks32 < nb) prefetch_u4(b0 + kQ8ChunkBlocks32);
-        } else {
-            __syncwarp();
-            const std::uint32_t nh = bytes >> 1U;
-            const auto* src16 = reinterpret_cast<const std::uint16_t*>(wrow + static_cast<std::size_t>(b0) * 34U);
-            auto* dst16 = reinterpret_cast<std::uint16_t*>(s);
-            for (std::uint32_t i = lane; i < nh; i += 32U) dst16[i] = __ldcs(src16 + i);
-            __syncwarp();
         }
 
-        if (lane < nblk) {
-            const std::uint32_t off = lane * 34U;
-            const std::uint32_t cstart = off + 2U;
-            const std::uint32_t base = cstart & ~3U;
-            const std::uint32_t sh = (cstart & 3U) * 8U;
-            const std::uint32_t dword = lds_u32_q8(s + (off & ~3U));
-            const auto dbits = static_cast<std::uint16_t>((off & 3U) ? (dword >> 16U) : (dword & 0xFFFFU));
-            const float d = __half2float(__ushort_as_half(dbits));
+        if (active_row) {
+            if constexpr (Aligned16) {
+                const std::uint32_t rem = num_chunks - 1U - c;
+                if constexpr (kStages == 3U) {
+                    if (rem >= 2U) cp_async_wait<2>();
+                    else if (rem == 1U) cp_async_wait<1>();
+                    else cp_async_wait<0>();
+                } else {
+                    if (rem >= 1U) cp_async_wait<1>();
+                    else cp_async_wait<0>();
+                }
+                __syncwarp();
+            } else {
+                const std::uint32_t bytes = nblk * 34U;
+                const std::uint32_t nh = bytes >> 1U;
+                const auto* src16 = reinterpret_cast<const std::uint16_t*>(wrow + static_cast<std::size_t>(b0) * 34U);
+                auto* dst16 = reinterpret_cast<std::uint16_t*>(s);
+                for (std::uint32_t i = lane; i < nh; i += 32U) dst16[i] = __ldcs(src16 + i);
+                __syncwarp();
+            }
+        }
 
-            std::uint32_t wc[8];
-            std::uint32_t prev = lds_u32_q8(s + base);
+        if constexpr (R > 1) {
+            __syncthreads();
+        }
+
+        float d = 0.0F;
+        std::uint32_t wc[8];
+        if (active_row) {
+            if (lane < nblk) {
+                const std::uint32_t off = lane * 34U;
+                const std::uint32_t cstart = off + 2U;
+                const std::uint32_t base = cstart & ~3U;
+                const std::uint32_t sh = (cstart & 3U) * 8U;
+                const std::uint32_t dword = lds_u32_q8(s + (off & ~3U));
+                const auto dbits = static_cast<std::uint16_t>((off & 3U) ? (dword >> 16U) : (dword & 0xFFFFU));
+                d = __half2float(__ushort_as_half(dbits));
+
+                std::uint32_t prev = lds_u32_q8(s + base);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const std::uint32_t next = lds_u32_q8(s + base + 4U * static_cast<std::uint32_t>(j + 1));
-                wc[j] = __funnelshift_r(prev, next, sh);
-                prev = next;
+                for (int j = 0; j < 8; ++j) {
+                    const std::uint32_t next = lds_u32_q8(s + base + 4U * static_cast<std::uint32_t>(j + 1));
+                    wc[j] = __funnelshift_r(prev, next, sh);
+                    prev = next;
+                }
             }
 
-            const std::uint32_t col0 = (b0 + lane) * 32U;
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                if (static_cast<std::uint32_t>(r) < rows) {
-                    const float4* xp = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(r) * in_cols + col0);
+            // Immediately free stage[buf_idx][wib] and issue next async chunk BEFORE running the MAC loop!
+            if constexpr (Aligned16) {
+                __syncwarp();
+                if (c + kStages < num_chunks) {
+                    issue_chunk_async(c + kStages, buf_idx);
+                }
+            } else {
+                __syncwarp();
+            }
+
+            if (lane < nblk) {
+                if constexpr (R == 1) {
+                    const std::uint32_t col0 = (b0 + lane) * 32U;
+                    const float4* xp = reinterpret_cast<const float4*>(x + col0);
                     float ssum = dot4_s8_f4(wc[0], __ldg(xp + 0));
                     ssum = __fadd_rn(ssum, dot4_s8_f4(wc[1], __ldg(xp + 1)));
                     ssum = __fadd_rn(ssum, dot4_s8_f4(wc[2], __ldg(xp + 2)));
@@ -345,12 +435,93 @@ __global__ __launch_bounds__(kQ8Warps * 32U) void q8_linear_f32_multi_kernel(
                     ssum = __fadd_rn(ssum, dot4_s8_f4(wc[5], __ldg(xp + 5)));
                     ssum = __fadd_rn(ssum, dot4_s8_f4(wc[6], __ldg(xp + 6)));
                     ssum = __fadd_rn(ssum, dot4_s8_f4(wc[7], __ldg(xp + 7)));
-                    acc[r] = __fmaf_rn(d, ssum, acc[r]);
+                    acc[0] = __fmaf_rn(d, ssum, acc[0]);
+                } else {
+                    float ssum[kSxTileR];
+#pragma unroll
+                    for (int r = 0; r < kSxTileR; ++r) ssum[r] = 0.0F;
+                    const std::uint32_t sx_base4 = lane * 9U;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int iw = static_cast<int>(wc[j]);
+                        const float w0 = static_cast<float>((iw << 24) >> 24);
+                        const float w1 = static_cast<float>((iw << 16) >> 24);
+                        const float w2 = static_cast<float>((iw << 8) >> 24);
+                        const float w3 = static_cast<float>(iw >> 24);
+#pragma unroll
+                        for (int r = 0; r < kSxTileR; ++r) {
+                            const float4 x4 = reinterpret_cast<const float4*>(sx[r])[sx_base4 + static_cast<unsigned>(j)];
+                            float p = __fmul_rn(w0, x4.x);
+                            p = __fmaf_rn(w1, x4.y, p);
+                            p = __fmaf_rn(w2, x4.z, p);
+                            p = __fmaf_rn(w3, x4.w, p);
+                            ssum[r] = (j == 0) ? p : __fadd_rn(ssum[r], p);
+                        }
+                    }
+#pragma unroll
+                    for (int r = 0; r < kSxTileR; ++r) {
+                        acc[r] = __fmaf_rn(d, ssum[r], acc[r]);
+                    }
                 }
             }
         }
+
+        // For R in 5..8, stage second half of rows [4..R-1] into the same 18.4 KB sx buffer and reuse wc[0..7]!
+        if constexpr (R > 4) {
+            constexpr int kRemR = R - 4;
+            __syncthreads();
+            const std::uint32_t f4_per_row = nblk * 8U;
+            const std::uint32_t total_f4 = static_cast<std::uint32_t>(kRemR) * f4_per_row;
+            for (std::uint32_t idx = tid; idx < total_f4; idx += kQ8Warps * 32U) {
+                const std::uint32_t r = idx / f4_per_row;
+                const std::uint32_t f4_in_row = idx - r * f4_per_row;
+                const std::uint32_t blk = f4_in_row >> 3U;
+                const std::uint32_t sub4 = f4_in_row & 7U;
+                float4 xv = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+                if (4U + r < rows) {
+                    xv = __ldg(reinterpret_cast<const float4*>(
+                                   x + static_cast<std::size_t>(4U + r) * in_cols + static_cast<std::size_t>(b0) * 32U) +
+                               f4_in_row);
+                }
+                reinterpret_cast<float4*>(sx[r])[blk * 9U + sub4] = xv;
+            }
+            __syncthreads();
+
+            if (active_row && lane < nblk) {
+                float ssum[kRemR];
+#pragma unroll
+                for (int r = 0; r < kRemR; ++r) ssum[r] = 0.0F;
+                const std::uint32_t sx_base4 = lane * 9U;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int iw = static_cast<int>(wc[j]);
+                    const float w0 = static_cast<float>((iw << 24) >> 24);
+                    const float w1 = static_cast<float>((iw << 16) >> 24);
+                    const float w2 = static_cast<float>((iw << 8) >> 24);
+                    const float w3 = static_cast<float>(iw >> 24);
+#pragma unroll
+                    for (int r = 0; r < kRemR; ++r) {
+                        const float4 x4 = reinterpret_cast<const float4*>(sx[r])[sx_base4 + static_cast<unsigned>(j)];
+                        float p = __fmul_rn(w0, x4.x);
+                        p = __fmaf_rn(w1, x4.y, p);
+                        p = __fmaf_rn(w2, x4.z, p);
+                        p = __fmaf_rn(w3, x4.w, p);
+                        ssum[r] = (j == 0) ? p : __fadd_rn(ssum[r], p);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < kRemR; ++r) {
+                    acc[4 + r] = __fmaf_rn(d, ssum[r], acc[4 + r]);
+                }
+            }
+        }
+
+        if constexpr (R > 1) {
+            if (c + 1U < num_chunks) __syncthreads();
+        }
     }
 
+    if (!active_row) return;
     const float b_val = (ma.bias[seg] != nullptr) ? __ldg(ma.bias[seg] + o) : 0.0F;
     const std::uint32_t out_cols = ma.out[seg];
 #pragma unroll
@@ -366,57 +537,196 @@ __global__ __launch_bounds__(kQ8Warps * 32U) void q8_linear_f32_multi_kernel(
     }
 }
 
-// Per-head Q8_0 linear kernel (alignment-safe for width=192 -> 204 B/row and width=512 -> 544 B/row).
-template <int R>
-__global__ __launch_bounds__(kQ8Warps * 32U) void head_q8_linear_f32_kernel(
+// Fast single-chunk per-head Q8_0 linear kernel specialized for k_b (head_in=192, 16 rows/CTA = 2 rows/warp)
+// and v_b (head_in=512, 8 rows/CTA = 1 row/warp): minimal SMEM footprint (10 KB for k_b, 20 KB for v_b at R=8),
+// 16-byte coalesced cp.async.cg.shared.global weight loads overlapped with shared head activation sx SMEM staging.
+template <int R, unsigned HeadMaxElems, unsigned RowsPerWarp>
+__global__ __launch_bounds__(kHeadQ8Warps * 32U) void head_q8_linear_f32_fast_kernel(
     const std::uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
     std::uint32_t rows, std::uint32_t heads, std::uint32_t head_in, std::uint32_t head_out,
     std::uint32_t x_row_stride, std::uint32_t x_head_stride,
     std::uint32_t y_row_stride, std::uint32_t y_head_stride, bool round_bf16) {
-    __shared__ __align__(16) std::uint8_t stage[kQ8Warps][kQ8ChunkPadBytes];
-    const std::uint32_t wib = threadIdx.x >> 5U;
-    const std::uint32_t lane = threadIdx.x & 31U;
-    const std::uint32_t o = blockIdx.x * kQ8Warps + wib;
+    constexpr unsigned kCtaRows = kHeadQ8Warps * RowsPerWarp;
+    constexpr unsigned kMaxStageBytes = kCtaRows * (HeadMaxElems / 32U) * 34U;
+    __shared__ __align__(16) std::uint8_t stage[kMaxStageBytes];
+    __shared__ __align__(16) float sx[R][HeadMaxElems];
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wib = tid >> 5U;
+    const std::uint32_t lane = tid & 31U;
+    const std::uint32_t o_base = blockIdx.x * kCtaRows;
     const std::uint32_t h = blockIdx.y;
-    if (h >= heads || o >= head_out) return;
+    if (h >= heads) return;
 
     const std::uint32_t nb = head_in >> 5U;
     const std::size_t row_bytes = static_cast<std::size_t>(nb) * 34U;
+    const std::uint8_t* w_cta = w + (static_cast<std::size_t>(h) * head_out + o_base) * row_bytes;
+
+    // 8 * 34 = 272 is a multiple of 16, so kCtaRows * row_bytes is ALWAYS a multiple of 16 bytes!
+    const std::uint32_t total_u4 = static_cast<std::uint32_t>((static_cast<std::size_t>(kCtaRows) * row_bytes) >> 4U);
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(w_cta);
+    uint4* dst_u4 = reinterpret_cast<uint4*>(stage);
+    for (std::uint32_t i = tid; i < total_u4; i += kHeadQ8Warps * 32U) {
+        cp_async_cg_16(dst_u4 + i, src_u4 + i);
+    }
+    cp_async_commit();
+
+    const bool x_vec4 = ((x_row_stride & 3U) == 0U) && ((x_head_stride & 3U) == 0U) &&
+                        ((reinterpret_cast<std::uintptr_t>(x) & 15U) == 0U);
+    if (x_vec4) {
+        const std::uint32_t f4_per_row = head_in >> 2U;
+        const std::uint32_t total_f4 = static_cast<std::uint32_t>(R) * f4_per_row;
+        for (std::uint32_t i = tid; i < total_f4; i += kHeadQ8Warps * 32U) {
+            const std::uint32_t r = i / f4_per_row;
+            const std::uint32_t c4 = i - r * f4_per_row;
+            float4 xv = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+            if (r < rows) {
+                const float* xh = x + static_cast<std::size_t>(r) * x_row_stride +
+                                  static_cast<std::size_t>(h) * x_head_stride;
+                xv = __ldg(reinterpret_cast<const float4*>(xh) + c4);
+            }
+            reinterpret_cast<float4*>(sx[r])[c4] = xv;
+        }
+    } else {
+        const std::uint32_t total_f = static_cast<std::uint32_t>(R) * head_in;
+        for (std::uint32_t i = tid; i < total_f; i += kHeadQ8Warps * 32U) {
+            const std::uint32_t r = i / head_in;
+            const std::uint32_t c = i - r * head_in;
+            sx[r][c] = (r < rows) ? __ldg(x + static_cast<std::size_t>(r) * x_row_stride +
+                                          static_cast<std::size_t>(h) * x_head_stride + c)
+                                  : 0.0F;
+        }
+    }
+
+    cp_async_wait<0>();
+    __syncthreads();
+
+#pragma unroll
+    for (unsigned rp = 0U; rp < RowsPerWarp; ++rp) {
+        const std::uint32_t local_o = wib + rp * kHeadQ8Warps;
+        const std::uint32_t o = o_base + local_o;
+        const std::uint8_t* s_row = stage + static_cast<std::size_t>(local_o) * row_bytes;
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] = 0.0F;
+
+#pragma unroll 4
+        for (std::uint32_t bi = 0U; bi < nb; ++bi) {
+            const std::uint8_t* blk_p = s_row + bi * 34U;
+            const std::uint16_t d_bits = *reinterpret_cast<const std::uint16_t*>(blk_p);
+            const float d = __half2float(__ushort_as_half(d_bits));
+            const float wv = __fmul_rn(d, static_cast<float>(static_cast<std::int8_t>(blk_p[2U + lane])));
+            const std::uint32_t col = bi * 32U + lane;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                acc[r] = __fmaf_rn(wv, sx[r][col], acc[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (static_cast<std::uint32_t>(r) < rows) {
+                float v = warp_sum(acc[r]);
+                if (lane == 0U) {
+                    if (round_bf16) v = ::strix::numeric::round_to_bf16(v);
+                    y[static_cast<std::size_t>(r) * y_row_stride + static_cast<std::size_t>(h) * y_head_stride + o] = v;
+                }
+            }
+        }
+    }
+}
+
+// General per-head Q8_0 linear kernel (multi-chunk head_in > 512, non-multiple-of-8 head_out, or unaligned w).
+template <int R>
+__global__ __launch_bounds__(kHeadQ8Warps * 32U) void head_q8_linear_f32_kernel(
+    const std::uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
+    std::uint32_t rows, std::uint32_t heads, std::uint32_t head_in, std::uint32_t head_out,
+    std::uint32_t x_row_stride, std::uint32_t x_head_stride,
+    std::uint32_t y_row_stride, std::uint32_t y_head_stride, bool round_bf16) {
+    __shared__ __align__(16) std::uint8_t stage[2][kHeadQ8Warps * kQ8ChunkPadBytes];
+    __shared__ __align__(16) float sx[R][kQ8ChunkBlocks * 32U];
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wib = tid >> 5U;
+    const std::uint32_t lane = tid & 31U;
+    const std::uint32_t o_base = blockIdx.x * kHeadQ8Warps;
+    const std::uint32_t o = o_base + wib;
+    const std::uint32_t h = blockIdx.y;
+    if (h >= heads) return;
+
+    const bool active_row = (o < head_out);
+    const std::uint32_t nb = head_in >> 5U;
+    const std::size_t row_bytes = static_cast<std::size_t>(nb) * 34U;
     const std::uint8_t* wrow = w + (static_cast<std::size_t>(h) * head_out + o) * row_bytes;
-    std::uint8_t* s = stage[wib];
 
     float acc[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.0F;
 
-    for (std::uint32_t b0 = 0U; b0 < nb; b0 += kQ8ChunkBlocks) {
+    const std::uint32_t num_chunks = (nb + kQ8ChunkBlocks - 1U) / kQ8ChunkBlocks;
+    for (std::uint32_t c = 0U; c < num_chunks; ++c) {
+        const std::uint32_t b0 = c * kQ8ChunkBlocks;
         const std::uint32_t nblk = (nb - b0 < kQ8ChunkBlocks) ? (nb - b0) : kQ8ChunkBlocks;
-        const std::uint32_t nh = nblk * 17U;
-        const auto* src16 = reinterpret_cast<const std::uint16_t*>(wrow + static_cast<std::size_t>(b0) * 34U);
-        auto* dst16 = reinterpret_cast<std::uint16_t*>(s);
-        for (std::uint32_t i = lane; i < nh; i += 32U) dst16[i] = __ldcs(src16 + i);
-        __syncwarp();
+        const std::uint32_t chunk_elems = nblk * 32U;
+        const unsigned buf_idx = c & 1U;
+        if (active_row) {
+            const std::uint32_t bytes = nblk * 34U;
+            const std::uint8_t* src = wrow + static_cast<std::size_t>(b0) * 34U;
+            std::uint8_t* dst = stage[buf_idx] + static_cast<std::size_t>(wib) * kQ8ChunkPadBytes;
+            if (((reinterpret_cast<std::uintptr_t>(src) & 15U) == 0U) && ((bytes & 15U) == 0U)) {
+                const std::uint32_t v16 = bytes >> 4U;
+                const uint4* s4 = reinterpret_cast<const uint4*>(src);
+                uint4* d4 = reinterpret_cast<uint4*>(dst);
+                for (std::uint32_t i = lane; i < v16; i += 32U) cp_async_cg_16(d4 + i, s4 + i);
+                cp_async_commit();
+            } else if (((reinterpret_cast<std::uintptr_t>(src) & 3U) == 0U) && ((bytes & 3U) == 0U)) {
+                const std::uint32_t v4 = bytes >> 2U;
+                const auto* s32 = reinterpret_cast<const std::uint32_t*>(src);
+                auto* d32 = reinterpret_cast<std::uint32_t*>(dst);
+                for (std::uint32_t i = lane; i < v4; i += 32U) d32[i] = __ldcs(s32 + i);
+            } else {
+                const std::uint32_t nh = bytes >> 1U;
+                const auto* s16 = reinterpret_cast<const std::uint16_t*>(src);
+                auto* d16 = reinterpret_cast<std::uint16_t*>(dst);
+                for (std::uint32_t i = lane; i < nh; i += 32U) d16[i] = __ldcs(s16 + i);
+            }
+        }
 
+        const std::uint32_t total_f = static_cast<std::uint32_t>(R) * chunk_elems;
+        for (std::uint32_t i = tid; i < total_f; i += kHeadQ8Warps * 32U) {
+            const std::uint32_t r = i / chunk_elems;
+            const std::uint32_t ci = i - r * chunk_elems;
+            sx[r][ci] = (r < rows) ? __ldg(x + static_cast<std::size_t>(r) * x_row_stride +
+                                           static_cast<std::size_t>(h) * x_head_stride + b0 * 32U + ci)
+                                   : 0.0F;
+        }
+        if (active_row) {
+            const std::uint32_t bytes = nblk * 34U;
+            const std::uint8_t* src = wrow + static_cast<std::size_t>(b0) * 34U;
+            if (((reinterpret_cast<std::uintptr_t>(src) & 15U) == 0U) && ((bytes & 15U) == 0U)) {
+                cp_async_wait<0>();
+            }
+        }
+        __syncthreads();
+
+        if (active_row) {
+            const std::uint8_t* s_row = stage[buf_idx] + static_cast<std::size_t>(wib) * kQ8ChunkPadBytes;
 #pragma unroll 4
-        for (std::uint32_t bi = 0U; bi < nblk; ++bi) {
-            const std::uint8_t* blk_p = s + bi * 34U;
-            const std::uint16_t d_bits = static_cast<std::uint16_t>(blk_p[0]) |
-                                         (static_cast<std::uint16_t>(blk_p[1]) << 8U);
-            const float d = __half2float(__ushort_as_half(d_bits));
-            const float wv = __fmul_rn(d, static_cast<float>(static_cast<std::int8_t>(blk_p[2U + lane])));
-            const std::uint32_t col = (b0 + bi) * 32U + lane;
+            for (std::uint32_t bi = 0U; bi < nblk; ++bi) {
+                const std::uint8_t* blk_p = s_row + bi * 34U;
+                const std::uint16_t d_bits = *reinterpret_cast<const std::uint16_t*>(blk_p);
+                const float d = __half2float(__ushort_as_half(d_bits));
+                const float wv = __fmul_rn(d, static_cast<float>(static_cast<std::int8_t>(blk_p[2U + lane])));
+                const std::uint32_t col = bi * 32U + lane;
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
-                if (static_cast<std::uint32_t>(r) < rows) {
-                    const float xv = __ldg(x + static_cast<std::size_t>(r) * x_row_stride +
-                                           static_cast<std::size_t>(h) * x_head_stride + col);
-                    acc[r] = __fmaf_rn(wv, xv, acc[r]);
+                for (int r = 0; r < R; ++r) {
+                    acc[r] = __fmaf_rn(wv, sx[r][col], acc[r]);
                 }
             }
         }
-        __syncwarp();
+        if (c + 1U < num_chunks) __syncthreads();
     }
 
+    if (!active_row) return;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         if (static_cast<std::uint32_t>(r) < rows) {
@@ -429,13 +739,14 @@ __global__ __launch_bounds__(kQ8Warps * 32U) void head_q8_linear_f32_kernel(
     }
 }
 
-// ---- 7. Absorbed MLA Attention (multi-head-per-CTA shared KV + Split-KV + learnable sinks) -------------------------
+// ---- 7. Absorbed MLA Attention (multi-head & multi-row shared-KV + cp.async double-buffer + Split-KV) --------------
 
 constexpr unsigned kMlaLat = 512U;
 constexpr unsigned kMlaRow = 576U;         // 512 + 64
-constexpr unsigned kMlaHeadsPerCta = 4U;   // 4 warps = 128 threads
-constexpr unsigned kMlaTileK = 8U;         // 8 * 576 * 2 B = 9216 B SMEM
+constexpr unsigned kMlaHeadsPerCta = 4U;   // 4 warps = 128 threads (for R=1 & per-row sparse)
+constexpr unsigned kMlaTileK = 8U;         // 8 * 576 * 2 B = 9216 B per buffer (18 KB double-buffered)
 
+// Single-row (and per-row independent sparse list) split-KV attention kernel with 2-stage cp.async KV double-buffering.
 __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
     const std::uint16_t* __restrict__ qt, const std::uint16_t* __restrict__ latent,
     const float* __restrict__ sinks, float* __restrict__ out,
@@ -445,7 +756,7 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
     std::uint32_t window, std::uint32_t ring_mask, std::uint32_t num_splits, float scale,
     bool shared_sparse_list, const std::uint32_t* __restrict__ slot_ids,
     const std::uint32_t* __restrict__ positions, std::size_t latent_slot_stride) {
-    __shared__ __align__(16) std::uint16_t s_kv[kMlaTileK][kMlaRow];
+    __shared__ __align__(16) std::uint16_t s_kv[2][kMlaTileK][kMlaRow];
     const std::uint32_t wib = threadIdx.x >> 5U;
     const std::uint32_t lane = threadIdx.x & 31U;
     const std::uint32_t h = blockIdx.x * kMlaHeadsPerCta + wib;
@@ -515,9 +826,8 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
         sparse_lists ? (shared_sparse_list ? sparse_lists : (sparse_lists + static_cast<std::size_t>(r) * list_stride))
                      : nullptr;
 
-    // 576 uint16 = 72 uint4 per row.
     constexpr unsigned kU4PerRow = kMlaRow / 8U;  // 72
-    for (std::uint32_t t0 = t_begin; t0 < t_end; t0 += kMlaTileK) {
+    auto issue_kv_tile = [&](std::uint32_t t0, unsigned buf_idx) {
         const std::uint32_t tk_n = (t_end - t0 < kMlaTileK) ? (t_end - t0) : kMlaTileK;
         const std::uint32_t total_u4 = tk_n * kU4PerRow;
         for (std::uint32_t idx = threadIdx.x; idx < total_u4; idx += kMlaHeadsPerCta * 32U) {
@@ -535,13 +845,29 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
                 slot = (win_begin + t) & ring_mask;
             }
             const uint4* src = reinterpret_cast<const uint4*>(row_latent + static_cast<std::size_t>(slot) * kMlaRow);
-            reinterpret_cast<uint4*>(s_kv[ti])[u4i] = __ldg(src + u4i);
+            cp_async_cg_16(reinterpret_cast<uint4*>(s_kv[buf_idx][ti]) + u4i, src + u4i);
+        }
+        cp_async_commit();
+    };
+
+    const std::uint32_t num_tiles = (t_end - t_begin + kMlaTileK - 1U) / kMlaTileK;
+    issue_kv_tile(t_begin, 0U);
+
+    for (std::uint32_t tile = 0U; tile < num_tiles; ++tile) {
+        const std::uint32_t t0 = t_begin + tile * kMlaTileK;
+        const std::uint32_t tk_n = (t_end - t0 < kMlaTileK) ? (t_end - t0) : kMlaTileK;
+        const unsigned cur = tile & 1U;
+        if (tile + 1U < num_tiles) {
+            issue_kv_tile(t0 + kMlaTileK, cur ^ 1U);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
         }
         __syncthreads();
 
         if (h < heads) {
             for (std::uint32_t ti = 0U; ti < tk_n; ++ti) {
-                const std::uint16_t* kptr = s_kv[ti];
+                const std::uint16_t* kptr = s_kv[cur][ti];
                 float kv_lat[16];
                 float dot = 0.0F;
 #pragma unroll
@@ -565,7 +891,7 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
                 }
             }
         }
-        __syncthreads();
+        if (tile + 1U < num_tiles) __syncthreads();
     }
 
     if (h >= heads) return;
@@ -595,7 +921,196 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
     }
 }
 
-__global__ __launch_bounds__(256) void mla_attn_reduce_kernel(
+// Shared-KV Multi-Row MLA Attention kernel for R=2..8 (dense causal, sliding window ring, and DFly2 shared sparse):
+//   - 1 warp per (head, row) -> lean register footprint identical to R=1 (zero register spills, high occupancy!).
+//   - 2-stage cp.async.cg.shared.global KV double-buffer (18 KB SMEM) shared across ALL R rows in the CTA:
+//       * R=2:    TileH=2, Warps=4 (128 threads) -> 2 heads x 2 rows = 4 queries/KV load, 2x row sharing
+//       * R=3..4: TileH=1, Warps=4 (128 threads) -> 1 head  x 4 rows = 4 queries/KV load, 4x row sharing, high CTA count
+//       * R=5..8: TileH=1, Warps=8 (256 threads) -> 1 head  x 8 rows = 8 queries/KV load, 8x row sharing, 2x fewer KV loads
+template <unsigned TileH, unsigned Warps>
+__global__ __launch_bounds__(Warps * 32U) void mla_attn_split_multirow_kernel(
+    const std::uint16_t* __restrict__ qt, const std::uint16_t* __restrict__ latent,
+    const float* __restrict__ sinks, float* __restrict__ out,
+    float* __restrict__ split_m, float* __restrict__ split_l, float* __restrict__ split_o,
+    const std::uint32_t* __restrict__ sparse_lists, const std::uint32_t* __restrict__ sparse_counts,
+    std::uint32_t rows, std::uint32_t heads, std::uint32_t pos0,
+    std::uint32_t window, std::uint32_t ring_mask, std::uint32_t num_splits, float scale,
+    bool shared_sparse_list) {
+    static_assert(TileH == 1U || TileH == 2U);
+    static_assert(Warps == 4U || Warps == 8U);
+    constexpr unsigned kRowsPerTile = Warps / TileH;
+
+    __shared__ __align__(16) std::uint16_t s_kv[2][kMlaTileK][kMlaRow];
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wib = tid >> 5U;
+    const std::uint32_t lane = tid & 31U;
+    const std::uint32_t h_local = wib / kRowsPerTile;
+    const std::uint32_t r = wib - h_local * kRowsPerTile;
+    const std::uint32_t h = blockIdx.x * TileH + h_local;
+    const std::uint32_t sp = blockIdx.y;
+
+    std::uint32_t u_total = 0U;
+    std::uint32_t base_sparse_cnt = 0U;
+    std::uint32_t u_begin = 0U;
+    if (sparse_lists != nullptr && shared_sparse_list) {
+        base_sparse_cnt = sparse_counts[0];
+        u_total = base_sparse_cnt + rows;
+    } else if (window != 0U) {
+        u_begin = (pos0 + 1U > window) ? (pos0 + 1U - window) : 0U;
+        u_total = (pos0 + rows) - u_begin;
+    } else {
+        u_total = pos0 + rows;
+    }
+
+    constexpr std::uint32_t kMlaSplitChunk = 64U;
+    const std::uint32_t chunk = (num_splits == 1U)
+        ? u_total
+        : ((u_total <= num_splits * kMlaSplitChunk) ? kMlaSplitChunk : ((u_total + num_splits - 1U) / num_splits));
+    const std::uint32_t t_begin = sp * chunk;
+    const std::uint32_t t_end = (t_begin + chunk < u_total) ? (t_begin + chunk) : u_total;
+
+    const bool valid = (h < heads) && (r < rows);
+    std::uint32_t r_min_t = 0U;
+    std::uint32_t r_max_t = 0U;
+    if (sparse_lists != nullptr && shared_sparse_list) {
+        r_min_t = 0U;
+        r_max_t = base_sparse_cnt + r + 1U;
+    } else if (window != 0U) {
+        const std::uint32_t pos = pos0 + r;
+        const std::uint32_t wb = (pos + 1U > window) ? (pos + 1U - window) : 0U;
+        r_min_t = wb - u_begin;
+        r_max_t = (pos + 1U) - u_begin;
+    } else {
+        r_min_t = 0U;
+        r_max_t = pos0 + r + 1U;
+    }
+
+    if (t_begin >= t_end) {
+        if (num_splits > 1U && valid) {
+            const std::size_t sp_idx = (static_cast<std::size_t>(r) * heads + h) * num_splits + sp;
+            if (lane == 0U) {
+                split_m[sp_idx] = -1e38F;
+                split_l[sp_idx] = 0.0F;
+            }
+            float* dst = split_o + sp_idx * kMlaLat;
+#pragma unroll
+            for (unsigned i = 0U; i < 16U; ++i) dst[lane + i * 32U] = 0.0F;
+        }
+        return;
+    }
+
+    float qreg[18];
+    float oreg[16];
+    if (valid) {
+        const std::uint16_t* qptr = qt + (static_cast<std::size_t>(r) * heads + h) * kMlaRow;
+#pragma unroll
+        for (unsigned i = 0U; i < 18U; ++i) {
+            qreg[i] = bf16_u16_to_f32(__ldg(qptr + lane + i * 32U));
+        }
+    } else {
+#pragma unroll
+        for (unsigned i = 0U; i < 18U; ++i) qreg[i] = 0.0F;
+    }
+#pragma unroll
+    for (unsigned i = 0U; i < 16U; ++i) oreg[i] = 0.0F;
+
+    float m = -1e38F;
+    float l = 0.0F;
+
+    constexpr unsigned kU4PerRow = kMlaRow / 8U;  // 72
+    auto issue_kv_tile = [&](std::uint32_t t0, unsigned buf_idx) {
+        const std::uint32_t tk_n = (t_end - t0 < kMlaTileK) ? (t_end - t0) : kMlaTileK;
+        const std::uint32_t total_u4 = tk_n * kU4PerRow;
+        for (std::uint32_t idx = tid; idx < total_u4; idx += Warps * 32U) {
+            const std::uint32_t ti = idx / kU4PerRow;
+            const std::uint32_t u4i = idx - ti * kU4PerRow;
+            const std::uint32_t t = t0 + ti;
+            std::uint32_t slot = t;
+            if (sparse_lists != nullptr && shared_sparse_list) {
+                slot = (t >= base_sparse_cnt) ? (pos0 + (t - base_sparse_cnt)) : sparse_lists[t];
+            } else if (window != 0U) {
+                slot = (u_begin + t) & ring_mask;
+            }
+            const uint4* src = reinterpret_cast<const uint4*>(latent + static_cast<std::size_t>(slot) * kMlaRow);
+            cp_async_cg_16(reinterpret_cast<uint4*>(s_kv[buf_idx][ti]) + u4i, src + u4i);
+        }
+        cp_async_commit();
+    };
+
+    const std::uint32_t num_tiles = (t_end - t_begin + kMlaTileK - 1U) / kMlaTileK;
+    issue_kv_tile(t_begin, 0U);
+
+    for (std::uint32_t tile = 0U; tile < num_tiles; ++tile) {
+        const std::uint32_t t0 = t_begin + tile * kMlaTileK;
+        const std::uint32_t tk_n = (t_end - t0 < kMlaTileK) ? (t_end - t0) : kMlaTileK;
+        const unsigned cur = tile & 1U;
+        if (tile + 1U < num_tiles) {
+            issue_kv_tile(t0 + kMlaTileK, cur ^ 1U);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        if (valid) {
+            for (std::uint32_t ti = 0U; ti < tk_n; ++ti) {
+                const std::uint32_t t = t0 + ti;
+                if (t < r_min_t || t >= r_max_t) continue;
+                const std::uint16_t* kptr = s_kv[cur][ti];
+                float kv_lat[16];
+                float dot = 0.0F;
+#pragma unroll
+                for (unsigned i = 0U; i < 16U; ++i) {
+                    const float kv = bf16_u16_to_f32(kptr[lane + i * 32U]);
+                    kv_lat[i] = kv;
+                    dot = __fmaf_rn(qreg[i], kv, dot);
+                }
+                dot = __fmaf_rn(qreg[16], bf16_u16_to_f32(kptr[lane + 16U * 32U]), dot);
+                dot = __fmaf_rn(qreg[17], bf16_u16_to_f32(kptr[lane + 17U * 32U]), dot);
+
+                const float score = warp_sum(dot) * scale;
+                const float m_new = (score > m) ? score : m;
+                const float alpha = (l > 0.0F) ? ::strix::numeric::declared_exp(m - m_new) : 0.0F;
+                const float p = ::strix::numeric::declared_exp(score - m_new);
+                l = l * alpha + p;
+                m = m_new;
+#pragma unroll
+                for (unsigned i = 0U; i < 16U; ++i) {
+                    oreg[i] = __fmaf_rn(p, kv_lat[i], oreg[i] * alpha);
+                }
+            }
+        }
+        if (tile + 1U < num_tiles) __syncthreads();
+    }
+
+    if (!valid) return;
+
+    if (num_splits == 1U) {
+        const float sink = sinks[h];
+        const float m_fin = (l > 0.0F && m > sink) ? m : sink;
+        const float alpha = (l > 0.0F) ? ::strix::numeric::declared_exp(m - m_fin) : 0.0F;
+        const float l_fin = ::strix::numeric::declared_exp(sink - m_fin) + l * alpha;
+        const float inv_l = 1.0F / l_fin;
+        float* dst = out + (static_cast<std::size_t>(r) * heads + h) * kMlaLat;
+#pragma unroll
+        for (unsigned i = 0U; i < 16U; ++i) {
+            dst[lane + i * 32U] = __fmaf_rn(oreg[i], alpha, 0.0F) * inv_l;
+        }
+    } else {
+        const std::size_t sp_idx = (static_cast<std::size_t>(r) * heads + h) * num_splits + sp;
+        if (lane == 0U) {
+            split_m[sp_idx] = m;
+            split_l[sp_idx] = l;
+        }
+        float* dst = split_o + sp_idx * kMlaLat;
+#pragma unroll
+        for (unsigned i = 0U; i < 16U; ++i) {
+            dst[lane + i * 32U] = oreg[i];
+        }
+    }
+}
+
+__global__ __launch_bounds__(128) void mla_attn_reduce_kernel(
     const float* __restrict__ split_m, const float* __restrict__ split_l,
     const float* __restrict__ split_o, const float* __restrict__ sinks,
     float* __restrict__ out, std::uint32_t heads, std::uint32_t num_splits) {
@@ -627,16 +1142,21 @@ __global__ __launch_bounds__(256) void mla_attn_reduce_kernel(
     __syncthreads();
 
     const float inv_l = s_inv_l;
-    float* dst = out + (static_cast<std::size_t>(r) * heads + h) * kMlaLat;
-    for (std::uint32_t d = threadIdx.x; d < kMlaLat; d += 256U) {
-        float acc = 0.0F;
+    float4* dst4 = reinterpret_cast<float4*>(out + (static_cast<std::size_t>(r) * heads + h) * kMlaLat);
+    if (threadIdx.x < (kMlaLat >> 2U)) {
+        const std::uint32_t d4 = threadIdx.x;
+        float4 acc = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
         for (std::uint32_t sp = 0U; sp < num_splits; ++sp) {
             const float w = s_w[sp];
             if (w > 0.0F) {
-                acc = __fmaf_rn(split_o[(base_sp + sp) * kMlaLat + d], w, acc);
+                const float4 v = reinterpret_cast<const float4*>(split_o + (base_sp + sp) * kMlaLat)[d4];
+                acc.x = __fmaf_rn(v.x, w, acc.x);
+                acc.y = __fmaf_rn(v.y, w, acc.y);
+                acc.z = __fmaf_rn(v.z, w, acc.z);
+                acc.w = __fmaf_rn(v.w, w, acc.w);
             }
         }
-        dst[d] = acc * inv_l;
+        dst4[d4] = make_float4(acc.x * inv_l, acc.y * inv_l, acc.z * inv_l, acc.w * inv_l);
     }
 }
 
@@ -1140,20 +1660,40 @@ cudaError_t enqueue_head_q8_linear_f32(const std::uint8_t* w, const float* x, fl
     if (!w || !x || !y || rows == 0U || heads == 0U || head_in == 0U || (head_in % 32U) != 0U || head_out == 0U) {
         return cudaErrorInvalidValue;
     }
-    const dim3 grid((head_out + kQ8Warps - 1U) / kQ8Warps, heads);
+    const bool w_aligned16 = (reinterpret_cast<std::uintptr_t>(w) & 15U) == 0U;
+    const bool fast_small = w_aligned16 && (head_in <= 256U) && ((head_out % (kHeadQ8Warps * 2U)) == 0U);
+    const bool fast_med = !fast_small && w_aligned16 && (head_in <= 512U) && ((head_out % kHeadQ8Warps) == 0U);
+    const dim3 grid_fast_small(head_out / (kHeadQ8Warps * 2U), heads);
+    const dim3 grid_std((head_out + kHeadQ8Warps - 1U) / kHeadQ8Warps, heads);
+
     for (std::uint32_t r0 = 0U; r0 < rows; r0 += 8U) {
         const std::uint32_t nr = (rows - r0 < 8U) ? (rows - r0) : 8U;
         const float* xr = x + static_cast<std::size_t>(r0) * x_row_stride;
         float* yr = y + static_cast<std::size_t>(r0) * y_row_stride;
+        auto launch_r = [&]<int NR>() {
+            if (fast_small) {
+                head_q8_linear_f32_fast_kernel<NR, 256U, 2U><<<grid_fast_small, kHeadQ8Warps * 32U, 0, stream>>>(
+                    w, xr, yr, static_cast<std::uint32_t>(NR), heads, head_in, head_out,
+                    x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16);
+            } else if (fast_med) {
+                head_q8_linear_f32_fast_kernel<NR, 512U, 1U><<<grid_std, kHeadQ8Warps * 32U, 0, stream>>>(
+                    w, xr, yr, static_cast<std::uint32_t>(NR), heads, head_in, head_out,
+                    x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16);
+            } else {
+                head_q8_linear_f32_kernel<NR><<<grid_std, kHeadQ8Warps * 32U, 0, stream>>>(
+                    w, xr, yr, static_cast<std::uint32_t>(NR), heads, head_in, head_out,
+                    x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16);
+            }
+        };
         switch (nr) {
-        case 1: head_q8_linear_f32_kernel<1><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 1U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
-        case 2: head_q8_linear_f32_kernel<2><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 2U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
-        case 3: head_q8_linear_f32_kernel<3><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 3U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
-        case 4: head_q8_linear_f32_kernel<4><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 4U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
-        case 5: head_q8_linear_f32_kernel<5><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 5U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
-        case 6: head_q8_linear_f32_kernel<6><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 6U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
-        case 7: head_q8_linear_f32_kernel<7><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 7U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
-        default: head_q8_linear_f32_kernel<8><<<grid, kQ8Warps * 32U, 0, stream>>>(w, xr, yr, 8U, heads, head_in, head_out, x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16); break;
+        case 1: launch_r.template operator()<1>(); break;
+        case 2: launch_r.template operator()<2>(); break;
+        case 3: launch_r.template operator()<3>(); break;
+        case 4: launch_r.template operator()<4>(); break;
+        case 5: launch_r.template operator()<5>(); break;
+        case 6: launch_r.template operator()<6>(); break;
+        case 7: launch_r.template operator()<7>(); break;
+        default: launch_r.template operator()<8>(); break;
         }
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
     }
@@ -1164,11 +1704,15 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
     if (!p.qt || !p.latent || !p.sinks || !p.out || p.rows == 0U || p.heads == 0U) {
         return cudaErrorInvalidValue;
     }
+    const bool shared_kv_multirow = (p.positions == nullptr) && (p.slot_ids == nullptr) &&
+                                    (p.rows >= 2U) && (p.rows <= 8U) &&
+                                    (p.sparse_lists == nullptr || p.shared_sparse_list);
     std::uint32_t max_kv = (p.positions != nullptr) ? (p.max_pos + 1U) : (p.pos0 + p.rows);
     if (p.sparse_lists != nullptr) {
         max_kv = p.shared_sparse_list ? (p.list_stride + p.rows) : p.list_stride;
     } else if (p.window != 0U) {
-        max_kv = std::min(max_kv, p.window);
+        const std::uint32_t eff_win = shared_kv_multirow ? (p.window + p.rows - 1U) : p.window;
+        max_kv = std::min(max_kv, eff_win);
     }
 
     constexpr std::uint32_t kMlaSplitChunk = 64U;
@@ -1178,16 +1722,38 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
         num_splits = std::clamp((max_kv + kMlaSplitChunk - 1U) / kMlaSplitChunk, 1U, cap);
     }
 
-    const dim3 split_grid((p.heads + kMlaHeadsPerCta - 1U) / kMlaHeadsPerCta, num_splits, p.rows);
-    mla_attn_split_kernel<<<split_grid, kMlaHeadsPerCta * 32U, 0, stream>>>(
-        p.qt, p.latent, p.sinks, p.out, p.split_m, p.split_l, p.split_o,
-        p.sparse_lists, p.sparse_counts, p.list_stride, p.heads, p.pos0,
-        p.window, p.ring_mask, num_splits, p.scale, p.shared_sparse_list,
-        p.slot_ids, p.positions, p.latent_slot_stride);
+    if (shared_kv_multirow) {
+        if (p.rows <= 2U) {
+            const dim3 split_grid((p.heads + 1U) / 2U, num_splits, 1U);
+            mla_attn_split_multirow_kernel<2U, 4U><<<split_grid, 128U, 0, stream>>>(
+                p.qt, p.latent, p.sinks, p.out, p.split_m, p.split_l, p.split_o,
+                p.sparse_lists, p.sparse_counts, p.rows, p.heads, p.pos0,
+                p.window, p.ring_mask, num_splits, p.scale, p.shared_sparse_list);
+        } else if (p.rows <= 4U) {
+            const dim3 split_grid(p.heads, num_splits, 1U);
+            mla_attn_split_multirow_kernel<1U, 4U><<<split_grid, 128U, 0, stream>>>(
+                p.qt, p.latent, p.sinks, p.out, p.split_m, p.split_l, p.split_o,
+                p.sparse_lists, p.sparse_counts, p.rows, p.heads, p.pos0,
+                p.window, p.ring_mask, num_splits, p.scale, p.shared_sparse_list);
+        } else {
+            const dim3 split_grid(p.heads, num_splits, 1U);
+            mla_attn_split_multirow_kernel<1U, 8U><<<split_grid, 256U, 0, stream>>>(
+                p.qt, p.latent, p.sinks, p.out, p.split_m, p.split_l, p.split_o,
+                p.sparse_lists, p.sparse_counts, p.rows, p.heads, p.pos0,
+                p.window, p.ring_mask, num_splits, p.scale, p.shared_sparse_list);
+        }
+    } else {
+        const dim3 split_grid((p.heads + kMlaHeadsPerCta - 1U) / kMlaHeadsPerCta, num_splits, p.rows);
+        mla_attn_split_kernel<<<split_grid, kMlaHeadsPerCta * 32U, 0, stream>>>(
+            p.qt, p.latent, p.sinks, p.out, p.split_m, p.split_l, p.split_o,
+            p.sparse_lists, p.sparse_counts, p.list_stride, p.heads, p.pos0,
+            p.window, p.ring_mask, num_splits, p.scale, p.shared_sparse_list,
+            p.slot_ids, p.positions, p.latent_slot_stride);
+    }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
 
     if (num_splits > 1U) {
-        mla_attn_reduce_kernel<<<dim3(p.heads, p.rows), 256U, 0, stream>>>(
+        mla_attn_reduce_kernel<<<dim3(p.heads, p.rows), 128U, 0, stream>>>(
             p.split_m, p.split_l, p.split_o, p.sinks, p.out, p.heads, num_splits);
         return cudaGetLastError();
     }

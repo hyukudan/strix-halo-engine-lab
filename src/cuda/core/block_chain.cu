@@ -56,6 +56,28 @@ constexpr unsigned blocks_for(std::size_t n) noexcept {
     return static_cast<unsigned>((n + 255U) / 256U);
 }
 
+// Exact IEEE binary32 magic-bias unpack + FMA dot of 8 offset-8 4-bit nibbles (q = nibble - 8 in [-8, +7]).
+__device__ __forceinline__ float dot8_nibble_f32(std::uint32_t packed, float4 x0, float4 x1) {
+    constexpr float kBias = 8388616.0F;
+    const float q0 = __fsub_rn(__uint_as_float(0x4B000000U | (packed & 0xFU)), kBias);
+    const float q1 = __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> 4U) & 0xFU)), kBias);
+    const float q2 = __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> 8U) & 0xFU)), kBias);
+    const float q3 = __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> 12U) & 0xFU)), kBias);
+    const float q4 = __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> 16U) & 0xFU)), kBias);
+    const float q5 = __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> 20U) & 0xFU)), kBias);
+    const float q6 = __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> 24U) & 0xFU)), kBias);
+    const float q7 = __fsub_rn(__uint_as_float(0x4B000000U | (packed >> 28U)), kBias);
+    float s = __fmul_rn(q0, x0.x);
+    s = __fmaf_rn(q1, x0.y, s);
+    s = __fmaf_rn(q2, x0.z, s);
+    s = __fmaf_rn(q3, x0.w, s);
+    s = __fmaf_rn(q4, x1.x, s);
+    s = __fmaf_rn(q5, x1.y, s);
+    s = __fmaf_rn(q6, x1.z, s);
+    s = __fmaf_rn(q7, x1.w, s);
+    return s;
+}
+
 template <LogitCorrWeightFormat Fmt>
 __global__ __launch_bounds__(256) void full_vocab_lc_argmax_partials_kernel(
     const float* __restrict__ base_logits_row, const std::uint8_t* __restrict__ lc_out,
@@ -66,7 +88,7 @@ __global__ __launch_bounds__(256) void full_vocab_lc_argmax_partials_kernel(
     constexpr unsigned kRowsPerBlock = kThreads / kGroupLanes;
     constexpr unsigned kMaxSharedLat = 512U;
 
-    __shared__ float s_lat[kMaxSharedLat];
+    __shared__ __align__(16) float s_lat[kMaxSharedLat];
     __shared__ ::strix::head_argmax::Pick s_part[kRowsPerBlock];
 
     const bool use_shared_lat = lc_rank <= kMaxSharedLat;
@@ -95,61 +117,167 @@ __global__ __launch_bounds__(256) void full_vocab_lc_argmax_partials_kernel(
 
     ::strix::head_argmax::Pick best{};
     const std::uint32_t grid_rows = gridDim.x * kRowsPerBlock;
-    for (std::uint32_t row = blockIdx.x * kRowsPerBlock + group; row < vocab; row += grid_rows) {
-        const std::uint8_t* const rptr = lc_out + static_cast<std::size_t>(row) * row_stride;
-        float acc = 0.0F;
-        if constexpr (Fmt == LogitCorrWeightFormat::int4_g128) {
-            for (std::uint32_t g = 0U; g < lc_rank; g += ::strix::weight::int4_g128::kGroupSize) {
-                const std::uint8_t* const blk =
-                    rptr + static_cast<std::size_t>(g / ::strix::weight::int4_g128::kGroupSize) *
-                               ::strix::weight::int4_g128::kRowBlockBytes;
-                const std::uint32_t scale_bits =
-                    static_cast<std::uint32_t>(blk[0]) | (static_cast<std::uint32_t>(blk[1]) << 8U) |
-                    (static_cast<std::uint32_t>(blk[2]) << 16U) | (static_cast<std::uint32_t>(blk[3]) << 24U);
-                const float scale = __uint_as_float(scale_bits);
-                const std::uint8_t* const wp = blk + 4U + static_cast<std::size_t>(lane) * 4U;
-                const std::uint32_t word =
-                    static_cast<std::uint32_t>(wp[0]) | (static_cast<std::uint32_t>(wp[1]) << 8U) |
-                    (static_cast<std::uint32_t>(wp[2]) << 16U) | (static_cast<std::uint32_t>(wp[3]) << 24U);
-                const std::uint32_t c0 = g + lane * 8U;
-                float gsum = 0.0F;
-#pragma unroll
-                for (unsigned j = 0U; j < 8U; ++j) {
-                    const int q = ::strix::weight::int4_g128::decode_nibble(word, j);
-                    gsum = gsum + static_cast<float>(q) * lat[c0 + j];
+
+    if constexpr (Fmt == LogitCorrWeightFormat::int4_g128) {
+        const bool aligned4 = ((reinterpret_cast<std::uintptr_t>(lc_out) & 3U) == 0U);
+        const bool lat_aligned16 = use_shared_lat || ((reinterpret_cast<std::uintptr_t>(lat) & 15U) == 0U);
+        // Common DFly2 fast path: lc_rank == 128 (1 group/row) -> keep lane's 8 lat floats in registers!
+        if (lc_rank == ::strix::weight::int4_g128::kGroupSize && aligned4 && lat_aligned16) {
+            const float4* const lat4 = reinterpret_cast<const float4*>(lat);
+            const float4 x0 = lat4[lane * 2U];
+            const float4 x1 = lat4[lane * 2U + 1U];
+            std::uint32_t row = blockIdx.x * kRowsPerBlock + group;
+            // Unroll 2 rows in flight per half-warp for 2x L2 MLP.
+            for (; row + grid_rows < vocab; row += 2U * grid_rows) {
+                const std::uint8_t* const blk0 = lc_out + static_cast<std::size_t>(row) * row_stride;
+                const std::uint8_t* const blk1 = lc_out + static_cast<std::size_t>(row + grid_rows) * row_stride;
+                const float sc0 = __ldg(reinterpret_cast<const float*>(blk0));
+                const std::uint32_t w0 = __ldg(reinterpret_cast<const std::uint32_t*>(blk0 + 4U) + lane);
+                const float sc1 = __ldg(reinterpret_cast<const float*>(blk1));
+                const std::uint32_t w1 = __ldg(reinterpret_cast<const std::uint32_t*>(blk1 + 4U) + lane);
+                float a0 = __fmul_rn(dot8_nibble_f32(w0, x0, x1), sc0);
+                float a1 = __fmul_rn(dot8_nibble_f32(w1, x0, x1), sc1);
+                a0 = __fadd_rn(a0, __shfl_down_sync(half_mask, a0, 8U, 16));
+                a0 = __fadd_rn(a0, __shfl_down_sync(half_mask, a0, 4U, 16));
+                a0 = __fadd_rn(a0, __shfl_down_sync(half_mask, a0, 2U, 16));
+                a0 = __fadd_rn(a0, __shfl_down_sync(half_mask, a0, 1U, 16));
+                a1 = __fadd_rn(a1, __shfl_down_sync(half_mask, a1, 8U, 16));
+                a1 = __fadd_rn(a1, __shfl_down_sync(half_mask, a1, 4U, 16));
+                a1 = __fadd_rn(a1, __shfl_down_sync(half_mask, a1, 2U, 16));
+                a1 = __fadd_rn(a1, __shfl_down_sync(half_mask, a1, 1U, 16));
+                if (lane == 0U) {
+                    const float s0 = __ldg(base_logits_row + row) + slot_scale * ::strix::numeric::round_to_bf16(a0);
+                    if (!isfinite(s0)) {
+                        ++best.nonfinite;
+                    } else if (::strix::head_argmax::better(s0, row, best.value, best.index)) {
+                        best.value = s0;
+                        best.index = row;
+                    }
+                    const std::uint32_t row1 = row + grid_rows;
+                    const float s1 = __ldg(base_logits_row + row1) + slot_scale * ::strix::numeric::round_to_bf16(a1);
+                    if (!isfinite(s1)) {
+                        ++best.nonfinite;
+                    } else if (::strix::head_argmax::better(s1, row1, best.value, best.index)) {
+                        best.value = s1;
+                        best.index = row1;
+                    }
                 }
-                acc = acc + gsum * scale;
             }
-        } else if constexpr (Fmt == LogitCorrWeightFormat::q8_0) {
-            for (std::uint32_t g = 0U; g < lc_rank; g += 32U) {
-                const std::uint8_t* const blk = rptr + static_cast<std::size_t>(g / 32U) * 34U;
-                const std::uint16_t d_bits = ::strix::weight::int4_g128::read_u16_le(blk);
-                const float d = __half2float(__ushort_as_half(d_bits));
-                const auto* const qs = reinterpret_cast<const std::int8_t*>(blk + 2U);
-                const std::uint32_t c0 = g + lane * 2U;
-                const float gsum = static_cast<float>(qs[lane * 2U]) * lat[c0] +
-                                   static_cast<float>(qs[lane * 2U + 1U]) * lat[c0 + 1U];
-                acc = acc + gsum * d;
+            for (; row < vocab; row += grid_rows) {
+                const std::uint8_t* const blk = lc_out + static_cast<std::size_t>(row) * row_stride;
+                const float sc = __ldg(reinterpret_cast<const float*>(blk));
+                const std::uint32_t w = __ldg(reinterpret_cast<const std::uint32_t*>(blk + 4U) + lane);
+                float a = __fmul_rn(dot8_nibble_f32(w, x0, x1), sc);
+                a = __fadd_rn(a, __shfl_down_sync(half_mask, a, 8U, 16));
+                a = __fadd_rn(a, __shfl_down_sync(half_mask, a, 4U, 16));
+                a = __fadd_rn(a, __shfl_down_sync(half_mask, a, 2U, 16));
+                a = __fadd_rn(a, __shfl_down_sync(half_mask, a, 1U, 16));
+                if (lane == 0U) {
+                    const float s = __ldg(base_logits_row + row) + slot_scale * ::strix::numeric::round_to_bf16(a);
+                    if (!isfinite(s)) {
+                        ++best.nonfinite;
+                    } else if (::strix::head_argmax::better(s, row, best.value, best.index)) {
+                        best.value = s;
+                        best.index = row;
+                    }
+                }
             }
         } else {
-            const auto* const brow = reinterpret_cast<const std::uint16_t*>(rptr);
-            for (std::uint32_t c = lane; c < lc_rank; c += kGroupLanes) {
-                const float w = __uint_as_float(static_cast<std::uint32_t>(brow[c]) << 16U);
-                acc = acc + w * lat[c];
+            for (std::uint32_t row = blockIdx.x * kRowsPerBlock + group; row < vocab; row += grid_rows) {
+                const std::uint8_t* const rptr = lc_out + static_cast<std::size_t>(row) * row_stride;
+                float acc = 0.0F;
+                for (std::uint32_t g = 0U; g < lc_rank; g += ::strix::weight::int4_g128::kGroupSize) {
+                    const std::uint8_t* const blk =
+                        rptr + static_cast<std::size_t>(g / ::strix::weight::int4_g128::kGroupSize) *
+                                   ::strix::weight::int4_g128::kRowBlockBytes;
+                    float scale;
+                    std::uint32_t word;
+                    if (aligned4) {
+                        scale = __ldg(reinterpret_cast<const float*>(blk));
+                        word = __ldg(reinterpret_cast<const std::uint32_t*>(blk + 4U) + lane);
+                    } else {
+                        const std::uint32_t scale_bits =
+                            static_cast<std::uint32_t>(blk[0]) | (static_cast<std::uint32_t>(blk[1]) << 8U) |
+                            (static_cast<std::uint32_t>(blk[2]) << 16U) | (static_cast<std::uint32_t>(blk[3]) << 24U);
+                        scale = __uint_as_float(scale_bits);
+                        const std::uint8_t* const wp = blk + 4U + static_cast<std::size_t>(lane) * 4U;
+                        word = static_cast<std::uint32_t>(wp[0]) | (static_cast<std::uint32_t>(wp[1]) << 8U) |
+                               (static_cast<std::uint32_t>(wp[2]) << 16U) | (static_cast<std::uint32_t>(wp[3]) << 24U);
+                    }
+                    const std::uint32_t c0 = g + lane * 8U;
+                    float4 x0, x1;
+                    if (lat_aligned16) {
+                        const float4* const lp4 = reinterpret_cast<const float4*>(lat + c0);
+                        x0 = lp4[0];
+                        x1 = lp4[1];
+                    } else {
+                        x0 = make_float4(lat[c0 + 0U], lat[c0 + 1U], lat[c0 + 2U], lat[c0 + 3U]);
+                        x1 = make_float4(lat[c0 + 4U], lat[c0 + 5U], lat[c0 + 6U], lat[c0 + 7U]);
+                    }
+                    acc = __fmaf_rn(dot8_nibble_f32(word, x0, x1), scale, acc);
+                }
+                acc = __fadd_rn(acc, __shfl_down_sync(half_mask, acc, 8U, 16));
+                acc = __fadd_rn(acc, __shfl_down_sync(half_mask, acc, 4U, 16));
+                acc = __fadd_rn(acc, __shfl_down_sync(half_mask, acc, 2U, 16));
+                acc = __fadd_rn(acc, __shfl_down_sync(half_mask, acc, 1U, 16));
+                if (lane == 0U) {
+                    const float delta = ::strix::numeric::round_to_bf16(acc);
+                    const float score = __ldg(base_logits_row + row) + slot_scale * delta;
+                    if (!isfinite(score)) {
+                        ++best.nonfinite;
+                    } else if (::strix::head_argmax::better(score, row, best.value, best.index)) {
+                        best.value = score;
+                        best.index = row;
+                    }
+                }
             }
         }
-        acc = acc + __shfl_down_sync(half_mask, acc, 8U, 16);
-        acc = acc + __shfl_down_sync(half_mask, acc, 4U, 16);
-        acc = acc + __shfl_down_sync(half_mask, acc, 2U, 16);
-        acc = acc + __shfl_down_sync(half_mask, acc, 1U, 16);
-        if (lane == 0U) {
-            const float delta = ::strix::numeric::round_to_bf16(acc);
-            const float score = base_logits_row[row] + slot_scale * delta;
-            if (!isfinite(score)) {
-                ++best.nonfinite;
-            } else if (::strix::head_argmax::better(score, row, best.value, best.index)) {
-                best.value = score;
-                best.index = row;
+    } else {
+        for (std::uint32_t row = blockIdx.x * kRowsPerBlock + group; row < vocab; row += grid_rows) {
+            const std::uint8_t* const rptr = lc_out + static_cast<std::size_t>(row) * row_stride;
+            float acc = 0.0F;
+            if constexpr (Fmt == LogitCorrWeightFormat::q8_0) {
+                const bool aligned2 = ((reinterpret_cast<std::uintptr_t>(lc_out) & 1U) == 0U);
+                for (std::uint32_t g = 0U; g < lc_rank; g += 32U) {
+                    const std::uint8_t* const blk = rptr + static_cast<std::size_t>(g / 32U) * 34U;
+                    const std::uint16_t d_bits = aligned2
+                        ? __ldg(reinterpret_cast<const std::uint16_t*>(blk))
+                        : ::strix::weight::int4_g128::read_u16_le(blk);
+                    const float d = __half2float(__ushort_as_half(d_bits));
+                    const std::uint32_t c0 = g + lane * 2U;
+                    float gsum;
+                    if (aligned2) {
+                        const std::uint16_t q2 = __ldg(reinterpret_cast<const std::uint16_t*>(blk + 2U) + lane);
+                        const float q0 = static_cast<float>(static_cast<std::int8_t>(q2 & 0xFFU));
+                        const float q1 = static_cast<float>(static_cast<std::int8_t>(q2 >> 8U));
+                        gsum = __fmaf_rn(q1, lat[c0 + 1U], __fmul_rn(q0, lat[c0]));
+                    } else {
+                        const auto* const qs = reinterpret_cast<const std::int8_t*>(blk + 2U);
+                        gsum = __fmaf_rn(static_cast<float>(qs[lane * 2U + 1U]), lat[c0 + 1U],
+                                         __fmul_rn(static_cast<float>(qs[lane * 2U]), lat[c0]));
+                    }
+                    acc = __fmaf_rn(gsum, d, acc);
+                }
+            } else {
+                const auto* const brow = reinterpret_cast<const std::uint16_t*>(rptr);
+                for (std::uint32_t c = lane; c < lc_rank; c += kGroupLanes) {
+                    const float w = __uint_as_float(static_cast<std::uint32_t>(__ldg(brow + c)) << 16U);
+                    acc = __fmaf_rn(w, lat[c], acc);
+                }
+            }
+            acc = __fadd_rn(acc, __shfl_down_sync(half_mask, acc, 8U, 16));
+            acc = __fadd_rn(acc, __shfl_down_sync(half_mask, acc, 4U, 16));
+            acc = __fadd_rn(acc, __shfl_down_sync(half_mask, acc, 2U, 16));
+            acc = __fadd_rn(acc, __shfl_down_sync(half_mask, acc, 1U, 16));
+            if (lane == 0U) {
+                const float delta = ::strix::numeric::round_to_bf16(acc);
+                const float score = __ldg(base_logits_row + row) + slot_scale * delta;
+                if (!isfinite(score)) {
+                    ++best.nonfinite;
+                } else if (::strix::head_argmax::better(score, row, best.value, best.index)) {
+                    best.value = score;
+                    best.index = row;
+                }
             }
         }
     }
