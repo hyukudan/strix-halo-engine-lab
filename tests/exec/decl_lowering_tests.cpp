@@ -474,14 +474,20 @@ void cuda_lowering_and_int4_g128(const fs::path& root) {
         check(entries >= 7U, "inkling2-mini: expected at least 7 CUDA catalogue entries");
     }
 
-    // 3. Tall CUDA catalogue fragment: select_kernel picks fp4_mma (2000 TOPS) on sm120/sm121 for nvfp4_tile,
-    //    and bf16_mma for plain.bf16 / gguf.q8_0 on sm120/sm89.
+    // 3. Tall CUDA catalogue fragment: default EXACT lowering picks bitwise-exact f16_mma for nvfp4_tile;
+    //    opt-in allow_bit_changing picks fp4_mma (2000 TOPS) on sm120/sm121; plain.bf16 picks bf16_mma on sm89.
     ex::KernelKey tall_key{};
-    const auto* tall_nvfp4 = ex::select_kernel(cuda_cat, ArchMask::sm120, gr::Op::linear, "tall",
-                                               {"gguf.nvfp4_tile.strix", 1U}, ex::RowsClass::tall, tall_key);
-    check(tall_nvfp4 && tall_key.act == ex::OperandClass::fp4_mma &&
-              tall_nvfp4->launcher->symbol == "strix::cuda::core::nvfp4::tile::gemm_enqueue",
-          "CUDA tall nvfp4_tile must select fp4_mma (2000 TOPS) on sm120");
+    const auto* tall_nvfp4_exact = ex::select_kernel(cuda_cat, ArchMask::sm120, gr::Op::linear, "tall",
+                                                     {"gguf.nvfp4_tile.strix", 1U}, ex::RowsClass::tall, tall_key);
+    check(tall_nvfp4_exact && tall_key.act == ex::OperandClass::f16_mma &&
+              tall_nvfp4_exact->launcher->symbol == "strix::cuda_core::dense_big_gemm",
+          "CUDA tall nvfp4_tile default EXACT must select f16_mma on sm120");
+    const auto* tall_nvfp4_fast = ex::select_kernel(cuda_cat, ArchMask::sm120, gr::Op::linear, "tall",
+                                                    {"gguf.nvfp4_tile.strix", 1U}, ex::RowsClass::tall, tall_key,
+                                                    ex::LowerOptions{.allow_bit_changing = true});
+    check(tall_nvfp4_fast && tall_key.act == ex::OperandClass::fp4_mma &&
+              tall_nvfp4_fast->launcher->symbol == "strix::cuda::core::nvfp4::tile::gemm_enqueue",
+          "CUDA tall nvfp4_tile with allow_bit_changing must select fp4_mma (2000 TOPS) on sm120");
     const auto* tall_bf16_sm89 = ex::select_kernel(cuda_cat, ArchMask::sm89, gr::Op::linear, "tall",
                                                    {"plain.bf16", 1U}, ex::RowsClass::tall, tall_key);
     check(tall_bf16_sm89 && tall_key.act == ex::OperandClass::bf16_mma &&

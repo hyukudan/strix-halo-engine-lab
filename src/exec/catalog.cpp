@@ -737,22 +737,54 @@ constexpr KernelEntry cuda_entries[] = {
         graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-f16-v1", true),
     instance<OperandClass::f16_mma, RowsClass::tall, cuda_tall_nvfp4_f16>(
         graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-f16-v1", true),
-    instance<OperandClass::fp8_mma, RowsClass::r1, cuda_tall_nvfp4_fp8>(
-        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true),
-    instance<OperandClass::fp8_mma, RowsClass::r2_8, cuda_tall_nvfp4_fp8>(
-        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true),
-    instance<OperandClass::fp8_mma, RowsClass::r9_32, cuda_tall_nvfp4_fp8>(
-        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true),
-    instance<OperandClass::fp8_mma, RowsClass::tall, cuda_tall_nvfp4_fp8>(
-        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true),
-    instance<OperandClass::fp4_mma, RowsClass::r1, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
-        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true),
-    instance<OperandClass::fp4_mma, RowsClass::r2_8, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
-        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true),
-    instance<OperandClass::fp4_mma, RowsClass::r9_32, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
-        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true),
-    instance<OperandClass::fp4_mma, RowsClass::tall, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
-        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true),
+    [] {
+        auto e = instance<OperandClass::fp8_mma, RowsClass::r1, cuda_tall_nvfp4_fp8>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp8_mma, RowsClass::r2_8, cuda_tall_nvfp4_fp8>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp8_mma, RowsClass::r9_32, cuda_tall_nvfp4_fp8>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp8_mma, RowsClass::tall, cuda_tall_nvfp4_fp8>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp4_mma, RowsClass::r1, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp4_mma, RowsClass::r2_8, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp4_mma, RowsClass::r9_32, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
+    [] {
+        auto e = instance<OperandClass::fp4_mma, RowsClass::tall, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true);
+        e.exact = lever::Exactness::bit_changing;
+        return e;
+    }(),
 };
 
 constexpr KernelEntry hip_entries[] = {
