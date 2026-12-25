@@ -3525,4 +3525,163 @@ cudaError_t enqueue_moe_prefill_a8_imma(const MoeShape& s, const MoeBindings& b,
     return cudaSuccess;
 }
 
+namespace {
+
+constexpr unsigned kLinearMaxRows = 8U;
+constexpr unsigned kLinearMaxSmemBytes = 16384U;
+
+template <unsigned R>
+__global__ __launch_bounds__(kDecodeThreads) void int4_g128_linear_rows_kernel(
+    const std::uint8_t* __restrict__ weight, const float* __restrict__ x, float* __restrict__ y,
+    std::uint32_t in_cols, std::uint32_t out_rows, unsigned chunk_groups) {
+    static_assert(R >= 1U && R <= kLinearMaxRows);
+    extern __shared__ __align__(16) float sx[];
+
+    const unsigned t = threadIdx.x;
+    const unsigned warp = t >> 5U;
+    const unsigned lane = t & 31U;
+    const unsigned grp_half = lane >> 4U;  // 0 for lanes 0..15 (even groups), 1 for lanes 16..31 (odd groups)
+    const unsigned sub = lane & 15U;
+    const std::uint32_t o = blockIdx.x * kDecodeWarps + warp;
+    const bool valid_o = (o < out_rows);
+
+    const unsigned groups = in_cols / kGroupSize;
+    const std::size_t row_stride = static_cast<std::size_t>(groups) * kBlockBytes;
+    const std::uint8_t* w_row = valid_o ? (weight + static_cast<std::size_t>(o) * row_stride) : nullptr;
+    const unsigned sx_row_stride = chunk_groups * kGroupSize;
+    const bool x_aligned16 = ((reinterpret_cast<std::uintptr_t>(x) & 15U) == 0U);
+
+    float acc[R];
+#pragma unroll
+    for (unsigned r = 0U; r < R; ++r) acc[r] = 0.0F;
+
+    for (unsigned g0 = 0U; g0 < groups; g0 += chunk_groups) {
+        const unsigned cg = (groups - g0 < chunk_groups) ? (groups - g0) : chunk_groups;
+        if (x_aligned16) {
+            const unsigned f4_per_row = (cg * kGroupSize) >> 2U;
+            const unsigned total_f4 = R * f4_per_row;
+            for (unsigned i = t; i < total_f4; i += kDecodeThreads) {
+                const unsigned r = i / f4_per_row;
+                const unsigned col4 = i - r * f4_per_row;
+                const auto* src4 = reinterpret_cast<const float4*>(
+                    x + static_cast<std::size_t>(r) * in_cols + static_cast<std::size_t>(g0) * kGroupSize);
+                reinterpret_cast<float4*>(sx + r * sx_row_stride)[col4] = src4[col4];
+            }
+        } else {
+            const unsigned f_per_row = cg * kGroupSize;
+            const unsigned total_f = R * f_per_row;
+            for (unsigned i = t; i < total_f; i += kDecodeThreads) {
+                const unsigned r = i / f_per_row;
+                const unsigned col = i - r * f_per_row;
+                sx[r * sx_row_stride + col] =
+                    x[static_cast<std::size_t>(r) * in_cols + static_cast<std::size_t>(g0) * kGroupSize + col];
+            }
+        }
+        __syncthreads();
+
+        if (valid_o) {
+            unsigned lg_pair = 0U;
+            // Process 4 contiguous groups (272 B) in flight per iteration, unpacking nibbles once across all R rows.
+            for (; lg_pair + 3U < cg; lg_pair += 4U) {
+                const unsigned ga = g0 + lg_pair + grp_half;
+                const unsigned gb = ga + 2U;
+                const std::uint8_t* blka = w_row + static_cast<std::size_t>(ga) * kBlockBytes;
+                const std::uint8_t* blkb = w_row + static_cast<std::size_t>(gb) * kBlockBytes;
+                const float sca = ld_f32_ro(reinterpret_cast<const float*>(blka));
+                const std::uint32_t wa = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(blka + 4U) + sub);
+                const float scb = ld_f32_ro(reinterpret_cast<const float*>(blkb));
+                const std::uint32_t wb = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(blkb + 4U) + sub);
+
+                float q[8];
+                unpack8_nibble_f32(wa, q);
+                const unsigned xb_a = ((lg_pair + grp_half) * kGroupSize + sub * 8U) >> 2U;
+#pragma unroll
+                for (unsigned r = 0U; r < R; ++r) {
+                    const auto* sx4 = reinterpret_cast<const float4*>(sx + r * sx_row_stride);
+                    acc[r] = __fmaf_rn(sca, dot8_preunpacked(q, sx4[xb_a], sx4[xb_a + 1U]), acc[r]);
+                }
+
+                unpack8_nibble_f32(wb, q);
+                const unsigned xb_b = ((lg_pair + grp_half + 2U) * kGroupSize + sub * 8U) >> 2U;
+#pragma unroll
+                for (unsigned r = 0U; r < R; ++r) {
+                    const auto* sx4 = reinterpret_cast<const float4*>(sx + r * sx_row_stride);
+                    acc[r] = __fmaf_rn(scb, dot8_preunpacked(q, sx4[xb_b], sx4[xb_b + 1U]), acc[r]);
+                }
+            }
+            for (; lg_pair < cg; lg_pair += 2U) {
+                const unsigned lg = lg_pair + grp_half;
+                if (lg < cg) {
+                    const unsigned g = g0 + lg;
+                    const std::uint8_t* blk = w_row + static_cast<std::size_t>(g) * kBlockBytes;
+                    const float sc = ld_f32_ro(reinterpret_cast<const float*>(blk));
+                    const std::uint32_t w = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(blk + 4U) + sub);
+                    float q[8];
+                    unpack8_nibble_f32(w, q);
+                    const unsigned xb = (lg * kGroupSize + sub * 8U) >> 2U;
+#pragma unroll
+                    for (unsigned r = 0U; r < R; ++r) {
+                        const auto* sx4 = reinterpret_cast<const float4*>(sx + r * sx_row_stride);
+                        acc[r] = __fmaf_rn(sc, dot8_preunpacked(q, sx4[xb], sx4[xb + 1U]), acc[r]);
+                    }
+                }
+            }
+        }
+        if (g0 + chunk_groups < groups) __syncthreads();
+    }
+
+    if (valid_o) {
+#pragma unroll
+        for (unsigned r = 0U; r < R; ++r) {
+            const float sum = full_warp_sum(acc[r]);
+            if (lane == 0U) {
+                y[static_cast<std::size_t>(r) * out_rows + o] = sum;
+            }
+        }
+    }
+}
+
+template <unsigned R>
+cudaError_t launch_linear_rows_batch(const std::uint8_t* weight, const float* x, float* y,
+                                     std::uint32_t in_cols, std::uint32_t out_rows, cudaStream_t stream) {
+    const unsigned groups = in_cols / kGroupSize;
+    const unsigned chunk_groups = union_chunk_groups(R, groups, kLinearMaxSmemBytes);
+    const std::size_t smem_bytes = static_cast<std::size_t>(R) * chunk_groups * kGroupSize * sizeof(float);
+    const dim3 grid((out_rows + kDecodeWarps - 1U) / kDecodeWarps);
+    int4_g128_linear_rows_kernel<R><<<grid, kDecodeThreads, smem_bytes, stream>>>(
+        weight, x, y, in_cols, out_rows, chunk_groups);
+    return cudaGetLastError();
+}
+
+}  // namespace
+
+cudaError_t enqueue_linear_rows(const std::uint8_t* weight, const float* x, float* y,
+                                std::uint32_t rows, std::uint32_t in_cols, std::uint32_t out_rows,
+                                cudaStream_t stream) {
+    if (rows == 0U || out_rows == 0U) return cudaSuccess;
+    if (weight == nullptr || x == nullptr || y == nullptr || in_cols == 0U || (in_cols % kGroupSize) != 0U ||
+        ((reinterpret_cast<std::uintptr_t>(weight) & 3U) != 0U)) {
+        return cudaErrorInvalidValue;
+    }
+    for (std::uint32_t r0 = 0U; r0 < rows; r0 += kLinearMaxRows) {
+        const std::uint32_t batch = (rows - r0 < kLinearMaxRows) ? (rows - r0) : kLinearMaxRows;
+        const float* xb = x + static_cast<std::size_t>(r0) * in_cols;
+        float* yb = y + static_cast<std::size_t>(r0) * out_rows;
+        cudaError_t err = cudaErrorInvalidValue;
+        switch (batch) {
+        case 1U: err = launch_linear_rows_batch<1U>(weight, xb, yb, in_cols, out_rows, stream); break;
+        case 2U: err = launch_linear_rows_batch<2U>(weight, xb, yb, in_cols, out_rows, stream); break;
+        case 3U: err = launch_linear_rows_batch<3U>(weight, xb, yb, in_cols, out_rows, stream); break;
+        case 4U: err = launch_linear_rows_batch<4U>(weight, xb, yb, in_cols, out_rows, stream); break;
+        case 5U: err = launch_linear_rows_batch<5U>(weight, xb, yb, in_cols, out_rows, stream); break;
+        case 6U: err = launch_linear_rows_batch<6U>(weight, xb, yb, in_cols, out_rows, stream); break;
+        case 7U: err = launch_linear_rows_batch<7U>(weight, xb, yb, in_cols, out_rows, stream); break;
+        case 8U: err = launch_linear_rows_batch<8U>(weight, xb, yb, in_cols, out_rows, stream); break;
+        default: break;
+        }
+        if (err != cudaSuccess) return err;
+    }
+    return cudaSuccess;
+}
+
 }  // namespace strix::cuda::core::int4_g128

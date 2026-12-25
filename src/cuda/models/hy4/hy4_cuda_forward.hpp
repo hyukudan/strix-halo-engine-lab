@@ -153,6 +153,8 @@ public:
     [[nodiscard]] bool mma1_r2_active() const noexcept;
     [[nodiscard]] bool fused_hc_expand_active() const noexcept;
     [[nodiscard]] bool whole_graphs_active() const noexcept;
+    [[nodiscard]] bool dfly_int4_head_active() const noexcept;
+    [[nodiscard]] bool moe_fused_gate_up_active() const noexcept;
     [[nodiscard]] ::strix::exec::PrefillTier prefill_tier() const noexcept;
     [[nodiscard]] const ::strix::exec::PrefillOperandPolicy& prefill_policy() const noexcept;
     [[nodiscard]] bool prefill_imma_active() const noexcept;

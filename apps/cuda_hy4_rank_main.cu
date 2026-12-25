@@ -449,12 +449,30 @@ public:
             return read_engram_row(r);
         }
         const auto* dt = scaffold_.find_tensor(name);
+        std::uint64_t row_idx = r;
+        if (!dt) {
+            constexpr std::string_view kGateSuffix = ".ffn_gate_exps.weight";
+            constexpr std::string_view kUpSuffix = ".ffn_up_exps.weight";
+            const bool is_gate = name.ends_with(kGateSuffix);
+            const bool is_up = name.ends_with(kUpSuffix);
+            if (is_gate || is_up) {
+                const std::size_t suf_len = is_up ? kUpSuffix.size() : kGateSuffix.size();
+                const std::string fused_name = name.substr(0U, name.size() - suf_len) + ".ffn_gate_up_exps.weight";
+                dt = scaffold_.find_tensor(fused_name);
+                if (dt && dt->dims.size() >= 2U && (dt->dims[1] % 2ULL) == 0ULL) {
+                    const std::uint64_t per_half = dt->dims[1] / 2ULL;
+                    const std::uint64_t expert = r / per_half;
+                    const std::uint64_t local_o = r % per_half;
+                    row_idx = expert * dt->dims[1] + (is_up ? per_half : 0ULL) + local_o;
+                }
+            }
+        }
         if (!dt || !dt->data) throw std::out_of_range("oracle adapter: missing tensor " + name);
         const std::uint64_t width = dt->dims.at(0);
         if (dt->encoding == strix::hy4::TensorEncoding::int4_g128) {
             const std::size_t rb = strix::weight::int4_g128::row_block_bytes(static_cast<std::size_t>(width));
             std::vector<std::uint8_t> raw(rb);
-            const cudaError_t e = cudaMemcpy(raw.data(), static_cast<const std::uint8_t*>(dt->data) + r * rb,
+            const cudaError_t e = cudaMemcpy(raw.data(), static_cast<const std::uint8_t*>(dt->data) + row_idx * rb,
                                              rb, cudaMemcpyDeviceToHost);
             if (e != cudaSuccess) throw std::runtime_error("oracle adapter: D2H row failed for " + name);
             return decode_int4_g128_row(raw.data(), static_cast<std::size_t>(width));
@@ -758,10 +776,11 @@ int main(int argc, char** argv) {
                     to_mib(mem0.kv_cache_bytes), to_mib(mem0.workspace_bytes),
                     to_gib(mem0.nvml_used_bytes), to_gib(mem0.nvml_total_bytes), to_gib(mem0.nvml_free_bytes),
                     to_mib(mem0.host_rss_bytes));
-        std::printf("features: profile=%.*s mma1_r2=%d dfly_head_mma1=%d screened_head=%d r1_dp4a=%d fused_hc=%d parallel_csr=%d(blocks=%u) prefill_imma=%d prefill_q8_imma=%d q8_split=%d(%zu) graphs=%d whole_graphs=%d\n",
+        std::printf("features: profile=%.*s mma1_r2=%d dfly_head_mma1=%d dfly_int4_head=%d fused_gu=%d screened_head=%d r1_dp4a=%d fused_hc=%d parallel_csr=%d(blocks=%u) prefill_imma=%d prefill_q8_imma=%d q8_split=%d(%zu) graphs=%d whole_graphs=%d\n",
                     static_cast<int>(strix::exec::prefill_tier_name(fwd.prefill_tier()).size()),
                     strix::exec::prefill_tier_name(fwd.prefill_tier()).data(),
                     fwd.mma1_r2_active() ? 1 : 0, opts.dfly_lm_head_mma1 ? 1 : 0,
+                    fwd.dfly_int4_head_active() ? 1 : 0, fwd.moe_fused_gate_up_active() ? 1 : 0,
                     fwd.screened_head_active() ? 1 : 0, fwd.r1_dp4a_active() ? 1 : 0,
                     fwd.fused_hc_expand_active() ? 1 : 0, fwd.parallel_csr_active() ? 1 : 0,
                     fwd.csr_max_blocks(), fwd.prefill_imma_active() ? 1 : 0,
