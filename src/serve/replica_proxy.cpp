@@ -247,6 +247,24 @@ private:
     std::uint64_t tokens_ = 0;
 };
 
+// Represent active ring-leased replicas as temporarily saturated (healthy = true, slots_busy >= slots_total)
+// instead of passing them in ReplicaRouter's dead/failed `excluded` bitmask. Keeping candidate == true avoids
+// poisoning cluster group health (`broken_group_mask`) after early peer release and preserves pinned session
+// bindings (which wait in AdmissionQueue with RouteReason::saturated instead of re-binding to a peer).
+std::vector<ReplicaState> apply_ring_lease_capacity(const std::vector<ReplicaState>& states,
+                                                    std::uint64_t ring_leased_mask) {
+    std::vector<ReplicaState> effective = states;
+    if (ring_leased_mask == 0U) return effective;
+    for (std::size_t r = 0; r < effective.size() && r < 64U; ++r) {
+        if (((ring_leased_mask >> r) & 1U) == 0U) continue;
+        auto& s = effective[r];
+        s.capacity.slots_busy = std::max<std::uint64_t>(s.capacity.slots_total, 1U);
+        s.capacity.shadow_slots = 0U;
+        s.routed_at_probe.reset();
+    }
+    return effective;
+}
+
 } // namespace
 
 ReplicaProxy::ReplicaProxy(ReplicaProxyConfig config)
@@ -738,20 +756,14 @@ ReplicaProxy::Placed ReplicaProxy::place(RouteRequest& route, std::uint64_t excl
         placed.stale = true;
         return placed;
     }
-    const std::uint64_t effective_excluded = excluded | (route.holds_slot ? ring_leased_mask_ : 0U);
-    placed.replica = router_.place(route, states_, effective_excluded, drain);
-    placed.reason = router_.last_reason();
-    if (placed.replica == kNoReplica && placed.reason == RouteReason::none &&
-        route.holds_slot && ring_leased_mask_ != 0U) {
-        for (std::size_t r = 0; r < states_.size() && r < 64U; ++r) {
-            const std::uint64_t bit = 1ULL << r;
-            if ((ring_leased_mask_ & bit) != 0U && (excluded & bit) == 0U && states_[r].healthy) {
-                placed.reason = RouteReason::saturated;
-                if (drain) drain->requested |= bit;
-                break;
-            }
-        }
+    if (route.holds_slot && ring_leased_mask_ != 0U) {
+        const auto effective_states = apply_ring_lease_capacity(states_, ring_leased_mask_);
+        const std::uint64_t effective_excluded = config_.slot_cap ? excluded : (excluded | ring_leased_mask_);
+        placed.replica = router_.place(route, effective_states, effective_excluded, drain);
+    } else {
+        placed.replica = router_.place(route, states_, excluded, drain);
     }
+    placed.reason = router_.last_reason();
     if (placed.replica != kNoReplica) {
         route.kv_bytes_required = estimated_kv_bytes(route, states_[placed.replica]);
         // The ledger is charged. Keep rollback under the placement lock
@@ -949,7 +961,8 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             batch.estimated_tokens = route.estimated_tokens;
             const auto worker_idle = [&](std::size_t r) {
                 const auto& s = states_[r];
-                return s.healthy && !s.capacity.slots_busy && !s.capacity.queue_depth && !router_.inflight(r);
+                const bool ring_leased = r < 64U && ((ring_leased_mask_ >> r) & 1U) != 0U;
+                return s.healthy && !ring_leased && !s.capacity.slots_busy && !s.capacity.queue_depth && !router_.inflight(r);
             };
             bool any_healthy_busy = false;
             for (std::size_t r = 0; r < states_.size(); ++r) {
@@ -1359,19 +1372,27 @@ BranchDispatchFn make_cluster_branch_dispatch(ClusterBranchDispatchOptions optio
     auto shared = std::make_shared<Shared>(std::move(options));
     return [shared](std::size_t branch_index, GenerationJob job) -> std::shared_ptr<GenerationTicket> {
         auto& opts = shared->opts;
+        const auto is_local_leased = [&]() -> bool {
+            if (opts.local_replica == kNoReplica || opts.local_replica >= 64U || !opts.leased_mask_provider) {
+                return false;
+            }
+            const std::lock_guard lock(shared->lock_ref());
+            return ((opts.leased_mask_provider() >> opts.local_replica) & 1U) != 0U;
+        };
         if (!opts.router || !opts.states_provider || (!opts.worker_dispatch && !opts.local_queue)) {
-            return opts.local_queue ? opts.local_queue->submit(std::move(job)) : nullptr;
+            return (opts.local_queue && !is_local_leased()) ? opts.local_queue->submit(std::move(job)) : nullptr;
         }
         const std::vector<ReplicaState> states = opts.states_provider();
         if (states.size() != opts.router->replicas()) {
-            return opts.local_queue ? opts.local_queue->submit(std::move(job)) : nullptr;
+            return (opts.local_queue && !is_local_leased()) ? opts.local_queue->submit(std::move(job)) : nullptr;
         }
         std::size_t healthy_count = 0;
         for (const auto& s : states) {
             if (s.healthy) ++healthy_count;
         }
-        // Single-node fallback: fewer than 2 healthy workers keeps exact local GenerationQueue path.
-        if (healthy_count < 2U && opts.local_queue != nullptr) {
+        // Single-node fallback: fewer than 2 healthy workers keeps exact local GenerationQueue path,
+        // unless local_replica is currently held by an active ring lease.
+        if (healthy_count < 2U && opts.local_queue != nullptr && !is_local_leased()) {
             return opts.local_queue->submit(std::move(job));
         }
         if (healthy_count == 0U) {
@@ -1391,9 +1412,25 @@ BranchDispatchFn make_cluster_branch_dispatch(ClusterBranchDispatchOptions optio
         const std::size_t max_attempts = states.size();
         for (std::size_t attempt = 0; attempt < max_attempts; ++attempt) {
             std::size_t replica = kNoReplica;
+            bool replica_leased = false;
             {
                 const std::lock_guard lock(shared->lock_ref());
-                replica = opts.router->place(route, states, excluded);
+                const std::uint64_t leased = opts.leased_mask_provider ? opts.leased_mask_provider() : 0U;
+                if (leased != 0U) {
+                    const auto effective_states = apply_ring_lease_capacity(states, leased);
+                    replica = opts.router->place(route, effective_states, excluded);
+                } else {
+                    replica = opts.router->place(route, states, excluded);
+                }
+                if (replica != kNoReplica && replica < 64U && ((leased >> replica) & 1U) != 0U) {
+                    opts.router->finished(replica, route);
+                    if (opts.on_capacity_changed) opts.on_capacity_changed();
+                    replica_leased = true;
+                }
+            }
+            if (replica_leased) {
+                excluded |= (1ULL << replica);
+                continue;
             }
             if (replica == kNoReplica) return nullptr;
 
@@ -1406,7 +1443,9 @@ BranchDispatchFn make_cluster_branch_dispatch(ClusterBranchDispatchOptions optio
             std::shared_ptr<GenerationTicket> worker_ticket;
             try {
                 if (replica == opts.local_replica && opts.local_queue != nullptr) {
-                    worker_ticket = opts.local_queue->submit(job);
+                    if (!is_local_leased()) {
+                        worker_ticket = opts.local_queue->submit(job);
+                    }
                 } else if (opts.worker_dispatch) {
                     GenerationJob remote_job = job;
                     if (opts.local_replica != kNoReplica) {
@@ -1526,6 +1565,7 @@ BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
     opts.local_queue = local_queue;
     opts.local_replica = local_replica;
     opts.states_provider = [this] { return states(); };
+    opts.leased_mask_provider = [this]() noexcept { return ring_leased_mask_; };
     opts.on_capacity_changed = [this] { capacity_changed(); };
     opts.worker_dispatch = [this, &tokenizer](std::size_t replica,
                                               std::size_t /*branch_index*/,
@@ -1652,7 +1692,14 @@ BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
                         router_.finished(prev, retry_route);
                         capacity_changed();
                     }
-                    next_replica = router_.place(retry_route, states_, excluded | ring_leased_mask_);
+                    if (ring_leased_mask_ != 0U) {
+                        const auto effective_states = apply_ring_lease_capacity(states_, ring_leased_mask_);
+                        const std::uint64_t effective_excluded =
+                            config_.slot_cap ? excluded : (excluded | ring_leased_mask_);
+                        next_replica = router_.place(retry_route, effective_states, effective_excluded);
+                    } else {
+                        next_replica = router_.place(retry_route, states_, excluded);
+                    }
                     if (next_replica != kNoReplica) {
                         next_target = snapshot_target_locked(next_replica);
                         if (!next_target.ok) {

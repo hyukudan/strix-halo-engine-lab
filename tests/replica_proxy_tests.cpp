@@ -2855,6 +2855,275 @@ void ring_lease_guard_tests() {
         require(res.ok && res.head.status == 200 && proxy.ring_leased_mask() == 0U,
                 "releasing RingLeaseGuard must wake queued request and let it complete");
     }
+
+    // 3. Carbon 1bdf4366 P1 + P3: Grouped 2-node ClusterWorker pair after release_peer() keeps primary
+    //    candidate==true (never poisoning broken_group_mask) so released peer is immediately routable
+    //    for local DP traffic, and arrival_gather_ms is NOT triggered while primary is ring-leased.
+    {
+        std::atomic<int> hits[2]{0, 0};
+        std::mutex own_mu;
+        std::string last_ownership[2];
+        auto make_grouped = [&](unsigned rank) {
+            return [&, rank](const HttpRequest& q, HttpResponseWriter& r) {
+                const std::string id = "ring-grp-" + std::to_string(rank);
+                const ClusterWorker worker{"ring-grp", rank, 4, strix::profile::Name::standard, true, true};
+                if (q.path == "/api/status") {
+                    Json status = Json::Object{
+                        {"state", "ready"},
+                        {"worker_instance_id", id},
+                        {"execution_identity", "ring-grp-exec"},
+                        {"capacity", Json::Object{{"slots_total", 4}, {"slots_busy", 0}, {"queue_depth", 0}}},
+                        {"cluster", cluster_worker_json(worker)},
+                        {"cluster_status", Json::Object{{"ownership", "local"}, {"epoch", 1}}}
+                    };
+                    r.send(200, "application/json", status.dump());
+                    return;
+                }
+                if (const auto why = dispatch_identity_refusal(q, id, "ring-grp-exec"); !why.empty()) {
+                    send_dispatch_refusal(r, why);
+                    return;
+                }
+                r.add_response_header(std::string(kAdmittedWorkerHeader), id);
+                const std::string req_own = std::string(q.header(kClusterOwnershipHeader));
+                {
+                    const std::lock_guard lock(own_mu);
+                    last_ownership[rank] = req_own;
+                }
+                ++hits[rank];
+                r.add_response_header(std::string(kAdmittedOwnershipHeader), req_own.empty() ? "local" : req_own);
+                r.add_response_header(std::string(kAdmittedEpochHeader), "1");
+                r.send(200, "application/json", "{\"rank\":" + std::to_string(rank) + "}");
+            };
+        };
+        Served g0(make_grouped(0)), g1(make_grouped(1));
+        ReplicaProxyConfig cfg;
+        cfg.replicas = {{"127.0.0.1", g0.port}, {"127.0.0.1", g1.port}};
+        cfg.work = WorkPolicy::priced;
+        cfg.slot_cap = true;
+        cfg.queue_timeout_ms = 5000;
+        ClusterPolicy policy;
+        policy.execution_identity = "ring-grp-exec";
+        policy.curve = {{10, 12}, {7, 11}};
+        policy.prefill_ms_per_ktok = 100;
+        policy.long_prefill_tokens = 4096;
+        policy.rejoin_dwell_ms = 0;
+        policy.arrival_gather_ms = 600; // P3 guard: must NOT stall 600ms while primary 0 is ring-leased!
+        cfg.cluster = policy;
+
+        ReplicaProxy proxy(cfg);
+        proxy.admit_distinct_workers();
+        Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+
+        auto lease = proxy.try_acquire_ring_lease(0, 1);
+        require(lease && proxy.ring_leased_mask() == 0b11ULL, "grouped pair ring lease acquired");
+        require(lease.release_peer() && proxy.ring_leased_mask() == 0b01ULL,
+                "release_peer must free grouped peer 1 while keeping primary 0 ring-leased");
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string body;
+        const auto res = http_fetch(to(front.port, "POST", "/v1/completions",
+            R"({"prompt":"short prompt","max_tokens":16})"), body);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        require(res.ok && res.head.status == 200,
+                "grouped pair after release_peer() must immediately route new traffic to released peer (not 503)");
+        require(res.head.header("x-strix-replica") == "1",
+                "released grouped peer 1 must serve traffic while primary 0 remains ring-leased");
+        require(res.head.header("x-strix-cluster-mode") == "replicated_dp",
+                "released grouped peer 1 must execute in replicated_dp mode while primary 0 is ring-leased");
+        require(hits[0].load() == 0 && hits[1].load() == 1,
+                "ring-leased primary 0 must receive zero requests while peer 1 serves");
+        {
+            const std::lock_guard lock(own_mu);
+            require(last_ownership[1] == "local",
+                    "released grouped peer 1 must receive local ownership intent");
+        }
+        require(elapsed_ms < 300,
+                "arrival_gather_ms must not trigger while primary 0 is ring-leased (P3)");
+        lease.release();
+        require(proxy.ring_leased_mask() == 0U, "grouped ring lease released cleanly");
+    }
+
+    // 4. Carbon 1bdf4366 P2 #2: Stateful delta session pinned to temporarily ring-leased holder must
+    //    return RouteReason::saturated (wait in AdmissionQueue) instead of re-binding off holder to peer!
+    {
+        std::atomic<int> hits[2]{0, 0};
+        auto make_session_worker = [&](int id) {
+            return [&, id](const HttpRequest& q, HttpResponseWriter& r) {
+                const std::string wid = "ring-sess-" + std::to_string(id);
+                if (q.path == "/api/status") {
+                    r.send(200, "application/json",
+                        "{\"state\":\"ready\",\"worker_instance_id\":\"" + wid + "\","
+                        "\"capacity\":{\"slots_total\":4,\"slots_busy\":0,\"queue_depth\":0}}");
+                    return;
+                }
+                if (const auto why = dispatch_identity_refusal(q, wid, ""); !why.empty()) {
+                    send_dispatch_refusal(r, why);
+                    return;
+                }
+                r.add_response_header(std::string(kAdmittedWorkerHeader), wid);
+                ++hits[id];
+                r.send(200, "application/json", "{\"replica\":" + std::to_string(id) + "}");
+            };
+        };
+        Served s0(make_session_worker(0)), s1(make_session_worker(1));
+        ReplicaProxyConfig cfg;
+        cfg.replicas = {{"127.0.0.1", s0.port}, {"127.0.0.1", s1.port}};
+        cfg.slot_cap = true;
+        cfg.session_escape_when_full = true; // even with escape enabled, delta /v1/sessions/<id>/generate must NOT escape!
+        cfg.queue_timeout_ms = 5000;
+        ReplicaProxy proxy(cfg);
+        proxy.admit_distinct_workers();
+        Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+
+        // First turn binds stateful session "delta-ring-1" to holder.
+        std::string body1;
+        const auto first = http_fetch(to(front.port, "POST", "/v1/sessions/delta-ring-1/generate",
+            R"({"prompt":"turn-1","max_tokens":16})"), body1);
+        require(first.ok && first.head.status == 200, "initial stateful session turn must succeed");
+        const std::size_t holder = first.head.header("x-strix-replica") == "1" ? 1U : 0U;
+        const std::size_t peer = 1U - holder;
+        const int peer_hits_before = hits[peer].load();
+
+        // Ring-lease (holder, peer), then release peer so holder is ring-leased while peer is completely idle.
+        auto lease = proxy.try_acquire_ring_lease(holder, peer);
+        require(lease && lease.release_peer(), "holder leased while peer released and idle");
+        require(proxy.ring_leased_mask() == (1ULL << holder), "only holder must remain ring-leased");
+
+        // Second delta turn on the same session MUST wait (saturated) in AdmissionQueue, NOT re-bind to idle peer!
+        auto second_fut = std::async(std::launch::async, [&] {
+            std::string body2;
+            return http_fetch(to(front.port, "POST", "/v1/sessions/delta-ring-1/generate",
+                R"({"prompt":"turn-2","max_tokens":16})"), body2);
+        });
+        require(eventually([&] { return proxy.status().find("queued")->as_int() == 1; }),
+                "stateful delta session pinned to ring-leased holder must park as saturated in AdmissionQueue");
+        require(hits[peer].load() == peer_hits_before,
+                "stateful delta session must NOT re-bind onto idle peer while holder is ring-leased");
+
+        // Release holder's ring lease -> queued session wakes and runs on its original pinned holder!
+        lease.release();
+        const auto second = second_fut.get();
+        require(second.ok && second.head.status == 200,
+                "stateful delta session must succeed once holder ring lease releases");
+        require(second.head.header("x-strix-replica") == std::to_string(holder),
+                "stateful delta session must stay pinned to holder and never re-bind to peer");
+        require(hits[peer].load() == peer_hits_before,
+                "idle peer must never receive the pinned stateful delta session");
+    }
+
+    // 5. Carbon 1bdf4366 P2 #1: make_skeleton_branch_dispatch with local_replica ring-leased must
+    //    never submit work onto local_queue (both in normal DP2 placement and in healthy_count < 2 fallback).
+    {
+        struct ByteTok final : ApiTokenizer {
+            std::vector<std::uint32_t> encode(std::string_view s, bool) const override { return {s.begin(), s.end()}; }
+            std::string decode(std::span<const std::uint32_t> ids, bool) const override { return {ids.begin(), ids.end()}; }
+            std::string token_bytes(std::uint32_t id) const override { return {static_cast<char>(id)}; }
+            std::size_t vocab_size() const override { return 256; }
+            std::uint32_t find(std::string_view) const override { return UINT32_MAX; }
+        } tokenizer;
+
+        std::atomic<int> http_hits[2]{0, 0};
+        auto make_sot_worker = [&](int id) {
+            return [&, id](const HttpRequest& req, HttpResponseWriter& res) {
+                const std::string wid = "ring-sot-" + std::to_string(id);
+                if (req.path == "/api/status") {
+                    res.send(200, "application/json",
+                        "{\"state\":\"ready\",\"worker_instance_id\":\"" + wid + "\","
+                        "\"capacity\":{\"slots_total\":4,\"slots_busy\":0,\"queue_depth\":0}}");
+                    return;
+                }
+                if (req.path == "/v1/completions") {
+                    ++http_hits[id];
+                    res.begin_stream(200, "text/event-stream",
+                        {{std::string(kAdmittedWorkerHeader), wid}});
+                    res.write("data: {\"choices\":[{\"index\":0,\"text\":\"[W" + std::to_string(id) + "]\",\"finish_reason\":null}]}\n\n");
+                    res.write("data: {\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n");
+                    res.write("data: [DONE]\n\n");
+                    res.end_stream();
+                    return;
+                }
+                res.send(404, "application/json", "{}");
+            };
+        };
+
+        Served w0(make_sot_worker(0)), w1(make_sot_worker(1));
+        ReplicaProxyConfig cfg;
+        cfg.replicas = {{"127.0.0.1", w0.port}, {"127.0.0.1", w1.port}};
+        cfg.slot_cap = true;
+        ReplicaProxy proxy(cfg);
+        proxy.admit_distinct_workers();
+
+        GenerationQueue local_queue(4);
+        auto dispatch = proxy.make_skeleton_branch_dispatch(tokenizer, &local_queue, /*local_replica=*/0);
+
+        // 5a: Lease (0, 1), release peer 1 -> local_replica 0 is ring-leased, peer 1 is free -> routes to W1, never local_queue!
+        auto lease = proxy.try_acquire_ring_lease(0, 1);
+        require(lease && lease.release_peer() && proxy.ring_leased_mask() == 0b01ULL,
+                "local_replica 0 ring-leased while peer 1 free");
+        {
+            GenerationJob job;
+            job.prompt = tokenizer.encode("branch A", false);
+            job.max_tokens = 32;
+            auto ticket = dispatch(0, std::move(job));
+            require(ticket != nullptr, "dispatch must route branch to free peer W1 when local_replica 0 is leased");
+            std::vector<std::uint32_t> out;
+            bool done = false;
+            while (!done) {
+                auto ids = ticket->wait(50ms, done);
+                out.insert(out.end(), ids.begin(), ids.end());
+            }
+            require(ticket->error().empty() && tokenizer.decode(out, false).find("[W1]") != std::string::npos,
+                    "branch must execute on remote peer W1 when local_replica 0 is ring-leased");
+            require(!local_queue.has_queued_work() && http_hits[0].load() == 0 && http_hits[1].load() == 1,
+                    "ring-leased local_replica 0 must never receive local_queue or HTTP work");
+        }
+        lease.release();
+
+        // 5b: Both 0 and 1 ring-leased -> dispatch must return nullptr and NEVER touch local_queue!
+        auto lease_both = proxy.try_acquire_ring_lease(0, 1);
+        require(lease_both && proxy.ring_leased_mask() == 0b11ULL, "both replicas ring-leased");
+        {
+            GenerationJob job;
+            job.prompt = tokenizer.encode("branch B", false);
+            job.max_tokens = 32;
+            auto ticket = dispatch(1, std::move(job));
+            require(ticket == nullptr, "dispatch must decline when all replicas including local_replica are ring-leased");
+            require(!local_queue.has_queued_work(),
+                    "local_queue must never receive work while local_replica 0 is ring-leased");
+        }
+
+        // 5c: Stop W1 and refresh so healthy_count == 1 (< 2) while local_replica 0 is STILL ring-leased!
+        //     The healthy_count < 2 single-node fallback MUST refuse and never submit onto local_queue!
+        w1.stop();
+        proxy.refresh();
+        require(proxy.states()[0].healthy && !proxy.states()[1].healthy,
+                "healthy_count dropped to 1 while local_replica 0 remains ring-leased");
+        {
+            GenerationJob job;
+            job.prompt = tokenizer.encode("branch C", false);
+            job.max_tokens = 32;
+            auto ticket = dispatch(2, std::move(job));
+            require(ticket == nullptr,
+                    "healthy_count < 2 fallback must decline while local_replica 0 is ring-leased");
+            require(!local_queue.has_queued_work(),
+                    "healthy_count < 2 fallback must never submit onto ring-leased local_replica");
+        }
+
+        // Release lease -> now local_replica 0 is free and healthy_count == 1 -> local_queue fallback works!
+        lease_both.release();
+        {
+            GenerationJob job;
+            job.prompt = tokenizer.encode("branch D", false);
+            job.max_tokens = 32;
+            auto ticket = dispatch(3, std::move(job));
+            require(ticket != nullptr && local_queue.has_queued_work(),
+                    "after ring lease release, single-node fallback submits cleanly to local_queue");
+            auto taken = local_queue.take(true).value();
+            local_queue.finish(taken, {});
+        }
+        local_queue.shutdown();
+    }
 }
 
 void skeleton_p3_fixes() {
