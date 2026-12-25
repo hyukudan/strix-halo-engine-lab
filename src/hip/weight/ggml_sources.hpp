@@ -17,7 +17,7 @@ template<> struct OperandSource<Q8_0Tag,F16TileTag,Gfx1151,DenseQ8A8F16V1> {
     static constexpr bool has_input_transform=false, has_output_transform=false;
     static Status validate(const WeightView&,const LaunchShape&);
     template<class V> static bool supported(const V& v) {
-        return v.weight && v.codes && v.deltas && v.out && v.rows && v.count && v.in && v.in % 128U == 0U && v.x_stride % 32U == 0U &&
+        return v.weight && v.codes && v.deltas && v.out && v.rows && v.count && v.in && v.in % 64U == 0U && v.x_stride % 32U == 0U &&
                v.in <= v.x_stride && v.out_stride >= v.count;
     }
     __device__ __forceinline__ static _Float16 scalar(std::uint32_t word,unsigned byte,float scale) {

@@ -10,7 +10,7 @@
 // 16 * Waves rows (34 bytes per 32 weights, about half the bytes of an FP16 mirror) and no FP16 copy of the weights
 // exists. Activations are converted in registers (lane = row). Any engine with Q8_0 rows and A8 codes binds it by
 // filling View; nothing here names a model.
-// Limits (callers check with supported()): in % 128 == 0, x_stride % 32 == 0, in <= x_stride.
+// Limits (callers check with supported()): in % 64 == 0, x_stride % 32 == 0, in <= x_stride.
 #include "f16_dense_tall.hpp"
 #include "../ops/a8/a8_group_device.hpp"
 #include "register_schedule.hpp"
@@ -145,8 +145,19 @@ template <unsigned TC, unsigned Waves, unsigned Form>
 using LdsOf = std::conditional_t<(Form & kStageA) == 0U, Storage<TC>,
                                  std::conditional_t<(Form & kStage32) != 0U, StorageA<TC, 16U * Waves, 32U>, StorageA<TC, 16U * Waves>>>;
 static_assert(sizeof(LdsOf<16U, 8U, kWPacked | kStageA | kRows4>) == 55296 && sizeof(LdsOf<16U, 8U, kWPacked | kStageA | kRows4 | kStage32>) == 30720);
+template <class Base> struct SingleStageCols : Base {
+    static constexpr bool kSingleStage = true;
+};
+template <unsigned Waves, unsigned Form, bool SingleStage = false>
+using ColsFor = std::conditional_t<SingleStage, SingleStageCols<ColsOf<Waves, Form>>, ColsOf<Waves, Form>>;
 template <unsigned Waves, unsigned Form> __device__ __forceinline__ ColsOf<Waves, Form> cols_of(const View& v) {
     ColsOf<Waves, Form> c{};
+    c.v = v;
+    return c;
+}
+template <unsigned Waves, unsigned Form, bool SingleStage = false>
+__device__ __forceinline__ ColsFor<Waves, Form, SingleStage> cols_for(const View& v) {
+    ColsFor<Waves, Form, SingleStage> c{};
     c.v = v;
     return c;
 }
@@ -243,10 +254,11 @@ __device__ __forceinline__ void select_product(View& v) {
         v.out += static_cast<std::size_t>(z) * v.batch_out;
     }
 }
-template <unsigned TC, unsigned Waves, unsigned Form> __global__ __launch_bounds__(32 * Waves) void kernel(View v) {
+template <unsigned TC, unsigned Waves, unsigned Form, bool SingleStage = false>
+__global__ __launch_bounds__(32 * Waves) void kernel(View v) {
     __shared__ LdsOf<TC, Waves, Form> lds;
     select_product(v);
-    core<TC>(nullptr, v.in, v.rows, cols_of<Waves, Form>(v), lds, Store{v.count, v.tile0, v.accumulate});
+    core<TC>(nullptr, v.in, v.rows, cols_for<Waves, Form, SingleStage>(v), lds, Store{v.count, v.tile0, v.accumulate});
 }
 // A half-wave owns a row of two adjacent output tiles. For SwiGLU, the
 // second pair of tiles stages the matching columns of the up projection.
@@ -272,7 +284,9 @@ struct A8Output {
 };
 // Each 4x4 wave owns four adjacent column tiles. Dense writes two A8
 // groups, while gate/gate/up/up writes one. Only whole groups are admitted.
-template <bool Glu> struct StoreA8 {
+// RoundBf16 = true applies the Linear BF16 epilogue to each GEMM output and
+// uses Round::bf16 inside SwiGLU (0-ULP identical to separate Linear(bf16) + SwiGLU(bf16) + A8 quantize).
+template <bool Glu, bool RoundBf16 = false> struct StoreA8 {
     A8Output dst;
     float* out;
     unsigned count, stride;
@@ -293,12 +307,26 @@ template <bool Glu> struct StoreA8 {
                     float lo = acc[a][j], hi = acc[a + 1U][j];
                     if constexpr (Glu) {
                         using namespace ::strix::ops::glu;
-                        lo = swiglu<DeclaredExp, Round::none>(lo, acc[a + 2U][j], limit);
-                        hi = swiglu<DeclaredExp, Round::none>(hi, acc[a + 3U][j], limit);
+                        float ulo = acc[a + 2U][j], uhi = acc[a + 3U][j];
+                        if constexpr (RoundBf16) {
+                            lo = epilogue<Round::bf16>(lo, nullptr, 0U);
+                            hi = epilogue<Round::bf16>(hi, nullptr, 0U);
+                            ulo = epilogue<Round::bf16>(ulo, nullptr, 0U);
+                            uhi = epilogue<Round::bf16>(uhi, nullptr, 0U);
+                        }
+                        lo = swiglu<DeclaredExp, RoundBf16 ? Round::bf16 : Round::none>(lo, ulo, limit);
+                        hi = swiglu<DeclaredExp, RoundBf16 ? Round::bf16 : Round::none>(hi, uhi, limit);
                     } else {
-                        float* y = out + static_cast<std::size_t>(r) * stride + group * 32U + c;
-                        y[0] = lo;
-                        y[16] = hi;
+                        if constexpr (RoundBf16) {
+                            using namespace ::strix::ops::glu;
+                            lo = epilogue<Round::bf16>(lo, nullptr, 0U);
+                            hi = epilogue<Round::bf16>(hi, nullptr, 0U);
+                        }
+                        if (out != nullptr) {
+                            float* y = out + static_cast<std::size_t>(r) * stride + group * 32U + c;
+                            y[0] = lo;
+                            y[16] = hi;
+                        }
                     }
                     dst.write(group, r, c, lo, hi);
                 }
@@ -320,7 +348,8 @@ struct GluCols : A8Cols {
         return src.stage_half_load((t / 4U) * 2U + (t & 1U), c, unit);
     }
 };
-template <bool Glu> __global__ __launch_bounds__(256) void kernel_a8(View v, A8Output dst, const std::uint8_t* up, float limit) {
+template <bool Glu, bool RoundBf16 = false>
+__global__ __launch_bounds__(256) void kernel_a8(View v, A8Output dst, const std::uint8_t* up, float limit) {
     __shared__ LdsOf<16, 8, kA8Form> lds;
     select_product(v);
     const unsigned offset = blockIdx.z * v.count;
@@ -328,29 +357,31 @@ template <bool Glu> __global__ __launch_bounds__(256) void kernel_a8(View v, A8O
     dst.deltas += offset / 32U;
     dst.sums += offset / 32U;
     const auto cols = cols_of<8, kA8Form>(v);
-    const StoreA8<Glu> store{dst, v.out, v.count, v.out_stride, limit};
+    const StoreA8<Glu, RoundBf16> store{dst, v.out, v.count, v.out_stride, limit};
     if constexpr (Glu) core<16>(nullptr, v.in, v.rows, GluCols{cols, up}, lds, store);
     else core<16>(nullptr, v.in, v.rows, cols, lds, store);
 }
-// Admitted whole groups only, one K part without accumulation.
-template <bool Glu> inline void enqueue_a8(View v, A8Output dst, const std::uint8_t* up, float limit, hipStream_t stream) {
+// Admitted whole groups only, one K part without accumulation (in % 128 == 0).
+template <bool Glu, bool RoundBf16 = false>
+inline void enqueue_a8(View v, A8Output dst, const std::uint8_t* up, float limit, hipStream_t stream) {
     constexpr unsigned width = Glu ? 128U : 256U;
     const dim3 grid((v.count + width - 1U) / width, (v.rows + kRows - 1U) / kRows, v.batch ? v.batch : 1U);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel_a8<Glu>, grid, dim3(256), 0, stream, v, dst, up, limit);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_a8<Glu, RoundBf16>), grid, dim3(256), 0, stream, v, dst, up, limit);
 }
 // The same chains with the View's Linear epilogue in the store (round_bf16 != 0; batched form without a bias).
-template <unsigned TC, unsigned Waves, unsigned Form> __global__ __launch_bounds__(32 * Waves) void kernel_linear(View v) {
+template <unsigned TC, unsigned Waves, unsigned Form, bool SingleStage = false>
+__global__ __launch_bounds__(32 * Waves) void kernel_linear(View v) {
     __shared__ LdsOf<TC, Waves, Form> lds;
     select_product(v);
-    core<TC>(nullptr, v.in, v.rows, cols_of<Waves, Form>(v), lds, StoreRounded{v.count, v.tile0, v.accumulate, v.bias});
+    core<TC>(nullptr, v.in, v.rows, cols_for<Waves, Form, SingleStage>(v), lds, StoreRounded{v.count, v.tile0, v.accumulate, v.bias});
 }
 // The operand-image form; batched (batch > 1): product z stores its columns at image + z * batch_out.
-template <unsigned TC, unsigned Waves, unsigned Form, class E>
+template <unsigned TC, unsigned Waves, unsigned Form, class E, bool SingleStage = false>
 __global__ __launch_bounds__(32 * Waves) void kernel_image(View v, std::uint16_t* image, typename E::Args e) {
     __shared__ LdsOf<TC, Waves, Form> lds;
     if (v.batch > 1U) image += static_cast<std::size_t>(blockIdx.z) * v.batch_out;
     select_product(v);
-    core<TC>(nullptr, v.in, v.rows, cols_of<Waves, Form>(v), lds, StoreImage<E>{v.count, v.tile0, image, e});
+    core<TC>(nullptr, v.in, v.rows, cols_for<Waves, Form, SingleStage>(v), lds, StoreImage<E>{v.count, v.tile0, image, e});
 }
 // Specialized M <= 16 (zero-LDS, zero-barrier) kernels sharing core_r16: bit-identical to kernel / kernel_linear / kernel_image.
 template <unsigned Form, unsigned R16Waves = kR16Waves>
@@ -565,6 +596,27 @@ template <unsigned Waves, unsigned Form, class L> inline void with_schedule(unsi
     }
     l.template operator()<Form>();
 }
+// Compact schedule table for single-stage K64 launches (in % 128 != 0, e.g. in = 192) and MultiView.
+template <unsigned Waves, unsigned Form, class L> inline void with_schedule_k64(unsigned sched, const L& l) {
+    if constexpr (Waves == 8U && Form == kWPacked) {
+        switch (sched & kSchedule) {
+        case kStageA | kRows4 | kHold: l.template operator()<Form | kStageA | kRows4 | kHold>(); return;
+        case kStageA | kRows4 | kHold | kColFast: l.template operator()<Form | kStageA | kRows4 | kHold | kColFast>(); return;
+        case kStageA | kRows4 | kStage32: l.template operator()<Form | kStageA | kRows4 | kStage32>(); return;
+        case kStageA | kRows4 | kStage32 | kColFast: l.template operator()<Form | kStageA | kRows4 | kStage32 | kColFast>(); return;
+        case kStageA | kRows4 | kStage32 | kLate: l.template operator()<Form | kStageA | kRows4 | kStage32 | kLate>(); return;
+        case kStageA | kRows4 | kStage32 | kLate | kColFast:
+            l.template operator()<Form | kStageA | kRows4 | kStage32 | kLate | kColFast>();
+            return;
+        case kStageA | kRows2 | kStage32 | kLate: l.template operator()<Form | kStageA | kRows2 | kStage32 | kLate>(); return;
+        case kStageA | kRows2 | kStage32 | kLate | kColFast:
+            l.template operator()<Form | kStageA | kRows2 | kStage32 | kLate | kColFast>();
+            return;
+        default: break;
+        }
+    }
+    l.template operator()<Form>();
+}
 // Grid of a 16-tile launch: column-fast forms put the column blocks on x (the core's kColumnFast).
 template <unsigned F> inline dim3 full_grid(unsigned gx, unsigned full, unsigned gz) {
     return (F & kColFast) != 0U ? dim3(full, gx, gz) : dim3(gx, full, gz);
@@ -576,6 +628,26 @@ template <unsigned Waves, unsigned Form> inline void launch(View v, unsigned sch
     const Plan pl = plan(tiles, v.rows, true);
     const unsigned gz = v.batch > 1U ? v.batch : 1U;  // batched form: one product per grid z
     v.tile0 = 0U;
+    if (v.in % 128U != 0U) {
+        if (v.round_bf16 != 0U) {
+            if (pl.full) with_schedule_k64<Waves, Form>(sched, [&]<unsigned F>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_linear<16, Waves, F, true>), full_grid<F>(gx, pl.full, gz), dim3(32U * Waves), 0, stream, v);
+            });
+            v.tile0 = 16U * pl.full;
+            if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_linear<1, Waves, Form, true>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v);
+            if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_linear<2, Waves, Form, true>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v);
+            if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_linear<4, Waves, Form, true>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v);
+            return;
+        }
+        if (pl.full) with_schedule_k64<Waves, Form>(sched, [&]<unsigned F>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel<16, Waves, F, true>), full_grid<F>(gx, pl.full, gz), dim3(32U * Waves), 0, stream, v);
+        });
+        v.tile0 = 16U * pl.full;
+        if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel<1, Waves, Form, true>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v);
+        if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel<2, Waves, Form, true>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v);
+        if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel<4, Waves, Form, true>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v);
+        return;
+    }
     if (v.round_bf16 != 0U) {  // the store-epilogue entry: same grid and chains (batched: no bias, supported())
         if (pl.full) with_schedule<Waves, Form>(sched, [&]<unsigned F>() {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_linear<16, Waves, F>), full_grid<F>(gx, pl.full, gz), dim3(32U * Waves), 0, stream, v);
@@ -617,7 +689,7 @@ inline void enqueue(const View& v, hipStream_t stream, unsigned waves = 0U, unsi
         }
         return;
     }
-    if (waves == 0U && wmma_panel::hip::requested() != wmma_panel::Width::legacy) {
+    if (waves == 0U && v.in % 128U == 0U && wmma_panel::hip::requested() != wmma_panel::Width::legacy) {
         const auto panel = [&]<unsigned Form>() {
             if (v.round_bf16 != 0U)
                 return try_panel<Form>(v, StoreRounded{v.count, 0U, v.accumulate, v.bias}, "dense_q8_linear", stream);
@@ -642,6 +714,16 @@ inline void launch_image(View v, std::uint16_t* image, typename E::Args e, unsig
     const Plan pl = plan(tiles, v.rows, true);
     const unsigned gz = v.batch > 1U ? v.batch : 1U;  // batched form: one product per grid z
     v.tile0 = 0U;
+    if (v.in % 128U != 0U) {
+        if (pl.full) with_schedule_k64<Waves, Form>(sched, [&]<unsigned F>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_image<16, Waves, F, E, true>), full_grid<F>(gx, pl.full, gz), dim3(32U * Waves), 0, stream, v, image, e);
+        });
+        v.tile0 = 16U * pl.full;
+        if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_image<1, Waves, Form, E, true>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v, image, e);
+        if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_image<2, Waves, Form, E, true>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v, image, e);
+        if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_image<4, Waves, Form, E, true>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v, image, e);
+        return;
+    }
     if (pl.full) with_schedule<Waves, Form>(sched, [&]<unsigned F>() {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_image<16, Waves, F, E>), full_grid<F>(gx, pl.full, gz), dim3(32U * Waves), 0, stream, v, image, e);
     });
@@ -670,7 +752,7 @@ inline void enqueue_image(const View& v, std::uint16_t* image, typename E::Args 
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_image_r16<0U, E>), grid, dim3(32U * kR16Waves), 0, stream, w, image, e, tiles);
         return;
     }
-    if (waves == 0U && wmma_panel::hip::requested() != wmma_panel::Width::legacy) {
+    if (waves == 0U && v.in % 128U == 0U && wmma_panel::hip::requested() != wmma_panel::Width::legacy) {
         const StoreImage<E> store{v.count, 0U, image, e};
         if ((f & kWPacked) != 0U ? try_panel<kWPacked>(v, store, "dense_q8_image", stream)
                           : try_panel<0U>(v, store, "dense_q8_image", stream)) return;
@@ -694,6 +776,193 @@ inline void enqueue_parts(View v, unsigned parts, hipStream_t stream, unsigned f
         v.codes += v.in;
         v.deltas += v.in / 32U;
         v.accumulate = 1U;
+    }
+}
+// Zero-copy sibling projection concatenation (MultiView): fuses up to 4 Q8_0 projections sharing the same A8
+// activation rows into ONE 16-tile launch without copying or repacking weights. Flat scalar segment fields
+// (no dynamic array indexing -> 0 scratch spills on gfx1151). Each segment's output count must be a multiple of 16;
+// every output runs the exact same ascending K16 FP16 WMMA chain and epilogue as its separate launch.
+struct MultiView {
+    static constexpr unsigned kMaxSegments = 4U;
+    const std::uint8_t *w0 = nullptr, *w1 = nullptr, *w2 = nullptr, *w3 = nullptr;
+    float *out0 = nullptr, *out1 = nullptr, *out2 = nullptr, *out3 = nullptr;
+    std::uint32_t stride0 = 0U, stride1 = 0U, stride2 = 0U, stride3 = 0U;
+    std::uint32_t end0 = 0xffffffffU, end1 = 0xffffffffU, end2 = 0xffffffffU;
+    std::uint32_t seg_count = 0U;
+    const std::int8_t* codes = nullptr;
+    const float* deltas = nullptr;
+    std::uint32_t row_bytes = 0U, k_bytes = 0U;
+    std::uint32_t in = 0U, count = 0U, rows = 0U, x_stride = 0U;
+    std::uint32_t tile0 = 0U, round_bf16 = 0U;
+};
+
+struct MultiIn {
+    const std::uint8_t *w0, *w1, *w2, *w3;
+    std::uint32_t end0, end1, end2;
+    const std::int8_t* codes;
+    const float* deltas;
+    std::uint32_t row_bytes, k_bytes, count, x_stride, tile0;
+};
+struct MultiOut {
+    float *out0, *out1, *out2, *out3;
+    std::uint32_t stride0, stride1, stride2, stride3;
+    std::uint32_t end0, end1, end2, count, tile0;
+};
+
+template <unsigned Waves, unsigned Form = 0U> struct MultiCols {
+    using WeightSource = ::strix::weight::hip::Q8F16Source;
+    static constexpr unsigned kWaves = Waves;
+    MultiIn v;
+    __device__ __forceinline__ ColumnTile tile(unsigned i) const {
+        const unsigned o = 16U * (v.tile0 + i);
+        return {nullptr, nullptr, 0U, o < v.count};
+    }
+    __device__ __forceinline__ const std::uint8_t* stage_at(unsigned tile, unsigned col, unsigned unit) const {
+        const unsigned o0 = 16U * (v.tile0 + tile) + col, o = o0 < v.count ? o0 : v.count - 1U;
+        const std::uint8_t* base = v.w0;
+        unsigned lo = o;
+        if (o >= v.end0) { base = v.w1; lo = o - v.end0; }
+        if (o >= v.end1) { base = v.w2; lo = o - v.end1; }
+        if (o >= v.end2) { base = v.w3; lo = o - v.end2; }
+        return base + static_cast<std::size_t>(lo) * v.row_bytes + v.k_bytes + (unit / 2U) * 34U;
+    }
+    __device__ __forceinline__ WeightSource::StageRaw stage_load(unsigned tile, unsigned col, unsigned unit) const {
+        return WeightSource::stage_load(stage_at(tile, col, unit));
+    }
+    __device__ __forceinline__ void stage_decode(const WeightSource::StageRaw& raw, U4* nb) const {
+        WeightSource::template stage_decode<Form>(raw, nb);
+    }
+    __device__ __forceinline__ WeightSource::BlockRaw stage_half_load(unsigned tile, unsigned col, unsigned unit) const {
+        return WeightSource::block_load(stage_at(tile, col, unit));
+    }
+    __device__ __forceinline__ void stage_half_decode(const WeightSource::BlockRaw& raw, U4* nb) const {
+        WeightSource::block_decode(raw, nb);
+    }
+    __device__ __forceinline__ void stage(unsigned tile, unsigned col, unsigned unit, U4* nb) const {
+        stage_decode(stage_load(tile, col, unit), nb);
+    }
+    __device__ __forceinline__ WeightSource::ActivationRaw fragment_load(unsigned row, unsigned unit) const {
+        return WeightSource::activation_load(v.codes, v.deltas, v.x_stride, row, unit);
+    }
+    __device__ __forceinline__ Half16 fragment_half(const WeightSource::ActivationRaw& raw) const {
+        return WeightSource::activation_half(raw);
+    }
+    __device__ __forceinline__ Half16 fragment(unsigned row, unsigned unit) const {
+        return fragment_half(fragment_load(row, unit));
+    }
+};
+template <unsigned Waves, unsigned Form> struct MultiRows2Cols : MultiCols<Waves, Form> {
+    static constexpr unsigned kWaveTiles = 8U, kWaveRowTiles = 2U;
+};
+template <unsigned Waves, unsigned Form> struct MultiRows4Cols : MultiCols<Waves, Form> {
+    static constexpr unsigned kWaveTiles = 4U, kWaveRowTiles = 4U;
+};
+template <unsigned Waves, unsigned Form>
+using MultiGeometryOf =
+    std::conditional_t<(Form & kRows4) != 0U, MultiRows4Cols<Waves, Form & kWPacked>,
+                       std::conditional_t<(Form & kRows2) != 0U, MultiRows2Cols<Waves, Form & kWPacked>,
+                                          MultiCols<Waves, Form & kWPacked>>>;
+template <unsigned Waves, unsigned Form>
+using MultiColsOf = std::conditional_t<(Form & kStageA) != 0U, StagedCols<MultiGeometryOf<Waves, Form>, Form>,
+                                       std::conditional_t<(Form & kRows2) != 0U, MultiRows2Cols<Waves, Form & kWPacked>,
+                                                          MultiCols<Waves, Form>>>;
+template <unsigned Waves, unsigned Form> __device__ __forceinline__ MultiColsOf<Waves, Form> multi_cols_of(const MultiIn& v) {
+    MultiColsOf<Waves, Form> c{};
+    c.v = v;
+    return c;
+}
+
+template <bool RoundBf16> struct StoreMulti {
+    MultiOut v;
+    struct Tile {
+        float* y;
+        unsigned stride;
+        bool live;
+    };
+    __device__ __forceinline__ Tile open(unsigned i, const ColumnTile&, unsigned c) const {
+        const unsigned o = 16U * (v.tile0 + i) + c;
+        if (o >= v.count) return {nullptr, 0U, false};
+        float* base = v.out0;
+        unsigned st = v.stride0;
+        unsigned lo = o;
+        if (o >= v.end0) { base = v.out1; st = v.stride1; lo = o - v.end0; }
+        if (o >= v.end1) { base = v.out2; st = v.stride2; lo = o - v.end1; }
+        if (o >= v.end2) { base = v.out3; st = v.stride3; lo = o - v.end2; }
+        return {base + lo, st, true};
+    }
+    __device__ __forceinline__ void put(const Tile& t, unsigned r, float value) const {
+        if (!t.live) return;
+        float* dst = t.y + static_cast<std::size_t>(r) * t.stride;
+        if constexpr (RoundBf16) *dst = ::strix::ops::glu::epilogue<::strix::ops::glu::Round::bf16>(value, nullptr, 0U);
+        else *dst = value;
+    }
+    __device__ __forceinline__ void close() const {}
+    template <class F> __device__ __forceinline__ void run(F&& f) { f(*this); }
+};
+
+template <unsigned TC, unsigned Waves, unsigned Form, bool RoundBf16>
+__global__ __launch_bounds__(32 * Waves) void kernel_multi(MultiIn in_v, MultiOut out_v, unsigned in_k, unsigned rows) {
+    __shared__ LdsOf<TC, Waves, Form> lds;
+    core<TC>(nullptr, in_k, rows, multi_cols_of<Waves, Form>(in_v), lds, StoreMulti<RoundBf16>{out_v});
+}
+
+inline bool supported_multi(const MultiView& v) {
+    if (v.seg_count == 0U || v.seg_count > MultiView::kMaxSegments || !v.codes || !v.deltas || !v.rows || !v.count || !v.in ||
+        v.in % 128U != 0U || v.x_stride % 32U != 0U || v.in > v.x_stride)
+        return false;
+    const std::uint8_t* ws[4] = {v.w0, v.w1, v.w2, v.w3};
+    float* outs[4] = {v.out0, v.out1, v.out2, v.out3};
+    const std::uint32_t strides[4] = {v.stride0, v.stride1, v.stride2, v.stride3};
+    const std::uint32_t ends[4] = {v.seg_count == 1U ? v.count : v.end0,
+                                   v.seg_count == 2U ? v.count : v.end1,
+                                   v.seg_count == 3U ? v.count : v.end2,
+                                   v.count};
+    std::uint32_t prev = 0U;
+    for (std::uint32_t m = 0U; m < v.seg_count; ++m) {
+        if (!ws[m] || !outs[m] || ends[m] <= prev) return false;
+        const std::uint32_t width = ends[m] - prev;
+        if (width % 16U != 0U || strides[m] < width) return false;
+        prev = ends[m];
+    }
+    return prev == v.count;
+}
+
+template <unsigned Waves, unsigned Form>
+inline void launch_multi(MultiView v, unsigned sched, hipStream_t stream) {
+    View proxy{};
+    proxy.in = v.in;
+    proxy.count = v.count;
+    proxy.rows = v.rows;
+    proxy.batch = 1U;
+    sched = resolve_grid(proxy, sched);
+    const unsigned tiles = (v.count + 15U) / 16U;
+    const unsigned full = (tiles + 15U) / 16U;
+    const unsigned gx = (v.rows + 16U * Waves - 1U) / (16U * Waves);
+    v.tile0 = 0U;
+    const MultiIn in_v{v.w0, v.w1, v.w2, v.w3, v.end0, v.end1, v.end2,
+                       v.codes, v.deltas, v.row_bytes, v.k_bytes, v.count, v.x_stride, 0U};
+    const MultiOut out_v{v.out0, v.out1, v.out2, v.out3,
+                         v.stride0, v.stride1, v.stride2, v.stride3, v.end0, v.end1, v.end2, v.count, 0U};
+    if (v.round_bf16 != 0U) {
+        with_schedule_k64<Waves, Form>(sched, [&]<unsigned F>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_multi<16, Waves, F, true>), full_grid<F>(gx, full, 1U), dim3(32U * Waves), 0, stream, in_v, out_v, v.in, v.rows);
+        });
+    } else {
+        with_schedule_k64<Waves, Form>(sched, [&]<unsigned F>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_multi<16, Waves, F, false>), full_grid<F>(gx, full, 1U), dim3(32U * Waves), 0, stream, in_v, out_v, v.in, v.rows);
+        });
+    }
+}
+
+inline void enqueue_multi(const MultiView& v, hipStream_t stream, unsigned form = kFormRule) {
+    const unsigned f = form_for(form);
+    const unsigned sched = f & (kSchedule | kColAuto | kStage32Auto);
+    if ((f & kWPacked) != 0U) {
+        if ((f & kStageA) != 0U || waves_for(v.rows, v.in, 0U) == 8U) launch_multi<8, kWPacked>(v, sched, stream);
+        else launch_multi<16, kWPacked>(v, sched, stream);
+    } else {
+        if (waves_for(v.rows, v.in, 0U) == 16U) launch_multi<16, 0U>(v, sched, stream);
+        else launch_multi<8, 0U>(v, sched, stream);
     }
 }
 }  // namespace strix::core::f16_dense_tall::q8a8

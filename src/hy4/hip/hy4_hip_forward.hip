@@ -35,6 +35,7 @@
 #include "moe_core/compact_route_plan.hpp"
 #include "moe_core/device_plan.hpp"
 #include "moe_core/hip_moe_int4_g128_w4a4.hpp"
+#include "moe_core/hip_router_bf16_hilo_wmma.hpp"
 #include "moe_core/hip_router_f16_wmma.hpp"
 #include "moe_core/route_wave_kernel.hpp"
 #include "moe_core/route_tap_hip.hpp"
@@ -274,6 +275,12 @@ struct Forward::Impl {
     bool int4_g128_fp32_ref = strix::envcfg::strict_flag("STRIX_HY4_INT4_G128_FP32_REF", false);
     // Opt-in W4A4 iu4 (fwht128, v_wmma_i32_16x16x16_iu4 @ 118.8 TOPS) MoE prefill for native int4_g128 checkpoints.
     bool pf_w4a4_int4 = strix::envcfg::strict_flag("STRIX_HY4_PF_W4A4_INT4", false);
+    // STRIX_HY4_PF_CONCAT: 0-ULP zero-copy sibling Q8A8 projection concatenation (0=off, 1=all attn siblings, 2=small siblings only).
+    int pf_concat = strix::envcfg::integer("STRIX_HY4_PF_CONCAT", 2);
+    // STRIX_HY4_PF_GLU_A8: 0-ULP fused gate+up+SwiGLU(bf16)+A8 StoreA8<true, true> for shared/dense FFN prefill.
+    bool pf_glu_a8 = strix::envcfg::flag("STRIX_HY4_PF_GLU_A8", true);
+    // STRIX_HY4_PF_ROUTER_BF16_HILO: 2-term BF16 ColsHiLo WMMA router (exact resident BF16 weights, hi+lo FP32 x).
+    bool pf_router_bf16_hilo = strix::envcfg::strict_flag("STRIX_HY4_PF_ROUTER_BF16_HILO", false);
     strix::core::iu4a4_rot::WeightRule w4a4_int4_rule = strix::core::iu4a4_rot::WeightRule::amax;
     std::vector<std::optional<w4_int4::W4A4ExpertBank>> w4a4_int4_layers;
     bool w4a4_int4_replaced = false;
@@ -877,7 +884,6 @@ struct Forward::Impl {
         strix::ops::a8::Rows a8{};
     };
     A8Slot a8_xn, a8_qa, a8_pre;
-    std::vector<const std::uint8_t*> kb_pad;
     // Prompt-window Engram read-ahead, indexed by the window's start position.
     struct EngramWindow {
         std::uint32_t rows = 0;
@@ -1345,18 +1351,13 @@ struct Forward::Impl {
         for (std::size_t g4 = 0; g4 < slot4.size(); ++g4) slot4[g4] = static_cast<std::uint32_t>(g4 * kIdxRatio);
         pr.iota4 = alloc<std::uint32_t>(slot4.size());
         check(hipMemcpy(pr.iota4, slot4.data(), slot4.size() * 4U, hipMemcpyHostToDevice), "group slot upload");
-        // attn_k_b [heads][kv_lora] rows of 192 Q8_0 -> rows of 256: the two added blocks are zero (scale 0, codes 0)
-        kb_pad.assign(c.layers, nullptr);
-        const std::size_t src = row_bytes(8U, c.qk_nope), dst = row_bytes(8U, kKbPadInput);
+        // Validate attn_k_b [heads][kv_lora][192] Q8_0 (run directly via the native in % 64 == 0 Q8A8 path; no kb_pad copy).
+        const std::size_t kb_row = row_bytes(8U, c.qk_nope);
         for (std::uint32_t l = first; l < last; ++l) {
             const auto& kb = t(blk(l, "attn_k_b.weight"));
             const std::size_t rows = std::size_t{c.heads[l]} * c.kv_lora;
-            if (kb.type != 8U || kb.bytes != rows * src) throw std::runtime_error("hy4 hip forward: attn_k_b is not Q8_0 [heads][kv_lora][192]");
-            if (pf_mha && !c.indexed[l]) continue;  // the transposed image is its only reader
-            auto* p = alloc<std::uint8_t>(rows * dst);
-            check(hipMemset(p, 0, rows * dst), "k_b image clear");
-            check(hipMemcpy2D(p, dst, kb.p, src, src, rows, hipMemcpyDeviceToDevice), "k_b image");
-            kb_pad[l] = p;
+            if (kb.type != 8U || kb.bytes != rows * kb_row)
+                throw std::runtime_error("hy4 hip forward: attn_k_b is not Q8_0 [heads][kv_lora][192]");
         }
         if (layout.expanded_rows) allocate_mha(layout.expanded_rows);
         strix::moe_q4k_a8::known_rows::reserve_prefill_pools(((rmax * c.top_k + 9U) / 10U + 7U) / 8U * 8U,  // CSR pool: rows x 10
@@ -1826,17 +1827,30 @@ struct Forward::Impl {
         report.queue_line += std::string("prompt router ") + rw::kIdentity + " layers=" + std::to_string(router_w16.size()) +
                              " declined=" + std::to_string(declined) + " copy_MiB=" + std::to_string(bytes >> 20U) + "\n";
     }
-    // The router logits of a prompt window on the FP16 image (pf_router_wmma); false: the exact rows path runs.
+    // The router logits of a prompt window on WMMA (pf_router_wmma FP16 image, or pf_router_bf16_hilo 2-term BF16 ColsHiLo);
+    // false: the exact dense rows path runs.
     bool router_rows_wmma(const std::string& name, std::uint32_t R, float* y) {
         const auto it = router_w16.find(name);
-        if (it == router_w16.end()) return false;
-        a8_drop(y);
-        const auto& tw = t(name);
-        if (tw.type == kTypeBf16)
-            strix::moe_core::router_f16_wmma::hip::logits(pr.xn, it->second, reinterpret_cast<const std::uint16_t*>(tw.p), y, R, c.hidden, c.experts, router_flags, s);
-        else
-            strix::moe_core::router_f16_wmma::hip::logits(pr.xn, it->second, tw.f(), y, R, c.hidden, c.experts, router_flags, s);
-        return true;
+        if (it != router_w16.end()) {
+            a8_drop(y);
+            const auto& tw = t(name);
+            if (tw.type == kTypeBf16)
+                strix::moe_core::router_f16_wmma::hip::logits(pr.xn, it->second, reinterpret_cast<const std::uint16_t*>(tw.p), y, R, c.hidden, c.experts, router_flags, s);
+            else
+                strix::moe_core::router_f16_wmma::hip::logits(pr.xn, it->second, tw.f(), y, R, c.hidden, c.experts, router_flags, s);
+            return true;
+        }
+        if (pf_router_bf16_hilo && R > 16U) {
+            const auto& tw = t(name);
+            if (tw.type == kTypeBf16 &&
+                strix::moe_core::router_bf16_hilo_wmma::hip::supported(R, c.hidden, c.experts)) {
+                a8_drop(y);
+                strix::moe_core::router_bf16_hilo_wmma::hip::logits(
+                    pr.xn, reinterpret_cast<const std::uint16_t*>(tw.p), y, R, c.hidden, c.experts, s);
+                return true;
+            }
+        }
+        return false;
     }
     void build_iu4() {
         namespace hp = strix::hy4::profile;
@@ -3926,6 +3940,100 @@ struct Forward::Impl {
         a8_pre.x = nullptr;
     }
 
+    struct MultiSpec {
+        std::string name;
+        std::uint32_t outputs;
+        float* out;
+    };
+    // Zero-copy sibling Q8_0 projection concatenation (0-ULP identical to separate linear_rows calls).
+    bool linear_rows_multi(std::span<const MultiSpec> specs, const float* x, std::uint32_t width, std::uint32_t R) {
+        namespace q8 = strix::core::f16_dense_tall::q8a8;
+        if (pf_concat <= 0 || !pf_store_epilogue || window_q8_f16 || R <= 16U || width % 128U != 0U ||
+            specs.size() < 2U || specs.size() > q8::MultiView::kMaxSegments)
+            return false;
+        const std::size_t rb = row_bytes(8U, width);
+        q8::MultiView mv{};
+        mv.seg_count = static_cast<std::uint32_t>(specs.size());
+        mv.row_bytes = static_cast<std::uint32_t>(rb);
+        mv.in = width;
+        mv.rows = R;
+        mv.round_bf16 = 1U;
+        std::uint32_t col = 0U;
+        for (std::size_t i = 0; i < specs.size(); ++i) {
+            const auto& sp = specs[i];
+            if (rot_dense.count(sp.name) != 0U || sp.outputs == 0U || sp.outputs % 16U != 0U) return false;
+            const auto& tw = t(sp.name);
+            if (tw.type != 8U || tw.dims.at(0) != width || tw.bytes != rb * sp.outputs) return false;
+            col += sp.outputs;
+            if (i == 0U) { mv.w0 = tw.p; mv.out0 = sp.out; mv.stride0 = sp.outputs; if (specs.size() > 1U) mv.end0 = col; }
+            else if (i == 1U) { mv.w1 = tw.p; mv.out1 = sp.out; mv.stride1 = sp.outputs; if (specs.size() > 2U) mv.end1 = col; }
+            else if (i == 2U) { mv.w2 = tw.p; mv.out2 = sp.out; mv.stride2 = sp.outputs; if (specs.size() > 3U) mv.end2 = col; }
+            else { mv.w3 = tw.p; mv.out3 = sp.out; mv.stride3 = sp.outputs; }
+        }
+        mv.count = col;
+        auto pre = a8_of(x, R, width);
+        if (!pre.codes) {
+            pre = {pr.codes, pr.deltas, pr.sums, strix::a8_row_pitch(width)};
+            strix::ds41::enqueue_quantize_a8(x, width, R, pre.pitch, pre.codes, pre.deltas, pre.sums, s);
+        }
+        mv.codes = pre.codes;
+        mv.deltas = pre.deltas;
+        mv.x_stride = pre.pitch;
+        if (!q8::supported_multi(mv)) return false;
+        for (const auto& sp : specs) a8_drop(sp.out);
+        q8::enqueue_multi(mv, s);
+        check(hipGetLastError(), "q8a8 multi rows launch");
+        return true;
+    }
+
+    // Fused gate + up + SwiGLU(bf16) + A8 StoreA8<true, true> -> down projection (0-ULP identical to separate
+    // gate, up, and Swiglu pre-op A8 + down; skips all FP32 pr.g/pr.up/pr.act DRAM writes and reads).
+    bool linear_rows_glu_down(const std::string& gate_name, const std::string& up_name, const std::string& down_name,
+                              const float* x, std::uint32_t width, std::uint32_t ff, std::uint32_t R, float* y) {
+        namespace q8 = strix::core::f16_dense_tall::q8a8;
+        if (!pf_glu_a8 || !pf_a8_producer || !pf_store_epilogue || window_q8_f16 || R <= 16U || R > rmax ||
+            width % 128U != 0U || ff == 0U || ff % 32U != 0U)
+            return false;
+        if (rot_dense.count(gate_name) != 0U || rot_dense.count(up_name) != 0U || rot_dense.count(down_name) != 0U)
+            return false;
+        const auto& wg = t(gate_name);
+        const auto& wu = t(up_name);
+        const auto& wd = t(down_name);
+        const std::size_t rb = row_bytes(8U, width);
+        if (wg.type != 8U || wu.type != 8U || wd.type != 8U ||
+            wg.dims.at(0) != width || wg.bytes != rb * ff ||
+            wu.dims.at(0) != width || wu.bytes != rb * ff)
+            return false;
+        const auto pre = a8_of(x, R, width);
+        if (!pre.codes || pre.codes == pr.codes) return false;  // input A8 must not alias pr.codes output
+        const std::uint32_t pitch = strix::a8_row_pitch(ff);
+        q8::View v{};
+        v.weight = wg.p;
+        v.codes = pre.codes;
+        v.deltas = pre.deltas;
+        v.out = pr.act;  // never written by StoreA8<true> (supported() requires non-null)
+        v.row_bytes = static_cast<std::uint32_t>(rb);
+        v.in = width;
+        v.count = ff;
+        v.rows = R;
+        v.x_stride = pre.pitch;
+        v.out_stride = ff;
+        if (!q8::supported(v)) return false;
+        a8_drop(pr.g);
+        a8_drop(pr.up);
+        a8_drop(pr.act);
+        const q8::A8Output dst{pr.codes, pr.deltas, pr.sums, pitch};
+        q8::enqueue_a8<true, true>(v, dst, wu.p, glu::no_clamp, s);
+        check(hipGetLastError(), "q8a8 glu a8 launch");
+        a8_pre.a8 = strix::ops::a8::Rows{pr.codes, pr.deltas, pr.sums, pitch};
+        a8_pre.x = pr.act;
+        a8_pre.rows = R;
+        a8_pre.width = ff;
+        linear_rows(down_name, pr.act, ff, width, R, y);
+        a8_pre.x = nullptr;
+        return true;
+    }
+
     // Engram row requests of window [p0, p0 + R) for one Engram ordinal; tok(q) is the token at position q.
     template <class Tok> std::vector<strix::engram::RowRequest> engram_window_requests(std::uint32_t ordinal, std::uint32_t p0, std::uint32_t R,
                                                                                     Tok&& tok) const {
@@ -4021,10 +4129,10 @@ struct Forward::Impl {
     }
 
     // Token keys of the window -> ring; the R / 4 groups the window closes (p0 % 8 == 0) pooled, rotated, stored.
-    void index_keys_rows(std::uint32_t l, std::uint32_t p0, std::uint32_t R) {
+    void index_keys_rows(std::uint32_t l, std::uint32_t p0, std::uint32_t R, bool ik_ready = false) {
         namespace dcr = strix::attn_core::cache_rows;
         namespace rp = strix::ops::rope;
-        linear_rows(blk(l, "indexer.attn_k.weight"), pr.xn, c.hidden, kIdxDim, R, pr.ik);
+        if (!ik_ready) linear_rows(blk(l, "indexer.attn_k.weight"), pr.xn, c.hidden, kIdxDim, R, pr.ik);
         norm_rows(pr.ik, t(blk(l, "indexer.k_norm.weight")).f(), kIdxDim, R, pr.ik);
         check(dcr::store_rows({pr.ik, kIdxDim, iota + p0, 0U, R, tk_rows[l], tkeys[l], flag}, s), "token key rows store");
         const std::uint32_t g0 = p0 / kIdxRatio, ng = R / kIdxRatio;
@@ -4104,15 +4212,32 @@ struct Forward::Impl {
         const std::uint32_t H = c.heads[l], qk = c.qk_head(), kl = c.kv_lora, rope = c.qk_rope, vd = c.v_head, row = kl + rope;
         const bool idx = c.indexed[l] != 0U;
         if (idx ? H != 32U : H != 64U) throw std::runtime_error("hy4 hip forward: head count outside the flash presets");
-        if (qk != kKbPadInput) throw std::runtime_error("hy4 hip forward: q head row is not the 256-wide K_b image input");
+        if (c.qk_nope % 64U != 0U || qk % 32U != 0U) throw std::runtime_error("hy4 hip forward: q head geometry unsupported by K_b A8 GEMM");
         const std::uint32_t* pp = iota + p0;
-        linear_rows(blk(l, "attn_gate.weight"), pr.xn, c.hidden, H * vd, R, pr.gate);
-        linear_rows(blk(l, "attn_q_a.weight"), pr.xn, c.hidden, c.q_lora, R, pr.qa);
+        const std::array<MultiSpec, 4> attn_specs = {{
+            {blk(l, "attn_gate.weight"), H * vd, pr.gate},
+            {blk(l, "attn_q_a.weight"), c.q_lora, pr.qa},
+            {blk(l, "attn_kv_a_mqa.weight"), row, pr.ckv},
+            {blk(l, "indexer.attn_k.weight"), kIdxDim, pr.ik},
+        }};
+        const bool small_only = pf_concat == 2;
+        bool attn_fused = false;
+        if (small_only) {
+            linear_rows(blk(l, "attn_gate.weight"), pr.xn, c.hidden, H * vd, R, pr.gate);
+            attn_fused = linear_rows_multi(std::span<const MultiSpec>(attn_specs.data() + 1U, idx ? 3U : 2U), pr.xn, c.hidden, R);
+            if (!attn_fused) linear_rows(blk(l, "attn_q_a.weight"), pr.xn, c.hidden, c.q_lora, R, pr.qa);
+        } else {
+            attn_fused = linear_rows_multi(std::span<const MultiSpec>(attn_specs.data(), idx ? 4U : 3U), pr.xn, c.hidden, R);
+            if (!attn_fused) {
+                linear_rows(blk(l, "attn_gate.weight"), pr.xn, c.hidden, H * vd, R, pr.gate);
+                linear_rows(blk(l, "attn_q_a.weight"), pr.xn, c.hidden, c.q_lora, R, pr.qa);
+            }
+        }
         norm_rows(pr.qa, t(blk(l, "attn_q_a_norm.weight")).f(), c.q_lora, R, pr.qa, &a8_qa);
         linear_rows(blk(l, "attn_q_b.weight"), pr.qa, c.q_lora, H * qk, R, pr.qv);
         const auto [cs, sn] = rope_tables_for_slot(bound, idx, p0, p0 + R);
         rp::launch<rp::Round::bf16>({pr.qv, R, H, H * qk, qk, c.qk_nope, rope / 2U, cs, sn, pp, false}, s);
-        linear_rows(blk(l, "attn_kv_a_mqa.weight"), pr.xn, c.hidden, row, R, pr.ckv);
+        if (!attn_fused) linear_rows(blk(l, "attn_kv_a_mqa.weight"), pr.xn, c.hidden, row, R, pr.ckv);
         // the latent 512 of each 576-wide row normalised (the norm reads rows of n): gather, norm, scatter back
         if (pf_a8_producer) {
             norm_rows_strided(pr.ckv, row, t(blk(l, "attn_kv_a_norm.weight")).f(), kl, R);
@@ -4149,20 +4274,21 @@ struct Forward::Impl {
         } else {
             check(dcr::store_rows({pr.ckv, row, pp, 0U, R, latent_rows[l], latent[l], flag}, s), "latent rows store");
         }
-        if (idx) index_keys_rows(l, p0, R);
+        if (idx) index_keys_rows(l, p0, R, attn_fused);
         const std::size_t n = std::size_t{R} * H * vd;
         if (pf_mha && !idx) {  // expanded-MHA form (FAST lever): pr.qv + the latent rows -> pr.o FP32
             attention_mha_rows(l, p0, R, active_lat, active_spec);
         } else {
-            // absorbed query per head: K_b image (256 wide; the rope tail meets zero weights) x the q head row, batched over heads
+            // absorbed query per head: native 192-wide attn_k_b (no kb_pad copy) x q_nope of each head row, batched over heads
+            const auto& kb = t(blk(l, "attn_k_b.weight"));
             if (q_image) {
                 // pf_store_epilogue: the GEMM stores encode(sum) into pr.qt's first kl columns with the writer's flag rule
                 // (dcr::ImageEpilogue) and the roped tail (already bf16 values in qv) goes through the same writer as rope-wide
                 // rows at positions subrow(k): every element of pr.qt once, the bits of the FP32 qfull + store_rows path.
-                q8a8_rows(kb_pad[l], kKbPadInput, kl, R, pr.qv, H * qk, nullptr, H * row, H, qk, row, false, nullptr, pr.qt);
+                q8a8_rows(kb.p, c.qk_nope, kl, R, pr.qv, H * qk, nullptr, H * row, H, qk, row, false, nullptr, pr.qt);
                 check(dcr::store_rows({pr.qv + c.qk_nope, qk, pr.qtail, 0U, R * H, {rope, 0U}, pr.qt, flag}, s), "query tail rows image");
             } else {
-                q8a8_rows(kb_pad[l], kKbPadInput, kl, R, pr.qv, H * qk, pr.qfull, H * row, H, qk, row);
+                q8a8_rows(kb.p, c.qk_nope, kl, R, pr.qv, H * qk, pr.qfull, H * row, H, qk, row);
                 check(hipMemcpy2DAsync(pr.qfull + kl, row * 4U, pr.qv + c.qk_nope, qk * 4U, rope * 4U, std::size_t{R} * H, hipMemcpyDeviceToDevice, s),
                       "q rope rows copy");
                 check(dcr::store_rows({pr.qfull, row, nullptr, 0U, R * H, {row, 0U}, pr.qt, flag}, s), "query operand rows image");
@@ -4347,20 +4473,23 @@ struct Forward::Impl {
         namespace dcr = strix::attn_core::cache_rows;
         const std::uint32_t h = c.hidden;
         if (c.dense[l]) {
-            linear_rows(blk(l, "ffn_gate.weight"), pr.xn, h, c.dense_ff, R, pr.g);
-            linear_rows(blk(l, "ffn_up.weight"), pr.xn, h, c.dense_ff, R, pr.up);
-            linear_rows_pre(
-                blk(l, "ffn_down.weight"), strix::ops::a8::Swiglu<glu::DeclaredExp, glu::Round::bf16>{pr.g, pr.up, glu::no_clamp},
-                [&] { glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(pr.g, pr.up, std::size_t{R} * c.dense_ff, glu::no_clamp, pr.act, s); },
-                pr.act, c.dense_ff, h, R, pr.f);
+            if (!linear_rows_glu_down(blk(l, "ffn_gate.weight"), blk(l, "ffn_up.weight"), blk(l, "ffn_down.weight"),
+                                      pr.xn, h, c.dense_ff, R, pr.f)) {
+                linear_rows(blk(l, "ffn_gate.weight"), pr.xn, h, c.dense_ff, R, pr.g);
+                linear_rows(blk(l, "ffn_up.weight"), pr.xn, h, c.dense_ff, R, pr.up);
+                linear_rows_pre(
+                    blk(l, "ffn_down.weight"), strix::ops::a8::Swiglu<glu::DeclaredExp, glu::Round::bf16>{pr.g, pr.up, glu::no_clamp},
+                    [&] { glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(pr.g, pr.up, std::size_t{R} * c.dense_ff, glu::no_clamp, pr.act, s); },
+                    pr.act, c.dense_ff, h, R, pr.f);
+            }
         } else {
             const std::uint64_t K = c.top_k, L = c.latent;
             if (const auto router = blk(l, "ffn_gate_inp.weight"); !router_rows_wmma(router, R, pr.rlog))
                 linear_rows(router, pr.xn, h, c.experts, R, pr.rlog, false);
             strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(pr.rlog, t(blk(l, "exp_probs_b.bias")).f(), pr.ids, pr.rw, R, s);
             strix::moe_core::route_tap(l, R, c.top_k, c.experts, pr.ids, pr.rw, s);
-            linear_rows(blk(l, "ffn_routed_down.weight"), pr.xn, h, c.latent, R, pr.z);
             if (rot_moe_active(l)) {
+                linear_rows(blk(l, "ffn_routed_down.weight"), pr.xn, h, c.latent, R, pr.z);
                 for (std::uint32_t row0 = 0U; row0 < R; row0 += rot_moe.cap_rows) {
                     const std::uint32_t tile_r = std::min(rot_moe.cap_rows, R - row0);
                     float* const tile_raw = rot_moe.raw_tile != nullptr ? rot_moe.raw_tile : pr.rawdots;
@@ -4369,7 +4498,16 @@ struct Forward::Impl {
                         pr.rw + std::size_t{row0} * K, tile_raw, nullptr, pr.acc + std::size_t{row0} * L, tile_r, s);
                 }
             } else {
-                check(dcr::store_rows({pr.z, L, nullptr, 0U, R, {c.latent, 0U}, pr.zb, flag}, s), "expert input rows (bf16)");
+                const auto rd_name = blk(l, "ffn_routed_down.weight");
+                const auto& rd_w = t(rd_name);
+                if (pf_store_epilogue && !window_q8_f16 && rot_dense.count(rd_name) == 0U && rd_w.type == 8U &&
+                    rd_w.dims.at(0) == h && rd_w.bytes == row_bytes(8U, h) * c.latent) {
+                    a8_drop(pr.z);
+                    q8a8_rows(rd_w.p, h, c.latent, R, pr.xn, h, nullptr, c.latent, 1U, 0U, 0U, false, nullptr, pr.zb);
+                } else {
+                    linear_rows(rd_name, pr.xn, h, c.latent, R, pr.z);
+                    check(dcr::store_rows({pr.z, L, nullptr, 0U, R, {c.latent, 0U}, pr.zb, flag}, s), "expert input rows (bf16)");
+                }
                 const bool rounded_in_down = experts_rows(l, R);
                 if (pr.compact_dots) {
                     strix::moe_core::enqueue_combine_compact_bf16(pr.rw, pr.compact_dots, pr.acc, R, c.top_k, c.latent, s);
@@ -4381,12 +4519,15 @@ struct Forward::Impl {
                 }
             }
             linear_rows(blk(l, "ffn_routed_up.weight"), pr.acc, c.latent, h, R, pr.routed);
-            linear_rows(blk(l, "ffn_gate_shexp.weight"), pr.xn, h, c.shared_ff, R, pr.g);
-            linear_rows(blk(l, "ffn_up_shexp.weight"), pr.xn, h, c.shared_ff, R, pr.up);
-            linear_rows_pre(
-                blk(l, "ffn_down_shexp.weight"), strix::ops::a8::Swiglu<glu::DeclaredExp, glu::Round::bf16>{pr.g, pr.up, glu::no_clamp},
-                [&] { glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(pr.g, pr.up, std::size_t{R} * c.shared_ff, glu::no_clamp, pr.act, s); },
-                pr.act, c.shared_ff, h, R, pr.shared);
+            if (!linear_rows_glu_down(blk(l, "ffn_gate_shexp.weight"), blk(l, "ffn_up_shexp.weight"),
+                                      blk(l, "ffn_down_shexp.weight"), pr.xn, h, c.shared_ff, R, pr.shared)) {
+                linear_rows(blk(l, "ffn_gate_shexp.weight"), pr.xn, h, c.shared_ff, R, pr.g);
+                linear_rows(blk(l, "ffn_up_shexp.weight"), pr.xn, h, c.shared_ff, R, pr.up);
+                linear_rows_pre(
+                    blk(l, "ffn_down_shexp.weight"), strix::ops::a8::Swiglu<glu::DeclaredExp, glu::Round::bf16>{pr.g, pr.up, glu::no_clamp},
+                    [&] { glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(pr.g, pr.up, std::size_t{R} * c.shared_ff, glu::no_clamp, pr.act, s); },
+                    pr.act, c.shared_ff, h, R, pr.shared);
+            }
             strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(nullptr, pr.routed, pr.shared, pr.f, R, s);
         }
         norm_rows(pr.f, t(blk(l, "post_ffw_norm.weight")).f(), h, R, pr.f);
