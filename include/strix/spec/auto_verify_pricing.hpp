@@ -436,6 +436,11 @@ struct AutoVerifyPricing {
                 out.verify_curve[i] = out.verify_curve[i - 1U];
             }
         }
+        // Keep verify_cost <-> verify_curve[0] strictly synced on sparse-warm paths (first_warm_r > 1, no live probe).
+        if (first > 0U && !has_live_probe) {
+            out.verify_cost = auto_moe_verify_cost(target_bytes, profile, out.verify_curve[0], cal, ranks, trip_ms,
+                                                   trips, grouped);
+        }
     }
 
     if (warm_cache != nullptr && max_rows > 1U) {
