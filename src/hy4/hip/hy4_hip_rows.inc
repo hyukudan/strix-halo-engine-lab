@@ -771,6 +771,7 @@ void attention_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
 
 // The step's routed experts for one row: A8 probe (gate + up) and down raw dots of the row's top-k -> raw[K][latent].
 void expert_row(std::uint32_t l, const float* z_r, const std::uint32_t* ids_r, float* raw_r, std::uint32_t kslots = 0U) {
+    require_native_experts(l, "expert_row()");
     const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
     const auto& wu = t(blk(l, "ffn_up_exps.weight"));
     const auto& wd = t(blk(l, "ffn_down_exps.weight"));
@@ -822,6 +823,7 @@ void expert_row(std::uint32_t l, const float* z_r, const std::uint32_t* ids_r, f
 void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* row_ids = nullptr, std::uint32_t kslots = 0U,
                        float* raw_out = nullptr, const float* input = nullptr) {
     // A TP share passes its own ids. The compact plan covers the entire forward.
+    require_native_experts(l, "expert_rows_union()");
     const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
     const auto& wu = t(blk(l, "ffn_up_exps.weight"));
     const auto& wd = t(blk(l, "ffn_down_exps.weight"));
@@ -942,6 +944,7 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
         const bool shared_fused = q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, 0U, c.shared_ff,
                                                R, vr.act, "ffn_routed_down.weight", c.latent, vr.z);
         if (!shared_fused) linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
+        require_native_experts(l, "ffn_vrows()");
         const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
         const auto& wu = t(blk(l, "ffn_up_exps.weight"));
         const auto& wd = t(blk(l, "ffn_down_exps.weight"));
@@ -1348,6 +1351,7 @@ void ffn_vrows_tp_body(std::uint32_t l, std::uint32_t R, PreHook&& pre_hook, Pos
             const bool shared_fused = q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, sr.first, sr.count,
                                                    R, act_dst, "ffn_routed_down.weight", c.latent, vr.z);
             if (!shared_fused) linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
+            require_native_experts(l, "ffn_vrows_tp()");
             const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
             const auto& wu = t(blk(l, "ffn_up_exps.weight"));
             const auto& wdt = t(blk(l, "ffn_down_exps.weight"));
