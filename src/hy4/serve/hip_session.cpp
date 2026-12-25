@@ -636,7 +636,8 @@ struct TensorAssets {
 };
 
 SessionAssets load_tensor_service(const Options& options, const PackFacts& pack, hb::ForwardOptions native,
-                                  std::uint64_t profile, const ServedDecode& decode, std::uint64_t window_band) {
+                                  std::uint64_t profile, ::strix::profile::Name profile_tier, const ServedDecode& decode,
+                                  std::uint64_t window_band) {
     const bool speculative = decode.speculation.enabled;
     const auto rank = options.pair_rank.value();
     const auto model = build_model_content_identity(::strix::hy4::hy4_model_content_files(native.parts));
@@ -651,7 +652,8 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     local->gather.emplace(std::move(opened), rank, std::size_t{2} << 20U, local->forward.stream_handle(), use_channel);
     auto& transport = local->gather->host_transport();
     const dist::PairAbortOnUnwind abort(&transport, rank);
-    const bool tp_turbo = !local->options.decode_q6.empty();
+    const bool tp_turbo = profile_tier == ::strix::profile::Name::turbo;
+    const bool tp_fast = profile_tier == ::strix::profile::Name::fast || tp_turbo;
     {
         if (!transport.supports_peer_abort()) throw std::invalid_argument("TP2 serving requires peer cancellation");
         auto hello = pair::native_hello(0x48345431U, rank);  // H4T1
@@ -676,7 +678,7 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                               (envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true) ? 32ULL : 0ULL) |
                               (engram::cache_i8_bf16_enabled() ? 64ULL : 0ULL) |
                               (::strix::q6p::kernels_enabled() ? 128ULL : 0ULL) |
-                              (hb::rows::tp_allreduce85_enabled(tp_turbo) ? 256ULL : 0ULL),
+                              (hb::rows::tp_allreduce85_enabled(tp_fast) ? 256ULL : 0ULL),
                           local->options.prompt_window_band};
         (void)pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); });
     }
@@ -684,14 +686,14 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     std::string priced;
     if (speculative) {  // both ranks, the same collectives at the same point: link probe and agreement, then the step
         const auto cost = local->gather->measure_link();
-        local->forward.enable_tp(rank, local->gather->callback(), tp_turbo);
+        local->forward.enable_tp(rank, local->gather->callback(), tp_turbo, tp_fast);
         const auto trip_ms = pair::tp::trip_cost(cost).latency_ms;
         const auto gathers = local->forward.tp_gathers_per_step();
         const double step_ms = local->lane.price_collective(trip_ms, gathers);
         priced = " priced step_ms=" + std::to_string(step_ms) + " trip_ms=" + std::to_string(trip_ms) +
                  " gathers=" + std::to_string(gathers) + " link=" + cost.describe();
     } else {
-        local->forward.enable_tp(rank, local->gather->callback(), tp_turbo);
+        local->forward.enable_tp(rank, local->gather->callback(), tp_turbo, tp_fast);
     }
     const auto gather_route_key = std::string(pair::gather_route_key(local->gather->route()));
     const auto gather_route_label = local->gather->route_label();
@@ -853,7 +855,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         (void)sv::bind_served_mixed_rounds(pair_schedule, options.mixed_rounds, options.slots, exact,
                                           "hy4-tensor-pair-one-slot");
         ::strix::profile::apply(resolved->resolution);
-        return load_tensor_service(options, pack, std::move(native), resolved->resolution.fingerprint(), decode, window_band);
+        return load_tensor_service(options, pack, std::move(native), resolved->resolution.fingerprint(),
+                                   resolved->resolution.profile, decode, window_band);
     }
     ::strix::profile::apply(resolved->resolution);
     std::string execution_identity;

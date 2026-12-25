@@ -446,8 +446,25 @@ int main(int argc, char** argv) {
             // trip cost measured over the gather form the passes run, agreed by both ranks (prices the verify seeds, as the rank)
             tp_trip_ms = strix::pair::tp::trip_cost(tpg->measure_link()).latency_ms;
             const bool tp_turbo = !o.decode_q6.empty();
+            const bool tp_fast = o.head_q8 || tp_turbo;
             f.enable_tp(rank, {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn,
-                               &strix::xport::tp_gather::HipPairGather::Link::hint}, tp_turbo);
+                               &strix::xport::tp_gather::HipPairGather::Link::hint}, tp_turbo, tp_fast);
+            const bool local_dfly_tp = want_dfly_tp_shard && f.dfly_supports_tp_shard();
+            const std::uint32_t local_tp_cfg =
+                (want_dfly_tp_shard ? 1U : 0U) |
+                (local_dfly_tp ? 2U : 0U) |
+                (f.tp_allreduce85_active() ? 4U : 0U) |
+                (f.tp_int8_wire_active() ? 8U : 0U);
+            std::uint32_t peer_tp_cfg = 0U;
+            tpg->exchange_control(&local_tp_cfg, &peer_tp_cfg, sizeof(local_tp_cfg), 0U);
+            if (local_tp_cfg != peer_tp_cfg) {
+                std::ostringstream oss;
+                oss << "hy4_rows tp2: asymmetric rank configuration (local=0x" << std::hex << local_tp_cfg
+                    << " vs peer=0x" << peer_tp_cfg
+                    << "); both ranks must agree on STRIX_HY4_TP_DFLY_SHARD/--dfly, "
+                       "STRIX_HY4_TP_ALLREDUCE85/--head-q8, and STRIX_TP2_WIRE_INT8/--decode-q6";
+                throw std::runtime_error(oss.str());
+            }
             std::printf("%s\n", f.tp_receipt().c_str());
             // the round message rides the same gather: [2][kSlot] bytes on the device, stream-ordered after the last pass
             constexpr std::size_t kSlot = 128;

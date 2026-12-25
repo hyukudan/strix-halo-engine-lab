@@ -102,10 +102,10 @@ inline bool tp_dfly_shard_enabled() {
 
 // TP2 Push-2 85-collective column-split AllReduce plan (128 -> 85 joins on 42L Hy4: column-split attn_output,
 // dense ffn_down, and MoE ffn_down_shexp + local routed pre-combine into 1 [R, hidden] AllReduce per sub-block).
-// Default follows `turbo` (off in EXACT/FAST so exact 128-gather parity stays bitwise untouched; on in TURBO,
+// Default follows `fast_or_turbo` (off in EXACT so exact 128-gather parity stays bitwise untouched; on in FAST and TURBO,
 // rollback STRIX_HY4_TP_ALLREDUCE85=0; opt-in STRIX_HY4_TP_ALLREDUCE85=1; both ranks must agree).
-inline bool tp_allreduce85_enabled(bool turbo = false) noexcept {
-    return strix::envcfg::flag("STRIX_HY4_TP_ALLREDUCE85", turbo, strix::EnvFlagMatch::exact);
+inline bool tp_allreduce85_enabled(bool fast_or_turbo = false) noexcept {
+    return strix::envcfg::flag("STRIX_HY4_TP_ALLREDUCE85", fast_or_turbo, strix::EnvFlagMatch::exact);
 }
 
 // TP2 INT8_G256 wire compression (strix/pair/int8_g256_wire.hpp).
