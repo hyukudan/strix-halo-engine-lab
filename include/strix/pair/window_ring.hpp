@@ -39,6 +39,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -63,6 +64,12 @@ struct Link {
     std::function<void(const std::string&)> abort;
 };
 
+struct BufferAllocator {
+    std::function<std::byte*(std::size_t)> allocate{};
+    std::function<void(std::byte*)> deallocate{};
+    std::size_t min_slab_bytes = 0;  // optional floor so variable-sized layers reuse slabs without reallocation
+};
+
 struct Ops {
     // layer `layer` of window `k` (= ws[k]) on this rank; the window's rows stay resident between its layers
     std::function<void(std::size_t k, const layers::Window&, std::uint32_t layer)> run;
@@ -85,6 +92,17 @@ struct Ops {
     // returns true, both ranks exchange a terminal cancel frame, drain in-flight peer frames so the underlying
     // LinkMux closes with zero unread bytes, and return Stats::cancelled = true without aborting the shared link.
     std::function<bool()> cancelled{};
+    // Optional async save hook: enqueues copying the layer's post-window handoff bytes into `out` and returns a
+    // completion callback invoked by the sender thread before sending `out` over the link and before `out` is
+    // recycled or destroyed (including on error/cancel). When unset, `save` is called synchronously.
+    std::function<std::function<void()>(const layers::Window&, std::uint32_t layer, std::span<std::byte>)> save_async{};
+    // Optional async load hook: enqueues restoring handoff bytes from `in` (e.g. H2D on the compute stream) and
+    // returns a completion callback invoked before `in` is recycled or destroyed (keeping up to `max_queued` receive
+    // slabs in flight with zero per-layer host sync). When unset, `load` is called synchronously.
+    std::function<std::function<void()>(const layers::Window&, std::uint32_t layer, std::span<const std::byte>)> load_async{};
+    // Optional reusable slab allocator (e.g., pinned host memory for GPU DMA). When unset, standard host slabs
+    // are pooled and reused across frames without zero-filling.
+    BufferAllocator allocator{};
 };
 
 struct Stats {
@@ -104,11 +122,77 @@ inline constexpr std::uint32_t kDoneWindow = 0xFFFFFFFEU;
 inline constexpr std::uint32_t kCancelWindow = 0xFFFFFFFFU;
 
 namespace detail {
-// One sender thread: frames go out in push order; buffers come back to a pool. A send failure aborts the link and is
-// rethrown by the next push / finish on the compute thread.
+// Move-only reusable slab buffer: avoids per-frame heap allocations and zero-fill, with an optional caller-supplied
+// allocator (e.g. pinned host memory via hipHostMalloc for zero-bounce GPU DMA).
+class Slab {
+public:
+    Slab() = default;
+    explicit Slab(const BufferAllocator* alloc) noexcept : alloc_(alloc) {}
+    ~Slab() { release(); }
+    Slab(const Slab&) = delete;
+    Slab& operator=(const Slab&) = delete;
+    Slab(Slab&& o) noexcept
+        : alloc_(o.alloc_), ptr_(std::exchange(o.ptr_, nullptr)), size_(std::exchange(o.size_, 0U)),
+          cap_(std::exchange(o.cap_, 0U)) {}
+    Slab& operator=(Slab&& o) noexcept {
+        if (this != &o) {
+            release();
+            alloc_ = o.alloc_;
+            ptr_ = std::exchange(o.ptr_, nullptr);
+            size_ = std::exchange(o.size_, 0U);
+            cap_ = std::exchange(o.cap_, 0U);
+        }
+        return *this;
+    }
+
+    void resize(std::size_t bytes) {
+        if (bytes > cap_) {
+            const std::size_t floor = alloc_ ? alloc_->min_slab_bytes : 0U;
+            const std::size_t want = bytes > floor ? bytes : floor;
+            release();
+            if (alloc_ && alloc_->allocate) {
+                ptr_ = alloc_->allocate(want);
+                if (ptr_ == nullptr) throw std::bad_alloc();
+            } else {
+                ptr_ = new std::byte[want];
+            }
+            cap_ = want;
+        }
+        size_ = bytes;
+    }
+
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] std::size_t capacity() const noexcept { return cap_; }
+    [[nodiscard]] std::span<std::byte> span() noexcept { return {ptr_, size_}; }
+    [[nodiscard]] std::span<const std::byte> cspan() const noexcept { return {ptr_, size_}; }
+
+private:
+    void release() noexcept {
+        if (ptr_ != nullptr) {
+            if (alloc_ && alloc_->deallocate) {
+                try { alloc_->deallocate(ptr_); } catch (...) {}
+            } else {
+                delete[] ptr_;
+            }
+            ptr_ = nullptr;
+            size_ = 0U;
+            cap_ = 0U;
+        }
+    }
+
+    const BufferAllocator* alloc_ = nullptr;
+    std::byte* ptr_ = nullptr;
+    std::size_t size_ = 0U;
+    std::size_t cap_ = 0U;
+};
+
+// One sender thread: frames go out in push order; slab buffers come back to a pool. A send or ready-wait failure
+// aborts the link and is rethrown by the next push / finish on the compute thread.
 class Sender {
 public:
-    Sender(const Link& link, std::size_t max_queued) : link_(link), max_(max_queued == 0U ? 1U : max_queued), th_([this] { loop(); }) {}
+    Sender(const Link& link, std::size_t max_queued, const BufferAllocator* alloc = nullptr)
+        : link_(link), max_(max_queued == 0U ? 1U : max_queued), alloc_(alloc), th_([this] { loop(); }) {}
     ~Sender() {
         {
             std::lock_guard<std::mutex> g(m_);
@@ -116,26 +200,40 @@ public:
         }
         cv_.notify_all();
         if (th_.joinable()) th_.join();
+        // Drain any un-sent queued frames before pool/allocator destruction; Frame destroys `ready` before `payload`.
+        q_.clear();
     }
     Sender(const Sender&) = delete;
     Sender& operator=(const Sender&) = delete;
-    std::vector<std::byte> acquire(std::size_t bytes) {
-        std::lock_guard<std::mutex> g(m_);
-        std::vector<std::byte> b;
-        if (!pool_.empty()) {
-            b = std::move(pool_.back());
-            pool_.pop_back();
+    Slab acquire(std::size_t bytes) {
+        Slab b(alloc_);
+        if (bytes == 0U) return b;
+        {
+            std::lock_guard<std::mutex> g(m_);
+            if (!pool_.empty()) {
+                // Prefer a pooled slab that already fits `bytes` so variable-sized layers avoid reallocations.
+                std::size_t best = pool_.size();
+                for (std::size_t i = 0; i < pool_.size(); ++i) {
+                    if (pool_[i].capacity() >= bytes &&
+                        (best == pool_.size() || pool_[i].capacity() < pool_[best].capacity()))
+                        best = i;
+                }
+                const std::size_t pick = best != pool_.size() ? best : (pool_.size() - 1U);
+                b = std::move(pool_[pick]);
+                if (pick + 1U != pool_.size()) pool_[pick] = std::move(pool_.back());
+                pool_.pop_back();
+            }
         }
         b.resize(bytes);
         return b;
     }
     // returns the ms the caller waited for queue room
-    double push(const Header& h, std::vector<std::byte> payload) {
+    double push(const Header& h, Slab payload, std::function<void()> ready = {}) {
         const auto t0 = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> g(m_);
         cv_.wait(g, [this] { return error_ || q_.size() < max_; });
         if (error_) std::rethrow_exception(error_);
-        q_.push_back({h, std::move(payload)});
+        q_.push_back(Frame{h, std::move(payload), std::move(ready)});
         cv_.notify_all();
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -148,7 +246,8 @@ public:
 private:
     struct Frame {
         Header h;
-        std::vector<std::byte> payload;
+        Slab payload;                 // destroyed AFTER `ready` so async writers finish before slab release
+        std::function<void()> ready;  // optional async completion wait invoked before send and destroyed first
     };
     void loop() {
         for (;;) {
@@ -162,29 +261,45 @@ private:
                 busy_ = true;
             }
             try {
+                if (f.ready) {
+                    f.ready();
+                    f.ready = {};
+                }
                 link_.send(std::as_bytes(std::span(&f.h, 1)));
-                if (!f.payload.empty()) link_.send(std::span<const std::byte>(f.payload));
+                if (!f.payload.empty()) link_.send(f.payload.cspan());
             } catch (...) {
-                std::lock_guard<std::mutex> g(m_);
-                error_ = std::current_exception();
-                busy_ = false;
-                q_.clear();
-                cv_.notify_all();
+                std::deque<Frame> discard;
+                {
+                    std::lock_guard<std::mutex> g(m_);
+                    error_ = std::current_exception();
+                    busy_ = false;
+                    discard.swap(q_);
+                    cv_.notify_all();
+                }
+                // Wait any queued async-save completions before destroying their slabs (outside lock).
+                for (auto& d : discard) {
+                    if (d.ready) {
+                        try { d.ready(); } catch (...) {}
+                        d.ready = {};
+                    }
+                }
+                discard.clear();
                 try { link_.abort("window ring send failed"); } catch (...) {}
                 return;
             }
             std::lock_guard<std::mutex> g(m_);
             busy_ = false;
-            pool_.push_back(std::move(f.payload));
+            if (f.payload.capacity() != 0U) pool_.push_back(std::move(f.payload));
             cv_.notify_all();
         }
     }
     const Link& link_;
     const std::size_t max_;
+    const BufferAllocator* alloc_ = nullptr;
     std::mutex m_;
     std::condition_variable cv_;
     std::deque<Frame> q_;
-    std::vector<std::vector<std::byte>> pool_;
+    std::vector<Slab> pool_;
     std::exception_ptr error_;
     bool stop_ = false, busy_ = false;
     std::thread th_;  // last: starts after every member above is constructed
@@ -203,17 +318,76 @@ inline Stats prefill(const std::vector<layers::Window>& ws, std::uint32_t layer_
     if (ws.size() < 2U) throw std::invalid_argument("window ring: needs at least two windows");
     if (ws.size() >= kDoneWindow) throw std::invalid_argument("window ring: window count overflow");
     if (layer_count == 0U) throw std::invalid_argument("window ring: no layers");
-    if (!link.send || !link.receive || !link.abort || !ops.run || !ops.bytes || !ops.save || !ops.load)
+    if (!link.send || !link.receive || !link.abort || !ops.run || !ops.bytes || (!ops.save && !ops.save_async) ||
+        (!ops.load && !ops.load_async))
         throw std::invalid_argument("window ring: link and ops must be complete");
+    if (static_cast<bool>(ops.allocator.allocate) != static_cast<bool>(ops.allocator.deallocate))
+        throw std::invalid_argument("window ring: allocator must supply both allocate and deallocate");
     Stats st;
-    std::vector<std::byte> in;
+    const BufferAllocator* alloc = (ops.allocator.allocate || ops.allocator.min_slab_bytes != 0U) ? &ops.allocator : nullptr;
+    struct PendingRecv {
+        detail::Slab buf;           // destroyed AFTER `done` so async H2D finishes before slab release
+        std::function<void()> done;
+        PendingRecv(detail::Slab b, std::function<void()> d) noexcept : buf(std::move(b)), done(std::move(d)) {}
+        PendingRecv(PendingRecv&& o) noexcept : buf(std::move(o.buf)), done(std::exchange(o.done, {})) {}
+        PendingRecv& operator=(PendingRecv&& o) noexcept {
+            if (this != &o) {
+                if (done) {
+                    try { done(); } catch (...) {}
+                }
+                buf = std::move(o.buf);
+                done = std::exchange(o.done, {});
+            }
+            return *this;
+        }
+        PendingRecv(const PendingRecv&) = delete;
+        PendingRecv& operator=(const PendingRecv&) = delete;
+        ~PendingRecv() {
+            if (done) {
+                try { done(); } catch (...) {}
+            }
+        }
+    };
+    const std::size_t max_recv_inflight = max_queued == 0U ? 1U : max_queued;
+    std::deque<PendingRecv> recv_inflight;
+    std::vector<detail::Slab> recv_pool;
+    detail::Slab in(alloc);
+    const auto acquire_recv_slab = [&](std::size_t want) -> detail::Slab {
+        detail::Slab s(alloc);
+        if (want == 0U) return s;
+        if (!recv_pool.empty()) {
+            s = std::move(recv_pool.back());
+            recv_pool.pop_back();
+        } else if (recv_inflight.size() >= max_recv_inflight) {
+            auto old = std::move(recv_inflight.front());
+            recv_inflight.pop_front();
+            if (old.done) {
+                old.done();
+                old.done = {};
+            }
+            s = std::move(old.buf);
+        }
+        s.resize(want);
+        return s;
+    };
+    const auto drain_recv = [&] {
+        while (!recv_inflight.empty()) {
+            auto old = std::move(recv_inflight.front());
+            recv_inflight.pop_front();
+            if (old.done) {
+                old.done();
+                old.done = {};
+            }
+            if (old.buf.capacity() != 0U) recv_pool.push_back(std::move(old.buf));
+        }
+    };
     bool local_cancelled = false, peer_cancelled = false, peer_terminal = false;
     const auto check_cancelled = [&ops] { return ops.cancelled && ops.cancelled(); };
     const auto fail = [&link](const std::string& why) {
         try { link.abort(why); } catch (...) {}
         throw std::runtime_error(why);
     };
-    detail::Sender sender(link, max_queued);
+    detail::Sender sender(link, max_queued, alloc);
     const auto receive_one = [&](std::size_t j, std::uint32_t l, bool forward) -> bool {
         auto t0 = clock::now();
         Header h;
@@ -231,20 +405,34 @@ inline Stats prefill(const std::vector<layers::Window>& ws, std::uint32_t layer_
                  " B) was due (identity / order / size differ)");
         if (forward) {
             auto fwd = sender.acquire(want);
-            if (want != 0U) link.receive(std::span<std::byte>(fwd));
+            if (want != 0U) link.receive(fwd.span());
             auto t1 = clock::now();
             st.wait_ms += ms(t0, t1);
-            ops.load(ws[j], l, std::span<const std::byte>(fwd));
+            std::function<void()> load_done;
+            if (ops.load_async) load_done = ops.load_async(ws[j], l, fwd.cspan());
+            else ops.load(ws[j], l, fwd.cspan());
             st.load_ms += ms(t1, clock::now());
             st.received += sizeof(Header) + want;
-            st.send_wait_ms += sender.push(h, std::move(fwd));
+            // For forwarded frames (`world >= 3`), passing `load_done` into `sender.push` ensures `fwd` is not
+            // recycled until both the local async load and the peer forward send have completed.
+            st.send_wait_ms += sender.push(h, std::move(fwd), std::move(load_done));
             st.sent += sizeof(Header) + want;
-        } else {
-            in.resize(want);
-            if (want != 0U) link.receive(std::span<std::byte>(in));
+        } else if (ops.load_async) {
+            auto slab = acquire_recv_slab(want);
+            if (want != 0U) link.receive(slab.span());
             auto t1 = clock::now();
             st.wait_ms += ms(t0, t1);
-            ops.load(ws[j], l, std::span<const std::byte>(in));
+            auto done = ops.load_async(ws[j], l, slab.cspan());
+            st.load_ms += ms(t1, clock::now());
+            st.received += sizeof(Header) + want;
+            if (done) recv_inflight.push_back(PendingRecv{std::move(slab), std::move(done)});
+            else if (slab.capacity() != 0U) recv_pool.push_back(std::move(slab));
+        } else {
+            in.resize(want);
+            if (want != 0U) link.receive(in.span());
+            auto t1 = clock::now();
+            st.wait_ms += ms(t0, t1);
+            ops.load(ws[j], l, in.cspan());
             st.load_ms += ms(t1, clock::now());
             st.received += sizeof(Header) + want;
         }
@@ -288,10 +476,12 @@ inline Stats prefill(const std::vector<layers::Window>& ws, std::uint32_t layer_
                 st.run_ms += ms(t0, t1);
                 const std::size_t n = ops.bytes(ws[k], l);
                 auto buf = sender.acquire(n);
-                ops.save(ws[k], l, std::span<std::byte>(buf));
+                std::function<void()> ready;
+                if (ops.save_async) ready = ops.save_async(ws[k], l, buf.span());
+                else ops.save(ws[k], l, buf.span());
                 st.save_ms += ms(t1, clock::now());
                 Header h{kMagic, identity, static_cast<std::uint32_t>(k), l, n};
-                st.send_wait_ms += sender.push(h, std::move(buf));
+                st.send_wait_ms += sender.push(h, std::move(buf), std::move(ready));
                 st.sent += sizeof(Header) + n;
             }
         }
@@ -299,7 +489,7 @@ inline Stats prefill(const std::vector<layers::Window>& ws, std::uint32_t layer_
         // and drains in-flight peer frames until the peer's terminal header arrives, so LinkMux::close()
         // leaves the shared transport aligned with zero unread bytes even on mid-prefill cancellation.
         const std::uint32_t terminal = (local_cancelled || peer_cancelled) ? kCancelWindow : kDoneWindow;
-        st.send_wait_ms += sender.push(Header{kMagic, identity, terminal, 0U, 0U}, {});
+        st.send_wait_ms += sender.push(Header{kMagic, identity, terminal, 0U, 0U}, detail::Slab(alloc));
         while (!peer_terminal) {
             Header h;
             link.receive(std::as_writable_bytes(std::span(&h, 1)));
@@ -316,7 +506,7 @@ inline Stats prefill(const std::vector<layers::Window>& ws, std::uint32_t layer_
                 const std::size_t want = ops.bytes(ws[h.window], h.layer);
                 if (h.bytes != want) fail("window ring: peer payload size mismatch during cancel drain");
                 in.resize(want);
-                if (want != 0U) link.receive(std::span<std::byte>(in));
+                if (want != 0U) link.receive(in.span());
             } else {
                 fail("window ring: unexpected peer frame " + std::to_string(h.window) + ":" + std::to_string(h.layer) +
                      " during close/cancel drain");
@@ -327,7 +517,7 @@ inline Stats prefill(const std::vector<layers::Window>& ws, std::uint32_t layer_
         // For world == 2, the single terminal exchange above already reaches both ranks (zero extra wire traffic).
         for (unsigned hop = 1U; hop + 1U < world; ++hop) {
             const std::uint32_t status = (local_cancelled || peer_cancelled) ? kCancelWindow : kDoneWindow;
-            st.send_wait_ms += sender.push(Header{kMagic, identity, status, hop, 0U}, {});
+            st.send_wait_ms += sender.push(Header{kMagic, identity, status, hop, 0U}, detail::Slab(alloc));
             Header h;
             link.receive(std::as_writable_bytes(std::span(&h, 1)));
             if (h.magic != kMagic || h.identity != identity || h.layer != hop || h.bytes != 0U ||
@@ -336,6 +526,7 @@ inline Stats prefill(const std::vector<layers::Window>& ws, std::uint32_t layer_
             if (h.window == kCancelWindow) peer_cancelled = true;
         }
         sender.finish();
+        drain_recv();
         st.cancelled = local_cancelled || peer_cancelled;
     } catch (...) {
         try { link.abort("window ring stopped"); } catch (...) {}

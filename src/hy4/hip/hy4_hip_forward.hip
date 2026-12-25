@@ -104,6 +104,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <cmath>
@@ -112,6 +113,7 @@
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <mutex>
 #include <set>
 #include <unordered_map>
 #include <numeric>
@@ -873,6 +875,8 @@ struct Forward::Impl {
               *shared = nullptr;
         std::uint32_t *ids = nullptr, *status = nullptr;
         std::uint64_t* layer_fault = nullptr;  // [layers] folded first non-zero status per MoE layer (avoids 41 syncs/window)
+        std::uint32_t* flag_host = nullptr;        // pinned host readback for `flag`
+        std::uint64_t* layer_fault_host = nullptr; // pinned host readback for `pr.layer_fault`
         std::int8_t *mcodes = nullptr, *dcodes = nullptr;
         float *mdeltas = nullptr, *ddeltas = nullptr, *hout = nullptr, *rawdots = nullptr;
         std::uint16_t* compact_dots = nullptr;
@@ -1353,6 +1357,14 @@ struct Forward::Impl {
         pr.mcodes = alloc<std::int8_t>(R * L); pr.mdeltas = alloc<float>(R * L / 32U); pr.msums = alloc<std::int32_t>(R * L / 32U);
         pr.status = alloc<std::uint32_t>(R);
         pr.layer_fault = alloc<std::uint64_t>(c.layers);
+        {
+            void* fh = nullptr;
+            check(hipHostMalloc(&fh, sizeof(std::uint32_t), hipHostMallocDefault), "prompt flag staging");
+            pr.flag_host = static_cast<std::uint32_t*>(fh);
+            void* lfh = nullptr;
+            check(hipHostMalloc(&lfh, std::size_t{c.layers} * sizeof(std::uint64_t), hipHostMallocDefault), "prompt layer fault staging");
+            pr.layer_fault_host = static_cast<std::uint64_t*>(lfh);
+        }
         status_host.resize(R);
         layer_fault_host.assign(c.layers, 0ULL);
         // Native int4_g128 A8 grouped prefill reads only down_codes/down_deltas/down_sums (zero readers of pr.hout);
@@ -4360,6 +4372,10 @@ struct Forward::Impl {
             check(dcr::store_rows({pr.ckv, row, pp, 0U, R, latent_rows[l], latent[l], flag}, s), "latent rows store");
         }
         if (idx) index_keys_rows(l, p0, R, attn_fused);
+        if (ring_io.record_kv_ready) {
+            check(hipEventRecord(ring_io.kv_ready[l], s), "ring kv ready record");
+            ring_io.last_kv_layer = l;
+        }
         const std::size_t n = std::size_t{R} * H * vd;
         bool v_b_fused_a8 = false;
         if (pf_mha && !idx) {  // expanded-MHA form (FAST lever): pr.qv + the latent rows -> pr.o FP32
@@ -4683,7 +4699,8 @@ struct Forward::Impl {
     // resident: X rows stay in pr.x0 across consecutive layer ranges of one window (no seam copies); keep_engram: the
     // window's Engram rows stay queued for its later ranges (released by the last range or engram_release_all).
     void prefill_window(std::uint32_t p0, std::uint32_t R, bool head, bool resident = false, bool keep_engram = false,
-                        const std::function<void()>& prefetch_next = {}) {
+                        const std::function<void()>& prefetch_next = {}, bool resident_attn_ready_in = false,
+                        bool resident_engram_off_in = false) {
         struct PromptScope {
             bool& active;
             ~PromptScope() { active = false; }
@@ -4705,7 +4722,8 @@ struct Forward::Impl {
         const auto window = engram_windows.find(p0);
         if (prefetch_next && window == engram_windows.end()) prefetch_next();
         auto mark = std::chrono::steady_clock::now();
-        check(hipMemsetAsync(pr.layer_fault, 0, std::size_t{c.layers} * sizeof(std::uint64_t), s), "expert layer fault clear");
+        if (!resident || first == 0U)
+            check(hipMemsetAsync(pr.layer_fault, 0, std::size_t{c.layers} * sizeof(std::uint64_t), s), "expert layer fault clear");
         const std::size_t n = 4U * std::size_t{c.hidden};
         if (first == 0U) {
             const auto& te = t("token_embd.weight");
@@ -4725,8 +4743,8 @@ struct Forward::Impl {
             }
         }
         sync_time(times.embed, mark);
-        bool engram_any_off = false;
-        if (window != engram_windows.end() && pr.gate_off_host != nullptr) {
+        bool engram_any_off = resident && first != 0U ? resident_engram_off_in : false;
+        if ((!resident || first == 0U) && window != engram_windows.end() && pr.gate_off_host != nullptr) {
             for (std::uint32_t r = 0; r < R; ++r) {
                 const bool masked = engram_position_off(p0 + r, tokens[p0 + r]);
                 pr.gate_off_host[r] = masked ? 1U : 0U;
@@ -4735,7 +4753,8 @@ struct Forward::Impl {
             if (engram_any_off)
                 check(hipMemcpyAsync(pr.gate_off, pr.gate_off_host, R, hipMemcpyHostToDevice, s), "engram gate-off upload");
         }
-        bool attn_ready = false;
+        if (resident && last != c.layers) res_engram_any_off = engram_any_off;
+        bool attn_ready = resident && resident_attn_ready_in;
         for (std::uint32_t l = first; l < last; ++l) {
             const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
             if (found != c.engram_layers.end()) {
@@ -4765,7 +4784,8 @@ struct Forward::Impl {
             std::swap(pr.x0, pr.x1);
             sync_time(times.attention, mark);
             ffn_rows(l, R);
-            if (l + 1U < last && !is_engram_layer(l + 1U)) {
+            const bool fuse_next = (l + 1U < last || (resident && l + 1U < c.layers)) && !is_engram_layer(l + 1U);
+            if (fuse_next) {
                 hc_expand_mix_collapse_norm<kSub, kSub>(pr.f, pr.x0, pr.mix,
                                                         t(blk(l + 1U, "hc_attn_fn.weight")).f(),
                                                         t(blk(l + 1U, "hc_attn_base.weight")).f(),
@@ -4782,7 +4802,7 @@ struct Forward::Impl {
             std::swap(pr.x0, pr.x1);
             sync_time(times.ffn, mark);
         }
-        std::uint32_t bad = 0;
+        if (resident && last != c.layers) res_attn_ready = attn_ready;
         if (last != c.layers && !resident) {  // X rows for the next stage (layer pipeline seam)
             if (seam_bf16) {
                 check(xbw::enqueue_pack(pr.x0, static_cast<std::uint16_t*>(seam), n * R, flag, s), "seam rows out (bf16)");
@@ -4798,22 +4818,32 @@ struct Forward::Impl {
             linear("output.weight", xn, c.hidden, c.vocab, logits_d, false);
             check(hipMemcpyAsync(logits.data(), logits_d, logits.size() * 4U, hipMemcpyDeviceToHost, s), "logits read");
         }
-        check(hipMemcpyAsync(&bad, flag, 4, hipMemcpyDeviceToHost, s), "flag read");
-        check(hipMemcpyAsync(layer_fault_host.data(), pr.layer_fault, std::size_t{c.layers} * sizeof(std::uint64_t),
-                             hipMemcpyDeviceToHost, s), "expert layer fault read");
-        check(hipStreamSynchronize(s), "window sync");
-        sync_time(times.head, mark);
-        for (std::uint32_t l = first; l < last; ++l) {
-            if (layer_fault_host[l] != 0ULL) {
-                const auto mask = static_cast<std::uint32_t>(layer_fault_host[l] & 0xffffffffULL);
-                const auto row = static_cast<std::uint32_t>(layer_fault_host[l] >> 32U);
-                throw std::runtime_error("hy4 hip forward: layer " + std::to_string(l) + " expert prefill status " +
-                                         std::to_string(mask) + " at window row " + std::to_string(row));
+        // In resident window-ring mode, defer fault/flag readback and stream synchronization to the window's final
+        // layer so consecutive layers stay queued on GPU without per-layer pipeline drains.
+        const bool defer_sync = resident && last != c.layers && !head && !timing;
+        if (!defer_sync) {
+            std::uint32_t bad_local = 0;
+            std::uint32_t* const bad_dst = pr.flag_host ? pr.flag_host : &bad_local;
+            std::uint64_t* const fault_dst = pr.layer_fault_host ? pr.layer_fault_host : layer_fault_host.data();
+            check(hipMemcpyAsync(bad_dst, flag, 4, hipMemcpyDeviceToHost, s), "flag read");
+            check(hipMemcpyAsync(fault_dst, pr.layer_fault, std::size_t{c.layers} * sizeof(std::uint64_t),
+                                 hipMemcpyDeviceToHost, s), "expert layer fault read");
+            check(hipStreamSynchronize(s), "window sync");
+            sync_time(times.head, mark);
+            const std::uint32_t bad = *bad_dst;
+            const std::uint32_t fault_lo = resident ? 0U : first;
+            for (std::uint32_t l = fault_lo; l < last; ++l) {
+                if (fault_dst[l] != 0ULL) {
+                    const auto mask = static_cast<std::uint32_t>(fault_dst[l] & 0xffffffffULL);
+                    const auto row = static_cast<std::uint32_t>(fault_dst[l] >> 32U);
+                    throw std::runtime_error("hy4 hip forward: layer " + std::to_string(l) + " expert prefill status " +
+                                             std::to_string(mask) + " at window row " + std::to_string(row));
+                }
             }
+            if (bad & bf16_wire::kInexactFlag)
+                throw std::runtime_error("hy4 hip forward: a layer-pipeline seam value is not a bfloat16 (exact wire refused)");
+            if (bad) throw std::runtime_error("hy4 hip forward: non-finite value in a cache / operand row (prompt window)");
         }
-        if (bad & bf16_wire::kInexactFlag)
-            throw std::runtime_error("hy4 hip forward: a layer-pipeline seam value is not a bfloat16 (exact wire refused)");
-        if (bad) throw std::runtime_error("hy4 hip forward: non-finite value in a cache / operand row (prompt window)");
     }
 
     const std::vector<float>& prefill(const std::vector<std::uint32_t>& prompt) {
@@ -5584,7 +5614,11 @@ struct Forward::Impl {
         if (first != 0U || last != c.layers) throw std::logic_error("hy4 hip forward: range windows run on a whole-model rank");
         if (resident && a != 0U && (res_start != start || res_layer != a))
             throw std::logic_error("hy4 hip forward: a resident range continues its window's previous range");
+        const bool prev_attn_ready = resident && a != 0U && res_attn_ready;
+        const bool prev_engram_off = resident && a != 0U && res_engram_any_off;
         res_start = kNoResident;
+        res_attn_ready = false;
+        res_engram_any_off = false;
         if (rmax == 0U) throw std::runtime_error("hy4 hip forward: range windows need prompt rows");
         if (a >= b || b > c.layers || (head && b != c.layers)) throw std::invalid_argument("hy4 hip forward: range window layers");
         if (pos != 0U) throw std::logic_error("hy4 hip forward: range windows start a prompt (reset first)");
@@ -5605,20 +5639,25 @@ struct Forward::Impl {
             throw std::logic_error("hy4 hip forward: range window out of prompt order");
         }
         if (!resident) (void)range_seam();
+        else ring_io.ensure(c.layers);
         struct Restore {
             Impl& m;
             std::uint32_t f, l;
             ~Restore() {
                 m.first = f;
                 m.last = l;
+                m.ring_io.record_kv_ready = false;
             }
         } restore{*this, first, last};
-        // resident: the window's Engram rows of every layer queued once, at its first range (read ahead of the GPU)
+        // resident: the window's Engram rows of every layer queued once, at its first range (or earlier via prefetch_engram_window)
         if (resident && a == 0U) engram_submit(start, R, [this](std::uint32_t q) { return tokens[q]; });
         first = a;
         last = b;
+        ring_io.record_kv_ready = resident;
+        ring_io.last_kv_layer = kNoResident;
         times = {};
-        prefill_window(start, R, head, resident, resident && b != c.layers);
+        prefill_window(start, R, head, resident, resident && b != c.layers, {}, prev_attn_ready, prev_engram_off);
+        ring_io.record_kv_ready = false;
         first = restore.f;
         last = restore.l;
         if (b == c.layers) prompt_hidden_rows(start, R);  // pr.x0 holds the window's X rows after the last layer
@@ -5630,6 +5669,159 @@ struct Forward::Impl {
     }
     static constexpr std::uint32_t kNoResident = 0xFFFFFFFFU;
     std::uint32_t res_start = kNoResident, res_layer = 0;  // the resident window's start and its next layer
+    bool res_attn_ready = false;       // carried hc_expand_mix_collapse_norm state across resident ring ranges
+    bool res_engram_any_off = false;   // cached gate-off flag for current resident ring window
+    struct RingIo {
+        hipStream_t export_s = nullptr;
+        std::vector<hipEvent_t> kv_ready;
+        std::vector<hipEvent_t> kv_exported;
+        std::vector<bool> kv_exported_valid;
+        std::mutex ev_mu;
+        std::vector<hipEvent_t> done_pool;
+        std::mutex pinned_mu;
+        std::vector<std::pair<std::byte*, std::size_t>> pinned_pool;
+        std::unordered_map<std::byte*, std::size_t> pinned_sizes;
+        bool record_kv_ready = false;
+        std::uint32_t last_kv_layer = kNoResident;
+
+        struct ExportTicket {
+            RingIo* io = nullptr;
+            hipEvent_t ev = nullptr;
+            std::atomic<bool> done{false};
+            ExportTicket(RingIo* r, hipEvent_t ev_in) noexcept : io(r), ev(ev_in) {}
+            void wait() {
+                if (!done.exchange(true, std::memory_order_acq_rel) && ev != nullptr) {
+                    const hipError_t err = hipEventSynchronize(ev);
+                    io->release_done_event(ev);
+                    ev = nullptr;
+                    if (err != hipSuccess) check(err, "ring export event sync");
+                }
+            }
+            ~ExportTicket() {
+                if (!done.exchange(true, std::memory_order_acq_rel) && ev != nullptr) {
+                    (void)hipEventSynchronize(ev);
+                    io->release_done_event(ev);
+                    ev = nullptr;
+                }
+            }
+        };
+
+        void ensure(std::uint32_t layers) {
+            if (!export_s) {
+                int least_prio = 0, greatest_prio = 0;
+                if (hipDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == hipSuccess && greatest_prio < least_prio)
+                    check(hipStreamCreateWithPriority(&export_s, hipStreamNonBlocking, greatest_prio), "ring export stream (hi-prio)");
+                else
+                    check(hipStreamCreateWithFlags(&export_s, hipStreamNonBlocking), "ring export stream");
+            }
+            if (kv_ready.size() < layers) {
+                const std::size_t prev = kv_ready.size();
+                kv_ready.resize(layers, nullptr);
+                kv_exported.resize(layers, nullptr);
+                kv_exported_valid.resize(layers, false);
+                for (std::size_t i = prev; i < layers; ++i) {
+                    check(hipEventCreateWithFlags(&kv_ready[i], hipEventDisableTiming), "ring kv ready event");
+                    check(hipEventCreateWithFlags(&kv_exported[i], hipEventDisableTiming), "ring kv exported event");
+                }
+            }
+        }
+        hipEvent_t acquire_done_event() {
+            {
+                std::lock_guard<std::mutex> lock(ev_mu);
+                if (!done_pool.empty()) {
+                    hipEvent_t ev = done_pool.back();
+                    done_pool.pop_back();
+                    return ev;
+                }
+            }
+            hipEvent_t ev = nullptr;
+            check(hipEventCreateWithFlags(&ev, hipEventDisableTiming), "ring export done event");
+            return ev;
+        }
+        void release_done_event(hipEvent_t ev) noexcept {
+            if (!ev) return;
+            std::lock_guard<std::mutex> lock(ev_mu);
+            done_pool.push_back(ev);
+        }
+        std::byte* alloc_pinned(std::size_t bytes) {
+            if (bytes == 0U) return nullptr;
+            {
+                std::lock_guard<std::mutex> lock(pinned_mu);
+                std::size_t best = pinned_pool.size();
+                for (std::size_t i = 0; i < pinned_pool.size(); ++i) {
+                    if (pinned_pool[i].second >= bytes &&
+                        (best == pinned_pool.size() || pinned_pool[i].second < pinned_pool[best].second))
+                        best = i;
+                }
+                if (best != pinned_pool.size()) {
+                    std::byte* ptr = pinned_pool[best].first;
+                    if (best + 1U != pinned_pool.size()) pinned_pool[best] = pinned_pool.back();
+                    pinned_pool.pop_back();
+                    return ptr;
+                }
+            }
+            void* p = nullptr;
+            check(hipHostMalloc(&p, bytes, hipHostMallocDefault), "ring pinned slab alloc");
+            auto* bp = static_cast<std::byte*>(p);
+            std::lock_guard<std::mutex> lock(pinned_mu);
+            pinned_sizes[bp] = bytes;
+            return bp;
+        }
+        void free_pinned(std::byte* ptr) noexcept {
+            if (!ptr) return;
+            bool do_free = false;
+            {
+                std::lock_guard<std::mutex> lock(pinned_mu);
+                const auto it = pinned_sizes.find(ptr);
+                if (it != pinned_sizes.end()) {
+                    if (pinned_pool.size() < 40U) {
+                        pinned_pool.emplace_back(ptr, it->second);
+                    } else {
+                        pinned_sizes.erase(it);
+                        do_free = true;
+                    }
+                } else {
+                    do_free = true;
+                }
+            }
+            if (do_free) (void)hipHostFree(ptr);
+        }
+        void sync_streams() {
+            if (export_s) check(hipStreamSynchronize(export_s), "ring export stream sync");
+        }
+        void reset_exported() noexcept {
+            if (export_s) (void)hipStreamSynchronize(export_s);
+            std::fill(kv_exported_valid.begin(), kv_exported_valid.end(), false);
+            record_kv_ready = false;
+            last_kv_layer = kNoResident;
+        }
+        void destroy() noexcept {
+            if (export_s) (void)hipStreamSynchronize(export_s);
+            {
+                std::lock_guard<std::mutex> lock(ev_mu);
+                for (hipEvent_t ev : done_pool)
+                    if (ev) (void)hipEventDestroy(ev);
+                done_pool.clear();
+            }
+            for (hipEvent_t ev : kv_ready)
+                if (ev) (void)hipEventDestroy(ev);
+            kv_ready.clear();
+            for (hipEvent_t ev : kv_exported)
+                if (ev) (void)hipEventDestroy(ev);
+            kv_exported.clear();
+            kv_exported_valid.clear();
+            if (export_s) { (void)hipStreamDestroy(export_s); export_s = nullptr; }
+            {
+                std::lock_guard<std::mutex> lock(pinned_mu);
+                for (const auto& [ptr, sz] : pinned_pool) {
+                    (void)sz;
+                    if (ptr) (void)hipHostFree(ptr);
+                }
+                pinned_pool.clear();
+                pinned_sizes.clear();
+            }
+        }
+    } ring_io;
     void record_prompt(std::span<const std::uint32_t> prompt_ids) {
         if (first != 0U || last != c.layers) throw std::logic_error("hy4 hip forward: record_prompt on a whole-model rank");
         if (pos != 0U || !tokens.empty()) throw std::logic_error("hy4 hip forward: record_prompt starts a prompt (reset first)");
@@ -5637,6 +5829,61 @@ struct Forward::Impl {
         for (const auto id : prompt_ids)
             if (id >= c.vocab) throw std::invalid_argument("hy4 hip forward: token outside the vocabulary");
         tokens.assign(prompt_ids.begin(), prompt_ids.end());
+    }
+    void prefetch_engram_window(std::uint32_t start, std::uint32_t rows) {
+        if (first != 0U || last != c.layers) throw std::logic_error("hy4 hip forward: prefetch_engram_window on a whole-model rank");
+        if (std::size_t{start} + rows > tokens.size())
+            throw std::invalid_argument("hy4 hip forward: prefetch_engram_window requires recorded prompt tokens");
+        engram_submit(start, rows, [this](std::uint32_t q) { return tokens[q]; });
+    }
+    std::function<void()> export_rows_async(std::uint32_t l, std::uint32_t p0, std::uint32_t p1, std::span<std::byte> out) {
+        if (rows_bytes(l, p0, p1) != out.size())
+            throw std::invalid_argument("hy4 hip forward: cache rows bytes of layer " + std::to_string(l));
+        if (out.empty()) return {};
+        ring_io.ensure(c.layers);
+        if (ring_io.last_kv_layer != l)
+            check(hipEventRecord(ring_io.kv_ready[l], s), "ring kv fallback record");
+        check(hipStreamWaitEvent(ring_io.export_s, ring_io.kv_ready[l], 0), "ring export wait kv");
+        std::size_t at = 0;
+        for (const auto& piece : row_pieces(l, p0, p1)) {
+            if (piece.base == nullptr) continue;
+            const auto sp = cr::slot_spans(piece.rows, piece.p0, piece.p1);
+            for (unsigned i = 0; i < sp.count; ++i) {
+                std::uint16_t* dev = piece.base + static_cast<std::size_t>(sp.span[i].slot) * piece.rows.width;
+                const auto n = static_cast<std::size_t>(sp.span[i].rows) * piece.rows.width * sizeof(std::uint16_t);
+                check(hipMemcpyAsync(out.data() + at, dev, n, hipMemcpyDeviceToHost, ring_io.export_s), "ring cache rows export async");
+                at += n;
+            }
+        }
+        check(hipEventRecord(ring_io.kv_exported[l], ring_io.export_s), "ring kv exported record");
+        ring_io.kv_exported_valid[l] = true;
+        hipEvent_t done_ev = ring_io.acquire_done_event();
+        check(hipEventRecord(done_ev, ring_io.export_s), "ring export done record");
+        auto ticket = std::make_shared<RingIo::ExportTicket>(&ring_io, done_ev);
+        return [ticket = std::move(ticket)]() { ticket->wait(); };
+    }
+    std::function<void()> import_rows_async(std::uint32_t l, std::uint32_t p0, std::uint32_t p1, std::span<const std::byte> in) {
+        if (rows_bytes(l, p0, p1) != in.size())
+            throw std::invalid_argument("hy4 hip forward: cache rows bytes of layer " + std::to_string(l));
+        if (in.empty()) return {};
+        ring_io.ensure(c.layers);
+        if (ring_io.kv_exported_valid[l])
+            check(hipStreamWaitEvent(s, ring_io.kv_exported[l], 0), "ring import wait prior export");
+        std::size_t at = 0;
+        for (const auto& piece : row_pieces(l, p0, p1)) {
+            if (piece.base == nullptr) continue;
+            const auto sp = cr::slot_spans(piece.rows, piece.p0, piece.p1);
+            for (unsigned i = 0; i < sp.count; ++i) {
+                std::uint16_t* dev = piece.base + static_cast<std::size_t>(sp.span[i].slot) * piece.rows.width;
+                const auto n = static_cast<std::size_t>(sp.span[i].rows) * piece.rows.width * sizeof(std::uint16_t);
+                check(hipMemcpyAsync(dev, in.data() + at, n, hipMemcpyHostToDevice, s), "ring cache rows import async");
+                at += n;
+            }
+        }
+        hipEvent_t done_ev = ring_io.acquire_done_event();
+        check(hipEventRecord(done_ev, s), "ring import done record");
+        auto ticket = std::make_shared<RingIo::ExportTicket>(&ring_io, done_ev);
+        return [ticket = std::move(ticket)]() { ticket->wait(); };
     }
     // The window ring's message pieces of layer l for positions [p0, p1): {base, rows layout, first row, end row} in the
     // position space of each piece (group keys: groups of index_ratio positions).
@@ -5852,6 +6099,7 @@ struct Forward::Impl {
 
     ~Impl() {
         engram_prefetch.stop();
+        ring_io.destroy();
         if (s) {
             (void)hipStreamSynchronize(s);
             if (vrows_graphs) {
@@ -5904,6 +6152,8 @@ struct Forward::Impl {
         if (stage) { (void)hipHostFree(stage); stage = nullptr; }
         if (engram_stage) { (void)hipHostFree(engram_stage); engram_stage = nullptr; }
         if (pr.gate_off_host) { (void)hipHostFree(pr.gate_off_host); pr.gate_off_host = nullptr; }
+        if (pr.flag_host) { (void)hipHostFree(pr.flag_host); pr.flag_host = nullptr; }
+        if (pr.layer_fault_host) { (void)hipHostFree(pr.layer_fault_host); pr.layer_fault_host = nullptr; }
         if (nx.top) { (void)hipHostFree(nx.top); nx.top = nullptr; }
         if (nx.stages) { (void)hipHostFree(nx.stages); nx.stages = nullptr; }
         if (nx.words) { (void)hipHostFree(nx.words); nx.words = nullptr; }
@@ -6423,6 +6673,7 @@ const std::vector<float>& Forward::range_window(std::span<const std::uint32_t> t
     return impl_->range_window(tokens, start, first_layer, last_layer, head, resident);
 }
 void Forward::record_prompt(std::span<const std::uint32_t> ids) { impl_->record_prompt(ids); }
+void Forward::prefetch_engram_window(std::uint32_t start, std::uint32_t rows) { impl_->prefetch_engram_window(start, rows); }
 std::uint64_t Forward::rows_bytes(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1) const { return impl_->rows_bytes(layer, p0, p1); }
 void Forward::export_rows(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1, std::span<std::byte> out) {
     impl_->rows_copy(layer, p0, p1, out.data(), out.size(), true);
@@ -6430,6 +6681,14 @@ void Forward::export_rows(std::uint32_t layer, std::uint32_t p0, std::uint32_t p
 void Forward::import_rows(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1, std::span<const std::byte> in) {
     impl_->rows_copy(layer, p0, p1, const_cast<std::byte*>(in.data()), in.size(), false);
 }
+std::function<void()> Forward::export_rows_async(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1, std::span<std::byte> out) {
+    return impl_->export_rows_async(layer, p0, p1, out);
+}
+std::function<void()> Forward::import_rows_async(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1, std::span<const std::byte> in) {
+    return impl_->import_rows_async(layer, p0, p1, in);
+}
+std::byte* Forward::alloc_ring_pinned(std::size_t bytes) { return impl_->ring_io.alloc_pinned(bytes); }
+void Forward::free_ring_pinned(std::byte* ptr) noexcept { impl_->ring_io.free_pinned(ptr); }
 std::uint64_t Forward::cache_bytes(std::uint32_t layer, std::uint32_t positions) const {
     std::uint64_t n = 0;
     for (const auto& p : impl_->cache_pieces(layer, positions)) n += std::uint64_t{p.elements} * sizeof(std::uint16_t);
@@ -6460,7 +6719,10 @@ std::size_t Forward::seam_row_bytes() const noexcept { return impl_->seam_wire_r
 std::size_t Forward::seam_fp32_row_bytes() const noexcept { return impl_->seam_fp32_row_bytes(); }
 strix::pair::layers::SeamFormat Forward::seam_format() const noexcept { return impl_->seam_format(); }
 void* Forward::stream_handle() const noexcept { return impl_->s; }
-void Forward::sync() { check(hipStreamSynchronize(impl_->s), "forward sync"); }
+void Forward::sync() {
+    impl_->ring_io.sync_streams();
+    check(hipStreamSynchronize(impl_->s), "forward sync");
+}
 void Forward::reset() noexcept {
     impl_->nx.deferred_prompt_kv_rows = 0;
     if (impl_->df.on && impl_->bound < impl_->df.history.size()) {
@@ -6471,6 +6733,10 @@ void Forward::reset() noexcept {
     impl_->pos = 0;
     impl_->tokens.clear();
     impl_->res_start = Impl::kNoResident;
+    impl_->res_layer = 0;
+    impl_->res_attn_ready = false;
+    impl_->res_engram_any_off = false;
+    impl_->ring_io.reset_exported();
     impl_->engram_release_all();
     impl_->times = {};
 }

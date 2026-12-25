@@ -319,6 +319,13 @@ private:
     PrefillDecodeHandoffStats stats_;
 };
 
+struct PrefillDecodeCoordinatorOptions {
+    // When true and dedup_query is provided, automatically reconciles an ack_uncertain outcome
+    // against worker D's dedup ledger before returning. When false, returns ack_uncertain so the
+    // caller can explicitly retry with the same Request::id.
+    bool auto_reconcile_uncertain_ack = false;
+};
+
 // High-level coordinator binding worker P -> worker D handoff with:
 //   - fail-closed contract validation,
 //   - fast-path Request::id deduplication before retry,
@@ -340,12 +347,7 @@ public:
     // Returns the local decode slot id.
     using LocalFallbackFn = std::function<std::uint64_t(const PrefillDecodeHandoffJob& job)>;
 
-    struct Options {
-        // When true and dedup_query is provided, automatically reconciles an ack_uncertain outcome
-        // against worker D's dedup ledger before returning. When false, returns ack_uncertain so the
-        // caller can explicitly retry with the same Request::id.
-        bool auto_reconcile_uncertain_ack = false;
-    };
+    using Options = PrefillDecodeCoordinatorOptions;
 
     PrefillDecodeCoordinator(PrefillDecodeSender& sender,
                              PrefillDecodeContract decoder_contract,

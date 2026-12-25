@@ -269,8 +269,10 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
     if (chunks.size() < 2U) throw std::invalid_argument("--prefill-route ring: the prompt needs two full windows of --prompt-rows");
     const std::size_t h = f.config().hidden;
     const std::uint32_t L = f.config().layers;
+    const auto seam_format = f.seam_format();
     const std::uint64_t identity = layers::fnv(
-        layers::fnv(14695981039346656037ULL, "hy4-ring|" + sp.pack + "|" + std::to_string(L) + "|" + std::to_string(W)),
+        layers::fnv(14695981039346656037ULL, "hy4-ring|" + sp.pack + "|" + std::to_string(L) + "|" + std::to_string(W) +
+                                                 (seam_format == layers::SeamFormat::bf16_exact ? "|bf16" : "|fp32")),
         std::span<const std::uint32_t>(prompt));
     std::array<std::uint64_t, 2> mine{identity, mtp ? 1ULL : 0ULL}, peer{};
     swap_words(t, rank, std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)));
@@ -293,6 +295,17 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
             });
         }
         f.record_prompt(std::span<const std::uint32_t>(prompt.data(), Pw));
+        for (std::size_t k = rank; k < chunks.size(); k += 2U)
+            f.prefetch_engram_window(chunks[k].start, chunks[k].rows);
+        std::size_t max_row_bytes = 0U;
+        for (std::uint32_t l = 0; l < L; ++l) {
+            max_row_bytes = std::max(max_row_bytes,
+                                     static_cast<std::size_t>(f.rows_bytes(l, chunks.front().start, chunks.front().start + chunks.front().rows)));
+            if (chunks.back().rows != chunks.front().rows) {
+                max_row_bytes = std::max(max_row_bytes,
+                                         static_cast<std::size_t>(f.rows_bytes(l, chunks.back().start, chunks.back().start + chunks.back().rows)));
+            }
+        }
         ring::Ops ops;
         ops.run = [&](std::size_t k, const layers::Window& w, std::uint32_t l) {
             const bool head = no_tail && k == last && l + 1U == L;
@@ -301,14 +314,26 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
         };
         ops.bytes = [&f](const layers::Window& w, std::uint32_t l) { return static_cast<std::size_t>(f.rows_bytes(l, w.start, w.start + w.rows)); };
         ops.save = [&f](const layers::Window& w, std::uint32_t l, std::span<std::byte> out) { f.export_rows(l, w.start, w.start + w.rows, out); };
-        ops.load = [&f](const layers::Window& w, std::uint32_t l, std::span<const std::byte> in) { f.import_rows(l, w.start, w.start + w.rows, in); };
+        ops.save_async = [&f](const layers::Window& w, std::uint32_t l, std::span<std::byte> out) {
+            return f.export_rows_async(l, w.start, w.start + w.rows, out);
+        };
+        ops.load = [&f](const layers::Window& w, std::uint32_t l, std::span<const std::byte> in) {
+            f.import_rows(l, w.start, w.start + w.rows, in);
+        };
+        ops.load_async = [&f](const layers::Window& w, std::uint32_t l, std::span<const std::byte> in) {
+            return f.import_rows_async(l, w.start, w.start + w.rows, in);
+        };
         ops.cancelled = sp.cancelled;
+        ops.allocator.allocate = [&f](std::size_t bytes) { return f.alloc_ring_pinned(bytes); };
+        ops.allocator.deallocate = [&f](std::byte* ptr) { f.free_ring_pinned(ptr); };
+        ops.allocator.min_slab_bytes = max_row_bytes;
         strix::pair::LinkMux mux([&t](std::span<const std::byte> d) { t.send(d); }, [&t](std::span<std::byte> d) { t.receive(d); },
                                  [&t](const std::string& why) { t.abort(why); }, 1U, std::size_t{16} << 20U);
         const ring::Link lk{[&mux](std::span<const std::byte> d) { mux.send(0U, d); }, [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
                             [&mux](const std::string& why) { mux.abort(why); }};
-        rs = ring::prefill(chunks, L, rank, identity, lk, ops);
+        rs = ring::prefill(chunks, L, rank, identity, lk, ops, 16U);
         mux.close();
+        f.sync();
     }
     if (rs.cancelled) {
         f.sync();
@@ -316,14 +341,32 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
         return {0U, {}, true};
     }
     const double t_ring = detail::now_ms();
-    // each rank's own windows' teacher rows to a drafting peer (rank 0 sends first: no crossing sends on the raw link)
+    // each rank's own windows' teacher rows to a drafting peer (rank 0 sends first: no crossing sends on the raw link;
+    // output_norm values are exact BF16, so bf16_exact halves teacher wire traffic at 0-ULP).
+    std::vector<std::byte> teacher_wire;
     const auto send_own = [&] {
-        for (std::size_t k = rank; k < chunks.size(); k += 2U)
-            t.send(std::as_bytes(std::span(hidden.data() + std::size_t{chunks[k].start} * h, std::size_t{chunks[k].rows} * h)));
+        for (std::size_t k = rank; k < chunks.size(); k += 2U) {
+            const auto src = std::span<const float>(hidden.data() + std::size_t{chunks[k].start} * h, std::size_t{chunks[k].rows} * h);
+            if (seam_format == layers::SeamFormat::bf16_exact) {
+                teacher_wire.resize(strix::pair::bf16_wire::wire_bytes(src.size()));
+                layers::pack_seam_bf16_exact(src, teacher_wire);
+                t.send(teacher_wire);
+            } else {
+                t.send(std::as_bytes(src));
+            }
+        }
     };
     const auto receive_peer = [&] {
-        for (std::size_t k = 1U - rank; k < chunks.size(); k += 2U)
-            t.receive(std::as_writable_bytes(std::span(hidden.data() + std::size_t{chunks[k].start} * h, std::size_t{chunks[k].rows} * h)));
+        for (std::size_t k = 1U - rank; k < chunks.size(); k += 2U) {
+            const auto dst = std::span<float>(hidden.data() + std::size_t{chunks[k].start} * h, std::size_t{chunks[k].rows} * h);
+            if (seam_format == layers::SeamFormat::bf16_exact) {
+                teacher_wire.resize(strix::pair::bf16_wire::wire_bytes(dst.size()));
+                t.receive(teacher_wire);
+                layers::unpack_seam_bf16_exact(teacher_wire, dst);
+            } else {
+                t.receive(std::as_writable_bytes(dst));
+            }
+        }
     };
     if (rank == 0U) {
         if (peer[1] != 0U) send_own();
