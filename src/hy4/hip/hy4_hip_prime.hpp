@@ -6,6 +6,7 @@
 // anchor. Bits = the one-node prime at the same rows (each window runs the one-node kernels on the one-node inputs).
 // Only the Forward calls live here; the pipeline, ring, relayout and their win rule are the shared ones.
 #include "hy4/hip/hy4_hip_forward.hpp"
+#include "strix/dist/transport.hpp"
 #include "strix/pair/wire_mode.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "strix/pair/layer_pipeline.hpp"
@@ -341,6 +342,8 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
         return {0U, {}, true};
     }
     const double t_ring = detail::now_ms();
+    // The mux is closed. A local packing failure must wake the peer blocked on the raw link.
+    const strix::dist::PairAbortOnUnwind abort_peer(&t, rank);
     // each rank's own windows' teacher rows to a drafting peer (rank 0 sends first: no crossing sends on the raw link;
     // output_norm values are exact BF16, so bf16_exact halves teacher wire traffic at 0-ULP).
     std::vector<std::byte> teacher_wire;
