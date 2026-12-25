@@ -28,6 +28,8 @@ struct ModelPreset {
     // and the pack id the engine's admission must return for it (both or neither).
     std::string model_file{};
     std::string model_pack{};
+    // root default_context: optional default serving context length when --ctx is omitted (nullopt when absent).
+    std::optional<std::uint64_t> default_context{};
 
     void append_options(std::vector<std::string>& args, std::string_view kv_option = "--kv") const;
 };

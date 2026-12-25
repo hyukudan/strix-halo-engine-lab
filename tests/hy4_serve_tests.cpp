@@ -571,6 +571,70 @@ void pack_stop_tests() {
     eos.type = gg::ValueType::uint64;
     eos.unsigned_value = (1ULL << 32U) + 120025U;
     check(!admitted(), "oversized EOS cannot wrap to a valid stop");
+
+    // Model TOML default_context validation against pack facts.context_length (identical to --ctx) and CLI precedence.
+    eos.type = gg::ValueType::uint32;
+    eos.unsigned_value = 120025U;
+    info.metadata.resize(4);
+    info.metadata[3].key = std::string(h::kArchitecture) + ".context_length";
+    info.metadata[3].type = gg::ValueType::uint64;
+    info.metadata[3].unsigned_value = 65536U;
+    {
+        h::Options omitted;
+        const auto pf = h::pack_facts(omitted, info);
+        check(pf.context_length == 65536U && h::effective_context(omitted, pf) == 65536U,
+              "omitted default_context keeps pack context_length");
+        const auto cfg = h::effective_config(omitted, pf);
+        check(cfg.find("values")->find("ctx")->find("value")->as_int() == 65536 &&
+                  cfg.find("values")->find("ctx")->find("origin")->as_string() == "pack",
+              "omitted default_context reports pack origin");
+
+        h::Options model_dc;
+        model_dc.default_context = 32768U;
+        const auto pf_dc = h::pack_facts(model_dc, info);
+        check(h::effective_context(model_dc, pf_dc) == 32768U,
+              "valid default_context applies when --ctx is omitted");
+        const auto cfg_dc = h::effective_config(model_dc, pf_dc);
+        check(cfg_dc.find("values")->find("ctx")->find("value")->as_int() == 32768 &&
+                  cfg_dc.find("values")->find("ctx")->find("origin")->as_string() == "model",
+              "valid default_context reports model origin");
+
+        h::Options cli_override = h::parse_options(std::vector<std::string>{"--ctx", "8192"});
+        cli_override.default_context = 32768U;
+        const auto pf_cli = h::pack_facts(cli_override, info);
+        check(h::effective_context(cli_override, pf_cli) == 8192U,
+              "explicit --ctx overrides default_context");
+        const auto cfg_cli = h::effective_config(cli_override, pf_cli);
+        check(cfg_cli.find("values")->find("ctx")->find("value")->as_int() == 8192 &&
+                  cfg_cli.find("values")->find("ctx")->find("origin")->as_string() == "cli",
+              "explicit --ctx reports cli origin");
+
+        h::Options cli_zero = h::parse_options(std::vector<std::string>{"--ctx", "0"});
+        cli_zero.default_context = 32768U;
+        const auto pf_zero = h::pack_facts(cli_zero, info);
+        check(h::effective_context(cli_zero, pf_zero) == 65536U,
+              "explicit --ctx 0 restores pack context_length over default_context");
+        const auto cfg_zero = h::effective_config(cli_zero, pf_zero);
+        check(cfg_zero.find("values")->find("ctx")->find("value")->as_int() == 65536 &&
+                  cfg_zero.find("values")->find("ctx")->find("origin")->as_string() == "pack",
+              "explicit --ctx 0 reports pack origin");
+
+        h::Options too_large;
+        too_large.default_context = 131072U;
+        bool rejected = false;
+        try { (void)h::pack_facts(too_large, info); }
+        catch (const std::invalid_argument& e) {
+            rejected = std::string(e.what()).find("default_context 131072 exceeds the pack's context_length 65536") !=
+                       std::string::npos;
+        }
+        check(rejected, "default_context exceeding pack context_length is rejected identically to --ctx");
+
+        // Explicit --ctx within pack bounds succeeds even if model default_context exceeds pack context_length.
+        h::Options cli_saves = h::parse_options(std::vector<std::string>{"--ctx", "16384"});
+        cli_saves.default_context = 131072U;
+        check(h::effective_context(cli_saves, h::pack_facts(cli_saves, info)) == 16384U,
+              "explicit --ctx wins over an oversized default_context");
+    }
 }
 
 void shell_tests(const std::filesystem::path& root) {
@@ -665,6 +729,51 @@ void shell_tests(const std::filesystem::path& root) {
     check(override41.code == 0 &&
               override41.out.find("\"model_id\":{\"value\":\"custom-hy41\",\"origin\":\"cli\"}") != std::string::npos,
           "model-id override hy4.1-flash: " + override41.out + override41.error);
+    {
+        // Model TOML default_context through strix-serve shell:
+        // omitted keeps incumbent (0 / unresolved), valid applies when --ctx omitted, --ctx overrides, invalid rejected.
+        const auto dc_root = root / "default_ctx_fixture";
+        std::filesystem::create_directories(dc_root / "models");
+        write(dc_root / "models" / "registry.toml",
+              "schema = \"strix-registry/v1\"\n\n[models.hy4_dc]\nname = \"hy4-dc\"\n"
+              "description = \"models/hy4-dc.toml\"\nfamily = \"hy4_flash\"\ncmake = \"\"\n"
+              "profile_tag = \"hy4\"\nallow_pending_env = \"\"\ndefaults = []\napps = []\nadapter = []\n");
+        const std::string dr = dc_root.string();
+
+        write(dc_root / "models" / "hy4-dc.toml",
+              "schema = \"strix-model/v1\"\nname = \"hy4-dc\"\n");
+        const auto omitted = invoke({"serve", "--registry-root", dr, "--model", "hy4_dc", "--",
+                                     "--print-effective-config"}, factories);
+        check(omitted.code == 0 &&
+                  omitted.out.find("\"ctx\":{\"value\":0,\"origin\":\"unresolved\"}") != std::string::npos,
+              "omitted default_context keeps incumbent serve config: " + omitted.out + omitted.error);
+
+        write(dc_root / "models" / "hy4-dc.toml",
+              "schema = \"strix-model/v1\"\nname = \"hy4-dc\"\ndefault_context = 32768\n");
+        const auto applied = invoke({"serve", "--registry-root", dr, "--model", "hy4_dc", "--",
+                                     "--print-effective-config"}, factories);
+        check(applied.code == 0 &&
+                  applied.out.find("\"ctx\":{\"value\":32768,\"origin\":\"model\"}") != std::string::npos,
+              "valid default_context applies when --ctx omitted: " + applied.out + applied.error);
+
+        const auto overridden = invoke({"serve", "--registry-root", dr, "--model", "hy4_dc", "--",
+                                        "--ctx", "8192", "--print-effective-config"}, factories);
+        check(overridden.code == 0 &&
+                  overridden.out.find("\"ctx\":{\"value\":8192,\"origin\":\"cli\"}") != std::string::npos,
+              "explicit --ctx overrides TOML default_context: " + overridden.out + overridden.error);
+
+        for (const auto* bad_line : {"default_context = 0\n", "default_context = -1\n",
+                                     "default_context = \"8192\"\n", "default_context = 4096.0\n",
+                                     "default_context = true\n"}) {
+            write(dc_root / "models" / "hy4-dc.toml",
+                  std::string("schema = \"strix-model/v1\"\nname = \"hy4-dc\"\n") + bad_line);
+            const auto bad_res = invoke({"serve", "--registry-root", dr, "--model", "hy4_dc", "--",
+                                         "--print-effective-config"}, factories);
+            check(bad_res.code == 2 &&
+                      bad_res.error.find("default_context must be a positive integer") != std::string::npos,
+                  std::string("strix-serve rejects invalid ") + bad_line + ": " + bad_res.error);
+        }
+    }
     {
         // Even with --model-id overridden to an arbitrary alias and a v4.0 sidecar beside the pack,
         // the registry-derived hy4.1-flash policy (block=false) suppresses auto DFly2 discovery.

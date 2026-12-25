@@ -36,7 +36,8 @@ struct Options {
     std::string gguf;                       // --gguf PATH: first part of the pack (tokenizer, chat template, weights)
     std::string vision;                     // --vision PATH: checkpoint dir (config.json + safetensors), shard or GGUF mmproj
     std::string prompt_u32;                 // one greedy request through the selected serving backend
-    std::uint64_t ctx = 0;                  // --ctx N: context cap; 0 = the pack's context_length
+    std::uint64_t ctx = 0;                  // --ctx N: context cap; 0 = model default_context or the pack's context_length
+    std::optional<std::uint64_t> default_context;  // optional root default_context from models/*.toml
     std::optional<std::uint32_t> prompt_rows;
     std::optional<bool> head_q8;
     std::uint32_t max_tokens = 4096;        // --max-tokens N: default reply cap (shared ApiConfig::default_max_tokens)
@@ -97,6 +98,9 @@ struct PackFacts {
 };
 [[nodiscard]] PackFacts pack_facts(const Options& options, const gguf::FileInfo& info);
 [[nodiscard]] PackFacts read_pack_facts(const Options& options);
+// Resolved serving context: explicit CLI --ctx wins (0 restores the pack's full context_length);
+// otherwise the model TOML's optional default_context applies; otherwise the pack's context_length.
+[[nodiscard]] std::uint64_t effective_context(const Options& options, const PackFacts& pack) noexcept;
 
 // The served decode route of a whole-model lane (one node, or a --tp2 rank): the native rank's shared speculation
 // decision (--no-mtp / STRIX_MTP=0 opt out), plus the tensor pair's own switch (source "tp-serve-opt-out"). The layer

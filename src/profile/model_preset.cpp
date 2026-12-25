@@ -100,6 +100,7 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
                                  std::string_view backend, const multi_device::Query& placement,
                                  const moe_expansion::Decision& width) {
     const auto* presets = description.find("presets");
+    const auto default_context = model_description::default_context(description);
     const auto requested = request.value_or(model_default_tier(description));
     // Resolve the expanded arm and its explicit native-width control on
     // the same base. A bare quality request still needs a declared preset.
@@ -195,10 +196,11 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     if (!model_file.empty()) config.set("model_file", Json::Object{{"file", model_file}, {"pack", model_pack}});
     if (!weights_keep_layers.empty()) config.set("weights_keep_layers", weights_keep_layers);
     if (requested == Name::quality && !width_only) config.set("loop", loop.empty() ? "auto" : loop);
+    if (default_context) config.set("default_context", Json(*default_context));
     width.report(config);
     return {requested, column, std::move(kv), std::move(config), std::move(decision), std::move(weights_pack),
             std::move(loop), std::move(weights_groups), std::move(weights_keep_layers), std::move(model_file),
-            std::move(model_pack)};
+            std::move(model_pack), default_context};
 }
 
 ModelPreset resolve_replica_router(const model_description::ModelDescription& description, std::optional<Name> tier,

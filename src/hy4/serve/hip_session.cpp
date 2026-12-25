@@ -1085,7 +1085,7 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
 
 SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     const auto decode = served_decode(options, pack);
-    const auto context = options.ctx ? options.ctx : pack.context_length;
+    const auto context = effective_context(options, pack);
     if (context == 0U || context > std::numeric_limits<std::uint32_t>::max())
         throw std::invalid_argument("hy4_flash serve needs a valid --ctx or GGUF context_length");
 
