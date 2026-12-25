@@ -562,7 +562,7 @@ void print_usage(const char* argv0) {
                  "  --cohort-sizes <c1,c2,...>  Cohort sizes to sweep in --bench-cohort (default: --slots value)\n"
                  "  --cohort-verify-slots <n>   Slots to check vs serial C1 in --bench-cohort (default: min(C,4); all with --verify-exact)\n"
                  "  --cohort-prompt-len <n>     Synthetic heterogeneous prompt length center for --bench-cohort (e.g. 2050 for sparse DSA)\n"
-                 "  --chunk <n>                 Max prefill chunk rows <= 128 (default: 128)\n"
+                 "  --prefill-chunk <n>         Max prefill chunk rows 1..2048 (default: 0 = auto from free VRAM; alias: --chunk)\n"
                  "  --device <idx>              CUDA device index (default: 0)\n"
                  "  --threads <n>               Weight loader worker threads (default: 8)\n"
                  "  --dfly <auto|off|path>      DFly2 v4.1 drafter (default: auto; 'off' for plain decode)\n"
@@ -648,8 +648,8 @@ int main(int argc, char** argv) {
             cohort_verify_slots = static_cast<std::uint32_t>(std::stoul(std::string(next("--cohort-verify-slots"))));
         } else if (arg == "--cohort-prompt-len") {
             cohort_prompt_len = static_cast<std::uint32_t>(std::stoul(std::string(next("--cohort-prompt-len"))));
-        } else if (arg == "--chunk") {
-            opts.max_chunk_rows = static_cast<std::uint32_t>(std::stoul(std::string(next("--chunk"))));
+        } else if (arg == "--prefill-chunk" || arg == "--chunk") {
+            opts.max_chunk_rows = static_cast<std::uint32_t>(std::stoul(std::string(next("--prefill-chunk"))));
         } else if (arg == "--device") {
             opts.loader.device_index = std::stoi(std::string(next("--device")));
         } else if (arg == "--threads") {
@@ -732,17 +732,18 @@ int main(int argc, char** argv) {
                     sum.sm_major, sum.sm_minor, sum.pci_bus_id.c_str());
         std::printf("model: active_layers=%u/%u hidden=%u vocab=%u experts=%u top_k=%u context=%u slots=%u chunk=%u\n",
                     fwd.active_layers(), fwd.config().layers, fwd.config().hidden, fwd.config().vocab,
-                    fwd.config().experts, fwd.config().top_k, fwd.context(), fwd.slots(), opts.max_chunk_rows);
+                    fwd.config().experts, fwd.config().top_k, fwd.context(), fwd.slots(), fwd.max_chunk_rows());
         std::printf("load: %.2f s (%.2f GB/s) | weights=%.3f GiB (trunk=%.3f dfly=%.3f) | kv=%.1f MiB | ws=%.1f MiB | nvml_used=%.3f/%.3f GiB (free=%.3f GiB) | rss=%.1f MiB\n",
                     sum.total_seconds, sum.total_gb_per_s, to_gib(sum.total_resident_bytes()),
                     to_gib(sum.trunk_requested_bytes), to_gib(sum.dfly_requested_bytes),
                     to_mib(mem0.kv_cache_bytes), to_mib(mem0.workspace_bytes),
                     to_gib(mem0.nvml_used_bytes), to_gib(mem0.nvml_total_bytes), to_gib(mem0.nvml_free_bytes),
                     to_mib(mem0.host_rss_bytes));
-        std::printf("features: mma1_r2=%d dfly_head_mma1=%d screened_head=%d r1_dp4a=%d fused_hc=%d graphs=%d\n",
+        std::printf("features: mma1_r2=%d dfly_head_mma1=%d screened_head=%d r1_dp4a=%d fused_hc=%d parallel_csr=%d(blocks=%u) graphs=%d\n",
                     fwd.mma1_r2_active() ? 1 : 0, opts.dfly_lm_head_mma1 ? 1 : 0,
                     fwd.screened_head_active() ? 1 : 0, fwd.r1_dp4a_active() ? 1 : 0,
-                    fwd.fused_hc_expand_active() ? 1 : 0, opts.enable_cuda_graphs ? 1 : 0);
+                    fwd.fused_hc_expand_active() ? 1 : 0, fwd.parallel_csr_active() ? 1 : 0,
+                    fwd.csr_max_blocks(), opts.enable_cuda_graphs ? 1 : 0);
         if (fwd.has_dfly()) {
             std::printf("dfly: %s\n", fwd.dfly_summary_line().c_str());
         } else {
@@ -821,7 +822,7 @@ int main(int argc, char** argv) {
 
             // Reference: prefix + R sequential step().
             fwd.reset();
-            (void)fwd.prefill(prefix, opts.max_chunk_rows, false);
+            (void)fwd.prefill(prefix, fwd.max_chunk_rows(), false);
             std::vector<std::vector<float>> seq_logits(R);
             for (std::uint32_t r = 0; r < R; ++r) {
                 seq_logits[r] = fwd.step(tail[r]);
@@ -829,7 +830,7 @@ int main(int argc, char** argv) {
 
             // Test: prefix + forward_rows(R) (exercises int4_g128::enqueue_moe_union!).
             fwd.reset();
-            (void)fwd.prefill(prefix, opts.max_chunk_rows, false);
+            (void)fwd.prefill(prefix, fwd.max_chunk_rows(), false);
             const auto tv0 = std::chrono::steady_clock::now();
             fwd.forward_rows(tail, true);
             const double union_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
@@ -863,7 +864,7 @@ int main(int argc, char** argv) {
                 std::vector<double> samples;
                 for (int rep = 0; rep < 5; ++rep) {
                     fwd.reset();
-                    (void)fwd.prefill(prefix, opts.max_chunk_rows, false);
+                    (void)fwd.prefill(prefix, fwd.max_chunk_rows(), false);
                     const auto tv0 = std::chrono::steady_clock::now();
                     fwd.forward_rows(std::span<const std::uint32_t>(probe_toks.data(), R), false);
                     const double ms =
@@ -886,7 +887,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             if (fwd.has_dfly()) {
                 fwd.reset();
-                const std::uint32_t anc = fwd.prefill(prefix, opts.max_chunk_rows, false);
+                const std::uint32_t anc = fwd.prefill(prefix, fwd.max_chunk_rows(), false);
                 for (std::uint32_t k : {1U, 3U, 5U, 7U}) {
                     std::vector<std::uint32_t> out(k);
                     std::vector<float> conf(k);
@@ -936,13 +937,13 @@ int main(int argc, char** argv) {
                 PlainDecodeSummary plain{};
                 if (!fwd.has_dfly() || verify_exact) {
                     fwd.reset();
-                    const std::uint32_t anc_p = fwd.prefill(pids, opts.max_chunk_rows, false);
+                    const std::uint32_t anc_p = fwd.prefill(pids, fwd.max_chunk_rows(), false);
                     plain = run_plain_decode(fwd, anc_p, gen_tokens, eos_id, ignore_eos, false);
                 }
 
                 if (fwd.has_dfly()) {
                     fwd.reset();
-                    const std::uint32_t anc_d = fwd.prefill(pids, opts.max_chunk_rows, false);
+                    const std::uint32_t anc_d = fwd.prefill(pids, fwd.max_chunk_rows(), false);
                     const auto spec = run_dfly_spec_decode(fwd, pids, anc_d, gen_tokens, eos_id, ignore_eos,
                                                            explicit_verify_ms, explicit_draft_flush_ms, draft_step_seed_ms);
                     const std::uint32_t emitted = spec.ids.size() > 1U ? static_cast<std::uint32_t>(spec.ids.size() - 1U) : 0U;
@@ -1071,7 +1072,7 @@ int main(int argc, char** argv) {
             // 1. Warmup + serial C1 baseline (timing on slot 0 + exact reference sequences & step-0 logits for 0..max_verify-1).
             {
                 fwd.reset();
-                const std::uint32_t w_anc = fwd.prefill_slot(0U, slot_prompts[0], opts.max_chunk_rows, false);
+                const std::uint32_t w_anc = fwd.prefill_slot(0U, slot_prompts[0], fwd.max_chunk_rows(), false);
                 std::uint32_t wt = w_anc;
                 for (std::uint32_t w = 0U; w < 2U; ++w) wt = fwd.step_greedy(wt);
             }
@@ -1081,7 +1082,7 @@ int main(int argc, char** argv) {
             std::vector<std::vector<float>> ref_logits0(max_verify);
             for (std::uint32_t s = 0U; s < max_verify; ++s) {
                 fwd.reset();
-                const std::uint32_t anc = fwd.prefill_slot(0U, slot_prompts[s], opts.max_chunk_rows, false);
+                const std::uint32_t anc = fwd.prefill_slot(0U, slot_prompts[s], fwd.max_chunk_rows(), false);
                 ref_ids[s].reserve(c_gen);
                 ref_ids[s].push_back(anc);
                 std::uint32_t cur = anc;
@@ -1097,7 +1098,7 @@ int main(int argc, char** argv) {
                 }
                 // Also capture step-0 FP32 logits for exact cosine / max_abs comparison.
                 fwd.reset();
-                const std::uint32_t anc_l = fwd.prefill_slot(0U, slot_prompts[s], opts.max_chunk_rows, false);
+                const std::uint32_t anc_l = fwd.prefill_slot(0U, slot_prompts[s], fwd.max_chunk_rows(), false);
                 ref_logits0[s] = fwd.step(anc_l);
             }
             const auto mem_c1 = fwd.query_memory_usage();
@@ -1117,7 +1118,7 @@ int main(int argc, char** argv) {
                     fwd.reset();
                     std::vector<std::uint32_t> cur(C);
                     for (std::uint32_t r = 0U; r < C; ++r) {
-                        cur[r] = fwd.prefill_slot(r, slot_prompts[r], opts.max_chunk_rows, false);
+                        cur[r] = fwd.prefill_slot(r, slot_prompts[r], fwd.max_chunk_rows(), false);
                     }
                     for (std::uint32_t w = 0U; w < 2U; ++w) {
                         const auto nxt = fwd.forward_cohort(slot_ids, cur, false);
@@ -1130,7 +1131,7 @@ int main(int argc, char** argv) {
                 std::vector<std::uint32_t> cur(C);
                 std::vector<std::vector<std::uint32_t>> coh_ids(C);
                 for (std::uint32_t r = 0U; r < C; ++r) {
-                    cur[r] = fwd.prefill_slot(r, slot_prompts[r], opts.max_chunk_rows, false);
+                    cur[r] = fwd.prefill_slot(r, slot_prompts[r], fwd.max_chunk_rows(), false);
                     coh_ids[r].reserve(c_gen);
                     coh_ids[r].push_back(cur[r]);
                 }
@@ -1172,7 +1173,7 @@ int main(int argc, char** argv) {
                 // Step-0 logit parity check.
                 fwd.reset();
                 for (std::uint32_t r = 0U; r < C; ++r) {
-                    cur[r] = fwd.prefill_slot(r, slot_prompts[r], opts.max_chunk_rows, false);
+                    cur[r] = fwd.prefill_slot(r, slot_prompts[r], fwd.max_chunk_rows(), false);
                 }
                 (void)fwd.forward_cohort(slot_ids, cur, true);
                 const auto& coh_logits0 = fwd.last_logits();
@@ -1209,7 +1210,7 @@ int main(int argc, char** argv) {
         if (gen_tokens > 0U && prompts_file.empty() && !bench_cohort) {
             fwd.reset();
             const auto tp0 = std::chrono::steady_clock::now();
-            const std::uint32_t first_tok = fwd.prefill(prompt_ids, opts.max_chunk_rows, false);
+            const std::uint32_t first_tok = fwd.prefill(prompt_ids, fwd.max_chunk_rows(), false);
             const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
 
             std::vector<std::uint32_t> generated;
@@ -1246,7 +1247,7 @@ int main(int argc, char** argv) {
 
                 if (verify_exact) {
                     fwd.reset();
-                    const std::uint32_t plain_first = fwd.prefill(prompt_ids, opts.max_chunk_rows, false);
+                    const std::uint32_t plain_first = fwd.prefill(prompt_ids, fwd.max_chunk_rows(), false);
                     const auto plain = run_plain_decode(fwd, plain_first, gen_tokens, eos_id, ignore_eos, false);
                     const bool eq = (plain.ids == spec.ids);
                     const double plain_tps = (plain.decode_steps > 0U && plain.decode_ms > 0.0)
@@ -1319,8 +1320,9 @@ int main(int argc, char** argv) {
 
         // ---- 4. Prefill Throughput Benchmark (--prefill-bench) ----
         if (!prefill_bench_lens.empty()) {
-            std::printf("\n[Prefill Throughput Benchmark (chunk=%u, mma1=%d)]\n",
-                        opts.max_chunk_rows, opts.q8_prefill_mma1 ? 1 : 0);
+            const std::uint32_t chunk_sz = fwd.max_chunk_rows();
+            std::printf("\n[Prefill Throughput Benchmark (chunk=%u, parallel_csr=%d, mma1=%d)]\n",
+                        chunk_sz, fwd.parallel_csr_active() ? 1 : 0, opts.q8_prefill_mma1 ? 1 : 0);
             for (const std::uint32_t len : prefill_bench_lens) {
                 if (len == 0U || len >= fwd.context()) {
                     std::printf("  p%u: skipped (exceeds context=%u)\n", len, fwd.context());
@@ -1337,7 +1339,7 @@ int main(int argc, char** argv) {
                 fwd.reset();
                 const auto e0 = fwd.engram_stats();
                 const auto tc0 = std::chrono::steady_clock::now();
-                const std::uint32_t tok_cold = fwd.prefill(synth, opts.max_chunk_rows, true);
+                const std::uint32_t tok_cold = fwd.prefill(synth, chunk_sz, true);
                 const double cold_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
                 const std::vector<float> cold_logits = fwd.last_logits();
                 const auto e1 = fwd.engram_stats();
@@ -1345,11 +1347,12 @@ int main(int argc, char** argv) {
                 // Warm pass (Engram CLOCK cache warm)
                 fwd.reset();
                 const auto tw0 = std::chrono::steady_clock::now();
-                const std::uint32_t tok_warm = fwd.prefill(synth, opts.max_chunk_rows, true);
+                const std::uint32_t tok_warm = fwd.prefill(synth, chunk_sz, true);
                 const double warm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                const std::vector<float> warm_logits = fwd.last_logits();
                 const auto e2 = fwd.engram_stats();
 
-                const auto cmp = compare_logits(cold_logits.data(), fwd.last_logits().data(), fwd.config().vocab);
+                const auto cmp = compare_logits(cold_logits.data(), warm_logits.data(), fwd.config().vocab);
                 const double cold_tps = cold_ms > 0.0 ? (1000.0 * static_cast<double>(len) / cold_ms) : 0.0;
                 const double warm_tps = warm_ms > 0.0 ? (1000.0 * static_cast<double>(len) / warm_ms) : 0.0;
                 double cold_hr = 0.0, warm_hr = 0.0;
@@ -1363,6 +1366,19 @@ int main(int argc, char** argv) {
                             len, cold_ms, cold_tps, cold_hr, warm_ms, warm_tps, warm_hr, tok_warm);
                 if (tok_cold != tok_warm || cmp.max_abs > 0.0) {
                     std::printf(" [cold=%u cos=%.8f max_abs=%.6f]", tok_cold, cmp.cosine, cmp.max_abs);
+                }
+                if (verify_exact && chunk_sz > 128U) {
+                    fwd.reset();
+                    const auto tr0 = std::chrono::steady_clock::now();
+                    const std::uint32_t tok_128 = fwd.prefill(synth, 128U, true);
+                    const double ref128_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+                    const auto cmp128 = compare_logits(warm_logits.data(), fwd.last_logits().data(), fwd.config().vocab);
+                    const double ref128_tps = ref128_ms > 0.0 ? (1000.0 * static_cast<double>(len) / ref128_ms) : 0.0;
+                    std::printf(" | vs_c128: %7.2f ms (%7.1f tok/s, %.2fx) next=%u(%s) cos=%.7f max_abs=%.5f mean_abs=%.6f",
+                                ref128_ms, ref128_tps, warm_ms > 0.0 ? (ref128_ms / warm_ms) : 0.0,
+                                tok_128, (tok_128 == tok_warm) ? "MATCH" : "DIFF",
+                                cmp128.cosine, cmp128.max_abs, cmp128.mean_abs);
                 }
                 std::printf("\n");
                 std::fflush(stdout);

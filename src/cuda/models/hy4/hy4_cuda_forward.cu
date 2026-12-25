@@ -67,6 +67,7 @@ namespace cr = ::strix::attn::cache_rows;
 
 constexpr float kIndexHeadScale = 0.02209708691207961F;  // (1 / sqrt(16)) * (1 / sqrt(128)) = 0x3CB504F3
 constexpr std::uint32_t kMaxMlaSplits = 34U;  // >= ceil((2048 + 8) / 64) for row-invariant 64-key Split-KV
+constexpr std::uint32_t kMaxSlots = 128U;     // Multi-slot cohort ceiling (bounded by cc::kMaxRows & stack seen[])
 
 void check_cuda(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
@@ -508,11 +509,10 @@ struct Hy4CudaForward::Impl {
 
     explicit Impl(const ForwardOptions& options) : opts(options), timing(options.timing) {
         if (opts.context == 0U) throw std::invalid_argument("hy4 cuda forward: context must be > 0");
-        if (opts.slots == 0U || opts.slots > i4::kMaxPrefillRows) {
+        if (opts.slots == 0U || opts.slots > kMaxSlots) {
             throw std::invalid_argument("hy4 cuda forward: slots must be in 1..128");
         }
         num_slots = opts.slots;
-        max_rows = std::clamp(std::max(opts.max_chunk_rows, num_slots), 1U, i4::kMaxPrefillRows);
         split_max_rows = std::max<std::uint32_t>(8U, num_slots);
         slot_pos.assign(num_slots, 0U);
         slot_pending_rows.assign(num_slots, 0U);
@@ -588,6 +588,7 @@ struct Hy4CudaForward::Impl {
             ? ::strix::envcfg::number<std::uint32_t>("STRIX_HY4_CUDA_MMA1_MIN_ROWS", 1U, 1U, 128U)
             : 9U;
         active_mma_min_rows = mma1_min_rows_cfg;
+        max_rows = resolve_max_chunk_rows();
         allocate_caches();
         allocate_workspaces();
         build_rope_tables();
@@ -695,9 +696,30 @@ struct Hy4CudaForward::Impl {
                         async_engram.cv_done.notify_all();
                     }
 
-                    // 2. Fetch slots 1..n_ord-1 in one combined token-major parallel batch while GPU executes layers 1..10.
-                    // Token-major ordering ensures token_index == r for speculative cache admission gating.
-                    if (n_ord > 1U) {
+                    // 2. Fetch slots 1..n_ord-1 while GPU executes layers 2..31.
+                    // For large non-speculative prefill chunks (R >= 64), each ordinal already has >= 1024 requests
+                    // (fully saturating NVMe), so streaming per-ordinal directly into pinned buffers lets layer 12
+                    // proceed as soon as ordinal 1 finishes (overlapping ordinals 2 & 3 with layers 12..31!).
+                    // For small decode/verify/speculative chunks, batch slots 1..n_ord-1 in token-major order so
+                    // NVMe threads stay saturated and token_index == r for speculative cache admission gating.
+                    if (n_ord > 1U && !speculative && R >= 64U) {
+                        for (std::uint32_t slot = 1U; slot < n_ord; ++slot) {
+                            const std::uint32_t table_ord = active_engram_table_ords[slot];
+                            async_engram.reqs_ord0.clear();
+                            async_engram.reqs_ord0.reserve(std::size_t{R} * eheads);
+                            for (std::uint32_t r = 0U; r < R; ++r) {
+                                fill_row_reqs(r, table_ord, async_engram.reqs_ord0);
+                            }
+                            std::span<std::uint8_t> dst(h_erows_pin[slot].as<std::uint8_t>(), per_ord_bytes);
+                            reader->read(async_engram.reqs_ord0, dst);
+                            {
+                                std::lock_guard<std::mutex> lk(async_engram.mu);
+                                async_engram.bytes[slot] = per_ord_bytes;
+                                async_engram.ready[slot] = true;
+                            }
+                            async_engram.cv_done.notify_all();
+                        }
+                    } else if (n_ord > 1U) {
                         const std::uint32_t rest_ords = n_ord - 1U;
                         async_engram.reqs_rest.clear();
                         async_engram.reqs_rest.reserve(std::size_t{rest_ords} * R * eheads);
@@ -923,6 +945,109 @@ struct Hy4CudaForward::Impl {
         async_engram.cv_work.notify_one();
     }
 
+    std::uint64_t query_free_vram_bytes() const noexcept {
+        const auto nvml = query_nvml_by_pci(scaffold->summary().pci_bus_id);
+        if (nvml.ok) return nvml.free;
+        std::size_t f_b = 0U, t_b = 0U;
+        if (cudaMemGetInfo(&f_b, &t_b) == cudaSuccess) return static_cast<std::uint64_t>(f_b);
+        return 0ULL;
+    }
+
+    std::uint64_t estimate_kv_bytes(std::uint32_t cand_rows) const noexcept {
+        const std::uint64_t lat_w = static_cast<std::uint64_t>(cfg.kv_lora) + cfg.qk_rope;
+        const std::uint64_t tk_slots = next_pow2_u32(gi::token_ring_slots(preset::indexer, cand_rows));
+        const std::uint64_t g_cap = gi::group_cache_slots(preset::indexer, opts.context);
+        const std::uint64_t tk_stride = tk_slots * cfg.index_dim;
+        const std::uint64_t gk_stride = g_cap * cfg.index_dim;
+        std::uint64_t total = 0ULL;
+        for (std::uint32_t l = 0U; l < active_layers; ++l) {
+            if (cfg.indexed.at(l) == 0U) {
+                const std::uint64_t ring = cr::window_ring(cfg.window, cand_rows);
+                total += static_cast<std::uint64_t>(num_slots) * ring * lat_w * sizeof(std::uint16_t);
+            } else {
+                total += static_cast<std::uint64_t>(num_slots) * opts.context * lat_w * sizeof(std::uint16_t);
+                total += static_cast<std::uint64_t>(num_slots) * tk_stride * sizeof(std::uint16_t);
+                total += static_cast<std::uint64_t>(num_slots) * gk_stride * sizeof(std::uint16_t);
+            }
+        }
+        return total;
+    }
+
+    std::uint64_t estimate_workspace_bytes(std::uint32_t cand_rows) const noexcept {
+        const std::uint64_t R = cand_rows;
+        const std::uint64_t H = cfg.hidden;
+        std::uint32_t max_heads = 0U;
+        for (std::uint32_t l = 0U; l < active_layers; ++l) max_heads = std::max(max_heads, cfg.heads.at(l));
+        const std::uint64_t qk = cfg.qk_head();
+        const std::uint64_t kl = cfg.kv_lora;
+        const std::uint64_t row_w = kl + cfg.qk_rope;
+        const std::uint64_t vd = cfg.v_head;
+        const std::uint64_t ff = std::max(cfg.dense_ff, cfg.shared_ff);
+        const std::uint64_t K = cfg.top_k;
+        const std::uint64_t L = cfg.latent;
+        const std::uint64_t I = cfg.expert_ff;
+        const std::uint64_t g_cap =
+            std::max<std::uint64_t>(gi::group_cache_slots(preset::indexer, opts.context), 1ULL);
+        const std::uint64_t head_rows = std::max(std::min<std::uint32_t>(cand_rows, 16U), num_slots);
+        const std::uint64_t eheads = cfg.engram_heads();
+        const std::uint64_t raw_row_b = scaffold->has_engram() ? scaffold->engram_tables().row_format.bytes() : 192ULL;
+
+        std::uint64_t bytes = 0ULL;
+        bytes += R * (5ULL * sizeof(std::uint32_t));
+        bytes += R * (8ULL * H + 2ULL * H + 8ULL) * sizeof(float);
+        bytes += std::max(hck::mix_partial_floats(hc_sub, cand_rows),
+                          hck::mix_partial_floats(hc_head, static_cast<std::uint32_t>(head_rows))) *
+                 sizeof(float);
+        bytes += R * (max_heads * vd + cfg.q_lora + max_heads * qk + row_w +
+                      max_heads * kl + max_heads * kl + max_heads * vd) *
+                 sizeof(float);
+        bytes += R * (max_heads * row_w) * sizeof(std::uint16_t);
+        bytes += R * (cfg.index_dim + cfg.index_heads * cfg.index_dim + cfg.index_heads) * sizeof(float);
+        bytes += R * (g_cap + gi::max_tokens(preset::indexer) + 1ULL) * sizeof(std::uint32_t);
+        bytes += R * (3ULL * ff + cfg.experts + 2ULL * L + 2ULL * H + K * I + K * L) * sizeof(float);
+        bytes += R * (K * sizeof(std::uint32_t) + K * sizeof(float));
+        bytes += i4::prefill_csr_workspace_bytes(cand_rows, cfg.top_k, cfg.experts);
+        bytes += R * (eheads * raw_row_b + 1ULL + (eheads * cfg.engram_dim + 5ULL * H) * sizeof(float));
+
+        bytes += head_rows * (cfg.vocab + H) * sizeof(float);
+        bytes += static_cast<std::uint64_t>(split_max_rows) * max_heads * kMaxMlaSplits * (2ULL + kl) * sizeof(float);
+        bytes += 4ULL * opts.context * (cfg.qk_rope / 2U) * sizeof(float);
+        if (scaffold->has_dfly()) bytes += 96ULL << 20U;
+        return bytes;
+    }
+
+    std::uint32_t resolve_max_chunk_rows() const noexcept {
+        const std::uint32_t cap = std::min<std::uint32_t>(kMaxChunkRows, i4::kMaxPrefillRows);
+        if (opts.max_chunk_rows > 0U) {
+            return std::clamp(std::max(opts.max_chunk_rows, num_slots), 1U, cap);
+        }
+        const std::uint32_t floor_rows = std::clamp(std::max<std::uint32_t>(128U, num_slots), 1U, cap);
+        const std::uint32_t ctx_cap = std::clamp(std::max(opts.context, floor_rows), floor_rows, cap);
+        const std::uint64_t free_vram = query_free_vram_bytes();
+        if (free_vram == 0ULL) return floor_rows;
+
+        std::uint64_t screen_est = 0ULL;
+        if (const auto* out = scaffold->globals().output; out && out->data) {
+            const bool is_bf16 = (out->encoding == TensorEncoding::bf16 || out->ggml_type == 30U);
+            screen_est = is_bf16 ? (std::uint64_t{cfg.vocab} * cfg.hidden * 2ULL)
+                                 : (std::uint64_t{cfg.vocab} * cfg.hidden / 2ULL);
+        }
+        constexpr std::uint64_t kDriverHeadroomBytes = 1ULL << 30U;  // 1 GiB driver/graph/fragmentation cushion
+        constexpr std::array<std::uint32_t, 5> kCandidates{2048U, 1024U, 512U, 256U, 128U};
+        for (const std::uint32_t cand : kCandidates) {
+            if (cand > ctx_cap || cand < floor_rows) continue;
+            const std::uint64_t kv_est = estimate_kv_bytes(cand);
+            if (free_vram <= kv_est) continue;
+            const std::uint64_t free_after_kv = free_vram - kv_est;
+            const std::uint64_t ws_est = estimate_workspace_bytes(cand);
+            const std::uint64_t min_post_kv =
+                std::max(ws_est + screen_est + kDriverHeadroomBytes,
+                         cand >= 2048U ? (4ULL << 30U) : 0ULL);
+            if (free_after_kv >= min_post_kv) return cand;
+        }
+        return floor_rows;
+    }
+
     void allocate_caches() {
         const std::uint32_t lat_w = cfg.kv_lora + cfg.qk_rope;  // 576
         latent.assign(active_layers, nullptr);
@@ -1096,14 +1221,7 @@ struct Hy4CudaForward::Impl {
         }
         const auto fmt = to_cc_format(*out);
 
-        std::uint64_t free_vram = 0ULL;
-        const auto nvml = query_nvml_by_pci(scaffold->summary().pci_bus_id);
-        if (nvml.ok) {
-            free_vram = nvml.free;
-        } else {
-            std::size_t f_b = 0U, t_b = 0U;
-            if (cudaMemGetInfo(&f_b, &t_b) == cudaSuccess) free_vram = static_cast<std::uint64_t>(f_b);
-        }
+        const std::uint64_t free_vram = query_free_vram_bytes();
         const std::uint64_t est_plane_bytes = (fmt == cc::WeightFormat::bf16)
             ? (std::uint64_t{cfg.vocab} * cfg.hidden * 2ULL)
             : (std::uint64_t{cfg.vocab} * cfg.hidden / 2ULL);
@@ -1624,6 +1742,30 @@ struct Hy4CudaForward::Impl {
 
     // ---- Dense linear dispatch helpers -----------------------------------------------------------------------------
 
+    void dense_rows_batched(const cc::DenseWeight& w, const float* x, float* y,
+                            std::uint32_t R, cc::DenseArith arith, const char* what) {
+        for (std::uint32_t off = 0U; off < R; off += cc::kMaxRows) {
+            const std::uint32_t n = std::min<std::uint32_t>(R - off, cc::kMaxRows);
+            check_cuda(cc::dense_rows(w, x + std::size_t{off} * w.in, y + std::size_t{off} * w.out,
+                                      n, nullptr, stream, arith),
+                       what);
+        }
+    }
+
+    void dense_rows_multi_batched(const cc::DenseWeight* ws, float* const* ys, std::uint32_t count,
+                                  const float* x, std::uint32_t R, cc::DenseArith arith, const char* what) {
+        for (std::uint32_t off = 0U; off < R; off += cc::kMaxRows) {
+            const std::uint32_t n = std::min<std::uint32_t>(R - off, cc::kMaxRows);
+            float* yp[4]{};
+            for (std::uint32_t i = 0U; i < count; ++i) {
+                yp[i] = ys[i] + std::size_t{off} * ws[i].out;
+            }
+            check_cuda(cc::dense_rows_multi(ws, yp, static_cast<int>(count),
+                                            x + std::size_t{off} * ws[0].in, n, nullptr, stream, arith),
+                       what);
+        }
+    }
+
     void linear_q8_single(const DeviceTensor* tw, const float* x, float* y,
                           std::uint32_t in_cols, std::uint32_t out_rows, std::uint32_t R,
                           bool round_bf16, const float* bias = nullptr) {
@@ -1655,7 +1797,7 @@ struct Hy4CudaForward::Impl {
             }
             if (R >= active_mma_min_rows && opts.q8_prefill_mma1 && (in_cols % 32U == 0U) && (out_rows % 16U == 0U)) {
                 const auto w = make_dense_weight(tw, in_cols, out_rows);
-                check_cuda(cc::dense_rows(w, x, y, R, nullptr, stream, cc::DenseArith::mma1), "dense_rows q8 mma1");
+                dense_rows_batched(w, x, y, R, cc::DenseArith::mma1, "dense_rows q8 mma1");
                 if (round_bf16 || bias != nullptr) {
                     check_cuda(mla::enqueue_bf16_round_bias(y, bias, R, out_rows, stream), "bf16_round_bias");
                 }
@@ -1673,7 +1815,7 @@ struct Hy4CudaForward::Impl {
         }
         const auto w = make_dense_weight(tw, in_cols, out_rows);
         const cc::DenseArith arith = (R >= active_mma_min_rows && opts.q8_prefill_mma1) ? cc::DenseArith::mma1 : cc::DenseArith::fp32;
-        check_cuda(cc::dense_rows(w, x, y, R, nullptr, stream, arith), "dense_rows fallback");
+        dense_rows_batched(w, x, y, R, arith, "dense_rows fallback");
         if (round_bf16 || bias != nullptr) {
             check_cuda(mla::enqueue_bf16_round_bias(y, bias, R, out_rows, stream), "bf16_round_bias fallback");
         }
@@ -1725,8 +1867,7 @@ struct Hy4CudaForward::Impl {
                 ws[i] = make_dense_weight(tws[i], in_cols, outs[i]);
                 yp[i] = ys[i];
             }
-            check_cuda(cc::dense_rows_multi(ws, yp, static_cast<int>(count), x, R, nullptr, stream, cc::DenseArith::mma1),
-                       "dense_rows_multi q8 mma1");
+            dense_rows_multi_batched(ws, yp, count, x, R, cc::DenseArith::mma1, "dense_rows_multi q8 mma1");
             if (round_bf16) {
                 for (std::uint32_t i = 0U; i < count; ++i) {
                     check_cuda(mla::enqueue_bf16_round_bias(ys[i], nullptr, R, outs[i], stream), "bf16_round multi");
@@ -1971,8 +2112,7 @@ struct Hy4CudaForward::Impl {
         } else {
             const auto router_w = make_dense_weight(lw.ffn_gate_inp, cfg.hidden, cfg.experts);
             if (R >= active_mma_min_rows && opts.q8_prefill_mma1) {
-                check_cuda(cc::dense_rows(router_w, xn, rlog, R, nullptr, stream, cc::DenseArith::mma1),
-                           "router dense_rows mma1");
+                dense_rows_batched(router_w, xn, rlog, R, cc::DenseArith::mma1, "router dense_rows mma1");
             } else {
                 check_cuda(cc::dense_fp32_rows_grid(router_w, xn, rlog, R, stream),
                            "router dense_fp32_rows_grid");
@@ -2534,7 +2674,7 @@ struct Hy4CudaForward::Impl {
             throw std::invalid_argument("hy4 cuda forward: invalid cohort batch size");
         }
 
-        std::array<std::uint8_t, i4::kMaxPrefillRows> seen{};
+        std::array<std::uint8_t, kMaxSlots> seen{};
         auto* h_slots = h_cohort_slots_pin.as<std::uint32_t>();
         auto* h_pos = h_cohort_pos_pin.as<std::uint32_t>();
         auto* h_toks = h_tok_pin.as<std::uint32_t>();
@@ -3000,6 +3140,7 @@ const std::vector<float>& Hy4CudaForward::last_logits() const noexcept { return 
 const Config& Hy4CudaForward::config() const noexcept { return impl_->cfg; }
 std::uint32_t Hy4CudaForward::active_layers() const noexcept { return impl_->active_layers; }
 std::uint32_t Hy4CudaForward::slots() const noexcept { return impl_->num_slots; }
+std::uint32_t Hy4CudaForward::max_chunk_rows() const noexcept { return impl_->max_rows; }
 std::uint32_t Hy4CudaForward::position() const noexcept { return impl_->slot_pos[0]; }
 std::uint32_t Hy4CudaForward::position(std::uint32_t slot) const {
     impl_->validate_slot(slot);
@@ -3016,6 +3157,10 @@ bool Hy4CudaForward::screened_head_active() const noexcept { return impl_->scree
 bool Hy4CudaForward::r1_dp4a_active() const noexcept { return impl_->r1_dp4a_enabled; }
 bool Hy4CudaForward::mma1_r2_active() const noexcept { return impl_->mma1_r2_enabled; }
 bool Hy4CudaForward::fused_hc_expand_active() const noexcept { return impl_->fused_hc_expand_enabled; }
+bool Hy4CudaForward::parallel_csr_active() const noexcept {
+    return impl_->csr_plan.block_counts != nullptr && impl_->csr_plan.max_blocks >= 2U;
+}
+std::uint32_t Hy4CudaForward::csr_max_blocks() const noexcept { return impl_->csr_plan.max_blocks; }
 const StepTimingMs& Hy4CudaForward::last_timing() const noexcept { return impl_->last_time; }
 void Hy4CudaForward::set_timing(bool on) noexcept { impl_->timing = on; }
 
