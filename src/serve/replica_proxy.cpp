@@ -787,6 +787,7 @@ HttpClientRequest ReplicaProxy::outgoing(const HttpRequest& request, std::size_t
     out.idle_timeout_ms = config_.idle_timeout_ms;
     for (const auto& h : request.headers)
         if (!hop_by_hop(h.first) && h.first != kExpectWorkerHeader && h.first != kExpectExecutionHeader &&
+            h.first != kPrefixBlockBytesHeader &&
             h.first != kClusterOwnershipHeader && h.first != kClusterPeerHeader && h.first != kClusterGroupHeader &&
             h.first != kAdmittedOwnershipHeader && h.first != kAdmittedEpochHeader)
             out.headers.push_back(h);
@@ -795,6 +796,8 @@ HttpClientRequest ReplicaProxy::outgoing(const HttpRequest& request, std::size_t
     // This covers a restart or replacement at the same socket between status sweeps.
     if (!expect_worker.empty()) out.headers.emplace_back(std::string(kExpectWorkerHeader), expect_worker);
     if (!expect_execution.empty()) out.headers.emplace_back(std::string(kExpectExecutionHeader), expect_execution);
+    if (config_.block_bytes != 0U)
+        out.headers.emplace_back(std::string(kPrefixBlockBytesHeader), std::to_string(config_.block_bytes));
     return out;
 }
 

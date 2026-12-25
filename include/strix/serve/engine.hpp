@@ -297,6 +297,10 @@ struct GenerationJob {
     // Intra-request RAM-only shared prefix boundary (e.g. Skeleton-of-Thought planner/branch prompt);
     // unlike stable_prefix, this is never persisted to cross-request disk root caches.
     std::uint32_t ephemeral_prefix = 0;
+    // Optional ReplicaRouter block-chain hashes for this request's HTTP prompt (populated by ApiService).
+    // Carried onto cached prefix snapshots so eviction telemetry reports the exact chains to forget.
+    std::vector<std::uint64_t> prefix_route_chains = {};
+    bool prefix_route_chains_tracked = false;
 };
 
 struct TokenEmission {

@@ -138,6 +138,7 @@ private:
 // work starts, so the router can quarantine it and place the request elsewhere.
 inline constexpr std::string_view kExpectWorkerHeader = "x-strix-expect-worker";
 inline constexpr std::string_view kExpectExecutionHeader = "x-strix-expect-execution";
+inline constexpr std::string_view kPrefixBlockBytesHeader = "x-strix-prefix-block-bytes";
 inline constexpr std::string_view kRefusalHeader = "x-strix-refusal";
 inline constexpr std::string_view kRefusalWorkerIdentity = "worker-identity";
 inline constexpr std::string_view kRefusalClusterOwnership = "cluster-ownership";
