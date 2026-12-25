@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -55,6 +56,36 @@ std::uint64_t json_u64(const Json* value) {
     if (!value || !value->is_number()) return 0;
     const double d = value->as_double();
     return d <= 0 ? 0 : d >= 18446744073709549568.0 ? ~0ULL : static_cast<std::uint64_t>(d);
+}
+
+// Parse an exact unsigned 64-bit integer from JSON number source text or hex digest string
+// ("0x<1..16 hex>" or 16-char bare hex), avoiding 53-bit double precision loss for 64-bit hashes.
+std::optional<std::uint64_t> json_u64_exact(const Json& value) noexcept {
+    if (value.is_number()) {
+        const auto& src = value.number_source();
+        if (src.empty() || src.front() == '-') return std::nullopt;
+        std::uint64_t out = 0;
+        const auto* begin = src.data();
+        const auto* end = begin + src.size();
+        const auto parsed = std::from_chars(begin, end, out, 10);
+        if (parsed.ec == std::errc{} && parsed.ptr == end) return out;
+        return std::nullopt;
+    }
+    if (value.is_string()) {
+        std::string_view sv = value.as_string();
+        bool has_prefix = false;
+        if (sv.starts_with("0x") || sv.starts_with("0X")) {
+            sv.remove_prefix(2U);
+            has_prefix = true;
+        }
+        if (sv.empty() || sv.size() > 16U || (!has_prefix && sv.size() != 16U)) return std::nullopt;
+        std::uint64_t out = 0;
+        const auto* begin = sv.data();
+        const auto* end = begin + sv.size();
+        const auto parsed = std::from_chars(begin, end, out, 16);
+        if (parsed.ec == std::errc{} && parsed.ptr == end) return out;
+    }
+    return std::nullopt;
 }
 
 // ---- media payloads in the routing key ----------------------------------------------------------------------------
@@ -1121,6 +1152,15 @@ void ReplicaRouter::forget_prefix(std::string_view prompt_bytes, std::size_t rep
     });
 }
 
+void ReplicaRouter::forget_all_prefixes(std::size_t replica) noexcept {
+    const std::lock_guard lock(mutex_);
+    if (replica >= inflight_.size()) return;
+    for (auto& c : chains_) {
+        c.mask &= ~(1ULL << replica);
+        if (!c.mask) c = Chain{};
+    }
+}
+
 std::uint64_t ReplicaRouter::prefix_hash(std::string_view prompt_bytes) const noexcept {
     std::uint64_t deepest = 0;
     for_each_block(prompt_bytes, [&](std::uint64_t key) {
@@ -1128,6 +1168,15 @@ std::uint64_t ReplicaRouter::prefix_hash(std::string_view prompt_bytes) const no
         return true;
     });
     return deepest;
+}
+
+std::vector<std::uint64_t> ReplicaRouter::prefix_chain_hashes(std::string_view prompt_bytes) const {
+    std::vector<std::uint64_t> hashes;
+    for_each_block(prompt_bytes, [&](std::uint64_t key) {
+        hashes.push_back(key);
+        return true;
+    });
+    return hashes;
 }
 
 void ReplicaRouter::bind_session(std::string_view session_key, std::size_t replica) noexcept {
@@ -1258,6 +1307,31 @@ std::optional<ReplicaState> replica_state_from_status(std::string_view status_js
         out.kv_bytes_total = json_u64(capacity->find("kv_bytes_total"));
     }
     if (out.capacity.shadow_slots > out.capacity.slots_busy) return std::nullopt;
+    if (const Json* pc = status.find("prefix_cache"); pc && pc->is_object()) {
+        if (const Json* ep = pc->find("eviction_epoch")) {
+            if (const auto parsed = json_u64_exact(*ep)) out.prefix_eviction_epoch = *parsed;
+        }
+        if (const Json* full = pc->find("full_invalidation"); full && full->is_bool()) {
+            out.prefix_full_invalidation = full->as_bool();
+        }
+        constexpr std::size_t kMaxEvictedEntries = 4096U;
+        const auto ingest_list = [&](const Json* arr, bool allow_prompt_strings) {
+            if (!arr || !arr->is_array()) return;
+            if (arr->as_array().size() > kMaxEvictedEntries) {
+                out.prefix_full_invalidation = true;
+                return;
+            }
+            for (const auto& item : arr->as_array()) {
+                if (const auto h = json_u64_exact(item)) {
+                    if (*h != 0U) out.evicted_prefix_chains.push_back(*h);
+                } else if (allow_prompt_strings && item.is_string() && !item.as_string().empty()) {
+                    out.evicted_prefix_prompts.push_back(item.as_string());
+                }
+            }
+        };
+        ingest_list(pc->find("evicted_chains"), false);
+        ingest_list(pc->find("evicted_digests"), true);
+    }
     const Json* state = status.find("state");
     const bool refusing = state && state->is_string()
         && (state->as_string() == "failed" || state->as_string() == "draining");

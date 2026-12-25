@@ -119,6 +119,17 @@ struct ApiRequestObservation {
     ApiTerminalData terminal;
 };
 
+// Additive prefix-cache eviction telemetry published in /api/status (`prefix_cache`).
+// Workers advance `eviction_epoch` monotonically whenever cached prefix blocks are evicted
+// (e.g. under LRU pressure) and report recently evicted 64-bit block chain hashes / digests
+// so ReplicaProxy can invoke ReplicaRouter::forget_prefix for the affected worker.
+struct PrefixCacheEvictionStatus {
+    std::uint64_t eviction_epoch = 0;
+    std::vector<std::uint64_t> evicted_chains;
+    std::vector<std::string> evicted_digests;
+    bool full_invalidation = false;
+};
+
 struct ApiConfig {
     DeploymentCallbacks deployment;
     std::shared_ptr<const ServeHealthRecord> health_record;
@@ -223,6 +234,7 @@ struct ApiConfig {
     std::function<std::optional<DeviceMemoryStatus>()> device_memory_provider;
     std::function<std::optional<SpeculationStatus>()> speculation_provider;
     std::function<std::optional<TransportStatus>()> transport_provider;
+    std::function<std::optional<PrefixCacheEvictionStatus>()> prefix_cache_provider;
     // POST /admin/drain (authenticated): stop admitting and finish what runs; /health answers 503 "draining" after it.
     // Optional engine notification; shared admission draining is always installed.
     std::function<void()> on_drain;

@@ -256,6 +256,21 @@ void ReplicaProxy::capacity_changed() {
     queue_.wake();
 }
 
+void ReplicaProxy::sync_prefix_evictions(std::size_t replica, const ReplicaState& prev, const ReplicaState& next) {
+    if (!prev.healthy || !next.healthy) return;
+    if (next.prefix_eviction_epoch == prev.prefix_eviction_epoch) return;
+    if (next.prefix_eviction_epoch < prev.prefix_eviction_epoch ||
+        (next.prefix_eviction_epoch - prev.prefix_eviction_epoch) > 1U ||
+        next.prefix_full_invalidation ||
+        (next.evicted_prefix_chains.empty() && next.evicted_prefix_prompts.empty())) {
+        router_.forget_all_prefixes(replica);
+    } else {
+        for (const std::uint64_t h : next.evicted_prefix_chains) router_.forget_prefix(h, replica);
+        for (const auto& p : next.evicted_prefix_prompts) router_.forget_prefix(p, replica);
+    }
+    ++counters_[replica].prefix_evictions_synced;
+}
+
 ReplicaState ReplicaProxy::probe(std::size_t replica, const std::string& connect_host) const {
     HttpClientRequest request;
     request.host = config_.replicas[replica].host;
@@ -403,6 +418,7 @@ void ReplicaProxy::refresh() {
             const std::lock_guard lock(mutex_);
             const bool replaced = states_[r].worker_instance_id != next.worker_instance_id;
             if ((states_[r].healthy && !next.healthy) || replaced) router_.forget(r);
+            else sync_prefix_evictions(r, states_[r], next);
             if (states_[r].healthy != next.healthy || replaced)
                 ++generations_[r];
             next.ewma_ms_per_token = router_.ewma_ms_per_token(r);
@@ -488,6 +504,7 @@ void ReplicaProxy::refresh() {
         const auto& id = state.worker_instance_id;
         const bool replaced = states_[r].worker_instance_id != id;
         if ((states_[r].healthy && !state.healthy) || replaced) router_.forget(r);
+        else sync_prefix_evictions(r, states_[r], state);
         if (states_[r].healthy != state.healthy || replaced) ++generations_[r];
         state.ewma_ms_per_token = router_.ewma_ms_per_token(r);
         state.ewma_prefill_ms_per_ktok = router_.ewma_prefill_ms_per_ktok(r);
@@ -557,6 +574,8 @@ Json ReplicaProxy::status() const {
         row.set("by_prefix", Json(counters_[r].by_prefix));
         row.set("by_load", Json(counters_[r].by_load));
         row.set("by_fanout", Json(counters_[r].by_fanout));
+        row.set("prefix_eviction_epoch", Json(s.prefix_eviction_epoch));
+        row.set("prefix_evictions_synced", Json(counters_[r].prefix_evictions_synced));
         replicas.as_array().push_back(std::move(row));
     }
     Json out = Json::object();

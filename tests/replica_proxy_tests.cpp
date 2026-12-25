@@ -1,6 +1,7 @@
 // Loopback test of the replica front end: two fake replicas and the router, all on HttpServer, driven by the
 // blocking HTTP client. Checks SSE pass-through, cancel propagation, and that a request is never sent twice.
 
+#include "strix/serve/api.hpp"
 #include "strix/serve/http_client.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/replica_proxy.hpp"
@@ -189,6 +190,13 @@ struct FakeReplica {
     std::mutex order_mutex;
     std::vector<std::string> order;   // X-Tag of every /v1/completions request, in the order the worker took them
     std::string last_auth;
+    // Optional additive /api/status `prefix_cache` eviction telemetry.
+    std::mutex prefix_cache_mutex;
+    bool publish_prefix_cache = false;
+    std::uint64_t prefix_eviction_epoch = 0;
+    std::vector<std::uint64_t> evicted_chains;
+    std::vector<std::string> evicted_digests;
+    bool prefix_full_invalidation = false;
     Served served;
 
     explicit FakeReplica(std::string id) : name(std::move(id)), served([this](const HttpRequest& q, HttpResponseWriter& r) { handle(q, r); }) {}
@@ -216,6 +224,23 @@ struct FakeReplica {
         if (q.method == "GET" && q.path == "/api/status") {
             const auto* id = worker_id.load();
             const auto* mdl = model.load();
+            std::string prefix_cache_fragment;
+            {
+                const std::lock_guard lock(prefix_cache_mutex);
+                if (publish_prefix_cache || prefix_eviction_epoch != 0U || !evicted_chains.empty() ||
+                    !evicted_digests.empty() || prefix_full_invalidation) {
+                    Json pc = Json::object();
+                    pc.set("eviction_epoch", Json(prefix_eviction_epoch));
+                    Json chains = Json::array();
+                    for (const std::uint64_t h : evicted_chains) chains.push(Json(h));
+                    pc.set("evicted_chains", std::move(chains));
+                    Json digests = Json::array();
+                    for (const auto& d : evicted_digests) digests.push(Json(d));
+                    pc.set("evicted_digests", std::move(digests));
+                    if (prefix_full_invalidation) pc.set("full_invalidation", Json(true));
+                    prefix_cache_fragment = ",\"prefix_cache\":" + pc.dump();
+                }
+            }
             r.send(200, "application/json", std::string("{\"state\":\"") + (draining ? "draining" : "ready")
                 + (id ? std::string("\",\"worker_instance_id\":\"") + id : "")
                 + (mdl ? std::string("\",\"model\":\"") + mdl : "")
@@ -224,7 +249,7 @@ struct FakeReplica {
                 + ",\"slots_busy\":" + std::to_string(busy.load())
                 + ",\"kv_bytes_free\":" + (kv_free.load() < 0 ? std::string("null") : std::to_string(kv_free.load()))
                 + (kv_per_token.load() > 0 ? ",\"kv_bytes_per_token\":" + std::to_string(kv_per_token.load()) : std::string())
-                + ",\"queue_depth\":0}}");
+                + ",\"queue_depth\":0}" + prefix_cache_fragment + "}");
             return;
         }
         if (q.method == "GET" && q.path == "/v1/models") {
@@ -2107,6 +2132,195 @@ void run() {
 
 } // namespace
 
+namespace {
+// N=3 ReplicaProxy prefix-cache eviction epoch sync test:
+// After LRU eviction on worker 0 publishes an advanced eviction_epoch + evicted block chains/digests
+// in /api/status, ReplicaProxy automatically invokes ReplicaRouter::forget_prefix for worker 0 so
+// the router stops forcing false prefix stickiness to worker 0.
+void prefix_eviction_epoch_sync_n3() {
+    FakeReplica w0("W0"), w1("W1"), w2("W2");
+    w0.worker_id = "worker-0"; w1.worker_id = "worker-1"; w2.worker_id = "worker-2";
+    w0.execution = "pack|fast|n3|0"; w1.execution = "pack|fast|n3|0"; w2.execution = "pack|fast|n3|0";
+    w0.publish_prefix_cache = w1.publish_prefix_cache = w2.publish_prefix_cache = true;
+
+    ReplicaProxyConfig cfg;
+    cfg.replicas = {{"127.0.0.1", w0.served.port}, {"127.0.0.1", w1.served.port}, {"127.0.0.1", w2.served.port}};
+    cfg.block_bytes = 64;
+    cfg.affinity_entries = 256;
+    cfg.work = WorkPolicy::count;
+    cfg.idle_peer_guard = false;
+    ReplicaProxy proxy(cfg);
+    proxy.admit_distinct_workers();
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+
+    const std::string body_a = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"" +
+                               std::string(320, 'A') + "\"}]}";
+    const std::string body_b = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"" +
+                               std::string(320, 'B') + "\"}]}";
+
+    // Seed both prompt A and prompt B on worker 0 by making workers 1 & 2 look busy during warmup.
+    w0.busy = 0; w1.busy = 3; w2.busy = 3;
+    proxy.refresh();
+    std::string reply;
+    auto r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_a), reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0", "warmup prompt A placed on worker 0");
+    r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_b), reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0", "warmup prompt B placed on worker 0");
+
+    // Also bind a named session on worker 0 to prove eviction sync preserves sessions.
+    auto sq = to(front.port, "POST", "/v1/chat/completions", "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    sq.headers = {{"X-Session-Id", "sticky-sess-0"}};
+    r = http_fetch(sq, reply);
+    require(r.ok && r.head.header("x-strix-replica") == "0", "named session pinned on worker 0");
+
+    // Now make worker 0 slightly busier (+1 slot) than idle workers 1 & 2.
+    // Before eviction, prefix stickiness MUST hold both prompt A and prompt B on worker 0.
+    w0.busy = 1; w1.busy = 0; w2.busy = 0;
+    proxy.refresh();
+    r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_a), reply);
+    require(r.ok && r.head.header("x-strix-replica") == "0", "before eviction, prompt A sticks to worker 0");
+    r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_b), reply);
+    require(r.ok && r.head.header("x-strix-replica") == "0", "before eviction, prompt B sticks to worker 0");
+
+    // Compute exact block chain hashes for prompt A (matching ReplicaRouter's block_bytes=64).
+    RouteKeyStorage key_storage;
+    const auto route_a = route_request_from_http("/v1/chat/completions", {}, body_a, key_storage);
+    ReplicaRouter hasher(3, ReplicaRouterOptions{.affinity_entries = 256, .block_bytes = 64});
+    const auto chains_a = hasher.prefix_chain_hashes(route_a.prompt_bytes);
+    require(chains_a.size() >= 4U, "prompt A spans multiple routing blocks");
+
+    // Simulate LRU eviction of prompt A on worker 0: advance eviction_epoch 0 -> 1 with prompt A's block chains.
+    {
+        const std::lock_guard lock(w0.prefix_cache_mutex);
+        w0.prefix_eviction_epoch = 1;
+        w0.evicted_chains = chains_a;
+    }
+    proxy.refresh();
+
+    const auto st1 = proxy.status();
+    const auto& row0 = st1.find("replicas")->as_array()[0];
+    require(row0.find("prefix_eviction_epoch")->as_int() == 1 &&
+            row0.find("prefix_evictions_synced")->as_int() == 1,
+            "proxy status records synced prefix eviction epoch on worker 0");
+
+    // Prompt A must NO LONGER stick to busy worker 0 — it rebalances to idle worker 1 or 2!
+    r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_a), reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") != "0",
+            "after worker 0 LRU eviction, prompt A stops forcing false stickiness to worker 0");
+
+    // Unrelated hot prompt B on worker 0 MUST remain sticky to worker 0.
+    r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_b), reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0",
+            "targeted eviction of prompt A leaves prompt B sticky on worker 0");
+
+    // Polling again at the same epoch (1) must be a no-op (does not increment synced counter or drop new caches).
+    proxy.refresh();
+    require(proxy.status().find("replicas")->as_array()[0].find("prefix_evictions_synced")->as_int() == 1,
+            "unchanged eviction_epoch does not re-apply eviction");
+
+    // Now simulate epoch advance 1 -> 2 with full_invalidation (empty digests / bulk eviction):
+    // worker 0 drops prompt B stickiness too, while keeping named session pinned on worker 0.
+    {
+        const std::lock_guard lock(w0.prefix_cache_mutex);
+        w0.prefix_eviction_epoch = 2;
+        w0.evicted_chains.clear();
+        w0.prefix_full_invalidation = true;
+    }
+    proxy.refresh();
+    require(proxy.status().find("replicas")->as_array()[0].find("prefix_evictions_synced")->as_int() == 2,
+            "second eviction epoch advance synced");
+    r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_b), reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") != "0",
+            "full invalidation drops prompt B stickiness on worker 0");
+    // Named session must still route to worker 0 despite prefix eviction.
+    w0.busy = 2; w1.busy = 0; w2.busy = 0;
+    proxy.refresh();
+    r = http_fetch(sq, reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0",
+            "prefix eviction sync preserves active named session binding on worker 0");
+
+    // Epoch jump > 1 (missed intermediate eviction epoch): treat as full_invalidation so no
+    // intermediate evicted prefix stays falsely sticky even when full_invalidation is false and
+    // evicted_chains only names an unrelated prompt.
+    const std::string body_c = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"" +
+                               std::string(320, 'C') + "\"}]}";
+    w0.busy = 0; w1.busy = 3; w2.busy = 3;
+    proxy.refresh();
+    r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_c), reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0", "warmup prompt C placed on worker 0");
+    w0.busy = 1; w1.busy = 0; w2.busy = 0;
+    proxy.refresh();
+    r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_c), reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0", "before epoch jump, prompt C sticks to worker 0");
+    {
+        const std::lock_guard lock(w0.prefix_cache_mutex);
+        w0.prefix_eviction_epoch = 4; // jump 2 -> 4 (missed epoch 3)
+        w0.prefix_full_invalidation = false;
+        w0.evicted_chains = chains_a; // unrelated to prompt C
+    }
+    proxy.refresh();
+    require(proxy.status().find("replicas")->as_array()[0].find("prefix_evictions_synced")->as_int() == 3,
+            "epoch jump > 1 synced");
+    r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_c), reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") != "0",
+            "epoch jump > 1 triggers full invalidation and drops prompt C stickiness on worker 0");
+    r = http_fetch(sq, reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0",
+            "epoch jump > 1 full invalidation preserves active named session binding on worker 0");
+
+    // Verify ApiService /api/status serialization via ApiConfig::prefix_cache_provider round-trips
+    // cleanly through replica_state_from_status (both unset = omitted, and set = exact 64-bit chains + digests).
+    {
+        GenerationQueue api_q(4);
+        ApiConfig base_cfg;
+        base_cfg.model_id = "pc-api-test";
+        base_cfg.http_slots = 4;
+        ApiService base_api(base_cfg, std::shared_ptr<const BpeTokenizer>{}, api_q, 1024, false);
+        base_api.set_state("ready");
+        struct CaptureWriter final : HttpResponseWriter {
+            int status = 0;
+            std::string body;
+            void send(int s, std::string_view, std::string_view b, const std::vector<std::pair<std::string, std::string>>& = {}) override {
+                status = s; body.assign(b);
+            }
+            bool begin_stream(int s, std::string_view, const std::vector<std::pair<std::string, std::string>>& = {}) override { status = s; return true; }
+            bool write(std::string_view chunk) override { body.append(chunk); return true; }
+            void end_stream() override {}
+            bool client_gone() const override { return false; }
+        };
+        HttpRequest req;
+        req.method = "GET";
+        req.path = "/api/status";
+        CaptureWriter w_unset;
+        base_api.handle(req, w_unset);
+        require(w_unset.status == 200 && parse_json(w_unset.body).find("prefix_cache") == nullptr,
+                "ApiService omits prefix_cache when prefix_cache_provider is unset");
+
+        ApiConfig pc_cfg = base_cfg;
+        pc_cfg.prefix_cache_provider = [&]() -> std::optional<PrefixCacheEvictionStatus> {
+            PrefixCacheEvictionStatus s;
+            s.eviction_epoch = 9;
+            s.evicted_chains = chains_a;
+            s.evicted_digests = {"0123456789abcdef"};
+            return s;
+        };
+        ApiService pc_api(pc_cfg, std::shared_ptr<const BpeTokenizer>{}, api_q, 1024, false);
+        pc_api.set_state("ready");
+        CaptureWriter w_set;
+        pc_api.handle(req, w_set);
+        require(w_set.status == 200, "ApiService /api/status with prefix_cache_provider returns 200");
+        const auto parsed = replica_state_from_status(w_set.body);
+        require(parsed && parsed->healthy && parsed->prefix_eviction_epoch == 9U && !parsed->prefix_full_invalidation,
+                "replica_state_from_status parses ApiService prefix_cache epoch");
+        require(parsed->evicted_prefix_chains.size() == chains_a.size() + 1U &&
+                parsed->evicted_prefix_chains.front() == chains_a.front() &&
+                parsed->evicted_prefix_chains.back() == 0x0123456789ABCDEFULL,
+                "replica_state_from_status preserves exact 64-bit chains and hex digests from ApiService");
+        api_q.shutdown();
+    }
+}
+} // namespace
+
 int main(int argc, char** argv) {
 #ifdef _MSC_VER
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -2123,7 +2337,8 @@ int main(int argc, char** argv) {
             selected != "slot-cap-queue" && selected != "published-kv" && selected != "incumbent-defaults" &&
             selected != "sse-token-events" && selected != "prefill-comments" && selected != "queue-order" &&
             selected != "session-fanout" && selected != "preset-kv" && selected != "adaptive" &&
-            selected != "heterogeneous-admission" && selected != "heterogeneous-grouped"))
+            selected != "heterogeneous-admission" && selected != "heterogeneous-grouped" &&
+            selected != "prefix-eviction-sync"))
             throw std::invalid_argument("unknown replica proxy test selector");
         if (selected.empty() || selected == "scoped-alias") scoped_alias();
         if (selected.empty() || selected == "scoped-uri") scoped_uri();
@@ -2137,6 +2352,7 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "execution-admission") execution_admission();
         if (selected.empty() || selected == "heterogeneous-admission") heterogeneous_admission();
         if (selected.empty() || selected == "heterogeneous-grouped") heterogeneous_grouped_cluster();
+        if (selected.empty() || selected == "prefix-eviction-sync") prefix_eviction_epoch_sync_n3();
         if (selected.empty() || selected == "adaptive") adaptive_dispatch();
         if (selected.empty() || selected == "dispatch-admission") dispatch_admission();
         if (selected.empty() || selected == "legacy-worker") legacy_worker_not_relayed();
