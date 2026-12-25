@@ -922,18 +922,20 @@ void heterogeneous_admission() {
     refuses_admission([&] { ReplicaProxy(default_cfg).admit_distinct_workers(); }, "execution_identity differs",
         "default refuses differing execution_identity");
 
-    // Incompatible with adaptive cluster lockstep.
+    // Compatible with adaptive cluster when allow_heterogeneous is opted in.
     {
-        ReplicaProxyConfig bad = default_cfg;
-        bad.allow_heterogeneous = true;
+        ReplicaProxyConfig hetero_cluster = default_cfg;
+        hetero_cluster.allow_heterogeneous = true;
         ClusterPolicy policy;
         policy.execution_identity = "fixture";
         policy.curve = {{10, 12}, {7, 11}};
         policy.prefill_ms_per_ktok = 100;
         policy.long_prefill_tokens = 4096;
-        bad.cluster = policy;
-        refuses_admission([&] { (void)ReplicaProxy(bad); }, "adaptive cluster",
-            "allow_heterogeneous refuses adaptive cluster");
+        hetero_cluster.cluster = policy;
+        ReplicaProxy hproxy(hetero_cluster);
+        hproxy.admit_distinct_workers();
+        require(hproxy.states()[0].healthy && hproxy.states()[1].healthy,
+            "allow_heterogeneous admits adaptive cluster with matching model");
     }
 
     // Mismatched or missing model is refused when any worker publishes model.

@@ -161,8 +161,10 @@ void one_table() {
     require(resolved.proxy.cluster && resolved.proxy.cluster->arrival_gather_ms == 4 &&
             router_policy_json(resolved).find("adaptive_cluster"), "adaptive calibration");
     refuses([&] { (void)parse({adaptive, adaptive}); }, "duplicate", "two calibrations");
-    refuses([&] { (void)parse({adaptive, "--allow-heterogeneous"}); }, "--allow-heterogeneous",
-            "heterogeneous refused with adaptive cluster");
+    const auto hetero_cluster = parse({adaptive, "--allow-heterogeneous", "--replica", "http://127.0.0.1:18082"});
+    require(hetero_cluster.proxy.allow_heterogeneous && hetero_cluster.proxy.cluster &&
+            hetero_cluster.proxy.replicas.size() == 3U,
+            "heterogeneous adaptive cluster with 3 replicas admitted");
     for (const auto* option : {"--no-slot-cap", "--no-work-aware", "--queue-aging-tokens-per-ms=0",
                                "--max-queued=1", "--queue-timeout-ms=7"})
         refuses([&] { (void)parse({adaptive, option}); }, "--adaptive-cluster", "unbounded admission");
