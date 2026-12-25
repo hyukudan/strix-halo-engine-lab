@@ -39,6 +39,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <new>
 #include <span>
 #include <stdexcept>
@@ -229,11 +230,12 @@ public:
     }
     // returns the ms the caller waited for queue room
     double push(const Header& h, Slab payload, std::function<void()> ready = {}) {
+        Frame frame{h, std::move(payload), std::move(ready)};  // Outlives the lock on rejection.
         const auto t0 = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> g(m_);
         cv_.wait(g, [this] { return error_ || q_.size() < max_; });
         if (error_) std::rethrow_exception(error_);
-        q_.push_back(Frame{h, std::move(payload), std::move(ready)});
+        q_.push_back(std::move(frame));
         cv_.notify_all();
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -246,25 +248,33 @@ public:
 private:
     struct Frame {
         Header h;
-        Slab payload;                 // destroyed AFTER `ready` so async writers finish before slab release
-        std::function<void()> ready;  // optional async completion wait invoked before send and destroyed first
+        Slab payload;
+        std::function<void()> ready;
+
+        Frame(const Header& header, Slab buf, std::function<void()> wait) noexcept
+            : h(header), payload(std::move(buf)), ready(std::move(wait)) {}
+        Frame(Frame&& other) noexcept
+            : h(other.h), payload(std::move(other.payload)), ready(std::exchange(other.ready, {})) {}
+        ~Frame() {
+            if (ready) {
+                try { std::exchange(ready, {})(); } catch (...) {}
+            }
+        }
     };
     void loop() {
         for (;;) {
-            Frame f;
+            std::optional<Frame> frame;
             {
                 std::unique_lock<std::mutex> g(m_);
                 cv_.wait(g, [this] { return stop_ || !q_.empty(); });
                 if (q_.empty()) return;
-                f = std::move(q_.front());
+                frame.emplace(std::move(q_.front()));
                 q_.pop_front();
                 busy_ = true;
             }
+            auto& f = *frame;
             try {
-                if (f.ready) {
-                    f.ready();
-                    f.ready = {};
-                }
+                if (f.ready) std::exchange(f.ready, {})();
                 link_.send(std::as_bytes(std::span(&f.h, 1)));
                 if (!f.payload.empty()) link_.send(f.payload.cspan());
             } catch (...) {
@@ -277,12 +287,6 @@ private:
                     cv_.notify_all();
                 }
                 // Wait any queued async-save completions before destroying their slabs (outside lock).
-                for (auto& d : discard) {
-                    if (d.ready) {
-                        try { d.ready(); } catch (...) {}
-                        d.ready = {};
-                    }
-                }
                 discard.clear();
                 try { link_.abort("window ring send failed"); } catch (...) {}
                 return;
@@ -361,10 +365,7 @@ inline Stats prefill(const std::vector<layers::Window>& ws, std::uint32_t layer_
         } else if (recv_inflight.size() >= max_recv_inflight) {
             auto old = std::move(recv_inflight.front());
             recv_inflight.pop_front();
-            if (old.done) {
-                old.done();
-                old.done = {};
-            }
+            if (old.done) std::exchange(old.done, {})();
             s = std::move(old.buf);
         }
         s.resize(want);
@@ -374,10 +375,7 @@ inline Stats prefill(const std::vector<layers::Window>& ws, std::uint32_t layer_
         while (!recv_inflight.empty()) {
             auto old = std::move(recv_inflight.front());
             recv_inflight.pop_front();
-            if (old.done) {
-                old.done();
-                old.done = {};
-            }
+            if (old.done) std::exchange(old.done, {})();
             if (old.buf.capacity() != 0U) recv_pool.push_back(std::move(old.buf));
         }
     };

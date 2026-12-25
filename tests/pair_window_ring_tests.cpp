@@ -931,6 +931,45 @@ int main() {
             for (unsigned r = 0; r < world; ++r)
                 expect(!res[r].error.empty(), "identity disagreement W=" + std::to_string(world) + " fails rank " + std::to_string(r));
         }
+        {  // finish() makes the worker failure visible before the second push.
+            bool freed = false, rejected = false;
+            unsigned waits = 0;
+            ring::BufferAllocator alloc;
+            alloc.allocate = [](std::size_t n) { return new std::byte[n]; };
+            alloc.deallocate = [&](std::byte* p) { freed = true; delete[] p; };
+            ring::Link link{[](auto) { throw std::runtime_error("send failed"); }, {}, [](const auto&) {}};
+            ring::detail::Sender sender(link, 1U, &alloc);
+            sender.push({}, sender.acquire(0U));
+            try { sender.finish(); } catch (const std::runtime_error&) {}
+            try {
+                sender.push({}, sender.acquire(1U), [&] {
+                    expect(!freed, "rejected push waits before freeing slab");
+                    ++waits;
+                });
+            } catch (const std::runtime_error&) { rejected = true; }
+            expect(rejected && freed && waits == 1U, "failed sender completes rejected frame once");
+        }
+        for (unsigned layers_n : {1U, 2U}) {  // Final drain or reuse at queue depth one.
+            unsigned layer = 0, waits = 0;
+            ring::Link link{[](auto) {}, [&](std::span<std::byte> dst) {
+                if (dst.size() == 1U) return;
+                const ring::Header h = layer < layers_n
+                    ? ring::Header{ring::kMagic, 1U, 0U, layer++, 1U}
+                    : ring::Header{ring::kMagic, 1U, ring::kDoneWindow, 0U, 0U};
+                std::memcpy(dst.data(), &h, sizeof(h));
+            }, [](const auto&) {}};
+            ring::Ops ops;
+            ops.run = [](auto, const auto&, auto) {};
+            ops.bytes = [](const auto&, auto) { return std::size_t{1}; };
+            ops.save = [](const auto&, auto, auto) {};
+            ops.load_async = [&](const auto&, auto, auto) {
+                return [&] { ++waits; throw std::runtime_error("load failed"); };
+            };
+            bool failed = false;
+            try { (void)ring::prefill(layers::windows(32U, 16U), layers_n, 1U, 1U, link, ops, 1U); }
+            catch (const std::runtime_error&) { failed = true; }
+            expect(failed && waits == 1U, "throwing load completion consumed once");
+        }
         // Invalid world / rank refused before any message
         {
             ring::Link l{[](std::span<const std::byte>) {}, [](std::span<std::byte>) {}, [](const std::string&) {}};

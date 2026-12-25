@@ -120,6 +120,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace strix::hy4::hipbind {
 namespace {
@@ -5845,7 +5846,7 @@ struct Forward::Impl {
             throw std::invalid_argument("hy4 hip forward: cache rows bytes of layer " + std::to_string(l));
         if (out.empty()) return {};
         ring_io.ensure(c.layers);
-        if (ring_io.last_kv_layer != l)
+        if (std::exchange(ring_io.last_kv_layer, kNoResident) != l)
             check(hipEventRecord(ring_io.kv_ready[l], s), "ring kv fallback record");
         check(hipStreamWaitEvent(ring_io.export_s, ring_io.kv_ready[l], 0), "ring export wait kv");
         std::size_t at = 0;
@@ -5870,6 +5871,7 @@ struct Forward::Impl {
         if (rows_bytes(l, p0, p1) != in.size())
             throw std::invalid_argument("hy4 hip forward: cache rows bytes of layer " + std::to_string(l));
         if (in.empty()) return {};
+        ring_io.last_kv_layer = kNoResident;
         ring_io.ensure(c.layers);
         if (ring_io.kv_exported_valid[l])
             check(hipStreamWaitEvent(s, ring_io.kv_exported[l], 0), "ring import wait prior export");
@@ -5921,6 +5923,7 @@ struct Forward::Impl {
     }
     void rows_copy(std::uint32_t l, std::uint32_t p0, std::uint32_t p1, std::byte* host, std::size_t bytes, bool out) {
         if (rows_bytes(l, p0, p1) != bytes) throw std::invalid_argument("hy4 hip forward: cache rows bytes of layer " + std::to_string(l));
+        ring_io.last_kv_layer = kNoResident;
         std::size_t at = 0;
         for (const auto& piece : row_pieces(l, p0, p1)) {
             if (piece.base == nullptr) continue;
@@ -6728,6 +6731,9 @@ void Forward::sync() {
     check(hipStreamSynchronize(impl_->s), "forward sync");
 }
 void Forward::reset() noexcept {
+    // Outstanding H2D reads must finish before pooled Engram slabs can be reused.
+    if (impl_->s && (!impl_->engram_windows.empty() || impl_->res_start != Impl::kNoResident))
+        (void)hipStreamSynchronize(impl_->s);
     impl_->nx.deferred_prompt_kv_rows = 0;
     if (impl_->df.on && impl_->bound < impl_->df.history.size()) {
         auto& history = impl_->df.history[impl_->bound];
