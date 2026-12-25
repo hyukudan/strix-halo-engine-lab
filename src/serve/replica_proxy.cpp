@@ -1354,14 +1354,33 @@ void apply_completion_payload(const Json& payload,
                               const ApiTokenizer& tokenizer,
                               std::uint64_t prompt_tokens,
                               GenerationTicket& ticket,
-                              GenerationStats& stats) {
+                              GenerationStats& stats,
+                              std::string& payload_error,
+                              bool& emitted_any) {
     if (!payload.is_object()) return;
+    if (const auto* err = payload.find("error"); err && !err->is_null()) {
+        if (err->is_object()) {
+            if (const auto* msg = err->find("message"); msg && msg->is_string() && !msg->as_string().empty()) {
+                payload_error = msg->as_string();
+            } else if (const auto* type = err->find("type"); type && type->is_string() && !type->as_string().empty()) {
+                payload_error = type->as_string();
+            } else {
+                payload_error = err->dump();
+            }
+        } else if (err->is_string() && !err->as_string().empty()) {
+            payload_error = err->as_string();
+        } else {
+            payload_error = err->dump();
+        }
+        return;
+    }
     if (const auto* choices = payload.find("choices"); choices && choices->is_array() && !choices->as_array().empty()) {
         const auto& choice = choices->as_array().front();
         if (choice.is_object()) {
             if (const auto* text = choice.find("text"); text && text->is_string() && !text->as_string().empty()) {
                 const auto ids = tokenizer.encode(text->as_string(), false);
                 if (!ids.empty()) {
+                    emitted_any = true;
                     (void)ticket.publish_decode(prompt_tokens, ids);
                 }
             }
@@ -1397,34 +1416,49 @@ BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
     opts.worker_dispatch = [this, &tokenizer](std::size_t replica,
                                               std::size_t /*branch_index*/,
                                               GenerationJob job) -> std::shared_ptr<GenerationTicket> {
-        if (replica >= config_.replicas.size()) return nullptr;
-        std::string connect_host;
-        std::string expect_worker;
-        std::string expect_execution;
-        std::string cluster_group;
-        std::string cluster_peer;
-        {
-            const std::lock_guard lock(mutex_);
-            if (replica >= states_.size() || !states_[replica].healthy) return nullptr;
-            if (replica < connect_hosts_.size()) connect_host = connect_hosts_[replica];
-            expect_worker = states_[replica].worker_instance_id;
-            expect_execution = !admitted_execution_.empty()
+        struct TargetMetadata {
+            bool ok = false;
+            ReplicaEndpoint endpoint;
+            std::string connect_host;
+            std::string expect_worker;
+            std::string expect_execution;
+            std::string cluster_group;
+            std::string cluster_peer;
+            std::uint64_t generation = 0;
+        };
+        auto snapshot_target_locked = [this](std::size_t r) -> TargetMetadata {
+            TargetMetadata m;
+            if (r >= config_.replicas.size() || r >= states_.size() || !states_[r].healthy) return m;
+            m.ok = true;
+            m.endpoint = config_.replicas[r];
+            m.generation = r < generations_.size() ? generations_[r] : 0U;
+            if (r < connect_hosts_.size()) m.connect_host = connect_hosts_[r];
+            m.expect_worker = states_[r].worker_instance_id;
+            m.expect_execution = !admitted_execution_.empty()
                 ? admitted_execution_
-                : (config_.cluster ? states_[replica].execution_identity : std::string{});
-            if (config_.cluster && !states_[replica].cluster.group.empty()) {
-                cluster_group = states_[replica].cluster.group;
+                : (config_.cluster ? states_[r].execution_identity : std::string{});
+            if (config_.cluster && !states_[r].cluster.group.empty()) {
+                m.cluster_group = states_[r].cluster.group;
                 std::size_t peer_idx = kNoReplica;
                 for (std::size_t j = 0; j < states_.size(); ++j) {
-                    if (j == replica || states_[j].cluster.group != cluster_group) continue;
+                    if (j == r || states_[j].cluster.group != m.cluster_group) continue;
                     if (peer_idx == kNoReplica || states_[j].cluster.rank == 0) peer_idx = j;
                 }
-                if (peer_idx != kNoReplica) cluster_peer = states_[peer_idx].worker_instance_id;
+                if (peer_idx != kNoReplica) m.cluster_peer = states_[peer_idx].worker_instance_id;
             }
+            return m;
+        };
+
+        TargetMetadata initial_target;
+        {
+            const std::lock_guard lock(mutex_);
+            initial_target = snapshot_target_locked(replica);
         }
+        if (!initial_target.ok) return nullptr;
 
         std::string req_body = build_branch_completion_json(job);
         const std::uint64_t prompt_tokens = job.prompt.size();
-        const ReplicaEndpoint endpoint = config_.replicas[replica];
+        const std::uint64_t max_tokens = job.max_tokens;
         const int connect_timeout_ms = config_.connect_timeout_ms;
         const int idle_timeout_ms = config_.idle_timeout_ms;
 
@@ -1445,151 +1479,316 @@ BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
 
         auto owner = std::make_shared<HttpBranchOwner>();
         auto state = owner->state;
-        owner->thread = std::thread([this, &tokenizer, state, replica, endpoint, connect_host = std::move(connect_host),
-                                     expect_worker = std::move(expect_worker),
-                                     expect_execution = std::move(expect_execution),
-                                     cluster_group = std::move(cluster_group),
-                                     cluster_peer = std::move(cluster_peer),
+        owner->thread = std::thread([this, &tokenizer, state, replica,
+                                     target = std::move(initial_target),
+                                     snapshot_target_locked = std::move(snapshot_target_locked),
                                      req_body = std::move(req_body),
-                                     prompt_tokens, connect_timeout_ms, idle_timeout_ms]() mutable {
+                                     prompt_tokens, max_tokens, connect_timeout_ms, idle_timeout_ms]() mutable {
             GenerationStats stats;
             stats.prompt_tokens = prompt_tokens;
             stats.finish = "stop";
             std::string error;
 
-            HttpClientRequest req;
-            req.host = endpoint.host;
-            req.port = endpoint.port;
-            req.connect_host = connect_host;
-            req.method = "POST";
-            req.target = "/v1/completions";
-            req.body = req_body;
-            req.connect_timeout_ms = connect_timeout_ms;
-            req.idle_timeout_ms = idle_timeout_ms;
-            req.headers.emplace_back("Content-Type", "application/json");
-            req.headers.emplace_back("Accept", "text/event-stream");
-            if (!expect_worker.empty()) req.headers.emplace_back(std::string(kExpectWorkerHeader), expect_worker);
-            if (!expect_execution.empty()) req.headers.emplace_back(std::string(kExpectExecutionHeader), expect_execution);
-            if (!cluster_group.empty()) {
-                req.headers.emplace_back(std::string(kClusterOwnershipHeader), "local");
-                req.headers.emplace_back(std::string(kClusterPeerHeader), cluster_peer);
-                req.headers.emplace_back(std::string(kClusterGroupHeader), cluster_group);
-            }
+            RouteRequest retry_route;
+            retry_route.prompt_tokens = prompt_tokens;
+            retry_route.estimated_tokens = prompt_tokens + max_tokens;
+            retry_route.holds_slot = true;
+            retry_route.local_only = true;
+            retry_route.full_prompt = true;
 
-            int status = 0;
-            bool event_stream = false;
-            bool unverified = false;
-            std::string buffered;
-            std::string sse_line;
-            std::string sse_data;
-            bool sse_has_data = false;
-            constexpr std::size_t kMaxBufferedBytes = 4ULL << 20U;
-
-            const auto dispatch_sse_event = [&] {
-                if (!sse_has_data) return;
-                const std::string data = std::move(sse_data);
-                sse_data.clear();
-                sse_has_data = false;
-                if (data == "[DONE]") return;
-                try {
-                    const Json payload = parse_json(data);
-                    apply_completion_payload(payload, tokenizer, prompt_tokens, *state->ticket, stats);
-                } catch (const std::exception&) {
-                    // Ignore malformed or non-JSON comment/progress payloads cleanly.
+            struct FailoverSlotGuard {
+                ReplicaProxy& proxy;
+                const RouteRequest& route;
+                std::size_t replica = kNoReplica;
+                void arm(std::size_t r) noexcept { replica = r; }
+                void release() noexcept {
+                    if (replica == kNoReplica) return;
+                    const std::size_t r = replica;
+                    replica = kNoReplica;
+                    const std::lock_guard lock(proxy.mutex_);
+                    proxy.router_.finished(r, route);
+                    proxy.capacity_changed();
                 }
-            };
+                ~FailoverSlotGuard() { release(); }
+            } failover_slot{*this, retry_route};
 
-            HttpClientSink sink;
-            sink.cancelled = [&] { return state->ticket->cancelled(); };
-            sink.on_head = [&](const HttpClientHead& head) {
-                status = head.status;
-                if (status >= 200 && status < 300 && !expect_worker.empty() &&
-                    head.header(kAdmittedWorkerHeader) != expect_worker) {
-                    unverified = true;
-                    return false;
+            std::size_t cur_replica = replica;
+            std::uint64_t excluded = 0;
+            bool retried_in_worker = false;
+            bool emitted_any = false;
+
+            const auto try_failover = [&]() -> bool {
+                if (retried_in_worker || emitted_any || state->ticket->cancelled()) return false;
+                if (cur_replica < 64U) excluded |= (1ULL << cur_replica);
+                std::size_t next_replica = kNoReplica;
+                TargetMetadata next_target;
+                {
+                    const std::lock_guard lock(mutex_);
+                    next_replica = router_.place(retry_route, states_, excluded);
+                    if (next_replica != kNoReplica) {
+                        next_target = snapshot_target_locked(next_replica);
+                        if (!next_target.ok) {
+                            router_.finished(next_replica, retry_route);
+                            capacity_changed();
+                            next_replica = kNoReplica;
+                        }
+                    }
                 }
-                const auto content_type = head.header("content-type");
-                event_stream = std::string_view(content_type).starts_with("text/event-stream");
+                if (next_replica == kNoReplica) return false;
+                failover_slot.arm(next_replica);
+                cur_replica = next_replica;
+                target = std::move(next_target);
+                retried_in_worker = true;
+                ++retried_;
                 return true;
             };
-            sink.on_data = [&](std::string_view chunk) {
-                if (state->ticket->cancelled()) return false;
-                if (!event_stream || status < 200 || status >= 300) {
-                    if (buffered.size() + chunk.size() <= kMaxBufferedBytes) buffered.append(chunk);
-                    return true;
+
+            for (;;) {
+                HttpClientRequest req;
+                req.host = target.endpoint.host;
+                req.port = target.endpoint.port;
+                req.connect_host = target.connect_host;
+                req.method = "POST";
+                req.target = "/v1/completions";
+                req.body = req_body;
+                req.connect_timeout_ms = connect_timeout_ms;
+                req.idle_timeout_ms = idle_timeout_ms;
+                req.headers.emplace_back("Content-Type", "application/json");
+                req.headers.emplace_back("Accept", "text/event-stream");
+                if (!target.expect_worker.empty()) {
+                    req.headers.emplace_back(std::string(kExpectWorkerHeader), target.expect_worker);
                 }
-                for (const char c : chunk) {
-                    if (c != '\n') {
-                        if (sse_line.size() < SseTokenEvents::kMaxFrameBytes) sse_line.push_back(c);
-                        continue;
+                if (!target.expect_execution.empty()) {
+                    req.headers.emplace_back(std::string(kExpectExecutionHeader), target.expect_execution);
+                }
+                if (!target.cluster_group.empty()) {
+                    req.headers.emplace_back(std::string(kClusterOwnershipHeader), "local");
+                    req.headers.emplace_back(std::string(kClusterPeerHeader), target.cluster_peer);
+                    req.headers.emplace_back(std::string(kClusterGroupHeader), target.cluster_group);
+                }
+
+                int status = 0;
+                bool event_stream = false;
+                bool refused = false;
+                bool ownership_declined = false;
+                bool unverified = false;
+                bool unverified_ownership = false;
+                std::string stream_error;
+                std::string buffered;
+                std::string sse_line;
+                std::string sse_data;
+                bool sse_has_data = false;
+                constexpr std::size_t kMaxBufferedBytes = 4ULL << 20U;
+
+                const auto dispatch_sse_event = [&] {
+                    if (!sse_has_data) return;
+                    const std::string data = std::move(sse_data);
+                    sse_data.clear();
+                    sse_has_data = false;
+                    if (data == "[DONE]") return;
+                    try {
+                        const Json payload = parse_json(data);
+                        apply_completion_payload(payload, tokenizer, prompt_tokens, *state->ticket,
+                                                 stats, stream_error, emitted_any);
+                    } catch (const std::exception&) {
+                        // Ignore malformed or non-JSON comment/progress payloads cleanly.
                     }
-                    if (!sse_line.empty() && sse_line.back() == '\r') sse_line.pop_back();
-                    if (sse_line.empty()) {
-                        dispatch_sse_event();
-                    } else if (sse_line.front() != ':') {
-                        const auto colon = sse_line.find(':');
-                        const auto name = std::string_view(sse_line).substr(0, colon);
-                        auto value = (colon == std::string::npos)
-                            ? std::string_view{}
-                            : std::string_view(sse_line).substr(colon + 1U);
-                        if (value.starts_with(' ')) value.remove_prefix(1);
-                        if (name == "data") {
-                            if (sse_has_data) sse_data.push_back('\n');
-                            sse_data.append(value);
-                            sse_has_data = true;
+                };
+
+                HttpClientSink sink;
+                sink.cancelled = [&] { return state->ticket->cancelled(); };
+                sink.on_head = [&](const HttpClientHead& head) {
+                    status = head.status;
+                    if (status == 409 && head.header(kRefusalHeader) == kRefusalClusterOwnership) {
+                        ownership_declined = true;
+                        return true;
+                    }
+                    if (status == 409 && head.header(kRefusalHeader) == kRefusalWorkerIdentity) {
+                        refused = true;
+                        return true;
+                    }
+                    if (status >= 200 && status < 300) {
+                        if (!target.expect_worker.empty() &&
+                            head.header(kAdmittedWorkerHeader) != target.expect_worker) {
+                            unverified = true;
+                            return false;
+                        }
+                        if (!target.cluster_group.empty() &&
+                            head.header(kAdmittedOwnershipHeader) != "local") {
+                            unverified = true;
+                            unverified_ownership = true;
+                            return false;
                         }
                     }
-                    sse_line.clear();
-                }
-                return !state->ticket->cancelled();
-            };
-
-            const auto result = http_exchange(req, sink);
-            if (event_stream && sse_has_data && !state->ticket->cancelled()) {
-                dispatch_sse_event();
-            }
-
-            const bool cancelled = state->ticket->cancelled() || result.cancelled;
-            if (cancelled) {
-                stats.finish = "cancelled";
-            } else if (unverified) {
-                error = "replica " + std::to_string(replica) + " worker identity mismatch";
-            } else if (!result.ok) {
-                error = "replica " + std::to_string(replica) + " failed: " + result.error;
-            } else if (status < 200 || status >= 300) {
-                error = "replica " + std::to_string(replica) + " returned HTTP " + std::to_string(status);
-                if (!buffered.empty()) {
-                    try {
-                        const Json err_json = parse_json(buffered);
-                        if (const auto* err_obj = err_json.find("error"); err_obj && err_obj->is_object()) {
-                            if (const auto* msg = err_obj->find("message"); msg && msg->is_string() && !msg->as_string().empty()) {
-                                error += ": " + msg->as_string();
+                    const auto content_type = head.header("content-type");
+                    event_stream = std::string_view(content_type).starts_with("text/event-stream");
+                    return true;
+                };
+                sink.on_data = [&](std::string_view chunk) {
+                    if (state->ticket->cancelled()) return false;
+                    if (refused || ownership_declined || unverified) return true;
+                    if (!event_stream || status < 200 || status >= 300) {
+                        if (buffered.size() + chunk.size() <= kMaxBufferedBytes) buffered.append(chunk);
+                        return true;
+                    }
+                    for (const char c : chunk) {
+                        if (c != '\n') {
+                            if (sse_line.size() < SseTokenEvents::kMaxFrameBytes) sse_line.push_back(c);
+                            continue;
+                        }
+                        if (!sse_line.empty() && sse_line.back() == '\r') sse_line.pop_back();
+                        if (sse_line.empty()) {
+                            dispatch_sse_event();
+                            if (!stream_error.empty()) return false;
+                        } else if (sse_line.front() != ':') {
+                            const auto colon = sse_line.find(':');
+                            const auto name = std::string_view(sse_line).substr(0, colon);
+                            auto value = (colon == std::string::npos)
+                                ? std::string_view{}
+                                : std::string_view(sse_line).substr(colon + 1U);
+                            if (value.starts_with(' ')) value.remove_prefix(1);
+                            if (name == "data") {
+                                if (sse_has_data) sse_data.push_back('\n');
+                                sse_data.append(value);
+                                sse_has_data = true;
                             }
                         }
-                    } catch (const std::exception&) {
-                        // Keep HTTP status error.
+                        sse_line.clear();
+                    }
+                    return !state->ticket->cancelled() && stream_error.empty();
+                };
+
+                const auto result = http_exchange(req, sink);
+                if (event_stream && sse_has_data && stream_error.empty() &&
+                    !refused && !ownership_declined && !unverified && !state->ticket->cancelled()) {
+                    dispatch_sse_event();
+                }
+
+                const bool cancelled = state->ticket->cancelled();
+                if (cancelled) {
+                    stats.finish = "cancelled";
+                    break;
+                }
+
+                if (refused || ownership_declined) {
+                    {
+                        const std::lock_guard lock(mutex_);
+                        (void)quarantine(cur_replica, target.generation);
+                        if (refused) {
+                            if (cur_replica < counters_.size()) ++counters_[cur_replica].refused;
+                        } else {
+                            ++ownership_declines_;
+                        }
+                    }
+                    if (try_failover()) continue;
+                    error = refused
+                        ? ("replica " + std::to_string(cur_replica) + " refused worker identity")
+                        : ("replica " + std::to_string(cur_replica) + " declined cluster ownership");
+                    {
+                        const std::lock_guard lock(mutex_);
+                        if (cur_replica < counters_.size()) ++counters_[cur_replica].failed;
+                    }
+                    break;
+                }
+
+                if (unverified) {
+                    {
+                        const std::lock_guard lock(mutex_);
+                        (void)quarantine(cur_replica, target.generation);
+                        if (cur_replica < counters_.size()) {
+                            ++counters_[cur_replica].unverified;
+                            ++counters_[cur_replica].failed;
+                        }
+                    }
+                    error = unverified_ownership
+                        ? ("replica " + std::to_string(cur_replica) + " cluster ownership mismatch")
+                        : ("replica " + std::to_string(cur_replica) + " worker identity mismatch");
+                    break;
+                }
+
+                if (!stream_error.empty()) {
+                    error = "replica " + std::to_string(cur_replica) + " stream error: " + stream_error;
+                    {
+                        const std::lock_guard lock(mutex_);
+                        if (cur_replica < counters_.size()) {
+                            ++counters_[cur_replica].forwarded;
+                            ++counters_[cur_replica].by_load;
+                            ++counters_[cur_replica].failed;
+                        }
+                    }
+                    break;
+                }
+
+                if (!result.ok) {
+                    bool counted_fail = false;
+                    {
+                        const std::lock_guard lock(mutex_);
+                        const bool quarantined = quarantine(cur_replica, target.generation);
+                        if (!result.request_sent && quarantined && cur_replica < counters_.size()) {
+                            ++counters_[cur_replica].failed;
+                            counted_fail = true;
+                        }
+                    }
+                    if (!result.request_sent && try_failover()) continue;
+                    error = "replica " + std::to_string(cur_replica) + " failed: " + result.error;
+                    if (result.request_sent || !counted_fail) {
+                        const std::lock_guard lock(mutex_);
+                        if (cur_replica < counters_.size()) {
+                            if (result.request_sent) {
+                                ++counters_[cur_replica].forwarded;
+                                ++counters_[cur_replica].by_load;
+                            }
+                            ++counters_[cur_replica].failed;
+                        }
+                    }
+                    break;
+                }
+
+                if (status < 200 || status >= 300) {
+                    error = "replica " + std::to_string(cur_replica) + " returned HTTP " + std::to_string(status);
+                    if (!buffered.empty()) {
+                        try {
+                            const Json err_json = parse_json(buffered);
+                            if (const auto* err_obj = err_json.find("error"); err_obj && err_obj->is_object()) {
+                                if (const auto* msg = err_obj->find("message");
+                                    msg && msg->is_string() && !msg->as_string().empty()) {
+                                    error += ": " + msg->as_string();
+                                }
+                            }
+                        } catch (const std::exception&) {
+                            // Keep HTTP status error.
+                        }
+                    }
+                } else if (!event_stream && !buffered.empty()) {
+                    try {
+                        const Json payload = parse_json(buffered);
+                        apply_completion_payload(payload, tokenizer, prompt_tokens, *state->ticket,
+                                                 stats, stream_error, emitted_any);
+                        if (!stream_error.empty()) {
+                            error = "replica " + std::to_string(cur_replica) + " error: " + stream_error;
+                        }
+                    } catch (const std::exception& e) {
+                        error = std::string("replica ") + std::to_string(cur_replica) + " invalid JSON: " + e.what();
                     }
                 }
-            } else if (!event_stream && !buffered.empty()) {
-                try {
-                    const Json payload = parse_json(buffered);
-                    apply_completion_payload(payload, tokenizer, prompt_tokens, *state->ticket, stats);
-                } catch (const std::exception& e) {
-                    error = std::string("replica ") + std::to_string(replica) + " invalid JSON: " + e.what();
+
+                {
+                    const std::lock_guard lock(mutex_);
+                    if (cur_replica < counters_.size()) {
+                        ++counters_[cur_replica].forwarded;
+                        ++counters_[cur_replica].by_load;
+                        if (!error.empty()) ++counters_[cur_replica].failed;
+                    }
                 }
+                break;
             }
 
-            {
-                const std::lock_guard lock(mutex_);
-                if (replica < counters_.size()) {
-                    ++counters_[replica].forwarded;
-                    ++counters_[replica].by_load;
-                    if (!error.empty()) ++counters_[replica].failed;
-                }
+            if (!error.empty()) {
+                stats.finish = "error";
             }
-
-            state->ticket->finish(std::move(stats), std::move(error));
+            failover_slot.release();
             state->finished.store(true, std::memory_order_release);
+            state->ticket->finish(std::move(stats), std::move(error));
         });
         return std::shared_ptr<GenerationTicket>(owner, owner->state->ticket.get());
     };

@@ -3442,6 +3442,135 @@ void test_cluster_fanout_dp2() {
     }
 }
 
+void test_cluster_retry_branch_slot_cap() {
+    Bytes tokenizer;
+
+    // P2 #2: retry_branch with slots == healthy_slots == 4 and slot_cap = true must release
+    // the finished branch ticket's PlacementLease BEFORE dispatching the replacement so neither
+    // error retries (required=true -> false 429) nor empty retries (required=false -> dropped) fail.
+    for (const bool test_empty_retry : {false, true}) {
+        GenerationQueue planner_queue;
+        GenerationQueue worker_queues[2];
+        ReplicaRouterOptions router_opts;
+        router_opts.slot_cap = true;
+        ReplicaRouter router(2, router_opts);
+
+        std::vector<ReplicaState> states(2);
+        for (std::size_t r = 0; r < 2; ++r) {
+            states[r].healthy = true;
+            states[r].capacity.slots_total = 2; // 2 + 2 == 4 == SkeletonOrchestrator::slots
+            states[r].worker_instance_id = "slotcap-" + std::to_string(r);
+        }
+
+        std::mutex mu;
+        std::array<std::size_t, 4> branch_to_worker{kNoReplica, kNoReplica, kNoReplica, kNoReplica};
+        std::atomic<int> dispatch_calls{0};
+
+        ClusterBranchDispatchOptions dispatch_opts;
+        dispatch_opts.router = &router;
+        dispatch_opts.states_provider = [&] { return states; };
+        dispatch_opts.local_queue = &planner_queue;
+        dispatch_opts.worker_dispatch = [&](std::size_t replica, std::size_t branch_idx, GenerationJob job)
+            -> std::shared_ptr<GenerationTicket> {
+            ++dispatch_calls;
+            {
+                const std::lock_guard lock(mu);
+                if (branch_idx < branch_to_worker.size()) branch_to_worker[branch_idx] = replica;
+            }
+            return worker_queues[replica].submit(std::move(job));
+        };
+
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare 4 schedulers.", false);
+        request.max_tokens = 1200;
+        request.stop_tokens = {0};
+
+        SkeletonOrchestrator runner{planner_queue, tokenizer, 8192, 4, ""};
+        runner.branch_dispatch = make_cluster_branch_dispatch(std::move(dispatch_opts));
+
+        std::jthread orchestrator([&] {
+            runner.run(request, parent, test_empty_retry ? "slotcap-empty-retry" : "slotcap-err-retry");
+        });
+
+        auto plan = planner_queue.take(true).value();
+        plan.job.on_tokens(tokenizer.encode("1. Alpha\n2. Beta\n3. Gamma\n4. Delta\n", false));
+        planner_queue.finish(plan, {});
+
+        std::array<std::optional<TakenJob>, 4> taken;
+        for (std::size_t r = 0; r < 2; ++r) {
+            for (std::size_t k = 0; k < 2; ++k) {
+                auto job = worker_queues[r].take(true).value();
+                const auto text = tokenizer.decode(job.job.prompt, false);
+                std::size_t b = 4;
+                if (text.find("section 1 (Alpha)") != std::string::npos) b = 0;
+                else if (text.find("section 2 (Beta)") != std::string::npos) b = 1;
+                else if (text.find("section 3 (Gamma)") != std::string::npos) b = 2;
+                else if (text.find("section 4 (Delta)") != std::string::npos) b = 3;
+                check(b < 4 && !taken[b].has_value(), "slot-cap retry test branch must map uniquely to 0..3");
+                taken[b] = std::move(job);
+            }
+        }
+        check(router.inflight(0) == 2U && router.inflight(1) == 2U,
+              "all 4/4 slots must be saturated before triggering retry_branch");
+
+        // Trigger retry on branch 0 while branches 1, 2, 3 remain in flight (all other slots occupied).
+        const std::size_t r0 = branch_to_worker[0];
+        if (test_empty_retry) {
+            taken[0]->job.on_tokens(Ids{0});
+            worker_queues[r0].finish(*taken[0], {});
+        } else {
+            worker_queues[r0].finish(*taken[0], {}, "transient worker error");
+        }
+
+        // Wait for the retried branch 0 job to arrive on whichever worker has the freed slot.
+        std::optional<TakenJob> retry_job;
+        std::size_t retry_replica = kNoReplica;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!retry_job && std::chrono::steady_clock::now() < deadline) {
+            for (std::size_t r = 0; r < 2; ++r) {
+                if (auto got = worker_queues[r].take(false)) {
+                    retry_job = std::move(got);
+                    retry_replica = r;
+                    break;
+                }
+            }
+            if (!retry_job) std::this_thread::sleep_for(2ms);
+        }
+        check(retry_job.has_value(),
+              test_empty_retry
+                  ? "empty retry_branch under slot_cap=true must not be silently dropped"
+                  : "error retry_branch under slot_cap=true must succeed without false 429 queue_full");
+        check(dispatch_calls.load() == 5, "expected 4 initial dispatches + 1 retry dispatch");
+        check(router.inflight(0) + router.inflight(1) == 4U,
+              "all 4 slots should be occupied again while retried branch 0 and siblings run");
+
+        // Complete the retried branch 0 and sibling branches 1..3.
+        retry_job->job.on_tokens(tokenizer.encode("[B0:retried]", false));
+        worker_queues[retry_replica].finish(*retry_job, {});
+        for (std::size_t b = 1; b < 4; ++b) {
+            taken[b]->job.on_tokens(tokenizer.encode("[B" + std::to_string(b) + "]", false));
+            worker_queues[branch_to_worker[b]].finish(*taken[b], {});
+        }
+
+        Ids output;
+        bool done = false;
+        while (!done) {
+            auto ids = parent.wait(50ms, done);
+            output.insert(output.end(), ids.begin(), ids.end());
+        }
+        orchestrator.join();
+        check(parent.error().empty() && parent.stats().error_status == 0,
+              "slot_cap retry_branch run must complete without error or 429");
+        const std::string out_text = tokenizer.decode(output, false);
+        check(out_text.find("[B0:retried]") != std::string::npos &&
+              out_text.find("[B1][B2][B3]") != std::string::npos,
+              "slot_cap retry_branch output must include retried branch 0 and siblings in order");
+        check(router.inflight(0) == 0U && router.inflight(1) == 0U,
+              "ReplicaRouter must release all slots after slot_cap retry_branch");
+    }
+}
+
 int main() {
     using S = SkeletonOrchestrator;
     check(S::parse_outline(R"({"points":[{"title":"a"},{"title":"b"}]})").size() == 2);
@@ -3544,5 +3673,6 @@ int main() {
     test_sot_v2_tail_anti_collapse();
     test_sot_v2_planner_latency_cut();
     test_cluster_fanout_dp2();
+    test_cluster_retry_branch_slot_cap();
     std::cout << "PASS skeleton\n";
 }
