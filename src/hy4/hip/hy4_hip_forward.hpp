@@ -369,6 +369,15 @@ public:
     // (no gather), unless set_nextn_tp(true) (nextn_rows then splits like a step on both ranks). Whole-model rank only.
     using TpGather = strix::pair::GatherFn;
     void enable_tp(std::uint32_t rank, TpGather gather, bool turbo = false, bool fast = false);
+    // Dual-role TP2 <-> DP2 (local one-node) world switching with 0 weight reload:
+    // enable_tp() runs once at startup; stage/publish flip ONLY tp.world (2 <-> 1) via TpOneNode
+    // and invalidate/re-key captured graphs on (world, epoch). Refuses when tp_ep2_active().
+    void stage_tp_world(bool local_one_node, std::uint64_t epoch);
+    void publish_tp_world(bool local_one_node, std::uint64_t epoch) noexcept;
+    [[nodiscard]] std::uint32_t tp_world() const noexcept;
+    [[nodiscard]] std::uint64_t tp_ownership_epoch() const noexcept;
+    [[nodiscard]] std::uint64_t dfly_bytes() const noexcept;
+    [[nodiscard]] std::uint64_t nextn_bytes() const noexcept;
     [[nodiscard]] std::uint32_t tp_gathers_per_step() const noexcept;  // 0 before enable_tp
     [[nodiscard]] bool tp_allreduce85_active() const noexcept;         // true when AllReduce85Plan (85 collectives) is active
     [[nodiscard]] bool tp_int8_wire_active() const noexcept;           // true when INT8_G256 TP wire is active

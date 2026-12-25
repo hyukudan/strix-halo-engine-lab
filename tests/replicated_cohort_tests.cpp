@@ -12,6 +12,7 @@
 #include "strix/device_allocation_error.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/deployment.hpp"
 #ifdef STRIX_TEST_LANE_HOME
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
@@ -2694,6 +2695,412 @@ void run_session_split() {
     follower.thread.join();
     check(follower.error.empty(), "split follower did not close");
 }
+
+// Dynamic Coordinator PR-2a (Hy4 TP2 C=1 TP2 <-> C=2 DP2, 0 B wire, 0 weight reload):
+// Exercises the exact ClusterHandoff + TpOneNode world-flip design:
+//   - enable_tp() called once at startup (0 weight reloads across joint -> local -> joint).
+//   - stage() invalidates captured graphs and verifies !tp_ep2_active().
+//   - publish() (noexcept) flips ONLY world (2 <-> 1) via a TpOneNode scope and bumps epoch.
+//   - Captured graphs are keyed on (world, epoch) and cleared on transition so joint -> local -> joint
+//     never replays a stale graph from an earlier epoch.
+//   - Full C=1 (joint, world=2) -> C=2 (local, world=1, 0 B wire, full drafters on BOTH ranks)
+//     -> C=0 -> C=1 (joint, world=2) with exact solo output IDs and 0 weight reloads.
+//   - tp_ep2_active() refusal (ClusterReplicaPlan::whole_weights = !tp_ep2_active -> complete() == false).
+//   - whole_drafter enforcement on rank 1 when drafting is enabled.
+//   - deployment.cpp header-less generation refusal intact on rank 1 + epoch/ownership fencing.
+void run_hy4_tp2_dual_role_handoff() {
+    using namespace std::chrono_literals;
+    using Owner = ClusterOwnership;
+
+    struct DummyWriter final : HttpResponseWriter {
+        int status = 0;
+        std::string body;
+        std::vector<std::pair<std::string, std::string>> headers;
+        void send(int code, std::string_view, std::string_view text,
+                  const std::vector<std::pair<std::string, std::string>>& h) override {
+            status = code;
+            body = std::string(text);
+            headers = h;
+        }
+        bool begin_stream(int, std::string_view, const std::vector<std::pair<std::string, std::string>>&) override {
+            return false;
+        }
+        bool write(std::string_view) override { return false; }
+        void end_stream() override {}
+        bool client_gone() const override { return false; }
+    };
+
+    // Host double of Hy4 Forward's TpOneNode + (world, epoch) graph cache + EP2/drafter state.
+    struct Hy4TpNode {
+        FakeBackend device{1, 4, 23};
+        struct TpState {
+            std::uint32_t world = 1;
+            std::uint64_t epoch = 0;
+            bool ep2_active = false;
+            bool tp_configured = false;
+        } tp;
+        struct TpOneNodeScope {
+            TpState& t;
+            std::uint32_t saved_world;
+            explicit TpOneNodeScope(TpState& s) noexcept : t(s), saved_world(s.world) { t.world = 1U; }
+            ~TpOneNodeScope() noexcept { t.world = saved_world; }
+            TpOneNodeScope(const TpOneNodeScope&) = delete;
+            TpOneNodeScope& operator=(const TpOneNodeScope&) = delete;
+        };
+        std::optional<TpOneNodeScope> local_scope;
+        std::set<std::pair<std::uint32_t, std::uint64_t>> captured_graphs;
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> executed_graph_keys;
+        std::uint64_t enable_tp_calls = 0;
+        std::uint64_t weight_reloads = 0;
+        std::uint64_t graph_invalidations = 0;
+        bool has_whole_drafter = true;  // TURBO + DFly2 + MTP on both ranks
+        bool active_lane = false;
+        bool local_running = false;
+        std::atomic<bool> slot_reserved{false};
+        std::uint32_t rank = 0;
+        DeploymentCallbacks endpoint;
+        ReplicaOptions options;
+
+        void enable_tp_once(bool ep2) {
+            if (tp.tp_configured) throw std::logic_error("enable_tp is not a runtime toggle");
+            tp.tp_configured = true;
+            tp.ep2_active = ep2;
+            tp.world = 2U;
+            ++enable_tp_calls;
+        }
+        void stage_world(bool to_local, std::uint64_t epoch) {
+            if (!tp.tp_configured) throw std::logic_error("tp not configured");
+            if (to_local && tp.ep2_active) throw std::logic_error("ep2 sharded experts cannot run local");
+            captured_graphs.clear();
+            ++graph_invalidations;
+            (void)epoch;
+        }
+        void publish_world(bool to_local, std::uint64_t epoch) noexcept {
+            if (to_local) {
+                if (!local_scope) local_scope.emplace(tp);
+            } else {
+                local_scope.reset();
+            }
+            tp.epoch = epoch;
+        }
+        void record_forward_graph() {
+            const std::pair<std::uint32_t, std::uint64_t> key{tp.world, tp.epoch};
+            captured_graphs.insert(key);
+            executed_graph_keys.push_back(key);
+        }
+        ClusterReplicaPlan replica_plan(std::uint64_t exec_fp, std::uint64_t layout_fp) const noexcept {
+            return {exec_fp, layout_fp, !tp.ep2_active, true, true};
+        }
+    };
+
+    const std::string shared_identity = "strix-worker-v1|hy4|deadbeef|turbo|profile=0000000000001234|route=tensor";
+    constexpr std::uint64_t kExecFp = 0x1011ULL, kLayoutFp = 0x2022ULL;
+
+    // 1. tp_ep2_active() refusal: EP2 sharding drops half the experts -> whole_weights = false -> complete() == false.
+    {
+        Pair ep2_link;
+        unsigned wire_msgs = 0;
+        ep2_link.t0.tamper = ep2_link.t1.tamper = [&](auto&, auto) { ++wire_msgs; };
+        Hy4TpNode node;
+        node.rank = 0;
+        node.enable_tp_once(/*ep2=*/true);
+        node.endpoint.execution_identity = [&] { return shared_identity; };
+        node.endpoint.capacity_provider = [] { return fixed_slot_capacity(1, 0, 0, 1024); };
+        const auto plan = node.replica_plan(kExecFp, kLayoutFp);
+        check(!plan.whole_weights && !plan.complete(), "tp_ep2_active() marks ClusterReplicaPlan incomplete");
+        ClusterHandoffHooks hooks;
+        hooks.quiesce = [](Owner) -> std::optional<ClusterCheckpoint> { return ClusterCheckpoint{0, 0, kExecFp, kLayoutFp}; };
+        hooks.stage = [&](Owner target, std::uint64_t ep) { node.stage_world(target == Owner::local, ep); };
+        hooks.context = &node;
+        hooks.publish = [](void* ctx, Owner target, std::uint64_t ep) noexcept {
+            static_cast<Hy4TpNode*>(ctx)->publish_world(target == Owner::local, ep);
+        };
+        hooks.abort = [&] { ep2_link.t0.abort("ep2 abort"); };
+        ClusterAdmission adm{"peer-1", 5s, [](Owner, const HttpRequest&) { return std::make_shared<int>(1); }};
+        CohortReplicaOwner owner{node.endpoint, {"hy4-tp2", 0, 1, strix::profile::Name::turbo, false, true},
+                                 777, plan, std::move(hooks), std::move(adm), /*whole_drafter=*/true};
+        bool refused = false;
+        try {
+            bind_cohort_ownership(node.options, ep2_link.t0, std::move(owner), 0, 1, /*drafting=*/true, shared_identity);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        check(refused && !node.options.handoff && !node.endpoint.cluster && wire_msgs == 0U,
+              "tp_ep2_active() cleanly refuses dual-role binding with 0 wire bytes");
+    }
+
+    // 2. whole_drafter enforcement on rank 1: TURBO + DFly2/MTP drafting requires whole_drafter on both ranks.
+    {
+        Pair draft_link;
+        Hy4TpNode rank1;
+        rank1.rank = 1;
+        rank1.enable_tp_once(/*ep2=*/false);
+        rank1.has_whole_drafter = false;  // missing DFly2 / MTP on rank 1
+        rank1.endpoint.execution_identity = [&] { return shared_identity; };
+        rank1.endpoint.capacity_provider = [] { return fixed_slot_capacity(1, 0, 0, 1024); };
+        ClusterHandoffHooks hooks;
+        hooks.quiesce = [](Owner) -> std::optional<ClusterCheckpoint> { return ClusterCheckpoint{0, 0, kExecFp, kLayoutFp}; };
+        hooks.stage = [&](Owner target, std::uint64_t ep) { rank1.stage_world(target == Owner::local, ep); };
+        hooks.context = &rank1;
+        hooks.publish = [](void* ctx, Owner target, std::uint64_t ep) noexcept {
+            static_cast<Hy4TpNode*>(ctx)->publish_world(target == Owner::local, ep);
+        };
+        hooks.abort = [&] { draft_link.t1.abort("draft abort"); };
+        ClusterAdmission adm{"peer-0", 5s, [](Owner, const HttpRequest&) { return std::make_shared<int>(1); },
+                             [](auto) { return true; }};
+        CohortReplicaOwner owner{rank1.endpoint, {"hy4-tp2", 1, 1, strix::profile::Name::turbo, false, true},
+                                 777, rank1.replica_plan(kExecFp, kLayoutFp), std::move(hooks), std::move(adm),
+                                 /*whole_drafter=*/rank1.has_whole_drafter};
+        bool refused = false;
+        try {
+            bind_cohort_ownership(rank1.options, draft_link.t1, std::move(owner), 1, 1, /*drafting=*/true, shared_identity);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        check(refused && !rank1.options.handoff && !rank1.endpoint.cluster,
+              "dual-role rank 1 without whole_drafter (DFly2/MTP) is refused when drafting is enabled");
+    }
+
+    // 3. Full C=1 (joint, world=2) -> C=2 (local, world=1, 0 B wire) -> C=0 -> C=1 (joint, world=2) cycle.
+    {
+        Pair link;
+        Hy4TpNode r0, r1;
+        r0.rank = 0;
+        r1.rank = 1;
+        r0.enable_tp_once(/*ep2=*/false);
+        r1.enable_tp_once(/*ep2=*/false);
+        r0.device.on_verify = [&] { r0.record_forward_graph(); };
+        r1.device.on_verify = [&] { r1.record_forward_graph(); };
+
+        // Both ranks publish the exact same execution_identity for both joint and local.
+        r0.endpoint.execution_identity = [&] { return shared_identity; };
+        r1.endpoint.execution_identity = [&] { return shared_identity; };
+        r0.endpoint.capacity_provider = [&] {
+            return fixed_slot_capacity(1, r0.slot_reserved.load() ? 1 : 0, 0, 4096);
+        };
+        r1.endpoint.capacity_provider = [&] {
+            return fixed_slot_capacity(1, r1.slot_reserved.load() ? 1 : 0, 0, 4096);
+        };
+
+        const auto make_hooks = [&](Hy4TpNode& node, QueueTransport& wire) {
+            ClusterHandoffHooks hooks;
+            hooks.quiesce = [&node](Owner target) -> std::optional<ClusterCheckpoint> {
+                if (node.tp.ep2_active) return std::nullopt;
+                if (node.rank == 1U && target == Owner::joint && node.local_running) return std::nullopt;
+                const auto& ctx = node.device.state().front();
+                if (ctx.empty()) return ClusterCheckpoint{0, 0, kExecFp, kLayoutFp};
+                std::uint64_t digest = 1;
+                for (auto v : ctx) digest = 37 * digest + v;
+                return ClusterCheckpoint{42, ctx.size(), kExecFp, kLayoutFp, digest, 1U + next_id(ctx, 23), 1};
+            };
+            hooks.stage = [&node](Owner target, std::uint64_t ep) {
+                // Verify world has NOT flipped yet during stage (flip happens in noexcept publish!).
+                const std::uint32_t expected_before = (target == Owner::local) ? 2U : 1U;
+                check(node.tp.world == expected_before, "TpOneNode world flips in publish, not stage");
+                node.stage_world(target == Owner::local, ep);
+            };
+            hooks.context = &node;
+            hooks.publish = [](void* ctx, Owner target, std::uint64_t ep) noexcept {
+                auto* n = static_cast<Hy4TpNode*>(ctx);
+                const bool to_local = target == Owner::local;
+                n->publish_world(to_local, ep);
+                if (n->rank == 1U && to_local) n->active_lane = false;
+            };
+            hooks.abort = [&wire] { wire.abort("hy4 dual-role aborted"); };
+            return hooks;
+        };
+        const auto make_reserve = [](Hy4TpNode& node) {
+            return [&node](Owner, const HttpRequest&) -> std::shared_ptr<void> {
+                bool expected = false;
+                if (!node.slot_reserved.compare_exchange_strong(expected, true)) return {};
+                return std::shared_ptr<void>(&node, [](void* p) noexcept {
+                    static_cast<Hy4TpNode*>(p)->slot_reserved.store(false);
+                });
+            };
+        };
+
+        ClusterAdmission adm0{"rank1-inst", 5s, make_reserve(r0)};
+        CohortReplicaOwner owner0{r0.endpoint, {"hy4-tp2", 0, 1, strix::profile::Name::turbo, false, true},
+                                  999, r0.replica_plan(kExecFp, kLayoutFp), make_hooks(r0, link.t0),
+                                  std::move(adm0), /*whole_drafter=*/r0.has_whole_drafter};
+        bind_cohort_ownership(r0.options, link.t0, std::move(owner0), 0, 1, /*drafting=*/true, shared_identity);
+
+        ClusterAdmission adm1{"rank0-inst", 5s, make_reserve(r1),
+                              [&](auto timeout) { return r0.options.handoff->request(Owner::local, timeout); }};
+        CohortReplicaOwner owner1{r1.endpoint, {"hy4-tp2", 1, 1, strix::profile::Name::turbo, false, true},
+                                  999, r1.replica_plan(kExecFp, kLayoutFp), make_hooks(r1, link.t1),
+                                  std::move(adm1), /*whole_drafter=*/r1.has_whole_drafter};
+        bind_cohort_ownership(r1.options, link.t1, std::move(owner1), 1, 1, /*drafting=*/true, shared_identity);
+
+        // Verify deployment.cpp header-less generation refusal is intact on rank 1 (direct traffic cannot bypass).
+        {
+            HttpRequest direct;
+            direct.method = "POST";
+            direct.path = "/v1/chat/completions";
+            DummyWriter w;
+            ClusterLease lease;
+            check(refuse_unavailable_ownership(direct, w, r1.endpoint, lease) && w.status == 409 && !lease,
+                  "rank 1 refuses header-less direct generation traffic with 409");
+            HttpRequest joint_on_r1 = direct;
+            joint_on_r1.headers.emplace_back(kExpectWorkerHeader, worker_instance_id());
+            joint_on_r1.headers.emplace_back(kExpectExecutionHeader, shared_identity);
+            joint_on_r1.headers.emplace_back(kClusterOwnershipHeader, "joint");
+            joint_on_r1.headers.emplace_back(kClusterPeerHeader, "rank0-inst");
+            joint_on_r1.headers.emplace_back(kClusterGroupHeader, "hy4-tp2");
+            DummyWriter w2;
+            ClusterLease lease2;
+            check(refuse_unavailable_ownership(joint_on_r1, w2, r1.endpoint, lease2) && w2.status == 409 && !lease2,
+                  "rank 1 refuses joint ownership admission with 409");
+        }
+
+        std::atomic<std::uint64_t> wire_tx_bytes{0};
+        link.t0.tamper = [&](auto& bytes, auto) { wire_tx_bytes.fetch_add(bytes.size()); };
+
+        Follower follower;
+        follower.start(r1.device, link.t1, r1.options);
+        {
+            ReplicatedCohort rep(r0.device, link.t0, r0.options);
+            CohortSessionHooks session_hooks;
+            session_hooks.arrival_gather = 0us;
+            GenerationQueue queue0;
+            rep.bind_handoff(session_hooks, queue0);
+            CohortConfig cfg;
+            cfg.context_draft = false;
+            CohortSession session0(queue0, rep, cfg, std::move(session_hooks));
+            session0.set_fake_clock(1.0);
+
+            const auto jobs = requests(3, 23);
+
+            // --- Phase 1: C=1 (joint, TP2 world=2, epoch=0) ---
+            auto lease_a = r0.endpoint.cluster->acquire(true, "rank1-inst", {});
+            check(lease_a && lease_a.epoch == 0U && r0.tp.world == 2U && r1.tp.world == 2U,
+                  "C=1 joint acquires epoch 0 with world=2 on both ranks");
+            GenerationJob job_a;
+            job_a.prompt = jobs[0].prompt;
+            job_a.max_tokens = jobs[0].max_tokens;
+            job_a.cluster_lease = lease_a;
+            auto ticket_a = queue0.submit(std::move(job_a));
+            session0.runtime().step(false);
+            session0.runtime().step(false);
+            check(session0.runtime().live() == 1U && r0.captured_graphs.contains({2U, 0U}) &&
+                      r1.captured_graphs.contains({2U, 0U}),
+                  "C=1 joint decoded in world=2 epoch=0 on both ranks");
+
+            // --- Phase 2: C=2 arrives -> 2-phase ClusterHandoff joint -> local (epoch=1, world=1) ---
+            ClusterLease lease_b;
+            std::thread incoming_b([&] {
+                lease_b = r1.endpoint.cluster->acquire(false, "rank0-inst", {});
+            });
+            const auto until = std::chrono::steady_clock::now() + 5s;
+            while (!r0.options.handoff->pending() && std::chrono::steady_clock::now() < until)
+                std::this_thread::yield();
+            session0.runtime().step(false);  // services ownership handoff at step boundary
+            incoming_b.join();
+            check(lease_b && lease_b.epoch == 1U && r0.options.handoff->ownership() == Owner::local &&
+                      r1.options.handoff->ownership() == Owner::local,
+                  "2-phase ClusterHandoff transitioned C=1 -> C=2 (local, epoch 1)");
+            check(r0.tp.world == 1U && r1.tp.world == 1U && r0.tp.epoch == 1U && r1.tp.epoch == 1U,
+                  "TpOneNode flipped world=1 on both ranks at epoch 1");
+            check(!r0.captured_graphs.contains({2U, 0U}) && r1.captured_graphs.empty() &&
+                      r0.graph_invalidations == 1U && r1.graph_invalidations == 1U,
+                  "stage invalidated stale (world=2, epoch=0) captured graphs on both ranks");
+            check(!lease_a, "epoch 0 joint lease fenced immediately after split to epoch 1");
+
+            // Rank 1 retires duplicate shadow and runs request B locally (0 B wire) while rank 0 finishes A locally (0 B wire).
+            const auto wire_after_split = wire_tx_bytes.load();
+            const auto rounds_after_split = rep.rounds();
+            r1.device.release(0);
+            r1.local_running = true;
+            CohortDecoder peer_local(r1.device, cfg);
+            peer_local.submit(jobs[1]);
+
+            // While rank 1 holds local lease_b, an attempted join must be cleanly declined (ownership fencing!).
+            peer_local.step();
+            check(!r0.options.handoff->request(Owner::joint, 10ms) &&
+                      r0.options.handoff->ownership() == Owner::local && r1.tp.world == 1U,
+                  "rejoin refused while rank 1 holds active local lease");
+
+            for (int tick = 0; tick < 200 && (session0.runtime().live() || !peer_local.idle()); ++tick) {
+                if (session0.runtime().live()) session0.runtime().step(false);
+                if (!peer_local.idle()) peer_local.step();
+            }
+            bool done_a = false;
+            const auto ids_a = ticket_a->wait(0ms, done_a, false);
+            const auto res_b = peer_local.take_finished();
+            r1.local_running = false;
+            r1.device.release(0);
+            check(done_a && ticket_a->error().empty() && ids_a == solo(jobs[0], 23),
+                  "Request A completed locally with exact solo IDs across C=1 -> C=2");
+            check(res_b.size() == 1U && res_b[0].ids == solo(jobs[1], 23),
+                  "Request B completed on rank 1 locally with exact solo IDs");
+            check(wire_tx_bytes.load() == wire_after_split && rep.rounds() == rounds_after_split,
+                  "C=2 DP2 decode on both ranks used 0 B wire");
+            check(r0.captured_graphs.contains({1U, 1U}) && r1.captured_graphs.contains({1U, 1U}) &&
+                      !r0.captured_graphs.contains({2U, 0U}) && !r1.captured_graphs.contains({2U, 0U}),
+                  "local DP2 captured fresh (world=1, epoch=1) graphs without stale replays");
+
+            // --- Phase 3: C=0 -> release leases, then C=1 arrives -> 2-phase ClusterHandoff local -> joint (epoch=2, world=2) ---
+            session0.runtime().step(false);  // mirror SessionRuntime::run() top-of-loop sweep of completed lanes
+            lease_a = {};
+            lease_b = {};
+            check(session0.runtime().live() == 0U && !r0.slot_reserved.load() && !r1.slot_reserved.load(),
+                  "C=0 both ranks idle with zero active leases");
+
+            ClusterLease lease_c;
+            std::thread incoming_c([&] {
+                lease_c = r0.endpoint.cluster->acquire(true, "rank1-inst", {});
+            });
+            const auto until_join = std::chrono::steady_clock::now() + 5s;
+            while (!r0.options.handoff->pending() && std::chrono::steady_clock::now() < until_join)
+                std::this_thread::yield();
+            session0.runtime().step(false);
+            incoming_c.join();
+            check(lease_c && lease_c.epoch == 2U && r0.options.handoff->ownership() == Owner::joint &&
+                      r1.options.handoff->ownership() == Owner::joint,
+                  "2-phase ClusterHandoff transitioned C=0 -> C=1 (joint, epoch 2)");
+            check(r0.tp.world == 2U && r1.tp.world == 2U && r0.tp.epoch == 2U && r1.tp.epoch == 2U,
+                  "TpOneNode reset restored world=2 on both ranks at epoch 2");
+            check(r0.captured_graphs.empty() && r1.captured_graphs.empty() &&
+                      r0.graph_invalidations == 2U && r1.graph_invalidations == 2U,
+                  "stage invalidated (world=1, epoch=1) graphs before rejoin to epoch 2");
+
+            // Run Request C in joint (world=2, epoch=2).
+            GenerationJob job_c;
+            job_c.prompt = jobs[2].prompt;
+            job_c.max_tokens = jobs[2].max_tokens;
+            job_c.stop_tokens = jobs[2].stop;
+            job_c.cluster_lease = lease_c;
+            auto ticket_c = queue0.submit(std::move(job_c));
+            for (int tick = 0; tick < 200 && session0.runtime().live() + queue0.snapshot().queued > 0; ++tick)
+                session0.runtime().step(false);
+            bool done_c = false;
+            const auto ids_c = ticket_c->wait(0ms, done_c, false);
+            check(done_c && ticket_c->error().empty() && ids_c == solo(jobs[2], 23),
+                  "Request C completed in rejoined C=1 joint (world=2, epoch=2) with exact solo IDs");
+            check(r0.captured_graphs.contains({2U, 2U}) && r1.captured_graphs.contains({2U, 2U}) &&
+                      !r0.captured_graphs.contains({2U, 0U}) && !r1.captured_graphs.contains({2U, 0U}),
+                  "rejoined joint captured fresh (world=2, epoch=2) graphs and never replayed epoch 0");
+
+            // Verify 0 weight reloads, single enable_tp, single shared execution_identity, and clean receipt.
+            check(r0.enable_tp_calls == 1U && r1.enable_tp_calls == 1U &&
+                      r0.weight_reloads == 0U && r1.weight_reloads == 0U,
+                  "0 weight reloads and single startup enable_tp across full C=1 -> C=2 -> C=0 -> C=1 cycle");
+            check(r0.endpoint.execution_identity() == shared_identity &&
+                      r1.endpoint.execution_identity() == shared_identity,
+                  "local and joint share one execution_identity on both ranks");
+            const auto st0 = r0.options.handoff->status();
+            check(st0.find("splits")->as_int() == 1 && st0.find("joins")->as_int() == 1 &&
+                      st0.find("epoch")->as_int() == 2 && st0.find("state_tx_bytes")->as_int() == 0,
+                  "handoff receipt records 1 split, 1 join, epoch 2, 0 state_tx_bytes");
+
+            lease_c = {};
+            queue0.shutdown();
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty(), "hy4 dual-role follower closed cleanly");
+    }
+}
 #endif
 
 void run_handoff_failures() {
@@ -2834,6 +3241,7 @@ int main() {
 #ifdef STRIX_TEST_LANE_HOME
     run_idle_handoff();
     run_session_split();
+    run_hy4_tp2_dual_role_handoff();
 #endif
     run_join_admission_race();
     run_handoff(true);

@@ -12,6 +12,7 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/model_family_registry.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/http_client.hpp"
 #include "strix/serve/media.hpp"
 #include "strix/serve/serial_session_service.hpp"
 #include "strix/serve/stop_tokens.hpp"
@@ -203,6 +204,12 @@ Options parse_options(std::span<const std::string> arguments) {
         } else if (a == "--prefill-route") {
             o.prefill_route = value();
             o.prefill_route_given = true;
+        } else if (a == "--cluster-group") {
+            o.cluster_group = value();
+            if (o.cluster_group.empty()) throw std::invalid_argument("--cluster-group must be non-empty");
+        } else if (a == "--cluster-leader-url") {
+            o.cluster_leader_url = value();
+            if (o.cluster_leader_url.empty()) throw std::invalid_argument("--cluster-leader-url must be non-empty");
         } else throw std::invalid_argument("unknown hy4_flash option: " + a + " (see --help)");
     }
     namespace kvf = session::kv_forms;
@@ -220,6 +227,13 @@ Options parse_options(std::span<const std::string> arguments) {
     };
     if (o.prefill_route_given && !o.tensor_pair)
         throw std::invalid_argument("--prefill-route requires --tp2");
+    if (!o.cluster_group.empty() && !o.tensor_pair)
+        throw std::invalid_argument("--cluster-group requires --tp2");
+    if (!o.cluster_leader_url.empty()) {
+        if (!o.tensor_pair || o.cluster_group.empty() || o.pair_rank != 1U)
+            throw std::invalid_argument("--cluster-leader-url requires --tp2 --rank 1 --cluster-group");
+        (void)sv::parse_http_url(o.cluster_leader_url);
+    }
     if (o.tensor_pair) {
         // One whole-model lane per rank: prompts with >= 2 full windows run the shared context-parallel window ring
         // under --prefill-route auto (or one-node prefill on shorter prompts / --prefill-route one), then every decode
@@ -243,6 +257,8 @@ Options parse_options(std::span<const std::string> arguments) {
         o.tp_device_exchange = envcfg::flag("STRIX_HY4_TP_DEVICE_EXCHANGE", false);
         if (o.transport == "usb4gpu" && !o.tp_device_exchange)
             throw std::invalid_argument("--transport usb4gpu requires STRIX_HY4_TP_DEVICE_EXCHANGE=1");
+        if (!o.cluster_group.empty() && o.pair_rank == 1U && o.cluster_leader_url.empty())
+            throw std::invalid_argument("--cluster-group on --rank 1 requires --cluster-leader-url");
     }
     if (o.pair_cut != 0U) {
         if (o.transport == "usb4gpu")
@@ -361,8 +377,28 @@ ServedDecode served_decode(const Options& options, const PackFacts& pack) {
     const auto rows = pair_wide ? options.slots
                     : wide ? hipbind::rows::serve_verify_rows(options.slots) : hipbind::rows::kMaxVerifyRows;
     if (options.slots > rows) throw std::invalid_argument("Hy4 slots exceed the resolved verify capacity");
+    const bool dual_role = !options.cluster_group.empty();
     return {decision, rows, wide, decision.enabled && pack.next_token_block && draft_data::mtp,
-            !options.tensor_pair || options.pair_rank.value_or(0U) == 0U};
+            !options.tensor_pair || options.pair_rank.value_or(0U) == 0U || dual_role};
+}
+
+sv::ClusterReplicaPlan hy4_tp_replica_plan(
+    std::uint64_t execution_fp, std::uint64_t layout_fp, bool tp_ep2_active) noexcept {
+    sv::ClusterReplicaPlan plan;
+    plan.execution = execution_fp;
+    plan.layout = layout_fp;
+    plan.whole_weights = !tp_ep2_active;
+    plan.whole_kv = true;
+    plan.whole_recurrent = true;
+    return plan;
+}
+
+bool hy4_tp_whole_drafter(
+    bool speculative, bool mtp_expected, bool has_nextn, bool dfly_expected, bool has_dfly) noexcept {
+    if (!speculative) return true;
+    if (mtp_expected && !has_nextn) return false;
+    if (dfly_expected && !has_dfly) return false;
+    return true;
 }
 
 sv::Json effective_config(const Options& options, const PackFacts& pack) {
@@ -383,6 +419,11 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
                                                                            : "builtin"));
         values.set("device_exchange", entry(sv::Json(options.tp_device_exchange),
                                             options.tp_device_exchange ? "env STRIX_HY4_TP_DEVICE_EXCHANGE" : "builtin"));
+        if (!options.cluster_group.empty()) {
+            values.set("cluster_group", entry(sv::Json(options.cluster_group), "cli"));
+            if (!options.cluster_leader_url.empty())
+                values.set("cluster_leader_url", entry(sv::Json(options.cluster_leader_url), "cli"));
+        }
     }
     if (options.pair_cut != 0U) {
         values.set("pair_cut", entry(sv::Json(std::uint64_t{options.pair_cut}), "cli"));
@@ -487,9 +528,14 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     if (declines.size()) out.set("profile_declines", std::move(declines));
     out.set("kv", sv::parse_json(options.kv.json()));
     if (options.tensor_pair) {
-        // Rank 0 drafts (one-node next-token block, DFly2, lookup); both ranks run every verify pass. Greedy lanes only:
-        // a sampled request decodes one row per pass, as before.
-        speculation.set("drafter_rank", sv::Json(std::uint64_t{0}));
+        // Rank 0 drafts in joint TP2 (one-node next-token block, DFly2, lookup); both ranks run every verify pass.
+        // With --cluster-group (dual-role TP2 <-> DP2), BOTH ranks load full drafters so split C=2 runs full TURBO + DFly2.
+        if (!options.cluster_group.empty()) {
+            speculation.set("drafter_rank", sv::Json("both"));
+            speculation.set("whole_drafter_required", sv::Json(decision.enabled));
+        } else {
+            speculation.set("drafter_rank", sv::Json(std::uint64_t{0}));
+        }
         speculation.set("mtp_resident", sv::Json(decode.load_mtp()));
         speculation.set("sampled_drafts", sv::Json(false));
         speculation.set("tp_switch", entry(sv::Json(options.tp_speculation),
@@ -573,7 +619,9 @@ const char* usage() {
            "                            (--profile, --prompt-rows, --head-q8 and --dfly as on one node;\n"
            "                            --prefill-route auto|one|stages|ring, also STRIX_HY4_TP_PREFILL_ROUTE;\n"
            "                            STRIX_HY4_TP_SERVE_SPEC=0 decodes plain;\n"
-           "                            STRIX_HY4_TP_DEVICE_EXCHANGE=1 enables usb4gpu DeviceExchange A/B)\n"
+           "                            STRIX_HY4_TP_DEVICE_EXCHANGE=1 enables usb4gpu DeviceExchange A/B;\n"
+           "                            --cluster-group NAME [--cluster-leader-url URL] enables detachable dual-role\n"
+           "                            C=1 (TP2) <-> C=2 (DP2, 0 B wire, 0 weight reload, full drafters on both ranks))\n"
            "  --transport usb4auto|usb4gpu|tcp --peer HOST --pair-port N\n"
            "  --prefix-cache-mb N [--sessions]  lane retention budget (one node and layer pair)\n"
            "  --print-effective-config  print the effective values and the serve-only levers, then exit\n";

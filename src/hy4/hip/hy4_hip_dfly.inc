@@ -49,6 +49,8 @@ struct Dfly {
         std::uint32_t n = 0;
         bool confidence = false;
         bool shard_lc = false;
+        std::uint32_t world = 1U;
+        std::uint64_t epoch = 0U;
         bool operator==(const DflyGraphKey&) const = default;
     };
     using DflyGraphs = strix::serve::ForwardGraphs<DflyGraphKey, 32U>;
@@ -479,7 +481,7 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
     const bool shard_lc = tp.world == 2U && df.tp && use_full_lc && df.device_chain && (c.vocab % 2U == 0U);
     Dfly::DflyGraphs::Programs* df_programs =
         (df.graphs && df.device_chain && !has_image && (!shard_lc || tp.width_graphs))
-            ? df.graphs->programs({k, n, confidence != nullptr, shard_lc})
+            ? df.graphs->programs({k, n, confidence != nullptr, shard_lc, tp.world, tp.ownership_epoch})
             : nullptr;
     const auto run_df_stage = [&](std::size_t stage_index, auto&& work) {
         if (!df_programs) work();

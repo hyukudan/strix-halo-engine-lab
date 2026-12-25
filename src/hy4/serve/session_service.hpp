@@ -7,6 +7,7 @@
 // (src/serve/api.cpp) from the ApiConfig that bind_api fills; nothing here is a second defaults branch.
 #include "strix/hy4/placement_policy.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/cluster_handoff.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/hy4_chat.hpp"
@@ -71,6 +72,11 @@ struct Options {
     // >= 2 full prompt windows of >= 256 rows, else one-node prefill on each rank). Also STRIX_HY4_TP_PREFILL_ROUTE.
     std::string prefill_route = "auto";
     bool prefill_route_given = false, prefill_route_from_env = false;
+    // --tp2 dual-role (C=1 TP2 <-> C=2 DP2, 0 B wire, 0 weight reload):
+    // --cluster-group NAME binds ClusterHandoff on both ranks (requires !tp_ep2_active() and full local drafters on
+    // both ranks when speculation is enabled). --cluster-leader-url URL is rank 1's control path to rank 0 for split.
+    std::string cluster_group;
+    std::string cluster_leader_url;
 };
 
 // The family argument parser (argument 0 is NOT a program name). Throws std::invalid_argument on an unknown option,
@@ -109,6 +115,15 @@ struct ServedDecode {
     }
 };
 [[nodiscard]] ServedDecode served_decode(const Options& options, const PackFacts& pack);
+// Dual-role TP2 <-> DP2 admission contracts (shared by hip_session.cpp and host unit tests):
+// - hy4_tp_replica_plan sets whole_weights = !tp_ep2_active so ClusterReplicaPlan::complete() cleanly refuses
+//   dual-role whenever EP2 sharding dropped half of the trunk experts.
+// - hy4_tp_whole_drafter enforces full local drafters (MTP + DFly2 when expected) on both ranks so C=2 (DP2, 1+1)
+//   runs full TURBO + DFly2 on both nodes, never plain decode on rank 1.
+[[nodiscard]] sv::ClusterReplicaPlan hy4_tp_replica_plan(
+    std::uint64_t execution_fp, std::uint64_t layout_fp, bool tp_ep2_active) noexcept;
+[[nodiscard]] bool hy4_tp_whole_drafter(
+    bool speculative, bool mtp_expected, bool has_nextn, bool dfly_expected, bool has_dfly) noexcept;
 inline constexpr bool kSerialSamples = true;
 
 // The effective values, each with its origin, plus every lever where serving differs from the CLI and why.

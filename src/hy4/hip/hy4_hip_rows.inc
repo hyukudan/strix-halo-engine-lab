@@ -1628,7 +1628,9 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         // FFN and output use flat rows independent of vr.ng (group partition). Keying without vr.ng avoids
         // multi-slot LRU thrashing across varying active lane counts with the same physical row width R.
         const std::uint32_t mode = (tp.world == 2U && !split_head) ? 2U : 1U;
-        programs = vrows_graphs->programs({{WidthGraphKind::verify, R, mode}, vr.x0, vr.expert_union, tp.world, tp.ar85.active, tp.ep2.active});
+        programs = vrows_graphs->programs({{WidthGraphKind::verify, R, mode}, vr.x0, vr.expert_union, tp.world,
+                                           tp.world == 2U && tp.ar85.active, tp.world == 2U && tp.ep2.active,
+                                           tp.ownership_epoch});
     }
     bool attn_ready = false;
     bool head_ready = false;
