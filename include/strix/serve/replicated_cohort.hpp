@@ -301,6 +301,9 @@ public:
     void keepalive();
     // Owner thread only, at a completed decoder boundary. The control call
     // serializes the final deferred commit ahead of the checkpoint vote.
+    // Single-lane v1 bindings require live <= 1; bindings providing
+    // ClusterHandoffHooks::quiesce_lanes validate and split live >= 2 lanes
+    // immediately without draining (0 B KV wire).
     [[nodiscard]] bool handoff(ClusterOwnership target, std::uint32_t live);
     // Install once before constructing the session. Its queue must outlive
     // admission. Wake an idle owner immediately via its existing control path.
