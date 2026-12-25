@@ -597,7 +597,7 @@ struct Forward::Impl {
         bool int8_wire = false;
         strix::pair::WireRing<std::uint32_t> wire_i8;
         std::uint32_t* rows_wire_i8 = nullptr;
-        // TP2 Push-2 85-collective column-split AllReduce plan (STRIX_HY4_TP_ALLREDUCE85 / TURBO; 128 -> 85 collectives).
+        // TP2 Push-2 85-collective column-split AllReduce plan (STRIX_HY4_TP_ALLREDUCE85 / FAST / TURBO; 128 -> 85 collectives).
         struct ColSplitWeight {
             const std::uint8_t* p = nullptr;
             std::uint32_t in_cols = 0;
@@ -5581,7 +5581,7 @@ std::uint64_t Forward::tensor_bytes(const std::string& name) const noexcept {
     const auto it = impl_->w.find(name);
     return it == impl_->w.end() ? 0U : it->second.bytes;
 }
-void Forward::enable_tp(std::uint32_t rank, TpGather gather, bool turbo) {
+void Forward::enable_tp(std::uint32_t rank, TpGather gather, bool turbo, bool fast) {
     auto& im = *impl_;
     const Config& c = im.c;
     if (rank > 1U || gather.fn == nullptr) throw std::invalid_argument("hy4 hip forward: tensor parallelism needs rank 0|1 and a gather");
@@ -5604,7 +5604,7 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather, bool turbo) {
     im.tp.int8_wire = rows::tp_int8_wire_enabled(turbo);
     im.tp.bf16 = strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true);
     im.tp.engram_shard = rows::tp_engram_shard_enabled();
-    const bool want_ar85 = rows::tp_allreduce85_enabled(turbo);
+    const bool want_ar85 = rows::tp_allreduce85_enabled(fast || turbo);
     im.tp.ar85 = htp::make_allreduce_85_plan(c, rank, 2U, want_ar85);
     if (im.tp.ar85.active && !im.ar85_weights_compatible()) {
         im.tp.ar85 = htp::make_allreduce_85_plan(c, rank, 2U, false);

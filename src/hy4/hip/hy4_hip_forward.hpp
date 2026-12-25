@@ -368,7 +368,7 @@ public:
     // and the next-token block (nextn_rows / nextn_logits, the drafter) run the one-node form on each rank that calls them
     // (no gather), unless set_nextn_tp(true) (nextn_rows then splits like a step on both ranks). Whole-model rank only.
     using TpGather = strix::pair::GatherFn;
-    void enable_tp(std::uint32_t rank, TpGather gather, bool turbo = false);
+    void enable_tp(std::uint32_t rank, TpGather gather, bool turbo = false, bool fast = false);
     [[nodiscard]] std::uint32_t tp_gathers_per_step() const noexcept;  // 0 before enable_tp
     [[nodiscard]] bool tp_allreduce85_active() const noexcept;         // true when AllReduce85Plan (85 collectives) is active
     [[nodiscard]] bool tp_int8_wire_active() const noexcept;           // true when INT8_G256 TP wire is active

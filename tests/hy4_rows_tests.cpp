@@ -61,20 +61,21 @@ void check_tp_verify_split_head_switch() {
 }
 
 void check_tp_push2_switches() {
-    // AllReduce85Plan gate: off in EXACT/FAST (turbo=false), on in TURBO (turbo=true), exact-match override.
+    // AllReduce85Plan gate: off in EXACT (fast_or_turbo=false), on in FAST/TURBO (fast_or_turbo=true), exact-match override.
     {
         const char* key = "STRIX_HY4_TP_ALLREDUCE85";
         const char* raw = strix::envcfg::text(key);
         const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
         strix::env_arms::set_env(key, std::nullopt);
-        CHECK(!hb::rows::tp_allreduce85_enabled(false));
-        CHECK(hb::rows::tp_allreduce85_enabled(true));
+        CHECK(!hb::rows::tp_allreduce85_enabled(false));  // EXACT: bitwise 128-gather untouched
+        CHECK(hb::rows::tp_allreduce85_enabled(true));    // FAST & TURBO: default ON
         strix::env_arms::set_env(key, "1");
-        CHECK(hb::rows::tp_allreduce85_enabled(false));
+        CHECK(hb::rows::tp_allreduce85_enabled(false));   // explicit opt-in
         strix::env_arms::set_env(key, "0");
-        CHECK(!hb::rows::tp_allreduce85_enabled(true));
+        CHECK(!hb::rows::tp_allreduce85_enabled(true));   // clean rollback
         strix::env_arms::set_env(key, "1extra");
-        CHECK(!hb::rows::tp_allreduce85_enabled(false));
+        CHECK(!hb::rows::tp_allreduce85_enabled(false));  // exact-match rejects garbage
+        CHECK(hb::rows::tp_allreduce85_enabled(true));    // exact-match falls back to default (true) on garbage
         strix::env_arms::set_env(key, saved);
     }
     // INT8_G256 wire gate: STRIX_TP2_WIRE_INT8 > STRIX_TP_INT8_WIRE > turbo default (off in EXACT/FAST).
