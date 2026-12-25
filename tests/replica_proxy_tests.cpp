@@ -2319,6 +2319,182 @@ void prefix_eviction_epoch_sync_n3() {
         api_q.shutdown();
     }
 }
+void skeleton_cluster_fanout_http() {
+    struct ByteTok final : ApiTokenizer {
+        std::vector<std::uint32_t> encode(std::string_view s, bool) const override { return {s.begin(), s.end()}; }
+        std::string decode(std::span<const std::uint32_t> ids, bool) const override { return {ids.begin(), ids.end()}; }
+        std::string token_bytes(std::uint32_t id) const override { return {static_cast<char>(id)}; }
+        std::size_t vocab_size() const override { return 256; }
+        std::uint32_t find(std::string_view) const override { return UINT32_MAX; }
+    } tokenizer;
+
+    auto branch_index_from_body = [&](std::string_view body_str) -> int {
+        const Json body = parse_json(body_str);
+        const auto* strix = body.find("strix");
+        require(strix && strix->is_object() && strix->find("skeleton") &&
+                strix->find("skeleton")->as_string() == "off",
+                "remote branch request must disable recursive skeleton planning");
+        const auto* prompt = body.find("prompt");
+        require(prompt && prompt->is_array() && !prompt->as_array().empty(),
+                "remote branch request must send token-ID prompt array");
+        std::vector<std::uint32_t> ids;
+        for (const auto& v : prompt->as_array()) ids.push_back(static_cast<std::uint32_t>(v.as_int()));
+        const std::string text = tokenizer.decode(ids, false);
+        if (text.find("section 1 (Alpha)") != std::string::npos) return 0;
+        if (text.find("section 2 (Beta)") != std::string::npos) return 1;
+        if (text.find("section 3 (Gamma)") != std::string::npos) return 2;
+        if (text.find("section 4 (Delta)") != std::string::npos) return 3;
+        return -1;
+    };
+
+    std::atomic<int> worker_hits[2]{{0}, {0}};
+    std::atomic<int> arrived{0};
+    std::atomic<bool> release_workers{false};
+    std::atomic<bool> slow_cancel_mode{false};
+    std::atomic<int> cancel_observed{0};
+
+    auto make_worker = [&](int id) {
+        return [&, id](const HttpRequest& req, HttpResponseWriter& res) {
+            if (req.path == "/api/status") {
+                res.send(200, "application/json",
+                    "{\"state\":\"ready\",\"worker_instance_id\":\"sot-dp2-" + std::to_string(id) + "\","
+                    "\"capacity\":{\"slots_total\":4,\"slots_busy\":0,\"queue_depth\":0}}");
+                return;
+            }
+            if (req.path == "/v1/completions") {
+                const int b = branch_index_from_body(req.body);
+                require(b >= 0 && b < 4, "recognized section branch prompt");
+                worker_hits[id].fetch_add(1);
+                arrived.fetch_add(1);
+                res.begin_stream(200, "text/event-stream",
+                    {{std::string(kAdmittedWorkerHeader), "sot-dp2-" + std::to_string(id)}});
+                if (slow_cancel_mode.load()) {
+                    const auto deadline = std::chrono::steady_clock::now() + 5s;
+                    while (!res.client_gone() && std::chrono::steady_clock::now() < deadline) {
+                        std::this_thread::sleep_for(10ms);
+                    }
+                    if (res.client_gone()) cancel_observed.fetch_add(1);
+                    return;
+                }
+                const auto deadline = std::chrono::steady_clock::now() + 5s;
+                while (!release_workers.load() && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(5ms);
+                }
+                // Make worker 1 respond faster than worker 0 to exercise out-of-order reassembly.
+                if (id == 0) std::this_thread::sleep_for(30ms);
+                const std::string tag = "[W" + std::to_string(id) + ":B" + std::to_string(b) + "]";
+                res.write("data: {\"choices\":[{\"index\":0,\"text\":\"" + tag + "\",\"finish_reason\":null}]}\n\n");
+                res.write("data: {\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n");
+                res.write("data: [DONE]\n\n");
+                res.end_stream();
+                return;
+            }
+            res.send(404, "application/json", "{}");
+        };
+    };
+
+    Served w0(make_worker(0)), w1(make_worker(1));
+    ReplicaProxyConfig cfg;
+    cfg.replicas = {{"127.0.0.1", w0.port}, {"127.0.0.1", w1.port}};
+    cfg.slot_cap = true;
+    ReplicaProxy proxy(cfg);
+    proxy.admit_distinct_workers();
+    require(proxy.healthy_slots() == 8U, "healthy_slots must sum both DP2 workers");
+
+    // 1. 4-branch DP2 HTTP fan-out -> 2 branches per worker, exact ordered reassembly.
+    {
+        GenerationQueue local_queue;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare 4 topics.", false);
+        request.max_tokens = 1200;
+        request.stop_tokens = {0};
+
+        SkeletonOrchestrator runner{local_queue, tokenizer, 8192, 4, ""};
+        runner.branch_dispatch = proxy.make_skeleton_branch_dispatch(tokenizer, &local_queue);
+
+        std::jthread orchestrator([&] { runner.run(request, parent, "http-dp2"); });
+        auto plan = local_queue.take(true).value();
+        plan.job.on_tokens(tokenizer.encode("1. Alpha\n2. Beta\n3. Gamma\n4. Delta\n", false));
+        local_queue.finish(plan, {});
+
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (arrived.load() < 4 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(5ms);
+        }
+        require(arrived.load() == 4, "all 4 branches must reach DP2 HTTP workers concurrently");
+        require(worker_hits[0].load() == 2 && worker_hits[1].load() == 2,
+                "DP2 HTTP fan-out must place 2 branches on worker 0 and 2 on worker 1");
+        release_workers.store(true);
+
+        std::vector<std::uint32_t> out;
+        bool done = false;
+        while (!done) {
+            auto ids = parent.wait(50ms, done);
+            out.insert(out.end(), ids.begin(), ids.end());
+        }
+        orchestrator.join();
+        require(parent.error().empty(), "HTTP DP2 fan-out must succeed without error");
+        const std::string assembled = tokenizer.decode(out, false);
+        const auto p0 = assembled.find(":B0]");
+        const auto p1 = assembled.find(":B1]");
+        const auto p2 = assembled.find(":B2]");
+        const auto p3 = assembled.find(":B3]");
+        require(p0 != std::string::npos && p1 != std::string::npos && p2 != std::string::npos &&
+                p3 != std::string::npos && p0 < p1 && p1 < p2 && p2 < p3,
+                "HTTP DP2 branches must be reassembled in exact branch order B0 < B1 < B2 < B3");
+        const auto st = proxy.status();
+        const auto& reps = st.find("replicas")->as_array();
+        require(reps[0].find("inflight")->as_int() == 0 && reps[1].find("inflight")->as_int() == 0,
+                "proxy must release all inflight branch slots after HTTP fan-out");
+    }
+
+    // 2. Cancellation propagation closes all 4 in-flight HTTP streams cleanly.
+    {
+        worker_hits[0].store(0);
+        worker_hits[1].store(0);
+        arrived.store(0);
+        cancel_observed.store(0);
+        slow_cancel_mode.store(true);
+
+        GenerationQueue local_queue;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare 4 slow topics.", false);
+        request.max_tokens = 1200;
+        request.stop_tokens = {0};
+
+        SkeletonOrchestrator runner{local_queue, tokenizer, 8192, 4, ""};
+        runner.branch_dispatch = proxy.make_skeleton_branch_dispatch(tokenizer, &local_queue);
+
+        std::jthread orchestrator([&] { runner.run(request, parent, "http-dp2-cancel"); });
+        auto plan = local_queue.take(true).value();
+        plan.job.on_tokens(tokenizer.encode("1. Alpha\n2. Beta\n3. Gamma\n4. Delta\n", false));
+        local_queue.finish(plan, {});
+
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (arrived.load() < 4 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(5ms);
+        }
+        require(arrived.load() == 4, "all 4 slow branches must be in flight before cancel");
+        parent.cancel();
+
+        bool done = false;
+        while (!done) (void)parent.wait(50ms, done, false);
+        orchestrator.join();
+        require(parent.stats().finish == "cancelled", "cancelled HTTP DP2 fan-out must report cancelled");
+        const auto cancel_deadline = std::chrono::steady_clock::now() + 5s;
+        while (cancel_observed.load() < 4 && std::chrono::steady_clock::now() < cancel_deadline) {
+            std::this_thread::sleep_for(10ms);
+        }
+        require(cancel_observed.load() == 4, "socket close must propagate cancellation to all 4 remote workers");
+        const auto st = proxy.status();
+        const auto& reps = st.find("replicas")->as_array();
+        require(reps[0].find("inflight")->as_int() == 0 && reps[1].find("inflight")->as_int() == 0,
+                "proxy must release all inflight branch slots after cancel");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2338,7 +2514,7 @@ int main(int argc, char** argv) {
             selected != "sse-token-events" && selected != "prefill-comments" && selected != "queue-order" &&
             selected != "session-fanout" && selected != "preset-kv" && selected != "adaptive" &&
             selected != "heterogeneous-admission" && selected != "heterogeneous-grouped" &&
-            selected != "prefix-eviction-sync"))
+            selected != "prefix-eviction-sync" && selected != "skeleton-fanout"))
             throw std::invalid_argument("unknown replica proxy test selector");
         if (selected.empty() || selected == "scoped-alias") scoped_alias();
         if (selected.empty() || selected == "scoped-uri") scoped_uri();
@@ -2366,6 +2542,7 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "published-kv") worker_published_kv();
         if (selected.empty() || selected == "preset-kv") preset_published_kv();
         if (selected.empty() || selected == "session-fanout") session_delete_fanout();
+        if (selected.empty() || selected == "skeleton-fanout") skeleton_cluster_fanout_http();
         if (selected.empty()) run();
     } catch (const std::exception& e) {
         std::cerr << "replica_proxy_tests: " << e.what() << "\n";

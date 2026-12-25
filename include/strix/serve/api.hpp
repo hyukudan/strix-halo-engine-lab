@@ -295,6 +295,13 @@ struct ApiConfig {
     ApiVisionConfig vision = {};
     // Must match the family parser, including any suffix supplied by the template.
     std::string reasoning_end_marker = "</think>";
+    // Optional Skeleton-of-Thought branch dispatcher for multi-node DP2/DPN cluster fan-out
+    // (e.g., from make_cluster_branch_dispatch or ReplicaProxy::make_skeleton_branch_dispatch).
+    // Unset preserves the exact local GenerationQueue path.
+    std::function<std::shared_ptr<GenerationTicket>(std::size_t, GenerationJob)> skeleton_branch_dispatch = {};
+    // Optional cluster-wide slot capacity when skeleton_branch_dispatch fans out across workers
+    // (0 = use http_slots).
+    std::uint32_t skeleton_cluster_slots = 0;
 };
 
 // Bind the serial CLI sampling contract to a generation service. A temperature

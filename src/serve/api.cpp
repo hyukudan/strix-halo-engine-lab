@@ -2153,10 +2153,14 @@ struct ApiService::Impl {
         }
         // A stateful session, structured decoder or family parser owns a
         // single continuation. Preserve its original admission and output.
+        const std::uint32_t effective_skeleton_slots =
+            (config.skeleton_branch_dispatch && config.skeleton_cluster_slots > config.http_slots)
+                ? config.skeleton_cluster_slots
+                : config.http_slots;
         if (mode != SkeletonMode::off) {
             api_request_scope->skeleton_requested = mode == SkeletonMode::on ? "on" : "auto";
             auto& reason = api_request_scope->skeleton_decline;
-            if (config.http_slots < 2) reason = "slots";
+            if (effective_skeleton_slots < 2) reason = "slots";
             else if (body.find("tools")) reason = "tools";
             else if (!job.session_id.empty() || !job.cache_conversation.empty() || !job.session.empty() ||
                      body.find("session")) reason = "session";
@@ -2177,12 +2181,13 @@ struct ApiService::Impl {
             const std::size_t effective_max_sections = max_units != 0U
                 ? max_units
                 : (config.skeleton_max_sections != 0U
-                    ? std::min<std::size_t>(config.http_slots, config.skeleton_max_sections)
+                    ? std::min<std::size_t>(effective_skeleton_slots, config.skeleton_max_sections)
                     : 0U);
-            SkeletonOrchestrator runner{queue, *tokenizer, ceiling, config.http_slots,
+            SkeletonOrchestrator runner{queue, *tokenizer, ceiling, effective_skeleton_slots,
                                         thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard,
                                         config.planner_max_tokens, mode, effective_max_sections, plan_v2, engine_samples, plan_class,
-                                        std::move(planner_url), std::move(planner_model), {}, config.skeleton_max_shell_bytes};
+                                        std::move(planner_url), std::move(planner_model), {}, config.skeleton_max_shell_bytes,
+                                        config.skeleton_branch_dispatch};
             if (!runner.remote_planner && !runner.planner_url.empty()) {
                 runner.remote_planner = [](std::string_view url, std::string_view model,
                                            std::string_view user_prompt, std::string_view planner_prompt,

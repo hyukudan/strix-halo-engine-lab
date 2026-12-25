@@ -1,4 +1,6 @@
 #include "strix/env_flags.hpp"
+#include "strix/serve/api.hpp"
+#include "strix/serve/replica_proxy.hpp"
 #include "strix/serve/skeleton_orchestrator.hpp"
 #include "strix/token_sampling.hpp"
 #include "../src/serve/thinking_loop_guard.hpp"
@@ -3055,6 +3057,391 @@ void test_sot_v2_planner_latency_cut() {
     }
 }
 
+void test_cluster_fanout_dp2() {
+    Bytes tokenizer;
+
+    // 1. Single complex prompt with 4 branches fanned out across 2 simulated DP2 workers
+    //    (worker 0 gets 2 branches, worker 1 gets 2 branches) via ReplicaRouter +
+    //    make_cluster_branch_dispatch, finished deliberately out of order and reassembled
+    //    in exact branch order by OrderedBranchStreamer.
+    {
+        GenerationQueue planner_queue;
+        GenerationQueue worker_queues[2];
+        ReplicaRouterOptions router_opts;
+        router_opts.slot_cap = true;
+        ReplicaRouter router(2, router_opts);
+
+        std::vector<ReplicaState> states(2);
+        for (std::size_t r = 0; r < 2; ++r) {
+            states[r].healthy = true;
+            states[r].capacity.slots_total = 4;
+            states[r].worker_instance_id = "dp2-worker-" + std::to_string(r);
+        }
+
+        std::mutex dispatch_mu;
+        std::array<std::size_t, 2> worker_counts{0, 0};
+        std::array<std::size_t, 4> branch_to_worker{kNoReplica, kNoReplica, kNoReplica, kNoReplica};
+
+        ClusterBranchDispatchOptions dispatch_opts;
+        dispatch_opts.router = &router;
+        dispatch_opts.states_provider = [&] { return states; };
+        dispatch_opts.local_queue = &planner_queue;
+        dispatch_opts.worker_dispatch = [&](std::size_t replica, std::size_t branch_idx, GenerationJob job)
+            -> std::shared_ptr<GenerationTicket> {
+            {
+                const std::lock_guard lock(dispatch_mu);
+                ++worker_counts[replica];
+                if (branch_idx < branch_to_worker.size()) branch_to_worker[branch_idx] = replica;
+            }
+            return worker_queues[replica].submit(std::move(job));
+        };
+
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare 4 distributed consensus protocols in detail.", false);
+        request.max_tokens = 1200;
+        request.stop_tokens = {0};
+
+        SkeletonOrchestrator runner{planner_queue, tokenizer, 8192, 4, "!"};
+        runner.branch_dispatch = make_cluster_branch_dispatch(std::move(dispatch_opts));
+
+        std::jthread orchestrator([&] { runner.run(request, parent, "dp2-fanout"); });
+
+        // Planner runs locally on planner_queue and emits 4 sections.
+        auto plan = planner_queue.take(true).value();
+        plan.job.on_tokens(tokenizer.encode("T!1. Alpha\n2. Beta\n3. Gamma\n4. Delta\n", false));
+        planner_queue.finish(plan, {});
+
+        // Collect all 4 branch jobs from the 2 DP2 worker queues.
+        std::array<std::optional<TakenJob>, 4> taken_by_branch;
+        for (std::size_t r = 0; r < 2; ++r) {
+            for (std::size_t k = 0; k < 2; ++k) {
+                auto job = worker_queues[r].take(true).value();
+                const auto prompt_text = tokenizer.decode(job.job.prompt, false);
+                std::size_t b = 4;
+                if (prompt_text.find("section 1 (Alpha)") != std::string::npos) b = 0;
+                else if (prompt_text.find("section 2 (Beta)") != std::string::npos) b = 1;
+                else if (prompt_text.find("section 3 (Gamma)") != std::string::npos) b = 2;
+                else if (prompt_text.find("section 4 (Delta)") != std::string::npos) b = 3;
+                check(b < 4 && !taken_by_branch[b].has_value(), "DP2 branch must map uniquely to section 0..3");
+                taken_by_branch[b] = std::move(job);
+            }
+        }
+        check(worker_counts[0] == 2U && worker_counts[1] == 2U,
+              "DP2 fan-out must distribute 4 branches 2+2 across worker 0 and worker 1");
+        check(!planner_queue.has_queued_work(),
+              "local planner queue must not receive branches when DP2 cluster fan-out is active");
+        check(router.inflight(0) == 2U && router.inflight(1) == 2U,
+              "ReplicaRouter must track 2 inflight branches on each DP2 worker");
+
+        // Finish branches deliberately out of order (3 -> 1 -> 2 -> 0) in streamed chunks.
+        const std::array<std::size_t, 4> finish_order{3, 1, 2, 0};
+        for (const std::size_t b : finish_order) {
+            const std::size_t r = branch_to_worker[b];
+            auto& taken = *taken_by_branch[b];
+            taken.job.on_tokens(tokenizer.encode("[B" + std::to_string(b) + ":a]", false));
+            taken.job.on_tokens(tokenizer.encode("[B" + std::to_string(b) + ":b]", false));
+            GenerationStats st;
+            st.finish = "stop";
+            worker_queues[r].finish(taken, st);
+        }
+
+        Ids output;
+        bool done = false;
+        while (!done) {
+            auto ids = parent.wait(50ms, done);
+            output.insert(output.end(), ids.begin(), ids.end());
+        }
+        orchestrator.join();
+
+        check(parent.error().empty(), "DP2 cluster fan-out must complete without error");
+        check(extra_value(parent.stats(), "skeleton_branches") == "4", "expected 4 skeleton branches");
+        check(tokenizer.decode(output, false) == "T![B0:a][B0:b][B1:a][B1:b][B2:a][B2:b][B3:a][B3:b]",
+              "OrderedBranchStreamer must reassemble DP2 out-of-order branches in exact order");
+        check(router.inflight(0) == 0U && router.inflight(1) == 0U,
+              "ReplicaRouter must release all branch slots after completion");
+    }
+
+    // 2. Cancellation propagates cleanly to ALL 4 in-flight DP2 branches across both workers
+    //    and releases all ReplicaRouter inflight slots.
+    {
+        GenerationQueue planner_queue;
+        GenerationQueue worker_queues[2];
+        ReplicaRouterOptions router_opts;
+        router_opts.slot_cap = true;
+        ReplicaRouter router(2, router_opts);
+
+        std::vector<ReplicaState> states(2);
+        for (std::size_t r = 0; r < 2; ++r) {
+            states[r].healthy = true;
+            states[r].capacity.slots_total = 4;
+            states[r].worker_instance_id = "dp2-cancel-" + std::to_string(r);
+        }
+
+        std::mutex mu;
+        std::array<std::size_t, 2> worker_counts{0, 0};
+        std::vector<std::shared_ptr<GenerationTicket>> dispatched_tickets;
+
+        ClusterBranchDispatchOptions dispatch_opts;
+        dispatch_opts.router = &router;
+        dispatch_opts.states_provider = [&] { return states; };
+        dispatch_opts.local_queue = &planner_queue;
+        dispatch_opts.worker_dispatch = [&](std::size_t replica, std::size_t, GenerationJob job)
+            -> std::shared_ptr<GenerationTicket> {
+            auto t = worker_queues[replica].submit(std::move(job));
+            const std::lock_guard lock(mu);
+            ++worker_counts[replica];
+            dispatched_tickets.push_back(t);
+            return t;
+        };
+
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare 4 storage engines.", false);
+        request.max_tokens = 1200;
+        request.stop_tokens = {0};
+
+        SkeletonOrchestrator runner{planner_queue, tokenizer, 8192, 4, "!"};
+        runner.branch_dispatch = make_cluster_branch_dispatch(std::move(dispatch_opts));
+
+        std::jthread orchestrator([&] { runner.run(request, parent, "dp2-cancel"); });
+
+        auto plan = planner_queue.take(true).value();
+        plan.job.on_tokens(tokenizer.encode("T!1. A\n2. B\n3. C\n4. D\n", false));
+        planner_queue.finish(plan, {});
+
+        std::vector<std::pair<std::size_t, TakenJob>> inflight;
+        for (std::size_t r = 0; r < 2; ++r) {
+            for (std::size_t k = 0; k < 2; ++k) {
+                inflight.emplace_back(r, worker_queues[r].take(true).value());
+            }
+        }
+        check(worker_counts[0] == 2U && worker_counts[1] == 2U,
+              "cancel test must have 2 branches in flight on each DP2 worker");
+        check(router.inflight(0) == 2U && router.inflight(1) == 2U,
+              "router must hold 2 inflight slots per worker before cancel");
+
+        // Stream a partial token on one branch, then cancel the parent ticket.
+        inflight[0].second.job.on_tokens(tokenizer.encode("partial", false));
+        parent.cancel();
+
+        bool done = false;
+        while (!done) (void)parent.wait(50ms, done, false);
+        orchestrator.join();
+
+        check(parent.stats().finish == "cancelled", "cancelled parent must report finish=cancelled");
+        check(dispatched_tickets.size() == 4U, "all 4 branch tickets must be tracked");
+        for (const auto& t : dispatched_tickets) {
+            check(t && t->cancelled(), "cancellation must propagate to every in-flight DP2 branch");
+        }
+        for (auto& [r, taken] : inflight) {
+            GenerationStats st;
+            st.finish = "cancelled";
+            worker_queues[r].finish(taken, st);
+        }
+        check(router.inflight(0) == 0U && router.inflight(1) == 0U,
+              "ReplicaRouter must release all slots after cancellation");
+    }
+
+    // 3. Single-node fallback in make_cluster_branch_dispatch (< 2 healthy workers falls back to local_queue).
+    {
+        GenerationQueue local_queue;
+        ReplicaRouter router(2);
+        std::vector<ReplicaState> states(2);
+        states[0].healthy = true;
+        states[0].capacity.slots_total = 4;
+        states[1].healthy = false; // Only 1 healthy worker -> single-node fallback.
+        states[1].capacity.slots_total = 4;
+
+        std::atomic<std::size_t> remote_calls{0};
+        ClusterBranchDispatchOptions dispatch_opts;
+        dispatch_opts.router = &router;
+        dispatch_opts.states_provider = [&] { return states; };
+        dispatch_opts.local_queue = &local_queue;
+        dispatch_opts.worker_dispatch = [&](std::size_t, std::size_t, GenerationJob) -> std::shared_ptr<GenerationTicket> {
+            ++remote_calls;
+            return nullptr;
+        };
+
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare 4 frameworks.", false);
+        request.max_tokens = 1200;
+        request.stop_tokens = {0};
+
+        SkeletonOrchestrator runner{local_queue, tokenizer, 8192, 4, ""};
+        runner.branch_dispatch = make_cluster_branch_dispatch(std::move(dispatch_opts));
+
+        std::jthread orchestrator([&] { runner.run(request, parent, "single-node-fallback"); });
+
+        auto plan = local_queue.take(true).value();
+        plan.job.on_tokens(tokenizer.encode("1. One\n2. Two\n3. Three\n4. Four\n", false));
+        local_queue.finish(plan, {});
+
+        std::vector<TakenJob> branches;
+        for (std::size_t i = 0; i < 4; ++i) branches.push_back(local_queue.take(true).value());
+        check(remote_calls.load() == 0U, "single-node fallback must not invoke remote worker_dispatch");
+        for (std::size_t i = 4; i > 0; --i) {
+            branches[i - 1].job.on_tokens(tokenizer.encode("<" + std::to_string(i - 1) + ">", false));
+            local_queue.finish(branches[i - 1], {});
+        }
+
+        Ids output;
+        bool done = false;
+        while (!done) {
+            auto ids = parent.wait(50ms, done);
+            output.insert(output.end(), ids.begin(), ids.end());
+        }
+        orchestrator.join();
+        check(parent.error().empty(), "single-node fallback must succeed");
+        check(tokenizer.decode(output, false) == "<0><1><2><3>",
+              "single-node fallback must reassemble in exact branch order");
+    }
+
+    // 4. Unset branch_dispatch callback preserves exact existing local GenerationQueue path.
+    {
+        GenerationQueue local_queue;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare 4 languages.", false);
+        request.max_tokens = 1200;
+        request.stop_tokens = {0};
+
+        SkeletonOrchestrator runner{local_queue, tokenizer, 8192, 4, ""};
+        check(!runner.branch_dispatch, "branch_dispatch must default to unset");
+
+        std::jthread orchestrator([&] { runner.run(request, parent, "local-default"); });
+
+        auto plan = local_queue.take(true).value();
+        plan.job.on_tokens(tokenizer.encode("1. Rust\n2. C++\n3. Go\n4. Zig\n", false));
+        local_queue.finish(plan, {});
+
+        std::vector<TakenJob> branches;
+        for (std::size_t i = 0; i < 4; ++i) {
+            auto taken = local_queue.take(true).value();
+            check(taken.job.fork_frontier != nullptr, "local GenerationQueue path must preserve fork_frontier");
+            branches.push_back(std::move(taken));
+        }
+        for (std::size_t i = 0; i < 4; ++i) {
+            const std::size_t idx = 3 - i;
+            branches[idx].job.on_tokens(tokenizer.encode("L" + std::to_string(idx), false));
+            local_queue.finish(branches[idx], {});
+        }
+
+        Ids output;
+        bool done = false;
+        while (!done) {
+            auto ids = parent.wait(50ms, done);
+            output.insert(output.end(), ids.begin(), ids.end());
+        }
+        orchestrator.join();
+        check(parent.error().empty() && tokenizer.decode(output, false) == "L0L1L2L3",
+              "unset branch_dispatch must preserve exact local GenerationQueue path");
+    }
+
+    // 5. ApiService wiring: ApiConfig::skeleton_branch_dispatch + skeleton_cluster_slots=4
+    //    (even when local http_slots=1) fans out 4 branches 2+2 across DP2 workers via
+    //    POST /v1/chat/completions and reassembles in exact order.
+    {
+        GenerationQueue local_queue;
+        GenerationQueue worker_queues[2];
+        ReplicaRouterOptions router_opts;
+        router_opts.slot_cap = true;
+        ReplicaRouter router(2, router_opts);
+
+        std::vector<ReplicaState> states(2);
+        for (std::size_t r = 0; r < 2; ++r) {
+            states[r].healthy = true;
+            states[r].capacity.slots_total = 4;
+            states[r].worker_instance_id = "api-dp2-" + std::to_string(r);
+        }
+
+        std::mutex mu;
+        std::array<std::size_t, 2> worker_counts{0, 0};
+        std::array<std::size_t, 4> branch_to_worker{kNoReplica, kNoReplica, kNoReplica, kNoReplica};
+
+        ClusterBranchDispatchOptions dispatch_opts;
+        dispatch_opts.router = &router;
+        dispatch_opts.states_provider = [&] { return states; };
+        dispatch_opts.local_queue = &local_queue;
+        dispatch_opts.worker_dispatch = [&](std::size_t replica, std::size_t branch_idx, GenerationJob job)
+            -> std::shared_ptr<GenerationTicket> {
+            {
+                const std::lock_guard lock(mu);
+                ++worker_counts[replica];
+                if (branch_idx < branch_to_worker.size()) branch_to_worker[branch_idx] = replica;
+            }
+            return worker_queues[replica].submit(std::move(job));
+        };
+
+        ApiConfig cfg;
+        cfg.http_slots = 1;
+        cfg.default_thinking = false;
+        cfg.skeleton_cluster_slots = 4;
+        cfg.skeleton_branch_dispatch = make_cluster_branch_dispatch(std::move(dispatch_opts));
+        cfg.stop_tokens = {0};
+
+        auto tok_ptr = std::make_shared<Bytes>();
+        ApiService service(std::move(cfg), ApiTokenizerBinding(tok_ptr), local_queue, 8192, false);
+
+        struct CaptureWriter final : HttpResponseWriter {
+            int status = 0;
+            std::string body;
+            void send(int s, std::string_view, std::string_view b,
+                      const std::vector<std::pair<std::string, std::string>>&) override { status = s; body = b; }
+            bool begin_stream(int s, std::string_view,
+                              const std::vector<std::pair<std::string, std::string>>&) override { status = s; return true; }
+            bool write(std::string_view b) override { body += b; return true; }
+            void end_stream() override {}
+            bool client_gone() const override { return false; }
+        } writer;
+
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/chat/completions";
+        req.target = req.path;
+        req.body = R"({"model":"any-model","messages":[{"role":"user","content":"Compare 4 engines"}],"max_tokens":1200,"strix":{"skeleton":"on"}})";
+
+        std::jthread http_call([&] { service.handle(req, writer); });
+
+        auto plan = local_queue.take(true).value();
+        plan.job.on_tokens(tok_ptr->encode("1. Alpha\n2. Beta\n3. Gamma\n4. Delta\n", false));
+        local_queue.finish(plan, {});
+
+        std::array<std::optional<TakenJob>, 4> taken;
+        for (std::size_t r = 0; r < 2; ++r) {
+            for (std::size_t k = 0; k < 2; ++k) {
+                auto job = worker_queues[r].take(true).value();
+                const auto text = tok_ptr->decode(job.job.prompt, false);
+                std::size_t b = 4;
+                if (text.find("section 1 (Alpha)") != std::string::npos) b = 0;
+                else if (text.find("section 2 (Beta)") != std::string::npos) b = 1;
+                else if (text.find("section 3 (Gamma)") != std::string::npos) b = 2;
+                else if (text.find("section 4 (Delta)") != std::string::npos) b = 3;
+                check(b < 4 && !taken[b].has_value(), "ApiService DP2 branch must map uniquely to 0..3");
+                taken[b] = std::move(job);
+            }
+        }
+        check(worker_counts[0] == 2U && worker_counts[1] == 2U,
+              "ApiService cluster fan-out must distribute 4 branches 2+2 across DP2 workers");
+        for (const std::size_t b : std::array<std::size_t, 4>{3, 2, 1, 0}) {
+            auto& t = *taken[b];
+            t.job.on_tokens(tok_ptr->encode("<S" + std::to_string(b) + ">", false));
+            GenerationStats st;
+            st.finish = "stop";
+            worker_queues[branch_to_worker[b]].finish(t, st);
+        }
+        http_call.join();
+        check(writer.status == 200, "ApiService DP2 Skeleton chat request must return HTTP 200");
+        const Json resp = parse_json(writer.body);
+        const std::string content = resp.find("choices")->as_array().front().find("message")->find("content")->as_string();
+        check(content == "<S0><S1><S2><S3>",
+              "ApiService DP2 Skeleton response must be reassembled in exact branch order");
+        check(router.inflight(0) == 0U && router.inflight(1) == 0U,
+              "ApiService DP2 cluster fan-out must release all router slots");
+    }
+}
+
 int main() {
     using S = SkeletonOrchestrator;
     check(S::parse_outline(R"({"points":[{"title":"a"},{"title":"b"}]})").size() == 2);
@@ -3156,5 +3543,6 @@ int main() {
     test_sot_v2_scale_up_plumbing();
     test_sot_v2_tail_anti_collapse();
     test_sot_v2_planner_latency_cut();
+    test_cluster_fanout_dp2();
     std::cout << "PASS skeleton\n";
 }
