@@ -423,12 +423,9 @@ struct Hy4CudaForward::Impl {
     bool dfly_lm_head_mma1_enabled = true;
     bool r1_dp4a_enabled = false;
     bool fused_hc_expand_enabled = true;
-    bool prefill_imma_enabled = true;
-    bool prefill_q8_imma_enabled = true;
-    bool cohort_imma_enabled = false;
-    bool active_prefill_imma = false;
-    bool active_q8_imma = false;
-    static constexpr std::uint32_t kPrefillImmaMinRows = 128U;
+    ::strix::exec::PrefillOperandPolicy configured_prefill_policy{};
+    ::strix::exec::PrefillOperandPolicy prefill_policy{};
+    ::strix::exec::PrefillOperandDecision active_prefill_decision{};
     StepTimingMs* active_tm = nullptr;
     StepTimingMs last_time{};
     // Auto-enabled EXACT Cauchy-Schwarz screened greedy LM head when free VRAM allows (rollback: STRIX_HY4_SCREENED_LM_HEAD=0).
@@ -640,9 +637,11 @@ struct Hy4CudaForward::Impl {
         dfly_lm_head_mma1_enabled = opts.dfly_lm_head_mma1 && env_mma1_r2;
         r1_dp4a_enabled = ::strix::envcfg::flag("STRIX_HY4_CUDA_R1_DP4A", false);
         fused_hc_expand_enabled = ::strix::envcfg::flag("STRIX_HY4_FUSED_HC_EXPAND", true);
-        prefill_imma_enabled = ::strix::envcfg::flag("STRIX_HY4_PREFILL_IMMA", true);
-        prefill_q8_imma_enabled = ::strix::envcfg::flag("STRIX_HY4_PREFILL_Q8_IMMA", true);
-        cohort_imma_enabled = ::strix::envcfg::flag("STRIX_HY4_COHORT_IMMA", false);
+        ::strix::exec::PrefillEnvNames pf_env{};
+        pf_env.legacy_imma = "STRIX_HY4_PREFILL_IMMA";
+        pf_env.legacy_q8_imma = "STRIX_HY4_PREFILL_Q8_IMMA";
+        configured_prefill_policy = ::strix::exec::resolve_prefill_operand_policy_from_env(opts.prefill_tier, pf_env);
+        prefill_policy = configured_prefill_policy;
         mma1_min_rows_cfg = mma1_r2_enabled
             ? ::strix::envcfg::number<std::uint32_t>("STRIX_HY4_CUDA_MMA1_MIN_ROWS", 1U, 1U, 128U)
             : 9U;
@@ -1081,14 +1080,21 @@ struct Hy4CudaForward::Impl {
         bytes += head_rows * (cfg.vocab + H) * sizeof(float);
         bytes += static_cast<std::uint64_t>(split_max_rows) * max_heads * kMaxMlaSplits * (2ULL + kl) * sizeof(float);
         bytes += 4ULL * opts.context * (cfg.qk_rope / 2U) * sizeof(float);
-        if ((prefill_imma_enabled && cand_rows >= kPrefillImmaMinRows) || cohort_imma_enabled) {
-            const std::uint64_t max_in = std::max<std::uint64_t>({
-                H, ff, max_heads * kl, max_heads * vd, std::uint64_t{cfg.q_lora}, eheads * cfg.engram_dim, L, 32ULL});
-            const std::uint64_t max_q8 = std::max<std::uint64_t>({
-                ff * H, max_heads * vd * H, max_heads * qk * cfg.q_lora, max_heads * kl * vd,
-                5ULL * H * eheads * cfg.engram_dim});
-            bytes += R * max_in + 2ULL * R * (max_in / 32ULL) * sizeof(float);
-            bytes += max_q8 + (max_q8 / 32ULL) * sizeof(std::uint16_t);
+        if (::strix::exec::prefill_operand_needs_scratch(prefill_policy, cand_rows)) {
+            const std::size_t max_in = std::max<std::size_t>({
+                static_cast<std::size_t>(H), static_cast<std::size_t>(ff),
+                static_cast<std::size_t>(max_heads * kl), static_cast<std::size_t>(max_heads * vd),
+                std::size_t{cfg.q_lora}, static_cast<std::size_t>(eheads * cfg.engram_dim),
+                static_cast<std::size_t>(L), 32U});
+            const std::size_t max_q8 = std::max<std::size_t>({
+                static_cast<std::size_t>(ff * H), static_cast<std::size_t>(max_heads * vd * H),
+                static_cast<std::size_t>(max_heads * qk * cfg.q_lora),
+                static_cast<std::size_t>(max_heads * kl * vd),
+                static_cast<std::size_t>(max_heads * kl * cfg.qk_nope),
+                static_cast<std::size_t>(5ULL * H * eheads * cfg.engram_dim), 512U});
+            const auto sp = ::strix::exec::plan_prefill_imma_scratch(
+                cand_rows, max_in, max_q8, prefill_policy.q8_imma_enabled);
+            bytes += static_cast<std::uint64_t>(sp.total_bytes);
         }
         if (scaffold->has_dfly()) bytes += 96ULL << 20U;
         return bytes;
@@ -1243,23 +1249,25 @@ struct Hy4CudaForward::Impl {
         d_a8_deltas = alloc_ws<float>(a8_max_elems / 32U);
         d_a8_sums = alloc_ws<std::int32_t>(a8_max_elems / 32U);
 
-        if ((prefill_imma_enabled && max_rows >= kPrefillImmaMinRows) || cohort_imma_enabled) {
+        if (::strix::exec::prefill_operand_needs_scratch(prefill_policy, max_rows)) {
             const std::size_t pf_in = std::max<std::size_t>({
                 H, ff, max_heads * kl, max_heads * vd, std::size_t{cfg.q_lora},
                 std::size_t{cfg.engram_heads()} * cfg.engram_dim, L, 32U});
-            const std::size_t pf_in_aligned = (pf_in + 31U) & ~std::size_t{31U};
-            pf_a8_max_elems = R * pf_in_aligned;
-            d_pf_a8_codes = alloc_ws<std::int8_t>(pf_a8_max_elems);
-            d_pf_a8_deltas = alloc_ws<float>(pf_a8_max_elems / 32U);
-            d_pf_a8_sums = alloc_ws<std::int32_t>(pf_a8_max_elems / 32U);
-
             const std::size_t max_q8 = std::max<std::size_t>({
                 ff * H, max_heads * vd * H, max_heads * qk * std::size_t{cfg.q_lora},
                 max_heads * kl * vd, max_heads * kl * std::size_t{cfg.qk_nope},
                 5U * H * std::size_t{cfg.engram_heads()} * cfg.engram_dim, 512U});
-            q8_tiled_max_elems = (max_q8 + 511U) & ~std::size_t{511U};
-            d_q8_tiled_codes = alloc_ws<std::uint8_t>(q8_tiled_max_elems);
-            d_q8_tiled_scales = alloc_ws<std::uint16_t>(q8_tiled_max_elems / 32U);
+            const auto sp = ::strix::exec::plan_prefill_imma_scratch(
+                max_rows, pf_in, max_q8, prefill_policy.q8_imma_enabled);
+            pf_a8_max_elems = sp.a8_max_elems;
+            d_pf_a8_codes = alloc_ws<std::int8_t>(sp.a8_max_elems);
+            d_pf_a8_deltas = alloc_ws<float>(sp.a8_groups);
+            d_pf_a8_sums = alloc_ws<std::int32_t>(sp.a8_groups);
+            if (sp.q8_tiled_elems > 0U) {
+                q8_tiled_max_elems = sp.q8_tiled_elems;
+                d_q8_tiled_codes = alloc_ws<std::uint8_t>(sp.q8_tiled_elems);
+                d_q8_tiled_scales = alloc_ws<std::uint16_t>(sp.q8_tiled_groups);
+            }
         }
 
         // Engram scratch (one pinned host slot per active Engram ordinal for async read-ahead).
@@ -1550,8 +1558,7 @@ struct Hy4CudaForward::Impl {
 
         const auto t0 = std::chrono::steady_clock::now();
         active_mma_min_rows = mma1_min_rows_cfg;
-        active_prefill_imma = false;
-        active_q8_imma = false;
+        active_prefill_decision = {};
         active_tm = nullptr;
         const auto& dw = *scaffold->dfly();
         const auto& gl = scaffold->globals();
@@ -1949,13 +1956,13 @@ struct Hy4CudaForward::Impl {
                          std::uint32_t per_group, std::int8_t* codes, float* deltas,
                          std::uint32_t R, std::uint32_t x_stride, float* y, std::uint32_t out_stride,
                          bool round_bf16) {
-        const std::size_t row_bytes = std::size_t{width / 32U} * 34U;
-        const bool raw_gemm64_ok =
-            (width % 64U == 0U) && (row_bytes % 4U == 0U) &&
-            ((reinterpret_cast<std::uintptr_t>(q8_w) & 3U) == 0U) &&
-            ((reinterpret_cast<std::uintptr_t>(codes) & 15U) == 0U) &&
-            (per_group == total_out || (per_group % 64U == 0U && total_out % per_group == 0U));
-        if (raw_gemm64_ok) {
+        const auto dispatch = ::strix::exec::select_q8_a8_imma_dispatch(
+            width, total_out, per_group,
+            reinterpret_cast<std::uintptr_t>(q8_w),
+            reinterpret_cast<std::uintptr_t>(codes));
+        if (dispatch == ::strix::exec::Q8A8ImmaDispatch::raw_gemm64) {
+            const std::size_t row_bytes =
+                std::size_t{width / ::strix::exec::kPrefillA8GroupSize} * ::strix::exec::kPrefillQ8BlockBytes;
             q8a8::RawQ8A8GemmDesc gd{};
             gd.weight = q8_w;
             gd.bias = bias;
@@ -2012,10 +2019,9 @@ struct Hy4CudaForward::Impl {
                           std::uint32_t in_cols, std::uint32_t out_rows, std::uint32_t R,
                           bool round_bf16, const float* bias = nullptr) {
         if (tw->encoding == TensorEncoding::q8_0 || tw->ggml_type == 8U) {
-            if (active_q8_imma && (in_cols % 32U == 0U) && (out_rows % 16U == 0U) &&
-                d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr &&
-                std::size_t{R} * in_cols <= pf_a8_max_elems &&
-                std::size_t{out_rows} * in_cols <= q8_tiled_max_elems) {
+            if (d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr &&
+                ::strix::exec::admit_q8_a8_imma_linear(
+                    active_prefill_decision, R, in_cols, out_rows, pf_a8_max_elems, q8_tiled_max_elems)) {
                 check_cuda(q8a8::launch_quantize_a8(x, R, in_cols / 32U, in_cols,
                                                     d_pf_a8_codes, d_pf_a8_deltas, nullptr, in_cols, stream),
                            "prefill quantize_a8 single");
@@ -2086,12 +2092,12 @@ struct Hy4CudaForward::Impl {
             all_q8 = all_q8 && is_q8;
             all_mma_ok = all_mma_ok && ((outs[i] % 16U) == 0U);
         }
-        if (all_q8 && active_q8_imma && (in_cols % 32U == 0U) &&
-            d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr &&
-            std::size_t{R} * in_cols <= pf_a8_max_elems) {
+        if (all_q8 && active_prefill_decision.q8_a8_imma &&
+            d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr) {
             bool all_imma_ok = true;
             for (std::uint32_t i = 0U; i < count; ++i) {
-                if ((outs[i] % 16U) != 0U || std::size_t{outs[i]} * in_cols > q8_tiled_max_elems) {
+                if (!::strix::exec::admit_q8_a8_imma_linear(
+                        active_prefill_decision, R, in_cols, outs[i], pf_a8_max_elems, q8_tiled_max_elems)) {
                     all_imma_ok = false;
                     break;
                 }
@@ -2172,12 +2178,11 @@ struct Hy4CudaForward::Impl {
                         std::uint32_t x_row_stride, std::uint32_t x_head_stride,
                         std::uint32_t y_row_stride, std::uint32_t y_head_stride,
                         bool round_bf16, const char* what) {
-        if (active_q8_imma && (head_in % 32U == 0U) && (head_out % 16U == 0U) &&
+        if (d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr &&
             x_row_stride == heads * x_head_stride && y_head_stride == head_out &&
             y_row_stride == heads * head_out &&
-            d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr &&
-            std::size_t{R} * heads * head_in <= pf_a8_max_elems &&
-            std::size_t{heads} * head_out * head_in <= q8_tiled_max_elems) {
+            ::strix::exec::admit_q8_a8_imma_grouped(
+                active_prefill_decision, R, heads, head_in, head_out, pf_a8_max_elems, q8_tiled_max_elems)) {
             check_cuda(q8a8::launch_quantize_a8(x, R * heads, head_in / 32U, x_head_stride,
                                                 d_pf_a8_codes, d_pf_a8_deltas, nullptr, head_in, stream),
                        "prefill head quantize_a8");
@@ -2438,8 +2443,8 @@ struct Hy4CudaForward::Impl {
             linear_q8_single(lw.ffn_down, act, f, cfg.dense_ff, cfg.hidden, R, true);
         } else {
             const auto router_w = make_dense_weight(lw.ffn_gate_inp, cfg.hidden, cfg.experts);
-            if (R > cc::kMaxRows && active_prefill_imma && router_w.format == cc::WeightFormat::bf16 &&
-                cc::dense_big_supported(router_w)) {
+            if (R > cc::kMaxRows && active_prefill_decision.big_router_gemm &&
+                router_w.format == cc::WeightFormat::bf16 && cc::dense_big_supported(router_w)) {
                 if (big_ctx == nullptr) big_ctx = cc::dense_big_ctx_create();
                 cc::BigAct b_act{};
                 check_cuda(cc::dense_big_split(xn, R, cfg.hidden, cc::WeightFormat::bf16, 1, &b_act, stream, big_ctx),
@@ -2494,25 +2499,21 @@ struct Hy4CudaForward::Impl {
                 check_cuda(i4::enqueue_moe_union(
                                ms, mb, static_cast<::strix::moe::expert_union::Plan*>(union_plan), stream),
                            "int4_g128 moe union");
-            } else if (active_prefill_imma && d_pf_a8_codes != nullptr &&
-                       std::size_t{R} * cfg.latent <= pf_a8_max_elems) {
-                const auto align256 = [](std::size_t n) -> std::size_t { return (n + 255U) & ~std::size_t{255U}; };
-                const std::size_t act_codes_b = align256(std::size_t{R} * cfg.top_k * cfg.expert_ff);
-                const std::size_t act_meta_b = align256(std::size_t{R} * cfg.top_k * (cfg.expert_ff / 32U) * sizeof(float));
-                if (act_codes_b + 2U * act_meta_b <= act_scratch_bytes) {
-                    auto* base = reinterpret_cast<std::uint8_t*>(act_scratch);
-                    i4::MoeA8Scratch a8{};
-                    a8.x_codes = d_pf_a8_codes;
-                    a8.x_deltas = d_pf_a8_deltas;
-                    a8.x_sums = d_pf_a8_sums;
-                    a8.act_codes = reinterpret_cast<std::int8_t*>(base);
-                    a8.act_deltas = reinterpret_cast<float*>(base + act_codes_b);
-                    a8.act_sums = reinterpret_cast<std::int32_t*>(base + act_codes_b + act_meta_b);
-                    check_cuda(i4::enqueue_moe_prefill_a8_imma(ms, mb, csr_plan, a8, stream),
-                               "int4_g128 moe prefill a8 imma");
-                } else {
-                    check_cuda(i4::enqueue_moe_prefill(ms, mb, csr_plan, stream), "int4_g128 moe prefill");
-                }
+            } else if (::strix::exec::MoeA8ScratchAliasLayout a8_layout{};
+                       d_pf_a8_codes != nullptr &&
+                       ::strix::exec::admit_int4_g128_moe_imma(
+                           active_prefill_decision, R, cfg.latent, cfg.top_k, cfg.expert_ff,
+                           pf_a8_max_elems, act_scratch_bytes, &a8_layout)) {
+                auto* base = reinterpret_cast<std::uint8_t*>(act_scratch);
+                i4::MoeA8Scratch a8{};
+                a8.x_codes = d_pf_a8_codes;
+                a8.x_deltas = d_pf_a8_deltas;
+                a8.x_sums = d_pf_a8_sums;
+                a8.act_codes = reinterpret_cast<std::int8_t*>(base + a8_layout.codes_offset);
+                a8.act_deltas = reinterpret_cast<float*>(base + a8_layout.deltas_offset);
+                a8.act_sums = reinterpret_cast<std::int32_t*>(base + a8_layout.sums_offset);
+                check_cuda(i4::enqueue_moe_prefill_a8_imma(ms, mb, csr_plan, a8, stream),
+                           "int4_g128 moe prefill a8 imma");
             } else {
                 check_cuda(i4::enqueue_moe_prefill(ms, mb, csr_plan, stream), "int4_g128 moe prefill");
             }
@@ -2786,7 +2787,7 @@ struct Hy4CudaForward::Impl {
             ap.ring_mask = latent_ring[l] - 1U;
             ap.max_splits = kMaxMlaSplits;
             ap.scale = attn_scale;
-            ap.fast_flash_prefill = active_prefill_imma;
+            ap.fast_flash_prefill = active_prefill_decision.flash_mla_prefill;
             check_cuda(mla::enqueue_mla_attention(ap, stream), "mla attention sliding");
         } else {
             if (dense_n > 0U) {
@@ -2804,7 +2805,7 @@ struct Hy4CudaForward::Impl {
                 ap.window = 0U;
                 ap.max_splits = kMaxMlaSplits;
                 ap.scale = attn_scale;
-                ap.fast_flash_prefill = active_prefill_imma;
+                ap.fast_flash_prefill = active_prefill_decision.flash_mla_prefill;
                 check_cuda(mla::enqueue_mla_attention(ap, stream), "mla attention indexed dense");
             }
             if (sparse_n > 0U) {
@@ -2995,8 +2996,8 @@ struct Hy4CudaForward::Impl {
         // for slot-0 R <= 8 decode/verify when not doing per-stage timing; fallback cleanly to segmented/eager graphs
         // under STRIX_HY4_CUDA_WHOLE_GRAPHS=0, on pos0 straddling 2048, or on pos0 >= 2048 with DFly2 sparse capture.
         active_mma_min_rows = mma1_min_rows_cfg;
-        active_prefill_imma = prefill_imma_enabled && !speculative && (R >= kPrefillImmaMinRows);
-        active_q8_imma = active_prefill_imma && prefill_q8_imma_enabled;
+        active_prefill_decision = ::strix::exec::admit_prefill_operands(
+            prefill_policy, ::strix::exec::PrefillPassContext{R, speculative, /*cohort=*/false});
         active_tm = timing ? &tm : nullptr;
         const bool chunk_mma = (R >= active_mma_min_rows && opts.q8_prefill_mma1);
         const bool fuse_hc = fused_hc_expand_enabled && !timing;
@@ -3382,8 +3383,9 @@ struct Hy4CudaForward::Impl {
         StepTimingMs tm{};
 
         // 0. Kick async Engram NVMe/CLOCK prefetch for all N active slots.
-        active_prefill_imma = cohort_imma_enabled && (N >= 16U);
-        active_q8_imma = active_prefill_imma && prefill_q8_imma_enabled;
+        // Decode cohorts strictly never admit BM=64 prefill IMMA (enforced by shared PrefillOperandPolicy).
+        active_prefill_decision = ::strix::exec::admit_prefill_operands(
+            prefill_policy, ::strix::exec::PrefillPassContext{N, /*speculative=*/false, /*cohort=*/true});
         active_tm = timing ? &tm : nullptr;
         EngramIdleGuard idle_guard{this};
         kick_engram_prefetch_cohort(slots_in, std::span<const std::uint32_t>(h_pos, N), toks_in);
@@ -3815,9 +3817,28 @@ bool Hy4CudaForward::r1_dp4a_active() const noexcept { return impl_->r1_dp4a_ena
 bool Hy4CudaForward::mma1_r2_active() const noexcept { return impl_->mma1_r2_enabled; }
 bool Hy4CudaForward::fused_hc_expand_active() const noexcept { return impl_->fused_hc_expand_enabled; }
 bool Hy4CudaForward::whole_graphs_active() const noexcept { return impl_->whole_graphs_enabled; }
-bool Hy4CudaForward::prefill_imma_active() const noexcept { return impl_->prefill_imma_enabled; }
+::strix::exec::PrefillTier Hy4CudaForward::prefill_tier() const noexcept { return impl_->prefill_policy.tier; }
+const ::strix::exec::PrefillOperandPolicy& Hy4CudaForward::prefill_policy() const noexcept {
+    return impl_->prefill_policy;
+}
+bool Hy4CudaForward::prefill_imma_active() const noexcept {
+    return impl_->prefill_policy.imma_enabled && (impl_->d_pf_a8_codes != nullptr);
+}
+bool Hy4CudaForward::prefill_q8_imma_active() const noexcept {
+    return impl_->prefill_policy.q8_imma_enabled && (impl_->d_pf_a8_codes != nullptr) &&
+           (impl_->d_q8_tiled_codes != nullptr);
+}
 void Hy4CudaForward::set_prefill_imma(bool on) noexcept {
-    impl_->prefill_imma_enabled = on && (impl_->d_pf_a8_codes != nullptr);
+    if (!on) {
+        impl_->prefill_policy.imma_enabled = false;
+        impl_->prefill_policy.q8_imma_enabled = false;
+    } else if (impl_->d_pf_a8_codes != nullptr) {
+        impl_->prefill_policy = impl_->configured_prefill_policy;
+        impl_->prefill_policy.imma_enabled = true;
+        if (impl_->d_q8_tiled_codes == nullptr) {
+            impl_->prefill_policy.q8_imma_enabled = false;
+        }
+    }
 }
 bool Hy4CudaForward::parallel_csr_active() const noexcept {
     return impl_->csr_plan.block_counts != nullptr && impl_->csr_plan.max_blocks >= 2U;
