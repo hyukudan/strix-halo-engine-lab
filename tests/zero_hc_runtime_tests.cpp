@@ -289,6 +289,7 @@ void test_async_prefetcher_ordering() {
 
     CHECK(!prefetcher.started());
     CHECK(prefetcher.is_layer_ready(1U));
+    CHECK(prefetcher.wait_for_layer(99U) == strix::engram::AsyncPrefetcher::WaitStatus::none);
 
     const auto t1 = prefetcher.prefetch({.layer = 1U, .pos0 = 10U, .rows = 4U, .speculative = false});
     const auto t2 = prefetcher.prefetch({.layer = 11U, .pos0 = 10U, .rows = 4U, .speculative = false});
@@ -298,7 +299,7 @@ void test_async_prefetcher_ordering() {
     CHECK(prefetcher.started());
 
     // Layer 1 must wake and finish BEFORE layer 11 is released!
-    prefetcher.wait_for_layer(1U);
+    CHECK(prefetcher.wait_for_layer(1U) == strix::engram::AsyncPrefetcher::WaitStatus::completed);
     CHECK(prefetcher.is_layer_ready(1U));
     CHECK(!prefetcher.is_layer_ready(11U));
     CHECK(!prefetcher.is_layer_ready(21U));
@@ -309,7 +310,7 @@ void test_async_prefetcher_ordering() {
     }
     release_cv.notify_all();
 
-    prefetcher.wait_for_layer(31U);
+    CHECK(prefetcher.wait_for_layer(31U) == strix::engram::AsyncPrefetcher::WaitStatus::completed);
     prefetcher.wait_idle();
 
     {
@@ -413,16 +414,16 @@ void test_async_prefetcher_cancel_error_and_destruction() {
 
         const std::size_t dropped = prefetcher.cancel_speculative(/*wait_in_flight_speculative=*/true);
         CHECK(dropped == 2U);
-        // Cancelled speculative layers must not deadlock wait_for_layer.
-        prefetcher.wait_for_layer(11U);
-        prefetcher.wait_for_layer(31U);
+        // Cancelled speculative layers must not deadlock wait_for_layer AND must report cancelled (never completed).
+        CHECK(prefetcher.wait_for_layer(11U) == strix::engram::AsyncPrefetcher::WaitStatus::cancelled);
+        CHECK(prefetcher.wait_for_layer(31U) == strix::engram::AsyncPrefetcher::WaitStatus::cancelled);
 
         {
             std::lock_guard<std::mutex> lk(gate_mu);
             release_first = true;
         }
         gate_cv.notify_all();
-        prefetcher.wait_for_layer(21U);
+        CHECK(prefetcher.wait_for_layer(21U) == strix::engram::AsyncPrefetcher::WaitStatus::completed);
         prefetcher.wait_idle();
 
         const std::vector<std::uint32_t> expected{1U, 21U};
@@ -700,14 +701,117 @@ void test_async_prefetcher_cancel_error_and_destruction() {
             non_spec_ran.fetch_add(1);
         });
         bool threw = false;
+        strix::engram::AsyncPrefetcher::WaitStatus non_spec_status =
+            strix::engram::AsyncPrefetcher::WaitStatus::none;
         try {
-            prefetcher.wait_for_layer(3U);
+            non_spec_status = prefetcher.wait_for_layer(3U);
             prefetcher.wait_idle();
         } catch (...) {
             threw = true;
         }
         CHECK(!threw);
+        CHECK(non_spec_status == strix::engram::AsyncPrefetcher::WaitStatus::completed);
         CHECK(non_spec_ran.load() == 1);
+    }
+
+    // 3i. Regression [Opus #2]: wait_for_layer MUST return WaitStatus::cancelled (never completed)
+    //     when a queued or in-flight-speculative request is cancelled or stopped, even if a newer
+    //     request for the same layer subsequently completes.
+    {
+        using WS = strix::engram::AsyncPrefetcher::WaitStatus;
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool in_blocker = false;
+        bool release_blocker = false;
+
+        strix::engram::AsyncPrefetcher prefetcher(8U);
+        CHECK(prefetcher.wait_for_layer(42U) == WS::none);
+
+        // Hold worker inside layer 1 so layer 42 stays queued.
+        prefetcher.prefetch({.layer = 1U, .speculative = false}, [&] {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            in_blocker = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lk, [&] { return release_blocker; });
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&] { return in_blocker; });
+        }
+
+        std::atomic<int> l42_ran{0};
+        prefetcher.prefetch({.layer = 42U, .speculative = false}, [&] { l42_ran.fetch_add(1); });
+
+        // Launch concurrent waiter for layer 42 BEFORE cancel().
+        std::atomic<bool> waiter_started{false};
+        WS waiter_status = WS::none;
+        std::thread waiter([&] {
+            waiter_started.store(true);
+            waiter_status = prefetcher.wait_for_layer(42U);
+        });
+        while (!waiter_started.load()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        // Drop queued layer 42 without waiting for blocker, then immediately submit a NEW layer 42 job!
+        CHECK(prefetcher.cancel(/*wait_in_flight=*/false) == 1U);
+        prefetcher.prefetch({.layer = 42U, .speculative = false}, [&] { l42_ran.fetch_add(1); });
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release_blocker = true;
+        }
+        gate_cv.notify_all();
+
+        waiter.join();
+        CHECK(waiter_status == WS::cancelled);
+        CHECK(prefetcher.wait_for_layer(42U) == WS::completed);
+        CHECK(l42_ran.load() == 1);
+
+        // In-flight speculative job cancelled via cancel_speculative(true) reports cancelled.
+        in_blocker = false;
+        release_blocker = false;
+        prefetcher.prefetch({.layer = 77U, .speculative = true}, [&] {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            in_blocker = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lk, [&] { return release_blocker; });
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&] { return in_blocker; });
+        }
+        std::thread rel_spec([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release_blocker = true;
+            gate_cv.notify_all();
+        });
+        (void)prefetcher.cancel_speculative(/*wait_in_flight_speculative=*/true);
+        rel_spec.join();
+        CHECK(prefetcher.wait_for_layer(77U) == WS::cancelled);
+
+        // stop() with queued item reports cancelled on wait_for_layer.
+        in_blocker = false;
+        release_blocker = false;
+        prefetcher.prefetch({.layer = 1U}, [&] {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            in_blocker = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lk, [&] { return release_blocker; });
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&] { return in_blocker; });
+        }
+        prefetcher.prefetch({.layer = 88U}, [] {});
+        std::thread rel_stop([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release_blocker = true;
+            gate_cv.notify_all();
+        });
+        prefetcher.stop();
+        rel_stop.join();
+        CHECK(prefetcher.wait_for_layer(88U) == WS::cancelled);
     }
 }
 

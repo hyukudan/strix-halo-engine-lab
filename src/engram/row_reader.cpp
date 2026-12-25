@@ -820,8 +820,8 @@ std::optional<std::uint64_t> RowReader::try_prefetch_cache(PrefetchKey key, std:
         });
 }
 
-void RowReader::wait_prefetch_layer(std::uint32_t layer) {
-    if (prefetcher_) prefetcher_->wait_for_layer(layer);
+AsyncPrefetcher::WaitStatus RowReader::wait_prefetch_layer(std::uint32_t layer) {
+    return prefetcher_ ? prefetcher_->wait_for_layer(layer) : AsyncPrefetcher::WaitStatus::completed;
 }
 
 bool RowReader::is_prefetch_layer_ready(std::uint32_t layer) const noexcept {

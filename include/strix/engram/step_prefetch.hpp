@@ -133,13 +133,12 @@ public:
         }
 
         // Host-side per-ordinal readiness wait via AsyncPrefetcher::wait_for_layer (rethrows stage error).
-        void wait_for_ordinal(std::uint32_t ordinal) {
-            if (owner_ == nullptr || !owner_->prefetcher_) return;
+        AsyncPrefetcher::WaitStatus wait_for_ordinal(std::uint32_t ordinal) {
+            if (owner_ == nullptr || !owner_->prefetcher_) return AsyncPrefetcher::WaitStatus::none;
             if (ordinal == first_ordinal_ || !has_stage2_) {
-                owner_->prefetcher_->wait_for_layer(stage1_layer_key_);
-            } else {
-                owner_->prefetcher_->wait_for_layer(kStage2LayerKey);
+                return owner_->prefetcher_->wait_for_layer(stage1_layer_key_);
             }
+            return owner_->prefetcher_->wait_for_layer(kStage2LayerKey);
         }
 
         // Non-blocking readiness check for `ordinal`'s stage.
@@ -216,7 +215,10 @@ public:
     // Cancels any pending bonus job before starting. Returns an inactive Scope if no rows need reading.
     [[nodiscard]] Scope start(StepPlan plan, std::function<void(std::uint64_t)> publish,
                               std::function<void()> on_unwind = {}) {
-        cancel_bonus();
+        if (job_active_) {
+            throw std::logic_error("engram StepPrefetch: a step job is already active");
+        }
+        cancel_bonus(bonus_reader_);
         if (plan.ordinals.empty() || plan.row_begin >= plan.rows) return {};
         if (!plan.reader || plan.heads == 0U || plan.raw_row_bytes == 0U)
             throw std::invalid_argument("engram StepPrefetch: invalid plan");
@@ -240,9 +242,6 @@ public:
                 throw std::invalid_argument("engram StepPrefetch: masked stage1 request count mismatch");
             if (plan.stage2_requests.size() != active_rows * rem_ords * plan.heads)
                 throw std::invalid_argument("engram StepPrefetch: masked stage2 request count mismatch");
-        }
-        if (job_active_) {
-            throw std::logic_error("engram StepPrefetch: a step job is already active");
         }
 
         ensure_prefetcher();
@@ -291,20 +290,24 @@ public:
 
     // Starts a single-token speculative bonus-anchor prefetch across all local ordinals.
     // `requests` must contain `key.ord_count * heads` requests in [ord_idx][head] order.
-    void start_bonus(RowReader& reader, const BonusKey& key, std::uint32_t heads, std::size_t raw_row_bytes,
+    // Refuses cleanly (returning false) if a step/verify job is already active so it can never
+    // cancel or orphan Stage 2 of an active verify job.
+    bool start_bonus(RowReader& reader, const BonusKey& key, std::uint32_t heads, std::size_t raw_row_bytes,
                      std::vector<RowRequest> requests) {
+        if (job_active_) return false;
         if (key.ord_count == 0U || heads == 0U || raw_row_bytes == 0U ||
             requests.size() != std::size_t{key.ord_count} * heads) {
-            return;
+            return false;
         }
-        if (bonus_valid_ && bonus_key_ == key) return;
-        cancel_bonus(&reader);
+        if (bonus_valid_ && bonus_key_ == key && bonus_reader_ == &reader) return true;
+        cancel_bonus(bonus_reader_);
         ensure_prefetcher();
         bonus_key_ = key;
         bonus_heads_ = heads;
         bonus_raw_row_bytes_ = raw_row_bytes;
         bonus_requests_ = std::move(requests);
         bonus_bytes_.resize(bonus_requests_.size() * raw_row_bytes);
+        bonus_reader_ = &reader;
         bonus_ok_ = false;
         bonus_valid_ = true;
         const PrefetchKey pkey{
@@ -322,20 +325,25 @@ public:
         } catch (...) {
             bonus_valid_ = false;
             bonus_ok_ = false;
+            bonus_reader_ = nullptr;
             throw;
         }
+        return true;
     }
 
     // Joins any pending bonus job. If it succeeded and matches `key`, copies row 0 for each
     // ordinal into `ordinals[k].dst` and returns true (leaving row 0's speculative misses staged
     // in `reader` for commit_speculative). Otherwise returns false and discards unused bonus state
-    // (and any stale staged misses when `reader != nullptr`).
+    // (and any stale staged misses on `reader` or the stored `bonus_reader_`).
     bool consume_bonus(const BonusKey& key, std::span<const OrdinalTarget> ordinals, std::size_t heads_bytes,
                        RowReader* reader = nullptr) noexcept {
         if (!bonus_valid_) return false;
+        RowReader* const target = (reader != nullptr) ? reader : bonus_reader_;
         if (prefetcher_) {
             try {
-                prefetcher_->wait_for_layer(kBonusLayerKey);
+                if (prefetcher_->wait_for_layer(kBonusLayerKey) != AsyncPrefetcher::WaitStatus::completed) {
+                    bonus_ok_ = false;
+                }
             } catch (...) {
                 bonus_ok_ = false;
             }
@@ -344,19 +352,20 @@ public:
                              bonus_bytes_.size() == std::size_t{key.ord_count} * heads_bytes;
         bonus_valid_ = false;
         bonus_ok_ = false;
+        bonus_reader_ = nullptr;
         if (!matched) {
-            if (reader != nullptr) {
+            if (target != nullptr) {
                 try {
-                    reader->discard_speculative();
+                    target->discard_speculative();
                 } catch (...) {}
             }
             return false;
         }
         for (std::size_t k = 0; k < ordinals.size(); ++k) {
             if (ordinals[k].dst == nullptr) {
-                if (reader != nullptr) {
+                if (target != nullptr) {
                     try {
-                        reader->discard_speculative();
+                        target->discard_speculative();
                     } catch (...) {}
                 }
                 return false;
@@ -366,24 +375,30 @@ public:
         return true;
     }
 
-    // Cancels and drains any pending speculative bonus prefetch; optionally discards its staged misses.
+    // Cancels and drains any pending speculative bonus prefetch and discards its staged misses.
     void cancel_bonus(RowReader* reader = nullptr) noexcept {
-        if (!bonus_valid_) return;
+        RowReader* const target = (reader != nullptr) ? reader : bonus_reader_;
+        if (!bonus_valid_) {
+            bonus_reader_ = nullptr;
+            return;
+        }
+        if (job_active_) return;
         if (prefetcher_) {
             (void)prefetcher_->cancel_speculative(true);
         }
         bonus_valid_ = false;
         bonus_ok_ = false;
-        if (reader != nullptr) {
+        bonus_reader_ = nullptr;
+        if (target != nullptr) {
             try {
-                reader->discard_speculative();
+                target->discard_speculative();
             } catch (...) {}
         }
     }
 
     // Stops any in-flight job and joins the persistent worker thread before reader/buffers are freed.
     void stop() noexcept {
-        cancel_bonus();
+        cancel_bonus(bonus_reader_);
         if (prefetcher_) {
             prefetcher_->stop();
             prefetcher_.reset();
@@ -588,6 +603,7 @@ private:
     std::size_t bonus_raw_row_bytes_ = 0;
     std::vector<RowRequest> bonus_requests_;
     std::vector<std::uint8_t> bonus_bytes_;
+    RowReader* bonus_reader_ = nullptr;
     bool bonus_valid_ = false;
     bool bonus_ok_ = false;
 };

@@ -134,7 +134,7 @@ public:
     // Returns request ticket (> 0) if queued, or std::nullopt when disabled, without PayloadCache, empty, or full.
     std::optional<std::uint64_t> try_prefetch_cache(PrefetchKey key, std::vector<RowRequest> requests);
     // Blocks until all async prefetches submitted for `layer` complete (or were cancelled); rethrows layer errors.
-    void wait_prefetch_layer(std::uint32_t layer);
+    AsyncPrefetcher::WaitStatus wait_prefetch_layer(std::uint32_t layer);
     [[nodiscard]] bool is_prefetch_layer_ready(std::uint32_t layer) const noexcept;
     // Blocks until all queued and in-flight async prefetches complete; rethrows the first unconsumed error.
     void wait_prefetch_idle();
