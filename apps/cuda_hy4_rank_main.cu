@@ -569,6 +569,8 @@ void print_usage(const char* argv0) {
                  "  --cohort-verify-slots <n>   Slots to check vs serial C1 in --bench-cohort (default: min(C,4); all with --verify-exact)\n"
                  "  --cohort-prompt-len <n>     Synthetic heterogeneous prompt length center for --bench-cohort (e.g. 2050 for sparse DSA)\n"
                  "  --prefill-chunk <n>         Max prefill chunk rows 1..2048 (default: 0 = auto from free VRAM; alias: --chunk)\n"
+                 "  --profile <tier>            Prefill operand tier: exact|default|fast|turbo (default: exact; fast/turbo admits tall-prefill IMMA)\n"
+                 "  --baseline                  Alias for --profile exact\n"
                  "  --device <idx>              CUDA device index (default: 0)\n"
                  "  --threads <n>               Weight loader worker threads (default: 8)\n"
                  "  --dfly <auto|off|path>      DFly2 v4.1 drafter (default: auto; 'off' for plain decode)\n"
@@ -656,6 +658,17 @@ int main(int argc, char** argv) {
             cohort_prompt_len = static_cast<std::uint32_t>(std::stoul(std::string(next("--cohort-prompt-len"))));
         } else if (arg == "--prefill-chunk" || arg == "--chunk") {
             opts.max_chunk_rows = static_cast<std::uint32_t>(std::stoul(std::string(next("--prefill-chunk"))));
+        } else if (arg == "--profile" || arg.starts_with("--profile=")) {
+            const std::string_view val = arg.starts_with("--profile=") ? arg.substr(10U) : next("--profile");
+            const auto parsed = strix::exec::parse_prefill_tier(val);
+            if (!parsed.has_value()) {
+                std::fprintf(stderr, "Invalid --profile '%.*s' (expected exact|default|fast|turbo)\n",
+                             static_cast<int>(val.size()), val.data());
+                return 2;
+            }
+            opts.prefill_tier = *parsed;
+        } else if (arg == "--baseline") {
+            opts.prefill_tier = strix::exec::PrefillTier::exact;
         } else if (arg == "--device") {
             opts.loader.device_index = std::stoi(std::string(next("--device")));
         } else if (arg == "--threads") {
@@ -745,11 +758,14 @@ int main(int argc, char** argv) {
                     to_mib(mem0.kv_cache_bytes), to_mib(mem0.workspace_bytes),
                     to_gib(mem0.nvml_used_bytes), to_gib(mem0.nvml_total_bytes), to_gib(mem0.nvml_free_bytes),
                     to_mib(mem0.host_rss_bytes));
-        std::printf("features: mma1_r2=%d dfly_head_mma1=%d screened_head=%d r1_dp4a=%d fused_hc=%d parallel_csr=%d(blocks=%u) prefill_imma=%d graphs=%d whole_graphs=%d\n",
+        std::printf("features: profile=%.*s mma1_r2=%d dfly_head_mma1=%d screened_head=%d r1_dp4a=%d fused_hc=%d parallel_csr=%d(blocks=%u) prefill_imma=%d prefill_q8_imma=%d graphs=%d whole_graphs=%d\n",
+                    static_cast<int>(strix::exec::prefill_tier_name(fwd.prefill_tier()).size()),
+                    strix::exec::prefill_tier_name(fwd.prefill_tier()).data(),
                     fwd.mma1_r2_active() ? 1 : 0, opts.dfly_lm_head_mma1 ? 1 : 0,
                     fwd.screened_head_active() ? 1 : 0, fwd.r1_dp4a_active() ? 1 : 0,
                     fwd.fused_hc_expand_active() ? 1 : 0, fwd.parallel_csr_active() ? 1 : 0,
                     fwd.csr_max_blocks(), fwd.prefill_imma_active() ? 1 : 0,
+                    fwd.prefill_q8_imma_active() ? 1 : 0,
                     opts.enable_cuda_graphs ? 1 : 0, fwd.whole_graphs_active() ? 1 : 0);
         if (fwd.has_dfly()) {
             std::printf("dfly: %s\n", fwd.dfly_summary_line().c_str());
@@ -1328,8 +1344,11 @@ int main(int argc, char** argv) {
         // ---- 4. Prefill Throughput Benchmark (--prefill-bench) ----
         if (!prefill_bench_lens.empty()) {
             const std::uint32_t chunk_sz = fwd.max_chunk_rows();
-            std::printf("\n[Prefill Throughput Benchmark (chunk=%u, parallel_csr=%d, mma1=%d)]\n",
-                        chunk_sz, fwd.parallel_csr_active() ? 1 : 0, opts.q8_prefill_mma1 ? 1 : 0);
+            std::printf("\n[Prefill Throughput Benchmark (profile=%.*s, chunk=%u, prefill_imma=%d, parallel_csr=%d, mma1=%d)]\n",
+                        static_cast<int>(strix::exec::prefill_tier_name(fwd.prefill_tier()).size()),
+                        strix::exec::prefill_tier_name(fwd.prefill_tier()).data(),
+                        chunk_sz, fwd.prefill_imma_active() ? 1 : 0,
+                        fwd.parallel_csr_active() ? 1 : 0, opts.q8_prefill_mma1 ? 1 : 0);
             for (const std::uint32_t len : prefill_bench_lens) {
                 if (len == 0U || len >= fwd.context()) {
                     std::printf("  p%u: skipped (exceeds context=%u)\n", len, fwd.context());

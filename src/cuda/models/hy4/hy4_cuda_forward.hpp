@@ -12,6 +12,7 @@
 //       * dense/dense.cu, dense_mma.cu (BF16 LM head, BF16 routers, MMA1 Tensor Core Q8_0/BF16 prefill, argmax)
 
 #include "cuda/models/hy4/hy4_cuda_loader.hpp"
+#include "strix/exec/prefill_operand.hpp"
 #include "strix/spec/block/block_parallel.hpp"
 
 #include <cstddef>
@@ -40,6 +41,7 @@ struct ForwardOptions {
     bool q8_prefill_mma1 = true;          // Use Tensor Core MMA1 for Q8_0 linears & BF16 router (rows >= 1 for 0-ULP R=1..8 parity; rollback: --no-mma1 / STRIX_HY4_CUDA_MMA1_R2=0)
     bool enable_cuda_graphs = true;       // Whole-span d_pos0 / segmented CUDA Graphs for R=1..8 decode/verify, cohort decode & DFly2 block steps
     bool dfly_lm_head_mma1 = true;        // Use BF16 MMA1 for DFly2 base LM head when k >= 2 (default ON; rollback: --no-dfly-mma1 / --no-mma1)
+    ::strix::exec::PrefillTier prefill_tier = ::strix::exec::PrefillTier::exact;  // Prefill operand tier (exact keeps bit-changing IMMA off by default; fast/turbo admits tall-prefill IMMA)
 };
 
 using Hy4CudaOptions = ForwardOptions;
@@ -151,7 +153,10 @@ public:
     [[nodiscard]] bool mma1_r2_active() const noexcept;
     [[nodiscard]] bool fused_hc_expand_active() const noexcept;
     [[nodiscard]] bool whole_graphs_active() const noexcept;
+    [[nodiscard]] ::strix::exec::PrefillTier prefill_tier() const noexcept;
+    [[nodiscard]] const ::strix::exec::PrefillOperandPolicy& prefill_policy() const noexcept;
     [[nodiscard]] bool prefill_imma_active() const noexcept;
+    [[nodiscard]] bool prefill_q8_imma_active() const noexcept;
     void set_prefill_imma(bool on) noexcept;
     [[nodiscard]] bool parallel_csr_active() const noexcept;
     [[nodiscard]] std::uint32_t csr_max_blocks() const noexcept;
