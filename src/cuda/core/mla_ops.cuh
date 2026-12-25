@@ -25,13 +25,15 @@ cudaError_t enqueue_rmsnorm_bf16_double(const float* x, std::uint32_t in_stride,
                                         std::uint32_t width, float eps, cudaStream_t stream = nullptr);
 
 // Interleaved-pair BF16 RoPE (pairs (2j, 2j+1) at dim_offset within each head of [rows, heads, head_stride]).
-// Uses positions[r] if non-null, else pos0 + r. Matches strix::ops::rope::reference_apply(..., Round::bf16).
+// Uses positions[r] if non-null, else (*d_pos0 + r) if d_pos0 != nullptr, else (pos0 + r).
+// Matches strix::ops::rope::reference_apply(..., Round::bf16).
 cudaError_t enqueue_rope_interleaved_bf16(float* x, std::uint32_t rows, std::uint32_t heads,
                                           std::uint32_t row_stride, std::uint32_t head_stride,
                                           std::uint32_t dim_offset, std::uint32_t pairs,
                                           const float* cos_table, const float* sin_table,
                                           std::uint32_t pos0, const std::uint32_t* positions,
-                                          cudaStream_t stream = nullptr);
+                                          cudaStream_t stream = nullptr,
+                                          const std::uint32_t* d_pos0 = nullptr);
 
 // In-place BF16 rounding with optional broadcast bias [cols]: y[r, c] = bf16(y[r, c] + (bias ? bias[c] : 0)).
 cudaError_t enqueue_bf16_round_bias(float* y, const float* bias, std::uint32_t rows,
@@ -51,10 +53,12 @@ cudaError_t enqueue_add_bf16(const float* a, const float* b, float* out, std::si
                              cudaStream_t stream = nullptr);
 
 // Stores FP32 rows [rows, width] (stride src_stride) as BF16 uint16_t into cache at slot:
-//   ring_slots == 0 ? (pos0 + r) : ((pos0 + r) & (ring_slots - 1)).
+//   ring_slots == 0 ? (eff_pos0 + r) : ((eff_pos0 + r) & (ring_slots - 1)) [or % ring_slots],
+// where eff_pos0 = (d_pos0 != nullptr) ? *d_pos0 : pos0.
 cudaError_t enqueue_store_bf16_rows(const float* src, std::uint32_t src_stride, std::uint16_t* dst,
                                     std::uint32_t rows, std::uint32_t width, std::uint32_t pos0,
-                                    std::uint32_t ring_slots, cudaStream_t stream = nullptr);
+                                    std::uint32_t ring_slots, cudaStream_t stream = nullptr,
+                                    const std::uint32_t* d_pos0 = nullptr);
 
 // Batched multi-slot BF16 cache row store: row r writes into cache slice slot_ids[r] at position positions[r].
 cudaError_t enqueue_store_bf16_rows_batched(const float* src, std::uint32_t src_stride, std::uint16_t* dst,
@@ -124,8 +128,10 @@ struct MlaAttentionParams {
     const std::uint32_t* slot_ids = nullptr;     // optional [rows] cache slice index per row (batched multi-slot cohort)
     const std::uint32_t* positions = nullptr;    // optional [rows] token position per row (else pos0 + r)
     std::size_t latent_slot_stride = 0U;         // uint16 elements between slot slices in latent
-    std::uint32_t max_pos = 0U;                  // max(positions[0..rows-1]) when positions != nullptr
+    std::uint32_t max_pos = 0U;                  // max(positions[0..rows-1]) when positions != nullptr, or optional max pos bound with d_pos0
     std::uint32_t split_max_rows = 8U;           // max rows eligible for Split-KV scratch (default 8)
+    const std::uint32_t* d_pos0 = nullptr;       // optional device pointer to pos0 (graph-capturable; ignores scalar pos0 when non-null)
+    std::uint32_t split_max_kv = 0U;             // optional static KV upper bound for fixed num_splits when d_pos0 != nullptr (0 => max_pos+1 / window / max_splits)
 };
 
 cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stream = nullptr);
@@ -150,6 +156,8 @@ struct IndexerPoolParams {
     const std::uint32_t* group_ids = nullptr;    // optional [num_groups] group index per block (else first_group + blockIdx.x)
     std::size_t token_slot_stride = 0U;          // uint16 elements between slot slices in token_ring
     std::size_t group_slot_stride = 0U;          // uint16 elements between slot slices in group_keys
+    const std::uint32_t* d_pos0 = nullptr;       // optional device pointer to pos0 (graph-capturable; pools groups in [*d_pos0/4 .. (*d_pos0+rows)/4) when group_ids == nullptr)
+    std::uint32_t rows = 0U;                     // token rows stored at *d_pos0 when d_pos0 != nullptr (0 => pool num_groups starting at *d_pos0/4)
 };
 
 cudaError_t enqueue_indexer_pool_groups(const IndexerPoolParams& p, cudaStream_t stream = nullptr);
@@ -174,7 +182,8 @@ struct IndexerSelectParams {
     const std::uint32_t* slot_ids = nullptr;     // optional [rows] cache slice index per row
     const std::uint32_t* positions = nullptr;    // optional [rows] token position per row (else pos0 + r)
     std::size_t group_slot_stride = 0U;          // uint16 elements between slot slices in group_keys
-    std::uint32_t max_pos = 0U;                  // max(positions[0..rows-1]) when positions != nullptr
+    std::uint32_t max_pos = 0U;                  // max(positions[0..rows-1]) when positions != nullptr, or optional max pos bound with d_pos0 (0 => group_cap)
+    const std::uint32_t* d_pos0 = nullptr;       // optional device pointer to pos0 (graph-capturable; ignores scalar pos0 when non-null)
 };
 
 cudaError_t enqueue_indexer_score_select(const IndexerSelectParams& p, cudaStream_t stream = nullptr);

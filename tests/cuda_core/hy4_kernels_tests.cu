@@ -1766,6 +1766,446 @@ void test_mla_ops_parity(std::mt19937& rng) {
     }
 }
 
+// ============================================================================================================
+// Test 7B: Device-pointer d_pos0 CUDA Graph replay parity (0 ULP vs eager scalar pos0 across pos=0,17,511,520,2048)
+// ============================================================================================================
+
+void test_mla_ops_dpos0_graph_parity(std::mt19937& rng) {
+    constexpr std::uint32_t kMaxCtx = 2064U;
+    constexpr std::uint32_t kGroupCap = kMaxCtx / 4U;  // 516 groups (> 512 at pos=2048)
+    constexpr std::uint32_t kH = 32U;
+    constexpr std::uint32_t kQkHead = 256U;
+    constexpr std::uint32_t kQkNope = 192U;
+    constexpr std::uint32_t kRope = 64U;
+    constexpr std::uint32_t kLat = 512U;
+    constexpr std::uint32_t kRow = kLat + kRope;       // 576
+    constexpr std::uint32_t kSwaWin = 512U;
+    constexpr std::uint32_t kSwaRing = 512U;
+    constexpr std::uint32_t kIdxDim = 128U;
+    constexpr std::uint32_t kIdxHeads = 16U;
+    constexpr std::uint32_t kIdxRatio = 4U;
+    constexpr std::uint32_t kPickGroups = 511U;
+    constexpr std::uint32_t kListStride = 2048U;
+    constexpr std::uint32_t kTokenRing = 512U;
+    constexpr std::uint32_t kMaxSplits = 16U;
+    constexpr std::uint32_t kSharedCnt = 140U;
+    constexpr float kScale = 0.0625F;
+    constexpr float kHeadScale = 0.0220970869F;
+    constexpr float kRmsEps = 1e-5F;
+    constexpr std::array<std::uint32_t, 5> kPositions = {0U, 17U, 511U, 520U, 2048U};
+
+    std::normal_distribution<float> nd(0.0F, 0.7F);
+
+    // Deterministic RoPE tables [kMaxCtx, 32] (BF16-valued FP32)
+    std::vector<float> h_cos(std::size_t{kMaxCtx} * 32U);
+    std::vector<float> h_sin(std::size_t{kMaxCtx} * 32U);
+    for (std::uint32_t p = 0; p < kMaxCtx; ++p) {
+        for (std::uint32_t j = 0; j < 32U; ++j) {
+            const double inv_freq = std::pow(1e7, -2.0 * static_cast<double>(j) / 64.0);
+            const double ang = static_cast<double>(p) * inv_freq;
+            h_cos[std::size_t{p} * 32U + j] = strix::numeric::round_to_bf16(static_cast<float>(std::cos(ang)));
+            h_sin[std::size_t{p} * 32U + j] = strix::numeric::round_to_bf16(static_cast<float>(std::sin(ang)));
+        }
+    }
+
+    // Shared static weights & pre-filled cache initial states
+    const auto h_w_val = make_q8_blocks(kIdxDim, kIdxDim, rng);
+    const auto h_w_gate = make_q8_blocks(kIdxDim, kIdxDim, rng);
+    std::vector<float> h_ape(std::size_t{kIdxRatio} * kIdxDim);
+    std::vector<float> h_norm_w(kIdxDim);
+    std::vector<float> h_sinks(kH);
+    for (float& v : h_ape) v = nd(rng) * 0.25F;
+    for (float& v : h_norm_w) v = 0.8F + std::abs(nd(rng)) * 0.4F;
+    for (float& v : h_sinks) v = nd(rng) * 0.5F;
+
+    std::vector<std::uint16_t> h_lat_init(std::size_t{kMaxCtx} * kRow);
+    std::vector<std::uint16_t> h_swa_init(std::size_t{kSwaRing} * kRow);
+    std::vector<std::uint16_t> h_tk_init(std::size_t{kTokenRing} * kIdxDim);
+    std::vector<std::uint16_t> h_gk_init(std::size_t{kGroupCap} * kIdxDim);
+    for (auto& v : h_lat_init) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.4F);
+    for (auto& v : h_swa_init) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.4F);
+    for (auto& v : h_tk_init) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.4F);
+    for (auto& v : h_gk_init) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.4F);
+
+    std::vector<std::uint32_t> h_shared_list(kListStride, 0U);
+    for (std::uint32_t i = 0; i < kSharedCnt; ++i) h_shared_list[i] = (i * 11U) % kMaxCtx;
+    const std::uint32_t h_shared_cnt = kSharedCnt;
+
+    DevBuf d_cos(h_cos.size() * 4ULL), d_sin(h_sin.size() * 4ULL),
+        d_w_val(h_w_val.size()), d_w_gate(h_w_gate.size()),
+        d_ape(h_ape.size() * 4ULL), d_norm_w(h_norm_w.size() * 4ULL),
+        d_sinks(h_sinks.size() * 4ULL),
+        d_shared_list(h_shared_list.size() * 4ULL), d_shared_cnt(4ULL);
+    d_cos.upload(h_cos.data(), d_cos.bytes);
+    d_sin.upload(h_sin.data(), d_sin.bytes);
+    d_w_val.upload(h_w_val.data(), d_w_val.bytes);
+    d_w_gate.upload(h_w_gate.data(), d_w_gate.bytes);
+    d_ape.upload(h_ape.data(), d_ape.bytes);
+    d_norm_w.upload(h_norm_w.data(), d_norm_w.bytes);
+    d_sinks.upload(h_sinks.data(), d_sinks.bytes);
+    d_shared_list.upload(h_shared_list.data(), d_shared_list.bytes);
+    d_shared_cnt.upload(&h_shared_cnt, 4ULL);
+
+    auto run_for_rows = [&](std::uint32_t R) {
+        DevBuf d_pos0(4ULL);
+        // Parallel buffers for graphed (g) and eager scalar (ref) execution.
+        DevBuf d_q_g(std::size_t{R} * kH * kQkHead * 4ULL), d_q_ref(std::size_t{R} * kH * kQkHead * 4ULL),
+            d_ckv_g(std::size_t{R} * kRow * 4ULL), d_ckv_ref(std::size_t{R} * kRow * 4ULL),
+            d_ik_g(std::size_t{R} * kIdxDim * 4ULL), d_ik_ref(std::size_t{R} * kIdxDim * 4ULL),
+            d_iq_g(std::size_t{R} * kIdxHeads * kIdxDim * 4ULL), d_iq_ref(std::size_t{R} * kIdxHeads * kIdxDim * 4ULL),
+            d_hw_g(std::size_t{R} * kIdxHeads * 4ULL), d_hw_ref(std::size_t{R} * kIdxHeads * 4ULL),
+            d_qt_g(std::size_t{R} * kH * kRow * 2ULL), d_qt_ref(std::size_t{R} * kH * kRow * 2ULL),
+            d_lat_g(h_lat_init.size() * 2ULL), d_lat_ref(h_lat_init.size() * 2ULL),
+            d_swa_g(h_swa_init.size() * 2ULL), d_swa_ref(h_swa_init.size() * 2ULL),
+            d_tk_g(h_tk_init.size() * 2ULL), d_tk_ref(h_tk_init.size() * 2ULL),
+            d_gk_g(h_gk_init.size() * 2ULL), d_gk_ref(h_gk_init.size() * 2ULL),
+            d_skeys_g(std::size_t{R} * kGroupCap * 4ULL), d_skeys_ref(std::size_t{R} * kGroupCap * 4ULL),
+            d_lists_g(std::size_t{R} * kListStride * 4ULL), d_lists_ref(std::size_t{R} * kListStride * 4ULL),
+            d_counts_g(std::size_t{R} * 4ULL), d_counts_ref(std::size_t{R} * 4ULL),
+            d_sm_g(std::size_t{R} * kH * kMaxSplits * 4ULL), d_sm_ref(std::size_t{R} * kH * kMaxSplits * 4ULL),
+            d_sl_g(std::size_t{R} * kH * kMaxSplits * 4ULL), d_sl_ref(std::size_t{R} * kH * kMaxSplits * 4ULL),
+            d_so_g(std::size_t{R} * kH * kMaxSplits * kLat * 4ULL), d_so_ref(std::size_t{R} * kH * kMaxSplits * kLat * 4ULL),
+            d_odense_g(std::size_t{R} * kH * kLat * 4ULL), d_odense_ref(std::size_t{R} * kH * kLat * 4ULL),
+            d_oswa_g(std::size_t{R} * kH * kLat * 4ULL), d_oswa_ref(std::size_t{R} * kH * kLat * 4ULL),
+            d_osparse_g(std::size_t{R} * kH * kLat * 4ULL), d_osparse_ref(std::size_t{R} * kH * kLat * 4ULL),
+            d_oshared_g(std::size_t{R} * kH * kLat * 4ULL), d_oshared_ref(std::size_t{R} * kH * kLat * 4ULL);
+
+        d_lat_g.upload(h_lat_init.data(), d_lat_g.bytes);
+        d_lat_ref.upload(h_lat_init.data(), d_lat_ref.bytes);
+        d_swa_g.upload(h_swa_init.data(), d_swa_g.bytes);
+        d_swa_ref.upload(h_swa_init.data(), d_swa_ref.bytes);
+        d_tk_g.upload(h_tk_init.data(), d_tk_g.bytes);
+        d_tk_ref.upload(h_tk_init.data(), d_tk_ref.bytes);
+        d_gk_g.upload(h_gk_init.data(), d_gk_g.bytes);
+        d_gk_ref.upload(h_gk_init.data(), d_gk_ref.bytes);
+
+        // Poison *d_pos0 during graph capture to prove capture never reads or bakes *d_pos0.
+        const std::uint32_t sentinel_pos = 0xDEAD0001U;
+        d_pos0.upload(&sentinel_pos, 4ULL);
+
+        cudaStream_t gs = nullptr;
+        ck(cudaStreamCreate(&gs), "dpos0 graph stream");
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t graph_exec = nullptr;
+
+        ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal), "dpos0 begin capture");
+        {
+            const std::uint32_t* dp = d_pos0.as<std::uint32_t>();
+            // 1. RoPE on Q, K, and Indexer Q
+            ck(cuda_mla::enqueue_rope_interleaved_bf16(
+                   d_q_g.as<float>(), R, kH, kH * kQkHead, kQkHead, kQkNope, kRope / 2U,
+                   d_cos.as<float>(), d_sin.as<float>(), 99999U, nullptr, gs, dp),
+               "graph q rope");
+            ck(cuda_mla::enqueue_rope_interleaved_bf16(
+                   d_ckv_g.as<float>(), R, 1U, kRow, kRow, kLat, kRope / 2U,
+                   d_cos.as<float>(), d_sin.as<float>(), 99999U, nullptr, gs, dp),
+               "graph k rope");
+            ck(cuda_mla::enqueue_rope_interleaved_bf16(
+                   d_iq_g.as<float>(), R, kIdxHeads, kIdxHeads * kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U,
+                   d_cos.as<float>(), d_sin.as<float>(), 99999U, nullptr, gs, dp),
+               "graph iq rope");
+
+            // 2. Store BF16 rows into dense latent, SWA ring latent, and indexer token ring
+            ck(cuda_mla::enqueue_store_bf16_rows(
+                   d_ckv_g.as<float>(), kRow, d_lat_g.as<std::uint16_t>(), R, kRow, 99999U, 0U, gs, dp),
+               "graph store dense latent");
+            ck(cuda_mla::enqueue_store_bf16_rows(
+                   d_ckv_g.as<float>(), kRow, d_swa_g.as<std::uint16_t>(), R, kRow, 99999U, kSwaRing, gs, dp),
+               "graph store swa latent");
+            ck(cuda_mla::enqueue_store_bf16_rows(
+                   d_ik_g.as<float>(), kIdxDim, d_tk_g.as<std::uint16_t>(), R, kIdxDim, 99999U, kTokenRing, gs, dp),
+               "graph store token ring");
+
+            // 3. Indexer group pooling (no-op unless [*d_pos0 .. *d_pos0+R) closes a 4-token group)
+            cuda_mla::IndexerPoolParams pp{};
+            pp.token_ring = d_tk_g.as<std::uint16_t>();
+            pp.ring_slots = kTokenRing;
+            pp.w_value_q8 = d_w_val.as<std::uint8_t>();
+            pp.w_gate_q8 = d_w_gate.as<std::uint8_t>();
+            pp.ape = d_ape.as<float>();
+            pp.norm_w = d_norm_w.as<float>();
+            pp.cos_table = d_cos.as<float>();
+            pp.sin_table = d_sin.as<float>();
+            pp.group_keys = d_gk_g.as<std::uint16_t>();
+            pp.rms_eps = kRmsEps;
+            pp.d_pos0 = dp;
+            pp.rows = R;
+            ck(cuda_mla::enqueue_indexer_pool_groups(pp, gs), "graph indexer pool");
+
+            // 4. Indexer score & radix top-K select (test explicit max_pos on R=1 and group_cap fallback on R>1)
+            cuda_mla::IndexerSelectParams sp{};
+            sp.group_keys = d_gk_g.as<std::uint16_t>();
+            sp.iq = d_iq_g.as<float>();
+            sp.hw = d_hw_g.as<float>();
+            sp.score_keys = d_skeys_g.as<std::uint32_t>();
+            sp.lists = d_lists_g.as<std::uint32_t>();
+            sp.counts = d_counts_g.as<std::uint32_t>();
+            sp.rows = R;
+            sp.pos0 = 99999U;
+            sp.group_cap = kGroupCap;
+            sp.pick_groups = kPickGroups;
+            sp.ratio = kIdxRatio;
+            sp.list_stride = kListStride;
+            sp.head_scale = kHeadScale;
+            sp.max_pos = (R == 1U) ? (2048U + R - 1U) : 0U;
+            sp.d_pos0 = dp;
+            ck(cuda_mla::enqueue_indexer_score_select(sp, gs), "graph indexer select");
+
+            // 5a. MLA attention: dense causal (fixed num_splits at capture; empty splits early-return l=0)
+            cuda_mla::MlaAttentionParams ap{};
+            ap.qt = d_qt_g.as<std::uint16_t>();
+            ap.latent = d_lat_g.as<std::uint16_t>();
+            ap.sinks = d_sinks.as<float>();
+            ap.out = d_odense_g.as<float>();
+            ap.split_m = d_sm_g.as<float>();
+            ap.split_l = d_sl_g.as<float>();
+            ap.split_o = d_so_g.as<float>();
+            ap.rows = R;
+            ap.heads = kH;
+            ap.pos0 = 99999U;
+            ap.window = 0U;
+            ap.ring_mask = 0U;
+            ap.max_splits = kMaxSplits;
+            ap.scale = kScale;
+            ap.d_pos0 = dp;
+            ap.split_max_kv = (R == 1U) ? 0U : (2048U + R);
+            ck(cuda_mla::enqueue_mla_attention(ap, gs), "graph mla dense");
+
+            // 5b. MLA attention: SWA sliding-window ring (window=512, ring_mask=511)
+            cuda_mla::MlaAttentionParams ap_swa = ap;
+            ap_swa.latent = d_swa_g.as<std::uint16_t>();
+            ap_swa.out = d_oswa_g.as<float>();
+            ap_swa.window = kSwaWin;
+            ap_swa.ring_mask = kSwaRing - 1U;
+            ap_swa.split_max_kv = 0U;
+            ck(cuda_mla::enqueue_mla_attention(ap_swa, gs), "graph mla swa");
+
+            // 5c. MLA attention: per-row sparse using the in-graph indexer lists/counts
+            cuda_mla::MlaAttentionParams ap_sp = ap;
+            ap_sp.out = d_osparse_g.as<float>();
+            ap_sp.sparse_lists = d_lists_g.as<std::uint32_t>();
+            ap_sp.sparse_counts = d_counts_g.as<std::uint32_t>();
+            ap_sp.list_stride = kListStride;
+            ap_sp.split_max_kv = 0U;
+            ck(cuda_mla::enqueue_mla_attention(ap_sp, gs), "graph mla sparse");
+
+            // 5d. MLA attention: shared_sparse_list DFly2 mode (causal suffix pos0..pos0+r uses *d_pos0)
+            cuda_mla::MlaAttentionParams ap_sh = ap;
+            ap_sh.out = d_oshared_g.as<float>();
+            ap_sh.sparse_lists = d_shared_list.as<std::uint32_t>();
+            ap_sh.sparse_counts = d_shared_cnt.as<std::uint32_t>();
+            ap_sh.list_stride = kListStride;
+            ap_sh.shared_sparse_list = true;
+            ap_sh.split_max_kv = 0U;
+            ck(cuda_mla::enqueue_mla_attention(ap_sh, gs), "graph mla shared sparse");
+        }
+        ck(cudaStreamEndCapture(gs, &graph), "dpos0 end capture");
+        ck(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), "dpos0 instantiate");
+
+        bool saw_group_pool = false;
+        bool saw_sparse_select = false;
+
+        for (const std::uint32_t pos : kPositions) {
+            // Fresh deterministic inputs for this replay step
+            std::vector<float> h_q(std::size_t{R} * kH * kQkHead);
+            std::vector<float> h_ckv(std::size_t{R} * kRow);
+            std::vector<float> h_ik(std::size_t{R} * kIdxDim);
+            std::vector<float> h_iq(std::size_t{R} * kIdxHeads * kIdxDim);
+            std::vector<float> h_hw(std::size_t{R} * kIdxHeads);
+            std::vector<std::uint16_t> h_qt(std::size_t{R} * kH * kRow);
+            for (float& v : h_q) v = strix::numeric::round_to_bf16(nd(rng));
+            for (float& v : h_ckv) v = strix::numeric::round_to_bf16(nd(rng));
+            for (float& v : h_ik) v = strix::numeric::round_to_bf16(nd(rng));
+            for (float& v : h_iq) v = strix::numeric::round_to_bf16(nd(rng));
+            for (float& v : h_hw) v = nd(rng) * 0.5F;
+            for (auto& v : h_qt) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.4F);
+
+            d_q_g.upload(h_q.data(), d_q_g.bytes);
+            d_q_ref.upload(h_q.data(), d_q_ref.bytes);
+            d_ckv_g.upload(h_ckv.data(), d_ckv_g.bytes);
+            d_ckv_ref.upload(h_ckv.data(), d_ckv_ref.bytes);
+            d_ik_g.upload(h_ik.data(), d_ik_g.bytes);
+            d_ik_ref.upload(h_ik.data(), d_ik_ref.bytes);
+            d_iq_g.upload(h_iq.data(), d_iq_g.bytes);
+            d_iq_ref.upload(h_iq.data(), d_iq_ref.bytes);
+            d_hw_g.upload(h_hw.data(), d_hw_g.bytes);
+            d_hw_ref.upload(h_hw.data(), d_hw_ref.bytes);
+            d_qt_g.upload(h_qt.data(), d_qt_g.bytes);
+            d_qt_ref.upload(h_qt.data(), d_qt_ref.bytes);
+
+            const auto gk_before = d_gk_g.download<std::uint16_t>(h_gk_init.size());
+
+            // Replay captured graph WITHOUT recapturing: only update *d_pos0!
+            ck(cudaMemcpyAsync(d_pos0.ptr, &pos, sizeof(pos), cudaMemcpyHostToDevice, gs), "update d_pos0");
+            ck(cudaGraphLaunch(graph_exec, gs), "launch dpos0 graph");
+
+            // Eager scalar pos0 reference (d_pos0 == nullptr)
+            ck(cuda_mla::enqueue_rope_interleaved_bf16(
+                   d_q_ref.as<float>(), R, kH, kH * kQkHead, kQkHead, kQkNope, kRope / 2U,
+                   d_cos.as<float>(), d_sin.as<float>(), pos, nullptr, gs),
+               "eager q rope");
+            ck(cuda_mla::enqueue_rope_interleaved_bf16(
+                   d_ckv_ref.as<float>(), R, 1U, kRow, kRow, kLat, kRope / 2U,
+                   d_cos.as<float>(), d_sin.as<float>(), pos, nullptr, gs),
+               "eager k rope");
+            ck(cuda_mla::enqueue_rope_interleaved_bf16(
+                   d_iq_ref.as<float>(), R, kIdxHeads, kIdxHeads * kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U,
+                   d_cos.as<float>(), d_sin.as<float>(), pos, nullptr, gs),
+               "eager iq rope");
+            ck(cuda_mla::enqueue_store_bf16_rows(
+                   d_ckv_ref.as<float>(), kRow, d_lat_ref.as<std::uint16_t>(), R, kRow, pos, 0U, gs),
+               "eager store dense latent");
+            ck(cuda_mla::enqueue_store_bf16_rows(
+                   d_ckv_ref.as<float>(), kRow, d_swa_ref.as<std::uint16_t>(), R, kRow, pos, kSwaRing, gs),
+               "eager store swa latent");
+            ck(cuda_mla::enqueue_store_bf16_rows(
+                   d_ik_ref.as<float>(), kIdxDim, d_tk_ref.as<std::uint16_t>(), R, kIdxDim, pos, kTokenRing, gs),
+               "eager store token ring");
+
+            const std::uint32_t g_first = pos / kIdxRatio;
+            const std::uint32_t g_end = (pos + R) / kIdxRatio;
+            if (g_end > g_first) {
+                cuda_mla::IndexerPoolParams pp{};
+                pp.token_ring = d_tk_ref.as<std::uint16_t>();
+                pp.ring_slots = kTokenRing;
+                pp.w_value_q8 = d_w_val.as<std::uint8_t>();
+                pp.w_gate_q8 = d_w_gate.as<std::uint8_t>();
+                pp.ape = d_ape.as<float>();
+                pp.norm_w = d_norm_w.as<float>();
+                pp.cos_table = d_cos.as<float>();
+                pp.sin_table = d_sin.as<float>();
+                pp.group_keys = d_gk_ref.as<std::uint16_t>();
+                pp.first_group = g_first;
+                pp.num_groups = g_end - g_first;
+                pp.rms_eps = kRmsEps;
+                ck(cuda_mla::enqueue_indexer_pool_groups(pp, gs), "eager indexer pool");
+            }
+
+            cuda_mla::IndexerSelectParams sp{};
+            sp.group_keys = d_gk_ref.as<std::uint16_t>();
+            sp.iq = d_iq_ref.as<float>();
+            sp.hw = d_hw_ref.as<float>();
+            sp.score_keys = d_skeys_ref.as<std::uint32_t>();
+            sp.lists = d_lists_ref.as<std::uint32_t>();
+            sp.counts = d_counts_ref.as<std::uint32_t>();
+            sp.rows = R;
+            sp.pos0 = pos;
+            sp.group_cap = kGroupCap;
+            sp.pick_groups = kPickGroups;
+            sp.ratio = kIdxRatio;
+            sp.list_stride = kListStride;
+            sp.head_scale = kHeadScale;
+            ck(cuda_mla::enqueue_indexer_score_select(sp, gs), "eager indexer select");
+
+            cuda_mla::MlaAttentionParams ap{};
+            ap.qt = d_qt_ref.as<std::uint16_t>();
+            ap.latent = d_lat_ref.as<std::uint16_t>();
+            ap.sinks = d_sinks.as<float>();
+            ap.out = d_odense_ref.as<float>();
+            ap.split_m = d_sm_ref.as<float>();
+            ap.split_l = d_sl_ref.as<float>();
+            ap.split_o = d_so_ref.as<float>();
+            ap.rows = R;
+            ap.heads = kH;
+            ap.pos0 = pos;
+            ap.window = 0U;
+            ap.ring_mask = 0U;
+            ap.max_splits = kMaxSplits;
+            ap.scale = kScale;
+            ck(cuda_mla::enqueue_mla_attention(ap, gs), "eager mla dense");
+
+            cuda_mla::MlaAttentionParams ap_swa = ap;
+            ap_swa.latent = d_swa_ref.as<std::uint16_t>();
+            ap_swa.out = d_oswa_ref.as<float>();
+            ap_swa.window = kSwaWin;
+            ap_swa.ring_mask = kSwaRing - 1U;
+            ck(cuda_mla::enqueue_mla_attention(ap_swa, gs), "eager mla swa");
+
+            cuda_mla::MlaAttentionParams ap_sp = ap;
+            ap_sp.out = d_osparse_ref.as<float>();
+            ap_sp.sparse_lists = d_lists_ref.as<std::uint32_t>();
+            ap_sp.sparse_counts = d_counts_ref.as<std::uint32_t>();
+            ap_sp.list_stride = kListStride;
+            ck(cuda_mla::enqueue_mla_attention(ap_sp, gs), "eager mla sparse");
+
+            cuda_mla::MlaAttentionParams ap_sh = ap;
+            ap_sh.out = d_oshared_ref.as<float>();
+            ap_sh.sparse_lists = d_shared_list.as<std::uint32_t>();
+            ap_sh.sparse_counts = d_shared_cnt.as<std::uint32_t>();
+            ap_sh.list_stride = kListStride;
+            ap_sh.shared_sparse_list = true;
+            ck(cuda_mla::enqueue_mla_attention(ap_sh, gs), "eager mla shared sparse");
+
+            ck(cudaStreamSynchronize(gs), "dpos0 replay sync");
+
+            const std::string tag = "d_pos0 graph (R=" + std::to_string(R) + ", pos=" + std::to_string(pos) + ")";
+            const auto q_d = compare_f32(d_q_ref.download<float>(h_q.size()), d_q_g.download<float>(h_q.size())).bit_diffs;
+            const auto k_d = compare_f32(d_ckv_ref.download<float>(h_ckv.size()), d_ckv_g.download<float>(h_ckv.size())).bit_diffs;
+            const auto iq_d = compare_f32(d_iq_ref.download<float>(h_iq.size()), d_iq_g.download<float>(h_iq.size())).bit_diffs;
+            expect(q_d == 0U && k_d == 0U && iq_d == 0U,
+                   tag + ": RoPE bit_diffs q=" + std::to_string(q_d) + " k=" + std::to_string(k_d) +
+                       " iq=" + std::to_string(iq_d));
+
+            const auto lat_ref_h = d_lat_ref.download<std::uint16_t>(h_lat_init.size());
+            const auto lat_g_h = d_lat_g.download<std::uint16_t>(h_lat_init.size());
+            const auto swa_ref_h = d_swa_ref.download<std::uint16_t>(h_swa_init.size());
+            const auto swa_g_h = d_swa_g.download<std::uint16_t>(h_swa_init.size());
+            const auto tk_ref_h = d_tk_ref.download<std::uint16_t>(h_tk_init.size());
+            const auto tk_g_h = d_tk_g.download<std::uint16_t>(h_tk_init.size());
+            const auto gk_ref_h = d_gk_ref.download<std::uint16_t>(h_gk_init.size());
+            const auto gk_g_h = d_gk_g.download<std::uint16_t>(h_gk_init.size());
+            expect(lat_ref_h == lat_g_h, tag + ": dense latent cache mismatch");
+            expect(swa_ref_h == swa_g_h, tag + ": SWA ring latent cache mismatch");
+            expect(tk_ref_h == tk_g_h, tag + ": indexer token ring mismatch");
+            expect(gk_ref_h == gk_g_h, tag + ": indexer group_keys mismatch");
+            if (g_end > g_first && gk_g_h != gk_before) saw_group_pool = true;
+            if (g_end == g_first) expect(gk_g_h == gk_before, tag + ": non-closing pos modified group_keys");
+
+            const auto cnt_ref_h = d_counts_ref.download<std::uint32_t>(R);
+            const auto cnt_g_h = d_counts_g.download<std::uint32_t>(R);
+            const auto lst_ref_h = d_lists_ref.download<std::uint32_t>(std::size_t{R} * kListStride);
+            const auto lst_g_h = d_lists_g.download<std::uint32_t>(std::size_t{R} * kListStride);
+            expect(cnt_ref_h == cnt_g_h, tag + ": indexer counts mismatch");
+            bool list_ok = true;
+            for (std::uint32_t r = 0; r < R; ++r) {
+                for (std::uint32_t i = 0; i < cnt_ref_h[r]; ++i) {
+                    if (lst_ref_h[std::size_t{r} * kListStride + i] != lst_g_h[std::size_t{r} * kListStride + i]) {
+                        list_ok = false;
+                        break;
+                    }
+                }
+            }
+            expect(list_ok, tag + ": indexer selected lists mismatch");
+            if (pos >= 2048U) {
+                expect(cnt_g_h[0] == kPickGroups * kIdxRatio + 1U, tag + ": expected radix top-511 sparse count=2045");
+                saw_sparse_select = true;
+            }
+
+            const std::size_t out_n = std::size_t{R} * kH * kLat;
+            const auto d_diff = compare_f32(d_odense_ref.download<float>(out_n), d_odense_g.download<float>(out_n)).bit_diffs;
+            const auto s_diff = compare_f32(d_oswa_ref.download<float>(out_n), d_oswa_g.download<float>(out_n)).bit_diffs;
+            const auto p_diff = compare_f32(d_osparse_ref.download<float>(out_n), d_osparse_g.download<float>(out_n)).bit_diffs;
+            const auto sh_diff = compare_f32(d_oshared_ref.download<float>(out_n), d_oshared_g.download<float>(out_n)).bit_diffs;
+            expect(d_diff == 0U && s_diff == 0U && p_diff == 0U && sh_diff == 0U,
+                   tag + ": MLA attn 0-ULP mismatch (dense=" + std::to_string(d_diff) +
+                       " swa=" + std::to_string(s_diff) + " sparse=" + std::to_string(p_diff) +
+                       " shared=" + std::to_string(sh_diff) + ")");
+        }
+
+        expect(saw_group_pool, "d_pos0 graph (R=" + std::to_string(R) + "): never exercised closed group pooling");
+        expect(saw_sparse_select, "d_pos0 graph (R=" + std::to_string(R) + "): never exercised sparse radix selection");
+
+        ck(cudaGraphExecDestroy(graph_exec), "dpos0 destroy exec");
+        ck(cudaGraphDestroy(graph), "dpos0 destroy graph");
+        ck(cudaStreamDestroy(gs), "dpos0 destroy stream");
+        std::cout << "[PASS] mla_ops d_pos0 single-graph replay (R=" << R
+                  << ", pos=0,17,511,520,2048): 0-ULP bit-exact across RoPE/store/pool/select/MLA(dense+SWA+sparse+shared)\n";
+    };
+
+    run_for_rows(1U);
+    run_for_rows(4U);
+}
+
 // Test-local reference copy of the legacy t == 0 serial CSR builder for head-to-head R=2048 timing & 0-diff parity.
 __global__ __launch_bounds__(256) void serial_ref_build_prefill_csr_kernel(
     const std::uint32_t* __restrict__ routes, std::uint32_t rows, std::uint32_t top_k,
@@ -3030,6 +3470,7 @@ int main(int argc, char** argv) {
         test_dfly2_block_chain_parity(rng);
         test_wave_b1_dense_and_q8_a8_parity(rng);
         test_mla_ops_parity(rng);
+        test_mla_ops_dpos0_graph_parity(rng);
         test_int4_g128_prefill_r2048_scaling(rng);
         if (!check_only) {
             if (prefill_r2048_only) {
