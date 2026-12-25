@@ -5,9 +5,9 @@
 #include "quant_kernels.cuh"
 
 #include "cuda/core/mamba2_cuda.cuh"
+#include "strix/env_flags.hpp"
 #ifdef STRIX_HAS_CUDA_CORE_KERNELS
 #include "cuda/core/head_screened.cuh"
-#include "strix/env_flags.hpp"
 #endif
 
 #include <cublas_v2.h>
@@ -271,6 +271,11 @@ struct strix::nemotron_cascade3::CudaEngine::Impl {
     std::uint32_t* h_pinned_sorted_tok_idx = nullptr; // [chunk * K]
     std::uint32_t* h_pinned_tok_to_sorted = nullptr;  // [chunk * K]
 
+    // Lazily allocated pointer tables for BF16 cublasGemmBatchedEx ([6 * E]: up A/B/C, down A/B/C).
+    void** d_moe_grp_ptrs = nullptr;
+    void** h_pinned_moe_grp_ptrs = nullptr;
+    std::uint32_t moe_grp_ptrs_experts = 0U;
+
     std::vector<void*> device_allocations;
 
     void* alloc_device(std::size_t bytes) {
@@ -325,6 +330,7 @@ struct strix::nemotron_cascade3::CudaEngine::Impl {
         if (h_pinned_sorted_tok_idx != nullptr) (void)cudaFreeHost(h_pinned_sorted_tok_idx);
         if (h_pinned_tok_to_sorted != nullptr) (void)cudaFreeHost(h_pinned_tok_to_sorted);
         if (h_pinned_sorted_expert_idx != nullptr) (void)cudaFreeHost(h_pinned_sorted_expert_idx);
+        if (h_pinned_moe_grp_ptrs != nullptr) (void)cudaFreeHost(h_pinned_moe_grp_ptrs);
         for (void* p : device_allocations) {
             if (p != nullptr) (void)cudaFree(p);
         }
