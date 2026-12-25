@@ -131,7 +131,10 @@ PrefixCache::PrefixCache(Policy policy, std::shared_ptr<PrefixStateCache> owner)
                           ? make_cache_owner(policy.max_bytes, nullptr, PrefixCacheRetention::fair)
                           : make_cache_owner(policy.max_bytes))),
       scope_(owner_->new_scope()) {}
-PrefixCache::~PrefixCache() { owner_->remove(scope_, [](const auto&) { return true; }); }
+PrefixCache::~PrefixCache() {
+  owner_->set_scope_eviction_observer(scope_, {});
+  owner_->remove(scope_, [](const auto&) { return true; }, false, false);
+}
 PrefixEntryPolicy PrefixCache::retention(bool strict) const {
   return {scope_, policy_.max_bytes, policy_.max_entries, policy_.eviction == EvictionPolicy::fifo,
       !strict && !policy_.completed_turns && policy_.retain_one_oversize, policy_.pin_leases};
@@ -301,6 +304,12 @@ std::size_t PrefixCache::purge_prefixes(std::span<const std::uint32_t> prompt, c
   });
   return removed;
 }
+std::size_t PrefixCache::clear(bool notify) noexcept {
+  return owner_->remove(scope_, [](const auto&) { return true; }, false, notify);
+}
+void PrefixCache::set_eviction_observer(PrefixStateCache::ScopeEvictionObserver observer) {
+  owner_->set_scope_eviction_observer(scope_, std::move(observer));
+}
 bool PrefixCache::unpin(const std::string& keep) { return owner_->unpin(scope_, keep); }
 
 std::shared_ptr<const PrefixSnapshot> PrefixCache::lookup(
@@ -433,7 +442,7 @@ std::shared_ptr<const PrefixSnapshot> PrefixCache::find(
 
 NamedStateCache::NamedStateCache(std::uint64_t bytes, std::uint64_t entries, std::shared_ptr<PrefixStateCache> owner)
     : owner_(owner ? std::move(owner) : make_cache_owner(bytes)), policy_{owner_->new_scope(), bytes, entries, false, false} {}
-NamedStateCache::~NamedStateCache() { owner_->remove(policy_.scope, [](const auto&) { return true; }); }
+NamedStateCache::~NamedStateCache() { owner_->remove(policy_.scope, [](const auto&) { return true; }, false, false); }
 std::uint64_t NamedStateCache::bytes() const noexcept { return owner_->retained_charge(policy_.scope); }
 std::uint64_t NamedStateCache::evictions() const noexcept { return owner_->scope_evictions(policy_.scope); }
 const std::map<std::string, NamedStateCache::Entry>& NamedStateCache::entries() const noexcept {

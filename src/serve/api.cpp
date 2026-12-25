@@ -16,6 +16,7 @@
 #include "strix/serve/tool_call_stream.hpp"
 #include "strix/serve/message_starts.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
+#include "strix/serve/prefix_route_hash.hpp"
 #include "strix/serve/constraint_selection.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/power/sampler.hpp"
@@ -1961,6 +1962,20 @@ struct ApiService::Impl {
         job.trace_emissions = trace_emissions;
         job.family_context = std::move(context);
         job.constraint = std::move(spec);
+        if (api_request_scope) {
+            std::size_t block_bytes = kDefaultPrefixRouteBlockBytes;
+            const auto block_hdr = api_request_scope->request.header(kPrefixBlockBytesHeader);
+            if (!block_hdr.empty()) {
+                std::size_t parsed_block = 0;
+                const auto* begin = block_hdr.data();
+                const auto* end = begin + block_hdr.size();
+                const auto res = std::from_chars(begin, end, parsed_block, 10);
+                if (res.ec == std::errc{} && res.ptr == end && parsed_block != 0U) block_bytes = parsed_block;
+            }
+            job.prefix_route_chains = prefix_route_chains_from_json(
+                body, api_request_scope->request.body, block_bytes, kMaxPrefixRouteChainsPerRequest);
+            job.prefix_route_chains_tracked = true;
+        }
         if (const auto* policy = body.find("state_cache")) {
             const auto* retain = policy->is_object() ? policy->find("retain") : nullptr;
             if (!retain || !retain->is_bool())

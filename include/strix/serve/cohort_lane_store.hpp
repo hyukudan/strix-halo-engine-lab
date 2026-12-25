@@ -16,6 +16,7 @@
 //   ends complete keeps its whole committed state, sealed with its turn metadata, and only a request naming the SAME
 //   conversation / template / topology restores it. An owner can opt into ordinary prompt prefixes under the same budget.
 // Requests with reuse = false never restore; retain = false never capture.
+#include "strix/serve/api.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/prefix_cache.hpp"
@@ -195,6 +196,17 @@ public:
                    std::vector<CohortTurnAttachment>* attachments = nullptr);
     // Removes the protection of a kept name (the entry stays until evicted). False = no such name.
     bool unpin(const std::string& keep);
+    // Manually purges cached prefixes matching `prompt` (advancing eviction telemetry when any are removed).
+    std::size_t purge_prefixes(std::span<const std::uint32_t> prompt) noexcept;
+    // Manually drops all cached prefixes and resident lane records, publishing full_invalidation when non-empty.
+    std::size_t invalidate_prefix_cache() noexcept;
+    // Thread-safe snapshot of prefix-cache eviction telemetry for /api/status (`ApiConfig::prefix_cache_provider`).
+    static constexpr std::size_t kMaxEvictedChains = 256U;
+    static constexpr std::size_t kMaxEvictedDigests = 64U;
+    [[nodiscard]] PrefixCacheEvictionStatus prefix_cache_eviction_status() const;
+    // Returns a thread-safe provider callback bound to this store for `ApiConfig::prefix_cache_provider`.
+    // This CohortLaneStore must outlive any ApiService invoking the returned callback.
+    [[nodiscard]] std::function<std::optional<PrefixCacheEvictionStatus>()> make_prefix_cache_provider() const;
     // Waits until all queued background disk-root saves have completed (no-op when synchronous or idle).
     void flush_disk_roots() noexcept;
     [[nodiscard]] CohortLaneStoreStats stats() const noexcept;
@@ -232,7 +244,14 @@ private:
     [[nodiscard]] std::shared_ptr<const session::PrefixSnapshot> load_disk_root(
         std::span<const std::uint32_t> prompt, std::uint32_t stable_prefix,
         std::string_view cache_template, const session::PromptLeafKey* leaf_key,
-        std::string* out_prefix_hash = nullptr) noexcept;
+        std::string* out_prefix_hash = nullptr,
+        std::span<const std::uint64_t> route_chains = {},
+        bool route_chains_tracked = false) noexcept;
+    void on_cache_evictions(std::span<const std::shared_ptr<const PrefixCacheCheckpoint>> victims,
+                            bool explicit_remove) noexcept;
+    void record_resident_eviction(std::span<const std::uint64_t> route_chains,
+                                  bool route_chains_tracked,
+                                  std::uint64_t token_digest) noexcept;
 
     CohortBackend& backend_;
     CohortRetention retention_;
@@ -260,10 +279,15 @@ private:
     struct ResidentLane {
         std::uint64_t prompt_rows = 0; // zero means no recorded capture
         std::uint64_t restored_reply = 0;
+        std::vector<std::uint64_t> route_chains = {};
+        bool route_chains_tracked = false;
+        std::uint64_t token_digest = 0;
     };
     std::vector<ResidentLane> resident_;
     std::vector<unsigned char> leaf_retained_;
     std::uint64_t capture_rows_ = 0, restore_rows_ = 0;  // rows of the hook call in progress
+    mutable std::mutex eviction_mutex_;
+    PrefixCacheEvictionStatus eviction_status_{};
     session::KvStore store_;
     session::PrefixCache cache_;
     CohortLaneStoreStats stats_{};

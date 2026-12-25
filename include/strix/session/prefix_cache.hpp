@@ -51,6 +51,9 @@ struct PrefixSnapshot {
   // can be safely truncated to a leading prefix < state.tokens.size().
   // Hybrid/recurrent (GDN/conv/SSM) snapshots must keep this false.
   bool positional_kv_truncatable = false;
+  // Optional ReplicaRouter block-chain hashes associated with this cached prefix.
+  std::vector<std::uint64_t> route_chains = {};
+  bool route_chains_tracked = false;
 };
 
 struct PrefixHit {
@@ -145,6 +148,10 @@ public:
   // of `prompt`, including an entry equal to it. Used when a request on that path produced non-finite logits: any
   // of those states may be the poisoned one. Returns the number removed. Leases already taken stay valid.
   std::size_t purge_prefixes(std::span<const std::uint32_t> prompt, const Identity& identity) noexcept;
+  // Removes every entry owned by this cache scope. When `notify` is true, triggers any eviction observer.
+  std::size_t clear(bool notify = true) noexcept;
+  // Registers (or clears when empty) an observer invoked whenever entries in this scope are evicted or removed.
+  void set_eviction_observer(PrefixStateCache::ScopeEvictionObserver observer);
   [[nodiscard]] std::shared_ptr<const PrefixSnapshot> lookup(
       std::span<const std::uint32_t>, const Identity&, const PromptLeafKey* = nullptr) const;
   // Longest-common-prefix lookup. When allow_positional_truncation is false

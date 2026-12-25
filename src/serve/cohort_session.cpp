@@ -28,6 +28,8 @@ void bind_cohort_generation(const GenerationJob& job, CohortRequest& request) {
     request.stop = job.stop_tokens;
     request.sampling = job_sampling_policy(job.sampling);
     request.sampling_history = job.sampling.history;
+    request.prefix_route_chains = job.prefix_route_chains;
+    request.prefix_route_chains_tracked = job.prefix_route_chains_tracked;
 }
 
 namespace {
@@ -268,6 +270,9 @@ void CohortSession::configure_api(ApiConfig& config) const {
         if (owner_.scheduler_admin && request.path == "/admin/sched") return scheduler_admin(request);
         return previous ? previous(request) : std::nullopt;
     };
+    if (home_ && !config.prefix_cache_provider) {
+        config.prefix_cache_provider = home_->make_prefix_cache_provider();
+    }
     if (owner_.scheduler_metrics) {
         if (config.metrics_data) {
             config.metrics_data = [this, previous = std::move(config.metrics_data)](const QueueSnapshot& queue) {

@@ -37,6 +37,23 @@ std::string hex64(std::uint64_t value) {
     return std::string(hex, kGenerationChars);
 }
 
+std::uint64_t prefix_token_digest(const session::Identity& id, std::span<const std::uint32_t> tokens) noexcept {
+    std::uint64_t h = session::state_image::fnv64(std::as_bytes(std::span(id.model.data(), id.model.size())));
+    h = session::state_image::fnv64(std::as_bytes(std::span(id.profile.data(), id.profile.size())), h);
+    h = session::state_image::fnv64(std::as_bytes(std::span(id.state_format.data(), id.state_format.size())), h);
+    const auto ranks = id.ranks;
+    h = session::state_image::fnv64(std::as_bytes(std::span(&ranks, 1U)), h);
+    const std::uint64_t n = tokens.size();
+    h = session::state_image::fnv64(std::as_bytes(std::span(&n, 1U)), h);
+    if (!tokens.empty()) h = session::state_image::fnv64(std::as_bytes(tokens), h);
+    return h != 0U ? h : 1U;
+}
+
+void attach_route_chains(session::PrefixSnapshot& snap, const CohortRequest& request) {
+    snap.route_chains = request.prefix_route_chains;
+    snap.route_chains_tracked = request.prefix_route_chains_tracked;
+}
+
 std::string root_contract_key(const session::Identity& id, std::uint64_t fixed_prefill_row_bytes,
                               std::uint64_t align, std::string_view cache_template,
                               const session::PromptLeafKey* leaf_key = nullptr) {
@@ -122,6 +139,10 @@ CohortLaneStore::CohortLaneStore(CohortBackend& backend, CohortRetention retenti
       lane_handle_(backend.lanes()), slot_lane_(backend.lanes(), UINT32_MAX),
       resident_(backend.lanes()), leaf_retained_(backend.lanes()),
       store_(backend.lanes(), 1U, hooks()), cache_(home_policy(retention_.policy), retention_.owner) {
+    cache_.set_eviction_observer(
+        [this](std::span<const std::shared_ptr<const PrefixCacheCheckpoint>> victims, bool explicit_remove) {
+            on_cache_evictions(victims, explicit_remove);
+        });
     constexpr std::uint64_t kDefaultDiskRootMaxMb = 4096U;
     if (strix::envcfg::strict_flag("STRIX_SERVE_DISK_ROOT_CACHE", false)) {
         std::string dir = retention_.disk_root_dir;
@@ -148,6 +169,7 @@ CohortLaneStore::CohortLaneStore(CohortBackend& backend, CohortRetention retenti
 }
 
 CohortLaneStore::~CohortLaneStore() {
+    cache_.set_eviction_observer({});
     stop_disk_writer();
     for (std::uint32_t lane = 0; lane < lane_handle_.size(); ++lane) release(lane);
 }
@@ -218,7 +240,12 @@ std::uint64_t CohortLaneStore::aligned_capture_boundary(const CohortRequest& req
 }
 
 void CohortLaneStore::forget_resident(std::uint32_t lane) noexcept {
-    if (lane < resident_.size()) resident_[lane] = {};
+    if (lane < resident_.size()) {
+        const auto prev = std::exchange(resident_[lane], {});
+        if (prev.prompt_rows != 0U) {
+            record_resident_eviction(prev.route_chains, prev.route_chains_tracked, prev.token_digest);
+        }
+    }
 }
 
 std::uint32_t CohortLaneStore::lane_of(session::KvHandle handle) const {
@@ -263,8 +290,18 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
     const auto& prompt = request.prompt;
     leaf_retained_[lane] = 0;
     const auto candidate = resident_prefix_rows(lane, request);
-    const auto retained_prompt = std::exchange(resident_[lane], {}).prompt_rows;
-    if (!request.reuse || request.prompt_scores || prompt.empty()) return 0;
+    const auto prev_resident = std::exchange(resident_[lane], {});
+    const auto retained_prompt = prev_resident.prompt_rows;
+    const auto notify_resident_overwritten = [&] {
+        if (prev_resident.prompt_rows != 0U) {
+            record_resident_eviction(prev_resident.route_chains, prev_resident.route_chains_tracked,
+                                     prev_resident.token_digest);
+        }
+    };
+    if (!request.reuse || request.prompt_scores || prompt.empty()) {
+        notify_resident_overwritten();
+        return 0;
+    }
     if (key && !request.turn && prompt_mode()) {
         auto hit = cache_.lookup_leaf(prompt, retention_.identity, *key);
         if (hit && cache_.leaf_current(hit, prompt, retention_.identity, *key)) {
@@ -287,7 +324,10 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
             }
         }
     }
-    if (prompt.size() < 2U) return 0;
+    if (prompt.size() < 2U) {
+        notify_resident_overwritten();
+        return 0;
+    }
     if (resident_mode(request)) {
         std::uint64_t rows = 0;
         try {
@@ -298,6 +338,7 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
         }
         if (rows > candidate) throw std::logic_error("cohort resident restore exceeded its certified prefix");
         if (rows == 0U) {
+            notify_resident_overwritten();
             ++stats_.misses;
             if (candidate) ++stats_.restore_declined;
             return 0;
@@ -313,6 +354,8 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
             stats_.resident_reply_rows += rows - retained_prompt;
         }
         return rows;
+    } else {
+        notify_resident_overwritten();
     }
     std::shared_ptr<const session::PrefixSnapshot> hit;
     const bool turn = static_cast<bool>(request.turn);
@@ -362,7 +405,8 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
                 }
                 if (disk_root_rows > ram_rows) {
                     if (auto disk_hit = load_disk_root(
-                            prompt, request.stable_prefix, request.cache_template, key, &disk_root_hash)) {
+                            prompt, request.stable_prefix, request.cache_template, key, &disk_root_hash,
+                            request.prefix_route_chains, request.prefix_route_chains_tracked)) {
                         hit = std::move(disk_hit);
                         loaded_from_disk = true;
                         if (key && !disk_root_hash.empty()) remember_leaf_root_ram(disk_root_hash, hit);
@@ -451,6 +495,7 @@ void CohortLaneStore::prompt_leaf(std::uint32_t lane, const CohortRequest& reque
         !leaf || !std::ranges::equal(committed, request.prompt)) return;
     try {
         auto snapshot = capture(lane, committed);
+        attach_route_chains(*snapshot, request);
         if (cache_.admit_leaf(snapshot, std::move(leaf))) {
             ++stats_.checkpoints;
             ++stats_.leaves_kept;
@@ -475,6 +520,7 @@ void CohortLaneStore::prompt_read(std::uint32_t lane, const CohortRequest& reque
             return;
         }
         auto snap = capture(lane, committed);
+        attach_route_chains(*snap, request);
         const bool admitted = cache_.admit(snap);
         if (admitted) ++stats_.checkpoints;
         if (disk_root_enabled_ && request.stable_prefix != 0U) {
@@ -516,8 +562,12 @@ void CohortLaneStore::retire(std::uint32_t lane, const CohortRequest& request,
                     ? CohortPrefillPrefix::aligned(prompt_rows, backend_.lane_restore_alignment())
                     : (keep_reply ? committed.size() : prompt_rows);
                 if (rows) {
-                    backend_.capture(lane, committed.first(static_cast<std::size_t>(rows)));
+                    const auto kept = committed.first(static_cast<std::size_t>(rows));
+                    backend_.capture(lane, kept);
                     resident_[lane].prompt_rows = std::min<std::uint64_t>(prompt_rows, rows);
+                    resident_[lane].route_chains = request.prefix_route_chains;
+                    resident_[lane].route_chains_tracked = request.prefix_route_chains_tracked;
+                    resident_[lane].token_digest = prefix_token_digest(retention_.identity, kept);
                     ++stats_.terminal_kept;
                 }
             } else if (request.turn && turn_mode() &&
@@ -528,6 +578,7 @@ void CohortLaneStore::retire(std::uint32_t lane, const CohortRequest& request,
                                         : PrefixStateCache::Reservation{}) {
                     auto snap = capture(lane, committed);
                     if (snap->state.bytes > bound) throw std::runtime_error("turn exceeds its bound");
+                    attach_route_chains(*snap, request);
                     snap->turn = turn.metadata;
                     if (cache_.admit(std::move(snap), &credit)) ++stats_.turn_admitted;
                     else ++stats_.turn_refused;
@@ -536,7 +587,9 @@ void CohortLaneStore::retire(std::uint32_t lane, const CohortRequest& request,
                 }
             } else if (!retention_.fixed_prefill_row_bytes && backend_.decode_rows_reusable() && !request.turn && prompt_mode() &&
                        !(leaf_retained_[lane] && committed.size() == request.prompt.size())) {
-                if (cache_.admit(capture(lane, committed))) ++stats_.terminal_kept;
+                auto snap = capture(lane, committed);
+                attach_route_chains(*snap, request);
+                if (cache_.admit(std::move(snap))) ++stats_.terminal_kept;
             }
         }
     } catch (...) {
@@ -1197,7 +1250,9 @@ void CohortLaneStore::save_disk_root(std::shared_ptr<const session::PrefixSnapsh
 std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::load_disk_root(
     std::span<const std::uint32_t> prompt, std::uint32_t stable_prefix,
     std::string_view cache_template, const session::PromptLeafKey* leaf_key,
-    std::string* out_prefix_hash) noexcept {
+    std::string* out_prefix_hash,
+    std::span<const std::uint64_t> route_chains,
+    bool route_chains_tracked) noexcept {
     if (!disk_root_enabled_ || stable_prefix == 0U || prompt.size() < 2U) return {};
     const auto align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
     const auto root = CohortPrefillPrefix::aligned(
@@ -1244,6 +1299,8 @@ std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::load_disk_root(
             snap->identity = retention_.identity;
             snap->state = store_.adopt_prompt(std::move(gen.image.tokens), std::move(ranks));
             snap->attention_frontier = snap->recurrent_frontier = snap->state.consumed;
+            snap->route_chains.assign(route_chains.begin(), route_chains.end());
+            snap->route_chains_tracked = route_chains_tracked;
             const bool admitted = cache_.admit(snap);
             std::shared_ptr<const session::PrefixSnapshot> result = snap;
             if (admitted) {
@@ -1385,6 +1442,128 @@ bool CohortLaneStore::load_turn(const CohortTurn& turn, const std::string& direc
 }
 
 bool CohortLaneStore::unpin(const std::string& keep) { return cache_.unpin(keep); }
+
+std::size_t CohortLaneStore::purge_prefixes(std::span<const std::uint32_t> prompt) noexcept {
+    return cache_.purge_prefixes(prompt, retention_.identity);
+}
+
+std::size_t CohortLaneStore::invalidate_prefix_cache() noexcept {
+    std::size_t removed = cache_.clear(/*notify=*/false);
+    for (auto& slot : resident_) {
+        if (slot.prompt_rows != 0U) {
+            slot = {};
+            ++removed;
+        }
+    }
+    if (removed != 0U) {
+        const std::lock_guard lock(eviction_mutex_);
+        ++eviction_status_.eviction_epoch;
+        eviction_status_.evicted_chains.clear();
+        eviction_status_.evicted_digests.clear();
+        eviction_status_.full_invalidation = true;
+    }
+    return removed;
+}
+
+void CohortLaneStore::on_cache_evictions(
+    std::span<const std::shared_ptr<const PrefixCacheCheckpoint>> victims, bool explicit_remove) noexcept {
+    (void)explicit_remove;
+    try {
+        std::vector<std::uint64_t> chains;
+        std::vector<std::string> digests;
+        bool overflowed = false;
+        std::size_t snapshots = 0U;
+        const auto add_chain = [&](std::uint64_t h) {
+            if (h == 0U) return;
+            if (std::find(chains.begin(), chains.end(), h) != chains.end()) return;
+            if (chains.size() >= kMaxEvictedChains) {
+                overflowed = true;
+                return;
+            }
+            chains.push_back(h);
+        };
+        const auto add_digest = [&](std::uint64_t h) {
+            auto hex = hex64(h);
+            if (std::find(digests.begin(), digests.end(), hex) != digests.end()) return;
+            if (digests.size() >= kMaxEvictedDigests) {
+                overflowed = true;
+                return;
+            }
+            digests.push_back(std::move(hex));
+        };
+        for (const auto& cp : victims) {
+            if (!cp || !cp->snapshot) continue;
+            ++snapshots;
+            const auto& snap = *cp->snapshot;
+            const std::uint64_t digest = prefix_token_digest(snap.identity, snap.state.tokens);
+            add_digest(digest);
+            if (snap.route_chains_tracked) {
+                for (const std::uint64_t h : snap.route_chains) add_chain(h);
+            } else {
+                add_chain(digest);
+            }
+        }
+        if (snapshots == 0U) return;
+        const std::lock_guard lock(eviction_mutex_);
+        ++eviction_status_.eviction_epoch;
+        eviction_status_.evicted_chains = std::move(chains);
+        eviction_status_.evicted_digests = std::move(digests);
+        eviction_status_.full_invalidation = overflowed;
+    } catch (...) {
+        // Under host OOM fall back to full invalidation so routers never keep stale affinity.
+        const std::lock_guard lock(eviction_mutex_);
+        ++eviction_status_.eviction_epoch;
+        eviction_status_.evicted_chains.clear();
+        eviction_status_.evicted_digests.clear();
+        eviction_status_.full_invalidation = true;
+    }
+}
+
+void CohortLaneStore::record_resident_eviction(
+    std::span<const std::uint64_t> route_chains, bool route_chains_tracked, std::uint64_t token_digest) noexcept {
+    try {
+        std::vector<std::uint64_t> chains;
+        std::vector<std::string> digests;
+        bool overflowed = false;
+        const std::uint64_t digest = token_digest != 0U ? token_digest : 1U;
+        digests.push_back(hex64(digest));
+        if (route_chains_tracked) {
+            for (const std::uint64_t h : route_chains) {
+                if (h == 0U) continue;
+                if (std::find(chains.begin(), chains.end(), h) != chains.end()) continue;
+                if (chains.size() >= kMaxEvictedChains) {
+                    overflowed = true;
+                    break;
+                }
+                chains.push_back(h);
+            }
+        } else {
+            chains.push_back(digest);
+        }
+        const std::lock_guard lock(eviction_mutex_);
+        ++eviction_status_.eviction_epoch;
+        eviction_status_.evicted_chains = std::move(chains);
+        eviction_status_.evicted_digests = std::move(digests);
+        eviction_status_.full_invalidation = overflowed;
+    } catch (...) {
+        const std::lock_guard lock(eviction_mutex_);
+        ++eviction_status_.eviction_epoch;
+        eviction_status_.evicted_chains.clear();
+        eviction_status_.evicted_digests.clear();
+        eviction_status_.full_invalidation = true;
+    }
+}
+
+PrefixCacheEvictionStatus CohortLaneStore::prefix_cache_eviction_status() const {
+    const std::lock_guard lock(eviction_mutex_);
+    return eviction_status_;
+}
+
+std::function<std::optional<PrefixCacheEvictionStatus>()> CohortLaneStore::make_prefix_cache_provider() const {
+    return [this]() -> std::optional<PrefixCacheEvictionStatus> {
+        return prefix_cache_eviction_status();
+    };
+}
 
 CohortLaneStoreStats CohortLaneStore::stats() const noexcept {
     auto s = stats_;

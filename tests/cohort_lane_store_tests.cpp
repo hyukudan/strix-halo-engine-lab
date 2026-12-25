@@ -5,10 +5,15 @@
 // the round-1 backend calls (restore / capture) and never touches lane state.
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/serve/api.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/http_client.hpp"
+#include "strix/serve/http_server.hpp"
 #include "strix/serve/lane_state_file.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/conversation_lane_cache.hpp"
+#include "strix/serve/replica_proxy.hpp"
+#include "strix/serve/replica_router.hpp"
 #include "strix/session/checkpoint_io.hpp"
 
 #include <algorithm>
@@ -2677,6 +2682,398 @@ void test_disk_root_pr4_hardening() {
     fs::remove_all(base);
 }
 
+void test_prefix_cache_eviction_tracking() {
+    struct CaptureWriter final : HttpResponseWriter {
+        int status = 0;
+        std::string body;
+        void send(int s, std::string_view, std::string_view b,
+                  const std::vector<std::pair<std::string, std::string>>& = {}) override {
+            status = s;
+            body.assign(b);
+        }
+        bool begin_stream(int s, std::string_view,
+                          const std::vector<std::pair<std::string, std::string>>& = {}) override {
+            status = s;
+            return true;
+        }
+        bool write(std::string_view chunk) override {
+            body.append(chunk);
+            return true;
+        }
+        void end_stream() override {}
+        bool client_gone() const override { return false; }
+    };
+
+    // 1. CohortSession without retention leaves ApiConfig::prefix_cache_provider unset (backwards-compatible).
+    {
+        LaneBackend be(2);
+        GenerationQueue q(4);
+        CohortSession plain(q, be, config(nullptr));
+        ApiConfig cfg;
+        plain.configure_api(cfg);
+        check(!cfg.prefix_cache_provider, "configure_api leaves prefix_cache_provider unset when retention is off");
+        check(!plain.prefix_cache_eviction_status().has_value(),
+              "CohortSession::prefix_cache_eviction_status is nullopt when retention is off");
+        q.shutdown();
+    }
+
+    // 2. CohortSession with retention automatically binds ApiConfig::prefix_cache_provider,
+    //    and real CohortLaneStore LRU / manual evictions flow through ApiService GET /api/status.
+    {
+        LaneBackend be(2);
+        be.reusable = false;  // 1 prompt checkpoint per request
+        GenerationQueue q(4);
+        CohortConfig cfg = config(nullptr);
+        cfg.prompt_share = 0.0;
+        CohortSessionHooks hooks;
+        hooks.retention = retention(false);
+        hooks.retention.policy.max_entries = 2;
+        hooks.retention.policy.max_bytes = 1U << 20;
+        CohortSession sess(q, be, cfg, hooks);
+        check(sess.lane_store() != nullptr, "eviction tracking: CohortSession created CohortLaneStore");
+
+        // Respects an explicit caller-supplied provider.
+        {
+            ApiConfig custom;
+            bool custom_called = false;
+            custom.prefix_cache_provider = [&]() -> std::optional<PrefixCacheEvictionStatus> {
+                custom_called = true;
+                return PrefixCacheEvictionStatus{};
+            };
+            sess.configure_api(custom);
+            (void)custom.prefix_cache_provider();
+            check(custom_called, "configure_api preserves caller-supplied prefix_cache_provider");
+        }
+
+        ApiConfig api_cfg;
+        api_cfg.model_id = "evict-unit";
+        sess.configure_api(api_cfg);
+        check(static_cast<bool>(api_cfg.prefix_cache_provider),
+              "configure_api automatically binds prefix_cache_provider from CohortLaneStore");
+
+        ApiService api(api_cfg, std::shared_ptr<const BpeTokenizer>{}, q, 1024, false);
+        api.set_state("ready");
+
+        auto fetch_status = [&]() -> std::optional<ReplicaState> {
+            HttpRequest req;
+            req.method = "GET";
+            req.path = "/api/status";
+            CaptureWriter w;
+            api.handle(req, w);
+            check(w.status == 200, "eviction tracking: GET /api/status returned 200");
+            return replica_state_from_status(w.body);
+        };
+
+        auto st0 = fetch_status();
+        check(st0 && st0->healthy && st0->prefix_eviction_epoch == 0U &&
+                  st0->evicted_prefix_chains.empty() && !st0->prefix_full_invalidation,
+              "initial /api/status publishes eviction_epoch=0 and empty eviction lists");
+
+        auto submit_prompt = [&](std::vector<std::uint32_t> prompt, std::vector<std::uint64_t> chains) {
+            GenerationJob job;
+            job.prompt = std::move(prompt);
+            job.max_tokens = 2;
+            job.prefix_route_chains = std::move(chains);
+            job.prefix_route_chains_tracked = true;
+            auto ticket = q.submit(job);
+            drain_owner(sess.runtime(), q);
+            std::string err;
+            (void)finished(ticket, err);
+            check(err.empty(), "eviction tracking: generation finished without error");
+        };
+
+        const auto pA = prompt_of(12, 1);
+        const auto pB = prompt_of(12, 7);
+        const auto pC = prompt_of(12, 13);
+        const std::vector<std::uint64_t> chainsA{0x1111222233334444ULL, 0x5555666677778888ULL};
+        const std::vector<std::uint64_t> chainsB{0x9999aaaabbbbccccULL, 0xddddeeeeffff0001ULL};
+        const std::vector<std::uint64_t> chainsC{0x2222333344445555ULL};
+
+        submit_prompt(pA, chainsA);
+        submit_prompt(pB, chainsB);
+        check(sess.lane_store()->stats().entries == 2U, "cache holds 2 entries before LRU eviction");
+        check(sess.lane_store()->prefix_cache_eviction_status().eviction_epoch == 0U,
+              "eviction_epoch remains 0 before any eviction");
+
+        // Admitting pC exceeds max_entries=2 and triggers real PrefixStateCache LRU eviction of pA.
+        submit_prompt(pC, chainsC);
+        const auto ev1 = sess.lane_store()->prefix_cache_eviction_status();
+        check(ev1.eviction_epoch == 1U, "real LRU eviction bumps eviction_epoch to 1");
+        check(!ev1.full_invalidation, "single LRU eviction does not set full_invalidation");
+        check(ev1.evicted_chains == chainsA, "LRU eviction emits exact route chains of evicted prompt A");
+        check(ev1.evicted_digests.size() == 1U && ev1.evicted_digests.front().size() == 16U,
+              "LRU eviction emits 16-char hex digest of evicted prompt A");
+
+        auto st1 = fetch_status();
+        check(st1 && st1->prefix_eviction_epoch == 1U && !st1->prefix_full_invalidation,
+              "ApiService /api/status publishes eviction_epoch=1");
+        check(std::ranges::find(st1->evicted_prefix_chains, chainsA[0]) != st1->evicted_prefix_chains.end() &&
+                  std::ranges::find(st1->evicted_prefix_chains, chainsA[1]) != st1->evicted_prefix_chains.end(),
+              "replica_state_from_status parses evicted route chains from ApiService /api/status");
+
+        // Manual purge of pB advances eviction_epoch to 2 with pB's chains.
+        const auto purged = sess.lane_store()->purge_prefixes(pB);
+        check(purged == 1U, "purge_prefixes removes matching prompt B entry");
+        const auto ev2 = sess.lane_store()->prefix_cache_eviction_status();
+        check(ev2.eviction_epoch == 2U && !ev2.full_invalidation && ev2.evicted_chains == chainsB,
+              "manual purge_prefixes bumps eviction_epoch to 2 with prompt B chains");
+
+        // Manual full invalidation drops remaining pC and sets full_invalidation=true.
+        const auto dropped = sess.lane_store()->invalidate_prefix_cache();
+        check(dropped == 1U, "invalidate_prefix_cache drops remaining entry");
+        const auto ev3 = sess.lane_store()->prefix_cache_eviction_status();
+        check(ev3.eviction_epoch == 3U && ev3.full_invalidation &&
+                  ev3.evicted_chains.empty() && ev3.evicted_digests.empty(),
+              "invalidate_prefix_cache bumps eviction_epoch to 3 with full_invalidation=true");
+
+        // Calling invalidate_prefix_cache when already empty is a no-op.
+        check(sess.lane_store()->invalidate_prefix_cache() == 0U &&
+                  sess.lane_store()->prefix_cache_eviction_status().eviction_epoch == 3U,
+              "invalidate_prefix_cache on empty store does not bump eviction_epoch");
+
+        // Bounded cap overflow sets full_invalidation=true and caps evicted_chains at kMaxEvictedChains.
+        std::vector<std::uint64_t> huge_chains;
+        huge_chains.reserve(CohortLaneStore::kMaxEvictedChains + 8U);
+        for (std::size_t i = 0; i < CohortLaneStore::kMaxEvictedChains + 8U; ++i)
+            huge_chains.push_back(0x10000ULL + i);
+        submit_prompt(pA, huge_chains);
+        submit_prompt(pB, chainsB);
+        submit_prompt(pC, chainsC);  // evicts pA with > kMaxEvictedChains chains
+        const auto ev4 = sess.lane_store()->prefix_cache_eviction_status();
+        check(ev4.eviction_epoch == 4U && ev4.full_invalidation &&
+                  ev4.evicted_chains.size() == CohortLaneStore::kMaxEvictedChains,
+              "eviction exceeding kMaxEvictedChains bounds vector and sets full_invalidation=true");
+
+        q.shutdown();
+    }
+}
+
+void test_prefix_eviction_end_to_end_proxy_forget() {
+    // Full production pipeline:
+    // ReplicaProxy -> Worker 0 (HttpServer + ApiService + CohortSession + CohortLaneStore, max_entries=2)
+    // Real LRU eviction on Worker 0 -> GET /api/status (via automatic CohortSession::configure_api
+    // prefix_cache_provider) -> ReplicaProxy::sync_prefix_evictions() -> ReplicaRouter::forget_prefix().
+    struct TestTokenizer final : ApiTokenizer {
+        std::vector<std::uint32_t> encode(std::string_view s, bool) const override {
+            std::vector<std::uint32_t> out;
+            out.reserve(s.size() + 2U);
+            for (unsigned char c : s) {
+                if (c == 'A') out.push_back(1U);
+                else if (c == 'B') out.push_back(2U);
+                else if (c == 'C') out.push_back(3U);
+                else out.push_back(4U + static_cast<std::uint32_t>(c % 25U));
+            }
+            if (out.size() < 4U) out.resize(4U, 5U);
+            return out;
+        }
+        std::string decode(std::span<const std::uint32_t> ids, bool) const override {
+            std::string out;
+            out.reserve(ids.size());
+            for (const auto id : ids) out.push_back(static_cast<char>('a' + (id % 26U)));
+            return out;
+        }
+        std::string token_bytes(std::uint32_t id) const override {
+            return std::string(1U, static_cast<char>('a' + (id % 26U)));
+        }
+        std::size_t vocab_size() const override { return kVocab; }
+        std::uint32_t find(std::string_view) const override { return UINT32_MAX; }
+    };
+
+    struct LoopbackServer {
+        explicit LoopbackServer(HttpHandler handler) {
+            HttpServerConfig cfg;
+            cfg.port = 0;
+            server = std::make_unique<HttpServer>(cfg, std::move(handler));
+            server->listen();
+            port = server->port();
+            thread = std::thread([this] { server->serve(); });
+        }
+        ~LoopbackServer() {
+            if (server) server->stop();
+            if (thread.joinable()) thread.join();
+        }
+        std::unique_ptr<HttpServer> server;
+        std::uint16_t port = 0;
+        std::thread thread;
+    };
+
+    struct StubWorker {
+        std::string worker_id;
+        std::string exec_id;
+        std::atomic<std::uint64_t> busy{0};
+        std::unique_ptr<LoopbackServer> served;
+
+        StubWorker(std::string wid, std::string eid) : worker_id(std::move(wid)), exec_id(std::move(eid)) {
+            served = std::make_unique<LoopbackServer>([this](const HttpRequest& q, HttpResponseWriter& r) {
+                if (q.path == "/api/status") {
+                    const std::string body =
+                        "{\"state\":\"ready\",\"model\":\"cohort-e2e\",\"worker_instance_id\":\"" + worker_id +
+                        "\",\"execution_identity\":\"" + exec_id +
+                        "\",\"capacity\":{\"slots_total\":4,\"slots_busy\":" + std::to_string(busy.load()) +
+                        ",\"queue_depth\":0}}";
+                    r.send(200, "application/json", body);
+                    return;
+                }
+                std::vector<std::pair<std::string, std::string>> headers;
+                if (!q.header(kExpectWorkerHeader).empty())
+                    headers.emplace_back(std::string(kAdmittedWorkerHeader), worker_id);
+                r.send(200, "application/json",
+                       "{\"id\":\"stub\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,"
+                       "\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"length\"}]}",
+                       headers);
+            });
+        }
+    };
+
+    const std::string exec_id = "cohort-evict|fast|n3|0";
+    LaneBackend be0(2);
+    be0.reusable = false;  // 1 prompt cache entry per request
+    GenerationQueue q0(16);
+    CohortConfig ccfg0 = config(nullptr);
+    ccfg0.prompt_share = 0.0;
+    CohortSessionHooks hooks0;
+    hooks0.retention = retention(false);
+    hooks0.retention.policy.max_entries = 2;
+    hooks0.retention.policy.max_bytes = 4U << 20;
+    hooks0.arrival_gather = std::chrono::microseconds{0};
+    CohortSession sess0(q0, be0, ccfg0, hooks0);
+
+    std::atomic<std::uint64_t> w0_busy{0};
+    ApiConfig api_cfg0;
+    api_cfg0.model_id = "cohort-e2e";
+    api_cfg0.default_max_tokens = 2;
+    api_cfg0.default_thinking = false;
+    api_cfg0.sse_keepalive_seconds = 0.0;
+    api_cfg0.sse_progress_seconds = 0.0;
+    api_cfg0.chat_renderer = [](const ChatTemplateInput& in) {
+        std::string out;
+        if (in.messages.is_array()) {
+            for (const auto& m : in.messages.as_array()) {
+                if (const auto* c = m.find("content"); c && c->is_string()) out += c->as_string();
+            }
+        }
+        return out;
+    };
+    api_cfg0.deployment.execution_identity = [&] { return exec_id; };
+    api_cfg0.deployment.capacity_provider = [&] {
+        return ServeCapacity{4U, w0_busy.load(), std::nullopt, 0U};
+    };
+    // Automatic production wiring: CohortSession::configure_api binds prefix_cache_provider!
+    sess0.configure_api(api_cfg0);
+    check(static_cast<bool>(api_cfg0.prefix_cache_provider),
+          "e2e: CohortSession::configure_api automatically wired prefix_cache_provider");
+
+    auto tok0 = std::make_shared<TestTokenizer>();
+    ApiService api0(api_cfg0, ApiTokenizerBinding(tok0), q0, 4096, false);
+    api0.set_state("ready");
+    std::thread owner_thread([&] { sess0.runtime().run(); });
+
+    LoopbackServer w0_server([&](const HttpRequest& q, HttpResponseWriter& r) { api0.handle(q, r); });
+    StubWorker w1("stub-worker-1", exec_id);
+    StubWorker w2("stub-worker-2", exec_id);
+
+    ReplicaProxyConfig pcfg;
+    pcfg.replicas = {{"127.0.0.1", w0_server.port}, {"127.0.0.1", w1.served->port}, {"127.0.0.1", w2.served->port}};
+    pcfg.block_bytes = 64;
+    pcfg.affinity_entries = 256;
+    pcfg.work = WorkPolicy::count;
+    pcfg.idle_peer_guard = false;
+    ReplicaProxy proxy(pcfg);
+    proxy.admit_distinct_workers();
+    LoopbackServer front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+
+    auto post_chat = [&](std::uint16_t port, const std::string& body) {
+        HttpClientRequest req;
+        req.host = "127.0.0.1";
+        req.port = port;
+        req.method = "POST";
+        req.target = "/v1/chat/completions";
+        req.body = body;
+        req.headers = {{"Content-Type", "application/json"}};
+        req.connect_timeout_ms = 5000;
+        req.idle_timeout_ms = 10000;
+        std::string reply;
+        return http_fetch(req, reply);
+    };
+
+    const std::string body_a = "{\"model\":\"cohort-e2e\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"" +
+                               std::string(260, 'A') + "\"}]}";
+    const std::string body_b = "{\"model\":\"cohort-e2e\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"" +
+                               std::string(260, 'B') + "\"}]}";
+    const std::string body_c = "{\"model\":\"cohort-e2e\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"" +
+                               std::string(260, 'C') + "\"}]}";
+
+    // Seed Prompt A and Prompt B onto real Worker 0 (fills 2/2 entries in CohortLaneStore).
+    w0_busy = 0; w1.busy = 3; w2.busy = 3;
+    proxy.refresh();
+    auto r = post_chat(front.port, body_a);
+    check(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0",
+          "e2e: warmup prompt A placed on real CohortSession worker 0");
+    r = post_chat(front.port, body_b);
+    check(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0",
+          "e2e: warmup prompt B placed on real CohortSession worker 0");
+    check(sess0.lane_store()->stats().entries == 2U &&
+              sess0.lane_store()->prefix_cache_eviction_status().eviction_epoch == 0U,
+          "e2e: real CohortLaneStore holds 2 entries with eviction_epoch=0");
+
+    // Make worker 0 slightly busier than idle workers 1 & 2: both A and B stick to worker 0.
+    w0_busy = 1; w1.busy = 0; w2.busy = 0;
+    proxy.refresh();
+    r = post_chat(front.port, body_a);
+    check(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0",
+          "e2e: before eviction, prompt A sticks to worker 0");
+    r = post_chat(front.port, body_b);
+    check(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0",
+          "e2e: before eviction, prompt B sticks to worker 0 (making prompt A LRU)");
+
+    // Route Prompt C onto real Worker 0 -> triggers real CohortLaneStore LRU eviction of Prompt A!
+    w0_busy = 0; w1.busy = 3; w2.busy = 3;
+    proxy.refresh();
+    r = post_chat(front.port, body_c);
+    check(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0",
+          "e2e: prompt C routed to worker 0 triggers real LRU eviction");
+
+    const auto ev = sess0.lane_store()->prefix_cache_eviction_status();
+    check(ev.eviction_epoch == 1U && !ev.full_invalidation && !ev.evicted_chains.empty() && !ev.evicted_digests.empty(),
+          "e2e: real LRU eviction bumped eviction_epoch=1 and populated evicted chains + digest");
+
+    // Refresh ReplicaProxy: fetches GET /api/status from Worker 0's ApiService -> sync_prefix_evictions -> forget_prefix!
+    w0_busy = 1; w1.busy = 0; w2.busy = 0;
+    proxy.refresh();
+    const auto pstatus = proxy.status();
+    const auto& row0 = pstatus.find("replicas")->as_array()[0];
+    check(row0.find("prefix_eviction_epoch")->as_int() == 1 &&
+              row0.find("prefix_evictions_synced")->as_int() == 1,
+          "e2e: ReplicaProxy synced eviction_epoch=1 from real ApiService /api/status");
+
+    // Prompt A MUST no longer stick to busy Worker 0; Prompt B MUST still stick to Worker 0!
+    r = post_chat(front.port, body_a);
+    check(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") != "0",
+          "e2e: after real CohortLaneStore LRU eviction, prompt A stops sticking to busy worker 0");
+    r = post_chat(front.port, body_b);
+    check(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0",
+          "e2e: targeted forget_prefix leaves un-evicted prompt B sticky on worker 0");
+
+    // Manual full invalidation on Worker 0 drops Prompt B stickiness too.
+    check(sess0.lane_store()->invalidate_prefix_cache() >= 1U, "e2e: manual invalidate_prefix_cache drops remaining cache");
+    proxy.refresh();
+    const auto pstatus2 = proxy.status();
+    const auto& row0_2 = pstatus2.find("replicas")->as_array()[0];
+    check(row0_2.find("prefix_eviction_epoch")->as_int() == 2 &&
+              row0_2.find("prefix_evictions_synced")->as_int() == 2,
+          "e2e: ReplicaProxy synced full invalidation epoch=2 from real ApiService /api/status");
+    r = post_chat(front.port, body_b);
+    check(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") != "0",
+          "e2e: after full invalidation, prompt B also stops sticking to busy worker 0");
+
+    // Clean teardown: stop HTTP servers first so no requests enter queue during runtime shutdown.
+    front.server->stop();
+    w0_server.server->stop();
+    sess0.runtime().shutdown();
+    q0.shutdown();
+    if (owner_thread.joinable()) owner_thread.join();
+}
+
 } // namespace
 
 int main() {
@@ -2702,6 +3099,8 @@ int main() {
         test_disk_root_fault_containment();
         test_aligned_capture_with_stable_prefix();
         test_disk_root_pr4_hardening();
+        test_prefix_cache_eviction_tracking();
+        test_prefix_eviction_end_to_end_proxy_forget();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: unexpected exception: " << ex.what() << '\n';
         return 1;

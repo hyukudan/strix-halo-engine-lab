@@ -144,6 +144,9 @@ public:
     void configure_api(ApiConfig&) const;
     // The shared KV home (null = retention off). Owner-thread reads only (stats between turns, named lookups).
     [[nodiscard]] CohortLaneStore* lane_store() noexcept { return home_.get(); }
+    [[nodiscard]] std::optional<PrefixCacheEvictionStatus> prefix_cache_eviction_status() const {
+        return home_ ? std::optional<PrefixCacheEvictionStatus>(home_->prefix_cache_eviction_status()) : std::nullopt;
+    }
     [[nodiscard]] CohortCacheStats cache_stats() const noexcept;
 
 private:

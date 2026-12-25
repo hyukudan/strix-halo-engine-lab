@@ -1074,6 +1074,9 @@ struct CohortRequest {
     std::uint32_t stable_prefix = 0;
     // Intra-request RAM-only shared prefix boundary (GenerationJob::ephemeral_prefix); never persisted as a disk root.
     std::uint32_t ephemeral_prefix = 0;
+    // Optional ReplicaRouter block-chain hashes carried from GenerationJob for prefix eviction telemetry.
+    std::vector<std::uint64_t> prefix_route_chains = {};
+    bool prefix_route_chains_tracked = false;
 };
 
 struct CohortResult {
