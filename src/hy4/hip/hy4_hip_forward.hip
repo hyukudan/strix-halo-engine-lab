@@ -279,6 +279,8 @@ struct Forward::Impl {
     int pf_concat = strix::envcfg::integer("STRIX_HY4_PF_CONCAT", 2);
     // STRIX_HY4_PF_GLU_A8: 0-ULP fused gate+up+SwiGLU(bf16)+A8 StoreA8<true, true> for shared/dense FFN prefill.
     bool pf_glu_a8 = strix::envcfg::flag("STRIX_HY4_PF_GLU_A8", true);
+    // STRIX_HY4_PF_GATE_BF16: 0-ULP BF16 pr.gate storage + fused attn_v_b StoreSigmoidGateA8 / SigmoidGateBf16.
+    bool pf_gate_bf16 = strix::envcfg::flag("STRIX_HY4_PF_GATE_BF16", true);
     // STRIX_HY4_PF_ROUTER_BF16_HILO: 2-term BF16 ColsHiLo WMMA router (exact resident BF16 weights, hi+lo FP32 x).
     bool pf_router_bf16_hilo = strix::envcfg::strict_flag("STRIX_HY4_PF_ROUTER_BF16_HILO", false);
     strix::core::iu4a4_rot::WeightRule w4a4_int4_rule = strix::core::iu4a4_rot::WeightRule::amax;
@@ -548,6 +550,16 @@ struct Forward::Impl {
                 return static_cast<std::uint32_t>(sp.row + (position - sp.first));
         }
         return std::nullopt;
+    }
+    [[nodiscard]] bool is_image_position(std::uint32_t position) const noexcept {
+        const auto* img = slot_image(bound);
+        return img != nullptr && position < img->native_from && find_image_row(*img, position).has_value();
+    }
+    [[nodiscard]] std::uint32_t engram_token_at(std::uint32_t position, std::uint32_t tok) const noexcept {
+        return is_image_position(position) ? strix::engram::dead_token(tok) : tok;
+    }
+    [[nodiscard]] bool engram_position_off(std::uint32_t position, std::uint32_t tok) const noexcept {
+        return tok == c.pad_token || is_image_position(position);
     }
     // Overwrites any rows whose position lies in `img->spans` with the slot's BF16 image rows widened to FP32
     // via the shared launch_hip_embedding_rows (zero new device kernels; no-op when img == nullptr).
@@ -855,7 +867,8 @@ struct Forward::Impl {
         float* deltas = nullptr;
         std::int32_t* sums = nullptr;
         float *gate = nullptr, *qa = nullptr, *qv = nullptr, *ckv = nullptr, *ckn = nullptr, *qfull = nullptr, *olat = nullptr, *o = nullptr;
-        std::uint16_t *qt = nullptr, *zb = nullptr;
+        std::uint16_t *gate_bf16 = nullptr, *qt = nullptr, *zb = nullptr;
+        std::size_t o_bytes = 0;
         float *g = nullptr, *up = nullptr, *act = nullptr, *rlog = nullptr, *rw = nullptr, *z = nullptr, *acc = nullptr, *routed = nullptr,
               *shared = nullptr;
         std::uint32_t *ids = nullptr, *status = nullptr;
@@ -874,7 +887,7 @@ struct Forward::Impl {
         float *ik = nullptr, *pooled = nullptr, *iq = nullptr, *hwraw = nullptr;
         std::uint32_t *skeys = nullptr, *hist0 = nullptr, *ilist = nullptr, *list_n = nullptr, *iota4 = nullptr;
         std::uint32_t* qtail = nullptr;  // q_image: [k] = row of query row k's rope tail in pr.qt read as rope-wide rows
-        std::uint8_t *erows = nullptr, *gate_off = nullptr;
+        std::uint8_t *erows = nullptr, *gate_off = nullptr, *gate_off_host = nullptr;
         float *e = nullptr, *kvout = nullptr;
         // Shared temporary sliding-window ring sized for prompt windows (rmax = 4096 -> 8,192 rows = 9 MiB total),
         // decoupling per-slot persistent SWA rings (1,024 rows = 33.75 MiB/slot) from prompt_rows (8x UMA savings).
@@ -1299,7 +1312,20 @@ struct Forward::Impl {
         pr.codes = alloc<std::int8_t>(layout.a8_bytes);
         pr.deltas = alloc<float>(layout.a8_bytes / 32U);
         pr.sums = alloc<std::int32_t>(layout.a8_bytes / 32U);
-        pr.gate = alloc<float>(R * H * c.v_head); pr.qa = alloc<float>(R * c.q_lora); pr.qv = alloc<float>(R * H * c.qk_head());
+        bool all_gate_bf16 = pf_gate_bf16 && pf_concat != 1 && pf_store_epilogue && pf_a8_producer && !prompt_q8_f16;
+        for (std::uint32_t l = first; all_gate_bf16 && l < last; ++l) {
+            const auto gn = blk(l, "attn_gate.weight"), on = blk(l, "attn_output.weight");
+            const auto& gw = t(gn);
+            const auto& ow = t(on);
+            const std::uint32_t hl = c.heads[l];
+            all_gate_bf16 = (hl * c.v_head) % 32U == 0U &&
+                            rot_dense.count(gn) == 0U && rot_dense.count(on) == 0U &&
+                            gw.type == 8U && gw.dims.at(0) == c.hidden && gw.bytes == row_bytes(8U, c.hidden) * hl * c.v_head &&
+                            ow.type == 8U;
+        }
+        if (pf_gate_bf16) pr.gate_bf16 = alloc<std::uint16_t>(R * H * c.v_head);
+        if (!all_gate_bf16) pr.gate = alloc<float>(R * H * c.v_head);
+        pr.qa = alloc<float>(R * c.q_lora); pr.qv = alloc<float>(R * H * c.qk_head());
         pr.ckv = alloc<float>(R * row);
         if (!pf_a8_producer) pr.ckn = alloc<float>(R * c.kv_lora);
         // pf_store_epilogue: K_b stores the query operand image in its GEMM (no FP32 qfull); the rope tail of query row k
@@ -1319,6 +1345,7 @@ struct Forward::Impl {
             check(hipMemcpy(pr.qtail, tail.data(), tail.size() * 4U, hipMemcpyHostToDevice), "query tail rows upload");
         }
         pr.o = alloc<float>(R * H * c.v_head);
+        pr.o_bytes = R * H * c.v_head * sizeof(float);
         const std::size_t ff = std::max<std::size_t>(c.dense_ff, c.shared_ff);
         pr.g = alloc<float>(R * ff); pr.up = alloc<float>(R * ff); pr.act = alloc<float>(R * ff);
         pr.rlog = alloc<float>(R * c.experts); pr.ids = alloc<std::uint32_t>(R * K); pr.rw = alloc<float>(R * K);
@@ -1350,6 +1377,9 @@ struct Forward::Impl {
         pr.skeys = alloc<std::uint32_t>(R * group_cap); pr.hist0 = alloc<std::uint32_t>(R * 256U);
         pr.ilist = alloc<std::uint32_t>(R * kIndexListStride); pr.list_n = alloc<std::uint32_t>(R);
         pr.erows = alloc<std::uint8_t>(R * std::size_t{c.engram_heads()} * engram_raw_row_bytes()); pr.gate_off = alloc<std::uint8_t>(R);
+        void* goh = nullptr;
+        check(hipHostMalloc(&goh, R, hipHostMallocDefault), "engram gate-off staging");
+        pr.gate_off_host = static_cast<std::uint8_t*>(goh);
         pr.e = alloc<float>(R * eh); pr.kvout = alloc<float>(R * 5U * h);
         pr.swa_ring = strix::attn::cache_rows::window_ring(c.window, rmax);
         pr.swa_latent = alloc<std::uint16_t>(std::size_t{pr.swa_ring} * row);
@@ -1853,7 +1883,8 @@ struct Forward::Impl {
                 tw.bytes == std::size_t{c.hidden} * c.experts * 2U &&
                 strix::moe_core::router_bf16_hilo_wmma::hip::supported(R, c.hidden, c.experts)) {
                 a8_drop(y);
-                strix::moe_core::router_bf16_hilo_wmma::hip::logits(
+                // pr.xn is BF16-rounded by NormTraits (OutputForm::bf16_double): lo == 0 identically -> 1-pass BF16 WMMA.
+                strix::moe_core::router_bf16_hilo_wmma::hip::logits<true>(
                     pr.xn, reinterpret_cast<const std::uint16_t*>(tw.p), y, R, c.hidden, c.experts, s);
                 return true;
             }
@@ -2912,9 +2943,10 @@ struct Forward::Impl {
         key.ngram_len = n;
         for (std::uint32_t k = 0; k + 1U < n; ++k) {
             const std::uint32_t idx = position + 1U - n + k;
-            key.tail[k] = idx < prefix_tokens.size() ? prefix_tokens[idx] : c.pad_token;
+            const std::uint32_t raw = idx < prefix_tokens.size() ? prefix_tokens[idx] : c.pad_token;
+            key.tail[k] = engram_token_at(idx, raw);
         }
-        key.tail[n - 1U] = tok;
+        key.tail[n - 1U] = engram_token_at(position, tok);
         return key;
     }
 
@@ -2924,7 +2956,7 @@ struct Forward::Impl {
 
     void maybe_prefetch_bonus_engram(std::uint32_t p, std::uint32_t tok) {
         if (!engram_async || timing || !engram_windows.empty() || vr.rows != 0U ||
-            p != pos || tok >= c.vocab || tok == c.pad_token || c.engram_layers.empty())
+            p != pos || tok >= c.vocab || engram_position_off(p, tok) || c.engram_layers.empty())
             return;
         const auto shard = tp_engram_shard_plan();
         std::uint32_t ord_begin = 0U, ord_count = 0U, ord_step = 1U;
@@ -2952,7 +2984,7 @@ struct Forward::Impl {
     [[nodiscard]] strix::engram::StepPrefetch::Scope start_step_engram_async(std::uint32_t q, bool& preloaded) {
         preloaded = false;
         tp_engram_ex.reset();
-        if (!engram_async || c.engram_layers.empty() || tokens[q] == c.pad_token) {
+        if (!engram_async || c.engram_layers.empty() || engram_position_off(q, tokens[q])) {
             cancel_bonus_engram();
             return {};
         }
@@ -3005,12 +3037,13 @@ struct Forward::Impl {
         }
         auto& row_ids = engram_row_ids;
         row_ids.resize(heads);
+        const std::span<const std::uint32_t> tail(key.tail.data(), key.ngram_len);
         plan.stage1_requests.reserve(heads);
-        fill_engram_requests(tokens, q, ord_begin, row_ids, plan.stage1_requests);
+        fill_engram_requests(tail, key.ngram_len - 1U, ord_begin, row_ids, plan.stage1_requests);
         if (ord_count > 1U) {
             plan.stage2_requests.reserve(std::size_t{ord_count - 1U} * heads);
             for (std::uint32_t k = 1U; k < ord_count; ++k)
-                fill_engram_requests(tokens, q, ord_begin + k * ord_step, row_ids, plan.stage2_requests);
+                fill_engram_requests(tail, key.ngram_len - 1U, ord_begin + k * ord_step, row_ids, plan.stage2_requests);
         }
         if (!engram_ready) engram_ready.emplace();
         preloaded = true;
@@ -3024,7 +3057,7 @@ struct Forward::Impl {
                 bool speculative = false, std::uint32_t spec_token_index = 0U,
                 bool preloaded = false, std::uint64_t wait_seq = 0U) {
         const auto q = pos;
-        if (tokens[q] == c.pad_token) return;  // masked position: the Engram output is zero
+        if (engram_position_off(q, tokens[q])) return;  // masked position: the Engram output is zero
         const std::size_t rb = engram_raw_row_bytes();
         const std::size_t slot = std::size_t{c.engram_heads()} * rb;
         const bool remote_ready = tp_engram_ex.active && (tp_engram_ex.exchanged_mask & (1U << ordinal)) != 0U;
@@ -3040,7 +3073,8 @@ struct Forward::Impl {
                 auto& req = engram_row_requests;
                 rows.resize(c.engram_heads());
                 req.clear();
-                fill_engram_requests(tokens, q, ordinal, rows, req);
+                const auto key = make_engram_bonus_key(q, std::span<const std::uint32_t>(tokens.data(), q), tokens[q], ordinal, 1U, 1U);
+                fill_engram_requests(std::span<const std::uint32_t>(key.tail.data(), key.ngram_len), key.ngram_len - 1U, ordinal, rows, req);
                 // pinned slot of this Engram ordinal: the copy never waits for the stream, so the host read overlaps the GPU's work
                 const std::size_t bytes = rows.size() * rb;
                 if (bytes > slot) throw std::runtime_error("hy4 hip forward: Engram rows exceed the staging slot");
@@ -3859,7 +3893,8 @@ struct Forward::Impl {
     // per head (grid z) at x + z * batch_in, weights + z * batch_weight_bytes, y + z * batch_out.
     void q8a8_rows(const std::uint8_t* weights, std::uint32_t width, std::uint32_t outputs, std::uint32_t R, const float* x,
                    std::uint32_t x_stride, float* y, std::uint32_t y_stride, std::uint32_t batch = 1U, std::uint32_t batch_in = 0U,
-                   std::uint32_t batch_out = 0U, bool round = false, const float* bias = nullptr, std::uint16_t* image = nullptr) {
+                   std::uint32_t batch_out = 0U, bool round = false, const float* bias = nullptr, std::uint16_t* image = nullptr,
+                   bool image_check_finite = true) {
         // A8 rows at the shared operand pitch: a pitch that is a multiple of 8 KiB (K_b 16384, V_b 32768, o_proj 16384)
         // aliases the 128 rows a CTA stage reads (strix/a8_row_pitch.hpp); same values, same bits.
         // pf_a8_producer: rows whose producer already stored their A8 rows (a8_of) skip the quantiser; same codes, same bits.
@@ -3869,11 +3904,12 @@ struct Forward::Impl {
             strix::ds41::enqueue_quantize_a8(x, x_stride, R, pre.pitch, pre.codes, pre.deltas, pre.sums, s);
         }
         a8_drop(y);
-        q8a8_packed(weights, width, outputs, R, pre, y, y_stride, batch, batch_in, batch_out, round, bias, image);
+        q8a8_packed(weights, width, outputs, R, pre, y, y_stride, batch, batch_in, batch_out, round, bias, image, image_check_finite);
     }
     void q8a8_packed(const std::uint8_t* weights, std::uint32_t width, std::uint32_t outputs, std::uint32_t R,
                      const strix::ops::a8::Rows& pre, float* y, std::uint32_t y_stride, std::uint32_t batch,
-                     std::uint32_t batch_in, std::uint32_t batch_out, bool round, const float* bias, std::uint16_t* image) {
+                     std::uint32_t batch_in, std::uint32_t batch_out, bool round, const float* bias, std::uint16_t* image,
+                     bool image_check_finite = true) {
         namespace q8 = strix::core::f16_dense_tall::q8a8;
         q8::View v{};
         v.weight = weights;
@@ -3894,7 +3930,8 @@ struct Forward::Impl {
         v.bias = round ? bias : nullptr;
         if (image != nullptr) {  // the bf16 cache-row image of the outputs (y unused): store_rows' bits and flag rule
             if (!q8::supported_image(v, image)) throw std::runtime_error("hy4 hip forward: A8 rows image GEMM refuses width " + std::to_string(width));
-            q8::enqueue_image<strix::attn_core::cache_rows::ImageEpilogue>(v, image, flag, s);
+            if (image_check_finite) q8::enqueue_image<strix::attn_core::cache_rows::ImageEpilogue>(v, image, flag, s);
+            else q8::enqueue_bf16(v, image, s);
             check(hipGetLastError(), "q8a8 rows image launch");
             return;
         }
@@ -4078,7 +4115,10 @@ struct Forward::Impl {
         for (std::uint32_t r = 0; r < R; ++r) {
             const auto q = p0 + r;
             const std::uint32_t n = std::min<std::uint32_t>(q, c.ngram - 1U) + 1U;
-            for (std::uint32_t k = 0; k < n; ++k) tail[k] = tok(q + 1U - n + k);
+            for (std::uint32_t k = 0; k < n; ++k) {
+                const std::uint32_t pos_k = q + 1U - n + k;
+                tail[k] = engram_token_at(pos_k, tok(pos_k));
+            }
             fill_engram_requests(std::span<const std::uint32_t>(tail.data(), n), n - 1U, ordinal, rows, req);
         }
         return req;
@@ -4115,12 +4155,8 @@ struct Forward::Impl {
         engram_windows.clear();
     }
 
-    void engram_rows_stage(std::uint32_t l, std::uint32_t ordinal, std::uint32_t p0, std::uint32_t R) {
+    void engram_rows_stage(std::uint32_t l, std::uint32_t ordinal, std::uint32_t p0, std::uint32_t R, bool any_off) {
         const std::uint32_t heads = c.engram_heads();
-        std::vector<std::uint8_t> off(R, 0U);
-        bool any_off = false;
-        for (std::uint32_t r = 0; r < R; ++r)
-            if (tokens[p0 + r] == c.pad_token) { off[r] = 1U; any_off = true; }  // masked position: no Engram output
         const auto win = engram_windows.find(p0);
         if (win == engram_windows.end() || win->second.rows != R)
             throw std::logic_error("hy4 hip forward: Engram rows of the window were not queued");
@@ -4141,7 +4177,6 @@ struct Forward::Impl {
         enqueue_engram_head_rms(pv);
         const auto width = heads * c.engram_dim;
         linear_rows(blk(l, "engram_kv.weight"), pr.e, width, 5U * c.hidden, R, pr.kvout, true, t(blk(l, "engram_kv_b.weight")).f());
-        if (any_off) check(hipMemcpyAsync(pr.gate_off, off.data(), R, hipMemcpyHostToDevice, s), "engram gate-off upload");
         strix::engram::InjectView iv;
         iv.form = strix::engram::InjectForm::normalized_bf16;
         iv.stream = pr.x0;
@@ -4154,7 +4189,6 @@ struct Forward::Impl {
         iv.copies = 4;
         iv.eps = c.engram_norm_eps;
         strix::engram::hip::enqueue_inject<strix::engram::InjectForm::normalized_bf16>(iv, s);
-        if (any_off) check(hipStreamSynchronize(s), "engram gate-off sync");  // `off` is a local host buffer
         check(hipGetLastError(), "engram rows launch");
     }
 
@@ -4244,8 +4278,18 @@ struct Forward::Impl {
         if (idx ? H != 32U : H != 64U) throw std::runtime_error("hy4 hip forward: head count outside the flash presets");
         if (c.qk_nope % 64U != 0U || qk % 32U != 0U) throw std::runtime_error("hy4 hip forward: q head geometry unsupported by K_b A8 GEMM");
         const std::uint32_t* pp = iota + p0;
+        const auto gate_name = blk(l, "attn_gate.weight");
+        const auto out_name = blk(l, "attn_output.weight");
+        const auto& gw = t(gate_name);
+        const auto& ow = t(out_name);
+        const bool use_gate_bf16 = pf_gate_bf16 && pr.gate_bf16 != nullptr && pf_concat != 1 &&
+                                   pf_store_epilogue && pf_a8_producer && !window_q8_f16 &&
+                                   R <= rmax && (H * vd) % 32U == 0U &&
+                                   rot_dense.count(gate_name) == 0U && rot_dense.count(out_name) == 0U &&
+                                   gw.type == 8U && gw.dims.at(0) == c.hidden && gw.bytes == row_bytes(8U, c.hidden) * H * vd &&
+                                   ow.type == 8U;
         const std::array<MultiSpec, 4> attn_specs = {{
-            {blk(l, "attn_gate.weight"), H * vd, pr.gate},
+            {gate_name, H * vd, pr.gate},
             {blk(l, "attn_q_a.weight"), c.q_lora, pr.qa},
             {blk(l, "attn_kv_a_mqa.weight"), row, pr.ckv},
             {blk(l, "indexer.attn_k.weight"), kIdxDim, pr.ik},
@@ -4253,13 +4297,24 @@ struct Forward::Impl {
         const bool small_only = pf_concat == 2;
         bool attn_fused = false;
         if (small_only) {
-            linear_rows(blk(l, "attn_gate.weight"), pr.xn, c.hidden, H * vd, R, pr.gate);
+            if (use_gate_bf16) {
+                q8a8_rows(gw.p, c.hidden, H * vd, R, pr.xn, c.hidden, nullptr, H * vd, 1U, 0U, 0U, false, nullptr, pr.gate_bf16, false);
+            } else {
+                linear_rows(gate_name, pr.xn, c.hidden, H * vd, R, pr.gate);
+            }
             attn_fused = linear_rows_multi(std::span<const MultiSpec>(attn_specs.data() + 1U, idx ? 3U : 2U), pr.xn, c.hidden, R);
             if (!attn_fused) linear_rows(blk(l, "attn_q_a.weight"), pr.xn, c.hidden, c.q_lora, R, pr.qa);
+        } else if (pf_concat == 0) {
+            if (use_gate_bf16) {
+                q8a8_rows(gw.p, c.hidden, H * vd, R, pr.xn, c.hidden, nullptr, H * vd, 1U, 0U, 0U, false, nullptr, pr.gate_bf16, false);
+            } else {
+                linear_rows(gate_name, pr.xn, c.hidden, H * vd, R, pr.gate);
+            }
+            linear_rows(blk(l, "attn_q_a.weight"), pr.xn, c.hidden, c.q_lora, R, pr.qa);
         } else {
             attn_fused = linear_rows_multi(std::span<const MultiSpec>(attn_specs.data(), idx ? 4U : 3U), pr.xn, c.hidden, R);
             if (!attn_fused) {
-                linear_rows(blk(l, "attn_gate.weight"), pr.xn, c.hidden, H * vd, R, pr.gate);
+                linear_rows(gate_name, pr.xn, c.hidden, H * vd, R, pr.gate);
                 linear_rows(blk(l, "attn_q_a.weight"), pr.xn, c.hidden, c.q_lora, R, pr.qa);
             }
         }
@@ -4306,6 +4361,7 @@ struct Forward::Impl {
         }
         if (idx) index_keys_rows(l, p0, R, attn_fused);
         const std::size_t n = std::size_t{R} * H * vd;
+        bool v_b_fused_a8 = false;
         if (pf_mha && !idx) {  // expanded-MHA form (FAST lever): pr.qv + the latent rows -> pr.o FP32
             attention_mha_rows(l, p0, R, active_lat, active_spec);
         } else {
@@ -4344,14 +4400,73 @@ struct Forward::Impl {
             check(hipGetLastError(), "flash rows launch");
             const auto& vb = t(blk(l, "attn_v_b.weight"));
             if (vb.type != 8U || vb.bytes != row_bytes(8U, kl) * vd * H) throw std::runtime_error("hy4 hip forward: attn_v_b is not Q8_0");
-            // pf_store_epilogue: each head's product rounds its vd columns in the GEMM's store (batched form, no bias); the H
-            // products cover the R x H*vd rows once, so this is the separate pass's function on the same FP32 sums: same bits.
-            q8a8_rows(vb.p, kl, vd, R, pr.olat, H * kl, pr.o, H * vd, H, kl, vd, pf_store_epilogue);
-            if (!pf_store_epilogue) glu::launch_epilogue<glu::Round::bf16>(pr.o, nullptr, n, n, pr.o, s);
+            // Fused attn_v_b + SigmoidGate(bf16) + A8 quantize (0-ULP): skips FP32 pr.o roundtrip and SigmoidGate launch.
+            // Input pr.olat A8 lives in pr.codes/deltas/sums; fused output A8 is carved from dead pr.o (zero extra UMA).
+            if (use_gate_bf16 && R > 16U) {
+                namespace q8 = strix::core::f16_dense_tall::q8a8;
+                const std::uint32_t out_pitch = strix::a8_row_pitch(H * vd);
+                const std::size_t o_codes_bytes = (std::size_t{R} * out_pitch + 255U) & ~std::size_t{255U};
+                const std::size_t o_meta_bytes = (std::size_t{R} * (out_pitch / 32U) * sizeof(float) + 255U) & ~std::size_t{255U};
+                const std::uint32_t in_pitch = strix::a8_row_pitch(H * kl);
+                q8::View v{};
+                v.weight = vb.p;
+                v.codes = pr.codes;
+                v.deltas = pr.deltas;
+                v.out = pr.o;
+                v.row_bytes = static_cast<std::uint32_t>(row_bytes(8U, kl));
+                v.in = kl;
+                v.count = vd;
+                v.rows = R;
+                v.x_stride = in_pitch;
+                v.out_stride = H * vd;
+                v.batch = H;
+                v.batch_in = kl;
+                v.batch_out = vd;
+                v.batch_weight_bytes = std::uint64_t{vd} * v.row_bytes;
+                if (o_codes_bytes + 2U * o_meta_bytes <= pr.o_bytes && q8::supported_sigmoid_gate_a8(v, pr.gate_bf16)) {
+                    a8_drop(pr.o);
+                    strix::ds41::enqueue_quantize_a8(pr.olat, H * kl, R, in_pitch, pr.codes, pr.deltas, pr.sums, s);
+                    auto* o_base = reinterpret_cast<std::uint8_t*>(pr.o);
+                    auto* o_codes = reinterpret_cast<std::int8_t*>(o_base);
+                    auto* o_deltas = reinterpret_cast<float*>(o_base + o_codes_bytes);
+                    auto* o_sums = reinterpret_cast<std::int32_t*>(o_base + o_codes_bytes + o_meta_bytes);
+                    const q8::A8Output dst{o_codes, o_deltas, o_sums, out_pitch};
+                    q8::enqueue_sigmoid_gate_a8<glu::DeclaredExp, glu::Round::bf16>(v, dst, pr.gate_bf16, s);
+                    check(hipGetLastError(), "q8a8 sigmoid gate a8 launch");
+                    a8_pre.a8 = strix::ops::a8::Rows{o_codes, o_deltas, o_sums, out_pitch};
+                    a8_pre.x = pr.o;
+                    a8_pre.rows = R;
+                    a8_pre.width = H * vd;
+                    v_b_fused_a8 = true;
+                }
+            }
+            if (!v_b_fused_a8) {
+                // pf_store_epilogue: each head's product rounds its vd columns in the GEMM's store (batched form, no bias); the H
+                // products cover the R x H*vd rows once, so this is the separate pass's function on the same FP32 sums: same bits.
+                q8a8_rows(vb.p, kl, vd, R, pr.olat, H * kl, pr.o, H * vd, H, kl, vd, pf_store_epilogue);
+                if (!pf_store_epilogue) glu::launch_epilogue<glu::Round::bf16>(pr.o, nullptr, n, n, pr.o, s);
+            }
         }
-        linear_rows_pre(
-            blk(l, "attn_output.weight"), strix::ops::a8::SigmoidGate<glu::DeclaredExp, glu::Round::bf16>{pr.o, pr.gate},
-            [&] { glu::launch_sigmoid_gate<glu::DeclaredExp, glu::Round::bf16>(pr.o, pr.gate, n, pr.o, s); }, pr.o, H * vd, c.hidden, R, pr.f);
+        if (v_b_fused_a8) {
+            linear_rows(out_name, pr.o, H * vd, c.hidden, R, pr.f);
+            a8_pre.x = nullptr;
+        } else if (use_gate_bf16) {
+            const std::uint32_t pitch = strix::a8_row_pitch(H * vd);
+            a8_pre.a8 = strix::ops::a8::Rows{pr.codes, pr.deltas, pr.sums, pitch};
+            strix::ops::a8::launch_quantize_rows(
+                strix::ops::a8::SigmoidGateBf16<glu::DeclaredExp, glu::Round::bf16>{pr.o, pr.gate_bf16},
+                H * vd, R, a8_pre.a8, s);
+            check(hipGetLastError(), "pre-op A8 rows launch");
+            a8_pre.x = pr.o;
+            a8_pre.rows = R;
+            a8_pre.width = H * vd;
+            linear_rows(out_name, pr.o, H * vd, c.hidden, R, pr.f);
+            a8_pre.x = nullptr;
+        } else {
+            linear_rows_pre(
+                out_name, strix::ops::a8::SigmoidGate<glu::DeclaredExp, glu::Round::bf16>{pr.o, pr.gate},
+                [&] { glu::launch_sigmoid_gate<glu::DeclaredExp, glu::Round::bf16>(pr.o, pr.gate, n, pr.o, s); }, pr.o, H * vd, c.hidden, R, pr.f);
+        }
         norm_rows(pr.f, t(blk(l, "post_attention_norm.weight")).f(), c.hidden, R, pr.f);
         check(hipGetLastError(), "attention rows launch");
     }
@@ -4610,12 +4725,22 @@ struct Forward::Impl {
             }
         }
         sync_time(times.embed, mark);
+        bool engram_any_off = false;
+        if (window != engram_windows.end() && pr.gate_off_host != nullptr) {
+            for (std::uint32_t r = 0; r < R; ++r) {
+                const bool masked = engram_position_off(p0 + r, tokens[p0 + r]);
+                pr.gate_off_host[r] = masked ? 1U : 0U;
+                engram_any_off = engram_any_off || masked;
+            }
+            if (engram_any_off)
+                check(hipMemcpyAsync(pr.gate_off, pr.gate_off_host, R, hipMemcpyHostToDevice, s), "engram gate-off upload");
+        }
         bool attn_ready = false;
         for (std::uint32_t l = first; l < last; ++l) {
             const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
             if (found != c.engram_layers.end()) {
                 const auto ordinal = static_cast<std::uint32_t>(found - c.engram_layers.begin());
-                engram_rows_stage(l, ordinal, p0, R);
+                engram_rows_stage(l, ordinal, p0, R, engram_any_off);
                 auto& reads = window->second.reads;
                 reads.submit_next([&](std::size_t next) {
                     return engram_window_requests(static_cast<std::uint32_t>(next), p0, R,
@@ -5778,6 +5903,7 @@ struct Forward::Impl {
         if (greedy_reply) { (void)hipHostFree(greedy_reply); greedy_reply = nullptr; }
         if (stage) { (void)hipHostFree(stage); stage = nullptr; }
         if (engram_stage) { (void)hipHostFree(engram_stage); engram_stage = nullptr; }
+        if (pr.gate_off_host) { (void)hipHostFree(pr.gate_off_host); pr.gate_off_host = nullptr; }
         if (nx.top) { (void)hipHostFree(nx.top); nx.top = nullptr; }
         if (nx.stages) { (void)hipHostFree(nx.stages); nx.stages = nullptr; }
         if (nx.words) { (void)hipHostFree(nx.words); nx.words = nullptr; }
