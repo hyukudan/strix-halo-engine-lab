@@ -3006,6 +3006,7 @@ struct Hy4CudaForward::Impl {
                 ap.window = 0U;
                 ap.max_splits = kMaxMlaSplits;
                 ap.scale = attn_scale;
+                ap.fast_flash_prefill = active_prefill_decision.flash_mla_prefill;
                 check_cuda(mla::enqueue_mla_attention(ap, stream), "mla attention indexed sparse");
             }
         }

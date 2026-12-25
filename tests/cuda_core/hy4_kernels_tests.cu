@@ -17,6 +17,7 @@
 #include "cuda/core/mla_ops.cuh"
 #include "moe_core/grouped_int4_g128.hpp"
 #include "ops/norm/reference.hpp"
+#include "strix/attn/group_indexer.hpp"
 #include "strix/cuda_core/dense.hpp"
 #include "strix/engram/row_prep.hpp"
 #include "strix/hc/hc_ref.hpp"
@@ -1969,6 +1970,569 @@ void test_mla_ops_parity(std::mt19937& rng) {
             ck(cudaGraphExecDestroy(ex), "flash ex destroy");
             ck(cudaGraphDestroy(g), "flash g destroy");
             ck(cudaStreamDestroy(gs), "flash gs destroy");
+        }
+    }
+}
+
+// ============================================================================================================
+// Test 7C (Opus #4): Sparse FlashMLA (pos=2048/8192/32768 + odd tails + d_pos0 graph + R=1..8 0-ULP)
+//                    & Tiled 0-ULP Indexer Score Parity
+// ============================================================================================================
+
+__global__ __launch_bounds__(128) void legacy_scalar_indexer_score_kernel(
+    const std::uint16_t* __restrict__ group_keys, const float* __restrict__ iq,
+    const float* __restrict__ hw, std::uint32_t* __restrict__ score_keys,
+    std::uint32_t pos0_arg, std::uint32_t pick_groups, std::uint32_t ratio, std::uint32_t group_cap,
+    float head_scale, const std::uint32_t* __restrict__ d_pos0) {
+    constexpr unsigned kIdxDim = 128U;
+    constexpr unsigned kIdxHeads = 16U;
+    const std::uint32_t r = blockIdx.y;
+    const std::uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
+    const std::uint32_t pos0 = (d_pos0 != nullptr) ? *d_pos0 : pos0_arg;
+    const std::uint32_t pos = pos0 + r;
+    const std::uint32_t own = pos / ratio;
+    if (own <= pick_groups || g >= own) return;
+
+    const std::uint16_t* gk = group_keys + static_cast<std::size_t>(g) * kIdxDim;
+    const float* qr = iq + static_cast<std::size_t>(r) * kIdxHeads * kIdxDim;
+    const float* hwr = hw + static_cast<std::size_t>(r) * kIdxHeads;
+
+    float key_f[kIdxDim];
+#pragma unroll
+    for (unsigned i = 0U; i < kIdxDim; ++i) {
+        key_f[i] = __uint_as_float(static_cast<std::uint32_t>(__ldg(gk + i)) << 16U);
+    }
+    float total = 0.0F;
+    for (unsigned h = 0U; h < kIdxHeads; ++h) {
+        const float* qh = qr + static_cast<std::size_t>(h) * kIdxDim;
+        float dot = 0.0F;
+#pragma unroll
+        for (unsigned i = 0U; i < kIdxDim; ++i) {
+            dot = __fmaf_rn(qh[i], key_f[i], dot);
+        }
+        const float rel = (dot > 0.0F) ? dot : 0.0F;
+        total = __fmaf_rn(hwr[h] * head_scale, rel, total);
+    }
+    score_keys[static_cast<std::size_t>(r) * group_cap + g] = ::strix::attn::group_indexer::score_key(total);
+}
+
+void test_sparse_flashmla_and_indexer_parity(std::mt19937& rng) {
+    constexpr std::uint32_t kLat = 512U, kRow = 576U;
+    std::normal_distribution<float> nd(0.0F, 0.7F);
+
+    // 7C-1: Sparse FlashMLA parity across pos=2048, 8192, 32768 + odd tails, H=13/32/48/64, shared_sparse, empty cnt=0.
+    {
+        constexpr std::uint32_t kMaxCache = 32768U + 128U;
+        std::vector<std::uint16_t> h_lat(std::size_t{kMaxCache} * kRow);
+        for (std::size_t i = 0; i < 4096U * kRow; ++i) {
+            h_lat[i] = strix::weight::scalar_float::bf16_encode(nd(rng) * 1.1F);
+        }
+        // Tile deterministically with row-dependent perturbation so every 32K slot is distinct and fast to init.
+        for (std::uint32_t slot = 4096U; slot < kMaxCache; ++slot) {
+            const std::uint32_t src_slot = (slot * 131U + 17U) & 4095U;
+            std::memcpy(h_lat.data() + std::size_t{slot} * kRow,
+                        h_lat.data() + std::size_t{src_slot} * kRow, kRow * sizeof(std::uint16_t));
+            h_lat[std::size_t{slot} * kRow + (slot % kRow)] ^= 0x0010U;
+        }
+        DevBuf d_lat(h_lat.size() * 2ULL);
+        d_lat.upload(h_lat.data(), d_lat.bytes);
+
+        auto check_sparse_flash = [&](std::uint32_t R, std::uint32_t H, std::uint32_t pos0,
+                                      std::uint32_t cnt_base, bool shared_sparse, bool extreme_sinks,
+                                      bool inject_empty_row, const char* label) {
+            const std::uint32_t list_stride = 2048U;
+            std::vector<std::uint16_t> qt(std::size_t{R} * H * kRow);
+            std::vector<float> sinks(H);
+            for (auto& v : qt) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 1.1F);
+            for (std::uint32_t h = 0; h < H; ++h) {
+                if (extreme_sinks) {
+                    sinks[h] = (h % 3U == 0U) ? 4.5F : ((h % 3U == 1U) ? -6.0F : (nd(rng) * 0.8F));
+                } else {
+                    sinks[h] = nd(rng) * 0.5F;
+                }
+            }
+            const std::uint32_t num_lists = shared_sparse ? 1U : R;
+            std::vector<std::uint32_t> sp_lists(std::size_t{num_lists} * list_stride, 0U);
+            std::vector<std::uint32_t> sp_counts(num_lists, 0U);
+            for (std::uint32_t rr = 0; rr < num_lists; ++rr) {
+                std::uint32_t cnt = cnt_base;
+                if (!shared_sparse) {
+                    if (inject_empty_row && rr == R / 2U) {
+                        cnt = 0U;
+                    } else if (rr % 4U == 1U && cnt_base > 3U) {
+                        cnt = cnt_base - 3U;
+                    } else if (rr % 4U == 2U && cnt_base > 1U) {
+                        cnt = cnt_base - 1U;
+                    }
+                }
+                sp_counts[rr] = cnt;
+                const std::uint32_t mod_pos = std::max<std::uint32_t>(1U, pos0 + rr);
+                for (std::uint32_t i = 0; i < cnt; ++i) {
+                    // Spread gathered slots across [0 .. pos0 + rr) including high 8K/32K slots.
+                    const std::uint32_t g = i >> 2U;
+                    const std::uint32_t sub = i & 3U;
+                    const std::uint32_t slot = ((g * 17U + rr * 29U) % std::max<std::uint32_t>(1U, mod_pos / 4U)) * 4U + sub;
+                    sp_lists[std::size_t{rr} * list_stride + i] = std::min(slot, kMaxCache - 1U);
+                }
+            }
+
+            const float scale = 0.0625F;
+            DevBuf d_qt(qt.size() * 2ULL), d_sinks(H * 4ULL),
+                d_out_flash(std::size_t{R} * H * kLat * 4ULL),
+                d_out_ref(std::size_t{R} * H * kLat * 4ULL),
+                d_spl(sp_lists.size() * 4ULL), d_spc(sp_counts.size() * 4ULL);
+            d_qt.upload(qt.data(), d_qt.bytes);
+            d_sinks.upload(sinks.data(), d_sinks.bytes);
+            d_spl.upload(sp_lists.data(), d_spl.bytes);
+            d_spc.upload(sp_counts.data(), d_spc.bytes);
+
+            cuda_mla::MlaAttentionParams ap{};
+            ap.qt = d_qt.as<std::uint16_t>();
+            ap.latent = d_lat.as<std::uint16_t>();
+            ap.sinks = d_sinks.as<float>();
+            ap.out = d_out_flash.as<float>();
+            ap.sparse_lists = d_spl.as<std::uint32_t>();
+            ap.sparse_counts = d_spc.as<std::uint32_t>();
+            ap.list_stride = list_stride;
+            ap.rows = R;
+            ap.heads = H;
+            ap.pos0 = pos0;
+            ap.window = 0U;
+            ap.scale = scale;
+            ap.shared_sparse_list = shared_sparse;
+            ap.fast_flash_prefill = true;
+
+            ck(cuda_mla::enqueue_mla_attention(ap), label);
+            auto ap_ref = ap;
+            ap_ref.out = d_out_ref.as<float>();
+            ap_ref.fast_flash_prefill = false;
+            ck(cuda_mla::enqueue_mla_attention(ap_ref), "sparse ref scalar");
+            ck(cudaDeviceSynchronize(), label);
+
+            const auto got_flash = d_out_flash.download<float>(std::size_t{R} * H * kLat);
+            const auto got_ref = d_out_ref.download<float>(std::size_t{R} * H * kLat);
+            const auto ps_gpu = compare_f32(got_ref, got_flash);
+
+            // Also verify sampled boundary/interior rows against independent CPU FP64 oracle.
+            std::vector<std::uint32_t> probe_rows = {0U, 1U, R / 2U, R - 1U};
+            std::vector<float> cpu_ref;
+            std::vector<float> gpu_sub;
+            cpu_ref.reserve(probe_rows.size() * H * kLat);
+            gpu_sub.reserve(probe_rows.size() * H * kLat);
+            for (const std::uint32_t r : probe_rows) {
+                if (r >= R) continue;
+                std::vector<std::uint32_t> slots;
+                if (shared_sparse) {
+                    for (std::uint32_t i = 0; i < sp_counts[0]; ++i) slots.push_back(sp_lists[i]);
+                    for (std::uint32_t i = 0; i <= r; ++i) slots.push_back(pos0 + i);
+                } else {
+                    for (std::uint32_t i = 0; i < sp_counts[r]; ++i) {
+                        slots.push_back(sp_lists[std::size_t{r} * list_stride + i]);
+                    }
+                }
+                for (std::uint32_t h = 0; h < H; ++h) {
+                    const std::uint16_t* qh = qt.data() + (std::size_t{r} * H + h) * kRow;
+                    std::vector<double> scores(slots.size());
+                    double m = static_cast<double>(sinks[h]);
+                    for (std::size_t s = 0; s < slots.size(); ++s) {
+                        const std::uint16_t* kh = h_lat.data() + std::size_t{slots[s]} * kRow;
+                        double dot = 0.0;
+                        for (std::uint32_t d = 0; d < kRow; ++d) {
+                            const float qf = std::bit_cast<float>(static_cast<std::uint32_t>(qh[d]) << 16U);
+                            const float kf = std::bit_cast<float>(static_cast<std::uint32_t>(kh[d]) << 16U);
+                            dot += static_cast<double>(qf) * static_cast<double>(kf);
+                        }
+                        scores[s] = dot * static_cast<double>(scale);
+                        if (scores[s] > m) m = scores[s];
+                    }
+                    double l = std::exp(static_cast<double>(sinks[h]) - m);
+                    std::vector<double> acc(kLat, 0.0);
+                    for (std::size_t s = 0; s < slots.size(); ++s) {
+                        const double p = std::exp(scores[s] - m);
+                        l += p;
+                        const std::uint16_t* kh = h_lat.data() + std::size_t{slots[s]} * kRow;
+                        for (std::uint32_t d = 0; d < kLat; ++d) {
+                            const float vf = std::bit_cast<float>(static_cast<std::uint32_t>(kh[d]) << 16U);
+                            acc[d] += p * static_cast<double>(vf);
+                        }
+                    }
+                    const float* gptr = got_flash.data() + (std::size_t{r} * H + h) * kLat;
+                    for (std::uint32_t d = 0; d < kLat; ++d) {
+                        cpu_ref.push_back(static_cast<float>(acc[d] / l));
+                        gpu_sub.push_back(gptr[d]);
+                    }
+                }
+            }
+            const auto ps_cpu = compare_f32(cpu_ref, gpu_sub);
+            expect(ps_gpu.cosine > 0.999998 && ps_gpu.max_abs < 5e-3 &&
+                       ps_cpu.cosine > 0.999998 && ps_cpu.max_abs < 5e-3,
+                   std::string(label) + ": Sparse FlashMLA parity failed (cos_gpu=" +
+                       std::to_string(ps_gpu.cosine) + " max_abs_gpu=" + std::to_string(ps_gpu.max_abs) +
+                       " cos_cpu=" + std::to_string(ps_cpu.cosine) + " max_abs_cpu=" +
+                       std::to_string(ps_cpu.max_abs) + ")");
+            std::cout << "[PASS] " << label << ": cos_gpu=" << std::setprecision(9) << ps_gpu.cosine
+                      << " cos_cpu=" << ps_cpu.cosine << " max_abs=" << std::scientific << ps_gpu.max_abs << "\n"
+                      << std::fixed;
+        };
+
+        check_sparse_flash(64U, 32U, 2048U, 2048U, false, false, false,
+                           "Sparse FlashMLA pos=2048 (H=32, R=64, cnt=2048)");
+        check_sparse_flash(37U, 32U, 2048U, 2045U, false, true, true,
+                           "Sparse FlashMLA pos=2048 odd-tail+cnt0 (H=32, R=37, cnt=2045)");
+        check_sparse_flash(73U, 32U, 8192U, 2048U, false, true, false,
+                           "Sparse FlashMLA pos=8192 (H=32, R=73, cnt=2048)");
+        check_sparse_flash(67U, 32U, 32768U, 2047U, false, true, false,
+                           "Sparse FlashMLA pos=32768 odd-KV (H=32, R=67, cnt=2047)");
+        check_sparse_flash(37U, 13U, 8192U, 517U, false, true, false,
+                           "Sparse FlashMLA odd-H pos=8192 (H=13, R=37, cnt=517)");
+        check_sparse_flash(41U, 64U, 8192U, 1029U, false, true, false,
+                           "Sparse FlashMLA H=64 BM64 pos=8192 (H=64, R=41, cnt=1029)");
+        check_sparse_flash(39U, 48U, 8192U, 515U, false, false, false,
+                           "Sparse FlashMLA H=48 tail pos=8192 (H=48, R=39, cnt=515)");
+        check_sparse_flash(64U, 32U, 8192U, 1024U, true, true, false,
+                           "Sparse FlashMLA shared_sparse pos=8192 (H=32, R=64, cnt=1024)");
+
+        // 7C-2: R=1..8 0-ULP invariance (even if fast_flash_prefill=true, R<=8 stays on split-KV).
+        for (std::uint32_t R : {1U, 4U, 8U}) {
+            constexpr std::uint32_t H = 32U, list_stride = 2048U, kMaxSplits = 16U;
+            std::vector<std::uint16_t> qt(std::size_t{R} * H * kRow);
+            std::vector<float> sinks(H, 0.1F);
+            std::vector<std::uint32_t> sp_lists(std::size_t{R} * list_stride, 0U);
+            std::vector<std::uint32_t> sp_counts(R, 2045U);
+            for (auto& v : qt) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.6F);
+            for (std::uint32_t r = 0; r < R; ++r) {
+                for (std::uint32_t i = 0; i < sp_counts[r]; ++i) sp_lists[std::size_t{r} * list_stride + i] = (i * 3U + r) % 8192U;
+            }
+            DevBuf d_qt(qt.size() * 2ULL), d_sinks(H * 4ULL),
+                d_o0(std::size_t{R} * H * kLat * 4ULL), d_o1(std::size_t{R} * H * kLat * 4ULL),
+                d_sm(std::size_t{R} * H * kMaxSplits * 4ULL), d_sl(std::size_t{R} * H * kMaxSplits * 4ULL),
+                d_so(std::size_t{R} * H * kMaxSplits * kLat * 4ULL),
+                d_spl(sp_lists.size() * 4ULL), d_spc(sp_counts.size() * 4ULL);
+            d_qt.upload(qt.data(), d_qt.bytes);
+            d_sinks.upload(sinks.data(), d_sinks.bytes);
+            d_spl.upload(sp_lists.data(), d_spl.bytes);
+            d_spc.upload(sp_counts.data(), d_spc.bytes);
+            for (bool sh : {false, true}) {
+                cuda_mla::MlaAttentionParams ap{};
+                ap.qt = d_qt.as<std::uint16_t>();
+                ap.latent = d_lat.as<std::uint16_t>();
+                ap.sinks = d_sinks.as<float>();
+                ap.out = d_o0.as<float>();
+                ap.split_m = d_sm.as<float>();
+                ap.split_l = d_sl.as<float>();
+                ap.split_o = d_so.as<float>();
+                ap.sparse_lists = d_spl.as<std::uint32_t>();
+                ap.sparse_counts = d_spc.as<std::uint32_t>();
+                ap.list_stride = list_stride;
+                ap.rows = R;
+                ap.heads = H;
+                ap.pos0 = 8192U;
+                ap.max_splits = kMaxSplits;
+                ap.scale = 0.0625F;
+                ap.shared_sparse_list = sh;
+                ap.fast_flash_prefill = false;
+                ck(cuda_mla::enqueue_mla_attention(ap), "r<=8 sparse off");
+                ap.out = d_o1.as<float>();
+                ap.fast_flash_prefill = true;
+                ck(cuda_mla::enqueue_mla_attention(ap), "r<=8 sparse on");
+                ck(cudaDeviceSynchronize(), "r<=8 sparse sync");
+                const auto diffs = compare_f32(d_o0.download<float>(std::size_t{R} * H * kLat),
+                                               d_o1.download<float>(std::size_t{R} * H * kLat)).bit_diffs;
+                expect(diffs == 0U, "R=" + std::to_string(R) + " sparse fast_flash_prefill must stay 0-ULP");
+            }
+        }
+        std::cout << "[PASS] Sparse FlashMLA R=1,4,8 invariance (per-row + shared): bit_diffs=0\n";
+
+        // 7C-3: Sparse FlashMLA + Indexer d_pos0 CUDA Graph capture & replay across pos=2048, 8192, 32768 (0-ULP).
+        {
+            constexpr std::uint32_t kR = 64U, kH = 32U, kIdxDim = 128U, kIdxH = 16U, kRatio = 4U;
+            constexpr std::uint32_t kPickGroups = 511U, kListStride = 2048U;
+            constexpr std::uint32_t kGroupCap = (32768U + kR) / kRatio;
+            constexpr float kHeadScale = 0.0220970869F;
+
+            std::vector<std::uint16_t> h_gk(std::size_t{kGroupCap} * kIdxDim);
+            std::vector<float> h_iq(std::size_t{kR} * kIdxH * kIdxDim);
+            std::vector<float> h_hw(std::size_t{kR} * kIdxH);
+            std::vector<std::uint16_t> h_qt(std::size_t{kR} * kH * kRow);
+            std::vector<float> h_sinks(kH);
+            for (std::size_t i = 0; i < 1024U * kIdxDim; ++i) h_gk[i] = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.5F);
+            for (std::uint32_t g = 1024U; g < kGroupCap; ++g) {
+                const std::uint32_t src = (g * 73U + 11U) & 1023U;
+                std::memcpy(h_gk.data() + std::size_t{g} * kIdxDim, h_gk.data() + std::size_t{src} * kIdxDim,
+                            kIdxDim * sizeof(std::uint16_t));
+                h_gk[std::size_t{g} * kIdxDim + (g & 127U)] ^= 0x0008U;
+            }
+            for (float& v : h_iq) v = strix::numeric::round_to_bf16(nd(rng) * 0.5F);
+            for (float& v : h_hw) v = nd(rng) * 0.4F;
+            for (auto& v : h_qt) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.5F);
+            for (float& v : h_sinks) v = nd(rng) * 0.5F;
+
+            DevBuf d_gk(h_gk.size() * 2ULL), d_iq(h_iq.size() * 4ULL), d_hw(h_hw.size() * 4ULL),
+                d_qt(h_qt.size() * 2ULL), d_sinks(kH * 4ULL), d_pos0(4ULL),
+                d_skeys_g(std::size_t{kR} * kGroupCap * 4ULL), d_skeys_e(std::size_t{kR} * kGroupCap * 4ULL),
+                d_lists_g(std::size_t{kR} * kListStride * 4ULL), d_lists_e(std::size_t{kR} * kListStride * 4ULL),
+                d_cnts_g(kR * 4ULL), d_cnts_e(kR * 4ULL),
+                d_o_sp_g(std::size_t{kR} * kH * kLat * 4ULL), d_o_sp_e(std::size_t{kR} * kH * kLat * 4ULL),
+                d_o_sh_g(std::size_t{kR} * kH * kLat * 4ULL), d_o_sh_e(std::size_t{kR} * kH * kLat * 4ULL);
+            d_gk.upload(h_gk.data(), d_gk.bytes);
+            d_iq.upload(h_iq.data(), d_iq.bytes);
+            d_hw.upload(h_hw.data(), d_hw.bytes);
+            d_qt.upload(h_qt.data(), d_qt.bytes);
+            d_sinks.upload(h_sinks.data(), d_sinks.bytes);
+
+            const std::uint32_t sentinel = 0xDEAD0003U;
+            d_pos0.upload(&sentinel, 4ULL);
+
+            cudaStream_t gs = nullptr;
+            ck(cudaStreamCreate(&gs), "sp flash graph stream");
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal), "sp flash graph begin");
+            {
+                cuda_mla::IndexerSelectParams sp{};
+                sp.group_keys = d_gk.as<std::uint16_t>();
+                sp.iq = d_iq.as<float>();
+                sp.hw = d_hw.as<float>();
+                sp.score_keys = d_skeys_g.as<std::uint32_t>();
+                sp.lists = d_lists_g.as<std::uint32_t>();
+                sp.counts = d_cnts_g.as<std::uint32_t>();
+                sp.rows = kR;
+                sp.pos0 = 77777U;
+                sp.group_cap = kGroupCap;
+                sp.pick_groups = kPickGroups;
+                sp.ratio = kRatio;
+                sp.list_stride = kListStride;
+                sp.head_scale = kHeadScale;
+                sp.d_pos0 = d_pos0.as<std::uint32_t>();
+                ck(cuda_mla::enqueue_indexer_score_select(sp, gs), "sp flash graph indexer");
+
+                cuda_mla::MlaAttentionParams ap{};
+                ap.qt = d_qt.as<std::uint16_t>();
+                ap.latent = d_lat.as<std::uint16_t>();
+                ap.sinks = d_sinks.as<float>();
+                ap.out = d_o_sp_g.as<float>();
+                ap.sparse_lists = d_lists_g.as<std::uint32_t>();
+                ap.sparse_counts = d_cnts_g.as<std::uint32_t>();
+                ap.list_stride = kListStride;
+                ap.rows = kR;
+                ap.heads = kH;
+                ap.pos0 = 77777U;
+                ap.scale = 0.0625F;
+                ap.d_pos0 = d_pos0.as<std::uint32_t>();
+                ap.fast_flash_prefill = true;
+                ck(cuda_mla::enqueue_mla_attention(ap, gs), "sp flash graph per-row");
+
+                ap.out = d_o_sh_g.as<float>();
+                ap.shared_sparse_list = true;
+                ck(cuda_mla::enqueue_mla_attention(ap, gs), "sp flash graph shared");
+            }
+            ck(cudaStreamEndCapture(gs, &graph), "sp flash graph end");
+            ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "sp flash graph inst");
+
+            std::size_t total_diffs = 0U;
+            for (const std::uint32_t pos0 : {2048U, 8192U, 32768U}) {
+                d_pos0.upload(&pos0, 4ULL);
+                ck(cudaGraphLaunch(exec, gs), "sp flash graph launch");
+                ck(cudaStreamSynchronize(gs), "sp flash graph sync");
+
+                cuda_mla::IndexerSelectParams sp{};
+                sp.group_keys = d_gk.as<std::uint16_t>();
+                sp.iq = d_iq.as<float>();
+                sp.hw = d_hw.as<float>();
+                sp.score_keys = d_skeys_e.as<std::uint32_t>();
+                sp.lists = d_lists_e.as<std::uint32_t>();
+                sp.counts = d_cnts_e.as<std::uint32_t>();
+                sp.rows = kR;
+                sp.pos0 = pos0;
+                sp.group_cap = kGroupCap;
+                sp.pick_groups = kPickGroups;
+                sp.ratio = kRatio;
+                sp.list_stride = kListStride;
+                sp.head_scale = kHeadScale;
+                ck(cuda_mla::enqueue_indexer_score_select(sp), "sp flash eager indexer");
+
+                cuda_mla::MlaAttentionParams ap{};
+                ap.qt = d_qt.as<std::uint16_t>();
+                ap.latent = d_lat.as<std::uint16_t>();
+                ap.sinks = d_sinks.as<float>();
+                ap.out = d_o_sp_e.as<float>();
+                ap.sparse_lists = d_lists_e.as<std::uint32_t>();
+                ap.sparse_counts = d_cnts_e.as<std::uint32_t>();
+                ap.list_stride = kListStride;
+                ap.rows = kR;
+                ap.heads = kH;
+                ap.pos0 = pos0;
+                ap.scale = 0.0625F;
+                ap.fast_flash_prefill = true;
+                ck(cuda_mla::enqueue_mla_attention(ap), "sp flash eager per-row");
+
+                ap.out = d_o_sh_e.as<float>();
+                ap.shared_sparse_list = true;
+                ck(cuda_mla::enqueue_mla_attention(ap), "sp flash eager shared");
+                ck(cudaDeviceSynchronize(), "sp flash eager sync");
+
+                total_diffs += compare_f32(d_o_sp_e.download<float>(std::size_t{kR} * kH * kLat),
+                                           d_o_sp_g.download<float>(std::size_t{kR} * kH * kLat)).bit_diffs;
+                total_diffs += compare_f32(d_o_sh_e.download<float>(std::size_t{kR} * kH * kLat),
+                                           d_o_sh_g.download<float>(std::size_t{kR} * kH * kLat)).bit_diffs;
+            }
+            expect(total_diffs == 0U,
+                   "Sparse FlashMLA d_pos0 CUDA Graph replay must be 0 ULP vs eager (diffs=" +
+                       std::to_string(total_diffs) + ")");
+            std::cout << "[PASS] Sparse FlashMLA d_pos0 CUDA Graph replay (R=64, H=32, pos=2048/8192/32768, per-row+shared): bit_diffs="
+                      << total_diffs << "\n";
+            ck(cudaGraphExecDestroy(exec), "sp flash destroy exec");
+            ck(cudaGraphDestroy(graph), "sp flash destroy graph");
+            ck(cudaStreamDestroy(gs), "sp flash destroy stream");
+        }
+    }
+
+    // 7C-4: Tiled Indexer Score + Radix Select 0-ULP bit-exact parity vs CPU group_indexer::score_group
+    //       across pos=2048, 8192, 32768 + odd tails (R=1, 4, 37, 131).
+    {
+        namespace gi = strix::attn::group_indexer;
+        constexpr std::uint32_t kIdxDim = 128U, kIdxH = 16U, kRatio = 4U, kPickGroups = 511U, kListStride = 2048U;
+        constexpr float kHeadScale = 0.0220970869F;
+        constexpr gi::Shape kShape{kRatio, kIdxH, kIdxDim, kPickGroups + 1U, gi::Pooling::GatedSoftmaxApe,
+                                   gi::OwnGroup::AlwaysOwn, gi::ScoreScale::InHeadWeight};
+        constexpr std::uint32_t kMaxGroups = (32768U + 256U) / kRatio;
+
+        std::vector<std::uint16_t> h_gk(std::size_t{kMaxGroups} * kIdxDim);
+        for (std::size_t i = 0; i < 1024U * kIdxDim; ++i) {
+            h_gk[i] = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.6F);
+        }
+        for (std::uint32_t g = 1024U; g < kMaxGroups; ++g) {
+            const std::uint32_t src = (g * 53U + 7U) & 1023U;
+            std::memcpy(h_gk.data() + std::size_t{g} * kIdxDim, h_gk.data() + std::size_t{src} * kIdxDim,
+                        kIdxDim * sizeof(std::uint16_t));
+            h_gk[std::size_t{g} * kIdxDim + (g & 127U)] ^= 0x0010U;
+        }
+        DevBuf d_gk(h_gk.size() * 2ULL);
+        d_gk.upload(h_gk.data(), d_gk.bytes);
+
+        struct IdxCase {
+            std::uint32_t pos0;
+            std::uint32_t R;
+            const char* name;
+        };
+        const std::array<IdxCase, 6> cases = {{
+            {2048U, 4U, "indexer_score pos=2048 R=4 (decode/verify 32g/CTA)"},
+            {2051U, 37U, "indexer_score pos=2051 R=37 odd-tail (prefill 128g/CTA)"},
+            {8192U, 1U, "indexer_score pos=8192 R=1 (decode 8K)"},
+            {8195U, 65U, "indexer_score pos=8195 R=65 odd-tail (prefill 8K)"},
+            {32768U, 4U, "indexer_score pos=32768 R=4 (verify 32K)"},
+            {32771U, 131U, "indexer_score pos=32771 R=131 odd-tail (prefill 32K)"},
+        }};
+
+        for (const auto& tc : cases) {
+            const std::uint32_t group_cap = (tc.pos0 + tc.R) / kRatio + 1U;
+            std::vector<float> h_iq(std::size_t{tc.R} * kIdxH * kIdxDim);
+            std::vector<float> h_hw(std::size_t{tc.R} * kIdxH);
+            for (float& v : h_iq) v = nd(rng) * 0.6F;  // General FP32 (not only BF16) to verify exact FP32 FMA parity!
+            for (float& v : h_hw) v = nd(rng) * 0.5F;
+
+            DevBuf d_iq(h_iq.size() * 4ULL), d_hw(h_hw.size() * 4ULL),
+                d_skeys(std::size_t{tc.R} * group_cap * 4ULL),
+                d_skeys_old(std::size_t{tc.R} * group_cap * 4ULL),
+                d_lists(std::size_t{tc.R} * kListStride * 4ULL),
+                d_cnts(tc.R * 4ULL);
+            d_iq.upload(h_iq.data(), d_iq.bytes);
+            d_hw.upload(h_hw.data(), d_hw.bytes);
+
+            cuda_mla::IndexerSelectParams sp{};
+            sp.group_keys = d_gk.as<std::uint16_t>();
+            sp.iq = d_iq.as<float>();
+            sp.hw = d_hw.as<float>();
+            sp.score_keys = d_skeys.as<std::uint32_t>();
+            sp.lists = d_lists.as<std::uint32_t>();
+            sp.counts = d_cnts.as<std::uint32_t>();
+            sp.rows = tc.R;
+            sp.pos0 = tc.pos0;
+            sp.group_cap = group_cap;
+            sp.pick_groups = kPickGroups;
+            sp.ratio = kRatio;
+            sp.list_stride = kListStride;
+            sp.head_scale = kHeadScale;
+            ck(cuda_mla::enqueue_indexer_score_select(sp), tc.name);
+
+            const std::uint32_t max_own = (tc.pos0 + tc.R - 1U) / kRatio;
+            if (max_own > kPickGroups) {
+                const dim3 old_grid((max_own + 127U) / 128U, tc.R);
+                legacy_scalar_indexer_score_kernel<<<old_grid, 128U>>>(
+                    d_gk.as<std::uint16_t>(), d_iq.as<float>(), d_hw.as<float>(),
+                    d_skeys_old.as<std::uint32_t>(), tc.pos0, kPickGroups, kRatio, group_cap, kHeadScale, nullptr);
+                ck(cudaGetLastError(), "legacy indexer score");
+            }
+            ck(cudaDeviceSynchronize(), tc.name);
+
+            const auto got_keys = d_skeys.download<std::uint32_t>(std::size_t{tc.R} * group_cap);
+            const auto old_keys = d_skeys_old.download<std::uint32_t>(std::size_t{tc.R} * group_cap);
+            const auto got_lists = d_lists.download<std::uint32_t>(std::size_t{tc.R} * kListStride);
+            const auto got_cnts = d_cnts.download<std::uint32_t>(tc.R);
+
+            std::size_t key_diffs_old = 0U;
+            for (std::uint32_t r = 0; r < tc.R; ++r) {
+                const std::uint32_t own = (tc.pos0 + r) / kRatio;
+                if (own <= kPickGroups) continue;
+                for (std::uint32_t g = 0; g < own; ++g) {
+                    if (got_keys[std::size_t{r} * group_cap + g] != old_keys[std::size_t{r} * group_cap + g]) {
+                        ++key_diffs_old;
+                    }
+                }
+            }
+
+            // Verify boundary rows (0, R-1) against CPU group_indexer::score_group!
+            std::size_t cpu_key_diffs = 0U;
+            std::size_t cpu_list_diffs = 0U;
+            std::vector<float> key_f(kIdxDim);
+            std::vector<float> scaled_w(kIdxH);
+            for (const std::uint32_t r : {0U, tc.R - 1U}) {
+                const std::uint32_t pos = tc.pos0 + r;
+                const std::uint32_t own = pos / kRatio;
+                if (own <= kPickGroups) continue;
+                for (std::uint32_t h = 0; h < kIdxH; ++h) scaled_w[h] = h_hw[std::size_t{r} * kIdxH + h] * kHeadScale;
+                std::vector<float> cpu_scores(own);
+                for (std::uint32_t g = 0; g < own; ++g) {
+                    const std::uint16_t* gk = h_gk.data() + std::size_t{g} * kIdxDim;
+                    for (std::uint32_t i = 0; i < kIdxDim; ++i) {
+                        key_f[i] = std::bit_cast<float>(static_cast<std::uint32_t>(gk[i]) << 16U);
+                    }
+                    const float sc = gi::score_group(kShape, h_iq.data() + std::size_t{r} * kIdxH * kIdxDim,
+                                                     key_f.data(), scaled_w.data(), 1.0F);
+                    cpu_scores[g] = sc;
+                    if (gi::score_key(sc) != got_keys[std::size_t{r} * group_cap + g]) ++cpu_key_diffs;
+                }
+                // Check exact selected token list against CPU top-k tie-break rule.
+                std::vector<std::uint32_t> order(own);
+                for (std::uint32_t g = 0; g < own; ++g) order[g] = g;
+                std::nth_element(order.begin(), order.begin() + kPickGroups, order.end(),
+                                 [&](std::uint32_t a, std::uint32_t b) {
+                                     const std::uint32_t ka = gi::score_key(cpu_scores[a]);
+                                     const std::uint32_t kb = gi::score_key(cpu_scores[b]);
+                                     return (ka != kb) ? (ka > kb) : (a < b);
+                                 });
+                order.resize(kPickGroups);
+                std::sort(order.begin(), order.end());
+                std::vector<std::uint32_t> expected;
+                expected.reserve(kListStride);
+                for (std::uint32_t g : order) {
+                    for (std::uint32_t j = 0; j < kRatio; ++j) expected.push_back(g * kRatio + j);
+                }
+                for (std::uint32_t t = own * kRatio; t <= pos; ++t) expected.push_back(t);
+                if (got_cnts[r] != expected.size()) {
+                    ++cpu_list_diffs;
+                } else {
+                    for (std::size_t i = 0; i < expected.size(); ++i) {
+                        if (got_lists[std::size_t{r} * kListStride + i] != expected[i]) ++cpu_list_diffs;
+                    }
+                }
+            }
+            expect(key_diffs_old == 0U && cpu_key_diffs == 0U && cpu_list_diffs == 0U,
+                   std::string(tc.name) + ": 0-ULP mismatch (old=" + std::to_string(key_diffs_old) +
+                       " cpu_key=" + std::to_string(cpu_key_diffs) + " cpu_list=" +
+                       std::to_string(cpu_list_diffs) + ")");
+            std::cout << "[PASS] " << tc.name << ": key_diffs_vs_old=" << key_diffs_old
+                      << " cpu_key_diffs=" << cpu_key_diffs << " cpu_list_diffs=" << cpu_list_diffs << "\n";
         }
     }
 }
@@ -4003,6 +4567,172 @@ void run_flashmla_p2048_benchmarks(std::mt19937& rng) {
               << std::setprecision(2);
 }
 
+void run_sparse_flashmla_benchmarks(std::mt19937& rng) {
+    cudaDeviceProp prop{};
+    ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
+    std::cout << "\n=== RTX PRO 6000 (sm_" << prop.major << prop.minor << ", "
+              << prop.multiProcessorCount << " SMs, L2=" << (prop.l2CacheSize >> 20)
+              << " MiB) Opus #4 Sparse FlashMLA & Indexer Benchmark (8K / 32K) ===\n"
+              << std::fixed << std::setprecision(3);
+
+    constexpr std::uint32_t kMaxR = 2048U, kLat = 512U, kRow = 576U, kDsaH = 32U, kListStride = 2048U;
+    constexpr std::uint32_t kMaxCache = 32768U + kMaxR;
+    constexpr std::uint32_t kIdxDim = 128U, kIdxH = 16U, kRatio = 4U, kPickGroups = 511U;
+    constexpr std::uint32_t kGroupCap = kMaxCache / kRatio;
+    constexpr float kHeadScale = 0.0220970869F;
+
+    std::normal_distribution<float> nd(0.0F, 0.4F);
+    std::vector<std::uint16_t> h_lat(std::size_t{kMaxCache} * kRow);
+    for (std::size_t i = 0; i < 4096U * kRow; ++i) h_lat[i] = strix::weight::scalar_float::bf16_encode(nd(rng));
+    for (std::uint32_t s = 4096U; s < kMaxCache; ++s) {
+        std::memcpy(h_lat.data() + std::size_t{s} * kRow, h_lat.data() + std::size_t{s & 4095U} * kRow,
+                    kRow * sizeof(std::uint16_t));
+    }
+    std::vector<std::uint16_t> h_qt(std::size_t{kMaxR} * 64U * kRow);
+    for (std::size_t i = 0; i < h_qt.size(); ++i) h_qt[i] = h_lat[i % (4096U * kRow)];
+    std::vector<float> h_sinks(64U, 0.1F);
+
+    DevBuf d_qt(h_qt.size() * 2ULL), d_lat(h_lat.size() * 2ULL), d_sinks(64U * 4ULL),
+        d_out(std::size_t{kMaxR} * 64U * kLat * 4ULL),
+        d_spl(std::size_t{kMaxR} * kListStride * 4ULL), d_spc(kMaxR * 4ULL);
+    d_qt.upload(h_qt.data(), d_qt.bytes);
+    d_lat.upload(h_lat.data(), d_lat.bytes);
+    d_sinks.upload(h_sinks.data(), d_sinks.bytes);
+
+    auto measure_median_ms = [&](auto&& fn, int warm = 3, int iters = 8) {
+        for (int i = 0; i < warm; ++i) fn();
+        ck(cudaDeviceSynchronize(), "sp bench warm sync");
+        cudaEvent_t e0, e1;
+        ck(cudaEventCreate(&e0), "sp e0");
+        ck(cudaEventCreate(&e1), "sp e1");
+        std::array<double, 5> trials{};
+        for (double& tr : trials) {
+            ck(cudaEventRecord(e0), "sp r0");
+            for (int i = 0; i < iters; ++i) fn();
+            ck(cudaEventRecord(e1), "sp r1");
+            ck(cudaEventSynchronize(e1), "sp sync");
+            float ms = 0.0F;
+            ck(cudaEventElapsedTime(&ms, e0, e1), "sp elapsed");
+            tr = static_cast<double>(ms) / static_cast<double>(iters);
+        }
+        std::sort(trials.begin(), trials.end());
+        ck(cudaEventDestroy(e0), "sp d0");
+        ck(cudaEventDestroy(e1), "sp d1");
+        return trials[2];
+    };
+
+    struct SpBenchCase {
+        std::uint32_t pos0;
+        std::uint32_t R;
+        std::uint32_t H;
+        std::uint32_t cnt;
+        const char* label;
+    };
+    const std::array<SpBenchCase, 4> sp_cases = {{
+        {8192U,  2048U, kDsaH, 2048U, "DSA Sparse 8K  (pos=8192,  R=2048, H=32, cnt=2048)"},
+        {32768U, 2048U, kDsaH, 2048U, "DSA Sparse 32K (pos=32768, R=2048, H=32, cnt=2048)"},
+        {32768U, 515U,  kDsaH, 2045U, "DSA Sparse 32K odd-tail (pos=32768, R=515, cnt=2045)"},
+        {8192U,  2048U, 64U,   2048U, "Sparse H=64 8K (pos=8192,  R=2048, H=64, cnt=2048)"},
+    }};
+
+    std::cout << "\n-- [A] Sparse MLA Attention (controlled by STRIX_CUDA_SPARSE_FLASH_MLA=0|1) --\n";
+    for (const auto& sc : sp_cases) {
+        std::vector<std::uint32_t> h_lists(std::size_t{sc.R} * kListStride, 0U);
+        std::vector<std::uint32_t> h_cnts(sc.R, sc.cnt);
+        const std::uint32_t groups_avail = sc.pos0 / kRatio;
+        for (std::uint32_t r = 0; r < sc.R; ++r) {
+            for (std::uint32_t i = 0; i < sc.cnt; ++i) {
+                const std::uint32_t g = ((i >> 2U) * 13U + r * 7U) % groups_avail;
+                h_lists[std::size_t{r} * kListStride + i] = g * kRatio + (i & 3U);
+            }
+        }
+        d_spl.upload(h_lists.data(), h_lists.size() * 4ULL);
+        d_spc.upload(h_cnts.data(), h_cnts.size() * 4ULL);
+
+        cuda_mla::MlaAttentionParams ap{};
+        ap.qt = d_qt.as<std::uint16_t>();
+        ap.latent = d_lat.as<std::uint16_t>();
+        ap.sinks = d_sinks.as<float>();
+        ap.out = d_out.as<float>();
+        ap.sparse_lists = d_spl.as<std::uint32_t>();
+        ap.sparse_counts = d_spc.as<std::uint32_t>();
+        ap.list_stride = kListStride;
+        ap.rows = sc.R;
+        ap.heads = sc.H;
+        ap.pos0 = sc.pos0;
+        ap.scale = 0.0625F;
+        ap.fast_flash_prefill = true;
+
+        const double ms = measure_median_ms([&] { ck(cuda_mla::enqueue_mla_attention(ap), sc.label); }, 2, 5);
+        const double pairs = static_cast<double>(sc.R) * static_cast<double>(sc.H) * static_cast<double>(sc.cnt);
+        const double gflops = pairs * 2.0 * (static_cast<double>(kRow) + static_cast<double>(kLat)) / 1e9;
+        const double tflops = (gflops / 1e3) / (ms * 1e-3);
+        std::cout << "  " << std::setw(52) << sc.label << ": " << std::setw(7) << ms << " ms/layer | 12L="
+                  << std::setw(7) << (12.0 * ms) << " ms | " << std::setprecision(1) << tflops << " TFLOP/s\n"
+                  << std::setprecision(3);
+    }
+
+    // [B] Indexer Score Kernel: Legacy Scalar vs New 0-ULP Tiled cp.async.cg (8K & 32K, R=2048 and R=1).
+    std::cout << "\n-- [B] Indexer Score Kernel: Legacy Scalar vs New 0-ULP Tiled cp.async.cg --\n";
+    {
+        DevBuf d_gk(std::size_t{kGroupCap} * kIdxDim * 2ULL),
+            d_iq(std::size_t{kMaxR} * kIdxH * kIdxDim * 4ULL),
+            d_hw(std::size_t{kMaxR} * kIdxH * 4ULL),
+            d_skeys_old(std::size_t{kMaxR} * kGroupCap * 4ULL),
+            d_skeys_new(std::size_t{kMaxR} * kGroupCap * 4ULL),
+            d_lists(std::size_t{kMaxR} * kListStride * 4ULL),
+            d_cnts(kMaxR * 4ULL);
+        ck(cudaMemset(d_gk.ptr, 0x3C, d_gk.bytes), "memset gk");
+        ck(cudaMemset(d_iq.ptr, 0x3C, d_iq.bytes), "memset iq");
+        ck(cudaMemset(d_hw.ptr, 0x3C, d_hw.bytes), "memset hw");
+
+        struct IdxBench {
+            std::uint32_t pos0;
+            std::uint32_t R;
+            const char* label;
+        };
+        const std::array<IdxBench, 3> ib_cases = {{
+            {8192U,  2048U, "Indexer 8K  prefill (pos=8192,  own=2048, R=2048)"},
+            {32768U, 2048U, "Indexer 32K prefill (pos=32768, own=8192, R=2048)"},
+            {32768U, 1U,    "Indexer 32K decode  (pos=32768, own=8192, R=1)   "},
+        }};
+        for (const auto& ib : ib_cases) {
+            const std::uint32_t max_own = (ib.pos0 + ib.R - 1U) / kRatio;
+            const dim3 old_grid((max_own + 127U) / 128U, ib.R);
+            const double old_ms = measure_median_ms(
+                [&] {
+                    legacy_scalar_indexer_score_kernel<<<old_grid, 128U>>>(
+                        d_gk.as<std::uint16_t>(), d_iq.as<float>(), d_hw.as<float>(),
+                        d_skeys_old.as<std::uint32_t>(), ib.pos0, kPickGroups, kRatio, kGroupCap, kHeadScale, nullptr);
+                    ck(cudaGetLastError(), "legacy idx bench");
+                },
+                2, 5);
+            cuda_mla::IndexerSelectParams sp{};
+            sp.group_keys = d_gk.as<std::uint16_t>();
+            sp.iq = d_iq.as<float>();
+            sp.hw = d_hw.as<float>();
+            sp.score_keys = d_skeys_new.as<std::uint32_t>();
+            sp.lists = d_lists.as<std::uint32_t>();
+            sp.counts = d_cnts.as<std::uint32_t>();
+            sp.rows = ib.R;
+            sp.pos0 = ib.pos0;
+            sp.group_cap = kGroupCap;
+            sp.pick_groups = kPickGroups;
+            sp.ratio = kRatio;
+            sp.list_stride = kListStride;
+            sp.head_scale = kHeadScale;
+            const double new_total_ms = measure_median_ms(
+                [&] { ck(cuda_mla::enqueue_indexer_score_select(sp), "new idx select bench"); }, 3, 10);
+            std::cout << "  " << ib.label << ": old_score=" << std::setw(7) << old_ms
+                      << " ms | new_score+radix=" << std::setw(6) << new_total_ms << " ms | speedup>="
+                      << std::setprecision(2) << (old_ms / new_total_ms) << "x (12L saved: "
+                      << ((old_ms - new_total_ms) * 12.0) << " ms)\n"
+                      << std::setprecision(3);
+        }
+    }
+    std::cout << std::setprecision(2);
+}
+
 // ============================================================================================================
 // Test 11 (C2): Fused A8 g32 IMMA int4_g128 MoE Prefill v2 (5x16B cp.async.cg + ldmatrix.x4 + BN=128 down +
 //               vec4 combine) 0-ULP Parity vs CPU FMA Oracle
@@ -4229,12 +4959,14 @@ int main(int argc, char** argv) {
     bool prefill_r2048_only = false;
     bool q8_prefill_only = false;
     bool flashmla_only = false;
+    bool sparse_flashmla_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check-only") == 0) check_only = true;
         if (std::strcmp(argv[i], "--wave-b1-bench") == 0) wave_b1_only = true;
         if (std::strcmp(argv[i], "--prefill-r2048-bench") == 0) prefill_r2048_only = true;
         if (std::strcmp(argv[i], "--q8-prefill-bench") == 0) q8_prefill_only = true;
         if (std::strcmp(argv[i], "--flashmla-bench") == 0) flashmla_only = true;
+        if (std::strcmp(argv[i], "--sparse-flashmla-bench") == 0) sparse_flashmla_only = true;
     }
 
     int count = 0;
@@ -4248,10 +4980,15 @@ int main(int argc, char** argv) {
         if (q8_prefill_only) {
             test_q8_a8_prefill_c1_parity(rng);
             run_q8_a8_prefill_r2048_benchmarks(rng);
+        } else if (sparse_flashmla_only) {
+            test_sparse_flashmla_and_indexer_parity(rng);
+            run_sparse_flashmla_benchmarks(rng);
         } else if (flashmla_only) {
             test_mla_ops_parity(rng);
             test_mla_ops_dpos0_graph_parity(rng);
+            test_sparse_flashmla_and_indexer_parity(rng);
             run_flashmla_p2048_benchmarks(rng);
+            run_sparse_flashmla_benchmarks(rng);
         } else {
             test_int4_g128_moe_parity(rng);
             test_prb_a8_int4_g128_parity(rng);
@@ -4261,6 +4998,7 @@ int main(int argc, char** argv) {
             test_wave_b1_dense_and_q8_a8_parity(rng);
             test_mla_ops_parity(rng);
             test_mla_ops_dpos0_graph_parity(rng);
+            test_sparse_flashmla_and_indexer_parity(rng);
             test_int4_g128_prefill_r2048_scaling(rng);
             test_q8_a8_prefill_c1_parity(rng);
             test_int4_g128_moe_imma_c2_parity(rng);
@@ -4270,12 +5008,14 @@ int main(int argc, char** argv) {
                     run_prefill_r2048_benchmarks(rng);
                     run_q8_a8_prefill_r2048_benchmarks(rng);
                     run_flashmla_p2048_benchmarks(rng);
+                    run_sparse_flashmla_benchmarks(rng);
                 } else {
                     if (!wave_b1_only) {
                         run_rtx_benchmarks(rng);
                         run_prefill_r2048_benchmarks(rng);
                         run_q8_a8_prefill_r2048_benchmarks(rng);
                         run_flashmla_p2048_benchmarks(rng);
+                        run_sparse_flashmla_benchmarks(rng);
                     }
                     run_wave_b1_benchmarks(rng);
                 }
