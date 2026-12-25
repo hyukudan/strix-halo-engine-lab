@@ -271,31 +271,31 @@ static int test_case(const char* name, unsigned tokens, unsigned p0, unsigned wi
     const DiffStats d_mq64 = compare_f32(ref_t32, out_mq64);
     const DiffStats d_mq64_vs_t16 = compare_f32(out_t16, out_mq64);
 
-    float fp64_err_t16 = 0.0F, fp64_err_mq = 0.0F;
+    float fp64_err_t16 = 0.0F, fp64_err_s1v2 = 0.0F;
     if (check_fp64) {
         std::vector<float> ref64;
         fp64_reference<P>(hq, hc, hsinks, hlists, hlistn, tokens, p0, win, ring_mask, ref64);
         fp64_err_t16 = compare_f32(ref64, out_t16).max_abs;
-        fp64_err_mq = compare_f32(ref64, out_mq128).max_abs;
+        fp64_err_s1v2 = compare_f32(ref64, out_mq64).max_abs;
     }
 
-    // Verify auto mode: decode/verify (tokens < 16) must stay bitwise on T=32; prefill (tokens >= 16) uses T=16.
+    // Verify auto mode: decode/verify (tokens < 16) must stay bitwise on T=32; prefill (tokens >= 16) uses S1-v2 M=64.
     std::vector<float> out_auto;
     run_mode("auto", out_auto);
     const DiffStats d_auto = tokens < absorbed::kMultiQueryAutoMinTokens ? compare_f32(ref_t32, out_auto)
-                                                                         : compare_f32(out_t16, out_auto);
+                                                                         : compare_f32(out_mq64, out_auto);
 
     const bool ok = !d_rb.has_nan && d_rb.mismatches == 0U &&
                     !d_t16.has_nan && d_t16.max_abs < 1e-3F &&
                     !d_mq128.has_nan && d_mq128.max_abs < 1e-3F && d_mq128_vs_t16.max_abs < 1e-3F &&
                     !d_mq64.has_nan && d_mq64.max_abs < 1e-3F && d_mq64_vs_t16.max_abs < 1e-3F &&
                     !d_auto.has_nan && d_auto.mismatches == 0U &&
-                    (!check_fp64 || (fp64_err_t16 < 5e-3F && fp64_err_mq < 5e-3F));
+                    (!check_fp64 || (fp64_err_t16 < 5e-3F && fp64_err_s1v2 < 5e-3F));
 
-    std::printf("  %-26s rb=%zu  t16=%.2e  mq128=%.2e(vs_t16=%.2e)  mq64=%.2e  auto_diff=%zu",
-                name, d_rb.mismatches, d_t16.max_abs, d_mq128.max_abs, d_mq128_vs_t16.max_abs,
-                d_mq64.max_abs, d_auto.mismatches);
-    if (check_fp64) std::printf("  fp64(t16=%.2e,mq=%.2e)", fp64_err_t16, fp64_err_mq);
+    std::printf("  %-26s rb=%zu  t16=%.2e  s1v2=%.2e(vs_t16=%.2e)  mq128=%.2e  auto_diff=%zu",
+                name, d_rb.mismatches, d_t16.max_abs, d_mq64.max_abs, d_mq64_vs_t16.max_abs,
+                d_mq128.max_abs, d_auto.mismatches);
+    if (check_fp64) std::printf("  fp64(t16=%.2e,s1v2=%.2e)", fp64_err_t16, fp64_err_s1v2);
     std::printf("  [%s]\n", ok ? "PASS" : "FAIL");
 
     HIP_CHECK(hipFree(dq));
@@ -348,16 +348,77 @@ static int test_out_op() {
         out_f32.resize(o_elems);
         for (std::size_t i = 0U; i < o_elems; ++i) out_f32[i] = bf16_to_f32(raw[i]);
     };
-    std::vector<float> ref, t16, mq128;
+    std::vector<float> ref, t16, mq128, s1v2;
     run16("0", ref);
     run16("t16", t16);
     run16("mq128", mq128);
+    run16("s1v2", s1v2);
     const DiffStats dt = compare_f32(ref, t16);
     const DiffStats dm = compare_f32(ref, mq128);
-    const bool ok = !dt.has_nan && dt.max_abs < 5e-3F && !dm.has_nan && dm.max_abs < 5e-3F;
-    std::printf("  %-26s t16=%.2e  mq128=%.2e  [%s]\n", "DSA OutOp (BF16 out)", dt.max_abs, dm.max_abs, ok ? "PASS" : "FAIL");
+    const DiffStats ds2 = compare_f32(ref, s1v2);
+    const bool ok = !dt.has_nan && dt.max_abs < 5e-3F && !dm.has_nan && dm.max_abs < 5e-3F &&
+                    !ds2.has_nan && ds2.max_abs < 5e-3F;
+    std::printf("  %-26s t16=%.2e  s1v2=%.2e  mq128=%.2e  [%s]\n", "DSA OutOp (BF16 out)", dt.max_abs, ds2.max_abs,
+                dm.max_abs, ok ? "PASS" : "FAIL");
     HIP_CHECK(hipFree(dq)); HIP_CHECK(hipFree(dc)); HIP_CHECK(hipFree(ds));
     HIP_CHECK(hipFree(dout16)); HIP_CHECK(hipFree(dl)); HIP_CHECK(hipFree(dn));
+    return ok ? 0 : 1;
+}
+
+static int test_sparse_list_guard() {
+    // Per-token sparse key lists (list_stride > 0) must stay bitwise on T=32 under auto and explicit modes.
+    constexpr unsigned tokens = 32U, stride = 48U, cache_rows = 128U, Htot = 32U, D = 512U, Dk = 576U;
+    const std::size_t q_elems = static_cast<std::size_t>(tokens) * Htot * Dk;
+    const std::size_t c_elems = static_cast<std::size_t>(cache_rows) * Dk;
+    const std::size_t o_elems = static_cast<std::size_t>(tokens) * Htot * D;
+    std::vector<std::uint16_t> hq(q_elems), hc(c_elems);
+    for (std::size_t i = 0U; i < q_elems; ++i) hq[i] = f32_to_bf16(0.25F * std::sin(0.017F * static_cast<float>(i % 1009U)));
+    for (std::size_t i = 0U; i < c_elems; ++i) hc[i] = f32_to_bf16(0.25F * std::cos(0.013F * static_cast<float>(i % 1013U)));
+    std::vector<float> hsinks(Htot, 0.1F);
+    std::vector<std::uint32_t> hlists(static_cast<std::size_t>(tokens) * stride, 0U), hlistn(tokens);
+    for (unsigned t = 0U; t < tokens; ++t) {
+        hlistn[t] = 17U + (t % 29U);
+        for (unsigned j = 0U; j < hlistn[t]; ++j) hlists[t * stride + j] = (t * 3U + j * 2U) % cache_rows;
+    }
+
+    std::uint16_t *dq = nullptr, *dc = nullptr;
+    float *ds = nullptr, *dout = nullptr;
+    std::uint32_t *dl = nullptr, *dn = nullptr;
+    HIP_CHECK(hipMalloc(&dq, q_elems * 2U)); HIP_CHECK(hipMalloc(&dc, c_elems * 2U));
+    HIP_CHECK(hipMalloc(&ds, Htot * 4U)); HIP_CHECK(hipMalloc(&dout, o_elems * 4U));
+    HIP_CHECK(hipMalloc(&dl, hlists.size() * 4U)); HIP_CHECK(hipMalloc(&dn, tokens * 4U));
+    HIP_CHECK(hipMemcpy(dq, hq.data(), q_elems * 2U, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dc, hc.data(), c_elems * 2U, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(ds, hsinks.data(), Htot * 4U, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dl, hlists.data(), hlists.size() * 4U, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dn, hlistn.data(), tokens * 4U, hipMemcpyHostToDevice));
+
+    DsaPolicy::Args a{};
+    a.cache = dc; a.lists = dl; a.list_n = dn; a.list_stride = stride;
+    a.qt = dq; a.sinks = ds; a.out = dout;
+
+    std::vector<float> ref_t32(o_elems), out_auto(o_elems), out_s1v2(o_elems);
+    HIP_CHECK(hipMemset(dout, 0xaa, o_elems * 4U));
+    flash_rows_kernel<DsaPolicy, 32U, true><<<tokens, RowGeometry<DsaPolicy, 32U>::kThreads, 0, 0>>>(a);
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(ref_t32.data(), dout, o_elems * 4U, hipMemcpyDeviceToHost));
+
+    auto run_m = [&](const char* mode, std::vector<float>& dst) {
+        set_arm_env("STRIX_ATTN_FLASH_MULTI_QUERY", mode);
+        HIP_CHECK(hipMemset(dout, 0xaa, o_elems * 4U));
+        launch_flash_rows<DsaPolicy, 32U>(a, tokens, 0);
+        HIP_CHECK(hipDeviceSynchronize());
+        HIP_CHECK(hipMemcpy(dst.data(), dout, o_elems * 4U, hipMemcpyDeviceToHost));
+    };
+    run_m("auto", out_auto);
+    run_m("s1v2", out_s1v2);
+    const DiffStats da = compare_f32(ref_t32, out_auto);
+    const DiffStats ds2 = compare_f32(ref_t32, out_s1v2);
+    const bool ok = !da.has_nan && da.mismatches == 0U && !ds2.has_nan && ds2.mismatches == 0U;
+    std::printf("  %-26s auto_diff=%zu  s1v2_diff=%zu  [%s]\n", "DSA sparse list_stride>0", da.mismatches,
+                ds2.mismatches, ok ? "PASS" : "FAIL");
+    HIP_CHECK(hipFree(dq)); HIP_CHECK(hipFree(dc)); HIP_CHECK(hipFree(ds));
+    HIP_CHECK(hipFree(dout)); HIP_CHECK(hipFree(dl)); HIP_CHECK(hipFree(dn));
     return ok ? 0 : 1;
 }
 
@@ -410,16 +471,31 @@ static void run_bench_shape(const char* tag, unsigned tokens, unsigned p0, unsig
     a.t0 = p0; a.window = 512U; a.ring_mask = cache_rows - 1U;
     a.qt = dq; a.sinks = ds; a.out = dout;
 
-    auto time_mode = [&](const char* env_val) {
+    auto time_mode = [&](const char* env_val, int warm, int iters) {
         set_arm_env("STRIX_ATTN_FLASH_MULTI_QUERY", env_val);
-        return bench_ms([&] { launch_flash_rows<P, 32U>(a, tokens * Grps, 0); });
+        return bench_ms([&] { launch_flash_rows<P, 32U>(a, tokens * Grps, 0); }, warm, iters);
     };
-    const float ms_base = time_mode("0");
-    const float ms_auto = time_mode("auto");
-    const float ms_mq128 = time_mode("mq128");
-    const float ms_mq64 = time_mode("mq64");
-    std::printf("  %-24s base(T32)=%6.3f ms  auto(T16)=%6.3f ms (%+5.1f%%)  mq128=%6.3f ms  mq64=%6.3f ms\n",
-                tag, ms_base, ms_auto, 100.0F * (ms_auto - ms_base) / ms_base, ms_mq128, ms_mq64);
+    const float ms_t32 = time_mode("0", 3, 10);
+    // Alternating A/B rounds (T=16 vs S1-v2 M=64) to remove thermal/clock drift.
+    constexpr int kRounds = 5;
+    std::vector<float> t16_r(kRounds), s1v2_r(kRounds);
+    for (int r = 0; r < kRounds; ++r) {
+        if ((r & 1) == 0) {
+            t16_r[r] = time_mode("t16", 2, 10);
+            s1v2_r[r] = time_mode("mq64", 2, 10);
+        } else {
+            s1v2_r[r] = time_mode("mq64", 2, 10);
+            t16_r[r] = time_mode("t16", 2, 10);
+        }
+    }
+    std::sort(t16_r.begin(), t16_r.end());
+    std::sort(s1v2_r.begin(), s1v2_r.end());
+    const float ms_t16 = t16_r[kRounds / 2];
+    const float ms_s1v2 = s1v2_r[kRounds / 2];
+    const float ms_auto = time_mode("auto", 2, 10);
+    std::printf("  %-24s T32=%6.3f ms  T16=%6.3f ms  S1v2=%6.3f ms (%+5.1f%% vs T16, %+5.1f%% vs T32)  auto=%6.3f ms\n",
+                tag, ms_t32, ms_t16, ms_s1v2, 100.0F * (ms_s1v2 - ms_t16) / ms_t16,
+                100.0F * (ms_s1v2 - ms_t32) / ms_t32, ms_auto);
 
     HIP_CHECK(hipFree(dq)); HIP_CHECK(hipFree(dc)); HIP_CHECK(hipFree(ds));
     HIP_CHECK(hipFree(dout)); HIP_CHECK(hipFree(dl)); HIP_CHECK(hipFree(dn));
@@ -446,6 +522,7 @@ int main(int argc, char** argv) {
     fails += test_case<DsaHalfPolicy>("TP-half DSA H=16 R=40", 40U, 25U, 0U, 65U, false, true);
     fails += test_case<SwaHalfPolicy>("TP-half SWA H=16 R=37", 37U, 500U, 512U, 1024U, true, true);
     fails += test_out_op();
+    fails += test_sparse_list_guard();
 
     if (fails != 0) {
         std::fprintf(stderr, "FAILED %d test(s)\n", fails);
@@ -455,8 +532,14 @@ int main(int argc, char** argv) {
 
     const bool do_bench = (argc > 1 && std::strcmp(argv[1], "bench") == 0);
     if (do_bench) {
-        std::printf("\n=== gfx1151 R=2048 & 32K Micro-Bench (ms/layer) ===\n");
+        std::printf("\n=== gfx1151 Alternating A/B Micro-Bench (ms/layer, 5-round ABABA median) ===\n");
+        run_bench_shape<SwaPolicy>("SWA R=16 p0=512", 16U, 512U, 1024U);
+        run_bench_shape<SwaPolicy>("SWA R=32 p0=512", 32U, 512U, 1024U);
+        run_bench_shape<SwaPolicy>("SWA R=64 p0=512", 64U, 512U, 1024U);
         run_bench_shape<SwaPolicy>("SWA R=2048 p0=0", 2048U, 0U, 4096U);
+        run_bench_shape<DsaPolicy>("DSA R=16 p0=512", 16U, 512U, 528U);
+        run_bench_shape<DsaPolicy>("DSA R=32 p0=512", 32U, 512U, 544U);
+        run_bench_shape<DsaPolicy>("DSA R=64 p0=512", 64U, 512U, 576U);
         run_bench_shape<DsaPolicy>("DSA R=2048 p0=0", 2048U, 0U, 2048U);
         run_bench_shape<DsaPolicy>("DSA 32K R=512 p0=32768", 512U, 32768U, 33280U);
     }
