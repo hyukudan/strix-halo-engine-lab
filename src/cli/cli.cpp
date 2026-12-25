@@ -44,13 +44,16 @@ constexpr std::string_view usage =
     "Usage: strix --version | version | doctor [--json] | devices [--json]\n"
     "       strix devices init [--output PATH]\n"
     "       strix support [--family F] [--backend B] [--state S] [--json]\n"
-    "       strix models list [--json] | inspect MODEL [--json]\n"
+    "       strix models list [--installed] [--store-dir DIR] [--catalog FILE] [--json]\n"
+    "       strix models verify MODEL [--profile NAME] [--store-dir DIR] [--catalog FILE] [--json]\n"
+    "       strix models rm MODEL [--store-dir DIR] [--catalog FILE] [--json]\n"
+    "       strix inspect MODEL [--json]\n"
     "       strix pull MODEL [--profile NAME] [--store-dir DIR] [--catalog FILE] [--dry-run|--plan] [--json]\n"
     "       strix plan MODEL --context N [--devices FILE] --json\n"
     "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--rot-lut auto|off|PATH] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
     "             [--moe-topk off|N] [--moe-norm-scale none|eq4] (default native, none)\n"
     "             Qwen4 HIP can use 10, 12 or 16 routed experts with native MTP or -- --no-mtp\n"
-    "             [--asset PATH] [--device-count N] [--concurrency N] [--placement FORM]\n"
+    "             [--asset PATH] [--store-dir DIR] [--catalog FILE] [--store-profile NAME] [--device-count N] [--concurrency N] [--placement FORM]\n"
     "             (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
     "             [--topology FILE] [--rank R] [--placement-prompt-rows N] [--kv PRECISION] [--native-profile]\n"
     "             [--pair-mode auto|replica|split|disaggregate] (native HIP route of every family: the engine's\n"
@@ -234,6 +237,127 @@ serve::Json pull_plan_json(const model_store::PullPlan& plan, bool dry_run,
     return result;
 }
 
+std::string_view verify_state_name(model_store::VerifyState state) noexcept {
+    switch (state) {
+    case model_store::VerifyState::ok: return "ok";
+    case model_store::VerifyState::missing: return "missing";
+    case model_store::VerifyState::size_mismatch: return "size_mismatch";
+    case model_store::VerifyState::hash_mismatch: return "hash_mismatch";
+    case model_store::VerifyState::unverified: return "unverified";
+    case model_store::VerifyState::io_error: return "io_error";
+    }
+    return "io_error";
+}
+
+std::filesystem::path effective_store_dir(const Request& req) {
+    return req.store_dir.empty() ? model_store::default_store_dir() : std::filesystem::path(req.store_dir);
+}
+
+std::filesystem::path effective_catalog_path(const Request& req, const std::filesystem::path& data) {
+    return req.catalog.empty() ? (data / "models/catalog.toml") : std::filesystem::path(req.catalog);
+}
+
+std::optional<model_store::Catalog> load_optional_catalog(const Request& req, const std::filesystem::path& data) {
+    const auto path = effective_catalog_path(req, data);
+    if (!req.catalog.empty()) return model_store::load_catalog(path);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) return std::nullopt;
+    return model_store::load_catalog(path);
+}
+
+int dispatch_models_store(const Request& req, const std::filesystem::path& data, std::ostream& out) {
+    const auto store_dir = effective_store_dir(req);
+    if (req.models_action == ModelsAction::list) {
+        const auto catalog = load_optional_catalog(req, data);
+        const auto installed = model_store::list_installed(store_dir, catalog ? &*catalog : nullptr);
+        if (req.json) {
+            serve::Json arr = serve::Json::array();
+            for (const auto& item : installed) {
+                arr.push(serve::Json::Object{
+                    {"model_id", item.model_id},
+                    {"model_name", item.model_name},
+                    {"in_catalog", item.in_catalog},
+                    {"file_count", static_cast<std::uint64_t>(item.file_count)},
+                    {"total_bytes", item.total_bytes},
+                    {"path", item.path.string()},
+                });
+            }
+            out << arr.dump() << '\n';
+            return 0;
+        }
+        if (installed.empty()) {
+            out << "no models installed in " << store_dir.string() << '\n';
+            return 0;
+        }
+        for (const auto& item : installed) {
+            out << item.model_id << '\t'
+                << (item.model_name.empty() ? "-" : item.model_name) << '\t'
+                << item.file_count << " file(s)\t"
+                << item.total_bytes << " bytes\t"
+                << item.path.string() << '\n';
+        }
+        return 0;
+    }
+    if (req.models_action == ModelsAction::verify) {
+        const auto catalog_path = effective_catalog_path(req, data);
+        const auto catalog = model_store::load_catalog(catalog_path);
+        const auto* entry = catalog.find(req.model);
+        if (!entry) invalid("unknown model '" + req.model + "' in catalog " + catalog_path.string());
+        const auto mv = model_store::verify_model(*entry, store_dir, req.pull_profile);
+        if (!mv.error.empty()) invalid(mv.error);
+        if (req.json) {
+            serve::Json files = serve::Json::array();
+            for (const auto& f : mv.files) {
+                files.push(serve::Json::Object{
+                    {"key", f.key},
+                    {"relative_path", f.relative_path},
+                    {"full_path", f.full_path.string()},
+                    {"state", std::string(verify_state_name(f.state))},
+                    {"expected_size", f.expected_size},
+                    {"actual_size", f.actual_size},
+                    {"expected_sha256", f.expected_sha256},
+                    {"actual_sha256", f.actual_sha256},
+                    {"message", f.message},
+                });
+            }
+            serve::Json doc(serve::Json::Object{
+                {"schema", "strix-model-verify/v1"},
+                {"ok", mv.ok},
+                {"model_id", mv.model_id},
+                {"model_name", mv.model_name},
+                {"model_dir", mv.model_dir.string()},
+                {"files", std::move(files)},
+            });
+            out << doc.dump() << '\n';
+            return mv.ok ? 0 : 1;
+        }
+        out << "model: " << mv.model_name << " (" << mv.model_id << ")\n"
+            << "store: " << mv.model_dir.string() << '\n'
+            << "status: " << (mv.ok ? "ok" : "failed") << '\n';
+        for (const auto& f : mv.files) {
+            out << "  [" << verify_state_name(f.state) << "] " << f.key << " (" << f.relative_path << ')';
+            if (!f.message.empty()) out << ": " << f.message;
+            out << '\n';
+        }
+        return mv.ok ? 0 : 1;
+    }
+    const auto catalog = load_optional_catalog(req, data);
+    const bool removed = model_store::remove_model(req.model, store_dir, catalog ? &*catalog : nullptr);
+    if (req.json) {
+        serve::Json doc(serve::Json::Object{
+            {"schema", "strix-model-rm/v1"},
+            {"removed", removed},
+            {"model", req.model},
+            {"store_dir", store_dir.string()},
+        });
+        out << doc.dump() << '\n';
+        return removed ? 0 : 1;
+    }
+    if (removed) out << "removed " << req.model << " from " << store_dir.string() << '\n';
+    else out << "model '" << req.model << "' is not installed in " << store_dir.string() << '\n';
+    return removed ? 0 : 1;
+}
+
 } // namespace
 
 int dispatch_pull(const Request& req, const std::filesystem::path& data, std::ostream& out,
@@ -318,7 +442,21 @@ Request parse(const std::vector<std::string>& args) {
     else if (verb == "doctor") r.verb = Verb::doctor;
     else if (verb == "support") r.verb = Verb::support;
     else if (verb == "devices") r.verb = Verb::devices;
-    else if (verb == "models" && i < args.size() && args[i++] == "list") r.verb = Verb::models;
+    else if (verb == "models" && i < args.size()) {
+        const auto& sub = args[i++];
+        if (sub == "list") {
+            r.verb = Verb::models;
+            r.models_action = ModelsAction::list;
+        } else if (sub == "verify") {
+            r.verb = Verb::models;
+            r.models_action = ModelsAction::verify;
+        } else if (sub == "rm") {
+            r.verb = Verb::models;
+            r.models_action = ModelsAction::rm;
+        } else {
+            invalid("unknown command; see strix --help");
+        }
+    }
     else if (verb == "inspect") r.verb = Verb::inspect;
     else if (verb == "plan") r.verb = Verb::plan;
     else if (verb == "pull") r.verb = Verb::pull;
@@ -346,9 +484,12 @@ Request parse(const std::vector<std::string>& args) {
         } else if (i < active_args.size() && value_token(active_args[i])) {
             r.model = active_args[i++];
         }
-    } else if (r.verb == Verb::run || r.verb == Verb::inspect || r.verb == Verb::plan || r.verb == Verb::pull) {
+    } else if (r.verb == Verb::run || r.verb == Verb::inspect || r.verb == Verb::plan || r.verb == Verb::pull ||
+               (r.verb == Verb::models && r.models_action != ModelsAction::list)) {
         if (launch && i < active_args.size() && active_args[i] == "--model") ++i;
-        if (i == active_args.size() || !value_token(active_args[i])) invalid(verb + " requires MODEL");
+        if (i == active_args.size() || !value_token(active_args[i]))
+            invalid((r.verb == Verb::models ? std::string("models ") + (r.models_action == ModelsAction::verify ? "verify" : "rm")
+                                            : verb) + " requires MODEL");
         r.model = active_args[i++];
     }
     while (i < active_args.size()) {
@@ -449,17 +590,28 @@ Request parse(const std::vector<std::string>& args) {
             r.context = number(value(), "--context", 1, UINT32_MAX);
         else if (r.verb == Verb::pull && (arg == "--dry-run" || arg == "--plan") && !r.dry_run)
             r.dry_run = true;
-        else if (r.verb == Verb::pull && (arg == "--profile" || arg.starts_with("--profile=")) && r.pull_profile.empty()) {
+        else if ((r.verb == Verb::pull || (r.verb == Verb::models && r.models_action == ModelsAction::verify)) &&
+                 (arg == "--profile" || arg.starts_with("--profile=")) && r.pull_profile.empty()) {
             const std::string_view p = arg == "--profile" ? std::string_view(value()) : std::string_view(arg).substr(10);
             if (!value_token(p)) invalid("--profile requires a value");
             r.pull_profile = std::string(p);
         }
-        else if (r.verb == Verb::pull && arg == "--store-dir" && r.store_dir.empty())
+        else if (r.verb == Verb::models && r.models_action == ModelsAction::list && arg == "--installed" && !r.models_installed)
+            r.models_installed = true;
+        else if ((r.verb == Verb::pull || r.verb == Verb::models || launch) && arg == "--store-dir" && r.store_dir.empty())
             r.store_dir = value();
-        else if (r.verb == Verb::pull && arg == "--catalog" && r.catalog.empty())
+        else if ((r.verb == Verb::pull || r.verb == Verb::models || launch) && arg == "--catalog" && r.catalog.empty())
             r.catalog = value();
+        else if (launch && (arg == "--store-profile" || arg.starts_with("--store-profile=")) && r.store_profile.empty()) {
+            const std::string_view p = arg == "--store-profile" ? std::string_view(value()) : std::string_view(arg).substr(16);
+            if (!value_token(p)) invalid("--store-profile requires a value");
+            r.store_profile = std::string(p);
+        }
         else invalid("unexpected argument '" + arg + "'; see strix --help");
     }
+    if (r.verb == Verb::models && r.models_action == ModelsAction::list && !r.models_installed &&
+        (!r.store_dir.empty() || !r.catalog.empty()))
+        invalid("--store-dir and --catalog with 'models list' require --installed");
     if (launch) r.moe_expansion.extract(r.args);
     if (r.verb == Verb::serve && !r.print_serve_config && r.model.empty()) invalid("serve requires MODEL");
     if (r.verb == Verb::plan && (!r.context || !r.json)) invalid("plan requires --context N and --json");
@@ -515,7 +667,8 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
         auto asset = req.asset.empty() ? req.model : req.asset;
         if (req.asset.empty() && alias(entry, asset)) {
             if (rest.empty() || !value_token(rest.front()))
-                invalid("model '" + entry.name + "' requires an asset path as the first argument after --");
+                invalid("model '" + entry.name + "' requires an asset path as the first argument after -- (or run 'strix pull " +
+                        entry.name + "')");
             asset = rest.front();
             rest.erase(rest.begin());
         }
@@ -673,7 +826,8 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         if (!req.pair || req.verb != Verb::serve) invalid("--replica requires serve --pair");
         if (req.pair_replicas.size() < 2U || req.pair_replicas.size() > serve::ReplicaRouter::kMaxReplicas)
             invalid("--pair requires 2..64 --replica endpoints");
-        if (!req.rot_lut.empty() || !req.asset.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
+        if (!req.rot_lut.empty() || !req.asset.empty() || !req.store_dir.empty() || !req.catalog.empty() ||
+            !req.store_profile.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
             !req.rank.empty() || req.native_profile || req.kv.given() || req.all_on ||
             !req.all_on_band.empty() || !req.loop.empty() || !req.loop_exit.empty() || req.moe_expansion.given() ||
             req.device_count > 1U || req.concurrency > 1U || req.placement_prompt_rows ||
@@ -713,6 +867,34 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         req.args = std::move(local.args);
         req.moe_expansion.inherit(req.args);
         if (req.backend.empty()) req.backend = std::move(local.backend);
+    }
+    const bool explicit_store = !req.store_dir.empty() || !req.catalog.empty() || !req.store_profile.empty();
+    const bool asset_from_args = !req.args.empty() && value_token(req.args.front());
+    const bool skip_default_store_for_inspection =
+        req.print_effective_config && !req.dry_run && !explicit_store;
+    if (req.asset.empty() && alias(entry, req.model) && !asset_from_args && !skip_default_store_for_inspection) {
+        const auto catalog_path = effective_catalog_path(req, data);
+        const auto catalog = load_optional_catalog(req, data);
+        if (!catalog) {
+            if (explicit_store)
+                invalid("model catalog not found at " + catalog_path.string() + "; pass --catalog FILE");
+        } else {
+            const auto* cat_entry = catalog->find(entry.name);
+            if (!cat_entry) cat_entry = catalog->find(entry.id);
+            if (!cat_entry) cat_entry = catalog->find(req.model);
+            if (cat_entry) {
+                const auto store_dir = effective_store_dir(req);
+                const auto resolved = model_store::resolve_alias(*catalog, cat_entry->name, store_dir, req.store_profile);
+                if (resolved.ok) {
+                    if (const auto* model_path = resolved.path_for_role("model"))
+                        req.asset = model_path->string();
+                } else if (explicit_store) {
+                    invalid(resolved.error + "; run 'strix pull " + cat_entry->name + "' or pass --asset PATH");
+                }
+            } else if (explicit_store) {
+                invalid("model '" + entry.name + "' is not in catalog " + catalog_path.string() + "; pass --asset PATH");
+            }
+        }
     }
     if (!req.pair_mode.empty() && req.asset.empty() && req.args.empty() && alias(entry, req.model))
         invalid("--pair-mode requires an engine asset");
@@ -825,6 +1007,10 @@ int dispatch(const Request& req, const std::filesystem::path& bin, const std::fi
         return 0;
     }
     case Verb::pull: return dispatch_pull(req, data, out);
+    case Verb::models:
+        if (req.models_installed || req.models_action != ModelsAction::list)
+            return dispatch_models_store(req, data, out);
+        break;
     case Verb::serve:
         if (req.print_serve_config) {
             out << req.serve_config_effective;

@@ -16,6 +16,7 @@
 namespace strix::cli {
 
 enum class Verb { help, version, doctor, support, devices, models, inspect, plan, pull, run, serve };
+enum class ModelsAction { list, verify, rm };
 
 struct Request {
     Verb verb = Verb::help;
@@ -56,8 +57,11 @@ struct Request {
     bool print_serve_config = false;
     profile::moe_expansion::Request moe_expansion{};
     std::string pull_profile;
+    std::string store_profile;
     std::string store_dir;
     std::string catalog;
+    ModelsAction models_action = ModelsAction::list;
+    bool models_installed = false;
 };
 
 enum class Platform { linux_host, windows_host, macos_host, other };

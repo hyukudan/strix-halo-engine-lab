@@ -66,12 +66,15 @@ struct TempDir {
 
 class DummyProbes final : public cli::DoctorProbes {
 public:
+    std::vector<std::string> hip_archs;
     cli::Platform platform() const override { return cli::Platform::linux_host; }
     cli::Check os() const override { return {"os", cli::Status::ok, "test"}; }
     cli::Check cpu() const override { return {"cpu", cli::Status::ok, "test"}; }
     cli::Check ram() const override { return {"ram", cli::Status::ok, "test"}; }
     cli::Check runtime(std::string_view name) const override { return {std::string(name), cli::Status::skip, "test"}; }
-    std::vector<std::string> architectures(std::string_view) const override { return {}; }
+    std::vector<std::string> architectures(std::string_view backend) const override {
+        return backend == "hip" ? hip_archs : std::vector<std::string>{};
+    }
     cli::Check node(std::string_view name) const override { return {std::string(name), cli::Status::skip, "test"}; }
     cli::Check component(std::string_view name) const override { return {std::string(name), cli::Status::skip, "test"}; }
 };
@@ -314,6 +317,230 @@ void test_pull_resume_verify_and_offline_guard() {
         expect(ms::sha256_file_hex(store_dir / "tiny_demo" / "tiny.gguf") == model_sha,
                "redownload_corrupt atomically replaced corrupt file");
     }
+
+    // 8. strix models list --installed, verify, and rm lifecycle.
+    {
+        // Parsing checks & refusals.
+        const auto mlist = cli::parse({"models", "list", "--installed", "--json", "--store-dir", store_dir.string(),
+                                       "--catalog", catalog_path.string()});
+        expect(mlist.verb == cli::Verb::models && mlist.models_action == cli::ModelsAction::list && mlist.models_installed,
+               "parse models list --installed");
+        const auto mver = cli::parse({"models", "verify", "td", "--profile=default", "--json"});
+        expect(mver.verb == cli::Verb::models && mver.models_action == cli::ModelsAction::verify &&
+               mver.model == "td" && mver.pull_profile == "default", "parse models verify");
+        const auto mrm = cli::parse({"models", "rm", "td", "--json"});
+        expect(mrm.verb == cli::Verb::models && mrm.models_action == cli::ModelsAction::rm && mrm.model == "td",
+               "parse models rm");
+        expect_refusal([] { (void)cli::parse({"models", "list", "--store-dir", "/tmp"}); },
+                       "require --installed", "models list --store-dir requires --installed");
+        expect_refusal([] { (void)cli::parse({"models", "verify"}); }, "requires MODEL", "models verify requires MODEL");
+        expect_refusal([] { (void)cli::parse({"models", "rm"}); }, "requires MODEL", "models rm requires MODEL");
+
+        // models list --installed --json sees tiny_demo.
+        {
+            std::ostringstream out;
+            const int rc = cli::dispatch(
+                cli::parse({"models", "list", "--installed", "--json", "--store-dir", store_dir.string(),
+                            "--catalog", catalog_path.string()}),
+                "bin", tmp.path, probes, exists, out);
+            expect(rc == 0, "models list --installed exits 0");
+            const auto arr = strix::serve::parse_json(out.str()).as_array();
+            expect(arr.size() == 1, "models list --installed finds 1 model");
+            expect(arr[0].find("model_id")->as_string() == "tiny_demo", "installed model_id");
+            expect(arr[0].find("model_name")->as_string() == "tiny-demo", "installed model_name");
+            expect(arr[0].find("in_catalog")->as_bool(), "installed in_catalog true");
+            expect(arr[0].find("file_count")->as_int() == 1, "installed file_count 1");
+            expect(arr[0].find("total_bytes")->as_int() == static_cast<std::int64_t>(model_bytes.size()), "installed total_bytes");
+        }
+
+        // models verify passes when file matches sha256.
+        {
+            std::ostringstream out;
+            const int rc = cli::dispatch(
+                cli::parse({"models", "verify", "td", "--json", "--store-dir", store_dir.string(),
+                            "--catalog", catalog_path.string()}),
+                "bin", tmp.path, probes, exists, out);
+            expect(rc == 0, "models verify passes on valid model");
+            const auto doc = strix::serve::parse_json(out.str());
+            expect(doc.find("schema")->as_string() == "strix-model-verify/v1", "verify schema");
+            expect(doc.find("ok")->as_bool(), "verify ok true");
+            expect(doc.find("files")->as_array().at(0).find("state")->as_string() == "ok", "verify file state ok");
+        }
+
+        // models verify fails (rc=1) when file is corrupted.
+        write_bytes(store_dir / "tiny_demo" / "tiny.gguf", "corrupted-payload-bytes");
+        {
+            std::ostringstream out;
+            const int rc = cli::dispatch(
+                cli::parse({"models", "verify", "td", "--json", "--store-dir", store_dir.string(),
+                            "--catalog", catalog_path.string()}),
+                "bin", tmp.path, probes, exists, out);
+            expect(rc == 1, "models verify returns 1 on corrupt file");
+            const auto doc = strix::serve::parse_json(out.str());
+            expect(!doc.find("ok")->as_bool(), "verify ok false on corrupt");
+            expect(doc.find("files")->as_array().at(0).find("state")->as_string() == "hash_mismatch",
+                   "verify reports hash_mismatch");
+        }
+
+        // models rm removes by alias and returns 0; second rm returns 1.
+        {
+            std::ostringstream out;
+            const int rc = cli::dispatch(
+                cli::parse({"models", "rm", "td", "--json", "--store-dir", store_dir.string(),
+                            "--catalog", catalog_path.string()}),
+                "bin", tmp.path, probes, exists, out);
+            expect(rc == 0, "models rm exits 0 when removed");
+            const auto doc = strix::serve::parse_json(out.str());
+            expect(doc.find("schema")->as_string() == "strix-model-rm/v1", "rm schema");
+            expect(doc.find("removed")->as_bool(), "rm removed true");
+            expect(!fs::exists(store_dir / "tiny_demo"), "model dir deleted from store");
+        }
+        {
+            std::ostringstream out;
+            const int rc = cli::dispatch(
+                cli::parse({"models", "rm", "td", "--json", "--store-dir", store_dir.string(),
+                            "--catalog", catalog_path.string()}),
+                "bin", tmp.path, probes, exists, out);
+            expect(rc == 1, "models rm exits 1 when not installed");
+            const auto doc = strix::serve::parse_json(out.str());
+            expect(!doc.find("removed")->as_bool(), "rm removed false when absent");
+        }
+        {
+            std::ostringstream out;
+            const int rc = cli::dispatch(
+                cli::parse({"models", "list", "--installed", "--store-dir", store_dir.string(),
+                            "--catalog", catalog_path.string()}),
+                "bin", tmp.path, probes, exists, out);
+            expect(rc == 0 && out.str().find("no models installed") != std::string::npos,
+                   "models list --installed text reports empty store");
+        }
+    }
+}
+
+void test_serve_and_run_auto_resolve_model_store(const fs::path& repo_root) {
+    TempDir tmp("store_launch");
+    const fs::path store_dir = tmp.path / "store";
+    const fs::path catalog_path = tmp.path / "catalog.toml";
+    const std::string gsq_bytes = "qwen-gsq-model-payload";
+    const std::string def_bytes = "qwen-default-model-payload";
+
+    write_bytes(catalog_path,
+        "schema = \"strix-catalog/v1\"\n"
+        "[models.qwen3_8_flash_next]\n"
+        "name = \"qwen3.8-flash-next\"\n"
+        "aliases = [\"qwen3.8-flash\", \"qwen\"]\n"
+        "repo = \"org/qwen\"\n"
+        "revision = \"deadbeef\"\n"
+        "default_profile = \"default\"\n"
+        "[models.qwen3_8_flash_next.files.model_default]\n"
+        "path = \"Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf\"\n"
+        "role = \"model\"\n"
+        "sha256 = \"" + ms::sha256_hex(def_bytes) + "\"\n"
+        "size_bytes = " + std::to_string(def_bytes.size()) + "\n"
+        "required = true\n"
+        "profiles = [\"default\"]\n"
+        "[models.qwen3_8_flash_next.files.model_gsq]\n"
+        "path = \"hybrid-q2.gguf\"\n"
+        "role = \"model\"\n"
+        "sha256 = \"" + ms::sha256_hex(gsq_bytes) + "\"\n"
+        "size_bytes = " + std::to_string(gsq_bytes.size()) + "\n"
+        "required = true\n"
+        "profiles = [\"gsq\"]\n");
+
+    DummyProbes probes;
+    probes.hip_archs = {"gfx1151"};
+    const cli::ExecutableExists exists = [](const auto&) { return true; };
+
+    // 1. Before pull: explicit --store-dir gives actionable strix pull guidance.
+    expect_refusal([&] {
+        std::ostringstream out;
+        (void)cli::dispatch(
+            cli::parse({"serve", "qwen3.8-flash-next", "--store-dir", store_dir.string(),
+                        "--catalog", catalog_path.string(), "--dry-run"}),
+            "bin", repo_root, probes, exists, out);
+    }, "strix pull qwen3.8-flash-next", "missing store model suggests strix pull");
+
+    // 2. Pull default profile offline via mock downloader, then serve & run resolve it automatically!
+    {
+        const ms::DownloadFn dl = [&](const ms::DownloadRequest& req) -> ms::DownloadResult {
+            write_bytes(req.part_path, def_bytes);
+            return {true, false, 0, {}};
+        };
+        std::ostringstream out;
+        const int rc = cli::dispatch_pull(
+            cli::parse({"pull", "qwen3.8-flash-next", "--store-dir", store_dir.string(), "--catalog", catalog_path.string()}),
+            repo_root, out, dl);
+        expect(rc == 0, "pull qwen default profile succeeds");
+    }
+    const fs::path expected_default = store_dir / "qwen3_8_flash_next" / "Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf";
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"serve", "qwen3.8-flash-next", "--store-dir", store_dir.string(),
+                        "--catalog", catalog_path.string(), "--dry-run"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "serve auto-resolves pulled model from store");
+        expect(out.str().find(expected_default.string()) != std::string::npos,
+               "serve dry-run includes resolved model_store path");
+        expect(out.str().find("--http-serve") != std::string::npos, "serve dry-run launches HTTP route");
+    }
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"run", "qwen3.8-flash-next", "--store-dir", store_dir.string(),
+                        "--catalog", catalog_path.string(), "--dry-run", "--", "--generate", "16"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "run auto-resolves pulled model from store with engine flags after --");
+        expect(out.str().find(expected_default.string()) != std::string::npos,
+               "run dry-run includes resolved model_store path");
+        expect(out.str().find("--generate") != std::string::npos && out.str().find("16") != std::string::npos,
+               "run preserves engine args after --");
+    }
+
+    // 3. --store-profile selects alternate profile (gsq) without colliding with numerical --profile fast.
+    write_bytes(store_dir / "qwen3_8_flash_next" / "hybrid-q2.gguf", gsq_bytes);
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"serve", "qwen3.8-flash-next", "--profile", "fast", "--store-profile=gsq",
+                        "--store-dir", store_dir.string(), "--catalog", catalog_path.string(), "--dry-run"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "serve with --store-profile=gsq and --profile fast exits 0");
+        expect(out.str().find("hybrid-q2.gguf") != std::string::npos, "serve --store-profile=gsq resolves hybrid-q2.gguf");
+        expect(out.str().find("--profile") != std::string::npos && out.str().find("fast") != std::string::npos,
+               "numerical --profile fast preserved");
+    }
+
+    // 4. Explicit --asset and positional asset after -- override model_store.
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"serve", "qwen3.8-flash-next", "--asset", "/custom/explicit.gguf",
+                        "--store-dir", store_dir.string(), "--catalog", catalog_path.string(), "--dry-run"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "explicit --asset wins over model_store");
+        expect(out.str().find("/custom/explicit.gguf") != std::string::npos, "dry-run uses explicit --asset");
+        expect(out.str().find("Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf") == std::string::npos, "store path not injected when --asset set");
+    }
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"serve", "qwen3.8-flash-next", "--store-dir", store_dir.string(),
+                        "--catalog", catalog_path.string(), "--dry-run", "--", "/positional/override.gguf"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "positional asset after -- wins over model_store");
+        expect(out.str().find("/positional/override.gguf") != std::string::npos, "dry-run uses positional asset");
+        expect(out.str().find("Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf") == std::string::npos, "store path not injected when positional asset given");
+    }
+
+    // 5. serve --pair rejects --store-dir / --store-profile.
+    expect_refusal([&] {
+        std::ostringstream out;
+        (void)cli::dispatch(
+            cli::parse({"serve", "qwen3.8-flash-next", "--pair", "--replica", "http://a:8080",
+                        "--replica", "http://b:8080", "--store-dir", store_dir.string(), "--dry-run"}),
+            "bin", repo_root, probes, exists, out);
+    }, "--pair routes to running workers", "serve --pair refuses --store-dir");
 }
 
 } // namespace
@@ -323,6 +550,7 @@ int main(int argc, char** argv) try {
     test_parse_pull();
     test_pull_real_catalog_plan(repo_root);
     test_pull_resume_verify_and_offline_guard();
+    test_serve_and_run_auto_resolve_model_store(repo_root);
     std::cout << g_checks << " checks, " << g_failures << " failures\n";
     return g_failures == 0 ? 0 : 1;
 } catch (const std::exception& err) {
