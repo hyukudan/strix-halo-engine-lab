@@ -149,6 +149,8 @@ public:
     // The prompt's window ids recorded at once (position 0 after reset(); `ids` = the window_rows(P) positions), so the
     // range windows of a context split may run out of prompt order (the Engram hash reads the earlier ids).
     void record_prompt(std::span<const std::uint32_t> ids);
+    // Queue Engram read-ahead early for window [start, start + rows) once record_prompt() has installed the ids.
+    void prefetch_engram_window(std::uint32_t start, std::uint32_t rows);
     [[nodiscard]] std::uint64_t cache_bytes(std::uint32_t layer, std::uint32_t positions) const;
     void export_cache(std::uint32_t layer, std::uint32_t positions, std::span<std::byte> out);
     void import_cache(std::uint32_t layer, std::uint32_t positions, std::span<const std::byte> in);
@@ -158,6 +160,16 @@ public:
     [[nodiscard]] std::uint64_t rows_bytes(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1) const;
     void export_rows(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1, std::span<std::byte> out);
     void import_rows(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1, std::span<const std::byte> in);
+    // Async ring-mode KV row transfers: `export_rows_async` copies post-KV rows on a high-priority non-blocking IO
+    // stream while MoE FFN runs; `import_rows_async` enqueues pinned H2D directly on the compute stream with zero
+    // per-layer host sync. Both return completion callbacks waited before the caller sends/recycles the pinned slab.
+    [[nodiscard]] std::function<void()> export_rows_async(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1,
+                                                          std::span<std::byte> out);
+    [[nodiscard]] std::function<void()> import_rows_async(std::uint32_t layer, std::uint32_t p0, std::uint32_t p1,
+                                                          std::span<const std::byte> in);
+    // Pooled pinned host slabs (hipHostMalloc) for zero-bounce ring KV transfers.
+    [[nodiscard]] std::byte* alloc_ring_pinned(std::size_t bytes);
+    void free_ring_pinned(std::byte* ptr) noexcept;
     void seat(std::uint32_t positions);
     void feed_prompt_hidden(const float* rows, std::uint32_t p0, std::uint32_t n);
     const std::vector<float>& prompt_tail(std::span<const std::uint32_t> tokens);

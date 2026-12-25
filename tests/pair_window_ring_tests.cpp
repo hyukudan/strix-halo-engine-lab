@@ -17,6 +17,7 @@
 #include <deque>
 #include <exception>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -942,6 +943,99 @@ int main() {
             try { (void)ring::prefill(ws, 2U, 0U, 1ULL, l, o, 2U, 1U); } catch (const std::invalid_argument&) { threw_world = true; }
             try { (void)ring::prefill(ws, 2U, 3U, 1ULL, l, o, 2U, 3U); } catch (const std::invalid_argument&) { threw_rank = true; }
             expect(threw_world && threw_rank && !ring::admits(32U, 16U, 1U), "invalid world or rank refused");
+        }
+        // Pooled BufferAllocator + save_async hook across world = 2, 3, 4: verifies slab reuse (bounded alloc count,
+        // zero leaks) and bit-exactness when save_async completes asynchronously on a background thread.
+        for (unsigned world : {2U, 3U, 4U}) {
+            const std::uint32_t P = 96U, width = 16U, nl = 6U, win = 12U;
+            const auto ws = layers::windows(P, width);
+            Toy ref(P, width, nl, win);
+            for (const auto& w : ws)
+                for (std::uint32_t l = 0; l < nl; ++l) ref.run(w, l);
+            const std::uint64_t ref_logit = ref.decode_next_logit(321U);
+
+            std::vector<Result> res;
+            res.reserve(world);
+            for (unsigned r = 0; r < world; ++r) res.push_back({Toy(P, width, nl, win), {}, {}});
+            std::vector<std::atomic<std::size_t>> allocs(world), frees(world), async_waits(world);
+            for (unsigned r = 0; r < world; ++r) {
+                allocs[r].store(0U);
+                frees[r].store(0U);
+                async_waits[r].store(0U);
+            }
+            RingWire wire(world);
+            constexpr std::size_t kMaxQueued = 2U;
+            std::vector<std::thread> threads;
+            for (unsigned r = 0; r < world; ++r) {
+                threads.emplace_back([&, r] {
+                    try {
+                        strix::pair::LinkMux mux([&wire, r](std::span<const std::byte> d) { wire.send(r, d); },
+                                                 [&wire, r](std::span<std::byte> d) { wire.receive(r, d); },
+                                                 [&wire](const std::string&) { wire.abort(); }, 1U, std::size_t{64});
+                        ring::Link link{[&mux](std::span<const std::byte> d) { mux.send(0U, d); },
+                                        [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
+                                        [&mux](const std::string& why) { mux.abort(why); }};
+                        Toy& t = res[r].toy;
+                        std::size_t max_b = 0U;
+                        for (const auto& w : ws)
+                            for (std::uint32_t l = 0; l < nl; ++l) max_b = std::max(max_b, t.bytes(w, l));
+                        ring::Ops ops;
+                        ops.run = [&t](std::size_t, const layers::Window& w, std::uint32_t l) { t.run(w, l); };
+                        ops.bytes = [&t](const layers::Window& w, std::uint32_t l) { return t.bytes(w, l); };
+                        ops.save_async = [&t, &async_waits, r](const layers::Window& w, std::uint32_t l,
+                                                               std::span<std::byte> b) -> std::function<void()> {
+                            // Snapshot synchronously, then copy into `b` asynchronously so the test proves the sender
+                            // thread waits for `ready()` before reading `b`.
+                            std::vector<std::byte> snap(b.size());
+                            t.pieces(w, l, [&snap](const std::uint64_t* src, std::size_t n, std::size_t at) {
+                                std::memcpy(snap.data() + at * sizeof(std::uint64_t), src, n * sizeof(std::uint64_t));
+                            });
+                            auto worker = std::make_shared<std::thread>([snap = std::move(snap), b]() mutable {
+                                std::this_thread::yield();
+                                if (!snap.empty()) std::memcpy(b.data(), snap.data(), snap.size());
+                            });
+                            return [worker, &async_waits, r]() {
+                                if (worker->joinable()) {
+                                    worker->join();
+                                    async_waits[r].fetch_add(1U, std::memory_order_relaxed);
+                                }
+                            };
+                        };
+                        ops.load_async = [&t](const layers::Window& w, std::uint32_t l,
+                                              std::span<const std::byte> b) -> std::function<void()> {
+                            t.pieces(w, l, [&b](std::uint64_t* dst, std::size_t n, std::size_t at) {
+                                std::memcpy(dst, b.data() + at * sizeof(std::uint64_t), n * sizeof(std::uint64_t));
+                            });
+                            return []() {};
+                        };
+                        ops.allocator.allocate = [&allocs, r](std::size_t n) {
+                            allocs[r].fetch_add(1U, std::memory_order_relaxed);
+                            return new std::byte[n];
+                        };
+                        ops.allocator.deallocate = [&frees, r](std::byte* p) {
+                            frees[r].fetch_add(1U, std::memory_order_relaxed);
+                            delete[] p;
+                        };
+                        ops.allocator.min_slab_bytes = max_b;
+                        res[r].st = ring::prefill(ws, t.layers_n, r, 707ULL + world, link, ops, kMaxQueued, world);
+                        mux.close();
+                    } catch (const std::exception& e) {
+                        res[r].error = e.what();
+                        wire.abort();
+                    }
+                });
+            }
+            for (auto& th : threads) th.join();
+            for (unsigned r = 0; r < world; ++r) {
+                const std::string tag = "slab+async W=" + std::to_string(world) + " R" + std::to_string(r);
+                expect(res[r].error.empty(), tag + " error: " + res[r].error);
+                expect(res[r].toy.full == ref.full && res[r].toy.rng == ref.rng, tag + " caches bit-exact");
+                expect(res[r].toy.decode_next_logit(321U) == ref_logit, tag + " decode logit bit-exact");
+                expect(allocs[r].load() == frees[r].load(), tag + " zero slab leaks");
+                expect(allocs[r].load() <= 2U * kMaxQueued + 4U,
+                       tag + " pooled slabs bounded (allocs=" + std::to_string(allocs[r].load()) + ")");
+                expect(async_waits[r].load() == res[r].st.windows_here * nl, tag + " every save_async waited");
+            }
         }
     }
     if (failures == 0) std::printf("pair window ring tests: OK\n");
