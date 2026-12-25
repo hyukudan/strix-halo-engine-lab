@@ -243,6 +243,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             auto d = model_description::load((fs::path(root) / e.description).string());
             if (text(d, "schema") != "strix-model/v1" || text(d, "name") != e.name)
                 throw std::invalid_argument("description schema/name differs from registry");
+            (void)model_description::default_context(d);
             return d;
         };
         if (list) {

@@ -39,6 +39,23 @@ T number(const std::string& flag, const std::string& text) {
 
 std::string origin(bool given, const char* otherwise) { return given ? "cli" : otherwise; }
 
+void validate_context(const Options& options, std::uint64_t pack_context_length) {
+    if (!pack_context_length) return;
+    if (options.ctx_given) {
+        if (options.ctx > pack_context_length) {
+            throw std::invalid_argument("--ctx " + std::to_string(options.ctx) +
+                                        " exceeds the pack's context_length " +
+                                        std::to_string(pack_context_length));
+        }
+        return;
+    }
+    if (options.default_context && *options.default_context > pack_context_length) {
+        throw std::invalid_argument("default_context " + std::to_string(*options.default_context) +
+                                    " exceeds the pack's context_length " +
+                                    std::to_string(pack_context_length));
+    }
+}
+
 sv::Json entry(sv::Json value, std::string from) {
     auto e = sv::Json::object();
     e.set("value", std::move(value));
@@ -305,10 +322,7 @@ PackFacts read_pack_facts(const Options& options) {
         if (hf.temperature) { facts.card_temperature = *hf.temperature; facts.card_from_pack = true; }
         if (hf.top_p) { facts.card_top_p = *hf.top_p; facts.card_from_pack = true; }
         if (hf.top_k) { facts.card_top_k = *hf.top_k; facts.card_from_pack = true; }
-        if (options.ctx_given && facts.context_length && options.ctx > facts.context_length) {
-            throw std::invalid_argument("--ctx " + std::to_string(options.ctx) + " exceeds the pack's context_length " +
-                                        std::to_string(facts.context_length));
-        }
+        validate_context(options, facts.context_length);
         return facts;
     }
     return pack_facts(options, gguf::read_file(options.gguf));
@@ -348,9 +362,14 @@ PackFacts pack_facts(const Options& options, const gguf::FileInfo& info) {
         facts.card_top_k = k->signed_value ? *k->signed_value : static_cast<std::int64_t>(*k->unsigned_value);
         facts.card_from_pack = true;
     }
-    if (options.ctx_given && facts.context_length && options.ctx > facts.context_length)
-        throw std::invalid_argument("--ctx " + std::to_string(options.ctx) + " exceeds the pack's context_length " + std::to_string(facts.context_length));
+    validate_context(options, facts.context_length);
     return facts;
+}
+
+std::uint64_t effective_context(const Options& options, const PackFacts& pack) noexcept {
+    if (options.ctx_given) return options.ctx ? options.ctx : pack.context_length;
+    if (options.default_context) return *options.default_context;
+    return options.ctx ? options.ctx : pack.context_length;
 }
 
 ::strix::session::SpeculationDecision served_speculation(const Options& options, const PackFacts& pack) {
@@ -405,8 +424,12 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     auto values = sv::Json::object();
     values.set("gguf", entry(options.gguf.empty() ? sv::Json() : sv::Json(options.gguf), options.gguf.empty() ? "unset" : "cli"));
     if (!options.vision.empty()) values.set("vision", entry(sv::Json(options.vision), "cli"));
-    const std::uint64_t ctx = options.ctx_given && options.ctx ? options.ctx : pack.context_length;
-    values.set("ctx", entry(sv::Json(ctx), options.ctx_given && options.ctx ? "cli" : pack.context_length ? "pack" : "unresolved"));
+    const std::uint64_t ctx = effective_context(options, pack);
+    const char* ctx_origin = options.ctx_given && options.ctx ? "cli"
+                           : !options.ctx_given && options.default_context ? "model"
+                           : pack.context_length ? "pack"
+                           : "unresolved";
+    values.set("ctx", entry(sv::Json(ctx), ctx_origin));
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), origin(options.max_tokens_given, "builtin")));
     values.set("model_id", entry(sv::Json(options.model_id), origin(options.model_id_given, "builtin")));
     values.set("slots", entry(sv::Json(std::uint64_t{options.slots}), origin(options.slots_given, "builtin")));
@@ -601,7 +624,7 @@ const char* usage() {
     return "hy4_flash family options (strix-serve --model hy4_flash -- OPTIONS):\n"
            "  --gguf PATH               first part of the Hy4-flash pack (tokenizer, chat template, weights)\n"
            "  --vision PATH             image tower (checkpoint dir, safetensors shard, or GGUF mmproj; one node)\n"
-           "  --ctx N                   context cap (default: the pack's context_length)\n"
+           "  --ctx N                   context cap (default: model default_context, else the pack's context_length)\n"
            "  --max-tokens N            default reply cap (default 4096)\n"
            "  --model-id NAME           model id reported by the API (default hy4-flash)\n"
            "  --profile exact|fast|turbo  execution tier (none: the FAST preset; exact: the reference)\n"
@@ -643,6 +666,8 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
     auto f = binding.factory([](const sv::ServiceSelection& s, Prepared& p) {
         p.options = parse_options(s.arguments);
         if (!p.options.model_id_given && !s.model.name.empty()) p.options.model_id = s.model.name;
+        p.options.default_context = model_description::default_context(s.description);
+        if (!p.options.ctx_given && p.options.default_context) p.options.ctx = *p.options.default_context;
         const auto bp = ::strix::hy4::block_drafter_policy(
             s.description, !s.model.name.empty() ? std::string_view(s.model.name) : std::string_view(s.model.id));
         p.options.block_drafter_policy_enabled = bp.block;

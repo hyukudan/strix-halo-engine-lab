@@ -752,6 +752,32 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
         "[presets]\ndefault = 'fast'\n[presets.fast]\nkv = 'fp8'\n");
     refuses([&] { (void)profile::resolve_model_preset(invalid, {}, "cuda"); }, "higher tier");
 
+    // Optional root default_context in models/*.toml: omitted keeps incumbent config unchanged,
+    // valid positive integer populates ModelPreset::default_context & config["default_context"],
+    // zero/negative/non-integer values are rejected.
+    {
+        const auto omitted = profile::resolve_model_preset(
+            strix::model_description::parse("[presets]\ndefault = 'fast'\n[presets.fast]\nlevers = 'fast'\n"),
+            {}, "hip");
+        require(!omitted.default_context.has_value() && omitted.config.find("default_context") == nullptr,
+                "omitted default_context keeps incumbent ModelPreset unchanged");
+        const auto with_dc = profile::resolve_model_preset(
+            strix::model_description::parse(
+                "default_context = 32768\n[presets]\ndefault = 'fast'\n[presets.fast]\nlevers = 'fast'\n"),
+            {}, "hip");
+        require(with_dc.default_context == 32768ULL && with_dc.config.find("default_context") != nullptr &&
+                with_dc.config.find("default_context")->as_int() == 32768,
+                "valid default_context populates ModelPreset and config");
+        for (const auto* bad : {"default_context = 0\n", "default_context = -1\n",
+                                "default_context = '32768'\n", "default_context = 32768.5\n",
+                                "default_context = true\n"}) {
+            const auto desc = strix::model_description::parse(
+                std::string(bad) + "[presets]\ndefault = 'fast'\n[presets.fast]\nlevers = 'fast'\n");
+            refuses([&] { (void)profile::resolve_model_preset(desc, {}, "hip"); },
+                    "default_context must be a positive integer");
+        }
+    }
+
     const auto base = fs::current_path() / "model-preset-test";
     fs::create_directories(base / "launch");
     {
