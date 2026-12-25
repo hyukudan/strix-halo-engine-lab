@@ -31,16 +31,20 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -3132,6 +3136,522 @@ void test_async_prefetcher_runtime_wiring() {
     for (const auto& p : paths) std::filesystem::remove(p);
 }
 
+void test_read_ahead_ready_signal_and_wait_stats() {
+    using namespace strix::engram;
+    constexpr std::uint32_t kRowBytes = 192U;
+    constexpr std::uint64_t kRows0 = 512U;
+    constexpr std::uint64_t kRows1 = 512U;
+    std::vector<std::uint8_t> bytes(4096U + (kRows0 + kRows1) * kRowBytes + 33U);
+    Lcg g{20261226ULL};
+    for (auto& b : bytes) b = static_cast<std::uint8_t>(g.next());
+    const auto path = write_file("strix_engram_ready_signal.bin", bytes);
+    const std::vector<Table> tables{{128U, kRows0}, {128U + kRows0 * kRowBytes, kRows1}};
+
+    {
+    ReaderOptions ro;
+    ro.row_bytes = kRowBytes;
+    ro.threads = 2U;
+    ro.direct_io = false;
+    ro.ring_io = false;
+    RowReader reader(path, tables, ro);
+
+    auto make_reqs = [&](std::uint32_t table, std::size_t count, std::uint64_t seed) {
+        std::vector<RowRequest> out;
+        out.reserve(count);
+        for (std::size_t i = 0U; i < count; ++i) {
+            out.push_back({table, (seed * 17U + i * 13U) % (table == 0U ? kRows0 : kRows1)});
+        }
+        return out;
+    };
+
+    // 1. ReadySignal strict FIFO firing order (including empty block in middle), zero-copy buffer(ticket),
+    //    shared monotonic host_flag, and ReadAhead-level default SlabReadyCallback.
+    {
+        std::size_t custom_allocs = 0U, custom_frees = 0U;
+        ReadAhead::SlabAllocator alloc;
+        alloc.allocate = [&](std::size_t n) -> void* {
+            ++custom_allocs;
+            void* p = ::operator new(n);
+            std::memset(p, 0xA5, n);  // poison newly allocated slabs to verify zeroing on error later
+            return p;
+        };
+        alloc.deallocate = [&](void* p, std::size_t) {
+            ++custom_frees;
+            ::operator delete(p);
+        };
+
+        std::mutex cb_mu;
+        std::vector<std::uint64_t> default_order;
+        std::vector<std::uint64_t> per_block_order;
+        std::vector<std::uint64_t> observed_flags;
+        std::uint64_t host_flag = 0ULL;
+
+        std::vector<std::vector<RowRequest>> blocks(5U);
+        blocks[0] = make_reqs(0U, 24U, 1U);
+        blocks[1] = make_reqs(1U, 16U, 2U);
+        blocks[2] = {};  // empty block between non-empty blocks must still fire in strict FIFO order
+        blocks[3] = make_reqs(0U, 32U, 3U);
+        blocks[4] = make_reqs(1U, 20U, 4U);
+
+        std::vector<std::vector<std::uint8_t>> refs(blocks.size());
+        for (std::size_t i = 0U; i < blocks.size(); ++i) {
+            refs[i].resize(blocks[i].size() * kRowBytes);
+            if (!blocks[i].empty()) reader.read(blocks[i], refs[i]);
+        }
+
+        {
+            ReadAhead ahead(reader, std::move(alloc), [&](const SlabReadyInfo& info) {
+                std::lock_guard<std::mutex> lk(cb_mu);
+                default_order.push_back(info.ticket);
+            });
+
+            std::vector<std::uint64_t> tickets;
+            std::vector<const std::uint8_t*> pre_ptrs;
+            bool cb_bytes_match = true;
+            for (std::size_t i = 0U; i < blocks.size(); ++i) {
+                const std::uint32_t layer = static_cast<std::uint32_t>(1U + i * 10U);
+                ReadySignal sig;
+                sig.flag = &host_flag;
+                sig.value = 0ULL;  // auto monotonic ticket + 1
+                sig.on_ready = [&, i](const SlabReadyInfo& info) {
+                    const std::uint64_t fl =
+                        std::atomic_ref<std::uint64_t>(host_flag).load(std::memory_order_acquire);
+                    bool match = info.ok && !info.error && (info.signal_value == info.ticket + 1ULL) &&
+                                 (info.bytes.size() == refs[i].size()) &&
+                                 (refs[i].empty() || std::memcmp(info.bytes.data(), refs[i].data(), refs[i].size()) == 0);
+                    std::lock_guard<std::mutex> lk(cb_mu);
+                    per_block_order.push_back(info.ticket);
+                    observed_flags.push_back(fl);
+                    cb_bytes_match = cb_bytes_match && match;
+                };
+                const auto t = ahead.submit(blocks[i], layer, std::move(sig));
+                tickets.push_back(t);
+                const auto buf = ahead.buffer(t);  // non-blocking zero-copy slab view
+                expect(buf.size() == refs[i].size(), "ReadAhead::buffer returns pre-allocated slab size before wait()");
+                expect(ahead.ready_value(t) == t + 1ULL, "ReadAhead::ready_value defaults to monotonic ticket + 1");
+                pre_ptrs.push_back(buf.data());
+            }
+
+            // Wait in reverse order; verify buffer(ticket) pointer identity & exact bytes.
+            for (std::size_t idx = blocks.size(); idx-- > 0U;) {
+                const auto got = ahead.wait(tickets[idx]);
+                expect(got.data() == pre_ptrs[idx] && got.size() == refs[idx].size() &&
+                           (refs[idx].empty() || std::memcmp(got.data(), refs[idx].data(), refs[idx].size()) == 0),
+                       "ReadAhead zero-copy buffer(ticket) matches wait(ticket) pointer and bytes");
+                ahead.release(tickets[idx]);
+            }
+
+            const std::vector<std::uint64_t> expected_order{0ULL, 1ULL, 2ULL, 3ULL, 4ULL};
+            const std::vector<std::uint64_t> expected_flags{1ULL, 2ULL, 3ULL, 4ULL, 5ULL};
+            expect(per_block_order == expected_order, "ReadySignal per-block callbacks fire in strict submission order");
+            expect(default_order == expected_order, "ReadAhead default SlabReadyCallback fires in strict submission order");
+            expect(observed_flags == expected_flags, "ReadySignal::flag advances monotonically in submission order");
+            expect(cb_bytes_match, "ReadySignal callback sees completed slab bytes before wait()");
+            expect(std::atomic_ref<std::uint64_t>(host_flag).load(std::memory_order_acquire) == 5ULL,
+                   "ReadySignal::flag reaches final watermark");
+            const auto st = ahead.stats();
+            expect(st.blocks == 4ULL && st.ready_signals == 5ULL && st.wait_calls == 5ULL,
+                   "ReadAheadStats tracks non-empty blocks, ready_signals (incl. empty), and wait_calls");
+
+            // WindowReadAhead non-blocking buffer/ticket/ready_value + ReadySignal + window_stats.
+            std::uint64_t win_flag = 0ULL;
+            const std::uint32_t layers[] = {1U, 11U, 21U};
+            {
+                WindowReadAhead win(ahead, layers, 0U, 30U, /*stagger=*/false);
+                std::uint64_t seq = 100ULL;
+                while (win.pending()) {
+                    win.submit_next(
+                        [&](std::size_t ord) { return blocks[ord == 2U ? 3U : ord]; },
+                        ReadySignal::host_flag(&win_flag, seq));
+                    seq += 10ULL;
+                }
+                const auto b0 = win.buffer(0U);
+                const auto b1 = win.buffer(1U);
+                const auto b2 = win.buffer(2U);
+                expect(win.ready_value(0U) == 100ULL && win.ready_value(1U) == 110ULL && win.ready_value(2U) == 120ULL,
+                       "WindowReadAhead exposes explicit ReadySignal values before wait");
+                expect(win.wait(0U).data() == b0.data() && win.wait(1U).data() == b1.data() &&
+                           win.wait(2U).data() == b2.data(),
+                       "WindowReadAhead non-blocking buffer() matches wait() slab pointers");
+                expect(std::atomic_ref<std::uint64_t>(win_flag).load(std::memory_order_acquire) == 120ULL,
+                       "WindowReadAhead ReadySignal::flag reaches final explicit value");
+                const auto ws = win.window_stats();
+                expect(ws.blocks == 3ULL && ws.ready_signals == 3ULL && ws.wait_calls == 3ULL &&
+                           win.wait_seconds() >= 0.0,
+                       "WindowReadAhead::window_stats and wait_seconds report window-scoped delta");
+            }
+        }
+        expect(custom_allocs > 0U && custom_allocs == custom_frees,
+               "ReadAhead custom allocator frees every slab cleanly on teardown");
+    }
+
+    // 2. Exception safety: NO stuck waiting flag on read failure, throwing callback, or teardown cancellation.
+    {
+        std::size_t err_allocs = 0U, err_frees = 0U;
+        ReadAhead::SlabAllocator poison_alloc;
+        poison_alloc.allocate = [&](std::size_t n) -> void* {
+            ++err_allocs;
+            void* p = ::operator new(n);
+            std::memset(p, 0xCC, n);
+            return p;
+        };
+        poison_alloc.deallocate = [&](void* p, std::size_t) {
+            ++err_frees;
+            ::operator delete(p);
+        };
+
+        std::uint64_t fail_flag = 0ULL;
+        struct Record {
+            std::uint64_t ticket = 0ULL;
+            bool ok = false;
+            bool has_error = false;
+            bool all_zero = false;
+            std::uint64_t flag_seen = 0ULL;
+        };
+        std::mutex rec_mu;
+        std::vector<Record> records;
+
+        {
+            ReadAhead ahead(reader, std::move(poison_alloc));
+            auto good0 = make_reqs(0U, 12U, 7U);
+            auto bad1 = make_reqs(1U, 12U, 8U);
+            bad1[5].row = kRows1 + 99U;  // triggers std::out_of_range inside RowReader::read
+            auto good2 = make_reqs(0U, 12U, 9U);
+
+            std::vector<std::uint8_t> ref0(good0.size() * kRowBytes), ref2(good2.size() * kRowBytes);
+            reader.read(good0, ref0);
+            reader.read(good2, ref2);
+
+            auto make_sig = [&]() {
+                ReadySignal s;
+                s.flag = &fail_flag;
+                s.on_ready = [&](const SlabReadyInfo& info) {
+                    bool z = true;
+                    for (std::uint8_t byte : info.bytes) {
+                        if (byte != 0U) {
+                            z = false;
+                            break;
+                        }
+                    }
+                    const std::uint64_t seen =
+                        std::atomic_ref<std::uint64_t>(fail_flag).load(std::memory_order_acquire);
+                    std::lock_guard<std::mutex> lk(rec_mu);
+                    records.push_back(Record{info.ticket, info.ok, static_cast<bool>(info.error), z, seen});
+                };
+                return s;
+            };
+
+            const auto t0 = ahead.submit(good0, 1U, make_sig());
+            const auto t1 = ahead.submit(bad1, 11U, make_sig());
+            const auto t2 = ahead.submit(good2, 21U, make_sig());
+            const auto bad_buf = ahead.buffer(t1);  // pre-acquired slab pointer (simulating GPU DMA target)
+
+            const auto out0 = ahead.wait(t0);
+            expect(std::ranges::equal(out0, ref0), "block before failing block reads exact bytes");
+            const auto before_fail_wait = ahead.stats();
+            expect(throws([&] { (void)ahead.wait(t1); }), "wait() rethrows read failure even with ReadySignal");
+            expect(ahead.stats().wait_calls == before_fail_wait.wait_calls + 1ULL,
+                   "wait() accounts wait_calls even when rethrowing read failure");
+            const auto out2 = ahead.wait(t2);
+            expect(std::ranges::equal(out2, ref2), "block after failing block still reads exact bytes");
+
+            expect(std::atomic_ref<std::uint64_t>(fail_flag).load(std::memory_order_acquire) == 3ULL,
+                   "ReadySignal::flag advances past failing block (never stuck)");
+            expect(records.size() == 3U && records[0].ticket == 0ULL && records[0].ok && !records[0].has_error &&
+                       records[1].ticket == 1ULL && !records[1].ok && records[1].has_error && records[1].all_zero &&
+                       records[1].flag_seen == 2ULL && records[2].ticket == 2ULL && records[2].ok &&
+                       records[2].flag_seen == 3ULL,
+                   "failing block zeroes pre-allocated slab and still publishes ReadySignal in FIFO order");
+            bool bad_buf_zeroed = !bad_buf.empty();
+            for (std::uint8_t byte : bad_buf) bad_buf_zeroed = bad_buf_zeroed && (byte == 0U);
+            expect(bad_buf_zeroed, "pre-acquired slab remains valid and zeroed until release(ticket)");
+            ahead.release(t0);
+            ahead.release(t1);
+            ahead.release(t2);
+
+            // Throwing ReadySignal callback must not crash worker or stall subsequent blocks.
+            std::uint64_t cb_throw_flag = 0ULL;
+            ReadySignal throwing_sig;
+            throwing_sig.flag = &cb_throw_flag;
+            throwing_sig.value = 10ULL;
+            throwing_sig.on_ready = [](const SlabReadyInfo&) { throw std::runtime_error("callback boom"); };
+            const auto tt0 = ahead.submit(good0, 1U, std::move(throwing_sig));
+            const auto tt1 = ahead.submit(good2, 11U, ReadySignal::host_flag(&cb_throw_flag, 20ULL));
+            expect(std::ranges::equal(ahead.wait(tt0), ref0) && std::ranges::equal(ahead.wait(tt1), ref2),
+                   "throwing SlabReadyCallback is swallowed cleanly and subsequent blocks succeed");
+            expect(std::atomic_ref<std::uint64_t>(cb_throw_flag).load(std::memory_order_acquire) == 20ULL,
+                   "flag advances cleanly across throwing SlabReadyCallback");
+            ahead.release(tt0);
+            ahead.release(tt1);
+
+            // Teardown cancellation safety: queued unstarted blocks must still publish ReadySignal on ~ReadAhead().
+            std::uint64_t cancel_flag = 0ULL;
+            std::mutex gate_mu;
+            std::condition_variable gate_cv;
+            bool entered_block0 = false;
+            bool release_block0 = false;
+            {
+                ReadAhead cancel_ahead(reader);
+                ReadySignal blocker;
+                blocker.flag = &cancel_flag;
+                blocker.value = 1ULL;
+                blocker.on_ready = [&](const SlabReadyInfo&) {
+                    std::unique_lock<std::mutex> lk(gate_mu);
+                    entered_block0 = true;
+                    gate_cv.notify_all();
+                    gate_cv.wait_for(lk, std::chrono::milliseconds(500), [&] { return release_block0; });
+                };
+                (void)cancel_ahead.submit(good0, 1U, std::move(blocker));
+                (void)cancel_ahead.submit(good2, 11U, ReadySignal::host_flag(&cancel_flag, 2ULL));
+                (void)cancel_ahead.submit(good0, 21U, ReadySignal::host_flag(&cancel_flag, 3ULL));
+                {
+                    std::unique_lock<std::mutex> lk(gate_mu);
+                    gate_cv.wait_for(lk, std::chrono::milliseconds(500), [&] { return entered_block0; });
+                    release_block0 = true;
+                    gate_cv.notify_all();
+                }
+                // Destroy cancel_ahead immediately without wait(): queued blocks 1/2 may be cancelled by ~ReadAhead.
+            }
+            expect(std::atomic_ref<std::uint64_t>(cancel_flag).load(std::memory_order_acquire) == 3ULL,
+                   "~ReadAhead() publishes ReadySignal for cancelled queued blocks (zero stuck flags)");
+        }
+        expect(err_allocs > 0U && err_allocs == err_frees,
+               "ReadAhead custom allocator has zero leaks across read errors and cancellations");
+    }
+
+    // 3. ReadAheadStats::wait_seconds accounting (hidden vs exposed cold wait) and reporting helpers.
+    {
+        ReadAhead ahead(reader);
+        const auto reqs = make_reqs(0U, 24U, 31U);
+
+        // 3a. Hidden read: wait on a subsequent FIFO ticket t2 so t1 is guaranteed done BEFORE wait(t1).
+        {
+            const auto t1 = ahead.submit(reqs, 1U);
+            const auto t2 = ahead.submit(reqs, 11U);
+            (void)ahead.wait(t2);
+            const auto before = ahead.stats();
+            (void)ahead.wait(t1);
+            const auto delta = ahead.stats_since(before);
+            expect(delta.wait_calls == 1ULL && delta.wait_blocked == 0ULL &&
+                       ahead.stats().hidden_seconds() >= 0.0,
+                   "ReadAheadStats records non-blocking wait_calls=1, wait_blocked=0 when read is already hidden");
+            ahead.release(t1);
+            ahead.release(t2);
+        }
+
+        // 3b. Exposed cold wait: hold the single FIFO worker for ~25 ms on block A so wait(B) blocks deterministically.
+        {
+            const auto before = ahead.stats();
+            const auto t_hold = ahead.submit(reqs, 1U, ReadySignal::callback([](const SlabReadyInfo&) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }));
+            const auto t_wait = ahead.submit(reqs, 11U);
+            (void)ahead.wait(t_wait);
+            const auto delta = ahead.stats_since(before);
+            expect(delta.wait_seconds >= 0.015 && delta.wait_ms() >= 15.0 && delta.wait_blocked >= 1ULL &&
+                       delta.wait_calls == 1ULL && ahead.wait_seconds() >= delta.wait_seconds,
+                   "ReadAheadStats::wait_seconds accurately exposes blocked cold wait time");
+            const std::string report = delta.format_report();
+            expect(report.find("engram_read_ahead") != std::string::npos &&
+                       report.find("wait_ms=") != std::string::npos &&
+                       report.find("read_ms=") != std::string::npos &&
+                       report.find("wait_blocked=1") != std::string::npos &&
+                       !ahead.format_wait_report().empty(),
+                   "ReadAheadStats::format_report exposes cold wait_ms and overlap counters");
+            ahead.release(t_hold);
+            ahead.release(t_wait);
+        }
+    }
+    }
+
+    std::filesystem::remove(path);
+}
+
+void test_adaptive_direct_io_policy() {
+    using namespace strix::engram;
+
+    // 1. Pure policy classifier matrix (should_use_buffered_read).
+    {
+        AdaptiveDirectPolicy fixed_pol{};
+        expect(fixed_pol.mode == DirectIoMode::fixed, "AdaptiveDirectPolicy defaults to DirectIoMode::fixed");
+        expect(!should_use_buffered_read(fixed_pol, {8192U, 512U, 192U}),
+               "DirectIoMode::fixed never switches to buffered read (preserves exact existing behavior)");
+
+        AdaptiveDirectPolicy adapt{};
+        adapt.mode = DirectIoMode::adaptive;
+        adapt.min_unique_misses = 256U;
+        adapt.min_misses_per_page = 1.25;
+        adapt.cold_sweep_misses = 4096U;
+
+        expect(!should_use_buffered_read(adapt, {16U, 16U, 192U}),
+               "adaptive policy keeps small sparse decode batch on O_DIRECT");
+        expect(!should_use_buffered_read(adapt, {512U, 512U, 192U}),
+               "adaptive policy keeps medium sparse batch (1.0 miss/page < 1.25) on O_DIRECT");
+        expect(should_use_buffered_read(adapt, {512U, 300U, 192U}),
+               "adaptive policy switches dense batch (1.71 misses/page >= 1.25) to buffered read");
+        expect(should_use_buffered_read(adapt, {512U, 24U, 192U}),
+               "adaptive policy switches sequential dense sweep (21.3 misses/page) to buffered read");
+        expect(should_use_buffered_read(adapt, {4096U, 4096U, 192U}),
+               "adaptive policy switches large cold sweep of sub-page rows (21.3x O_DIRECT amp) to buffered read");
+        expect(!should_use_buffered_read(adapt, {4096U, 4096U, 4096U}),
+               "adaptive policy keeps full-page rows (1.0x amp, 1.0 miss/page) on O_DIRECT");
+    }
+
+    // 2. End-to-end RowReader adaptive O_DIRECT vs buffered-read routing + exact byte parity.
+    {
+        constexpr std::uint32_t kRowBytes = 192U;  // 4096 / 192 = 21.33 rows per 4 KiB page
+        constexpr std::size_t kPages = 64U;
+        std::vector<std::uint8_t> bytes(kPages * 4096U + 77U);
+        Lcg g{90210ULL};
+        for (auto& b : bytes) b = static_cast<std::uint8_t>(g.next());
+        const auto path = write_file("strix_engram_adaptive_direct.bin", bytes);
+        const std::uint64_t total_rows = (bytes.size() - 128U) / kRowBytes;
+        const std::vector<Table> tables{{128U, total_rows}};
+
+        // Sparse batch: 16 rows separated by >= 2 pages each (16 distinct pages, < min_unique_misses).
+        std::vector<RowRequest> sparse_reqs;
+        for (std::uint64_t p = 0U; p < 16U; ++p) {
+            const std::uint64_t r = (p * 2U * 4096U) / kRowBytes;
+            sparse_reqs.push_back({0U, r});
+        }
+        // Dense cold sweep: 256 contiguous rows (~12 distinct 4 KiB pages -> ~21.3 misses/page).
+        std::vector<RowRequest> dense_reqs;
+        dense_reqs.reserve(256U);
+        for (std::uint64_t r = 100U; r < 356U; ++r) {
+            dense_reqs.push_back({0U, r});
+        }
+
+        // Reference plain reader.
+        ReaderOptions ref_opt;
+        ref_opt.row_bytes = kRowBytes;
+        ref_opt.threads = 2U;
+        ref_opt.direct_io = false;
+        ref_opt.ring_io = false;
+        std::vector<std::uint8_t> sparse_ref(sparse_reqs.size() * kRowBytes);
+        std::vector<std::uint8_t> dense_ref(dense_reqs.size() * kRowBytes);
+        {
+            RowReader ref_reader(path, tables, ref_opt);
+            ref_reader.read(sparse_reqs, sparse_ref);
+            ref_reader.read(dense_reqs, dense_ref);
+        }
+
+        // 2a. Default fixed policy: dense sweep stays on O_DIRECT (exact existing behavior).
+        {
+            ReaderOptions fixed_opt;
+            fixed_opt.row_bytes = kRowBytes;
+            fixed_opt.threads = 2U;
+            fixed_opt.direct_io = true;
+            fixed_opt.ring_io = true;
+            RowReader fixed_reader(path, tables, fixed_opt);
+            std::vector<std::uint8_t> out(dense_reqs.size() * kRowBytes);
+            fixed_reader.read(dense_reqs, out);
+            expect(out == dense_ref, "fixed policy dense sweep matches reference bytes");
+            const auto st = fixed_reader.stats();
+            expect(st.adaptive_buffered_batches == 0ULL,
+                   "default DirectIoMode::fixed never dynamically switches to buffered reads");
+        }
+
+        // 2b. Adaptive policy: sparse -> O_DIRECT, dense cold sweep -> buffered (no 21.3x amp), sparse -> O_DIRECT.
+        {
+            ReaderOptions adapt_opt;
+            adapt_opt.row_bytes = kRowBytes;
+            adapt_opt.threads = 2U;
+            adapt_opt.direct_io = true;
+            adapt_opt.ring_io = true;
+            adapt_opt.adaptive_direct.mode = DirectIoMode::adaptive;
+            adapt_opt.adaptive_direct.min_unique_misses = 64U;
+            adapt_opt.adaptive_direct.min_misses_per_page = 1.25;
+            adapt_opt.adaptive_direct.cold_sweep_misses = 4096U;
+            RowReader adapt_reader(path, tables, adapt_opt);
+
+            std::vector<std::uint8_t> sparse_out(sparse_reqs.size() * kRowBytes);
+            adapt_reader.read(sparse_reqs, sparse_out);
+            expect(sparse_out == sparse_ref, "adaptive reader sparse batch matches reference bytes");
+            const auto st1 = adapt_reader.stats();
+            if (adapt_reader.direct_io()) {
+                expect(st1.adaptive_direct_batches == 1ULL && st1.adaptive_buffered_batches == 0ULL,
+                       "adaptive reader keeps sparse batch on O_DIRECT");
+            }
+
+            std::vector<std::uint8_t> dense_out(dense_reqs.size() * kRowBytes);
+            const std::uint64_t bytes_before_dense = st1.page_bytes;
+            adapt_reader.read(dense_reqs, dense_out);
+            expect(dense_out == dense_ref, "adaptive reader dense cold sweep matches reference bytes");
+            const auto st2 = adapt_reader.stats();
+            if (adapt_reader.direct_io()) {
+                expect(st2.adaptive_buffered_batches == 1ULL && st2.adaptive_direct_batches == 1ULL,
+                       "adaptive reader switches dense cold sweep to buffered read");
+                expect(st2.page_bytes - bytes_before_dense == dense_reqs.size() * kRowBytes,
+                       "adaptive buffered cold sweep reads exact row bytes without O_DIRECT page amplification");
+            }
+
+            // Follow-up sparse batch switches back to O_DIRECT.
+            std::fill(sparse_out.begin(), sparse_out.end(), 0U);
+            adapt_reader.read(sparse_reqs, sparse_out);
+            expect(sparse_out == sparse_ref, "adaptive reader follow-up sparse batch matches reference bytes");
+            const auto st3 = adapt_reader.stats();
+            if (adapt_reader.direct_io()) {
+                expect(st3.adaptive_direct_batches == 2ULL && st3.adaptive_buffered_batches == 1ULL,
+                       "adaptive reader returns to O_DIRECT for subsequent sparse batch");
+            }
+
+            // Cached + i8_bf16 + speculative parity on adaptive buffered path.
+            ReaderOptions cached_adapt = adapt_opt;
+            cached_adapt.payload_cache_bytes = 2ULL << 20U;
+            cached_adapt.cache_i8_bf16 = true;
+            ReaderOptions cached_ref = ref_opt;
+            cached_ref.payload_cache_bytes = 2ULL << 20U;
+            cached_ref.cache_i8_bf16 = true;
+            RowReader cr_adapt(path, tables, cached_adapt);
+            RowReader cr_ref(path, tables, cached_ref);
+            const std::size_t out_rb = cr_adapt.row_bytes();
+            std::vector<std::uint8_t> ca_out(dense_reqs.size() * out_rb);
+            std::vector<std::uint8_t> cf_out(dense_reqs.size() * out_rb);
+            cr_adapt.read_speculative(dense_reqs, ca_out, 8U, 0U);
+            cr_ref.read_speculative(dense_reqs, cf_out, 8U, 0U);
+            expect(ca_out == cf_out, "adaptive buffered read_speculative + cache_i8_bf16 matches plain reference");
+            cr_adapt.commit_speculative(16U);
+            cr_ref.commit_speculative(16U);
+            expect(cr_adapt.stats().committed_inserts == cr_ref.stats().committed_inserts &&
+                       (!cr_adapt.direct_io() || cr_adapt.stats().adaptive_buffered_batches == 1ULL),
+                   "adaptive buffered speculative commit parity and telemetry");
+        }
+
+        // Clean file removal on Windows verifies lazy buffered_fd handles were closed with zero leaks.
+        std::error_code ec;
+        const bool removed = std::filesystem::remove(path, ec);
+        expect(removed && !ec, "adaptive RowReader closes lazy buffered_fd cleanly on teardown");
+    }
+
+    // 3. Env config helper (default_adaptive_direct_policy via strix::envcfg, zero raw getenv).
+    {
+        ScopedEnv g0("STRIX_ENGRAM_ADAPTIVE_DIRECT");
+        ScopedEnv g1("STRIX_ENGRAM_ADAPTIVE_MIN_MISSES");
+        ScopedEnv g2("STRIX_ENGRAM_ADAPTIVE_MIN_DENSITY");
+        ScopedEnv g3("STRIX_ENGRAM_ADAPTIVE_COLD_SWEEP_MISSES");
+        set_test_env("STRIX_ENGRAM_ADAPTIVE_DIRECT", nullptr);
+        set_test_env("STRIX_ENGRAM_ADAPTIVE_MIN_MISSES", nullptr);
+        set_test_env("STRIX_ENGRAM_ADAPTIVE_MIN_DENSITY", nullptr);
+        set_test_env("STRIX_ENGRAM_ADAPTIVE_COLD_SWEEP_MISSES", nullptr);
+        const auto def_pol = default_adaptive_direct_policy();
+        expect(def_pol.mode == DirectIoMode::fixed && def_pol.min_unique_misses == 256U,
+               "default_adaptive_direct_policy defaults to DirectIoMode::fixed when unset");
+
+        set_test_env("STRIX_ENGRAM_ADAPTIVE_DIRECT", "1");
+        set_test_env("STRIX_ENGRAM_ADAPTIVE_MIN_MISSES", "128");
+        set_test_env("STRIX_ENGRAM_ADAPTIVE_MIN_DENSITY", "1.5");
+        set_test_env("STRIX_ENGRAM_ADAPTIVE_COLD_SWEEP_MISSES", "2048");
+        const auto env_pol = default_adaptive_direct_policy();
+        expect(env_pol.mode == DirectIoMode::adaptive && env_pol.min_unique_misses == 128U &&
+                   env_pol.min_misses_per_page == 1.5 && env_pol.cold_sweep_misses == 2048U,
+               "default_adaptive_direct_policy parses env overrides cleanly via strix::envcfg");
+
+        set_test_env("STRIX_ENGRAM_ADAPTIVE_DIRECT", "bogus");
+        expect(throws([&] { (void)default_adaptive_direct_policy(); }),
+               "STRIX_ENGRAM_ADAPTIVE_DIRECT rejects invalid boolean values");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3154,6 +3674,8 @@ int main() {
     test_step_prefetch_async_exactness_and_safety();
     test_step_prefetch_tp2_parity_shard();
     test_async_prefetcher_runtime_wiring();
+    test_read_ahead_ready_signal_and_wait_stats();
+    test_adaptive_direct_io_policy();
 #if defined(_WIN32)
     test_win_iocp_direct_row_fetch();
 #endif

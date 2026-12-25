@@ -49,12 +49,49 @@ struct ReaderStats {
     std::uint64_t committed_inserts = 0, discarded_spec_misses = 0, staged_spec_misses = 0;
     // Persistent hot-set snapshot telemetry (STRXEHS1).
     std::uint64_t snapshot_loaded_entries = 0, snapshot_saved_entries = 0;
+    // Adaptive O_DIRECT vs buffered-read policy batch routing telemetry.
+    std::uint64_t adaptive_direct_batches = 0, adaptive_buffered_batches = 0;
     double busy_seconds = 0.0;  // wall time inside read()
     [[nodiscard]] double hit_rate() const noexcept {
         const std::uint64_t unique = payload_hits + payload_misses;
         return unique != 0U ? static_cast<double>(payload_hits) / static_cast<double>(unique) : 0.0;
     }
 };
+
+enum class DirectIoMode : std::uint8_t {
+    // Follow `ReaderOptions::direct_io` unconditionally (default; preserves exact existing behavior).
+    fixed = 0,
+    // Keep O_DIRECT (and direct ring queue) for sparse batches, and switch dense cold sweeps to a
+    // lazily-opened buffered descriptor (OS page cache) when unique misses exceed page density or
+    // cold-sweep thresholds, avoiding up to 4096 / row_bytes (21.3x for 192 B rows) O_DIRECT amplification.
+    adaptive = 1,
+};
+
+struct AdaptiveDirectPolicy {
+    DirectIoMode mode = DirectIoMode::fixed;
+    // Minimum unique misses in a batch before considering buffered reads (keeps sparse decode on O_DIRECT).
+    std::size_t min_unique_misses = 256U;
+    // Minimum unique misses per distinct 4 KiB page to classify a batch as dense (> 1.0 shares pages).
+    double min_misses_per_page = 1.25;
+    // Large cold-sweep miss count threshold (0 disables): switches sub-page rows (row_bytes < 4096) to
+    // buffered OS page-cache reads so neighboring rows on touched 4 KiB pages stay cached across sweeps.
+    std::size_t cold_sweep_misses = 4096U;
+};
+
+struct AdaptiveBatchMetrics {
+    std::size_t unique_misses = 0U;
+    std::size_t distinct_pages = 0U;
+    std::uint32_t row_bytes = 0U;
+};
+
+// Pure adaptive O_DIRECT vs buffered-read classifier (returns false for DirectIoMode::fixed).
+[[nodiscard]] bool should_use_buffered_read(const AdaptiveDirectPolicy& policy,
+                                            const AdaptiveBatchMetrics& metrics) noexcept;
+
+// Opt-in env-backed AdaptiveDirectPolicy helper (STRIX_ENGRAM_ADAPTIVE_DIRECT, default OFF;
+// STRIX_ENGRAM_ADAPTIVE_MIN_MISSES; STRIX_ENGRAM_ADAPTIVE_MIN_DENSITY;
+// STRIX_ENGRAM_ADAPTIVE_COLD_SWEEP_MISSES). Uses strix::envcfg (zero raw getenv).
+[[nodiscard]] AdaptiveDirectPolicy default_adaptive_direct_policy();
 
 struct ReaderOptions {
     std::uint32_t row_bytes = 0;            // on-disk RowFormat::bytes(), 1 .. 4096
@@ -74,6 +111,8 @@ struct ReaderOptions {
     // Queue depth 0 disables RowReader's built-in AsyncPrefetcher. Worker thread starts lazily on first prefetch.
     bool async_prefetch = true;
     std::size_t async_prefetch_queue_depth = AsyncPrefetcher::kDefaultQueueDepth;
+    // Adaptive O_DIRECT vs buffered-read policy (default `fixed`: exact existing behavior).
+    AdaptiveDirectPolicy adaptive_direct{};
 };
 
 struct PayloadCacheBudgetPolicy {
@@ -158,6 +197,7 @@ public:
     [[nodiscard]] bool cache_i8_bf16() const noexcept { return cache_i8_bf16_; }
     [[nodiscard]] std::size_t table_count() const noexcept { return tables_.size(); }
     [[nodiscard]] bool direct_io() const noexcept { return direct_; }
+    [[nodiscard]] const AdaptiveDirectPolicy& adaptive_direct_policy() const noexcept { return adaptive_direct_; }
     [[nodiscard]] bool ring_io() const;  // effective backend, serialized with reads
     [[nodiscard]] std::size_t worker_threads() const;  // spawned fallback worker threads (0 while io_uring is active)
     [[nodiscard]] bool payload_cache() const noexcept;  // a payload cache with room (rows read once are served again)
@@ -183,13 +223,16 @@ private:
     void publish_stats_locked() noexcept;
     void write_decoded_row(const std::uint8_t* disk_src, std::uint8_t* out_dst) const;
     void ensure_workers();
+    bool ensure_buffered_fds(std::span<const RowRequest> todo) noexcept;
+    bool classify_buffered_batch(std::span<const RowRequest> todo, std::span<const std::uint64_t> unique_keys);
     void worker();
-    void read_one(const RowRequest& request, std::uint8_t* out, std::uint8_t* page);
+    void read_one(const RowRequest& request, std::uint8_t* out, std::uint8_t* page, bool force_buffered);
     std::uint64_t offset_of(const RowRequest& r) const { return tables_[r.table].file_offset + r.row * row_bytes_; }
     std::vector<std::unique_ptr<OpenFile>> files_;
     std::unique_ptr<RingState> ring_;
     std::vector<std::uint32_t> table_file_;
     bool direct_ = false;
+    AdaptiveDirectPolicy adaptive_direct_{};
     bool cache_i8_bf16_ = false;
     RowScale disk_row_scale_ = RowScale::none;
     SnapshotOptions snapshot_opts_{};
@@ -202,6 +245,7 @@ private:
     std::unique_ptr<AsyncPrefetcher> prefetcher_;
     std::vector<StagedMiss> staged_misses_;
     std::vector<std::uint8_t> staged_payload_;
+    std::vector<std::uint64_t> adaptive_keys_;  // scratch sorted miss keys (serialized by read_mutex_)
     mutable std::mutex read_mutex_;  // serializes callers and statistics, including async reader clients
     mutable std::mutex stats_mutex_; // leaf lock for non-blocking stats() snapshots (never nests other locks)
     mutable std::mutex mutex_;
@@ -209,6 +253,7 @@ private:
     std::span<const RowRequest> batch_;
     std::span<const std::size_t> destinations_;
     std::uint8_t* out_ = nullptr;
+    bool batch_buffered_ = false;
     std::uint64_t generation_ = 0;
     std::atomic<std::size_t> next_{0};
     std::size_t finished_ = 0;

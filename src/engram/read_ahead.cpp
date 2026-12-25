@@ -1,8 +1,11 @@
 #include "strix/engram/read_ahead.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -62,12 +65,51 @@ void unlock_slab(void* ptr, std::size_t bytes) noexcept {
 
 }  // namespace
 
-ReadAhead::ReadAhead(RowReader& reader, SlabAllocator allocator)
-    : reader_(reader), allocator_(std::move(allocator)), prefetcher_(kQueueDepth) {}
+std::string ReadAheadStats::format_report() const {
+    char buf[384];
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "engram_read_ahead blocks=%llu rows=%llu read_ms=%.3f wait_ms=%.3f hidden_ms=%.3f "
+        "wait_calls=%llu wait_blocked=%llu ready_signals=%llu slab_allocs=%llu slab_reuses=%llu slab_pinned=%llu",
+        static_cast<unsigned long long>(blocks),
+        static_cast<unsigned long long>(rows),
+        read_ms(),
+        wait_ms(),
+        hidden_ms(),
+        static_cast<unsigned long long>(wait_calls),
+        static_cast<unsigned long long>(wait_blocked),
+        static_cast<unsigned long long>(ready_signals),
+        static_cast<unsigned long long>(slab_allocs),
+        static_cast<unsigned long long>(slab_reuses),
+        static_cast<unsigned long long>(slab_pinned));
+    return n > 0 ? std::string(buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1U))))
+                 : std::string{};
+}
+
+ReadAhead::ReadAhead(RowReader& reader, SlabAllocator allocator, SlabReadyCallback on_ready)
+    : reader_(reader),
+      allocator_(std::move(allocator)),
+      default_on_ready_(std::move(on_ready)),
+      prefetcher_(kQueueDepth) {}
 
 ReadAhead::~ReadAhead() {
     (void)prefetcher_.cancel(true);
     prefetcher_.stop();
+    // Guarantee no GPU stream or host waiter is ever left stuck on an unstarted/cancelled block's ReadySignal.
+    for (auto& [ticket, b] : blocks_) {
+        if (!b.done) {
+            if (b.slab.data != nullptr && b.size != 0U) {
+                std::memset(b.slab.data, 0, b.size);
+            }
+            if (!b.signal_fired) {
+                const auto span = b.size != 0U ? std::span<const std::uint8_t>(b.slab.data, b.size)
+                                               : std::span<const std::uint8_t>{};
+                (void)fire_ready_signal(ticket, b.layer, span, b.signal, b.signal_value, /*ok=*/false, nullptr);
+                b.signal_fired = true;
+            }
+            b.done = true;
+        }
+    }
     for (auto& [_, b] : blocks_) {
         free_slab(b.slab);
     }
@@ -186,24 +228,74 @@ void ReadAhead::free_slab(Slab& slab) noexcept {
     slab = {};
 }
 
-std::uint64_t ReadAhead::submit(std::vector<RowRequest> requests, std::uint32_t layer) {
+bool ReadAhead::fire_ready_signal(std::uint64_t ticket, std::uint32_t layer,
+                                  std::span<const std::uint8_t> bytes, const ReadySignal& signal,
+                                  std::uint64_t signal_value, bool ok, std::exception_ptr error) noexcept {
+    const bool active = signal.active() || static_cast<bool>(default_on_ready_);
+    if (!active) return false;
+    if (signal.flag != nullptr) {
+        std::atomic_ref<std::uint64_t>(*signal.flag).store(signal_value, std::memory_order_release);
+    }
+    if (signal.on_ready || default_on_ready_) {
+        const SlabReadyInfo info{
+            .ticket = ticket,
+            .layer = layer,
+            .bytes = bytes,
+            .signal_value = signal_value,
+            .ok = ok,
+            .error = std::move(error),
+        };
+        if (signal.on_ready) {
+            try {
+                signal.on_ready(info);
+            } catch (...) {}
+        }
+        if (default_on_ready_) {
+            try {
+                default_on_ready_(info);
+            } catch (...) {}
+        }
+    }
+    return true;
+}
+
+std::uint64_t ReadAhead::submit(std::vector<RowRequest> requests, std::uint32_t layer, ReadySignal signal) {
+    const bool empty = requests.empty();
+    std::size_t byte_count = 0U;
+    Slab slab{};
+    if (!empty) {
+        const std::size_t row_bytes = reader_.row_bytes();
+        if (row_bytes != 0U && requests.size() > (std::numeric_limits<std::size_t>::max() / row_bytes)) {
+            throw std::bad_alloc();
+        }
+        byte_count = requests.size() * row_bytes;
+        slab = acquire_slab(byte_count);
+    }
+
+    const bool has_signal = signal.active() || static_cast<bool>(default_on_ready_);
+    const bool need_worker = !empty || has_signal;
     std::uint64_t ticket = 0;
     std::uint32_t row_count = 0;
-    bool empty = false;
-    {
+    try {
         std::lock_guard<std::mutex> lock(mutex_);
         ticket = next_ticket_++;
         auto [it, inserted] = blocks_.try_emplace(ticket);
         if (!inserted) throw std::overflow_error("Engram read-ahead: ticket already in use");
         Block& b = it->second;
         b.requests = std::move(requests);
+        b.slab = slab;
+        b.size = byte_count;
         b.layer = layer;
-        empty = b.requests.empty();
+        b.signal_value = signal.value != 0ULL ? signal.value : (ticket + 1ULL);
+        b.signal = std::move(signal);
         row_count = static_cast<std::uint32_t>(
             std::min<std::size_t>(b.requests.size(), std::numeric_limits<std::uint32_t>::max()));
-        if (empty) b.done = true;
+        if (!need_worker) b.done = true;
+    } catch (...) {
+        recycle_slab(slab);
+        throw;
     }
-    if (!empty) {
+    if (need_worker) {
         const PrefetchKey key{
             .layer = layer,
             .pos0 = 0U,
@@ -214,8 +306,15 @@ std::uint64_t ReadAhead::submit(std::vector<RowRequest> requests, std::uint32_t 
         try {
             (void)prefetcher_.prefetch(key, [this, ticket](const PrefetchKey&) { run_block(ticket); });
         } catch (...) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            blocks_.erase(ticket);
+            Slab to_recycle{};
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (const auto it = blocks_.find(ticket); it != blocks_.end()) {
+                    to_recycle = it->second.slab;
+                    blocks_.erase(it);
+                }
+            }
+            recycle_slab(to_recycle);
             throw;
         }
     }
@@ -224,42 +323,81 @@ std::uint64_t ReadAhead::submit(std::vector<RowRequest> requests, std::uint32_t 
 
 void ReadAhead::run_block(std::uint64_t ticket) {
     std::span<const RowRequest> requests;
+    std::uint8_t* slab_ptr = nullptr;
+    std::size_t byte_count = 0U;
+    std::uint32_t layer = 0U;
+    ReadySignal signal{};
+    std::uint64_t signal_value = 0ULL;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         Block& b = blocks_.at(ticket);  // map nodes are stable; a queued block is never released before done
         requests = b.requests;
+        slab_ptr = b.slab.data;
+        byte_count = b.size;
+        layer = b.layer;
+        signal_value = b.signal_value;
+        signal = std::move(b.signal);
     }
-    Slab slab{};
-    std::size_t byte_count = 0U;
     std::exception_ptr error;
-    const auto t0 = std::chrono::steady_clock::now();
-    try {
-        const std::size_t row_bytes = reader_.row_bytes();
-        if (row_bytes != 0U && requests.size() > (std::numeric_limits<std::size_t>::max() / row_bytes)) {
-            throw std::bad_alloc();
+    double seconds = 0.0;
+    const bool has_rows = !requests.empty();
+    if (has_rows) {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            reader_.read(requests, std::span<std::uint8_t>(slab_ptr, byte_count));
+        } catch (...) {
+            error = std::current_exception();
+            // Zero the pre-allocated slab before publishing ReadySignal so any GPU stream already
+            // enqueued behind hipStreamWaitValue64 reads deterministic zeroes instead of stale bytes.
+            if (slab_ptr != nullptr && byte_count != 0U) {
+                std::memset(slab_ptr, 0, byte_count);
+            }
         }
-        byte_count = requests.size() * row_bytes;
-        slab = acquire_slab(byte_count);
-        reader_.read(requests, std::span<std::uint8_t>(slab.data, byte_count));
-    } catch (...) {
-        error = std::current_exception();
-        recycle_slab(slab);
-        slab = {};
-        byte_count = 0U;
+        seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
-    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    // Fire ReadySignal BEFORE setting b.done = true so wait()/release() return only after
+    // signal.flag and callbacks have finished touching caller memory.
+    const auto view = (slab_ptr != nullptr && byte_count != 0U)
+        ? std::span<const std::uint8_t>(slab_ptr, byte_count)
+        : std::span<const std::uint8_t>{};
+    const bool fired = fire_ready_signal(ticket, layer, view, signal, signal_value, !error, error);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         Block& b = blocks_.at(ticket);
-        b.slab = slab;
-        b.size = byte_count;
         b.error = error;
+        b.signal_fired = true;
         b.done = true;
-        ++stats_.blocks;
-        stats_.rows += requests.size();
-        stats_.read_seconds += seconds;
+        if (has_rows) {
+            ++stats_.blocks;
+            stats_.rows += requests.size();
+            stats_.read_seconds += seconds;
+        }
+        if (fired) {
+            ++stats_.ready_signals;
+        }
     }
     done_.notify_all();
+}
+
+std::span<const std::uint8_t> ReadAhead::buffer(std::uint64_t ticket) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = blocks_.find(ticket);
+    if (it == blocks_.end()) throw std::out_of_range("Engram read-ahead: unknown or released ticket");
+    const Block& b = it->second;
+    return b.size != 0U ? std::span<const std::uint8_t>(b.slab.data, b.size) : std::span<const std::uint8_t>{};
+}
+
+std::uint64_t ReadAhead::ready_value(std::uint64_t ticket) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = blocks_.find(ticket);
+    if (it == blocks_.end()) throw std::out_of_range("Engram read-ahead: unknown or released ticket");
+    return it->second.signal_value;
+}
+
+bool ReadAhead::is_ticket_ready(std::uint64_t ticket) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = blocks_.find(ticket);
+    return it != blocks_.end() && it->second.done;
 }
 
 std::span<const std::uint8_t> ReadAhead::wait(std::uint64_t ticket) {
@@ -268,8 +406,14 @@ std::span<const std::uint8_t> ReadAhead::wait(std::uint64_t ticket) {
     const auto it = blocks_.find(ticket);
     if (it == blocks_.end()) throw std::out_of_range("Engram read-ahead: unknown or released ticket");
     Block& b = it->second;
-    done_.wait(lock, [&b] { return b.done; });
-    stats_.wait_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const bool blocked = !b.done;
+    if (blocked) {
+        done_.wait(lock, [&b] { return b.done; });
+    }
+    const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    ++stats_.wait_calls;
+    if (blocked) ++stats_.wait_blocked;
+    stats_.wait_seconds += waited;
     if (b.error) std::rethrow_exception(b.error);
     return b.size != 0U ? std::span<const std::uint8_t>(b.slab.data, b.size) : std::span<const std::uint8_t>{};
 }
@@ -298,6 +442,19 @@ ReadAheadStats ReadAhead::stats() const {
     return stats_;
 }
 
+ReadAheadStats ReadAhead::stats_since(const ReadAheadStats& baseline) const {
+    return stats().delta_since(baseline);
+}
+
+double ReadAhead::wait_seconds() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_.wait_seconds;
+}
+
+std::string ReadAhead::format_wait_report() const {
+    return stats().format_report();
+}
+
 bool ReadAhead::is_layer_ready(std::uint32_t layer) const noexcept {
     return prefetcher_.is_layer_ready(layer);
 }
@@ -308,7 +465,7 @@ AsyncPrefetcherStats ReadAhead::prefetcher_stats() const noexcept {
 
 WindowReadAhead::WindowReadAhead(ReadAhead& reader, std::span<const std::uint32_t> layers,
                                  std::uint32_t first, std::uint32_t last, bool stagger)
-    : reader_(reader), tickets_(layers.size()) {
+    : reader_(reader), start_stats_(reader.stats()), tickets_(layers.size()) {
     for (std::size_t i = 0; i < layers.size(); ++i)
         if (layers[i] >= first && layers[i] < last) ordinals_.push_back(i);
     if (stagger) {
@@ -325,10 +482,30 @@ WindowReadAhead::~WindowReadAhead() {
     for (std::size_t i = 0; i < next_; ++i) reader_.release(*tickets_[ordinals_[i]]);
 }
 
+std::uint64_t WindowReadAhead::ticket(std::size_t ordinal) const {
+    const auto t = tickets_.at(ordinal);
+    if (!t) throw std::logic_error("Engram read-ahead: layer was not scheduled");
+    return *t;
+}
+
+std::span<const std::uint8_t> WindowReadAhead::buffer(std::size_t ordinal) const {
+    return reader_.buffer(ticket(ordinal));
+}
+
+std::uint64_t WindowReadAhead::ready_value(std::size_t ordinal) const {
+    return reader_.ready_value(ticket(ordinal));
+}
+
 std::span<const std::uint8_t> WindowReadAhead::wait(std::size_t ordinal) {
-    const auto ticket = tickets_.at(ordinal);
-    if (!ticket) throw std::logic_error("Engram read-ahead: layer was not scheduled");
-    return reader_.wait(*ticket);
+    return reader_.wait(ticket(ordinal));
+}
+
+ReadAheadStats WindowReadAhead::window_stats() const {
+    return reader_.stats_since(start_stats_);
+}
+
+double WindowReadAhead::wait_seconds() const {
+    return window_stats().wait_seconds;
 }
 
 } // namespace strix::engram
