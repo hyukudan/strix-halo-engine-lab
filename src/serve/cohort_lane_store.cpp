@@ -244,6 +244,10 @@ void CohortLaneStore::forget_resident(std::uint32_t lane) noexcept {
         const auto prev = std::exchange(resident_[lane], {});
         if (prev.prompt_rows != 0U) {
             record_resident_eviction(prev.route_chains, prev.route_chains_tracked, prev.token_digest);
+        } else if (prev.active_prev) {
+            record_resident_eviction(prev.active_prev->route_chains,
+                                     prev.active_prev->route_chains_tracked,
+                                     prev.active_prev->token_digest);
         }
     }
 }
@@ -296,6 +300,10 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
         if (prev_resident.prompt_rows != 0U) {
             record_resident_eviction(prev_resident.route_chains, prev_resident.route_chains_tracked,
                                      prev_resident.token_digest);
+        } else if (prev_resident.active_prev) {
+            record_resident_eviction(prev_resident.active_prev->route_chains,
+                                     prev_resident.active_prev->route_chains_tracked,
+                                     prev_resident.active_prev->token_digest);
         }
     };
     if (!request.reuse || request.prompt_scores || prompt.empty()) {
@@ -310,6 +318,7 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
                 // restore_prompt checks store provenance and installs every
                 // rank or none. Alias the ledger lease until first selection.
                 if (store_.restore_prompt(handle, hit->state)) {
+                    notify_resident_overwritten();
                     *leaf = std::shared_ptr<const session::PromptLeaf>(hit, hit->leaf.get());
                     leaf_retained_[lane] = 1;
                     ++stats_.leaf_hits;
@@ -319,6 +328,7 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
                 }
                 ++stats_.restore_declined;
             } catch (...) {
+                notify_resident_overwritten();
                 ++stats_.restore_failed;
                 throw;
             }
@@ -333,18 +343,27 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
         try {
             if (candidate) rows = backend_.restore(lane, prompt);
         } catch (...) {
+            notify_resident_overwritten();
             ++stats_.restore_failed;
             throw;
         }
-        if (rows > candidate) throw std::logic_error("cohort resident restore exceeded its certified prefix");
+        if (rows > candidate) {
+            notify_resident_overwritten();
+            throw std::logic_error("cohort resident restore exceeded its certified prefix");
+        }
         if (rows == 0U) {
             notify_resident_overwritten();
             ++stats_.misses;
             if (candidate) ++stats_.restore_declined;
             return 0;
         }
-        store_.reserve_consumed(handle, rows);
-        store_.append_consumed(handle, std::span(prompt).first(static_cast<std::size_t>(rows)));
+        try {
+            store_.reserve_consumed(handle, rows);
+            store_.append_consumed(handle, std::span(prompt).first(static_cast<std::size_t>(rows)));
+        } catch (...) {
+            notify_resident_overwritten();
+            throw;
+        }
         ++stats_.hits;
         ++stats_.resident_hits;
         stats_.restored_rows += rows;
@@ -352,6 +371,17 @@ std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortReques
             resident_[lane].restored_reply = rows - retained_prompt;
             ++stats_.resident_reply_hits;
             stats_.resident_reply_rows += rows - retained_prompt;
+        }
+        if (prev_resident.prompt_rows != 0U) {
+            resident_[lane].active_prev = ResidentEvictionRecord{
+                .prompt_rows = prev_resident.prompt_rows,
+                .restored_rows = rows,
+                .route_chains = prev_resident.route_chains,
+                .route_chains_tracked = prev_resident.route_chains_tracked,
+                .token_digest = prev_resident.token_digest,
+            };
+        } else if (prev_resident.active_prev) {
+            notify_resident_overwritten();
         }
         return rows;
     } else {
@@ -549,7 +579,22 @@ void CohortLaneStore::prompt_read(std::uint32_t lane, const CohortRequest& reque
 
 void CohortLaneStore::retire(std::uint32_t lane, const CohortRequest& request,
                              std::span<const std::uint32_t> committed, bool complete) noexcept {
-    forget_resident(lane);
+    ResidentLane prev{};
+    if (lane < resident_.size()) prev = std::exchange(resident_[lane], {});
+    std::optional<ResidentEvictionRecord> pending_eviction;
+    if (prev.prompt_rows != 0U) {
+        pending_eviction = ResidentEvictionRecord{
+            .prompt_rows = prev.prompt_rows,
+            .restored_rows = 0U,
+            .route_chains = std::move(prev.route_chains),
+            .route_chains_tracked = prev.route_chains_tracked,
+            .token_digest = prev.token_digest,
+        };
+    } else if (prev.active_prev) {
+        pending_eviction = std::move(prev.active_prev);
+    }
+    bool resident_captured = false;
+    std::uint64_t captured_rows = 0U;
     try {
         if (complete && request.retain && retention_.policy.store && !committed.empty()) {
             const auto limit = backend_.lane_reuse_limit(lane);
@@ -568,6 +613,8 @@ void CohortLaneStore::retire(std::uint32_t lane, const CohortRequest& request,
                     resident_[lane].route_chains = request.prefix_route_chains;
                     resident_[lane].route_chains_tracked = request.prefix_route_chains_tracked;
                     resident_[lane].token_digest = prefix_token_digest(retention_.identity, kept);
+                    resident_captured = true;
+                    captured_rows = rows;
                     ++stats_.terminal_kept;
                 }
             } else if (request.turn && turn_mode() &&
@@ -594,6 +641,44 @@ void CohortLaneStore::retire(std::uint32_t lane, const CohortRequest& request,
         }
     } catch (...) {
         ++stats_.capture_failed;
+    }
+    if (pending_eviction) {
+        try {
+            if (!resident_captured) {
+                record_resident_eviction(pending_eviction->route_chains,
+                                         pending_eviction->route_chains_tracked,
+                                         pending_eviction->token_digest);
+            } else {
+                const auto& cur = resident_[lane];
+                if (pending_eviction->route_chains_tracked) {
+                    const bool full_capture = captured_rows >= request.prompt.size() && cur.route_chains_tracked;
+                    std::vector<std::uint64_t> evicted_chains;
+                    if (full_capture) {
+                        for (const std::uint64_t h : pending_eviction->route_chains) {
+                            if (std::find(cur.route_chains.begin(), cur.route_chains.end(), h) == cur.route_chains.end()) {
+                                evicted_chains.push_back(h);
+                            }
+                        }
+                    } else {
+                        evicted_chains = pending_eviction->route_chains;
+                    }
+                    if (!evicted_chains.empty() ||
+                        (pending_eviction->route_chains.empty() &&
+                         (pending_eviction->restored_rows < pending_eviction->prompt_rows ||
+                          captured_rows < pending_eviction->prompt_rows))) {
+                        record_resident_eviction(evicted_chains, true, pending_eviction->token_digest);
+                    }
+                } else if (cur.token_digest != pending_eviction->token_digest) {
+                    record_resident_eviction({}, false, pending_eviction->token_digest);
+                }
+            }
+        } catch (...) {
+            const std::lock_guard lock(eviction_mutex_);
+            ++eviction_status_.eviction_epoch;
+            eviction_status_.evicted_chains.clear();
+            eviction_status_.evicted_digests.clear();
+            eviction_status_.full_invalidation = true;
+        }
     }
     release(lane);
 }
@@ -1450,7 +1535,7 @@ std::size_t CohortLaneStore::purge_prefixes(std::span<const std::uint32_t> promp
 std::size_t CohortLaneStore::invalidate_prefix_cache() noexcept {
     std::size_t removed = cache_.clear(/*notify=*/false);
     for (auto& slot : resident_) {
-        if (slot.prompt_rows != 0U) {
+        if (slot.prompt_rows != 0U || slot.active_prev.has_value()) {
             slot = {};
             ++removed;
         }

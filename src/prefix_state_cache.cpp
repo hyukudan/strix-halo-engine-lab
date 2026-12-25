@@ -489,13 +489,58 @@ void PrefixStateCache::record_scope_eviction_locked(
     const std::shared_ptr<const PrefixCacheCheckpoint>& cp, bool explicit_remove) noexcept {
     if (!cp || !cp->retention.scope || !scope_eviction_observers_.contains(cp->retention.scope)) return;
     try {
-        pending_scope_evictions_.emplace_back(cp, explicit_remove);
+        // Store a detached metadata-only copy so pending notifications never pin
+        // RetentionLease, immutable payload owners, or ledger byte accounting
+        // while reclaim / evict_to_budget loops are freeing capacity.
+        auto detached = std::make_shared<PrefixCacheCheckpoint>();
+        detached->identity = cp->identity;
+        detached->digest = cp->digest;
+        detached->position = cp->position;
+        detached->block_rows = cp->block_rows;
+        detached->conversation = cp->conversation;
+        detached->retention = cp->retention;
+        detached->charge = cp->charge;
+        detached->name = cp->name;
+        detached->replacement = cp->replacement;
+        detached->keep = cp->keep;
+        if (cp->snapshot) {
+            auto snap = std::make_shared<session::PrefixSnapshot>();
+            snap->identity = cp->snapshot->identity;
+            snap->state.tokens = cp->snapshot->state.tokens;
+            snap->state.consumed = cp->snapshot->state.consumed;
+            snap->state.bytes = cp->snapshot->state.bytes;
+            snap->attention_frontier = cp->snapshot->attention_frontier;
+            snap->recurrent_frontier = cp->snapshot->recurrent_frontier;
+            snap->turn = cp->snapshot->turn;
+            snap->route_chains = cp->snapshot->route_chains;
+            snap->route_chains_tracked = cp->snapshot->route_chains_tracked;
+            detached->snapshot = std::move(snap);
+        }
+        pending_scope_evictions_.emplace_back(std::move(detached), explicit_remove);
     } catch (...) {
         // Best-effort telemetry: never break cache eviction under host OOM.
     }
 }
-void PrefixStateCache::flush_scope_evictions_locked() noexcept {
-    if (eviction_batch_depth_ != 0U || pending_scope_evictions_.empty()) return;
+class PrefixStateCache::EvictionLock {
+public:
+    explicit EvictionLock(PrefixStateCache& self) : self_(self), lock_(self.mutex_) {}
+    ~EvictionLock() noexcept {
+        if (!lock_.owns_lock()) return;
+        auto notifications = self_.take_scope_evictions_locked();
+        lock_.unlock();
+        PrefixStateCache::dispatch_scope_evictions(notifications);
+    }
+    EvictionLock(const EvictionLock&) = delete;
+    EvictionLock& operator=(const EvictionLock&) = delete;
+
+private:
+    PrefixStateCache& self_;
+    std::unique_lock<std::mutex> lock_;
+};
+
+std::vector<PrefixStateCache::PendingScopeNotification> PrefixStateCache::take_scope_evictions_locked() noexcept {
+    std::vector<PendingScopeNotification> out;
+    if (pending_scope_evictions_.empty()) return out;
     std::vector<std::pair<std::shared_ptr<const PrefixCacheCheckpoint>, bool>> batch;
     batch.swap(pending_scope_evictions_);
     try {
@@ -510,24 +555,33 @@ void PrefixStateCache::flush_scope_evictions_locked() noexcept {
             g.items.push_back(std::move(cp));
             g.explicit_remove = g.explicit_remove || exp;
         }
-        for (const auto& [scope, g] : by_scope) {
+        out.reserve(by_scope.size());
+        for (auto& [scope, g] : by_scope) {
             const auto obs = scope_eviction_observers_.find(scope);
             if (obs != scope_eviction_observers_.end() && obs->second && !g.items.empty()) {
-                obs->second(g.items, g.explicit_remove);
+                out.push_back(PendingScopeNotification{obs->second, std::move(g.items), g.explicit_remove});
             }
         }
     } catch (...) {
-        // Best-effort telemetry: never allow observer errors to corrupt cache state.
+        // Best-effort telemetry: never allow allocation errors to corrupt cache state.
+        out.clear();
+    }
+    return out;
+}
+void PrefixStateCache::dispatch_scope_evictions(std::vector<PendingScopeNotification>& notifications) noexcept {
+    for (auto& n : notifications) {
+        if (!n.observer || n.items.empty()) continue;
+        try {
+            n.observer(n.items, n.explicit_remove);
+        } catch (...) {
+            // Best-effort telemetry: isolate each scope's observer so one throwing
+            // observer never drops subsequent scopes' notifications or breaks cache ops.
+        }
     }
 }
 std::size_t PrefixStateCache::remove(std::uint64_t scope, const EntryPredicate& predicate,
     bool unleased_only, bool notify) noexcept {
-    std::lock_guard lock(mutex_);
-    struct Batch {
-        PrefixStateCache& self;
-        explicit Batch(PrefixStateCache& s) noexcept : self(s) { ++self.eviction_batch_depth_; }
-        ~Batch() { --self.eviction_batch_depth_; self.flush_scope_evictions_locked(); }
-    } batch(*this);
+    EvictionLock lock(*this);
     std::size_t removed = 0;
     for (auto i = entries_.begin(); i != entries_.end();) {
         const auto current = i++;
@@ -553,12 +607,7 @@ bool PrefixStateCache::unpin(std::uint64_t scope, const std::string& keep) {
 }
 bool PrefixStateCache::reclaim(std::uint64_t scope, const std::function<bool(std::uint64_t)>& fits,
     const std::optional<std::string>& protected_name) {
-    std::lock_guard lock(mutex_);
-    struct Batch {
-        PrefixStateCache& self;
-        explicit Batch(PrefixStateCache& s) noexcept : self(s) { ++self.eviction_batch_depth_; }
-        ~Batch() { --self.eviction_batch_depth_; self.flush_scope_evictions_locked(); }
-    } batch(*this);
+    EvictionLock lock(*this);
     for (;;) {
         std::uint64_t n = 0;
         for (const auto& [d,e] : entries_) if (e.checkpoint->retention.scope == scope) {
@@ -575,12 +624,7 @@ bool PrefixStateCache::retain(std::shared_ptr<PrefixCacheCheckpoint> value, bool
     if (victims) victims->clear();
     if (!value || value->chain_retention) return false;
     value = std::make_shared<PrefixCacheCheckpoint>(*value);
-    std::lock_guard lock(mutex_);
-    struct Batch {
-        PrefixStateCache& self;
-        explicit Batch(PrefixStateCache& s) noexcept : self(s) { ++self.eviction_batch_depth_; }
-        ~Batch() { --self.eviction_batch_depth_; self.flush_scope_evictions_locked(); }
-    } batch(*this);
+    EvictionLock lock(*this);
     const auto& p = value->retention;
     if (!scope_evictions_.contains(p.scope) || !named_views_.contains(p.scope) ||
         !value->segments.empty() || !value->metadata.empty() ||
@@ -777,12 +821,7 @@ bool PrefixStateCache::retain_chain(std::shared_ptr<PrefixCacheCheckpoint> c,
     if(!c || c->segments.size()!=1 || !c->retention.scope || !c->charge ||
        c->snapshot || c->resident || c->encoded || !c->metadata.empty() || !c->producer_certificate.empty()) return false;
     c=std::make_shared<PrefixCacheCheckpoint>(*c);
-    std::lock_guard lock(mutex_);
-    struct Batch {
-        PrefixStateCache& self;
-        explicit Batch(PrefixStateCache& s) noexcept : self(s) { ++self.eviction_batch_depth_; }
-        ~Batch() { --self.eviction_batch_depth_; self.flush_scope_evictions_locked(); }
-    } batch(*this);
+    EvictionLock lock(*this);
     const auto scope=c->retention.scope;
     if(policy_.legacy || payload_pool_ || !scope_evictions_.contains(scope)) return false;
     if(auto i=entries_.find(c->digest);i!=entries_.end()) {
@@ -931,7 +970,7 @@ void PrefixStateCache::Reservation::staging_allocated() noexcept {
 
 PrefixStateCache::Reservation PrefixStateCache::reserve(std::uint64_t bytes, const PrefixCacheCheckpoint* incoming, std::string_view protected_name, bool session_retention, std::uint64_t physical_extra) {
     if (policy_.legacy && !session_retention) return {};
-    std::lock_guard lock(mutex_);
+    EvictionLock lock(*this);
     std::vector<std::uint64_t> payloads;
     std::uint64_t metadata=0;
     if(payload_pool_ && incoming) {
@@ -975,7 +1014,7 @@ PrefixStateCache::Reservation PrefixStateCache::reserve(std::uint64_t bytes, con
 }
 
 PrefixCacheShrinkReceipt PrefixStateCache::shrink_to_release(std::uint64_t bytes) {
-    std::lock_guard lock(mutex_);
+    EvictionLock lock(*this);
     PrefixCacheShrinkReceipt r;
     r.requested = bytes; r.budget_before = r.budget_after = policy_.host_byte_budget;
     if (payload_pool_) {
@@ -1338,11 +1377,6 @@ void PrefixStateCache::touch_locked(Entry& entry, bool reused) {
 
 void PrefixStateCache::evict_to_budget_locked(std::uint64_t reserve, const PrefixCacheCheckpoint* incoming,
     std::span<const std::uint64_t> payloads, std::uint64_t metadata, std::string_view protected_name) {
-    struct Batch {
-        PrefixStateCache& self;
-        explicit Batch(PrefixStateCache& s) noexcept : self(s) { ++self.eviction_batch_depth_; }
-        ~Batch() { --self.eviction_batch_depth_; self.flush_scope_evictions_locked(); }
-    } batch(*this);
     // Directory/association work is bounded independently of the payload size.
     auto remaining=payload_pool_?std::min<std::size_t>(entries_.size(),256):entries_.size();
     while (!lru_.empty() && remaining--) {
@@ -1546,7 +1580,7 @@ bool PrefixStateCache::insert(std::shared_ptr<const PrefixCacheCheckpoint> check
         "prefix cache checkpoint is malformed");
     require(checkpoint->conversation.size()<=128,"prefix cache conversation key exceeds 128 bytes");
     {
-        std::lock_guard lock(mutex_);
+        EvictionLock lock(*this);
         if (const auto found = entries_.find(checkpoint->digest); found != entries_.end()) {
             if (!checkpoint->intermediate_mark && found->second.intermediate_mark) {
                 found->second.intermediate_mark = false;
@@ -1815,7 +1849,7 @@ std::shared_ptr<const PrefixCacheCheckpoint> PrefixStateCache::find_longest(cons
                     }
                     // Into the host tier without writing it back.
                     if (promote) {
-                        std::lock_guard lock(mutex_);
+                        EvictionLock lock(*this);
                         const auto need = incremental_bytes_locked(*loaded);
                         if (need <= policy_.host_byte_budget && !entries_.count(loaded->digest)) {
                             // The returned handle is the directory lease, including its fixed blob.
@@ -2222,7 +2256,7 @@ void PrefixStateCache::flush() {
 }
 
 bool PrefixStateCache::admit_capture(const PrefixCacheCheckpoint& checkpoint) {
-    std::lock_guard lock(mutex_);
+    EvictionLock lock(*this);
     const auto need = incremental_bytes_locked(checkpoint);
     if (need <= policy_.host_byte_budget) {
         evict_to_budget_locked(need, policy_.retention == PrefixCacheRetention::fair ? &checkpoint : nullptr);
@@ -2292,7 +2326,7 @@ PrefixStateCacheStats PrefixStateCache::stats() {
 
 
 bool PrefixStateCache::admit_session_working_bytes(std::uint64_t bytes) {
-    std::lock_guard lock(mutex_);
+    EvictionLock lock(*this);
     if (bytes > policy_.host_byte_budget) return false;
     evict_to_budget_locked(bytes);
     return retained_bytes_locked() <= policy_.host_byte_budget - bytes;
@@ -2315,7 +2349,7 @@ bool PrefixStateCache::park_session(const std::string& id, PrefixCacheBuffer env
     auto checkpoint=std::make_shared<PrefixCacheCheckpoint>();
     checkpoint->conversation=id;
     checkpoint->digest=digest; checkpoint->block_rows=1; checkpoint->fixed=std::move(envelope);
-    std::lock_guard lock(mutex_);
+    EvictionLock lock(*this);
     named_session_parking_ = true;
     for(auto it=named_sessions_.begin();it!=named_sessions_.end();) {
         if(!entries_.count(it->second)) it=named_sessions_.erase(it); else ++it;

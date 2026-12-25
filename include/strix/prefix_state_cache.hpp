@@ -680,11 +680,17 @@ private:
     static void reap_immutable_locked(Ledger&);
     std::uint64_t next_scope_ = 0;
     std::map<std::uint64_t, std::uint64_t> scope_evictions_;
+    struct PendingScopeNotification {
+        ScopeEvictionObserver observer;
+        std::vector<std::shared_ptr<const PrefixCacheCheckpoint>> items;
+        bool explicit_remove = false;
+    };
+    class EvictionLock;
     std::map<std::uint64_t, ScopeEvictionObserver> scope_eviction_observers_;
     std::vector<std::pair<std::shared_ptr<const PrefixCacheCheckpoint>, bool>> pending_scope_evictions_;
-    std::size_t eviction_batch_depth_ = 0;
     void record_scope_eviction_locked(const std::shared_ptr<const PrefixCacheCheckpoint>& cp, bool explicit_remove) noexcept;
-    void flush_scope_evictions_locked() noexcept;
+    std::vector<PendingScopeNotification> take_scope_evictions_locked() noexcept;
+    static void dispatch_scope_evictions(std::vector<PendingScopeNotification>& notifications) noexcept;
     struct ChainRef { std::uint64_t scope=0, refs=0, pins=0, charge=0; };
     std::map<ModelContentIdentity, ChainRef, DigestLess> chain_refs_;
     std::map<std::uint64_t, ChainStats> chain_stats_;

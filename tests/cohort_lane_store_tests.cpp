@@ -12,6 +12,7 @@
 #include "strix/serve/lane_state_file.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/conversation_lane_cache.hpp"
+#include "strix/serve/prefix_route_hash.hpp"
 #include "strix/serve/replica_proxy.hpp"
 #include "strix/serve/replica_router.hpp"
 #include "strix/session/checkpoint_io.hpp"
@@ -24,6 +25,7 @@
 #include <filesystem>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -3074,6 +3076,256 @@ void test_prefix_eviction_end_to_end_proxy_forget() {
     if (owner_thread.joinable()) owner_thread.join();
 }
 
+void test_prefix_eviction_audit_regressions() {
+    // 1. Overflow-safe prefix route block hashing (SIZE_MAX block_bytes must not wrap).
+    {
+        std::size_t visited = 0U;
+        for_each_prefix_route_block("hello world prefix", std::numeric_limits<std::size_t>::max(),
+                                    [&](std::uint64_t) {
+                                        ++visited;
+                                        return true;
+                                    });
+        check(visited == 0U, "for_each_prefix_route_block: SIZE_MAX block_bytes visits 0 blocks without overflow");
+        check(prefix_route_chain_hashes("hello world prefix", std::numeric_limits<std::size_t>::max()).empty(),
+              "prefix_route_chain_hashes: SIZE_MAX block_bytes returns empty");
+    }
+
+    // 2. x-strix-prefix-block-bytes out-of-bounds rejection (< 16 or > 1<<20) +
+    //    raw incoming HTTP JSON body hashing on /v1/responses matching route_request_from_http.
+    {
+        struct CaptureTokenizer final : ApiTokenizer {
+            std::vector<std::uint32_t> encode(std::string_view s, bool) const override {
+                std::vector<std::uint32_t> out;
+                out.reserve(std::max<std::size_t>(s.size(), 4U));
+                for (unsigned char c : s) out.push_back(1U + static_cast<std::uint32_t>(c % 25U));
+                if (out.size() < 4U) out.resize(4U, 5U);
+                return out;
+            }
+            std::string decode(std::span<const std::uint32_t> ids, bool) const override {
+                return std::string(ids.size(), 'x');
+            }
+            std::string token_bytes(std::uint32_t) const override { return "x"; }
+            std::size_t vocab_size() const override { return kVocab; }
+            std::uint32_t find(std::string_view) const override { return UINT32_MAX; }
+        };
+        struct CaptureWriter final : HttpResponseWriter {
+            int status = 0;
+            std::string body;
+            void send(int s, std::string_view, std::string_view b,
+                      const std::vector<std::pair<std::string, std::string>>& = {}) override {
+                status = s;
+                body.assign(b);
+            }
+            bool begin_stream(int s, std::string_view,
+                              const std::vector<std::pair<std::string, std::string>>& = {}) override {
+                status = s;
+                return true;
+            }
+            bool write(std::string_view chunk) override {
+                body.append(chunk);
+                return true;
+            }
+            void end_stream() override {}
+            bool client_gone() const override { return false; }
+        };
+
+        GenerationQueue q(8);
+        ApiConfig api_cfg;
+        api_cfg.model_id = "audit-unit";
+        api_cfg.default_max_tokens = 1;
+        api_cfg.default_thinking = false;
+        api_cfg.sse_keepalive_seconds = 0.0;
+        api_cfg.sse_progress_seconds = 0.0;
+        api_cfg.chat_renderer = [](const ChatTemplateInput& in) {
+            std::string out;
+            if (in.messages.is_array()) {
+                for (const auto& m : in.messages.as_array()) {
+                    if (const auto* c = m.find("content"); c && c->is_string()) out += c->as_string();
+                }
+            }
+            return out;
+        };
+        auto tok = std::make_shared<CaptureTokenizer>();
+        ApiService api(api_cfg, ApiTokenizerBinding(tok), q, 8192, false);
+        api.set_state("ready");
+
+        auto capture_submitted_chains = [&](std::string path, std::string raw_body,
+                                            std::vector<std::pair<std::string, std::string>> headers) {
+            std::vector<std::uint64_t> captured;
+            std::thread worker([&] {
+                auto pending = q.take(true);
+                if (pending) {
+                    captured = pending->job.prefix_route_chains;
+                    const std::uint32_t tok_id = 1U;
+                    (void)pending->ticket->publish(std::span(&tok_id, 1U));
+                    GenerationStats st;
+                    st.prompt_tokens = pending->job.prompt.size();
+                    st.generated_tokens = 1U;
+                    q.finish(*pending, st);
+                }
+            });
+            HttpRequest req;
+            req.method = "POST";
+            req.path = std::move(path);
+            req.body = std::move(raw_body);
+            req.headers = std::move(headers);
+            CaptureWriter w;
+            api.handle(req, w);
+            worker.join();
+            check(w.status == 200, "audit api request succeeded: " + req.path);
+            return captured;
+        };
+
+        const std::string long_chat =
+            "{\"model\":\"audit-unit\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"" +
+            std::string(1300, 'A') + "\"}]}";
+        const auto expected_default =
+            prefix_route_chains_from_json(parse_json(long_chat), long_chat, kDefaultPrefixRouteBlockBytes);
+        const auto expected_64 =
+            prefix_route_chains_from_json(parse_json(long_chat), long_chat, 64U);
+        check(expected_default.size() == 1U && expected_64.size() > 10U,
+              "sanity: default 1024B yields 1 chain and 64B yields >10 chains");
+
+        // Out-of-bounds below minimum (1 < 16) falls back to kDefaultPrefixRouteBlockBytes (1024).
+        const auto chains_too_small = capture_submitted_chains(
+            "/v1/chat/completions", long_chat, {{std::string(kPrefixBlockBytesHeader), "1"}});
+        check(chains_too_small == expected_default,
+              "x-strix-prefix-block-bytes=1 (<16) is rejected and falls back to 1024");
+
+        // Out-of-bounds above maximum (1048577 > 1<<20) falls back to kDefaultPrefixRouteBlockBytes (1024).
+        const auto chains_too_large = capture_submitted_chains(
+            "/v1/chat/completions", long_chat, {{std::string(kPrefixBlockBytesHeader), "1048577"}});
+        check(chains_too_large == expected_default,
+              "x-strix-prefix-block-bytes=1048577 (>1<<20) is rejected and falls back to 1024");
+
+        // In-bounds value (64) is honored.
+        const auto chains_valid = capture_submitted_chains(
+            "/v1/chat/completions", long_chat, {{std::string(kPrefixBlockBytesHeader), "64"}});
+        check(chains_valid == expected_64,
+              "x-strix-prefix-block-bytes=64 (in [16, 1<<20]) is honored");
+
+        // /v1/responses translates instructions+input into messages internally, but prefix route
+        // chains MUST be hashed from the raw incoming HTTP JSON body to match route_request_from_http.
+        const std::string responses_body =
+            "{\"model\":\"audit-unit\",\"max_output_tokens\":1,\"instructions\":\"" + std::string(120, 'S') +
+            "\",\"input\":\"" + std::string(200, 'U') + "\"}";
+        RouteKeyStorage router_storage;
+        const auto router_req = route_request_from_http("/v1/responses", "", responses_body, router_storage);
+        const auto expected_responses =
+            prefix_route_chain_hashes(router_req.prompt_bytes, 64U, kMaxPrefixRouteChainsPerRequest);
+        const auto worker_responses = capture_submitted_chains(
+            "/v1/responses", responses_body, {{std::string(kPrefixBlockBytesHeader), "64"}});
+        check(!expected_responses.empty() && worker_responses == expected_responses,
+              "/v1/responses worker chains match ReplicaRouter::route_request_from_http identically");
+
+        q.shutdown();
+    }
+
+    // 3. Resident restore-throw eviction telemetry + resident hit partial/non-retained eviction telemetry.
+    {
+        struct ResidentThrowBackend final : CohortBackend {
+            std::vector<std::uint32_t> resident_tokens;
+            bool throw_on_restore = false;
+            std::uint32_t lanes() const override { return 1U; }
+            std::uint32_t rows_per_forward() const override { return 16U; }
+            std::uint32_t max_positions() const override { return 1024U; }
+            void prefill(std::uint32_t, std::span<const std::uint32_t>, bool) override {}
+            void verify(std::span<const CohortGroup>, std::span<const std::uint32_t>,
+                        std::span<std::uint32_t>) override {}
+            void commit(std::span<const std::uint32_t>) override {}
+            void release(std::uint32_t) override {}
+            std::uint64_t resident_prefix_rows(std::uint32_t, std::span<const std::uint32_t> prompt,
+                                               std::span<const std::uint32_t>) const noexcept override {
+                const auto limit = std::min(resident_tokens.size(), prompt.size());
+                std::size_t matched = 0U;
+                while (matched < limit && resident_tokens[matched] == prompt[matched]) ++matched;
+                return matched;
+            }
+            std::uint64_t restore(std::uint32_t, std::span<const std::uint32_t> prompt) override {
+                if (throw_on_restore) throw std::runtime_error("resident restore failed");
+                const auto limit = std::min(resident_tokens.size(), prompt.size() - 1U);
+                std::size_t matched = 0U;
+                while (matched < limit && resident_tokens[matched] == prompt[matched]) ++matched;
+                return matched;
+            }
+            void capture(std::uint32_t, std::span<const std::uint32_t> committed) override {
+                resident_tokens.assign(committed.begin(), committed.end());
+            }
+        };
+
+        ResidentThrowBackend be;
+        CohortRetention ret;
+        ret.identity = {"resident-audit", "fast", "rows", 1U};
+        ret.policy.enabled = true;
+        ret.policy.store = true;
+        ret.resident = CohortRetention::Resident::prompt;
+        CohortLaneStore store(be, ret);
+
+        auto make_req = [](std::vector<std::uint32_t> prompt, std::vector<std::uint64_t> chains, bool retain = true) {
+            CohortRequest r;
+            r.prompt = std::move(prompt);
+            r.max_tokens = 2U;
+            r.reuse = true;
+            r.retain = retain;
+            r.prefix_route_chains = std::move(chains);
+            r.prefix_route_chains_tracked = true;
+            return r;
+        };
+
+        // 3a: backend_.restore() throws -> prev_resident's chains must be reported immediately.
+        const auto req_a = make_req({1, 2, 3, 4, 5, 6}, {0xAA01ULL, 0xAA02ULL});
+        check(store.admit(0U, req_a) == 0U, "resident audit: cold admit A");
+        store.retire(0U, req_a, req_a.prompt, true);
+        check(store.prefix_cache_eviction_status().eviction_epoch == 0U,
+              "resident audit: no eviction after initial capture");
+
+        be.throw_on_restore = true;
+        bool threw = false;
+        try {
+            (void)store.admit(0U, req_a);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        be.throw_on_restore = false;
+        check(threw, "resident audit: backend_.restore() threw as expected");
+        const auto ev_throw = store.prefix_cache_eviction_status();
+        check(ev_throw.eviction_epoch == 1U && !ev_throw.full_invalidation &&
+                  ev_throw.evicted_chains == std::vector<std::uint64_t>{0xAA01ULL, 0xAA02ULL},
+              "resident audit: restore() throw reports prev_resident chains via record_resident_eviction");
+
+        // 3b: resident hit + non-retained request -> prev_resident's chains reported at retire().
+        const auto req_b = make_req({10, 11, 12, 13, 14, 15}, {0xBB01ULL, 0xBB02ULL}, true);
+        check(store.admit(0U, req_b) == 0U, "resident audit: cold admit B");
+        store.retire(0U, req_b, req_b.prompt, true);
+        const auto req_b_nostore = make_req({10, 11, 12, 13, 14, 15, 16}, {0xBB01ULL, 0xBB02ULL}, false);
+        check(store.admit(0U, req_b_nostore) == 6U, "resident audit: resident hit for non-retained B2");
+        store.retire(0U, req_b_nostore, req_b_nostore.prompt, true);
+        const auto ev_nostore = store.prefix_cache_eviction_status();
+        check(ev_nostore.eviction_epoch == 2U && !ev_nostore.full_invalidation &&
+                  ev_nostore.evicted_chains == std::vector<std::uint64_t>{0xBB01ULL, 0xBB02ULL},
+              "resident audit: non-retained resident hit reports evicted prev_resident chains");
+
+        // 3c: resident partial hit + retained diverging suffix -> reports only overwritten chain,
+        //     then full continuation hit -> zero spurious eviction.
+        const auto req_c = make_req({20, 21, 22, 23, 24, 25}, {0xCC01ULL, 0xCC02ULL}, true);
+        check(store.admit(0U, req_c) == 0U, "resident audit: cold admit C");
+        store.retire(0U, req_c, req_c.prompt, true);
+        const auto req_c_partial = make_req({20, 21, 22, 99, 98, 97}, {0xCC01ULL, 0xDD02ULL}, true);
+        check(store.admit(0U, req_c_partial) == 3U, "resident audit: partial hit restores 3 shared rows");
+        store.retire(0U, req_c_partial, req_c_partial.prompt, true);
+        const auto ev_partial = store.prefix_cache_eviction_status();
+        check(ev_partial.eviction_epoch == 3U && !ev_partial.full_invalidation &&
+                  ev_partial.evicted_chains == std::vector<std::uint64_t>{0xCC02ULL},
+              "resident audit: partial resident hit reports overwritten chain 0xCC02 without evicting shared 0xCC01");
+
+        const auto req_c_ext = make_req({20, 21, 22, 99, 98, 97, 50, 51}, {0xCC01ULL, 0xDD02ULL, 0xEE03ULL}, true);
+        check(store.admit(0U, req_c_ext) == 6U, "resident audit: full continuation hit restores 6 rows");
+        store.retire(0U, req_c_ext, req_c_ext.prompt, true);
+        check(store.prefix_cache_eviction_status().eviction_epoch == 3U,
+              "resident audit: full continuation retaining all previous chains does not emit spurious eviction");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3101,6 +3353,7 @@ int main() {
         test_disk_root_pr4_hardening();
         test_prefix_cache_eviction_tracking();
         test_prefix_eviction_end_to_end_proxy_forget();
+        test_prefix_eviction_audit_regressions();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: unexpected exception: " << ex.what() << '\n';
         return 1;

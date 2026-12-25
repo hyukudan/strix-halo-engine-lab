@@ -14,6 +14,8 @@
 
 namespace strix::serve {
 
+inline constexpr std::size_t kMinPrefixRouteBlockBytes = 16U;
+inline constexpr std::size_t kMaxPrefixRouteBlockBytes = 1U << 20U;
 inline constexpr std::size_t kDefaultPrefixRouteBlockBytes = 1024U;
 inline constexpr std::size_t kMaxPrefixRouteChainsPerRequest = 512U;
 
@@ -157,9 +159,9 @@ inline void build_prefix_route_prompt(const Json& parsed, std::string_view raw_b
 // Only full blocks count: a partial tail is the part of the prompt most likely to differ.
 template <class F>
 inline void for_each_prefix_route_block(std::string_view prompt, std::size_t block_bytes, F&& visit) {
-    if (block_bytes == 0U) return;
+    if (block_bytes == 0U || prompt.size() < block_bytes) return;
     std::uint64_t h = detail::kPrefixRouteFnvOffset;
-    for (std::size_t at = 0; at + block_bytes <= prompt.size(); at += block_bytes) {
+    for (std::size_t at = 0; at <= prompt.size() - block_bytes; at += block_bytes) {
         h = detail::prefix_route_fnv(h, prompt.substr(at, block_bytes));
         if (!visit(detail::prefix_route_mix(h))) return;
     }

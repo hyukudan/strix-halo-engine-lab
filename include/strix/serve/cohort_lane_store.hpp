@@ -276,12 +276,20 @@ private:
     std::map<std::string, std::weak_ptr<const session::PrefixSnapshot>> leaf_root_ram_;  // scoped prefix_hash -> RAM lease
     std::vector<session::KvHandle> lane_handle_;  // per backend lane: its lease while a request holds the lane
     std::vector<std::uint32_t> slot_lane_;        // per store slot: the backend lane of its live lease
+    struct ResidentEvictionRecord {
+        std::uint64_t prompt_rows = 0;
+        std::uint64_t restored_rows = 0;
+        std::vector<std::uint64_t> route_chains = {};
+        bool route_chains_tracked = false;
+        std::uint64_t token_digest = 0;
+    };
     struct ResidentLane {
         std::uint64_t prompt_rows = 0; // zero means no recorded capture
         std::uint64_t restored_reply = 0;
         std::vector<std::uint64_t> route_chains = {};
         bool route_chains_tracked = false;
         std::uint64_t token_digest = 0;
+        std::optional<ResidentEvictionRecord> active_prev = {};
     };
     std::vector<ResidentLane> resident_;
     std::vector<unsigned char> leaf_retained_;

@@ -1970,10 +1970,24 @@ struct ApiService::Impl {
                 const auto* begin = block_hdr.data();
                 const auto* end = begin + block_hdr.size();
                 const auto res = std::from_chars(begin, end, parsed_block, 10);
-                if (res.ec == std::errc{} && res.ptr == end && parsed_block != 0U) block_bytes = parsed_block;
+                if (res.ec == std::errc{} && res.ptr == end &&
+                    parsed_block >= kMinPrefixRouteBlockBytes && parsed_block <= kMaxPrefixRouteBlockBytes) {
+                    block_bytes = parsed_block;
+                }
+            }
+            const std::string_view raw_body = api_request_scope->request.body;
+            Json raw_parsed;
+            const Json* route_json = &body;
+            if (!raw_body.empty()) {
+                try {
+                    raw_parsed = parse_json(raw_body);
+                } catch (const std::exception&) {
+                    raw_parsed = Json{};
+                }
+                route_json = &raw_parsed;
             }
             job.prefix_route_chains = prefix_route_chains_from_json(
-                body, api_request_scope->request.body, block_bytes, kMaxPrefixRouteChainsPerRequest);
+                *route_json, raw_body, block_bytes, kMaxPrefixRouteChainsPerRequest);
             job.prefix_route_chains_tracked = true;
         }
         if (const auto* policy = body.find("state_cache")) {
