@@ -66,6 +66,7 @@ struct MockOps {
     };
 
     session::StepReplayBlock desc{};
+    PrefillChunkDesc prefill_chunk_desc{};
     HipStepOut out[hip_detail::max_rows]{};
     bool enable_uma_direct = false;
 
@@ -94,6 +95,10 @@ struct MockOps {
     [[nodiscard]] session::StepReplayBlock* descriptor() noexcept { return &desc; }
     [[nodiscard]] session::StepReplayBlock* uma_direct_descriptor() noexcept {
         return enable_uma_direct ? &desc : nullptr;
+    }
+    [[nodiscard]] PrefillChunkDesc* prefill_chunk_descriptor() noexcept { return &prefill_chunk_desc; }
+    [[nodiscard]] PrefillChunkDesc* uma_direct_prefill_chunk() noexcept {
+        return enable_uma_direct ? &prefill_chunk_desc : nullptr;
     }
     [[nodiscard]] HipStepOut* output() noexcept { return out; }
 
@@ -664,6 +669,95 @@ void test_partial_slot_allocation_cleanup() {
     }
 }
 
+void mock_prefill_chunk_thunk(std::span<const std::byte> args, const Grid&, void* ctx) {
+    auto& ops = *static_cast<MockOps*>(ctx);
+    std::uint32_t bias = 0;
+    if (args.size() >= sizeof(std::uint32_t)) std::memcpy(&bias, args.data(), sizeof(bias));
+    const auto& c = ops.prefill_chunk_desc;
+    ops.out[0].id = c.pos0 + c.rows + c.window + c.slot + bias;
+    ops.out[0].top1 = static_cast<float>(c.rows);
+    ops.out[0].top2 = 0.0F;
+    ops.out[0].status = 0U;
+}
+
+Program make_prefill_program(std::uint32_t bias, std::uint32_t rows) {
+    Program p{};
+    p.key.phase = Phase::prefill;
+    p.key.rows = rows;
+    p.descriptor.rows = rows;
+    p.identity = 500U + rows;
+    p.capturable = false;
+    p.args.resize(sizeof(bias));
+    std::memcpy(p.args.data(), &bias, sizeof(bias));
+    BoundLaunch l{};
+    l.fn = &mock_prefill_chunk_thunk;
+    l.args_offset = 0;
+    l.args_bytes = sizeof(bias);
+    l.identity = "mock-prefill-chunk";
+    l.rows = rows;
+    l.capturable = false;
+    p.launches.push_back(l);
+    return p;
+}
+
+void test_tall_prefill_chunk_admission() {
+    MockOps ops;
+    ops.enable_uma_direct = true;
+    HipExecutorCore<MockOps> exec(ops, /*enable_replay=*/true);
+    const PrefillChunkLimits limits{.max_rows = 2048U, .max_context = 4096U, .max_slots = 4U};
+
+    // Admit tall prefill chunks (64, 128, 512, 2048) and <= 32 chunks eagerly without hipGraph capture.
+    std::uint32_t pos = 0;
+    for (const std::uint32_t rows : {16U, 32U, 64U, 128U, 512U, 2048U}) {
+        const Program p = make_prefill_program(7U, rows);
+        const PrefillChunkDesc chunk{pos, rows, 256U, 2U};
+        HipStepOut out{};
+        const auto ticket = exec.submit_prefill_chunk(p, chunk, {}, limits);
+        exec.wait(ticket, std::span(&out, 1U));
+        require(out.id == pos + rows + 256U + 2U + 7U && out.top1 == static_cast<float>(rows),
+                "tall HIP prefill chunk output mismatch");
+        const auto st = exec.graph_stats(p.key);
+        require(st.captures == 0 && st.instantiations == 0 && st.replays == 0 && st.eager_fallbacks == 1,
+                "tall HIP prefill chunk must run eagerly without graph capture");
+        pos += rows;
+    }
+    require(exec.uma_direct_uploads() == 6U, "idle tall prefill chunks must use UMA direct descriptor path");
+
+    // Backward compatibility: legacy StepReplayBlock submit() still rejects > 32 rows.
+    const Program tall = make_prefill_program(1U, 64U);
+    std::array<session::StepReplayRow, 2> row_buf{};
+    auto expects_invalid = [&](auto&& fn, const char* msg) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, msg);
+    };
+    expects_invalid([&] { (void)exec.submit(tall, make_input(row_buf, 1U, 1U, 0U), {}); },
+                    "legacy StepReplayBlock submit() must still reject > 32 rows");
+
+    // Explicit capacity and phase validation on submit_prefill_chunk.
+    Program decode64 = make_program(1U, 64U, false);
+    expects_invalid([&] { (void)exec.submit_prefill_chunk(decode64, {0U, 64U, 0U, 0U}, {}, limits); },
+                    "decode program must be rejected by submit_prefill_chunk");
+    expects_invalid([&] { (void)exec.submit_prefill_chunk(make_prefill_program(1U, 2049U), {0U, 2049U, 0U, 0U}, {}, limits); },
+                    "prefill chunk exceeding max_rows capacity must be rejected");
+    expects_invalid([&] { (void)exec.submit_prefill_chunk(tall, {0U, 128U, 0U, 0U}, {}, limits); },
+                    "chunk rows exceeding compiled program width must be rejected");
+    expects_invalid([&] { (void)exec.submit_prefill_chunk(tall, {4050U, 64U, 0U, 0U}, {}, limits); },
+                    "chunk exceeding max_context must be rejected");
+    expects_invalid([&] { (void)exec.submit_prefill_chunk(tall, {0U, 64U, 0U, 4U}, {}, limits); },
+                    "chunk exceeding max_slots must be rejected");
+
+    // Validation rejections must leave executor healthy for both decode (<= 32) and tall prefill.
+    Program dec = make_program(10U, 1U, true);
+    HipStepOut dec_out{};
+    exec.wait(exec.submit(dec, make_input(row_buf, 1U, 3U, 5U), {}), std::span(&dec_out, 1U));
+    require(dec_out.id == 18U, "executor must remain healthy for <= 32 decode after prefill validation errors");
+}
+
 } // namespace
 
 int main() {
@@ -676,6 +770,7 @@ int main() {
         test_binding_value_equality_and_aba_safety();
         test_pipelined_rebind_and_recapture_sync_streams();
         test_partial_slot_allocation_cleanup();
+        test_tall_prefill_chunk_admission();
         std::cout << "PASS exec_hip_graph: capture/replay/rebind, multi-ticket pipelining, UMA direct upload, rollback\n";
         return 0;
     } catch (const std::exception& error) {

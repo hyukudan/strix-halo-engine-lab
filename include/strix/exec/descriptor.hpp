@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/exec/cohort_limits.hpp"
+#include "strix/exec/prefill_chunk.hpp"
 #include "strix/session/step_replay.hpp"
 
 #include <bit>

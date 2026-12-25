@@ -28,6 +28,7 @@ enum class GraphAction : std::uint8_t { eager, capture, rebind, replay };
 
 struct Staging {
     session::StepReplayBlock input;
+    PrefillChunkDesc prefill_chunk;
     HipStepOut output[max_rows];
 };
 
@@ -52,12 +53,10 @@ template <class Args>
     return envcfg::flag("STRIX_HIP_PROGRAM_GRAPH", true, EnvFlagMatch::exact);
 }
 
-inline void validate_program(const Program& program, const HipProgramBinding& binding) {
+inline void validate_program_launches(const Program& program, const HipProgramBinding& binding) {
     if (program.launches.empty() || (!binding.nodes.empty() && binding.nodes.size() != program.launches.size()))
         throw std::invalid_argument("invalid HIP node count");
     if (binding.readback != CudaReadback::executor) throw std::invalid_argument("HIP executor reads back itself");
-    if (program.key.rows == 0 || program.key.rows > max_rows || program.descriptor.rows != program.key.rows)
-        throw std::invalid_argument("invalid HIP step dimensions");
     for (std::size_t i = 0; i < program.launches.size(); ++i) {
         const auto& launch = program.launches[i];
         if (launch.args_offset > program.args.size() || launch.args_bytes > program.args.size() - launch.args_offset)
@@ -82,6 +81,32 @@ inline void validate_program(const Program& program, const HipProgramBinding& bi
             throw std::invalid_argument("HIP executor reads back itself: no D2H nodes");
         }
     }
+}
+
+inline void validate_program(const Program& program, const HipProgramBinding& binding) {
+    if (program.launches.empty() || (!binding.nodes.empty() && binding.nodes.size() != program.launches.size()))
+        throw std::invalid_argument("invalid HIP node count");
+    if (binding.readback != CudaReadback::executor) throw std::invalid_argument("HIP executor reads back itself");
+    if (program.key.rows == 0 || program.key.rows > max_rows || program.descriptor.rows != program.key.rows)
+        throw std::invalid_argument("invalid HIP step dimensions");
+    validate_program_launches(program, binding);
+}
+
+// Validate non-graph tall prefill chunk admission against explicit capacity limits.
+// Leaves the <= 32 decode/verify StepReplayBlock path unchanged.
+inline void validate_prefill_chunk_program(const Program& program, const PrefillChunkDesc& chunk,
+                                           const HipProgramBinding& binding = {},
+                                           const PrefillChunkLimits& limits = {}) {
+    if (program.key.phase != Phase::prefill)
+        throw std::invalid_argument("HIP prefill chunk submission requires a prefill program");
+    if (program.key.rows == 0U || program.descriptor.rows != program.key.rows)
+        throw std::invalid_argument("invalid HIP prefill program dimensions");
+    validate_prefill_chunk(chunk, limits);
+    if (program.key.rows > limits.max_rows)
+        throw std::invalid_argument("HIP prefill program width exceeds chunk capacity");
+    if (chunk.rows > program.key.rows)
+        throw std::invalid_argument("HIP prefill chunk rows exceed program width");
+    validate_program_launches(program, binding);
 }
 
 inline void count_binding_kinds(const Program& program, const HipProgramBinding& binding,
@@ -251,6 +276,49 @@ public:
             throw;
         }
         slot.rows = rows;
+        slot.serial = ++serial_;
+        ++in_flight_;
+        return {slot.serial};
+    }
+
+    // Non-graph eager admission for contiguous prefill chunks (including tall > 32 rows).
+    // Uploads PrefillChunkDesc (never the 32-row StepReplayBlock) and reads back one
+    // summary/last-row HipStepOut pick.
+    HipTicket submit_prefill_chunk(const Program& program, const PrefillChunkDesc& chunk,
+                                   const HipProgramBinding& binding = {},
+                                   const PrefillChunkLimits& limits = {}) {
+        if (serial_ == std::numeric_limits<std::uint64_t>::max())
+            throw std::runtime_error("HIP ticket serial exhausted");
+        validate_prefill_chunk_program(program, chunk, binding, limits);
+        auto& slot = acquire();
+        slot.staging->prefill_chunk = chunk;
+        try {
+            if constexpr (requires(Ops& o) { o.prefill_chunk_descriptor(); }) {
+                if constexpr (requires(Ops& o) { o.uma_direct_prefill_chunk(); }) {
+                    if (in_flight_ == 0U && ops_.uma_direct_prefill_chunk() != nullptr) {
+                        *ops_.uma_direct_prefill_chunk() = chunk;
+                        ++uma_direct_uploads_;
+                    } else if (ops_.prefill_chunk_descriptor() != nullptr) {
+                        ops_.copy_h2d(ops_.prefill_chunk_descriptor(), &slot.staging->prefill_chunk,
+                                      sizeof(PrefillChunkDesc));
+                    }
+                } else if (ops_.prefill_chunk_descriptor() != nullptr) {
+                    ops_.copy_h2d(ops_.prefill_chunk_descriptor(), &slot.staging->prefill_chunk,
+                                  sizeof(PrefillChunkDesc));
+                }
+            }
+            for (std::size_t i = 0; i < program.launches.size(); ++i) {
+                ops_.launch_bound(program, i, node_kind(binding, i));
+            }
+            ops_.check_launch_errors();
+            ++graphs_[program.key].stats.eager_fallbacks;
+            ops_.copy_d2h(slot.staging->output, ops_.output(), sizeof(HipStepOut));
+            ops_.record_event(slot.done);
+        } catch (...) {
+            failed_ = true;
+            throw;
+        }
+        slot.rows = 1U;
         slot.serial = ++serial_;
         ++in_flight_;
         return {slot.serial};

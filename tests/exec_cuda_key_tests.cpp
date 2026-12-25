@@ -249,6 +249,54 @@ void test_descriptor_projection() {
     require(offsetof(StepRow, token) != offsetof(strix::session::StepDescriptor, token), "descriptor ABIs collapsed");
 }
 
+void test_tall_prefill_chunk_validation() {
+    const PrefillChunkLimits limits{.max_rows = 2048U, .max_context = 4096U, .max_slots = 4U};
+    for (const std::uint32_t rows : {1U, 32U, 64U, 128U, 512U, 2048U}) {
+        Program program{};
+        program.key.phase = Phase::prefill;
+        program.key.rows = rows;
+        program.descriptor.rows = rows;
+        program.launches.resize(1);
+        require(cuda_detail::is_tall_prefill(program.key) == (rows > kStepMaskRows),
+                "is_tall_prefill classification mismatch");
+        cuda_detail::validate_step_width(program.key);
+        cuda_detail::validate_prefill_chunk_program(program, {0U, rows, 0U, 0U}, cuda_detail::empty_binding, limits);
+        CudaProgramBinding resident{{{CudaNodeKind::kernel, {}}}, CudaReadback::resident};
+        cuda_detail::validate_prefill_chunk_program(program, {1024U, rows, 512U, 3U}, resident, limits);
+    }
+    const auto rejects = [](auto&& fn, const char* msg) {
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        throw std::runtime_error(msg);
+    };
+    Program decode64{};
+    decode64.key.phase = Phase::decode;
+    decode64.key.rows = 64U;
+    decode64.descriptor.rows = 64U;
+    decode64.launches.resize(1);
+    rejects([&] { cuda_detail::validate_step_width(decode64.key); }, "decode R=64 must still be rejected");
+    rejects([&] { cuda_detail::validate_prefill_chunk_program(decode64, {0U, 64U, 0U, 0U}, cuda_detail::empty_binding, limits); },
+            "non-prefill program accepted by prefill chunk validator");
+
+    Program prefill2048{};
+    prefill2048.key.phase = Phase::prefill;
+    prefill2048.key.rows = 2048U;
+    prefill2048.descriptor.rows = 2048U;
+    prefill2048.launches.resize(1);
+    rejects([&] { cuda_detail::validate_prefill_chunk_program(prefill2048, {0U, 2048U, 0U, 0U}, cuda_detail::empty_binding, {.max_rows = 1024U}); },
+            "program exceeding chunk max_rows accepted");
+    rejects([&] { cuda_detail::validate_prefill_chunk_program(prefill2048, {2049U, 2048U, 0U, 0U}, cuda_detail::empty_binding, limits); },
+            "chunk exceeding max_context accepted");
+    rejects([&] { cuda_detail::validate_prefill_chunk_program(prefill2048, {0U, 2048U, 0U, 4U}, cuda_detail::empty_binding, limits); },
+            "chunk exceeding max_slots accepted");
+    prefill2048.descriptor.rows = 512U;
+    rejects([&] { cuda_detail::validate_prefill_chunk_program(prefill2048, {0U, 512U, 0U, 0U}, cuda_detail::empty_binding, limits); },
+            "mismatched descriptor rows accepted");
+}
+
 }  // namespace
 
 int main() {
@@ -259,6 +307,7 @@ int main() {
         test_launch_shapes();
         test_strict_capture();
         test_descriptor_projection();
+        test_tall_prefill_chunk_validation();
         std::puts("exec_cuda_keys PASS");
         return 0;
     } catch (const std::exception& error) {
