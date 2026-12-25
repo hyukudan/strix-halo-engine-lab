@@ -13,6 +13,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 namespace strix::serve {
 namespace {
@@ -1223,6 +1224,376 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
                 {{"X-Strix-Replica", std::to_string(replica)}});
         return;
     }
+}
+
+std::uint32_t ReplicaProxy::healthy_slots() const {
+    const std::lock_guard lock(mutex_);
+    std::uint64_t total = 0;
+    for (const auto& s : states_) {
+        if (s.healthy) total += s.capacity.slots_total;
+    }
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(total, UINT32_MAX));
+}
+
+BranchDispatchFn make_cluster_branch_dispatch(ClusterBranchDispatchOptions options) {
+    struct Shared {
+        explicit Shared(ClusterBranchDispatchOptions o) : opts(std::move(o)) {}
+        ClusterBranchDispatchOptions opts;
+        std::mutex fallback_mutex;
+        std::mutex& lock_ref() noexcept { return opts.router_mutex ? *opts.router_mutex : fallback_mutex; }
+    };
+    auto shared = std::make_shared<Shared>(std::move(options));
+    return [shared](std::size_t branch_index, GenerationJob job) -> std::shared_ptr<GenerationTicket> {
+        auto& opts = shared->opts;
+        if (!opts.router || !opts.states_provider || (!opts.worker_dispatch && !opts.local_queue)) {
+            return opts.local_queue ? opts.local_queue->submit(std::move(job)) : nullptr;
+        }
+        const std::vector<ReplicaState> states = opts.states_provider();
+        if (states.size() != opts.router->replicas()) {
+            return opts.local_queue ? opts.local_queue->submit(std::move(job)) : nullptr;
+        }
+        std::size_t healthy_count = 0;
+        for (const auto& s : states) {
+            if (s.healthy) ++healthy_count;
+        }
+        // Single-node fallback: fewer than 2 healthy workers keeps exact local GenerationQueue path.
+        if (healthy_count < 2U && opts.local_queue != nullptr) {
+            return opts.local_queue->submit(std::move(job));
+        }
+        if (healthy_count == 0U) {
+            return nullptr;
+        }
+
+        RouteRequest route;
+        route.prompt_tokens = job.prompt.size();
+        route.estimated_tokens = static_cast<std::uint64_t>(job.prompt.size()) + job.max_tokens;
+        route.holds_slot = true;
+        route.local_only = true;
+        route.full_prompt = true;
+        // Keep prompt_bytes and session_key empty so ReplicaRouter spreads sibling Skeleton
+        // branches evenly across all healthy DP2/DPN workers by least load.
+
+        std::uint64_t excluded = 0;
+        const std::size_t max_attempts = states.size();
+        for (std::size_t attempt = 0; attempt < max_attempts; ++attempt) {
+            std::size_t replica = kNoReplica;
+            {
+                const std::lock_guard lock(shared->lock_ref());
+                replica = opts.router->place(route, states, excluded);
+            }
+            if (replica == kNoReplica) return nullptr;
+
+            auto release_slot = [shared, replica, route]() noexcept {
+                const std::lock_guard lock(shared->lock_ref());
+                shared->opts.router->finished(replica, route);
+                if (shared->opts.on_capacity_changed) shared->opts.on_capacity_changed();
+            };
+
+            std::shared_ptr<GenerationTicket> worker_ticket;
+            try {
+                if (replica == opts.local_replica && opts.local_queue != nullptr) {
+                    worker_ticket = opts.local_queue->submit(job);
+                } else if (opts.worker_dispatch) {
+                    GenerationJob remote_job = job;
+                    if (opts.local_replica != kNoReplica) {
+                        remote_job.fork_frontier.reset();
+                    }
+                    worker_ticket = opts.worker_dispatch(replica, branch_index, std::move(remote_job));
+                }
+            } catch (...) {
+                release_slot();
+                throw;
+            }
+            if (!worker_ticket) {
+                release_slot();
+                if (replica < 64U) excluded |= (1ULL << replica);
+                continue;
+            }
+            struct PlacementLease {
+                PlacementLease(std::shared_ptr<GenerationTicket> t, std::function<void()> rel)
+                    : ticket(std::move(t)), on_release(std::move(rel)) {}
+                PlacementLease(const PlacementLease&) = delete;
+                PlacementLease& operator=(const PlacementLease&) = delete;
+                std::shared_ptr<GenerationTicket> ticket;
+                std::function<void()> on_release;
+                ~PlacementLease() {
+                    ticket.reset();
+                    if (on_release) on_release();
+                }
+            };
+            auto lease = std::make_shared<PlacementLease>(std::move(worker_ticket), std::move(release_slot));
+            return std::shared_ptr<GenerationTicket>(lease, lease->ticket.get());
+        }
+        return nullptr;
+    };
+}
+
+namespace {
+
+std::string build_branch_completion_json(const GenerationJob& job) {
+    Json prompt_ids = Json::array();
+    for (const auto id : job.prompt) {
+        prompt_ids.push(Json(static_cast<std::uint64_t>(id)));
+    }
+    Json body = Json::object();
+    body.set("prompt", std::move(prompt_ids));
+    body.set("max_tokens", Json(static_cast<std::uint64_t>(job.max_tokens)));
+    body.set("temperature", Json(job.sampling.temperature));
+    if (job.sampling.top_p < 1.0) body.set("top_p", Json(job.sampling.top_p));
+    if (job.sampling.top_k > 0U) body.set("top_k", Json(static_cast<std::uint64_t>(job.sampling.top_k)));
+    if (job.sampling.min_p > 0.0) body.set("min_p", Json(job.sampling.min_p));
+    if (job.sampling.seeded) body.set("seed", Json(job.sampling.seed));
+    body.set("stream", Json(true));
+    Json strix_opts = Json::object();
+    strix_opts.set("skeleton", Json("off"));
+    body.set("strix", std::move(strix_opts));
+    return body.dump();
+}
+
+void apply_completion_payload(const Json& payload,
+                              const ApiTokenizer& tokenizer,
+                              std::uint64_t prompt_tokens,
+                              GenerationTicket& ticket,
+                              GenerationStats& stats) {
+    if (!payload.is_object()) return;
+    if (const auto* choices = payload.find("choices"); choices && choices->is_array() && !choices->as_array().empty()) {
+        const auto& choice = choices->as_array().front();
+        if (choice.is_object()) {
+            if (const auto* text = choice.find("text"); text && text->is_string() && !text->as_string().empty()) {
+                const auto ids = tokenizer.encode(text->as_string(), false);
+                if (!ids.empty()) {
+                    (void)ticket.publish_decode(prompt_tokens, ids);
+                }
+            }
+            if (const auto* finish = choice.find("finish_reason");
+                finish && finish->is_string() && !finish->as_string().empty()) {
+                stats.finish = finish->as_string();
+            }
+        }
+    }
+    if (const auto* usage = payload.find("usage"); usage && usage->is_object()) {
+        if (const auto* details = usage->find("prompt_tokens_details"); details && details->is_object()) {
+            if (const auto* cached = details->find("cached_tokens"); cached && cached->is_number()) {
+                const auto v = cached->as_int();
+                if (v >= 0) stats.cached_tokens = static_cast<std::uint64_t>(v);
+            }
+        }
+    }
+}
+
+} // namespace
+
+BranchDispatchFn ReplicaProxy::make_skeleton_branch_dispatch(
+    const ApiTokenizer& tokenizer,
+    GenerationQueue* local_queue,
+    std::size_t local_replica) {
+    ClusterBranchDispatchOptions opts;
+    opts.router = &router_;
+    opts.router_mutex = &mutex_;
+    opts.local_queue = local_queue;
+    opts.local_replica = local_replica;
+    opts.states_provider = [this] { return states(); };
+    opts.on_capacity_changed = [this] { capacity_changed(); };
+    opts.worker_dispatch = [this, &tokenizer](std::size_t replica,
+                                              std::size_t /*branch_index*/,
+                                              GenerationJob job) -> std::shared_ptr<GenerationTicket> {
+        if (replica >= config_.replicas.size()) return nullptr;
+        std::string connect_host;
+        std::string expect_worker;
+        std::string expect_execution;
+        std::string cluster_group;
+        std::string cluster_peer;
+        {
+            const std::lock_guard lock(mutex_);
+            if (replica >= states_.size() || !states_[replica].healthy) return nullptr;
+            if (replica < connect_hosts_.size()) connect_host = connect_hosts_[replica];
+            expect_worker = states_[replica].worker_instance_id;
+            expect_execution = !admitted_execution_.empty()
+                ? admitted_execution_
+                : (config_.cluster ? states_[replica].execution_identity : std::string{});
+            if (config_.cluster && !states_[replica].cluster.group.empty()) {
+                cluster_group = states_[replica].cluster.group;
+                std::size_t peer_idx = kNoReplica;
+                for (std::size_t j = 0; j < states_.size(); ++j) {
+                    if (j == replica || states_[j].cluster.group != cluster_group) continue;
+                    if (peer_idx == kNoReplica || states_[j].cluster.rank == 0) peer_idx = j;
+                }
+                if (peer_idx != kNoReplica) cluster_peer = states_[peer_idx].worker_instance_id;
+            }
+        }
+
+        std::string req_body = build_branch_completion_json(job);
+        const std::uint64_t prompt_tokens = job.prompt.size();
+        const ReplicaEndpoint endpoint = config_.replicas[replica];
+        const int connect_timeout_ms = config_.connect_timeout_ms;
+        const int idle_timeout_ms = config_.idle_timeout_ms;
+
+        struct HttpBranchState {
+            std::shared_ptr<GenerationTicket> ticket = std::make_shared<GenerationTicket>();
+            std::atomic<bool> finished{false};
+        };
+        struct HttpBranchOwner {
+            std::shared_ptr<HttpBranchState> state = std::make_shared<HttpBranchState>();
+            std::thread thread;
+            ~HttpBranchOwner() {
+                if (!state->finished.load(std::memory_order_acquire)) {
+                    state->ticket->cancel();
+                }
+                if (thread.joinable()) thread.join();
+            }
+        };
+
+        auto owner = std::make_shared<HttpBranchOwner>();
+        auto state = owner->state;
+        owner->thread = std::thread([this, &tokenizer, state, replica, endpoint, connect_host = std::move(connect_host),
+                                     expect_worker = std::move(expect_worker),
+                                     expect_execution = std::move(expect_execution),
+                                     cluster_group = std::move(cluster_group),
+                                     cluster_peer = std::move(cluster_peer),
+                                     req_body = std::move(req_body),
+                                     prompt_tokens, connect_timeout_ms, idle_timeout_ms]() mutable {
+            GenerationStats stats;
+            stats.prompt_tokens = prompt_tokens;
+            stats.finish = "stop";
+            std::string error;
+
+            HttpClientRequest req;
+            req.host = endpoint.host;
+            req.port = endpoint.port;
+            req.connect_host = connect_host;
+            req.method = "POST";
+            req.target = "/v1/completions";
+            req.body = req_body;
+            req.connect_timeout_ms = connect_timeout_ms;
+            req.idle_timeout_ms = idle_timeout_ms;
+            req.headers.emplace_back("Content-Type", "application/json");
+            req.headers.emplace_back("Accept", "text/event-stream");
+            if (!expect_worker.empty()) req.headers.emplace_back(std::string(kExpectWorkerHeader), expect_worker);
+            if (!expect_execution.empty()) req.headers.emplace_back(std::string(kExpectExecutionHeader), expect_execution);
+            if (!cluster_group.empty()) {
+                req.headers.emplace_back(std::string(kClusterOwnershipHeader), "local");
+                req.headers.emplace_back(std::string(kClusterPeerHeader), cluster_peer);
+                req.headers.emplace_back(std::string(kClusterGroupHeader), cluster_group);
+            }
+
+            int status = 0;
+            bool event_stream = false;
+            bool unverified = false;
+            std::string buffered;
+            std::string sse_line;
+            std::string sse_data;
+            bool sse_has_data = false;
+            constexpr std::size_t kMaxBufferedBytes = 4ULL << 20U;
+
+            const auto dispatch_sse_event = [&] {
+                if (!sse_has_data) return;
+                const std::string data = std::move(sse_data);
+                sse_data.clear();
+                sse_has_data = false;
+                if (data == "[DONE]") return;
+                try {
+                    const Json payload = parse_json(data);
+                    apply_completion_payload(payload, tokenizer, prompt_tokens, *state->ticket, stats);
+                } catch (const std::exception&) {
+                    // Ignore malformed or non-JSON comment/progress payloads cleanly.
+                }
+            };
+
+            HttpClientSink sink;
+            sink.cancelled = [&] { return state->ticket->cancelled(); };
+            sink.on_head = [&](const HttpClientHead& head) {
+                status = head.status;
+                if (status >= 200 && status < 300 && !expect_worker.empty() &&
+                    head.header(kAdmittedWorkerHeader) != expect_worker) {
+                    unverified = true;
+                    return false;
+                }
+                const auto content_type = head.header("content-type");
+                event_stream = std::string_view(content_type).starts_with("text/event-stream");
+                return true;
+            };
+            sink.on_data = [&](std::string_view chunk) {
+                if (state->ticket->cancelled()) return false;
+                if (!event_stream || status < 200 || status >= 300) {
+                    if (buffered.size() + chunk.size() <= kMaxBufferedBytes) buffered.append(chunk);
+                    return true;
+                }
+                for (const char c : chunk) {
+                    if (c != '\n') {
+                        if (sse_line.size() < SseTokenEvents::kMaxFrameBytes) sse_line.push_back(c);
+                        continue;
+                    }
+                    if (!sse_line.empty() && sse_line.back() == '\r') sse_line.pop_back();
+                    if (sse_line.empty()) {
+                        dispatch_sse_event();
+                    } else if (sse_line.front() != ':') {
+                        const auto colon = sse_line.find(':');
+                        const auto name = std::string_view(sse_line).substr(0, colon);
+                        auto value = (colon == std::string::npos)
+                            ? std::string_view{}
+                            : std::string_view(sse_line).substr(colon + 1U);
+                        if (value.starts_with(' ')) value.remove_prefix(1);
+                        if (name == "data") {
+                            if (sse_has_data) sse_data.push_back('\n');
+                            sse_data.append(value);
+                            sse_has_data = true;
+                        }
+                    }
+                    sse_line.clear();
+                }
+                return !state->ticket->cancelled();
+            };
+
+            const auto result = http_exchange(req, sink);
+            if (event_stream && sse_has_data && !state->ticket->cancelled()) {
+                dispatch_sse_event();
+            }
+
+            const bool cancelled = state->ticket->cancelled() || result.cancelled;
+            if (cancelled) {
+                stats.finish = "cancelled";
+            } else if (unverified) {
+                error = "replica " + std::to_string(replica) + " worker identity mismatch";
+            } else if (!result.ok) {
+                error = "replica " + std::to_string(replica) + " failed: " + result.error;
+            } else if (status < 200 || status >= 300) {
+                error = "replica " + std::to_string(replica) + " returned HTTP " + std::to_string(status);
+                if (!buffered.empty()) {
+                    try {
+                        const Json err_json = parse_json(buffered);
+                        if (const auto* err_obj = err_json.find("error"); err_obj && err_obj->is_object()) {
+                            if (const auto* msg = err_obj->find("message"); msg && msg->is_string() && !msg->as_string().empty()) {
+                                error += ": " + msg->as_string();
+                            }
+                        }
+                    } catch (const std::exception&) {
+                        // Keep HTTP status error.
+                    }
+                }
+            } else if (!event_stream && !buffered.empty()) {
+                try {
+                    const Json payload = parse_json(buffered);
+                    apply_completion_payload(payload, tokenizer, prompt_tokens, *state->ticket, stats);
+                } catch (const std::exception& e) {
+                    error = std::string("replica ") + std::to_string(replica) + " invalid JSON: " + e.what();
+                }
+            }
+
+            {
+                const std::lock_guard lock(mutex_);
+                if (replica < counters_.size()) {
+                    ++counters_[replica].forwarded;
+                    ++counters_[replica].by_load;
+                    if (!error.empty()) ++counters_[replica].failed;
+                }
+            }
+
+            state->ticket->finish(std::move(stats), std::move(error));
+            state->finished.store(true, std::memory_order_release);
+        });
+        return std::shared_ptr<GenerationTicket>(owner, owner->state->ticket.get());
+    };
+    return make_cluster_branch_dispatch(std::move(opts));
 }
 
 } // namespace strix::serve

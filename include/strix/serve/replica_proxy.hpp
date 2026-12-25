@@ -8,6 +8,7 @@
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/replica_router.hpp"
+#include "strix/serve/skeleton_orchestrator.hpp"
 
 #include <array>
 #include <atomic>
@@ -118,6 +119,16 @@ public:
     [[nodiscard]] std::vector<ReplicaState> states() const;
     [[nodiscard]] Json status() const;
     [[nodiscard]] std::string metrics() const;
+    // Total generation slots across currently healthy replicas (for sizing SkeletonOrchestrator::slots).
+    [[nodiscard]] std::uint32_t healthy_slots() const;
+    // Builds a SkeletonOrchestrator::BranchDispatchFn that fans out independent branches across
+    // healthy DP2/DPN replicas over HTTP (/v1/completions with exact token IDs, SSE streaming,
+    // strix.skeleton="off", and socket-close cancellation). Falls back to local_queue when fewer
+    // than 2 replicas are healthy (single-node mode).
+    [[nodiscard]] BranchDispatchFn make_skeleton_branch_dispatch(
+        const ApiTokenizer& tokenizer,
+        GenerationQueue* local_queue = nullptr,
+        std::size_t local_replica = kNoReplica);
 
 private:
     struct Counters {
@@ -176,5 +187,36 @@ private:
     std::atomic<std::uint64_t> retried_{0}, unplaced_{0}, queued_total_{0}, queue_timeouts_{0}, queue_rejected_{0},
         unmeasured_{0};
 };
+
+// Executes one Skeleton-of-Thought branch job on the cluster worker selected by ReplicaRouter.
+// Must return a live GenerationTicket (streaming tokens and honoring cancel()), or nullptr if
+// that worker cannot accept the branch.
+using ClusterWorkerDispatchFn = std::function<std::shared_ptr<GenerationTicket>(
+    std::size_t replica,
+    std::size_t branch_index,
+    GenerationJob job)>;
+
+struct ClusterBranchDispatchOptions {
+    // Cluster placement router (non-owning; must outlive the returned BranchDispatchFn).
+    ReplicaRouter* router = nullptr;
+    // Current per-replica health/capacity snapshot matching router->replicas().
+    std::function<std::vector<ReplicaState>()> states_provider;
+    // Dispatches a branch to the replica chosen by ReplicaRouter.
+    ClusterWorkerDispatchFn worker_dispatch;
+    // Optional local queue used as automatic fallback on single-node (< 2 healthy workers)
+    // or when local_replica is selected.
+    GenerationQueue* local_queue = nullptr;
+    // Optional replica index corresponding to this local process (kNoReplica = none).
+    std::size_t local_replica = kNoReplica;
+    // Optional external mutex synchronizing router->place() / finished() (e.g. ReplicaProxy::mutex_).
+    std::mutex* router_mutex = nullptr;
+    // Optional notification called under router_mutex after router->finished() releases a slot.
+    std::function<void()> on_capacity_changed;
+};
+
+// Builds a SkeletonOrchestrator::BranchDispatchFn that distributes branches across all healthy
+// DP2/DPN workers via ReplicaRouter, releases each router slot cleanly on branch completion or
+// cancellation, and automatically falls back to local_queue on a single-node deployment.
+[[nodiscard]] BranchDispatchFn make_cluster_branch_dispatch(ClusterBranchDispatchOptions options);
 
 } // namespace strix::serve

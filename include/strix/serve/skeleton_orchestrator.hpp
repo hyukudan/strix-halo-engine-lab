@@ -23,6 +23,13 @@ using RemotePlannerFn = std::function<RemotePlanReply(
     std::string_view planner_prompt,
     std::uint32_t max_tokens)>;
 
+// Optional branch dispatcher for SkeletonOrchestrator (e.g., DP2/DPN cluster fan-out via
+// ReplicaRouter/ReplicaProxy). Must return a live GenerationTicket that streams tokens and
+// honors cancel(), or nullptr when saturated/unavailable. Unset = exact local GenerationQueue path.
+using BranchDispatchFn = std::function<std::shared_ptr<GenerationTicket>(
+    std::size_t branch_index,
+    GenerationJob job)>;
+
 // Single consumer of multiple independently produced ticket streams.
 class OrderedBranchStreamer {
 public:
@@ -63,6 +70,7 @@ struct SkeletonOrchestrator {
     std::string planner_model;
     RemotePlannerFn remote_planner;
     std::size_t max_shell_bytes = 0; // 0 = auto (STRIX_SOT_MAX_SHELL_BYTES or scaled from kDefaultMaxShellBytes)
+    BranchDispatchFn branch_dispatch = {}; // unset = local GenerationQueue (exact incumbent behavior)
     static constexpr std::uint32_t kDefaultContractHeadroomPct = 200;
     static constexpr std::uint32_t kMinContractHeadroomPct = 100;
     static constexpr std::uint32_t kMaxContractHeadroomPct = 400;

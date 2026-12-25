@@ -244,9 +244,10 @@ struct QueueUnavailableError : std::runtime_error {
 
 struct Children {
     std::vector<Ticket> tickets;
-    ~Children() {
+    void cancel_all() noexcept {
         for (auto& ticket : tickets) if (ticket) ticket->cancel();
     }
+    ~Children() { cancel_all(); }
     void submit(GenerationQueue& queue, GenerationJob job) {
         auto ticket = queue.submit(std::move(job));
         if (!ticket) throw QueueUnavailableError(queue.draining());
@@ -850,6 +851,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         children.tickets.clear();
     };
     const auto execute = [&] {
+        const auto dispatch_branch = [&](std::size_t branch_idx, GenerationJob branch_job) -> Ticket {
+            if (branch_dispatch) return branch_dispatch(branch_idx, std::move(branch_job));
+            return queue.submit(std::move(branch_job));
+        };
         const auto default_cap = configured_default_max_sections();
         const auto k = (max_sections == 0)
             ? std::min<std::size_t>(slots, default_cap)
@@ -1151,7 +1156,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                                             if (!thought.empty()) child.sampling.history->commit(thought.back());
                                         }
                                         child.fork_frontier = early_frontier;
-                                        auto early_ticket = queue.submit(std::move(child));
+                                        auto early_ticket = dispatch_branch(idx, std::move(child));
                                         if (!early_ticket) {
                                             early_queue_full = true;
                                             break;
@@ -1571,7 +1576,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             while (next_to_submit < submit_order.size() && active < slots && !parent.cancelled()) {
                 const std::size_t j = submit_order[next_to_submit];
                 auto next_job = branch_jobs[j];
-                auto next_ticket = queue.submit(std::move(next_job));
+                auto next_ticket = dispatch_branch(j, std::move(next_job));
                 if (!next_ticket) {
                     if (active == 0 && (queue.draining() || ++refill_retries >= kMaxRefillRetries))
                         throw QueueUnavailableError(queue.draining());
@@ -1586,21 +1591,42 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         };
         const auto branches_start = std::chrono::steady_clock::now();
         if (initial_wave > 0U) {
-            std::vector<GenerationJob> initial_jobs;
-            initial_jobs.reserve(initial_wave);
-            for (std::size_t w = 0; w < initial_wave; ++w)
-                initial_jobs.push_back(branch_jobs[submit_order[w]]);
-            auto wave_tickets = queue.submit_group(std::move(initial_jobs));
-            if (wave_tickets.empty()) {
-                if (early_dispatched == 0U) return single(request, nullptr, "group_submit_failed");
-                // Early branches are already active; defer remaining units to try_refill().
-                next_to_submit = 0U;
-                active = early_dispatched;
-            } else {
+            if (branch_dispatch) {
+                std::size_t submitted = 0;
                 for (std::size_t w = 0; w < initial_wave; ++w) {
+                    if (parent.cancelled()) return;
                     const std::size_t idx = submit_order[w];
-                    children.tickets[idx] = std::move(wave_tickets[w]);
+                    auto branch_ticket = branch_dispatch(idx, branch_jobs[idx]);
+                    if (!branch_ticket) break;
+                    children.tickets[idx] = std::move(branch_ticket);
                     branch_start[idx] = branches_start;
+                    ++submitted;
+                }
+                if (submitted == 0U) {
+                    if (early_dispatched == 0U) return single(request, nullptr, "group_submit_failed");
+                    next_to_submit = 0U;
+                    active = early_dispatched;
+                } else if (submitted < initial_wave) {
+                    next_to_submit = submitted;
+                    active = early_dispatched + submitted;
+                }
+            } else {
+                std::vector<GenerationJob> initial_jobs;
+                initial_jobs.reserve(initial_wave);
+                for (std::size_t w = 0; w < initial_wave; ++w)
+                    initial_jobs.push_back(branch_jobs[submit_order[w]]);
+                auto wave_tickets = queue.submit_group(std::move(initial_jobs));
+                if (wave_tickets.empty()) {
+                    if (early_dispatched == 0U) return single(request, nullptr, "group_submit_failed");
+                    // Early branches are already active; defer remaining units to try_refill().
+                    next_to_submit = 0U;
+                    active = early_dispatched;
+                } else {
+                    for (std::size_t w = 0; w < initial_wave; ++w) {
+                        const std::size_t idx = submit_order[w];
+                        children.tickets[idx] = std::move(wave_tickets[w]);
+                        branch_start[idx] = branches_start;
+                    }
                 }
             }
         }
@@ -1657,7 +1683,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 retry_job.sampling.history = retry_job.sampling.history->fresh(retry_job.max_tokens);
                 if (!thought.empty()) retry_job.sampling.history->commit(thought.back());
             }
-            auto replacement = queue.submit(std::move(retry_job));
+            auto replacement = dispatch_branch(i, std::move(retry_job));
             if (!replacement) {
                 if (required) throw QueueUnavailableError(queue.draining());
                 return false;
@@ -1867,13 +1893,16 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
     };
     try {
         execute();
+        children.cancel_all();
         if (parent.cancelled()) stats.finish = "cancelled";
         parent.finish(std::move(stats));
     } catch (const QueueUnavailableError& e) {
+        children.cancel_all();
         stats.error_status = e.status;
         stats.error_code = e.code;
         parent.finish(std::move(stats), e.what());
     } catch (const std::exception& e) {
+        children.cancel_all();
         parent.finish(std::move(stats), e.what());
     }
 }
