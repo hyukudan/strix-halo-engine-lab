@@ -154,7 +154,7 @@ cudaError_t launch_q8(const PackedQ8A8Rows& v, std::uint32_t row0,
     const bool aligned16 = ((w_base & 15U) == 0U) && ((v.weight_row_bytes & 15U) == 0U);
     // Use 4 warps/CTA for R=1 medium-output shapes (e.g. out=3072 -> 768 CTAs instead of 384 on 188-SM Blackwell,
     // avoiding the 8-CTA wave tail and raising warp residency/SM).
-    const bool use_warps4 = (R == 1) && (v.count >= 1024U) && (v.count <= 4096U);
+    const bool use_warps4 = aligned16 && (R == 1) && (v.count >= 1024U) && (v.count <= 4096U);
     const unsigned warps = use_warps4 ? 4U : kQ8Warps;
     const dim3 grid((v.count + warps - 1U) / warps), block(warps * 32U);
     const auto* codes = v.codes + std::size_t{row0} * v.x_stride;
