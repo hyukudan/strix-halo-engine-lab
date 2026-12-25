@@ -2351,6 +2351,8 @@ void skeleton_cluster_fanout_http() {
     std::atomic<int> arrived{0};
     std::atomic<bool> release_workers{false};
     std::atomic<bool> slow_cancel_mode{false};
+    std::atomic<bool> sse_error_mode{false};
+    std::atomic<bool> refuse_w0_identity{false};
     std::atomic<int> cancel_observed{0};
 
     auto make_worker = [&](int id) {
@@ -2362,12 +2364,22 @@ void skeleton_cluster_fanout_http() {
                 return;
             }
             if (req.path == "/v1/completions") {
+                if (id == 0 && refuse_w0_identity.load()) {
+                    send_dispatch_refusal(res, "worker_instance_id differs");
+                    return;
+                }
                 const int b = branch_index_from_body(req.body);
                 require(b >= 0 && b < 4, "recognized section branch prompt");
                 worker_hits[id].fetch_add(1);
                 arrived.fetch_add(1);
                 res.begin_stream(200, "text/event-stream",
                     {{std::string(kAdmittedWorkerHeader), "sot-dp2-" + std::to_string(id)}});
+                if (sse_error_mode.load()) {
+                    res.write("data: {\"error\":{\"message\":\"boom\"}}\n\n");
+                    res.write("data: [DONE]\n\n");
+                    res.end_stream();
+                    return;
+                }
                 if (slow_cancel_mode.load()) {
                     const auto deadline = std::chrono::steady_clock::now() + 5s;
                     while (!res.client_gone() && std::chrono::steady_clock::now() < deadline) {
@@ -2492,6 +2504,231 @@ void skeleton_cluster_fanout_http() {
         const auto& reps = st.find("replicas")->as_array();
         require(reps[0].find("inflight")->as_int() == 0 && reps[1].find("inflight")->as_int() == 0,
                 "proxy must release all inflight branch slots after cancel");
+    }
+
+    // 3. P1 #1: In-band HTTP 200 SSE {"error":{"message":"boom"}} finishes branch with real error
+    //    (NOT "stop") and increments counters_[replica].failed.
+    {
+        slow_cancel_mode.store(false);
+        release_workers.store(true);
+        sse_error_mode.store(true);
+        const auto before_st = proxy.status();
+        const auto& before_reps = before_st.find("replicas")->as_array();
+        const auto failed_before = before_reps[0].find("failed")->as_int() + before_reps[1].find("failed")->as_int();
+
+        auto dispatch = proxy.make_skeleton_branch_dispatch(tokenizer);
+        GenerationJob job;
+        job.prompt = tokenizer.encode("section 1 (Alpha)", false);
+        job.max_tokens = 128;
+        auto ticket = dispatch(0, std::move(job));
+        require(ticket != nullptr, "branch dispatch must return live ticket for SSE error test");
+        bool done = false;
+        while (!done) (void)ticket->wait(50ms, done);
+        require(!ticket->error().empty() && ticket->error().find("boom") != std::string::npos,
+                "in-band HTTP 200 SSE error frame must finish branch with real error message");
+        require(ticket->stats().finish != "stop",
+                "in-band HTTP 200 SSE error frame must not silently report finish=stop");
+        ticket.reset();
+
+        const auto after_st = proxy.status();
+        const auto& after_reps = after_st.find("replicas")->as_array();
+        const auto failed_after = after_reps[0].find("failed")->as_int() + after_reps[1].find("failed")->as_int();
+        require(failed_after == failed_before + 1,
+                "in-band HTTP 200 SSE error frame must increment replica failed counter");
+        require(after_reps[0].find("inflight")->as_int() == 0 && after_reps[1].find("inflight")->as_int() == 0,
+                "proxy must release inflight branch slot after SSE error");
+        sse_error_mode.store(false);
+    }
+
+    // 4. P2 #3a: Pre-emission 409 worker identity refusal quarantines the bad replica and fails over
+    //    cleanly inside the branch worker thread to the healthy peer.
+    {
+        worker_hits[0].store(0);
+        worker_hits[1].store(0);
+        arrived.store(0);
+        release_workers.store(true);
+        refuse_w0_identity.store(true);
+
+        GenerationQueue local_queue;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare 4 topics after 409.", false);
+        request.max_tokens = 1200;
+        request.stop_tokens = {0};
+
+        SkeletonOrchestrator runner{local_queue, tokenizer, 8192, 4, ""};
+        runner.branch_dispatch = proxy.make_skeleton_branch_dispatch(tokenizer, &local_queue);
+
+        std::jthread orchestrator([&] { runner.run(request, parent, "http-dp2-409-failover"); });
+        auto plan = local_queue.take(true).value();
+        plan.job.on_tokens(tokenizer.encode("1. Alpha\n2. Beta\n3. Gamma\n4. Delta\n", false));
+        local_queue.finish(plan, {});
+
+        std::vector<std::uint32_t> out;
+        bool done = false;
+        while (!done) {
+            auto ids = parent.wait(50ms, done);
+            out.insert(out.end(), ids.begin(), ids.end());
+        }
+        orchestrator.join();
+        require(parent.error().empty(), "pre-emission 409 refusal must fail over cleanly to healthy peer");
+        const std::string assembled = tokenizer.decode(out, false);
+        const auto p0 = assembled.find("[W1:B0]");
+        const auto p1 = assembled.find("[W1:B1]");
+        const auto p2 = assembled.find("[W1:B2]");
+        const auto p3 = assembled.find("[W1:B3]");
+        require(p0 != std::string::npos && p1 != std::string::npos && p2 != std::string::npos &&
+                p3 != std::string::npos && p0 < p1 && p1 < p2 && p2 < p3,
+                "409 failover must serve all 4 branches from healthy peer W1 in exact order");
+        require(!proxy.states()[0].healthy && proxy.states()[1].healthy,
+                "409 identity refusal must quarantine the refusing replica");
+        const auto st = proxy.status();
+        const auto& reps = st.find("replicas")->as_array();
+        require(reps[0].find("refused_at_dispatch")->as_int() >= 1 &&
+                st.find("retried_before_send")->as_int() >= 1,
+                "409 refusal must record refused_at_dispatch and retried_before_send");
+        require(reps[0].find("inflight")->as_int() == 0 && reps[1].find("inflight")->as_int() == 0,
+                "proxy must release all inflight slots after 409 failover");
+        refuse_w0_identity.store(false);
+    }
+
+    // 5. P2 #3b: Pre-emission connect refusal (dead replica) quarantines the dead replica and fails
+    //    over cleanly to the healthy peer.
+    {
+        proxy.refresh();
+        require(proxy.states()[0].healthy && proxy.states()[1].healthy,
+                "both workers healthy before connect-refusal failover test");
+        const auto retried_before = proxy.status().find("retried_before_send")->as_int();
+        const auto w0_failed_before = proxy.status().find("replicas")->as_array()[0].find("failed")->as_int();
+        w0.stop();
+
+        worker_hits[0].store(0);
+        worker_hits[1].store(0);
+        arrived.store(0);
+        release_workers.store(true);
+
+        GenerationQueue local_queue;
+        GenerationTicket parent;
+        GenerationJob request;
+        request.prompt = tokenizer.encode("Compare 4 topics after connect refusal.", false);
+        request.max_tokens = 1200;
+        request.stop_tokens = {0};
+
+        SkeletonOrchestrator runner{local_queue, tokenizer, 8192, 4, ""};
+        runner.branch_dispatch = proxy.make_skeleton_branch_dispatch(tokenizer, &local_queue);
+
+        std::jthread orchestrator([&] { runner.run(request, parent, "http-dp2-connect-failover"); });
+        auto plan = local_queue.take(true).value();
+        plan.job.on_tokens(tokenizer.encode("1. Alpha\n2. Beta\n3. Gamma\n4. Delta\n", false));
+        local_queue.finish(plan, {});
+
+        std::vector<std::uint32_t> out;
+        bool done = false;
+        while (!done) {
+            auto ids = parent.wait(50ms, done);
+            out.insert(out.end(), ids.begin(), ids.end());
+        }
+        orchestrator.join();
+        require(parent.error().empty(), "pre-emission connect refusal must fail over cleanly to healthy peer");
+        const std::string assembled = tokenizer.decode(out, false);
+        const auto p0 = assembled.find("[W1:B0]");
+        const auto p1 = assembled.find("[W1:B1]");
+        const auto p2 = assembled.find("[W1:B2]");
+        const auto p3 = assembled.find("[W1:B3]");
+        require(p0 != std::string::npos && p1 != std::string::npos && p2 != std::string::npos &&
+                p3 != std::string::npos && p0 < p1 && p1 < p2 && p2 < p3,
+                "connect-refusal failover must serve all 4 branches from healthy peer W1 in exact order");
+        require(!proxy.states()[0].healthy && proxy.states()[1].healthy,
+                "connect refusal must quarantine dead replica W0");
+        const auto st = proxy.status();
+        const auto& reps = st.find("replicas")->as_array();
+        require(reps[0].find("failed")->as_int() >= w0_failed_before + 1 &&
+                st.find("retried_before_send")->as_int() >= retried_before + 1,
+                "connect refusal must count failure and retried_before_send");
+        require(reps[0].find("inflight")->as_int() == 0 && reps[1].find("inflight")->as_int() == 0,
+                "proxy must release all inflight slots after connect-refusal failover");
+    }
+
+    // 6. P2 #3c: Grouped adaptive cluster branch verifies X-Strix-Admitted-Ownership == "local",
+    //    failing closed and quarantining the replica if violated.
+    {
+        auto make_grouped = [&](unsigned rank) {
+            return [rank](const HttpRequest& req, HttpResponseWriter& res) {
+                const std::string id = "sot-grp-" + std::to_string(rank);
+                const ClusterWorker worker{"sot-grp", rank, 4, strix::profile::Name::standard, true, true};
+                if (req.path == "/api/status") {
+                    Json status = Json::Object{
+                        {"state", "ready"},
+                        {"worker_instance_id", id},
+                        {"execution_identity", "sot-grp-exec"},
+                        {"capacity", Json::Object{{"slots_total", 4}, {"slots_busy", 0}, {"queue_depth", 0}}},
+                        {"cluster", cluster_worker_json(worker)},
+                        {"cluster_status", Json::Object{{"ownership", "local"}, {"epoch", 1}}}
+                    };
+                    res.send(200, "application/json", status.dump());
+                    return;
+                }
+                if (req.path == "/v1/completions") {
+                    // Return HTTP 200 with valid worker header, but WRONG ownership header ("joint" != "local").
+                    res.begin_stream(200, "text/event-stream", {
+                        {std::string(kAdmittedWorkerHeader), id},
+                        {std::string(kAdmittedOwnershipHeader), "joint"}
+                    });
+                    res.write("data: {\"choices\":[{\"index\":0,\"text\":\"should-not-emit\",\"finish_reason\":\"stop\"}]}\n\n");
+                    res.write("data: [DONE]\n\n");
+                    res.end_stream();
+                    return;
+                }
+                res.send(404, "application/json", "{}");
+            };
+        };
+        Served g0(make_grouped(0)), g1(make_grouped(1));
+        ReplicaProxyConfig gcfg;
+        gcfg.replicas = {{"127.0.0.1", g0.port}, {"127.0.0.1", g1.port}};
+        gcfg.work = WorkPolicy::priced;
+        gcfg.slot_cap = true;
+        ClusterPolicy policy;
+        policy.execution_identity = "sot-grp-exec";
+        policy.curve = {{10, 12}, {7, 11}};
+        policy.prefill_ms_per_ktok = 100;
+        policy.long_prefill_tokens = 4096;
+        policy.rejoin_dwell_ms = 0;
+        gcfg.cluster = policy;
+
+        ReplicaProxy gproxy(gcfg);
+        gproxy.admit_distinct_workers();
+        require(gproxy.states()[0].healthy && gproxy.states()[1].healthy,
+                "grouped workers admitted before ownership-header verification test");
+
+        auto dispatch = gproxy.make_skeleton_branch_dispatch(tokenizer);
+        GenerationJob job;
+        job.prompt = tokenizer.encode("section 1 (Alpha)", false);
+        job.max_tokens = 64;
+        auto ticket = dispatch(0, std::move(job));
+        require(ticket != nullptr, "grouped branch dispatch must return ticket");
+        std::vector<std::uint32_t> leaked;
+        bool done = false;
+        while (!done) {
+            auto ids = ticket->wait(50ms, done);
+            leaked.insert(leaked.end(), ids.begin(), ids.end());
+        }
+        require(leaked.empty(), "unverified ownership response must fail closed before emitting tokens");
+        require(!ticket->error().empty() && ticket->error().find("ownership") != std::string::npos,
+                "wrong X-Strix-Admitted-Ownership on HTTP 200 must fail closed with ownership error");
+        require(ticket->stats().finish == "error",
+                "unverified ownership must report finish=error (not cancelled/stop)");
+        ticket.reset();
+
+        const auto gstates = gproxy.states();
+        require(!gstates[0].healthy || !gstates[1].healthy,
+                "unverified ownership header must quarantine the violating replica");
+        const auto gst = gproxy.status();
+        const auto& greps = gst.find("replicas")->as_array();
+        const auto unverified_sum = greps[0].find("unverified_at_dispatch")->as_int() +
+                                    greps[1].find("unverified_at_dispatch")->as_int();
+        require(unverified_sum == 1, "unverified ownership must increment unverified_at_dispatch");
+        require(greps[0].find("inflight")->as_int() == 0 && greps[1].find("inflight")->as_int() == 0,
+                "grouped proxy must release inflight slot after unverified ownership failure");
     }
 }
 

@@ -1683,6 +1683,9 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 retry_job.sampling.history = retry_job.sampling.history->fresh(retry_job.max_tokens);
                 if (!thought.empty()) retry_job.sampling.history->commit(thought.back());
             }
+            // Release the finished branch ticket before dispatching the replacement so any
+            // PlacementLease / cluster router slot is returned immediately under slot_cap = true.
+            children.tickets[i].reset();
             auto replacement = dispatch_branch(i, std::move(retry_job));
             if (!replacement) {
                 if (required) throw QueueUnavailableError(queue.draining());
@@ -1825,18 +1828,17 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         emitted[i] = true;
                         branch_tokens[i] += ids.size();
                     }
-                    if (done && !emitted[i] && branch_tokens[i] == 0 && !retried[i]) {
-                        const auto elapsed_ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - branch_start[i]).count();
-                        const auto child = ticket->stats();
-                        if (retry_branch(i, true, "empty", false, elapsed_ms, child.finish))
-                            continue;
-                    }
-                    if (!stream.push(i, ids, done)) return;
                     if (done) {
+                        const auto child = ticket->stats();
+                        if (!emitted[i] && branch_tokens[i] == 0 && !retried[i]) {
+                            const auto elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - branch_start[i]).count();
+                            if (retry_branch(i, true, "empty", false, elapsed_ms, child.finish))
+                                continue;
+                        }
+                        if (!stream.push(i, ids, true)) return;
                         const auto finish_time = std::chrono::steady_clock::now();
                         branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
-                        const auto child = ticket->stats();
                         accumulate_branch(child);
                         if (child.finish != "stop") stats.finish = child.finish;
                         stats.sampling = child.sampling;
@@ -1845,6 +1847,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         --left;
                         try_refill();
                         check_tail_enter(finish_time);
+                    } else if (!stream.push(i, ids, false)) {
+                        return;
                     }
                 }
             }
