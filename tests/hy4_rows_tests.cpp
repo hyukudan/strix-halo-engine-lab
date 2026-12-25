@@ -926,7 +926,8 @@ void check_dfly_v41_hybrid_prefix_composition() {
         pbd.start(anchor, f.hist.size());
         const std::array<std::uint32_t, 2> copied{203U, 204U};
         std::vector<std::uint32_t> out;
-        pbd.draft(copied, 5U, out);
+        // Two copied slots plus six requested exceed the seven v4.1 scales. Only slots 2..6 may reach forward.
+        pbd.draft(copied, 6U, out);
         CHECK(f.calls == 1U && f.hybrid_calls == 1U && f.last_k == 5U &&
               f.last_prefix == std::vector<std::uint32_t>({203U, 204U}));
         CHECK(out.size() == 5U);
