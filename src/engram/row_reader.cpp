@@ -182,6 +182,7 @@ struct RowReader::PayloadCache {
     std::vector<DedupeSlot> dedupe_table;
     std::uint32_t dedupe_gen = 0;
     std::vector<RowRequest> scratch_misses;
+    std::vector<std::uint64_t> scratch_miss_keys;
     std::vector<std::size_t> scratch_destinations;
     std::vector<std::size_t> scratch_canonical;
 
@@ -205,6 +206,7 @@ struct RowReader::PayloadCache {
             dedupe_gen = 1U;
         }
         scratch_misses.clear();
+        scratch_miss_keys.clear();
         scratch_destinations.clear();
         scratch_canonical.resize(n);
     }
@@ -244,6 +246,7 @@ struct RowReader::PayloadCache {
         index.resize(size);
         dedupe_table.resize(kMinDedupeTable);
         scratch_misses.reserve(512U);
+        scratch_miss_keys.reserve(512U);
         scratch_destinations.reserve(512U);
         scratch_canonical.reserve(512U);
     }
@@ -285,18 +288,20 @@ struct RowReader::PayloadCache {
         index[hole] = 0U;
     }
     // Cold insertion starts with referenced = false (probationary CLOCK) unless initially_referenced is requested.
-    // Returns true if a new entry was inserted, false if the key was already present (and promoted to referenced).
-    bool put(std::uint64_t offset, const std::uint8_t* src, bool initially_referenced = false) {
-        if (entries.empty()) return false;
+    // Reserves or locates a slot without copying payload; sets inserted = true iff a new entry was allocated.
+    std::uint8_t* reserve_slot(std::uint64_t offset, bool initially_referenced, bool& inserted) {
+        inserted = false;
+        if (entries.empty()) return nullptr;
         const auto mask = index.size() - 1U;
         std::size_t probe = bucket(offset);
         while (index[probe] != 0U) {
-            auto& existing = entries[index[probe] - 1U];
+            const std::size_t existing_slot = index[probe] - 1U;
+            auto& existing = entries[existing_slot];
             if (existing.offset == offset) {
                 existing.referenced = 1U;
                 existing.hits =
                     static_cast<std::uint16_t>(existing.hits + static_cast<std::uint16_t>(existing.hits < 0xFFFFU));
-                return false;
+                return bytes(existing_slot);
             }
             probe = (probe + 1U) & mask;
         }
@@ -320,11 +325,21 @@ struct RowReader::PayloadCache {
         e.hits = initially_referenced ? 1U : 0U;
         e.referenced = initially_referenced ? 1U : 0U;
         e.reserved = 0U;
-        std::memcpy(bytes(slot), src, row_bytes);
         std::size_t p = bucket(offset);
         while (index[p] != 0U) p = (p + 1U) & mask;
         index[p] = static_cast<std::uint32_t>(slot + 1U);
-        return true;
+        inserted = true;
+        return bytes(slot);
+    }
+    // Cold insertion starts with referenced = false (probationary CLOCK) unless initially_referenced is requested.
+    // Returns true if a new entry was inserted, false if the key was already present (and promoted to referenced).
+    bool put(std::uint64_t offset, const std::uint8_t* src, bool initially_referenced = false) {
+        bool inserted = false;
+        std::uint8_t* const dst = reserve_slot(offset, initially_referenced, inserted);
+        if (inserted && dst != nullptr) {
+            std::memcpy(dst, src, row_bytes);
+        }
+        return inserted;
     }
     void clear() noexcept {
         std::fill(index.begin(), index.end(), 0U);
@@ -440,6 +455,7 @@ void RowReader::init(const std::filesystem::path* default_file, const ReaderOpti
         }
     }
     const bool all_ring = direct_ && ring_ && ring_->fetcher && ring_->fetcher->usable();
+    ring_usable_.store(all_ring, std::memory_order_release);
     thread_count_ = threads;
     // Avoid spawning idle worker threads (and their per-thread page buffers) when io_uring is active on every file;
     // workers are still lazily spawned if a non-ring fallback read is ever needed.
@@ -451,6 +467,7 @@ void RowReader::init(const std::filesystem::path* default_file, const ReaderOpti
                          snapshot_opts_.load_path.string().c_str(), loaded.error.c_str());
         }
     }
+    publish_stats_locked();
     if (options.async_prefetch && options.async_prefetch_queue_depth != 0U && async_prefetch_enabled()) {
         prefetcher_ = std::make_unique<AsyncPrefetcher>(options.async_prefetch_queue_depth);
     }
@@ -460,6 +477,7 @@ void RowReader::ensure_workers() {
     if (!threads_.empty()) return;
     threads_.reserve(thread_count_);
     for (unsigned i = 0; i < thread_count_; ++i) threads_.emplace_back([this] { worker(); });
+    worker_thread_count_.store(threads_.size(), std::memory_order_release);
 }
 
 RowReader::~RowReader() {
@@ -503,13 +521,27 @@ RowReader::~RowReader() {
 }
 
 bool RowReader::ring_io() const {
-    std::lock_guard<std::mutex> lock(read_mutex_);
-    return direct_ && ring_ && ring_->fetcher && ring_->fetcher->usable();
+    return ring_usable_.load(std::memory_order_acquire);
 }
 
 std::size_t RowReader::worker_threads() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return threads_.size();
+    return worker_thread_count_.load(std::memory_order_acquire);
+}
+
+void RowReader::publish_stats_locked() noexcept {
+    ReaderStats s = stats_;
+    s.payload_hit_bytes = s.payload_hits * output_row_bytes_;
+    s.duplicate_bytes = s.batch_duplicates * output_row_bytes_;
+    s.staged_spec_misses = staged_misses_.size();
+    if (cache_) {
+        s.cache_capacity = cache_->entries.size();
+        s.cache_entries = cache_->used;
+        s.cache_storage_bytes = cache_->entries.size() * PayloadCache::entry_bytes(output_row_bytes_) +
+                                cache_->index.size() * sizeof(std::uint32_t);
+        s.cache_evictions = cache_->evictions;
+    }
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    published_stats_ = s;
 }
 
 void RowReader::write_decoded_row(const std::uint8_t* disk_src, std::uint8_t* out_dst) const {
@@ -605,19 +637,30 @@ void RowReader::worker() {
 }
 
 void RowReader::read(std::span<const RowRequest> requests, std::span<std::uint8_t> out) {
-    read_impl(requests, out, false, 1U, 0U);
+    read_impl(requests, out, false, 1U, 0U, {});
 }
 
 void RowReader::read_speculative(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
                                  std::size_t token_stride, std::uint32_t token_base) {
     require(token_stride != 0U, "Engram speculative token stride");
-    read_impl(requests, out, true, token_stride, token_base);
+    read_impl(requests, out, true, token_stride, token_base, {});
+}
+
+void RowReader::read_speculative(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
+                                 std::size_t token_stride, std::span<const std::uint32_t> token_indices) {
+    require(token_stride != 0U, "Engram speculative token stride");
+    read_impl(requests, out, true, token_stride, 0U, token_indices);
 }
 
 void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
-                          bool speculative, std::size_t token_stride, std::uint32_t token_base) {
+                          bool speculative, std::size_t token_stride, std::uint32_t token_base,
+                          std::span<const std::uint32_t> token_indices) {
     std::lock_guard<std::mutex> caller(read_mutex_);
     require(out.size() == requests.size() * output_row_bytes_, "Engram read output size");
+    if (speculative && !token_indices.empty()) {
+        const std::size_t need_tokens = (requests.size() + token_stride - 1U) / token_stride;
+        require(token_indices.size() >= need_tokens, "Engram speculative token_indices too short");
+    }
     if (requests.empty()) return;
     const auto start = std::chrono::steady_clock::now();
     std::uint64_t hits = 0, duplicates = 0;
@@ -629,6 +672,7 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
             if (r.table >= tables_.size() || r.row >= tables_[r.table].rows) throw std::out_of_range("Engram row out of range");
         cache_->prepare_dedupe(requests.size());
         auto& misses = cache_->scratch_misses;
+        auto& miss_keys = cache_->scratch_miss_keys;
         auto& destinations = cache_->scratch_destinations;
         auto& canonical = cache_->scratch_canonical;
         for (std::size_t i = 0; i < requests.size(); ++i) {
@@ -638,12 +682,14 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
             canonical[i] = first_idx;
             if (!unique) { ++duplicates; continue; }
             if (cache_->get(key, out.data() + i * output_row_bytes_)) ++hits;
-            else { misses.push_back(r); destinations.push_back(i); }
+            else { misses.push_back(r); miss_keys.push_back(key); destinations.push_back(i); }
         }
         todo = std::span<const RowRequest>(misses);
         dest_span = std::span<const std::size_t>(destinations);
     }
+    constexpr std::size_t kMaxStagedMisses = 65536U;
     bool fetched = false;
+    bool ring_cache_handled = false;
     if (!todo.empty()) {
         bool can_ring = ring_ && ring_->fetcher && ring_->fetcher->usable();
         for (std::size_t i = 0; i < todo.size(); ++i) {
@@ -660,14 +706,120 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
                 rows[i] = {tables_[r.table].file_offset + r.row * row_bytes_,
                            static_cast<std::uint32_t>(row_bytes_), files_[fi]->fd};
             }
+            const std::size_t stage_ends[1] = {rows.size()};
             core::RowFetchStats fs;
-            try {
-                ring_->fetcher->fetch(rows, [&](std::uint32_t i, const std::uint8_t* p) {
-                    write_decoded_row(p, out.data() + (dest_span.empty() ? i : dest_span[i]) * output_row_bytes_);
-                }, &fs);
-            } catch (const std::runtime_error& e) {
-                throw std::runtime_error(std::string("Engram batch read failed: ") + e.what());
+            if (cache_ && !speculative) {
+                const auto& miss_keys = cache_->scratch_miss_keys;
+                std::uint64_t ring_committed = 0U;
+                try {
+                    ring_->fetcher->fetch_staged(
+                        rows, stage_ends,
+                        [&](std::uint32_t i, const std::uint8_t* p) {
+                            std::uint8_t* const out_dst = out.data() + dest_span[i] * output_row_bytes_;
+                            bool inserted = false;
+                            std::uint8_t* const cache_dst = cache_->reserve_slot(miss_keys[i], false, inserted);
+                            if (inserted && cache_dst != nullptr) {
+                                ++ring_committed;
+                                if (!cache_i8_bf16_) {
+                                    std::memcpy(out_dst, p, output_row_bytes_);
+                                    std::memcpy(cache_dst, p, output_row_bytes_);
+                                } else {
+                                    write_decoded_row(p, cache_dst);
+                                    std::memcpy(out_dst, cache_dst, output_row_bytes_);
+                                }
+                            } else {
+                                write_decoded_row(p, out_dst);
+                            }
+                        },
+                        [&](std::size_t) { ring_cache_handled = true; }, &fs);
+                } catch (const std::runtime_error& e) {
+                    ring_usable_.store(direct_ && ring_ && ring_->fetcher && ring_->fetcher->usable(),
+                                       std::memory_order_release);
+                    if (ring_committed != 0U) {
+                        stats_.committed_inserts += ring_committed;
+                        publish_stats_locked();
+                    }
+                    throw std::runtime_error(std::string("Engram batch read failed: ") + e.what());
+                } catch (...) {
+                    ring_usable_.store(direct_ && ring_ && ring_->fetcher && ring_->fetcher->usable(),
+                                       std::memory_order_release);
+                    if (ring_committed != 0U) {
+                        stats_.committed_inserts += ring_committed;
+                        publish_stats_locked();
+                    }
+                    throw;
+                }
+                stats_.committed_inserts += ring_committed;
+            } else if (cache_ && speculative) {
+                const auto& miss_keys = cache_->scratch_miss_keys;
+                const std::size_t old_misses_sz = staged_misses_.size();
+                const std::size_t old_payload_sz = staged_payload_.size();
+                const std::size_t avail_stage =
+                    (old_misses_sz < kMaxStagedMisses) ? (kMaxStagedMisses - old_misses_sz) : 0U;
+                const std::size_t to_stage = std::min(avail_stage, todo.size());
+                staged_misses_.resize(old_misses_sz + to_stage);
+                staged_payload_.resize(old_payload_sz + to_stage * output_row_bytes_);
+                try {
+                    ring_->fetcher->fetch_staged(
+                        rows, stage_ends,
+                        [&](std::uint32_t i, const std::uint8_t* p) {
+                            const std::size_t dest = dest_span[i];
+                            std::uint8_t* const out_dst = out.data() + dest * output_row_bytes_;
+                            if (i < to_stage) {
+                                const std::size_t pay_off = old_payload_sz + std::size_t{i} * output_row_bytes_;
+                                std::uint8_t* const stage_dst = staged_payload_.data() + pay_off;
+                                if (!cache_i8_bf16_) {
+                                    std::memcpy(out_dst, p, output_row_bytes_);
+                                    std::memcpy(stage_dst, p, output_row_bytes_);
+                                } else {
+                                    write_decoded_row(p, stage_dst);
+                                    std::memcpy(out_dst, stage_dst, output_row_bytes_);
+                                }
+                                const std::size_t local_tok = dest / token_stride;
+                                const std::uint32_t tok_idx = token_indices.empty()
+                                    ? (token_base + static_cast<std::uint32_t>(local_tok))
+                                    : token_indices[local_tok];
+                                const std::uint32_t col_idx = static_cast<std::uint32_t>(dest % token_stride);
+                                staged_misses_[old_misses_sz + i] = StagedMiss{miss_keys[i], tok_idx, col_idx, pay_off};
+                            } else {
+                                write_decoded_row(p, out_dst);
+                            }
+                        },
+                        [&](std::size_t) { ring_cache_handled = true; }, &fs);
+                } catch (const std::runtime_error& e) {
+                    staged_misses_.resize(old_misses_sz);
+                    staged_payload_.resize(old_payload_sz);
+                    ring_usable_.store(direct_ && ring_ && ring_->fetcher && ring_->fetcher->usable(),
+                                       std::memory_order_release);
+                    throw std::runtime_error(std::string("Engram batch read failed: ") + e.what());
+                } catch (...) {
+                    staged_misses_.resize(old_misses_sz);
+                    staged_payload_.resize(old_payload_sz);
+                    ring_usable_.store(direct_ && ring_ && ring_->fetcher && ring_->fetcher->usable(),
+                                       std::memory_order_release);
+                    throw;
+                }
+                stats_.discarded_spec_misses += (todo.size() - to_stage);
+            } else {
+                try {
+                    ring_->fetcher->fetch_staged(
+                        rows, stage_ends,
+                        [&](std::uint32_t i, const std::uint8_t* p) {
+                            write_decoded_row(p, out.data() + (dest_span.empty() ? i : dest_span[i]) * output_row_bytes_);
+                        },
+                        [](std::size_t) {}, &fs);
+                } catch (const std::runtime_error& e) {
+                    ring_usable_.store(direct_ && ring_ && ring_->fetcher && ring_->fetcher->usable(),
+                                       std::memory_order_release);
+                    throw std::runtime_error(std::string("Engram batch read failed: ") + e.what());
+                } catch (...) {
+                    ring_usable_.store(direct_ && ring_ && ring_->fetcher && ring_->fetcher->usable(),
+                                       std::memory_order_release);
+                    throw;
+                }
             }
+            ring_usable_.store(direct_ && ring_ && ring_->fetcher && ring_->fetcher->usable(),
+                               std::memory_order_release);
             page_reads_.fetch_add(fs.rows, std::memory_order_relaxed);
             page_bytes_.fetch_add(fs.read_bytes, std::memory_order_relaxed);
             fetched = true;
@@ -695,32 +847,39 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
     std::size_t miss_count = 0U;
     if (cache_) {
         const auto& misses = cache_->scratch_misses;
+        const auto& miss_keys = cache_->scratch_miss_keys;
         const auto& destinations = cache_->scratch_destinations;
         const auto& canonical = cache_->scratch_canonical;
         miss_count = misses.size();
-        if (!speculative) {
-            for (std::size_t j = 0; j < misses.size(); ++j) {
-                const auto& r = misses[j];
-                const std::uint64_t key = make_cache_key(table_file_[r.table], tables_[r.table].file_offset + r.row * row_bytes_);
-                if (cache_->put(key, out.data() + destinations[j] * output_row_bytes_, false)) ++stats_.committed_inserts;
-            }
-        } else {
-            constexpr std::size_t kMaxStagedMisses = 65536U;
-            staged_misses_.reserve(std::min(kMaxStagedMisses, staged_misses_.size() + misses.size()));
-            for (std::size_t j = 0; j < misses.size(); ++j) {
-                if (staged_misses_.size() >= kMaxStagedMisses) {
-                    ++stats_.discarded_spec_misses;
-                    continue;
+        if (!ring_cache_handled) {
+            if (!speculative) {
+                for (std::size_t j = 0; j < misses.size(); ++j) {
+                    if (cache_->put(miss_keys[j], out.data() + destinations[j] * output_row_bytes_, false)) {
+                        ++stats_.committed_inserts;
+                    }
                 }
-                const auto& r = misses[j];
-                const std::size_t dest = destinations[j];
-                const std::uint64_t key = make_cache_key(table_file_[r.table], tables_[r.table].file_offset + r.row * row_bytes_);
-                const std::uint32_t tok_idx = token_base + static_cast<std::uint32_t>(dest / token_stride);
-                const std::uint32_t col_idx = static_cast<std::uint32_t>(dest % token_stride);
-                const std::size_t pay_off = staged_payload_.size();
-                const std::uint8_t* src = out.data() + dest * output_row_bytes_;
-                staged_payload_.insert(staged_payload_.end(), src, src + output_row_bytes_);
-                staged_misses_.push_back(StagedMiss{key, tok_idx, col_idx, pay_off});
+            } else {
+                const std::size_t avail =
+                    (staged_misses_.size() < kMaxStagedMisses) ? (kMaxStagedMisses - staged_misses_.size()) : 0U;
+                const std::size_t to_stage = std::min(avail, misses.size());
+                staged_misses_.reserve(staged_misses_.size() + to_stage);
+                staged_payload_.reserve(staged_payload_.size() + to_stage * output_row_bytes_);
+                for (std::size_t j = 0; j < misses.size(); ++j) {
+                    if (staged_misses_.size() >= kMaxStagedMisses) {
+                        ++stats_.discarded_spec_misses;
+                        continue;
+                    }
+                    const std::size_t dest = destinations[j];
+                    const std::size_t local_tok = dest / token_stride;
+                    const std::uint32_t tok_idx = token_indices.empty()
+                        ? (token_base + static_cast<std::uint32_t>(local_tok))
+                        : token_indices[local_tok];
+                    const std::uint32_t col_idx = static_cast<std::uint32_t>(dest % token_stride);
+                    const std::size_t pay_off = staged_payload_.size();
+                    const std::uint8_t* src = out.data() + dest * output_row_bytes_;
+                    staged_payload_.insert(staged_payload_.end(), src, src + output_row_bytes_);
+                    staged_misses_.push_back(StagedMiss{miss_keys[j], tok_idx, col_idx, pay_off});
+                }
             }
         }
         if (duplicates != 0U) {
@@ -735,6 +894,7 @@ void RowReader::read_impl(std::span<const RowRequest> requests, std::span<std::u
     ++stats_.batches;
     stats_.output_bytes += out.size();
     stats_.busy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    publish_stats_locked();
 }
 
 void RowReader::commit_speculative(std::uint32_t kept_tokens, std::uint32_t hot_prefix_cols) {
@@ -742,6 +902,7 @@ void RowReader::commit_speculative(std::uint32_t kept_tokens, std::uint32_t hot_
     if (!cache_) {
         staged_misses_.clear();
         staged_payload_.clear();
+        publish_stats_locked();
         return;
     }
     for (const auto& m : staged_misses_) {
@@ -754,6 +915,7 @@ void RowReader::commit_speculative(std::uint32_t kept_tokens, std::uint32_t hot_
     }
     staged_misses_.clear();
     staged_payload_.clear();
+    publish_stats_locked();
 }
 
 void RowReader::commit_speculative_mask(std::span<const std::uint8_t> keep_token, std::uint32_t hot_prefix_cols) {
@@ -761,6 +923,7 @@ void RowReader::commit_speculative_mask(std::span<const std::uint8_t> keep_token
     if (!cache_) {
         staged_misses_.clear();
         staged_payload_.clear();
+        publish_stats_locked();
         return;
     }
     for (const auto& m : staged_misses_) {
@@ -773,6 +936,7 @@ void RowReader::commit_speculative_mask(std::span<const std::uint8_t> keep_token
     }
     staged_misses_.clear();
     staged_payload_.clear();
+    publish_stats_locked();
 }
 
 void RowReader::discard_speculative() {
@@ -780,6 +944,7 @@ void RowReader::discard_speculative() {
     stats_.discarded_spec_misses += staged_misses_.size();
     staged_misses_.clear();
     staged_payload_.clear();
+    publish_stats_locked();
 }
 
 std::uint64_t RowReader::prefetch_async(PrefetchKey key, std::vector<RowRequest> requests,
@@ -936,6 +1101,7 @@ SnapshotLoadResult RowReader::load_snapshot_unlocked(const std::filesystem::path
         res.ok = false;
         res.error = "unknown exception loading hot snapshot";
     }
+    publish_stats_locked();
     return res;
 }
 
@@ -994,6 +1160,7 @@ SnapshotSaveResult RowReader::save_snapshot_unlocked(const std::filesystem::path
         res.ok = false;
         res.error = "unknown exception saving hot snapshot";
     }
+    publish_stats_locked();
     return res;
 }
 
@@ -1018,19 +1185,13 @@ SnapshotSaveResult RowReader::save_snapshot(const std::filesystem::path& path,
 bool RowReader::payload_cache() const noexcept { return cache_ && !cache_->entries.empty(); }
 
 ReaderStats RowReader::stats() const {
-    std::lock_guard<std::mutex> caller(read_mutex_);
-    auto s = stats_;
-    s.page_reads = page_reads_.load();
-    s.page_bytes = page_bytes_.load();
-    s.payload_hit_bytes = s.payload_hits * output_row_bytes_;
-    s.duplicate_bytes = s.batch_duplicates * output_row_bytes_;
-    s.staged_spec_misses = staged_misses_.size();
-    if (cache_) {
-        s.cache_capacity = cache_->entries.size();
-        s.cache_entries = cache_->used;
-        s.cache_storage_bytes = cache_->entries.size() * PayloadCache::entry_bytes(output_row_bytes_) + cache_->index.size() * sizeof(std::uint32_t);
-        s.cache_evictions = cache_->evictions;
+    ReaderStats s{};
+    {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        s = published_stats_;
     }
+    s.page_reads = page_reads_.load(std::memory_order_relaxed);
+    s.page_bytes = page_bytes_.load(std::memory_order_relaxed);
     return s;
 }
 

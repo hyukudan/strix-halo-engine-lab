@@ -2102,14 +2102,18 @@ void test_step_prefetch_async_exactness_and_safety() {
         }
 
         // 3) R = 4 strided layout (vr.engram_host) + masked pad row (row 1 = pad).
+        //    Must stay batched (2 RowReader calls total: Stage 1 + Stage 2, not 2*active_rows serialized calls)
+        //    and preserve exact token_index attribution across the pad gap!
         {
             constexpr std::uint32_t kR = 4U;
             const std::size_t row_stride = std::size_t{kOrds} * heads_bytes;
+            RowReader mask_sync(tables, ro);
+            RowReader mask_async(tables, ro);
             std::vector<std::uint8_t> sync_buf(std::size_t{kR} * row_stride, 0x55);
             std::vector<std::uint8_t> async_buf(std::size_t{kR} * row_stride, 0x55);
             const std::vector<std::uint8_t> active{1U, 0U, 1U, 1U};
             StepPrefetch::StepPlan plan;
-            plan.reader = &async_reader;
+            plan.reader = &mask_async;
             plan.rows = kR;
             plan.heads = kHeads;
             plan.raw_row_bytes = rb;
@@ -2122,23 +2126,31 @@ void test_step_prefetch_async_exactness_and_safety() {
                 if (!active[r]) continue;
                 for (std::uint32_t o = 0; o < kOrds; ++o) {
                     const auto rr = make_reqs_for(o, 30U + r);
-                    sync_reader.read_speculative(
+                    mask_sync.read_speculative(
                         rr, std::span<std::uint8_t>(sync_buf.data() + std::size_t{r} * row_stride + std::size_t{o} * heads_bytes, heads_bytes),
                         kHeads, r);
                     auto& dst_req = (o == 0U) ? plan.stage1_requests : plan.stage2_requests;
                     dst_req.insert(dst_req.end(), rr.begin(), rr.end());
                 }
             }
+            const auto batches_before = mask_async.stats().batches;
             auto scope = prefetch.start(std::move(plan), publish);
             scope.finish();
+            expect(mask_async.stats().batches - batches_before == 2U,
+                   "masked pad-row StepPrefetch stays batched (2 RowReader calls total, not 2*R serialized)");
             expect(sync_buf == async_buf, "R=4 strided + masked pad row async payloads are 100% bit-identical to sync");
             // Verify pad row 1 remained untouched sentinel 0x55.
             bool pad_untouched = true;
             for (std::size_t b = 0; b < row_stride; ++b)
                 pad_untouched = pad_untouched && (async_buf[row_stride + b] == 0x55U);
             expect(pad_untouched, "masked pad row staging bytes are untouched");
-            sync_reader.commit_speculative(3U);
-            async_reader.commit_speculative(3U);
+            mask_sync.commit_speculative(3U);
+            mask_async.commit_speculative(3U);
+            expect(mask_async.stats().committed_inserts == mask_sync.stats().committed_inserts &&
+                       mask_async.stats().cache_entries == mask_sync.stats().cache_entries &&
+                       mask_async.stats().discarded_spec_misses <= mask_sync.stats().discarded_spec_misses &&
+                       mask_async.stats().staged_spec_misses == 0U,
+                   "masked pad-row batched StepPrefetch attributes speculative token_index identically to sync");
         }
 
         // 4) Bonus-anchor early prefetch: hit (R=4, row_begin=1) & miss (zero cache pollution).
@@ -2175,6 +2187,39 @@ void test_step_prefetch_async_exactness_and_safety() {
             expect(bonus_async.stats().staged_spec_misses == 0U &&
                        bonus_async.stats().committed_inserts == stats_before_miss.committed_inserts,
                    "mismatched bonus prefetch discards staged misses without polluting PayloadCache");
+
+            // Carbon 3ea06a51 P3: consume_bonus() and cancel_bonus() must verify (reader == nullptr || reader == bonus_reader_)
+            // so a different reader cannot match or discard the wrong bonus_reader_.
+            {
+                RowReader other_reader(tables, ro);
+                std::vector<std::uint8_t> other_tmp(heads_bytes, 0U);
+                other_reader.read_speculative(make_reqs_for(0U, 21U), other_tmp, kHeads, 0U);
+                const auto other_staged_before = other_reader.stats().staged_spec_misses;
+                expect(other_staged_before > 0U, "other_reader has independent staged speculative misses");
+
+                expect(prefetch.start_bonus(bonus_async, key, kHeads, rb, bonus_reqs),
+                       "start_bonus on bonus_async succeeds for reader-isolation test");
+                expect(!prefetch.consume_bonus(key, ords, heads_bytes, &other_reader),
+                       "consume_bonus with a different reader returns false");
+                expect(prefetch.bonus_pending(),
+                       "consume_bonus with a different reader leaves bonus_reader_ pending");
+                expect(other_reader.stats().staged_spec_misses == other_staged_before,
+                       "consume_bonus with a different reader does not discard other_reader");
+
+                prefetch.cancel_bonus(&other_reader);
+                expect(prefetch.bonus_pending(),
+                       "cancel_bonus with a different reader does not cancel bonus_reader_");
+                expect(other_reader.stats().staged_spec_misses == other_staged_before,
+                       "cancel_bonus with a different reader does not discard other_reader");
+
+                // Now matching reader still consumes cleanly.
+                expect(prefetch.consume_bonus(key, ords, heads_bytes, &bonus_async),
+                       "consume_bonus with matching bonus_reader_ still succeeds after wrong-reader calls");
+                expect(other_reader.stats().staged_spec_misses == other_staged_before,
+                       "matching consume_bonus leaves other_reader untouched");
+                other_reader.discard_speculative();
+                bonus_async.discard_speculative();
+            }
 
             // Now real matching bonus prefetch + R=4 verify window with row_begin=1.
             prefetch.start_bonus(bonus_async, key, kHeads, rb, bonus_reqs);
@@ -2751,6 +2796,50 @@ void test_win_iocp_direct_row_fetch() {
         plain_reader.read(reqs, plain_out);
         expect(ring_out == plain_out && ring_reader.worker_threads() == 0U,
                "Win RowReader IOCP QD=256 matches plain buffered RowReader bit-for-bit");
+
+        // 7. Cached Windows IOCP RowReader (fetch_staged miss path: raw BF16 & i8_bf16, normal & speculative).
+        for (const bool use_i8 : {false, true}) {
+            strix::engram::ReaderOptions cached_ring = ring_opt;
+            cached_ring.payload_cache_bytes = 4ULL << 20U;
+            cached_ring.cache_i8_bf16 = use_i8;
+            strix::engram::ReaderOptions cached_plain = cached_ring;
+            cached_plain.direct_io = false;
+            cached_plain.ring_io = false;
+            strix::engram::RowReader cr(tables, cached_ring);
+            strix::engram::RowReader cp(tables, cached_plain);
+            const std::size_t out_rb = cr.row_bytes();
+            std::vector<std::uint8_t> cr_out(reqs.size() * out_rb, 0x11);
+            std::vector<std::uint8_t> cp_out(reqs.size() * out_rb, 0x22);
+            cr.read(reqs, cr_out);
+            cp.read(reqs, cp_out);
+            expect(cr_out == cp_out && cr.stats().committed_inserts == cp.stats().committed_inserts &&
+                       cr.stats().cache_entries == cp.stats().cache_entries,
+                   "Win IOCP fetch_staged cached miss path matches plain RowReader bit-for-bit");
+            // Second read hits 100% from PayloadCache.
+            std::vector<std::uint8_t> cr_hit(reqs.size() * out_rb, 0x33);
+            const auto misses_before = cr.stats().payload_misses;
+            cr.read(reqs, cr_hit);
+            expect(cr_hit == cr_out && cr.stats().payload_misses == misses_before,
+                   "Win IOCP fetch_staged populates PayloadCache for subsequent 100% cache hits");
+
+            // Speculative fetch_staged with indexed token_indices (non-contiguous lanes {0, 2, 3, 5}).
+            strix::engram::RowReader csr(tables, cached_ring);
+            strix::engram::RowReader csp(tables, cached_plain);
+            const std::vector<strix::engram::RowRequest> spec_reqs(reqs.begin(), reqs.begin() + 16U);
+            const std::array<std::uint32_t, 4> tok_idx{0U, 2U, 3U, 5U};
+            std::vector<std::uint8_t> csr_out(spec_reqs.size() * out_rb, 0x44);
+            std::vector<std::uint8_t> csp_out(spec_reqs.size() * out_rb, 0x55);
+            csr.read_speculative(spec_reqs, csr_out, 4U, tok_idx);
+            csp.read_speculative(spec_reqs, csp_out, 4U, tok_idx);
+            expect(csr_out == csp_out && csr.stats().staged_spec_misses == csp.stats().staged_spec_misses,
+                   "Win IOCP fetch_staged speculative indexed read matches plain RowReader");
+            csr.commit_speculative(3U);
+            csp.commit_speculative(3U);
+            expect(csr.stats().committed_inserts == csp.stats().committed_inserts &&
+                       csr.stats().discarded_spec_misses == csp.stats().discarded_spec_misses &&
+                       csr.stats().staged_spec_misses == 0U,
+                   "Win IOCP fetch_staged speculative commit matches plain RowReader");
+        }
     }
 
     // Successful removal on Windows verifies zero leaked file handles remain open.
