@@ -39,4 +39,23 @@ inline void join_int8_g256_wire(const strix::pair::GatherFn& g, hipStream_t s, f
     check(xiw::enqueue_place({wbuf, w_words, groups, 0U, per_rank, per_rank, 1U, base, 2U * per_rank}, s), "tp join int8 widen");
 }
 
+// Lossy INT8_G256 AllReduce over [rows, hidden] (R=1..8): packs this rank's partial `[rows * hidden]` FP32 buffer into
+// its 16B-aligned slot of `wbuf` (`[2][aligned_slot_words(elems)]`), swaps exact `wire_bytes(elems)` bytes over the link,
+// and sums rank 0 + rank 1 in canonical order into `dst` (may alias `partial` for in-place reduction).
+template <class Check>
+inline void allreduce_int8_g256_wire(const strix::pair::GatherFn& g, hipStream_t s, const float* partial, float* dst,
+                                     std::uint32_t* wbuf, std::uint32_t rows, std::size_t hidden, unsigned rank,
+                                     std::uint64_t& calls, Check&& check, std::size_t next_bytes = 0U) {
+    namespace xiw = strix::xport::int8_g256_wire;
+    const std::size_t elems = xiw::contract::rows_elems(rows, hidden);
+    if (elems == 0U) return;
+    const std::size_t slot_words = xiw::contract::aligned_slot_words(elems);
+    const std::size_t slot_bytes = xiw::contract::aligned_slot_bytes(elems);
+    const std::size_t xfer_bytes = xiw::contract::wire_bytes(elems);
+    check(xiw::enqueue_pack_rows(partial, wbuf + std::size_t{rank} * slot_words, rows, hidden, s),
+          "tp allreduce int8 pack");
+    swap(g, s, wbuf, slot_bytes, xfer_bytes, calls, next_bytes);
+    check(xiw::enqueue_sum_rows(wbuf, wbuf + slot_words, dst, rows, hidden, s), "tp allreduce int8 sum");
+}
+
 }  // namespace strix::xport::tp_join_exec
