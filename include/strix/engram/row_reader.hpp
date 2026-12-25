@@ -8,6 +8,7 @@
 // read() blocks until every row of the batch is in `out` (request i at out[i * row_bytes]) and throws on any short
 // or failed read. Row size comes from the family's RowFormat (strix/engram/spec.hpp).
 
+#include "strix/engram/async_prefetcher.hpp"
 #include "strix/engram/hot_snapshot.hpp"
 
 #include <atomic>
@@ -69,6 +70,10 @@ struct ReaderOptions {
     RowScale disk_row_scale = RowScale::none;
     // Optional explicit persistent hot-set snapshot configuration (overrides STRIX_ENGRAM_SNAPSHOT* env vars).
     std::optional<SnapshotOptions> snapshot;
+    // Shared AsyncPrefetcher lookahead hook (default ON; honors STRIX_ENGRAM_ASYNC_PREFETCH=0 for sync fallback).
+    // Queue depth 0 disables RowReader's built-in AsyncPrefetcher. Worker thread starts lazily on first prefetch.
+    bool async_prefetch = true;
+    std::size_t async_prefetch_queue_depth = AsyncPrefetcher::kDefaultQueueDepth;
 };
 
 struct PayloadCacheBudgetPolicy {
@@ -96,6 +101,9 @@ struct PayloadCacheBudgetPolicy {
 // Opt-in FAST 98 B (96xINT8 + BF16 scale) cache codec gate: STRIX_ENGRAM_CACHE_I8 (default OFF).
 [[nodiscard]] bool cache_i8_bf16_enabled();
 
+// Shared async Engram lookahead prefetch gate: STRIX_ENGRAM_ASYNC_PREFETCH (default ON; 0 = sync fallback).
+[[nodiscard]] bool async_prefetch_enabled();
+
 class RowReader {
 public:
     RowReader(const std::filesystem::path& file, std::vector<Table> tables, const ReaderOptions& options);
@@ -116,6 +124,28 @@ public:
     void commit_speculative_mask(std::span<const std::uint8_t> keep_token, std::uint32_t hot_prefix_cols = 0U);
     // Discard all staged speculative misses without touching PayloadCache.
     void discard_speculative();
+    // Asynchronous lookahead read via shared AsyncPrefetcher into caller-owned `out` (which must remain valid until
+    // wait_prefetch_layer(key.layer), wait_prefetch_idle(), or cancel_prefetch(true) returns). Speculative keys use
+    // read_speculative(..., token_stride, token_base). When async prefetch is disabled (ReaderOptions or
+    // STRIX_ENGRAM_ASYNC_PREFETCH=0), executes synchronously inline and returns 0.
+    std::uint64_t prefetch_async(PrefetchKey key, std::vector<RowRequest> requests, std::span<std::uint8_t> out,
+                                 std::size_t token_stride = 1U, std::uint32_t token_base = 0U);
+    // Non-blocking background cache-warm lookahead into PayloadCache (non-speculative only; no caller output buffer).
+    // Returns request ticket (> 0) if queued, or std::nullopt when disabled, without PayloadCache, empty, or full.
+    std::optional<std::uint64_t> try_prefetch_cache(PrefetchKey key, std::vector<RowRequest> requests);
+    // Blocks until all async prefetches submitted for `layer` complete (or were cancelled); rethrows layer errors.
+    void wait_prefetch_layer(std::uint32_t layer);
+    [[nodiscard]] bool is_prefetch_layer_ready(std::uint32_t layer) const noexcept;
+    // Blocks until all queued and in-flight async prefetches complete; rethrows the first unconsumed error.
+    void wait_prefetch_idle();
+    // Cancels unstarted queued prefetches (and waits for any in-flight prefetch when `wait_in_flight` is true).
+    std::size_t cancel_prefetch(bool wait_in_flight = true) noexcept;
+    // Cancels queued speculative prefetches while leaving non-speculative prefetches intact.
+    std::size_t cancel_speculative_prefetch(bool wait_in_flight = true) noexcept;
+    // RAII guard for rollback/unwind safety: cancels/drains async prefetches before caller buffers unwind.
+    [[nodiscard]] AsyncPrefetcher::IdleGuard prefetch_idle_guard(bool cancel_pending = true) noexcept;
+    [[nodiscard]] bool async_prefetch_active() const noexcept;
+    [[nodiscard]] AsyncPrefetcherStats prefetch_stats() const noexcept;
     // Persistent hot-set snapshot (STRXEHS1): explicit load into PayloadCache and atomic save of hottest rows.
     SnapshotLoadResult load_snapshot(const std::filesystem::path& path,
                                      std::optional<std::uint64_t> max_bytes = std::nullopt);
@@ -165,6 +195,7 @@ private:
     std::vector<Table> tables_;
     std::vector<std::thread> threads_;
     std::unique_ptr<PayloadCache> cache_;
+    std::unique_ptr<AsyncPrefetcher> prefetcher_;
     std::vector<StagedMiss> staged_misses_;
     std::vector<std::uint8_t> staged_payload_;
     mutable std::mutex read_mutex_;  // serializes callers and statistics, including async reader clients

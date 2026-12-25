@@ -2,24 +2,23 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace strix::engram {
 
-ReadAhead::ReadAhead(RowReader& reader) : reader_(reader), thread_([this] { worker(); }) {}
+ReadAhead::ReadAhead(RowReader& reader) : reader_(reader), prefetcher_(kQueueDepth) {}
 
 ReadAhead::~ReadAhead() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stop_ = true;
-    }
-    work_.notify_all();
-    thread_.join();
+    prefetcher_.wait_idle_noexcept();
+    prefetcher_.stop();
 }
 
 std::uint64_t ReadAhead::submit(std::vector<RowRequest> requests) {
     std::uint64_t ticket = 0;
+    std::uint32_t row_count = 0;
+    bool empty = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         ticket = next_ticket_++;
@@ -27,50 +26,59 @@ std::uint64_t ReadAhead::submit(std::vector<RowRequest> requests) {
         if (!inserted) throw std::overflow_error("Engram read-ahead: ticket already in use");
         Block& b = it->second;
         b.requests = std::move(requests);
-        if (b.requests.empty()) b.done = true;
-        else {
-            try {
-                queue_.push_back(ticket);
-            } catch (...) {
-                blocks_.erase(it);
-                throw;
-            }
+        empty = b.requests.empty();
+        row_count = static_cast<std::uint32_t>(
+            std::min<std::size_t>(b.requests.size(), std::numeric_limits<std::uint32_t>::max()));
+        if (empty) b.done = true;
+    }
+    if (!empty) {
+        const PrefetchKey key{
+            .layer = static_cast<std::uint32_t>(ticket & 0xFFFFFFFFULL),
+            .pos0 = 0U,
+            .rows = row_count,
+            .speculative = false,
+            .tag = ticket,
+        };
+        try {
+            (void)prefetcher_.prefetch(key, [this, ticket](const PrefetchKey&) { run_block(ticket); });
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            blocks_.erase(ticket);
+            throw;
         }
     }
-    work_.notify_one();
     return ticket;
 }
 
-void ReadAhead::worker() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    for (;;) {
-        work_.wait(lock, [this] { return stop_ || !queue_.empty(); });
-        if (queue_.empty()) return;  // stop_ with nothing queued
-        const std::uint64_t ticket = queue_.front();
-        queue_.pop_front();
+void ReadAhead::run_block(std::uint64_t ticket) {
+    std::span<const RowRequest> requests;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
         Block& b = blocks_.at(ticket);  // map nodes are stable; a queued block is never released before done
-        const std::span<const RowRequest> requests(b.requests);
-        lock.unlock();
-        std::vector<std::uint8_t> bytes;
-        std::exception_ptr error;
-        const auto t0 = std::chrono::steady_clock::now();
-        try {
-            bytes.resize(requests.size() * reader_.row_bytes());
-            reader_.read(requests, bytes);
-        } catch (...) {
-            error = std::current_exception();
-            bytes.clear();
-        }
-        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        lock.lock();
+        requests = b.requests;
+    }
+    std::vector<std::uint8_t> bytes;
+    std::exception_ptr error;
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+        bytes.resize(requests.size() * reader_.row_bytes());
+        reader_.read(requests, bytes);
+    } catch (...) {
+        error = std::current_exception();
+        bytes.clear();
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Block& b = blocks_.at(ticket);
         b.bytes = std::move(bytes);
         b.error = error;
         b.done = true;
         ++stats_.blocks;
         stats_.rows += requests.size();
         stats_.read_seconds += seconds;
-        done_.notify_all();
     }
+    done_.notify_all();
 }
 
 std::span<const std::uint8_t> ReadAhead::wait(std::uint64_t ticket) {
@@ -101,6 +109,10 @@ std::size_t ReadAhead::held() const {
 ReadAheadStats ReadAhead::stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
+}
+
+AsyncPrefetcherStats ReadAhead::prefetcher_stats() const noexcept {
+    return prefetcher_.stats();
 }
 
 WindowReadAhead::WindowReadAhead(ReadAhead& reader, std::span<const std::uint32_t> layers,

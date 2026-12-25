@@ -8,17 +8,16 @@
 // Bounded by the caller: a block's buffer lives from submit() until release(). An I/O failure is that block's
 // failure: wait() rethrows it, and the blocks after it are still read.
 
+#include "strix/engram/async_prefetcher.hpp"
 #include "strix/engram/row_reader.hpp"
 
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <span>
-#include <thread>
 #include <vector>
 
 namespace strix::engram {
@@ -46,24 +45,24 @@ public:
     // Tickets submitted and not yet released.
     [[nodiscard]] std::size_t held() const;
     [[nodiscard]] ReadAheadStats stats() const;
+    [[nodiscard]] AsyncPrefetcherStats prefetcher_stats() const noexcept;
 
 private:
+    static constexpr std::size_t kQueueDepth = 256U;
     struct Block {
         std::vector<RowRequest> requests;
         std::vector<std::uint8_t> bytes;
         std::exception_ptr error;
         bool done = false;
     };
-    void worker();
+    void run_block(std::uint64_t ticket);
     RowReader& reader_;
     mutable std::mutex mutex_;
-    std::condition_variable work_, done_;
+    std::condition_variable done_;
     std::map<std::uint64_t, Block> blocks_;
-    std::deque<std::uint64_t> queue_;
     std::uint64_t next_ticket_ = 0;
-    bool stop_ = false;
     ReadAheadStats stats_;
-    std::thread thread_;
+    AsyncPrefetcher prefetcher_;
 };
 
 // Holds a window's blocks until the caller's last use of their bytes. The caller
