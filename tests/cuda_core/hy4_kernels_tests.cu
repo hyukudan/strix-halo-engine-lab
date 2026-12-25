@@ -1766,6 +1766,345 @@ void test_mla_ops_parity(std::mt19937& rng) {
     }
 }
 
+// Test-local reference copy of the legacy t == 0 serial CSR builder for head-to-head R=2048 timing & 0-diff parity.
+__global__ __launch_bounds__(256) void serial_ref_build_prefill_csr_kernel(
+    const std::uint32_t* __restrict__ routes, std::uint32_t rows, std::uint32_t top_k,
+    std::uint32_t experts, cuda_g128::PrefillCsrPlan csr, std::uint32_t* __restrict__ status) {
+    const unsigned t = threadIdx.x;
+    const std::uint32_t total = rows * top_k;
+    constexpr unsigned kMaxFast = 1024U;
+    if (experts <= kMaxFast) {
+        __shared__ std::uint32_t s_counts[kMaxFast];
+        __shared__ std::uint32_t s_offsets[kMaxFast + 1U];
+        __shared__ std::uint32_t s_cursors[kMaxFast];
+        __shared__ std::uint32_t s_tile_base[kMaxFast + 1U];
+
+        for (std::uint32_t e = t; e < experts; e += 256U) s_counts[e] = 0U;
+        __syncthreads();
+        for (std::uint32_t i = t; i < total; i += 256U) {
+            const std::uint32_t e = routes[i];
+            if (e < experts) atomicAdd(&s_counts[e], 1U);
+            else if (status != nullptr) atomicOr(status, 1U);
+        }
+        __syncthreads();
+        if (t == 0U) {
+            std::uint32_t off = 0U;
+            std::uint32_t t_off = 0U;
+            for (std::uint32_t e = 0U; e < experts; ++e) {
+                const std::uint32_t c = s_counts[e];
+                s_offsets[e] = off;
+                s_cursors[e] = off;
+                s_tile_base[e] = t_off;
+                off += c;
+                t_off += (c + cuda_g128::kPrefillTileM - 1U) / cuda_g128::kPrefillTileM;
+            }
+            s_offsets[experts] = off;
+            s_tile_base[experts] = t_off;
+            csr.offsets[experts] = off;
+            csr.tile_begins[t_off] = off;
+            *csr.tile_count = t_off;
+        }
+        __syncthreads();
+        for (std::uint32_t e = t; e < experts; e += 256U) {
+            const std::uint32_t c = s_counts[e];
+            const std::uint32_t off = s_offsets[e];
+            csr.counts[e] = c;
+            csr.offsets[e] = off;
+            const std::uint32_t tb = s_tile_base[e];
+            const std::uint32_t nt = (c + cuda_g128::kPrefillTileM - 1U) / cuda_g128::kPrefillTileM;
+            for (std::uint32_t k = 0U; k < nt; ++k) {
+                if (tb + k < csr.max_tiles) {
+                    csr.tile_experts[tb + k] = e;
+                    csr.tile_begins[tb + k] = off + k * cuda_g128::kPrefillTileM;
+                }
+            }
+        }
+        if (t == 0U) {
+            for (std::uint32_t i = 0U; i < total; ++i) {
+                const std::uint32_t e = routes[i];
+                if (e < experts) {
+                    const std::uint32_t pos = s_cursors[e]++;
+                    csr.sorted_rows[pos] = i / top_k;
+                    csr.sorted_slots[pos] = i % top_k;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================================================
+// Test 8: int4_g128 Prefill Scaling (kMaxPrefillRows=4096, Warp-Parallel Deterministic CSR, R=128..4096 Parity)
+// ============================================================================================================
+
+void test_int4_g128_prefill_r2048_scaling(std::mt19937& rng) {
+    static_assert(cuda_g128::kMaxPrefillRows == 4096U, "kMaxPrefillRows must be 4096U");
+    expect(cuda_g128::max_prefill_tiles(4096U, 16U, 512U) == 2560U,
+           "tight max_prefill_tiles(4096, 16, 512) must be 2560 <= 65535");
+    expect(cuda_g128::max_prefill_tiles(128U, 16U, 512U) == 576U,
+           "tight max_prefill_tiles(128, 16, 512) must be 576");
+
+    // 8A: Deterministic warp-parallel build_prefill_csr exact parity vs CPU oracle across R=128, 512, 1024, 2048, 4096
+    //     + non-pow2 top_k=6 + E=1088 (>1024 fallback path) + invalid route sticky status bit.
+    auto check_csr_case = [&](std::uint32_t R, std::uint32_t K, std::uint32_t E,
+                              bool inject_invalid, const char* label) {
+        const std::uint32_t total = R * K;
+        std::vector<std::uint32_t> h_routes(total);
+        std::uniform_int_distribution<std::uint32_t> edist(0U, E - 1U);
+        for (std::uint32_t r = 0U; r < R; ++r) {
+            for (std::uint32_t k = 0U; k < K; ++k) {
+                // Mix heavy skewed experts (0..7) with uniform scatter to stress intra-warp & cross-warp collisions.
+                h_routes[std::size_t{r} * K + k] = (k < 2U) ? (k & 1U) : edist(rng);
+            }
+        }
+        if (inject_invalid && total > 37U) {
+            h_routes[17U] = E;
+            h_routes[total - 5U] = E + 99U;
+        }
+
+        // CPU golden reference CSR in exact ascending (row, slot) order.
+        std::vector<std::uint32_t> ref_counts(E, 0U);
+        for (std::uint32_t e : h_routes) {
+            if (e < E) ++ref_counts[e];
+        }
+        std::vector<std::uint32_t> ref_offsets(E + 1U, 0U);
+        std::vector<std::uint32_t> ref_cursors(E, 0U);
+        std::vector<std::uint32_t> ref_tile_experts;
+        std::vector<std::uint32_t> ref_tile_begins;
+        std::uint32_t off = 0U;
+        for (std::uint32_t e = 0U; e < E; ++e) {
+            ref_offsets[e] = off;
+            ref_cursors[e] = off;
+            const std::uint32_t c = ref_counts[e];
+            for (std::uint32_t b = 0U; b < c; b += cuda_g128::kPrefillTileM) {
+                ref_tile_experts.push_back(e);
+                ref_tile_begins.push_back(off + b);
+            }
+            off += c;
+        }
+        ref_offsets[E] = off;
+        const std::uint32_t ref_tile_count = static_cast<std::uint32_t>(ref_tile_experts.size());
+        ref_tile_begins.push_back(off);
+        std::vector<std::uint32_t> ref_rows(off, 0U);
+        std::vector<std::uint32_t> ref_slots(off, 0U);
+        for (std::uint32_t i = 0U; i < total; ++i) {
+            const std::uint32_t e = h_routes[i];
+            if (e < E) {
+                const std::uint32_t pos = ref_cursors[e]++;
+                ref_rows[pos] = i / K;
+                ref_slots[pos] = i % K;
+            }
+        }
+
+        const std::size_t ws_bytes = cuda_g128::prefill_csr_workspace_bytes(R, K, E);
+        DevBuf d_routes(total * sizeof(std::uint32_t));
+        DevBuf d_csr1(ws_bytes), d_csr2(ws_bytes), d_status(sizeof(std::uint32_t));
+        d_routes.upload(h_routes.data(), d_routes.bytes);
+        const auto csr1 = cuda_g128::bind_prefill_csr_plan(d_csr1.ptr, R, K, E);
+        const auto csr2 = cuda_g128::bind_prefill_csr_plan(d_csr2.ptr, R, K, E);
+
+        ck(cuda_g128::enqueue_build_prefill_csr(d_routes.as<std::uint32_t>(), R, K, E, csr1, d_status.as<std::uint32_t>()),
+           "build_prefill_csr run1");
+        ck(cuda_g128::enqueue_build_prefill_csr(d_routes.as<std::uint32_t>(), R, K, E, csr2, nullptr),
+           "build_prefill_csr run2");
+        ck(cudaDeviceSynchronize(), "build_prefill_csr sync");
+
+        auto dl = [](const std::uint32_t* dev, std::size_t n) {
+            std::vector<std::uint32_t> v(n);
+            if (n > 0U) ck(cudaMemcpy(v.data(), dev, n * sizeof(std::uint32_t), cudaMemcpyDeviceToHost), "csr D2H");
+            return v;
+        };
+        const auto got_tc1 = dl(csr1.tile_count, 1U)[0];
+        const auto got_tc2 = dl(csr2.tile_count, 1U)[0];
+        const auto got_cnt = dl(csr1.counts, E);
+        const auto got_off = dl(csr1.offsets, E + 1U);
+        const auto got_te = dl(csr1.tile_experts, ref_tile_count);
+        const auto got_tb = dl(csr1.tile_begins, ref_tile_count + 1U);
+        const auto got_rows1 = dl(csr1.sorted_rows, off);
+        const auto got_slots1 = dl(csr1.sorted_slots, off);
+        const auto got_rows2 = dl(csr2.sorted_rows, off);
+        const auto got_slots2 = dl(csr2.sorted_slots, off);
+        const auto st_h = d_status.download<std::uint32_t>(1U)[0];
+
+        const bool exact = (got_tc1 == ref_tile_count) && (got_tc2 == ref_tile_count) &&
+                           (got_cnt == ref_counts) && (got_off == ref_offsets) &&
+                           (got_te == ref_tile_experts) && (got_tb == ref_tile_begins) &&
+                           (got_rows1 == ref_rows) && (got_slots1 == ref_slots) &&
+                           (got_rows2 == got_rows1) && (got_slots2 == got_slots1) &&
+                           (st_h == (inject_invalid ? 1U : 0U));
+        expect(exact, std::string(label) + ": exact deterministic CSR mismatch");
+        std::cout << "[PASS] " << label << ": tiles=" << got_tc1 << "/" << csr1.max_tiles
+                  << " valid=" << off << " status=" << st_h << " (0 diffs vs CPU & repeat)\n";
+    };
+
+    check_csr_case(128U, 16U, 512U, false, "build_prefill_csr R=128  E=512 K=16");
+    check_csr_case(512U, 16U, 512U, false, "build_prefill_csr R=512  E=512 K=16");
+    check_csr_case(1024U, 16U, 512U, false, "build_prefill_csr R=1024 E=512 K=16");
+    check_csr_case(2048U, 16U, 512U, false, "build_prefill_csr R=2048 E=512 K=16");
+    check_csr_case(4096U, 16U, 512U, false, "build_prefill_csr R=4096 E=512 K=16");
+    check_csr_case(512U, 6U, 512U, true, "build_prefill_csr R=512  E=512 K=6  (non-pow2 + invalid)");
+    check_csr_case(512U, 16U, 1088U, true, "build_prefill_csr R=512  E=1088 K=16 (fallback + invalid)");
+
+    // 8B: enqueue_moe_prefill correctness & determinism at R=128, 512, 2048 (L=1536, I=1536, E=64, K=16)
+    //     plus R=4096 ceiling check & R=4097 rejection check.
+    {
+        constexpr std::uint32_t L = 1536U, I = 1536U, E = 64U, K = 16U;
+        const auto bank = make_expert_bank(E, L, I, rng, true);
+        DevBuf d_gu(bank.gate_up.blocks.size()), d_dn(bank.down.blocks.size());
+        d_gu.upload(bank.gate_up.blocks.data(), d_gu.bytes);
+        d_dn.upload(bank.down.blocks.data(), d_dn.bytes);
+
+        constexpr std::uint32_t kMaxTestR = 2048U;
+        std::normal_distribution<float> nd(0.0F, 1.1F);
+        std::uniform_real_distribution<float> wd(0.02F, 0.25F);
+        std::vector<float> h_x(std::size_t{kMaxTestR} * L);
+        std::vector<float> h_rw(std::size_t{kMaxTestR} * K);
+        std::vector<std::uint32_t> h_routes(std::size_t{kMaxTestR} * K);
+        for (float& v : h_x) v = nd(rng);
+        for (float& v : h_rw) v = wd(rng);
+        for (std::uint32_t r = 0U; r < kMaxTestR; ++r) {
+            for (std::uint32_t k = 0U; k < K; ++k) {
+                h_routes[std::size_t{r} * K + k] = (r * 7U + k * 3U) % E;
+            }
+        }
+
+        DevBuf d_x(h_x.size() * 4ULL), d_rw(h_rw.size() * 4ULL), d_routes(h_routes.size() * 4ULL),
+            d_act(std::size_t{kMaxTestR} * K * I * 4ULL), d_raw(std::size_t{kMaxTestR} * K * L * 4ULL),
+            d_comb(std::size_t{kMaxTestR} * L * 4ULL), d_comb2(std::size_t{kMaxTestR} * L * 4ULL),
+            d_csr(cuda_g128::prefill_csr_workspace_bytes(kMaxTestR, K, E)), d_status(4ULL);
+        d_x.upload(h_x.data(), d_x.bytes);
+        d_rw.upload(h_rw.data(), d_rw.bytes);
+        d_routes.upload(h_routes.data(), d_routes.bytes);
+
+        cuda_g128::MoeBindings b{};
+        b.input = d_x.as<float>();
+        b.gate = d_gu.as<std::uint8_t>();
+        b.down = d_dn.as<std::uint8_t>();
+        b.routes = d_routes.as<std::uint32_t>();
+        b.route_weights = d_rw.as<float>();
+        b.act_scratch = d_act.as<float>();
+        b.rawdots = d_raw.as<float>();
+        b.combined = d_comb.as<float>();
+        b.status = d_status.as<std::uint32_t>();
+        b.fused_gate_up = true;
+        b.swiglu_limit = 10.0F;
+        b.combine_mode = cuda_g128::CombineMode::plain_f32;
+
+        for (std::uint32_t R : {128U, 512U, 2048U}) {
+            const auto csr = cuda_g128::bind_prefill_csr_plan(d_csr.ptr, R, K, E);
+            ck(cuda_g128::enqueue_moe_prefill({L, I, E, K, R}, b, csr), "prefill scaling parity");
+            ck(cudaDeviceSynchronize(), "prefill scaling sync");
+
+            // Check 4 boundary/interior rows against host exact_dequant reference.
+            const std::array<std::uint32_t, 4> probe_rows = {0U, 1U, R / 2U, R - 1U};
+            double min_cos = 1.0;
+            double max_abs = 0.0;
+            std::vector<float> ref_row(L), got_row(L);
+            for (std::uint32_t r : probe_rows) {
+                auto st = moe_g128::project_routed_experts(
+                    bank, std::span(h_x).subspan(std::size_t{r} * L, L),
+                    std::span(h_routes).subspan(std::size_t{r} * K, K),
+                    std::span(h_rw).subspan(std::size_t{r} * K, K),
+                    1U, K, 10.0F, ref_row, moe_g128::DotMode::exact_dequant);
+                expect(static_cast<bool>(st), "scaling host ref ok");
+                ck(cudaMemcpy(got_row.data(), d_comb.as<float>() + std::size_t{r} * L, L * sizeof(float),
+                              cudaMemcpyDeviceToHost),
+                   "scaling D2H row");
+                const auto ps = compare_f32(ref_row, got_row);
+                min_cos = std::min(min_cos, ps.cosine);
+                max_abs = std::max(max_abs, ps.max_abs);
+            }
+            expect(min_cos > 0.99999, "prefill scaling R=" + std::to_string(R) + " cosine > 0.99999");
+
+            // Determinism check across two runs at R=2048 (must be 0 ULP bit-identical!).
+            std::size_t det_diffs = 0U;
+            if (R == 2048U) {
+                auto b2 = b;
+                b2.combined = d_comb2.as<float>();
+                ck(cuda_g128::enqueue_moe_prefill({L, I, E, K, R}, b2, csr), "prefill R=2048 repeat");
+                ck(cudaDeviceSynchronize(), "prefill R=2048 repeat sync");
+                const auto run1 = d_comb.download<float>(std::size_t{R} * L);
+                const auto run2 = d_comb2.download<float>(std::size_t{R} * L);
+                det_diffs = compare_f32(run1, run2).bit_diffs;
+                expect(det_diffs == 0U, "prefill R=2048 repeat run must be 0 ULP deterministic");
+            }
+            std::cout << "[PASS] enqueue_moe_prefill R=" << std::setw(4) << R
+                      << " (L=1536,I=1536,E=64,K=16): min_cos=" << std::setprecision(9) << min_cos
+                      << " max_abs=" << std::scientific << max_abs << std::fixed;
+            if (R == 2048U) std::cout << " repeat_bit_diffs=" << det_diffs;
+            std::cout << "\n";
+        }
+        expect(d_status.download<std::uint32_t>(1U)[0] == 0U, "prefill scaling status == 0");
+
+        // Reject R > kMaxPrefillRows cleanly with cudaErrorInvalidValue.
+        const auto csr_max = cuda_g128::bind_prefill_csr_plan(d_csr.ptr, kMaxTestR, K, E);
+        const cudaError_t err_over =
+            cuda_g128::enqueue_moe_prefill({L, I, E, K, cuda_g128::kMaxPrefillRows + 1U}, b, csr_max);
+        expect(err_over == cudaErrorInvalidValue, "R = kMaxPrefillRows + 1 must return cudaErrorInvalidValue");
+    }
+
+    // 8C: Ceiling R=4096 end-to-end enqueue_moe_prefill parity check (compact L=256, I=256, E=32, K=16).
+    {
+        constexpr std::uint32_t L = 256U, I = 256U, E = 32U, K = 16U, R = cuda_g128::kMaxPrefillRows;
+        const auto bank = make_expert_bank(E, L, I, rng, true);
+        std::normal_distribution<float> nd(0.0F, 1.0F);
+        std::uniform_real_distribution<float> wd(0.02F, 0.25F);
+        std::vector<float> h_x(std::size_t{R} * L), h_rw(std::size_t{R} * K);
+        std::vector<std::uint32_t> h_routes(std::size_t{R} * K);
+        for (float& v : h_x) v = nd(rng);
+        for (float& v : h_rw) v = wd(rng);
+        for (std::uint32_t r = 0U; r < R; ++r) {
+            for (std::uint32_t k = 0U; k < K; ++k) h_routes[std::size_t{r} * K + k] = (r * 5U + k) % E;
+        }
+        DevBuf d_gu(bank.gate_up.blocks.size()), d_dn(bank.down.blocks.size()),
+            d_x(h_x.size() * 4ULL), d_rw(h_rw.size() * 4ULL), d_routes(h_routes.size() * 4ULL),
+            d_act(std::size_t{R} * K * I * 4ULL), d_raw(std::size_t{R} * K * L * 4ULL),
+            d_comb(std::size_t{R} * L * 4ULL), d_csr(cuda_g128::prefill_csr_workspace_bytes(R, K, E)),
+            d_status(4ULL);
+        d_gu.upload(bank.gate_up.blocks.data(), d_gu.bytes);
+        d_dn.upload(bank.down.blocks.data(), d_dn.bytes);
+        d_x.upload(h_x.data(), d_x.bytes);
+        d_rw.upload(h_rw.data(), d_rw.bytes);
+        d_routes.upload(h_routes.data(), d_routes.bytes);
+
+        cuda_g128::MoeBindings b{};
+        b.input = d_x.as<float>();
+        b.gate = d_gu.as<std::uint8_t>();
+        b.down = d_dn.as<std::uint8_t>();
+        b.routes = d_routes.as<std::uint32_t>();
+        b.route_weights = d_rw.as<float>();
+        b.act_scratch = d_act.as<float>();
+        b.rawdots = d_raw.as<float>();
+        b.combined = d_comb.as<float>();
+        b.status = d_status.as<std::uint32_t>();
+        b.fused_gate_up = true;
+        b.swiglu_limit = 10.0F;
+        b.combine_mode = cuda_g128::CombineMode::plain_f32;
+
+        const auto csr = cuda_g128::bind_prefill_csr_plan(d_csr.ptr, R, K, E);
+        ck(cuda_g128::enqueue_moe_prefill({L, I, E, K, R}, b, csr), "prefill ceiling R=4096");
+        ck(cudaDeviceSynchronize(), "prefill ceiling sync");
+
+        double min_cos = 1.0;
+        std::vector<float> ref_row(L), got_row(L);
+        for (std::uint32_t r : {0U, 2047U, 4095U}) {
+            auto st = moe_g128::project_routed_experts(
+                bank, std::span(h_x).subspan(std::size_t{r} * L, L),
+                std::span(h_routes).subspan(std::size_t{r} * K, K),
+                std::span(h_rw).subspan(std::size_t{r} * K, K),
+                1U, K, 10.0F, ref_row, moe_g128::DotMode::exact_dequant);
+            expect(static_cast<bool>(st), "ceiling host ref ok");
+            ck(cudaMemcpy(got_row.data(), d_comb.as<float>() + std::size_t{r} * L, L * sizeof(float),
+                          cudaMemcpyDeviceToHost),
+               "ceiling D2H row");
+            min_cos = std::min(min_cos, compare_f32(ref_row, got_row).cosine);
+        }
+        expect(min_cos > 0.99999 && d_status.download<std::uint32_t>(1U)[0] == 0U,
+               "prefill ceiling R=4096 parity failed");
+        std::cout << "[PASS] enqueue_moe_prefill ceiling R=4096 (L=256,I=256,E=32,K=16): min_cos="
+                  << std::setprecision(9) << min_cos << "\n" << std::fixed;
+    }
+}
+
 // ============================================================================================================
 // Benchmark: Real RTX PRO 6000 Blackwell (sm_120a) at exact Hy4.1-flash-INT4 geometry
 // ============================================================================================================
@@ -2512,14 +2851,168 @@ void run_wave_b1_benchmarks(std::mt19937& rng) {
     }
 }
 
+void run_prefill_r2048_benchmarks(std::mt19937& rng) {
+    cudaDeviceProp prop{};
+    ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
+    std::cout << "\n=== RTX PRO 6000 (sm_" << prop.major << prop.minor << ", "
+              << prop.multiProcessorCount << " SMs, L2=" << (prop.l2CacheSize >> 20)
+              << " MiB) int4_g128 Prefill Scaling Micro-Bench ===\n"
+              << std::fixed << std::setprecision(2);
+
+    constexpr std::uint32_t L = 1536U, I = 1536U, E = 512U, K = 16U;
+
+    // 1. CSR builder: Legacy serial t==0 scatter vs New warp-parallel local-rank scatter (R=128..4096, E=512, K=16)
+    std::cout << "\n-- [A] build_prefill_csr: Old Serial (t==0) vs New Warp-Parallel Local-Rank (E=512, K=16) --\n";
+    {
+        constexpr std::uint32_t kMaxR = 4096U;
+        std::vector<std::uint32_t> h_routes(std::size_t{kMaxR} * K);
+        std::uniform_int_distribution<std::uint32_t> edist(0U, E - 1U);
+        for (std::uint32_t& e : h_routes) e = edist(rng);
+        DevBuf d_routes(h_routes.size() * sizeof(std::uint32_t));
+        d_routes.upload(h_routes.data(), d_routes.bytes);
+        const std::size_t ws_bytes = cuda_g128::prefill_csr_workspace_bytes(kMaxR, K, E);
+        DevBuf d_csr_old(ws_bytes), d_csr_new(ws_bytes);
+
+        for (std::uint32_t R : {128U, 512U, 1024U, 2048U, 4096U}) {
+            const auto csr_old = cuda_g128::bind_prefill_csr_plan(d_csr_old.ptr, R, K, E);
+            const auto csr_new = cuda_g128::bind_prefill_csr_plan(d_csr_new.ptr, R, K, E);
+
+            const double us_old = bench_us(
+                [&] {
+                    serial_ref_build_prefill_csr_kernel<<<1, 256>>>(
+                        d_routes.as<std::uint32_t>(), R, K, E, csr_old, nullptr);
+                    ck(cudaGetLastError(), "serial csr");
+                },
+                5, 25);
+            const double us_new = bench_us(
+                [&] {
+                    ck(cuda_g128::enqueue_build_prefill_csr(
+                           d_routes.as<std::uint32_t>(), R, K, E, csr_new, nullptr),
+                       "parallel csr");
+                },
+                10, 50);
+
+            // Verify 0 diffs between legacy serial and new warp-parallel outputs.
+            const std::size_t assign = std::size_t{R} * K;
+            std::vector<std::uint32_t> r_old(assign), r_new(assign), s_old(assign), s_new(assign);
+            ck(cudaMemcpy(r_old.data(), csr_old.sorted_rows, assign * 4ULL, cudaMemcpyDeviceToHost), "d2h r_old");
+            ck(cudaMemcpy(r_new.data(), csr_new.sorted_rows, assign * 4ULL, cudaMemcpyDeviceToHost), "d2h r_new");
+            ck(cudaMemcpy(s_old.data(), csr_old.sorted_slots, assign * 4ULL, cudaMemcpyDeviceToHost), "d2h s_old");
+            ck(cudaMemcpy(s_new.data(), csr_new.sorted_slots, assign * 4ULL, cudaMemcpyDeviceToHost), "d2h s_new");
+            expect(r_old == r_new && s_old == s_new, "CSR bench old vs new mismatch at R=" + std::to_string(R));
+
+            std::cout << "  R=" << std::setw(4) << R << " (assign=" << std::setw(5) << assign << ")"
+                      << " | old_serial=" << std::setw(7) << us_old << " us"
+                      << " | new_parallel=" << std::setw(6) << us_new << " us"
+                      << " | speedup=" << std::setw(6) << (us_old / us_new) << "x"
+                      << " (41L saved: " << ((us_old - us_new) * 41.0 / 1000.0) << " ms)\n";
+        }
+    }
+
+    // 2. enqueue_moe_prefill scaling at R=128 vs R=512 vs R=2048 (full Hy4.1 E=512, L=1536, I=1536, K=16, 1.925 GB)
+    std::cout << "\n-- [B] enqueue_moe_prefill Scaling on Full 512-Expert Hy4.1 Layer (1.925 GB, Uniform Routing) --\n";
+    {
+        const std::size_t gu_row_bytes = g128::row_block_bytes(L);
+        const std::size_t dn_row_bytes = g128::row_block_bytes(I);
+        const std::size_t expert_bytes = (2ULL * I * gu_row_bytes) + (std::size_t{L} * dn_row_bytes);
+        const std::size_t total_gu_bytes = std::size_t{E} * 2U * I * gu_row_bytes;
+        const std::size_t total_dn_bytes = std::size_t{E} * L * dn_row_bytes;
+
+        constexpr std::uint32_t kMaxR = 2048U;
+        DevBuf d_gu(total_gu_bytes), d_dn(total_dn_bytes);
+        ck(cudaMemset(d_gu.ptr, 0x3C, total_gu_bytes), "memset gu r2048");
+        ck(cudaMemset(d_dn.ptr, 0x3C, total_dn_bytes), "memset dn r2048");
+
+        std::vector<float> h_x(std::size_t{kMaxR} * L, 0.25F);
+        std::vector<float> h_rw(std::size_t{kMaxR} * K, 1.0F / K);
+        DevBuf d_x(h_x.size() * 4ULL), d_rw(h_rw.size() * 4ULL),
+            d_act(std::size_t{kMaxR} * K * I * 4ULL), d_raw(std::size_t{kMaxR} * K * L * 4ULL),
+            d_comb(std::size_t{kMaxR} * L * 4ULL), d_routes(std::size_t{kMaxR} * K * 4ULL),
+            d_csr(cuda_g128::prefill_csr_workspace_bytes(kMaxR, K, E)), d_status(4ULL);
+        d_x.upload(h_x.data(), d_x.bytes);
+        d_rw.upload(h_rw.data(), d_rw.bytes);
+
+        cuda_g128::MoeBindings b{};
+        b.input = d_x.as<float>();
+        b.gate = d_gu.as<std::uint8_t>();
+        b.down = d_dn.as<std::uint8_t>();
+        b.routes = d_routes.as<std::uint32_t>();
+        b.route_weights = d_rw.as<float>();
+        b.act_scratch = d_act.as<float>();
+        b.rawdots = d_raw.as<float>();
+        b.combined = d_comb.as<float>();
+        b.status = d_status.as<std::uint32_t>();
+        b.fused_gate_up = true;
+        b.swiglu_limit = 10.0F;
+        b.combine_mode = cuda_g128::CombineMode::bf16_steps;
+
+        std::uniform_int_distribution<std::uint32_t> edist(0U, E - 1U);
+        double base_p2048_layer_ms = 0.0;
+        for (std::uint32_t R : {128U, 512U, 2048U}) {
+            std::vector<std::uint32_t> r_ids(std::size_t{R} * K);
+            std::vector<std::uint32_t> counts(E, 0U);
+            for (std::uint32_t r = 0U; r < R; ++r) {
+                for (std::uint32_t k = 0U; k < K; ++k) {
+                    std::uint32_t e = edist(rng);
+                    for (std::uint32_t p = 0U; p < k; ++p) {
+                        if (r_ids[std::size_t{r} * K + p] == e) {
+                            e = (e + 1U) % E;
+                            p = static_cast<std::uint32_t>(-1);
+                        }
+                    }
+                    r_ids[std::size_t{r} * K + k] = e;
+                    ++counts[e];
+                }
+            }
+            std::uint32_t unique = 0U, simt_experts = 0U, tc_experts = 0U;
+            for (std::uint32_t c : counts) {
+                if (c > 0U) {
+                    ++unique;
+                    if (c <= cuda_g128::kMaxUnionRows) ++simt_experts;
+                    else ++tc_experts;
+                }
+            }
+            d_routes.upload(r_ids.data(), r_ids.size() * sizeof(std::uint32_t));
+            const auto csr = cuda_g128::bind_prefill_csr_plan(d_csr.ptr, R, K, E);
+            const double us = bench_us(
+                [&] { ck(cuda_g128::enqueue_moe_prefill({L, I, E, K, R}, b, csr), "b pf scale"); },
+                3, 10);
+
+            const double chunks_for_2048 = 2048.0 / static_cast<double>(R);
+            const double call_ms = us / 1000.0;
+            const double p2048_layer_ms = call_ms * chunks_for_2048;
+            const double p2048_41L_ms = p2048_layer_ms * 41.0;
+            const double layer_wt_gb = (static_cast<double>(unique) * static_cast<double>(expert_bytes)) / 1e9;
+            const double p2048_41L_wt_gb = layer_wt_gb * chunks_for_2048 * 41.0;
+            const double eff_gbps = layer_wt_gb / (us * 1e-6);
+            const double flops = static_cast<double>(R) * K * (6.0 * L * I);
+            const double tflops = (flops / 1e12) / (us * 1e-6);
+            if (R == 128U) base_p2048_layer_ms = p2048_layer_ms;
+
+            std::cout << "  R=" << std::setw(4) << R << " (" << std::setw(2) << static_cast<int>(chunks_for_2048)
+                      << "x for p2048 | uniq=" << std::setw(3) << unique << ", TC=" << std::setw(3) << tc_experts
+                      << ", SIMT=" << std::setw(3) << simt_experts << "): "
+                      << std::setw(6) << call_ms << " ms/call"
+                      << " | p2048/L=" << std::setw(6) << p2048_layer_ms << " ms"
+                      << " | 41L=" << std::setw(7) << p2048_41L_ms << " ms"
+                      << " | 41L_wt=" << std::setw(6) << p2048_41L_wt_gb << " GB"
+                      << " | " << std::setw(6) << eff_gbps << " GB/s"
+                      << " | " << std::setw(5) << tflops << " TFLOP/s"
+                      << " | vs 16x128: " << (base_p2048_layer_ms / p2048_layer_ms) << "x\n";
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool check_only = false;
     bool wave_b1_only = false;
+    bool prefill_r2048_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check-only") == 0) check_only = true;
         if (std::strcmp(argv[i], "--wave-b1-bench") == 0) wave_b1_only = true;
+        if (std::strcmp(argv[i], "--prefill-r2048-bench") == 0) prefill_r2048_only = true;
     }
 
     int count = 0;
@@ -2537,9 +3030,17 @@ int main(int argc, char** argv) {
         test_dfly2_block_chain_parity(rng);
         test_wave_b1_dense_and_q8_a8_parity(rng);
         test_mla_ops_parity(rng);
+        test_int4_g128_prefill_r2048_scaling(rng);
         if (!check_only) {
-            if (!wave_b1_only) run_rtx_benchmarks(rng);
-            run_wave_b1_benchmarks(rng);
+            if (prefill_r2048_only) {
+                run_prefill_r2048_benchmarks(rng);
+            } else {
+                if (!wave_b1_only) {
+                    run_rtx_benchmarks(rng);
+                    run_prefill_r2048_benchmarks(rng);
+                }
+                run_wave_b1_benchmarks(rng);
+            }
         }
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << "\n";
