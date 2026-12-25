@@ -216,14 +216,20 @@ strix::spec::AutoVerifyPricing build_auto_pricing(const Hy4CudaForward& fwd,
         if (dw.lc_out != nullptr) draft_step_bytes += dw.lc_out->byte_size;
     }
 
+    const bool whole_g = fwd.whole_graphs_active();
+    const std::uint32_t draft_flush_launches = whole_g ? 115U : 130U;
+    const std::uint32_t draft_step_launches = whole_g ? 11U : 16U;
+    const std::uint32_t verify_launches = whole_g ? (fwd.engram_stats().has_value() ? 5U : 1U) : 130U;
+
     const auto moe_bytes = strix::spec::derive_moe_verify_bytes(tb);
-    const auto draft_bytes = strix::spec::derive_drafter_cost_bytes(draft_flush_bytes, draft_step_bytes, 130U, 16U);
+    const auto draft_bytes = strix::spec::derive_drafter_cost_bytes(
+        draft_flush_bytes, draft_step_bytes, draft_flush_launches, draft_step_launches);
     const auto dev_profile = build_cuda_device_profile(sc);
 
     strix::spec::PricingCalibration cal{};
     cal.bw_efficiency = 0.85;
     cal.launch_overhead_us = 4.0;
-    cal.verify_launches = 130U;
+    cal.verify_launches = verify_launches;
     return strix::spec::resolve_auto_verify_pricing(moe_bytes, draft_bytes, dev_profile, max_rows,
                                                     plain_probe_ms, nullptr, cal);
 }
@@ -739,11 +745,12 @@ int main(int argc, char** argv) {
                     to_mib(mem0.kv_cache_bytes), to_mib(mem0.workspace_bytes),
                     to_gib(mem0.nvml_used_bytes), to_gib(mem0.nvml_total_bytes), to_gib(mem0.nvml_free_bytes),
                     to_mib(mem0.host_rss_bytes));
-        std::printf("features: mma1_r2=%d dfly_head_mma1=%d screened_head=%d r1_dp4a=%d fused_hc=%d parallel_csr=%d(blocks=%u) graphs=%d\n",
+        std::printf("features: mma1_r2=%d dfly_head_mma1=%d screened_head=%d r1_dp4a=%d fused_hc=%d parallel_csr=%d(blocks=%u) graphs=%d whole_graphs=%d\n",
                     fwd.mma1_r2_active() ? 1 : 0, opts.dfly_lm_head_mma1 ? 1 : 0,
                     fwd.screened_head_active() ? 1 : 0, fwd.r1_dp4a_active() ? 1 : 0,
                     fwd.fused_hc_expand_active() ? 1 : 0, fwd.parallel_csr_active() ? 1 : 0,
-                    fwd.csr_max_blocks(), opts.enable_cuda_graphs ? 1 : 0);
+                    fwd.csr_max_blocks(), opts.enable_cuda_graphs ? 1 : 0,
+                    fwd.whole_graphs_active() ? 1 : 0);
         if (fwd.has_dfly()) {
             std::printf("dfly: %s\n", fwd.dfly_summary_line().c_str());
         } else {
