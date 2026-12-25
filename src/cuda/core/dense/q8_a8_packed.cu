@@ -33,15 +33,15 @@ constexpr unsigned kQ8Warps = 8, kChunkBytes = 32U * 34U, kChunkPad = 16U;
 
 __device__ __forceinline__ std::uint32_t lds_u32(const std::uint8_t* p) { return *reinterpret_cast<const std::uint32_t*>(p); }
 
-template <int R>
-__global__ void __launch_bounds__(kQ8Warps * 32)
+template <int R, bool Aligned16, unsigned Warps = kQ8Warps>
+__global__ void __launch_bounds__(Warps * 32)
 q8_0_a8_kernel(const std::uint8_t* __restrict__ weight, std::size_t row_bytes, std::uint32_t first, std::uint32_t count,
                std::uint32_t per_group, std::uint32_t k_offset, std::uint32_t width, const std::int8_t* __restrict__ codes,
                const float* __restrict__ deltas, std::uint32_t x_stride, float* __restrict__ out, std::uint32_t out_stride,
                bool accumulate) {
-    __shared__ __align__(16) std::uint8_t stage[kQ8Warps][kChunkBytes + kChunkPad];
+    __shared__ __align__(16) std::uint8_t stage[Warps][kChunkBytes + kChunkPad];
     const std::uint32_t wib = threadIdx.x / 32U, lane = threadIdx.x & 31U;
-    const std::uint32_t o = blockIdx.x * kQ8Warps + wib;
+    const std::uint32_t o = blockIdx.x * Warps + wib;
     const std::uint32_t groups = width / 32U;
     const std::uint8_t* wrow = o < count ? weight + std::size_t{first + o} * row_bytes + std::size_t{k_offset / 32U} * 34U
                                          : nullptr;
@@ -49,11 +49,13 @@ q8_0_a8_kernel(const std::uint8_t* __restrict__ weight, std::size_t row_bytes, s
     // Issue chunk 0's immutable weight prefetch before pdl_wait so HBM latency overlaps the preceding A8 quantize/norm.
     uint4 pf[3];
     auto prefetch = [&](std::uint32_t c0) {
-        const std::uint32_t n = groups - c0 < 32U ? groups - c0 : 32U, v16 = n * 34U / 16U;
-        const uint4* src = reinterpret_cast<const uint4*>(wrow + std::size_t{c0} * 34U);
+        if constexpr (Aligned16) {
+            const std::uint32_t n = groups - c0 < 32U ? groups - c0 : 32U, v16 = n * 34U / 16U;
+            const uint4* src = reinterpret_cast<const uint4*>(wrow + std::size_t{c0} * 34U);
 #pragma unroll
-        for (int k = 0; k < 3; ++k)
-            if (lane + 32U * k < v16) pf[k] = __ldg(src + lane + 32U * k);
+            for (int k = 0; k < 3; ++k)
+                if (lane + 32U * k < v16) pf[k] = __ldg(src + lane + 32U * k);
+        }
     };
     if (o < count) prefetch(0);
     (void)::strix::cuda_core::pdl_wait();
@@ -71,15 +73,39 @@ q8_0_a8_kernel(const std::uint8_t* __restrict__ weight, std::size_t row_bytes, s
     for (int r = 0; r < R; ++r) acc[r] = 0.0F;
     std::uint8_t* s = stage[wib];
     for (std::uint32_t c0 = 0; c0 < groups; c0 += 32U) {
-        const std::uint32_t n = groups - c0 < 32U ? groups - c0 : 32U, bytes = n * 34U, v16 = bytes / 16U;
-        __syncwarp();
+        const std::uint32_t n = groups - c0 < 32U ? groups - c0 : 32U, bytes = n * 34U;
+        if constexpr (Aligned16) {
+            const std::uint32_t v16 = bytes / 16U;
+            __syncwarp();
 #pragma unroll
-        for (int k = 0; k < 3; ++k)
-            if (lane + 32U * k < v16) reinterpret_cast<uint4*>(s)[lane + 32U * k] = pf[k];
-        for (std::uint32_t i = v16 * 8U + lane; i < bytes / 2U; i += 32U)  // tail of a partial chunk (n % 8 != 0)
-            reinterpret_cast<std::uint16_t*>(s)[i] = reinterpret_cast<const std::uint16_t*>(wrow + std::size_t{c0} * 34U)[i];
-        __syncwarp();
-        if (c0 + 32U < groups) prefetch(c0 + 32U);
+            for (int k = 0; k < 3; ++k)
+                if (lane + 32U * k < v16) reinterpret_cast<uint4*>(s)[lane + 32U * k] = pf[k];
+            for (std::uint32_t i = v16 * 8U + lane; i < bytes / 2U; i += 32U)  // tail of a partial chunk (n % 8 != 0)
+                reinterpret_cast<std::uint16_t*>(s)[i] =
+                    __ldg(reinterpret_cast<const std::uint16_t*>(wrow + std::size_t{c0} * 34U) + i);
+            __syncwarp();
+            if (c0 + 32U < groups) prefetch(c0 + 32U);
+        } else {
+            // Alignment-safe path for non-16B-aligned rows (e.g. MLA attn_k_b head_in=192 -> 204 B/row, 4B aligned).
+            const std::uint8_t* src_b = wrow + std::size_t{c0} * 34U;
+            __syncwarp();
+            if ((reinterpret_cast<std::uintptr_t>(src_b) & 3U) == 0U) {
+                const std::uint32_t v4 = bytes >> 2U;
+                const auto* src32 = reinterpret_cast<const std::uint32_t*>(src_b);
+                auto* dst32 = reinterpret_cast<std::uint32_t*>(s);
+                for (std::uint32_t i = lane; i < v4; i += 32U) dst32[i] = __ldg(src32 + i);
+                if ((bytes & 2U) != 0U && lane == 0U) {
+                    reinterpret_cast<std::uint16_t*>(s)[v4 * 2U] =
+                        __ldg(reinterpret_cast<const std::uint16_t*>(src_b) + v4 * 2U);
+                }
+            } else {
+                const std::uint32_t v2 = bytes >> 1U;
+                const auto* src16 = reinterpret_cast<const std::uint16_t*>(src_b);
+                auto* dst16 = reinterpret_cast<std::uint16_t*>(s);
+                for (std::uint32_t i = lane; i < v2; i += 32U) dst16[i] = __ldg(src16 + i);
+            }
+            __syncwarp();
+        }
         if (lane < n) {
             const std::uint32_t off = lane * 34U, cstart = off + 2U, base = cstart & ~3U, sh = (cstart & 3U) * 8U;
             const std::uint32_t dword = lds_u32(s + (off & ~3U));
@@ -122,12 +148,36 @@ q8_0_a8_kernel(const std::uint8_t* __restrict__ weight, std::size_t row_bytes, s
 template <int R>
 cudaError_t launch_q8(const PackedQ8A8Rows& v, std::uint32_t row0,
                       cudaStream_t stream) {
-    const dim3 grid((v.count + kQ8Warps - 1U) / kQ8Warps), block(kQ8Warps * 32U);
+    const std::uintptr_t w_base =
+        reinterpret_cast<std::uintptr_t>(v.weight + std::size_t{v.first} * v.weight_row_bytes +
+                                         std::size_t{v.k_offset / 32U} * 34U);
+    const bool aligned16 = ((w_base & 15U) == 0U) && ((v.weight_row_bytes & 15U) == 0U);
+    // Use 4 warps/CTA for R=1 medium-output shapes (e.g. out=3072 -> 768 CTAs instead of 384 on 188-SM Blackwell,
+    // avoiding the 8-CTA wave tail and raising warp residency/SM).
+    const bool use_warps4 = (R == 1) && (v.count >= 1024U) && (v.count <= 4096U);
+    const unsigned warps = use_warps4 ? 4U : kQ8Warps;
+    const dim3 grid((v.count + warps - 1U) / warps), block(warps * 32U);
+    const auto* codes = v.codes + std::size_t{row0} * v.x_stride;
+    const auto* deltas = v.deltas + std::size_t{row0} * v.x_stride / 32U;
+    auto* out = v.out + std::size_t{row0} * v.out_stride;
+    if (aligned16) {
+        if constexpr (R == 1) {
+            if (use_warps4) {
+                return ::strix::cuda_core::launch_pdl_smem_if(
+                    ::strix::cuda::arch::has_pdl(), q8_0_a8_kernel<1, true, 4U>, grid, block, 0U, stream,
+                    v.weight, v.weight_row_bytes, v.first, v.count, v.per_group, v.k_offset, v.width,
+                    codes, deltas, v.x_stride, out, v.out_stride, v.accumulate);
+            }
+        }
+        return ::strix::cuda_core::launch_pdl_smem_if(
+            ::strix::cuda::arch::has_pdl(), q8_0_a8_kernel<R, true, kQ8Warps>, grid, block, 0U, stream,
+            v.weight, v.weight_row_bytes, v.first, v.count, v.per_group, v.k_offset, v.width,
+            codes, deltas, v.x_stride, out, v.out_stride, v.accumulate);
+    }
     return ::strix::cuda_core::launch_pdl_smem_if(
-        ::strix::cuda::arch::has_pdl(), q8_0_a8_kernel<R>, grid, block, 0U, stream,
+        ::strix::cuda::arch::has_pdl(), q8_0_a8_kernel<R, false, kQ8Warps>, grid, block, 0U, stream,
         v.weight, v.weight_row_bytes, v.first, v.count, v.per_group, v.k_offset, v.width,
-        v.codes + std::size_t{row0} * v.x_stride, v.deltas + std::size_t{row0} * v.x_stride / 32U, v.x_stride,
-        v.out + std::size_t{row0} * v.out_stride, v.out_stride, v.accumulate);
+        codes, deltas, v.x_stride, out, v.out_stride, v.accumulate);
 }
 
 }  // namespace

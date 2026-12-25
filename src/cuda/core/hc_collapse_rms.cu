@@ -201,9 +201,90 @@ __global__ __launch_bounds__(256) void hc_expand_kernel(
                                       m[Streams + k], comb, Streams, ExpandStore);
 }
 
-template <bool HasPost, bool HasComb, ::strix::hc::Store CollapseStore,
-          ::strix::hc::MixEpsilon MixEps, ::strix::ops::norm::OutputForm NormForm>
-cudaError_t launch_fused_typed(const FusedHcRmsView& v, cudaStream_t s) {
+template <unsigned Streams, bool HasPrevComb, ::strix::hc::Store ExpandStore,
+          unsigned NextMixRows, bool NextFnIsF16>
+__global__ __launch_bounds__(32U * (NextMixRows + 1U)) void hc_expand_mix_partial_kernel(
+    const float* __restrict__ sub, const float* residual, const float* __restrict__ prev_mixes,
+    const void* __restrict__ next_fn, unsigned hidden, unsigned rows, unsigned chunks, unsigned row_tile,
+    float* stream_out, float* __restrict__ next_partial) {
+    constexpr unsigned prev_mix_rows = HasPrevComb ? (2U * Streams + Streams * Streams) : (2U * Streams);
+    constexpr unsigned mix_waves = NextMixRows + 1U;
+    constexpr unsigned block_threads = kWave * mix_waves;
+
+    // Double-buffered chunk tile [2][640] (5,120 B) so each row requires only one __syncthreads().
+    __shared__ float s_x[2][kChunk];
+
+    const unsigned m = threadIdx.x / kWave;
+    const unsigned l = threadIdx.x % kWave;
+    const unsigned n = Streams * hidden;
+    const unsigned c = blockIdx.x;
+    const unsigned r0 = blockIdx.y * row_tile;
+    const unsigned c0 = c * kChunk;
+    const unsigned len = (c0 + kChunk < n) ? kChunk : (n - c0);
+    const unsigned k_count = len / kWave;
+    const bool squares = (m == NextMixRows);
+
+    float f[kChunkK];
+#pragma unroll
+    for (unsigned k = 0; k < kChunkK; ++k) {
+        f[k] = (!squares && k < k_count)
+                   ? load_fn<NextFnIsF16>(next_fn, static_cast<std::size_t>(m) * n + c0 + k * kWave + l)
+                   : 0.0F;
+    }
+
+    const unsigned r_end = (r0 + row_tile < rows) ? (r0 + row_tile) : rows;
+    const unsigned k0 = c0 / hidden;
+    const unsigned i0 = c0 - k0 * hidden;
+    const bool fast_div = (hidden >= kChunk);
+    for (unsigned r = r0; r < r_end; ++r) {
+        float* sx = s_x[(r - r0) & 1U];
+        const float* sub_r = sub + static_cast<std::size_t>(r) * hidden;
+        const float* res_r = residual + static_cast<std::size_t>(r) * n;
+        const float* pm = prev_mixes + static_cast<std::size_t>(r) * prev_mix_rows;
+        const float* comb = HasPrevComb ? (pm + 2U * Streams) : nullptr;
+        float* out_r = stream_out + static_cast<std::size_t>(r) * n + c0;
+
+        for (unsigned t = threadIdx.x; t < len; t += block_threads) {
+            unsigned k_stream;
+            unsigned i;
+            if (fast_div) {
+                i = i0 + t;
+                k_stream = k0;
+                if (i >= hidden) {
+                    i -= hidden;
+                    ++k_stream;
+                }
+            } else {
+                const unsigned flat_idx = c0 + t;
+                k_stream = flat_idx / hidden;
+                i = flat_idx % hidden;
+            }
+            const float val = ::strix::hc::expand_at(sub_r[i], res_r, hidden, i, k_stream,
+                                                     pm[Streams + k_stream], comb, Streams, ExpandStore);
+            out_r[t] = val;
+            sx[t] = val;
+        }
+        __syncthreads();
+
+        float xv[kChunkK];
+#pragma unroll
+        for (unsigned k = 0; k < kChunkK; ++k) {
+            xv[k] = (k < k_count) ? sx[k * kWave + l] : 0.0F;
+        }
+        float acc = 0.0F;
+#pragma unroll
+        for (unsigned k = 0; k < kChunkK; ++k) {
+            if (k < k_count) acc = acc + (squares ? xv[k] : f[k]) * xv[k];
+        }
+        acc = warp_butterfly(acc);
+        if (l == 0U) {
+            next_partial[(static_cast<std::size_t>(r) * mix_waves + m) * chunks + c] = acc;
+        }
+    }
+}
+
+template <bool HasPost, bool HasComb>
+cudaError_t launch_mix_partial_typed(const FusedHcRmsView& v, cudaStream_t s) {
     constexpr unsigned kStreams = 4U;
     constexpr unsigned kMixRows = kStreams + (HasPost ? kStreams : 0U) + ((HasPost && HasComb) ? 16U : 0U);
     const unsigned flat = kStreams * v.spec.hidden;
@@ -217,8 +298,15 @@ cudaError_t launch_fused_typed(const FusedHcRmsView& v, cudaStream_t s) {
         hc_mix_partial_kernel<kStreams, kMixRows, false><<<part_grid, part_block, 0, s>>>(
             v.stream, v.fn_f32, v.spec.hidden, v.rows, chunks, v.partial);
     }
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+    return cudaGetLastError();
+}
 
+template <bool HasPost, bool HasComb, ::strix::hc::Store CollapseStore,
+          ::strix::hc::MixEpsilon MixEps, ::strix::ops::norm::OutputForm NormForm>
+cudaError_t launch_collapse_rms_typed(const FusedHcRmsView& v, cudaStream_t s) {
+    constexpr unsigned kStreams = 4U;
+    const unsigned flat = kStreams * v.spec.hidden;
+    const unsigned chunks = (flat + kChunk - 1U) / kChunk;
     const std::size_t smem = static_cast<std::size_t>(v.spec.hidden) * sizeof(float);
     hc_mix_collapse_rms_kernel<kStreams, HasPost, HasComb, CollapseStore, MixEps, NormForm>
         <<<dim3(v.rows), dim3(kRmsLanes), smem, s>>>(
@@ -232,10 +320,10 @@ template <bool HasPost, bool HasComb, ::strix::hc::Store CollapseStore, ::strix:
 cudaError_t dispatch_norm_form(const FusedHcRmsView& v, cudaStream_t s) {
     using ::strix::ops::norm::OutputForm;
     if (v.norm_form == OutputForm::bf16_double)
-        return launch_fused_typed<HasPost, HasComb, CollapseStore, MixEps, OutputForm::bf16_double>(v, s);
+        return launch_collapse_rms_typed<HasPost, HasComb, CollapseStore, MixEps, OutputForm::bf16_double>(v, s);
     if (v.norm_form == OutputForm::bf16_once)
-        return launch_fused_typed<HasPost, HasComb, CollapseStore, MixEps, OutputForm::bf16_once>(v, s);
-    return launch_fused_typed<HasPost, HasComb, CollapseStore, MixEps, OutputForm::plain>(v, s);
+        return launch_collapse_rms_typed<HasPost, HasComb, CollapseStore, MixEps, OutputForm::bf16_once>(v, s);
+    return launch_collapse_rms_typed<HasPost, HasComb, CollapseStore, MixEps, OutputForm::plain>(v, s);
 }
 
 template <bool HasPost, bool HasComb, ::strix::hc::Store CollapseStore>
@@ -246,31 +334,150 @@ cudaError_t dispatch_mix_eps(const FusedHcRmsView& v, cudaStream_t s) {
 }
 
 template <bool HasPost, bool HasComb>
-cudaError_t dispatch_store(const FusedHcRmsView& v, cudaStream_t s) {
+cudaError_t dispatch_collapse_rms(const FusedHcRmsView& v, cudaStream_t s) {
     if (v.spec.store == ::strix::hc::Store::bf16)
         return dispatch_mix_eps<HasPost, HasComb, ::strix::hc::Store::bf16>(v, s);
     return dispatch_mix_eps<HasPost, HasComb, ::strix::hc::Store::f32>(v, s);
 }
 
-}  // namespace
+template <bool HasPrevComb, ::strix::hc::Store ExpandStore, unsigned NextMixRows>
+cudaError_t launch_expand_mix_partial_typed(const HcExpandMixPartialView& v, cudaStream_t s) {
+    constexpr unsigned kStreams = 4U;
+    const unsigned flat = kStreams * v.next_spec.hidden;
+    const unsigned chunks = (flat + kChunk - 1U) / kChunk;
+    // Spread rows across grid.y for decode/verify (R<=8 -> 1 row/CTA -> up to 160 CTAs for hidden=3072, 1 barrier)
+    // and medium batches (R<=32 -> 2 rows/CTA -> up to 320 CTAs), keeping next_fn L2-hot across CTAs.
+    const unsigned row_tile = (v.rows <= 8U) ? 1U : ((v.rows <= 32U) ? 2U : kMixTile);
+    const dim3 part_grid(chunks, (v.rows + row_tile - 1U) / row_tile);
+    const dim3 part_block(kWave * (NextMixRows + 1U));
+    if (v.next_spec.fn == ::strix::hc::FnType::f16) {
+        hc_expand_mix_partial_kernel<kStreams, HasPrevComb, ExpandStore, NextMixRows, true>
+            <<<part_grid, part_block, 0, s>>>(v.sub, v.residual, v.prev_mixes, v.next_fn_f16,
+                                              v.next_spec.hidden, v.rows, chunks, row_tile, v.stream_out,
+                                              v.next_partial);
+    } else {
+        hc_expand_mix_partial_kernel<kStreams, HasPrevComb, ExpandStore, NextMixRows, false>
+            <<<part_grid, part_block, 0, s>>>(v.sub, v.residual, v.prev_mixes, v.next_fn_f32,
+                                              v.next_spec.hidden, v.rows, chunks, row_tile, v.stream_out,
+                                              v.next_partial);
+    }
+    return cudaGetLastError();
+}
 
-cudaError_t enqueue_mix_collapse_rms(const FusedHcRmsView& v, cudaStream_t cuda_stream) {
+template <bool HasPrevComb, ::strix::hc::Store ExpandStore>
+cudaError_t dispatch_expand_next_site(const HcExpandMixPartialView& v, cudaStream_t s) {
+    if (v.next_spec.site == ::strix::hc::Site::head) {
+        return launch_expand_mix_partial_typed<HasPrevComb, ExpandStore, 4U>(v, s);
+    }
+    if (v.next_spec.comb == ::strix::hc::Comb::sinkhorn) {
+        return launch_expand_mix_partial_typed<HasPrevComb, ExpandStore, 24U>(v, s);
+    }
+    return launch_expand_mix_partial_typed<HasPrevComb, ExpandStore, 8U>(v, s);
+}
+
+template <bool HasPrevComb>
+cudaError_t dispatch_expand_store(const HcExpandMixPartialView& v, cudaStream_t s) {
+    if (v.expand_spec.store == ::strix::hc::Store::bf16)
+        return dispatch_expand_next_site<HasPrevComb, ::strix::hc::Store::bf16>(v, s);
+    return dispatch_expand_next_site<HasPrevComb, ::strix::hc::Store::f32>(v, s);
+}
+
+bool valid_fused_rms_view(const FusedHcRmsView& v) {
     if (!v.spec.valid() || v.spec.streams != 4U || v.spec.hidden == 0U || v.spec.hidden > 8192U ||
         (v.spec.flat() % kWave) != 0U || v.rows == 0U ||
         v.stream == nullptr || v.base == nullptr || v.scale == nullptr ||
         v.partial == nullptr || v.mixes == nullptr || v.output == nullptr) {
+        return false;
+    }
+    if (v.spec.fn == ::strix::hc::FnType::f16 && v.fn_f16 == nullptr) return false;
+    if (v.spec.fn == ::strix::hc::FnType::f32 && v.fn_f32 == nullptr) return false;
+    return true;
+}
+
+cudaError_t enqueue_collapse_rms_only(const FusedHcRmsView& v, cudaStream_t cuda_stream) {
+    if (v.spec.site == ::strix::hc::Site::head) {
+        return dispatch_collapse_rms<false, false>(v, cuda_stream);
+    }
+    if (v.spec.comb == ::strix::hc::Comb::sinkhorn) {
+        return dispatch_collapse_rms<true, true>(v, cuda_stream);
+    }
+    return dispatch_collapse_rms<true, false>(v, cuda_stream);
+}
+
+}  // namespace
+
+cudaError_t enqueue_hc_mix_partial(const FusedHcRmsView& v, cudaStream_t cuda_stream) {
+    if (!v.spec.valid() || v.spec.streams != 4U || v.spec.hidden == 0U || v.spec.hidden > 8192U ||
+        (v.spec.flat() % kWave) != 0U || v.rows == 0U || v.stream == nullptr || v.partial == nullptr) {
         return cudaErrorInvalidValue;
     }
     if (v.spec.fn == ::strix::hc::FnType::f16 && v.fn_f16 == nullptr) return cudaErrorInvalidValue;
     if (v.spec.fn == ::strix::hc::FnType::f32 && v.fn_f32 == nullptr) return cudaErrorInvalidValue;
 
     if (v.spec.site == ::strix::hc::Site::head) {
-        return dispatch_store<false, false>(v, cuda_stream);
+        return launch_mix_partial_typed<false, false>(v, cuda_stream);
     }
     if (v.spec.comb == ::strix::hc::Comb::sinkhorn) {
-        return dispatch_store<true, true>(v, cuda_stream);
+        return launch_mix_partial_typed<true, true>(v, cuda_stream);
     }
-    return dispatch_store<true, false>(v, cuda_stream);
+    return launch_mix_partial_typed<true, false>(v, cuda_stream);
+}
+
+cudaError_t enqueue_mix_collapse_rms(const FusedHcRmsView& v, cudaStream_t cuda_stream) {
+    if (!valid_fused_rms_view(v)) {
+        return cudaErrorInvalidValue;
+    }
+    if (const cudaError_t e = enqueue_hc_mix_partial(v, cuda_stream); e != cudaSuccess) return e;
+    return enqueue_collapse_rms_only(v, cuda_stream);
+}
+
+cudaError_t enqueue_hc_expand_mix_partial(const HcExpandMixPartialView& v, cudaStream_t cuda_stream) {
+    if (!v.expand_spec.valid() || !v.next_spec.valid() ||
+        v.expand_spec.streams != 4U || v.next_spec.streams != 4U ||
+        v.expand_spec.site != ::strix::hc::Site::sublayer ||
+        v.expand_spec.hidden != v.next_spec.hidden ||
+        v.next_spec.hidden == 0U || v.next_spec.hidden > 8192U ||
+        (v.next_spec.flat() % kWave) != 0U || v.rows == 0U ||
+        v.sub == nullptr || v.residual == nullptr || v.prev_mixes == nullptr ||
+        v.stream_out == nullptr || v.next_partial == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    if (v.expand_spec.comb == ::strix::hc::Comb::sinkhorn && v.stream_out == v.residual) {
+        return cudaErrorInvalidValue;
+    }
+    if (v.next_spec.fn == ::strix::hc::FnType::f16 && v.next_fn_f16 == nullptr) return cudaErrorInvalidValue;
+    if (v.next_spec.fn == ::strix::hc::FnType::f32 && v.next_fn_f32 == nullptr) return cudaErrorInvalidValue;
+
+    if (v.expand_spec.comb == ::strix::hc::Comb::sinkhorn) {
+        return dispatch_expand_store<true>(v, cuda_stream);
+    }
+    return dispatch_expand_store<false>(v, cuda_stream);
+}
+
+cudaError_t enqueue_hc_expand_mix_collapse_rms(const ::strix::hc::Spec& expand_spec,
+                                               const float* sub, const float* residual,
+                                               const float* prev_mixes, float* stream_out,
+                                               const FusedHcRmsView& next_view,
+                                               cudaStream_t cuda_stream) {
+    if (stream_out == nullptr) return cudaErrorInvalidValue;
+    if (next_view.stream != nullptr && next_view.stream != stream_out) return cudaErrorInvalidValue;
+    FusedHcRmsView bound = next_view;
+    bound.stream = stream_out;
+    if (!valid_fused_rms_view(bound)) return cudaErrorInvalidValue;
+
+    HcExpandMixPartialView ev{};
+    ev.expand_spec = expand_spec;
+    ev.next_spec = bound.spec;
+    ev.rows = bound.rows;
+    ev.sub = sub;
+    ev.residual = residual;
+    ev.prev_mixes = prev_mixes;
+    ev.next_fn_f32 = bound.fn_f32;
+    ev.next_fn_f16 = bound.fn_f16;
+    ev.stream_out = stream_out;
+    ev.next_partial = bound.partial;
+    if (const cudaError_t e = enqueue_hc_expand_mix_partial(ev, cuda_stream); e != cudaSuccess) return e;
+    return enqueue_collapse_rms_only(bound, cuda_stream);
 }
 
 cudaError_t enqueue_hc_expand(const ::strix::hc::Spec& spec, std::uint32_t rows,

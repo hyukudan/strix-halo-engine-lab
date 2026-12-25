@@ -9,11 +9,15 @@
 //      (L=1536, I=1536, E=512, K=16, hidden=3072, Engram 16x96).
 
 #include "cuda/core/block_chain.cuh"
+#include "cuda/core/dense/q8_a8_packed.cuh"
+#include "cuda/core/dense/row_dot.cuh"
 #include "cuda/core/engram_row_prep.cuh"
 #include "cuda/core/hc_collapse_rms.cuh"
 #include "cuda/core/int4_g128.cuh"
+#include "cuda/core/mla_ops.cuh"
 #include "moe_core/grouped_int4_g128.hpp"
 #include "ops/norm/reference.hpp"
+#include "strix/cuda_core/dense.hpp"
 #include "strix/engram/row_prep.hpp"
 #include "strix/hc/hc_ref.hpp"
 #include "strix/hy4/presets.hpp"
@@ -49,6 +53,9 @@ namespace cuda_g128 = strix::cuda::core::int4_g128;
 namespace cuda_hc = strix::cuda::core::hc;
 namespace cuda_engram = strix::cuda::core::engram;
 namespace cuda_bc = strix::cuda::core::block_chain;
+namespace cuda_mla = strix::cuda::core::mla_ops;
+namespace cuda_q8a8 = strix::cuda::core::dense;
+namespace cc = strix::cuda_core;
 namespace a8 = strix::moe_q4k_a8;
 namespace eu = strix::moe::expert_union;
 
@@ -681,6 +688,161 @@ void test_fused_hc_parity(std::mt19937& rng) {
     sink_spec.comb_eps = 1e-6F;
     sink_spec.norm_eps = 1e-5F;
     check_hc(sink_spec, strix::ops::norm::OutputForm::plain, 4U, "Fused HC Sinkhorn mHC F16 R=4 (hidden=3072)");
+
+    // Test 3B: Fused hc_expand_mix_partial & hc_expand_mix_collapse_rms vs separate hc_expand + hc_mix_partial / mix_collapse_rms (0 ULP).
+    auto check_expand_mix_fused = [&](const strix::hc::Spec& expand_spec, const strix::hc::Spec& next_spec,
+                                      strix::ops::norm::OutputForm norm_form, std::uint32_t R,
+                                      bool test_inplace, const char* label) {
+        const std::size_t flat = expand_spec.flat();
+        const std::uint32_t prev_mix_rows = expand_spec.mix_rows();
+        const std::uint32_t next_mix_rows = next_spec.mix_rows();
+        const std::size_t part_floats = cuda_hc::mix_partial_floats(next_spec, R);
+
+        std::vector<float> sub(std::size_t{R} * expand_spec.hidden);
+        std::vector<float> residual(std::size_t{R} * flat);
+        std::vector<float> prev_mixes(std::size_t{R} * prev_mix_rows);
+        std::vector<float> next_fn_f32(next_spec.fn == strix::hc::FnType::f32 ? std::size_t{next_mix_rows} * flat : 0U);
+        std::vector<std::uint16_t> next_fn_f16(next_spec.fn == strix::hc::FnType::f16 ? std::size_t{next_mix_rows} * flat : 0U);
+        std::vector<float> next_base(next_mix_rows), next_scale(next_spec.scale_count()), next_gain(next_spec.hidden);
+
+        for (float& v : sub) v = (expand_spec.store == strix::hc::Store::bf16) ? strix::numeric::round_to_bf16(nd(rng)) : nd(rng);
+        for (float& v : residual) v = (expand_spec.store == strix::hc::Store::bf16) ? strix::numeric::round_to_bf16(nd(rng)) : nd(rng);
+        for (float& v : prev_mixes) v = 0.25F + 0.15F * nd(rng);
+        for (float& v : next_fn_f32) v = nd(rng) * 0.05F;
+        for (std::uint16_t& h : next_fn_f16) {
+            std::uint16_t bits = 0U;
+            strix::weight::ieee_half::encode_finite(nd(rng) * 0.05F, bits);
+            h = bits;
+        }
+        for (float& v : next_base) v = nd(rng) * 0.2F;
+        for (float& v : next_scale) v = 0.25F + std::abs(nd(rng)) * 0.1F;
+        for (float& v : next_gain) v = 0.8F + std::abs(nd(rng)) * 0.4F;
+        const float rms_eps = 1e-5F;
+
+        DevBuf d_sub(sub.size() * 4ULL), d_res(residual.size() * 4ULL), d_pmix(prev_mixes.size() * 4ULL),
+            d_fn(next_spec.fn == strix::hc::FnType::f16 ? next_fn_f16.size() * 2ULL : next_fn_f32.size() * 4ULL),
+            d_base(next_base.size() * 4ULL), d_scale(next_scale.size() * 4ULL), d_gain(next_gain.size() * 4ULL);
+        d_sub.upload(sub.data(), d_sub.bytes);
+        d_res.upload(residual.data(), d_res.bytes);
+        d_pmix.upload(prev_mixes.data(), d_pmix.bytes);
+        if (next_spec.fn == strix::hc::FnType::f16) d_fn.upload(next_fn_f16.data(), d_fn.bytes);
+        else d_fn.upload(next_fn_f32.data(), d_fn.bytes);
+        d_base.upload(next_base.data(), d_base.bytes);
+        d_scale.upload(next_scale.data(), d_scale.bytes);
+        d_gain.upload(next_gain.data(), d_gain.bytes);
+
+        // Reference: separate enqueue_hc_expand + enqueue_hc_mix_partial + enqueue_mix_collapse_rms.
+        DevBuf d_ref_stream(residual.size() * 4ULL), d_ref_part(part_floats * 4ULL),
+            d_ref_mix(std::size_t{R} * next_mix_rows * 4ULL), d_ref_col(std::size_t{R} * next_spec.hidden * 4ULL),
+            d_ref_out(std::size_t{R} * next_spec.hidden * 4ULL);
+        ck(cuda_hc::enqueue_hc_expand(expand_spec, R, d_sub.as<float>(), d_res.as<float>(), d_pmix.as<float>(),
+                                      d_ref_stream.as<float>()),
+           "ref hc_expand");
+        cuda_hc::FusedHcRmsView ref_v{};
+        ref_v.spec = next_spec;
+        ref_v.mix_epsilon = strix::hc::MixEpsilon::inside_sqrt;
+        ref_v.norm_form = norm_form;
+        ref_v.rows = R;
+        ref_v.stream = d_ref_stream.as<float>();
+        ref_v.fn_f32 = next_spec.fn == strix::hc::FnType::f32 ? d_fn.as<float>() : nullptr;
+        ref_v.fn_f16 = next_spec.fn == strix::hc::FnType::f16 ? d_fn.as<std::uint16_t>() : nullptr;
+        ref_v.base = d_base.as<float>();
+        ref_v.scale = d_scale.as<float>();
+        ref_v.gain = d_gain.as<float>();
+        ref_v.rms_eps = rms_eps;
+        ref_v.partial = d_ref_part.as<float>();
+        ref_v.mixes = d_ref_mix.as<float>();
+        ref_v.output = d_ref_out.as<float>();
+        ref_v.collapsed_out = d_ref_col.as<float>();
+        ck(cuda_hc::enqueue_mix_collapse_rms(ref_v), "ref mix_collapse_rms");
+        ck(cudaDeviceSynchronize(), "ref expand_mix sync");
+
+        const auto ref_stream_h = d_ref_stream.download<float>(residual.size());
+        const auto ref_part_h = d_ref_part.download<float>(part_floats);
+        const auto ref_mix_h = d_ref_mix.download<float>(std::size_t{R} * next_mix_rows);
+        const auto ref_col_h = d_ref_col.download<float>(std::size_t{R} * next_spec.hidden);
+        const auto ref_out_h = d_ref_out.download<float>(std::size_t{R} * next_spec.hidden);
+
+        // Candidate 1: standalone fused enqueue_hc_expand_mix_partial.
+        DevBuf d_got_stream(residual.size() * 4ULL), d_got_part(part_floats * 4ULL);
+        cuda_hc::HcExpandMixPartialView ev{};
+        ev.expand_spec = expand_spec;
+        ev.next_spec = next_spec;
+        ev.rows = R;
+        ev.sub = d_sub.as<float>();
+        ev.residual = d_res.as<float>();
+        ev.prev_mixes = d_pmix.as<float>();
+        ev.next_fn_f32 = ref_v.fn_f32;
+        ev.next_fn_f16 = ref_v.fn_f16;
+        ev.stream_out = d_got_stream.as<float>();
+        ev.next_partial = d_got_part.as<float>();
+        ck(cuda_hc::enqueue_hc_expand_mix_partial(ev), "fused hc_expand_mix_partial");
+        ck(cudaDeviceSynchronize(), "fused expand_mix_partial sync");
+        const auto p_stream = compare_f32(ref_stream_h, d_got_stream.download<float>(residual.size()));
+        const auto p_part = compare_f32(ref_part_h, d_got_part.download<float>(part_floats));
+
+        // Candidate 2: full fused boundary enqueue_hc_expand_mix_collapse_rms.
+        DevBuf d_f2_stream(residual.size() * 4ULL), d_f2_part(part_floats * 4ULL),
+            d_f2_mix(std::size_t{R} * next_mix_rows * 4ULL), d_f2_col(std::size_t{R} * next_spec.hidden * 4ULL),
+            d_f2_out(std::size_t{R} * next_spec.hidden * 4ULL);
+        cuda_hc::FusedHcRmsView f2_v = ref_v;
+        f2_v.stream = d_f2_stream.as<float>();
+        f2_v.partial = d_f2_part.as<float>();
+        f2_v.mixes = d_f2_mix.as<float>();
+        f2_v.collapsed_out = d_f2_col.as<float>();
+        f2_v.output = d_f2_out.as<float>();
+        ck(cuda_hc::enqueue_hc_expand_mix_collapse_rms(expand_spec, d_sub.as<float>(), d_res.as<float>(),
+                                                      d_pmix.as<float>(), d_f2_stream.as<float>(), f2_v),
+           "fused hc_expand_mix_collapse_rms");
+        ck(cudaDeviceSynchronize(), "fused expand_mix_collapse_rms sync");
+        const auto p_f2_stream = compare_f32(ref_stream_h, d_f2_stream.download<float>(residual.size()));
+        const auto p_f2_mix = compare_f32(ref_mix_h, d_f2_mix.download<float>(std::size_t{R} * next_mix_rows));
+        const auto p_f2_col = compare_f32(ref_col_h, d_f2_col.download<float>(std::size_t{R} * next_spec.hidden));
+        const auto p_f2_out = compare_f32(ref_out_h, d_f2_out.download<float>(std::size_t{R} * next_spec.hidden));
+
+        std::size_t inplace_diffs = 0U;
+        if (test_inplace) {
+            DevBuf d_inp(residual.size() * 4ULL), d_inp_part(part_floats * 4ULL);
+            d_inp.upload(residual.data(), d_inp.bytes);
+            cuda_hc::HcExpandMixPartialView iv = ev;
+            iv.residual = d_inp.as<float>();
+            iv.stream_out = d_inp.as<float>();
+            iv.next_partial = d_inp_part.as<float>();
+            if (expand_spec.comb == strix::hc::Comb::sinkhorn) {
+                const cudaError_t rej = cuda_hc::enqueue_hc_expand_mix_partial(iv);
+                expect(rej == cudaErrorInvalidValue, std::string(label) + ": sinkhorn in-place must be rejected");
+            } else {
+                ck(cuda_hc::enqueue_hc_expand_mix_partial(iv), "fused in-place identity");
+                ck(cudaDeviceSynchronize(), "fused in-place sync");
+                inplace_diffs = compare_f32(ref_stream_h, d_inp.download<float>(residual.size())).bit_diffs +
+                                compare_f32(ref_part_h, d_inp_part.download<float>(part_floats)).bit_diffs;
+                expect(inplace_diffs == 0U, std::string(label) + ": in-place identity 0 ULP failed");
+            }
+        }
+
+        expect(p_stream.bit_diffs == 0U && p_part.bit_diffs == 0U &&
+                   p_f2_stream.bit_diffs == 0U && p_f2_mix.bit_diffs == 0U &&
+                   p_f2_col.bit_diffs == 0U && p_f2_out.bit_diffs == 0U,
+               std::string(label) + ": 0 ULP failed (stream=" + std::to_string(p_stream.bit_diffs) +
+                   " part=" + std::to_string(p_part.bit_diffs) + " mix=" + std::to_string(p_f2_mix.bit_diffs) +
+                   " col=" + std::to_string(p_f2_col.bit_diffs) + " out=" + std::to_string(p_f2_out.bit_diffs) + ")");
+        std::cout << "[PASS] " << label << ": stream_diffs=" << p_stream.bit_diffs
+                  << " part_diffs=" << p_part.bit_diffs << " mix_diffs=" << p_f2_mix.bit_diffs
+                  << " rms_diffs=" << p_f2_out.bit_diffs << " inplace_diffs=" << inplace_diffs << "\n";
+    };
+
+    const auto hy4_sub = strix::hy4::preset::hc_spec(strix::hc::Site::sublayer);
+    const auto hy4_head = strix::hy4::preset::hc_spec(strix::hc::Site::head);
+    check_expand_mix_fused(hy4_sub, hy4_sub, strix::ops::norm::OutputForm::bf16_double, 1U, true,
+                           "Fused HC expand->mix_partial Hy4 sub->sub R=1");
+    check_expand_mix_fused(hy4_sub, hy4_sub, strix::ops::norm::OutputForm::bf16_double, 8U, true,
+                           "Fused HC expand->mix_partial Hy4 sub->sub R=8");
+    check_expand_mix_fused(hy4_sub, hy4_sub, strix::ops::norm::OutputForm::bf16_double, 11U, false,
+                           "Fused HC expand->mix_partial Hy4 sub->sub R=11 (multi-tile)");
+    check_expand_mix_fused(hy4_sub, hy4_head, strix::ops::norm::OutputForm::bf16_double, 4U, false,
+                           "Fused HC expand->mix_partial Hy4 sub->head R=4");
+    check_expand_mix_fused(sink_spec, sink_spec, strix::ops::norm::OutputForm::plain, 4U, true,
+                           "Fused HC expand->mix_partial Sinkhorn mHC F16 R=4");
 }
 
 // ============================================================================================================
@@ -958,6 +1120,325 @@ void test_dfly2_block_chain_parity(std::mt19937& rng) {
 }
 
 // ============================================================================================================
+// Test 6 (Wave-B1): 512-row BF16 Router full-SM parity, DenseArith::mma1 (R=2..8) parity, and q8_0_a8 R=1 parity
+// ============================================================================================================
+
+template <int R, int ORO, bool UseFma>
+__global__ void __launch_bounds__(256)
+audit_dot_bf16_kernel(const std::uint16_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
+                      std::uint32_t in, std::uint32_t out, std::uint32_t rows) {
+    const std::uint32_t g = blockIdx.x * 8U + (threadIdx.x >> 5);
+    const std::uint32_t o0 = g * ORO;
+    if (o0 >= out) return;
+    const int lane = static_cast<int>(threadIdx.x & 31U);
+    float acc[ORO][R];
+#pragma unroll
+    for (int oi = 0; oi < ORO; ++oi)
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[oi][r] = 0.0F;
+    strix::cuda_core::row_dot::dot_bf16<R, ORO, UseFma>(
+        w + static_cast<std::size_t>(o0) * in, in, x, in, rows, lane, acc, false);
+#pragma unroll
+    for (int oi = 0; oi < ORO; ++oi) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float v = strix::cuda_core::warp_sum_xor(acc[oi][r]);
+            if (lane == 0 && static_cast<std::uint32_t>(r) < rows) {
+                y[static_cast<std::size_t>(r) * out + (o0 + oi)] = v;
+            }
+        }
+    }
+}
+
+std::vector<std::uint8_t> make_q8_0_matrix(std::size_t rows, std::size_t cols, std::mt19937& rng) {
+    const std::size_t nb = cols / 32U;
+    const std::size_t row_bytes = nb * 34U;
+    std::vector<std::uint8_t> w(rows * row_bytes);
+    std::uniform_real_distribution<float> sd(0.004F, 0.025F);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t b = 0; b < nb; ++b) {
+            std::uint8_t* bp = w.data() + r * row_bytes + b * 34U;
+            std::uint16_t d_bits = 0U;
+            strix::weight::ieee_half::encode_finite(sd(rng), d_bits);
+            bp[0] = static_cast<std::uint8_t>(d_bits & 0xFFU);
+            bp[1] = static_cast<std::uint8_t>(d_bits >> 8U);
+            for (std::size_t j = 0; j < 32U; ++j) {
+                bp[2U + j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(qd(rng)));
+            }
+        }
+    }
+    return w;
+}
+
+std::vector<std::uint16_t> make_bf16_matrix(std::size_t rows, std::size_t cols, std::mt19937& rng) {
+    std::vector<std::uint16_t> w(rows * cols);
+    std::normal_distribution<float> nd(0.0F, 0.08F);
+    for (auto& h : w) h = strix::weight::scalar_float::bf16_encode(nd(rng));
+    return w;
+}
+
+void test_wave_b1_dense_and_q8_a8_parity(std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.0F, 1.0F);
+
+    // 6A: 512-row BF16 Router (512 x 3072) across R=1..8: dense_fp32_rows_grid == dense_rows(fp32) == R x R=1 at 0 ULP!
+    {
+        constexpr std::uint32_t kOut = 512U, kIn = 3072U, kMaxR = 8U;
+        const auto w_h = make_bf16_matrix(kOut, kIn, rng);
+        std::vector<float> x_h(std::size_t{kMaxR} * kIn);
+        for (float& v : x_h) v = strix::numeric::round_to_bf16(nd(rng));
+
+        DevBuf d_w(w_h.size() * 2ULL), d_x(x_h.size() * 4ULL),
+            d_ref(std::size_t{kMaxR} * kOut * 4ULL), d_grid(std::size_t{kMaxR} * kOut * 4ULL),
+            d_r1(std::size_t{kMaxR} * kOut * 4ULL);
+        d_w.upload(w_h.data(), d_w.bytes);
+        d_x.upload(x_h.data(), d_x.bytes);
+        const cc::DenseWeight dw{d_w.ptr, cc::WeightFormat::bf16, kOut, kIn};
+
+        // Compute R=1 reference for every row individually.
+        for (std::uint32_t r = 0U; r < kMaxR; ++r) {
+            ck(cc::dense_rows(dw, d_x.as<float>() + std::size_t{r} * kIn,
+                              d_r1.as<float>() + std::size_t{r} * kOut, 1U, nullptr, nullptr, cc::DenseArith::fp32),
+               "router R=1 ref");
+        }
+        ck(cudaDeviceSynchronize(), "router R=1 sync");
+        const auto ref_r1_all = d_r1.download<float>(std::size_t{kMaxR} * kOut);
+
+        std::size_t total_diffs = 0U;
+        for (std::uint32_t R : {1U, 2U, 3U, 4U, 5U, 8U}) {
+            ck(cc::dense_rows(dw, d_x.as<float>(), d_ref.as<float>(), R, nullptr, nullptr, cc::DenseArith::fp32),
+               "router dense_rows fp32");
+            ck(cc::dense_fp32_rows_grid(dw, d_x.as<float>(), d_grid.as<float>(), R, nullptr),
+               "router dense_fp32_rows_grid");
+            ck(cudaDeviceSynchronize(), "router sync");
+            const auto got_ref = d_ref.download<float>(std::size_t{R} * kOut);
+            const auto got_grid = d_grid.download<float>(std::size_t{R} * kOut);
+            const auto r1_slice = std::span(ref_r1_all).first(std::size_t{R} * kOut);
+            const std::size_t d1 = compare_f32(r1_slice, got_ref).bit_diffs;
+            const std::size_t d2 = compare_f32(r1_slice, got_grid).bit_diffs;
+            total_diffs += d1 + d2;
+            expect(d1 == 0U && d2 == 0U,
+                   "512-row BF16 router R=" + std::to_string(R) + " 0 ULP mismatch (dense_rows=" +
+                       std::to_string(d1) + " rows_grid=" + std::to_string(d2) + ")");
+        }
+        std::cout << "[PASS] 512-row BF16 router (512x3072, R=1..8) dense_fp32_rows_grid vs dense_rows vs RxR1: bit_diffs="
+                  << total_diffs << "\n";
+    }
+
+    // 6B: DenseArith::mma1 parity for R=2,4,8 on Hy4 Q8_0 shapes & BF16 lm_head (both BF16-rounded Hy4 inputs & raw FP32).
+    {
+        struct Shape { const char* name; std::uint32_t out; std::uint32_t in; };
+        const Shape q8_shapes[] = {
+            {"Q8_0 3072x1024", 3072U, 1024U},
+            {"Q8_0 3072x1536", 3072U, 1536U},
+            {"Q8_0 6144x3072", 6144U, 3072U},
+            {"Q8_0 8192x3072", 8192U, 3072U},
+        };
+        for (const auto& sh : q8_shapes) {
+            constexpr std::uint32_t kMaxR = 8U;
+            const auto w_h = make_q8_0_matrix(sh.out, sh.in, rng);
+            std::vector<float> x_bf16(std::size_t{kMaxR} * sh.in), x_f32(std::size_t{kMaxR} * sh.in);
+            for (std::size_t i = 0; i < x_f32.size(); ++i) {
+                const float v = nd(rng);
+                x_f32[i] = v;
+                x_bf16[i] = strix::numeric::round_to_bf16(v);
+            }
+            DevBuf d_w(w_h.size()), d_x_bf(x_bf16.size() * 4ULL), d_x_f32(x_f32.size() * 4ULL),
+                d_fp32(std::size_t{kMaxR} * sh.out * 4ULL), d_mma1(std::size_t{kMaxR} * sh.out * 4ULL);
+            d_w.upload(w_h.data(), d_w.bytes);
+            d_x_bf.upload(x_bf16.data(), d_x_bf.bytes);
+            d_x_f32.upload(x_f32.data(), d_x_f32.bytes);
+            const cc::DenseWeight dw{d_w.ptr, cc::WeightFormat::q8_0, sh.out, sh.in};
+
+            for (std::uint32_t R : {2U, 4U, 8U}) {
+                // BF16-rounded input (exact Hy4 runtime input after bf16_double RMSNorm / bf16 round)
+                ck(cc::dense_rows(dw, d_x_bf.as<float>(), d_fp32.as<float>(), R, nullptr, nullptr, cc::DenseArith::fp32),
+                   "q8 fp32 bf16-in");
+                ck(cc::dense_rows(dw, d_x_bf.as<float>(), d_mma1.as<float>(), R, nullptr, nullptr, cc::DenseArith::mma1),
+                   "q8 mma1 bf16-in");
+                ck(cudaDeviceSynchronize(), "q8 mma1 bf16 sync");
+                const auto st_bf = compare_f32(d_fp32.download<float>(std::size_t{R} * sh.out),
+                                               d_mma1.download<float>(std::size_t{R} * sh.out));
+                expect(st_bf.cosine > 0.9999999 && st_bf.max_abs < 1e-3,
+                       std::string(sh.name) + " mma1 (BF16-in) R=" + std::to_string(R) + " parity failed");
+
+                // Raw FP32 input (worst-case truncation to BF16 in mma1)
+                ck(cc::dense_rows(dw, d_x_f32.as<float>(), d_fp32.as<float>(), R, nullptr, nullptr, cc::DenseArith::fp32),
+                   "q8 fp32 f32-in");
+                ck(cc::dense_rows(dw, d_x_f32.as<float>(), d_mma1.as<float>(), R, nullptr, nullptr, cc::DenseArith::mma1),
+                   "q8 mma1 f32-in");
+                ck(cudaDeviceSynchronize(), "q8 mma1 f32 sync");
+                const auto st_f32 = compare_f32(d_fp32.download<float>(std::size_t{R} * sh.out),
+                                                d_mma1.download<float>(std::size_t{R} * sh.out));
+                expect(st_f32.cosine > 0.99998,
+                       std::string(sh.name) + " mma1 (FP32-in) R=" + std::to_string(R) + " parity failed");
+                if (R == 8U) {
+                    std::cout << "[PASS] DenseArith::mma1 " << sh.name << " R=2,4,8: "
+                              << "bf16-in cos=" << std::fixed << std::setprecision(9) << st_bf.cosine
+                              << " max_abs=" << std::scientific << std::setprecision(2) << st_bf.max_abs
+                              << " | f32-in cos=" << std::fixed << std::setprecision(7) << st_f32.cosine
+                              << " max_abs=" << std::scientific << std::setprecision(2) << st_f32.max_abs << "\n"
+                              << std::fixed;
+                }
+            }
+        }
+
+        // BF16 lm_head slice (4096 x 3072) R=2,4,8: mma1 vs fp32 (both BF16-rounded & raw FP32 input)
+        {
+            constexpr std::uint32_t kOut = 4096U, kIn = 3072U, kMaxR = 8U;
+            const auto w_h = make_bf16_matrix(kOut, kIn, rng);
+            std::vector<float> x_bf16(std::size_t{kMaxR} * kIn), x_f32(std::size_t{kMaxR} * kIn);
+            for (std::size_t i = 0; i < x_f32.size(); ++i) {
+                const float v = nd(rng);
+                x_f32[i] = v;
+                x_bf16[i] = strix::numeric::round_to_bf16(v);
+            }
+            DevBuf d_w(w_h.size() * 2ULL), d_x_bf(x_bf16.size() * 4ULL), d_x_f32(x_f32.size() * 4ULL),
+                d_fp32(std::size_t{kMaxR} * kOut * 4ULL), d_mma1(std::size_t{kMaxR} * kOut * 4ULL);
+            d_w.upload(w_h.data(), d_w.bytes);
+            d_x_bf.upload(x_bf16.data(), d_x_bf.bytes);
+            d_x_f32.upload(x_f32.data(), d_x_f32.bytes);
+            const cc::DenseWeight dw{d_w.ptr, cc::WeightFormat::bf16, kOut, kIn};
+
+            for (std::uint32_t R : {2U, 4U, 8U}) {
+                ck(cc::dense_rows(dw, d_x_bf.as<float>(), d_fp32.as<float>(), R, nullptr, nullptr, cc::DenseArith::fp32),
+                   "lm fp32 bf16");
+                ck(cc::dense_rows(dw, d_x_bf.as<float>(), d_mma1.as<float>(), R, nullptr, nullptr, cc::DenseArith::mma1),
+                   "lm mma1 bf16");
+                ck(cudaDeviceSynchronize(), "lm bf16 sync");
+                const auto st_bf = compare_f32(d_fp32.download<float>(std::size_t{R} * kOut),
+                                               d_mma1.download<float>(std::size_t{R} * kOut));
+                expect(st_bf.cosine > 0.9999999 && st_bf.max_abs < 1e-3,
+                       "BF16 lm_head mma1 (BF16-in) R=" + std::to_string(R) + " parity failed");
+
+                ck(cc::dense_rows(dw, d_x_f32.as<float>(), d_fp32.as<float>(), R, nullptr, nullptr, cc::DenseArith::fp32),
+                   "lm fp32 f32");
+                ck(cc::dense_rows(dw, d_x_f32.as<float>(), d_mma1.as<float>(), R, nullptr, nullptr, cc::DenseArith::mma1),
+                   "lm mma1 f32");
+                ck(cudaDeviceSynchronize(), "lm f32 sync");
+                const auto st_f32 = compare_f32(d_fp32.download<float>(std::size_t{R} * kOut),
+                                                d_mma1.download<float>(std::size_t{R} * kOut));
+                expect(st_f32.cosine > 0.99998,
+                       "BF16 lm_head mma1 (FP32-in) R=" + std::to_string(R) + " parity failed");
+                if (R == 8U) {
+                    std::cout << "[PASS] DenseArith::mma1 BF16 lm_head (4096x3072) R=2,4,8: "
+                              << "bf16-in cos=" << std::fixed << std::setprecision(9) << st_bf.cosine
+                              << " max_abs=" << std::scientific << std::setprecision(2) << st_bf.max_abs
+                              << " | f32-in cos=" << std::fixed << std::setprecision(7) << st_f32.cosine
+                              << " max_abs=" << std::scientific << std::setprecision(2) << st_f32.max_abs << "\n"
+                              << std::fixed;
+                }
+            }
+        }
+    }
+
+    // 6C: q8_0_a8_kernel (__dp4a) parity for R=1 on 3072x1024, 3072x1536, attn_k_b (32x512x192, 204 B/row!), attn_v_b (32x256x512)
+    {
+        auto check_q8_a8 = [&](std::uint32_t out, std::uint32_t in, const char* label) {
+            const auto w_h = make_q8_0_matrix(out, in, rng);
+            std::vector<float> x_h(in);
+            for (float& v : x_h) v = strix::numeric::round_to_bf16(nd(rng));
+            const std::size_t row_bytes = std::size_t{in / 32U} * 34U;
+
+            DevBuf d_w(w_h.size()), d_x(in * 4ULL), d_codes(in), d_deltas((in / 32U) * 4ULL),
+                d_y_a8(out * 4ULL), d_y_fp32(out * 4ULL);
+            d_w.upload(w_h.data(), d_w.bytes);
+            d_x.upload(x_h.data(), d_x.bytes);
+
+            const cc::DenseWeight dw{d_w.ptr, cc::WeightFormat::q8_0, out, in};
+            ck(cc::dense_rows(dw, d_x.as<float>(), d_y_fp32.as<float>(), 1U, nullptr, nullptr, cc::DenseArith::fp32),
+               "q8_a8 ref fp32");
+            ck(cuda_q8a8::launch_quantize_a8(d_x.as<float>(), 1U, in / 32U, in, d_codes.as<std::int8_t>(),
+                                             d_deltas.as<float>(), nullptr, in, nullptr),
+               "quantize_a8");
+            ck(cuda_q8a8::launch_packed_q8_a8({d_w.as<std::uint8_t>(), row_bytes, 0U, out, out, 0U, in,
+                                               d_codes.as<std::int8_t>(), d_deltas.as<float>(), 1U, in,
+                                               d_y_a8.as<float>(), out, false},
+                                              nullptr),
+               "packed_q8_a8");
+            ck(cudaDeviceSynchronize(), "q8_a8 sync");
+            const auto st = compare_f32(d_y_fp32.download<float>(out), d_y_a8.download<float>(out));
+            expect(st.cosine > 0.9999, std::string(label) + ": q8_0_a8 cosine failed (" + std::to_string(st.cosine) + ")");
+            std::cout << "[PASS] q8_0_a8 (__dp4a) " << label << ": cosine=" << std::fixed << std::setprecision(7)
+                      << st.cosine << " max_abs=" << std::scientific << std::setprecision(3) << st.max_abs
+                      << " max_rel=" << st.max_rel << "\n" << std::fixed;
+        };
+        check_q8_a8(3072U, 1024U, "R=1 3072x1024");
+        check_q8_a8(3072U, 1536U, "R=1 3072x1536");
+
+        // Per-head k_b (H=32, head_out=512, head_in=192 -> 204 B/row non-16B-aligned, strided x_head_stride=256!)
+        {
+            constexpr std::uint32_t H = 32U, head_in = 192U, head_out = 512U, x_hstride = 256U;
+            const std::size_t row_bytes = std::size_t{head_in / 32U} * 34U;  // 204 B
+            const auto w_h = make_q8_0_matrix(std::size_t{H} * head_out, head_in, rng);
+            std::vector<float> x_h(std::size_t{H} * x_hstride);
+            for (float& v : x_h) v = strix::numeric::round_to_bf16(nd(rng));
+
+            DevBuf d_w(w_h.size()), d_x(x_h.size() * 4ULL), d_codes(std::size_t{H} * head_in),
+                d_deltas(std::size_t{H} * (head_in / 32U) * 4ULL),
+                d_y_ref(std::size_t{H} * head_out * 4ULL), d_y_a8(std::size_t{H} * head_out * 4ULL);
+            d_w.upload(w_h.data(), d_w.bytes);
+            d_x.upload(x_h.data(), d_x.bytes);
+
+            ck(cuda_mla::enqueue_head_q8_linear_f32(d_w.as<std::uint8_t>(), d_x.as<float>(), d_y_ref.as<float>(),
+                                                    1U, H, head_in, head_out, H * x_hstride, x_hstride,
+                                                    H * head_out, head_out, false, nullptr),
+               "k_b ref head_q8");
+            ck(cuda_q8a8::launch_quantize_a8(d_x.as<float>(), H, head_in / 32U, x_hstride,
+                                             d_codes.as<std::int8_t>(), d_deltas.as<float>(), nullptr, head_in, nullptr),
+               "k_b quantize_a8");
+            ck(cuda_q8a8::launch_packed_q8_a8({d_w.as<std::uint8_t>(), row_bytes, 0U, H * head_out, head_out, 0U,
+                                               head_in, d_codes.as<std::int8_t>(), d_deltas.as<float>(), 1U,
+                                               H * head_in, d_y_a8.as<float>(), H * head_out, false},
+                                              nullptr),
+               "k_b packed_q8_a8");
+            ck(cudaDeviceSynchronize(), "k_b sync");
+            const auto st = compare_f32(d_y_ref.download<float>(std::size_t{H} * head_out),
+                                        d_y_a8.download<float>(std::size_t{H} * head_out));
+            expect(st.cosine > 0.9999, "k_b q8_0_a8 cosine failed (" + std::to_string(st.cosine) + ")");
+            std::cout << "[PASS] q8_0_a8 (__dp4a) R=1 k_b (H=32, 512x192, 204B/row): cosine=" << std::fixed
+                      << std::setprecision(7) << st.cosine << " max_abs=" << std::scientific << std::setprecision(3)
+                      << st.max_abs << " max_rel=" << st.max_rel << "\n" << std::fixed;
+        }
+
+        // Per-head v_b (H=32, head_out=256, head_in=512 -> 544 B/row)
+        {
+            constexpr std::uint32_t H = 32U, head_in = 512U, head_out = 256U;
+            const std::size_t row_bytes = std::size_t{head_in / 32U} * 34U;  // 544 B
+            const auto w_h = make_q8_0_matrix(std::size_t{H} * head_out, head_in, rng);
+            std::vector<float> x_h(std::size_t{H} * head_in);
+            for (float& v : x_h) v = strix::numeric::round_to_bf16(nd(rng));
+
+            DevBuf d_w(w_h.size()), d_x(x_h.size() * 4ULL), d_codes(std::size_t{H} * head_in),
+                d_deltas(std::size_t{H} * (head_in / 32U) * 4ULL),
+                d_y_ref(std::size_t{H} * head_out * 4ULL), d_y_a8(std::size_t{H} * head_out * 4ULL);
+            d_w.upload(w_h.data(), d_w.bytes);
+            d_x.upload(x_h.data(), d_x.bytes);
+
+            ck(cuda_mla::enqueue_head_q8_linear_f32(d_w.as<std::uint8_t>(), d_x.as<float>(), d_y_ref.as<float>(),
+                                                    1U, H, head_in, head_out, H * head_in, head_in,
+                                                    H * head_out, head_out, false, nullptr),
+               "v_b ref head_q8");
+            ck(cuda_q8a8::launch_quantize_a8(d_x.as<float>(), H, head_in / 32U, head_in,
+                                             d_codes.as<std::int8_t>(), d_deltas.as<float>(), nullptr, head_in, nullptr),
+               "v_b quantize_a8");
+            ck(cuda_q8a8::launch_packed_q8_a8({d_w.as<std::uint8_t>(), row_bytes, 0U, H * head_out, head_out, 0U,
+                                               head_in, d_codes.as<std::int8_t>(), d_deltas.as<float>(), 1U,
+                                               H * head_in, d_y_a8.as<float>(), H * head_out, false},
+                                              nullptr),
+               "v_b packed_q8_a8");
+            ck(cudaDeviceSynchronize(), "v_b sync");
+            const auto st = compare_f32(d_y_ref.download<float>(std::size_t{H} * head_out),
+                                        d_y_a8.download<float>(std::size_t{H} * head_out));
+            expect(st.cosine > 0.9999, "v_b q8_0_a8 cosine failed (" + std::to_string(st.cosine) + ")");
+            std::cout << "[PASS] q8_0_a8 (__dp4a) R=1 v_b (H=32, 256x512, 544B/row): cosine=" << std::fixed
+                      << std::setprecision(7) << st.cosine << " max_abs=" << std::scientific << std::setprecision(3)
+                      << st.max_abs << " max_rel=" << st.max_rel << "\n" << std::fixed;
+        }
+    }
+}
+
+// ============================================================================================================
 // Benchmark: Real RTX PRO 6000 Blackwell (sm_120a) at exact Hy4.1-flash-INT4 geometry
 // ============================================================================================================
 
@@ -1161,12 +1642,407 @@ void run_rtx_benchmarks(std::mt19937& rng) {
     (void)rng;
 }
 
+void run_wave_b1_benchmarks(std::mt19937& rng) {
+    cudaDeviceProp prop{};
+    ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
+    std::cout << "\n=== Wave-B1 RTX PRO 6000 (sm_" << prop.major << prop.minor << ", "
+              << prop.multiProcessorCount << " SMs, L2=" << (prop.l2CacheSize >> 20)
+              << " MiB) Benchmarks ===\n" << std::fixed << std::setprecision(2);
+
+    // 1. HC boundary: Unfused (hc_expand + mix_collapse_rms) vs Fused (hc_expand_mix_collapse_rms), CUDA-Graph 16 sites
+    std::cout << "\n-- [1] Fused hc_expand_mix_collapse_rms vs Unfused (hidden=3072, 16-site CUDA Graph) --\n";
+    {
+        const auto spec = strix::hy4::preset::hc_spec(strix::hc::Site::sublayer);
+        const std::size_t flat = spec.flat();
+        constexpr int kSites = 16;
+        DevBuf d_sub(32ULL * spec.hidden * 4ULL), d_x0(32ULL * flat * 4ULL), d_x1(32ULL * flat * 4ULL),
+            d_pmix(32ULL * spec.mix_rows() * 4ULL), d_fn(std::size_t{kSites} * spec.mix_rows() * flat * 4ULL),
+            d_base(spec.mix_rows() * 4ULL), d_scale(spec.scale_count() * 4ULL), d_gain(spec.hidden * 4ULL),
+            d_part(cuda_hc::mix_partial_floats(spec, 32U) * 4ULL), d_mix(32ULL * spec.mix_rows() * 4ULL),
+            d_out(32ULL * spec.hidden * 4ULL);
+        ck(cudaMemset(d_x0.ptr, 0x3C, d_x0.bytes), "memset x0");
+        ck(cudaMemset(d_fn.ptr, 0x3C, d_fn.bytes), "memset fn");
+
+        cudaStream_t gs = nullptr;
+        ck(cudaStreamCreate(&gs), "hc graph stream");
+        for (std::uint32_t R : {1U, 4U, 8U, 32U}) {
+            auto capture_and_time = [&](bool fused) {
+                cudaGraph_t g = nullptr;
+                cudaGraphExec_t ex = nullptr;
+                ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal), "hc begin cap");
+                for (int s = 0; s < kSites; ++s) {
+                    float* src = (s & 1) ? d_x1.as<float>() : d_x0.as<float>();
+                    float* dst = (s & 1) ? d_x0.as<float>() : d_x1.as<float>();
+                    cuda_hc::FusedHcRmsView v{};
+                    v.spec = spec;
+                    v.rows = R;
+                    v.stream = dst;
+                    v.fn_f32 = d_fn.as<float>() + static_cast<std::size_t>(s) * spec.mix_rows() * flat;
+                    v.base = d_base.as<float>();
+                    v.scale = d_scale.as<float>();
+                    v.gain = d_gain.as<float>();
+                    v.rms_eps = 1e-5F;
+                    v.partial = d_part.as<float>();
+                    v.mixes = d_mix.as<float>();
+                    v.output = d_out.as<float>();
+                    if (fused) {
+                        ck(cuda_hc::enqueue_hc_expand_mix_collapse_rms(spec, d_sub.as<float>(), src,
+                                                                       d_pmix.as<float>(), dst, v, gs),
+                           "hc fused cap");
+                    } else {
+                        ck(cuda_hc::enqueue_hc_expand(spec, R, d_sub.as<float>(), src, d_pmix.as<float>(), dst, gs),
+                           "hc exp cap");
+                        ck(cuda_hc::enqueue_mix_collapse_rms(v, gs), "hc mix cap");
+                    }
+                }
+                ck(cudaStreamEndCapture(gs, &g), "hc end cap");
+                ck(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0), "hc inst");
+                const double us = bench_us([&] { ck(cudaGraphLaunch(ex, gs), "hc launch"); }, 10, 80) / kSites;
+                ck(cudaGraphExecDestroy(ex), "hc ex");
+                ck(cudaGraphDestroy(g), "hc g");
+                return us;
+            };
+            const double unfused_us = capture_and_time(false);
+            const double fused_us = capture_and_time(true);
+            std::cout << "  R=" << std::setw(2) << R << " | unfused=" << std::setw(6) << unfused_us
+                      << " us | fused=" << std::setw(6) << fused_us << " us | speedup="
+                      << std::setprecision(2) << (unfused_us / fused_us) << "x (84 sites saved: "
+                      << ((unfused_us - fused_us) * 84.0 / 1000.0) << " ms)\n";
+        }
+        ck(cudaStreamDestroy(gs), "hc destroy stream");
+    }
+
+    // Helper: capture `steps` calls into a CUDA Graph and take median of 5 trials to reject WDDM spikes.
+    auto graph_bench_us = [&](int steps, auto&& emit_step, int warmup = 4, int iters = 12) {
+        cudaStream_t gs = nullptr;
+        ck(cudaStreamCreate(&gs), "gb stream");
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ex = nullptr;
+        ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal), "gb begin");
+        for (int s = 0; s < steps; ++s) emit_step(s, gs);
+        ck(cudaStreamEndCapture(gs, &g), "gb end");
+        ck(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0), "gb inst");
+        for (int i = 0; i < warmup; ++i) ck(cudaGraphLaunch(ex, gs), "gb warm");
+        ck(cudaStreamSynchronize(gs), "gb warm sync");
+        cudaEvent_t t0, t1;
+        ck(cudaEventCreate(&t0), "gb e0");
+        ck(cudaEventCreate(&t1), "gb e1");
+        std::array<double, 5> trials{};
+        for (double& tr : trials) {
+            ck(cudaEventRecord(t0, gs), "gb r0");
+            for (int i = 0; i < iters; ++i) ck(cudaGraphLaunch(ex, gs), "gb run");
+            ck(cudaEventRecord(t1, gs), "gb r1");
+            ck(cudaEventSynchronize(t1), "gb sync");
+            float ms = 0.0F;
+            ck(cudaEventElapsedTime(&ms, t0, t1), "gb elapsed");
+            tr = (static_cast<double>(ms) * 1000.0) / static_cast<double>(iters * steps);
+        }
+        std::sort(trials.begin(), trials.end());
+        ck(cudaEventDestroy(t0), "gb d0");
+        ck(cudaEventDestroy(t1), "gb d1");
+        ck(cudaGraphExecDestroy(ex), "gb dex");
+        ck(cudaGraphDestroy(g), "gb dg");
+        ck(cudaStreamDestroy(gs), "gb ds");
+        return trials[2];
+    };
+
+    // 2. 512-row BF16 Router (512 x 3072, R=1..8): dense_fp32_rows_grid vs dense_rows(fp32) vs mma1 vs mma3
+    //    Uses 64-layer weight ring (64 x 3 MiB = 192 MiB > 128 MiB L2) in a CUDA Graph for cold-DRAM GPU timing.
+    std::cout << "\n-- [2] 512-row BF16 Router (512x3072, cold-DRAM 64-layer graph = 192 MiB) --\n";
+    {
+        constexpr std::uint32_t kOut = 512U, kIn = 3072U, kRing = 64U;
+        const std::size_t mat_bytes = std::size_t{kOut} * kIn * 2ULL;
+        DevBuf d_w(kRing * mat_bytes), d_x(8ULL * kIn * 4ULL), d_y(8ULL * kOut * 4ULL);
+        ck(cudaMemset(d_w.ptr, 0x3C, d_w.bytes), "memset router w");
+        ck(cudaMemset(d_x.ptr, 0x3C, d_x.bytes), "memset router x");
+
+        for (std::uint32_t R : {1U, 2U, 3U, 4U, 8U}) {
+            auto w_at = [&](int s) {
+                return cc::DenseWeight{d_w.as<std::uint8_t>() + static_cast<std::size_t>(s % kRing) * mat_bytes,
+                                       cc::WeightFormat::bf16, kOut, kIn};
+            };
+            const double us_grid = graph_bench_us(
+                kRing, [&](int s, cudaStream_t st) { ck(cc::dense_fp32_rows_grid(w_at(s), d_x.as<float>(), d_y.as<float>(), R, st), "r grid"); });
+            const double us_fp32 = graph_bench_us(
+                kRing, [&](int s, cudaStream_t st) { ck(cc::dense_rows(w_at(s), d_x.as<float>(), d_y.as<float>(), R, nullptr, st, cc::DenseArith::fp32), "r fp32"); });
+            const double us_mma1 = graph_bench_us(
+                kRing, [&](int s, cudaStream_t st) { ck(cc::dense_rows(w_at(s), d_x.as<float>(), d_y.as<float>(), R, nullptr, st, cc::DenseArith::mma1), "r mma1"); });
+            const double us_mma3 = graph_bench_us(
+                kRing, [&](int s, cudaStream_t st) { ck(cc::dense_rows(w_at(s), d_x.as<float>(), d_y.as<float>(), R, nullptr, st, cc::DenseArith::mma3), "r mma3"); });
+            const double gbps_grid = (static_cast<double>(mat_bytes) / 1e9) / (us_grid * 1e-6);
+            std::cout << "  R=" << R << " | rows_grid=" << std::setw(6) << us_grid << " us (" << std::setw(6)
+                      << gbps_grid << " GB/s) | dense_fp32=" << std::setw(6) << us_fp32
+                      << " us | mma1=" << std::setw(6) << us_mma1 << " us | mma3=" << std::setw(6) << us_mma3 << " us\n";
+        }
+    }
+
+    // 3. dot_bf16 FMA vs non-FMA audit (120832 x 3072 BF16 lm_head, R=1 & R=8, BF16-in & raw FP32-in)
+    std::cout << "\n-- [3] dot_bf16 Non-FMA (Order::dense8) vs FMA (__fmaf_rn) Audit (lm_head 120832x3072) --\n";
+    {
+        constexpr std::uint32_t kVocab = 120832U, kIn = 3072U;
+        const std::size_t mat_bytes = std::size_t{kVocab} * kIn * 2ULL;  // 742.4 MB >> L2
+        DevBuf d_w(mat_bytes), d_x_bf(8ULL * kIn * 4ULL), d_x_f32(8ULL * kIn * 4ULL),
+            d_y0(8ULL * kVocab * 4ULL), d_y1(8ULL * kVocab * 4ULL);
+        const auto w_slice = make_bf16_matrix(4096U, kIn, rng);
+        for (std::size_t off = 0; off < mat_bytes; off += w_slice.size() * 2ULL) {
+            const std::size_t cp = std::min(w_slice.size() * 2ULL, mat_bytes - off);
+            ck(cudaMemcpy(d_w.as<std::uint8_t>() + off, w_slice.data(), cp, cudaMemcpyHostToDevice), "upload lm slice");
+        }
+        std::vector<float> x_bf_h(8ULL * kIn), x_f32_h(8ULL * kIn);
+        std::normal_distribution<float> nd(0.0F, 1.0F);
+        for (std::size_t i = 0; i < x_f32_h.size(); ++i) {
+            x_f32_h[i] = nd(rng);
+            x_bf_h[i] = strix::numeric::round_to_bf16(x_f32_h[i]);
+        }
+        d_x_bf.upload(x_bf_h.data(), d_x_bf.bytes);
+        d_x_f32.upload(x_f32_h.data(), d_x_f32.bytes);
+
+        auto run_audit = [&]<int R, int ORO>(const char* tag) {
+            const dim3 grid((kVocab / ORO + 7U) / 8U), block(256U);
+            const double us_nofma = graph_bench_us(
+                4, [&](int, cudaStream_t st) { audit_dot_bf16_kernel<R, ORO, false><<<grid, block, 0, st>>>(d_w.as<std::uint16_t>(), d_x_bf.as<float>(), d_y0.as<float>(), kIn, kVocab, R); },
+                2, 8);
+            const double us_fma = graph_bench_us(
+                4, [&](int, cudaStream_t st) { audit_dot_bf16_kernel<R, ORO, true><<<grid, block, 0, st>>>(d_w.as<std::uint16_t>(), d_x_bf.as<float>(), d_y1.as<float>(), kIn, kVocab, R); },
+                2, 8);
+            const auto st_bf = compare_f32(d_y0.download<float>(4096U), d_y1.download<float>(4096U));
+            // Also check raw FP32 input difference (proving why CC_DENSE_FMA changes Order::dense8 for raw FP32).
+            audit_dot_bf16_kernel<R, ORO, false><<<grid, block>>>(d_w.as<std::uint16_t>(), d_x_f32.as<float>(), d_y0.as<float>(), kIn, kVocab, R);
+            audit_dot_bf16_kernel<R, ORO, true><<<grid, block>>>(d_w.as<std::uint16_t>(), d_x_f32.as<float>(), d_y1.as<float>(), kIn, kVocab, R);
+            ck(cudaDeviceSynchronize(), "audit f32 sync");
+            const auto st_f32 = compare_f32(d_y0.download<float>(4096U), d_y1.download<float>(4096U));
+            std::cout << "  " << tag << " | non-FMA=" << std::setw(7) << us_nofma << " us ("
+                      << std::setw(7) << (static_cast<double>(mat_bytes) / 1e9) / (us_nofma * 1e-6) << " GB/s)"
+                      << " | FMA=" << std::setw(7) << us_fma << " us ("
+                      << std::setw(7) << (static_cast<double>(mat_bytes) / 1e9) / (us_fma * 1e-6) << " GB/s)"
+                      << " | speedup=" << (us_nofma / us_fma) << "x | bf16_in_diffs=" << st_bf.bit_diffs
+                      << " | f32_in_diffs=" << st_f32.bit_diffs << " (max_abs=" << std::scientific
+                      << std::setprecision(2) << st_f32.max_abs << ")\n" << std::fixed << std::setprecision(2);
+        };
+        run_audit.template operator()<1, 1>("R=1 ORO=1");
+        run_audit.template operator()<8, 1>("R=8 ORO=1");
+        run_audit.template operator()<8, 4>("R=8 ORO=4");
+
+        // Also benchmark BF16 lm_head via cc::dense_rows: fp32 vs mma1 vs mma3 for R=1,2,4,8!
+        std::cout << "\n-- [4] BF16 lm_head (120832x3072, 742.4 MB cold-DRAM, CUDA Graph): fp32 vs mma1 vs mma3 (R=1..8) --\n";
+        const cc::DenseWeight lm_w{d_w.ptr, cc::WeightFormat::bf16, kVocab, kIn};
+        for (std::uint32_t R : {1U, 2U, 4U, 8U}) {
+            const double us_fp32 = graph_bench_us(
+                4, [&](int, cudaStream_t st) { ck(cc::dense_rows(lm_w, d_x_bf.as<float>(), d_y0.as<float>(), R, nullptr, st, cc::DenseArith::fp32), "lm fp32"); },
+                2, 8);
+            const double us_mma1 = graph_bench_us(
+                4, [&](int, cudaStream_t st) { ck(cc::dense_rows(lm_w, d_x_bf.as<float>(), d_y0.as<float>(), R, nullptr, st, cc::DenseArith::mma1), "lm mma1"); },
+                2, 8);
+            const double us_mma3 = graph_bench_us(
+                4, [&](int, cudaStream_t st) { ck(cc::dense_rows(lm_w, d_x_bf.as<float>(), d_y0.as<float>(), R, nullptr, st, cc::DenseArith::mma3), "lm mma3"); },
+                2, 8);
+            const double gb = static_cast<double>(mat_bytes) / 1e9;
+            std::cout << "  R=" << R << " | fp32=" << std::setw(7) << us_fp32 << " us (" << std::setw(7)
+                      << gb / (us_fp32 * 1e-6) << " GB/s) | mma1=" << std::setw(7) << us_mma1 << " us ("
+                      << std::setw(7) << gb / (us_mma1 * 1e-6) << " GB/s, " << (us_fp32 / us_mma1)
+                      << "x) | mma3=" << std::setw(7) << us_mma3 << " us\n";
+        }
+    }
+
+    // 5. DenseArith::mma1 (R=1,2,4,8) vs mla::q8_linear_f32 on Hy4 Q8_0 shapes (cold-DRAM graph ring >= 256 MiB)
+    std::cout << "\n-- [5] Hy4 Q8_0 Shapes (cold-DRAM >= 256 MiB CUDA Graph): mla_f32 vs DenseArith::mma1 (R=1,2,4,8) --\n";
+    {
+        struct Q8Shape { const char* name; std::uint32_t out; std::uint32_t in; };
+        const Q8Shape shapes[] = {
+            {"3072x1024", 3072U, 1024U},
+            {"1024x3072", 1024U, 3072U},
+            {"3072x1536", 3072U, 1536U},
+            {"1536x3072", 1536U, 3072U},
+            {"6144x3072", 6144U, 3072U},
+            {"8192x3072", 8192U, 3072U},
+            {"3072x8192", 3072U, 8192U},
+            {"3072x16384", 3072U, 16384U},
+        };
+        DevBuf d_x(8ULL * 16384ULL * 4ULL), d_y(8ULL * 8192ULL * 4ULL);
+        ck(cudaMemset(d_x.ptr, 0x3C, d_x.bytes), "memset q8 x");
+        for (const auto& sh : shapes) {
+            const std::size_t mat_bytes = std::size_t{sh.out} * (sh.in / 32U) * 34ULL;
+            const std::uint32_t ring = static_cast<std::uint32_t>(
+                std::max<std::size_t>(6ULL, (256ULL * 1024ULL * 1024ULL + mat_bytes - 1ULL) / mat_bytes));
+            DevBuf d_w(std::size_t{ring} * mat_bytes);
+            ck(cudaMemset(d_w.ptr, 0x3C, d_w.bytes), "memset q8 ring");
+
+            std::cout << "  Shape " << sh.name << " (" << (static_cast<double>(mat_bytes) / 1e6) << " MB, ring=" << ring << "):\n";
+            for (std::uint32_t R : {1U, 2U, 4U, 8U}) {
+                const double us_mla = graph_bench_us(
+                    static_cast<int>(ring), [&](int s, cudaStream_t st) {
+                        cuda_mla::Q8MultiDesc d{};
+                        d.w[0] = d_w.as<std::uint8_t>() + static_cast<std::size_t>(s) * mat_bytes;
+                        d.y[0] = d_y.as<float>();
+                        d.out[0] = sh.out;
+                        d.n = 1U;
+                        d.round_bf16 = false;
+                        ck(cuda_mla::enqueue_q8_linear_f32_multi(d, d_x.as<float>(), sh.in, R, st), "b mla q8");
+                    },
+                    3, 12);
+                const double us_mma1 = graph_bench_us(
+                    static_cast<int>(ring), [&](int s, cudaStream_t st) {
+                        const cc::DenseWeight dw{d_w.as<std::uint8_t>() + static_cast<std::size_t>(s) * mat_bytes,
+                                                 cc::WeightFormat::q8_0, sh.out, sh.in};
+                        ck(cc::dense_rows(dw, d_x.as<float>(), d_y.as<float>(), R, nullptr, st, cc::DenseArith::mma1),
+                           "b mma1 q8");
+                    },
+                    3, 12);
+                const double gb = static_cast<double>(mat_bytes) / 1e9;
+                std::cout << "    R=" << R << " | mla_f32=" << std::setw(7) << us_mla << " us (" << std::setw(7)
+                          << gb / (us_mla * 1e-6) << " GB/s) | mma1=" << std::setw(7) << us_mma1 << " us ("
+                          << std::setw(7) << gb / (us_mma1 * 1e-6) << " GB/s) | speedup="
+                          << (us_mla / us_mma1) << "x\n";
+            }
+        }
+    }
+
+    // 6. R=1 Decode: q8_0_a8_kernel (__dp4a, kernel-only AND quantize+kernel) vs mla_f32 vs dense_fp32 (CUDA Graph >= 256 MiB)
+    std::cout << "\n-- [6] R=1 Decode (cold-DRAM >= 256 MiB CUDA Graph): q8_0_a8 (__dp4a) vs mla_f32 vs dense_fp32 --\n";
+    {
+        struct R1Shape { const char* name; std::uint32_t out; std::uint32_t in; };
+        const R1Shape r1_shapes[] = {
+            {"3072x1024", 3072U, 1024U},
+            {"3072x1536", 3072U, 1536U},
+            {"1536x3072", 1536U, 3072U},
+            {"8192x3072", 8192U, 3072U},
+            {"3072x8192", 3072U, 8192U},
+            {"3072x16384", 3072U, 16384U},
+        };
+        DevBuf d_x(16384ULL * 4ULL), d_codes(16384ULL), d_deltas((16384ULL / 32ULL) * 4ULL), d_y(8192ULL * 4ULL);
+        ck(cudaMemset(d_x.ptr, 0x3C, d_x.bytes), "memset r1 x");
+        for (const auto& sh : r1_shapes) {
+            const std::size_t row_bytes = std::size_t{sh.in / 32U} * 34ULL;
+            const std::size_t mat_bytes = std::size_t{sh.out} * row_bytes;
+            const std::uint32_t ring = static_cast<std::uint32_t>(
+                std::max<std::size_t>(6ULL, (256ULL * 1024ULL * 1024ULL + mat_bytes - 1ULL) / mat_bytes));
+            DevBuf d_w(std::size_t{ring} * mat_bytes);
+            ck(cudaMemset(d_w.ptr, 0x3C, d_w.bytes), "memset r1 ring");
+
+            ck(cuda_q8a8::launch_quantize_a8(d_x.as<float>(), 1U, sh.in / 32U, sh.in,
+                                             d_codes.as<std::int8_t>(), d_deltas.as<float>(), nullptr, sh.in, nullptr),
+               "pre quant");
+            const double us_mla = graph_bench_us(
+                static_cast<int>(ring), [&](int s, cudaStream_t st) {
+                    cuda_mla::Q8MultiDesc d{};
+                    d.w[0] = d_w.as<std::uint8_t>() + static_cast<std::size_t>(s) * mat_bytes;
+                    d.y[0] = d_y.as<float>();
+                    d.out[0] = sh.out;
+                    d.n = 1U;
+                    d.round_bf16 = false;
+                    ck(cuda_mla::enqueue_q8_linear_f32_multi(d, d_x.as<float>(), sh.in, 1U, st), "r1 mla");
+                },
+                3, 12);
+            const double us_fp32 = graph_bench_us(
+                static_cast<int>(ring), [&](int s, cudaStream_t st) {
+                    const cc::DenseWeight dw{d_w.as<std::uint8_t>() + static_cast<std::size_t>(s) * mat_bytes,
+                                             cc::WeightFormat::q8_0, sh.out, sh.in};
+                    ck(cc::dense_rows(dw, d_x.as<float>(), d_y.as<float>(), 1U, nullptr, st, cc::DenseArith::fp32),
+                       "r1 fp32");
+                },
+                3, 12);
+            const double us_a8_only = graph_bench_us(
+                static_cast<int>(ring), [&](int s, cudaStream_t st) {
+                    const auto* wp = d_w.as<std::uint8_t>() + static_cast<std::size_t>(s) * mat_bytes;
+                    ck(cuda_q8a8::launch_packed_q8_a8({wp, row_bytes, 0U, sh.out, sh.out, 0U, sh.in,
+                                                       d_codes.as<std::int8_t>(), d_deltas.as<float>(), 1U, sh.in,
+                                                       d_y.as<float>(), sh.out, false},
+                                                      st),
+                       "r1 a8");
+                },
+                3, 12);
+            const double us_a8_full = graph_bench_us(
+                static_cast<int>(ring), [&](int s, cudaStream_t st) {
+                    const auto* wp = d_w.as<std::uint8_t>() + static_cast<std::size_t>(s) * mat_bytes;
+                    ck(cuda_q8a8::launch_quantize_a8(d_x.as<float>(), 1U, sh.in / 32U, sh.in,
+                                                     d_codes.as<std::int8_t>(), d_deltas.as<float>(), nullptr, sh.in, st),
+                       "r1 q");
+                    ck(cuda_q8a8::launch_packed_q8_a8({wp, row_bytes, 0U, sh.out, sh.out, 0U, sh.in,
+                                                       d_codes.as<std::int8_t>(), d_deltas.as<float>(), 1U, sh.in,
+                                                       d_y.as<float>(), sh.out, false},
+                                                      st),
+                       "r1 a8f");
+                },
+                3, 12);
+            const double gb = static_cast<double>(mat_bytes) / 1e9;
+            std::cout << "  " << std::setw(10) << sh.name << " | fp32=" << std::setw(6) << us_fp32
+                      << " us | mla_f32=" << std::setw(6) << us_mla << " us (" << std::setw(7)
+                      << gb / (us_mla * 1e-6) << " GB/s) | a8_dp4a=" << std::setw(6) << us_a8_only << " us ("
+                      << std::setw(7) << gb / (us_a8_only * 1e-6) << " GB/s, " << (us_mla / us_a8_only)
+                      << "x) | q+a8=" << std::setw(6) << us_a8_full << " us (" << (us_mla / us_a8_full) << "x)\n";
+        }
+
+        // Per-head k_b (H=32,64; 512x192, 204 B/row) and v_b (H=32,64; 256x512, 544 B/row)
+        struct HeadShape { const char* name; std::uint32_t H; std::uint32_t out; std::uint32_t in; std::uint32_t x_hstride; };
+        const HeadShape h_shapes[] = {
+            {"k_b DSA (32x512x192)", 32U, 512U, 192U, 256U},
+            {"k_b SWA (64x512x192)", 64U, 512U, 192U, 256U},
+            {"v_b DSA (32x256x512)", 32U, 256U, 512U, 512U},
+            {"v_b SWA (64x256x512)", 64U, 256U, 512U, 512U},
+        };
+        DevBuf d_hx(64ULL * 512ULL * 4ULL), d_hc(64ULL * 512ULL), d_hd(64ULL * 16ULL * 4ULL), d_hy(64ULL * 512ULL * 4ULL);
+        ck(cudaMemset(d_hx.ptr, 0x3C, d_hx.bytes), "memset hx");
+        for (const auto& hs : h_shapes) {
+            const std::size_t row_bytes = std::size_t{hs.in / 32U} * 34ULL;
+            const std::size_t mat_bytes = std::size_t{hs.H} * hs.out * row_bytes;
+            const std::uint32_t ring = static_cast<std::uint32_t>(
+                std::max<std::size_t>(6ULL, (256ULL * 1024ULL * 1024ULL + mat_bytes - 1ULL) / mat_bytes));
+            DevBuf d_w(std::size_t{ring} * mat_bytes);
+            ck(cudaMemset(d_w.ptr, 0x3C, d_w.bytes), "memset h ring");
+
+            ck(cuda_q8a8::launch_quantize_a8(d_hx.as<float>(), hs.H, hs.in / 32U, hs.x_hstride,
+                                             d_hc.as<std::int8_t>(), d_hd.as<float>(), nullptr, hs.in, nullptr),
+               "pre h quant");
+            const double us_head_f32 = graph_bench_us(
+                static_cast<int>(ring), [&](int s, cudaStream_t st) {
+                    const auto* wp = d_w.as<std::uint8_t>() + static_cast<std::size_t>(s) * mat_bytes;
+                    ck(cuda_mla::enqueue_head_q8_linear_f32(wp, d_hx.as<float>(), d_hy.as<float>(), 1U, hs.H,
+                                                            hs.in, hs.out, hs.H * hs.x_hstride, hs.x_hstride,
+                                                            hs.H * hs.out, hs.out, false, st),
+                       "h f32");
+                },
+                3, 12);
+            const double us_a8_only = graph_bench_us(
+                static_cast<int>(ring), [&](int s, cudaStream_t st) {
+                    const auto* wp = d_w.as<std::uint8_t>() + static_cast<std::size_t>(s) * mat_bytes;
+                    ck(cuda_q8a8::launch_packed_q8_a8({wp, row_bytes, 0U, hs.H * hs.out, hs.out, 0U, hs.in,
+                                                       d_hc.as<std::int8_t>(), d_hd.as<float>(), 1U, hs.H * hs.in,
+                                                       d_hy.as<float>(), hs.H * hs.out, false},
+                                                      st),
+                       "h a8");
+                },
+                3, 12);
+            const double us_a8_full = graph_bench_us(
+                static_cast<int>(ring), [&](int s, cudaStream_t st) {
+                    const auto* wp = d_w.as<std::uint8_t>() + static_cast<std::size_t>(s) * mat_bytes;
+                    ck(cuda_q8a8::launch_quantize_a8(d_hx.as<float>(), hs.H, hs.in / 32U, hs.x_hstride,
+                                                     d_hc.as<std::int8_t>(), d_hd.as<float>(), nullptr, hs.in, st),
+                       "h q");
+                    ck(cuda_q8a8::launch_packed_q8_a8({wp, row_bytes, 0U, hs.H * hs.out, hs.out, 0U, hs.in,
+                                                       d_hc.as<std::int8_t>(), d_hd.as<float>(), 1U, hs.H * hs.in,
+                                                       d_hy.as<float>(), hs.H * hs.out, false},
+                                                      st),
+                       "h a8f");
+                },
+                3, 12);
+            const double gb = static_cast<double>(mat_bytes) / 1e9;
+            std::cout << "  " << std::setw(20) << hs.name << " | head_f32=" << std::setw(6) << us_head_f32
+                      << " us (" << std::setw(7) << gb / (us_head_f32 * 1e-6) << " GB/s) | a8_dp4a="
+                      << std::setw(6) << us_a8_only << " us (" << std::setw(7) << gb / (us_a8_only * 1e-6)
+                      << " GB/s, " << (us_head_f32 / us_a8_only) << "x) | q+a8=" << std::setw(6) << us_a8_full
+                      << " us (" << (us_head_f32 / us_a8_full) << "x)\n";
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool check_only = false;
+    bool wave_b1_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check-only") == 0) check_only = true;
+        if (std::strcmp(argv[i], "--wave-b1-bench") == 0) wave_b1_only = true;
     }
 
     int count = 0;
@@ -1182,8 +2058,10 @@ int main(int argc, char** argv) {
         test_fused_hc_parity(rng);
         test_engram_row_prep_parity(rng);
         test_dfly2_block_chain_parity(rng);
+        test_wave_b1_dense_and_q8_a8_parity(rng);
         if (!check_only) {
-            run_rtx_benchmarks(rng);
+            if (!wave_b1_only) run_rtx_benchmarks(rng);
+            run_wave_b1_benchmarks(rng);
         }
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << "\n";
