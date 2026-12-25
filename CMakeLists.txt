@@ -2950,6 +2950,15 @@ if(WIN32)
 endif()
 strix_target_warnings(strix_serve)
 
+if(BUILD_TESTING)
+    add_executable(strix-zero-hc-runtime-tests tests/zero_hc_runtime_tests.cpp)
+    target_link_libraries(strix-zero-hc-runtime-tests PRIVATE strix_serve strix_spec strix_session Threads::Threads)
+    target_include_directories(strix-zero-hc-runtime-tests PRIVATE include)
+    target_compile_features(strix-zero-hc-runtime-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-zero-hc-runtime-tests)
+    add_test(NAME strix-zero-hc-runtime-tests COMMAND strix-zero-hc-runtime-tests)
+endif()
+
 option(STRIX_SERVE_HOST_PCH "Precompile standard C++ headers for strix_serve" OFF)
 if(STRIX_SERVE_HOST_PCH)
     target_precompile_headers(strix_serve PRIVATE
