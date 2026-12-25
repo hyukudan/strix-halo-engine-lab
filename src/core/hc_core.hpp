@@ -26,6 +26,7 @@
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "strix/env_flags.hpp"
 #endif
 #ifndef STRIX_HC_HD  // as hc_contract.hpp: __host__ __device__ under HIP and CUDA (src/cuda/core/hc_projection.cuh)
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -432,21 +433,16 @@ __device__ __forceinline__ void mix_partial_block(const float* __restrict__ stre
     }
 }
 
-// One wave per row: the ascending chunk sums (lane t <= mix_rows holds dot t), the RMS factor, the split and, for
-// Comb::sinkhorn, the Sinkhorn on the lanes: lane t (and t + 16) holds comb entry (j, k) = (t / 4, t % 4); every row or
-// column sum is gathered from its four lanes and added in ascending order from 0, as on the host.
+// Finalize one mix row on a single wave from its already-summed chunk dot products `d` (lane t < mix_waves holds dot t,
+// lane mix_rows holds sum of squares). Optionally mirrors pre[0..streams-1] into `s_pre` (LDS) for fused collapse.
 template <Spec S, MixEpsilon Epsilon = MixEpsilon::inside_sqrt, class M>
-__device__ __forceinline__ void mix_final_wave(const float* __restrict__ partial, const float* __restrict__ base,
-                                               const float* __restrict__ scale, unsigned n, unsigned chunks, unsigned iters,
-                                               float hc_eps, float norm_eps, M* __restrict__ out, unsigned r) {
+__device__ __forceinline__ void mix_final_from_dots_wave(float d, const float* __restrict__ base,
+                                                         const float* __restrict__ scale, unsigned n, unsigned iters,
+                                                         float hc_eps, float norm_eps, M* __restrict__ out, unsigned r,
+                                                         float* s_pre = nullptr) {
     static_assert(S.comb_rows() == 0U || S.streams == 4U, "the lane Sinkhorn holds a 4 x 4 comb in 16 lanes");
     static_assert(mix_waves<S> <= wave, "one lane per mix row");
     const unsigned t = threadIdx.x % wave;
-    float d = 0.0F;
-    if (t < mix_waves<S>) {
-        const float* p = partial + (static_cast<std::size_t>(r) * mix_waves<S> + t) * chunks;
-        for (unsigned c = 0; c < chunks; ++c) d = d + p[c];
-    }
     constexpr unsigned h = S.streams;
     const float mean_square = __shfl(d, static_cast<int>(mix_rows<S>), wave) / static_cast<float>(n);
     float rr;
@@ -456,10 +452,19 @@ __device__ __forceinline__ void mix_final_wave(const float* __restrict__ partial
         rr = ::strix::hc::mix_rms_inverse(mean_square, norm_eps, Epsilon);
     M& o = out[r];
     if constexpr (S.post_rows() == 0U) {
-        if (t < h) o.pre[t] = ::strix::numeric::declared_sigmoid((d * rr) * scale[0] + base[t]) + hc_eps;
+        if (t < h) {
+            const float pv = ::strix::numeric::declared_sigmoid((d * rr) * scale[0] + base[t]) + hc_eps;
+            o.pre[t] = pv;
+            if (s_pre != nullptr) s_pre[t] = pv;
+        }
     } else {
-        if (t < h) o.pre[t] = ::strix::numeric::declared_sigmoid((d * rr) * scale[0] + base[t]) + hc_eps;
-        else if (t < 2 * h) o.post[t - h] = post_value<S>(::strix::numeric::declared_sigmoid((d * rr) * scale[1] + base[t]));
+        if (t < h) {
+            const float pv = ::strix::numeric::declared_sigmoid((d * rr) * scale[0] + base[t]) + hc_eps;
+            o.pre[t] = pv;
+            if (s_pre != nullptr) s_pre[t] = pv;
+        } else if (t < 2 * h) {
+            o.post[t - h] = post_value<S>(::strix::numeric::declared_sigmoid((d * rr) * scale[1] + base[t]));
+        }
     }
     if constexpr (S.comb_rows() != 0U) {
         const unsigned e = t & 15U, j = e / h, k = e % h;
@@ -483,6 +488,23 @@ __device__ __forceinline__ void mix_final_wave(const float* __restrict__ partial
         }
         if (t < 16) o.comb[t] = v;
     }
+}
+
+// One wave per row: the ascending chunk sums (lane t <= mix_rows holds dot t), the RMS factor, the split and, for
+// Comb::sinkhorn, the Sinkhorn on the lanes: lane t (and t + 16) holds comb entry (j, k) = (t / 4, t % 4); every row or
+// column sum is gathered from its four lanes and added in ascending order from 0, as on the host.
+template <Spec S, MixEpsilon Epsilon = MixEpsilon::inside_sqrt, class M>
+__device__ __forceinline__ void mix_final_wave(const float* __restrict__ partial, const float* __restrict__ base,
+                                               const float* __restrict__ scale, unsigned n, unsigned chunks, unsigned iters,
+                                               float hc_eps, float norm_eps, M* __restrict__ out, unsigned r,
+                                               float* s_pre = nullptr) {
+    const unsigned t = threadIdx.x % wave;
+    float d = 0.0F;
+    if (t < mix_waves<S>) {
+        const float* p = partial + (static_cast<std::size_t>(r) * mix_waves<S> + t) * chunks;
+        for (unsigned c = 0; c < chunks; ++c) d = d + p[c];
+    }
+    mix_final_from_dots_wave<S, Epsilon>(d, base, scale, n, iters, hc_eps, norm_eps, out, r, s_pre);
 }
 
 // ---- kernels -------------------------------------------------------------------------------------------------
@@ -665,6 +687,562 @@ hipError_t enqueue_expand(Sub sub, const float* residual, const M* mixes, unsign
     const auto total = static_cast<unsigned long long>(rows) * S.streams * hidden;
     hipLaunchKernelGGL((expand_kernel<S, M, Sub, Packed>), dim3(blocks_for(total, 256)), dim3(256), 0, s, sub, residual, mixes, hidden,
                        total, out);
+    return hipGetLastError();
+}
+
+// ---- shared fused HC boundary: expand -> next mix_partial -> mix_final -> collapse -> RMSNorm -----------------
+// Eliminates intermediate UMA round-trips between consecutive HC sites while preserving 0-ULP bitwise parity with
+// enqueue_expand -> enqueue_mixes -> enqueue_collapse -> 256-lane FMA LDS-halving RMSNorm.
+
+// Output rounding form of the RMSNorm stage (matches strix::ops::norm::OutputForm bit for bit).
+enum class RmsOutputForm : std::uint8_t { plain, bf16_double, bf16_once };
+
+// Execution schedule selector for enqueue_hc_expand_mix_collapse_rms (auto_select honors STRIX_HIP_FUSED_HC).
+enum class FusedHcMode : std::uint8_t { auto_select, two_kernel, single_kernel, unfused };
+
+// Rollback switch for shared HIP fused HC boundary (default ON; strict boolean via strix::envcfg::strict_flag).
+inline bool hip_fused_hc_enabled() {
+    static const bool enabled = ::strix::envcfg::strict_flag("STRIX_HIP_FUSED_HC", true);
+    return enabled;
+}
+
+inline constexpr unsigned kFusedRmsLanes = 256U;
+inline constexpr unsigned kFusedRmsRegs = 16U;  // register fast path up to hidden <= 4096 (256 * 16)
+inline constexpr unsigned kFusedDotWaves = 8U;  // 256-thread blocks (8 wave32s); wave 0 folds the squares dot
+
+template <RmsOutputForm Form>
+__device__ __forceinline__ float rms_finish_core(float vr, float wi, bool has_gain) {
+    if constexpr (Form == RmsOutputForm::plain) {
+        return has_gain ? vr * wi : vr;
+    } else if constexpr (Form == RmsOutputForm::bf16_once) {
+        return ::strix::numeric::round_to_bf16(has_gain ? vr * wi : vr);
+    } else {
+        const float n = ::strix::numeric::round_to_bf16(vr);
+        return has_gain ? ::strix::numeric::round_to_bf16(wi * n) : n;
+    }
+}
+
+// LDS-only workgroup barrier: orders local memory accesses without stalling in-flight global loads/stores.
+__device__ __forceinline__ void hc_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+template <unsigned Lanes>
+__device__ __forceinline__ float rms_lds_halving_core(float* s, float part) {
+    const unsigned l = threadIdx.x;
+    s[l] = part;
+    hc_lds_barrier();
+    for (unsigned h = Lanes / 2U; h > 0U; h >>= 1U) {
+        if (l < h) s[l] = s[l] + s[l + h];
+        hc_lds_barrier();
+    }
+    const float r = s[0];
+    hc_lds_barrier();
+    return r;
+}
+
+// One row of collapse + 256-lane FMA LDS-halving RMSNorm. Keeps collapsed values in registers for hidden <= 4096
+// (zero collapsed[hidden] LDS footprint) and falls back to a two-pass loop for wider rows; 0-ULP identical to
+// collapse_kernel + DeclaredF32Traits<Form> rmsnorm_kernel<256>.
+template <Spec NextS, Store CollapseStore, RmsOutputForm RmsForm>
+__device__ __forceinline__ void collapse_rms_row_core(float* sums, const float* __restrict__ row_stream,
+                                                      const float* __restrict__ pre, const float* __restrict__ gain,
+                                                      unsigned hidden, float rms_eps, float* __restrict__ row_out,
+                                                      float* __restrict__ row_collapsed_out) {
+    const bool has_gain = (gain != nullptr);
+    float p[NextS.streams];
+#pragma unroll
+    for (unsigned c = 0; c < NextS.streams; ++c) p[c] = pre[c];
+
+    if (hidden <= kFusedRmsLanes * kFusedRmsRegs) {
+        float v[kFusedRmsRegs];
+        float wv[kFusedRmsRegs];
+        // Issue all stream collapse loads together before the dependent FMA square chain.
+#pragma unroll
+        for (unsigned k = 0; k < kFusedRmsRegs; ++k) {
+            const unsigned i = threadIdx.x + k * kFusedRmsLanes;
+            if (i < hidden) {
+                v[k] = ::strix::hc::collapse_at(row_stream, hidden, i, p, NextS.streams, CollapseStore);
+            } else {
+                v[k] = 0.0F;
+            }
+        }
+        float a = 0.0F;
+#pragma unroll
+        for (unsigned k = 0; k < kFusedRmsRegs; ++k) {
+            const unsigned i = threadIdx.x + k * kFusedRmsLanes;
+            if (i < hidden) {
+                if (row_collapsed_out != nullptr) row_collapsed_out[i] = v[k];
+                a = projection_fma(v[k], v[k], a);
+            }
+        }
+        // Issue gain loads before the LDS-only halving barriers so global load latency overlaps with the reduction.
+#pragma unroll
+        for (unsigned k = 0; k < kFusedRmsRegs; ++k) {
+            const unsigned i = threadIdx.x + k * kFusedRmsLanes;
+            wv[k] = (has_gain && i < hidden) ? gain[i] : 1.0F;
+        }
+        const float ss = rms_lds_halving_core<kFusedRmsLanes>(sums, a);
+        const float r = 1.0F / ::strix::numeric::declared_sqrt(ss / static_cast<float>(hidden) + rms_eps);
+#pragma unroll
+        for (unsigned k = 0; k < kFusedRmsRegs; ++k) {
+            const unsigned i = threadIdx.x + k * kFusedRmsLanes;
+            if (i < hidden) row_out[i] = rms_finish_core<RmsForm>(v[k] * r, wv[k], has_gain);
+        }
+        return;
+    }
+
+    float a = 0.0F;
+    for (unsigned i = threadIdx.x; i < hidden; i += kFusedRmsLanes) {
+        const float cv = ::strix::hc::collapse_at(row_stream, hidden, i, p, NextS.streams, CollapseStore);
+        if (row_collapsed_out != nullptr) row_collapsed_out[i] = cv;
+        a = projection_fma(cv, cv, a);
+    }
+    const float ss = rms_lds_halving_core<kFusedRmsLanes>(sums, a);
+    const float r = 1.0F / ::strix::numeric::declared_sqrt(ss / static_cast<float>(hidden) + rms_eps);
+    for (unsigned i = threadIdx.x; i < hidden; i += kFusedRmsLanes) {
+        const float cv = row_collapsed_out != nullptr
+                             ? row_collapsed_out[i]
+                             : ::strix::hc::collapse_at(row_stream, hidden, i, p, NextS.streams, CollapseStore);
+        const float wi = has_gain ? gain[i] : 1.0F;
+        row_out[i] = rms_finish_core<RmsForm>(cv * r, wi, has_gain);
+    }
+}
+
+// Standalone 256-lane FMA LDS-halving RMSNorm kernel used by the unfused rollback path (STRIX_HIP_FUSED_HC=0).
+template <RmsOutputForm RmsForm>
+__global__ __launch_bounds__(kFusedRmsLanes) void rmsnorm_core_kernel(const float* __restrict__ x,
+                                                                      const float* __restrict__ gain,
+                                                                      unsigned hidden, float rms_eps,
+                                                                      float* __restrict__ out) {
+    __shared__ float sums[kFusedRmsLanes];
+    const unsigned row = blockIdx.x;
+    const float* xr = x + static_cast<std::size_t>(row) * hidden;
+    float* yr = out + static_cast<std::size_t>(row) * hidden;
+    const bool has_gain = (gain != nullptr);
+
+    if (hidden <= kFusedRmsLanes * kFusedRmsRegs) {
+        float v[kFusedRmsRegs];
+        float wv[kFusedRmsRegs];
+#pragma unroll
+        for (unsigned k = 0; k < kFusedRmsRegs; ++k) {
+            const unsigned i = threadIdx.x + k * kFusedRmsLanes;
+            v[k] = (i < hidden) ? xr[i] : 0.0F;
+        }
+        float a = 0.0F;
+#pragma unroll
+        for (unsigned k = 0; k < kFusedRmsRegs; ++k) {
+            const unsigned i = threadIdx.x + k * kFusedRmsLanes;
+            if (i < hidden) a = projection_fma(v[k], v[k], a);
+        }
+#pragma unroll
+        for (unsigned k = 0; k < kFusedRmsRegs; ++k) {
+            const unsigned i = threadIdx.x + k * kFusedRmsLanes;
+            wv[k] = (has_gain && i < hidden) ? gain[i] : 1.0F;
+        }
+        const float ss = rms_lds_halving_core<kFusedRmsLanes>(sums, a);
+        const float r = 1.0F / ::strix::numeric::declared_sqrt(ss / static_cast<float>(hidden) + rms_eps);
+#pragma unroll
+        for (unsigned k = 0; k < kFusedRmsRegs; ++k) {
+            const unsigned i = threadIdx.x + k * kFusedRmsLanes;
+            if (i < hidden) yr[i] = rms_finish_core<RmsForm>(v[k] * r, wv[k], has_gain);
+        }
+        return;
+    }
+
+    float a = 0.0F;
+    for (unsigned i = threadIdx.x; i < hidden; i += kFusedRmsLanes) {
+        const float cv = xr[i];
+        a = projection_fma(cv, cv, a);
+    }
+    const float ss = rms_lds_halving_core<kFusedRmsLanes>(sums, a);
+    const float r = 1.0F / ::strix::numeric::declared_sqrt(ss / static_cast<float>(hidden) + rms_eps);
+    for (unsigned i = threadIdx.x; i < hidden; i += kFusedRmsLanes) {
+        const float wi = has_gain ? gain[i] : 1.0F;
+        yr[i] = rms_finish_core<RmsForm>(xr[i] * r, wi, has_gain);
+    }
+}
+
+// Stage 1 of the 2-kernel fused boundary: expands `sub` + `residual` into `stream_out` (written once to global memory)
+// while keeping the 640-float chunk double-buffered in LDS to emit `next_partial` directly (eliminating the global
+// read of `stream_out` in `mix_partial`).
+// For mix_rows <= 8 (identity / head), uses 256-thread blocks (8 waves) with wave 0 folding the squares dot on the
+// same register-resident `xv[20]` tile (1 pass, 20 VGPRs). For mix_rows > 8 (Sinkhorn 24), uses 1 wave per mix row +
+// 1 squares wave (`32 * mix_waves`) so all 24 mix rows stay in 20 VGPRs/lane in 1 pass.
+template <Spec NextS>
+inline constexpr unsigned kExpandMixThreads = (mix_rows<NextS> <= kFusedDotWaves) ? kFusedRmsLanes : (wave * mix_waves<NextS>);
+
+template <Spec ExpandS, Spec NextS, class MPrev, class Sub, bool Packed = false>
+__global__ __launch_bounds__(kExpandMixThreads<NextS>) void expand_mix_partial_kernel(
+    Sub sub, const float* residual, const MPrev* __restrict__ prev_mixes, const FnElem<NextS>* __restrict__ next_fn,
+    unsigned hidden, unsigned rows, unsigned chunks, unsigned row_tile, float* stream_out,
+    float* __restrict__ next_partial) {
+    static_assert(ExpandS.post_rows() != 0U, "expansion needs a sublayer site");
+    static_assert(ExpandS.streams == NextS.streams, "stream count must match across HC boundary");
+    constexpr bool kFoldSquares = (mix_rows<NextS> <= kFusedDotWaves);
+    constexpr unsigned kBlockThreads = kExpandMixThreads<NextS>;
+
+    __shared__ float s_x[2][chunk];
+
+    const unsigned w = threadIdx.x / wave;
+    const unsigned l = threadIdx.x % wave;
+    const unsigned n = ExpandS.streams * hidden;
+    const unsigned c = blockIdx.x;
+    const unsigned r0 = blockIdx.y * row_tile;
+    const unsigned c0 = c * chunk;
+    const unsigned len = (c0 + chunk < n) ? chunk : (n - c0);
+    const unsigned k_count = len / wave;
+    const bool has_mix = (w < mix_rows<NextS>);
+    const bool squares_wave = (!kFoldSquares && w == mix_rows<NextS>);
+
+    float f[chunk_k];
+#pragma unroll
+    for (unsigned k = 0; k < chunk_k; ++k) {
+        f[k] = (has_mix && k < k_count)
+                   ? fn_value<NextS>(next_fn, static_cast<std::size_t>(w) * n + c0 + k * wave + l)
+                   : 0.0F;
+    }
+
+    const unsigned r_end = (r0 + row_tile < rows) ? (r0 + row_tile) : rows;
+    const unsigned k0 = c0 / hidden;
+    const unsigned i0 = c0 - k0 * hidden;
+    const bool fast_div = (hidden >= chunk);
+
+    for (unsigned r = r0; r < r_end; ++r) {
+        float* sx = s_x[(r - r0) & 1U];
+        float* out_r = stream_out + static_cast<std::size_t>(r) * n + c0;
+
+        for (unsigned t = threadIdx.x; t < len; t += kBlockThreads) {
+            unsigned k_stream;
+            unsigned i;
+            if (fast_div) {
+                i = i0 + t;
+                k_stream = k0;
+                if (i >= hidden) {
+                    i -= hidden;
+                    ++k_stream;
+                }
+            } else {
+                const unsigned flat_idx = c0 + t;
+                k_stream = flat_idx / hidden;
+                i = flat_idx % hidden;
+            }
+            const float val = copy_value<ExpandS, Packed>(sub, residual, prev_mixes, r, k_stream, i, hidden);
+            out_r[t] = val;
+            sx[t] = val;
+        }
+        // LDS-only barrier: sx handoff stays local while next_fn global loads and stream_out stores stay in flight.
+        hc_lds_barrier();
+
+        float xv[chunk_k];
+#pragma unroll
+        for (unsigned k = 0; k < chunk_k; ++k) xv[k] = (k < k_count) ? sx[k * wave + l] : 0.0F;
+
+        if (has_mix || squares_wave) {
+            float acc = 0.0F;
+#pragma unroll
+            for (unsigned k = 0; k < chunk_k; ++k)
+                if (k < k_count) acc = acc + (squares_wave ? xv[k] : f[k]) * xv[k];
+            acc = butterfly(acc);
+            if (l == 0U) next_partial[(static_cast<std::size_t>(r) * mix_waves<NextS> + w) * chunks + c] = acc;
+        }
+        if constexpr (kFoldSquares) {
+            if (w == 0U) {
+                float sq = 0.0F;
+#pragma unroll
+                for (unsigned k = 0; k < chunk_k; ++k)
+                    if (k < k_count) sq = sq + xv[k] * xv[k];
+                sq = butterfly(sq);
+                if (l == 0U) {
+                    next_partial[(static_cast<std::size_t>(r) * mix_waves<NextS> + mix_rows<NextS>) * chunks + c] = sq;
+                }
+            }
+        }
+    }
+}
+
+// Stage 2 of the 2-kernel fused boundary: mix_final (wave 0) + register-resident collapse + 256-lane FMA RMSNorm.
+template <Spec NextS, Store CollapseStore, RmsOutputForm RmsForm, MixEpsilon Epsilon, class MNext>
+__global__ __launch_bounds__(kFusedRmsLanes) void mix_collapse_rms_core_kernel(
+    const float* __restrict__ stream, const float* __restrict__ partial, const float* __restrict__ base,
+    const float* __restrict__ scale, unsigned hidden, unsigned chunks, unsigned iters, float hc_eps, float mix_eps,
+    const float* __restrict__ gain, float rms_eps, MNext* __restrict__ mixes, float* __restrict__ output,
+    float* __restrict__ collapsed_out) {
+    __shared__ float sums[kFusedRmsLanes];
+    __shared__ float s_pre[NextS.streams];
+    const unsigned row = blockIdx.x;
+    const unsigned flat = NextS.streams * hidden;
+    if (threadIdx.x < wave) {
+        mix_final_wave<NextS, Epsilon>(partial, base, scale, flat, chunks, iters, hc_eps, mix_eps, mixes, row, s_pre);
+    }
+    __syncthreads();
+    collapse_rms_row_core<NextS, CollapseStore, RmsForm>(
+        sums, stream + static_cast<std::size_t>(row) * flat, s_pre, gain, hidden, rms_eps,
+        output + static_cast<std::size_t>(row) * hidden,
+        collapsed_out != nullptr ? collapsed_out + static_cast<std::size_t>(row) * hidden : nullptr);
+}
+
+// Single-kernel fused boundary (expand + mix_partial + mix_final + collapse + RMSNorm in 1 launch, zero `partial`
+// traffic): each 256-thread WG owns `RowTile` rows, loops chunks 0..chunks-1 in ascending order (preserving 0-ULP
+// chunk accumulation), keeps `stream_out` MALL/GL1-hot across Phase 1 -> Phase 3 with a workgroup fence, and finishes
+// mix_final + collapse + RMSNorm directly in registers.
+template <Spec ExpandS, Spec NextS, Store CollapseStore, RmsOutputForm RmsForm, MixEpsilon Epsilon, unsigned RowTile,
+          class MPrev, class MNext, class Sub, bool Packed = false>
+__global__ __launch_bounds__(kFusedRmsLanes) void expand_mix_collapse_rms_single_kernel(
+    Sub sub, const float* residual, const MPrev* __restrict__ prev_mixes, const FnElem<NextS>* __restrict__ next_fn,
+    const float* __restrict__ next_base, const float* __restrict__ next_scale, const float* __restrict__ gain,
+    unsigned rows, unsigned hidden, unsigned chunks, unsigned next_iters, float next_hc_eps, float next_mix_eps,
+    float rms_eps, float* stream_out, MNext* __restrict__ next_mixes, float* __restrict__ output,
+    float* __restrict__ collapsed_out) {
+    static_assert(ExpandS.post_rows() != 0U, "expansion needs a sublayer site");
+    static_assert(ExpandS.streams == NextS.streams, "stream count must match across HC boundary");
+    static_assert(RowTile >= 1U && RowTile <= 8U);
+    constexpr unsigned kPasses = (mix_rows<NextS> + kFusedDotWaves - 1U) / kFusedDotWaves;
+
+    __shared__ float s_x[2][chunk];
+    __shared__ float s_d[RowTile][mix_waves<NextS>];
+    __shared__ float sums[kFusedRmsLanes];
+    __shared__ float s_pre[NextS.streams];
+
+    const unsigned w = threadIdx.x / wave;
+    const unsigned l = threadIdx.x % wave;
+    const unsigned n = ExpandS.streams * hidden;
+    const unsigned r0 = blockIdx.x * RowTile;
+    if (r0 >= rows) return;
+    const unsigned r_cnt = (r0 + RowTile <= rows) ? RowTile : (rows - r0);
+    const bool fast_div = (hidden >= chunk);
+
+    float d_sum[RowTile][kPasses];
+    float sq_sum[RowTile];
+#pragma unroll
+    for (unsigned t = 0; t < RowTile; ++t) {
+#pragma unroll
+        for (unsigned p = 0; p < kPasses; ++p) d_sum[t][p] = 0.0F;
+        sq_sum[t] = 0.0F;
+    }
+
+    unsigned buf_step = 0U;
+    for (unsigned c = 0; c < chunks; ++c) {
+        const unsigned c0 = c * chunk;
+        const unsigned len = (c0 + chunk < n) ? chunk : (n - c0);
+        const unsigned k_count = len / wave;
+        const unsigned k0 = c0 / hidden;
+        const unsigned i0 = c0 - k0 * hidden;
+
+        float f[kPasses][chunk_k];
+#pragma unroll
+        for (unsigned p = 0; p < kPasses; ++p) {
+            const unsigned m = p * kFusedDotWaves + w;
+#pragma unroll
+            for (unsigned k = 0; k < chunk_k; ++k) {
+                f[p][k] = (m < mix_rows<NextS> && k < k_count)
+                              ? fn_value<NextS>(next_fn, static_cast<std::size_t>(m) * n + c0 + k * wave + l)
+                              : 0.0F;
+            }
+        }
+
+        for (unsigned t = 0; t < r_cnt; ++t) {
+            const unsigned r = r0 + t;
+            float* sx = s_x[buf_step & 1U];
+            ++buf_step;
+            float* out_r = stream_out + static_cast<std::size_t>(r) * n + c0;
+
+            for (unsigned idx = threadIdx.x; idx < len; idx += kFusedRmsLanes) {
+                unsigned k_stream;
+                unsigned i;
+                if (fast_div) {
+                    i = i0 + idx;
+                    k_stream = k0;
+                    if (i >= hidden) {
+                        i -= hidden;
+                        ++k_stream;
+                    }
+                } else {
+                    const unsigned flat_idx = c0 + idx;
+                    k_stream = flat_idx / hidden;
+                    i = flat_idx % hidden;
+                }
+                const float val = copy_value<ExpandS, Packed>(sub, residual, prev_mixes, r, k_stream, i, hidden);
+                out_r[idx] = val;
+                sx[idx] = val;
+            }
+            hc_lds_barrier();
+
+            float xv[chunk_k];
+#pragma unroll
+            for (unsigned k = 0; k < chunk_k; ++k) xv[k] = (k < k_count) ? sx[k * wave + l] : 0.0F;
+
+#pragma unroll
+            for (unsigned p = 0; p < kPasses; ++p) {
+                const unsigned m = p * kFusedDotWaves + w;
+                if (m < mix_rows<NextS>) {
+                    float acc = 0.0F;
+#pragma unroll
+                    for (unsigned k = 0; k < chunk_k; ++k)
+                        if (k < k_count) acc = acc + f[p][k] * xv[k];
+                    acc = butterfly(acc);
+                    if (l == 0U) d_sum[t][p] = d_sum[t][p] + acc;
+                }
+            }
+            if (w == 0U) {
+                float sq = 0.0F;
+#pragma unroll
+                for (unsigned k = 0; k < chunk_k; ++k)
+                    if (k < k_count) sq = sq + xv[k] * xv[k];
+                sq = butterfly(sq);
+                if (l == 0U) sq_sum[t] = sq_sum[t] + sq;
+            }
+        }
+    }
+
+    if (l == 0U) {
+        for (unsigned t = 0; t < r_cnt; ++t) {
+#pragma unroll
+            for (unsigned p = 0; p < kPasses; ++p) {
+                const unsigned m = p * kFusedDotWaves + w;
+                if (m < mix_rows<NextS>) s_d[t][m] = d_sum[t][p];
+            }
+            if (w == 0U) s_d[t][mix_rows<NextS>] = sq_sum[t];
+        }
+    }
+    // Ensure global writes to stream_out from all SIMDs of this WGP are coherent before collapse reads stream_out.
+    __threadfence_block();
+    __syncthreads();
+
+    for (unsigned t = 0; t < r_cnt; ++t) {
+        const unsigned r = r0 + t;
+        if (threadIdx.x < wave) {
+            const float d = (threadIdx.x < mix_waves<NextS>) ? s_d[t][threadIdx.x] : 0.0F;
+            mix_final_from_dots_wave<NextS, Epsilon>(d, next_base, next_scale, n, next_iters, next_hc_eps,
+                                                     next_mix_eps, next_mixes, r, s_pre);
+        }
+        __syncthreads();
+        collapse_rms_row_core<NextS, CollapseStore, RmsForm>(
+            sums, stream_out + static_cast<std::size_t>(r) * n, s_pre, gain, hidden, rms_eps,
+            output + static_cast<std::size_t>(r) * hidden,
+            collapsed_out != nullptr ? collapsed_out + static_cast<std::size_t>(r) * hidden : nullptr);
+    }
+}
+
+// Standalone fused expand -> next mix_partial launcher (256-thread blocks, 0-ULP vs enqueue_expand + mix_partial).
+// In-place (stream_out == residual) is valid only when ExpandS.comb == Comb::identity.
+template <Spec ExpandS, Spec NextS, class MPrev, class Sub = SubSum, bool Packed = false>
+hipError_t enqueue_expand_mix_partial(Sub sub, const float* residual, const MPrev* prev_mixes,
+                                      const FnElem<NextS>* next_fn, unsigned rows, unsigned hidden,
+                                      float* stream_out, float* next_partial, hipStream_t s) {
+    static_assert(ExpandS.post_rows() != 0U, "expansion needs a sublayer site");
+    static_assert(ExpandS.streams == NextS.streams, "stream count must match across HC boundary");
+    if (rows == 0U || hidden == 0U || (hidden * ExpandS.streams) % wave != 0U ||
+        residual == nullptr || prev_mixes == nullptr || next_fn == nullptr ||
+        stream_out == nullptr || next_partial == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if constexpr (ExpandS.comb == Comb::sinkhorn) {
+        if (stream_out == residual) return hipErrorInvalidValue;
+    }
+    const unsigned n = ExpandS.streams * hidden;
+    const unsigned chunks = (n + chunk - 1U) / chunk;
+    // Spread rows across grid.y for decode/verify (R<=8 -> 1 row/WG across all WGPs) and reuse fn in registers at
+    // larger batches.
+    const unsigned row_tile = (rows <= 8U) ? 1U : ((rows <= 32U) ? 2U : mix_tile);
+    const dim3 grid(chunks, (rows + row_tile - 1U) / row_tile);
+    hipLaunchKernelGGL((expand_mix_partial_kernel<ExpandS, NextS, MPrev, Sub, Packed>), grid,
+                       dim3(kExpandMixThreads<NextS>), 0, s, sub, residual, prev_mixes, next_fn, hidden, rows, chunks,
+                       row_tile, stream_out, next_partial);
+    return hipGetLastError();
+}
+
+// Shared fused HC boundary launcher: expand -> next mix_partial -> mix_final -> collapse -> RMSNorm.
+// Honors STRIX_HIP_FUSED_HC (default ON via strix::envcfg::strict_flag); when disabled or mode==unfused, falls back
+// to the exact 5-kernel sequence (enqueue_expand -> enqueue_mixes -> enqueue_collapse -> rmsnorm_core_kernel).
+// Note: when mode == unfused and collapsed_out == nullptr, `output` is used as scratch for collapse before in-place RMS.
+template <Spec ExpandS, Spec NextS, Store CollapseStore = NextS.store,
+          RmsOutputForm RmsForm = RmsOutputForm::bf16_double,
+          MixEpsilon Epsilon = MixEpsilon::inside_sqrt,
+          class MPrev, class MNext, class Sub = SubSum, bool Packed = false>
+hipError_t enqueue_hc_expand_mix_collapse_rms(
+    Sub sub, const float* residual, const MPrev* prev_mixes,
+    const FnElem<NextS>* next_fn, const float* next_base, const float* next_scale, const float* gain,
+    unsigned rows, unsigned hidden, unsigned next_iters, float next_hc_eps, float next_mix_eps, float rms_eps,
+    float* stream_out, float* next_partial, MNext* next_mixes, float* output, hipStream_t s,
+    float* collapsed_out = nullptr, FusedHcMode mode = FusedHcMode::auto_select) {
+    static_assert(ExpandS.post_rows() != 0U, "expansion needs a sublayer site");
+    static_assert(ExpandS.streams == NextS.streams, "stream count must match across HC boundary");
+    if (rows == 0U || hidden == 0U || (hidden * ExpandS.streams) % wave != 0U ||
+        residual == nullptr || prev_mixes == nullptr || next_fn == nullptr ||
+        next_base == nullptr || next_scale == nullptr ||
+        stream_out == nullptr || next_mixes == nullptr || output == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if constexpr (ExpandS.comb == Comb::sinkhorn) {
+        if (stream_out == residual) return hipErrorInvalidValue;
+    }
+
+    FusedHcMode chosen = mode;
+    if (chosen == FusedHcMode::auto_select) {
+        if (!hip_fused_hc_enabled()) {
+            chosen = FusedHcMode::unfused;
+        } else {
+            // Empirical gfx1151 MALL crossover:
+            // - For mix_rows <= 8 (identity / head) and stream_out >= 16 MiB (R >= 384 at H=3072, where residual +
+            //   stream_out exceeds the 32 MiB MALL), single_kernel (1 row/WG) keeps each row's 48 KiB stream_out
+            //   GL1/MALL-hot and eliminates the full UMA re-read (-36% at R=2048 vs 3-kernel, -37% vs 5-kernel).
+            // - Otherwise (decode/verify R=1..256 or Sinkhorn mix_rows=24), two_kernel spreads next_fn loads across
+            //   all WGPs and reuses fn in registers while stream_out stays MALL-hot.
+            const std::size_t stream_bytes =
+                static_cast<std::size_t>(rows) * ExpandS.streams * hidden * sizeof(float);
+            chosen = (mix_rows<NextS> <= kFusedDotWaves && stream_bytes >= (std::size_t{16} << 20U))
+                         ? FusedHcMode::single_kernel
+                         : FusedHcMode::two_kernel;
+        }
+    }
+
+    const unsigned n = ExpandS.streams * hidden;
+    const unsigned chunks = (n + chunk - 1U) / chunk;
+
+    if (chosen == FusedHcMode::unfused) {
+        if (next_partial == nullptr) return hipErrorInvalidValue;
+        if (const hipError_t e = enqueue_expand<ExpandS, MPrev, Sub, Packed>(sub, residual, prev_mixes, rows, hidden,
+                                                                             stream_out, s);
+            e != hipSuccess) return e;
+        if (const hipError_t e = enqueue_mixes<NextS, Epsilon>(stream_out, next_fn, next_base, next_scale, rows,
+                                                               hidden, next_iters, next_hc_eps, next_mix_eps,
+                                                               next_mixes, next_partial, s);
+            e != hipSuccess) return e;
+        constexpr Spec kCollapseSpec = [] {
+            Spec cs = NextS;
+            cs.store = CollapseStore;
+            return cs;
+        }();
+        float* const col_buf = (collapsed_out != nullptr) ? collapsed_out : output;
+        if (const hipError_t e = enqueue_collapse<kCollapseSpec>(stream_out, next_mixes, rows, hidden, col_buf, s);
+            e != hipSuccess) return e;
+        hipLaunchKernelGGL((rmsnorm_core_kernel<RmsForm>), dim3(rows), dim3(kFusedRmsLanes), 0, s,
+                           col_buf, gain, hidden, rms_eps, output);
+        return hipGetLastError();
+    }
+
+    if (chosen == FusedHcMode::single_kernel) {
+        hipLaunchKernelGGL(
+            (expand_mix_collapse_rms_single_kernel<ExpandS, NextS, CollapseStore, RmsForm, Epsilon, 1U, MPrev, MNext,
+                                                   Sub, Packed>),
+            dim3(rows), dim3(kFusedRmsLanes), 0, s, sub, residual, prev_mixes, next_fn, next_base, next_scale, gain,
+            rows, hidden, chunks, next_iters, next_hc_eps, next_mix_eps, rms_eps, stream_out, next_mixes, output,
+            collapsed_out);
+        return hipGetLastError();
+    }
+
+    // FusedHcMode::two_kernel: expand_mix_partial_kernel + mix_collapse_rms_core_kernel.
+    if (next_partial == nullptr) return hipErrorInvalidValue;
+    if (const hipError_t e = enqueue_expand_mix_partial<ExpandS, NextS, MPrev, Sub, Packed>(
+            sub, residual, prev_mixes, next_fn, rows, hidden, stream_out, next_partial, s);
+        e != hipSuccess) return e;
+    hipLaunchKernelGGL((mix_collapse_rms_core_kernel<NextS, CollapseStore, RmsForm, Epsilon, MNext>),
+                       dim3(rows), dim3(kFusedRmsLanes), 0, s, stream_out, next_partial, next_base, next_scale,
+                       hidden, chunks, next_iters, next_hc_eps, next_mix_eps, gain, rms_eps, next_mixes, output,
+                       collapsed_out);
     return hipGetLastError();
 }
 
