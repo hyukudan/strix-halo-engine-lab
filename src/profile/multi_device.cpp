@@ -101,7 +101,7 @@ Form form_word(const Value& v, const std::string& path) {
     const auto& s = text(v, path);
     const auto form = parse_form(s);
     if (!form) refuse(path + " names an unknown form '" + s +
-                      "' (single, replica, layers, tensor, speculation, hybrid_ep_tp, rotated, grouped, rows, prefill_decode)");
+                      "' (single, replica, layers, tensor, speculation, hybrid_ep_tp, rotated, grouped, rows, prefill_decode, ring)");
     return *form;
 }
 
@@ -116,7 +116,7 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
             if (std::ranges::find(forms, form) == forms.end()) refuse("unknown key " + at);
         };
         if (key == "ranks") {
-            allowed({Form::replica, Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp, Form::prefill_decode});
+            allowed({Form::replica, Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp, Form::prefill_decode, Form::ring});
             spec.ranks = static_cast<std::uint32_t>(integer(item, at, 2, 64));
         } else if (key == "objective") {
             allowed({Form::replica});
@@ -137,7 +137,7 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
                 spec.cuts.push_back(static_cast<std::uint32_t>(previous));
             }
         } else if (key == "window_rows" || key == "rows_per_message") {
-            allowed(key == "window_rows" ? std::initializer_list<Form>{Form::layers}
+            allowed(key == "window_rows" ? std::initializer_list<Form>{Form::layers, Form::ring}
                                          : std::initializer_list<Form>{Form::tensor, Form::speculation, Form::hybrid_ep_tp});
             auto_or_count(item, at);
         } else if (key == "components") {
@@ -178,7 +178,7 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
             else if (text(item, at) != "auto")
                 refuse(at + " must be \"auto\" or an array of fractions");
         } else if (key == "wire") {
-            allowed({Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp, Form::prefill_decode});
+            allowed({Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp, Form::prefill_decode, Form::ring});
             spec.wire = one_of(item, at, kWires);
         } else if (key == "draft_placement") {
             allowed({Form::tensor, Form::speculation, Form::hybrid_ep_tp});
@@ -583,13 +583,14 @@ std::string_view form_name(Form form) noexcept {
     case Form::grouped: return "grouped";
     case Form::rows: return "rows";
     case Form::prefill_decode: return "prefill_decode";
+    case Form::ring: return "ring";
     }
     return "single";
 }
 
 std::optional<Form> parse_form(std::string_view word) noexcept {
     for (auto f : {Form::single, Form::replica, Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp,
-                   Form::rotated, Form::grouped, Form::rows, Form::prefill_decode})
+                   Form::rotated, Form::grouped, Form::rows, Form::prefill_decode, Form::ring})
         if (form_name(f) == word) return f;
     return std::nullopt;
 }
@@ -780,7 +781,7 @@ void admit(const Decision& d, Executor executor) {
     if (d.ranks == 0) refuse(what);
     if (executor == Executor::rank_engine) {
         if (d.form == Form::single) return;
-        if ((d.form == Form::tensor || d.form == Form::layers) && d.ranks == 2U && exact_wire(d.wire)) return;
+        if ((d.form == Form::tensor || d.form == Form::layers || d.form == Form::ring) && d.ranks == 2U && exact_wire(d.wire)) return;
         if (d.form == Form::replica)
             throw std::invalid_argument(what + " runs behind strix-router, which holds the endpoints; this launch runs "
                                         "one engine: start each worker with --device-count 1 and strix-router with the "
@@ -886,7 +887,7 @@ serve::Json Decision::json(const Policy& policy, const Query& q) const {
         {"ranks", static_cast<std::int64_t>(ranks)}, {"devices", static_cast<std::int64_t>(q.devices)},
         {"phase", phase_name(q.phase)}, {"wire", wire},
         {"wire_status", exact_wire(wire) ? "exact" : "report-only: changes bits and no executor resolves a qualified lever yet"}, {"rule", rule}, {"reason", reason}, {"declared", declared},
-        {"executed_by", ranks == 0 ? "none" : q.rank_executor && q.devices == 2 && (form == Form::layers || form == Form::tensor)
+        {"executed_by", ranks == 0 ? "none" : q.rank_executor && q.devices == 2 && (form == Form::layers || form == Form::tensor || form == Form::ring)
             ? "engine" : executed_by(form)}};
     if (!q.execution.pair.empty())
         out.set("execution", Json::Object{{"model", q.execution.model}, {"pair", q.execution.pair}, {"link", q.execution.link},

@@ -21,7 +21,7 @@ inline constexpr bool block_device_chain = true;
 inline constexpr std::int64_t block_first_min_context = 0;
 inline constexpr double block_flush_ms = 0x1p+3 /* 8 */;
 inline constexpr double block_probe_min_tokens = 0x1.4p+1 /* 2.5 */;
-inline constexpr double block_probe_min_tokens_pair = 0x1p+2 /* 4 */;
+inline constexpr double block_probe_min_tokens_pair = 0x1.599999999999ap+1 /* 2.7 */;
 inline constexpr std::string_view block_sidecar = "model-00132-of-00132.safetensors";
 inline constexpr bool block_sparse = true;
 inline constexpr double block_step_ms = 0x1p-1 /* 0.5 */;
@@ -44,6 +44,10 @@ namespace replica {
 inline constexpr std::string_view objective = "throughput";
 inline constexpr std::int64_t ranks = 2;
 } // namespace replica
+namespace ring {
+inline constexpr std::int64_t ranks = 2;
+inline constexpr std::string_view wire = "reference";
+} // namespace ring
 namespace tensor {
 inline constexpr std::string_view draft_placement = "split";
 inline constexpr std::string_view expert_partition = "slots";
@@ -97,7 +101,7 @@ inline constexpr std::string_view prefer[] = {"tensor"};
 } // namespace pair_decode_fast
 namespace pair_prefill {
 inline constexpr std::string_view phase = "prefill";
-inline constexpr std::string_view prefer[] = {"layers"};
+inline constexpr std::string_view prefer[] = {"ring"};
 } // namespace pair_prefill
 } // namespace regimes
 inline constexpr std::int64_t version = 1;

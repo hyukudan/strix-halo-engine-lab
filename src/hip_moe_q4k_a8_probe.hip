@@ -1039,7 +1039,8 @@ void down_admit(const DownRequest& request,const DownBindings& b,hipStream_t str
         throw std::invalid_argument("A8 down rejects graph or foreign launch context");
     hipStreamCaptureStatus capture=hipStreamCaptureStatusNone;
     hip_check(hipStreamIsCapturing(stream,&capture),"A8 down capture query");
-    if(capture!=hipStreamCaptureStatusNone) throw std::invalid_argument("A8 down rejects capture before enqueue");
+    if(capture!=hipStreamCaptureStatusNone && !request.allow_graph_capture)
+        throw std::invalid_argument("A8 down rejects capture before enqueue");
     hip_check(hipPeekAtLastError(),"A8 down pre-enqueue stale error");
 }
 }
@@ -1062,6 +1063,12 @@ void enqueue_down_activation_quantize(const DownRequest& r,const DownBindings& b
 }
 void enqueue_down_rawdots(const DownRequest& r,const DownBindings& b,const SlotMergeTail& tail,hipStream_t stream) {
     down_admit(r,b,stream);
+    if(tail.tickets) {
+        hipStreamCaptureStatus capture=hipStreamCaptureStatusNone;
+        hip_check(hipStreamIsCapturing(stream,&capture),"A8 down slot-merge capture query");
+        if(capture!=hipStreamCaptureStatusNone)
+            throw std::invalid_argument("A8 down slot-merge tail rejects capture before enqueue");
+    }
     if(tail.tickets && (!tail.route_weights || !tail.accumulation || !tail.output || !tail.record ||
         r.shape.hidden%strix::moe_slot_merge::tile_rows!=0U || r.shape.top_k>strix::moe_slot_merge::max_slots))
         throw std::invalid_argument("A8 down slot-merge tail requires weights, accumulation, output, record, H % 64 == 0, K <= 16");

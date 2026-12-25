@@ -49,6 +49,8 @@ struct DownRequest {
     float swiglu_limit=moe::kSwigluNoClamp;  // finite > 0: clamped producer (e.g. 10)
     // Preferred format-agnostic operand selector. When left at from_ggml_type, legacy weight_type is resolved.
     WeightOperand weight_operand=WeightOperand::from_ggml_type;
+    // Opt-in HIP graph stream capture (default false keeps eager-only callers fail-closed).
+    bool allow_graph_capture=false;
 };
 [[nodiscard]] constexpr WeightOperand resolved_down_operand(const DownRequest& r) noexcept {
     return r.weight_operand != WeightOperand::from_ggml_type ? r.weight_operand : operand_from_ggml_type(r.weight_type);

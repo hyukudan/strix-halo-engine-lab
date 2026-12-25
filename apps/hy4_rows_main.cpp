@@ -40,6 +40,7 @@
 #include "hy4/hip/hy4_hip_prime.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "strix/hy4/tensor_source.hpp"
+#include "strix/profiles/hy4.hpp"
 #include "strix/spec/block_parallel.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/env_flags.hpp"
@@ -382,6 +383,12 @@ int main(int argc, char** argv) {
             else if (a == "--dfly-ms" && more) dfly_ms = read_list(argv[++i]);
             else if (a == "--arms" && more) { arms_text = argv[++i]; arms_explicit = true; }
             else if (a == "--head-q8" && more) o.head_q8 = std::stoul(argv[++i]) != 0UL;
+            else if (a == "--decode-q6" && more) {
+                const std::string v = argv[++i];
+                o.decode_q6 = (v == "turbo" || v == "1") ? std::string(strix::hy4::profile::kTurboDecodeQ6Set)
+                            : (v == "off" || v == "0")   ? std::string{}
+                                                         : v;
+            }
             else if (a == "--tp-rank" && more) tp_rank = static_cast<int>(std::stoul(argv[++i]));
             else if (a == "--tp-transport" && more) tp_spec = argv[++i];
             else if (a == "--prefill-route" && more) {
@@ -627,7 +634,8 @@ int main(int argc, char** argv) {
             const std::string label = arm_label(clabel, arm);
             const bool dfly_arm = arm == kDfly, sel_arm = arm == kSel;
             so = so_base;
-            hb::rows::SpecOptions dso = so_base;  // the selector's DFly2 arm
+            hb::rows::SpecOptions dso = hb::rows::block_options(so_base);  // the selector's DFly2 arm (clears MTP chain_survival)
+            if (!survival.empty()) dso.chain_survival = survival;
             std::unique_ptr<hb::rows::MtpSource<hb::Forward>> source;
             std::unique_ptr<hb::rows::DflySource<hb::Forward>> dsrc;
             std::unique_ptr<hb::rows::ArmsFeed<hb::Forward>> both;
