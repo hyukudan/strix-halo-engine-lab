@@ -70,6 +70,7 @@ struct MoeBindings {
     float* combined = nullptr;              // optional [R, hidden] FP32 combined output
     std::uint32_t* status = nullptr;        // optional sticky device status word (bit 0 = invalid route)
     bool fused_gate_up = false;
+    bool raw_bf16 = false;                  // When true (and STRIX_CUDA_INT4_RAW_BF16 unset), prefill IMMA v2 stores BF16 rawdots
     float swiglu_limit = 10.0F;             // pass +inf for unclamped SwiGLU
     CombineMode combine_mode = CombineMode::plain_f32;
 };

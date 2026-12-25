@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace strix::cuda::core::int4_g128 {
 namespace {
@@ -3309,9 +3310,22 @@ bool int4_moe_prefill_v2_enabled() {
     return on;
 }
 
-bool int4_moe_raw_bf16_enabled() {
-    static const bool on = ::strix::envcfg::strict_flag("STRIX_CUDA_INT4_RAW_BF16", false);
-    return on;
+std::optional<bool> int4_moe_raw_bf16_env_override() {
+    static const std::optional<bool> ov = []() -> std::optional<bool> {
+        const char* raw = ::strix::envcfg::lookup_unrecorded("STRIX_CUDA_INT4_RAW_BF16");
+        if (raw == nullptr || raw[0] == '\0') return std::nullopt;
+        const bool on = ::strix::envcfg::parse_strict_flag("STRIX_CUDA_INT4_RAW_BF16", raw, false);
+        ::strix::envcfg::record("STRIX_CUDA_INT4_RAW_BF16", raw, on ? "1" : "0");
+        return on;
+    }();
+    return ov;
+}
+
+bool resolve_int4_moe_raw_bf16(bool default_on) {
+    if (const auto ov = int4_moe_raw_bf16_env_override(); ov.has_value()) {
+        return *ov;
+    }
+    return default_on;
 }
 
 cudaError_t enqueue_moe_combine_bf16(std::uint32_t rows, std::uint32_t top_k, std::uint32_t hidden,
@@ -3700,7 +3714,7 @@ cudaError_t enqueue_moe_prefill_a8_imma(const MoeShape& s, const MoeBindings& b,
     const bool dn_v2_ok = v2_on && (s.hidden >= 128U) && ((s.intermediate % 512U) == 0U) &&
                           ((reinterpret_cast<std::uintptr_t>(b.down) & 15U) == 0U) &&
                           ((reinterpret_cast<std::uintptr_t>(a8.act_codes) & 15U) == 0U);
-    const bool raw_bf16_ok = dn_v2_ok && (b.combined != nullptr) && int4_moe_raw_bf16_enabled() &&
+    const bool raw_bf16_ok = dn_v2_ok && (b.combined != nullptr) && resolve_int4_moe_raw_bf16(b.raw_bf16) &&
                              ((s.hidden & 3U) == 0U) &&
                              ((reinterpret_cast<std::uintptr_t>(b.rawdots) & 15U) == 0U) &&
                              ((reinterpret_cast<std::uintptr_t>(b.combined) & 15U) == 0U) &&
