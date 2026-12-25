@@ -980,9 +980,9 @@ inline bool admit_int4_g128(unsigned layer, std::span<const ExpertWeights> matri
     case F::iq2_s:
     case F::iq3_xxs:
     case F::iq3_s:
-    case F::iq4_xs:
-    case F::iq4_nl: return 256U;
+    case F::iq4_xs: return 256U;
     case F::q2_0: return 64U;
+    case F::iq4_nl:
     case F::q4_0:
     case F::q5_0:
     case F::q5_1:
@@ -1008,7 +1008,7 @@ inline bool admit_a8(unsigned layer, std::span<const ExpertWeights> matrices) {
     constexpr unsigned gate_width = 2U * Config::intermediate;
     const auto fits = [](const weight::microscaled::PackedMatrix& w, unsigned inputs, unsigned outputs) {
         return w.rows == outputs && w.columns == inputs && w.row_order == RowOrder::contiguous &&
-               w.codes != nullptr && reinterpret_cast<std::uintptr_t>(w.codes) % 4U == 0U;
+               w.codes != nullptr && reinterpret_cast<std::uintptr_t>(w.codes) % 16U == 0U;
     };
     for (const auto& m : matrices)
         if (!fits(m.gate_up, Config::hidden, gate_width) || !fits(m.down, Config::intermediate, Config::hidden))
