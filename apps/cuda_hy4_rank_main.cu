@@ -8,6 +8,7 @@
 #include "strix/numeric/declared.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/hy4_chat.hpp"
+#include "strix/spec/auto_verify_pricing.hpp"
 #include "strix/spec/block/block_chain.hpp"
 #include "strix/spec/block/block_drafter.hpp"
 #include "strix/spec/block/block_parallel.hpp"
@@ -146,40 +147,107 @@ struct CudaSpecSummary final : strix::spec::RoundSink {
     }
 };
 
-std::vector<double> build_rtx_verify_curve(double plain_ms, std::uint32_t max_rows,
-                                           std::span<const double> explicit_ms) {
-    if (!explicit_ms.empty()) {
-        if (explicit_ms.size() < max_rows) {
-            throw std::invalid_argument("--verify-ms needs at least " + std::to_string(max_rows) + " values");
+strix::device::Profile build_cuda_device_profile(const Hy4CudaForwardScaffold& sc) {
+    const auto& sum = sc.summary();
+    strix::device::Profile p{};
+    p.vendor = "nvidia";
+    p.memory_bytes = sum.nvml_available ? sum.nvml_total_bytes : sum.vram_total_bytes;
+    int mem_clock_khz = 0;
+    int bus_width_bits = 0;
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&mem_clock_khz, cudaDevAttrMemoryClockRate, sum.device_index) == cudaSuccess &&
+        cudaDeviceGetAttribute(&bus_width_bits, cudaDevAttrGlobalMemoryBusWidth, sum.device_index) == cudaSuccess &&
+        mem_clock_khz > 0 && bus_width_bits > 0) {
+        // Peak GDDR / HBM memory bandwidth: 2 (DDR) * clock_Hz * (bus_bits / 8) / 1e9 GB/s.
+        p.memory_gbytes_ps = 2.0 * static_cast<double>(mem_clock_khz) * 1e3 *
+                             (static_cast<double>(bus_width_bits) / 8.0) / 1e9;
+    }
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, sum.device_index) == cudaSuccess && sms > 0) {
+        p.units = static_cast<std::uint32_t>(sms);
+    }
+    p.unmeasured = !(p.memory_gbytes_ps > 0.0);
+    return p;
+}
+
+strix::spec::AutoVerifyPricing build_auto_pricing(const Hy4CudaForward& fwd,
+                                                  std::optional<double> plain_probe_ms,
+                                                  std::uint32_t max_rows) {
+    const auto& sc = fwd.scaffold();
+    const auto& sum = sc.summary();
+    const auto& cfg = fwd.config();
+    const auto& layers = sc.layers();
+
+    std::uint32_t moe_layers = 0U;
+    std::uint32_t indexed_layers = 0U;
+    std::uint32_t sliding_layers = 0U;
+    for (const auto& lw : layers) {
+        if (!lw.dense) ++moe_layers;
+        if (lw.indexed) ++indexed_layers;
+        else ++sliding_layers;
+    }
+
+    const std::uint64_t routed_bytes = sum.int4_g128.bytes;
+    const std::uint64_t emb_bytes = (sc.globals().token_embd != nullptr) ? sc.globals().token_embd->byte_size : 0ULL;
+    const std::uint64_t fixed_bytes = (sum.trunk_requested_bytes > routed_bytes + emb_bytes)
+        ? (sum.trunk_requested_bytes - routed_bytes - emb_bytes) : 0ULL;
+    const std::uint64_t row_lat_bytes = static_cast<std::uint64_t>(cfg.kv_lora + cfg.qk_rope) * 2ULL;  // BF16 576
+    const std::uint64_t per_row_kv =
+        static_cast<std::uint64_t>(sliding_layers) * std::min<std::uint32_t>(cfg.window, 512U) * row_lat_bytes +
+        static_cast<std::uint64_t>(indexed_layers) * 1024ULL * row_lat_bytes;
+
+    strix::spec::TargetResidentBytes tb{};
+    tb.fixed_weight_bytes = fixed_bytes;
+    tb.per_row_kv_bytes = per_row_kv;
+    tb.expert_bytes = strix::spec::bytes_per_routed_expert(routed_bytes, cfg.experts, moe_layers);
+    tb.experts = cfg.experts;
+    tb.top_k = cfg.top_k;
+    tb.moe_layers = moe_layers;
+
+    std::uint64_t draft_flush_bytes = sum.dfly_requested_bytes;
+    std::uint64_t draft_step_bytes = 0ULL;
+    if (sc.has_dfly()) {
+        const auto& dw = *sc.dfly();
+        if (dw.shared_base_head && sc.globals().output != nullptr) {
+            draft_flush_bytes += sc.globals().output->byte_size;
         }
-        return std::vector<double>(explicit_ms.begin(), explicit_ms.begin() + max_rows);
+        if (dw.lc_gate_e != nullptr) draft_step_bytes += dw.lc_gate_e->byte_size;
+        if (dw.lc_up_e != nullptr) draft_step_bytes += dw.lc_up_e->byte_size;
+        if (dw.lc_down != nullptr) draft_step_bytes += dw.lc_down->byte_size;
+        if (dw.lc_out != nullptr) draft_step_bytes += dw.lc_out->byte_size;
     }
-    // Calibrated from live RTX PRO 6000 (sm_120a, 96 GiB GDDR7, segmented CUDA graphs) R=1..8 verify curve:
-    //   R=1..8: 13.43, 18.05, 22.64, 28.05, 32.57, 38.34, 43.71, 46.81 ms
-    static constexpr std::array<double, 8> kRtxMeasuredRatios{
-        1.000, 1.344, 1.686, 2.089, 2.425, 2.855, 3.255, 3.485};
-    const auto shape = strix::spec::moe_verify_seed_shape(strix::spec::hy4_int4_verify_bytes(), max_rows);
-    constexpr double kRtxExpertSlopeBoost = 1.55;
-    std::vector<double> curve(max_rows);
-    for (std::uint32_t r = 0U; r < max_rows; ++r) {
-        const double ratio = (r < kRtxMeasuredRatios.size())
-            ? kRtxMeasuredRatios[r]
-            : (1.0 + (shape[r] - 1.0) * kRtxExpertSlopeBoost);
-        curve[r] = std::max(plain_ms * ratio, 0.1);
-    }
-    return curve;
+
+    const auto moe_bytes = strix::spec::derive_moe_verify_bytes(tb);
+    const auto draft_bytes = strix::spec::derive_drafter_cost_bytes(draft_flush_bytes, draft_step_bytes, 130U, 16U);
+    const auto dev_profile = build_cuda_device_profile(sc);
+
+    strix::spec::PricingCalibration cal{};
+    cal.bw_efficiency = 0.85;
+    cal.launch_overhead_us = 4.0;
+    cal.verify_launches = 130U;
+    return strix::spec::resolve_auto_verify_pricing(moe_bytes, draft_bytes, dev_profile, max_rows,
+                                                    plain_probe_ms, nullptr, cal);
 }
 
 CudaSpecSummary run_dfly_spec_decode(Hy4CudaForward& fwd, std::span<const std::uint32_t> prompt,
                                      std::uint32_t anchor, std::uint32_t gen_tokens, std::uint32_t eos_id,
                                      bool ignore_eos, std::span<const double> explicit_verify_ms,
-                                     double draft_flush_seed_ms, double draft_step_seed_ms) {
+                                     std::optional<double> explicit_draft_flush_ms, double draft_step_seed_ms) {
     constexpr std::uint32_t kMaxVerifyRows = 8U;
     constexpr std::array<double, 7> kDflySurvival{0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80};
 
     const auto plain_probe = strix::spec::probe_verify_step(fwd, anchor, explicit_verify_ms);
-    const double plain_ms = plain_probe.value_or(explicit_verify_ms.empty() ? 16.0 : explicit_verify_ms.front());
-    const auto verify_curve = build_rtx_verify_curve(plain_ms, kMaxVerifyRows, explicit_verify_ms);
+    const auto pricing = build_auto_pricing(fwd, plain_probe, kMaxVerifyRows);
+    const double plain_ms = plain_probe.value_or(
+        !explicit_verify_ms.empty() ? explicit_verify_ms.front() : pricing.verify_curve.front());
+    std::vector<double> verify_curve = pricing.verify_curve;
+    if (!explicit_verify_ms.empty()) {
+        if (explicit_verify_ms.size() < kMaxVerifyRows) {
+            throw std::invalid_argument("--verify-ms needs at least " + std::to_string(kMaxVerifyRows) + " values");
+        }
+        verify_curve.assign(explicit_verify_ms.begin(), explicit_verify_ms.begin() + kMaxVerifyRows);
+    }
+    const double draft_flush_ms = explicit_draft_flush_ms.value_or(pricing.draft_costs.flush_ms);
+    const double draft_step_ms = explicit_draft_flush_ms.has_value() ? draft_step_seed_ms : pricing.draft_costs.step_ms;
 
     const auto policy = strix::spec::block_chain::override_block_policy(fwd.dfly_policy(), 0U, kMaxVerifyRows);
     CudaDflyBlockForward block_fwd(fwd);
@@ -192,8 +260,8 @@ CudaSpecSummary run_dfly_spec_decode(Hy4CudaForward& fwd, std::span<const std::u
         c.copy = true;
         c.hybrid = true;
         c.chain_max_k = kMaxVerifyRows - 1U;
-        c.chain_seed_step_ms = draft_step_seed_ms;
-        c.chain_seed_flush_ms = draft_flush_seed_ms;
+        c.chain_seed_step_ms = draft_step_ms;
+        c.chain_seed_flush_ms = draft_flush_ms;
         c.fixed_costs = true;
     };
 
@@ -202,9 +270,9 @@ CudaSpecSummary run_dfly_spec_decode(Hy4CudaForward& fwd, std::span<const std::u
         const std::uint32_t draft_rows = strix::spec::block_chain::arm_draft_rows(policy, width);
         return draft_rows != 0U && fwd.dfly_room(position, draft_rows);
     };
-    block_arm.tune = [tune_base, policy, draft_flush_seed_ms, draft_step_seed_ms](strix::spec::BlockConfig& c) {
+    block_arm.tune = [tune_base, policy, draft_flush_ms, draft_step_ms](strix::spec::BlockConfig& c) {
         tune_base(c);
-        c = strix::spec::parallel_block_config(policy, draft_flush_seed_ms, std::move(c), draft_step_seed_ms);
+        c = strix::spec::parallel_block_config(policy, draft_flush_ms, std::move(c), draft_step_ms);
     };
     block_arm.seed = [&verify_curve, &kDflySurvival](strix::spec::BlockDrafter& d) {
         d.seed_verify_curve(std::span<const double>(verify_curve), kMaxVerifyRows);
@@ -501,14 +569,14 @@ void print_usage(const char* argv0) {
                  "  --no-dfly                   Alias for --dfly off\n"
                  "  --dfly-confidence <on|off>  Enable/disable DFly2 confidence head trimming (default: on)\n"
                  "  --verify-ms <v1,...,v8>     Explicit RTX verify curve ms for R=1..8\n"
-                 "  --draft-seed-ms <ms>        Seed DFly2 draft block wall ms (default: 2.0)\n"
+                 "  --draft-seed-ms <ms>        Override auto-priced DFly2 draft block flush ms\n"
                  "  --verify-exact              Also run plain decode and assert ids_equal=1 vs DFly2\n"
                  "  --bench-curve               Benchmark R=1..8 verify_union + DFly2 k=1..7 block latency\n"
                  "  --no-graphs                 Disable segmented CUDA Graphs (A/B toggle)\n"
                  "  --no-dfly-mma1              Use FP32 instead of BF16 MMA1 for DFly2 LM head\n"
                  "  --no-engram                 Disable Engram injection\n"
                  "  --engram-cache-mib <n>      Override Engram CLOCK cache budget in MiB\n"
-                 "  --no-mma1                   Use coalesced Q8_0 F32 GEMV instead of MMA1 in prefill\n"
+                 "  --no-mma1                   Disable Tensor Core MMA1 (use FP32/Q8 GEMV & SM-split router rollback)\n"
                  "  --timing                    Enable per-stage GPU timing breakdown\n"
                  "  --verify-oracle             Compare CUDA vs CPU HostRef oracle (best with --depth 1..4)\n"
                  "  --verify-rows-check <R>     Verify R-row union forward_rows vs R sequential step() calls\n"
@@ -538,7 +606,7 @@ int main(int argc, char** argv) {
     std::uint32_t verify_rows_check = 0U;
     std::vector<std::uint32_t> prefill_bench_lens;
     std::vector<double> explicit_verify_ms;
-    double draft_flush_seed_ms = 1.2;
+    std::optional<double> explicit_draft_flush_ms;
     double draft_step_seed_ms = 0.55;
 
     for (int i = 1; i < argc; ++i) {
@@ -609,7 +677,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--verify-ms") {
             explicit_verify_ms = parse_f64_csv(next("--verify-ms"));
         } else if (arg == "--draft-seed-ms") {
-            draft_flush_seed_ms = std::stod(std::string(next("--draft-seed-ms")));
+            explicit_draft_flush_ms = std::stod(std::string(next("--draft-seed-ms")));
         } else if (arg == "--verify-exact") {
             verify_exact = true;
         } else if (arg == "--bench-curve") {
@@ -624,6 +692,7 @@ int main(int argc, char** argv) {
             opts.engram_cache_bytes = std::stoull(std::string(next("--engram-cache-mib"))) << 20U;
         } else if (arg == "--no-mma1") {
             opts.q8_prefill_mma1 = false;
+            opts.dfly_lm_head_mma1 = false;
         } else if (arg == "--timing") {
             opts.timing = true;
         } else if (arg == "--verify-oracle") {
@@ -670,6 +739,10 @@ int main(int argc, char** argv) {
                     to_mib(mem0.kv_cache_bytes), to_mib(mem0.workspace_bytes),
                     to_gib(mem0.nvml_used_bytes), to_gib(mem0.nvml_total_bytes), to_gib(mem0.nvml_free_bytes),
                     to_mib(mem0.host_rss_bytes));
+        std::printf("features: mma1_r2=%d dfly_head_mma1=%d screened_head=%d r1_dp4a=%d fused_hc=%d graphs=%d\n",
+                    fwd.mma1_r2_active() ? 1 : 0, opts.dfly_lm_head_mma1 ? 1 : 0,
+                    fwd.screened_head_active() ? 1 : 0, fwd.r1_dp4a_active() ? 1 : 0,
+                    fwd.fused_hc_expand_active() ? 1 : 0, opts.enable_cuda_graphs ? 1 : 0);
         if (fwd.has_dfly()) {
             std::printf("dfly: %s\n", fwd.dfly_summary_line().c_str());
         } else {
@@ -785,6 +858,7 @@ int main(int argc, char** argv) {
             prefix[0] = bos_id;
             for (std::uint32_t i = 1U; i < 32U; ++i) prefix[i] = 100U + i * 31U;
             std::array<std::uint32_t, 8> probe_toks{1010U, 2020U, 3030U, 4040U, 5050U, 6060U, 7070U, 8080U};
+            std::vector<double> measured_curve(8U, 0.0);
             for (std::uint32_t R = 1U; R <= 8U; ++R) {
                 std::vector<double> samples;
                 for (int rep = 0; rep < 5; ++rep) {
@@ -798,11 +872,18 @@ int main(int argc, char** argv) {
                     if (rep >= 2) samples.push_back(ms);
                 }
                 std::sort(samples.begin(), samples.end());
+                measured_curve[R - 1U] = samples[samples.size() / 2U];
                 std::printf("  verify R=%u: median=%.2f ms (min=%.2f max=%.2f) -> %.1f tok/s ceiling\n",
-                            R, samples[samples.size() / 2U], samples.front(), samples.back(),
-                            1000.0 * static_cast<double>(R) / samples[samples.size() / 2U]);
+                            R, measured_curve[R - 1U], samples.front(), samples.back(),
+                            1000.0 * static_cast<double>(R) / measured_curve[R - 1U]);
                 std::fflush(stdout);
             }
+            const auto auto_p = build_auto_pricing(fwd, measured_curve[0], 8U);
+            std::printf("  auto_pricing (eff=%.0f GB/s): R1..8 =", auto_p.effective_gbps);
+            for (double v : auto_p.verify_curve) std::printf(" %.2f", v);
+            std::printf(" ms | draft flush=%.2f step=%.3f ms\n",
+                        auto_p.draft_costs.flush_ms, auto_p.draft_costs.step_ms);
+            std::fflush(stdout);
             if (fwd.has_dfly()) {
                 fwd.reset();
                 const std::uint32_t anc = fwd.prefill(prefix, opts.max_chunk_rows, false);
@@ -863,7 +944,7 @@ int main(int argc, char** argv) {
                     fwd.reset();
                     const std::uint32_t anc_d = fwd.prefill(pids, opts.max_chunk_rows, false);
                     const auto spec = run_dfly_spec_decode(fwd, pids, anc_d, gen_tokens, eos_id, ignore_eos,
-                                                           explicit_verify_ms, draft_flush_seed_ms, draft_step_seed_ms);
+                                                           explicit_verify_ms, explicit_draft_flush_ms, draft_step_seed_ms);
                     const std::uint32_t emitted = spec.ids.size() > 1U ? static_cast<std::uint32_t>(spec.ids.size() - 1U) : 0U;
                     const double dfly_tps = spec.wall_ms > 0.0 ? (1000.0 * static_cast<double>(emitted) / spec.wall_ms) : 0.0;
                     const double plain_tps = (plain.decode_steps > 0U && plain.decode_ms > 0.0)
@@ -1135,7 +1216,7 @@ int main(int argc, char** argv) {
             if (fwd.has_dfly() && gen_tokens > 1U && prompt_ids.size() + gen_tokens + 8U <= fwd.context() && !opts.timing) {
                 const auto engram_before_dec = fwd.engram_stats();
                 const auto spec = run_dfly_spec_decode(fwd, prompt_ids, first_tok, gen_tokens, eos_id, ignore_eos,
-                                                       explicit_verify_ms, draft_flush_seed_ms, draft_step_seed_ms);
+                                                       explicit_verify_ms, explicit_draft_flush_ms, draft_step_seed_ms);
                 const auto engram_after_dec = fwd.engram_stats();
                 generated = spec.ids;
                 const std::uint32_t emitted = generated.size() > 1U ? static_cast<std::uint32_t>(generated.size() - 1U) : 0U;
