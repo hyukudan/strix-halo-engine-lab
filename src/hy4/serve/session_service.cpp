@@ -567,6 +567,8 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     out.set("speculation", std::move(speculation));
 #ifdef STRIX_HY4_SERVE_HIP
     out.set("device", sv::Json("hip (host inspection)"));
+#elif defined(STRIX_HY4_SERVE_CUDA)
+    out.set("device", sv::Json("cuda (host inspection)"));
 #else
     out.set("device", sv::Json("host inspection only"));
 #endif
@@ -657,6 +659,8 @@ sv::Json placement_config(const model_description::ModelDescription& model, cons
 void install_session_service(sv::ServiceFactories& factories) {
 #ifdef STRIX_HY4_SERVE_HIP
     install_session_service(factories, load_hip_service);
+#elif defined(STRIX_HY4_SERVE_CUDA)
+    install_session_service(factories, load_cuda_service);
 #else
     install_session_service(factories, {});
 #endif
@@ -677,7 +681,7 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
     f.create = [loader = std::move(loader)](const sv::ServiceSelection& s) -> std::unique_ptr<sv::SessionService> {
         const auto& p = binding.prepared(s);
         if (p.options.gguf.empty()) throw std::invalid_argument("hy4_flash serve requires --gguf PATH");
-        if (!loader) throw std::runtime_error("hy4_flash device binding requires a build with STRIX_FAMILY_HY4=ON");
+        if (!loader) throw std::runtime_error("hy4_flash device binding requires a build with STRIX_FAMILY_HY4=ON or STRIX_ENABLE_CUDA_HY4=ON");
         md::Query q;
         q.phase = md::Phase::decode;
         if (p.options.tensor_pair) {

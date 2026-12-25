@@ -175,6 +175,9 @@ void install_session_service(sv::ServiceFactories& factories);
 #ifdef STRIX_HY4_SERVE_HIP
 SessionAssets load_hip_service(const Options&, const PackFacts&);
 #endif
+#ifdef STRIX_HY4_SERVE_CUDA
+SessionAssets load_cuda_service(const Options&, const PackFacts&);
+#endif
 
 // GGUF admission (strix/model_family_registry.hpp) for architecture hy_v4_flash, validated by the pack's tensor naming
 // map resolver (strix/weight/tensor_map.hpp hy4_flash_map). Idempotent.
