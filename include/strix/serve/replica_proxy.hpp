@@ -272,6 +272,9 @@ struct ClusterBranchDispatchOptions {
     std::mutex* router_mutex = nullptr;
     // Optional notification called under router_mutex after router->finished() releases a slot.
     std::function<void()> on_capacity_changed;
+    // Optional bitmask provider of replicas currently held by an exclusive ring lease.
+    // Invoked under router_mutex when router_mutex is set.
+    std::function<std::uint64_t()> leased_mask_provider;
 };
 
 // Builds a SkeletonOrchestrator::BranchDispatchFn that distributes branches across all healthy
