@@ -132,7 +132,7 @@ struct MlaAttentionParams {
     std::uint32_t split_max_rows = 8U;           // max rows eligible for Split-KV scratch (default 8)
     const std::uint32_t* d_pos0 = nullptr;       // optional device pointer to pos0 (graph-capturable; ignores scalar pos0 when non-null)
     std::uint32_t split_max_kv = 0U;             // optional static KV upper bound for fixed num_splits when d_pos0 != nullptr (0 => max_pos+1 / window / max_splits)
-    bool fast_flash_prefill = false;             // opt-in BF16 Tensor Core multi-query FlashMLA for dense/sliding prefill chunks (R >= 32)
+    bool fast_flash_prefill = false;             // opt-in BF16 Tensor Core multi-query FlashMLA for dense/sliding (R >= 32) and indexed sparse (R > 8) prefill chunks
 };
 
 cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stream = nullptr);
