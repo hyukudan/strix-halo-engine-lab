@@ -760,10 +760,20 @@ ReplicaProxy::Placed ReplicaProxy::place(RouteRequest& route, std::uint64_t excl
         const auto effective_states = apply_ring_lease_capacity(states_, ring_leased_mask_);
         const std::uint64_t effective_excluded = config_.slot_cap ? excluded : (excluded | ring_leased_mask_);
         placed.replica = router_.place(route, effective_states, effective_excluded, drain);
+        placed.reason = router_.last_reason();
+        if (!config_.slot_cap && placed.replica == kNoReplica && placed.reason == RouteReason::none) {
+            for (std::uint32_t r = 0; r < states_.size() && r < 64U; ++r) {
+                if (states_[r].healthy && ((excluded >> r) & 1U) == 0U &&
+                    ((ring_leased_mask_ >> r) & 1U) != 0U) {
+                    placed.reason = RouteReason::saturated;
+                    break;
+                }
+            }
+        }
     } else {
         placed.replica = router_.place(route, states_, excluded, drain);
+        placed.reason = router_.last_reason();
     }
-    placed.reason = router_.last_reason();
     if (placed.replica != kNoReplica) {
         route.kv_bytes_required = estimated_kv_bytes(route, states_[placed.replica]);
         // The ledger is charged. Keep rollback under the placement lock
