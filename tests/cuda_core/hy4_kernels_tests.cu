@@ -1971,6 +1971,162 @@ void test_mla_ops_parity(std::mt19937& rng) {
             ck(cudaGraphDestroy(g), "flash g destroy");
             ck(cudaStreamDestroy(gs), "flash gs destroy");
         }
+
+        // 7A-Opus5: Chunk-invariance across chunks of 512, 1024, 2048, and non-32-aligned odd splits (bit_diffs=0).
+        // Simulates real ring-buffer streaming (ring = next_pow2(window + max_chunk) per schedule) and verifies
+        // bit-identical outputs for Hy4.1 SWA (H=64, W=512, R=2048), multi-row CTA SWA (H=32 / H=48 / H=13),
+        // and dense causal (H=32, W=0, R=2048), plus R=1..8 SWA 0-ULP invariance (fast_flash_prefill=true vs false).
+        {
+            auto next_pow2 = [](std::uint32_t v) -> std::uint32_t {
+                std::uint32_t p = 1U;
+                while (p < v) p <<= 1U;
+                return p;
+            };
+            auto check_chunk_invariance = [&](std::uint32_t total_R, std::uint32_t H, std::uint32_t window,
+                                              const std::vector<std::vector<std::uint32_t>>& schedules,
+                                              const char* label) {
+                std::vector<std::uint16_t> h_qt(std::size_t{total_R} * H * kRow);
+                std::vector<std::uint16_t> h_lat_all(std::size_t{total_R} * kRow);
+                std::vector<float> h_sinks(H);
+                // Populate latent once with RNG, and derive qt deterministically so R=2048 H=64 init stays snappy.
+                for (auto& v : h_lat_all) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.9F);
+                const std::size_t seed_qt = std::min<std::size_t>(h_qt.size(), std::size_t{64U} * H * kRow);
+                for (std::size_t i = 0; i < seed_qt; ++i) {
+                    h_qt[i] = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.9F);
+                }
+                for (std::size_t i = seed_qt; i < h_qt.size(); ++i) {
+                    h_qt[i] = h_qt[i - seed_qt] ^ static_cast<std::uint16_t>(((i >> 9U) & 7U) << 3U);
+                }
+                for (float& s : h_sinks) s = nd(rng) * 0.7F;
+
+                DevBuf d_qt(h_qt.size() * 2ULL), d_sinks(H * 4ULL),
+                    d_out(std::size_t{total_R} * H * kLat * 4ULL);
+                d_qt.upload(h_qt.data(), d_qt.bytes);
+                d_sinks.upload(h_sinks.data(), d_sinks.bytes);
+
+                auto run_schedule = [&](const std::vector<std::uint32_t>& chunks) -> std::vector<float> {
+                    std::uint32_t max_chunk = 0U;
+                    for (std::uint32_t c : chunks) max_chunk = std::max(max_chunk, c);
+                    const std::uint32_t cache_slots =
+                        (window > 0U) ? next_pow2(window + max_chunk) : total_R;
+                    const std::uint32_t ring_mask = (window > 0U) ? (cache_slots - 1U) : 0U;
+
+                    // Pre-fill ring buffer with distinct non-zero pattern before streaming chunks to catch
+                    // any accidental read of overwritten/unmasked prefix slots outside [kv_begin_raw, kv_end).
+                    std::vector<std::uint16_t> h_ring(std::size_t{cache_slots} * kRow, 0x3F80U);
+                    DevBuf d_lat(h_ring.size() * 2ULL);
+                    d_lat.upload(h_ring.data(), d_lat.bytes);
+                    ck(cudaMemset(d_out.ptr, 0, d_out.bytes), "chunk inv zero out");
+
+                    std::uint32_t pos0 = 0U;
+                    for (const std::uint32_t cr : chunks) {
+                        // Stream this chunk's KV rows into the ring/linear cache before attention.
+                        for (std::uint32_t r = 0U; r < cr; ++r) {
+                            const std::uint32_t pos = pos0 + r;
+                            const std::uint32_t slot = (window > 0U) ? (pos & ring_mask) : pos;
+                            std::memcpy(h_ring.data() + std::size_t{slot} * kRow,
+                                        h_lat_all.data() + std::size_t{pos} * kRow,
+                                        kRow * sizeof(std::uint16_t));
+                        }
+                        d_lat.upload(h_ring.data(), d_lat.bytes);
+
+                        cuda_mla::MlaAttentionParams ap{};
+                        ap.qt = d_qt.as<std::uint16_t>() + std::size_t{pos0} * H * kRow;
+                        ap.latent = d_lat.as<std::uint16_t>();
+                        ap.sinks = d_sinks.as<float>();
+                        ap.out = d_out.as<float>() + std::size_t{pos0} * H * kLat;
+                        ap.rows = cr;
+                        ap.heads = H;
+                        ap.pos0 = pos0;
+                        ap.window = window;
+                        ap.ring_mask = ring_mask;
+                        ap.scale = 0.0625F;
+                        ap.fast_flash_prefill = true;
+                        ck(cuda_mla::enqueue_mla_attention(ap), label);
+                        pos0 += cr;
+                    }
+                    ck(cudaDeviceSynchronize(), label);
+                    expect(pos0 == total_R, std::string(label) + ": schedule sum mismatch");
+                    return d_out.download<float>(std::size_t{total_R} * H * kLat);
+                };
+
+                const auto ref_out = run_schedule(schedules[0]);
+                std::size_t total_diffs = 0U;
+                for (std::size_t si = 1U; si < schedules.size(); ++si) {
+                    const auto got = run_schedule(schedules[si]);
+                    const auto ps = compare_f32(ref_out, got);
+                    total_diffs += ps.bit_diffs;
+                    expect(ps.bit_diffs == 0U,
+                           std::string(label) + ": schedule[" + std::to_string(si) + "] bit_diffs=" +
+                               std::to_string(ps.bit_diffs) + " max_abs=" + std::to_string(ps.max_abs));
+                }
+                std::cout << (total_diffs == 0U ? "[PASS] " : "[FAIL] ") << label
+                          << ": bit_diffs=" << total_diffs << "\n";
+            };
+
+            const std::vector<std::vector<std::uint32_t>> r2048_schedules = {
+                {2048U},
+                {1024U, 1024U},
+                {512U, 512U, 512U, 512U},
+                {37U, 500U, 513U, 487U, 511U},  // non-32-aligned + odd chunk boundaries
+            };
+            check_chunk_invariance(2048U, 64U, 512U, r2048_schedules,
+                                   "FlashMLA chunk-invariance SWA (H=64, W=512, R=2048: 2048/1024/512/odd)");
+            check_chunk_invariance(2048U, 32U, 512U, r2048_schedules,
+                                   "FlashMLA chunk-invariance SWA (H=32, W=512, R=2048: 2048/1024/512/odd)");
+            check_chunk_invariance(2048U, 48U, 512U,
+                                   {{2048U}, {1024U, 1024U}, {512U, 512U, 512U, 512U}, {501U, 501U, 501U, 545U}},
+                                   "FlashMLA chunk-invariance SWA (H=48, W=512, R=2048: 2048/1024/512/501)");
+            check_chunk_invariance(512U, 13U, 64U,
+                                   {{512U}, {256U, 256U}, {128U, 128U, 128U, 128U}, {53U, 199U, 260U}},
+                                   "FlashMLA chunk-invariance SWA odd-H (H=13, W=64, R=512)");
+            check_chunk_invariance(2048U, 32U, 0U, r2048_schedules,
+                                   "FlashMLA chunk-invariance dense causal (H=32, W=0, R=2048: 2048/1024/512/odd)");
+
+            // Verify R=1..8 SWA 0-ULP invariance (fast_flash_prefill=true stays on split-KV, 0-ULP vs false).
+            for (std::uint32_t R : {1U, 4U, 8U}) {
+                constexpr std::uint32_t H = 64U, kWin = 512U, kMaxSplits = 16U;
+                std::vector<std::uint16_t> qt(std::size_t{R} * H * kRow);
+                std::vector<std::uint16_t> lat(std::size_t{kWin} * kRow);
+                std::vector<float> sinks(H, 0.25F);
+                for (auto& v : qt) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.6F);
+                for (auto& v : lat) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.6F);
+                DevBuf d_qt(qt.size() * 2ULL), d_lat(lat.size() * 2ULL), d_sinks(H * 4ULL),
+                    d_o0(std::size_t{R} * H * kLat * 4ULL), d_o1(std::size_t{R} * H * kLat * 4ULL),
+                    d_sm(std::size_t{R} * H * kMaxSplits * 4ULL), d_sl(std::size_t{R} * H * kMaxSplits * 4ULL),
+                    d_so(std::size_t{R} * H * kMaxSplits * kLat * 4ULL);
+                d_qt.upload(qt.data(), d_qt.bytes);
+                d_lat.upload(lat.data(), d_lat.bytes);
+                d_sinks.upload(sinks.data(), d_sinks.bytes);
+
+                cuda_mla::MlaAttentionParams ap{};
+                ap.qt = d_qt.as<std::uint16_t>();
+                ap.latent = d_lat.as<std::uint16_t>();
+                ap.sinks = d_sinks.as<float>();
+                ap.out = d_o0.as<float>();
+                ap.split_m = d_sm.as<float>();
+                ap.split_l = d_sl.as<float>();
+                ap.split_o = d_so.as<float>();
+                ap.rows = R;
+                ap.heads = H;
+                ap.pos0 = 520U;
+                ap.window = kWin;
+                ap.ring_mask = kWin - 1U;
+                ap.max_splits = kMaxSplits;
+                ap.scale = 0.0625F;
+                ap.fast_flash_prefill = false;
+                ck(cuda_mla::enqueue_mla_attention(ap), "r<=8 swa off");
+                ap.out = d_o1.as<float>();
+                ap.fast_flash_prefill = true;
+                ck(cuda_mla::enqueue_mla_attention(ap), "r<=8 swa on");
+                ck(cudaDeviceSynchronize(), "r<=8 swa sync");
+                const auto diffs = compare_f32(d_o0.download<float>(std::size_t{R} * H * kLat),
+                                               d_o1.download<float>(std::size_t{R} * H * kLat))
+                                       .bit_diffs;
+                expect(diffs == 0U, "R=" + std::to_string(R) + " SWA fast_flash_prefill must stay 0-ULP");
+            }
+            std::cout << "[PASS] FlashMLA SWA R=1,4,8 invariance (fast_flash_prefill=true vs false): bit_diffs=0\n";
+        }
     }
 }
 
