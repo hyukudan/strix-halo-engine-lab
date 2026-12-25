@@ -686,7 +686,7 @@ void test_prefill_vs_c1(std::uint32_t L, std::uint32_t I, std::uint32_t E, std::
         p_dsums(std::uint64_t{R} * K * (I / 32U) * 4ULL), p_raw(std::uint64_t{R} * K * L * 4ULL),
         p_compact(std::uint64_t{R} * strix::moe_route_row_bytes(L, K, true)), p_csr(lay.bytes);
 
-    auto run_form = [&](int form, bool rawdots_bf16, bool route_bf16, const std::string& label) {
+    auto run_form = [&](int form, bool rawdots_bf16, bool route_bf16, const std::string& label, bool null_output = false) {
         hip_ok(hipMemsetAsync(p_raw.p, 0, p_raw.bytes, s), "clear p_raw");
         hip_ok(hipMemsetAsync(p_compact.p, 0, p_compact.bytes, s), "clear p_compact");
         kr::PrefillRows v;
@@ -697,7 +697,8 @@ void test_prefill_vs_c1(std::uint32_t L, std::uint32_t I, std::uint32_t E, std::
         v.deltas = {static_cast<float*>(p_deltas.p), (L / 32U) * 4ULL};
         v.sums = {static_cast<int*>(p_sums.p), (L / 32U) * 4ULL};
         v.status = {static_cast<unsigned*>(p_status.p), 4ULL};
-        v.output = {static_cast<float*>(p_out.p), K * 2ULL * I * 4ULL};
+        v.output = null_output ? kr::StridedRows<float>{nullptr, 0U}
+                               : kr::StridedRows<float>{static_cast<float*>(p_out.p), K * 2ULL * I * 4ULL};
         v.clear = {static_cast<float*>(p_clear.p), L * 4ULL};
         v.down_codes = {static_cast<signed char*>(p_dcodes.p), K * I};
         v.down_deltas = {static_cast<float*>(p_ddeltas.p), K * (I / 32U) * 4ULL};
@@ -754,9 +755,10 @@ void test_prefill_vs_c1(std::uint32_t L, std::uint32_t I, std::uint32_t E, std::
 
     const std::string pfx = "prefill L=" + std::to_string(L) + " I=" + std::to_string(I) + " R=" + std::to_string(R);
     run_form(a8::int4_g128_a8_prefill_form, false, false, pfx + " wmma(71) f32");
+    run_form(a8::int4_g128_a8_prefill_form, false, true, pfx + " wmma(71) route_bf16 null_out", true);
     run_form(1, true, false, pfx + " wmma(1) rawdots_bf16");
     run_form(-1, false, true, pfx + " wmma(-1) route_bf16");
-    run_form(0, false, false, pfx + " dot4(0) f32");
+    run_form(0, false, false, pfx + " dot4(0) f32", true);
     run_form(0, true, false, pfx + " dot4(0) rawdots_bf16");
 }
 
@@ -905,6 +907,141 @@ void run_bench(hipStream_t s) {
         }
     }
 
+    // 4. Prefill lambda=64 regime (R=512, E=128, K=16 -> 64 tok/expert, matching Hy4.1-flash p2048 R=2048 E=512 K=16)
+    {
+        constexpr std::uint32_t R = 512U;
+        std::vector<std::uint16_t> x_h(std::size_t{R} * L);
+        std::uniform_real_distribution<float> dist(-0.5F, 0.5F);
+        for (auto& v : x_h) v = bf16_rne_bits(dist(rng));
+        std::vector<std::uint32_t> ids(std::size_t{R} * K);
+        std::vector<float> rw(std::size_t{R} * K, 1.0F / float(K));
+        for (std::uint32_t r = 0; r < R; ++r) {
+            std::vector<std::uint32_t> perm(E);
+            std::iota(perm.begin(), perm.end(), 0U);
+            std::shuffle(perm.begin(), perm.end(), rng);
+            for (std::uint32_t k = 0; k < K; ++k) ids[std::size_t{r} * K + k] = perm[k];
+        }
+        const auto lay = strix::q51_known_rows::scratch_layout(R, E, K, true);
+        Buffer p_in(x_h.size() * 2ULL), p_ids(ids.size() * 4ULL), p_rw(rw.size() * 4ULL),
+            p_codes(std::size_t{R} * L), p_deltas(std::size_t{R} * (L / 32U) * 4ULL),
+            p_sums(std::size_t{R} * (L / 32U) * 4ULL), p_status(std::size_t{R} * 4ULL),
+            p_out(std::size_t{R} * K * 2ULL * I * 4ULL), p_clear(std::size_t{R} * L * 4ULL),
+            p_dcodes(std::size_t{R} * K * I), p_ddeltas(std::size_t{R} * K * (I / 32U) * 4ULL),
+            p_dsums(std::size_t{R} * K * (I / 32U) * 4ULL),
+            p_compact(std::size_t{R} * strix::moe_route_row_bytes(L, K, true)), p_csr(lay.bytes);
+        p_in.upload(x_h.data(), p_in.bytes);
+        p_ids.upload(ids.data(), p_ids.bytes);
+        p_rw.upload(rw.data(), p_rw.bytes);
+        kr::PrefillRows v;
+        v.input = {p_in.p, L * 2ULL};
+        v.routes = {static_cast<const unsigned*>(p_ids.p), K * 4ULL};
+        v.route_weights = {static_cast<const float*>(p_rw.p), K * 4ULL};
+        v.codes = {static_cast<signed char*>(p_codes.p), L};
+        v.deltas = {static_cast<float*>(p_deltas.p), (L / 32U) * 4ULL};
+        v.sums = {static_cast<int*>(p_sums.p), (L / 32U) * 4ULL};
+        v.status = {static_cast<unsigned*>(p_status.p), 4ULL};
+        v.output = {static_cast<float*>(p_out.p), K * 2ULL * I * 4ULL};
+        v.clear = {static_cast<float*>(p_clear.p), L * 4ULL};
+        v.down_codes = {static_cast<signed char*>(p_dcodes.p), K * I};
+        v.down_deltas = {static_cast<float*>(p_ddeltas.p), K * (I / 32U) * 4ULL};
+        v.down_sums = {static_cast<int*>(p_dsums.p), K * (I / 32U) * 4ULL};
+        v.route_bf16 = true;
+        v.rawdots = {static_cast<float*>(p_compact.p), strix::moe_route_row_bytes(L, K, true)};
+        auto* csr_base = static_cast<std::uint8_t*>(p_csr.p);
+        auto ptr = [&](std::uint64_t off) { return reinterpret_cast<unsigned*>(csr_base + off); };
+        v.csr = {ptr(lay.header), ptr(lay.offsets), ptr(lay.touched), ptr(lay.rows), ptr(lay.slots),
+                 ptr(lay.batch_experts), ptr(lay.batch_begins)};
+        a8::Request rq;
+        rq.enabled = true;
+        rq.gate_operand = a8::WeightOperand::int4_g128;
+        rq.up_operand = a8::WeightOperand::int4_g128;
+        rq.approved_numerical_identity = a8::numerical_identity_for_gate(a8::WeightOperand::int4_g128);
+        rq.input = a8::InputKind::bf16;
+        rq.shape = {L, I, E, K, R};
+        rq.swiglu_limit = 10.0F;
+        for (bool null_out : {false, true}) {
+            v.output = null_out ? kr::StridedRows<float>{nullptr, 0U}
+                                : kr::StridedRows<float>{static_cast<float*>(p_out.p), K * 2ULL * I * 4ULL};
+            const float ms = time_ms(3, 15, [&] {
+                kr::enqueue_prefill(rq, v, R, 0U, static_cast<const unsigned char*>(d_gate.p),
+                                    static_cast<const unsigned char*>(d_up.p), a8::WeightOperand::int4_g128,
+                                    static_cast<const unsigned char*>(d_down.p), s, a8::int4_g128_a8_prefill_form);
+            });
+            std::printf("BENCH Prefill WMMA lambda=64 R=%u null_out=%d (L=%u I=%u E=%u K=%u): %.3f ms (%.1f tok/s)\n",
+                        R, null_out ? 1 : 0, L, I, E, K, ms, 1000.0 * R / ms);
+        }
+    }
+
+    // 5. Full 1-layer Hy4.1-flash-INT4 geometry: E=512, R=2048, L=1536, I=1536, K=16 (1.925 GB weights, lambda=64)
+    {
+        constexpr std::uint32_t E5 = 512U, R5 = 2048U;
+        const std::size_t mat_bytes = std::size_t{E5} * I * g128::row_block_bytes(L);
+        Buffer g5(mat_bytes), u5(mat_bytes), d5(mat_bytes);
+        // Tile the already-generated E=128 matrices 4x so setup takes <20 ms
+        for (unsigned rep = 0; rep < 4U; ++rep) {
+            const std::size_t off = std::size_t{rep} * gate_h.size();
+            hip_ok(hipMemcpyAsync(static_cast<std::uint8_t*>(g5.p) + off, d_gate.p, gate_h.size(), hipMemcpyDeviceToDevice, s), "tile g5");
+            hip_ok(hipMemcpyAsync(static_cast<std::uint8_t*>(u5.p) + off, d_up.p, up_h.size(), hipMemcpyDeviceToDevice, s), "tile u5");
+            hip_ok(hipMemcpyAsync(static_cast<std::uint8_t*>(d5.p) + off, d_down.p, down_h.size(), hipMemcpyDeviceToDevice, s), "tile d5");
+        }
+        std::vector<std::uint16_t> x_h(std::size_t{R5} * L);
+        std::uniform_real_distribution<float> dist(-0.5F, 0.5F);
+        for (auto& v : x_h) v = bf16_rne_bits(dist(rng));
+        std::vector<std::uint32_t> ids(std::size_t{R5} * K);
+        std::vector<float> rw(std::size_t{R5} * K, 1.0F / float(K));
+        for (std::uint32_t r = 0; r < R5; ++r) {
+            std::vector<std::uint32_t> perm(E5);
+            std::iota(perm.begin(), perm.end(), 0U);
+            std::shuffle(perm.begin(), perm.end(), rng);
+            for (std::uint32_t k = 0; k < K; ++k) ids[std::size_t{r} * K + k] = perm[k];
+        }
+        const auto lay = strix::q51_known_rows::scratch_layout(R5, E5, K, true);
+        Buffer p_in(x_h.size() * 2ULL), p_ids(ids.size() * 4ULL), p_rw(rw.size() * 4ULL),
+            p_codes(std::size_t{R5} * L), p_deltas(std::size_t{R5} * (L / 32U) * 4ULL),
+            p_sums(std::size_t{R5} * (L / 32U) * 4ULL), p_status(std::size_t{R5} * 4ULL),
+            p_clear(std::size_t{R5} * L * 4ULL),
+            p_dcodes(std::size_t{R5} * K * I), p_ddeltas(std::size_t{R5} * K * (I / 32U) * 4ULL),
+            p_dsums(std::size_t{R5} * K * (I / 32U) * 4ULL),
+            p_compact(std::size_t{R5} * strix::moe_route_row_bytes(L, K, true)), p_csr(lay.bytes);
+        p_in.upload(x_h.data(), p_in.bytes);
+        p_ids.upload(ids.data(), p_ids.bytes);
+        p_rw.upload(rw.data(), p_rw.bytes);
+        kr::PrefillRows v;
+        v.input = {p_in.p, L * 2ULL};
+        v.routes = {static_cast<const unsigned*>(p_ids.p), K * 4ULL};
+        v.route_weights = {static_cast<const float*>(p_rw.p), K * 4ULL};
+        v.codes = {static_cast<signed char*>(p_codes.p), L};
+        v.deltas = {static_cast<float*>(p_deltas.p), (L / 32U) * 4ULL};
+        v.sums = {static_cast<int*>(p_sums.p), (L / 32U) * 4ULL};
+        v.status = {static_cast<unsigned*>(p_status.p), 4ULL};
+        v.output = {nullptr, 0U};
+        v.clear = {static_cast<float*>(p_clear.p), L * 4ULL};
+        v.down_codes = {static_cast<signed char*>(p_dcodes.p), K * I};
+        v.down_deltas = {static_cast<float*>(p_ddeltas.p), K * (I / 32U) * 4ULL};
+        v.down_sums = {static_cast<int*>(p_dsums.p), K * (I / 32U) * 4ULL};
+        v.route_bf16 = true;
+        v.rawdots = {static_cast<float*>(p_compact.p), strix::moe_route_row_bytes(L, K, true)};
+        auto* csr_base = static_cast<std::uint8_t*>(p_csr.p);
+        auto ptr = [&](std::uint64_t off) { return reinterpret_cast<unsigned*>(csr_base + off); };
+        v.csr = {ptr(lay.header), ptr(lay.offsets), ptr(lay.touched), ptr(lay.rows), ptr(lay.slots),
+                 ptr(lay.batch_experts), ptr(lay.batch_begins)};
+        a8::Request rq;
+        rq.enabled = true;
+        rq.gate_operand = a8::WeightOperand::int4_g128;
+        rq.up_operand = a8::WeightOperand::int4_g128;
+        rq.approved_numerical_identity = a8::numerical_identity_for_gate(a8::WeightOperand::int4_g128);
+        rq.input = a8::InputKind::bf16;
+        rq.shape = {L, I, E5, K, R5};
+        rq.swiglu_limit = 10.0F;
+        const float ms = time_ms(2, 6, [&] {
+            kr::enqueue_prefill(rq, v, R5, 0U, static_cast<const unsigned char*>(g5.p),
+                                static_cast<const unsigned char*>(u5.p), a8::WeightOperand::int4_g128,
+                                static_cast<const unsigned char*>(d5.p), s, a8::int4_g128_a8_prefill_form);
+        });
+        std::printf("BENCH Prefill HY4-1L R=%u null_out=1 (L=%u I=%u E=%u K=%u): %.3f ms (41L=%.1f ms)\n",
+                    R5, L, I, E5, K, ms, 41.0 * ms);
+    }
+
     hip_ok(hipEventDestroy(t0), "ev0 destroy");
     hip_ok(hipEventDestroy(t1), "ev1 destroy");
 }
@@ -953,11 +1090,13 @@ int main(int argc, char** argv) {
 
             test_prefill_vs_c1(L, I, E, K, 16U, d_gate, d_up, d_down, rng, s);
             test_prefill_vs_c1(L, I, E, K, 32U, d_gate, d_up, d_down, rng, s);
+            // Wide batch stress: R=256, E=64, K=16 -> lambda=64 rows/expert (spans sub_batches 1..4 & >64 splits)
+            test_prefill_vs_c1(L, I, E, K, 256U, d_gate, d_up, d_down, rng, s);
         }
 
-        // Odd 128-group prefill check (L=128, I=128)
+        // Odd 128-group prefill check (L=384, I=128) with wide batches (> 64 assignments/expert)
         {
-            constexpr std::uint32_t L = 128, I = 128, E = 16, K = 4;
+            constexpr std::uint32_t L = 384, I = 128, E = 8, K = 4;
             const auto gate_h = make_g128_matrix(std::size_t{E} * I, L, rng, true);
             const auto up_h = make_g128_matrix(std::size_t{E} * I, L, rng, true);
             const auto down_h = make_g128_matrix(std::size_t{E} * L, I, rng, true);
@@ -966,6 +1105,7 @@ int main(int argc, char** argv) {
             d_up.upload(up_h.data(), up_h.size());
             d_down.upload(down_h.data(), down_h.size());
             test_prefill_vs_c1(L, I, E, K, 16U, d_gate, d_up, d_down, rng, s);
+            test_prefill_vs_c1(L, I, E, K, 160U, d_gate, d_up, d_down, rng, s);
         }
 
         if (do_bench) run_bench(s);

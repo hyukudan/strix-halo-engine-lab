@@ -1453,16 +1453,17 @@ __global__ __launch_bounds__(256) void project_prefill_dot4_int4_g128(const unsi
             if(c==0U){tile[0][a][out%32U]=acc[0][a];tile[1][a][out%32U]=acc[1][a];}
         }
         __syncthreads();
+        const bool write_output=view.output.base!=nullptr;
         for(unsigned a=wave;a<G;a+=8U)if(group+a<count) {
             const auto r=csr.rows[begin+group+a],slot=csr.slots[begin+group+a];
-            float* output=at(view.output,r);
+            float* output=write_output?at(view.output,r):nullptr;
             const unsigned feature=tile_index*32U+lane,at_slot=slot*2U*outputs+feature;
             const float g=tile[0][a][lane],u=tile[1][a][lane];
             const auto clamped=strix::moe::swiglu_clamp(g,u,swiglu_limit);
             const float hv=(clamped.gate/(1.0F+expf(-clamped.gate)))*clamped.up;
-            output[at_slot+outputs]=u;
+            if(write_output)output[at_slot+outputs]=u;
             const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
-            if(bad!=0U){output[at_slot]=g;if(lane==0U){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}continue;}
+            if(bad!=0U){if(write_output)output[at_slot]=g;if(lane==0U){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}continue;}
             float x=fabsf(hv);
             for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::hip_wave32_dpp::xor32(x, stride));
             const bool tiny=x>0.0F && x<0x1p-119F;
@@ -1471,7 +1472,7 @@ __global__ __launch_bounds__(256) void project_prefill_dot4_int4_g128(const unsi
             const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
             int sum=code;
             for(int stride=16;stride!=0;stride/=2) sum+=strix::hip_wave32_dpp::xor32(sum, stride);
-            output[at_slot]=hv;
+            if(write_output)output[at_slot]=hv;
             at(view.down_codes,r)[slot*outputs+feature]=static_cast<signed char>(code);
             if(lane==0U){at(view.down_deltas,r)[slot*(outputs/32U)+tile_index]=delta;at(view.down_sums,r)[slot*(outputs/32U)+tile_index]=sum;}
         }
@@ -3462,26 +3463,72 @@ void detail::enqueue_prefill_int4_g128(const Request& request,const PrefillRows&
     if(blocks==0U||blocks>csr_mw_blocks_max())
         throw std::invalid_argument("A8 prefill int4_g128 CSR multi-CTA block count out of range");
     const bool use_wmma=(form!=0);
-    const unsigned cap=use_wmma?wmma_batch:8U;
+    // STRIX_PREFILL_INT4_G128_WMMA_BATCH: 64 (default ON, 0-ULP bit-exact 32-row LDS stage / 64-row CSR batch),
+    // 32, or 16 (incumbent rollback).
+    static const unsigned int4_wmma_cap=[]{
+        const unsigned v=strix::envcfg::number<unsigned>("STRIX_PREFILL_INT4_G128_WMMA_BATCH",64U,16U,64U);
+        if(v!=16U&&v!=32U&&v!=64U)
+            throw std::invalid_argument("STRIX_PREFILL_INT4_G128_WMMA_BATCH must be 16, 32 or 64");
+        return v;
+    }();
+    const unsigned cap=use_wmma?int4_wmma_cap:8U;
     detail::enqueue_prefill_csr(rows,count,shape.experts,shape.top_k,cap,stream,false,false,"A8 prefill CSR (int4_g128)");
     prefill_stage_reached(1U,stream);
     const unsigned batches=std::min(assignments,shape.experts+(assignments+cap-1U)/cap);
     if(use_wmma) {
-        constexpr unsigned Waves=8U;
-        const dim3 project_grid(batches,shape.rows/(8U*Waves));
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_int4_g128<Waves>),
-            project_grid,dim3(32U*Waves),0,stream,gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
-        hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 gate/up");
-        prefill_stage_reached(2U,stream);
-        const dim3 down_grid(batches,shape.hidden/(16U*Waves));
-        const auto launch_down=[&]<bool Round,bool Compact=false>() {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma_int4_g128<Waves,Round,Compact>),
-                down_grid,dim3(32U*Waves),0,stream,down_weights,rows,shape.hidden,shape.rows);
-        };
-        if(rows.route_bf16) launch_down.template operator()<false,true>();
-        else if(rows.rawdots_bf16) launch_down.template operator()<true>();
-        else launch_down.template operator()<false>();
-        hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 down");
+        if(cap>wmma_batch&&shape.hidden<=c1_max_rows&&shape.hidden%256U==0U) {
+            constexpr unsigned Waves=16U;
+            const dim3 project_grid(shape.rows/(8U*Waves),batches);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_int4_g128_stage32<Waves>),
+                project_grid,dim3(32U*Waves),0,stream,gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 stage32 gate/up");
+            prefill_stage_reached(2U,stream);
+            const dim3 down_grid(shape.hidden/(16U*Waves),batches);
+            const auto launch_down=[&]<bool Round,bool Compact=false>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma_int4_g128_stage32<Waves,Round,Compact>),
+                    down_grid,dim3(32U*Waves),0,stream,down_weights,rows,shape.hidden,shape.rows);
+            };
+            if(rows.route_bf16) launch_down.template operator()<false,true>();
+            else if(rows.rawdots_bf16) launch_down.template operator()<true>();
+            else launch_down.template operator()<false>();
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 stage32 down");
+        } else if(cap>wmma_batch) {
+            constexpr unsigned Waves=8U;
+            const dim3 project_grid(batches,shape.rows/(8U*Waves));
+            if(shape.hidden<=c1_max_rows)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_int4_g128_loop16<Waves,c1_max_rows/32U>),
+                    project_grid,dim3(32U*Waves),0,stream,gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
+            else
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_int4_g128_loop16<Waves,max_hidden/32U>),
+                    project_grid,dim3(32U*Waves),0,stream,gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 loop16 gate/up");
+            prefill_stage_reached(2U,stream);
+            const dim3 down_grid(batches,shape.hidden/(16U*Waves));
+            const auto launch_down=[&]<bool Round,bool Compact=false>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma_int4_g128_loop16<Waves,Round,Compact>),
+                    down_grid,dim3(32U*Waves),0,stream,down_weights,rows,shape.hidden,shape.rows);
+            };
+            if(rows.route_bf16) launch_down.template operator()<false,true>();
+            else if(rows.rawdots_bf16) launch_down.template operator()<true>();
+            else launch_down.template operator()<false>();
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 loop16 down");
+        } else {
+            constexpr unsigned Waves=8U;
+            const dim3 project_grid(batches,shape.rows/(8U*Waves));
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_int4_g128<Waves>),
+                project_grid,dim3(32U*Waves),0,stream,gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 gate/up");
+            prefill_stage_reached(2U,stream);
+            const dim3 down_grid(batches,shape.hidden/(16U*Waves));
+            const auto launch_down=[&]<bool Round,bool Compact=false>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma_int4_g128<Waves,Round,Compact>),
+                    down_grid,dim3(32U*Waves),0,stream,down_weights,rows,shape.hidden,shape.rows);
+            };
+            if(rows.route_bf16) launch_down.template operator()<false,true>();
+            else if(rows.rawdots_bf16) launch_down.template operator()<true>();
+            else launch_down.template operator()<false>();
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 down");
+        }
     } else {
         const dim3 project_grid(batches,shape.rows/32U);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_dot4_int4_g128<4U>),

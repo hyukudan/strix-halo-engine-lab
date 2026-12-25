@@ -1136,7 +1136,9 @@ struct Forward::Impl {
         pr.layer_fault = alloc<std::uint64_t>(c.layers);
         status_host.resize(R);
         layer_fault_host.assign(c.layers, 0ULL);
-        pr.hout = alloc<float>(R * K * 2U * I);
+        // Native int4_g128 A8 grouped prefill reads only down_codes/down_deltas/down_sums (zero readers of pr.hout);
+        // keep pr.hout only for K-quant / non-int4_g128 layers or STRIX_HY4_INT4_G128_FP32_REF.
+        if (!has_int4_g128_experts() || int4_g128_fp32_ref) pr.hout = alloc<float>(R * K * 2U * I);
         pr.dcodes = alloc<std::int8_t>(R * K * I); pr.ddeltas = alloc<float>(R * K * I / 32U); pr.dsums = alloc<std::int32_t>(R * K * I / 32U);
         if (compact_dots) pr.compact_dots = alloc<std::uint16_t>(R * K * L);
         else pr.rawdots = alloc<float>(R * K * L);
@@ -3324,7 +3326,8 @@ struct Forward::Impl {
         v.deltas = {pr.mdeltas, L / 32U * 4U};
         v.sums = {pr.msums, L / 32U * 4U};
         v.status = {pr.status, sizeof(*pr.status)};
-        v.output = {pr.hout, K * 2U * I * 4U};
+        v.output = is_int4_g128 ? kr::StridedRows<float>{nullptr, 0U}
+                                : kr::StridedRows<float>{pr.hout, K * 2U * I * 4U};
         // The ordered combine below overwrites every accumulator after the
         // status check. Other forms can use this storage for their prologue.
         v.clear = {pr.acc, L * 4U};
