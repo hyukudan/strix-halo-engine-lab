@@ -45,6 +45,7 @@
 #include "strix/pair/placement_inputs.hpp"
 #include "strix/pair/stage_map.hpp"
 #include "strix/profiles/hy4.hpp"
+#include "strix/q6p_registry.hpp"
 #include "strix/spec/block_parallel.hpp"
 #include "strix/spec/draft/drafter_source.hpp"
 #include "strix/spec/selector/drafting.hpp"
@@ -806,6 +807,7 @@ int run(int argc, char** argv) {
     std::optional<strix::serve::Json> placement_config;
     // The decision both ranks must share; an explicit --tp-rank is the tensor form without a measured reference.
     auto pair_vote = md::placement_vote(tp_rank >= 0 ? md::Form::tensor : md::Form::layers, {});
+    bool placement_ring = false;
     if (layer_pair) {
         const auto rank = strix::pair::env_rank("HY4");
         const auto* transport = strix::envcfg::text("HY4_TRANSPORT");
@@ -829,7 +831,12 @@ int run(int argc, char** argv) {
         q.rank_executor = true;
         const auto description = strix::model_description::load(pair_model);
         const auto policy = md::parse_policy(description);
-        const auto decision = strix::hy4::resolve_pair_placement(description, q);
+        auto decision = strix::hy4::resolve_pair_placement(description, q);
+        if (!pair_placement && (!stage_route || o.depth != 0) && decision.form == md::Form::ring &&
+            policy.forms.contains(md::Form::layers)) {
+            q.placement = md::Form::layers;
+            decision = strix::hy4::resolve_pair_placement(description, q);
+        }
         placement_config = decision.json(policy, q);
         pair_vote = md::placement_vote(decision.form, decision.ladder_reference);
         if (!print_config && !deploy_check) std::cout << "pair placement " << placement_config->dump() << '\n';
@@ -844,7 +851,7 @@ int run(int argc, char** argv) {
             tp_rank = static_cast<int>(rank);
             tp_spec = transport ? transport : "usb4auto";
             measured_tp = !decision.ladder_reference.empty();
-            if (decision.form == md::Form::ring && prefill_route == "auto") prefill_route = "ring";
+            placement_ring = decision.form == md::Form::ring;
         }
     }
     // A pair width picked from --window-costs is a prompt_rows setting like --prompt-rows: the resolver stamps it.
@@ -1082,7 +1089,8 @@ int run(int argc, char** argv) {
             (hr::tp_engram_shard_enabled() ? 8192U : 0U) |
             (strix::envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true) ? 16384U : 0U) |
             (strix::engram::cache_i8_bf16_enabled() ? 32768U : 0U) |
-            (timing ? 65536U : 0U);  // both ranks agree on verify split head, engram TP shard, async/i8 format, timing, and pricing probe bypass
+            (timing ? 65536U : 0U) |
+            (strix::q6p::kernels_enabled() ? 131072U : 0U);  // both ranks agree on verify split head, engram TP shard, async/i8 format, timing, Q6P kernel gate, and pricing probe bypass
         const auto route_agreement = md::phase_route_fingerprint(prefill_route, phase_cost_text);
         agree_hy4_pair(*opened.host, static_cast<std::uint32_t>(tp_rank), pair_vote, profile.fingerprint(), pair_model_identity, o, prompt,
                        gen, repeat, route_agreement, flags, tp_trip_us, tp_rates, teacher);
@@ -1162,7 +1170,12 @@ int run(int argc, char** argv) {
         pair_prime.route = prefill_route;
         pair_prime.pack = strix::model_content_identity_hex(pair_model_identity);
         pair_prime.rows = o.prompt_rows;
-        prime_route = hpr::route_for(fwd, prompt.size(), pair_prime);
+        const std::uint32_t pw = fwd.window_rows(static_cast<std::uint32_t>(prompt.size()));
+        if (placement_ring && prefill_route == "auto") {
+            prime_route = strix::pair::ring::admits(pw, pair_prime.rows) ? hpr::Route::ring : hpr::Route::one;
+        } else {
+            prime_route = hpr::route_for(fwd, prompt.size(), pair_prime);
+        }
         if (phase_costs) {
             const auto count = static_cast<std::uint32_t>(prompt.size());
             const auto prefix = fwd.window_rows(count);
@@ -1182,7 +1195,10 @@ int run(int argc, char** argv) {
             }
         }
         std::cout << "prefill route " << hpr::route_name(prime_route) << " (--prefill-route " << prefill_route
-                  << (phase_costs ? "; calibrated phase selection" : "; auto: window ring when the shared stage_prime_wins holds, else one")
+                  << (phase_costs ? "; calibrated phase selection"
+                      : placement_ring && prefill_route == "auto"
+                          ? "; placement ring when admitted (>= 2 windows), else one"
+                          : "; auto: window ring when the shared stage_prime_wins holds, else one")
                   << ")\n";
     }
     if (o.prompt_rows != 0U) {  // batched prompt: one call; the last prompt position is printed like a step

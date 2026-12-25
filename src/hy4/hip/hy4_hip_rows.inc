@@ -1220,29 +1220,15 @@ void attention_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, t
     check(hipGetLastError(), "attention verify rows launch (tp)");
 }
 
-void ffn_vrows_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* programs = nullptr) {  // vr.x0 -> vr.x1, segmented around collectives
-    const std::size_t pre_stage = 2U * std::size_t{l - first};
-    const std::size_t post_stage = pre_stage + 1U;
+template <class PreHook, class PostHook, class RunStage>
+void ffn_vrows_tp_body(std::uint32_t l, std::uint32_t R, PreHook&& pre_hook, PostHook&& post_hook, RunStage&& run_stage) {
     const std::uint32_t h = c.hidden;
-    const auto hc_in = [&] {
-        hc_mix_collapse_norm<kSub>(vr.x0, t(blk(l, "hc_ffn_fn.weight")).f(),
-                                   t(blk(l, "hc_ffn_base.weight")).f(),
-                                   t(blk(l, "hc_ffn_scale.weight")).f(),
-                                   t(blk(l, "ffn_norm.weight")).f(), R, vr.mix, vr.partial, vr.u, vr.xn,
-                                   "hc site verify rows");
-    };
-    const auto hc_out = [&] {
-        norm_rows(vr.f, t(blk(l, "post_ffw_norm.weight")).f(), h, R, vr.f);
-        check(hipGetLastError(), "ffn verify rows launch (tp)");
-        check(hcc::enqueue_expand<kSub>(hcc::SubSum{vr.f, nullptr, nullptr}, vr.x0, vr.mix, R, h, vr.x1, s),
-              "hc expand verify rows");
-    };
     if (dense_of(l)) {
         const auto fr = share(c.dense_ff), hr = share(h);
         const std::size_t sa = std::size_t{R} * fr.count;
         float* const am = tp_rows_mine(sa);
-        run_vrows_stage(programs, pre_stage, [&] {
-            hc_in();
+        run_stage(false, [&] {
+            pre_hook();
             if (!q8_vrows_glu(l, "ffn_gate.weight", "ffn_up.weight", c.dense_ff, fr.first, fr.count, R, am)) {
                 linear_vrows_range(blk(l, "ffn_gate.weight"), vr.xn, h, c.dense_ff, fr, R, vr.g);
                 linear_vrows_range(blk(l, "ffn_up.weight"), vr.xn, h, c.dense_ff, fr, R, vr.up);
@@ -1258,7 +1244,7 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* progr
         tp_rows_swap_layer(sf, l);
         tp_rows_place(vr.f, h, R, hr.count, sf, 0U, hr.count);
         tp_rows_next();
-        run_vrows_stage(programs, post_stage, hc_out);
+        run_stage(true, post_hook);
     } else {
         const std::size_t K = c.top_k, L = c.latent;
         // this rank's slots (htp::moe: top_k / 2 from slot_first) and shared-expert activations, one join per layer:
@@ -1269,8 +1255,8 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* progr
         const std::size_t raw_n = std::size_t{R} * Ks * L, sa = raw_n + std::size_t{R} * sr.count;
         float* const mine = tp_rows_mine(sa);
         const bool fuse_tp_combine = !tp.bf16 && !tp.int8_wire && verify_combine_fuse;
-        run_vrows_stage(programs, pre_stage, [&] {
-            hc_in();
+        run_stage(false, [&] {
+            pre_hook();
             linear_vrows(blk(l, "ffn_gate_inp.weight"), vr.xn, h, c.experts, R, vr.rlog, false);
             strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(vr.rlog, t(blk(l, "exp_probs_b.bias")).f(), vr.ids, vr.rw, R, s);
             strix::moe_core::route_tap(l, R, c.top_k, c.experts, vr.ids, vr.rw, s);
@@ -1315,7 +1301,7 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* progr
         tp_rows_place(vr.rawdots, K * L, R, std::size_t{Ks} * L, sa, 0U, std::size_t{Ks} * L);  // 16 slot rows per row, slot order
         tp_rows_place(vr.act, c.shared_ff, R, sr.count, sa, raw_n, sr.count);
         tp_rows_next();
-        run_vrows_stage(programs, post_stage, [&] {
+        run_stage(true, [&] {
             if (fuse_tp_combine)
                 strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
                     vr.rw, vr.rawdots, nullptr, vr.acc, R, s);
@@ -1324,9 +1310,43 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* progr
             linear_vrows(blk(l, "ffn_routed_up.weight"), vr.acc, c.latent, h, R, vr.routed);
             linear_vrows(blk(l, "ffn_down_shexp.weight"), vr.act, c.shared_ff, h, R, vr.shared);
             strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(nullptr, vr.routed, vr.shared, vr.f, R, s);
-            hc_out();
+            post_hook();
         });
     }
+}
+
+void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f (post_ffw_norm), no hyper-connections (used by MTP block)
+    ffn_vrows_tp_body(
+        l, R, [] {},
+        [&] {
+            norm_rows(vr.f, t(blk(l, "post_ffw_norm.weight")).f(), c.hidden, R, vr.f);
+            check(hipGetLastError(), "ffn verify rows launch (tp)");
+        },
+        [](bool, auto&& fn) { fn(); });
+}
+
+// Segmented TP2 verify-rows FFN site for trunk layers: captures pre-collective (hc_ffn + norm + router/experts/shexp)
+// and post-collective (combine + routed_up + shexp_down + post_ffw_norm + hc_expand) around the live collective boundary.
+void run_vrows_ffn_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* programs) {  // vr.x0 -> vr.x1
+    const std::size_t pre_stage = 2U * std::size_t{l - first};
+    const std::size_t post_stage = pre_stage + 1U;
+    const std::uint32_t h = c.hidden;
+    const auto hc_in = [&] {
+        hc_mix_collapse_norm<kSub>(vr.x0, t(blk(l, "hc_ffn_fn.weight")).f(),
+                                   t(blk(l, "hc_ffn_base.weight")).f(),
+                                   t(blk(l, "hc_ffn_scale.weight")).f(),
+                                   t(blk(l, "ffn_norm.weight")).f(), R, vr.mix, vr.partial, vr.u, vr.xn,
+                                   "hc site verify rows");
+    };
+    const auto hc_out = [&] {
+        norm_rows(vr.f, t(blk(l, "post_ffw_norm.weight")).f(), h, R, vr.f);
+        check(hipGetLastError(), "ffn verify rows launch (tp)");
+        check(hcc::enqueue_expand<kSub>(hcc::SubSum{vr.f, nullptr, nullptr}, vr.x0, vr.mix, R, h, vr.x1, s),
+              "hc expand verify rows");
+    };
+    ffn_vrows_tp_body(l, R, hc_in, hc_out, [&](bool post, auto&& fn) {
+        run_vrows_stage(programs, post ? post_stage : pre_stage, std::forward<decltype(fn)>(fn));
+    });
 }
 
 template <class Sub>
@@ -1441,7 +1461,7 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         });
         std::swap(vr.x0, vr.x1);
         if (tp.world == 2U) {
-            ffn_vrows_tp(l, R, programs);
+            run_vrows_ffn_tp(l, R, programs);
         } else {
             run_vrows_stage(programs, l - first, [&] {
                 enqueue_vrows_site(l, "hc_ffn", "ffn_norm.weight", R, [&] { ffn_vrows(l, R); });

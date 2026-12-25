@@ -94,7 +94,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|quality|turbo] [--rot-lut auto|off|PATH] [--loop off|N|auto] [--loop-exit off|on] [--asset PATH]\n"
                     "  --backend hip|cuda --native-profile --print-effective-config [-- ENGINE_ARGS]\n"
                     "  --topology FILE --rank R --device-count N --concurrency N --placement FORM --placement-prompt-rows N\n"
-                    "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
+                    "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode, ring)\n"
                     "  --pair-mode auto|replica|split|disaggregate (native HIP route of every family: the engine's own\n"
                     "              ledger where it reads the option, the model's [multi_device] declaration otherwise)\n"
                     "  (--pair|--cluster|--replicas) --replica URL ... (2..64) [--placement replica] [-- ROUTER_OPTIONS]\n"
@@ -199,7 +199,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 const auto form = value(i);
                 request.placement.placement = profile::multi_device::parse_form(form);
                 if (!request.placement.placement)
-                    throw std::invalid_argument("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp or prefill_decode");
+                    throw std::invalid_argument("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode or ring");
             }
             else if (arg == "--vision") {
                 if (!request.vision.empty()) throw std::invalid_argument("duplicate --vision");

@@ -54,7 +54,7 @@ constexpr std::string_view usage =
     "             [--moe-topk off|N] [--moe-norm-scale none|eq4] (default native, none)\n"
     "             Qwen4 HIP can use 10, 12 or 16 routed experts with native MTP or -- --no-mtp\n"
     "             [--asset PATH] [--store-dir DIR] [--catalog FILE] [--store-profile NAME] [--device-count N] [--concurrency N] [--placement FORM]\n"
-    "             (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
+    "             (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode, ring)\n"
     "             [--topology FILE] [--rank R] [--placement-prompt-rows N] [--kv PRECISION] [--native-profile]\n"
     "             [--pair-mode auto|replica|split|disaggregate] (native HIP route of every family: the engine's\n"
     "              own ledger where it reads the option, the model's [multi_device] declaration otherwise)\n"
@@ -602,7 +602,7 @@ Request parse(const std::vector<std::string>& args) {
         else if (launch && arg == "--placement" && r.placement.empty()) {
             r.placement = value();
             if (!profile::multi_device::parse_form(r.placement))
-                invalid("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp or prefill_decode");
+                invalid("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode or ring");
         } else if (r.verb == Verb::serve && arg != "--placement" && serve::router_options::find(arg) &&
                    serve::router_options::find(arg)->forwarded) {
             // A strix-router option (strix/serve/router_options.hpp): only a --pair launch accepts it.

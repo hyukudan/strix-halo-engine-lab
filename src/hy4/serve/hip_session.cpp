@@ -19,6 +19,7 @@
 #include "strix/engram/row_reader.hpp"
 #include "strix/profile/split_phase_cost.hpp"
 #include "strix/profiles/hy4.hpp"
+#include "strix/q6p_registry.hpp"
 #include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/hip_tp_gather.hpp"
 #include "strix/hy4/profile_options.hpp"
@@ -672,7 +673,8 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                               (pair::int8_g256_wire::int8_wire_enabled(false) ? 8ULL : 0ULL) |
                               (hb::rows::tp_engram_shard_enabled() ? 16ULL : 0ULL) |
                               (envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true) ? 32ULL : 0ULL) |
-                              (engram::cache_i8_bf16_enabled() ? 64ULL : 0ULL),
+                              (engram::cache_i8_bf16_enabled() ? 64ULL : 0ULL) |
+                              (::strix::q6p::kernels_enabled() ? 128ULL : 0ULL),
                           local->options.prompt_window_band};
         (void)pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); });
     }
