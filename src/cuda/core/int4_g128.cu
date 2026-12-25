@@ -502,9 +502,14 @@ constexpr unsigned kUnionDownMaxSmemBytes = 16384U;  // Down is 1-pass (zero rel
 // Computes how many 128-element groups fit in `max_smem` bytes for `rows` union rows.
 constexpr unsigned union_chunk_groups(std::uint32_t rows, std::uint32_t groups,
                                       unsigned max_smem = kUnionMaxSmemBytes) noexcept {
-    const unsigned max_g = (max_smem / static_cast<unsigned>(sizeof(float))) / (rows * kGroupSize);
+    unsigned max_g = (max_smem / static_cast<unsigned>(sizeof(float))) / (rows * kGroupSize);
     if (max_g == 0U) return 1U;
-    return (max_g < groups) ? max_g : groups;
+    if (max_g < groups) {
+        // Keep multi-chunk steps even so lanes 0..15 / 16..31 preserve even/odd group parity (0-ULP vs R=1).
+        if (max_g >= 2U) max_g &= ~1U;
+        return max_g;
+    }
+    return groups;
 }
 
 // Single-launch Verify Union gate/up + SwiGLU (32 outputs/CTA, dynamic SMEM sized to R -> 12/24/48 KB for R=2/4/8):

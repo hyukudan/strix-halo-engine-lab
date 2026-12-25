@@ -1110,6 +1110,7 @@ __global__ __launch_bounds__(Warps * 32U) void mla_attn_split_multirow_kernel(
     }
 }
 
+template <bool Vec4>
 __global__ __launch_bounds__(128) void mla_attn_reduce_kernel(
     const float* __restrict__ split_m, const float* __restrict__ split_l,
     const float* __restrict__ split_o, const float* __restrict__ sinks,
@@ -1142,21 +1143,34 @@ __global__ __launch_bounds__(128) void mla_attn_reduce_kernel(
     __syncthreads();
 
     const float inv_l = s_inv_l;
-    float4* dst4 = reinterpret_cast<float4*>(out + (static_cast<std::size_t>(r) * heads + h) * kMlaLat);
-    if (threadIdx.x < (kMlaLat >> 2U)) {
-        const std::uint32_t d4 = threadIdx.x;
-        float4 acc = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-        for (std::uint32_t sp = 0U; sp < num_splits; ++sp) {
-            const float w = s_w[sp];
-            if (w > 0.0F) {
-                const float4 v = reinterpret_cast<const float4*>(split_o + (base_sp + sp) * kMlaLat)[d4];
-                acc.x = __fmaf_rn(v.x, w, acc.x);
-                acc.y = __fmaf_rn(v.y, w, acc.y);
-                acc.z = __fmaf_rn(v.z, w, acc.z);
-                acc.w = __fmaf_rn(v.w, w, acc.w);
+    float* dst = out + (static_cast<std::size_t>(r) * heads + h) * kMlaLat;
+    if constexpr (Vec4) {
+        if (threadIdx.x < (kMlaLat >> 2U)) {
+            const std::uint32_t d4 = threadIdx.x;
+            float4 acc = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+            for (std::uint32_t sp = 0U; sp < num_splits; ++sp) {
+                const float w = s_w[sp];
+                if (w > 0.0F) {
+                    const float4 v = reinterpret_cast<const float4*>(split_o + (base_sp + sp) * kMlaLat)[d4];
+                    acc.x = __fmaf_rn(v.x, w, acc.x);
+                    acc.y = __fmaf_rn(v.y, w, acc.y);
+                    acc.z = __fmaf_rn(v.z, w, acc.z);
+                    acc.w = __fmaf_rn(v.w, w, acc.w);
+                }
             }
+            reinterpret_cast<float4*>(dst)[d4] = make_float4(acc.x * inv_l, acc.y * inv_l, acc.z * inv_l, acc.w * inv_l);
         }
-        dst4[d4] = make_float4(acc.x * inv_l, acc.y * inv_l, acc.z * inv_l, acc.w * inv_l);
+    } else {
+        for (std::uint32_t d = threadIdx.x; d < kMlaLat; d += 128U) {
+            float acc = 0.0F;
+            for (std::uint32_t sp = 0U; sp < num_splits; ++sp) {
+                const float w = s_w[sp];
+                if (w > 0.0F) {
+                    acc = __fmaf_rn(split_o[(base_sp + sp) * kMlaLat + d], w, acc);
+                }
+            }
+            dst[d] = acc * inv_l;
+        }
     }
 }
 
@@ -1704,8 +1718,10 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
     if (!p.qt || !p.latent || !p.sinks || !p.out || p.rows == 0U || p.heads == 0U) {
         return cudaErrorInvalidValue;
     }
+    // Keep sliding-window wrapping rows on mla_attn_split_kernel so 64-key split boundaries stay row-invariant (0-ULP vs R=1).
+    const bool swa_wraps = (p.window != 0U) && (p.pos0 + p.rows - 1U >= p.window);
     const bool shared_kv_multirow = (p.positions == nullptr) && (p.slot_ids == nullptr) &&
-                                    (p.rows >= 2U) && (p.rows <= 8U) &&
+                                    !swa_wraps && (p.rows >= 2U) && (p.rows <= 8U) &&
                                     (p.sparse_lists == nullptr || p.shared_sparse_list);
     std::uint32_t max_kv = (p.positions != nullptr) ? (p.max_pos + 1U) : (p.pos0 + p.rows);
     if (p.sparse_lists != nullptr) {
@@ -1753,8 +1769,15 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
 
     if (num_splits > 1U) {
-        mla_attn_reduce_kernel<<<dim3(p.heads, p.rows), 128U, 0, stream>>>(
-            p.split_m, p.split_l, p.split_o, p.sinks, p.out, p.heads, num_splits);
+        const bool vec4_ok = ((reinterpret_cast<std::uintptr_t>(p.out) |
+                               reinterpret_cast<std::uintptr_t>(p.split_o)) & 15U) == 0U;
+        if (vec4_ok) {
+            mla_attn_reduce_kernel<true><<<dim3(p.heads, p.rows), 128U, 0, stream>>>(
+                p.split_m, p.split_l, p.split_o, p.sinks, p.out, p.heads, num_splits);
+        } else {
+            mla_attn_reduce_kernel<false><<<dim3(p.heads, p.rows), 128U, 0, stream>>>(
+                p.split_m, p.split_l, p.split_o, p.sinks, p.out, p.heads, num_splits);
+        }
         return cudaGetLastError();
     }
     return cudaSuccess;
