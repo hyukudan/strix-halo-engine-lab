@@ -38,7 +38,8 @@ static __global__ void pack_int8_g256(const float* src, float* dst, unsigned gro
     }
     const float gmax = peaks[0];
 #endif
-    const __half h_scale = __float2half(fmaxf(gmax / 127.0F, 0x1p-24F));
+    const float raw_scale = (gmax <= 65504.0F * 127.0F) ? (gmax / 127.0F) : 65504.0F;
+    const __half h_scale = __float2half(fminf(65504.0F, fmaxf(raw_scale, 0x1p-24F)));
     const float inv = 1.0F / __half2float(h_scale);
     auto q8 = [&](float x) -> unsigned {
         int q = static_cast<int>(nearbyintf(fminf(127.0F, fmaxf(-127.0F, x * inv))));
