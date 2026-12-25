@@ -442,6 +442,83 @@ void cost_based_selection() {
     }
 }
 
+void cuda_lowering_and_int4_g128(const fs::path& root) {
+    using strix::device::ArchMask;
+
+    // 1. Every CUDA lowering rule must map to a real entry in the builtin CUDA catalogue.
+    const auto cuda_rules = ex::lowering_rules(ex::Backend::cuda);
+    check(!cuda_rules.empty(), "CUDA lowering_rules must not be empty");
+    const auto& cuda_cat = ex::Catalog::builtin(ex::Backend::cuda);
+    for (const auto& r : cuda_rules) {
+        ex::KernelKey key{};
+        const auto* hit = ex::select_kernel(cuda_cat, ArchMask::sm120, r.catalogue_op, r.catalogue_form, r.weight,
+                                            ex::RowsClass::r1, key);
+        check(hit != nullptr, "every CUDA lowering rule must resolve in builtin CUDA catalogue: " +
+                                  std::string(r.catalogue_form));
+    }
+
+    // 2. inkling2-mini lowers completely onto CUDA (sm120 and sm121) using real builtin CUDA catalogue rows.
+    const auto inkling = load(root, root / "models/spec/inkling2-mini.toml");
+    for (const auto arch : {ArchMask::sm120, ArchMask::sm121}) {
+        const auto lowering = ex::lower(inkling, ex::Backend::cuda, arch);
+        for (const auto& miss : lowering.missing) std::cerr << "  missing CUDA " << miss << '\n';
+        check(lowering.complete(), "inkling2-mini: every stage must lower onto the CUDA catalogue");
+        std::size_t entries = 0;
+        for (const auto& s : lowering.stages) {
+            if (s.kind != ex::LowerKind::entry) continue;
+            ++entries;
+            check(s.entry && (s.entry->arch & arch) != ArchMask::none, s.stage + ": CUDA arch mismatch");
+            check(s.entry->exact == strix::lever::Exactness::bitwise, s.stage + ": EXACT spec bound bit-changing row");
+            check(fs::exists(root / std::string(s.entry->launcher->source)), s.stage + ": CUDA launcher source missing");
+        }
+        check(entries >= 7U, "inkling2-mini: expected at least 7 CUDA catalogue entries");
+    }
+
+    // 3. Tall CUDA catalogue fragment: select_kernel picks fp4_mma (2000 TOPS) on sm120/sm121 for nvfp4_tile,
+    //    and bf16_mma for plain.bf16 / gguf.q8_0 on sm120/sm89.
+    ex::KernelKey tall_key{};
+    const auto* tall_nvfp4 = ex::select_kernel(cuda_cat, ArchMask::sm120, gr::Op::linear, "tall",
+                                               {"gguf.nvfp4_tile.strix", 1U}, ex::RowsClass::tall, tall_key);
+    check(tall_nvfp4 && tall_key.act == ex::OperandClass::fp4_mma &&
+              tall_nvfp4->launcher->symbol == "strix::cuda::core::nvfp4::tile::gemm_enqueue",
+          "CUDA tall nvfp4_tile must select fp4_mma (2000 TOPS) on sm120");
+    const auto* tall_bf16_sm89 = ex::select_kernel(cuda_cat, ArchMask::sm89, gr::Op::linear, "tall",
+                                                   {"plain.bf16", 1U}, ex::RowsClass::tall, tall_key);
+    check(tall_bf16_sm89 && tall_key.act == ex::OperandClass::bf16_mma &&
+              tall_bf16_sm89->launcher->symbol == "strix::cuda_core::dense_big_gemm",
+          "CUDA tall plain.bf16 must select bf16_mma on sm89");
+
+    // 4. Format::int4_g128: format_id, row_bytes, and full HIP lowering of an int4_g128 HY4-flash variant.
+    const auto g128_id = ex::format_id(gr::Format::int4_g128);
+    check(g128_id.name == "strix.int4_g128" && g128_id.revision == 1U, "format_id(int4_g128) mismatch");
+    check(gr::row_bytes(gr::Format::int4_g128, 1536U) == (1536U / 128U) * 68U, "row_bytes(int4_g128) mismatch");
+    std::ifstream file(root / "models/spec/hy4-flash.toml", std::ios::binary);
+    std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    const std::string q4k_rule = "tensor = \"*_exps\"\nformat = \"q4_k\"";
+    const auto pos = text.find(q4k_rule);
+    check(pos != std::string::npos, "hy4-flash.toml *_exps rule not found");
+    text.replace(pos, q4k_rule.size(), "tensor = \"*_exps\"\nformat = \"int4_g128\"");
+    const std::string q6k_rule = "tensor = \"*down_exps\"\nformat = \"q6_k\"";
+    const auto pos2 = text.find(q6k_rule);
+    check(pos2 != std::string::npos, "hy4-flash.toml *down_exps rule not found");
+    text.replace(pos2, q6k_rule.size(), "tensor = \"*down_exps\"\nformat = \"int4_g128\"");
+    const auto int4_decl = gr::inspect_model_decl(md::parse(text, md::TableSyntax::root_array_tables),
+                                                  gr::ModelDeclOptions{root / "data/graph/templates"});
+    const auto int4_lowering = ex::lower(int4_decl, ex::Backend::hip, ArchMask::gfx1151);
+    for (const auto& miss : int4_lowering.missing) std::cerr << "  missing int4_g128 " << miss << '\n';
+    check(int4_lowering.complete(), "hy4-flash int4_g128 variant must lower completely onto HIP");
+    bool saw_gu = false, saw_dn = false;
+    for (const auto& s : int4_lowering.stages) {
+        if (s.format != gr::Format::int4_g128) continue;
+        check(s.kind == ex::LowerKind::entry && s.entry && s.key.weight.name == "strix.int4_g128",
+              s.stage + ": int4_g128 stage must bind strix.int4_g128");
+        if (s.stage == "expert_gate_up") saw_gu = s.entry->launcher->symbol == "strix::moe_q4k_a8::enqueue_probe";
+        if (s.stage == "expert_down") saw_dn = s.entry->launcher->symbol == "strix::moe_q4k_a8::enqueue_down_rawdots";
+    }
+    check(saw_gu && saw_dn, "int4_g128 expert_gate_up and expert_down must bind HIP q4k_a8 launchers");
+    std::cout << "TOMLEXEC PASS cuda lowering + tall + int4_g128\n";
+}
+
 void models_name_their_spec(const fs::path& root) {
     for (const std::string_view name : {"hy4-flash", "inkling2-mini"}) {
         const auto desc = md::load((root / "models" / (std::string(name) + ".toml")).string());
@@ -464,6 +541,7 @@ int main(int argc, char** argv) try {
     save_block_moves(root);
     models_name_their_spec(root);
     cost_based_selection();
+    cuda_lowering_and_int4_g128(root);
     std::cout << "TOMLEXEC PASS hy4 + inkling2 specs lower onto the HIP catalogue\n";
     return 0;
 } catch (const std::exception& error) {
