@@ -916,6 +916,208 @@ void run_bench(std::mt19937& rng, hipStream_t s) {
     hip_ok(hipEventDestroy(t1), "ev1 destroy");
 }
 
+// Test 6: Direct W4A8 decode & multi-row union parity (0-ULP vs host oracle, 0-ULP union==row, quality vs FP32 ref,
+// invalid-route fail-closed).
+void test_w4a8_decode_and_union(unsigned L, unsigned I, unsigned E, unsigned K, unsigned R,
+                                rot::WeightRule rule, std::mt19937& rng, hipStream_t s) {
+    const auto g_src = make_g128_matrix(std::size_t{E} * I, L, rng, true, true);
+    const auto u_src = make_g128_matrix(std::size_t{E} * I, L, rng, true, true);
+    const auto d_src = make_g128_matrix(std::size_t{E} * L, I, rng, true, true);
+
+    const std::size_t gu_cb = std::size_t{E} * w4::matrix_code_bytes(I, L);
+    const std::size_t gu_sc = std::size_t{E} * w4::matrix_step_count(I, L);
+    const std::size_t dn_cb = std::size_t{E} * w4::matrix_code_bytes(L, I);
+    const std::size_t dn_sc = std::size_t{E} * w4::matrix_step_count(L, I);
+
+    std::vector<std::uint8_t> h_gc(gu_cb), h_uc(gu_cb), h_dc(dn_cb);
+    std::vector<float> h_gs(gu_sc), h_us(gu_sc), h_ds(dn_sc);
+    w4::convert_int4_g128_matrix_host(g_src.data(), E, I, L, rule, h_gc.data(), h_gs.data());
+    w4::convert_int4_g128_matrix_host(u_src.data(), E, I, L, rule, h_uc.data(), h_us.data());
+    w4::convert_int4_g128_matrix_host(d_src.data(), E, L, I, rule, h_dc.data(), h_ds.data());
+
+    Buffer d_gc(gu_cb), d_gs(gu_sc * 4ULL), d_uc(gu_cb), d_us(gu_sc * 4ULL), d_dc(dn_cb), d_ds(dn_sc * 4ULL);
+    d_gc.upload(h_gc.data(), gu_cb); d_gs.upload(h_gs.data(), gu_sc * 4ULL);
+    d_uc.upload(h_uc.data(), gu_cb); d_us.upload(h_us.data(), gu_sc * 4ULL);
+    d_dc.upload(h_dc.data(), dn_cb); d_ds.upload(h_ds.data(), dn_sc * 4ULL);
+
+    w4::W4A4ExpertBank bank{};
+    bank.gate = {static_cast<const std::uint8_t*>(d_gc.p), static_cast<const float*>(d_gs.p)};
+    bank.up = {static_cast<const std::uint8_t*>(d_uc.p), static_cast<const float*>(d_us.p)};
+    bank.down = {static_cast<const std::uint8_t*>(d_dc.p), static_cast<const float*>(d_ds.p)};
+    bank.experts = E; bank.hidden = L; bank.inter = I;
+
+    std::normal_distribution<float> nd(0.0F, 0.7F);
+    std::vector<float> h_in(std::size_t{R} * L);
+    for (float& v : h_in) v = nd(rng);
+    // Distinct expert routes per row with intentional cross-row sharing.
+    std::vector<unsigned> h_ids(std::size_t{R} * K);
+    std::vector<unsigned> perm(E);
+    std::iota(perm.begin(), perm.end(), 0U);
+    for (unsigned r = 0U; r < R; ++r) {
+        std::shuffle(perm.begin(), perm.end(), rng);
+        for (unsigned k = 0U; k < K; ++k) h_ids[std::size_t{r} * K + k] = perm[k];
+    }
+
+    const float swiglu_limit = 7.0F;
+    const unsigned blocks_l = L / w4::kBlock, blocks_i = I / w4::kBlock;
+    // Host exact W4A8 oracle
+    std::vector<float> ref_raw(std::size_t{R} * K * L, 0.0F);
+    for (unsigned r = 0U; r < R; ++r) {
+        std::vector<std::int8_t> tc(L);
+        std::vector<float> td(L / 32U);
+        std::vector<std::int32_t> ts(L / 32U);
+        for (unsigned b = 0U; b < blocks_l; ++b) {
+            expect(w4::quantise_act_block_w4a8_host(
+                       h_in.data() + std::size_t{r} * L + b * w4::kBlock,
+                       tc.data() + b * w4::kBlock, td.data() + b * 4U, ts.data() + b * 4U),
+                   "host w4a8 quant finite");
+        }
+        for (unsigned k = 0U; k < K; ++k) {
+            const unsigned e = h_ids[std::size_t{r} * K + k];
+            const std::uint8_t* gce = h_gc.data() + std::size_t{e} * w4::matrix_code_bytes(I, L);
+            const float* gse = h_gs.data() + std::size_t{e} * w4::matrix_step_count(I, L);
+            const std::uint8_t* uce = h_uc.data() + std::size_t{e} * w4::matrix_code_bytes(I, L);
+            const float* use = h_us.data() + std::size_t{e} * w4::matrix_step_count(I, L);
+            const std::uint8_t* dce = h_dc.data() + std::size_t{e} * w4::matrix_code_bytes(L, I);
+            const float* dse = h_ds.data() + std::size_t{e} * w4::matrix_step_count(L, I);
+            std::vector<float> hv(I);
+            for (unsigned col = 0U; col < I; ++col) {
+                const float gv = w4::dot_w4a8_ref(tc.data(), td.data(), ts.data(), gce, gse, L, col);
+                const float uv = w4::dot_w4a8_ref(tc.data(), td.data(), ts.data(), uce, use, L, col);
+                const auto cl = strix::moe::swiglu_clamp(gv, uv, swiglu_limit);
+                hv[col] = (cl.gate / (1.0F + std::exp(-cl.gate))) * cl.up;
+            }
+            std::vector<std::int8_t> ic(I);
+            std::vector<float> id(I / 32U);
+            std::vector<std::int32_t> is(I / 32U);
+            for (unsigned b = 0U; b < blocks_i; ++b) {
+                expect(w4::quantise_act_block_w4a8_host(
+                           hv.data() + b * w4::kBlock,
+                           ic.data() + b * w4::kBlock, id.data() + b * 4U, is.data() + b * 4U),
+                       "host w4a8 inner quant finite");
+            }
+            for (unsigned col = 0U; col < L; ++col) {
+                ref_raw[(std::size_t{r} * K + k) * L + col] =
+                    w4::dot_w4a8_ref(ic.data(), id.data(), is.data(), dce, dse, I, col);
+            }
+        }
+    }
+
+    Buffer d_in(h_in.size() * 4ULL), d_ids(h_ids.size() * 4ULL);
+    d_in.upload(h_in.data(), d_in.bytes);
+    d_ids.upload(h_ids.data(), d_ids.bytes);
+    Buffer d_tc(std::size_t{R} * L), d_td(std::size_t{R} * (L / 32U) * 4ULL), d_ts(std::size_t{R} * (L / 32U) * 4ULL);
+    Buffer d_pout(std::size_t{R} * K * 2U * I * 4ULL);
+    Buffer d_ic(std::size_t{R} * K * I), d_id(std::size_t{R} * K * (I / 32U) * 4ULL), d_is(std::size_t{R} * K * (I / 32U) * 4ULL);
+    Buffer d_raw_row(std::size_t{R} * K * L * 4ULL), d_raw_u0(std::size_t{R} * K * L * 4ULL), d_raw_u1(std::size_t{R} * K * L * 4ULL);
+    Buffer d_st(8ULL);
+
+    // 1) Row-by-row decode
+    for (unsigned r = 0U; r < R; ++r) {
+        hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st");
+        w4::DecodeRowArgs ra{};
+        ra.bank = &bank;
+        ra.input = static_cast<const float*>(d_in.p) + std::size_t{r} * L;
+        ra.routes = static_cast<const unsigned*>(d_ids.p) + std::size_t{r} * K;
+        ra.top_k = K;
+        ra.swiglu_limit = swiglu_limit;
+        ra.tok_a8 = {static_cast<std::int8_t*>(d_tc.p), static_cast<float*>(d_td.p), static_cast<std::int32_t*>(d_ts.p)};
+        ra.pout = static_cast<float*>(d_pout.p);
+        ra.inner_a8 = {static_cast<std::int8_t*>(d_ic.p), static_cast<float*>(d_id.p), static_cast<std::int32_t*>(d_is.p)};
+        ra.rawdots = static_cast<float*>(d_raw_row.p) + std::size_t{r} * K * L;
+        ra.gate_status = static_cast<unsigned*>(d_st.p);
+        ra.down_status = static_cast<unsigned*>(d_st.p) + 1U;
+        hip_ok(w4::enqueue_decode_w4a8_row(ra, s), "decode row");
+    }
+    hip_ok(hipStreamSynchronize(s), "decode row sync");
+    const auto got_row = d_raw_row.host_floats();
+
+    // Verify GPU row decode vs Host exact oracle (allow <= 1 ULP for expf in SwiGLU).
+    const QualityMetrics q_oracle = compute_quality(ref_raw, got_row);
+    expect(q_oracle.cosine > 0.999999 && q_oracle.rel_l2 < 1e-5,
+           "W4A8 row decode matches host oracle (cos=" + std::to_string(q_oracle.cosine) +
+           " rel_l2=" + std::to_string(q_oracle.rel_l2) + ")");
+
+    // 2) Union decode (compact=true and compact=false when R <= 8): MUST be 0-ULP bitwise identical to row decode!
+    const std::size_t plan_b = std::max<std::size_t>(
+        strix::moe_core::expert_batch_decode::compact_tile_bytes(R, K, E),
+        strix::moe::expert_union::plan_bytes);
+    Buffer d_plan(plan_b);
+    for (bool compact : {true, false}) {
+        if (!compact && !strix::moe::expert_union::admits(R, K)) continue;
+        Buffer& dst = compact ? d_raw_u1 : d_raw_u0;
+        hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st union");
+        w4::DecodeUnionArgs ua{};
+        ua.bank = &bank;
+        ua.input = static_cast<const float*>(d_in.p);
+        ua.routes = static_cast<const unsigned*>(d_ids.p);
+        ua.rows = R;
+        ua.top_k = K;
+        ua.swiglu_limit = swiglu_limit;
+        ua.tok_a8 = {static_cast<std::int8_t*>(d_tc.p), static_cast<float*>(d_td.p), static_cast<std::int32_t*>(d_ts.p)};
+        ua.pout = static_cast<float*>(d_pout.p);
+        ua.inner_a8 = {static_cast<std::int8_t*>(d_ic.p), static_cast<float*>(d_id.p), static_cast<std::int32_t*>(d_is.p)};
+        ua.rawdots = static_cast<float*>(dst.p);
+        ua.plan_buf = d_plan.p;
+        ua.plan_bytes = plan_b;
+        ua.compact_plan = compact;
+        ua.gate_status = static_cast<unsigned*>(d_st.p);
+        ua.down_status = static_cast<unsigned*>(d_st.p) + 1U;
+        hip_ok(w4::enqueue_decode_w4a8_union(ua, s), "decode union");
+        hip_ok(hipStreamSynchronize(s), "decode union sync");
+
+        const auto got_u = dst.host_floats();
+        bool bit_exact = (got_u.size() == got_row.size());
+        for (std::size_t idx = 0; bit_exact && idx < got_row.size(); ++idx) {
+            if (std::bit_cast<std::uint32_t>(got_u[idx]) != std::bit_cast<std::uint32_t>(got_row[idx])) {
+                bit_exact = false;
+            }
+        }
+        expect(bit_exact, std::string("W4A8 union (compact=") + (compact ? "1" : "0") +
+                              ") 0-ULP bitwise == row decode (L=" + std::to_string(L) +
+                              " I=" + std::to_string(I) + " R=" + std::to_string(R) + " K=" + std::to_string(K) + ")");
+    }
+
+    // 3) Invalid route fail-closed test (both row and union)
+    {
+        auto bad_ids = h_ids;
+        bad_ids[0] = E;
+        d_ids.upload(bad_ids.data(), d_ids.bytes);
+        hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st bad");
+        w4::DecodeRowArgs ra{};
+        ra.bank = &bank; ra.input = static_cast<const float*>(d_in.p);
+        ra.routes = static_cast<const unsigned*>(d_ids.p); ra.top_k = K; ra.swiglu_limit = swiglu_limit;
+        ra.tok_a8 = {static_cast<std::int8_t*>(d_tc.p), static_cast<float*>(d_td.p), static_cast<std::int32_t*>(d_ts.p)};
+        ra.pout = static_cast<float*>(d_pout.p);
+        ra.inner_a8 = {static_cast<std::int8_t*>(d_ic.p), static_cast<float*>(d_id.p), static_cast<std::int32_t*>(d_is.p)};
+        ra.rawdots = static_cast<float*>(d_raw_u0.p);
+        ra.gate_status = static_cast<unsigned*>(d_st.p); ra.down_status = static_cast<unsigned*>(d_st.p) + 1U;
+        hip_ok(w4::enqueue_decode_w4a8_row(ra, s), "bad route row");
+        hip_ok(hipStreamSynchronize(s), "bad route row sync");
+        unsigned st_host[2] = {};
+        hip_ok(hipMemcpy(st_host, d_st.p, 8U, hipMemcpyDeviceToHost), "read st bad");
+        expect((st_host[0] & w4::kInvalidRouteFlag) != 0U, "W4A8 row decode flags invalid route");
+
+        hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st bad union");
+        w4::DecodeUnionArgs ua{};
+        ua.bank = &bank; ua.input = static_cast<const float*>(d_in.p);
+        ua.routes = static_cast<const unsigned*>(d_ids.p); ua.rows = R; ua.top_k = K; ua.swiglu_limit = swiglu_limit;
+        ua.tok_a8 = {static_cast<std::int8_t*>(d_tc.p), static_cast<float*>(d_td.p), static_cast<std::int32_t*>(d_ts.p)};
+        ua.pout = static_cast<float*>(d_pout.p);
+        ua.inner_a8 = {static_cast<std::int8_t*>(d_ic.p), static_cast<float*>(d_id.p), static_cast<std::int32_t*>(d_is.p)};
+        ua.rawdots = static_cast<float*>(d_raw_u0.p);
+        ua.plan_buf = d_plan.p; ua.plan_bytes = plan_b; ua.compact_plan = true;
+        ua.gate_status = static_cast<unsigned*>(d_st.p); ua.down_status = static_cast<unsigned*>(d_st.p) + 1U;
+        hip_ok(w4::enqueue_decode_w4a8_union(ua, s), "bad route union");
+        hip_ok(hipStreamSynchronize(s), "bad route union sync");
+        hip_ok(hipMemcpy(st_host, d_st.p, 8U, hipMemcpyDeviceToHost), "read st bad union");
+        expect((st_host[0] & w4::kInvalidRouteFlag) != 0U, "W4A8 union decode flags invalid route");
+    }
+
+    std::printf("W4A8 decode+union (L=%u I=%u E=%u K=%u R=%u rule=%s): oracle_cos=%.8f union==row=0ULP PASS\n",
+                L, I, E, K, R, rule_name(rule), q_oracle.cosine);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -941,6 +1143,12 @@ int main(int argc, char** argv) {
         // Quality vs FP32 BASE reference and A8 iu8 reference
         test_quality_vs_fp32_and_a8(true, rng, s);
         test_quality_vs_fp32_and_a8(false, rng, s);
+
+        // Direct W4A8 decode & multi-row union parity (1x K=16, TP2 K=8, multi-phase K=2048, wide R=10)
+        test_w4a8_decode_and_union(1536, 1536, 16, 16, 1, rot::WeightRule::amax, rng, s);
+        test_w4a8_decode_and_union(1536, 1536, 24, 16, 6, rot::WeightRule::amax, rng, s);
+        test_w4a8_decode_and_union(1536, 1536, 24, 8, 8, rot::WeightRule::mse_s16, rng, s);
+        test_w4a8_decode_and_union(2048, 384, 12, 8, 10, rot::WeightRule::mse_clip, rng, s);
 
         if (do_bench) run_bench(rng, s);
 

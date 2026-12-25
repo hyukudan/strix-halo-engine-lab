@@ -2035,19 +2035,35 @@ struct Forward::Impl {
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
     }
 
-    void require_native_experts(std::uint32_t l, const char* site) const {
-        if (w4a4_int4_replaced && l < w4a4_int4_layers.size() && w4a4_int4_layers[l]) {
-            throw std::logic_error(
-                std::string("hy4 hip forward: ") + site +
-                " requires native int4_g128 expert banks, which STRIX_HY4_PF_W4A4_INT4=1 replaced in-place for UMA headroom "
-                "(use --gen 0/1 for prefill-only or disable STRIX_HY4_PF_W4A4_INT4)");
-        }
+    [[nodiscard]] bool w4a4_int4_decode_active(std::uint32_t l) const noexcept {
+        return w4a4_int4_replaced && l < w4a4_int4_layers.size() && w4a4_int4_layers[l].has_value();
+    }
+
+    // Single-row (R=1) W4A8 routed expert decode directly from resident W4A4ExpertBank (0 B extra UMA).
+    // Works for single-node (nk = top_k) and TP2 (nk = top_k / 2), eager and HIP-graph-captured.
+    void experts_decode_w4a4_row(std::uint32_t l, const float* z_r, const std::uint32_t* ids_r, float* raw_r,
+                                 std::uint32_t nk) {
+        std::uint32_t* const ps = dstatus_all + 8U * std::size_t{l};
+        std::uint32_t* const ds = ps + 4;
+        w4_int4::DecodeRowArgs args{};
+        args.bank = &*w4a4_int4_layers[l];
+        args.input = z_r;
+        args.routes = ids_r;
+        args.top_k = nk;
+        args.swiglu_limit = c.swiglu_limit;
+        args.tok_a8 = {pcodes, pdeltas, reinterpret_cast<std::int32_t*>(psums)};
+        args.pout = pout;
+        args.inner_a8 = {dcodes, ddeltas, reinterpret_cast<std::int32_t*>(dsums)};
+        args.rawdots = raw_r;
+        args.gate_status = ps;
+        args.down_status = ds;
+        check(w4_int4::enqueue_decode_w4a8_row(args, s), "w4a4 int4 decode row");
     }
 
     // Native int4_g128 -> fwht128 iu4 (W4A4) MoE prefill weight banks (moe_core/hip_moe_int4_g128_w4a4.hpp).
     // Converts on GPU using STRIX_HY4_PF_W4A4_RULE (amax|mse_clip|mse_s16, default amax). Keeps native int4_g128 intact
     // when UMA headroom suffices for dual residency; otherwise replaces native int4_g128 banks matrix-by-matrix (+612 MiB
-    // peak, 0 B steady-state UMA overhead) and guards decode paths via require_native_experts().
+    // peak, 0 B steady-state UMA overhead) and decodes/verifies directly from W4A4ExpertBank via enqueue_decode_w4a8_*.
     void build_w4a4_int4() {
         w4a4_int4_layers.assign(c.layers, std::nullopt);
         w4a4_int4_replaced = false;
@@ -3361,14 +3377,6 @@ struct Forward::Impl {
                 check(hipGetLastError(), "ffn launch (ep2)");
                 return;
             }
-            require_native_experts(l, "step()");
-            const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
-            const auto& wu = t(blk(l, "ffn_up_exps.weight"));
-            const auto& wd = t(blk(l, "ffn_down_exps.weight"));
-            // this layer's two status words (zeroed once per step, read once at the step end: no per-layer host sync)
-            std::uint32_t* const ps = dstatus_all + 8U * std::size_t{l};
-            std::uint32_t* const ds = ps + 4;
-            const auto dev =[](const void* p, std::uint64_t bytes) { return a8::DeviceBytes{reinterpret_cast<std::uintptr_t>(p), bytes}; };
             // routed slots of this rank (one node: all top_k into rawdots; a share: top_k / 2 at ids + first slot, written
             // into its tp::moe slot) and its shared-expert rows; one join leaves the 16 slot rows contiguous
             htp::MoeLayout m;
@@ -3377,46 +3385,57 @@ struct Forward::Impl {
             float* const raw = (par && !ar85) ? tp.moe + m.raw_mine : rawdots;
             const std::uint32_t* const sid = ids + m.slot_first;
             const std::uint64_t K = m.slots, L = c.latent;
-            if (!par && rot_moe_active(l)) {
+            if (w4a4_int4_decode_active(l)) {
+                experts_decode_w4a4_row(l, z, sid, raw, static_cast<std::uint32_t>(K));
+            } else if (!par && rot_moe_active(l)) {
                 experts_rot_lut(l, 1U, z, sid, raw);
-            } else if (wg.type == kTypeBf16 || wg.type == 8U) {  // next-token block (BF16 or compact Q8_0)
-                experts_dense(wg, wu, wd, z, sid, raw, static_cast<std::uint32_t>(K));  // a TP rank: its 8 slots into its tp::moe slot
             } else {
-                const a8::WeightOperand gate_op = weight_operand_of(wg.type);
-                const a8::WeightOperand up_op = weight_operand_of(wu.type);
-                const a8::WeightOperand down_op = weight_operand_of(wd.type);
-                if (int4_g128_fp32_ref && gate_op == a8::WeightOperand::int4_g128 &&
-                    up_op == a8::WeightOperand::int4_g128 && down_op == a8::WeightOperand::int4_g128) {
-                    const a8::Int4G128Fp32RefShape rs{c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
-                    const a8::Int4G128Fp32RefBindings rb{z, wg.p, wu.p, wd.p, sid, nullptr, pout, raw, nullptr, ps};
-                    a8::enqueue_int4_g128_fp32_reference(rs, a8::InputKind::fp32, c.swiglu_limit, rb, s);
+                const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
+                const auto& wu = t(blk(l, "ffn_up_exps.weight"));
+                const auto& wd = t(blk(l, "ffn_down_exps.weight"));
+                // this layer's two status words (zeroed once per step, read once at the step end: no per-layer host sync)
+                std::uint32_t* const ps = dstatus_all + 8U * std::size_t{l};
+                std::uint32_t* const ds = ps + 4;
+                const auto dev = [](const void* p, std::uint64_t bytes) { return a8::DeviceBytes{reinterpret_cast<std::uintptr_t>(p), bytes}; };
+                if (wg.type == kTypeBf16 || wg.type == 8U) {  // next-token block (BF16 or compact Q8_0)
+                    experts_dense(wg, wu, wd, z, sid, raw, static_cast<std::uint32_t>(K));  // a TP rank: its 8 slots into its tp::moe slot
                 } else {
-                    const std::uint64_t I = c.expert_ff;
-                    a8::Request rq;
-                    rq.enabled = true;
-                    rq.approved_numerical_identity = a8::numerical_identity_for_gate(gate_op);
-                    rq.input = a8::InputKind::fp32;
-                    rq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
-                    rq.gate_type = a8::ggml_type_of(gate_op);
-                    rq.up_type = a8::ggml_type_of(up_op);
-                    rq.gate_operand = gate_op;
-                    rq.up_operand = up_op;
-                    a8::Bindings b{dev(z, L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(sid, K * 4U), dev(pcodes, L),
-                                   dev(pdeltas, L / 32U * 4U), dev(psums, L / 32U * 4U), dev(ps, 4U), dev(pout, K * 2U * I * 4U)};
-                    a8::enqueue_probe(rq, b, s);
-                    a8::DownRequest dq;
-                    dq.enabled = true;
-                    dq.approved_numerical_identity = a8::down_numerical_identity(down_op);
-                    dq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K)};
-                    dq.weight_type = a8::ggml_type_of(down_op);
-                    dq.weight_operand = down_op;
-                    dq.swiglu_limit = c.swiglu_limit;
-                    dq.allow_graph_capture = true;
-                    a8::DownBindings db{dev(pout, K * 2U * I * 4U), dev(wd.p, wd.bytes), dev(sid, K * 4U), dev(dcodes, K * I),
-                                        dev(ddeltas, K * I / 32U * 4U), dev(dsums, K * I / 32U * 4U), dev(raw, K * L * 4U),
-                                        dev(ds, 4U), {0U, 0U}};
-                    a8::enqueue_down_activation_quantize(dq, db, s);
-                    a8::enqueue_down_rawdots(dq, db, s);
+                    const a8::WeightOperand gate_op = weight_operand_of(wg.type);
+                    const a8::WeightOperand up_op = weight_operand_of(wu.type);
+                    const a8::WeightOperand down_op = weight_operand_of(wd.type);
+                    if (int4_g128_fp32_ref && gate_op == a8::WeightOperand::int4_g128 &&
+                        up_op == a8::WeightOperand::int4_g128 && down_op == a8::WeightOperand::int4_g128) {
+                        const a8::Int4G128Fp32RefShape rs{c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
+                        const a8::Int4G128Fp32RefBindings rb{z, wg.p, wu.p, wd.p, sid, nullptr, pout, raw, nullptr, ps};
+                        a8::enqueue_int4_g128_fp32_reference(rs, a8::InputKind::fp32, c.swiglu_limit, rb, s);
+                    } else {
+                        const std::uint64_t I = c.expert_ff;
+                        a8::Request rq;
+                        rq.enabled = true;
+                        rq.approved_numerical_identity = a8::numerical_identity_for_gate(gate_op);
+                        rq.input = a8::InputKind::fp32;
+                        rq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
+                        rq.gate_type = a8::ggml_type_of(gate_op);
+                        rq.up_type = a8::ggml_type_of(up_op);
+                        rq.gate_operand = gate_op;
+                        rq.up_operand = up_op;
+                        a8::Bindings b{dev(z, L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(sid, K * 4U), dev(pcodes, L),
+                                       dev(pdeltas, L / 32U * 4U), dev(psums, L / 32U * 4U), dev(ps, 4U), dev(pout, K * 2U * I * 4U)};
+                        a8::enqueue_probe(rq, b, s);
+                        a8::DownRequest dq;
+                        dq.enabled = true;
+                        dq.approved_numerical_identity = a8::down_numerical_identity(down_op);
+                        dq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K)};
+                        dq.weight_type = a8::ggml_type_of(down_op);
+                        dq.weight_operand = down_op;
+                        dq.swiglu_limit = c.swiglu_limit;
+                        dq.allow_graph_capture = true;
+                        a8::DownBindings db{dev(pout, K * 2U * I * 4U), dev(wd.p, wd.bytes), dev(sid, K * 4U), dev(dcodes, K * I),
+                                            dev(ddeltas, K * I / 32U * 4U), dev(dsums, K * I / 32U * 4U), dev(raw, K * L * 4U),
+                                            dev(ds, 4U), {0U, 0U}};
+                        a8::enqueue_down_activation_quantize(dq, db, s);
+                        a8::enqueue_down_rawdots(dq, db, s);
+                    }
                 }
             }
             if (ar85) {
@@ -3580,57 +3599,60 @@ struct Forward::Impl {
                 rlog, t(blk(l, "exp_probs_b.bias")).f(), ids, rw, 1U, s);
             strix::moe_core::route_tap(l, 1U, c.top_k, c.experts, ids, rw, s);
             linear(blk(l, "ffn_routed_down.weight"), xn, h, c.latent, z);
-            require_native_experts(l, "step() TP");
-            const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
-            const auto& wu = t(blk(l, "ffn_up_exps.weight"));
-            const auto& wd = t(blk(l, "ffn_down_exps.weight"));
-            std::uint32_t* const ps = dstatus_all + 8U * std::size_t{l};
-            std::uint32_t* const ds = ps + 4;
-            const auto dev = [](const void* p, std::uint64_t bytes) {
-                return a8::DeviceBytes{reinterpret_cast<std::uintptr_t>(p), bytes};
-            };
             float* const raw = ar85 ? rawdots : (tp.moe + m.raw_mine);
             const std::uint32_t* const sid = ids + m.slot_first;
             const std::uint64_t K = m.slots, L = c.latent;
-            if (wg.type == kTypeBf16 || wg.type == 8U) {
-                experts_dense(wg, wu, wd, z, sid, raw, static_cast<std::uint32_t>(K));
+            if (w4a4_int4_decode_active(l)) {
+                experts_decode_w4a4_row(l, z, sid, raw, static_cast<std::uint32_t>(K));
             } else {
-                const a8::WeightOperand gate_op = weight_operand_of(wg.type);
-                const a8::WeightOperand up_op = weight_operand_of(wu.type);
-                const a8::WeightOperand down_op = weight_operand_of(wd.type);
-                if (int4_g128_fp32_ref && gate_op == a8::WeightOperand::int4_g128 &&
-                    up_op == a8::WeightOperand::int4_g128 && down_op == a8::WeightOperand::int4_g128) {
-                    const a8::Int4G128Fp32RefShape rs{c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
-                    const a8::Int4G128Fp32RefBindings rb{z, wg.p, wu.p, wd.p, sid, nullptr, pout, raw, nullptr, ps};
-                    a8::enqueue_int4_g128_fp32_reference(rs, a8::InputKind::fp32, c.swiglu_limit, rb, s);
+                const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
+                const auto& wu = t(blk(l, "ffn_up_exps.weight"));
+                const auto& wd = t(blk(l, "ffn_down_exps.weight"));
+                std::uint32_t* const ps = dstatus_all + 8U * std::size_t{l};
+                std::uint32_t* const ds = ps + 4;
+                const auto dev = [](const void* p, std::uint64_t bytes) {
+                    return a8::DeviceBytes{reinterpret_cast<std::uintptr_t>(p), bytes};
+                };
+                if (wg.type == kTypeBf16 || wg.type == 8U) {
+                    experts_dense(wg, wu, wd, z, sid, raw, static_cast<std::uint32_t>(K));
                 } else {
-                    const std::uint64_t I = c.expert_ff;
-                    a8::Request rq;
-                    rq.enabled = true;
-                    rq.approved_numerical_identity = a8::numerical_identity_for_gate(gate_op);
-                    rq.input = a8::InputKind::fp32;
-                    rq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
-                    rq.gate_type = a8::ggml_type_of(gate_op);
-                    rq.up_type = a8::ggml_type_of(up_op);
-                    rq.gate_operand = gate_op;
-                    rq.up_operand = up_op;
-                    a8::Bindings b{dev(z, L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(sid, K * 4U),
-                                   dev(pcodes, L), dev(pdeltas, L / 32U * 4U), dev(psums, L / 32U * 4U),
-                                   dev(ps, 4U), dev(pout, K * 2U * I * 4U)};
-                    a8::enqueue_probe(rq, b, s);
-                    a8::DownRequest dq;
-                    dq.enabled = true;
-                    dq.approved_numerical_identity = a8::down_numerical_identity(down_op);
-                    dq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K)};
-                    dq.weight_type = a8::ggml_type_of(down_op);
-                    dq.weight_operand = down_op;
-                    dq.swiglu_limit = c.swiglu_limit;
-                    dq.allow_graph_capture = true;
-                    a8::DownBindings db{dev(pout, K * 2U * I * 4U), dev(wd.p, wd.bytes), dev(sid, K * 4U),
-                                        dev(dcodes, K * I), dev(ddeltas, K * I / 32U * 4U), dev(dsums, K * I / 32U * 4U),
-                                        dev(raw, K * L * 4U), dev(ds, 4U), {0U, 0U}};
-                    a8::enqueue_down_activation_quantize(dq, db, s);
-                    a8::enqueue_down_rawdots(dq, db, s);
+                    const a8::WeightOperand gate_op = weight_operand_of(wg.type);
+                    const a8::WeightOperand up_op = weight_operand_of(wu.type);
+                    const a8::WeightOperand down_op = weight_operand_of(wd.type);
+                    if (int4_g128_fp32_ref && gate_op == a8::WeightOperand::int4_g128 &&
+                        up_op == a8::WeightOperand::int4_g128 && down_op == a8::WeightOperand::int4_g128) {
+                        const a8::Int4G128Fp32RefShape rs{c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
+                        const a8::Int4G128Fp32RefBindings rb{z, wg.p, wu.p, wd.p, sid, nullptr, pout, raw, nullptr, ps};
+                        a8::enqueue_int4_g128_fp32_reference(rs, a8::InputKind::fp32, c.swiglu_limit, rb, s);
+                    } else {
+                        const std::uint64_t I = c.expert_ff;
+                        a8::Request rq;
+                        rq.enabled = true;
+                        rq.approved_numerical_identity = a8::numerical_identity_for_gate(gate_op);
+                        rq.input = a8::InputKind::fp32;
+                        rq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
+                        rq.gate_type = a8::ggml_type_of(gate_op);
+                        rq.up_type = a8::ggml_type_of(up_op);
+                        rq.gate_operand = gate_op;
+                        rq.up_operand = up_op;
+                        a8::Bindings b{dev(z, L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(sid, K * 4U),
+                                       dev(pcodes, L), dev(pdeltas, L / 32U * 4U), dev(psums, L / 32U * 4U),
+                                       dev(ps, 4U), dev(pout, K * 2U * I * 4U)};
+                        a8::enqueue_probe(rq, b, s);
+                        a8::DownRequest dq;
+                        dq.enabled = true;
+                        dq.approved_numerical_identity = a8::down_numerical_identity(down_op);
+                        dq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K)};
+                        dq.weight_type = a8::ggml_type_of(down_op);
+                        dq.weight_operand = down_op;
+                        dq.swiglu_limit = c.swiglu_limit;
+                        dq.allow_graph_capture = true;
+                        a8::DownBindings db{dev(pout, K * 2U * I * 4U), dev(wd.p, wd.bytes), dev(sid, K * 4U),
+                                            dev(dcodes, K * I), dev(ddeltas, K * I / 32U * 4U), dev(dsums, K * I / 32U * 4U),
+                                            dev(raw, K * L * 4U), dev(ds, 4U), {0U, 0U}};
+                        a8::enqueue_down_activation_quantize(dq, db, s);
+                        a8::enqueue_down_rawdots(dq, db, s);
+                    }
                 }
             }
             if (ar85) {

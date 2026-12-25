@@ -33,6 +33,7 @@
 #include <vector>
 
 #if defined(__HIPCC__)
+#include "moe_core/expert_batch_decode_plan.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_wave32_dpp.hpp"
@@ -55,6 +56,9 @@ inline constexpr unsigned kTileCols = 16U;                         // WMMA N-til
 inline constexpr unsigned kBatchCap = 64U;                         // 4 x 16-row WMMA sub-batches
 inline constexpr unsigned kPhaseBlocks = 12U;                      // 12 x 128 = 1536 in 1 phase (54.5 KiB LDS)
 inline constexpr unsigned kNonFiniteFlag = 1U;
+inline constexpr unsigned kInvalidRouteFlag = 2U;
+inline constexpr unsigned kDecodeStageBlocks = 12U;                // 12 x 128 = 1536 in 1 phase (15 KiB LDS for 8 rows)
+inline constexpr unsigned kDecodeChunkRows = 8U;                   // max union assignments staged in LDS per pass
 
 static_assert(kBlock == g128::kGroupSize, "FWHT-128 block must match int4_g128 group size");
 static_assert(kGroupsPerBlock == 4U, "128-block splits into 4 x 32-element activation groups");
@@ -118,6 +122,16 @@ static_assert(kGroupsPerBlock == 4U, "128-block splits into 4 x 32-element activ
 [[nodiscard]] STRIX_G128_W4A4_HD constexpr int unpack_s4(std::uint32_t word, unsigned j) noexcept {
     const unsigned nib = (word >> (4U * (j & 7U))) & 0xFU;
     return nib < 8U ? static_cast<int>(nib) : static_cast<int>(nib) - 16;
+}
+
+// Packs 4 signed 8-bit values into one little-endian int32 word for v_dot4_i32_iu8.
+[[nodiscard]] STRIX_G128_W4A4_HD constexpr std::int32_t pack_s8x4(int a, int b, int c, int d) noexcept {
+    const std::uint32_t u =
+        (static_cast<std::uint32_t>(a) & 0xFFU) |
+        ((static_cast<std::uint32_t>(b) & 0xFFU) << 8U) |
+        ((static_cast<std::uint32_t>(c) & 0xFFU) << 16U) |
+        ((static_cast<std::uint32_t>(d) & 0xFFU) << 24U);
+    return static_cast<std::int32_t>(u);
 }
 
 // --- Activation workspace layout (per-128-block base, per-32-group u, 4-bit codes) ---
@@ -280,6 +294,97 @@ inline void quantise_act_block_host(
     return acc;
 }
 
+// Host exact reference for W4A8 decode activation quantization (fwht128 + per-32-group symmetric int8 in [-127, +127],
+// even/odd interleaved int8x4 words so device unpack needs zero v_perm_b32). Returns false if any element is non-finite.
+inline bool quantise_act_block_w4a8_host(
+    const float* x128, std::int8_t* out_codes128, float* out_deltas4, std::int32_t* out_sums4) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    float v[kBlock];
+    bool finite = true;
+    for (unsigned i = 0U; i < kBlock; ++i) {
+        v[i] = x128[i];
+        if (!(::strix::core::a4_tiles::fabs_(v[i]) <= 3.402823466e38F)) finite = false;
+    }
+    ::strix::core::a4_tiles::fwht128(v);
+    for (unsigned i = 0U; i < kBlock; ++i) {
+        if (!(::strix::core::a4_tiles::fabs_(v[i]) <= 3.402823466e38F)) finite = false;
+    }
+    for (unsigned g = 0U; g < kGroupsPerBlock; ++g) {
+        float amax_g = 0.0F;
+        if (finite) {
+            for (unsigned i = 0U; i < kGroupA; ++i) {
+                const float a = ::strix::core::a4_tiles::fabs_(v[g * kGroupA + i]);
+                if (a > amax_g) amax_g = a;
+            }
+        }
+        const float delta = finite ? (amax_g / 127.0F) : 0.0F;
+        const float inv_d = (finite && amax_g > 0.0F) ? (127.0F / amax_g) : 0.0F;
+        std::int32_t sum_g = 0;
+        for (unsigned w = 0U; w < 4U; ++w) {
+            int q[8];
+            for (unsigned j = 0U; j < 8U; ++j) {
+                if (finite && amax_g > 0.0F) {
+                    int qi = static_cast<int>(std::nearbyintf(v[g * kGroupA + w * 8U + j] * inv_d));
+                    if (qi < -127) qi = -127;
+                    if (qi > 127) qi = 127;
+                    q[j] = qi;
+                } else {
+                    q[j] = 0;
+                }
+                sum_g += q[j];
+            }
+            const std::int32_t a_even = pack_s8x4(q[0], q[2], q[4], q[6]);
+            const std::int32_t a_odd = pack_s8x4(q[1], q[3], q[5], q[7]);
+            std::memcpy(out_codes128 + g * kGroupA + w * 8U, &a_even, 4U);
+            std::memcpy(out_codes128 + g * kGroupA + w * 8U + 4U, &a_odd, 4U);
+        }
+        out_deltas4[g] = delta;
+        out_sums4[g] = sum_g;
+    }
+    return finite;
+}
+
+// Host exact reference dot matching device W4A8 decode kernels (gemv_w4a8_single / gemv_w4a8_union) bit-for-bit.
+[[nodiscard]] inline float dot_w4a8_ref(
+    const std::int8_t* act_codes, const float* act_deltas, const std::int32_t* act_sums,
+    const std::uint8_t* w_codes, const float* w_steps, unsigned k, unsigned col) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const unsigned blocks = k / kBlock;
+    float acc0 = 0.0F, acc1 = 0.0F;
+    const auto group_dot = [&](unsigned b, unsigned g) -> float {
+        std::int32_t p = 0;
+        const std::size_t ag_off = std::size_t{b} * kBlock + std::size_t{g} * kGroupA;
+        for (unsigned w = 0U; w < 4U; ++w) {
+            std::uint32_t ww = 0U;
+            std::int32_t a_even = 0, a_odd = 0;
+            std::memcpy(&ww, w_codes + weight_word_byte_offset(col, b, g, w, blocks), 4U);
+            std::memcpy(&a_even, act_codes + ag_off + w * 8U, 4U);
+            std::memcpy(&a_odd, act_codes + ag_off + w * 8U + 4U, 4U);
+            for (unsigned j = 0U; j < 4U; ++j) {
+                const int ae = static_cast<std::int8_t>((static_cast<std::uint32_t>(a_even) >> (8U * j)) & 0xFFU);
+                const int ao = static_cast<std::int8_t>((static_cast<std::uint32_t>(a_odd) >> (8U * j)) & 0xFFU);
+                p += ae * (unpack_s4(ww, 2U * j) + 8) + ao * (unpack_s4(ww, 2U * j + 1U) + 8);
+            }
+        }
+        const std::size_t gi = std::size_t{b} * kGroupsPerBlock + g;
+        return static_cast<float>(p - 8 * act_sums[gi]) * act_deltas[gi];
+    };
+    for (unsigned b = 0U; b < blocks; ++b) {
+        const float w_step = w_steps[weight_step_index(col, b, blocks)];
+        const float t0 = group_dot(b, 0U);
+        const float t1 = group_dot(b, 1U);
+        const float t2 = group_dot(b, 2U);
+        const float t3 = group_dot(b, 3U);
+        acc0 = ::fmaf(t0 + t2, w_step, acc0);
+        acc1 = ::fmaf(t1 + t3, w_step, acc1);
+    }
+    return acc0 + acc1;
+}
+
 #if defined(__HIPCC__)
 
 // --- Device structures & kernels ---
@@ -310,6 +415,12 @@ struct ActImage {
     std::uint8_t* codes = nullptr;  // [rows, k / 2]
     std::uint32_t* u = nullptr;     // [rows, k / 128]
     float* base = nullptr;          // [rows, k / 128]
+};
+
+struct ActImageA8 {
+    std::int8_t* codes = nullptr;   // [rows, k] even/odd packed int8 (8B per 8 elements)
+    float* deltas = nullptr;        // [rows, k / 32] per-32-group FP32 scale
+    std::int32_t* sums = nullptr;   // [rows, k / 32] per-32-group int32 code sum
 };
 
 namespace detail {
@@ -1006,6 +1117,423 @@ void down_prefill_w4a4_stage64(
     }
 }
 
+// --- 6. Direct W4A8 Decode & Verify Kernels on Resident W4A4ExpertBank (0 B extra UMA) ---
+// Quantizes FP32 activations via orthonormal fwht128 + per-32-group symmetric int8 (even/odd packed)
+// and computes exact int32 v_dot4_i32_iu8 dots directly against the tile-block contiguous W4A4Matrix.
+// Both R=1 (single) and R>=2 (union) execute the exact same accumulation & half-wave reduction order (0-ULP parity).
+
+__device__ __forceinline__ void quantise_halfwave_w4a8(
+    float (&v)[8], bool local_bad, bool live, unsigned sub,
+    std::int8_t* dst_codes, float* dst_deltas, std::int32_t* dst_sums,
+    unsigned* status) {
+#pragma clang fp contract(off)
+    unsigned bad = local_bad ? 1U : 0U;
+#pragma unroll
+    for (unsigned j = 0U; j < 8U; ++j) {
+        if (!(::strix::core::a4_tiles::fabs_(v[j]) <= 3.402823466e38F)) bad = 1U;
+    }
+    ::strix::core::a4_tiles::Emu<32U, true>::fwht(v);
+#pragma unroll
+    for (unsigned j = 0U; j < 8U; ++j) {
+        if (!(::strix::core::a4_tiles::fabs_(v[j]) <= 3.402823466e38F)) bad = 1U;
+    }
+#pragma unroll
+    for (int d = 1; d < 16; d *= 2) {
+        bad |= static_cast<unsigned>(__shfl_xor(static_cast<int>(bad), d, 32));
+    }
+    const bool finite = (bad == 0U);
+
+    float amax_g = 0.0F;
+    if (finite) {
+#pragma unroll
+        for (unsigned j = 0U; j < 8U; ++j) {
+            amax_g = fmax_no_nan(amax_g, ::strix::core::a4_tiles::fabs_(v[j]));
+        }
+    }
+    amax_g = fmax_no_nan(amax_g, __shfl_xor(amax_g, 1, 32));
+    amax_g = fmax_no_nan(amax_g, __shfl_xor(amax_g, 2, 32));
+
+    const float delta = finite ? (amax_g / 127.0F) : 0.0F;
+    const float inv_d = (finite && amax_g > 0.0F) ? (127.0F / amax_g) : 0.0F;
+    int q[8];
+    int sum_lane = 0;
+    if (finite && amax_g > 0.0F) {
+#pragma unroll
+        for (unsigned j = 0U; j < 8U; ++j) {
+            int qi = static_cast<int>(::nearbyintf(v[j] * inv_d));
+            if (qi < -127) qi = -127;
+            if (qi > 127) qi = 127;
+            q[j] = qi;
+            sum_lane += qi;
+        }
+    } else {
+#pragma unroll
+        for (unsigned j = 0U; j < 8U; ++j) q[j] = 0;
+    }
+    int sum_g = sum_lane;
+    sum_g += __shfl_xor(sum_g, 1, 32);
+    sum_g += __shfl_xor(sum_g, 2, 32);
+
+    if (live) {
+        const int2 packed = make_int2(pack_s8x4(q[0], q[2], q[4], q[6]), pack_s8x4(q[1], q[3], q[5], q[7]));
+        *reinterpret_cast<int2*>(dst_codes + std::size_t{sub} * 8U) = packed;
+        if ((sub & 3U) == 0U) {
+            const unsigned g = sub >> 2U;
+            dst_deltas[g] = delta;
+            dst_sums[g] = sum_g;
+        }
+        if (sub == 0U && !finite && status) {
+            atomicOr(status, kNonFiniteFlag);
+        }
+    }
+}
+
+// Grid: ((rows * (hidden / 128) + 15) / 16), Block: 256 (16 half-waves).
+__global__ __launch_bounds__(256) void quantise_input_w4a8_fwht128_kernel(
+    const float* __restrict__ input,
+    unsigned rows,
+    unsigned hidden,
+    ActImageA8 out,
+    unsigned* __restrict__ status) {
+#pragma clang fp contract(off)
+    const unsigned blocks = hidden / kBlock;
+    const std::size_t total_blocks = std::size_t{rows} * blocks;
+    const std::size_t blk_idx = std::size_t{blockIdx.x} * 16U + (threadIdx.x >> 4U);
+    const unsigned sub = threadIdx.x & 15U;
+    const bool live = blk_idx < total_blocks;
+    const unsigned r = live ? static_cast<unsigned>(blk_idx / blocks) : 0U;
+    const unsigned b = live ? static_cast<unsigned>(blk_idx % blocks) : 0U;
+
+    float v[8];
+    if (live) {
+        const float4* p = reinterpret_cast<const float4*>(input + std::size_t{r} * hidden + std::size_t{b} * kBlock + sub * 8U);
+        const float4 lo = p[0], hi = p[1];
+        v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w;
+        v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
+    } else {
+#pragma unroll
+        for (unsigned j = 0U; j < 8U; ++j) v[j] = 0.0F;
+    }
+    const std::size_t g_base = (std::size_t{r} * blocks + b) * kGroupsPerBlock;
+    quantise_halfwave_w4a8(
+        v, false, live, sub,
+        out.codes + std::size_t{r} * hidden + std::size_t{b} * kBlock,
+        out.deltas + g_base, out.sums + g_base, status);
+}
+
+// Reads pout[rows, top_k, 2, inter] -> clamped SwiGLU -> fwht128 -> ActImageA8[rows * top_k, inter].
+template <bool Clamp>
+__global__ __launch_bounds__(256) void swiglu_quantise_w4a8_fwht128_kernel(
+    const float* __restrict__ pout,
+    unsigned assignments,
+    unsigned inter,
+    float swiglu_limit,
+    const unsigned* __restrict__ gate_status,
+    ActImageA8 out,
+    unsigned* __restrict__ down_status) {
+#pragma clang fp contract(off)
+    if (gate_status && *gate_status != 0U) {
+        if (blockIdx.x == 0U && threadIdx.x == 0U && down_status) atomicOr(down_status, *gate_status);
+        return;
+    }
+    const unsigned blocks = inter / kBlock;
+    const std::size_t total_blocks = std::size_t{assignments} * blocks;
+    const std::size_t blk_idx = std::size_t{blockIdx.x} * 16U + (threadIdx.x >> 4U);
+    const unsigned sub = threadIdx.x & 15U;
+    const bool live = blk_idx < total_blocks;
+    const unsigned rs = live ? static_cast<unsigned>(blk_idx / blocks) : 0U;
+    const unsigned b = live ? static_cast<unsigned>(blk_idx % blocks) : 0U;
+
+    float v[8];
+    bool local_bad = false;
+    if (live) {
+        const std::size_t base_g = (std::size_t{rs} * 2U) * inter + std::size_t{b} * kBlock + sub * 8U;
+        const std::size_t base_u = base_g + inter;
+        const float4* gp = reinterpret_cast<const float4*>(pout + base_g);
+        const float4* up = reinterpret_cast<const float4*>(pout + base_u);
+        const float4 g0 = gp[0], g1 = gp[1];
+        const float4 u0 = up[0], u1 = up[1];
+        const float g_arr[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+        const float u_arr[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+        for (unsigned j = 0U; j < 8U; ++j) {
+            float gv = g_arr[j], uv = u_arr[j];
+            if constexpr (Clamp) {
+                const auto cl = ::strix::moe::swiglu_clamp(gv, uv, swiglu_limit);
+                gv = cl.gate;
+                uv = cl.up;
+            }
+            const float hv = (gv / (1.0F + expf(-gv))) * uv;
+            local_bad = local_bad || !isfinite(g_arr[j]) || !isfinite(u_arr[j]) || !isfinite(hv);
+            v[j] = hv;
+        }
+    } else {
+#pragma unroll
+        for (unsigned j = 0U; j < 8U; ++j) v[j] = 0.0F;
+    }
+    const std::size_t g_base = (std::size_t{rs} * blocks + b) * kGroupsPerBlock;
+    quantise_halfwave_w4a8(
+        v, local_bad, live, sub,
+        out.codes + std::size_t{rs} * inter + std::size_t{b} * kBlock,
+        out.deltas + g_base, out.sums + g_base, down_status);
+}
+
+__device__ __forceinline__ void unpack_w4_group_off8(I4 raw, unsigned (&u_even)[4], unsigned (&u_odd)[4]) noexcept {
+#pragma unroll
+    for (unsigned w = 0U; w < 4U; ++w) {
+        const unsigned word = static_cast<unsigned>(raw[w]);
+        u_even[w] = (word & 0x0F0F0F0FU) ^ 0x08080808U;
+        u_odd[w] = ((word >> 4U) & 0x0F0F0F0FU) ^ 0x08080808U;
+    }
+}
+
+__device__ __forceinline__ int dot_w4a8_group_unpacked(
+    const unsigned (&u_even)[4], const unsigned (&u_odd)[4], const int* a8_words) noexcept {
+    int r = 0;
+#pragma unroll
+    for (unsigned w = 0U; w < 4U; ++w) {
+        r = STRIX_HIP_SUDOT4(true, a8_words[2U * w], false, static_cast<int>(u_even[w]), r, false);
+        r = STRIX_HIP_SUDOT4(true, a8_words[2U * w + 1U], false, static_cast<int>(u_odd[w]), r, false);
+    }
+    return r;
+}
+
+// Single-row (R=1) W4A8 decode GEMV directly from W4A4Matrix.
+// Waves = 4 (128 threads = 4 N-tiles = 64 output cols/CTA). 512B coalesced weight loads, 1.9 KiB LDS.
+template <unsigned Waves, bool IsProject>
+__global__ __launch_bounds__(32U * Waves) void gemv_w4a8_single_kernel(
+    W4A4Matrix m0,
+    W4A4Matrix m1,
+    ActImageA8 in_a8,
+    const unsigned* __restrict__ routes,
+    float* __restrict__ out,
+    unsigned* __restrict__ status,
+    unsigned experts,
+    unsigned n_out,
+    unsigned k_in) {
+#pragma clang fp contract(off)
+    constexpr unsigned kThreads = 32U * Waves;
+    if (status && *status != 0U) return;
+    const unsigned slot = blockIdx.z;
+    const unsigned expert = routes[slot];
+    if (expert >= experts) {
+        if (threadIdx.x == 0U && status) atomicOr(status, kInvalidRouteFlag);
+        return;
+    }
+
+    __shared__ __attribute__((aligned(16))) int s_codes[kDecodeStageBlocks * kGroupsPerBlock][8U];
+    __shared__ float s_deltas[kDecodeStageBlocks * kGroupsPerBlock];
+    __shared__ int s_sums[kDecodeStageBlocks * kGroupsPerBlock];
+
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned wave = threadIdx.x >> 5U;
+    const unsigned l16 = lane & 15U;
+    const unsigned h = lane >> 4U;
+    const unsigned ntiles = n_out / kTileCols;
+    const unsigned blocks = k_in / kBlock;
+    const unsigned nt = blockIdx.x * Waves + wave;
+    const unsigned which = IsProject ? blockIdx.y : 0U;
+    const W4A4Matrix& wm = (IsProject && which != 0U) ? m1 : m0;
+
+    const std::size_t tile_idx = (std::size_t{expert} * ntiles + nt) * blocks;
+    const I4* const w_i4 = reinterpret_cast<const I4*>(wm.codes + tile_idx * 1024U);
+    const float* const w_steps = wm.steps + tile_idx * 16U;
+    const unsigned step_lane_off = ((l16 & 1U) << 3U) | (l16 >> 1U);
+    const unsigned in_row = IsProject ? 0U : slot;
+
+    float acc = 0.0F;
+#pragma unroll 1
+    for (unsigned b0 = 0U; b0 < blocks; b0 += kDecodeStageBlocks) {
+        if (b0 != 0U) __syncthreads();
+        const unsigned phase_blocks = (blocks - b0 < kDecodeStageBlocks) ? (blocks - b0) : kDecodeStageBlocks;
+        const auto* src_c4 = reinterpret_cast<const int4*>(
+            in_a8.codes + std::size_t{in_row} * k_in + std::size_t{b0} * kBlock);
+        auto* dst_c4 = reinterpret_cast<int4*>(&s_codes[0][0]);
+        for (unsigned i = threadIdx.x; i < phase_blocks * 8U; i += kThreads) {
+            dst_c4[i] = src_c4[i];
+        }
+        const unsigned phase_groups = phase_blocks * kGroupsPerBlock;
+        const std::size_t g_base = std::size_t{in_row} * (k_in / kGroupA) + std::size_t{b0} * kGroupsPerBlock;
+        for (unsigned i = threadIdx.x; i < phase_groups; i += kThreads) {
+            s_deltas[i] = in_a8.deltas[g_base + i];
+            s_sums[i] = in_a8.sums[g_base + i];
+        }
+        __syncthreads();
+
+        I4 raw0 = w_i4[std::size_t{b0} * 64U + lane];
+        I4 raw1 = w_i4[std::size_t{b0} * 64U + 32U + lane];
+        float w_step = w_steps[std::size_t{b0} * 16U + step_lane_off];
+#pragma unroll 1
+        for (unsigned lb = 0U; lb < phase_blocks; ++lb) {
+            const unsigned b_next = b0 + lb + 1U;
+            I4 next0 = raw0, next1 = raw1;
+            float next_step = w_step;
+            if (lb + 1U < phase_blocks) {
+                next0 = w_i4[std::size_t{b_next} * 64U + lane];
+                next1 = w_i4[std::size_t{b_next} * 64U + 32U + lane];
+                next_step = w_steps[std::size_t{b_next} * 16U + step_lane_off];
+            }
+            unsigned u0e[4], u0o[4], u1e[4], u1o[4];
+            unpack_w4_group_off8(raw0, u0e, u0o);
+            unpack_w4_group_off8(raw1, u1e, u1o);
+            const unsigned lg0 = lb * kGroupsPerBlock + h;
+            const unsigned lg1 = lb * kGroupsPerBlock + 2U + h;
+            const int d0 = dot_w4a8_group_unpacked(u0e, u0o, s_codes[lg0]);
+            const int d1 = dot_w4a8_group_unpacked(u1e, u1o, s_codes[lg1]);
+            const float t0 = static_cast<float>(d0 - 8 * s_sums[lg0]) * s_deltas[lg0];
+            const float t1 = static_cast<float>(d1 - 8 * s_sums[lg1]) * s_deltas[lg1];
+            acc = __builtin_fmaf(t0 + t1, w_step, acc);
+            raw0 = next0;
+            raw1 = next1;
+            w_step = next_step;
+        }
+    }
+
+    acc = acc + __shfl_xor(acc, 16, 32);
+    if (h == 0U) {
+        const unsigned col = nt * kTileCols + l16;
+        if constexpr (IsProject) {
+            out[(std::size_t{slot} * 2U + which) * n_out + col] = acc;
+        } else {
+            out[std::size_t{slot} * n_out + col] = acc;
+        }
+    }
+}
+
+// Multi-row union (R>=2) W4A8 decode GEMV directly from W4A4Matrix (reads each unique expert ONCE per <=8-row chunk).
+// Bit-identical (0 ULP) to gemv_w4a8_single_kernel for every (row, slot, col).
+template <unsigned Waves, bool IsProject, class Plan>
+__global__ __launch_bounds__(32U * Waves) void gemv_w4a8_union_kernel(
+    W4A4Matrix m0,
+    W4A4Matrix m1,
+    Plan plan,
+    ActImageA8 in_a8,
+    float* __restrict__ out,
+    unsigned* __restrict__ status,
+    unsigned experts,
+    unsigned top_k,
+    unsigned n_out,
+    unsigned k_in) {
+#pragma clang fp contract(off)
+    constexpr unsigned kThreads = 32U * Waves;
+    if (status && *status != 0U) return;
+    const unsigned tile_grid = IsProject ? blockIdx.z : blockIdx.y;
+    const auto tile = ::strix::moe_core::expert_batch_decode::tile(plan, tile_grid);
+    if (tile.count == 0U) return;
+    const unsigned expert = tile.expert;
+    if (expert >= experts) {
+        if (threadIdx.x == 0U && status) atomicOr(status, kInvalidRouteFlag);
+        return;
+    }
+
+    __shared__ __attribute__((aligned(16))) int s_codes[kDecodeChunkRows][kDecodeStageBlocks * kGroupsPerBlock][8U];
+    __shared__ float s_deltas[kDecodeChunkRows][kDecodeStageBlocks * kGroupsPerBlock];
+    __shared__ int s_sums[kDecodeChunkRows][kDecodeStageBlocks * kGroupsPerBlock];
+
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned wave = threadIdx.x >> 5U;
+    const unsigned l16 = lane & 15U;
+    const unsigned h = lane >> 4U;
+    const unsigned ntiles = n_out / kTileCols;
+    const unsigned blocks = k_in / kBlock;
+    const unsigned nt = blockIdx.x * Waves + wave;
+    const unsigned which = IsProject ? blockIdx.y : 0U;
+    const W4A4Matrix& wm = (IsProject && which != 0U) ? m1 : m0;
+
+    const std::size_t tile_idx = (std::size_t{expert} * ntiles + nt) * blocks;
+    const I4* const w_i4 = reinterpret_cast<const I4*>(wm.codes + tile_idx * 1024U);
+    const float* const w_steps = wm.steps + tile_idx * 16U;
+    const unsigned step_lane_off = ((l16 & 1U) << 3U) | (l16 >> 1U);
+
+    unsigned job = 0U;
+    while (job < tile.count) {
+        unsigned chunk_rows[kDecodeChunkRows];
+        unsigned chunk_slots[kDecodeChunkRows];
+        unsigned chunk_n = 0U;
+        while (job < tile.count && chunk_n < kDecodeChunkRows) {
+            unsigned r = 0U, sl = 0U;
+            if (tile.assignment(job++, r, sl)) {
+                chunk_rows[chunk_n] = r;
+                chunk_slots[chunk_n] = sl;
+                ++chunk_n;
+            }
+        }
+        if (chunk_n == 0U) break;
+
+        float acc[kDecodeChunkRows];
+#pragma unroll
+        for (unsigned c = 0U; c < kDecodeChunkRows; ++c) acc[c] = 0.0F;
+
+#pragma unroll 1
+        for (unsigned b0 = 0U; b0 < blocks; b0 += kDecodeStageBlocks) {
+            __syncthreads();
+            const unsigned phase_blocks = (blocks - b0 < kDecodeStageBlocks) ? (blocks - b0) : kDecodeStageBlocks;
+            const unsigned phase_v4 = phase_blocks * 8U;
+            const unsigned phase_groups = phase_blocks * kGroupsPerBlock;
+            for (unsigned c = 0U; c < chunk_n; ++c) {
+                const unsigned in_row = IsProject ? chunk_rows[c] : (chunk_rows[c] * top_k + chunk_slots[c]);
+                const auto* src_c4 = reinterpret_cast<const int4*>(
+                    in_a8.codes + std::size_t{in_row} * k_in + std::size_t{b0} * kBlock);
+                auto* dst_c4 = reinterpret_cast<int4*>(&s_codes[c][0][0]);
+                for (unsigned i = threadIdx.x; i < phase_v4; i += kThreads) {
+                    dst_c4[i] = src_c4[i];
+                }
+                const std::size_t g_base = std::size_t{in_row} * (k_in / kGroupA) + std::size_t{b0} * kGroupsPerBlock;
+                for (unsigned i = threadIdx.x; i < phase_groups; i += kThreads) {
+                    s_deltas[c][i] = in_a8.deltas[g_base + i];
+                    s_sums[c][i] = in_a8.sums[g_base + i];
+                }
+            }
+            __syncthreads();
+
+            I4 raw0 = w_i4[std::size_t{b0} * 64U + lane];
+            I4 raw1 = w_i4[std::size_t{b0} * 64U + 32U + lane];
+            float w_step = w_steps[std::size_t{b0} * 16U + step_lane_off];
+#pragma unroll 1
+            for (unsigned lb = 0U; lb < phase_blocks; ++lb) {
+                const unsigned b_next = b0 + lb + 1U;
+                I4 next0 = raw0, next1 = raw1;
+                float next_step = w_step;
+                if (lb + 1U < phase_blocks) {
+                    next0 = w_i4[std::size_t{b_next} * 64U + lane];
+                    next1 = w_i4[std::size_t{b_next} * 64U + 32U + lane];
+                    next_step = w_steps[std::size_t{b_next} * 16U + step_lane_off];
+                }
+                unsigned u0e[4], u0o[4], u1e[4], u1o[4];
+                unpack_w4_group_off8(raw0, u0e, u0o);
+                unpack_w4_group_off8(raw1, u1e, u1o);
+                const unsigned lg0 = lb * kGroupsPerBlock + h;
+                const unsigned lg1 = lb * kGroupsPerBlock + 2U + h;
+#pragma unroll
+                for (unsigned c = 0U; c < kDecodeChunkRows; ++c) {
+                    if (c >= chunk_n) break;
+                    const int d0 = dot_w4a8_group_unpacked(u0e, u0o, s_codes[c][lg0]);
+                    const int d1 = dot_w4a8_group_unpacked(u1e, u1o, s_codes[c][lg1]);
+                    const float t0 = static_cast<float>(d0 - 8 * s_sums[c][lg0]) * s_deltas[c][lg0];
+                    const float t1 = static_cast<float>(d1 - 8 * s_sums[c][lg1]) * s_deltas[c][lg1];
+                    acc[c] = __builtin_fmaf(t0 + t1, w_step, acc[c]);
+                }
+                raw0 = next0;
+                raw1 = next1;
+                w_step = next_step;
+            }
+        }
+
+        const unsigned col = nt * kTileCols + l16;
+        for (unsigned c = 0U; c < chunk_n; ++c) {
+            const float total = acc[c] + __shfl_xor(acc[c], 16, 32);
+            if (h == 0U) {
+                const std::size_t rs = std::size_t{chunk_rows[c]} * top_k + chunk_slots[c];
+                if constexpr (IsProject) {
+                    out[(rs * 2U + which) * n_out + col] = total;
+                } else {
+                    out[rs * n_out + col] = total;
+                }
+            }
+        }
+    }
+}
+
 }  // namespace detail
 
 // --- Host launchers ---
@@ -1149,6 +1677,200 @@ inline hipError_t enqueue_prefill_w4a4_stage64(const PrefillLaunchArgs& args, hi
                                  bank.down, inner_act, args.csr, args.rawdots, args.rawdots_row_stride_bytes,
                                  bank.hidden, bank.inter);
         }
+    }
+    return hipGetLastError();
+}
+
+// Quantizes FP32 [rows, hidden] activations into fwht128 per-32-group W4A8 format.
+inline hipError_t enqueue_quantise_input_w4a8(
+    const float* input,
+    unsigned rows,
+    unsigned hidden,
+    ActImageA8 out,
+    unsigned* status,
+    hipStream_t stream) {
+    if (!input || !out.codes || !out.deltas || !out.sums || rows == 0U || hidden == 0U || (hidden % kBlock) != 0U) {
+        return hipErrorInvalidValue;
+    }
+    const std::size_t total_blocks = std::size_t{rows} * (hidden / kBlock);
+    const dim3 grid(static_cast<unsigned>((total_blocks + 15U) / 16U));
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, detail::quantise_input_w4a8_fwht128_kernel,
+                         grid, dim3(256U), 0, stream, input, rows, hidden, out, status);
+    return hipGetLastError();
+}
+
+struct DecodeRowArgs {
+    const W4A4ExpertBank* bank = nullptr;
+    const float* input = nullptr;                 // [1, hidden] FP32
+    const unsigned* routes = nullptr;             // [top_k] expert ids
+    unsigned top_k = 0U;
+    float swiglu_limit = ::strix::moe::kSwigluNoClamp;
+    ActImageA8 tok_a8{};                          // [1, hidden]
+    float* pout = nullptr;                        // [top_k, 2, inter] FP32
+    ActImageA8 inner_a8{};                        // [top_k, inter]
+    float* rawdots = nullptr;                     // [top_k, hidden] FP32
+    unsigned* gate_status = nullptr;              // single u32 status word (optional)
+    unsigned* down_status = nullptr;              // single u32 status word (optional)
+};
+
+// Executes single-row (R=1) routed MoE decode directly from W4A4ExpertBank (HIP-graph-capturable, 4 launches).
+inline hipError_t enqueue_decode_w4a8_row(const DecodeRowArgs& args, hipStream_t stream) {
+    if (!args.bank || !args.input || !args.routes || !args.pout || !args.rawdots ||
+        !args.tok_a8.codes || !args.tok_a8.deltas || !args.tok_a8.sums ||
+        !args.inner_a8.codes || !args.inner_a8.deltas || !args.inner_a8.sums || args.top_k == 0U) {
+        return hipErrorInvalidValue;
+    }
+    const auto& bank = *args.bank;
+    if (!bank.gate.codes || !bank.gate.steps || !bank.up.codes || !bank.up.steps ||
+        !bank.down.codes || !bank.down.steps || bank.experts == 0U || !supported_shape(bank.hidden, bank.inter)) {
+        return hipErrorInvalidValue;
+    }
+    hipError_t e = enqueue_quantise_input_w4a8(args.input, 1U, bank.hidden, args.tok_a8, args.gate_status, stream);
+    if (e != hipSuccess) return e;
+
+    constexpr unsigned kWaves = 4U;
+    constexpr unsigned kColsPerCta = kWaves * kTileCols;  // 64 (divides any multiple of 128)
+    const dim3 proj_grid(bank.inter / kColsPerCta, 2U, args.top_k);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_single_kernel<kWaves, true>),
+                         proj_grid, dim3(32U * kWaves), 0, stream,
+                         bank.gate, bank.up, args.tok_a8, args.routes, args.pout, args.gate_status,
+                         bank.experts, bank.inter, bank.hidden);
+    if ((e = hipGetLastError()) != hipSuccess) return e;
+
+    const std::size_t act_blocks = std::size_t{args.top_k} * (bank.inter / kBlock);
+    const dim3 swiglu_grid(static_cast<unsigned>((act_blocks + 15U) / 16U));
+    if (args.swiglu_limit != ::strix::moe::kSwigluNoClamp) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_kernel<true>),
+                             swiglu_grid, dim3(256U), 0, stream,
+                             args.pout, args.top_k, bank.inter, args.swiglu_limit, args.gate_status,
+                             args.inner_a8, args.down_status);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_kernel<false>),
+                             swiglu_grid, dim3(256U), 0, stream,
+                             args.pout, args.top_k, bank.inter, 0.0F, args.gate_status,
+                             args.inner_a8, args.down_status);
+    }
+    if ((e = hipGetLastError()) != hipSuccess) return e;
+
+    const dim3 down_grid(bank.hidden / kColsPerCta, 1U, args.top_k);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_single_kernel<kWaves, false>),
+                         down_grid, dim3(32U * kWaves), 0, stream,
+                         bank.down, bank.down, args.inner_a8, args.routes, args.rawdots, args.down_status,
+                         bank.experts, bank.hidden, bank.inter);
+    return hipGetLastError();
+}
+
+struct DecodeUnionArgs {
+    const W4A4ExpertBank* bank = nullptr;
+    const float* input = nullptr;                 // [rows, hidden] FP32
+    const unsigned* routes = nullptr;             // [rows, top_k] expert ids
+    unsigned rows = 0U;
+    unsigned top_k = 0U;
+    float swiglu_limit = ::strix::moe::kSwigluNoClamp;
+    ActImageA8 tok_a8{};                          // [rows, hidden]
+    float* pout = nullptr;                        // [rows, top_k, 2, inter] FP32
+    ActImageA8 inner_a8{};                        // [rows * top_k, inter]
+    float* rawdots = nullptr;                     // [rows, top_k, hidden] FP32
+    void* plan_buf = nullptr;                     // >= compact_tile_bytes or row_mask::plan_bytes
+    std::size_t plan_bytes = 0U;
+    bool compact_plan = true;
+    unsigned* gate_status = nullptr;              // single u32 status word (optional)
+    unsigned* down_status = nullptr;              // single u32 status word (optional)
+};
+
+// Executes multi-row union (R>=1) routed MoE decode/verify directly from W4A4ExpertBank (HIP-graph-capturable, 5 launches).
+// Bit-identical (0 ULP) to calling enqueue_decode_w4a8_row() for each row independently.
+inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStream_t stream) {
+    namespace grouped = ::strix::moe_core::expert_batch_decode;
+    if (!args.bank || !args.input || !args.routes || !args.pout || !args.rawdots || !args.plan_buf ||
+        !args.gate_status || !args.tok_a8.codes || !args.tok_a8.deltas || !args.tok_a8.sums ||
+        !args.inner_a8.codes || !args.inner_a8.deltas || !args.inner_a8.sums ||
+        args.rows == 0U || args.top_k == 0U) {
+        return hipErrorInvalidValue;
+    }
+    const auto& bank = *args.bank;
+    if (!bank.gate.codes || !bank.gate.steps || !bank.up.codes || !bank.up.steps ||
+        !bank.down.codes || !bank.down.steps || bank.experts == 0U || bank.experts > 1024U ||
+        !supported_shape(bank.hidden, bank.inter)) {
+        return hipErrorInvalidValue;
+    }
+    const unsigned assignments = args.rows * args.top_k;
+    if (args.compact_plan) {
+        if (args.plan_bytes < grouped::compact_tile_bytes(args.rows, args.top_k, bank.experts)) {
+            return hipErrorInvalidValue;
+        }
+    } else {
+        if (!grouped::row_mask::admits(args.rows, args.top_k) || args.plan_bytes < grouped::row_mask::plan_bytes) {
+            return hipErrorInvalidValue;
+        }
+    }
+
+    grouped::CompactOutput compact_out{};
+    auto* mask_plan = static_cast<grouped::row_mask::Plan*>(args.plan_buf);
+    if (args.compact_plan) {
+        compact_out = grouped::compact_tile_output(static_cast<unsigned*>(args.plan_buf), args.rows, args.top_k, bank.experts);
+        const grouped::CompactRoutes routes{args.routes, nullptr, assignments, args.top_k, 0U, bank.experts};
+        if (bank.experts <= 512U) {
+            STRIX_HIP_LAUNCH(Wave32, grouped::checked_compact_tiles<512U, 512U, kInvalidRouteFlag>
+                <<<1U, 512U, 0, stream>>>(routes, compact_out, args.gate_status));
+        } else {
+            STRIX_HIP_LAUNCH(Wave32, grouped::checked_compact_tiles<1024U, 1024U, kInvalidRouteFlag>
+                <<<1U, 1024U, 0, stream>>>(routes, compact_out, args.gate_status));
+        }
+    } else {
+        STRIX_HIP_LAUNCH(Wave32, grouped::row_mask_tiles<kInvalidRouteFlag>
+            <<<1U, grouped::row_mask::max_assignments, 0, stream>>>(
+                args.routes, args.rows, args.top_k, bank.experts, mask_plan, args.gate_status));
+    }
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess) return e;
+
+    e = enqueue_quantise_input_w4a8(args.input, args.rows, bank.hidden, args.tok_a8, args.gate_status, stream);
+    if (e != hipSuccess) return e;
+
+    constexpr unsigned kWaves = 4U;
+    constexpr unsigned kColsPerCta = kWaves * kTileCols;  // 64
+    const unsigned tiles = args.compact_plan
+        ? grouped::tile_capacity(args.rows, args.top_k, bank.experts)
+        : assignments;
+    if (args.compact_plan) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, true, grouped::CompactOutput>),
+                             dim3(bank.inter / kColsPerCta, 2U, tiles), dim3(32U * kWaves), 0, stream,
+                             bank.gate, bank.up, compact_out, args.tok_a8, args.pout, args.gate_status,
+                             bank.experts, args.top_k, bank.inter, bank.hidden);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, true, const grouped::row_mask::Plan*>),
+                             dim3(bank.inter / kColsPerCta, 2U, tiles), dim3(32U * kWaves), 0, stream,
+                             bank.gate, bank.up, static_cast<const grouped::row_mask::Plan*>(mask_plan),
+                             args.tok_a8, args.pout, args.gate_status, bank.experts, args.top_k, bank.inter, bank.hidden);
+    }
+    if ((e = hipGetLastError()) != hipSuccess) return e;
+
+    const std::size_t act_blocks = std::size_t{assignments} * (bank.inter / kBlock);
+    const dim3 swiglu_grid(static_cast<unsigned>((act_blocks + 15U) / 16U));
+    if (args.swiglu_limit != ::strix::moe::kSwigluNoClamp) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_kernel<true>),
+                             swiglu_grid, dim3(256U), 0, stream,
+                             args.pout, assignments, bank.inter, args.swiglu_limit, args.gate_status,
+                             args.inner_a8, args.down_status);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_kernel<false>),
+                             swiglu_grid, dim3(256U), 0, stream,
+                             args.pout, assignments, bank.inter, 0.0F, args.gate_status,
+                             args.inner_a8, args.down_status);
+    }
+    if ((e = hipGetLastError()) != hipSuccess) return e;
+
+    if (args.compact_plan) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, false, grouped::CompactOutput>),
+                             dim3(bank.hidden / kColsPerCta, tiles), dim3(32U * kWaves), 0, stream,
+                             bank.down, bank.down, compact_out, args.inner_a8, args.rawdots, args.down_status,
+                             bank.experts, args.top_k, bank.hidden, bank.inter);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, false, const grouped::row_mask::Plan*>),
+                             dim3(bank.hidden / kColsPerCta, tiles), dim3(32U * kWaves), 0, stream,
+                             bank.down, bank.down, static_cast<const grouped::row_mask::Plan*>(mask_plan),
+                             args.inner_a8, args.rawdots, args.down_status, bank.experts, args.top_k, bank.hidden, bank.inter);
     }
     return hipGetLastError();
 }
