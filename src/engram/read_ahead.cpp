@@ -33,7 +33,7 @@ std::uint64_t ReadAhead::submit(std::vector<RowRequest> requests) {
     }
     if (!empty) {
         const PrefetchKey key{
-            .layer = static_cast<std::uint32_t>(ticket & 0xFFFFFFFFULL),
+            .layer = 0U,
             .pos0 = 0U,
             .rows = row_count,
             .speculative = false,
