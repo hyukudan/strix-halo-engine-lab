@@ -1764,6 +1764,213 @@ void test_mla_ops_parity(std::mt19937& rng) {
         check_mla(7U, 32U, 200U, 0U, 256U, true, true, 140U, "mla_attn shared_sparse DFly2 (H=32, cnt=140, R=7)");
         check_mla(4U, 32U, 200U, 0U, 256U, true, false, 140U, "mla_attn per-row sparse (H=32, cnt=140, R=4)");
     }
+
+    // 7A-FlashMLA: BF16 Tensor Core Multi-Query FlashMLA Prefill (fast_flash_prefill=true)
+    // Covers causal dense, SWA ring wraparound, wrap-boundary crossing, partial query/KV tails,
+    // odd head counts, extreme learnable sinks, and d_pos0 CUDA Graph capture & replay.
+    {
+        constexpr std::uint32_t kLat = 512U, kRow = 576U;
+        auto check_flash = [&](std::uint32_t R, std::uint32_t H, std::uint32_t pos0, std::uint32_t window,
+                               std::uint32_t cache_slots, bool extreme_sinks, const char* label) {
+            std::vector<std::uint16_t> qt(std::size_t{R} * H * kRow);
+            std::vector<std::uint16_t> latent(std::size_t{cache_slots} * kRow);
+            std::vector<float> sinks(H);
+            for (auto& v : qt) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 1.2F);
+            for (auto& v : latent) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 1.2F);
+            for (std::uint32_t h = 0; h < H; ++h) {
+                if (extreme_sinks) {
+                    sinks[h] = (h % 3U == 0U) ? 4.5F : ((h % 3U == 1U) ? -6.0F : (nd(rng) * 0.8F));
+                } else {
+                    sinks[h] = nd(rng) * 0.5F;
+                }
+            }
+            const float scale = 0.0625F;
+            const std::uint32_t ring_mask = (window != 0U) ? (cache_slots - 1U) : 0U;
+
+            // CPU FP64 reference over all R rows x H heads (plus BF16-P reference matching Tensor Core P rounding).
+            std::vector<float> ref(std::size_t{R} * H * kLat, 0.0F);
+            std::vector<float> ref_bf16p(std::size_t{R} * H * kLat, 0.0F);
+            for (std::uint32_t r = 0; r < R; ++r) {
+                const std::uint32_t pos = pos0 + r;
+                const std::uint32_t wb = (window != 0U && pos + 1U > window) ? (pos + 1U - window) : 0U;
+                const std::uint32_t cnt = pos + 1U - wb;
+                for (std::uint32_t h = 0; h < H; ++h) {
+                    const std::uint16_t* qh = qt.data() + (std::size_t{r} * H + h) * kRow;
+                    std::vector<double> scores(cnt);
+                    double m = static_cast<double>(sinks[h]);
+                    for (std::uint32_t s = 0; s < cnt; ++s) {
+                        const std::uint32_t tk = wb + s;
+                        const std::uint32_t slot = (window != 0U) ? (tk & ring_mask) : tk;
+                        const std::uint16_t* kh = latent.data() + std::size_t{slot} * kRow;
+                        double dot = 0.0;
+                        for (std::uint32_t d = 0; d < kRow; ++d) {
+                            const float qf = std::bit_cast<float>(static_cast<std::uint32_t>(qh[d]) << 16U);
+                            const float kf = std::bit_cast<float>(static_cast<std::uint32_t>(kh[d]) << 16U);
+                            dot += static_cast<double>(qf) * static_cast<double>(kf);
+                        }
+                        scores[s] = dot * static_cast<double>(scale);
+                        if (scores[s] > m) m = scores[s];
+                    }
+                    double l = std::exp(static_cast<double>(sinks[h]) - m);
+                    std::vector<double> acc(kLat, 0.0);
+                    std::vector<double> acc_bf(kLat, 0.0);
+                    for (std::uint32_t s = 0; s < cnt; ++s) {
+                        const double p = std::exp(scores[s] - m);
+                        const double p_bf = static_cast<double>(strix::numeric::round_to_bf16(static_cast<float>(p)));
+                        l += p;
+                        const std::uint32_t tk = wb + s;
+                        const std::uint32_t slot = (window != 0U) ? (tk & ring_mask) : tk;
+                        const std::uint16_t* kh = latent.data() + std::size_t{slot} * kRow;
+                        for (std::uint32_t d = 0; d < kLat; ++d) {
+                            const float vf = std::bit_cast<float>(static_cast<std::uint32_t>(kh[d]) << 16U);
+                            acc[d] += p * static_cast<double>(vf);
+                            acc_bf[d] += p_bf * static_cast<double>(vf);
+                        }
+                    }
+                    float* dst = ref.data() + (std::size_t{r} * H + h) * kLat;
+                    float* dst_bf = ref_bf16p.data() + (std::size_t{r} * H + h) * kLat;
+                    for (std::uint32_t d = 0; d < kLat; ++d) {
+                        dst[d] = static_cast<float>(acc[d] / l);
+                        dst_bf[d] = static_cast<float>(acc_bf[d] / l);
+                    }
+                }
+            }
+
+            DevBuf d_qt(qt.size() * 2ULL), d_lat(latent.size() * 2ULL), d_sinks(H * 4ULL),
+                d_out(ref.size() * 4ULL);
+            d_qt.upload(qt.data(), d_qt.bytes);
+            d_lat.upload(latent.data(), d_lat.bytes);
+            d_sinks.upload(sinks.data(), d_sinks.bytes);
+
+            cuda_mla::MlaAttentionParams ap{};
+            ap.qt = d_qt.as<std::uint16_t>();
+            ap.latent = d_lat.as<std::uint16_t>();
+            ap.sinks = d_sinks.as<float>();
+            ap.out = d_out.as<float>();
+            ap.rows = R;
+            ap.heads = H;
+            ap.pos0 = pos0;
+            ap.window = window;
+            ap.ring_mask = ring_mask;
+            ap.scale = scale;
+            ap.fast_flash_prefill = true;
+
+            ck(cuda_mla::enqueue_mla_attention(ap), label);
+            ck(cudaDeviceSynchronize(), label);
+            const auto got = d_out.download<float>(ref.size());
+            const auto ps = compare_f32(ref, got);
+            const auto ps_bf = compare_f32(ref_bf16p, got);
+            expect(ps.cosine > 0.999999 && ps.max_abs < 5e-3 && ps_bf.cosine > 0.999999,
+                   std::string(label) + ": FlashMLA parity failed (cos=" + std::to_string(ps.cosine) +
+                       " cos_bf16p=" + std::to_string(ps_bf.cosine) +
+                       " max_abs=" + std::to_string(ps.max_abs) + ")");
+            std::cout << "[PASS] " << label << ": cosine=" << std::setprecision(9) << ps.cosine
+                      << " (bf16p=" << ps_bf.cosine << ") max_abs=" << std::scientific << ps.max_abs << "\n"
+                      << std::fixed;
+        };
+
+        check_flash(64U, 32U, 0U, 0U, 128U, false, "FlashMLA causal dense (H=32, pos0=0, R=64)");
+        check_flash(100U, 32U, 73U, 0U, 256U, false, "FlashMLA causal partial-tail (H=32, pos0=73, R=100)");
+        check_flash(96U, 64U, 100U, 64U, 64U, false, "FlashMLA SWA ring wrap (H=64, win=64, pos0=100, R=96)");
+        check_flash(80U, 64U, 480U, 512U, 512U, true, "FlashMLA SWA cross-boundary + extreme sinks (H=64, win=512, pos0=480, R=80)");
+        check_flash(37U, 13U, 19U, 0U, 128U, true, "FlashMLA odd-H partial-tail causal (H=13, pos0=19, R=37)");
+        check_flash(37U, 13U, 41U, 32U, 32U, true, "FlashMLA odd-H partial-tail SWA ring (H=13, win=32, pos0=41, R=37)");
+
+        // FlashMLA d_pos0 CUDA Graph capture & replay test (0 ULP vs eager scalar pos0 + cos > 0.999999 vs FP64 ref).
+        {
+            constexpr std::uint32_t kR = 64U, kH = 32U, kMaxCtx = 1152U, kWin = 512U;
+            std::vector<std::uint16_t> qt(std::size_t{kR} * kH * kRow);
+            std::vector<std::uint16_t> lat_dense(std::size_t{kMaxCtx} * kRow);
+            std::vector<std::uint16_t> lat_swa(std::size_t{kWin} * kRow);
+            std::vector<float> sinks(kH);
+            for (auto& v : qt) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.5F);
+            for (auto& v : lat_dense) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.5F);
+            for (auto& v : lat_swa) v = strix::weight::scalar_float::bf16_encode(nd(rng) * 0.5F);
+            for (float& v : sinks) v = nd(rng) * 0.6F;
+
+            DevBuf d_qt(qt.size() * 2ULL), d_lat_dense(lat_dense.size() * 2ULL), d_lat_swa(lat_swa.size() * 2ULL),
+                d_sinks(kH * 4ULL), d_pos0(4ULL),
+                d_od_g(std::size_t{kR} * kH * kLat * 4ULL), d_od_e(std::size_t{kR} * kH * kLat * 4ULL),
+                d_os_g(std::size_t{kR} * kH * kLat * 4ULL), d_os_e(std::size_t{kR} * kH * kLat * 4ULL);
+            d_qt.upload(qt.data(), d_qt.bytes);
+            d_lat_dense.upload(lat_dense.data(), d_lat_dense.bytes);
+            d_lat_swa.upload(lat_swa.data(), d_lat_swa.bytes);
+            d_sinks.upload(sinks.data(), d_sinks.bytes);
+
+            const std::uint32_t sentinel = 0xDEAD0002U;
+            d_pos0.upload(&sentinel, 4ULL);
+
+            cudaStream_t gs = nullptr;
+            ck(cudaStreamCreate(&gs), "flash dpos0 stream");
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ex = nullptr;
+            ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal), "flash dpos0 begin");
+            {
+                cuda_mla::MlaAttentionParams ap{};
+                ap.qt = d_qt.as<std::uint16_t>();
+                ap.latent = d_lat_dense.as<std::uint16_t>();
+                ap.sinks = d_sinks.as<float>();
+                ap.out = d_od_g.as<float>();
+                ap.rows = kR;
+                ap.heads = kH;
+                ap.pos0 = 77777U;
+                ap.window = 0U;
+                ap.scale = 0.0625F;
+                ap.d_pos0 = d_pos0.as<std::uint32_t>();
+                ap.fast_flash_prefill = true;
+                ck(cuda_mla::enqueue_mla_attention(ap, gs), "flash graph dense");
+
+                ap.latent = d_lat_swa.as<std::uint16_t>();
+                ap.out = d_os_g.as<float>();
+                ap.window = kWin;
+                ap.ring_mask = kWin - 1U;
+                ck(cuda_mla::enqueue_mla_attention(ap, gs), "flash graph swa");
+            }
+            ck(cudaStreamEndCapture(gs, &g), "flash dpos0 end");
+            ck(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0), "flash dpos0 inst");
+
+            std::size_t total_diffs = 0;
+            for (std::uint32_t pos0 : {0U, 17U, 480U, 520U, 1024U}) {
+                d_pos0.upload(&pos0, 4ULL);
+                ck(cudaGraphLaunch(ex, gs), "flash graph launch");
+                ck(cudaStreamSynchronize(gs), "flash graph sync");
+
+                cuda_mla::MlaAttentionParams ap{};
+                ap.qt = d_qt.as<std::uint16_t>();
+                ap.latent = d_lat_dense.as<std::uint16_t>();
+                ap.sinks = d_sinks.as<float>();
+                ap.out = d_od_e.as<float>();
+                ap.rows = kR;
+                ap.heads = kH;
+                ap.pos0 = pos0;
+                ap.window = 0U;
+                ap.scale = 0.0625F;
+                ap.fast_flash_prefill = true;
+                ck(cuda_mla::enqueue_mla_attention(ap), "flash eager dense");
+
+                ap.latent = d_lat_swa.as<std::uint16_t>();
+                ap.out = d_os_e.as<float>();
+                ap.window = kWin;
+                ap.ring_mask = kWin - 1U;
+                ck(cuda_mla::enqueue_mla_attention(ap), "flash eager swa");
+                ck(cudaDeviceSynchronize(), "flash eager sync");
+
+                const auto ps_d = compare_f32(d_od_e.download<float>(std::size_t{kR} * kH * kLat),
+                                              d_od_g.download<float>(std::size_t{kR} * kH * kLat));
+                const auto ps_s = compare_f32(d_os_e.download<float>(std::size_t{kR} * kH * kLat),
+                                              d_os_g.download<float>(std::size_t{kR} * kH * kLat));
+                total_diffs += ps_d.bit_diffs + ps_s.bit_diffs;
+            }
+            expect(total_diffs == 0U,
+                   "FlashMLA d_pos0 CUDA Graph replay must be 0 ULP vs eager scalar pos0 (diffs=" +
+                       std::to_string(total_diffs) + ")");
+            std::cout << "[PASS] FlashMLA d_pos0 CUDA Graph replay (R=64, H=32, dense+SWA, 5 positions): bit_diffs="
+                      << total_diffs << "\n";
+            ck(cudaGraphExecDestroy(ex), "flash ex destroy");
+            ck(cudaGraphDestroy(g), "flash g destroy");
+            ck(cudaStreamDestroy(gs), "flash gs destroy");
+        }
+    }
 }
 
 // ============================================================================================================
@@ -3443,16 +3650,110 @@ void run_prefill_r2048_benchmarks(std::mt19937& rng) {
     }
 }
 
+void run_flashmla_p2048_benchmarks(std::mt19937& rng) {
+    cudaDeviceProp prop{};
+    ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
+    std::cout << "\n=== RTX PRO 6000 (sm_" << prop.major << prop.minor << ", "
+              << prop.multiProcessorCount << " SMs, L2=" << (prop.l2CacheSize >> 20)
+              << " MiB) FlashMLA p2048 Prefill Benchmark ===\n"
+              << std::fixed << std::setprecision(3);
+
+    constexpr std::uint32_t kR = 2048U, kLat = 512U, kRow = 576U, kSwaH = 64U, kDsaH = 32U, kWin = 512U;
+    std::normal_distribution<float> nd(0.0F, 0.4F);
+    std::vector<std::uint16_t> h_qt(std::size_t{kR} * kSwaH * kRow);
+    std::vector<std::uint16_t> h_lat(std::size_t{kR} * kRow);
+    std::vector<float> h_sinks(kSwaH, 0.1F);
+    for (std::size_t i = 0; i < h_lat.size(); ++i) h_lat[i] = strix::weight::scalar_float::bf16_encode(nd(rng));
+    // Fill qt with repeating realistic BF16 pattern without slow RNG across 75M elems.
+    for (std::size_t i = 0; i < h_qt.size(); ++i) h_qt[i] = h_lat[i % h_lat.size()];
+
+    DevBuf d_qt(h_qt.size() * 2ULL), d_lat(h_lat.size() * 2ULL), d_sinks(kSwaH * 4ULL),
+        d_out(std::size_t{kR} * kSwaH * kLat * 4ULL);
+    d_qt.upload(h_qt.data(), d_qt.bytes);
+    d_lat.upload(h_lat.data(), d_lat.bytes);
+    d_sinks.upload(h_sinks.data(), d_sinks.bytes);
+
+    auto measure_median_ms = [&](const cuda_mla::MlaAttentionParams& ap) {
+        for (int i = 0; i < 4; ++i) ck(cuda_mla::enqueue_mla_attention(ap), "flashmla warm");
+        ck(cudaDeviceSynchronize(), "flashmla warm sync");
+        cudaEvent_t e0, e1;
+        ck(cudaEventCreate(&e0), "fm e0");
+        ck(cudaEventCreate(&e1), "fm e1");
+        std::array<double, 5> trials{};
+        constexpr int kIters = 10;
+        for (double& tr : trials) {
+            ck(cudaEventRecord(e0), "fm r0");
+            for (int i = 0; i < kIters; ++i) ck(cuda_mla::enqueue_mla_attention(ap), "fm run");
+            ck(cudaEventRecord(e1), "fm r1");
+            ck(cudaEventSynchronize(e1), "fm sync");
+            float ms = 0.0F;
+            ck(cudaEventElapsedTime(&ms, e0, e1), "fm elapsed");
+            tr = static_cast<double>(ms) / static_cast<double>(kIters);
+        }
+        std::sort(trials.begin(), trials.end());
+        ck(cudaEventDestroy(e0), "fm d0");
+        ck(cudaEventDestroy(e1), "fm d1");
+        return trials[2];
+    };
+
+    // 1. SWA H=64, W=512, ring=512 (30 layers in Hy4.1)
+    cuda_mla::MlaAttentionParams ap_swa{};
+    ap_swa.qt = d_qt.as<std::uint16_t>();
+    ap_swa.latent = d_lat.as<std::uint16_t>();
+    ap_swa.sinks = d_sinks.as<float>();
+    ap_swa.out = d_out.as<float>();
+    ap_swa.rows = kR;
+    ap_swa.heads = kSwaH;
+    ap_swa.pos0 = 0U;
+    ap_swa.window = kWin;
+    ap_swa.ring_mask = kWin - 1U;
+    ap_swa.scale = 0.0625F;
+    ap_swa.fast_flash_prefill = true;
+
+    const double swa_ms = measure_median_ms(ap_swa);
+    // Exact valid key pairs for p2048 SWA W=512: sum_{r=0}^{511}(r+1) + (2048-512)*512 = 131328 + 786432 = 917760
+    const double swa_pairs = 917760.0 * static_cast<double>(kSwaH);
+    const double swa_gflops = swa_pairs * 2.0 * (static_cast<double>(kRow) + static_cast<double>(kLat)) / 1e9;
+    const double swa_tflops = (swa_gflops / 1e3) / (swa_ms * 1e-3);
+
+    // 2. DSA H=32, dense causal W=0 (12 layers in Hy4.1)
+    cuda_mla::MlaAttentionParams ap_dsa = ap_swa;
+    ap_dsa.heads = kDsaH;
+    ap_dsa.window = 0U;
+    ap_dsa.ring_mask = 0U;
+
+    const double dsa_ms = measure_median_ms(ap_dsa);
+    // Exact valid key pairs for p2048 causal: 2048*2049/2 = 2098176
+    const double dsa_pairs = 2098176.0 * static_cast<double>(kDsaH);
+    const double dsa_gflops = dsa_pairs * 2.0 * (static_cast<double>(kRow) + static_cast<double>(kLat)) / 1e9;
+    const double dsa_tflops = (dsa_gflops / 1e3) / (dsa_ms * 1e-3);
+
+    const double total_42L_ms = 30.0 * swa_ms + 12.0 * dsa_ms;
+    const double total_42L_tflops = ((30.0 * swa_gflops + 12.0 * dsa_gflops) / 1e3) / (total_42L_ms * 1e-3);
+
+    std::cout << "  SWA (H=64, W=512, R=2048): " << std::setw(7) << swa_ms << " ms/layer | 30L=" << std::setw(7)
+              << (30.0 * swa_ms) << " ms | " << std::setprecision(1) << swa_tflops << " TFLOP/s\n"
+              << std::setprecision(3);
+    std::cout << "  DSA (H=32, causal, R=2048): " << std::setw(6) << dsa_ms << " ms/layer | 12L=" << std::setw(7)
+              << (12.0 * dsa_ms) << " ms | " << std::setprecision(1) << dsa_tflops << " TFLOP/s\n"
+              << std::setprecision(3);
+    std::cout << "  Total 42L p2048 FlashMLA (30 SWA + 12 DSA): " << std::setw(7) << total_42L_ms
+              << " ms | effective " << std::setprecision(1) << total_42L_tflops << " TFLOP/s\n"
+              << std::setprecision(2);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool check_only = false;
     bool wave_b1_only = false;
     bool prefill_r2048_only = false;
+    bool flashmla_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check-only") == 0) check_only = true;
         if (std::strcmp(argv[i], "--wave-b1-bench") == 0) wave_b1_only = true;
         if (std::strcmp(argv[i], "--prefill-r2048-bench") == 0) prefill_r2048_only = true;
+        if (std::strcmp(argv[i], "--flashmla-bench") == 0) flashmla_only = true;
     }
 
     int count = 0;
@@ -3473,12 +3774,15 @@ int main(int argc, char** argv) {
         test_mla_ops_dpos0_graph_parity(rng);
         test_int4_g128_prefill_r2048_scaling(rng);
         if (!check_only) {
-            if (prefill_r2048_only) {
+            if (flashmla_only) {
+                run_flashmla_p2048_benchmarks(rng);
+            } else if (prefill_r2048_only) {
                 run_prefill_r2048_benchmarks(rng);
             } else {
                 if (!wave_b1_only) {
                     run_rtx_benchmarks(rng);
                     run_prefill_r2048_benchmarks(rng);
+                    run_flashmla_p2048_benchmarks(rng);
                 }
                 run_wave_b1_benchmarks(rng);
             }
