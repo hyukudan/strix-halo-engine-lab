@@ -117,6 +117,8 @@ public:
     // into PayloadCache immediately. Call commit_speculative* or discard_speculative after verification.
     void read_speculative(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
                           std::size_t token_stride, std::uint32_t token_base = 0U);
+    void read_speculative(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
+                          std::size_t token_stride, std::span<const std::uint32_t> token_indices);
     // Admit staged misses with token_index < kept_tokens into PayloadCache and discard rejected drafts.
     // Optional hot_prefix_cols > 0 marks committed columns < hot_prefix_cols (e.g. order-2 bigrams) as referenced.
     void commit_speculative(std::uint32_t kept_tokens, std::uint32_t hot_prefix_cols = 0U);
@@ -176,7 +178,9 @@ private:
     SnapshotLoadResult load_snapshot_unlocked(const std::filesystem::path& path, std::uint64_t max_bytes) noexcept;
     SnapshotSaveResult save_snapshot_unlocked(const std::filesystem::path& path, std::uint64_t max_bytes) noexcept;
     void read_impl(std::span<const RowRequest> requests, std::span<std::uint8_t> out,
-                   bool speculative, std::size_t token_stride, std::uint32_t token_base);
+                   bool speculative, std::size_t token_stride, std::uint32_t token_base,
+                   std::span<const std::uint32_t> token_indices = {});
+    void publish_stats_locked() noexcept;
     void write_decoded_row(const std::uint8_t* disk_src, std::uint8_t* out_dst) const;
     void ensure_workers();
     void worker();
@@ -199,6 +203,7 @@ private:
     std::vector<StagedMiss> staged_misses_;
     std::vector<std::uint8_t> staged_payload_;
     mutable std::mutex read_mutex_;  // serializes callers and statistics, including async reader clients
+    mutable std::mutex stats_mutex_; // leaf lock for non-blocking stats() snapshots (never nests other locks)
     mutable std::mutex mutex_;
     std::condition_variable wake_, done_;
     std::span<const RowRequest> batch_;
@@ -211,6 +216,9 @@ private:
     bool stop_ = false, failed_ = false;
     std::string error_;
     ReaderStats stats_;
+    ReaderStats published_stats_;
+    std::atomic<bool> ring_usable_{false};
+    std::atomic<std::size_t> worker_thread_count_{0};
     std::atomic<std::uint64_t> page_reads_{0}, page_bytes_{0};
 };
 

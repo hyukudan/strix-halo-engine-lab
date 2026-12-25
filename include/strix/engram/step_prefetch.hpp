@@ -226,6 +226,7 @@ public:
             throw std::invalid_argument("engram StepPrefetch: raw_row_bytes disagrees with RowReader");
         if (plan.stage1_requests.empty() && plan.stage2_requests.empty()) return {};
         const std::size_t rem_ords = plan.ordinals.size() > 1U ? plan.ordinals.size() - 1U : 0U;
+        std::vector<std::uint32_t> active_rows_buf;
         if (!plan.has_inactive_row) {
             const std::size_t active_rows = plan.rows - plan.row_begin;
             if (plan.stage1_requests.size() != active_rows * plan.heads)
@@ -235,9 +236,10 @@ public:
         } else {
             if (!plan.row_active.empty() && plan.row_active.size() != plan.rows)
                 throw std::invalid_argument("engram StepPrefetch: row_active size mismatch");
-            std::size_t active_rows = 0;
+            active_rows_buf.reserve(plan.rows - plan.row_begin);
             for (std::uint32_t r = plan.row_begin; r < plan.rows; ++r)
-                if (row_is_active(plan, r)) ++active_rows;
+                if (row_is_active(plan, r)) active_rows_buf.push_back(r);
+            const std::size_t active_rows = active_rows_buf.size();
             if (plan.stage1_requests.size() != active_rows * plan.heads)
                 throw std::invalid_argument("engram StepPrefetch: masked stage1 request count mismatch");
             if (plan.stage2_requests.size() != active_rows * rem_ords * plan.heads)
@@ -253,6 +255,7 @@ public:
         const std::uint32_t span_rows = plan.rows - plan.row_begin;
 
         plan_ = std::move(plan);
+        active_row_indices_ = std::move(active_rows_buf);
         job_state_.reset(std::move(publish), seq1, seq2);
         job_active_ = true;
 
@@ -331,14 +334,15 @@ public:
         return true;
     }
 
-    // Joins any pending bonus job. If it succeeded and matches `key`, copies row 0 for each
-    // ordinal into `ordinals[k].dst` and returns true (leaving row 0's speculative misses staged
-    // in `reader` for commit_speculative). Otherwise returns false and discards unused bonus state
-    // (and any stale staged misses on `reader` or the stored `bonus_reader_`).
+    // Joins any pending bonus job. If it succeeded and matches `key` (and `reader == nullptr || reader == bonus_reader_`),
+    // copies row 0 for each ordinal into `ordinals[k].dst` and returns true (leaving row 0's speculative misses staged
+    // in `bonus_reader_` for commit_speculative). If `reader != nullptr && reader != bonus_reader_`, returns false
+    // without touching either reader. Otherwise returns false and discards unused bonus state on `bonus_reader_`.
     bool consume_bonus(const BonusKey& key, std::span<const OrdinalTarget> ordinals, std::size_t heads_bytes,
                        RowReader* reader = nullptr) noexcept {
         if (!bonus_valid_) return false;
-        RowReader* const target = (reader != nullptr) ? reader : bonus_reader_;
+        if (reader != nullptr && reader != bonus_reader_) return false;
+        RowReader* const target = bonus_reader_;
         if (prefetcher_) {
             try {
                 if (prefetcher_->wait_for_layer(kBonusLayerKey) != AsyncPrefetcher::WaitStatus::completed) {
@@ -376,13 +380,18 @@ public:
     }
 
     // Cancels and drains any pending speculative bonus prefetch and discards its staged misses.
+    // When `reader != nullptr`, only cancels/discards if `reader == bonus_reader_` so another reader
+    // cannot discard the wrong `bonus_reader_`.
     void cancel_bonus(RowReader* reader = nullptr) noexcept {
-        RowReader* const target = (reader != nullptr) ? reader : bonus_reader_;
         if (!bonus_valid_) {
-            bonus_reader_ = nullptr;
+            if (reader == nullptr || reader == bonus_reader_) {
+                bonus_reader_ = nullptr;
+            }
             return;
         }
+        if (reader != nullptr && reader != bonus_reader_) return;
         if (job_active_) return;
+        RowReader* const target = bonus_reader_;
         if (prefetcher_) {
             (void)prefetcher_->cancel_speculative(true);
         }
@@ -482,15 +491,29 @@ private:
                                         scratch_.data() + std::size_t{i} * heads_bytes, heads_bytes);
                         }
                     }
-                } else {
-                    std::size_t off = 0;
-                    for (std::uint32_t r = p.row_begin; r < p.rows; ++r) {
-                        if (!row_is_active(p, r)) continue;
-                        const auto req = std::span<const RowRequest>(p.stage1_requests).subspan(off, p.heads);
-                        const std::span<std::uint8_t> dst(o0.dst + std::size_t{r} * o0.row_stride_bytes, heads_bytes);
-                        if (p.speculative) p.reader->read_speculative(req, dst, p.heads, r);
-                        else p.reader->read(req, dst);
-                        off += p.heads;
+                } else if (!active_row_indices_.empty()) {
+                    const std::size_t n_act = active_row_indices_.size();
+                    const std::size_t need = n_act * heads_bytes;
+                    const bool contig =
+                        (n_act == 1U) || (active_row_indices_.back() - active_row_indices_.front() + 1U == n_act);
+                    if (contig && (o0.row_stride_bytes == heads_bytes || n_act == 1U)) {
+                        const std::uint32_t r0 = active_row_indices_.front();
+                        std::span<std::uint8_t> dst(o0.dst + std::size_t{r0} * o0.row_stride_bytes, need);
+                        if (p.speculative) p.reader->read_speculative(p.stage1_requests, dst, p.heads, r0);
+                        else p.reader->read(p.stage1_requests, dst);
+                    } else {
+                        scratch_.resize(need);
+                        if (p.speculative) {
+                            p.reader->read_speculative(p.stage1_requests, scratch_, p.heads,
+                                                       std::span<const std::uint32_t>(active_row_indices_));
+                        } else {
+                            p.reader->read(p.stage1_requests, scratch_);
+                        }
+                        for (std::size_t i = 0U; i < n_act; ++i) {
+                            const std::uint32_t r = active_row_indices_[i];
+                            std::memcpy(o0.dst + std::size_t{r} * o0.row_stride_bytes,
+                                        scratch_.data() + i * heads_bytes, heads_bytes);
+                        }
                     }
                 }
             }
@@ -559,20 +582,45 @@ private:
                             }
                         }
                     }
-                } else {
-                    scratch_.resize(row_rem_bytes);
-                    std::size_t off = 0;
-                    for (std::uint32_t r = p.row_begin; r < p.rows; ++r) {
-                        if (!row_is_active(p, r)) continue;
-                        const auto req = std::span<const RowRequest>(p.stage2_requests).subspan(off, row_rem_reqs);
-                        if (p.speculative) p.reader->read_speculative(req, scratch_, row_rem_reqs, r);
-                        else p.reader->read(req, scratch_);
-                        for (std::size_t k = 0; k < rem_ords; ++k) {
-                            const auto& ok = p.ordinals[1U + k];
-                            std::memcpy(ok.dst + std::size_t{r} * ok.row_stride_bytes,
-                                        scratch_.data() + k * heads_bytes, heads_bytes);
+                } else if (!active_row_indices_.empty()) {
+                    const std::size_t n_act = active_row_indices_.size();
+                    const std::size_t need = n_act * row_rem_bytes;
+                    bool contiguous_direct = (n_act == 1U);
+                    if (contiguous_direct) {
+                        const std::uint32_t r0 = active_row_indices_.front();
+                        const std::uint8_t* const base =
+                            p.ordinals[1].dst + std::size_t{r0} * p.ordinals[1].row_stride_bytes;
+                        for (std::size_t k = 1U; k < rem_ords; ++k) {
+                            const std::uint8_t* const cur =
+                                p.ordinals[1U + k].dst + std::size_t{r0} * p.ordinals[1U + k].row_stride_bytes;
+                            if (cur != base + k * heads_bytes) {
+                                contiguous_direct = false;
+                                break;
+                            }
                         }
-                        off += row_rem_reqs;
+                    }
+                    if (contiguous_direct) {
+                        const std::uint32_t r0 = active_row_indices_.front();
+                        std::span<std::uint8_t> dst(
+                            p.ordinals[1].dst + std::size_t{r0} * p.ordinals[1].row_stride_bytes, need);
+                        if (p.speculative) p.reader->read_speculative(p.stage2_requests, dst, row_rem_reqs, r0);
+                        else p.reader->read(p.stage2_requests, dst);
+                    } else {
+                        scratch_.resize(need);
+                        if (p.speculative) {
+                            p.reader->read_speculative(p.stage2_requests, scratch_, row_rem_reqs,
+                                                       std::span<const std::uint32_t>(active_row_indices_));
+                        } else {
+                            p.reader->read(p.stage2_requests, scratch_);
+                        }
+                        for (std::size_t i = 0U; i < n_act; ++i) {
+                            const std::uint32_t r = active_row_indices_[i];
+                            for (std::size_t k = 0; k < rem_ords; ++k) {
+                                const auto& ok = p.ordinals[1U + k];
+                                std::memcpy(ok.dst + std::size_t{r} * ok.row_stride_bytes,
+                                            scratch_.data() + (i * rem_ords + k) * heads_bytes, heads_bytes);
+                            }
+                        }
                     }
                 }
             }
@@ -592,6 +640,7 @@ private:
 
     std::optional<AsyncPrefetcher> prefetcher_;
     StepPlan plan_;
+    std::vector<std::uint32_t> active_row_indices_;
     JobState job_state_;
     std::vector<std::uint8_t> scratch_;
     std::uint64_t seq_ = 0;
