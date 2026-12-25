@@ -10,15 +10,18 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -980,6 +983,204 @@ void check_dfly_v41_hybrid_prefix_composition() {
                 static_cast<unsigned long long>(rep_hyb_steps), static_cast<unsigned long long>(rb_hyb),
                 static_cast<unsigned long long>(norep_hyb));
 }
+
+void check_tp_dfly_shard_switch_and_lockstep() {
+    // 1. Strict boolean gate STRIX_HY4_TP_DFLY_SHARD (default true; rollback =0; rejects unknown values).
+    {
+        const char* key = "STRIX_HY4_TP_DFLY_SHARD";
+        const char* raw = strix::envcfg::text(key);
+        const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+        strix::env_arms::set_env(key, std::nullopt);
+        CHECK(hb::rows::tp_dfly_shard_enabled());
+        strix::env_arms::set_env(key, "0");
+        CHECK(!hb::rows::tp_dfly_shard_enabled());
+        strix::env_arms::set_env(key, "false");
+        CHECK(!hb::rows::tp_dfly_shard_enabled());
+        strix::env_arms::set_env(key, "off");
+        CHECK(!hb::rows::tp_dfly_shard_enabled());
+        strix::env_arms::set_env(key, "1");
+        CHECK(hb::rows::tp_dfly_shard_enabled());
+        strix::env_arms::set_env(key, "true");
+        CHECK(hb::rows::tp_dfly_shard_enabled());
+        bool threw = false;
+        strix::env_arms::set_env(key, "maybe");
+        try {
+            (void)hb::rows::tp_dfly_shard_enabled();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+        strix::env_arms::set_env(key, saved);
+    }
+
+    // 2. Two-rank lockstep simulation of sharded DFly2 (PairVerifyLeader + kBlockDraft + pair_follow),
+    // verifying hidden predecessor sync on commit, exact proposal hash cross-check even with Rank-0
+    // confidence trimming, set_dfly_tp RAII toggle, and ids == plain.
+    struct SimPipe {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::array<std::vector<std::uint8_t>, 2> slot;
+        std::array<std::uint64_t, 2> seq{0, 0};
+        std::array<std::uint64_t, 2> consumed{0, 0};
+        bool aborted = false;
+        void abort() {
+            std::lock_guard<std::mutex> lk(mu);
+            aborted = true;
+            cv.notify_all();
+        }
+        void exchange(std::uint32_t rank, const std::uint8_t* mine, std::uint8_t* peer, std::size_t bytes) {
+            std::unique_lock<std::mutex> lk(mu);
+            const std::uint64_t next_seq = seq[rank] + 1U;
+            cv.wait(lk, [&] { return aborted || consumed[rank] == seq[rank]; });
+            if (aborted) throw std::runtime_error("sim pipe aborted");
+            slot[rank].assign(mine, mine + bytes);
+            seq[rank] = next_seq;
+            cv.notify_all();
+            cv.wait(lk, [&] { return aborted || seq[1U - rank] >= next_seq; });
+            if (aborted) throw std::runtime_error("sim pipe aborted");
+            std::copy_n(slot[1U - rank].data(), bytes, peer);
+            consumed[1U - rank] = next_seq;
+            cv.notify_all();
+        }
+    };
+
+    struct SimShardedDflyForward {
+        struct Cfg { std::uint32_t hidden = 4; } cfg;
+        strix::spec::BlockPolicy pol = strix::spec::hy4_dfly2_v41();
+        std::vector<std::uint32_t> hist, greedy;
+        std::vector<float> rows_h, pred_h;
+        std::uint32_t p0 = 0, rows = 0, pred = ~0U;
+        bool dfly_tp_active = false;
+        std::uint64_t dfly_calls = 0;
+        std::function<void(const float*, std::uint32_t, std::uint32_t)> sink;
+
+        static std::uint32_t next(const std::vector<std::uint32_t>& h) {
+            const auto n = static_cast<std::uint32_t>(h.size());
+            return (h.back() * 7U + n * 3U + 5U) % 53U;
+        }
+        const Cfg& config() const { return cfg; }
+        const strix::spec::BlockPolicy& dfly_policy() const { return pol; }
+        bool dfly_confidence() const { return true; }
+        std::uint32_t position() const { return static_cast<std::uint32_t>(hist.size()); }
+        bool dfly_room(std::uint64_t p, std::uint32_t R) const {
+            return R >= 1U && p > 0U && pred == static_cast<std::uint32_t>(p - 1U);
+        }
+        void set_dfly_tp(bool on) { dfly_tp_active = on; }
+        void set_prompt_hidden(std::function<void(const float*, std::uint32_t, std::uint32_t)> s) { sink = std::move(s); }
+        void dfly_hidden(const float* row, std::uint32_t p) {
+            pred_h.assign(row, row + cfg.hidden);
+            pred = p;
+        }
+        const float* rows_hidden() const { return rows_h.data(); }
+        void forward_rows(std::span<const std::uint32_t> toks, bool) {
+            p0 = position();
+            rows = static_cast<std::uint32_t>(toks.size());
+            greedy.clear();
+            rows_h.assign(std::size_t{rows} * cfg.hidden, 0.0F);
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                hist.push_back(toks[r]);
+                greedy.push_back(next(hist));
+                rows_h[std::size_t{r} * cfg.hidden] = static_cast<float>(p0 + r);
+            }
+        }
+        std::span<const std::uint32_t> rows_greedy() const { return greedy; }
+        void commit_rows(std::uint32_t k) {
+            hist.resize(p0 + k);
+            rows = 0;
+        }
+        void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* out,
+                        float* confidence = nullptr, std::span<const std::uint32_t> prefix = {}) {
+            if (!dfly_tp_active) throw std::logic_error("sim: set_dfly_tp not active");
+            if (pred != pos - 1U || pred_h.empty() || pred_h[0] != static_cast<float>(pos - 1U))
+                throw std::logic_error("sim: predecessor hidden mismatch");
+            ++dfly_calls;
+            auto sim = hist;
+            sim.push_back(anchor);
+            sim.insert(sim.end(), prefix.begin(), prefix.end());
+            for (std::uint32_t j = 0; j < k; ++j) {
+                const std::uint32_t tok = (j == 4U) ? ((next(sim) + 1U) % 53U) : next(sim);
+                out[j] = tok;
+                sim.push_back(tok);
+                if (confidence != nullptr) confidence[j] = j < 3U ? 0.92F : 0.15F;
+            }
+        }
+        std::uint64_t dfly_blocks() const { return dfly_calls; }
+        double dfly_ms() const { return static_cast<double>(dfly_calls) * 4.0; }
+    };
+
+    const std::vector<std::uint32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::uint32_t gen = 64U;
+    std::vector<std::uint32_t> plain;
+    {
+        auto h = prompt;
+        plain.push_back(SimShardedDflyForward::next(h));
+        while (plain.size() < gen) {
+            h.push_back(plain.back());
+            plain.push_back(SimShardedDflyForward::next(h));
+        }
+    }
+    SimShardedDflyForward f0, f1;
+    std::vector<float> ph(prompt.size() * f0.cfg.hidden, 0.0F);
+    for (std::size_t i = 0; i < prompt.size(); ++i) ph[i * f0.cfg.hidden] = static_cast<float>(i);
+
+    hb::rows::DflySource<SimShardedDflyForward> d0(f0, 0U);
+    d0.install(prompt);
+    f0.hist = prompt;
+    f0.sink(ph.data(), 0U, static_cast<std::uint32_t>(prompt.size()));
+    d0.finish_prompt(plain[0]);
+
+    // Rank 1 only needs dfly_hidden primed (just like hy4_rows_main / hy4_rank_main).
+    hb::rows::DflySource<SimShardedDflyForward> d1(f1, 0U);
+    d1.install(prompt);
+    f1.hist = prompt;
+    f1.sink(ph.data(), 0U, static_cast<std::uint32_t>(prompt.size()));
+    d1.finish_prompt(plain[0]);
+
+    SimPipe pipe;
+    strix::spec::pair_round::Exchange ex0 = [&](const std::uint8_t* m, std::uint8_t* p) {
+        pipe.exchange(0U, m, p, strix::spec::pair_round::kMessageBytes);
+    };
+    strix::spec::pair_round::Exchange ex1 = [&](const std::uint8_t* m, std::uint8_t* p) {
+        pipe.exchange(1U, m, p, strix::spec::pair_round::kMessageBytes);
+    };
+
+    hb::rows::SpecOptions o;
+    o.max_rows = hb::rows::kMaxVerifyRows;
+    for (std::uint32_t r = 1; r <= o.max_rows; ++r) o.verify_ms.push_back(25.0 + 4.0 * (r - 1U));
+    auto bo = hb::rows::block_options(o);
+    bo.dfly_tp = true;
+
+    strix::spec::pair_round::FollowResult fr{};
+    std::exception_ptr r1_err;
+    std::thread t1([&] {
+        try {
+            fr = hb::rows::spec_follow(f1, ex1, true);
+        } catch (...) {
+            r1_err = std::current_exception();
+            pipe.abort();
+        }
+    });
+    hb::rows::SpecResult res{};
+    std::exception_ptr r0_err;
+    try {
+        res = hb::rows::spec_decode(f0, prompt, plain[0], gen, bo, d0, &ex0);
+    } catch (...) {
+        r0_err = std::current_exception();
+        pipe.abort();
+    }
+    t1.join();
+    if (r0_err) std::rethrow_exception(r0_err);
+    if (r1_err) std::rethrow_exception(r1_err);
+
+    CHECK(res.ids == plain);
+    CHECK(f0.dfly_calls > 0U && f0.dfly_calls == f1.dfly_calls);
+    CHECK(fr.drafts == f0.dfly_calls);
+    CHECK(f0.position() == f1.position());
+    CHECK(!f0.dfly_tp_active && !f1.dfly_tp_active);
+    std::printf("tp dfly shard switch + 2-rank lockstep: calls=%llu/%llu drafts=%llu ids_equal=1 PASS\n",
+                static_cast<unsigned long long>(f0.dfly_calls), static_cast<unsigned long long>(f1.dfly_calls),
+                static_cast<unsigned long long>(fr.drafts));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1005,6 +1206,7 @@ int main(int argc, char** argv) {
         check_dfly_v41_source();
         check_block_lookup_fallback_availability();
         check_dfly_v41_hybrid_prefix_composition();
+        check_tp_dfly_shard_switch_and_lockstep();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "exception: %s\n", e.what());
         return 1;

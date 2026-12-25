@@ -422,6 +422,9 @@ int main(int argc, char** argv) {
         if (!dfly_ms.empty() && dfly_ms.size() != 2U) throw std::invalid_argument("--dfly-ms STEP,FLUSH");
         if (!taps_dir.empty() && !mtp) throw std::invalid_argument("--mtp-taps needs --mtp");
         if (!chain_ms.empty() && chain_ms.size() != 2U) throw std::invalid_argument("--chain-ms STEP,FLUSH");
+        const bool has_dfly_arg = !o.dfly.empty();
+        const bool want_dfly_tp_shard = tp_rank >= 0 && has_dfly_arg && hb::rows::tp_dfly_shard_enabled();
+        if (tp_rank == 1 && !want_dfly_tp_shard) o.dfly.clear();
         o.nextn = mtp;
         o.prompt_hidden = o.prompt_hidden || (tp_rank >= 0 && o.prompt_rows != 0U && prefill_route != "one");
         const double t_load = now_ms();
@@ -560,7 +563,7 @@ int main(int argc, char** argv) {
         // --dfly: per content the arms of --arms alternate (dfly_reps rounds, same process, same prompt state)
         enum Arm : int { kMtp = 0, kDfly = 1, kSel = 2 };
         std::vector<int> arm_list{kMtp};
-        if (!o.dfly.empty()) {
+        if (has_dfly_arg) {
             std::vector<int> round;
             std::string_view rest(arms_text);
             while (!rest.empty()) {
@@ -581,8 +584,8 @@ int main(int argc, char** argv) {
             arm_list.clear();
             for (std::uint32_t r = 0; r < dfly_reps; ++r) arm_list.insert(arm_list.end(), round.begin(), round.end());
         }
-        const auto arm_label = [&o](const std::string& l, int arm) {
-            return o.dfly.empty() ? l : l + (arm == kDfly ? ":dfly" : arm == kSel ? ":sel" : ":mtp");
+        const auto arm_label = [has_dfly_arg](const std::string& l, int arm) {
+            return !has_dfly_arg ? l : l + (arm == kDfly ? ":dfly" : arm == kSel ? ":sel" : ":mtp");
         };
         for (std::size_t ci = 0; ci < contents.size(); ++ci) {
             const auto& [clabel, ids] = contents[ci];
@@ -608,22 +611,34 @@ int main(int argc, char** argv) {
             for (const auto id : plain) plain_fnv = (plain_fnv ^ id) * 1099511628211ULL;
             // tensor-parallel drafter (both ranks; STRIX_HY4_TP_DRAFT=0: rank 0 alone, one-node block): both ranks must agree
             so.draft_tp = tp_rank >= 0 && mtp && strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true);
-            if (follower) {  // rank 1: the same prompt pass (with the block when the drafter runs on both), then rank 0's rounds
-                for (const int arm : arm_list) {  // the leader's arm order (rank 1 follows the verify passes of a DFly2 arm)
+            so.dfly_tp = want_dfly_tp_shard && f.dfly_supports_tp_shard();
+            if (follower) {  // rank 1: the same prompt pass (with the block / dfly when sharded), then rank 0's rounds
+                for (const int arm : arm_list) {
                 const std::string label = arm_label(clabel, arm);
+                const bool arm_mtp_tp = so.draft_tp && arm != kDfly;
+                const bool arm_dfly_tp = so.dfly_tp && (arm == kDfly || arm == kSel);
                 std::unique_ptr<hb::rows::MtpSource<hb::Forward>> fsrc;
-                if (so.draft_tp && arm != kDfly) fsrc = std::make_unique<hb::rows::MtpSource<hb::Forward>>(f);
+                std::unique_ptr<hb::rows::DflySource<hb::Forward>> fdsrc;
+                std::unique_ptr<hb::rows::ArmsFeed<hb::Forward>> fboth;
+                if (arm_mtp_tp) fsrc = std::make_unique<hb::rows::MtpSource<hb::Forward>>(f);
+                if (arm_dfly_tp) fdsrc = std::make_unique<hb::rows::DflySource<hb::Forward>>(f, dfly_block);
+                if (fsrc && fdsrc) fboth = std::make_unique<hb::rows::ArmsFeed<hb::Forward>>(f, *fsrc, *fdsrc);
+                hb::rows::PromptFeed* const ffeed = fboth ? static_cast<hb::rows::PromptFeed*>(fboth.get())
+                                                  : fdsrc ? static_cast<hb::rows::PromptFeed*>(fdsrc.get())
+                                                          : static_cast<hb::rows::PromptFeed*>(fsrc.get());
                 const double prime_t1 = now_ms();
-                if (prime(f, ids, batched, fsrc.get(), sp) != first_id) throw std::runtime_error("repeat prompt anchor differs (" + label + ")");
-                std::printf("PRIME %s prompt %zu ids %.1f ms (tp rank 1%s)\n", label.c_str(), ids.size(), now_ms() - prime_t1,
-                            fsrc ? ", with the block" : "");
+                if (prime(f, ids, batched, ffeed, sp) != first_id) throw std::runtime_error("repeat prompt anchor differs (" + label + ")");
+                std::printf("PRIME %s prompt %zu ids %.1f ms (tp rank 1%s%s)\n", label.c_str(), ids.size(), now_ms() - prime_t1,
+                            fsrc ? ", with the block" : "", fdsrc ? ", dfly tp-shard" : "");
                 const double t1 = now_ms();
-                const auto fr = fsrc ? hb::rows::spec_follow(f, pair_ex, *fsrc) : hb::rows::spec_follow(f, pair_ex);
+                const auto fr = fsrc ? hb::rows::spec_follow(f, pair_ex, *fsrc, arm_dfly_tp)
+                                     : hb::rows::spec_follow(f, pair_ex, arm_dfly_tp);
                 const double wall = now_ms() - t1;
                 std::printf("FOLLOW %s rounds %llu passes %llu rows %llu committed %llu drafts %llu wall %.1f ms (position checked%s)\n",
                             label.c_str(), static_cast<unsigned long long>(fr.rounds), static_cast<unsigned long long>(fr.passes),
                             static_cast<unsigned long long>(fr.rows), static_cast<unsigned long long>(fr.committed),
-                            static_cast<unsigned long long>(fr.drafts), wall, fsrc ? ", draft ids cross-checked" : "");
+                            static_cast<unsigned long long>(fr.drafts), wall,
+                            (fsrc || arm_dfly_tp) ? ", draft ids cross-checked" : "");
                 std::printf("PLAIN %s tp rank 1 %.2f tok/s (%.2f ms/token) ids_fnv %016llx\n", label.c_str(), 1000.0 / step_ms, step_ms,
                             static_cast<unsigned long long>(plain_fnv));
                 std::fflush(stdout);
@@ -702,10 +717,11 @@ int main(int argc, char** argv) {
                             static_cast<unsigned long long>(res.dfly_calls), res.dfly_ms, static_cast<unsigned long long>(res.chain_drafts),
                             res.chain_ms, dso.chain_step_ms, dso.chain_flush_ms);
             if (dsrc && !res.selector)
-                std::printf("DFLY %s blocks %llu draft wall %.1f ms (%.2f ms/block) block rows %u format %s seeds step %.2f flush %.1f%s\n",
+                std::printf("DFLY %s blocks %llu draft wall %.1f ms (%.2f ms/block) block rows %u format %s seeds step %.2f flush %.1f%s%s\n",
                             label.c_str(), static_cast<unsigned long long>(res.chain_calls), res.chain_ms,
                             res.chain_calls ? res.chain_ms / static_cast<double>(res.chain_calls) : 0.0, dsrc->chain().policy().block,
-                            o.dfly_format.c_str(), so.chain_step_ms, so.chain_flush_ms, so.copy ? " +copy+hybrid" : "");
+                            o.dfly_format.c_str(), so.chain_step_ms, so.chain_flush_ms, so.copy ? " +copy+hybrid" : "",
+                            so.dfly_tp ? " dfly tp-shard" : "");
             if (mtp && !dfly_arm)
                 std::printf("MTP %s block calls %llu rows %llu drafts %llu id reads %llu draft wall %.1f ms (%.2f ms/draft) chain %s seeds step %.1f flush %.1f%s\n",
                             label.c_str(), static_cast<unsigned long long>(res.chain_calls), static_cast<unsigned long long>(res.chain_rows),

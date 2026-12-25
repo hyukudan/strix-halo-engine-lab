@@ -131,8 +131,9 @@ void draft_packed_chain(std::span<const SlotDraft> lanes,
 
 inline constexpr std::uint32_t kNoCommit = ~std::uint32_t{0};
 inline constexpr std::uint32_t kNoAccept = ~std::uint32_t{0};
-inline constexpr std::uint32_t kVerify = 0;  // Message::kind: a verify round (rows 0 = the end message)
-inline constexpr std::uint32_t kDraft = 1;   // Message::kind: a chain draft round (rows = prefix length)
+inline constexpr std::uint32_t kVerify = 0;      // Message::kind: a verify round (rows 0 = the end message)
+inline constexpr std::uint32_t kDraft = 1;       // Message::kind: a chain draft round (rows = prefix length)
+inline constexpr std::uint32_t kBlockDraft = 2;  // Message::kind: a sharded parallel block draft (tokens[0]=anchor, tokens[1..rows-1]=prefix, position=anchor_pos, draft_k=k)
 
 struct Message {
     pair::LockstepHeader header;
@@ -201,11 +202,13 @@ inline Message decode(std::span<const std::uint8_t> b) {
     for (auto& t : m.emitted) t = static_cast<std::uint32_t>(get(4));
     m.draft_hash = get(8);
     if (m.rows > kMaxRows) throw pair::ProtocolError("spec pair round: rows " + std::to_string(m.rows) + " outside 0.." + std::to_string(kMaxRows));
-    if (m.kind != kVerify && m.kind != kDraft) throw pair::ProtocolError("spec pair round: message kind " + std::to_string(m.kind));
+    if (m.kind != kVerify && m.kind != kDraft && m.kind != kBlockDraft) throw pair::ProtocolError("spec pair round: message kind " + std::to_string(m.kind));
     if (m.emitted_n != kNoAccept && m.emitted_n > kMaxRows)
         throw pair::ProtocolError("spec pair round: accept of " + std::to_string(m.emitted_n) + " ids");
     if (m.kind == kDraft && (m.draft_k == 0U || m.draft_k > kMaxRows))
         throw pair::ProtocolError("spec pair round: draft of " + std::to_string(m.draft_k) + " ids");
+    if (m.kind == kBlockDraft && (m.rows == 0U || m.draft_k == 0U || m.draft_k > kMaxRows))
+        throw pair::ProtocolError("spec pair round: block draft of " + std::to_string(m.rows) + " rows / " + std::to_string(m.draft_k) + " ids");
     return m;
 }
 
@@ -278,6 +281,25 @@ public:
     ChainDrafter& chain(ChainDrafter& inner) {
         chain_ = std::make_unique<Chain>(*this, inner);
         return *chain_;
+    }
+    // Announce a sharded parallel block draft round (kBlockDraft) so the follower enters the
+    // engine's block drafter in lockstep with the leader (before any leader-local confidence trim).
+    void announce_block_draft(std::uint32_t anchor, std::uint64_t anchor_pos, std::span<const std::uint32_t> prefix,
+                              std::uint32_t k) {
+        if (prefix.size() + 1U > kMaxRows || k == 0U || k > kMaxRows)
+            throw std::invalid_argument("spec pair round: block draft prefix / k outside the message (8 ids)");
+        Message m = take_pending();
+        m.kind = kBlockDraft;
+        m.rows = static_cast<std::uint32_t>(prefix.size() + 1U);
+        m.position = anchor_pos;
+        m.tokens[0] = anchor;
+        std::copy(prefix.begin(), prefix.end(), m.tokens.begin() + 1);
+        m.draft_k = k;
+        (void)detail::swap(ls_, ex_, m);
+    }
+    // Record the leader's raw block draft ids so the next message cross-checks the follower's hash.
+    void record_draft_hash(std::span<const std::uint32_t> ids) noexcept {
+        hash_ = draft_hash(ids);
     }
     // Optional continuation receipt. The follower has all committed inputs already.
     // The unused token cells of the end message carry the last (unfed) id and an
@@ -368,12 +390,24 @@ struct FollowResult {
     std::uint64_t drafts = 0;   // draft rounds replayed on this rank's chain (0 without a chain)
 };
 
-// Rank 1: replays the leader's rounds on `target` (and its draft rounds on `chain`, when the leader drafts on both ranks)
-// until the end message; `position` = this rank's target position after the last commit, checked against the leader's.
-// The follower's chain must have seen the same prompt and anchor as the leader's (its own prefill observation).
+struct BlockFollow {
+    // Runs on the follower right after target.commit(k) (before chain->accept or any draft call)
+    // so KV-sharing block drafters retain the committed row's target hidden.
+    std::function<void(std::uint32_t committed)> on_commit;
+    // Runs on the follower for each kBlockDraft message in lockstep with the leader.
+    std::function<void(std::uint32_t anchor, std::uint64_t anchor_pos, std::span<const std::uint32_t> prefix,
+                       std::uint32_t k, std::vector<std::uint32_t>& out)>
+        draft;
+};
+
+// Rank 1: replays the leader's rounds on `target` (and its draft rounds on `chain` / `block_follow`, when the leader
+// drafts on both ranks) until the end message; `position` = this rank's target position after the last commit, checked
+// against the leader's. The follower's chain must have seen the same prompt and anchor as the leader's (its own prefill
+// observation).
 inline FollowResult pair_follow(VerifyTarget& target, Exchange exchange, const std::function<std::uint64_t()>& position,
                                 ChainDrafter* chain = nullptr, std::vector<std::uint32_t>* continuation = nullptr,
-                                std::vector<std::uint32_t>* committed_picks = nullptr) {
+                                std::vector<std::uint32_t>* committed_picks = nullptr,
+                                const BlockFollow* block_follow = nullptr) {
     pair::Lockstep ls(1U);
     Message previous;
     if (continuation) continuation->clear();
@@ -395,6 +429,8 @@ inline FollowResult pair_follow(VerifyTarget& target, Exchange exchange, const s
             if (committed_picks && m.commit > greedy.size())
                 throw pair::ProtocolError("spec pair round: commit exceeds verified rows");
             target.commit(m.commit);
+            if (block_follow && block_follow->on_commit && m.commit != 0U)
+                block_follow->on_commit(m.commit);
             if (committed_picks)
                 committed_picks->insert(committed_picks->end(), greedy.begin(), greedy.begin() + m.commit);
             res.committed += m.commit;
@@ -410,6 +446,17 @@ inline FollowResult pair_follow(VerifyTarget& target, Exchange exchange, const s
         if (m.kind == kDraft) {
             need_chain();
             chain->draft(std::span<const std::uint32_t>(m.tokens.data(), m.rows), m.draft_k, drafted);
+            mine = draft_hash(drafted);
+            ++res.drafts;
+            continue;
+        }
+        if (m.kind == kBlockDraft) {
+            if (!block_follow || !block_follow->draft)
+                throw pair::ProtocolError("spec pair round: the leader runs a sharded block drafter; this follower has none");
+            const std::uint32_t anchor = m.tokens[0];
+            const auto prefix = std::span<const std::uint32_t>(m.tokens.data() + 1, m.rows - 1U);
+            drafted.clear();
+            block_follow->draft(anchor, m.position, prefix, m.draft_k, drafted);
             mine = draft_hash(drafted);
             ++res.drafts;
             continue;

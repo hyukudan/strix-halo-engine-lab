@@ -4849,6 +4849,8 @@ struct Forward::Impl {
         if (first != 0U || last != c.layers) throw std::logic_error("hy4 hip forward: seat on a whole-model rank");
         if (tokens.size() != positions || pos != 0U) throw std::logic_error("hy4 hip forward: seat position differs from the ids recorded");
         engram_release_all();
+        if (df.on && df.sparse && !df.history.empty())
+            std::fill(df.history[bound].selected.begin(), df.history[bound].selected.end(), ~0U);
         pos = positions;
     }
     // Per-layer state of `positions` prompt rows (hy4_hip_plan layer_caches): the latent rows (by position, or the ring's
@@ -5344,7 +5346,8 @@ std::string Forward::tp_receipt() const {
                                                        : std::uint64_t{wb.hidden_allreduces} * wb.elems_per_allreduce * 4U + wb.head_pick_bytes;
         return "hy4 tp: rank " + std::to_string(impl_->tp.rank) +
                " of 2 (allreduce85 col-split attn_output/ffn_down/shexp_down, routed slots 8 + 8 local pre-combine, vocab halves" +
-               (eshard.active ? ", engram ordinal shard" : "") + "); " +
+               (eshard.active ? ", engram ordinal shard" : "") +
+               (impl_->df.tp ? ", dfly vocab shard" : "") + "); " +
                std::to_string(wb.collectives) + " collectives per step, " + std::to_string(sent / 1024U) +
                " KiB sent per rank per step (joins " +
                (impl_->tp.int8_wire ? "int8_g256 wire" : impl_->tp.bf16 ? "bf16 exact wire" : "f32") + "); " +
@@ -5356,7 +5359,8 @@ std::string Forward::tp_receipt() const {
                              : impl_->tp.bf16      ? (n.bytes - logits) / 2U + logits
                                                    : n.bytes;
     return "hy4 tp: rank " + std::to_string(impl_->tp.rank) + " of 2 (heads, o_proj / FFN / shared rows, routed slots 8 + 8, vocab halves" +
-           (eshard.active ? ", engram ordinal shard" : "") + "); " +
+           (eshard.active ? ", engram ordinal shard" : "") +
+           (impl_->df.tp ? ", dfly vocab shard" : "") + "); " +
            std::to_string(n.gathers) + " gathers per step, " + std::to_string(sent / 1024U) + " KiB sent per rank per step (joins " +
            (impl_->tp.int8_wire ? "int8_g256 wire" : impl_->tp.bf16 ? "bf16 exact wire" : "f32") + "); " + std::to_string(impl_->tp.calls) + " gathers so far";
 }
@@ -5373,6 +5377,14 @@ bool Forward::has_int4_experts() const noexcept {
     return false;
 }
 bool Forward::has_dfly() const noexcept { return impl_->df.on; }
+bool Forward::dfly_supports_tp_shard() const noexcept {
+    const auto& d = impl_->df;
+    return d.on && d.full_lc && d.device_chain && (impl_->c.vocab % 2U == 0U);
+}
+void Forward::set_dfly_tp(bool on) {
+    if (on && impl_->tp.world != 2U) throw std::logic_error("hy4 hip forward: set_dfly_tp needs enable_tp");
+    impl_->df.tp = on;
+}
 const spec::BlockPolicy& Forward::dfly_policy() const noexcept { return impl_->df.policy; }
 void Forward::dfly_hidden(const float* device_row, std::uint32_t position) {
     impl_->dfly_hidden(device_row, position);
@@ -5381,6 +5393,11 @@ bool Forward::dfly_confidence() const noexcept { return impl_->df.confidence; }
 void Forward::dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals,
                          float* confidence, std::span<const std::uint32_t> prefix) {
     impl_->maybe_prefetch_bonus_engram(pos, anchor);
+    if (impl_->df.tp) {
+        impl_->dfly_block(anchor, pos, k, proposals, confidence, prefix);
+        return;
+    }
+    const Impl::TpOneNode one(impl_->tp);
     impl_->dfly_block(anchor, pos, k, proposals, confidence, prefix);
 }
 bool Forward::dfly_room(std::uint64_t pos, std::uint32_t rows) const noexcept { return impl_->dfly_room(pos, rows); }

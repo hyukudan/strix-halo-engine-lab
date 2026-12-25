@@ -39,6 +39,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -91,6 +92,12 @@ inline bool tp_verify_split_head_enabled() noexcept {
 // Off switch: STRIX_HY4_ENGRAM_TP_SHARD=0 (both ranks must agree).
 inline bool tp_engram_shard_enabled() noexcept {
     return strix::envcfg::flag("STRIX_HY4_ENGRAM_TP_SHARD", true);
+}
+
+// TP2 sharded DFly2 block drafter: split rank_head + lc_out across vocab halves between Rank 0 & Rank 1
+// with 8 B/slot FinitePick swaps. Default on; clean rollback STRIX_HY4_TP_DFLY_SHARD=0 (both ranks must agree).
+inline bool tp_dfly_shard_enabled() {
+    return strix::envcfg::strict_flag("STRIX_HY4_TP_DFLY_SHARD", true);
 }
 
 // TP2 Push-2 85-collective column-split AllReduce plan (128 -> 85 joins on 42L Hy4: column-split attn_output,
@@ -531,6 +538,7 @@ template <class Fwd, bool Slotted = false>
 class DflyForward final : public spec::BlockForward {
 public:
     explicit DflyForward(Fwd& f, std::uint32_t slot = 0U) : f_(f), slot_(slot) {}
+    void set_pair_leader(spec::pair_round::PairVerifyLeader* lead) noexcept { pair_leader_ = lead; }
     void forward(const spec::BlockRequest& req, std::vector<std::uint32_t>& proposals, std::vector<float>& confidence) override {
         const auto policy = resolve_dfly_policy(f_);
         if (req.prefix != 0U && !policy.prefix_in_block)
@@ -542,8 +550,10 @@ public:
         if constexpr (Slotted) f_.bind_slot(slot_);
         if (f_.dfly_confidence()) confidence.resize(req.k);
         float* const conf = confidence.empty() ? nullptr : confidence.data();
+        const auto prefix = req.prefix != 0U ? req.ids.subspan(1U, req.prefix) : std::span<const std::uint32_t>{};
+        if (pair_leader_ != nullptr)
+            pair_leader_->announce_block_draft(req.ids[0], req.anchor_pos, prefix, req.k);
         if (req.prefix != 0U) {
-            const auto prefix = req.ids.subspan(1U, req.prefix);
             if constexpr (requires {
                     f_.dfly_block(req.ids[0], static_cast<std::uint32_t>(req.anchor_pos), req.k, proposals.data(), conf, prefix);
                 }) {
@@ -554,6 +564,8 @@ public:
         } else {
             f_.dfly_block(req.ids[0], static_cast<std::uint32_t>(req.anchor_pos), req.k, proposals.data(), conf);
         }
+        if (pair_leader_ != nullptr)
+            pair_leader_->record_draft_hash(proposals);
     }
     // KV share: the new anchor's predecessor is row emitted.size() - 1 of the last verify pass (its output_norm hidden)
     void accept(std::span<const std::uint32_t> emitted) override {
@@ -570,6 +582,7 @@ public:
 private:
     Fwd& f_;
     std::uint32_t slot_;
+    spec::pair_round::PairVerifyLeader* pair_leader_ = nullptr;
 };
 
 template <class Fwd>
@@ -617,6 +630,7 @@ public:
         drafter_.start(anchor, std::uint64_t{base_} + size_);
     }
     [[nodiscard]] spec::ParallelBlockDrafter& chain() { return drafter_; }
+    [[nodiscard]] DflyForward<Fwd>& forward() noexcept { return fwd_; }
     void price_confidence(std::span<const double> verify_ms, double draft_ms) {
         if (f_.dfly_confidence() && !verify_ms.empty())
             drafter_.bind_row_prior_curve(verify_ms, {.draft_ms = draft_ms});
@@ -675,6 +689,72 @@ private:
     Fwd& f_;
     bool on_;
 };
+
+// Sharded DFly2 across TP2 ranks for one decode (Forward::set_dfly_tp), restored to one-node form after it.
+template <class Fwd>
+class DflyTp {
+public:
+    DflyTp(Fwd& f, bool on) : f_(f), on_(on) {
+        if (on_) {
+            if constexpr (requires { f_.set_dfly_tp(true); }) f_.set_dfly_tp(true);
+        }
+    }
+    ~DflyTp() {
+        if (on_) {
+            if constexpr (requires { f_.set_dfly_tp(false); }) f_.set_dfly_tp(false);
+        }
+    }
+    DflyTp(const DflyTp&) = delete;
+    DflyTp& operator=(const DflyTp&) = delete;
+
+private:
+    Fwd& f_;
+    bool on_;
+};
+
+template <class Fwd>
+class DflyPairBind {
+public:
+    DflyPairBind(DflyForward<Fwd>& df, spec::pair_round::PairVerifyLeader* lead) : df_(df), bound_(lead != nullptr) {
+        if (bound_) df_.set_pair_leader(lead);
+    }
+    ~DflyPairBind() {
+        if (bound_) df_.set_pair_leader(nullptr);
+    }
+    DflyPairBind(const DflyPairBind&) = delete;
+    DflyPairBind& operator=(const DflyPairBind&) = delete;
+
+private:
+    DflyForward<Fwd>& df_;
+    bool bound_;
+};
+
+template <class Fwd>
+[[nodiscard]] inline spec::pair_round::BlockFollow make_dfly_block_follow(Fwd& f) {
+    spec::pair_round::BlockFollow bf;
+    bf.on_commit = [&f](std::uint32_t committed) {
+        if constexpr (requires { f.dfly_hidden(f.rows_hidden(), f.position()); }) {
+            f.dfly_hidden(f.rows_hidden() + std::size_t{committed - 1U} * std::size_t{f.config().hidden},
+                          f.position() - 1U);
+        }
+    };
+    bf.draft = [&f](std::uint32_t anchor, std::uint64_t anchor_pos, std::span<const std::uint32_t> prefix,
+                    std::uint32_t k, std::vector<std::uint32_t>& out) {
+        out.resize(k);
+        if (!prefix.empty()) {
+            if constexpr (requires {
+                    f.dfly_block(anchor, static_cast<std::uint32_t>(anchor_pos), k, out.data(), nullptr, prefix);
+                }) {
+                f.dfly_block(anchor, static_cast<std::uint32_t>(anchor_pos), k, out.data(), nullptr, prefix);
+            } else {
+                throw std::logic_error("hy4 dfly: follower forward does not accept prefix rows");
+            }
+        } else {
+            f.dfly_block(anchor, static_cast<std::uint32_t>(anchor_pos), k, out.data(), nullptr);
+        }
+    };
+    return bf;
+}
 
 // Verify target of the chain arm: the rows contract plus the chain's view of each pass (the committed rows' hidden).
 template <class Fwd>
@@ -759,6 +839,10 @@ struct SpecOptions {
     // tensor-parallel pair: the next-token block runs on both ranks with their shares (Forward::set_nextn_tp; rank 1 replays
     // the draft rounds on its own chain); false = the one-node block on rank 0 while rank 1 waits. Both ranks must agree.
     bool draft_tp = true;
+    // tensor-parallel pair: sharded DFly2 splits rank_head + lc_out across vocab halves between Rank 0 & Rank 1
+    // (Forward::set_dfly_tp; rank 1 replays kBlockDraft rounds). Default false until enabled by TP2 launcher when
+    // STRIX_HY4_TP_DFLY_SHARD=1 and dfly_supports_tp_shard(). Both ranks must agree.
+    bool dfly_tp = false;
     // O(1) incremental DualSam suffix-tail extension (default on; rollback: STRIX_SPEC_SUFFIX_TAIL=0) and
     // miss-budget width gating (STRIX_SPEC_MISS_BUDGET=1, default off).
     bool suffix_tail = suffix_tail_enabled();
@@ -1072,6 +1156,8 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
     if (pair == nullptr) res = detail::spec_run(f.position(), prompt, anchor, n, o, target, arms);
     else {
         spec::pair_round::PairVerifyLeader lead(target, *pair, [&f] { return std::uint64_t{f.position()}; });
+        const DflyTp dtp(f, o.dfly_tp);
+        const DflyPairBind dpb(dfly.forward(), o.dfly_tp ? &lead : nullptr);
         res = detail::spec_run(f.position(), prompt, anchor, n, o, lead, arms);
         lead.finish();
     }
@@ -1109,6 +1195,8 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
     else {
         spec::pair_round::PairVerifyLeader lead(target, *pair, [&f] { return std::uint64_t{f.position()}; });
         const NextnTp tp(f, mto.draft_tp);
+        const DflyTp dtp(f, dfo.dfly_tp);
+        const DflyPairBind dpb(dfly.forward(), dfo.dfly_tp ? &lead : nullptr);
         if (mto.draft_tp) arms[arms[0].name == "mtp" ? 0U : 1U].chain = &lead.chain(mc);
         res = detail::spec_run(f.position(), prompt, anchor, n, mto, lead, arms, cfg);
         lead.finish();
@@ -1127,19 +1215,26 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
 // Tensor-parallel pair, rank 1 (Forward::enable_tp on both ranks): no drafter; replays rank 0's verify passes and commits
 // (strix/spec/pair_round.hpp) until its end message, which carries rank 0's position (checked).
 template <class Fwd>
-spec::pair_round::FollowResult spec_follow(Fwd& f, const spec::pair_round::Exchange& pair) {
+spec::pair_round::FollowResult spec_follow(Fwd& f, const spec::pair_round::Exchange& pair, bool dfly_tp = false) {
     RowsTarget<Fwd> target(f);
-    return spec::pair_round::pair_follow(target, pair, [&f] { return std::uint64_t{f.position()}; });
+    const DflyTp dtp(f, dfly_tp);
+    const auto bf = dfly_tp ? std::optional(make_dfly_block_follow(f)) : std::nullopt;
+    return spec::pair_round::pair_follow(target, pair, [&f] { return std::uint64_t{f.position()}; },
+                                         nullptr, nullptr, nullptr, bf ? &*bf : nullptr);
 }
 // The same with rank 0's drafter on both ranks (SpecOptions::draft_tp on both): `mtp` installed before this rank's prefill
 // of the same prompt and finished with the same anchor; its chain replays rank 0's draft rounds (draft ids cross-checked).
 template <class Fwd>
-spec::pair_round::FollowResult spec_follow(Fwd& f, const spec::pair_round::Exchange& pair, MtpSource<Fwd>& mtp) {
+spec::pair_round::FollowResult spec_follow(Fwd& f, const spec::pair_round::Exchange& pair, MtpSource<Fwd>& mtp,
+                                           bool dfly_tp = false) {
     auto& ch = mtp.chain();
     RowsTarget<Fwd> target(f, &ch);
     ch.settle_prompt();
     const NextnTp tp(f, true);
-    return spec::pair_round::pair_follow(target, pair, [&f] { return std::uint64_t{f.position()}; }, &ch);
+    const DflyTp dtp(f, dfly_tp);
+    const auto bf = dfly_tp ? std::optional(make_dfly_block_follow(f)) : std::nullopt;
+    return spec::pair_round::pair_follow(target, pair, [&f] { return std::uint64_t{f.position()}; },
+                                         &ch, nullptr, nullptr, bf ? &*bf : nullptr);
 }
 
 }  // namespace strix::hy4::hipbind::rows
