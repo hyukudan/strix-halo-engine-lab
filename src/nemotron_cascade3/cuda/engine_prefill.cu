@@ -198,6 +198,67 @@ void cublas_bf16_gemm_f32(cublasHandle_t cublas, const __nv_bfloat16* a_bf16,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 }
 
+void ensure_moe_grouped_ptrs(CudaEngine::Impl& impl, std::uint32_t experts) {
+    if (impl.d_moe_grp_ptrs != nullptr && impl.h_pinned_moe_grp_ptrs != nullptr &&
+        impl.moe_grp_ptrs_experts >= experts) {
+        return;
+    }
+    const std::size_t total_ptrs = static_cast<std::size_t>(experts) * 6U;
+    impl.d_moe_grp_ptrs = impl.alloc_device_typed<void*>(total_ptrs);
+    if (impl.h_pinned_moe_grp_ptrs != nullptr) {
+        (void)cudaFreeHost(impl.h_pinned_moe_grp_ptrs);
+        impl.h_pinned_moe_grp_ptrs = nullptr;
+    }
+    C3_CK(cudaMallocHost(&impl.h_pinned_moe_grp_ptrs, total_ptrs * sizeof(void*)));
+    impl.moe_grp_ptrs_experts = experts;
+}
+
+struct MoeGroupedBf16HostScratch {
+    std::vector<std::uint32_t> active_experts;
+    std::vector<int> n_arr;
+    std::vector<int> group_sizes;
+
+    explicit MoeGroupedBf16HostScratch(std::uint32_t max_experts) {
+        active_experts.reserve(max_experts);
+        n_arr.resize(max_experts, 0);
+        group_sizes.resize(max_experts, 0);
+    }
+};
+
+// Launches BF16 x BF16 -> FP32 expert GEMMs grouped by equal token count via cublasGemmBatchedEx
+// (exact CUDA_R_32F output; singleton groups fall directly through to cublas_bf16_gemm_f32).
+void cublas_bf16_batched_groups_f32(cublasHandle_t cublas, const MoeGroupedBf16HostScratch& grp,
+                                    int group_count, std::uint32_t out_dim, std::uint32_t in_dim,
+                                    void* const* h_a_ptrs, void* const* h_b_ptrs, void* const* h_c_ptrs,
+                                    void* const* d_a_ptrs, void* const* d_b_ptrs, void* const* d_c_ptrs) {
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    std::size_t offset = 0U;
+    for (int g = 0; g < group_count; ++g) {
+        const int batch = grp.group_sizes[static_cast<std::size_t>(g)];
+        const int cnt = grp.n_arr[static_cast<std::size_t>(g)];
+        if (batch == 1) {
+            cublas_bf16_gemm_f32(
+                cublas,
+                static_cast<const __nv_bfloat16*>(h_b_ptrs[offset]),
+                static_cast<const __nv_bfloat16*>(h_a_ptrs[offset]),
+                static_cast<float*>(h_c_ptrs[offset]),
+                static_cast<std::uint32_t>(cnt), out_dim, in_dim, 0.0f);
+        } else {
+            C3_CUBLAS(cublasGemmBatchedEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                static_cast<int>(out_dim), cnt, static_cast<int>(in_dim),
+                &alpha,
+                reinterpret_cast<const void* const*>(d_a_ptrs + offset), CUDA_R_16BF, static_cast<int>(in_dim),
+                reinterpret_cast<const void* const*>(d_b_ptrs + offset), CUDA_R_16BF, static_cast<int>(in_dim),
+                &beta,
+                d_c_ptrs + offset, CUDA_R_32F, static_cast<int>(out_dim),
+                batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        }
+        offset += static_cast<std::size_t>(batch);
+    }
+}
+
 // Helper: Row-major FP8/NVFP4 weight projection via cuBLASLt FP8 Tensor Cores (output unscaled by weight row_scale).
 void quant_gemm_raw_f32(CudaEngine::Impl& impl, const LinearWeight& w, std::size_t weight_row_offset,
                         const std::uint8_t* x_fp8, const float* x_scale_dev,
@@ -284,6 +345,15 @@ void run_prefill_chunk(CudaEngine::Impl& impl, std::span<const std::uint32_t> ch
 
     const WeightQuant body_q = impl.stats.quant;
     const bool use_quant = (body_q != WeightQuant::bf16);
+    // Rollback flag: STRIX_C3_CUDA_MOE_GROUPED_GEMM=0 restores the per-expert cublasGemmEx loop.
+    // Note: full removal of the per-layer D2H sync requires a shared device-CSR grouped BF16/FP8-rowscale
+    // GEMM primitive in src/cuda/core/ supporting unary ReLU^2 and moe_intermediate_size=1856 (% 128 != 0).
+    const bool use_grouped_bf16_moe =
+        !use_quant && ::strix::env_flag_default_on("STRIX_C3_CUDA_MOE_GROUPED_GEMM");
+    MoeGroupedBf16HostScratch grp_bf16(use_grouped_bf16_moe ? E : 0U);
+    if (use_grouped_bf16_moe && E > 0U) {
+        ensure_moe_grouped_ptrs(impl, E);
+    }
 
     for (std::uint32_t l = 0U; l < c.layers; ++l) {
         const LayerDevice& ld = impl.layers[l];
@@ -511,6 +581,64 @@ void run_prefill_chunk(CudaEngine::Impl& impl, std::span<const std::uint32_t> ch
                                       cudaMemcpyHostToDevice, stream));
             }
 
+            // Build grouped BF16 cuBLAS pointer tables once per MoE layer (reused for both up_proj and down_proj).
+            int grouped_bf16_groups = 0;
+            std::size_t grouped_bf16_active = 0U;
+            if (use_grouped_bf16_moe) {
+                grp_bf16.active_experts.clear();
+                for (std::uint32_t e = 0U; e < E; ++e) {
+                    if (expert_counts[e] > 0U) grp_bf16.active_experts.push_back(e);
+                }
+                grouped_bf16_active = grp_bf16.active_experts.size();
+                if (grouped_bf16_active >= 2U) {
+                    std::sort(grp_bf16.active_experts.begin(), grp_bf16.active_experts.end(),
+                              [&](std::uint32_t a, std::uint32_t b) {
+                                  return expert_counts[a] != expert_counts[b]
+                                             ? (expert_counts[a] < expert_counts[b])
+                                             : (a < b);
+                              });
+                    const std::size_t up_exp_stride = static_cast<std::size_t>(c.moe_intermediate_size) * H;
+                    const std::size_t dn_exp_stride = static_cast<std::size_t>(H) * c.moe_intermediate_size;
+                    void** const h_up_a = impl.h_pinned_moe_grp_ptrs;
+                    void** const h_up_b = h_up_a + grouped_bf16_active;
+                    void** const h_up_c = h_up_b + grouped_bf16_active;
+                    void** const h_dn_a = h_up_c + grouped_bf16_active;
+                    void** const h_dn_b = h_dn_a + grouped_bf16_active;
+                    void** const h_dn_c = h_dn_b + grouped_bf16_active;
+                    std::uint32_t prev_cnt = 0U;
+                    bool any_batched_group = false;
+                    for (std::size_t idx = 0U; idx < grouped_bf16_active; ++idx) {
+                        const std::uint32_t e = grp_bf16.active_experts[idx];
+                        const std::uint32_t cnt = expert_counts[e];
+                        const std::uint32_t off = expert_offsets[e];
+                        if (grouped_bf16_groups == 0 || cnt != prev_cnt) {
+                            const auto g = static_cast<std::size_t>(grouped_bf16_groups++);
+                            grp_bf16.n_arr[g] = static_cast<int>(cnt);
+                            grp_bf16.group_sizes[g] = 1;
+                            prev_cnt = cnt;
+                        } else {
+                            ++grp_bf16.group_sizes[static_cast<std::size_t>(grouped_bf16_groups - 1)];
+                            any_batched_group = true;
+                        }
+                        h_up_a[idx] = const_cast<__nv_bfloat16*>(
+                            ld.moe.experts_up + static_cast<std::size_t>(e) * up_exp_stride);
+                        h_up_b[idx] = impl.d_moe_gathered_x + static_cast<std::size_t>(off) * H;
+                        h_up_c[idx] = impl.d_moe_up_f32 + static_cast<std::size_t>(off) * c.moe_intermediate_size;
+                        h_dn_a[idx] = const_cast<__nv_bfloat16*>(
+                            ld.moe.experts_down + static_cast<std::size_t>(e) * dn_exp_stride);
+                        h_dn_b[idx] = impl.d_moe_act_bf16 + static_cast<std::size_t>(off) * c.moe_intermediate_size;
+                        h_dn_c[idx] = impl.d_moe_down_f32 + static_cast<std::size_t>(off) * H;
+                    }
+                    if (any_batched_group) {
+                        C3_CK(cudaMemcpyAsync(impl.d_moe_grp_ptrs, impl.h_pinned_moe_grp_ptrs,
+                                              grouped_bf16_active * 6U * sizeof(void*),
+                                              cudaMemcpyHostToDevice, stream));
+                    } else {
+                        grouped_bf16_groups = 0;
+                    }
+                }
+            }
+
             // 4. Gather normalized inputs per expert bucket
             if (!use_quant) {
                 const dim3 gather_grid((H + 255U) / 256U, total_slots);
@@ -527,20 +655,32 @@ void run_prefill_chunk(CudaEngine::Impl& impl, std::span<const std::uint32_t> ch
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rb0).count();
             }
 
-            // 5. Batched per-expert up_proj GEMMs
+            // 5. Batched per-expert up_proj GEMMs (equal-count experts merged via cublasGemmBatchedEx)
             if constexpr (Profile) timer->start(stream);
             if (!use_quant) {
-                const std::size_t up_exp_stride = static_cast<std::size_t>(c.moe_intermediate_size) * H;
-                for (std::uint32_t e = 0U; e < E; ++e) {
-                    const std::uint32_t cnt = expert_counts[e];
-                    if (cnt == 0U) continue;
-                    const std::uint32_t off = expert_offsets[e];
-                    cublas_bf16_gemm_f32(
-                        impl.cublas,
-                        impl.d_moe_gathered_x + static_cast<std::size_t>(off) * H,
-                        ld.moe.experts_up + static_cast<std::size_t>(e) * up_exp_stride,
-                        impl.d_moe_up_f32 + static_cast<std::size_t>(off) * c.moe_intermediate_size,
-                        cnt, c.moe_intermediate_size, H, 0.0f);
+                if (grouped_bf16_groups > 0) {
+                    void* const* const h_up_a = impl.h_pinned_moe_grp_ptrs;
+                    void* const* const h_up_b = h_up_a + grouped_bf16_active;
+                    void* const* const h_up_c = h_up_b + grouped_bf16_active;
+                    void* const* const d_up_a = impl.d_moe_grp_ptrs;
+                    void* const* const d_up_b = d_up_a + grouped_bf16_active;
+                    void* const* const d_up_c = d_up_b + grouped_bf16_active;
+                    cublas_bf16_batched_groups_f32(
+                        impl.cublas, grp_bf16, grouped_bf16_groups, c.moe_intermediate_size, H,
+                        h_up_a, h_up_b, h_up_c, d_up_a, d_up_b, d_up_c);
+                } else {
+                    const std::size_t up_exp_stride = static_cast<std::size_t>(c.moe_intermediate_size) * H;
+                    for (std::uint32_t e = 0U; e < E; ++e) {
+                        const std::uint32_t cnt = expert_counts[e];
+                        if (cnt == 0U) continue;
+                        const std::uint32_t off = expert_offsets[e];
+                        cublas_bf16_gemm_f32(
+                            impl.cublas,
+                            impl.d_moe_gathered_x + static_cast<std::size_t>(off) * H,
+                            ld.moe.experts_up + static_cast<std::size_t>(e) * up_exp_stride,
+                            impl.d_moe_up_f32 + static_cast<std::size_t>(off) * c.moe_intermediate_size,
+                            cnt, c.moe_intermediate_size, H, 0.0f);
+                    }
                 }
             } else {
                 // Multi-stream concurrent FP8/NVFP4 expert dispatch (4 streams -> hides small-M tail gaps!)
@@ -596,20 +736,32 @@ void run_prefill_chunk(CudaEngine::Impl& impl, std::span<const std::uint32_t> ch
             }
             if constexpr (Profile) prof->moe_act_add_ms += timer->stop_ms(stream);
 
-            // 7. Batched per-expert down_proj GEMMs
+            // 7. Batched per-expert down_proj GEMMs (equal-count experts merged via cublasGemmBatchedEx)
             if constexpr (Profile) timer->start(stream);
             if (!use_quant) {
-                const std::size_t dn_exp_stride = static_cast<std::size_t>(H) * c.moe_intermediate_size;
-                for (std::uint32_t e = 0U; e < E; ++e) {
-                    const std::uint32_t cnt = expert_counts[e];
-                    if (cnt == 0U) continue;
-                    const std::uint32_t off = expert_offsets[e];
-                    cublas_bf16_gemm_f32(
-                        impl.cublas,
-                        impl.d_moe_act_bf16 + static_cast<std::size_t>(off) * c.moe_intermediate_size,
-                        ld.moe.experts_down + static_cast<std::size_t>(e) * dn_exp_stride,
-                        impl.d_moe_down_f32 + static_cast<std::size_t>(off) * H,
-                        cnt, H, c.moe_intermediate_size, 0.0f);
+                if (grouped_bf16_groups > 0) {
+                    void* const* const h_dn_a = impl.h_pinned_moe_grp_ptrs + grouped_bf16_active * 3U;
+                    void* const* const h_dn_b = h_dn_a + grouped_bf16_active;
+                    void* const* const h_dn_c = h_dn_b + grouped_bf16_active;
+                    void* const* const d_dn_a = impl.d_moe_grp_ptrs + grouped_bf16_active * 3U;
+                    void* const* const d_dn_b = d_dn_a + grouped_bf16_active;
+                    void* const* const d_dn_c = d_dn_b + grouped_bf16_active;
+                    cublas_bf16_batched_groups_f32(
+                        impl.cublas, grp_bf16, grouped_bf16_groups, H, c.moe_intermediate_size,
+                        h_dn_a, h_dn_b, h_dn_c, d_dn_a, d_dn_b, d_dn_c);
+                } else {
+                    const std::size_t dn_exp_stride = static_cast<std::size_t>(H) * c.moe_intermediate_size;
+                    for (std::uint32_t e = 0U; e < E; ++e) {
+                        const std::uint32_t cnt = expert_counts[e];
+                        if (cnt == 0U) continue;
+                        const std::uint32_t off = expert_offsets[e];
+                        cublas_bf16_gemm_f32(
+                            impl.cublas,
+                            impl.d_moe_act_bf16 + static_cast<std::size_t>(off) * c.moe_intermediate_size,
+                            ld.moe.experts_down + static_cast<std::size_t>(e) * dn_exp_stride,
+                            impl.d_moe_down_f32 + static_cast<std::size_t>(off) * H,
+                            cnt, H, c.moe_intermediate_size, 0.0f);
+                    }
                 }
             } else {
                 C3_CK(cudaEventRecord(impl.moe_start_ev, stream));

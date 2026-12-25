@@ -90,6 +90,8 @@ struct HipBackend {
     static constexpr auto fits = grouped_microscaled::fits;
     static constexpr bool supports_sp3 = true;
     static constexpr bool supports_affine4 = true;
+    static constexpr bool supports_a8 = true;
+    static constexpr bool supports_int4_g128 = true;
     template<weight::microscaled::MatrixFormat Format>
     static constexpr auto fits_matrix_tile = grouped_microscaled::fits_tile<Format>;
 
@@ -134,6 +136,8 @@ struct CudaBackend {
     static constexpr bool tall_plan_tile = true;
     // BF16 tile forms 16 (decode body) / 64 / 128 (tall) store the same bits: bf16_panel_descriptor_rows may re-cut.
     static constexpr bool bf16_panel = true;
+    static constexpr bool supports_a8 = true;
+    static constexpr bool supports_int4_g128 = true;
     static constexpr auto fits = cuda::core::mma::microscaled::fits;
     template<weight::microscaled::MatrixFormat Format>
     static constexpr auto fits_matrix_tile = cuda::core::mma::microscaled::fits_tile<Format>;
@@ -574,6 +578,16 @@ inline constexpr bool has_affine4 = requires {
     requires Backend::supports_affine4;
 };
 
+template<class Backend>
+inline constexpr bool has_int4_g128 = requires {
+    requires Backend::supports_int4_g128;
+};
+
+template<class Backend>
+inline constexpr bool has_a8 = requires {
+    requires Backend::supports_a8;
+};
+
 template<class Config, class Backend>
 inline bool fits_tile(unsigned layer, typename Config::Projection projection, const TileRows& tile) {
     using Projection = typename Config::Projection;
@@ -929,12 +943,107 @@ inline bool admit_w4a4(unsigned layer, std::span<const ExpertWeights> matrices) 
     return true;
 }
 
+// Load-time admission of native 68-byte/group symmetric INT4 g128 expert banks (strix/weight/formats/int4_g128.hpp):
+// inputs and outputs follow the 128-element group boundary, rows are contiguous, and row blocks are 4-byte aligned.
+// Shared by native FP32/TF32 int4_g128 prefill and A8 g32 int4_g128 IMMA/IU8 prefill.
+template<class Config>
+inline bool admit_int4_g128(unsigned layer, std::span<const ExpertWeights> matrices) {
+    using weight::microscaled::MatrixFormat;
+    using weight::microscaled::RowOrder;
+    constexpr unsigned kGroup = 128U;
+    if (layer >= Config::layers || Config::format(layer) != MatrixFormat::int4_g128 ||
+        matrices.size() != Config::experts || Config::hidden == 0U || Config::intermediate == 0U ||
+        Config::hidden % kGroup != 0U || Config::intermediate % kGroup != 0U)
+        return false;
+    constexpr unsigned gate_width = 2U * Config::intermediate;
+    const auto fits = [](const weight::microscaled::PackedMatrix& w, unsigned inputs, unsigned outputs) {
+        return w.rows == outputs && w.columns == inputs && w.row_order == RowOrder::contiguous &&
+               w.codes != nullptr && reinterpret_cast<std::uintptr_t>(w.codes) % 4U == 0U;
+    };
+    for (const auto& m : matrices)
+        if (!fits(m.gate_up, Config::hidden, gate_width) || !fits(m.down, Config::intermediate, Config::hidden))
+            return false;
+    return true;
+}
+
+// Minimum column multiple for a format admitted by the A8 g32 grouped prefill dispatcher (0 = not an A8 format).
+[[nodiscard]] constexpr unsigned a8_block_columns(weight::microscaled::MatrixFormat format) noexcept {
+    using F = weight::microscaled::MatrixFormat;
+    switch (format) {
+    case F::int4_g128: return 128U;
+    case F::q4_k:
+    case F::q5_k:
+    case F::q6_k:
+    case F::q2_k:
+    case F::q3_k:
+    case F::iq2_xxs:
+    case F::iq2_s:
+    case F::iq3_xxs:
+    case F::iq3_s:
+    case F::iq4_xs:
+    case F::iq4_nl: return 256U;
+    case F::q2_0: return 64U;
+    case F::q4_0:
+    case F::q5_0:
+    case F::q5_1:
+    case F::q8_0: return 32U;
+    default: return 0U;
+    }
+}
+
+// Load-time admission of the A8 g32 grouped prefill operand class for one layer's experts:
+// admits K-quant / row-block banks (grouped-kquant-a8g32-v1) and native 68B/group int4_g128 banks
+// (moe-int4-g128-a8g32-iu8-prefill-v1).
+template<class Config>
+inline bool admit_a8(unsigned layer, std::span<const ExpertWeights> matrices) {
+    using weight::microscaled::MatrixFormat;
+    using weight::microscaled::RowOrder;
+    if (layer >= Config::layers || matrices.size() != Config::experts) return false;
+    const auto format = Config::format(layer);
+    if (format == MatrixFormat::int4_g128) return admit_int4_g128<Config>(layer, matrices);
+    const unsigned block = a8_block_columns(format);
+    if (block == 0U || Config::hidden == 0U || Config::intermediate == 0U ||
+        Config::hidden % block != 0U || Config::intermediate % block != 0U)
+        return false;
+    constexpr unsigned gate_width = 2U * Config::intermediate;
+    const auto fits = [](const weight::microscaled::PackedMatrix& w, unsigned inputs, unsigned outputs) {
+        return w.rows == outputs && w.columns == inputs && w.row_order == RowOrder::contiguous &&
+               w.codes != nullptr && reinterpret_cast<std::uintptr_t>(w.codes) % 4U == 0U;
+    };
+    for (const auto& m : matrices)
+        if (!fits(m.gate_up, Config::hidden, gate_width) || !fits(m.down, Config::intermediate, Config::hidden))
+            return false;
+    return true;
+}
+
+// Dispatch family resolved for a prefill operand against the resident weight bank.
+enum class PrefillPath : std::uint8_t {
+    microscaled,   // incumbent microscaled (BF16 / NVFP4 W4A4 / MXFP8 / IU4) tile dispatcher
+    a8_row_image,  // K-quant / row-block A8 g32 grouped prefill (grouped-kquant-a8g32-v1)
+    int4_g128,     // native 68B/group symmetric INT4 g128 FP32/TF32 grouped prefill
+    int4_g128_a8,  // 68B/group symmetric INT4 g128 A8 g32 grouped prefill (IMMA / IU8)
+};
+
 // Admit a resolved profile operand against the resident weight bank before
 // publishing the kernel mode. Use the result only for prefill launches.
 struct PrefillOperands {
     grouped_w4a4::Activations activations = grouped_w4a4::Activations::bf16;
     grouped_iu4a4::Selection iu4{};
+    PrefillPath path = PrefillPath::microscaled;
 };
+
+[[nodiscard]] constexpr std::string_view prefill_operand_identity(const PrefillOperands& op) noexcept {
+    switch (op.path) {
+    case PrefillPath::int4_g128_a8: return "moe-int4-g128-a8g32-iu8-prefill-v1";
+    case PrefillPath::int4_g128: return "grouped-int4-g128-f32-v1";
+    case PrefillPath::a8_row_image: return "grouped-kquant-a8g32-v1";
+    case PrefillPath::microscaled:
+        if (op.iu4.images != nullptr) return "grouped-iu4a4-rot-v1";
+        if (op.activations == grouped_w4a4::Activations::nvfp4) return "grouped-nvfp4-w4a4-f32-v1";
+        return "v1";
+    }
+    return {};
+}
 
 template<class Config, class Backend>
 [[nodiscard]] inline std::optional<PrefillOperands> bind_prefill_operands(
@@ -942,11 +1051,20 @@ template<class Config, class Backend>
     const grouped_iu4a4::LayerImages* rotated = nullptr) {
     using A = grouped_w4a4::Activations;
     using O = profile::moe_prefill::Operand;
+    using F = weight::microscaled::MatrixFormat;
     switch (selection.operand) {
-    case O::incumbent: return PrefillOperands{};
+    case O::incumbent:
+        if (layer < Config::layers && Config::format(layer) == F::int4_g128) {
+            if constexpr (has_int4_g128<Backend>) {
+                if (admit_int4_g128<Config>(layer, matrices))
+                    return PrefillOperands{A::bf16, {}, PrefillPath::int4_g128};
+            }
+            return std::nullopt;
+        }
+        return PrefillOperands{};
     case O::nvfp4:
         if constexpr (requires { &Backend::launch_w4a4; }) {
-            if (admit_w4a4<Config>(layer, matrices)) return PrefillOperands{A::nvfp4, {}};
+            if (admit_w4a4<Config>(layer, matrices)) return PrefillOperands{A::nvfp4, {}, PrefillPath::microscaled};
         }
         break;
     case O::iu4:
@@ -954,11 +1072,21 @@ template<class Config, class Backend>
             if (rotated && layer < Config::layers && matrices.size() == Config::experts &&
                 Config::hidden % grouped_iu4a4::kInputBlock == 0U &&
                 Config::intermediate % grouped_iu4a4::kInputBlock == 0U)
-                return PrefillOperands{A::bf16, {rotated}};
+                return PrefillOperands{A::bf16, {rotated}, PrefillPath::microscaled};
         }
         break;
     case O::a8:
-        // The K-quant A8 dispatcher consumes its own row image.
+        if (layer < Config::layers && Config::format(layer) == F::int4_g128) {
+            if constexpr (has_int4_g128<Backend> && has_a8<Backend>) {
+                if (admit_int4_g128<Config>(layer, matrices))
+                    return PrefillOperands{A::bf16, {}, PrefillPath::int4_g128_a8};
+            }
+            break;
+        }
+        if constexpr (has_a8<Backend>) {
+            if (admit_a8<Config>(layer, matrices))
+                return PrefillOperands{A::bf16, {}, PrefillPath::a8_row_image};
+        }
         break;
     }
     return std::nullopt;
