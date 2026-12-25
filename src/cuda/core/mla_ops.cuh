@@ -56,6 +56,13 @@ cudaError_t enqueue_store_bf16_rows(const float* src, std::uint32_t src_stride, 
                                     std::uint32_t rows, std::uint32_t width, std::uint32_t pos0,
                                     std::uint32_t ring_slots, cudaStream_t stream = nullptr);
 
+// Batched multi-slot BF16 cache row store: row r writes into cache slice slot_ids[r] at position positions[r].
+cudaError_t enqueue_store_bf16_rows_batched(const float* src, std::uint32_t src_stride, std::uint16_t* dst,
+                                            std::uint32_t rows, std::uint32_t width,
+                                            const std::uint32_t* slot_ids, const std::uint32_t* positions,
+                                            std::size_t slot_elem_stride, std::uint32_t ring_slots,
+                                            cudaStream_t stream = nullptr);
+
 // Packs absorbed MLA queries: q_lat [rows, heads, kv_lora] + q_rope from qv [rows, heads, qk_nope + qk_rope]
 // (at offset qk_nope) -> BF16 qt [rows, heads, kv_lora + qk_rope] in one launch.
 cudaError_t enqueue_pack_mla_query_bf16(const float* q_lat, const float* qv, std::uint16_t* qt,
@@ -114,6 +121,11 @@ struct MlaAttentionParams {
     std::uint32_t max_splits = 16U;
     float scale = 0.0625F;          // 1 / sqrt(qk_head = 256)
     bool shared_sparse_list = false;  // true: DFly2 draft mode — all rows share sparse_lists[0..sparse_counts[0]-1] + causal suffix pos0..pos0+r
+    const std::uint32_t* slot_ids = nullptr;     // optional [rows] cache slice index per row (batched multi-slot cohort)
+    const std::uint32_t* positions = nullptr;    // optional [rows] token position per row (else pos0 + r)
+    std::size_t latent_slot_stride = 0U;         // uint16 elements between slot slices in latent
+    std::uint32_t max_pos = 0U;                  // max(positions[0..rows-1]) when positions != nullptr
+    std::uint32_t split_max_rows = 8U;           // max rows eligible for Split-KV scratch (default 8)
 };
 
 cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stream = nullptr);
@@ -134,6 +146,10 @@ struct IndexerPoolParams {
     std::uint32_t first_group = 0U;
     std::uint32_t num_groups = 0U;
     float rms_eps = 1e-5F;
+    const std::uint32_t* slot_ids = nullptr;     // optional [num_groups] cache slice index per pooled group
+    const std::uint32_t* group_ids = nullptr;    // optional [num_groups] group index per block (else first_group + blockIdx.x)
+    std::size_t token_slot_stride = 0U;          // uint16 elements between slot slices in token_ring
+    std::size_t group_slot_stride = 0U;          // uint16 elements between slot slices in group_keys
 };
 
 cudaError_t enqueue_indexer_pool_groups(const IndexerPoolParams& p, cudaStream_t stream = nullptr);
@@ -155,6 +171,10 @@ struct IndexerSelectParams {
     std::uint32_t ratio = 4U;
     std::uint32_t list_stride = 2048U;
     float head_scale = 0.0220970869F;           // (1 / sqrt(16)) * (1 / sqrt(128)) = 0x3CB504F3
+    const std::uint32_t* slot_ids = nullptr;     // optional [rows] cache slice index per row
+    const std::uint32_t* positions = nullptr;    // optional [rows] token position per row (else pos0 + r)
+    std::size_t group_slot_stride = 0U;          // uint16 elements between slot slices in group_keys
+    std::uint32_t max_pos = 0U;                  // max(positions[0..rows-1]) when positions != nullptr
 };
 
 cudaError_t enqueue_indexer_score_select(const IndexerSelectParams& p, cudaStream_t stream = nullptr);

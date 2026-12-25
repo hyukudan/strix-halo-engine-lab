@@ -489,6 +489,11 @@ void print_usage(const char* argv0) {
                  "  --ignore-eos                Do not stop early on EOS token\n"
                  "  --depth <n>                 Truncate to first N layers (default: 0 = all 42L)\n"
                  "  --context <n>               KV cache context capacity (default: 4096)\n"
+                 "  --slots <n>                 Concurrent KV/indexer slots (default: 1)\n"
+                 "  --bench-cohort              Benchmark batched multi-slot forward_cohort() + exactness vs serial C1\n"
+                 "  --cohort-sizes <c1,c2,...>  Cohort sizes to sweep in --bench-cohort (default: --slots value)\n"
+                 "  --cohort-verify-slots <n>   Slots to check vs serial C1 in --bench-cohort (default: min(C,4); all with --verify-exact)\n"
+                 "  --cohort-prompt-len <n>     Synthetic heterogeneous prompt length center for --bench-cohort (e.g. 2050 for sparse DSA)\n"
                  "  --chunk <n>                 Max prefill chunk rows <= 128 (default: 128)\n"
                  "  --device <idx>              CUDA device index (default: 0)\n"
                  "  --threads <n>               Weight loader worker threads (default: 8)\n"
@@ -526,6 +531,10 @@ int main(int argc, char** argv) {
     bool verify_oracle = false;
     bool verify_exact = false;
     bool bench_curve = false;
+    bool bench_cohort = false;
+    std::uint32_t cohort_verify_slots = 0U;
+    std::uint32_t cohort_prompt_len = 0U;
+    std::vector<std::uint32_t> cohort_sizes;
     std::uint32_t verify_rows_check = 0U;
     std::vector<std::uint32_t> prefill_bench_lens;
     std::vector<double> explicit_verify_ms;
@@ -561,6 +570,16 @@ int main(int argc, char** argv) {
             opts.loader.depth = static_cast<std::uint32_t>(std::stoul(std::string(next("--depth"))));
         } else if (arg == "--context") {
             opts.context = static_cast<std::uint32_t>(std::stoul(std::string(next("--context"))));
+        } else if (arg == "--slots") {
+            opts.slots = static_cast<std::uint32_t>(std::stoul(std::string(next("--slots"))));
+        } else if (arg == "--bench-cohort") {
+            bench_cohort = true;
+        } else if (arg == "--cohort-sizes") {
+            cohort_sizes = parse_u32_csv(next("--cohort-sizes"));
+        } else if (arg == "--cohort-verify-slots") {
+            cohort_verify_slots = static_cast<std::uint32_t>(std::stoul(std::string(next("--cohort-verify-slots"))));
+        } else if (arg == "--cohort-prompt-len") {
+            cohort_prompt_len = static_cast<std::uint32_t>(std::stoul(std::string(next("--cohort-prompt-len"))));
         } else if (arg == "--chunk") {
             opts.max_chunk_rows = static_cast<std::uint32_t>(std::stoul(std::string(next("--chunk"))));
         } else if (arg == "--device") {
@@ -642,9 +661,9 @@ int main(int argc, char** argv) {
 
         std::printf("gpu[%d]: %s (sm_%d%d, pci=%s)\n", sum.device_index, sum.device_name.c_str(),
                     sum.sm_major, sum.sm_minor, sum.pci_bus_id.c_str());
-        std::printf("model: active_layers=%u/%u hidden=%u vocab=%u experts=%u top_k=%u context=%u chunk=%u\n",
+        std::printf("model: active_layers=%u/%u hidden=%u vocab=%u experts=%u top_k=%u context=%u slots=%u chunk=%u\n",
                     fwd.active_layers(), fwd.config().layers, fwd.config().hidden, fwd.config().vocab,
-                    fwd.config().experts, fwd.config().top_k, fwd.context(), opts.max_chunk_rows);
+                    fwd.config().experts, fwd.config().top_k, fwd.context(), fwd.slots(), opts.max_chunk_rows);
         std::printf("load: %.2f s (%.2f GB/s) | weights=%.3f GiB (trunk=%.3f dfly=%.3f) | kv=%.1f MiB | ws=%.1f MiB | nvml_used=%.3f/%.3f GiB (free=%.3f GiB) | rss=%.1f MiB\n",
                     sum.total_seconds, sum.total_gb_per_s, to_gib(sum.total_resident_bytes()),
                     to_gib(sum.trunk_requested_bytes), to_gib(sum.dfly_requested_bytes),
@@ -898,8 +917,215 @@ int main(int argc, char** argv) {
             }
         }
 
+        // ---- 2d. Multi-Slot Batched Cohort Benchmark (--slots N --bench-cohort) ----
+        if (bench_cohort) {
+            if (cohort_sizes.empty()) {
+                cohort_sizes.push_back(fwd.slots());
+            }
+            std::uint32_t max_c = 1U;
+            for (const std::uint32_t c : cohort_sizes) {
+                if (c == 0U || c > fwd.slots()) {
+                    throw std::invalid_argument("--cohort-sizes entry outside 1..--slots");
+                }
+                max_c = std::max(max_c, c);
+            }
+            const std::uint32_t c_gen = std::max<std::uint32_t>(gen_tokens, 2U);
+            const std::uint32_t max_verify = verify_exact
+                ? max_c
+                : (cohort_verify_slots > 0U ? std::min(cohort_verify_slots, max_c) : std::min<std::uint32_t>(max_c, 4U));
+
+            static constexpr std::array<const char*, 16> kCohortPromptBank{
+                "Write a concise C++20 implementation of an intrusive LRU cache with O(1) get and put operations.",
+                "Explain why Multi-Head Latent Attention (MLA) drastically reduces KV cache footprint compared to GQA.",
+                "Derive the closed-form solution for the recurrence a_n = 3 a_{n-1} - 2 a_{n-2} with a_0=1, a_1=4.",
+                "List five practical techniques to maximize memory bandwidth utilization on Blackwell GDDR7 GPUs.",
+                "Summarize the key differences between sliding window attention and deepseek sparse indexed attention.",
+                "Write a Python function that parses a CSV stream with quoted commas and escaped quotes without csv module.",
+                "Compare INT4 group-128 symmetric quantization against FP8 E4M3 for Mixture-of-Experts routed weights.",
+                "Explain how CUDA Graphs eliminate WDDM kernel launch overhead during autoregressive LLM decoding.",
+                "Provide a short step-by-step proof that the harmonic series diverges using Cauchy condensation.",
+                "Design a lock-free single-producer single-consumer ring buffer in C++20 with acquire-release semantics.",
+                "Describe the role of rotary positional embeddings (RoPE) and why interleaved pairs preserve relative phase.",
+                "Write a minimal SQL query to compute a 7-day rolling average of daily active users per region.",
+                "Explain how speculative decoding preserves exact greedy output distribution while accelerating decode.",
+                "Outline an algorithm to find all strongly connected components of a directed graph in linear time.",
+                "Compare radix top-k selection against bitonic sort for selecting 512 active groups on a GPU.",
+                "Write a brief technical note on managing VRAM fragmentation using 256-byte aligned slab arenas."
+            };
+
+            std::vector<std::vector<std::uint32_t>> slot_prompts(max_c);
+            for (std::uint32_t s = 0U; s < max_c; ++s) {
+                if (cohort_prompt_len > 0U) {
+                    const std::uint32_t base = (cohort_prompt_len > 10U) ? (cohort_prompt_len - 10U) : 1U;
+                    const std::uint32_t plen = base + (s % 8U) * 7U;
+                    slot_prompts[s].resize(plen);
+                    slot_prompts[s][0] = bos_id;
+                    for (std::uint32_t j = 1U; j < plen; ++j) {
+                        slot_prompts[s][j] = 100U + (((s + 1U) * 997U + j * 131U) % 40000U);
+                    }
+                } else if (tok) {
+                    const std::string ptxt =
+                        "Request #" + std::to_string(s + 1U) + " (slot " + std::to_string(s) + "): " +
+                        kCohortPromptBank[s % kCohortPromptBank.size()] +
+                        ((s & 1U) ? " Keep the answer structured and precise." : " Include one concrete example.");
+                    slot_prompts[s] = encode_prompt(sc, tok, ptxt, use_chat, use_think, bos_id);
+                } else {
+                    const std::uint32_t plen = 24U + (s % 16U) * 3U;
+                    slot_prompts[s].resize(plen);
+                    slot_prompts[s][0] = bos_id;
+                    for (std::uint32_t j = 1U; j < plen; ++j) {
+                        slot_prompts[s][j] = 100U + (((s + 1U) * 997U + j * 131U) % 40000U);
+                    }
+                }
+                if (slot_prompts[s].size() + c_gen + 2U > fwd.context()) {
+                    throw std::out_of_range("cohort prompt + gen exceeds context");
+                }
+            }
+
+            std::printf("\n[Multi-Slot Batched Cohort Benchmark (slots=%u, context=%u, gen=%u, graphs=%d, mma1=%d, verify_slots=%u)]\n",
+                        fwd.slots(), fwd.context(), c_gen, opts.enable_cuda_graphs ? 1 : 0,
+                        opts.q8_prefill_mma1 ? 1 : 0, max_verify);
+            std::fflush(stdout);
+
+            // 1. Warmup + serial C1 baseline (timing on slot 0 + exact reference sequences & step-0 logits for 0..max_verify-1).
+            {
+                fwd.reset();
+                const std::uint32_t w_anc = fwd.prefill_slot(0U, slot_prompts[0], opts.max_chunk_rows, false);
+                std::uint32_t wt = w_anc;
+                for (std::uint32_t w = 0U; w < 2U; ++w) wt = fwd.step_greedy(wt);
+            }
+            double c1_tps = 0.0;
+            double c1_step_ms = 0.0;
+            std::vector<std::vector<std::uint32_t>> ref_ids(max_verify);
+            std::vector<std::vector<float>> ref_logits0(max_verify);
+            for (std::uint32_t s = 0U; s < max_verify; ++s) {
+                fwd.reset();
+                const std::uint32_t anc = fwd.prefill_slot(0U, slot_prompts[s], opts.max_chunk_rows, false);
+                ref_ids[s].reserve(c_gen);
+                ref_ids[s].push_back(anc);
+                std::uint32_t cur = anc;
+                const auto td0 = std::chrono::steady_clock::now();
+                for (std::uint32_t st = 1U; st < c_gen; ++st) {
+                    cur = fwd.step_greedy(cur);
+                    ref_ids[s].push_back(cur);
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                if (s == 0U) {
+                    c1_step_ms = ms / static_cast<double>(c_gen - 1U);
+                    c1_tps = c1_step_ms > 0.0 ? (1000.0 / c1_step_ms) : 0.0;
+                }
+                // Also capture step-0 FP32 logits for exact cosine / max_abs comparison.
+                fwd.reset();
+                const std::uint32_t anc_l = fwd.prefill_slot(0U, slot_prompts[s], opts.max_chunk_rows, false);
+                ref_logits0[s] = fwd.step(anc_l);
+            }
+            const auto mem_c1 = fwd.query_memory_usage();
+            std::printf("  serial C=1  | agg=%7.2f tok/s | per_slot=%6.2f tok/s | scale=1.00x | step=%6.2f ms | ref_slots=%u | nvml=%.3f/%.3f GiB\n",
+                        c1_tps, c1_tps, c1_step_ms, max_verify,
+                        to_gib(mem_c1.nvml_used_bytes), to_gib(mem_c1.nvml_total_bytes));
+            std::fflush(stdout);
+
+            // 2. Sweep requested cohort sizes using batched forward_cohort().
+            bool all_cohort_exact = true;
+            for (const std::uint32_t C : cohort_sizes) {
+                std::vector<std::uint32_t> slot_ids(C);
+                for (std::uint32_t r = 0U; r < C; ++r) slot_ids[r] = r;
+
+                // Warmup pass (captures segmented CUDA Graphs for N=C).
+                {
+                    fwd.reset();
+                    std::vector<std::uint32_t> cur(C);
+                    for (std::uint32_t r = 0U; r < C; ++r) {
+                        cur[r] = fwd.prefill_slot(r, slot_prompts[r], opts.max_chunk_rows, false);
+                    }
+                    for (std::uint32_t w = 0U; w < 2U; ++w) {
+                        const auto nxt = fwd.forward_cohort(slot_ids, cur, false);
+                        cur.assign(nxt.begin(), nxt.end());
+                    }
+                }
+
+                // Timed steady-state cohort decode pass.
+                fwd.reset();
+                std::vector<std::uint32_t> cur(C);
+                std::vector<std::vector<std::uint32_t>> coh_ids(C);
+                for (std::uint32_t r = 0U; r < C; ++r) {
+                    cur[r] = fwd.prefill_slot(r, slot_prompts[r], opts.max_chunk_rows, false);
+                    coh_ids[r].reserve(c_gen);
+                    coh_ids[r].push_back(cur[r]);
+                }
+
+                const auto tc0 = std::chrono::steady_clock::now();
+                for (std::uint32_t st = 1U; st < c_gen; ++st) {
+                    const auto nxt = fwd.forward_cohort(slot_ids, cur, false);
+                    for (std::uint32_t r = 0U; r < C; ++r) {
+                        cur[r] = nxt[r];
+                        coh_ids[r].push_back(nxt[r]);
+                    }
+                }
+                const double coh_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+                const std::uint32_t dec_steps = c_gen - 1U;
+                const double step_ms = coh_ms / static_cast<double>(dec_steps);
+                const double agg_tps = coh_ms > 0.0 ? (1000.0 * static_cast<double>(dec_steps * C) / coh_ms) : 0.0;
+                const double per_slot_tps = agg_tps / static_cast<double>(C);
+                const double scale = c1_tps > 0.0 ? (agg_tps / c1_tps) : 0.0;
+
+                // Exactness check vs serial C1 (greedy sequence match + step-0 logit cosine / max_abs).
+                const std::uint32_t v_cnt = std::min(C, max_verify);
+                std::uint64_t tok_match = 0ULL;
+                std::uint64_t tok_total = 0ULL;
+                std::uint32_t slots_exact = 0U;
+                for (std::uint32_t s = 0U; s < v_cnt; ++s) {
+                    bool seq_eq = (coh_ids[s].size() == ref_ids[s].size());
+                    const std::size_t n = std::min(coh_ids[s].size(), ref_ids[s].size());
+                    for (std::size_t j = 0U; j < n; ++j) {
+                        ++tok_total;
+                        if (coh_ids[s][j] == ref_ids[s][j]) {
+                            ++tok_match;
+                        } else {
+                            seq_eq = false;
+                        }
+                    }
+                    if (seq_eq) ++slots_exact;
+                }
+
+                // Step-0 logit parity check.
+                fwd.reset();
+                for (std::uint32_t r = 0U; r < C; ++r) {
+                    cur[r] = fwd.prefill_slot(r, slot_prompts[r], opts.max_chunk_rows, false);
+                }
+                (void)fwd.forward_cohort(slot_ids, cur, true);
+                const auto& coh_logits0 = fwd.last_logits();
+                double min_cos = 1.0;
+                double worst_abs = 0.0;
+                std::uint32_t step0_top1_match = 0U;
+                for (std::uint32_t s = 0U; s < v_cnt; ++s) {
+                    const auto m = compare_logits(
+                        coh_logits0.data() + std::size_t{s} * fwd.config().vocab,
+                        ref_logits0[s].data(), fwd.config().vocab);
+                    min_cos = std::min(min_cos, m.cosine);
+                    worst_abs = std::max(worst_abs, m.max_abs);
+                    if (m.top1_match) ++step0_top1_match;
+                }
+                const auto mem_c = fwd.query_memory_usage();
+
+                if (slots_exact != v_cnt) all_cohort_exact = false;
+                std::printf("  cohort C=%-2u | agg=%7.2f tok/s | per_slot=%6.2f tok/s | scale=%5.2fx | step=%6.2f ms | "
+                            "exact=%llu/%llu (slots=%u/%u top1_0=%u/%u cos=%.7f max_abs=%.5f) | nvml=%.3f/%.3f GiB\n",
+                            C, agg_tps, per_slot_tps, scale, step_ms,
+                            static_cast<unsigned long long>(tok_match),
+                            static_cast<unsigned long long>(tok_total),
+                            slots_exact, v_cnt, step0_top1_match, v_cnt, min_cos, worst_abs,
+                            to_gib(mem_c.nvml_used_bytes), to_gib(mem_c.nvml_total_bytes));
+                std::fflush(stdout);
+            }
+            if (verify_exact && !all_cohort_exact) {
+                std::fprintf(stderr, "ERROR: cohort exactness mismatch detected with --verify-exact!\n");
+                return 3;
+            }
+        }
+
         // ---- 3. Single-Prompt Generation & Live Decode Benchmark ----
-        if (gen_tokens > 0U && prompts_file.empty()) {
+        if (gen_tokens > 0U && prompts_file.empty() && !bench_cohort) {
             fwd.reset();
             const auto tp0 = std::chrono::steady_clock::now();
             const std::uint32_t first_tok = fwd.prefill(prompt_ids, opts.max_chunk_rows, false);
