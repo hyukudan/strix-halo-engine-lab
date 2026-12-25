@@ -133,6 +133,8 @@ template <unsigned... Rs> void dispatch(unsigned rows, const Case& c, float* out
 }
 void launch_any(unsigned rows, const Case& c, float* out, bool round, hipStream_t s) {
     if (rows == 1U) launch_r1(c, 0U, out, round, s);
+    else if (rows == 16U) launch_rows<16U>(c, out, round, s);
+    else if (rows == 32U) launch_rows<32U>(c, out, round, s);
     else dispatch(rows, c, out, round, s, std::make_integer_sequence<unsigned, 8U>{});
 }
 
@@ -157,6 +159,72 @@ std::size_t compare(hipStream_t s, unsigned rows, std::uint32_t w, std::uint32_t
     return a.size();
 }
 
+// launch_linear_rows_f32 and launch_linear_group_rows_f32 over arbitrary row counts (including 16 / 32 / 17 / 24 / 33)
+// against single-row LinearF32 launches: verifies 0-ULP bitwise parity across window boundaries.
+std::size_t compare_windowed_linear(hipStream_t s, unsigned rows, std::uint32_t w, std::uint32_t o, unsigned flavor,
+                                    unsigned input_flavor, bool round) {
+    Case c(w, o, flavor, rows, input_flavor);
+    Buffer reference(static_cast<std::size_t>(rows) * o * 4U);
+    check(hipMemsetAsync(c.y->p, 0xa5, c.y->bytes, s), "poison");
+    check(hipMemsetAsync(reference.p, 0x5a, reference.bytes, s), "poison");
+    for (unsigned r = 0; r < rows; ++r) launch_r1(c, r, reference.as<float>() + static_cast<std::size_t>(r) * o, round, s);
+    q8_rows::launch_linear_rows_f32(c.weights->as<const std::uint8_t>(), c.width, c.outputs, c.x->as<const float>(),
+                                    c.y->as<float>(), rows, round, round ? c.bias->as<const float>() : nullptr, s);
+    check(hipGetLastError(), "windowed linear launch");
+    check(hipStreamSynchronize(s), "sync");
+    const auto a = c.y->words(), b = reference.words();
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (a[i] != b[i]) {
+            throw std::runtime_error("windowed linear R=" + std::to_string(rows) + " " + std::to_string(w) + "->" +
+                std::to_string(o) + " flavor " + std::to_string(flavor) + "/" + std::to_string(input_flavor) +
+                (round ? " round" : "") + ": row " + std::to_string(i / o) + " out " + std::to_string(i % o) +
+                " differs from LinearF32");
+        }
+    return a.size();
+}
+
+std::size_t compare_windowed_group(hipStream_t s, unsigned rows, std::uint32_t w, std::uint32_t o0, std::uint32_t o1,
+                                   unsigned flavor, unsigned input_flavor) {
+    Case c0(w, o0, flavor, rows, input_flavor);
+    Case c1(w, o1, flavor ^ 1U, rows, input_flavor);
+    Buffer ref0(static_cast<std::size_t>(rows) * o0 * 4U);
+    Buffer ref1(static_cast<std::size_t>(rows) * o1 * 4U);
+    check(hipMemsetAsync(c0.y->p, 0xa5, c0.y->bytes, s), "poison");
+    check(hipMemsetAsync(c1.y->p, 0xa5, c1.y->bytes, s), "poison");
+    check(hipMemsetAsync(ref0.p, 0x5a, ref0.bytes, s), "poison");
+    check(hipMemsetAsync(ref1.p, 0x5a, ref1.bytes, s), "poison");
+    for (unsigned r = 0; r < rows; ++r) {
+        launch_r1(c0, r, ref0.as<float>() + static_cast<std::size_t>(r) * o0, true, s);
+        q8_rows::LinearF32 s1{};
+        s1.input[0] = c0.row(r);
+        s1.segments = q8_rows::segments({{c1.weights->p, o1}});
+        s1.width = w;
+        s1.outputs = o1;
+        s1.out = ref1.as<float>() + static_cast<std::size_t>(r) * o1;
+        s1.bias = nullptr;
+        s1.round = false;
+        q8_rows::launch(s1, false, s);
+    }
+    const std::array<q8_rows::LinearGroupSegment, 2> segs{{
+        {c0.weights->as<const std::uint8_t>(), o0, c0.y->as<float>(), o0, c0.bias->as<const float>(), true},
+        {c1.weights->as<const std::uint8_t>(), o1, c1.y->as<float>(), o1, nullptr, false},
+    }};
+    q8_rows::launch_linear_group_rows_f32(segs, w, c0.x->as<const float>(), rows, s);
+    check(hipGetLastError(), "windowed group launch");
+    check(hipStreamSynchronize(s), "sync");
+    const auto a0 = c0.y->words(), b0 = ref0.words();
+    const auto a1 = c1.y->words(), b1 = ref1.words();
+    for (std::size_t i = 0; i < a0.size(); ++i)
+        if (a0[i] != b0[i])
+            throw std::runtime_error("windowed group seg0 R=" + std::to_string(rows) + " " + std::to_string(w) + "->" +
+                                     std::to_string(o0) + " differs from LinearF32");
+    for (std::size_t i = 0; i < a1.size(); ++i)
+        if (a1[i] != b1[i])
+            throw std::runtime_error("windowed group seg1 R=" + std::to_string(rows) + " " + std::to_string(w) + "->" +
+                                     std::to_string(o1) + " differs from LinearF32");
+    return a0.size() + a1.size();
+}
+
 __global__ void flush_cache(const uint4* data, std::size_t count, unsigned* sink) {
     uint4 acc{};
     for (std::size_t i = blockIdx.x * 256U + threadIdx.x; i < count; i += static_cast<std::size_t>(gridDim.x) * 256U) {
@@ -166,7 +234,7 @@ __global__ void flush_cache(const uint4* data, std::size_t count, unsigned* sink
     }
     if (acc.x == 0x9e3779b9U && acc.y == 1U) *sink = acc.x;
 }
-float median_us(const Case& c, unsigned rows, bool cold, const Buffer& flush, hipStream_t s) {
+float median_us(const Case& c, unsigned rows, bool cold, const Buffer& flush, hipStream_t s, bool windowed = false) {
     hipEvent_t start, stop;
     check(hipEventCreate(&start), "event");
     check(hipEventCreate(&stop), "event");
@@ -177,7 +245,11 @@ float median_us(const Case& c, unsigned rows, bool cold, const Buffer& flush, hi
             check(hipStreamSynchronize(s), "flush");
         }
         check(hipEventRecord(start, s), "record");
-        launch_any(rows, c, c.y->as<float>(), true, s);
+        if (windowed)
+            q8_rows::launch_linear_rows_f32(c.weights->as<const std::uint8_t>(), c.width, c.outputs, c.x->as<const float>(),
+                                            c.y->as<float>(), rows, true, c.bias->as<const float>(), s);
+        else
+            launch_any(rows, c, c.y->as<float>(), true, s);
         check(hipEventRecord(stop, s), "record");
         check(hipEventSynchronize(stop), "sync");
         float ms = 0.0F;
@@ -300,6 +372,45 @@ int main() try {
                 }
     std::cout << "q8_rows stock sites: LinearRowsF32<2..8> equal LinearF32 per row bitwise: " << cases << " cases, " << words
               << " words (STRIX_Q8_ROWS_VOPD=" << (vopd ? vopd : "default") << ")\n";
+    // Wide windows (R = 16, 32) and mixed-tail windowed entry points (launch_linear_rows_f32 / launch_linear_group_rows_f32):
+    // 0-ULP bitwise parity against single-row LinearF32 across model and edge shapes.
+    std::size_t wide_words = 0, wide_cases = 0;
+    for (const unsigned rows : {16U, 32U}) {
+        for (const auto& [w, o] : shapes) {
+            for (unsigned flavor = 0; flavor < 2U; ++flavor) {
+                for (unsigned input_flavor = 0; input_flavor < 3U; ++input_flavor) {
+                    wide_words += compare(s, rows, w, o, flavor, input_flavor, input_flavor == 0U);
+                    ++wide_cases;
+                }
+            }
+        }
+    }
+    for (const unsigned rows : {16U, 17U, 24U, 32U, 33U}) {
+        for (const auto& [w, o] : std::array<std::pair<std::uint32_t, std::uint32_t>, 5>{
+                 {{3072U, 1024U}, {1024U, 2048U}, {1568U, 33U}, {512U, 5U}, {256U, 64U}}}) {
+            wide_words += compare_windowed_linear(s, rows, w, o, 0U, 0U, true);
+            wide_words += compare_windowed_linear(s, rows, w, o, 1U, 2U, false);
+            wide_cases += 2U;
+        }
+        wide_words += compare_windowed_group(s, rows, 3072U, 1024U, 576U, 0U, 0U);
+        wide_words += compare_windowed_group(s, rows, 1568U, 64U, 32U, 1U, 2U);
+        wide_cases += 2U;
+    }
+    std::cout << "q8_rows stock sites wide (R=16/32 + windowed linear/group): " << wide_cases << " cases, " << wide_words
+              << " words bitwise == LinearF32 (STRIX_Q8_ROWS_WINDOW_MAX=" << q8_rows::q8_window_max_rows() << ")\n";
+    // Verify launch_linear_rows_f32 keeps IU4 copy dispatch active for R=16/32 (falls back to <= 8-row IU4 windows).
+    {
+        const Case c(3072U, 1024U, 0U, 16U, 0U);
+        const Iu4Copy copy(c);
+        const auto ref = rows_r1(c, 16U, true, s);
+        const auto before = q6p::iu4::launches.load();
+        check(hipMemsetAsync(c.y->p, 0xa5, c.y->bytes, s), "poison");
+        q8_rows::launch_linear_rows_f32(c.weights->as<const std::uint8_t>(), c.width, c.outputs, c.x->as<const float>(),
+                                        c.y->as<float>(), 16U, true, c.bias->as<const float>(), s);
+        check(hipStreamSynchronize(s), "sync");
+        require(q6p::iu4::launches.load() - before == 2U, "windowed R=16 with IU4 copy must dispatch <= 8-row IU4 windows");
+        require(c.y->words() == ref, "windowed R=16 IU4 copy differs from 1-row IU4");
+    }
     std::size_t iu4_words = 0;
     constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 5> iu4_shapes{{{3072U, 1024U}, {1024U, 2048U}, {3072U, 1088U},
         {1024U, 72U}, {2048U, 512U}}};
@@ -310,15 +421,17 @@ int main() try {
     if (::strix::levers::raw("STRIX_Q8_ROWS_BENCH")) {
         Buffer flush(256ULL << 20U);
         check(hipMemset(flush.p, 1, flush.bytes), "flush init");
-        constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 8> bench{{{3072U, 8192U}, {1024U, 8192U}, {8192U, 3072U},
-            {3072U, 1024U}, {3072U, 1536U}, {1536U, 3072U}, {3072U, 576U}, {6144U, 2560U}}};
+        constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 10> bench{{{3072U, 16384U}, {3072U, 8192U},
+            {1024U, 16384U}, {1024U, 8192U}, {8192U, 3072U}, {3072U, 1024U}, {3072U, 1536U}, {1536U, 3072U}, {3072U, 576U},
+            {6144U, 2560U}}};
         for (const bool cold : {false, true})
             for (const auto& [w, o] : bench) {
-                Case c(w, o, 0U, 8U, 0U);
+                Case c(w, o, 0U, 32U, 0U);
                 const double bytes = static_cast<double>(w / 32U) * o * 34.0;
-                std::cout << "BENCH " << (cold ? "cold" : "warm") << " " << w << "->" << o << " vopd=" << (vopd ? vopd : "default");
-                for (unsigned rows = 1U; rows <= 8U; ++rows) {
-                    const float us = median_us(c, rows, cold, flush, s);
+                std::cout << "BENCH " << (cold ? "cold" : "warm") << " " << w << "->" << o << " vopd=" << (vopd ? vopd : "default")
+                          << " win_max=" << q8_rows::q8_window_max_rows();
+                for (const unsigned rows : {1U, 2U, 4U, 8U, 16U, 32U}) {
+                    const float us = median_us(c, rows, cold, flush, s, true);
                     std::cout << " R" << rows << "=" << std::fixed << std::setprecision(1) << us << "us/" << std::setprecision(0)
                               << bytes / (static_cast<double>(us) * 1e3) << "GBs";
                 }
