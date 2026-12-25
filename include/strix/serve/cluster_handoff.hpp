@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace strix::serve {
 
@@ -35,6 +36,9 @@ struct ClusterReplicaPlan {
     }
 };
 
+// Maximum per-lane checkpoints carried in a single multi-lane handoff vote.
+inline constexpr std::uint32_t kMaxClusterHandoffLanes = 1024U;
+
 struct ClusterCheckpoint {
     std::uint64_t request = 0;
     std::uint64_t frontier = 0;      // number of committed positions
@@ -42,13 +46,14 @@ struct ClusterCheckpoint {
     std::uint64_t layout = 0;        // fully resident local weights and compatible state layout
     std::uint64_t state = 0;         // canonical KV, recurrent, conv and auxiliary state
     std::uint64_t continuation = 0;  // next input, sampling, RNG and drafter frontier
-    std::uint32_t lanes = 0;         // v1 supports an idle boundary or one complete replica
+    std::uint32_t lanes = 0;         // 0 = idle boundary, 1 = one active lane (v1 single-lane or per-lane entry)
+    std::uint32_t lane = 0;          // physical lane/slot index for per-lane checkpoints (0 in v1 single-lane)
     bool operator==(const ClusterCheckpoint&) const = default;
 
     // Zero denotes a missing receipt. Idle has no per-request payload.
     [[nodiscard]] bool complete() const noexcept {
         if (!execution || !layout) return false;
-        if (lanes == 0) return !request && !frontier && !state && !continuation;
+        if (lanes == 0) return !request && !frontier && !state && !continuation && lane == 0;
         return lanes == 1 && request && frontier && state && continuation;
     }
 };
@@ -66,6 +71,11 @@ struct ClusterHandoffHooks {
     void (*publish)(void*, ClusterOwnership, std::uint64_t) noexcept = nullptr;
     // Abort the link and wake all admission waiters. Never continue one-sided.
     std::function<void()> abort;
+    // Multi-lane v2 quiesce: returns one complete per-lane checkpoint per active
+    // lane (empty vector or a single idle checkpoint when idle; std::nullopt =
+    // not ready). When bound, enables zero-copy multi-lane splits (live >= 2)
+    // without draining to live <= 1. Takes precedence over quiesce if both are set.
+    std::function<std::optional<std::vector<ClusterCheckpoint>>(ClusterOwnership)> quiesce_lanes;
 };
 
 struct ClusterRejoin {
@@ -98,6 +108,7 @@ public:
         return std::chrono::milliseconds(heartbeat_ms_.load());
     }
     [[nodiscard]] std::uint32_t rank() const noexcept { return control_.rank(); }
+    [[nodiscard]] bool supports_multi_lane() const noexcept { return static_cast<bool>(hooks_.quiesce_lanes); }
     [[nodiscard]] Json status() const;
 
     // Admission thread on the leader. A remote admission forwards its intent
@@ -118,7 +129,9 @@ public:
 
     // Owner threads on both ranks, between complete steps only. A decline keeps
     // the previous ownership. A protocol or device error poisons the binding.
-    // Exactly two fixed control exchanges on success. Never copies state.
+    // Two fixed SwitchFrame exchanges on v1 single-lane/idle success, plus one
+    // bounded per-lane checkpoint vector exchange in phase 0 for multi-lane or
+    // non-zero-slot checkpoints. Never copies KV/state.
     // The leader supplies its exact live-lane count, independent of the graph
     // adapter's view. The follower has no scheduler for the leader's lanes.
     bool transition(ClusterOwnership target, const Exchange& exchange,
@@ -134,7 +147,7 @@ private:
     void commit(ClusterOwnership target, std::uint64_t epoch) noexcept;
     std::atomic<std::uint32_t> heartbeat_ms_{0};
     std::atomic<ClusterOwnership> ownership_{ClusterOwnership::joint};
-    std::atomic<std::uint64_t> epoch_{0}, splits_{0}, joins_{0}, declined_{0}, exchanges_{0};
+    std::atomic<std::uint64_t> epoch_{0}, splits_{0}, joins_{0}, declined_{0}, exchanges_{0}, control_tx_bytes_{0};
     std::timed_mutex admission_;
     mutable std::mutex mailbox_;
     std::function<void()> wake_owner_;

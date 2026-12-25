@@ -3536,6 +3536,412 @@ void run_handoff_failures() {
     }
 }
 
+// Multi-lane v2 switch fixture: emits one per-lane ClusterCheckpoint per active slot
+// via ClusterHandoffHooks::quiesce_lanes so a TP2 pair with replicated KV (live >= 2)
+// can validate and split immediately without waiting to drain to live <= 1.
+struct MultiLaneSwitchFixture {
+    FakeBackend device;
+    bool ready = true;
+    bool missing_state = false;
+    bool corrupt_lane = false;
+    std::uint32_t corrupt_index = 1U;
+    bool wrong_lane_id = false;
+    bool drop_last_lane = false;
+    bool bad_layout = false;
+    bool bad_lane_count_field = false;
+    std::uint64_t staged = 0, published = 0;
+    std::vector<ClusterCheckpoint> last_quiesce;
+    ReplicaOptions options;
+
+    MultiLaneSwitchFixture(QueueTransport& wire, std::uint32_t rank, std::uint32_t lanes = 4U,
+                           ClusterReplicaPlan plan = {11, 12, true, true, true})
+        : device(lanes, 16U, 23U) {
+        ClusterHandoffHooks hooks;
+        hooks.quiesce_lanes = [this](ClusterOwnership) -> std::optional<std::vector<ClusterCheckpoint>> {
+            if (!ready) return std::nullopt;
+            std::vector<ClusterCheckpoint> cps;
+            const auto& all = device.state();
+            for (std::uint32_t lane = 0; lane < all.size(); ++lane) {
+                const auto& ctx = all[lane];
+                if (ctx.empty()) continue;
+                std::uint64_t digest = 1U + lane;
+                for (auto v : ctx) digest = 37U * digest + v;
+                const std::uint64_t req = 100U + lane;
+                const std::uint64_t cont = 1U + next_id(ctx, 23U);
+                ClusterCheckpoint cp{req, ctx.size(), 11U, 12U, digest, cont, 1U, lane};
+                cps.push_back(cp);
+            }
+            if (drop_last_lane && !cps.empty()) cps.pop_back();
+            if (missing_state && !cps.empty()) cps.back().state = 0U;
+            if (corrupt_lane && corrupt_index < cps.size()) cps[corrupt_index].continuation += 1U;
+            if (wrong_lane_id && !cps.empty()) cps.back().lane += 1U;
+            if (bad_layout && !cps.empty()) cps.back().layout = 99U;
+            if (bad_lane_count_field && !cps.empty()) cps.back().lanes = 2U;
+            last_quiesce = cps;
+            return cps;
+        };
+        hooks.stage = [this](ClusterOwnership, std::uint64_t epoch) {
+            staged = epoch;
+            if (published + 1U != epoch) throw std::logic_error("multi-lane wrong publication");
+        };
+        hooks.context = this;
+        hooks.publish = [](void* context, ClusterOwnership, std::uint64_t epoch) noexcept {
+            static_cast<MultiLaneSwitchFixture*>(context)->published = epoch;
+        };
+        hooks.abort = [&wire] { wire.abort("multi-lane handoff aborted"); };
+        options.handoff = std::make_shared<ClusterHandoff>(rank, 456U, plan, wire, std::move(hooks));
+    }
+};
+
+// Dynamic Coordinator PR-2b: active live == 2 and live == 4 joint -> local splits succeed
+// immediately without drain stall, verify per-lane checkpoints on both ranks, and split
+// lanes across ranks with 0 B KV wire.
+void run_multi_lane_handoff() {
+    using namespace std::chrono_literals;
+    using Owner = ClusterOwnership;
+
+    for (const std::uint32_t width : {2U, 4U}) {
+        for (const bool deferred : {true, false}) {
+            Pair link;
+            MultiLaneSwitchFixture a(link.t0, 0U, 4U), b(link.t1, 1U, 4U);
+            a.options.local_ops = b.options.local_ops = deferred;
+            Follower follower;
+            follower.start(b.device, link.t1, b.options);
+            std::uint64_t tx = 0;
+            link.t0.tamper = [&](auto& m, auto) { tx += m.size(); };
+            {
+                ReplicatedCohort rep(a.device, link.t0, a.options);
+                CohortSessionHooks session;
+                GenerationQueue queue;
+                rep.bind_handoff(session, queue);
+                check(a.options.handoff->supports_multi_lane() && b.options.handoff->supports_multi_lane(),
+                      "multi-lane handoff advertises supports_multi_lane");
+
+                std::vector<std::vector<std::uint32_t>> expected(width);
+                for (std::uint32_t lane = 0; lane < width; ++lane) {
+                    expected[lane].resize(6U + lane * 3U);
+                    for (std::size_t k = 0; k < expected[lane].size(); ++k)
+                        expected[lane][k] = static_cast<std::uint32_t>((lane * 7U + k * 3U + 1U) % 23U);
+                    rep.prefill(lane, expected[lane], true);
+                }
+
+                // Decode 2 joint lockstep steps across all `width` active lanes.
+                for (int s = 0; s < 2; ++s) {
+                    std::vector<CohortGroup> groups;
+                    std::vector<std::uint32_t> tokens, top(width, 0U), accept(width, 1U);
+                    for (std::uint32_t lane = 0; lane < width; ++lane) {
+                        groups.push_back({lane, 1U, false, width});
+                        tokens.push_back(next_id(expected[lane], 23U));
+                    }
+                    rep.verify(groups, tokens, top);
+                    rep.commit(accept);
+                    for (std::uint32_t lane = 0; lane < width; ++lane) {
+                        expected[lane].push_back(tokens[lane]);
+                        check(top[lane] == next_id(expected[lane], 23U) && a.device.state()[lane] == expected[lane],
+                              "multi-lane joint step exact continuation");
+                    }
+                }
+
+                // Trigger joint -> local split while ALL `width` lanes are live (no drain stall!).
+                const auto before_split_tx = tx;
+                bool split_ok = false;
+                std::thread incoming([&] { split_ok = a.options.handoff->request(Owner::local, 5s); });
+                const auto until = std::chrono::steady_clock::now() + 5s;
+                while (!session.ownership_pending() && std::chrono::steady_clock::now() < until)
+                    std::this_thread::yield();
+                session.service_ownership(width);
+                incoming.join();
+
+                check(split_ok && a.options.handoff->ownership() == Owner::local &&
+                          b.options.handoff->wait_for(Owner::local, 5s) &&
+                          b.options.handoff->ownership() == Owner::local && a.published == 1U && b.published == 1U,
+                      "multi-lane active split succeeded immediately at live=" + std::to_string(width));
+                check(a.last_quiesce.size() == width && a.last_quiesce == b.last_quiesce,
+                      "both ranks matched identical per-lane checkpoint vectors at live=" + std::to_string(width));
+                // Control wire = kOpHandoff block + 2 SwitchFrames (112 B each) + width * LaneCheckpointWire (56 B).
+                const std::uint64_t expected_control_tx = kReplicaBlockWords * 4U + 2U * 112U + std::uint64_t{width} * 56U;
+                check(tx - before_split_tx == expected_control_tx,
+                      "multi-lane split sent exact control metadata only (0 B KV wire)");
+                for (std::uint32_t lane = 0; lane < width; ++lane)
+                    check(b.device.state()[lane] == expected[lane],
+                          "last deferred commit flushed on every lane before multi-lane split");
+
+                // Zero-copy lane split across ranks: rank 0 keeps [0, half), rank 1 keeps [half, width).
+                // Neither rank re-prefills or transfers KV over the wire (0 B wire!).
+                const std::uint32_t half = width / 2U;
+                const auto tx_after_split = tx;
+                const auto rounds_after_split = rep.rounds();
+                for (std::uint32_t lane = half; lane < width; ++lane) rep.release(lane);
+                for (std::uint32_t lane = 0; lane < half; ++lane) b.device.release(lane);
+
+                for (int s = 0; s < 3; ++s) {
+                    // Rank 0 decodes its half locally through ReplicatedCohort (0 B wire).
+                    {
+                        std::vector<CohortGroup> g0;
+                        std::vector<std::uint32_t> t0, top0(half, 0U), acc0(half, 1U);
+                        for (std::uint32_t lane = 0; lane < half; ++lane) {
+                            g0.push_back({lane, 1U, false, half});
+                            t0.push_back(next_id(expected[lane], 23U));
+                        }
+                        rep.verify(g0, t0, top0);
+                        rep.commit(acc0);
+                        for (std::uint32_t lane = 0; lane < half; ++lane) {
+                            expected[lane].push_back(t0[lane]);
+                            check(top0[lane] == next_id(expected[lane], 23U) && a.device.state()[lane] == expected[lane],
+                                  "rank 0 split-lane local decode exact continuation");
+                        }
+                    }
+                    // Rank 1 decodes its half locally directly from already-replicated KV (0 B wire).
+                    {
+                        std::vector<CohortGroup> g1;
+                        std::vector<std::uint32_t> t1, top1(width - half, 0U), acc1(width - half, 1U);
+                        for (std::uint32_t lane = half; lane < width; ++lane) {
+                            g1.push_back({lane, 1U, false, width - half});
+                            t1.push_back(next_id(expected[lane], 23U));
+                        }
+                        b.device.verify(g1, t1, top1);
+                        b.device.commit(acc1);
+                        for (std::uint32_t lane = half; lane < width; ++lane) {
+                            expected[lane].push_back(t1[lane - half]);
+                            check(top1[lane - half] == next_id(expected[lane], 23U) &&
+                                      b.device.state()[lane] == expected[lane],
+                                  "rank 1 split-lane local decode exact continuation from zero-copy replicated KV");
+                        }
+                    }
+                }
+                check(tx == tx_after_split && rep.rounds() == rounds_after_split,
+                      "DP2 split-lane decode on both ranks used 0 B wire");
+
+                // Stale multi-lane shadow cannot rejoin; once caught up on all active lanes, rejoin succeeds.
+                check(!rep.handoff(Owner::joint, half), "stale multi-lane shadow declined rejoin cleanly");
+                for (std::uint32_t lane = half; lane < width; ++lane) b.device.release(lane);
+                for (std::uint32_t lane = 0; lane < half; ++lane) b.device.prefill(lane, expected[lane], true);
+                check(rep.handoff(Owner::joint, half), "caught-up multi-lane shadow rejoined cleanly");
+                check(a.options.handoff->ownership() == Owner::joint &&
+                          b.options.handoff->wait_for(Owner::joint, 5s) &&
+                          b.options.handoff->ownership() == Owner::joint,
+                      "multi-lane rejoin restored joint ownership on both ranks");
+
+                const auto status = a.options.handoff->status();
+                check(status.find("splits")->as_int() == 1 && status.find("joins")->as_int() == 1 &&
+                          status.find("declined")->as_int() == 1 && status.find("state_tx_bytes")->as_int() == 0,
+                      "multi-lane handoff status reports 0 state_tx_bytes");
+                rep.close();
+            }
+            follower.thread.join();
+            check(follower.error.empty() && !follower.protocol_error, "multi-lane follower closed cleanly");
+        }
+    }
+
+    // Sparse non-zero physical slots (lanes {1, 3} active while {0, 2} idle, and single non-zero lane {2}).
+    {
+        Pair link;
+        MultiLaneSwitchFixture a(link.t0, 0U, 4U), b(link.t1, 1U, 4U);
+        Follower follower;
+        follower.start(b.device, link.t1, b.options);
+        {
+            ReplicatedCohort rep(a.device, link.t0, a.options);
+            const std::vector<std::uint32_t> p1{2, 4, 6}, p3{9, 11, 13, 15};
+            rep.prefill(1U, p1, true);
+            rep.prefill(3U, p3, true);
+            check(rep.handoff(Owner::local, 2U) && b.options.handoff->wait_for(Owner::local, 5s),
+                  "sparse multi-lane {1,3} split succeeded");
+            check(a.last_quiesce.size() == 2U && a.last_quiesce[0].lane == 1U && a.last_quiesce[1].lane == 3U &&
+                      a.last_quiesce == b.last_quiesce,
+                  "sparse multi-lane checkpoints preserved exact physical lane indices");
+            check(rep.handoff(Owner::joint, 2U) && b.options.handoff->wait_for(Owner::joint, 5s),
+                  "sparse multi-lane {1,3} rejoin succeeded");
+            rep.release(1U);
+            check(rep.handoff(Owner::local, 1U) && b.options.handoff->wait_for(Owner::local, 5s),
+                  "single non-zero slot {3} split succeeded");
+            check(a.last_quiesce.size() == 1U && a.last_quiesce[0].lane == 3U && a.last_quiesce == b.last_quiesce,
+                  "single non-zero slot checkpoint preserved physical lane index");
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty() && !follower.protocol_error, "sparse multi-lane follower closed cleanly");
+    }
+
+    // Backwards-compatibility: legacy v1 single-lane quiesce still declines live >= 2 with 0 wire bytes.
+    {
+        Pair link;
+        SwitchFixture a(link.t0, 0U), b(link.t1, 1U);
+        check(!a.options.handoff->supports_multi_lane() && !b.options.handoff->supports_multi_lane(),
+              "legacy single-lane handoff reports supports_multi_lane == false");
+        Follower follower;
+        follower.start(b.device, link.t1, b.options);
+        std::uint64_t tx = 0;
+        link.t0.tamper = [&](auto& m, auto) { tx += m.size(); };
+        {
+            ReplicatedCohort rep(a.device, link.t0, a.options);
+            const auto before = tx;
+            check(!rep.handoff(Owner::local, 2U) && !rep.handoff(Owner::local, 4U),
+                  "legacy single-lane handoff declines live >= 2");
+            check(tx == before && a.options.handoff->ownership() == Owner::joint,
+                  "legacy single-lane live >= 2 decline touches 0 wire bytes");
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty(), "legacy single-lane follower closed cleanly");
+    }
+}
+
+void run_multi_lane_handoff_failures() {
+    using namespace std::chrono_literals;
+    using Owner = ClusterOwnership;
+
+    // 0: per-lane continuation mismatch in lane 2 of 4-lane vector -> ProtocolError on both ranks
+    // 1: lane count mismatch (rank 0 reports 4 lanes, rank 1 reports 3) -> ProtocolError, no deadlock
+    // 2: lane index mismatch ({0,1} vs {0,2}) -> ProtocolError on both ranks
+    // 3: wire tamper of phase-0 LaneCheckpointWire payload -> ProtocolError + abort
+    // 4: bad layout in lane checkpoint -> ProtocolError
+    // 5: bad per-lane `lanes` count field (lanes == 2) -> ProtocolError
+    // 6: incomplete per-lane receipt (state == 0 on both ranks) -> clean decline, stays joint
+    for (unsigned mode = 0; mode < 7U; ++mode) {
+        Pair link;
+        const std::uint32_t width = (mode == 2U || mode == 3U) ? 2U : 4U;
+        MultiLaneSwitchFixture a(link.t0, 0U, 4U), b(link.t1, 1U, 4U);
+        if (mode == 0U) { b.corrupt_lane = true; b.corrupt_index = 2U; }
+        if (mode == 1U) b.drop_last_lane = true;
+        if (mode == 2U) b.wrong_lane_id = true;
+        if (mode == 3U) {
+            link.t0.tamper = [width](std::vector<std::byte>& bytes, std::uint64_t) {
+                if (bytes.size() == std::size_t{width} * 56U) bytes[56U] ^= std::byte{1};
+            };
+        }
+        if (mode == 4U) b.bad_layout = true;
+        if (mode == 5U) b.bad_lane_count_field = true;
+        if (mode == 6U) { a.missing_state = true; b.missing_state = true; }
+
+        Follower follower;
+        follower.start(b.device, link.t1, b.options);
+        bool lead_failed = false;
+        bool lead_protocol_error = false;
+        {
+            ReplicatedCohort rep(a.device, link.t0, a.options);
+            for (std::uint32_t lane = 0; lane < width; ++lane) {
+                const std::vector<std::uint32_t> p{1U + lane, 5U + lane, 9U + lane};
+                rep.prefill(lane, p, true);
+            }
+            try {
+                const bool ok = rep.handoff(Owner::local, width);
+                check(!ok, "multi-lane failure mode " + std::to_string(mode) + " must not commit");
+                if (mode == 6U) {
+                    check(a.options.handoff->ownership() == Owner::joint,
+                          "incomplete per-lane receipt declined cleanly without poisoning");
+                }
+                rep.close();
+            } catch (const strix::pair::ProtocolError&) {
+                lead_failed = true;
+                lead_protocol_error = true;
+            } catch (const std::exception&) {
+                lead_failed = true;
+            }
+        }
+        follower.thread.join();
+        if (mode == 6U) {
+            check(!lead_failed && follower.error.empty() && !a.published && !b.published &&
+                      a.options.handoff->ownership() == Owner::closed &&
+                      b.options.handoff->ownership() == Owner::closed,
+                  "multi-lane incomplete receipt declined cleanly and closed");
+        } else {
+            check(lead_failed && !a.published && !b.published,
+                  "multi-lane mismatch mode " + std::to_string(mode) + " failed closed without publishing");
+            check(a.options.handoff->ownership() == Owner::failed &&
+                      b.options.handoff->ownership() == Owner::failed,
+                  "multi-lane mismatch mode " + std::to_string(mode) + " poisoned both ranks to failed");
+            check(lead_protocol_error || follower.protocol_error,
+                  "multi-lane mismatch mode " + std::to_string(mode) + " reported ProtocolError");
+        }
+    }
+}
+
+#ifdef STRIX_TEST_LANE_HOME
+void run_multi_lane_session_split() {
+    using namespace std::chrono_literals;
+    Pair link;
+    MultiLaneSwitchFixture a(link.t0, 0U, 4U), b(link.t1, 1U, 4U);
+    Follower follower;
+    follower.start(b.device, link.t1, b.options);
+    {
+        ReplicatedCohort rep(a.device, link.t0, a.options);
+        CohortSessionHooks hooks;
+        hooks.arrival_gather = 0us;
+        GenerationQueue queue;
+        rep.bind_handoff(hooks, queue);
+        CohortConfig config;
+        config.context_draft = false;
+        CohortSession session(queue, rep, config, std::move(hooks));
+        session.set_fake_clock(1.0);
+        const auto jobs = requests(5, 23);
+        std::vector<std::shared_ptr<GenerationTicket>> tickets;
+        for (std::size_t i = 0; i < 4U; ++i) {
+            GenerationJob job;
+            job.prompt = jobs[i].prompt;
+            job.max_tokens = jobs[i].max_tokens;
+            job.stop_tokens = jobs[i].stop;
+            tickets.push_back(queue.submit(std::move(job)));
+        }
+        // Step until all 4 lanes are admitted AND prefilled (actively decoding in joint mode, no drain!).
+        const auto all_prefilled = [&] {
+            return std::ranges::all_of(a.device.state(), [](const auto& ctx) { return !ctx.empty(); });
+        };
+        for (int tick = 0; tick < 20 && (session.runtime().live() < 4U || !all_prefilled()); ++tick)
+            session.runtime().step(false);
+        check(session.runtime().live() == 4U && all_prefilled(), "multi-lane session reached live == 4 active decoding");
+
+        DeploymentCallbacks deployment;
+        deployment.execution_identity = [] { return "fixture"; };
+        ClusterAdmission incoming_control;
+        incoming_control.peer_instance = "leader";
+        incoming_control.timeout = 5s;
+        incoming_control.reserve = [](ClusterOwnership target, const HttpRequest&) -> std::shared_ptr<void> {
+            return target == ClusterOwnership::local ? std::make_shared<int>(1) : nullptr;
+        };
+        incoming_control.request_split = [&](auto timeout) {
+            return a.options.handoff->request(ClusterOwnership::local, timeout);
+        };
+        bind_cluster_admission(deployment, {"fixture", 1, 4, strix::profile::Name::standard, true, true},
+                               b.options.handoff, std::move(incoming_control));
+        ClusterLease grant;
+        std::thread incoming([&] { grant = deployment.cluster->acquire(false, "leader", {}); });
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (!a.options.handoff->pending() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+        // Single step services ownership split immediately at live == 4 without waiting to drain!
+        session.runtime().step(false);
+        incoming.join();
+        check(grant && grant.epoch == 1U && b.options.handoff->ownership() == ClusterOwnership::local &&
+                  a.options.handoff->ownership() == ClusterOwnership::local,
+              "CohortSession serviced live == 4 split immediately at next step without draining");
+        check(a.last_quiesce.size() == 4U && a.last_quiesce == b.last_quiesce,
+              "CohortSession live == 4 split matched all 4 per-lane checkpoints across ranks");
+        const auto rounds_after_split = rep.rounds();
+        for (std::uint32_t lane = 0; lane < 4U; ++lane) b.device.release(lane);
+        CohortDecoder peer(b.device, config);
+        peer.submit(jobs[4]);
+        for (int tick = 0; tick < 200 && (session.runtime().live() || !peer.idle()); ++tick) {
+            if (session.runtime().live()) session.runtime().step(false);
+            if (!peer.idle()) peer.step();
+        }
+        for (std::size_t i = 0; i < 4U; ++i) {
+            bool done = false;
+            const auto ids = tickets[i]->wait(0ms, done, false);
+            check(done && tickets[i]->error().empty() && ids == solo(jobs[i], 23),
+                  "CohortSession job " + std::to_string(i) + " matched solo IDs across live == 4 split");
+        }
+        const auto peer_out = peer.take_finished();
+        check(peer_out.size() == 1U && peer_out[0].ids == solo(jobs[4], 23),
+              "released peer completed local job with exact solo IDs");
+        check(rep.rounds() == rounds_after_split && queue.snapshot().completed == 4U,
+              "post-split live == 4 decode used 0 control rounds / 0 B wire");
+        queue.shutdown();
+        rep.close();
+    }
+    follower.thread.join();
+    check(follower.error.empty() && !follower.protocol_error, "multi-lane session split follower closed cleanly");
+}
+#endif
+
 // Rank 0's third control block carries a wrong round: rank 1 stops with a protocol error before applying it.
 void run_tamper() {
     Pair link;
@@ -3571,6 +3977,7 @@ int main() {
 #ifdef STRIX_TEST_LANE_HOME
     run_idle_handoff();
     run_session_split();
+    run_multi_lane_session_split();
     run_hy4_tp2_dual_role_handoff();
     run_pair_cohort_dual_follower_lifecycle();
 #endif
@@ -3578,6 +3985,8 @@ int main() {
     run_handoff(true);
     run_handoff(false);
     run_handoff_failures();
+    run_multi_lane_handoff();
+    run_multi_lane_handoff_failures();
     run_layer_slots();
     run_layer_units();
     run_identity(true, "local ops");

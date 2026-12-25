@@ -448,7 +448,7 @@ bool ReplicatedCohort::handoff(ClusterOwnership target, std::uint32_t live) {
     if (target != ClusterOwnership::joint && target != ClusterOwnership::local)
         throw std::invalid_argument("cohort replica: invalid ownership");
     if (target == options_.handoff->ownership()) return true;
-    if (live > 1) return false;
+    if (live > 1 && !options_.handoff->supports_multi_lane()) return false;
     detached_->set(false, round_);
     send(kOpHandoff, static_cast<std::uint32_t>(target), 0U, {});
     bool changed = false;
