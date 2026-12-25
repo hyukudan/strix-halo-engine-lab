@@ -4,8 +4,12 @@
 #include "strix/attn/group_indexer.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hy4/presets.hpp"
+#include "strix/q8_0_rule.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/confined_file.hpp"
+#include "strix/weight/formats/ieee_half.hpp"
+#include "strix/weight/formats/int4_g128.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/shard_name.hpp"
 
 #include <cuda_runtime.h>
@@ -15,6 +19,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -154,6 +159,129 @@ std::uint64_t align_up(std::uint64_t v, std::uint64_t a) {
 
 std::string blk(std::uint32_t layer, std::string_view suffix) {
     return "blk." + std::to_string(layer) + "." + std::string(suffix);
+}
+
+std::string moe_scale_tensor_name(std::string_view weight_name) {
+    if (weight_name.ends_with(".weight")) {
+        return std::string(weight_name.substr(0U, weight_name.size() - 7U)) + ".scales";
+    }
+    return std::string(weight_name) + ".scales";
+}
+
+bool quantize_group_f32_to_int4_g128(const float* src, std::uint8_t* dst) noexcept {
+    namespace g128 = ::strix::weight::int4_g128;
+    namespace sf = ::strix::weight::scalar_float;
+
+    float max_abs = 0.0F;
+    for (std::uint32_t j = 0U; j < g128::kGroupSize; ++j) {
+        const float v = src[j];
+        if (!g128::is_finite_f32(v)) return false;
+        const float a = std::fabs(v);
+        if (a > max_abs) max_abs = a;
+    }
+    const float scale = max_abs / static_cast<float>(g128::kQMax);
+    if (!g128::is_finite_f32(scale)) return false;
+    if (scale <= 0.0F) {
+        g128::write_u32_le(dst, 0U);
+        for (std::uint32_t w = 0U; w < g128::kWordsPerGroup; ++w) {
+            g128::write_u32_le(dst + 4U + w * 4U, 0x88888888U);
+        }
+        return true;
+    }
+    const double inv_scale = 1.0 / static_cast<double>(scale);
+    g128::write_u32_le(dst, sf::f2u(scale));
+    for (std::uint32_t w = 0U; w < g128::kWordsPerGroup; ++w) {
+        int q[8];
+        for (unsigned j = 0U; j < 8U; ++j) {
+            const long long rounded = std::llround(static_cast<double>(src[w * 8U + j]) * inv_scale);
+            const long long clamped = std::clamp<long long>(rounded, g128::kQMin, g128::kQMax);
+            q[j] = static_cast<int>(clamped);
+        }
+        g128::write_u32_le(dst + 4U + w * 4U, g128::pack_8_signed(q));
+    }
+    return true;
+}
+
+TensorEncoding resolve_head_encoding(TensorEncoding enc, std::uint32_t ggml_type) noexcept {
+    if (enc == TensorEncoding::bf16 || ggml_type == dfly::kGgmlBf16) return TensorEncoding::bf16;
+    if (enc == TensorEncoding::f32 || ggml_type == dfly::kGgmlF32) return TensorEncoding::f32;
+    if (enc == TensorEncoding::q8_0 || ggml_type == dfly::kGgmlQ8_0) return TensorEncoding::q8_0;
+    return TensorEncoding::ggml_raw;
+}
+
+std::size_t source_group_bytes_for_head(TensorEncoding enc) noexcept {
+    namespace g128 = ::strix::weight::int4_g128;
+    switch (enc) {
+    case TensorEncoding::bf16: return g128::kGroupSize * 2U;                                          // 256 B
+    case TensorEncoding::f32:  return g128::kGroupSize * 4U;                                          // 512 B
+    case TensorEncoding::q8_0: return (g128::kGroupSize / q8_0::group_values) * q8_0::block_bytes;    // 136 B
+    default: return 0U;
+    }
+}
+
+bool quantize_encoded_groups_to_int4_g128(TensorEncoding enc,
+                                          std::span<const std::uint8_t> src,
+                                          std::span<std::uint8_t> dst) noexcept {
+    switch (enc) {
+    case TensorEncoding::bf16: return quantize_bf16_to_int4_g128(src, dst);
+    case TensorEncoding::f32: {
+        if (src.size() % sizeof(float) != 0U) return false;
+        const std::size_t elems = src.size() / sizeof(float);
+        namespace g128 = ::strix::weight::int4_g128;
+        namespace sf = ::strix::weight::scalar_float;
+        if (elems % g128::kGroupSize != 0U) return false;
+        const std::size_t groups = elems / g128::kGroupSize;
+        if (dst.size() != groups * g128::kRowBlockBytes) return false;
+        float grp[g128::kGroupSize];
+        for (std::size_t g = 0U; g < groups; ++g) {
+            const std::uint8_t* p = src.data() + g * g128::kGroupSize * sizeof(float);
+            for (std::uint32_t j = 0U; j < g128::kGroupSize; ++j) {
+                grp[j] = sf::u2f(g128::read_u32_le(p + j * sizeof(float)));
+            }
+            if (!quantize_group_f32_to_int4_g128(grp, dst.data() + g * g128::kRowBlockBytes)) return false;
+        }
+        return true;
+    }
+    case TensorEncoding::q8_0: return quantize_q8_0_to_int4_g128(src, dst);
+    default: return false;
+    }
+}
+
+bool quantize_encoded_groups_parallel(TensorEncoding enc,
+                                      std::span<const std::uint8_t> src,
+                                      std::span<std::uint8_t> dst,
+                                      unsigned threads) {
+    namespace g128 = ::strix::weight::int4_g128;
+    const std::size_t src_gbytes = source_group_bytes_for_head(enc);
+    if (src_gbytes == 0U || src.size() % src_gbytes != 0U) return false;
+    const std::size_t groups = src.size() / src_gbytes;
+    if (dst.size() != groups * g128::kRowBlockBytes) return false;
+    if (groups == 0U) return true;
+    if (threads <= 1U || groups < 8192U) {
+        return quantize_encoded_groups_to_int4_g128(enc, src, dst);
+    }
+    const unsigned workers = static_cast<unsigned>(std::min<std::size_t>(threads, groups / 4096U));
+    if (workers <= 1U) {
+        return quantize_encoded_groups_to_int4_g128(enc, src, dst);
+    }
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> pool;
+    pool.reserve(workers);
+    const std::size_t per = (groups + workers - 1U) / workers;
+    for (unsigned t = 0U; t < workers; ++t) {
+        const std::size_t g0 = std::size_t{t} * per;
+        const std::size_t g1 = std::min(groups, g0 + per);
+        if (g0 >= g1) continue;
+        pool.emplace_back([&, g0, g1] {
+            const auto s_sub = src.subspan(g0 * src_gbytes, (g1 - g0) * src_gbytes);
+            const auto d_sub = dst.subspan(g0 * g128::kRowBlockBytes, (g1 - g0) * g128::kRowBlockBytes);
+            if (!quantize_encoded_groups_to_int4_g128(enc, s_sub, d_sub)) {
+                ok.store(false, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
+    return ok.load(std::memory_order_relaxed);
 }
 
 bool tensor_in_depth(std::string_view name, std::uint32_t depth) {
@@ -350,6 +478,85 @@ dfly::Geometry resolve_dfly_geometry(const std::filesystem::path& shard,
 }
 
 }  // namespace
+
+// ---- INT4 g128 quantization & split-scale helpers ----
+
+bool quantize_f32_to_int4_g128(std::span<const float> src, std::span<std::uint8_t> out_blocks) noexcept {
+    namespace g128 = ::strix::weight::int4_g128;
+    if (src.size() % g128::kGroupSize != 0U) return false;
+    const std::size_t groups = src.size() / g128::kGroupSize;
+    if (out_blocks.size() != groups * g128::kRowBlockBytes) return false;
+    for (std::size_t g = 0U; g < groups; ++g) {
+        if (!quantize_group_f32_to_int4_g128(src.data() + g * g128::kGroupSize,
+                                             out_blocks.data() + g * g128::kRowBlockBytes)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool quantize_bf16_to_int4_g128(std::span<const std::uint8_t> src_bf16_bytes,
+                                std::span<std::uint8_t> out_blocks) noexcept {
+    namespace g128 = ::strix::weight::int4_g128;
+    namespace sf = ::strix::weight::scalar_float;
+    constexpr std::size_t kGroupBf16Bytes = g128::kGroupSize * 2U;
+    if (src_bf16_bytes.size() % kGroupBf16Bytes != 0U) return false;
+    const std::size_t groups = src_bf16_bytes.size() / kGroupBf16Bytes;
+    if (out_blocks.size() != groups * g128::kRowBlockBytes) return false;
+    float grp[g128::kGroupSize];
+    for (std::size_t g = 0U; g < groups; ++g) {
+        const std::uint8_t* p = src_bf16_bytes.data() + g * kGroupBf16Bytes;
+        for (std::uint32_t j = 0U; j < g128::kGroupSize; ++j) {
+            grp[j] = sf::u2f(std::uint32_t{g128::read_u16_le(p + j * 2U)} << 16U);
+        }
+        if (!quantize_group_f32_to_int4_g128(grp, out_blocks.data() + g * g128::kRowBlockBytes)) return false;
+    }
+    return true;
+}
+
+bool quantize_q8_0_to_int4_g128(std::span<const std::uint8_t> src_q8_bytes,
+                                std::span<std::uint8_t> out_blocks) noexcept {
+    namespace g128 = ::strix::weight::int4_g128;
+    constexpr std::size_t kQ8BlocksPerGroup = g128::kGroupSize / q8_0::group_values;  // 4
+    constexpr std::size_t kGroupQ8Bytes = kQ8BlocksPerGroup * q8_0::block_bytes;      // 136
+    if (src_q8_bytes.size() % kGroupQ8Bytes != 0U) return false;
+    const std::size_t groups = src_q8_bytes.size() / kGroupQ8Bytes;
+    if (out_blocks.size() != groups * g128::kRowBlockBytes) return false;
+    float grp[g128::kGroupSize];
+    for (std::size_t g = 0U; g < groups; ++g) {
+        const std::uint8_t* base = src_q8_bytes.data() + g * kGroupQ8Bytes;
+        for (std::size_t b = 0U; b < kQ8BlocksPerGroup; ++b) {
+            const std::uint8_t* blk_p = base + b * q8_0::block_bytes;
+            const float d = ::strix::weight::ieee_half::decode(g128::read_u16_le(blk_p));
+            if (!g128::is_finite_f32(d)) return false;
+            const std::size_t dst_off = b * q8_0::group_values;
+            for (std::uint32_t j = 0U; j < q8_0::group_values; ++j) {
+                const auto q = static_cast<std::int8_t>(blk_p[2U + j]);
+                grp[dst_off + j] = d * static_cast<float>(q);
+            }
+        }
+        if (!quantize_group_f32_to_int4_g128(grp, out_blocks.data() + g * g128::kRowBlockBytes)) return false;
+    }
+    return true;
+}
+
+bool split_int4_g128_blocks(std::span<const std::uint8_t> interleaved_blocks,
+                            std::span<std::uint8_t> out_nibbles,
+                            std::span<float> out_scales) noexcept {
+    namespace g128 = ::strix::weight::int4_g128;
+    namespace sf = ::strix::weight::scalar_float;
+    if (interleaved_blocks.size() % g128::kRowBlockBytes != 0U) return false;
+    const std::size_t groups = interleaved_blocks.size() / g128::kRowBlockBytes;
+    if (out_nibbles.size() != groups * g128::kCodeBytesPerGroup || out_scales.size() != groups) return false;
+    for (std::size_t g = 0U; g < groups; ++g) {
+        const std::uint8_t* src = interleaved_blocks.data() + g * g128::kRowBlockBytes;
+        const float scale = sf::u2f(g128::read_u32_le(src));
+        if (!g128::is_finite_f32(scale)) return false;
+        out_scales[g] = scale;
+        std::memcpy(out_nibbles.data() + g * g128::kCodeBytesPerGroup, src + 4U, g128::kCodeBytesPerGroup);
+    }
+    return true;
+}
 
 // ---- DeviceArena ----
 
@@ -649,6 +856,11 @@ void Hy4CudaForwardScaffold::bind_trunk_views(std::uint32_t active_layers) {
             lw.ffn_gate_exps = req(blk(l, "ffn_gate_exps.weight"));
             lw.ffn_up_exps = req(blk(l, "ffn_up_exps.weight"));
             lw.ffn_down_exps = req(blk(l, "ffn_down_exps.weight"));
+            if (summary_.moe_split_scales) {
+                lw.ffn_gate_exps_scales = req(blk(l, "ffn_gate_exps.scales"));
+                lw.ffn_up_exps_scales = req(blk(l, "ffn_up_exps.scales"));
+                lw.ffn_down_exps_scales = req(blk(l, "ffn_down_exps.scales"));
+            }
         }
 
         if (lw.has_engram) {
@@ -711,7 +923,7 @@ void Hy4CudaForwardScaffold::bind_dfly_views() {
         d.hc_up = req("dfly.hc_up");
         d.hc_down = req("dfly.hc_down");
     }
-    if (d.geometry.has_logit_correction) {
+    if (dfly_uses_logit_correction(d.geometry)) {
         d.lc_hnorm = req("dfly.lc_hnorm");
         d.lc_enorm = req("dfly.lc_enorm");
         d.lc_gate_h = req("dfly.lc_gate_h");
@@ -724,6 +936,10 @@ void Hy4CudaForwardScaffold::bind_dfly_views() {
     }
     if (d.geometry.has_own_lm_head) {
         d.lm_head = req("dfly.lm_head");
+    }
+    d.lm_head_int4 = opt("dfly.lm_head_int4");
+    if (summary_.dfly_int4_head && d.lm_head_int4 == nullptr) {
+        throw std::runtime_error("hy4 cuda loader: missing required DFly2 tensor dfly.lm_head_int4");
     }
     if (d.has_confidence) {
         d.confidence_weight = req("dfly.confidence.weight");
@@ -797,14 +1013,44 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
         (options.depth > 0U && options.depth < out->config_.layers) ? options.depth : out->config_.layers;
 
     // 3. Filter trunk tensors, plan 256-byte aligned slab arena, and commit device allocations.
-    std::vector<const TensorDesc*> wanted;
+    namespace g128 = ::strix::weight::int4_g128;
+    const bool moe_split_scales = ::strix::envcfg::flag("STRIX_HY4_MOE_SPLIT_SCALES", options.moe_split_scales);
+    sum.moe_split_scales = moe_split_scales;
+
+    struct TrunkPlanEntry {
+        const TensorDesc* desc = nullptr;
+        std::size_t main_res_idx = 0U;
+        std::size_t scale_res_idx = std::numeric_limits<std::size_t>::max();
+        std::uint64_t main_bytes = 0ULL;
+        std::uint64_t scale_bytes = 0ULL;
+    };
+    std::vector<TrunkPlanEntry> wanted;
     wanted.reserve(source->tensors().size());
     std::vector<std::uint64_t> sizes;
-    sizes.reserve(source->tensors().size());
+    sizes.reserve(source->tensors().size() * (moe_split_scales ? 2U : 1U));
     for (const auto& desc : source->tensors()) {
         if (!tensor_in_depth(desc.name, options.depth)) continue;
-        wanted.push_back(&desc);
-        sizes.push_back(desc.byte_size);
+        TrunkPlanEntry entry{};
+        entry.desc = &desc;
+        if (moe_split_scales && desc.encoding == TensorEncoding::int4_g128) {
+            if (desc.byte_size % g128::kRowBlockBytes != 0ULL || desc.dims.empty() ||
+                (desc.dims[0] % g128::kGroupSize != 0ULL)) {
+                throw std::runtime_error("hy4 cuda loader: cannot split int4_g128 scales for misaligned tensor " +
+                                         desc.name);
+            }
+            const std::uint64_t total_groups = desc.byte_size / g128::kRowBlockBytes;
+            entry.main_bytes = total_groups * g128::kCodeBytesPerGroup;
+            entry.scale_bytes = total_groups * sizeof(float);
+            entry.main_res_idx = sizes.size();
+            sizes.push_back(entry.main_bytes);
+            entry.scale_res_idx = sizes.size();
+            sizes.push_back(entry.scale_bytes);
+        } else {
+            entry.main_bytes = desc.byte_size;
+            entry.main_res_idx = sizes.size();
+            sizes.push_back(desc.byte_size);
+        }
+        wanted.push_back(entry);
         accumulate_encoding(sum, desc);
     }
 
@@ -815,12 +1061,22 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
     sum.trunk_slabs = out->trunk_arena_.slab_count();
 
     std::vector<std::uint8_t*> dst_ptrs(wanted.size(), nullptr);
-    out->tensors_.reserve(wanted.size() + 128U);
+    std::vector<std::uint8_t*> scale_dst_ptrs(wanted.size(), nullptr);
+    out->tensors_.reserve(wanted.size() * (moe_split_scales ? 2U : 1U) + 128U);
     for (std::size_t i = 0; i < wanted.size(); ++i) {
-        void* ptr = out->trunk_arena_.resolve(reservations[i]);
+        const auto& e = wanted[i];
+        const auto& d = *e.desc;
+        void* ptr = out->trunk_arena_.resolve(reservations[e.main_res_idx]);
         dst_ptrs[i] = static_cast<std::uint8_t*>(ptr);
-        const auto& d = *wanted[i];
-        out->tensors_.emplace(d.name, DeviceTensor{d.name, ptr, d.encoding, d.ggml_type, d.dims, d.byte_size});
+        out->tensors_.emplace(d.name, DeviceTensor{d.name, ptr, d.encoding, d.ggml_type, d.dims, e.main_bytes});
+        if (e.scale_res_idx != std::numeric_limits<std::size_t>::max()) {
+            void* sptr = out->trunk_arena_.resolve(reservations[e.scale_res_idx]);
+            scale_dst_ptrs[i] = static_cast<std::uint8_t*>(sptr);
+            std::vector<std::uint64_t> sdims = d.dims;
+            sdims[0] /= g128::kGroupSize;
+            const std::string sname = moe_scale_tensor_name(d.name);
+            out->tensors_.emplace(sname, DeviceTensor{sname, sptr, TensorEncoding::f32, 0U, std::move(sdims), e.scale_bytes});
+        }
     }
 
     // 4. Parallel streaming upload: each worker owns a double-buffered pinned host staging ring + CUDA stream
@@ -835,7 +1091,7 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
     std::vector<std::size_t> order(wanted.size());
     for (std::size_t i = 0; i < wanted.size(); ++i) order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-        return wanted[a]->byte_size > wanted[b]->byte_size;
+        return wanted[a].desc->byte_size > wanted[b].desc->byte_size;
     });
 
     std::atomic<std::size_t> next_idx{0};
@@ -847,24 +1103,100 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
         try {
             cuda_check(cudaSetDevice(options.device_index), "worker cudaSetDevice");
             PinnedUploadRing ring(options.staging_bytes_per_thread);
+            std::vector<std::uint8_t> nibble_buf;
+            std::vector<float> scale_buf;
+            std::array<std::uint8_t, g128::kRowBlockBytes> carry{};
             for (;;) {
                 if (failed.load(std::memory_order_relaxed)) break;
                 const std::size_t pos = next_idx.fetch_add(1U, std::memory_order_relaxed);
                 if (pos >= order.size()) break;
                 const std::size_t idx = order[pos];
-                const auto& desc = *wanted[idx];
+                const auto& desc = *wanted[idx].desc;
                 std::uint8_t* dst = dst_ptrs[idx];
+                std::uint8_t* scale_dst = scale_dst_ptrs[idx];
                 std::uint64_t written = 0;
+                std::size_t carry_len = 0U;
+                std::uint64_t groups_uploaded = 0ULL;
                 source->stream_tensor(desc.name, [&](std::uint64_t offset, std::span<const std::uint8_t> chunk) {
                     if (offset > desc.byte_size || chunk.size() > desc.byte_size - offset) {
                         throw std::runtime_error("hy4 cuda loader: streamed chunk out of range for " + desc.name);
                     }
-                    if (!chunk.empty()) {
+                    if (chunk.empty()) return;
+                    if (scale_dst == nullptr) {
                         ring.upload(dst + offset, chunk);
                         written += chunk.size();
+                        return;
                     }
+                    // Opt-in split-scale int4_g128 path: de-interleave 68 B/group -> 64 B nibbles + 4 B FP32 scale.
+                    if (carry_len == 0U && (offset % g128::kRowBlockBytes == 0ULL) &&
+                        (chunk.size() % g128::kRowBlockBytes == 0U)) {
+                        const std::uint64_t group0 = offset / g128::kRowBlockBytes;
+                        const std::size_t ngroups = chunk.size() / g128::kRowBlockBytes;
+                        nibble_buf.resize(ngroups * g128::kCodeBytesPerGroup);
+                        scale_buf.resize(ngroups);
+                        if (!split_int4_g128_blocks(chunk, nibble_buf, scale_buf)) {
+                            throw std::runtime_error("hy4 cuda loader: failed to split int4_g128 blocks for " + desc.name);
+                        }
+                        ring.upload(dst + group0 * g128::kCodeBytesPerGroup, nibble_buf);
+                        ring.upload(scale_dst + group0 * sizeof(float),
+                                    std::span<const std::uint8_t>(
+                                        reinterpret_cast<const std::uint8_t*>(scale_buf.data()),
+                                        ngroups * sizeof(float)));
+                        written += chunk.size();
+                        groups_uploaded += ngroups;
+                        return;
+                    }
+                    if (offset != written) {
+                        throw std::runtime_error("hy4 cuda loader: non-contiguous unaligned int4_g128 chunk for " +
+                                                 desc.name);
+                    }
+                    std::size_t cur_off = 0U;
+                    if (carry_len > 0U) {
+                        const std::size_t need = g128::kRowBlockBytes - carry_len;
+                        const std::size_t take = std::min(need, chunk.size());
+                        std::memcpy(carry.data() + carry_len, chunk.data(), take);
+                        carry_len += take;
+                        cur_off += take;
+                        if (carry_len == g128::kRowBlockBytes) {
+                            std::array<std::uint8_t, g128::kCodeBytesPerGroup> one_nib{};
+                            float one_scale = 0.0F;
+                            if (!split_int4_g128_blocks(carry, one_nib, std::span<float>(&one_scale, 1U))) {
+                                throw std::runtime_error("hy4 cuda loader: failed to split carried int4_g128 block for " +
+                                                         desc.name);
+                            }
+                            ring.upload(dst + groups_uploaded * g128::kCodeBytesPerGroup, one_nib);
+                            ring.upload(scale_dst + groups_uploaded * sizeof(float),
+                                        std::span<const std::uint8_t>(
+                                            reinterpret_cast<const std::uint8_t*>(&one_scale), sizeof(float)));
+                            ++groups_uploaded;
+                            carry_len = 0U;
+                        }
+                    }
+                    const std::size_t rem = chunk.size() - cur_off;
+                    const std::size_t full_groups = rem / g128::kRowBlockBytes;
+                    if (full_groups > 0U) {
+                        const std::size_t full_bytes = full_groups * g128::kRowBlockBytes;
+                        nibble_buf.resize(full_groups * g128::kCodeBytesPerGroup);
+                        scale_buf.resize(full_groups);
+                        if (!split_int4_g128_blocks(chunk.subspan(cur_off, full_bytes), nibble_buf, scale_buf)) {
+                            throw std::runtime_error("hy4 cuda loader: failed to split int4_g128 chunk for " + desc.name);
+                        }
+                        ring.upload(dst + groups_uploaded * g128::kCodeBytesPerGroup, nibble_buf);
+                        ring.upload(scale_dst + groups_uploaded * sizeof(float),
+                                    std::span<const std::uint8_t>(
+                                        reinterpret_cast<const std::uint8_t*>(scale_buf.data()),
+                                        full_groups * sizeof(float)));
+                        groups_uploaded += full_groups;
+                        cur_off += full_bytes;
+                    }
+                    const std::size_t tail = chunk.size() - cur_off;
+                    if (tail > 0U) {
+                        std::memcpy(carry.data(), chunk.data() + cur_off, tail);
+                        carry_len = tail;
+                    }
+                    written += chunk.size();
                 });
-                if (written != desc.byte_size) {
+                if (written != desc.byte_size || carry_len != 0U) {
                     throw std::runtime_error("hy4 cuda loader: incomplete stream for " + desc.name);
                 }
             }
@@ -916,9 +1248,10 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
         bool shared_base_head = false;
         const auto geo = resolve_dfly_geometry(dfly_path, options.checkpoint_path, out->config_, shared_base_head);
         const std::uint32_t first_block = out->config_.layers + 1U;
-        const bool use_lc = !geo.has_hidden_correction && geo.has_logit_correction;
+        const bool use_lc = dfly_uses_logit_correction(geo);
         const bool full_lc = use_lc && ::strix::envcfg::flag("STRIX_HY4_DFLY_FULL_LC", true);
         const bool native_lc_int4 = full_lc && options.dfly_format == dfly::PackFormat::q8_0;
+        const bool want_int4_draft_head = ::strix::envcfg::flag("STRIX_HY4_DFLY_INT4_HEAD", options.dfly_int4_head);
         auto weights = dfly::shard_weights(dfly_path);
         auto pack = dfly::build_pack(geo, *weights, first_block, options.dfly_format, options.dfly_confidence,
                                      native_lc_int4);
@@ -958,9 +1291,55 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
         const auto t_dp1 = std::chrono::steady_clock::now();
         sum.dfly_pack_seconds = std::chrono::duration<double>(t_dp1 - t_dp0).count();
 
+        // Optional compact int4_g128 draft head view (STRIX_HY4_DFLY_INT4_HEAD=1, default false):
+        // quantizes the shared base (or private DFly2) lm_head into 68 B/group int4_g128 (~197 MB vs 742 MB BF16,
+        // saving ~545 MB reads per DFly2 block) in bounded host chunks and stores it in dfly_arena_.
+        std::uint64_t int4_head_bytes = 0ULL;
+        std::uint64_t int4_head_cols = 0ULL;
+        std::uint64_t int4_head_rows = 0ULL;
+        TensorEncoding int4_head_src_enc = TensorEncoding::ggml_raw;
+        std::size_t int4_head_private_idx = std::numeric_limits<std::size_t>::max();
+        if (want_int4_draft_head) {
+            int4_head_cols = out->config_.hidden;
+            int4_head_rows = out->config_.vocab;
+            if (int4_head_cols == 0ULL || (int4_head_cols % g128::kGroupSize != 0ULL) || int4_head_rows == 0ULL) {
+                throw std::runtime_error("hy4 cuda loader: STRIX_HY4_DFLY_INT4_HEAD requires hidden % 128 == 0");
+            }
+            int4_head_bytes = int4_head_rows * g128::row_block_bytes(static_cast<std::size_t>(int4_head_cols));
+            if (geo.has_own_lm_head) {
+                for (std::size_t i = 0U; i < upload_tensors.size(); ++i) {
+                    if (upload_tensors[i].name == "dfly.lm_head") {
+                        int4_head_private_idx = i;
+                        int4_head_src_enc = resolve_head_encoding(TensorEncoding::ggml_raw, upload_tensors[i].ggml_type);
+                        break;
+                    }
+                }
+                if (int4_head_private_idx == std::numeric_limits<std::size_t>::max() ||
+                    source_group_bytes_for_head(int4_head_src_enc) == 0U) {
+                    throw std::runtime_error(
+                        "hy4 cuda loader: STRIX_HY4_DFLY_INT4_HEAD requires BF16/F32/Q8_0 dfly.lm_head");
+                }
+            } else {
+                const auto* base_head = source->find("output.weight");
+                if (!base_head) {
+                    throw std::runtime_error("hy4 cuda loader: STRIX_HY4_DFLY_INT4_HEAD missing base output.weight");
+                }
+                int4_head_src_enc = resolve_head_encoding(base_head->encoding, base_head->ggml_type);
+                const std::size_t src_gbytes = source_group_bytes_for_head(int4_head_src_enc);
+                const std::uint64_t expected_src_bytes =
+                    int4_head_rows * (int4_head_cols / g128::kGroupSize) * src_gbytes;
+                if (src_gbytes == 0U || base_head->byte_size != expected_src_bytes) {
+                    throw std::runtime_error(
+                        "hy4 cuda loader: STRIX_HY4_DFLY_INT4_HEAD requires BF16/F32/Q8_0 base output.weight");
+                }
+            }
+        }
+
         std::vector<std::uint64_t> dfly_sizes;
-        dfly_sizes.reserve(upload_tensors.size());
+        dfly_sizes.reserve(upload_tensors.size() + (want_int4_draft_head ? 1U : 0U));
         for (const auto& pt : upload_tensors) dfly_sizes.push_back(pt.bytes.size());
+        const std::size_t int4_head_res_idx = dfly_sizes.size();
+        if (want_int4_draft_head) dfly_sizes.push_back(int4_head_bytes);
         const auto dfly_res = out->dfly_arena_.plan(dfly_sizes, options.max_slab_bytes, 256ULL);
         out->dfly_arena_.commit();
         sum.dfly_requested_bytes = out->dfly_arena_.requested_bytes();
@@ -1002,6 +1381,80 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
             out->tensors_.emplace(pt.name, DeviceTensor{pt.name, dst, enc, pt.ggml_type, pt.dims, pt.bytes.size()});
             sum.dfly.bytes += pt.bytes.size();
             ++sum.dfly.tensors;
+        }
+        if (want_int4_draft_head) {
+            auto* head_dst = static_cast<std::uint8_t*>(out->dfly_arena_.resolve(dfly_res[int4_head_res_idx]));
+            const std::size_t src_gbytes = source_group_bytes_for_head(int4_head_src_enc);
+            constexpr std::size_t kBatchGroups = 65536U;  // ~16 MiB BF16 -> 4.45 MiB int4_g128 staging
+            const std::size_t batch_src_bytes = kBatchGroups * src_gbytes;
+            std::vector<std::uint8_t> out_chunk;
+            std::uint64_t dst_off = 0ULL;
+
+            const auto flush_groups = [&](std::span<const std::uint8_t> grp_src) {
+                const std::size_t ngroups = grp_src.size() / src_gbytes;
+                if (ngroups == 0U) return;
+                out_chunk.resize(ngroups * g128::kRowBlockBytes);
+                if (!quantize_encoded_groups_parallel(int4_head_src_enc, grp_src, out_chunk, n_threads)) {
+                    throw std::runtime_error("hy4 cuda loader: non-finite weight while quantizing dfly.lm_head_int4");
+                }
+                if (dst_off > int4_head_bytes || out_chunk.size() > int4_head_bytes - dst_off) {
+                    throw std::runtime_error("hy4 cuda loader: dfly.lm_head_int4 upload overflow");
+                }
+                ring.upload(head_dst + dst_off, out_chunk);
+                dst_off += out_chunk.size();
+            };
+
+            if (int4_head_private_idx != std::numeric_limits<std::size_t>::max()) {
+                const auto& src_bytes = upload_tensors[int4_head_private_idx].bytes;
+                if (src_bytes.size() % src_gbytes != 0U) {
+                    throw std::runtime_error("hy4 cuda loader: misaligned dfly.lm_head bytes for int4_g128 draft head");
+                }
+                for (std::size_t pos = 0U; pos < src_bytes.size(); pos += batch_src_bytes) {
+                    const std::size_t n = std::min(batch_src_bytes, src_bytes.size() - pos);
+                    flush_groups(std::span<const std::uint8_t>(src_bytes.data() + pos, n));
+                }
+            } else {
+                std::vector<std::uint8_t> stage;
+                stage.reserve(batch_src_bytes + src_gbytes);
+                std::uint64_t expected_in_off = 0ULL;
+                source->stream_tensor("output.weight", [&](std::uint64_t offset, std::span<const std::uint8_t> chunk) {
+                    if (offset != expected_in_off) {
+                        throw std::runtime_error(
+                            "hy4 cuda loader: non-contiguous output.weight stream while building dfly.lm_head_int4");
+                    }
+                    expected_in_off += chunk.size();
+                    if (chunk.empty()) return;
+                    const std::size_t old_sz = stage.size();
+                    stage.resize(old_sz + chunk.size());
+                    std::memcpy(stage.data() + old_sz, chunk.data(), chunk.size());
+                    if (stage.size() >= batch_src_bytes) {
+                        const std::size_t full_bytes = (stage.size() / src_gbytes) * src_gbytes;
+                        flush_groups(std::span<const std::uint8_t>(stage.data(), full_bytes));
+                        const std::size_t tail = stage.size() - full_bytes;
+                        if (tail > 0U) {
+                            std::memmove(stage.data(), stage.data() + full_bytes, tail);
+                        }
+                        stage.resize(tail);
+                    }
+                });
+                if (!stage.empty()) {
+                    if (stage.size() % src_gbytes != 0U) {
+                        throw std::runtime_error("hy4 cuda loader: misaligned trailing output.weight bytes");
+                    }
+                    flush_groups(stage);
+                }
+            }
+            if (dst_off != int4_head_bytes) {
+                throw std::runtime_error("hy4 cuda loader: incomplete dfly.lm_head_int4 quantization");
+            }
+            out->tensors_.emplace(
+                "dfly.lm_head_int4",
+                DeviceTensor{"dfly.lm_head_int4", head_dst, TensorEncoding::int4_g128, dfly::kGgmlInt4G128,
+                             {int4_head_cols, int4_head_rows}, int4_head_bytes});
+            sum.dfly.bytes += int4_head_bytes;
+            ++sum.dfly.tensors;
+            sum.dfly_int4_head = true;
+            sum.dfly_int4_head_bytes = int4_head_bytes;
         }
         ring.sync();
         const auto t_du1 = std::chrono::steady_clock::now();

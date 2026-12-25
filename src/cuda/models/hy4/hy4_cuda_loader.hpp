@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -165,6 +166,14 @@ struct Hy4CudaLayerWeights {
     const DeviceTensor* engram_hc_scale = nullptr;    // F32  {hidden, 4}
     const DeviceTensor* engram_lookup_norm = nullptr; // F32  {edim, eheads}
     const DeviceTensor* engram_pre_gamma = nullptr;   // F32  {hidden}
+
+    // Optional separated-scale INT4 g128 MoE companion planes (opt-in via STRIX_HY4_MOE_SPLIT_SCALES=1 or
+    // LoaderOptions::moe_split_scales). When enabled, ffn_{gate,up,down}_exps hold 64 B-aligned packed nibble
+    // planes [E, rows, groups * 64 B] (0% 32 B sector splits) and these tensors hold contiguous FP32 scales
+    // [E, rows, groups] at 0 B net VRAM overhead (in-place load-time repack).
+    const DeviceTensor* ffn_gate_exps_scales = nullptr;  // F32 {latent/128, expert_ff, experts}
+    const DeviceTensor* ffn_up_exps_scales = nullptr;    // F32 {latent/128, expert_ff, experts}
+    const DeviceTensor* ffn_down_exps_scales = nullptr;  // F32 {expert_ff/128, latent, experts}
 };
 
 struct Hy4CudaDflyLayerWeights {
@@ -232,6 +241,11 @@ struct Hy4CudaDflyWeights {
     const DeviceTensor* lm_head = nullptr;
     const DeviceTensor* confidence_weight = nullptr;
     const DeviceTensor* confidence_bias_tensor = nullptr;
+
+    // Optional compact int4_g128 (68 B/group) draft head view quantized from the shared base (or private) lm_head
+    // (opt-in via STRIX_HY4_DFLY_INT4_HEAD=1 or LoaderOptions::dfly_int4_head; ~197 MB vs 742 MB BF16,
+    // saving ~545 MB reads per DFly2 block with 0 B VRAM/host overhead when default-off).
+    const DeviceTensor* lm_head_int4 = nullptr;
 };
 
 struct EncodingStats {
@@ -293,6 +307,11 @@ struct LoadSummary {
     std::uint64_t host_rss_after = 0;
     std::uint64_t host_peak_rss = 0;
     std::uint64_t host_avail_after = 0;
+
+    // Optional opt-in loader views/layouts (all default-off).
+    bool dfly_int4_head = false;
+    std::uint64_t dfly_int4_head_bytes = 0;
+    bool moe_split_scales = false;
 
     [[nodiscard]] std::uint64_t total_resident_bytes() const noexcept {
         return trunk_requested_bytes + dfly_requested_bytes;
@@ -387,7 +406,39 @@ struct LoaderOptions {
     std::size_t staging_bytes_per_thread = 8ULL << 20U;  // Double-buffered pinned host staging per worker
     std::uint64_t max_slab_bytes = 2ULL << 30U;          // Max bytes per cudaMalloc slab
     std::uint32_t depth = 0;                             // 0 = all layers; >0 = first N layers (dev smoke)
+    bool dfly_int4_head = false;                         // Opt-in compact int4_g128 DFly2 draft head (env STRIX_HY4_DFLY_INT4_HEAD)
+    bool moe_split_scales = false;                       // Opt-in 64 B-aligned nibbles + separate FP32 scales (env STRIX_HY4_MOE_SPLIT_SCALES)
 };
+
+// Canonical DFly2 logit-correction activation predicate (Carbon P3-3):
+// shared by load-time [lc_gate; lc_up] row splitting, lc_slot_scale host copy, and bind_dfly_views().
+[[nodiscard]] constexpr bool dfly_uses_logit_correction(const dfly::Geometry& geo) noexcept {
+    return !geo.has_hidden_correction && geo.has_logit_correction;
+}
+
+// Quantizes row-major FP32 weights (`groups * 128` elements) into native 68 B/group symmetric int4_g128
+// row-blocks (4 B LE FP32 scale = max_abs / 7.0F + 64 B packed offset-8 nibbles in [-7, +7]).
+// Returns false on size mismatch or any non-finite input weight.
+[[nodiscard]] bool quantize_f32_to_int4_g128(std::span<const float> src,
+                                             std::span<std::uint8_t> out_blocks) noexcept;
+
+// Quantizes row-major IEEE BF16 weights (`groups * 128` little-endian uint16_t values) into native 68 B/group
+// symmetric int4_g128 row-blocks. Preserves exact FP32 group scales (including sub-FP16 BF16).
+// Returns false on size mismatch or any non-finite input weight.
+[[nodiscard]] bool quantize_bf16_to_int4_g128(std::span<const std::uint8_t> src_bf16_bytes,
+                                              std::span<std::uint8_t> out_blocks) noexcept;
+
+// Quantizes row-major GGML Q8_0 weights (`groups * 4` 34-byte blocks = `groups * 128` elements) into native
+// 68 B/group symmetric int4_g128 row-blocks. Returns false on size mismatch or any non-finite block scale.
+[[nodiscard]] bool quantize_q8_0_to_int4_g128(std::span<const std::uint8_t> src_q8_bytes,
+                                              std::span<std::uint8_t> out_blocks) noexcept;
+
+// De-interleaves native 68 B/group int4_g128 row-blocks ([4 B LE FP32 scale | 64 B packed nibbles] x groups)
+// into 64 B-aligned nibble planes (`out_nibbles`, 64 B/group) and contiguous FP32 scales (`out_scales`,
+// 1 float/group). Bitwise lossless (0 ULP); returns false on size mismatch or non-finite scale.
+[[nodiscard]] bool split_int4_g128_blocks(std::span<const std::uint8_t> interleaved_blocks,
+                                          std::span<std::uint8_t> out_nibbles,
+                                          std::span<float> out_scales) noexcept;
 
 // Computes exact Hy4 / Hy4.1 KV + compressed-indexer cache bytes for (context, max_rows), matching
 // strix::hy4::hipbind::layer_caches() (2 B/elem BF16 latent + token-key ring + group-key cache).
@@ -443,7 +494,9 @@ public:
     [[nodiscard]] engram::RowReader* engram_reader() const noexcept { return engram_reader_.get(); }
     [[nodiscard]] const DeviceTensor* find_tensor(std::string_view name) const noexcept;
     [[nodiscard]] bool has_dfly() const noexcept { return dfly_.has_value(); }
+    [[nodiscard]] bool has_dfly_int4_head() const noexcept { return dfly_.has_value() && dfly_->lm_head_int4 != nullptr; }
     [[nodiscard]] bool has_engram() const noexcept { return !engram_tables_.empty(); }
+    [[nodiscard]] bool moe_split_scales() const noexcept { return summary_.moe_split_scales; }
 
     void release() noexcept;
 
