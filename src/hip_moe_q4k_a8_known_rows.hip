@@ -3463,20 +3463,39 @@ void detail::enqueue_prefill_int4_g128(const Request& request,const PrefillRows&
     if(blocks==0U||blocks>csr_mw_blocks_max())
         throw std::invalid_argument("A8 prefill int4_g128 CSR multi-CTA block count out of range");
     const bool use_wmma=(form!=0);
-    // STRIX_PREFILL_INT4_G128_WMMA_BATCH: 64 (default ON, 0-ULP bit-exact 32-row LDS stage / 64-row CSR batch),
-    // 32, or 16 (incumbent rollback).
+    // STRIX_PREFILL_INT4_G128_WMMA_BATCH: 64 (default ON, 0-ULP bit-exact 64-row K-tiled LDS stage / 64-row CSR batch),
+    // 32 (32-row LDS stage), or 16 (incumbent rollback).
     static const unsigned int4_wmma_cap=[]{
         const unsigned v=strix::envcfg::number<unsigned>("STRIX_PREFILL_INT4_G128_WMMA_BATCH",64U,16U,64U);
         if(v!=16U&&v!=32U&&v!=64U)
             throw std::invalid_argument("STRIX_PREFILL_INT4_G128_WMMA_BATCH must be 16, 32 or 64");
         return v;
     }();
+    // STRIX_PREFILL_INT4_G128_STAGE64: 1 (default ON: K-tiled 64-row stage64<24> with 1.0x weight reads),
+    // 0 (rollback to 32-row stage32<16> with 2x weight reads for batches > 32).
+    static const bool int4_wmma_stage64=strix::envcfg::flag("STRIX_PREFILL_INT4_G128_STAGE64",true,strix::EnvFlagMatch::exact);
     const unsigned cap=use_wmma?int4_wmma_cap:8U;
     detail::enqueue_prefill_csr(rows,count,shape.experts,shape.top_k,cap,stream,false,false,"A8 prefill CSR (int4_g128)");
     prefill_stage_reached(1U,stream);
     const unsigned batches=std::min(assignments,shape.experts+(assignments+cap-1U)/cap);
     if(use_wmma) {
-        if(cap>wmma_batch&&shape.hidden<=c1_max_rows&&shape.hidden%256U==0U) {
+        if(cap>2U*wmma_batch&&cap<=4U*wmma_batch&&int4_wmma_stage64&&shape.hidden%256U==0U) {
+            constexpr unsigned Waves=16U;
+            const dim3 project_grid(shape.rows/(8U*Waves),batches);
+            const dim3 down_grid(shape.hidden/(16U*Waves),batches);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_int4_g128_stage64<Waves>),
+                project_grid,dim3(32U*Waves),0,stream,gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 stage64 gate/up");
+            prefill_stage_reached(2U,stream);
+            const auto launch_down=[&]<bool Round,bool Compact=false>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma_int4_g128_stage64<Waves,Round,Compact>),
+                    down_grid,dim3(32U*Waves),0,stream,down_weights,rows,shape.hidden,shape.rows);
+            };
+            if(rows.route_bf16) launch_down.template operator()<false,true>();
+            else if(rows.rawdots_bf16) launch_down.template operator()<true>();
+            else launch_down.template operator()<false>();
+            hip_check(hipGetLastError(),"A8 prefill WMMA int4_g128 stage64 down");
+        } else if(cap>wmma_batch&&shape.hidden<=c1_max_rows&&shape.hidden%256U==0U) {
             constexpr unsigned Waves=16U;
             const dim3 project_grid(shape.rows/(8U*Waves),batches);
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_int4_g128_stage32<Waves>),
