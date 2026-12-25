@@ -122,6 +122,7 @@ private:
     struct Counters {
         std::uint64_t forwarded = 0, failed = 0, by_session = 0, by_prefix = 0, by_load = 0, refused = 0, unverified = 0;
         std::uint64_t by_fanout = 0;   // session deletes sent here as one of every healthy replica
+        std::uint64_t prefix_evictions_synced = 0; // /api/status prefix_cache eviction epoch syncs applied
     };
     struct Placed {
         std::size_t replica = kNoReplica;
@@ -145,6 +146,8 @@ private:
     Placed place(RouteRequest& route, std::uint64_t excluded, std::optional<std::uint64_t> turn = {},
                  AdmissionDrain* drain = nullptr);
     void capacity_changed();  // caller holds mutex_: wakes the admission queue in step with the change
+    // Caller holds mutex_: detect prefix_cache eviction epoch changes on a live worker and drop stale prefix affinity.
+    void sync_prefix_evictions(std::size_t replica, const ReplicaState& prev, const ReplicaState& next);
     [[nodiscard]] std::uint64_t kv_bytes_per_token() const;  // caller holds mutex_
     ReplicaState probe(std::size_t replica, const std::string& connect_host) const;
 

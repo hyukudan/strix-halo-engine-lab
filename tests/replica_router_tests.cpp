@@ -1698,6 +1698,78 @@ void n_node_prefix_stickiness_and_heterogeneous_cluster() {
     hrouter.finished(b, req, {true});
 }
 
+void prefix_eviction_status_parsing_and_forget_all() {
+    // 1. Backwards-compatible status without prefix_cache leaves epoch 0 and empty eviction lists.
+    const auto legacy = replica_state_from_status(
+        R"({"state":"ready","worker_instance_id":"w0","capacity":{"slots_total":4,"slots_busy":0,"queue_depth":0}})");
+    require(legacy && legacy->healthy && legacy->prefix_eviction_epoch == 0U &&
+            legacy->evicted_prefix_chains.empty() && legacy->evicted_prefix_prompts.empty() &&
+            !legacy->prefix_full_invalidation, "legacy status without prefix_cache parses cleanly");
+
+    // 2. Exact 64-bit chain hashes (> 2^53) and hex digests parse without double-precision truncation.
+    const std::uint64_t hi_hash = 0xFEDCBA9876543211ULL;
+    const std::uint64_t hex_hash = 0x0123456789ABCDEFULL;
+    const std::string body =
+        "{\"state\":\"ready\",\"worker_instance_id\":\"w0\","
+        "\"capacity\":{\"slots_total\":4,\"slots_busy\":0,\"queue_depth\":0},"
+        "\"prefix_cache\":{\"eviction_epoch\":7,"
+        "\"evicted_chains\":[" + std::to_string(hi_hash) + ",0],"
+        "\"evicted_digests\":[\"0x0123456789abcdef\",\"fedcba9876543211\",\"raw-prompt-key\"],"
+        "\"full_invalidation\":false}}";
+    const auto parsed = replica_state_from_status(body);
+    require(parsed && parsed->healthy && parsed->prefix_eviction_epoch == 7U && !parsed->prefix_full_invalidation,
+            "prefix_cache epoch and flags parsed");
+    require(parsed->evicted_prefix_chains.size() == 3U &&
+            parsed->evicted_prefix_chains[0] == hi_hash &&
+            parsed->evicted_prefix_chains[1] == hex_hash &&
+            parsed->evicted_prefix_chains[2] == hi_hash,
+            "64-bit chain hashes and hex digests parsed bit-exact without double loss");
+    require(parsed->evicted_prefix_prompts.size() == 1U &&
+            parsed->evicted_prefix_prompts[0] == "raw-prompt-key",
+            "non-hex digest preserved as prompt key");
+
+    // 3. prefix_chain_hashes returns all full-block hashes; forget_all_prefixes clears prefixes
+    //    on the target replica while keeping named sessions and EWMA estimates intact.
+    ReplicaRouterOptions opts;
+    opts.affinity_entries = 128;
+    opts.block_bytes = 64;
+    opts.work = WorkPolicy::priced;
+    opts.estimator_warmup_samples = 0;
+    ReplicaRouter router(3, opts);
+
+    std::vector<ReplicaState> st(3, replica(0));
+    const std::string pA = prompt('A', 4, 'x', 4);
+    const std::string pB = prompt('B', 4, 'y', 4);
+    const auto chainsA = router.prefix_chain_hashes(pA);
+    require(chainsA.size() == 4U && chainsA.back() == router.prefix_hash(pA),
+            "prefix_chain_hashes matches block depth and deepest prefix_hash");
+
+    RouteRequest reqA = request(pA, "sess-0");
+    reqA.prompt_tokens = 256;
+    reqA.estimated_tokens = 320;
+    require(router.place(reqA, st, 0b110ULL) == 0, "seed pA and sess-0 on worker 0");
+    router.first_token(0, reqA, 50.0);
+    router.finished(0, reqA, {true, 100.0, 11});
+    const double ewma_before = router.ewma_ms_per_token(0);
+    require(ewma_before > 0.0, "worker 0 EWMA populated");
+
+    RouteRequest reqB = request(pB);
+    require(router.place(reqB, st, 0b110ULL) == 0, "seed pB on worker 0");
+    router.finished(0, reqB);
+    require(router.matching_blocks(pA, 0) == 4 && router.matching_blocks(pB, 0) == 4, "both prompts tracked on worker 0");
+
+    // Targeted forget via full chain hash list clears only pA.
+    for (const std::uint64_t h : chainsA) router.forget_prefix(h, 0);
+    require(router.matching_blocks(pA, 0) == 0 && router.matching_blocks(pB, 0) == 4,
+            "targeted forget_prefix drops only pA");
+
+    // forget_all_prefixes clears remaining pB on worker 0 without touching sess-0 or EWMA.
+    router.forget_all_prefixes(0);
+    require(router.matching_blocks(pB, 0) == 0, "forget_all_prefixes drops remaining prefix chains on worker 0");
+    require(router.session_replica("sess-0") == 0, "forget_all_prefixes preserves named session binding");
+    require(router.ewma_ms_per_token(0) == ewma_before, "forget_all_prefixes preserves decode EWMA");
+}
+
 } // namespace
 
 int main() {
@@ -1738,6 +1810,7 @@ int main() {
         session_escape_when_full();
         prefix_table_associative_and_forget();
         n_node_prefix_stickiness_and_heterogeneous_cluster();
+        prefix_eviction_status_parsing_and_forget_all();
     } catch (const std::exception& e) {
         std::cerr << "replica_router_tests: " << e.what() << "\n";
         return 1;

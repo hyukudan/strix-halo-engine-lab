@@ -49,6 +49,12 @@ struct ReplicaState {
     bool joint = false;
     Json cluster_status{};            // whitelisted physical counters from the last probe
     std::uint64_t phase_prompt_rows = 0; // zero or absent = no effective phase-program bound
+    // Additive prefix-cache eviction telemetry from /api/status (`prefix_cache`).
+    // Monotonic per worker incarnation; 0 when unpublished or no eviction has occurred.
+    std::uint64_t prefix_eviction_epoch = 0;
+    std::vector<std::uint64_t> evicted_prefix_chains{};
+    std::vector<std::string> evicted_prefix_prompts{};
+    bool prefix_full_invalidation = false;
 };
 
 // A pair binding is all-or-nothing. Plain replicas have no group, and a
@@ -213,8 +219,12 @@ public:
     // A replica evicted a cached prefix: drop its affinity for one block hash or for every block of `prompt_bytes`.
     void forget_prefix(std::uint64_t prefix_hash, std::size_t replica) noexcept;
     void forget_prefix(std::string_view prompt_bytes, std::size_t replica) noexcept;
+    // Drop all cached prefix affinity for `replica` while preserving active sessions and speed estimators.
+    void forget_all_prefixes(std::size_t replica) noexcept;
     // Chain hash of the deepest full block of `prompt_bytes`, or 0 when shorter than block_bytes (for forget_prefix).
     [[nodiscard]] std::uint64_t prefix_hash(std::string_view prompt_bytes) const noexcept;
+    // All full-block chain hashes of `prompt_bytes` in block order (matching `forget_prefix`).
+    [[nodiscard]] std::vector<std::uint64_t> prefix_chain_hashes(std::string_view prompt_bytes) const;
 
     // The session is known to live on `replica` (a session command it answered with success): later requests of
     // the session return there. For front ends; place() binds the session of every generation itself.

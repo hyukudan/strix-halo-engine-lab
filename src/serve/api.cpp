@@ -3652,7 +3652,27 @@ struct ApiService::Impl {
         }
         // Same slot source as the status_data route below: status_slots is capacity metadata without slot headers.
         deployment_status(out, config.deployment, queue, config.status_slots.value_or(config.http_slots));
+        append_prefix_cache_status(out);
         return out;
+    }
+    void append_prefix_cache_status(Json& out) const {
+        if (!out.is_object() || out.find("prefix_cache") || !config.prefix_cache_provider) return;
+        const auto pc = config.prefix_cache_provider();
+        if (!pc) return;
+        Json p = Json::object();
+        p.set("eviction_epoch", Json(pc->eviction_epoch));
+        Json chains = Json::array();
+        for (const std::uint64_t h : pc->evicted_chains) {
+            if (h != 0U) chains.push(Json(h));
+        }
+        p.set("evicted_chains", std::move(chains));
+        Json digests = Json::array();
+        for (const auto& d : pc->evicted_digests) {
+            if (!d.empty()) digests.push(Json(d));
+        }
+        p.set("evicted_digests", std::move(digests));
+        if (pc->full_invalidation) p.set("full_invalidation", Json(true));
+        out.set("prefix_cache", std::move(p));
     }
     std::string metrics() {
         const auto q = queue.snapshot();
@@ -3829,7 +3849,10 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             bool keyed = true;
             try { impl.authorize(request); } catch (const ApiError&) { keyed = false; }
             auto data = impl.config.status_data ? impl.config.status_data(impl.queue.snapshot(), impl.queue.stopping(), detail) : impl.status(keyed);
-            if (impl.config.status_data) deployment_status(data, impl.config.deployment, impl.queue, impl.config.status_slots.value_or(impl.config.http_slots));
+            if (impl.config.status_data) {
+                deployment_status(data, impl.config.deployment, impl.queue, impl.config.status_slots.value_or(impl.config.http_slots));
+                impl.append_prefix_cache_status(data);
+            }
             // STRIX_SERVE_RECEIPT=1: the engine's cycle ledger (tools/serve_bench.py finds it by its schema value).
             if (cycle_receipt_enabled() && data.is_object() && cycle_ledger().totals().cycles) data.set("cycle_ledger", parse_json(cycle_ledger().json()));
             // Shared power view (sources, latest stored reading, totals since start); absent with STRIX_POWER_SAMPLER=0.
