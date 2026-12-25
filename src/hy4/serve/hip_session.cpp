@@ -453,6 +453,7 @@ struct SlotService {
 };
 class PairStage {
 public:
+    static constexpr std::uint32_t kMaxSlotWindow = rows::kMaxVerifyRows;
     explicit PairStage(hb::Forward& forward)
         : forward_(forward), prefill_cap_(forward.prompt_windows() ? forward.max_positions() : rows::kMaxVerifyRows) {}
 

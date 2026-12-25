@@ -63,7 +63,11 @@ int main(int argc, char** argv) {
             else if (a == "--profile") profile = next();
             else if (a == "--dfly") dfly = next();
             else if (a == "--prompt-rows") prompt_rows_cli = static_cast<std::uint32_t>(std::stoul(next()));
-            else if (a == "--head-q8") head_q8_cli = next() == "1";
+            else if (a == "--head-q8") {
+                const auto v = next();
+                if (v != "0" && v != "1") throw std::invalid_argument("--head-q8 0|1");
+                head_q8_cli = v == "1";
+            }
             else if (a == "--wide") force_wide = true;
             else return false;
             return true;
@@ -80,6 +84,7 @@ int main(int argc, char** argv) {
             std::string part;
             while (std::getline(ss, part, ',')) if (!part.empty()) opt.parts.emplace_back(part);
         }
+        if (opt.parts.empty()) throw std::invalid_argument("--model must list at least one GGUF part");
         opt.context = static_cast<std::uint32_t>(std::max<std::uint64_t>(o.max_pos, cb::longest_prompt(reqs) + o.max_tokens + 64U));
         const std::uint32_t default_prompt_rows = profile == "exact" ? 0U
             : std::min<std::uint32_t>(4096U, opt.context >= 16U ? (opt.context & ~7U) : 0U);

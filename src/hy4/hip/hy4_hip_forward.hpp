@@ -64,7 +64,7 @@ struct ForwardOptions {
     bool moe_route_bf16 = false;
     std::string decode_q6;                     // FAST decode_q6 classes ("" off): lossy 6-bit Q6P32 copies made at load (q6p requantizer)
     std::uint32_t verify_rows = 0;             // rows of a verify pass; rings sized for them; 0 = none
-    bool wide_cohort = false;                 // larger shared verify arena, used by whole-model serving only
+    bool wide_cohort = false;                 // larger shared verify arena for multi-slot cohorts (C9..C64)
     bool nextn = false;                        // also load the pack's next-token (MTP) block: nextn_rows() (whole-model rank)
     bool prompt_hidden = false;                // allocate prompt-hidden workspace without nextn/dfly (TP2 ring follower)
     NextnHead nextn_head = NextnHead::q4;      // the drafts' head (want_top of nextn_rows)

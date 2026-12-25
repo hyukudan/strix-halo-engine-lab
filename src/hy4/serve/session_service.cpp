@@ -355,7 +355,7 @@ ServedDecode served_decode(const Options& options, const PackFacts& pack) {
     const auto decision = served_speculation(options, pack);
     // Disabling drafts can decline mixed speculation. It cannot shrink an
     // admitted target-only batch below the number of independent anchors.
-    const bool pair_wide = options.pair_cut != 0U && options.slots > hipbind::rows::kMaxVerifyRows;
+    const bool pair_wide = options.pair_cut != 0U && options.lane_speculation && options.slots > hipbind::rows::kMaxVerifyRows;
     const bool wide = pair_wide || (options.lane_speculation && options.slots > 1U && options.pair_cut == 0U &&
         (!options.mixed_rounds.requested || decision.enabled || options.slots > hipbind::rows::kMaxVerifyRows));
     const auto rows = pair_wide ? options.slots
