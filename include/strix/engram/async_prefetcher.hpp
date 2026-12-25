@@ -1,0 +1,439 @@
+#pragma once
+
+// Reusable, header-only asynchronous Engram prefetcher for HIP and CUDA model runtimes.
+//
+// Provides one persistent background worker thread with a bounded FIFO request queue,
+// per-layer completion waits (`wait_for_layer(layer)`), speculative/full cancellation
+// (`cancel()`, `cancel_speculative()`), exception propagation to the waiting layer,
+// and clean RAII join on destruction.
+//
+// Typical decode/verify usage:
+//   1. At step start (before layer 0), enqueue layer prefetches in ascending layer order:
+//        prefetcher.prefetch({.layer = 1,  .pos0 = p0, .rows = R, .speculative = spec});
+//        prefetcher.prefetch({.layer = 11, .pos0 = p0, .rows = R, .speculative = spec});
+//        ...
+//   2. Immediately before Engram layer L consumes its pinned host buffer:
+//        prefetcher.wait_for_layer(L);
+//   3. On rollback or error unwind, call `cancel()` (or hold `AsyncPrefetcher::IdleGuard`)
+//      so no background read touches caller-owned token arrays or pinned staging buffers.
+//
+// Vendor-free, host-only: zero HIP, CUDA, or model-specific headers.
+
+#include <algorithm>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+
+namespace strix::engram {
+
+struct PrefetchKey {
+    std::uint32_t layer = 0U;
+    std::uint32_t pos0 = 0U;
+    std::uint32_t rows = 0U;
+    bool speculative = false;
+    std::uint64_t tag = 0ULL;
+
+    bool operator==(const PrefetchKey&) const = default;
+};
+
+struct AsyncPrefetcherStats {
+    std::uint64_t submitted = 0ULL;
+    std::uint64_t completed = 0ULL;
+    std::uint64_t cancelled = 0ULL;
+    std::uint64_t failed = 0ULL;
+    std::size_t pending = 0U;
+    bool in_flight = false;
+    bool started = false;
+};
+
+class AsyncPrefetcher {
+public:
+    using FetchFn = std::function<void(const PrefetchKey&)>;
+
+    static constexpr std::size_t kDefaultQueueDepth = 16U;
+
+    // RAII guard that ensures all queued/in-flight reads finish before caller-owned buffers unwind.
+    class IdleGuard {
+    public:
+        explicit IdleGuard(AsyncPrefetcher* prefetcher = nullptr, bool cancel_pending = false) noexcept
+            : prefetcher_(prefetcher), cancel_pending_(cancel_pending) {}
+        IdleGuard(const IdleGuard&) = delete;
+        IdleGuard& operator=(const IdleGuard&) = delete;
+        IdleGuard(IdleGuard&& other) noexcept
+            : prefetcher_(std::exchange(other.prefetcher_, nullptr)),
+              cancel_pending_(other.cancel_pending_) {}
+        IdleGuard& operator=(IdleGuard&& other) noexcept {
+            if (this != &other) {
+                release();
+                prefetcher_ = std::exchange(other.prefetcher_, nullptr);
+                cancel_pending_ = other.cancel_pending_;
+            }
+            return *this;
+        }
+        ~IdleGuard() noexcept { release(); }
+
+        void dismiss() noexcept { prefetcher_ = nullptr; }
+
+    private:
+        void release() noexcept {
+            if (!prefetcher_) return;
+            if (cancel_pending_) {
+                prefetcher_->cancel(true);
+            } else {
+                prefetcher_->wait_idle_noexcept();
+            }
+            prefetcher_ = nullptr;
+        }
+
+        AsyncPrefetcher* prefetcher_ = nullptr;
+        bool cancel_pending_ = false;
+    };
+
+    explicit AsyncPrefetcher(std::size_t max_queue_depth = kDefaultQueueDepth)
+        : max_queue_depth_(validate_depth(max_queue_depth)) {}
+
+    explicit AsyncPrefetcher(FetchFn default_fetcher, std::size_t max_queue_depth = kDefaultQueueDepth)
+        : default_fetcher_(std::move(default_fetcher)),
+          max_queue_depth_(validate_depth(max_queue_depth)) {}
+
+    ~AsyncPrefetcher() noexcept { stop(); }
+
+    AsyncPrefetcher(const AsyncPrefetcher&) = delete;
+    AsyncPrefetcher& operator=(const AsyncPrefetcher&) = delete;
+
+    // Enqueues `key` using the default fetcher bound at construction.
+    // Blocks if the bounded queue is full until space is available (or throws if stopped).
+    // Returns a strictly increasing request ticket (> 0).
+    std::uint64_t prefetch(PrefetchKey key) {
+        if (!default_fetcher_) {
+            throw std::invalid_argument("engram AsyncPrefetcher: no default fetcher configured");
+        }
+        return prefetch(key, default_fetcher_);
+    }
+
+    // Enqueues `key` with an explicit fetch callback taking `const PrefetchKey&`.
+    std::uint64_t prefetch(PrefetchKey key, FetchFn work) {
+        if (!work) {
+            throw std::invalid_argument("engram AsyncPrefetcher: empty fetch callback");
+        }
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_space_.wait(lock, [this] { return stopping_ || queue_.size() < max_queue_depth_; });
+        if (stopping_) {
+            throw std::logic_error("engram AsyncPrefetcher: cannot prefetch after stop");
+        }
+        return enqueue_locked(key, std::move(work), lock);
+    }
+
+    // Convenience overload for zero-argument work lambdas.
+    std::uint64_t prefetch(PrefetchKey key, std::function<void()> work) {
+        if (!work) {
+            throw std::invalid_argument("engram AsyncPrefetcher: empty fetch callback");
+        }
+        return prefetch(key, [fn = std::move(work)](const PrefetchKey&) { fn(); });
+    }
+
+    // Non-blocking enqueue: returns std::nullopt immediately when the bounded queue is full.
+    std::optional<std::uint64_t> try_prefetch(PrefetchKey key) {
+        if (!default_fetcher_) {
+            throw std::invalid_argument("engram AsyncPrefetcher: no default fetcher configured");
+        }
+        return try_prefetch(key, default_fetcher_);
+    }
+
+    std::optional<std::uint64_t> try_prefetch(PrefetchKey key, FetchFn work) {
+        if (!work) {
+            throw std::invalid_argument("engram AsyncPrefetcher: empty fetch callback");
+        }
+        std::unique_lock<std::mutex> lock(mu_);
+        if (stopping_) {
+            throw std::logic_error("engram AsyncPrefetcher: cannot prefetch after stop");
+        }
+        if (queue_.size() >= max_queue_depth_) {
+            return std::nullopt;
+        }
+        return enqueue_locked(key, std::move(work), lock);
+    }
+
+    // Blocks until every request submitted for `layer` at or before this call has completed
+    // (or been cancelled). Rethrows any unconsumed exception raised while fetching `layer`.
+    void wait_for_layer(std::uint32_t layer) {
+        std::exception_ptr err;
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            const auto it = layers_.find(layer);
+            if (it == layers_.end() || it->second.submitted_seq == 0ULL) return;
+            const std::uint64_t target_seq = it->second.submitted_seq;
+            cv_done_.wait(lock, [this, layer, target_seq] {
+                const auto lit = layers_.find(layer);
+                if (lit == layers_.end()) return true;
+                return lit->second.completed_seq >= target_seq || stopped_;
+            });
+            const auto after = layers_.find(layer);
+            if (after != layers_.end() && after->second.error) {
+                err = std::exchange(after->second.error, nullptr);
+            }
+        }
+        if (err) std::rethrow_exception(err);
+    }
+
+    // Returns true if no queued or in-flight request remains for `layer`.
+    [[nodiscard]] bool is_layer_ready(std::uint32_t layer) const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = layers_.find(layer);
+        if (it == layers_.end()) return true;
+        return it->second.completed_seq >= it->second.submitted_seq;
+    }
+
+    // Blocks until all queued and in-flight requests finish; rethrows the first unconsumed error.
+    void wait_idle() {
+        std::exception_ptr err;
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            cv_done_.wait(lock, [this] { return (queue_.empty() && !in_flight_) || stopped_; });
+            for (auto& [_, state] : layers_) {
+                if (!err && state.error) {
+                    err = std::exchange(state.error, nullptr);
+                } else {
+                    state.error = nullptr;
+                }
+            }
+        }
+        if (err) std::rethrow_exception(err);
+    }
+
+    // No-throw drain for rollback / unwind paths.
+    void wait_idle_noexcept() noexcept {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_done_.wait(lock, [this] { return (queue_.empty() && !in_flight_) || stopped_; });
+        for (auto& [_, state] : layers_) {
+            state.error = nullptr;
+        }
+    }
+
+    // Drops all not-yet-started queued items, wakes any layer waiters for those dropped items,
+    // and (when `wait_in_flight` is true) waits for the currently executing request to finish
+    // so caller buffers can be mutated or freed safely. Worker stays alive for future prefetches.
+    std::size_t cancel(bool wait_in_flight = true) noexcept {
+        std::size_t dropped = 0U;
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            dropped = queue_.size();
+            while (!queue_.empty()) {
+                const auto& item = queue_.front();
+                mark_layer_completed_locked(item.key.layer, item.seq, nullptr);
+                queue_.pop_front();
+                ++cancelled_;
+            }
+            if (dropped > 0U) {
+                cv_space_.notify_all();
+                cv_done_.notify_all();
+            }
+            if (wait_in_flight) {
+                cv_done_.wait(lock, [this] { return !in_flight_ || stopped_; });
+            }
+            for (auto& [_, state] : layers_) {
+                state.error = nullptr;
+            }
+        }
+        return dropped;
+    }
+
+    // Drops queued requests tagged with `speculative == true`, keeping non-speculative prefetches intact.
+    // When `wait_in_flight_speculative` is true and the currently running item is speculative, waits for it.
+    std::size_t cancel_speculative(bool wait_in_flight_speculative = true) noexcept {
+        std::size_t dropped = 0U;
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            std::deque<Item> kept;
+            while (!queue_.empty()) {
+                Item item = std::move(queue_.front());
+                queue_.pop_front();
+                if (item.key.speculative) {
+                    mark_layer_completed_locked(item.key.layer, item.seq, nullptr);
+                    ++cancelled_;
+                    ++dropped;
+                } else {
+                    kept.push_back(std::move(item));
+                }
+            }
+            queue_ = std::move(kept);
+            if (dropped > 0U) {
+                cv_space_.notify_all();
+                cv_done_.notify_all();
+            }
+            if (wait_in_flight_speculative) {
+                cv_done_.wait(lock, [this] { return (!in_flight_ || !in_flight_speculative_) || stopped_; });
+            }
+        }
+        return dropped;
+    }
+
+    // Cancels all unstarted queued requests, wakes waiters, and joins the background worker thread.
+    void stop() noexcept {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (stopping_ && !worker_.joinable()) {
+                stopped_ = true;
+                return;
+            }
+            stopping_ = true;
+            while (!queue_.empty()) {
+                const auto& item = queue_.front();
+                mark_layer_completed_locked(item.key.layer, item.seq, nullptr);
+                queue_.pop_front();
+                ++cancelled_;
+            }
+            to_join = std::move(worker_);
+        }
+        cv_work_.notify_all();
+        cv_space_.notify_all();
+        cv_done_.notify_all();
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopped_ = true;
+            in_flight_ = false;
+            in_flight_speculative_ = false;
+        }
+        cv_done_.notify_all();
+    }
+
+    [[nodiscard]] std::size_t max_queue_depth() const noexcept { return max_queue_depth_; }
+
+    [[nodiscard]] bool started() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return worker_.joinable();
+    }
+
+    [[nodiscard]] AsyncPrefetcherStats stats() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return AsyncPrefetcherStats{
+            .submitted = submitted_,
+            .completed = completed_,
+            .cancelled = cancelled_,
+            .failed = failed_,
+            .pending = queue_.size(),
+            .in_flight = in_flight_,
+            .started = worker_.joinable(),
+        };
+    }
+
+private:
+    struct Item {
+        std::uint64_t seq = 0ULL;
+        PrefetchKey key{};
+        FetchFn work;
+    };
+
+    struct LayerState {
+        std::uint64_t submitted_seq = 0ULL;
+        std::uint64_t completed_seq = 0ULL;
+        std::exception_ptr error;
+    };
+
+    static std::size_t validate_depth(std::size_t depth) {
+        if (depth == 0U) {
+            throw std::invalid_argument("engram AsyncPrefetcher: max_queue_depth must be >= 1");
+        }
+        return depth;
+    }
+
+    std::uint64_t enqueue_locked(PrefetchKey key, FetchFn work, std::unique_lock<std::mutex>& lock) {
+        if (!worker_.joinable()) {
+            worker_ = std::thread([this] { worker_loop(); });
+        }
+        const std::uint64_t seq = ++next_seq_;
+        auto& ls = layers_[key.layer];
+        ls.submitted_seq = seq;
+        queue_.push_back(Item{seq, key, std::move(work)});
+        ++submitted_;
+        lock.unlock();
+        cv_work_.notify_one();
+        return seq;
+    }
+
+    void mark_layer_completed_locked(std::uint32_t layer, std::uint64_t seq, std::exception_ptr err) noexcept {
+        auto& ls = layers_[layer];
+        if (seq > ls.completed_seq) {
+            ls.completed_seq = seq;
+        }
+        if (err && !ls.error) {
+            ls.error = err;
+        }
+    }
+
+    void worker_loop() noexcept {
+        for (;;) {
+            Item item;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_work_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+                if (stopping_ && queue_.empty()) {
+                    stopped_ = true;
+                    cv_done_.notify_all();
+                    return;
+                }
+                item = std::move(queue_.front());
+                queue_.pop_front();
+                in_flight_ = true;
+                in_flight_speculative_ = item.key.speculative;
+            }
+            cv_space_.notify_one();
+
+            std::exception_ptr err;
+            try {
+                item.work(item.key);
+            } catch (...) {
+                err = std::current_exception();
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                in_flight_ = false;
+                in_flight_speculative_ = false;
+                if (err) {
+                    ++failed_;
+                } else {
+                    ++completed_;
+                }
+                mark_layer_completed_locked(item.key.layer, item.seq, err);
+            }
+            cv_done_.notify_all();
+        }
+    }
+
+    FetchFn default_fetcher_;
+    std::size_t max_queue_depth_ = kDefaultQueueDepth;
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_space_;
+    std::condition_variable cv_done_;
+    std::thread worker_;
+    std::deque<Item> queue_;
+    std::unordered_map<std::uint32_t, LayerState> layers_;
+
+    std::uint64_t next_seq_ = 0ULL;
+    std::uint64_t submitted_ = 0ULL;
+    std::uint64_t completed_ = 0ULL;
+    std::uint64_t cancelled_ = 0ULL;
+    std::uint64_t failed_ = 0ULL;
+    bool in_flight_ = false;
+    bool in_flight_speculative_ = false;
+    bool stopping_ = false;
+    bool stopped_ = false;
+};
+
+}  // namespace strix::engram
