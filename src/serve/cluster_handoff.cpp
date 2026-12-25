@@ -62,9 +62,32 @@ struct ClusterLocalLease {
 };
 
 bool cluster_rejoin_worthwhile(const ClusterPolicy& p, const ClusterRejoin& q) {
-    if (!p.memory_fit_single_node || !q.peer_idle || !q.dwell_elapsed || !(q.restore_ms >= 0) ||
-        p.curve.local_ms.empty() || p.curve.lockstep_ms.empty() || !(p.curve.lockstep_ms.front() > 0)) return false;
-    const double gap = p.curve.local_ms.front() - p.curve.lockstep_ms.front() * (1 + p.min_gain);
+    if (!p.memory_fit_single_node || !q.peer_idle || !q.dwell_elapsed || !(q.restore_ms >= 0)) return false;
+    double local_ms = 0.0;
+    if (q.member_mask != 0 && !p.curve.worker_local_ms.empty()) {
+        for (std::size_t r = 0; r < p.curve.worker_local_ms.size() && r < kMaxClusterWorkers; ++r) {
+            if (!((q.member_mask >> r) & 1U)) continue;
+            const auto& wc = p.curve.worker_local_ms[r];
+            if (!wc.empty() && wc.front() > 0.0 && (local_ms <= 0.0 || wc.front() < local_ms))
+                local_ms = wc.front();
+        }
+    }
+    if (!(local_ms > 0.0) && !p.curve.local_ms.empty()) local_ms = p.curve.local_ms.front();
+
+    double joint_ms = 0.0;
+    bool matched_clique = false;
+    if (q.member_mask != 0 && !p.curve.tp_cliques.empty()) {
+        for (const auto& clique : p.curve.tp_cliques) {
+            if (clique.member_mask != q.member_mask) continue;
+            matched_clique = true;
+            if (!clique.step_ms.empty()) joint_ms = clique.step_ms.front();
+            break;
+        }
+    }
+    if (!matched_clique && !p.curve.lockstep_ms.empty()) joint_ms = p.curve.lockstep_ms.front();
+
+    if (!(local_ms > 0.0) || !(joint_ms > 0.0)) return false;
+    const double gap = local_ms - joint_ms * (1 + p.min_gain);
     return gap * static_cast<double>(q.remaining) > (q.restore_ms + p.pair_setup_ms) * (1 + p.min_gain);
 }
 

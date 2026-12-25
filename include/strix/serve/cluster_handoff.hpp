@@ -73,6 +73,7 @@ struct ClusterRejoin {
     double restore_ms = 0;      // catch-up, quiescence and idle-capacity cost
     bool peer_idle = false;
     bool dwell_elapsed = false;
+    std::uint64_t member_mask = 0; // optional clique mask for tp_cliques / worker_local_ms lookup
 };
 
 [[nodiscard]] bool cluster_rejoin_worthwhile(const ClusterPolicy& policy, const ClusterRejoin& query);
