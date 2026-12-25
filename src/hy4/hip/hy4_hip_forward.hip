@@ -33,6 +33,8 @@
 #include "engram/hip/inject_kernel.hpp"
 #include "engram/hip/row_kernel.hpp"
 #include "moe_core/compact_route_plan.hpp"
+#include "moe_core/device_plan.hpp"
+#include "moe_core/hip_moe_int4_g128_w4a4.hpp"
 #include "moe_core/hip_router_f16_wmma.hpp"
 #include "moe_core/route_wave_kernel.hpp"
 #include "moe_core/route_tap_hip.hpp"
@@ -84,6 +86,7 @@
 #include "xport/tp_join_bf16_hip.hpp"
 #include "../../hip_q8_rows_sites.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/host_memory.hpp"
 #include "strix/session/state_image.hpp"
 #include "strix/hip_moe_a8_down.hpp"
 #include "strix/hip_moe_int4_g128_ref.hpp"
@@ -126,6 +129,80 @@ namespace a8 = strix::moe_q4k_a8;
 namespace htp = strix::hy4::tp;
 namespace bf16_wire = strix::pair::bf16_wire;
 namespace xbw = strix::xport::bf16_wire;
+namespace w4_int4 = strix::moe_core::int4_g128_w4a4;
+
+[[nodiscard]] const char* w4a4_int4_rule_name(strix::core::iu4a4_rot::WeightRule rule) noexcept {
+    using Rule = strix::core::iu4a4_rot::WeightRule;
+    switch (rule) {
+    case Rule::amax: return "amax";
+    case Rule::mse_clip: return "mse_clip";
+    case Rule::mse_s16: return "mse_s16";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] strix::core::iu4a4_rot::WeightRule parse_w4a4_int4_rule() {
+    using Rule = strix::core::iu4a4_rot::WeightRule;
+    const char* raw = strix::envcfg::text("STRIX_HY4_PF_W4A4_RULE");
+    if (raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "amax") == 0) return Rule::amax;
+    if (std::strcmp(raw, "mse_clip") == 0) return Rule::mse_clip;
+    if (std::strcmp(raw, "mse_s16") == 0) return Rule::mse_s16;
+    throw std::invalid_argument(std::string("STRIX_HY4_PF_W4A4_RULE=") + raw + ": expected amax, mse_clip, or mse_s16");
+}
+
+struct W4A4CsrPolicy {
+    static constexpr unsigned kExperts = 512U;
+    static constexpr unsigned kTopK = 16U;
+    static constexpr unsigned kThreads = 1024U;
+    static constexpr unsigned kAssignmentsPerWave = 64U;
+    static constexpr unsigned kCountLimit = 65535U;
+    static constexpr unsigned kHistogramBins = 8U;
+    static constexpr unsigned kInvalid = 1U;
+    static constexpr bool kCheckLaunch = true;
+    struct Tables {
+        unsigned* summary;
+        unsigned* offsets;
+        unsigned* touched;
+        unsigned* rows;
+        unsigned* slots;
+        unsigned* experts;
+        unsigned* begins;
+    };
+    struct View {
+        const unsigned* routes;
+        const float* route_weights;
+        unsigned* status;
+        unsigned top_k;
+        Tables csr;
+    };
+    __device__ __forceinline__ static const Tables& tables(const View& v) { return v.csr; }
+    __device__ __forceinline__ static const unsigned* routes(const View& v, unsigned r) {
+        return v.routes + std::size_t{r} * v.top_k;
+    }
+    __device__ __forceinline__ static unsigned expert(const View& v, unsigned r, unsigned s) {
+        return v.routes[std::size_t{r} * v.top_k + s];
+    }
+    __device__ __forceinline__ static unsigned status(const View& v, unsigned r) { return v.status[r]; }
+    template <bool Certificate>
+    __device__ __forceinline__ static bool invalid(const View& v, unsigned r, unsigned s, unsigned e, unsigned experts, bool& unsafe) {
+        (void)unsafe;
+        return e >= experts || !isfinite(v.route_weights[std::size_t{r} * v.top_k + s]);
+    }
+    __device__ __forceinline__ static void certificate(const View&) {}
+    __device__ __forceinline__ static void failure(const View& v, unsigned t, unsigned bits, unsigned count, unsigned rows) {
+        if (t == 0U && v.status != nullptr && rows != 0U) v.status[0] = bits;
+        if (t < 32U) v.csr.summary[t] = t == 0U ? bits : t == 3U ? count : t == 6U ? rows : t == 7U ? 1U : 0U;
+    }
+    __device__ __forceinline__ static void summary(const View& v, unsigned t, unsigned status, unsigned touched, unsigned batches,
+                                                   unsigned count, unsigned duplicates, unsigned maximum, unsigned rows, const unsigned* hist) {
+        if (t < 32U) {
+            v.csr.summary[t] = t == 0U ? status : t == 1U ? touched : t == 2U ? batches : t == 3U ? count
+                             : t == 4U ? duplicates : t == 5U ? maximum : t == 6U ? rows : t == 7U ? 1U
+                             : (t >= 8U && t < 24U) ? hist[t - 8U] : 0U;
+        }
+    }
+};
+using W4A4CsrPlan = strix::moe_core::device_plan::PackedPlan<W4A4CsrPolicy>;
 
 void check(hipError_t e, const char* what) { strix::hip_check_prefixed("hy4 hip forward: ", e, what); }
 
@@ -195,6 +272,11 @@ struct Forward::Impl {
     bool pf_trace = strix::envcfg::flag("STRIX_HY4_PF_TRACE", false);
     // Opt-in slow FP32 BASE reference for native int4_g128 routed experts (Chunk<int4_g128>, per-layer verification).
     bool int4_g128_fp32_ref = strix::envcfg::strict_flag("STRIX_HY4_INT4_G128_FP32_REF", false);
+    // Opt-in W4A4 iu4 (fwht128, v_wmma_i32_16x16x16_iu4 @ 118.8 TOPS) MoE prefill for native int4_g128 checkpoints.
+    bool pf_w4a4_int4 = strix::envcfg::strict_flag("STRIX_HY4_PF_W4A4_INT4", false);
+    strix::core::iu4a4_rot::WeightRule w4a4_int4_rule = strix::core::iu4a4_rot::WeightRule::amax;
+    std::vector<std::optional<w4_int4::W4A4ExpertBank>> w4a4_int4_layers;
+    bool w4a4_int4_replaced = false;
     // STRIX_HY4_ENGRAM_ASYNC: token-time 4-layer async Engram prefetch via AsyncPrefetcher + HipHostReady (EXACT, 0 = sync).
     bool engram_async = strix::envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true) &&
                         strix::engram::async_prefetch_enabled();
@@ -770,6 +852,9 @@ struct Forward::Impl {
         std::uint16_t* compact_dots = nullptr;
         std::int32_t *msums = nullptr, *dsums = nullptr;
         std::uint8_t* csr = nullptr;
+        std::uint8_t* w4a4_int4_ws = nullptr;
+        std::size_t w4a4_int4_ws_bytes = 0U;
+        unsigned* w4a4_csr_scratch = nullptr;
         std::int8_t *xcodes = nullptr, *qcodes = nullptr;  // pf_a8_producer: A8 rows of xn / qa (the norms' stores)
         float *xdeltas = nullptr, *qdeltas = nullptr;
         std::int32_t *xsums = nullptr, *qsums = nullptr;
@@ -1176,7 +1261,8 @@ struct Forward::Impl {
             const auto itu = w.find(blk(l, "ffn_up_exps.weight"));
             const auto itd = w.find(blk(l, "ffn_down_exps.weight"));
             if (itg == w.end() || itu == w.end() || itd == w.end()) return false;
-            if (itg->second.p == nullptr || itu->second.p == nullptr || itd->second.p == nullptr) return false;
+            const bool has_w4a4 = w4a4_int4_replaced && l < w4a4_int4_layers.size() && w4a4_int4_layers[l].has_value();
+            if (!has_w4a4 && (itg->second.p == nullptr || itu->second.p == nullptr || itd->second.p == nullptr)) return false;
             if (itg->second.type != strix::hy4::kTensorTypeInt4G128 ||
                 itu->second.type != strix::hy4::kTensorTypeInt4G128 ||
                 itd->second.type != strix::hy4::kTensorTypeInt4G128)
@@ -1933,6 +2019,124 @@ struct Forward::Impl {
                      full_layers, gate_up_layers, std::string(i4::identity(recipe.activation, recipe.weight)).c_str(),
                      static_cast<double>(step_bytes) / 1048576.0, static_cast<double>(scratch_bytes) / 1048576.0,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+    }
+
+    void require_native_experts(std::uint32_t l, const char* site) const {
+        if (w4a4_int4_replaced && l < w4a4_int4_layers.size() && w4a4_int4_layers[l]) {
+            throw std::logic_error(
+                std::string("hy4 hip forward: ") + site +
+                " requires native int4_g128 expert banks, which STRIX_HY4_PF_W4A4_INT4=1 replaced in-place for UMA headroom "
+                "(use --gen 0/1 for prefill-only or disable STRIX_HY4_PF_W4A4_INT4)");
+        }
+    }
+
+    // Native int4_g128 -> fwht128 iu4 (W4A4) MoE prefill weight banks (moe_core/hip_moe_int4_g128_w4a4.hpp).
+    // Converts on GPU using STRIX_HY4_PF_W4A4_RULE (amax|mse_clip|mse_s16, default amax). Keeps native int4_g128 intact
+    // when UMA headroom suffices for dual residency; otherwise replaces native int4_g128 banks matrix-by-matrix (+612 MiB
+    // peak, 0 B steady-state UMA overhead) and guards decode paths via require_native_experts().
+    void build_w4a4_int4() {
+        w4a4_int4_layers.assign(c.layers, std::nullopt);
+        w4a4_int4_replaced = false;
+        if (!pf_w4a4_int4 || rmax == 0U || int4_g128_fp32_ref) return;
+        w4a4_int4_rule = parse_w4a4_int4_rule();
+        const unsigned L = c.latent, I = c.expert_ff, E = c.experts, K = c.top_k;
+        const unsigned max_assignments = rmax * K;
+        const unsigned max_batches = std::min(max_assignments, E + (max_assignments + w4_int4::kBatchCap - 1U) / w4_int4::kBatchCap);
+        if (!w4_int4::supported_shape(L, I) || E == 0U || E > W4A4CsrPolicy::kExperts ||
+            K == 0U || K > W4A4CsrPolicy::kTopK || max_batches == 0U || max_batches > 65535U) {
+            std::fprintf(stderr, "hy4 W4A4 int4_g128 prefill: geometry (L=%u I=%u E=%u K=%u rmax=%u) unsupported; keeping incumbent\n",
+                         L, I, E, K, rmax);
+            return;
+        }
+        const std::size_t gu_src_bytes = std::size_t{E} * I * strix::weight::int4_g128::row_block_bytes(L);
+        const std::size_t dn_src_bytes = std::size_t{E} * L * strix::weight::int4_g128::row_block_bytes(I);
+        std::vector<std::uint32_t> eligible;
+        for (std::uint32_t l = first; l < last; ++l) {
+            if (c.dense[l] || rot_moe_active(l)) continue;
+            const auto itg = w.find(blk(l, "ffn_gate_exps.weight"));
+            const auto itu = w.find(blk(l, "ffn_up_exps.weight"));
+            const auto itd = w.find(blk(l, "ffn_down_exps.weight"));
+            if (itg == w.end() || itu == w.end() || itd == w.end()) continue;
+            if (!itg->second.p || !itu->second.p || !itd->second.p) continue;
+            if (itg->second.type != strix::hy4::kTensorTypeInt4G128 ||
+                itu->second.type != strix::hy4::kTensorTypeInt4G128 ||
+                itd->second.type != strix::hy4::kTensorTypeInt4G128)
+                continue;
+            if (itg->second.bytes != gu_src_bytes || itu->second.bytes != gu_src_bytes || itd->second.bytes != dn_src_bytes) continue;
+            eligible.push_back(l);
+        }
+        if (eligible.empty()) return;
+
+        const std::size_t gu_code_bytes = std::size_t{E} * w4_int4::matrix_code_bytes(I, L);
+        const std::size_t gu_step_cnt = std::size_t{E} * w4_int4::matrix_step_count(I, L);
+        const std::size_t dn_code_bytes = std::size_t{E} * w4_int4::matrix_code_bytes(L, I);
+        const std::size_t dn_step_cnt = std::size_t{E} * w4_int4::matrix_step_count(L, I);
+        const std::uint64_t layer_bytes =
+            2ULL * (gu_code_bytes + gu_step_cnt * sizeof(float)) + (dn_code_bytes + dn_step_cnt * sizeof(float));
+        const std::uint64_t total_bytes = layer_bytes * static_cast<std::uint64_t>(eligible.size());
+
+        const auto ws_lay = w4_int4::compute_workspace_layout(rmax, max_assignments, L, I);
+        const std::size_t csr_scratch_bytes = W4A4CsrPlan::scratch_bytes(rmax);
+
+        std::size_t dev_free = 0U, dev_total = 0U;
+        const bool dev_ok = (hipMemGetInfo(&dev_free, &dev_total) == hipSuccess);
+        if (!dev_ok) (void)hipGetLastError();
+        const auto host_mem = strix::host_memory::read_meminfo();
+        const std::uint64_t host_usable = host_mem.ok ? strix::host_memory::usable_above_floor(host_mem) : 0ULL;
+        const std::uint64_t avail = (dev_ok && host_mem.ok)
+            ? std::min<std::uint64_t>(dev_free, host_usable)
+            : (host_mem.ok ? host_usable : (dev_ok ? static_cast<std::uint64_t>(dev_free) : 0ULL));
+        const std::uint64_t reserve = ws_lay.total_bytes + csr_scratch_bytes + 4ULL * strix::host_memory::kGiB;
+        const bool keep_source = (avail >= total_bytes + reserve);
+
+        const auto started = std::chrono::steady_clock::now();
+        const auto convert_matrix = [&](const std::string& name, unsigned n, unsigned k,
+                                        std::size_t code_bytes, std::size_t step_cnt) -> w4_int4::W4A4Matrix {
+            auto& tw = w.at(name);
+            const std::uint8_t* src_p = tw.p;
+            auto* dst_codes = alloc<std::uint8_t>(code_bytes);
+            auto* dst_steps = alloc<float>(step_cnt);
+            check(w4_int4::enqueue_convert_int4_g128_to_w4a4(
+                      src_p, E, n, k, w4a4_int4_rule, dst_codes, dst_steps, s),
+                  "w4a4 int4 weight convert");
+            if (!keep_source) {
+                check(hipStreamSynchronize(s), "w4a4 int4 weight convert sync");
+                tw.p = nullptr;
+                (void)free_device(src_p);
+            }
+            return w4_int4::W4A4Matrix{dst_codes, dst_steps};
+        };
+
+        for (const std::uint32_t l : eligible) {
+            w4_int4::W4A4ExpertBank bank{};
+            bank.gate = convert_matrix(blk(l, "ffn_gate_exps.weight"), I, L, gu_code_bytes, gu_step_cnt);
+            bank.up = convert_matrix(blk(l, "ffn_up_exps.weight"), I, L, gu_code_bytes, gu_step_cnt);
+            bank.down = convert_matrix(blk(l, "ffn_down_exps.weight"), L, I, dn_code_bytes, dn_step_cnt);
+            bank.experts = E;
+            bank.hidden = L;
+            bank.inter = I;
+            w4a4_int4_layers[l] = bank;
+        }
+        if (keep_source) check(hipStreamSynchronize(s), "w4a4 int4 weight convert sync");
+        w4a4_int4_replaced = !keep_source;
+
+        pr.w4a4_int4_ws = alloc<std::uint8_t>(ws_lay.total_bytes);
+        pr.w4a4_int4_ws_bytes = ws_lay.total_bytes;
+        pr.w4a4_csr_scratch = alloc<unsigned>((csr_scratch_bytes + sizeof(unsigned) - 1U) / sizeof(unsigned));
+
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        const double gib = static_cast<double>(total_bytes) / 1073741824.0;
+        const double ws_mib = static_cast<double>(ws_lay.total_bytes + csr_scratch_bytes) / 1048576.0;
+        report.queue_line += "prefill w4a4_int4 contract=" + std::string(w4_int4::kContractIdentity) +
+                             " rule=" + w4a4_int4_rule_name(w4a4_int4_rule) +
+                             " layers=" + std::to_string(eligible.size()) +
+                             " GiB=" + std::to_string(gib) +
+                             " ws_MiB=" + std::to_string(ws_mib) +
+                             " freed_source=" + (keep_source ? "0" : "1") +
+                             " s=" + std::to_string(sec) + "\n";
+        std::fprintf(stderr,
+                     "hy4 W4A4 int4_g128 prefill experts: %zu layers (rule=%s, %.2f GiB, ws %.2f MiB, freed_source=%d), built in %.2f s\n",
+                     eligible.size(), w4a4_int4_rule_name(w4a4_int4_rule), gib, ws_mib, keep_source ? 0 : 1, sec);
     }
 
     void build_q6() {
@@ -3143,6 +3347,7 @@ struct Forward::Impl {
                 check(hipGetLastError(), "ffn launch (ep2)");
                 return;
             }
+            require_native_experts(l, "step()");
             const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
             const auto& wu = t(blk(l, "ffn_up_exps.weight"));
             const auto& wd = t(blk(l, "ffn_down_exps.weight"));
@@ -3361,6 +3566,7 @@ struct Forward::Impl {
                 rlog, t(blk(l, "exp_probs_b.bias")).f(), ids, rw, 1U, s);
             strix::moe_core::route_tap(l, 1U, c.top_k, c.experts, ids, rw, s);
             linear(blk(l, "ffn_routed_down.weight"), xn, h, c.latent, z);
+            require_native_experts(l, "step() TP");
             const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
             const auto& wu = t(blk(l, "ffn_up_exps.weight"));
             const auto& wd = t(blk(l, "ffn_down_exps.weight"));
@@ -4002,6 +4208,48 @@ struct Forward::Impl {
             throw std::logic_error(
                 "hy4 hip forward: batched prefill requires all 512 experts resident "
                 "(STRIX_HY4_TP_EP2=1 sharded trunk experts to rank-local half; run prefill before enable_tp or use --prompt-rows 0)");
+        }
+        if (l < w4a4_int4_layers.size() && w4a4_int4_layers[l]) {
+            static const bool witness = [&] {
+                std::fprintf(stderr, "hy4 routed prefill active: %s (rule=%s)\n",
+                             w4_int4::kContractIdentity, w4a4_int4_rule_name(w4a4_int4_rule));
+                return true;
+            }();
+            (void)witness;
+            const auto& bank = *w4a4_int4_layers[l];
+            const auto lay = strix::q51_known_rows::scratch_layout(R, c.experts, c.top_k, true);
+            const auto ptr = [&](std::uint64_t at) { return reinterpret_cast<unsigned*>(pr.csr + at); };
+            check(hipMemsetAsync(pr.status, 0, std::size_t{R} * sizeof(*pr.status), s), "w4a4 int4 status clear");
+            W4A4CsrPolicy::View csr_in{
+                pr.ids, pr.rw, pr.status, c.top_k,
+                {ptr(lay.header), ptr(lay.offsets), ptr(lay.touched), ptr(lay.rows), ptr(lay.slots),
+                 ptr(lay.batch_experts), ptr(lay.batch_begins)}};
+            check(W4A4CsrPlan::enqueue(csr_in, R, c.experts, c.top_k, w4_int4::kBatchCap, pr.w4a4_csr_scratch, s),
+                  "w4a4 int4 prefill CSR");
+            const unsigned assignments = R * c.top_k;
+            const unsigned max_batches =
+                std::min(assignments, c.experts + (assignments + w4_int4::kBatchCap - 1U) / w4_int4::kBatchCap);
+            w4_int4::PrefillLaunchArgs args{};
+            args.bank = &bank;
+            args.input = pr.zb;
+            args.input_row_stride_bytes = std::size_t{c.latent} * sizeof(std::uint16_t);
+            args.input_bf16 = true;
+            args.csr = {csr_in.csr.summary, csr_in.csr.rows, csr_in.csr.slots, csr_in.csr.experts, csr_in.csr.begins};
+            args.rows = R;
+            args.assignments = assignments;
+            args.max_batches = max_batches;
+            args.swiglu_limit = c.swiglu_limit;
+            args.workspace = pr.w4a4_int4_ws;
+            args.workspace_bytes = pr.w4a4_int4_ws_bytes;
+            args.compact_bf16 = pr.compact_dots != nullptr;
+            args.rawdots = args.compact_bf16 ? static_cast<void*>(pr.compact_dots) : static_cast<void*>(pr.rawdots);
+            args.rawdots_row_stride_bytes = strix::moe_route_row_bytes(c.latent, c.top_k, args.compact_bf16);
+            args.status = pr.status;
+            args.nontemporal_weights = false;
+            check(w4_int4::enqueue_prefill_w4a4_stage64(args, s), "w4a4 int4 prefill launch");
+            strix::core::enqueue_first_nonzero_u32(pr.status, R, pr.layer_fault + l, s);
+            check(hipGetLastError(), "w4a4 int4 prefill status fold launch");
+            return false;
         }
         namespace kr = strix::moe_q4k_a8::known_rows;
         const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
@@ -5420,6 +5668,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     }
     if (impl_->rmax) impl_->build_router_wmma();
     if (impl_->rmax && impl_->pf_w4a4) impl_->build_w4a4();
+    if (impl_->rmax && impl_->pf_w4a4_int4) impl_->build_w4a4_int4();
     if (impl_->vr.max) impl_->allocate_verify();
     if (impl_->rmax && (impl_->nx.on || !o.dfly.empty() || o.prompt_hidden)) impl_->allocate_prompt_hidden();
     if (impl_->nx.on) impl_->allocate_nextn(o.wide_cohort);

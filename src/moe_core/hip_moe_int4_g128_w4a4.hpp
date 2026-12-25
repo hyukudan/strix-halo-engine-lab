@@ -700,7 +700,7 @@ void project_prefill_w4a4_stage64(
     if (bx >= csr.summary[2]) return;
     const unsigned batch_begin = csr.begins[bx];
     const unsigned count = csr.begins[bx + 1U] - batch_begin;
-    if (count == 0U) return;
+    if (count == 0U || count > kBatchCap) return;
     const unsigned expert = csr.experts[bx];
     const unsigned sub_batches = (count + 15U) >> 4U;
 
@@ -886,7 +886,7 @@ void down_prefill_w4a4_stage64(
     if (bx >= csr.summary[2]) return;
     const unsigned batch_begin = csr.begins[bx];
     const unsigned count = csr.begins[bx + 1U] - batch_begin;
-    if (count == 0U) return;
+    if (count == 0U || count > kBatchCap) return;
     const unsigned expert = csr.experts[bx];
     const unsigned sub_batches = (count + 15U) >> 4U;
 
