@@ -889,7 +889,7 @@ serve::Json Decision::json(const Policy& policy, const Query& q) const {
         {"ranks", static_cast<std::int64_t>(ranks)}, {"devices", static_cast<std::int64_t>(q.devices)},
         {"phase", phase_name(q.phase)}, {"wire", wire},
         {"wire_status", exact_wire(wire) ? "exact" : "report-only: changes bits and no executor resolves a qualified lever yet"}, {"rule", rule}, {"reason", reason}, {"declared", declared},
-        {"executed_by", ranks == 0 ? "none" : q.rank_executor && q.devices == 2 && (form == Form::layers || form == Form::tensor || form == Form::ring)
+        {"executed_by", ranks == 0 ? "none" : q.rank_executor && q.devices >= 2 && (form == Form::layers || form == Form::tensor || form == Form::ring)
             ? "engine" : executed_by(form)}};
     if (!q.execution.pair.empty())
         out.set("execution", Json::Object{{"model", q.execution.model}, {"pair", q.execution.pair}, {"link", q.execution.link},

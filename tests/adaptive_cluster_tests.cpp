@@ -914,18 +914,67 @@ void heterogeneous_n_node_projection() {
 
     strix::pair::partition::Cluster cluster64;
     cluster64.rates.assign(64, 256e6);
+    cluster64.memory_bytes.assign(64, 128e9);
+    for (std::size_t r = 32; r < 64; ++r) {
+        cluster64.rates[r] = 160e6;
+        cluster64.memory_bytes[r] = 64e9;
+    }
     cluster64.link = {0.05, 4.0e6};
+    auto shape64 = homo3_shape;
+    shape64.pairwise_links = {{0, 63, {0.02, 8.0e6}}}; // exercises bit 63 in member_mask
     auto p64 = policy();
-    p64.curve = project_cluster_curve(model, cluster64, homo3_shape, 4);
+    p64.curve = project_cluster_curve(model, cluster64, shape64, 4);
     validate_cluster_policy(p64);
     require(p64.curve.worker_local_ms.size() == 64 && !p64.curve.tp_cliques.empty(),
-            "N=64 projection scales cleanly");
+            "N=64 heterogeneous projection scales cleanly");
+    const std::uint64_t bit63_pair = (1ULL << 0) | (1ULL << 63);
+    bool found_all64 = false, found_bit63_pair = false;
+    for (const auto& cl : p64.curve.tp_cliques) {
+        if (cl.member_mask == ~std::uint64_t{0}) found_all64 = true;
+        if (cl.member_mask == bit63_pair) found_bit63_pair = true;
+    }
+    require(found_all64 && found_bit63_pair, "N=64 cliques must include bit 63 masks (~0ULL and {0,63})");
+    // JSON round-trip preserves uint64_t member_mask with bit 63 set.
+    {
+        const auto j64 = cluster_policy_json(p64);
+        const auto parsed64 = parse_cluster_policy(parse_json_unique(j64.dump()));
+        require(cluster_policy_json(parsed64).dump() == j64.dump(), "N=64 JSON round trip");
+        bool rt_all64 = false, rt_pair63 = false;
+        for (const auto& cl : parsed64.curve.tp_cliques) {
+            if (cl.member_mask == ~std::uint64_t{0}) rt_all64 = true;
+            if (cl.member_mask == bit63_pair) rt_pair63 = true;
+        }
+        require(rt_all64 && rt_pair63, "JSON round trip corrupted bit 63 in member_mask");
+    }
     ClusterDemand d64{64, true, true, false, true};
     d64.local_limits = std::vector<std::uint64_t>(64, 4);
     const auto dec64 = choose_cluster_mode(p64, d64);
-    require(dec64.mode == Mode::replicated_dp && dec64.dp_active_mask == ~std::uint64_t{0} &&
-            dec64.dp_lanes[0] == 1 && dec64.dp_lanes[63] == 1,
-            "N=64 greedy DP spreads 64 requests 1 per worker");
+    require(dec64.mode == Mode::replicated_dp && dec64.dp_lanes[0] >= dec64.dp_lanes[63] &&
+            dec64.dp_lanes[0] > 0,
+            "N=64 heterogeneous greedy DP favors faster workers");
+
+    // 4. Discrete split_units quantization preserved under memory-cap clamp (P3-2).
+    {
+        strix::pair::partition::Spec m_cap{};
+        m_cap.layers = 1;
+        m_cap.resident_bytes = 100.0;
+        strix::pair::partition::Cluster c_cap;
+        c_cap.rates = {200.0, 100.0};
+        c_cap.memory_bytes = {60.0, 100.0}; // rank 0 capped at 0.60 => floor(0.60*8) = 4 units (0.50), rank 1 gets 4 units (0.50)
+        c_cap.link = {0.0, 0.0};
+        ClusterRoofline r_cap;
+        r_cap.base.split_bytes = 1000.0;
+        r_cap.split_units = 8;
+        const auto quantized = project_cluster_curve(m_cap, c_cap, r_cap, 1);
+        require(quantized.tp_cliques.size() == 1, "quantized memory-capped clique missing");
+        // Quantized shares {0.5, 0.5}: max(500/200, 500/100) = 5.0 ms (continuous {0.6, 0.4} would be 4.0 ms).
+        near(quantized.tp_cliques.front().step_ms[0], 5.0);
+
+        // When discrete unit caps sum to < split_units (floor(0.45*8)=3 each => 6 < 8), clique is infeasible.
+        c_cap.memory_bytes = {45.0, 45.0};
+        const auto infeasible = project_cluster_curve(m_cap, c_cap, r_cap, 1);
+        require(infeasible.tp_cliques.empty(), "infeasible discrete split_units cap admitted");
+    }
 }
 
 void n_node_decisions_and_hybrid_pd() {
@@ -992,6 +1041,21 @@ void n_node_decisions_and_hybrid_pd() {
     require(pd_speed_dec.mode == Mode::asymmetric_dp_with_prefill_offload &&
             pd_speed_dec.prefill_mask == 0b010ULL && pd_speed_dec.decode_mask == 0b101ULL,
             "HYBRID_PD did not select fastest prefill worker for P_mask");
+
+    // HYBRID_PD when decode_busy_mask only contains a non-local-capable worker bit (P3-2).
+    {
+        auto p_nonlocal = p;
+        p_nonlocal.curve.worker_local_ms = {{10, 12, 14, 16}, {14, 17, 20, 23}, {}};
+        ClusterDemand pd_nl{3, false, false, false, true, true};
+        pd_nl.local_limits = {4, 4, 4};
+        pd_nl.decode_busy_mask = 0b100ULL; // only non-local worker 2 has bit set
+        const auto dec_nl = choose_cluster_mode(p_nonlocal, pd_nl);
+        require(dec_nl.mode == Mode::asymmetric_dp_with_prefill_offload &&
+                dec_nl.decode_mask != 0 && dec_nl.prefill_mask != 0 &&
+                (dec_nl.decode_mask & dec_nl.prefill_mask) == 0 &&
+                (dec_nl.decode_mask | dec_nl.prefill_mask) == 0b011ULL,
+                "HYBRID_PD failed when decode_busy_mask only set non-local worker bits");
+    }
 }
 
 void n_node_router_placement() {
@@ -1025,15 +1089,187 @@ void n_node_router_placement() {
     }
     require(cluster_members_compatible(p, states), "hybrid USB4 pair + standalone node should be compatible");
 
-    // Verify 3-node single group and 4-node dual pair compatibility + invalid rank rejection.
+    // Verify 3-node single group, per-group execution_identity, global worker_instance_id uniqueness, and invalid rank rejection.
     {
         auto grp3 = states;
         grp3[2].cluster = {"usb4-pair", 2, 8, strix::profile::Name::standard, true, true};
+        require(!cluster_members_compatible(p, grp3), "mismatched execution_identity inside group must be rejected");
+        grp3[2].execution_identity = grp3[0].execution_identity;
         require(cluster_members_compatible(p, grp3), "3-node single group compatible");
+        grp3[2].execution_identity.clear();
+        require(!cluster_members_compatible(p, grp3), "empty execution_identity inside group must be rejected");
+        grp3[2].execution_identity = grp3[0].execution_identity;
         grp3[2].cluster.rank = 3;
         require(!cluster_members_compatible(p, grp3), "non-contiguous rank must be rejected");
         grp3[2].cluster.rank = 1;
         require(!cluster_members_compatible(p, grp3), "duplicate rank must be rejected");
+
+        // Duplicate worker_instance_id between grouped and standalone worker must be rejected.
+        auto dup = states;
+        dup[2].worker_instance_id = dup[0].worker_instance_id;
+        require(!cluster_members_compatible(p, dup), "duplicate worker_instance_id across group/standalone must be rejected");
+    }
+
+    // P1-2: Bound 3-node group must match exact group mask (not a sub-clique excluding rank 0) and dispatch to rank 0.
+    {
+        std::vector<ReplicaState> grp3(3);
+        for (unsigned r = 0; r < 3; ++r) {
+            grp3[r].healthy = true;
+            grp3[r].worker_instance_id = "g3-" + std::to_string(r);
+            grp3[r].execution_identity = "fixture-v1";
+            grp3[r].capacity.slots_total = 8;
+            grp3[r].routed_at_probe = 0;
+            grp3[r].ownership_epoch = 0;
+            grp3[r].joint = true;
+            // Place rank 0 at replica index 2 to verify leader dispatch uses cluster.rank == 0, not lowest mask bit.
+            const std::uint32_t rank = (r + 1U) % 3U;
+            grp3[r].cluster = {"tp3-group", rank, 8, strix::profile::Name::standard, true, true};
+        }
+        auto p_sub = policy();
+        p_sub.rejoin_dwell_ms = 0;
+        p_sub.curve.worker_local_ms = {{10, 12}, {10, 12}, {10, 12}};
+        p_sub.curve.tp_cliques = {
+            {0b011ULL, {5.0, 9.0}},  // faster proper sub-clique excluding rank 0 (index 2)
+            {0b111ULL, {7.0, 11.0}}, // exact bound group
+        };
+        ReplicaRouter r_exact(3, options(p_sub));
+        const auto sel = r_exact.place(job(100, 64), grp3);
+        const auto d_exact = r_exact.cluster_counters().last;
+        require(sel == 2U && d_exact.mode == Mode::lockstep_pair && d_exact.tp_mask == 0b111ULL &&
+                d_exact.tp_size == 3U,
+                "bound 3-node group must match exact 0b111 clique and dispatch to rank-0 leader at index 2");
+
+        // If exact group clique is absent (only sub-clique 0b011 present), must NOT run lockstep on a sub-clique.
+        auto p_missing = p_sub;
+        p_missing.curve.tp_cliques = {{0b011ULL, {5.0, 9.0}}};
+        ReplicaRouter r_missing(3, options(p_missing));
+        const auto sel2 = r_missing.place(job(100, 64), grp3);
+        require(sel2 < 3U && r_missing.cluster_counters().last.mode == Mode::local_single,
+                "bound 3-node group without exact clique must stay local_single");
+    }
+
+    // P2-3: Permanently non-local node (empty worker_local_ms) must never be misclassified as saturated/prefill_deferrals.
+    {
+        auto p_nl = policy();
+        p_nl.curve.worker_local_ms = {{10, 12}, {10, 12}, {}};
+        auto nl_states = states;
+        nl_states[0].healthy = false;
+        nl_states[1].healthy = false;
+        nl_states[2].cluster = {};
+        auto nl_opts = options(p_nl);
+        nl_opts.allow_heterogeneous = true;
+        ReplicaRouter r_nl(3, nl_opts);
+        require(r_nl.place(job(100, 64), nl_states) == kNoReplica &&
+                r_nl.last_reason() == RouteReason::none &&
+                r_nl.cluster_counters().prefill_deferrals == 0,
+                "non-local node must not trigger RouteReason::saturated or prefill_deferrals");
+    }
+
+    // P2-3: Mid-transition group in partial-cluster topology must be excluded from local dispatch.
+    {
+        auto trans_states = states;
+        trans_states[0].ownership_epoch = 1;
+        trans_states[1].ownership_epoch = 2; // group {0,1} mid-transition (!consistent)
+        auto trans_opts = options(p);
+        trans_opts.allow_heterogeneous = true;
+        ReplicaRouter r_trans(3, trans_opts);
+        const auto sel = r_trans.place(job(100, 64), trans_states);
+        require(sel == 2U, "mid-transition group {0,1} must be excluded in favor of standalone node 2");
+        r_trans.finished(sel, job(100, 64));
+    }
+
+    // P2-1 & P3-1: 4-node dual-pair compatibility & routing ({0,1} + {2,3}).
+    {
+        std::vector<ReplicaState> dual(4);
+        for (unsigned r = 0; r < 4; ++r) {
+            dual[r].healthy = true;
+            dual[r].worker_instance_id = "dual-" + std::to_string(r);
+            dual[r].execution_identity = r < 2 ? "hip-pair-a" : "hip-pair-b";
+            dual[r].capacity.slots_total = 4;
+            dual[r].routed_at_probe = 0;
+            dual[r].ownership_epoch = 0;
+            dual[r].joint = true;
+            // pair-a: {0(rank 0), 1(rank 1)}; pair-b: {2(rank 1), 3(rank 0)} to also test non-zero leader index.
+            const std::uint32_t rank = r < 2 ? r : (3U - r);
+            dual[r].cluster = {r < 2 ? "pair-a" : "pair-b", rank, 4, strix::profile::Name::standard, true, true};
+        }
+        auto p_dual = policy();
+        p_dual.rejoin_dwell_ms = 60000;
+        p_dual.curve.worker_local_ms = {
+            {10, 12, 14, 16},
+            {10, 12, 14, 16},
+            {10, 12, 14, 16},
+            {10, 12, 14, 16},
+        };
+        p_dual.curve.tp_cliques = {
+            {0b0011ULL, {6.5, 11, 13, 16}},
+            {0b1100ULL, {5.5, 10, 12, 15}}, // pair-b is faster at C=1
+            {0b1111ULL, {4.0, 7, 9, 11}},   // unbound 4-node clique must NOT be selected
+        };
+        require(cluster_members_compatible(p_dual, dual), "4-node dual-pair should be compatible");
+        auto dup_dual = dual;
+        dup_dual[2].worker_instance_id = dup_dual[0].worker_instance_id;
+        require(!cluster_members_compatible(p_dual, dup_dual),
+                "duplicate worker_instance_id across disjoint pairs must be rejected");
+
+        auto dual_opts = options(p_dual);
+        dual_opts.allow_heterogeneous = true;
+        ReplicaRouter r_dual(4, dual_opts);
+        const auto req_d = job(100, 64);
+
+        // C=1 picks faster pair-b {2,3} and dispatches to its rank-0 leader at index 3.
+        const auto d1 = r_dual.place(req_d, dual);
+        const auto dec1 = r_dual.cluster_counters().last;
+        require(d1 == 3U && dec1.mode == Mode::lockstep_pair && dec1.tp_mask == 0b1100ULL && dec1.tp_size == 2U,
+                "dual-pair C=1 must pick faster pair-b and dispatch to rank-0 leader 3");
+        // Verify independent shadow counters on pair-b follower (replica 2).
+        dual[3].capacity.slots_busy = 1;
+        dual[3].routed_at_probe = 1;
+        dual[2].capacity.slots_busy = 1;
+        dual[2].capacity.shadow_slots = 1;
+        dual[2].capacity.shadow_epoch = 0;
+        r_dual.first_token(3, req_d);
+        const auto d2 = r_dual.place(req_d, dual);
+        require(d2 < 4U && r_dual.cluster_counters().last.requests == 2U,
+                "dual-pair follower shadow slot must not be double-counted");
+        r_dual.finished(d2, req_d);
+        r_dual.finished(3, req_d, {true});
+        dual[3].capacity.slots_busy = 0;
+        dual[3].routed_at_probe = 0;
+        dual[2].capacity.slots_busy = 0;
+        dual[2].capacity.shadow_slots = 0;
+
+        // Per-group ownership: splitting pair-b with 60s dwell does NOT prevent pair-a from running lockstep!
+        r_dual.confirm_ownership(3, false, 1);
+        const auto d3 = r_dual.place(req_d, dual);
+        const auto dec3 = r_dual.cluster_counters().last;
+        require(d3 == 0U && dec3.mode == Mode::lockstep_pair && dec3.tp_mask == 0b0011ULL,
+                "split dwell on pair-b must not block healthy idle pair-a from lockstep");
+        r_dual.finished(0, req_d);
+
+        // Multi-lane joint cohort on pair-a must NOT block local dispatch onto pair-b!
+        auto p_multi = p_dual;
+        p_multi.rejoin_dwell_ms = 0;
+        p_multi.curve.tp_cliques = {
+            {0b0011ULL, {5.0, 5.5, 13, 16}}, // pair-a wins at C=1 and C=2, loses at C=3
+            {0b1100ULL, {8.5, 11, 13, 16}},
+        };
+        auto multi_opts = options(p_multi);
+        multi_opts.allow_heterogeneous = true;
+        ReplicaRouter r_multi(4, multi_opts);
+        require(r_multi.place(req_d, dual) == 0U && r_multi.cluster_counters().last.mode == Mode::lockstep_pair,
+                "multi-lane pair-a lane 1");
+        r_multi.first_token(0, req_d);
+        require(r_multi.place(req_d, dual) == 0U && r_multi.cluster_counters().last.mode == Mode::lockstep_pair,
+                "multi-lane pair-a lane 2");
+        r_multi.first_token(0, req_d);
+        // Lane 3 should place locally on pair-b (replica 2 or 3) without being blocked by pair-a's 2-lane joint cohort!
+        const auto d_other = r_multi.place(req_d, dual);
+        require((d_other == 2U || d_other == 3U) && r_multi.cluster_counters().last.mode == Mode::replicated_dp,
+                "multi-lane joint cohort on pair-a must not block local dispatch onto pair-b");
+        r_multi.finished(d_other, req_d);
+        r_multi.finished(0, req_d, {true});
+        r_multi.finished(0, req_d, {true});
     }
 
     auto opts = options(p);

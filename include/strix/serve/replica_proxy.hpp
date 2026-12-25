@@ -43,9 +43,10 @@ struct ReplicaProxyConfig {
     // idle-peer guard and the slot cap. Direct construction retains the incumbent settings below.
     WorkPolicy work = WorkPolicy::count;
     bool pair = false;  // use the pair capacity tie-break and report the active serving form
-    // Opt-in heterogeneous routing (e.g. CUDA + HIP replicas): allow differing execution_identity across workers
-    // while still requiring distinct worker_instance_id and matching model (when published). Default false preserves
-    // fail-closed identical execution_identity admission. Incompatible with adaptive cluster lockstep.
+    // Opt-in heterogeneous routing (e.g. CUDA + HIP replicas): allow differing execution_identity across independent
+    // workers while still requiring distinct worker_instance_id, matching model (when published), and identical
+    // non-empty execution_identity within any lockstep/TP cluster group. Default false preserves fail-closed identical
+    // execution_identity admission.
     bool allow_heterogeneous = false;
     // KV bytes reserved per estimated token at placement. 0 (default) = no KV is reserved, unless
     // kv_from_workers adopts the value the workers publish in their status capacity (`kv_bytes_per_token`).
@@ -128,6 +129,7 @@ private:
         std::uint64_t generation = 0;
         RouteReason reason = RouteReason::none;
         std::string expect_worker;
+        std::string expect_execution;
         std::string ownership, group, peer;
         ClusterExecutionMode mode = ClusterExecutionMode::count;
         bool stale = false;   // a queued attempt whose turn ended before it could place (capacity changed)
@@ -136,7 +138,7 @@ private:
     void delete_session(const HttpRequest& request, HttpResponseWriter& response, std::string_view session);
     // The request as it leaves for `replica`: hop-by-hop headers dropped, dispatch-time admission headers added.
     [[nodiscard]] HttpClientRequest outgoing(const HttpRequest& request, std::size_t replica,
-        const std::string& expect_worker) const;
+        const std::string& expect_worker, const std::string& expect_execution) const;
     // A worker that refused or did not verify a placement, or failed after the request left: out of rotation until
     // the next status sweep admits it again. No-op when the slot's worker or health changed since `generation`.
     // Caller holds mutex_; returns whether the quarantine was applied.
@@ -154,8 +156,13 @@ private:
     std::vector<std::string> connect_hosts_; // populated once by policy admission, before serving
     std::string admitted_execution_;         // the workers' common execution_identity (empty: not published or heterogeneous)
     std::string admitted_model_;             // the workers' common model_id when heterogeneous admission saw one
-    std::string admitted_group_;             // never change a worker's role on a status refresh
-    std::uint32_t first_rank_ = 0;
+    struct AdmittedGroupRole {
+        std::string group;
+        std::uint32_t rank = 0;
+        std::string execution_identity;
+    };
+    std::vector<AdmittedGroupRole> admitted_roles_; // exact per-replica (group, rank, exec) pinned at admission
+    bool has_admitted_group_ = false;
     std::uint64_t status_sweep_ = 0;
     std::vector<ReplicaState> states_;
     std::vector<std::uint64_t> generations_; // advances when a slot's worker or availability changes

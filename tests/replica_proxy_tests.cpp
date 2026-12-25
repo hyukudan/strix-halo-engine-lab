@@ -1027,6 +1027,242 @@ void heterogeneous_admission() {
     require(proxy.states()[0].healthy, "heterogeneous replacement with admitted model is routable");
 }
 
+// P1-1, P2-2, P3-1: Heterogeneous grouped adaptive cluster (2x grouped + 1x standalone, plus standalone-at-0 gather).
+// Verifies per-group execution_identity admission, X-Strix-Expect-Execution dispatch (no 409 quarantine on joint/local),
+// follower (group, rank) immutability, unhealthy standalone isolation, and arrival_gather_ms when replica 0 is standalone.
+void heterogeneous_grouped_cluster() {
+    struct NodeState {
+        std::string id;
+        std::atomic<const char*> model{"qwen3.8"};
+        std::atomic<const char*> exec{"strix-hip-128g"};
+        std::atomic<const char*> group{"usb4-pair"};
+        std::atomic<unsigned> rank{0};
+        std::atomic<bool> grouped{true};
+        std::atomic<bool> draining{false};
+        std::atomic<bool> release{false};
+        std::atomic<int> joint{0}, local{0}, refusals{0}, saw_exec_header{0};
+        std::atomic<int> standalone_hits{0};
+    };
+    std::array<NodeState, 3> nodes;
+    nodes[0].id = "node-0"; nodes[0].exec = "strix-hip-128g"; nodes[0].rank = 0; nodes[0].grouped = true;
+    nodes[1].id = "node-1"; nodes[1].exec = "strix-hip-128g"; nodes[1].rank = 1; nodes[1].grouped = true;
+    nodes[2].id = "node-2"; nodes[2].exec = "strix-hip-64g";  nodes[2].rank = 0; nodes[2].grouped = false;
+    nodes[2].group = "";
+
+    auto make_endpoint = [&](std::size_t idx) {
+        return [&, idx](const HttpRequest& q, HttpResponseWriter& r) {
+            auto& n = nodes[idx];
+            const char* mdl = n.model.load();
+            const char* ex = n.exec.load();
+            const bool is_grp = n.grouped.load();
+            const ClusterWorker worker{is_grp ? n.group.load() : "", n.rank.load(), 4,
+                                       strix::profile::Name::standard, true, true};
+            if (q.path == "/api/status") {
+                Json status = Json::Object{{"state", n.draining ? "draining" : "ready"},
+                    {"worker_instance_id", n.id},
+                    {"capacity", Json::Object{{"slots_total", is_grp ? 4 : 2}, {"kv_bytes_free", 65536}}}};
+                if (mdl && *mdl) status.set("model", Json(mdl));
+                if (ex && *ex) status.set("execution_identity", Json(ex));
+                if (is_grp) {
+                    status.set("cluster", cluster_worker_json(worker));
+                    status.set("cluster_status", Json::Object{{"ownership", "joint"}, {"epoch", 7}});
+                }
+                r.send(200, "application/json", status.dump());
+                return;
+            }
+            if (!q.header(kExpectExecutionHeader).empty()) ++n.saw_exec_header;
+            if (const auto why = dispatch_identity_refusal(q, n.id, ex ? ex : ""); !why.empty()) {
+                ++n.refusals;
+                send_dispatch_refusal(r, why);
+                return;
+            }
+            r.add_response_header(std::string(kAdmittedWorkerHeader), n.id);
+            if (is_grp) {
+                DeploymentCallbacks callbacks;
+                callbacks.execution_identity = [ex] { return std::string(ex ? ex : ""); };
+                const std::string expected_peer = idx == 0 ? nodes[1].id : nodes[0].id;
+                callbacks.cluster = ClusterBinding{worker, [&](bool paired, std::string_view peer, const HttpRequest&) {
+                    if (peer != expected_peer) return ClusterLease{};
+                    if (paired) ++n.joint;
+                    else ++n.local;
+                    return ClusterLease{std::shared_ptr<void>(&n, [](void*) {}), paired ? 7U : 8U};
+                }};
+                ClusterLease lease;
+                if (refuse_unavailable_ownership(q, r, callbacks, lease)) {
+                    ++n.refusals;
+                    return;
+                }
+                if (n.rank.load() == 0 && !n.release.load()) (void)eventually([&] { return n.release.load(); }, 5s);
+            } else {
+                ++n.standalone_hits;
+            }
+            r.send(200, "application/json", "{\"node\":" + std::to_string(idx) + "}");
+        };
+    };
+
+    Served s0(make_endpoint(0)), s1(make_endpoint(1)), s2(make_endpoint(2));
+    ClusterPolicy policy;
+    policy.execution_identity = "fixture-policy";
+    policy.curve.local_ms = {10, 12, 14, 16};
+    policy.curve.lockstep_ms = {6.5, 11, 13, 16};
+    policy.curve.worker_local_ms = {
+        {10, 12, 14, 16},
+        {10, 12, 14, 16},
+        {16, 20},
+    };
+    policy.curve.tp_cliques = {
+        {0b011ULL, {6.5, 11, 13, 16}},
+        {0b111ULL, {9.8, 14, 16, 19}},
+    };
+    policy.prefill_ms_per_ktok = 100;
+    policy.long_prefill_tokens = 4096;
+    policy.rejoin_dwell_ms = 0;
+
+    ReplicaProxyConfig config;
+    config.replicas = {{"127.0.0.1", s0.port}, {"127.0.0.1", s1.port}, {"127.0.0.1", s2.port}};
+    config.work = WorkPolicy::priced;
+    config.slot_cap = true;
+    config.allow_heterogeneous = true;
+    config.cluster = policy;
+
+    // P1-1 admission checks: mismatched group execution_identity, empty execution_identity, missing model all refused.
+    nodes[1].exec = "strix-hip-64g";
+    refuses_admission([&] { ReplicaProxy(config).admit_distinct_workers(); }, "execution_identity differs",
+        "mismatched group execution_identity refused under allow_heterogeneous && cluster");
+    nodes[1].exec = "strix-hip-128g";
+
+    nodes[2].exec = "";
+    refuses_admission([&] { ReplicaProxy(config).admit_distinct_workers(); }, "did not report execution_identity",
+        "missing execution_identity refused under allow_heterogeneous && cluster");
+    nodes[2].exec = "strix-hip-64g";
+
+    nodes[0].model = "";
+    nodes[1].model = "";
+    nodes[2].model = "";
+    refuses_admission([&] { ReplicaProxy(config).admit_distinct_workers(); }, "did not report model",
+        "missing model refused under allow_heterogeneous && cluster");
+    nodes[0].model = nodes[1].model = nodes[2].model = "qwen3.8";
+
+    // Valid heterogeneous grouped admission: 2x grouped (strix-hip-128g) + 1x standalone (strix-hip-64g).
+    ReplicaProxy proxy(config);
+    proxy.admit_distinct_workers();
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy && proxy.states()[2].healthy,
+        "2x grouped + 1x standalone admitted");
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+    const auto post = [&](std::uint16_t port, std::string body = R"({"prompt":"abc","max_tokens":32})") {
+        HttpClientRequest q;
+        q.host = "127.0.0.1"; q.port = port; q.method = "POST"; q.target = "/v1/completions";
+        q.body = std::move(body);
+        std::string resp;
+        return http_fetch(q, resp);
+    };
+
+    // C=1 dispatches "joint" to leader 0 with X-Strix-Expect-Execution; concurrent C=2 dispatches "local" to follower 1.
+    int first_status = 0;
+    std::string first_mode;
+    std::thread t1([&] {
+        const auto res = post(front.port);
+        first_status = res.head.status;
+        first_mode = res.head.header("x-strix-cluster-mode");
+    });
+    require(eventually([&] { return nodes[0].joint.load() == 1; }, 5s), "C=1 joint reached grouped leader 0");
+    const auto second = post(front.port);
+    nodes[0].release = true;
+    t1.join();
+    require(first_status == 200 && first_mode == "lockstep_pair",
+        "grouped heterogeneous C=1 joint succeeded without 409 quarantine");
+    require(second.ok && second.head.status == 200 &&
+            second.head.header("x-strix-cluster-mode") == "replicated_dp" &&
+            second.head.header("x-strix-replica") == "1",
+        "grouped heterogeneous C=2 local succeeded on follower 1 without 409 quarantine");
+    require(nodes[0].saw_exec_header >= 1 && nodes[1].saw_exec_header >= 1 &&
+            nodes[0].refusals == 0 && nodes[1].refusals == 0 && nodes[2].refusals == 0,
+        "X-Strix-Expect-Execution sent and zero 409 refusals on grouped heterogeneous cluster");
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy && proxy.states()[2].healthy,
+        "no worker quarantined after grouped heterogeneous dispatch");
+
+    // P2-2(c): Unhealthy standalone worker does NOT mark healthy TP group {0,1} unhealthy.
+    nodes[2].draining = true;
+    proxy.refresh();
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy && !proxy.states()[2].healthy,
+        "unhealthy standalone worker must not mark healthy TP group unhealthy");
+    nodes[2].draining = false;
+    proxy.refresh();
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy && proxy.states()[2].healthy,
+        "standalone worker recovers cleanly");
+
+    // P2-2(b): Follower rank or group mutation marks the group unhealthy while leaving standalone healthy.
+    nodes[1].rank = 0;
+    proxy.refresh();
+    require(!proxy.states()[0].healthy && !proxy.states()[1].healthy && proxy.states()[2].healthy,
+        "follower rank change must quarantine group without affecting standalone");
+    nodes[1].rank = 1;
+    proxy.refresh();
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy && proxy.states()[2].healthy,
+        "group recovers after follower rank restored");
+
+    // Also dispatch a request onto standalone worker 2 (while group {0,1} is down via group change) and verify exec header.
+    nodes[1].group = "changed";
+    proxy.refresh();
+    require(!proxy.states()[0].healthy && !proxy.states()[1].healthy && proxy.states()[2].healthy,
+        "follower group mutation quarantines group while standalone stays healthy");
+    const auto solo = post(front.port);
+    require(solo.ok && solo.head.status == 200 && solo.head.header("x-strix-replica") == "2" &&
+            nodes[2].saw_exec_header >= 1 && nodes[2].standalone_hits >= 1 && nodes[2].refusals == 0,
+        "standalone worker serves cleanly with X-Strix-Expect-Execution when group is down");
+    nodes[1].group = "usb4-pair";
+    proxy.refresh();
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy && proxy.states()[2].healthy,
+        "group recovers after follower group restored");
+
+    // P2-2(a): Standalone at replica 0 + admitted group at replicas {1, 2} still activates arrival_gather_ms!
+    {
+        nodes[0].release = false;
+        nodes[0].joint = 0;
+        nodes[1].joint = 0;
+        ReplicaProxyConfig rev_cfg = config;
+        // Put standalone (s2) at replica 0, and grouped pair (s0=rank 0, s1=rank 1) at replicas 1 and 2.
+        rev_cfg.replicas = {{"127.0.0.1", s2.port}, {"127.0.0.1", s0.port}, {"127.0.0.1", s1.port}};
+        rev_cfg.cluster->curve.worker_local_ms = {
+            {16, 20},
+            {10, 12, 14, 16},
+            {10, 12, 14, 16},
+        };
+        rev_cfg.cluster->curve.lockstep_ms = {6.5, 11, 13, 5.0};
+        rev_cfg.cluster->curve.tp_cliques = {
+            {0b110ULL, {6.5, 11, 13, 5.0}}, // group at {1, 2} wins at width 4
+        };
+        rev_cfg.cluster->arrival_gather_ms = 250;
+        ReplicaProxy gathered(rev_cfg);
+        gathered.admit_distinct_workers();
+        require(gathered.states()[0].healthy && gathered.states()[1].healthy && gathered.states()[2].healthy,
+            "standalone-at-0 + grouped-{1,2} admitted");
+        // Mark standalone replica 0 draining: healthy group {1,2} must remain healthy and still gather!
+        nodes[2].draining = true;
+        gathered.refresh();
+        require(!gathered.states()[0].healthy && gathered.states()[1].healthy && gathered.states()[2].healthy,
+            "unhealthy standalone at replica 0 must not mark group {1,2} unhealthy");
+        Served batch([&](const HttpRequest& q, HttpResponseWriter& r) { gathered.handle(q, r); });
+        std::vector<std::future<HttpClientResult>> replies;
+        for (int i = 0; i < 4; ++i)
+            replies.emplace_back(std::async(std::launch::async, [&] { return post(batch.port); }));
+        const bool all_joint = eventually([&] { return nodes[0].joint.load() == 4; }, 4s);
+        nodes[0].release = true;
+        for (auto& reply : replies) {
+            const auto res = reply.get();
+            require(res.ok && res.head.status == 200 &&
+                    res.head.header("x-strix-cluster-mode") == "lockstep_pair" &&
+                    res.head.header("x-strix-replica") == "1",
+                "standalone-at-0 gather burst did not dispatch jointly onto group {1,2} leader at replica 1");
+        }
+        const auto receipt = *gathered.status().find("adaptive_cluster");
+        require(all_joint && number(receipt, "changes") == 0 &&
+                number(*receipt.find("acknowledged"), "lockstep_pair") == 4,
+            "standalone-at-0 arrival_gather_ms failed to gather 4-request burst");
+        nodes[2].draining = false;
+    }
+}
+
 // Pre-receipt discipline: a router started without policy switches runs the incumbent placement.
 void incumbent_defaults() {
     FakeReplica a("A"), b("B");
@@ -1851,7 +2087,7 @@ int main(int argc, char** argv) {
             selected != "slot-cap-queue" && selected != "published-kv" && selected != "incumbent-defaults" &&
             selected != "sse-token-events" && selected != "prefill-comments" && selected != "queue-order" &&
             selected != "session-fanout" && selected != "preset-kv" && selected != "adaptive" &&
-            selected != "heterogeneous-admission"))
+            selected != "heterogeneous-admission" && selected != "heterogeneous-grouped"))
             throw std::invalid_argument("unknown replica proxy test selector");
         if (selected.empty() || selected == "scoped-alias") scoped_alias();
         if (selected.empty() || selected == "scoped-uri") scoped_uri();
@@ -1864,6 +2100,7 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "unpinned-response") unpinned_affinity_invalidation(AffinityFailure::response);
         if (selected.empty() || selected == "execution-admission") execution_admission();
         if (selected.empty() || selected == "heterogeneous-admission") heterogeneous_admission();
+        if (selected.empty() || selected == "heterogeneous-grouped") heterogeneous_grouped_cluster();
         if (selected.empty() || selected == "adaptive") adaptive_dispatch();
         if (selected.empty() || selected == "dispatch-admission") dispatch_admission();
         if (selected.empty() || selected == "legacy-worker") legacy_worker_not_relayed();
