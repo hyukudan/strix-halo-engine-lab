@@ -859,6 +859,84 @@ cuts = [4, 3]
                     "mesh refusal identifies the dissenting rank");
         }
     }
+
+    // rank_engine admission supports world >= 2 (ring, layers, tensor on exact wire) with valid multi-node topologies
+    // while keeping strict refusals for invalid ranks, non-exact wires, mismatched cuts, and invalid topologies.
+    const auto p_multi = policy(R"(
+[multi_device]
+version = 1
+[multi_device.forms.layers]
+cuts = [3, 7]
+[multi_device.forms.tensor]
+ranks = 3
+wire = "bf16-exact"
+[multi_device.forms.ring]
+ranks = 4
+wire = "reference"
+)");
+    for (const auto& [form, world, cuts] : {std::tuple{md::Form::layers, 3U, std::vector<std::uint32_t>{3, 7}},
+                                            std::tuple{md::Form::tensor, 3U, std::vector<std::uint32_t>{}},
+                                            std::tuple{md::Form::ring, 4U, std::vector<std::uint32_t>{}}}) {
+        auto mq = query(Name::standard, world, md::Phase::prefill, 4096);
+        mq.placement = form;
+        const auto d = md::select(p_multi, mq);
+        require(d.form == form && d.ranks == world && d.cuts == cuts,
+                "n-rank placement resolves " + std::string(md::form_name(form)) + " for world " + std::to_string(world));
+        md::admit(d, md::Executor::rank_engine);
+    }
+    {
+        auto bad = layers;
+        bad.ranks = 0U;
+        refuses([&] { md::admit(bad, md::Executor::rank_engine); }, "multi_device:");
+        bad.ranks = 1U;
+        refuses([&] { md::admit(bad, md::Executor::rank_engine); }, "not executed");
+        bad = layers;
+        bad.wire = "fp16";
+        refuses([&] { md::admit(bad, md::Executor::rank_engine); }, "not executed");
+        bad = layers;
+        bad.cuts = {3U};  // 1 cut != ranks - 1 (2)
+        refuses([&] { md::admit(bad, md::Executor::rank_engine); }, "not executed");
+    }
+    // Topology mismatch and invalid rank without topology stay refused.
+    {
+        const auto topo3 = std::make_shared<strix::device::Topology>(strix::device::parse_topology(R"(
+schema = "strix-topology-v1"
+[nodes.a]
+rank = 0
+host = "host-a"
+profile = "strix-halo-128"
+[nodes.b]
+rank = 1
+host = "host-b"
+profile = "strix-halo-128"
+[nodes.c]
+rank = 2
+host = "host-c"
+profile = "strix-halo-128"
+[links.ab]
+between = ["a", "b"]
+class = "usb4"
+[links.bc]
+between = ["b", "c"]
+class = "10gbe"
+)"));
+        md::Query tq = query(Name::standard, 4U, md::Phase::prefill, 4096);
+        tq.topology = topo3;
+        tq.placement = md::Form::layers;
+        const auto desc = strix::model_description::parse(R"(
+[multi_device]
+version = 1
+[multi_device.forms.layers]
+cuts = [3, 7]
+)");
+        refuses([&] { (void)md::resolve(desc, tq); }, "device count differs from the declared topology");
+        tq.devices = 3U;
+        const auto ok = md::resolve(desc, tq);
+        require(ok.ranks == 3U && ok.form == md::Form::layers, "3-rank topology resolves and admits");
+        md::admit(ok, md::Executor::rank_engine);
+        md::Query no_topo;
+        refuses([&] { md::configure_topology(no_topo, "", {}, "2", {}); }, "--rank must be 0 or 1 without --topology");
+    }
 }
 
 void partition_tensor_sizes() {
