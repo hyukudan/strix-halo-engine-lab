@@ -71,6 +71,8 @@ struct ForwardOptions {
     // DFly2 block drafter shard (safetensors, model.dfly_layers.*; whole-model rank, verify_rows >= 2): dfly_block()
     std::filesystem::path dfly;
     std::string dfly_format = "q8";            // its Linears at load: q8 (Q8_0, the shared ggml rule) | bf16 (the shard's bits)
+    // Optional rank (0 or 1) for load-time EP2 expert sharding when STRIX_HY4_TP_EP2=1 and prompt_rows == 0; -1 = load all experts.
+    std::int32_t tp_ep2_rank = -1;
 };
 
 struct LoadReport {
@@ -370,6 +372,8 @@ public:
     [[nodiscard]] std::uint32_t tp_gathers_per_step() const noexcept;  // 0 before enable_tp
     [[nodiscard]] bool tp_allreduce85_active() const noexcept;         // true when AllReduce85Plan (85 collectives) is active
     [[nodiscard]] bool tp_int8_wire_active() const noexcept;           // true when INT8_G256 TP wire is active
+    [[nodiscard]] bool tp_ep2_active() const noexcept;                 // true when IdEp2Plan (e<256 / e>=256) is active
+    [[nodiscard]] std::uint64_t tp_ep2_saved_bytes() const noexcept;   // expert weight bytes saved on this rank by IdEp2Plan
     [[nodiscard]] std::string tp_receipt() const;                      // one line: rank, shares, gathers and bytes per step
     [[nodiscard]] std::uint64_t tensor_bytes(const std::string& name) const noexcept;  // loaded tensor bytes (0: absent)
 

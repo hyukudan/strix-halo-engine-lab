@@ -1269,6 +1269,67 @@ void ffn_vrows_tp_body(std::uint32_t l, std::uint32_t R, PreHook&& pre_hook, Pos
         run_stage(true, post_hook);
     } else {
         const std::size_t K = c.top_k, L = c.latent;
+        const bool ep2 = tp.ep2.active && l < c.layers;
+        if (ep2) {
+            const auto sr = share(c.shared_ff);
+            const std::size_t acc_n = std::size_t{R} * L, sa = acc_n + std::size_t{R} * sr.count;
+            float* const mine = ar85 ? vr.acc : tp_rows_mine(sa);
+            float* const act_dst = ar85 ? vr.act : (mine + acc_n);
+            run_stage(false, [&] {
+                pre_hook();
+                linear_vrows(blk(l, "ffn_gate_inp.weight"), vr.xn, h, c.experts, R, vr.rlog, false);
+                strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(vr.rlog, t(blk(l, "exp_probs_b.bias")).f(), vr.ids, vr.rw, R, s);
+                strix::moe_core::route_tap(l, R, c.top_k, c.experts, vr.ids, vr.rw, s);
+                const bool shared_fused = q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, sr.first, sr.count,
+                                                       R, act_dst, "ffn_routed_down.weight", c.latent, vr.z);
+                if (!shared_fused) linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
+                if (vr.expert_union && R > 1U) {
+                    const auto width = strix::moe_core::expert_batch_decode::selected() ? R : strix::moe::expert_union::max_rows;
+                    for (std::uint32_t base = 0; base < R; base += width) {
+                        const auto at = std::size_t{base};
+                        expert_rows_ep2(l, std::min(width, R - base), vr.ids + at * K,
+                                        vr.rawdots + at * K * L, vr.z + at * L, false);
+                    }
+                } else {
+                    for (std::uint32_t r = 0; r < R; ++r) {
+                        expert_rows_ep2(l, 1U, vr.ids + std::size_t{r} * K,
+                                        vr.rawdots + std::size_t{r} * K * L, vr.z + std::size_t{r} * L, false);
+                    }
+                }
+                if (!shared_fused && !q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, sr.first, sr.count, R, act_dst)) {
+                    linear_vrows_range(blk(l, "ffn_gate_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.g);
+                    linear_vrows_range(blk(l, "ffn_up_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.up);
+                    glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, std::size_t{R} * sr.count, glu::no_clamp, act_dst, s);
+                }
+                a8::enqueue_combine_owned_bf16(vr.rw, vr.rawdots, vr.ids, mine, R, c.top_k, c.latent,
+                                               tp.ep2.expert_first, tp.ep2.expert_end, true, s);
+                if (ar85) {
+                    linear_vrows(blk(l, "ffn_routed_up.weight"), vr.acc, c.latent, h, R, vr.routed);
+                    linear_col_split(tp.ar85_ffn_down[l], act_dst, R, vr.shared);
+                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(
+                        nullptr, vr.routed, vr.shared, vr.f, R, s);
+                }
+            });
+            if (ar85) {
+                const std::size_t next_b = (l + 1U < last) ? tp_ar85_bytes(R) : 0U;
+                tp_allreduce_hidden(vr.f, vr.f, R, static_cast<int>(l), next_b);
+                run_stage(true, post_hook);
+                return;
+            }
+            tp_rows_swap_layer(sa, l);
+            tp_rows_place(vr.rawdots, 2U * L, R, L, sa, 0U, L);
+            tp_rows_place(vr.act, c.shared_ff, R, sr.count, sa, acc_n, sr.count);
+            tp_rows_next();
+            run_stage(true, [&] {
+                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 2U, 1536U>(
+                    nullptr, vr.rawdots, nullptr, vr.acc, R, s);
+                linear_vrows(blk(l, "ffn_routed_up.weight"), vr.acc, c.latent, h, R, vr.routed);
+                linear_vrows(blk(l, "ffn_down_shexp.weight"), vr.act, c.shared_ff, h, R, vr.shared);
+                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(nullptr, vr.routed, vr.shared, vr.f, R, s);
+                post_hook();
+            });
+            return;
+        }
         // this rank's slots (htp::moe: top_k / 2 from slot_first) and shared-expert activations, one join per layer:
         // slot = [R][Ks][L] routed slot rows | [R][shared_ff / 2] activations
         const htp::MoeLayout m = htp::moe(tp.rank, c.top_k, c.latent, c.shared_ff);
@@ -1467,6 +1528,10 @@ void enqueue_vrows_greedy(std::uint32_t count_rows, strix::HipGreedyRowsReply* o
 // row's sequence position moves past its rows.
 void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, bool need_device_logits,
                std::chrono::steady_clock::time_point start) {
+    if (tp.ep2_sharded && (tp.world != 2U || !tp.ep2.active)) {
+        throw std::logic_error(
+            "hy4 hip forward: EP2-sharded trunk experts require active TP2 (all 512 experts not resident)");
+    }
     TpEngramExchangeGuard engram_ex_guard(tp_engram_ex);
     bool vrows_engram_preloaded = false;
     auto vrows_engram_job = start_vrows_engram_async(R, vrows_engram_preloaded);
@@ -1508,7 +1573,7 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         // FFN and output use flat rows independent of vr.ng (group partition). Keying without vr.ng avoids
         // multi-slot LRU thrashing across varying active lane counts with the same physical row width R.
         const std::uint32_t mode = (tp.world == 2U && !split_head) ? 2U : 1U;
-        programs = vrows_graphs->programs({{WidthGraphKind::verify, R, mode}, vr.x0, vr.expert_union, tp.world, tp.ar85.active});
+        programs = vrows_graphs->programs({{WidthGraphKind::verify, R, mode}, vr.x0, vr.expert_union, tp.world, tp.ar85.active, tp.ep2.active});
     }
     bool attn_ready = false;
     bool head_ready = false;

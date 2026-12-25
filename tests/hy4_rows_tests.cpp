@@ -102,6 +102,23 @@ void check_tp_push2_switches() {
         strix::env_arms::set_env(k1, s1);
         strix::env_arms::set_env(k2, s2);
     }
+    // IdEp2Plan opt-in strict_flag gate: default off, "1" enables, "0" disables, invalid value throws.
+    {
+        const char* key = "STRIX_HY4_TP_EP2";
+        const char* raw = strix::envcfg::text(key);
+        const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+        strix::env_arms::set_env(key, std::nullopt);
+        CHECK(!hb::rows::tp_ep2_enabled());
+        strix::env_arms::set_env(key, "1");
+        CHECK(hb::rows::tp_ep2_enabled());
+        strix::env_arms::set_env(key, "0");
+        CHECK(!hb::rows::tp_ep2_enabled());
+        strix::env_arms::set_env(key, "maybe");
+        bool threw = false;
+        try { (void)hb::rows::tp_ep2_enabled(); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
+        strix::env_arms::set_env(key, saved);
+    }
 }
 
 void check_verify_fusion_switches() {

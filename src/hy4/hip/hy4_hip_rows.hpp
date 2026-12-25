@@ -108,6 +108,13 @@ inline bool tp_allreduce85_enabled(bool turbo = false) noexcept {
     return strix::envcfg::flag("STRIX_HY4_TP_ALLREDUCE85", turbo, strix::EnvFlagMatch::exact);
 }
 
+// TP2/EP2 expert-ID sharding (IdEp2Plan: Rank 0 -> [0, experts/2), Rank 1 -> [experts/2, experts)).
+// Opt-in safe (default false until gated/benchmarked; both ranks must agree). Halves resident routed expert RAM
+// (-36.75 GiB/node on Hy4.1-INT4) and eliminates cross-rank duplicate expert reads on R=2..8 verify windows.
+inline bool tp_ep2_enabled() {
+    return strix::envcfg::strict_flag("STRIX_HY4_TP_EP2", false);
+}
+
 // TP2 INT8_G256 wire compression (strix/pair/int8_g256_wire.hpp).
 // Precedence: STRIX_TP2_WIRE_INT8 (canonical shared lever) > STRIX_TP_INT8_WIRE (alias) > `turbo` default
 // (off in EXACT/FAST so exact BF16/FP32 wire parity stays bitwise untouched; on in TURBO with =0 rollback).

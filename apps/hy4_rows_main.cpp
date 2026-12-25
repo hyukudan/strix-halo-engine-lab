@@ -427,6 +427,7 @@ int main(int argc, char** argv) {
         if (tp_rank == 1 && !want_dfly_tp_shard) o.dfly.clear();
         o.nextn = mtp;
         o.prompt_hidden = o.prompt_hidden || (tp_rank >= 0 && o.prompt_rows != 0U && prefill_route != "one");
+        if (tp_rank >= 0 && o.prompt_rows == 0U && hb::rows::tp_ep2_enabled()) o.tp_ep2_rank = tp_rank;
         const double t_load = now_ms();
         hb::Forward f(o);
         std::printf("load %.1f s, %u verify rows, prompt %zu ids (%s), context %u, draft head %s\n", (now_ms() - t_load) / 1000.0,

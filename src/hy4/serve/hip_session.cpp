@@ -676,7 +676,8 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                               (envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true) ? 32ULL : 0ULL) |
                               (engram::cache_i8_bf16_enabled() ? 64ULL : 0ULL) |
                               (::strix::q6p::kernels_enabled() ? 128ULL : 0ULL) |
-                              (hb::rows::tp_allreduce85_enabled(tp_turbo) ? 256ULL : 0ULL),
+                              (hb::rows::tp_allreduce85_enabled(tp_turbo) ? 256ULL : 0ULL) |
+                              (hb::rows::tp_ep2_enabled() ? 512ULL : 0ULL),
                           local->options.prompt_window_band};
         (void)pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); });
     }
