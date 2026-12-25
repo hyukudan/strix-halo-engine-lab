@@ -38,6 +38,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -365,6 +366,14 @@ struct Hy4CudaForward::Impl {
     std::uint8_t* d_q8_tiled_codes = nullptr;
     std::uint16_t* d_q8_tiled_scales = nullptr;
     std::size_t q8_tiled_max_elems = 0U;
+    struct Q8SplitEntry {
+        const std::int8_t* codes = nullptr;
+        const std::uint16_t* scales = nullptr;
+        std::uint32_t rows = 0U;
+        std::uint32_t width = 0U;
+    };
+    DeviceArena q8_split_arena;
+    std::unordered_map<const void*, Q8SplitEntry> q8_split_cache;
     cc::BigCtx* big_ctx = nullptr;
 
     // Engram scratch & persistent async read-ahead worker (overlaps NVMe Engram reads with GPU layers 0..30).
@@ -423,6 +432,7 @@ struct Hy4CudaForward::Impl {
     bool dfly_lm_head_mma1_enabled = true;
     bool r1_dp4a_enabled = false;
     bool fused_hc_expand_enabled = true;
+    bool q8_split_pack_enabled = true;
     ::strix::exec::PrefillOperandPolicy configured_prefill_policy{};
     ::strix::exec::PrefillOperandPolicy prefill_policy{};
     ::strix::exec::PrefillOperandDecision active_prefill_decision{};
@@ -637,6 +647,7 @@ struct Hy4CudaForward::Impl {
         dfly_lm_head_mma1_enabled = opts.dfly_lm_head_mma1 && env_mma1_r2;
         r1_dp4a_enabled = ::strix::envcfg::flag("STRIX_HY4_CUDA_R1_DP4A", false);
         fused_hc_expand_enabled = ::strix::envcfg::flag("STRIX_HY4_FUSED_HC_EXPAND", true);
+        q8_split_pack_enabled = ::strix::envcfg::strict_flag("STRIX_CUDA_Q8_SPLIT_PACK", true);
         ::strix::exec::PrefillEnvNames pf_env{};
         pf_env.legacy_imma = "STRIX_HY4_PREFILL_IMMA";
         pf_env.legacy_q8_imma = "STRIX_HY4_PREFILL_Q8_IMMA";
@@ -652,6 +663,7 @@ struct Hy4CudaForward::Impl {
         build_rope_tables();
         build_screened_head();
         allocate_dfly();
+        build_q8_split_pack_cache();
 
         if (graphs_enabled) {
             // Stages per trunk graph: 3 stages per layer (pre_rope, absorb_qt, post_mla_ffn_and_next_pre_rope) + embed stage.
@@ -690,6 +702,8 @@ struct Hy4CudaForward::Impl {
             cc::dense_big_ctx_destroy(big_ctx);
             big_ctx = nullptr;
         }
+        q8_split_cache.clear();
+        q8_split_arena.release();
     }
 
     void start_engram_worker() {
@@ -1367,6 +1381,132 @@ struct Hy4CudaForward::Impl {
         }
     }
 
+    void build_q8_split_pack_cache() {
+        q8_split_cache.clear();
+        q8_split_arena.release();
+        if (!q8_split_pack_enabled || !prefill_policy.q8_imma_enabled || d_pf_a8_codes == nullptr ||
+            max_rows < prefill_policy.min_rows) {
+            return;
+        }
+        struct Cand {
+            const DeviceTensor* tw = nullptr;
+            std::uint32_t rows = 0U;
+            std::uint32_t width = 0U;
+            std::uint64_t code_bytes = 0ULL;
+            std::uint64_t scale_bytes = 0ULL;
+            std::size_t order = 0U;
+        };
+        std::vector<Cand> cands;
+        cands.reserve(static_cast<std::size_t>(active_layers) * 16U);
+        std::unordered_map<const void*, std::size_t> seen;
+        auto add_cand = [&](const DeviceTensor* tw, std::uint32_t rows, std::uint32_t width) {
+            if (!tw || !tw->data || rows == 0U || width == 0U) return;
+            if (tw->encoding != TensorEncoding::q8_0 && tw->ggml_type != 8U) return;
+            if ((width % 64U) != 0U || (rows % 16U) != 0U) return;
+            const std::uint64_t raw_bytes =
+                static_cast<std::uint64_t>(rows) * (static_cast<std::uint64_t>(width) / 32ULL) * 34ULL;
+            if (raw_bytes > tw->byte_size) return;
+            if (!seen.emplace(tw->data, cands.size()).second) return;
+            Cand c{};
+            c.tw = tw;
+            c.rows = rows;
+            c.width = width;
+            c.code_bytes = q8a8::q8_split_code_bytes(rows, width);
+            c.scale_bytes = q8a8::q8_split_scale_count(rows, width) * sizeof(std::uint16_t);
+            c.order = cands.size();
+            cands.push_back(c);
+        };
+
+        const std::uint32_t qk = cfg.qk_head();
+        const std::uint32_t kl = cfg.kv_lora;
+        const std::uint32_t row_w = kl + cfg.qk_rope;
+        const std::uint32_t vd = cfg.v_head;
+        const std::uint32_t e_in = cfg.engram_heads() * cfg.engram_dim;
+        const auto& layers = scaffold->layers();
+        for (std::uint32_t l = 0U; l < active_layers; ++l) {
+            const auto& lw = layers[l];
+            const std::uint32_t H = lw.heads;
+            add_cand(lw.attn_gate, H * vd, cfg.hidden);
+            add_cand(lw.attn_output, cfg.hidden, H * vd);
+            add_cand(lw.attn_q_b, H * qk, cfg.q_lora);
+            add_cand(lw.attn_q_a, cfg.q_lora, cfg.hidden);
+            add_cand(lw.attn_kv_a_mqa, row_w, cfg.hidden);
+            add_cand(lw.attn_k_b, H * kl, cfg.qk_nope);
+            add_cand(lw.attn_v_b, H * vd, kl);
+            if (lw.indexed) {
+                add_cand(lw.indexer_attn_k, cfg.index_dim, cfg.hidden);
+                add_cand(lw.indexer_attn_q_b, cfg.index_heads * cfg.index_dim, cfg.q_lora);
+                add_cand(lw.indexer_proj, cfg.index_heads, cfg.hidden);
+            }
+            if (lw.dense) {
+                add_cand(lw.ffn_gate, cfg.dense_ff, cfg.hidden);
+                add_cand(lw.ffn_up, cfg.dense_ff, cfg.hidden);
+                add_cand(lw.ffn_down, cfg.hidden, cfg.dense_ff);
+            } else {
+                add_cand(lw.ffn_routed_down, cfg.latent, cfg.hidden);
+                add_cand(lw.ffn_routed_up, cfg.hidden, cfg.latent);
+                add_cand(lw.ffn_gate_shexp, cfg.shared_ff, cfg.hidden);
+                add_cand(lw.ffn_up_shexp, cfg.shared_ff, cfg.hidden);
+                add_cand(lw.ffn_down_shexp, cfg.hidden, cfg.shared_ff);
+            }
+            if (lw.has_engram && lw.engram_kv != nullptr) {
+                add_cand(lw.engram_kv, 5U * cfg.hidden, e_in);
+            }
+        }
+        if (cands.empty()) return;
+
+        // Prioritize largest GEMMs first so even under tight VRAM headroom, the heaviest Q8_0 matrices get Q8SplitPack.
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            const std::uint64_t ea = static_cast<std::uint64_t>(a.rows) * a.width;
+            const std::uint64_t eb = static_cast<std::uint64_t>(b.rows) * b.width;
+            return (ea != eb) ? (ea > eb) : (a.order < b.order);
+        });
+
+        const std::uint64_t free_vram = query_free_vram_bytes();
+        constexpr std::uint64_t kSplitPackHeadroomBytes = 1536ULL << 20U;  // 1.5 GiB headroom cushion
+        if (free_vram <= kSplitPackHeadroomBytes) return;
+        const std::uint64_t budget = free_vram - kSplitPackHeadroomBytes;
+
+        std::vector<Cand> selected;
+        std::vector<std::uint64_t> sizes;
+        selected.reserve(cands.size());
+        sizes.reserve(cands.size() * 2U);
+        std::uint64_t used = 0ULL;
+        constexpr std::uint64_t kAlign = 256ULL;
+        auto align_up_256 = [](std::uint64_t n) noexcept -> std::uint64_t {
+            return (n + (kAlign - 1ULL)) & ~(kAlign - 1ULL);
+        };
+        for (const auto& c : cands) {
+            const std::uint64_t need = align_up_256(c.code_bytes) + align_up_256(c.scale_bytes);
+            if (used + need > budget) continue;
+            used += need;
+            selected.push_back(c);
+            sizes.push_back(c.code_bytes);
+            sizes.push_back(c.scale_bytes);
+        }
+        if (selected.empty()) return;
+
+        try {
+            const auto res = q8_split_arena.plan(sizes, 2ULL << 30U, kAlign);
+            q8_split_arena.commit();
+            q8_split_cache.reserve(selected.size() * 2U);
+            for (std::size_t i = 0U; i < selected.size(); ++i) {
+                const auto& c = selected[i];
+                auto* dst_codes = static_cast<std::int8_t*>(q8_split_arena.resolve(res[2U * i + 0U]));
+                auto* dst_scales = static_cast<std::uint16_t*>(q8_split_arena.resolve(res[2U * i + 1U]));
+                const std::size_t row_bytes = static_cast<std::size_t>(c.width / 32U) * 34U;
+                check_cuda(q8a8::launch_q8_0_split_pack(static_cast<const std::uint8_t*>(c.tw->data), row_bytes,
+                                                        c.rows, c.width, dst_codes, dst_scales, stream),
+                           "q8_0_split_pack init");
+                q8_split_cache.emplace(c.tw->data, Q8SplitEntry{dst_codes, dst_scales, c.rows, c.width});
+            }
+            ws_bytes += q8_split_arena.allocated_bytes();
+        } catch (const std::exception&) {
+            q8_split_cache.clear();
+            q8_split_arena.release();
+        }
+    }
+
     void allocate_dfly() {
         df.share_to_idx.assign(active_layers, UINT32_MAX);
         if (!scaffold->has_dfly() || active_layers != cfg.layers) return;
@@ -1956,6 +2096,29 @@ struct Hy4CudaForward::Impl {
                          std::uint32_t per_group, std::int8_t* codes, float* deltas,
                          std::uint32_t R, std::uint32_t x_stride, float* y, std::uint32_t out_stride,
                          bool round_bf16) {
+        if (!q8_split_cache.empty() && (width % 64U) == 0U &&
+            ((reinterpret_cast<std::uintptr_t>(codes) & 15U) == 0U) &&
+            (per_group == total_out || ((per_group % 64U) == 0U && (total_out % per_group) == 0U))) {
+            if (const auto it = q8_split_cache.find(q8_w);
+                it != q8_split_cache.end() && it->second.rows == total_out && it->second.width == width) {
+                q8a8::SplitQ8A8GemmDesc sd{};
+                sd.w_codes = it->second.codes;
+                sd.w_scales = it->second.scales;
+                sd.bias = bias;
+                sd.count = total_out;
+                sd.per_group = per_group;
+                sd.width = width;
+                sd.codes = codes;
+                sd.deltas = deltas;
+                sd.rows = R;
+                sd.x_stride = x_stride;
+                sd.out = y;
+                sd.out_stride = out_stride;
+                sd.round_bf16 = round_bf16;
+                check_cuda(q8a8::launch_q8_0_split_a8_gemm_prefill(sd, stream), "prefill q8_0_split_a8_gemm");
+                return;
+            }
+        }
         const auto dispatch = ::strix::exec::select_q8_a8_imma_dispatch(
             width, total_out, per_group,
             reinterpret_cast<std::uintptr_t>(q8_w),
@@ -3828,6 +3991,10 @@ bool Hy4CudaForward::prefill_q8_imma_active() const noexcept {
     return impl_->prefill_policy.q8_imma_enabled && (impl_->d_pf_a8_codes != nullptr) &&
            (impl_->d_q8_tiled_codes != nullptr);
 }
+bool Hy4CudaForward::prefill_q8_split_pack_active() const noexcept {
+    return prefill_q8_imma_active() && !impl_->q8_split_cache.empty();
+}
+std::size_t Hy4CudaForward::q8_split_pack_tensors() const noexcept { return impl_->q8_split_cache.size(); }
 void Hy4CudaForward::set_prefill_imma(bool on) noexcept {
     if (!on) {
         impl_->prefill_policy.imma_enabled = false;

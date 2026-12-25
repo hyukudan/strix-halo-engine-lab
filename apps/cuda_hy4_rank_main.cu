@@ -758,7 +758,7 @@ int main(int argc, char** argv) {
                     to_mib(mem0.kv_cache_bytes), to_mib(mem0.workspace_bytes),
                     to_gib(mem0.nvml_used_bytes), to_gib(mem0.nvml_total_bytes), to_gib(mem0.nvml_free_bytes),
                     to_mib(mem0.host_rss_bytes));
-        std::printf("features: profile=%.*s mma1_r2=%d dfly_head_mma1=%d screened_head=%d r1_dp4a=%d fused_hc=%d parallel_csr=%d(blocks=%u) prefill_imma=%d prefill_q8_imma=%d graphs=%d whole_graphs=%d\n",
+        std::printf("features: profile=%.*s mma1_r2=%d dfly_head_mma1=%d screened_head=%d r1_dp4a=%d fused_hc=%d parallel_csr=%d(blocks=%u) prefill_imma=%d prefill_q8_imma=%d q8_split=%d(%zu) graphs=%d whole_graphs=%d\n",
                     static_cast<int>(strix::exec::prefill_tier_name(fwd.prefill_tier()).size()),
                     strix::exec::prefill_tier_name(fwd.prefill_tier()).data(),
                     fwd.mma1_r2_active() ? 1 : 0, opts.dfly_lm_head_mma1 ? 1 : 0,
@@ -766,6 +766,7 @@ int main(int argc, char** argv) {
                     fwd.fused_hc_expand_active() ? 1 : 0, fwd.parallel_csr_active() ? 1 : 0,
                     fwd.csr_max_blocks(), fwd.prefill_imma_active() ? 1 : 0,
                     fwd.prefill_q8_imma_active() ? 1 : 0,
+                    fwd.prefill_q8_split_pack_active() ? 1 : 0, fwd.q8_split_pack_tensors(),
                     opts.enable_cuda_graphs ? 1 : 0, fwd.whole_graphs_active() ? 1 : 0);
         if (fwd.has_dfly()) {
             std::printf("dfly: %s\n", fwd.dfly_summary_line().c_str());
