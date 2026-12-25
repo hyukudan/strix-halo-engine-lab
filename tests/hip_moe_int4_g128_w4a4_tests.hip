@@ -1112,10 +1112,233 @@ void test_w4a8_decode_and_union(unsigned L, unsigned I, unsigned E, unsigned K, 
         hip_ok(hipStreamSynchronize(s), "bad route union sync");
         hip_ok(hipMemcpy(st_host, d_st.p, 8U, hipMemcpyDeviceToHost), "read st bad union");
         expect((st_host[0] & w4::kInvalidRouteFlag) != 0U, "W4A8 union decode flags invalid route");
+        expect((st_host[1] & w4::kInvalidRouteFlag) != 0U, "W4A8 union decode propagates invalid route to down_status");
     }
 
     std::printf("W4A8 decode+union (L=%u I=%u E=%u K=%u R=%u rule=%s): oracle_cos=%.8f union==row=0ULP PASS\n",
                 L, I, E, K, R, rule_name(rule), q_oracle.cosine);
+}
+
+// Test 7: Carbon b2b1babb P3-2 grid.z / grid.y <= 65535U guards and explicit kNonFiniteFlag / down_status propagation.
+void test_w4a8_grid_guards_and_status_propagation(std::mt19937& rng, hipStream_t s) {
+    constexpr unsigned L = 256U, I = 256U, E = 16U, K = 4U, R = 4U;
+    const auto g_src = make_g128_matrix(std::size_t{E} * I, L, rng, true, true);
+    const auto u_src = make_g128_matrix(std::size_t{E} * I, L, rng, true, true);
+    const auto d_src = make_g128_matrix(std::size_t{E} * L, I, rng, true, true);
+
+    const std::size_t gu_cb = std::size_t{E} * w4::matrix_code_bytes(I, L);
+    const std::size_t gu_sc = std::size_t{E} * w4::matrix_step_count(I, L);
+    const std::size_t dn_cb = std::size_t{E} * w4::matrix_code_bytes(L, I);
+    const std::size_t dn_sc = std::size_t{E} * w4::matrix_step_count(L, I);
+
+    std::vector<std::uint8_t> h_gc(gu_cb), h_uc(gu_cb), h_dc(dn_cb);
+    std::vector<float> h_gs(gu_sc), h_us(gu_sc), h_ds(dn_sc);
+    w4::convert_int4_g128_matrix_host(g_src.data(), E, I, L, rot::WeightRule::amax, h_gc.data(), h_gs.data());
+    w4::convert_int4_g128_matrix_host(u_src.data(), E, I, L, rot::WeightRule::amax, h_uc.data(), h_us.data());
+    w4::convert_int4_g128_matrix_host(d_src.data(), E, L, I, rot::WeightRule::amax, h_dc.data(), h_ds.data());
+
+    Buffer d_gc(gu_cb), d_gs(gu_sc * 4ULL), d_uc(gu_cb), d_us(gu_sc * 4ULL), d_dc(dn_cb), d_ds(dn_sc * 4ULL);
+    d_gc.upload(h_gc.data(), gu_cb); d_gs.upload(h_gs.data(), gu_sc * 4ULL);
+    d_uc.upload(h_uc.data(), gu_cb); d_us.upload(h_us.data(), gu_sc * 4ULL);
+    d_dc.upload(h_dc.data(), dn_cb); d_ds.upload(h_ds.data(), dn_sc * 4ULL);
+
+    w4::W4A4ExpertBank bank{};
+    bank.gate = {static_cast<const std::uint8_t*>(d_gc.p), static_cast<const float*>(d_gs.p)};
+    bank.up = {static_cast<const std::uint8_t*>(d_uc.p), static_cast<const float*>(d_us.p)};
+    bank.down = {static_cast<const std::uint8_t*>(d_dc.p), static_cast<const float*>(d_ds.p)};
+    bank.experts = E; bank.hidden = L; bank.inter = I;
+
+    std::vector<float> h_in(std::size_t{R} * L, 0.25F);
+    std::vector<unsigned> h_ids(std::size_t{R} * K);
+    for (unsigned r = 0U; r < R; ++r)
+        for (unsigned k = 0U; k < K; ++k) h_ids[std::size_t{r} * K + k] = (r + k) % E;
+
+    Buffer d_in(h_in.size() * 4ULL), d_ids(h_ids.size() * 4ULL);
+    d_in.upload(h_in.data(), d_in.bytes);
+    d_ids.upload(h_ids.data(), d_ids.bytes);
+    Buffer d_tc(std::size_t{R} * L), d_td(std::size_t{R} * (L / 32U) * 4ULL), d_ts(std::size_t{R} * (L / 32U) * 4ULL);
+    Buffer d_pout(std::size_t{R} * K * 2U * I * 4ULL);
+    Buffer d_ic(std::size_t{R} * K * I), d_id(std::size_t{R} * K * (I / 32U) * 4ULL), d_is(std::size_t{R} * K * (I / 32U) * 4ULL);
+    Buffer d_raw(std::size_t{R} * K * L * 4ULL), d_st(8ULL);
+    const std::size_t plan_b = std::max<std::size_t>(
+        strix::moe_core::expert_batch_decode::compact_tile_bytes(R, K, E),
+        strix::moe::expert_union::plan_bytes);
+    Buffer d_plan(plan_b);
+
+    // 1) Grid.z / grid.y <= 65535U host guards (must reject synchronously before launching any kernel).
+    {
+        expect(w4::enqueue_convert_int4_g128_to_w4a4(
+                   static_cast<const std::uint8_t*>(d_gc.p), 65536U, I, L, rot::WeightRule::amax,
+                   static_cast<std::uint8_t*>(d_gc.p), static_cast<float*>(d_gs.p), s) == hipErrorInvalidValue,
+               "convert rejects experts > 65535 (grid.z)");
+
+        w4::DecodeRowArgs ra{};
+        ra.bank = &bank; ra.input = static_cast<const float*>(d_in.p);
+        ra.routes = static_cast<const unsigned*>(d_ids.p); ra.top_k = 65536U;
+        ra.tok_a8 = {static_cast<std::int8_t*>(d_tc.p), static_cast<float*>(d_td.p), static_cast<std::int32_t*>(d_ts.p)};
+        ra.pout = static_cast<float*>(d_pout.p);
+        ra.inner_a8 = {static_cast<std::int8_t*>(d_ic.p), static_cast<float*>(d_id.p), static_cast<std::int32_t*>(d_is.p)};
+        ra.rawdots = static_cast<float*>(d_raw.p);
+        ra.gate_status = static_cast<unsigned*>(d_st.p);
+        expect(w4::enqueue_decode_w4a8_row(ra, s) == hipErrorInvalidValue,
+               "decode_w4a8_row rejects top_k > 65535 (grid.z)");
+
+        // Compact union where tile_capacity(rows, top_k, experts) = 16 + (65536*16 - 1)/16 = 65551 > 65535 (grid.z / grid.y).
+        w4::DecodeUnionArgs ua{};
+        ua.bank = &bank; ua.input = static_cast<const float*>(d_in.p);
+        ua.routes = static_cast<const unsigned*>(d_ids.p);
+        ua.rows = 65536U; ua.top_k = 16U;
+        ua.tok_a8 = ra.tok_a8; ua.pout = ra.pout; ua.inner_a8 = ra.inner_a8; ua.rawdots = ra.rawdots;
+        ua.plan_buf = d_plan.p;
+        ua.plan_bytes = strix::moe_core::expert_batch_decode::compact_tile_bytes(ua.rows, ua.top_k, E);
+        ua.compact_plan = true;
+        ua.gate_status = static_cast<unsigned*>(d_st.p);
+        expect(w4::enqueue_decode_w4a8_union(ua, s) == hipErrorInvalidValue,
+               "decode_w4a8_union rejects tiles > 65535 (grid.z / grid.y)");
+
+        // Assignment overflow guard (rows * top_k > UINT32_MAX).
+        ua.rows = 100000U; ua.top_k = 100000U;
+        expect(w4::enqueue_decode_w4a8_union(ua, s) == hipErrorInvalidValue,
+               "decode_w4a8_union rejects rows*top_k overflow");
+
+        // Prefill max_batches > 65535 (grid.y).
+        w4::PrefillLaunchArgs pa{};
+        pa.bank = &bank; pa.input = d_in.p; pa.workspace = static_cast<std::uint8_t*>(d_plan.p);
+        pa.workspace_bytes = 1ULL << 30U; pa.rawdots = d_raw.p;
+        pa.csr = {static_cast<const unsigned*>(d_ids.p), static_cast<const unsigned*>(d_ids.p),
+                  static_cast<const unsigned*>(d_ids.p), static_cast<const unsigned*>(d_ids.p),
+                  static_cast<const unsigned*>(d_ids.p)};
+        pa.rows = 1U; pa.assignments = 1U; pa.max_batches = 65536U;
+        expect(w4::enqueue_prefill_w4a4_stage64(pa, s) == hipErrorInvalidValue,
+               "prefill_w4a4_stage64 rejects max_batches > 65535 (grid.y)");
+    }
+
+    const std::vector<float> sentinel(std::size_t{R} * K * L, -42.5F);
+    auto check_sentinel = [&](const char* label, std::size_t count) {
+        const auto got = d_raw.host_floats();
+        bool intact = true;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (std::bit_cast<std::uint32_t>(got[i]) != std::bit_cast<std::uint32_t>(sentinel[i])) {
+                intact = false;
+                break;
+            }
+        }
+        expect(intact, std::string(label) + ": down GEMV bailed early (rawdots sentinel preserved)");
+    };
+
+    // 2) NaN in input -> kNonFiniteFlag set on gate_status AND propagated to distinct down_status,
+    //    plus down_status == nullptr defaulting to gate_status (both row and union, compact=true/false).
+    {
+        auto nan_in = h_in;
+        nan_in[13] = std::numeric_limits<float>::quiet_NaN();
+        d_in.upload(nan_in.data(), d_in.bytes);
+
+        for (bool distinct_down : {true, false}) {
+            d_raw.upload(sentinel.data(), d_raw.bytes);
+            hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st nan row");
+            w4::DecodeRowArgs ra{};
+            ra.bank = &bank; ra.input = static_cast<const float*>(d_in.p);
+            ra.routes = static_cast<const unsigned*>(d_ids.p); ra.top_k = K; ra.swiglu_limit = 7.0F;
+            ra.tok_a8 = {static_cast<std::int8_t*>(d_tc.p), static_cast<float*>(d_td.p), static_cast<std::int32_t*>(d_ts.p)};
+            ra.pout = static_cast<float*>(d_pout.p);
+            ra.inner_a8 = {static_cast<std::int8_t*>(d_ic.p), static_cast<float*>(d_id.p), static_cast<std::int32_t*>(d_is.p)};
+            ra.rawdots = static_cast<float*>(d_raw.p);
+            ra.gate_status = static_cast<unsigned*>(d_st.p);
+            ra.down_status = distinct_down ? (static_cast<unsigned*>(d_st.p) + 1U) : nullptr;
+            hip_ok(w4::enqueue_decode_w4a8_row(ra, s), "nan row");
+            hip_ok(hipStreamSynchronize(s), "nan row sync");
+            unsigned st_h[2] = {};
+            hip_ok(hipMemcpy(st_h, d_st.p, 8U, hipMemcpyDeviceToHost), "read st nan row");
+            expect((st_h[0] & w4::kNonFiniteFlag) != 0U, "W4A8 row NaN input sets gate_status kNonFiniteFlag");
+            if (distinct_down) {
+                expect((st_h[1] & w4::kNonFiniteFlag) != 0U, "W4A8 row NaN input propagates kNonFiniteFlag to down_status");
+            } else {
+                expect(st_h[1] == 0U, "W4A8 row down_status=null leaves adjacent word untouched");
+            }
+            check_sentinel("W4A8 row NaN input", std::size_t{K} * L);
+
+            for (bool compact : {true, false}) {
+                d_raw.upload(sentinel.data(), d_raw.bytes);
+                hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st nan union");
+                w4::DecodeUnionArgs ua{};
+                ua.bank = &bank; ua.input = static_cast<const float*>(d_in.p);
+                ua.routes = static_cast<const unsigned*>(d_ids.p); ua.rows = R; ua.top_k = K; ua.swiglu_limit = 7.0F;
+                ua.tok_a8 = ra.tok_a8; ua.pout = ra.pout; ua.inner_a8 = ra.inner_a8; ua.rawdots = ra.rawdots;
+                ua.plan_buf = d_plan.p; ua.plan_bytes = plan_b; ua.compact_plan = compact;
+                ua.gate_status = static_cast<unsigned*>(d_st.p);
+                ua.down_status = distinct_down ? (static_cast<unsigned*>(d_st.p) + 1U) : nullptr;
+                hip_ok(w4::enqueue_decode_w4a8_union(ua, s), "nan union");
+                hip_ok(hipStreamSynchronize(s), "nan union sync");
+                hip_ok(hipMemcpy(st_h, d_st.p, 8U, hipMemcpyDeviceToHost), "read st nan union");
+                expect((st_h[0] & w4::kNonFiniteFlag) != 0U, "W4A8 union NaN input sets gate_status kNonFiniteFlag");
+                if (distinct_down) {
+                    expect((st_h[1] & w4::kNonFiniteFlag) != 0U, "W4A8 union NaN input propagates kNonFiniteFlag to down_status");
+                } else {
+                    expect(st_h[1] == 0U, "W4A8 union down_status=null leaves adjacent word untouched");
+                }
+                check_sentinel("W4A8 union NaN input", std::size_t{R} * K * L);
+            }
+        }
+        d_in.upload(h_in.data(), d_in.bytes);
+    }
+
+    // 3) Finite input & valid routes, but non-finite intermediate in SwiGLU (Inf in gate weight step):
+    //    gate_status remains 0 after input quant + proj GEMV, swiglu_quantise catches non-finite pout and flags
+    //    down_status (or gate_status when down_status == nullptr) with kNonFiniteFlag, and down GEMV bails early!
+    {
+        auto inf_gs = h_gs;
+        std::fill(inf_gs.begin(), inf_gs.end(), std::numeric_limits<float>::infinity());
+        d_gs.upload(inf_gs.data(), inf_gs.size() * 4ULL);
+
+        for (bool distinct_down : {true, false}) {
+            d_raw.upload(sentinel.data(), d_raw.bytes);
+            hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st swiglu row");
+            w4::DecodeRowArgs ra{};
+            ra.bank = &bank; ra.input = static_cast<const float*>(d_in.p);
+            ra.routes = static_cast<const unsigned*>(d_ids.p); ra.top_k = K; ra.swiglu_limit = 7.0F;
+            ra.tok_a8 = {static_cast<std::int8_t*>(d_tc.p), static_cast<float*>(d_td.p), static_cast<std::int32_t*>(d_ts.p)};
+            ra.pout = static_cast<float*>(d_pout.p);
+            ra.inner_a8 = {static_cast<std::int8_t*>(d_ic.p), static_cast<float*>(d_id.p), static_cast<std::int32_t*>(d_is.p)};
+            ra.rawdots = static_cast<float*>(d_raw.p);
+            ra.gate_status = static_cast<unsigned*>(d_st.p);
+            ra.down_status = distinct_down ? (static_cast<unsigned*>(d_st.p) + 1U) : nullptr;
+            hip_ok(w4::enqueue_decode_w4a8_row(ra, s), "swiglu inf row");
+            hip_ok(hipStreamSynchronize(s), "swiglu inf row sync");
+            unsigned st_h[2] = {};
+            hip_ok(hipMemcpy(st_h, d_st.p, 8U, hipMemcpyDeviceToHost), "read st swiglu row");
+            if (distinct_down) {
+                expect(st_h[0] == 0U && (st_h[1] & w4::kNonFiniteFlag) != 0U,
+                       "W4A8 row SwiGLU non-finite sets distinct down_status kNonFiniteFlag");
+            } else {
+                expect((st_h[0] & w4::kNonFiniteFlag) != 0U,
+                       "W4A8 row SwiGLU non-finite falls back to gate_status when down_status==nullptr");
+            }
+            check_sentinel("W4A8 row SwiGLU non-finite", std::size_t{K} * L);
+
+            d_raw.upload(sentinel.data(), d_raw.bytes);
+            hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st swiglu union");
+            w4::DecodeUnionArgs ua{};
+            ua.bank = &bank; ua.input = static_cast<const float*>(d_in.p);
+            ua.routes = static_cast<const unsigned*>(d_ids.p); ua.rows = R; ua.top_k = K; ua.swiglu_limit = 7.0F;
+            ua.tok_a8 = ra.tok_a8; ua.pout = ra.pout; ua.inner_a8 = ra.inner_a8; ua.rawdots = ra.rawdots;
+            ua.plan_buf = d_plan.p; ua.plan_bytes = plan_b; ua.compact_plan = true;
+            ua.gate_status = static_cast<unsigned*>(d_st.p);
+            ua.down_status = distinct_down ? (static_cast<unsigned*>(d_st.p) + 1U) : nullptr;
+            hip_ok(w4::enqueue_decode_w4a8_union(ua, s), "swiglu inf union");
+            hip_ok(hipStreamSynchronize(s), "swiglu inf union sync");
+            hip_ok(hipMemcpy(st_h, d_st.p, 8U, hipMemcpyDeviceToHost), "read st swiglu union");
+            if (distinct_down) {
+                expect(st_h[0] == 0U && (st_h[1] & w4::kNonFiniteFlag) != 0U,
+                       "W4A8 union SwiGLU non-finite sets distinct down_status kNonFiniteFlag");
+            } else {
+                expect((st_h[0] & w4::kNonFiniteFlag) != 0U,
+                       "W4A8 union SwiGLU non-finite falls back to gate_status when down_status==nullptr");
+            }
+            check_sentinel("W4A8 union SwiGLU non-finite", std::size_t{R} * K * L);
+        }
+    }
+
+    std::cout << "W4A8 grid guards (<=65535) & kNonFiniteFlag/down_status propagation: PASS\n";
 }
 
 }  // namespace
@@ -1149,6 +1372,9 @@ int main(int argc, char** argv) {
         test_w4a8_decode_and_union(1536, 1536, 24, 16, 6, rot::WeightRule::amax, rng, s);
         test_w4a8_decode_and_union(1536, 1536, 24, 8, 8, rot::WeightRule::mse_s16, rng, s);
         test_w4a8_decode_and_union(2048, 384, 12, 8, 10, rot::WeightRule::mse_clip, rng, s);
+
+        // Carbon b2b1babb P3-2 grid.z / grid.y <= 65535U guards & kNonFiniteFlag / down_status propagation
+        test_w4a8_grid_guards_and_status_propagation(rng, s);
 
         if (do_bench) run_bench(rng, s);
 

@@ -89,4 +89,46 @@ void reference(const typename Traits::Input* x, const typename Traits::Scale* w,
     }
 }
 
+// Host-only 2-input fused residual reference (v = residual_combine<ResForm>(a, b), optional sum_out = v, then RMSNorm(v)).
+template <class Traits, ResidualForm ResForm = ResidualForm::plain>
+void reference_residual(const ResidualNormView<Traits>& view) {
+    constexpr bool chunked = Traits::reduction_order == ReductionOrder::wave_chunk_serial;
+    static_assert(chunked || Traits::reduction_order == ReductionOrder::lane_strided_fma_lds_halving);
+    static_assert(std::is_same_v<typename Traits::Input, float>);
+    static_assert(std::is_same_v<typename Traits::Output, float>);
+    const unsigned lanes = Norm<Traits>::lanes(view.n);
+    if (view.n == 0 || lanes == 0 || (lanes & (lanes - 1U)) != 0)
+        throw std::invalid_argument("RMSNorm requires nonzero width and power-of-two lanes");
+    if (view.rows != 0U && (!view.a || !view.b || !view.y))
+        throw std::invalid_argument("Residual RMSNorm requires non-null inputs and output");
+    std::vector<float> partial(lanes);
+    std::vector<float> combined(view.n);
+    for (unsigned row = 0; row < view.rows; ++row) {
+        const std::size_t off = static_cast<std::size_t>(row) * view.n;
+        const float* ar = view.a + off;
+        const float* br = view.b + off;
+        for (unsigned i = 0; i < view.n; ++i) combined[i] = residual_combine<ResForm>(ar[i], br[i]);
+        if (view.sum_out != nullptr) {
+            float* sr = view.sum_out + off;
+            for (unsigned i = 0; i < view.n; ++i) sr[i] = combined[i];
+        }
+        float ss = 0.0F;
+        if constexpr (chunked) {
+            ss = wave_chunk_square_sum<Traits>(combined.data(), view.n);
+        } else {
+            ss = lane_strided_square_sum<square_form_of<Traits>()>(combined.data(), view.n, lanes, partial.data());
+        }
+        const float r = Traits::inv_sqrt(ss / static_cast<float>(view.n) + view.eps);
+        float* yr = view.y + off;
+        constexpr OutputForm form = output_form_of<Traits>();
+        for (unsigned i = 0; i < view.n; ++i) {
+            if constexpr (form == OutputForm::plain)
+                yr[i] = view.w ? (combined[i] * r) * Traits::load(view.w, view.wt, i) : combined[i] * r;
+            else
+                yr[i] = finish<form>(combined[i] * r, view.w ? Traits::load(view.w, view.wt, i) : 1.0F,
+                                     view.w != nullptr);
+        }
+    }
+}
+
 }  // namespace strix::ops::norm
