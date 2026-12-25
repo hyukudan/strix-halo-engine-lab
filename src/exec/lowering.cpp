@@ -39,6 +39,7 @@ std::string_view format_name(Format f) noexcept {
     case Format::iu4: return "iu4";
     case Format::nvfp4: return "nvfp4";
     case Format::mxfp8: return "mxfp8";
+    case Format::int4_g128: return "int4_g128";
     default: break;
     }
     return "?";
@@ -61,6 +62,29 @@ constexpr LowerRule hip_rules[] = {
     {Op::linear, "", Format::q8_0, Op::linear, "rows", {"gguf.q8_0", 1U}},
     {Op::gather, "", Format::bf16, Op::gather, "embedding", {"plain.bf16", 1U}},
     {Op::argmax, "", Format::none, Op::argmax, "greedy", {"", 0U}},
+};
+
+// CUDA rows spelled differently from the declaration key, backed by existing entries in the builtin CUDA catalogue.
+constexpr LowerRule cuda_rules[] = {
+    {Op::linear, "microscaled.packed_down_combine.k8", Format::nvfp4, Op::combine,
+     "microscaled.packed_down_combine.k8", {"nvidia.nvfp4", 1U}},
+    {Op::linear, "microscaled.packed_down_combine.k8", Format::mxfp8, Op::combine,
+     "microscaled.packed_down_combine.k8", {"block.mxfp8.e4m3-e8m0.g32", 1U}},
+    {Op::norm, "rms", Format::none, Op::norm, "norm.rms.bf16_store", {"plain.bf16", 1U}},
+    {Op::norm, "rms", Format::bf16, Op::norm, "norm.rms.bf16_store", {"plain.bf16", 1U}},
+    {Op::norm, "rms", Format::f32, Op::norm, "norm.rms", {"plain.f32", 1U}},
+    {Op::norm, "message_rms", Format::none, Op::norm, "residual.bank", {"", 0U}},
+    {Op::mix, "residual_bank", Format::none, Op::mix, "residual.bank", {"", 0U}},
+    {Op::mix, "residual_bank", Format::f32, Op::mix, "residual.bank", {"", 0U}},
+    {Op::mix, "message_bank", Format::none, Op::combine, "residual.controller", {"", 0U}},
+    {Op::combine, "residual.add_mix", Format::none, Op::combine, "residual.add.out_of_place", {"", 0U}},
+    {Op::linear, "", Format::bf16, Op::linear, "rows", {"plain.bf16", 1U}},
+    {Op::linear, "", Format::f32, Op::linear, "rows", {"plain.f32", 1U}},
+    {Op::linear, "", Format::q8_0, Op::linear, "rows", {"gguf.q8_0", 1U}},
+    {Op::gather, "", Format::bf16, Op::gather, "embedding.bf16_to_f32", {"plain.bf16", 1U}},
+    {Op::gather, "", Format::q8_0, Op::gather, "embedding.q8_to_f32", {"gguf.q8_0", 1U}},
+    {Op::head, "head.bf16_softcap", Format::bf16, Op::linear, "r1.bf16_image.fp32_softcap", {"plain.bf16", 1U}},
+    {Op::argmax, "", Format::none, Op::argmax, "greedy.final", {"", 0U}},
 };
 
 struct Target {
@@ -95,7 +119,8 @@ constexpr std::uint64_t format_bits_per_element(Format f) noexcept {
     case Format::q6_k: return 7U;
     case Format::q4_k:
     case Format::iu4:
-    case Format::nvfp4: return 4U;
+    case Format::nvfp4:
+    case Format::int4_g128: return 4U;
     case Format::none:
     default: return 0U;
     }
@@ -148,6 +173,7 @@ const KernelEntry* find(Backend backend, device::ArchMask arch, const Target& t,
 
 std::span<const LowerRule> lowering_rules(Backend backend) noexcept {
     if (backend == Backend::hip) return hip_rules;
+    if (backend == Backend::cuda) return cuda_rules;
     return {};
 }
 
@@ -163,6 +189,7 @@ weight::FormatId format_id(Format f) noexcept {
     case Format::iu4: return {"gguf.iu4_g64.strix", 1U};
     case Format::nvfp4: return {"nvidia.nvfp4", 1U};
     case Format::mxfp8: return {"block.mxfp8.e4m3-e8m0.g32", 1U};
+    case Format::int4_g128: return {"strix.int4_g128", 1U};
     default: break;
     }
     return {"", 0U};

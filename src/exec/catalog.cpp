@@ -373,6 +373,16 @@ constexpr LauncherRef hip_decode_group_pool_q8{"strix::attn_core::group_pool::po
     "src/attn_core/group_pool.hpp", "q8_ape", 1U};
 constexpr LauncherRef hip_decode_group_score{"strix::attn_core::group_scan::score_kernel",
     "src/attn_core/group_score_scan.hpp", "position_rows", 1U};
+constexpr LauncherRef cuda_tall_bf16{"strix::cuda_core::dense_big_gemm",
+    "src/cuda/core/dense/dense_big.cu", "bf16.terms3", 4294967295U};
+constexpr LauncherRef cuda_tall_q8_bf16{"strix::cuda_core::dense_big_gemm",
+    "src/cuda/core/dense/dense_big.cu", "q8.bf16.terms3.group-fold", 4294967295U};
+constexpr LauncherRef cuda_tall_nvfp4_f16{"strix::cuda_core::dense_big_gemm",
+    "src/cuda/core/dense/dense_big.cu", "nvfp4.f16.split-k", 4294967295U, cuda::arch::Feature::native_nvfp4};
+constexpr LauncherRef cuda_tall_nvfp4_fp8{"strix::cuda_core::dense_big_gemm",
+    "src/cuda/core/dense/dense_big.cu", "nvfp4.e4m3.row-scale", 4294967295U, cuda::arch::Feature::native_nvfp4};
+constexpr LauncherRef cuda_tall_nvfp4_fp4{"strix::cuda::core::nvfp4::tile::gemm_enqueue",
+    "src/cuda/core/nvfp4_tile.cu", "nvfp4.e2m1.row-tensor-scale", 4294967295U, cuda::arch::Feature::native_nvfp4};
 
 constexpr KernelEntry cuda_entries[] = {
     instance<OperandClass::f32_fma, RowsClass::r1, cuda_dense_rows>(
@@ -703,6 +713,46 @@ constexpr KernelEntry cuda_entries[] = {
         graph::Op::combine, "microscaled.packed_down_combine_tail.k8", {"nvidia.nvfp4", 1U}, device::ArchMask::sm120, "cuda-sm120-packed-nvfp4-down-combine-conv4-residual-r1-k8-pdl-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, cuda_decode_down_combine_tail_mxfp8, unpriced_single_launch, workspace>(
         graph::Op::combine, "microscaled.packed_down_combine_tail.k8", {"block.mxfp8.e4m3-e8m0.g32", 1U}, device::ArchMask::sm120, "cuda-sm120-packed-mxfp8-down-combine-conv4-residual-r1-k8-pdl-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r1, cuda_tall_bf16>(
+        graph::Op::linear, "tall", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-bf16-three-term-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r2_8, cuda_tall_bf16>(
+        graph::Op::linear, "tall", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-bf16-three-term-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r9_32, cuda_tall_bf16>(
+        graph::Op::linear, "tall", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-bf16-three-term-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::tall, cuda_tall_bf16>(
+        graph::Op::linear, "tall", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-bf16-three-term-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r1, cuda_tall_q8_bf16>(
+        graph::Op::linear, "tall", {"gguf.q8_0", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-q8-bf16-group-fold-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r2_8, cuda_tall_q8_bf16>(
+        graph::Op::linear, "tall", {"gguf.q8_0", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-q8-bf16-group-fold-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r9_32, cuda_tall_q8_bf16>(
+        graph::Op::linear, "tall", {"gguf.q8_0", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-q8-bf16-group-fold-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::tall, cuda_tall_q8_bf16>(
+        graph::Op::linear, "tall", {"gguf.q8_0", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-q8-bf16-group-fold-v1", true),
+    instance<OperandClass::f16_mma, RowsClass::r1, cuda_tall_nvfp4_f16>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-f16-v1", true),
+    instance<OperandClass::f16_mma, RowsClass::r2_8, cuda_tall_nvfp4_f16>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-f16-v1", true),
+    instance<OperandClass::f16_mma, RowsClass::r9_32, cuda_tall_nvfp4_f16>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-f16-v1", true),
+    instance<OperandClass::f16_mma, RowsClass::tall, cuda_tall_nvfp4_f16>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-f16-v1", true),
+    instance<OperandClass::fp8_mma, RowsClass::r1, cuda_tall_nvfp4_fp8>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true),
+    instance<OperandClass::fp8_mma, RowsClass::r2_8, cuda_tall_nvfp4_fp8>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true),
+    instance<OperandClass::fp8_mma, RowsClass::r9_32, cuda_tall_nvfp4_fp8>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true),
+    instance<OperandClass::fp8_mma, RowsClass::tall, cuda_tall_nvfp4_fp8>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-expanded-e4m3-v1", true),
+    instance<OperandClass::fp4_mma, RowsClass::r1, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true),
+    instance<OperandClass::fp4_mma, RowsClass::r2_8, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true),
+    instance<OperandClass::fp4_mma, RowsClass::r9_32, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true),
+    instance<OperandClass::fp4_mma, RowsClass::tall, cuda_tall_nvfp4_fp4, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1U}, device::ArchMask::sm120, "cuda-sm120-tall-nvfp4-tile-mma-f32-v1", true),
 };
 
 constexpr KernelEntry hip_entries[] = {
@@ -798,10 +848,14 @@ constexpr KernelEntry hip_entries[] = {
         graph::Op::combine, "microscaled.packed_down_combine.k8", {"block.mxfp8.e4m3-e8m0.g32", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-packed-microscaled-down-combine-k8-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_gate_up_q4k_a8, unpriced_single_launch, no_workspace>(
         graph::Op::linear, "q4k_a8.gate_up", {"gguf.q4_k", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-q4k-a8-gate-up-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_gate_up_q4k_a8, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "q4k_a8.gate_up", {"strix.int4_g128", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-q4k-a8-gate-up-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_down_q4k_a8, unpriced_single_launch, no_workspace>(
         graph::Op::linear, "q4k_a8.down", {"gguf.q4_k", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-q4k-a8-down-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_down_q4k_a8, unpriced_single_launch, no_workspace>(
         graph::Op::linear, "q4k_a8.down", {"gguf.q6_k", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-q4k-a8-down-r1-v1", true),
+    instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_down_q4k_a8, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "q4k_a8.down", {"strix.int4_g128", 1U}, device::ArchMask::gfx1151, "hip-gfx1151-q4k-a8-down-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_moe_combine, unpriced_single_launch, no_workspace>(
         graph::Op::combine, "moe.bf16_steps", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-moe-combine-bf16-steps-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_hc_mixes, unpriced_single_launch, no_workspace>(
@@ -997,9 +1051,16 @@ constexpr TargetRange cuda_targets[] = {
     {159U, 160U, device::ArchMask::sm121, "cuda-sm121-packed-mxfp8-down-combine-r1-k8-pipe-v1"},
     {160U, 161U, device::ArchMask::sm121, "cuda-sm121-packed-nvfp4-down-combine-conv4-residual-r1-k8-pdl-v1"},
     {161U, 162U, device::ArchMask::sm121, "cuda-sm121-packed-mxfp8-down-combine-conv4-residual-r1-k8-pdl-v1"},
+    {162U, 166U, device::ArchMask::sm89, "cuda-sm89-tall-bf16-three-term-v1"},
+    {162U, 166U, device::ArchMask::sm121, "cuda-sm121-tall-bf16-three-term-v1"},
+    {166U, 170U, device::ArchMask::sm89, "cuda-sm89-tall-q8-bf16-group-fold-v1"},
+    {166U, 170U, device::ArchMask::sm121, "cuda-sm121-tall-q8-bf16-group-fold-v1"},
+    {170U, 174U, device::ArchMask::sm121, "cuda-sm121-tall-nvfp4-expanded-f16-v1"},
+    {174U, 178U, device::ArchMask::sm121, "cuda-sm121-tall-nvfp4-expanded-e4m3-v1"},
+    {178U, 182U, device::ArchMask::sm121, "cuda-sm121-tall-nvfp4-tile-mma-f32-v1"},
 };
 
-constexpr auto cuda_variants = expand_targets<310>(cuda_entries, cuda_targets);
+constexpr auto cuda_variants = expand_targets<338>(cuda_entries, cuda_targets);
 // END D4 INSTANCES
 
 // These are composite serial stages. Their retained typed launcher has already
@@ -1251,7 +1312,7 @@ device::Profile default_arch_profile(device::ArchMask arch) noexcept {
     const auto has = [&](ArchMask mask) noexcept { return (arch & mask) != ArchMask::none; };
     if (has(ArchMask::gfx1150 | ArchMask::gfx1151 | ArchMask::gfx1152 | ArchMask::gfx1153)) {
         p.memory_gbytes_ps = 243.0;
-        p.peaks = {.fp32 = 29.7, .fp16 = 59.4, .bf16 = 59.4, .fp8 = 0.0, .fp4 = 0.0, .int8 = 59.4};
+        p.peaks = {.fp32 = 29.7, .fp16 = 59.4, .bf16 = 59.4, .fp8 = 0.0, .fp4 = 0.0, .int8 = 59.4, .int4 = 118.8};
         p.units = 40U;
         p.unified = true;
     } else if (has(ArchMask::gfx1200 | ArchMask::gfx1201)) {

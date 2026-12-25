@@ -131,6 +131,20 @@ void check_named_keys() {
                 found.front()->launcher->symbol == "strix::moe_core::microscaled_r1::launch_down_combine_tail" &&
                 found.front()->launcher->mode == "r1.k8.conv4_residual", "CUDA fused down-combine tail launcher");
     }
+    const KernelKey tall_bf16{graph::Op::linear, "tall", weight::kBf16WeightStorage, bf16_mma, tall};
+    const auto tall_bf16_hit = cuda.find(tall_bf16, sm120);
+    require(tall_bf16_hit.size() == 1 &&
+            tall_bf16_hit.front()->launcher->symbol == "strix::cuda_core::dense_big_gemm" &&
+            tall_bf16_hit.front()->launcher->mode == "bf16.terms3" &&
+            cuda.find(tall_bf16, device::Capabilities{8, 9}).size() == 1,
+            "CUDA tall BF16 launcher on SM120 and SM89");
+    const KernelKey tall_fp4{graph::Op::linear, "tall", {"gguf.nvfp4_tile.strix", 1}, fp4_mma, tall};
+    const auto tall_fp4_hit = cuda.find(tall_fp4, sm120);
+    require(tall_fp4_hit.size() == 1 &&
+            tall_fp4_hit.front()->launcher->symbol == "strix::cuda::core::nvfp4::tile::gemm_enqueue" &&
+            cuda.find(tall_fp4, device::Capabilities{12, 1}).size() == 1 &&
+            cuda.find(tall_fp4, device::Capabilities{8, 9}).empty(),
+            "CUDA tall NVFP4 FP4 MMA launcher requires SM120/SM121");
 
     LaunchSite compute_site{};
     compute_site.macs = 1000000;
@@ -145,6 +159,13 @@ void check_named_keys() {
     const auto gemv = hip.find(bf16, hip_arch);
     require(gemv.size() == 1 && gemv.front()->launcher->symbol == "strix::core::dense_linear::enqueue_bf16_tight_rows",
             "HIP direct BF16 GEMV launcher");
+    const KernelKey hip_int4_gu{graph::Op::linear, "q4k_a8.gate_up", {"strix.int4_g128", 1}, f32_fma, r1};
+    const KernelKey hip_int4_dn{graph::Op::linear, "q4k_a8.down", {"strix.int4_g128", 1}, f32_fma, r1};
+    require(hip.find(hip_int4_gu, hip_arch).size() == 1 &&
+            hip.find(hip_int4_gu, hip_arch).front()->launcher->symbol == "strix::moe_q4k_a8::enqueue_probe" &&
+            hip.find(hip_int4_dn, hip_arch).size() == 1 &&
+            hip.find(hip_int4_dn, hip_arch).front()->launcher->symbol == "strix::moe_q4k_a8::enqueue_down_rawdots",
+            "HIP int4_g128 routed MoE decode launchers");
     BindingFixture fixture{gemv.front()->launcher, 0};
     EntryBinder arena{resolve, &fixture};
     LaunchSite site{};
@@ -239,7 +260,7 @@ void check_target_images() {
                     "SM89 cannot use PDL or native block scaling");
         }
     }
-    require(portable == 148 && dependent == 8 && native == 6, "CUDA launcher feature census");
+    require(portable == 156 && dependent == 8 && native == 18, "CUDA launcher feature census");
 
     const auto& hip = Catalog::builtin(Backend::hip);
     Capabilities wave{};
@@ -458,7 +479,8 @@ void check_calibrated_cost_and_profiles() {
     // 1. operand_peak_tops covers a4_imma (2x int8 on RDNA 3.5 when fp4 == 0, fp4 on Blackwell),
     //    f16_hilo (fp16), and i8_dp4a (4x fp32 when enabled, 0 when disabled).
     const auto halo = default_arch_profile(ArchMask::gfx1151);
-    require(halo.memory_gbytes_ps == 243.0 && halo.unified && halo.peaks.fp32 == 29.7 && halo.peaks.int8 == 59.4,
+    require(halo.memory_gbytes_ps == 243.0 && halo.unified && halo.peaks.fp32 == 29.7 && halo.peaks.int8 == 59.4 &&
+                halo.peaks.int4 == 118.8,
             "gfx1151 default arch profile mismatch");
     require(operand_peak_tops(a8_imma, halo.peaks) == 59.4, "gfx1151 a8_imma peak mismatch");
     require(std::abs(operand_peak_tops(a4_imma, halo.peaks) - 118.8) < 1e-9,
@@ -525,8 +547,8 @@ void check_calibrated_cost_and_profiles() {
 
 int main() {
     try {
-        check_entries(Backend::cuda, device::ArchMask::sm120, device::ArchMask::gfx1151, 162, 54);
-        check_entries(Backend::hip, device::ArchMask::gfx1151, device::ArchMask::sm120, 134, 25);
+        check_entries(Backend::cuda, device::ArchMask::sm120, device::ArchMask::gfx1151, 182, 54);
+        check_entries(Backend::hip, device::ArchMask::gfx1151, device::ArchMask::sm120, 136, 25);
         check_named_keys();
         check_target_images();
         const strix::ExecutionLauncher native{.key = "fixture", .implementation_identity = 1U,
@@ -553,7 +575,7 @@ int main() {
         check_operation_capabilities();
         require(Catalog::builtin(Backend::cpu).size() == 0 && Catalog::builtin(Backend::sycl).size() == 0,
                 "unexpected CPU or SYCL builtin");
-        std::cout << "PASS exec_catalog: 162 CUDA keys, 134 HIP keys, host bindings and cost fields\n";
+        std::cout << "PASS exec_catalog: 182 CUDA keys, 136 HIP keys, host bindings and cost fields\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL exec_catalog: " << error.what() << '\n';
         return 1;
