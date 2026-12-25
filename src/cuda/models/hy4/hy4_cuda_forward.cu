@@ -410,20 +410,25 @@ struct Hy4CudaForward::Impl {
     std::vector<std::uint32_t> engram_span_starts;
 
     struct AsyncEngram {
+        static constexpr std::uint32_t kMaxNgramTail = 4U;
+        struct RowTail {
+            std::array<std::uint32_t, kMaxNgramTail> tokens{};
+            std::uint32_t len = 0U;
+        };
+        struct Job {
+            std::uint32_t R = 0U;
+            std::uint32_t num_ordinals = 0U;
+            bool speculative = false;
+            std::vector<RowTail> row_tails;
+        };
+
         std::mutex mu;
         std::condition_variable cv_work;
         std::condition_variable cv_done;
         std::thread worker;
         bool stop = false;
         std::uint64_t gen = 0ULL;
-        bool cohort_mode = false;
-        std::uint32_t single_slot = 0U;
-        std::uint32_t pos0 = 0U;
-        std::uint32_t R = 0U;
-        std::vector<std::uint32_t> cohort_slots;
-        std::vector<std::uint32_t> cohort_pos;
-        std::uint32_t num_ordinals = 0U;
-        bool speculative = false;
+        Job job;
         bool active = false;
         std::array<bool, kMaxEngramOrdinals> ready{};
         std::array<std::size_t, kMaxEngramOrdinals> bytes{};
@@ -742,28 +747,22 @@ struct Hy4CudaForward::Impl {
         async_engram.row_ids.resize(cfg.engram_heads());
         async_engram.worker = std::thread([this] {
             std::uint64_t seen_gen = 0ULL;
-            std::vector<std::uint32_t> c_slots;
-            std::vector<std::uint32_t> c_pos;
+            AsyncEngram::Job local_job;
             for (;;) {
-                bool cohort_mode = false;
-                std::uint32_t single_slot = 0U, pos0 = 0U, R = 0U, n_ord = 0U;
-                bool speculative = false;
                 {
                     std::unique_lock<std::mutex> lk(async_engram.mu);
                     async_engram.cv_work.wait(lk, [&] { return async_engram.stop || async_engram.gen > seen_gen; });
                     if (async_engram.stop) break;
                     seen_gen = async_engram.gen;
-                    cohort_mode = async_engram.cohort_mode;
-                    single_slot = async_engram.single_slot;
-                    pos0 = async_engram.pos0;
-                    R = async_engram.R;
-                    n_ord = async_engram.num_ordinals;
-                    speculative = async_engram.speculative;
-                    if (cohort_mode) {
-                        c_slots = async_engram.cohort_slots;
-                        c_pos = async_engram.cohort_pos;
-                    }
+                    local_job.R = async_engram.job.R;
+                    local_job.num_ordinals = async_engram.job.num_ordinals;
+                    local_job.speculative = async_engram.job.speculative;
+                    local_job.row_tails.assign(async_engram.job.row_tails.begin(),
+                                               async_engram.job.row_tails.end());
                 }
+                const std::uint32_t R = local_job.R;
+                const std::uint32_t n_ord = local_job.num_ordinals;
+                const bool speculative = local_job.speculative;
                 try {
                     auto* reader = scaffold->engram_reader();
                     const std::uint32_t eheads = cfg.engram_heads();
@@ -774,9 +773,9 @@ struct Hy4CudaForward::Impl {
 
                     auto fill_row_reqs = [&](std::uint32_t r_idx, std::uint32_t table_ord,
                                              std::vector<engram::RowRequest>& dst) {
-                        const std::uint32_t slot_id = cohort_mode ? c_slots[r_idx] : single_slot;
-                        const std::uint32_t pos_idx = cohort_mode ? c_pos[r_idx] : (pos0 + r_idx);
-                        const auto& toks = slot_tokens[slot_id];
+                        const auto& tail = local_job.row_tails[r_idx];
+                        const std::span<const std::uint32_t> toks(tail.tokens.data(), tail.len);
+                        const std::uint32_t pos_idx = tail.len - 1U;
                         if (multi_table) {
                             engram_hash->at_local(toks, pos_idx, table_ord, async_engram.row_ids);
                         } else {
@@ -898,7 +897,7 @@ struct Hy4CudaForward::Impl {
         std::unique_lock<std::mutex> lk(async_engram.mu);
         if (!async_engram.active) return;
         async_engram.cv_done.wait(lk, [&] {
-            for (std::uint32_t slot = 0U; slot < async_engram.num_ordinals; ++slot) {
+            for (std::uint32_t slot = 0U; slot < async_engram.job.num_ordinals; ++slot) {
                 if (!async_engram.ready[slot]) return false;
             }
             return true;
@@ -991,6 +990,24 @@ struct Hy4CudaForward::Impl {
         }
     }
 
+    [[nodiscard]] AsyncEngram::RowTail snapshot_row_tail(std::span<const std::uint32_t> toks,
+                                                         std::uint32_t pos_idx) const {
+        const std::uint32_t ngram_w = std::max<std::uint32_t>(1U, cfg.ngram);
+        if (ngram_w > AsyncEngram::kMaxNgramTail) {
+            throw std::invalid_argument("hy4 cuda forward: engram ngram exceeds snapshot tail capacity");
+        }
+        if (pos_idx >= toks.size()) {
+            throw std::out_of_range("hy4 cuda forward: engram token position out of range");
+        }
+        const std::uint32_t len = std::min<std::uint32_t>(pos_idx, ngram_w - 1U) + 1U;
+        AsyncEngram::RowTail tail{};
+        tail.len = len;
+        for (std::uint32_t k = 0U; k < len; ++k) {
+            tail.tokens[k] = toks[pos_idx + 1U - len + k];
+        }
+        return tail;
+    }
+
     void kick_engram_prefetch(std::uint32_t slot, std::uint32_t pos0, std::uint32_t R, bool speculative) {
         if (!async_engram.worker.joinable() || active_engram_ordinals == 0U) return;
         wait_engram_idle();
@@ -1007,12 +1024,13 @@ struct Hy4CudaForward::Impl {
         check_cuda(cudaMemcpyAsync(d_gate_off, gate_off_h, R, cudaMemcpyHostToDevice, stream), "engram gate_off H2D");
         {
             std::lock_guard<std::mutex> lk(async_engram.mu);
-            async_engram.cohort_mode = false;
-            async_engram.single_slot = slot;
-            async_engram.pos0 = pos0;
-            async_engram.R = R;
-            async_engram.num_ordinals = active_engram_ordinals;
-            async_engram.speculative = speculative;
+            async_engram.job.R = R;
+            async_engram.job.num_ordinals = active_engram_ordinals;
+            async_engram.job.speculative = speculative;
+            async_engram.job.row_tails.resize(R);
+            for (std::uint32_t r = 0U; r < R; ++r) {
+                async_engram.job.row_tails[r] = snapshot_row_tail(toks, pos0 + r);
+            }
             async_engram.error = nullptr;
             for (std::uint32_t ord = 0U; ord < active_engram_ordinals; ++ord) {
                 async_engram.ready[ord] = false;
@@ -1042,12 +1060,13 @@ struct Hy4CudaForward::Impl {
         check_cuda(cudaMemcpyAsync(d_gate_off, gate_off_h, R, cudaMemcpyHostToDevice, stream), "engram gate_off H2D");
         {
             std::lock_guard<std::mutex> lk(async_engram.mu);
-            async_engram.cohort_mode = true;
-            async_engram.cohort_slots.assign(slots_in.begin(), slots_in.end());
-            async_engram.cohort_pos.assign(pos_in.begin(), pos_in.end());
-            async_engram.R = R;
-            async_engram.num_ordinals = active_engram_ordinals;
-            async_engram.speculative = false;
+            async_engram.job.R = R;
+            async_engram.job.num_ordinals = active_engram_ordinals;
+            async_engram.job.speculative = false;
+            async_engram.job.row_tails.resize(R);
+            for (std::uint32_t r = 0U; r < R; ++r) {
+                async_engram.job.row_tails[r] = snapshot_row_tail(slot_tokens[slots_in[r]], pos_in[r]);
+            }
             async_engram.error = nullptr;
             for (std::uint32_t ord = 0U; ord < active_engram_ordinals; ++ord) {
                 async_engram.ready[ord] = false;
@@ -4087,13 +4106,13 @@ void Hy4CudaForward::reset() noexcept {
 void Hy4CudaForward::reset_slot(std::uint32_t slot) {
     impl_->validate_slot(slot);
     impl_->wait_engram_idle();
-    if (slot == 0U) {
-        if (auto* reader = impl_->scaffold->engram_reader()) {
-            try {
-                reader->discard_speculative();
-            } catch (...) {
-            }
+    if (auto* reader = impl_->scaffold->engram_reader()) {
+        try {
+            reader->discard_speculative();
+        } catch (...) {
         }
+    }
+    if (slot == 0U) {
         impl_->df.prev_pos = UINT32_MAX;
         impl_->df.prev_pos_backup = UINT32_MAX;
         impl_->df.can_rewind = false;

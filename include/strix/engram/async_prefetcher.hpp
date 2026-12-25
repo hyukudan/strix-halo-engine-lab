@@ -35,6 +35,12 @@
 
 namespace strix::engram {
 
+enum class WaitStatus : std::uint8_t {
+    completed = 0,
+    cancelled = 1,
+    none = 2,
+};
+
 struct PrefetchKey {
     std::uint32_t layer = 0U;
     std::uint32_t pos0 = 0U;
@@ -58,6 +64,7 @@ struct AsyncPrefetcherStats {
 class AsyncPrefetcher {
 public:
     using FetchFn = std::function<void(const PrefetchKey&)>;
+    using WaitStatus = strix::engram::WaitStatus;
 
     static constexpr std::size_t kDefaultQueueDepth = 16U;
 
@@ -165,25 +172,63 @@ public:
 
     // Blocks until every request submitted for `layer` at or before this call has completed
     // (or been cancelled). Rethrows any unconsumed exception raised while fetching `layer`.
-    void wait_for_layer(std::uint32_t layer) {
+    // Returns WaitStatus::completed when the target request ran to completion, WaitStatus::cancelled
+    // if it was dropped/cancelled or the prefetcher stopped before executing it, or WaitStatus::none
+    // if no request was ever submitted for `layer`.
+    WaitStatus wait_for_layer(std::uint32_t layer) {
         std::exception_ptr err;
+        WaitStatus status = WaitStatus::completed;
         {
             std::unique_lock<std::mutex> lock(mu_);
             const auto it = layers_.find(layer);
-            if (it == layers_.end() || it->second.submitted_seq == 0ULL) return;
+            if (it == layers_.end() || it->second.submitted_seq == 0ULL) return WaitStatus::none;
             const std::uint64_t target_seq = it->second.submitted_seq;
-            cv_done_.wait(lock, [this, layer, target_seq] {
-                const auto lit = layers_.find(layer);
-                if (lit == layers_.end()) return true;
-                return lit->second.completed_seq >= target_seq || stopped_;
-            });
-            const auto after = layers_.find(layer);
-            if (after != layers_.end() && after->second.error) {
-                err = std::exchange(after->second.error, nullptr);
-                after->second.error_speculative = false;
+            if (it->second.completed_seq >= target_seq || stopped_) {
+                if (it->second.error) {
+                    err = std::exchange(it->second.error, nullptr);
+                    it->second.error_speculative = false;
+                } else if (it->second.last_cancelled_seq >= target_seq ||
+                           it->second.last_executed_seq < target_seq) {
+                    status = WaitStatus::cancelled;
+                }
+            } else {
+                ++it->second.active_waiters;
+                struct WaiterGuard {
+                    AsyncPrefetcher* self;
+                    std::uint32_t layer_id;
+                    ~WaiterGuard() noexcept {
+                        if (const auto lit = self->layers_.find(layer_id); lit != self->layers_.end()) {
+                            if (lit->second.active_waiters > 0U && --lit->second.active_waiters == 0U) {
+                                lit->second.cancelled_while_waiting.clear();
+                                lit->second.cancelled_overflow = false;
+                            }
+                        }
+                    }
+                } waiter_guard{this, layer};
+
+                cv_done_.wait(lock, [this, layer, target_seq] {
+                    const auto lit = layers_.find(layer);
+                    if (lit == layers_.end()) return true;
+                    return lit->second.completed_seq >= target_seq || stopped_;
+                });
+                const auto after = layers_.find(layer);
+                if (after == layers_.end()) {
+                    status = WaitStatus::cancelled;
+                } else if (after->second.error) {
+                    err = std::exchange(after->second.error, nullptr);
+                    after->second.error_speculative = false;
+                } else {
+                    const auto& cseq = after->second.cancelled_while_waiting;
+                    const bool target_cancelled =
+                        after->second.cancelled_overflow ||
+                        (std::find(cseq.begin(), cseq.end(), target_seq) != cseq.end()) ||
+                        (after->second.last_executed_seq < target_seq);
+                    status = target_cancelled ? WaitStatus::cancelled : WaitStatus::completed;
+                }
             }
         }
         if (err) std::rethrow_exception(err);
+        return status;
     }
 
     // Returns true if no queued or in-flight request remains for `layer`.
@@ -230,6 +275,9 @@ public:
         {
             std::unique_lock<std::mutex> lock(mu_);
             dropped = queue_.size();
+            for (const auto& item : queue_) {
+                mark_cancelled_locked(item.key.layer, item.seq);
+            }
             queue_.clear();
             cancelled_ += dropped;
             if (dropped > 0U) {
@@ -259,6 +307,7 @@ public:
             auto write = queue_.begin();
             for (auto read = queue_.begin(); read != queue_.end(); ++read) {
                 if (read->key.speculative) {
+                    mark_cancelled_locked(read->key.layer, read->seq);
                     ++cancelled_;
                     ++dropped;
                 } else {
@@ -302,6 +351,9 @@ public:
                 return;
             }
             stopping_ = true;
+            for (const auto& item : queue_) {
+                mark_cancelled_locked(item.key.layer, item.seq);
+            }
             cancelled_ += queue_.size();
             queue_.clear();
             to_join = std::move(worker_);
@@ -356,9 +408,28 @@ private:
     struct LayerState {
         std::uint64_t submitted_seq = 0ULL;
         std::uint64_t completed_seq = 0ULL;
+        std::uint64_t last_executed_seq = 0ULL;
+        std::uint64_t last_cancelled_seq = 0ULL;
+        std::size_t active_waiters = 0U;
+        std::deque<std::uint64_t> cancelled_while_waiting;
+        bool cancelled_overflow = false;
         std::exception_ptr error;
         bool error_speculative = false;
     };
+
+    void mark_cancelled_locked(std::uint32_t layer, std::uint64_t seq) noexcept {
+        if (const auto it = layers_.find(layer); it != layers_.end()) {
+            auto& ls = it->second;
+            ls.last_cancelled_seq = std::max(ls.last_cancelled_seq, seq);
+            if (ls.active_waiters > 0U) {
+                try {
+                    ls.cancelled_while_waiting.push_back(seq);
+                } catch (...) {
+                    ls.cancelled_overflow = true;
+                }
+            }
+        }
+    }
 
     static std::size_t validate_depth(std::size_t depth) {
         if (depth == 0U) {
@@ -440,11 +511,15 @@ private:
                 }
                 if (const auto it = layers_.find(item.key.layer); it != layers_.end()) {
                     auto& ls = it->second;
-                    if (err && !(item.key.speculative && was_spec_cancelled)) {
+                    if (item.key.speculative && was_spec_cancelled) {
+                        mark_cancelled_locked(item.key.layer, item.seq);
+                    } else if (err) {
                         if (!ls.error || (ls.error_speculative && !item.key.speculative)) {
                             ls.error = err;
                             ls.error_speculative = item.key.speculative;
                         }
+                    } else {
+                        ls.last_executed_seq = std::max(ls.last_executed_seq, item.seq);
                     }
                     recompute_layer_completed_locked(item.key.layer);
                 }

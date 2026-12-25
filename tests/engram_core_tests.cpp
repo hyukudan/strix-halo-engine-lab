@@ -2283,7 +2283,9 @@ void test_step_prefetch_async_exactness_and_safety() {
                        "Scope unwind joins worker & publishes final watermark BEFORE on_unwind stream sync");
             }
 
-            // 7) Clean teardown before RowReader / pinned host buffers are freed.
+            // 7) Clean teardown before RowReader / pinned host buffers are freed,
+            //    plus stored bonus_reader_ discards staged speculative misses on stop() & start(),
+            //    and start_bonus() refuses cleanly while a verify job is active (Opus #1).
             {
                 auto local_reader = std::make_unique<RowReader>(tables, ro);
                 auto local_buf = std::make_unique<std::vector<std::uint8_t>>(std::size_t{kOrds} * heads_bytes, 0U);
@@ -2299,11 +2301,62 @@ void test_step_prefetch_async_exactness_and_safety() {
                     const auto rr = make_reqs_for(o, 3U);
                     breq.insert(breq.end(), rr.begin(), rr.end());
                 }
-                local_prefetch.start_bonus(*local_reader, key, kHeads, rb, std::move(breq));
+                expect(local_prefetch.start_bonus(*local_reader, key, kHeads, rb, breq),
+                       "start_bonus succeeds when idle");
                 expect(local_prefetch.worker_started(), "worker thread started lazily");
+                // Wait for bonus read to finish staging misses, then stop() MUST discard them via bonus_reader_.
+                for (int i = 0; i < 5000 && local_reader->stats().staged_spec_misses == 0U; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                expect(local_reader->stats().staged_spec_misses > 0U,
+                       "bonus prefetch stages speculative misses before stop()");
                 local_prefetch.stop();
                 expect(!local_prefetch.worker_started() && !local_prefetch.bonus_pending(),
                        "stop() joins worker and clears pending bonus before buffers/reader are freed");
+                expect(local_reader->stats().staged_spec_misses == 0U,
+                       "stop() discards unverified bonus staged_misses_ via stored bonus_reader_");
+
+                // Start bonus again, let it stage misses, then call start() without consume_bonus():
+                // start() MUST discard the stale bonus staged_misses_ before running the new step.
+                expect(local_prefetch.start_bonus(*local_reader, key, kHeads, rb, breq),
+                       "start_bonus succeeds after restart");
+                for (int i = 0; i < 5000 && local_reader->stats().staged_spec_misses == 0U; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                expect(local_reader->stats().staged_spec_misses > 0U,
+                       "bonus prefetch stages speculative misses before start()");
+                {
+                    StepPrefetch::StepPlan plan;
+                    plan.reader = local_reader.get();
+                    plan.rows = 1U;
+                    plan.heads = kHeads;
+                    plan.raw_row_bytes = rb;
+                    plan.speculative = true;
+                    for (std::uint32_t o = 0; o < kOrds; ++o) {
+                        plan.ordinals.push_back({o, local_buf->data() + std::size_t{o} * heads_bytes, heads_bytes});
+                        const auto rr = make_reqs_for(o, 11U);
+                        auto& dst_req = (o == 0U) ? plan.stage1_requests : plan.stage2_requests;
+                        dst_req.insert(dst_req.end(), rr.begin(), rr.end());
+                    }
+                    const auto discarded_before = local_reader->stats().discarded_spec_misses;
+                    auto scope = local_prefetch.start(std::move(plan), publish);
+                    expect(local_reader->stats().discarded_spec_misses > discarded_before,
+                           "start() discards unconsumed bonus staged_misses_ via stored bonus_reader_");
+                    // Opus #1: start_bonus() MUST refuse cleanly while a verify job is active
+                    // so it never cancels/orphans Stage 2 or hangs the stream watermark!
+                    StepPrefetch::BonusKey key2 = key;
+                    key2.position = 99U;
+                    expect(!local_prefetch.start_bonus(*local_reader, key2, kHeads, rb, breq),
+                           "start_bonus() refuses cleanly while a step/verify job is active");
+                    expect(!local_prefetch.bonus_pending(),
+                           "refused start_bonus() leaves bonus_pending false");
+                    const auto expected_seq2 = scope.wait_seq(kOrds - 1U);
+                    scope.finish();
+                    expect(watermark.load(std::memory_order_acquire) == expected_seq2,
+                           "active verify Stage 2 completes & publishes watermark after refused start_bonus()");
+                    local_reader->discard_speculative();
+                }
+                local_prefetch.stop();
                 local_buf.reset();
                 local_reader.reset();
             }
@@ -2901,19 +2954,60 @@ void test_async_prefetcher_runtime_wiring() {
         ro.ring_io = false;
         RowReader reader(tables, ro);
 
-        // ReadAhead lazy start + AsyncPrefetcher stats.
+        // ReadAhead lazy start, real .layer key propagation, slab reuse & custom pinned allocator,
+        // and cancel(true) on destruction.
         {
             ReadAhead ahead(reader);
             expect(!ahead.prefetcher_stats().started, "ReadAhead AsyncPrefetcher starts worker lazily");
-            const auto t0 = ahead.submit(make_reqs(0U, 2U));
-            const auto t1 = ahead.submit(make_reqs(1U, 3U));
-            (void)ahead.wait(t0);
-            (void)ahead.wait(t1);
+            const auto t0 = ahead.submit(make_reqs(0U, 2U), 1U);
+            const auto b0 = ahead.wait(t0);
+            expect(b0.size() == kLayerBytes, "ReadAhead explicit layer 1 returns expected size");
             ahead.release(t0);
+            const auto t1 = ahead.submit(make_reqs(1U, 3U), 11U);
+            const auto b1 = ahead.wait(t1);
+            expect(b1.size() == kLayerBytes, "ReadAhead explicit layer 11 returns expected size");
             ahead.release(t1);
+            const auto t2 = ahead.submit(make_reqs(2U, 4U), 21U);
+            const auto b2 = ahead.wait(t2);
+            expect(b2.size() == kLayerBytes && ahead.is_layer_ready(21U) && ahead.is_layer_ready(11U),
+                   "ReadAhead supports explicit .layer keys");
+            ahead.release(t2);
             const auto st = ahead.prefetcher_stats();
-            expect(st.started && st.submitted == 2ULL && st.completed == 2ULL,
+            const auto rst = ahead.stats();
+            expect(st.started && st.submitted == 3ULL && st.completed == 3ULL,
                    "ReadAhead delegates FIFO block reads to shared AsyncPrefetcher");
+            expect(rst.slab_allocs == 1ULL && rst.slab_reuses == 2ULL,
+                   "ReadAhead reuses pre-allocated slab across sequential equal-sized layers without realloc");
+            // Verify custom pinned SlabAllocator hook: exact alloc/reuse/free balance & zero leaks.
+            std::size_t custom_allocs = 0U, custom_frees = 0U;
+            std::vector<std::uint8_t> sync0(kLayerBytes, 0U);
+            reader.read(make_reqs(0U, 2U), sync0);
+            {
+                ReadAhead::SlabAllocator pinned_alloc;
+                pinned_alloc.allocate = [&](std::size_t n) -> void* {
+                    ++custom_allocs;
+                    return ::operator new(n);
+                };
+                pinned_alloc.deallocate = [&](void* p, std::size_t) {
+                    ++custom_frees;
+                    ::operator delete(p);
+                };
+                ReadAhead pinned_ahead(reader, std::move(pinned_alloc));
+                const std::uint32_t layers_arr[] = {1U, 11U, 21U, 31U};
+                for (int round = 0; round < 2; ++round) {
+                    WindowReadAhead win(pinned_ahead, layers_arr, 0U, 40U, /*stagger=*/true);
+                    for (std::size_t ord = 0U; ord < 4U; ++ord) {
+                        win.submit_next([&](std::size_t o) { return make_reqs(static_cast<std::uint32_t>(o), 2U); });
+                        const auto got = win.wait(ord);
+                        if (ord == 0U) expect(std::ranges::equal(got, sync0), "Pinned ReadAhead bytes match sync");
+                    }
+                }
+                const auto pst = pinned_ahead.stats();
+                expect(pst.slab_allocs == 4ULL && pst.slab_reuses == 4ULL && pst.slab_pinned == 4ULL,
+                       "WindowReadAhead reuses pinned slabs across windows with zero extra allocations");
+            }
+            expect(custom_allocs == 4U && custom_frees == 4U,
+                   "ReadAhead custom pinned allocator frees every slab cleanly on destruction");
         }
 
         // StepPrefetch per-ordinal wait + AsyncPrefetcher stats (2 FIFO stages per multi-ordinal step).
@@ -2933,9 +3027,11 @@ void test_async_prefetcher_runtime_wiring() {
             }
             std::atomic<std::uint64_t> wm{0U};
             auto scope = sp.start(std::move(plan), [&](std::uint64_t s) { wm.store(s, std::memory_order_release); });
-            scope.wait_for_ordinal(0U);
+            expect(scope.wait_for_ordinal(0U) == AsyncPrefetcher::WaitStatus::completed,
+                   "StepPrefetch::Scope::wait_for_ordinal(0) returns WaitStatus::completed");
             expect(scope.is_ordinal_ready(0U), "StepPrefetch::Scope::wait_for_ordinal(0) completes Stage 1");
-            scope.wait_for_ordinal(3U);
+            expect(scope.wait_for_ordinal(3U) == AsyncPrefetcher::WaitStatus::completed,
+                   "StepPrefetch::Scope::wait_for_ordinal(3) returns WaitStatus::completed");
             expect(scope.is_ordinal_ready(3U), "StepPrefetch::Scope::wait_for_ordinal(3) completes Stage 2");
             scope.finish();
             const auto st = sp.prefetcher_stats();
