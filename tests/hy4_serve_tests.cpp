@@ -130,6 +130,16 @@ void mixed_round_binding() {
         (void)h::parse_options(std::vector<std::string>{"--slots", "65", "--no-mtp"});
         check(false, "mixed rounds refuse slots above kMaxServeSlots (64)");
     } catch (const std::invalid_argument&) {}
+    for (const auto* count : {"16", "32", "64"}) {
+        const auto pair_wide = h::parse_options(std::vector<std::string>{"--pair-cut", "21", "--rank", "0", "--slots", count});
+        const auto pair_plan = h::served_decode(pair_wide, mtp);
+        check(pair_plan.wide_cohort && !pair_plan.mtp && !pair_plan.speculation.enabled && pair_plan.verify_rows == pair_wide.slots,
+              "layer pair admits wide cohort slots up to kMaxServeSlots under mixed rounds");
+    }
+    try {
+        (void)h::parse_options(std::vector<std::string>{"--pair-cut", "21", "--rank", "0", "--slots", "65"});
+        check(false, "layer pair refuses slots above kMaxServeSlots (64)");
+    } catch (const std::invalid_argument&) {}
     const auto options = h::parse_options(args);
     sv::CohortConfig incumbent;
     incumbent.lane_speculation.enabled = true;

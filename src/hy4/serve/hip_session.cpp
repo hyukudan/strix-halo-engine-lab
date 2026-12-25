@@ -519,7 +519,7 @@ struct PairAssets {
 
     PairAssets(std::shared_ptr<dist::Transport> transport, const hb::ForwardOptions& options, std::uint32_t slots)
         : link(std::move(transport)), forward(options), stage(forward), layer(stage, *link, forward.has_head()),
-          backend(layer, slots, rows::kMaxVerifyRows, options.context) {}
+          backend(layer, slots, std::max(rows::kMaxVerifyRows, options.verify_rows), options.context) {}
 };
 
 // Replica router admission (serve::worker_execution_identity): every GGUF part (the pair hello's model identity), the
@@ -559,11 +559,12 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     (void)sv::agree_pair_cohort(local->backend, *link, hello);
     const auto grouping = sv::PrefillGroupPolicy::from_process_env();
     const auto width = rows::kMaxVerifyRows;
+    const auto row_limit = local->backend.rows_per_forward();
     const bool windows = prompt_rows != 0U;
     // Prompt windows: a whole prompt is one lone piece (the one-node slot serve's rule: the same window plan, no rider
     // or group); else short verify-row passes that may group and ride.
-    auto passes = windows ? sv::packed_short_prompt_passes(native.context, width, 0U, false, false)
-                          : sv::packed_short_prompt_passes(width, width, 0U, true, true, {1U, 0U});
+    auto passes = windows ? sv::packed_short_prompt_passes(std::max(native.context, row_limit), width, 0U, false, false)
+                          : sv::packed_short_prompt_passes(std::max(width, row_limit), width, 0U, true, true, {1U, 0U});
     if (windows) passes.group_reason = "hy4-solo-tiled-prefill";
     const auto group_policy = sv::bind_pair_packed_prompts(local->backend, *link, grouping, passes);
     sv::ReplicaOptions replica;
@@ -818,6 +819,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         std::cerr << "hy4 serve layer pair prompt="
                   << (pair_rows != 0U ? "windows rows=" + std::to_string(pair_rows) : std::string("verify-rows"))
                   << (native.prompt_q8_f16 ? " q8-f16" : "") << '\n';
+        native.wide_cohort = decode.wide_cohort;
         return load_pair_service(options, pack, std::move(native), resolved->resolution.fingerprint(), pair_rows);
     }
     // Both drafters are rank-local in HTTP. Target verification stays collective.
