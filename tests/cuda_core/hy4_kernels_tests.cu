@@ -4143,6 +4143,84 @@ void test_int4_g128_moe_imma_c2_parity(std::mt19937& rng) {
               << " comb_diffs=" << comb_diffs << "\n";
 }
 
+void test_int4_g128_linear_rows_parity(std::mt19937& rng) {
+    // Tests shared int4_g128::enqueue_linear_rows across even & odd group counts and R=1, 2, 7, 8, 11:
+    //   1. High-precision match against double-precision CPU decode_row_blocks reference.
+    //   2. 0-ULP bitwise parity between multi-row R=k and k independent R=1 calls.
+    struct Case {
+        std::uint32_t in_cols;
+        std::uint32_t out_rows;
+        std::uint32_t rows;
+    };
+    const std::array<Case, 5> cases{{
+        {3072U, 257U, 7U},   // Hy4.1 DFly2 draft head hidden=3072, k=7, non-multiple-of-8 out_rows
+        {3072U, 128U, 1U},   // R=1 single-load path
+        {384U, 73U, 8U},     // Odd group count (3 groups) + max batch R=8
+        {128U, 64U, 2U},     // Single group (1 group)
+        {512U, 99U, 11U},    // Multi-batch R=11 (8 + 3)
+    }};
+
+    std::uniform_real_distribution<float> xdist(-1.0F, 1.0F);
+    for (const auto& tc : cases) {
+        const std::size_t row_bytes = g128::row_block_bytes(tc.in_cols);
+        const std::vector<std::uint8_t> w_h = make_g128_blocks(tc.out_rows, tc.in_cols, rng, true);
+
+        std::vector<float> x_h(std::size_t{tc.rows} * tc.in_cols);
+        for (float& v : x_h) v = xdist(rng);
+
+        // Double-precision CPU reference from decoded int4_g128 weights.
+        std::vector<float> w_dec(std::size_t{tc.out_rows} * tc.in_cols);
+        for (std::uint32_t o = 0U; o < tc.out_rows; ++o) {
+            expect(g128::decode_row_blocks(
+                       std::span<const std::uint8_t>(w_h.data() + std::size_t{o} * row_bytes, row_bytes),
+                       tc.in_cols, std::span<float>(w_dec.data() + std::size_t{o} * tc.in_cols, tc.in_cols)),
+                   "linear_rows decode_row_blocks failed");
+        }
+        std::vector<float> ref(std::size_t{tc.rows} * tc.out_rows, 0.0F);
+        for (std::uint32_t r = 0U; r < tc.rows; ++r) {
+            for (std::uint32_t o = 0U; o < tc.out_rows; ++o) {
+                double s = 0.0;
+                for (std::uint32_t c = 0U; c < tc.in_cols; ++c) {
+                    s += double(w_dec[std::size_t{o} * tc.in_cols + c]) * double(x_h[std::size_t{r} * tc.in_cols + c]);
+                }
+                ref[std::size_t{r} * tc.out_rows + o] = static_cast<float>(s);
+            }
+        }
+
+        DevBuf d_w(w_h.size()), d_x(x_h.size() * sizeof(float)), d_y(ref.size() * sizeof(float)),
+            d_y_r1(ref.size() * sizeof(float));
+        d_w.upload(w_h.data(), d_w.bytes);
+        d_x.upload(x_h.data(), d_x.bytes);
+
+        ck(cuda_g128::enqueue_linear_rows(d_w.as<std::uint8_t>(), d_x.as<float>(), d_y.as<float>(),
+                                          tc.rows, tc.in_cols, tc.out_rows),
+           "enqueue_linear_rows batched");
+        for (std::uint32_t r = 0U; r < tc.rows; ++r) {
+            ck(cuda_g128::enqueue_linear_rows(d_w.as<std::uint8_t>(),
+                                              d_x.as<float>() + std::size_t{r} * tc.in_cols,
+                                              d_y_r1.as<float>() + std::size_t{r} * tc.out_rows,
+                                              1U, tc.in_cols, tc.out_rows),
+               "enqueue_linear_rows r1");
+        }
+        ck(cudaDeviceSynchronize(), "linear_rows sync");
+
+        const auto got = d_y.download<float>(ref.size());
+        const auto got_r1 = d_y_r1.download<float>(ref.size());
+        const auto m = compare_f32(ref, got);
+        std::size_t bit_diffs = 0U;
+        for (std::size_t i = 0U; i < ref.size(); ++i) {
+            if (std::bit_cast<std::uint32_t>(got[i]) != std::bit_cast<std::uint32_t>(got_r1[i])) ++bit_diffs;
+        }
+        expect(m.cosine > 0.999999 && m.max_abs < 1e-4,
+               "int4_g128 linear_rows ref mismatch (in=" + std::to_string(tc.in_cols) +
+                   " out=" + std::to_string(tc.out_rows) + " R=" + std::to_string(tc.rows) +
+                   "): cos=" + std::to_string(m.cosine) + " max_abs=" + std::to_string(m.max_abs));
+        expect(bit_diffs == 0U,
+               "int4_g128 linear_rows R-vs-R1 bit_diffs=" + std::to_string(bit_diffs));
+    }
+    std::cout << "[PASS] int4_g128 enqueue_linear_rows parity (5 shapes, R=1..11, 0-ULP vs R=1)\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4186,6 +4264,7 @@ int main(int argc, char** argv) {
             test_int4_g128_prefill_r2048_scaling(rng);
             test_q8_a8_prefill_c1_parity(rng);
             test_int4_g128_moe_imma_c2_parity(rng);
+            test_int4_g128_linear_rows_parity(rng);
             if (!check_only) {
                 if (prefill_r2048_only) {
                     run_prefill_r2048_benchmarks(rng);

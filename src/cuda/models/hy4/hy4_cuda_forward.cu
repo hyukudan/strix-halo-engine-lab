@@ -486,6 +486,7 @@ struct Hy4CudaForward::Impl {
         bool confidence = false;
         bool full_lc = false;
         bool shared_base_head = false;
+        bool int4_head = false;
         ::strix::spec::BlockPolicy policy = ::strix::spec::hy4_dfly2_v41();
         bc::BlockChainTraits traits{};
         std::uint32_t layers = 0U;
@@ -1570,6 +1571,7 @@ struct Hy4CudaForward::Impl {
         df.budget = policy.share_budget;
         df.full_lc = dw.full_lc;
         df.shared_base_head = dw.shared_base_head;
+        df.int4_head = (dw.lm_head_int4 != nullptr);
         df.confidence = dw.has_confidence && ::strix::envcfg::flag("STRIX_HY4_DFLY_CONFIDENCE", default_conf);
         df.max_rows = std::min<std::uint32_t>(max_head_rows, 8U);
         df.max_k = bc::max_proposals_for_rows(df.traits, df.max_rows);
@@ -1630,7 +1632,8 @@ struct Hy4CudaForward::Impl {
         df.summary = std::string("dfly2 v4.1 ") + (dw.format == dfly::PackFormat::q8_0 ? "q8" : "bf16") +
                      (df.traits.fusion == ::strix::spec::Fusion::fuse012 ? " fuse012" : " slot0") +
                      " full-lc lc-out=" + lc_tag + " split-lc" +
-                     (df.shared_base_head ? " shared-base-head" : " own-head") +
+                     (df.int4_head ? " int4-head"
+                                   : (df.shared_base_head ? " shared-base-head" : " own-head")) +
                      (df.confidence ? " confidence" : "") +
                      (df.policy.prefix_in_block ? " hybrid" : "") +
                      (whole_graphs_enabled ? " whole-cuda-graphs" : (graphs_enabled ? " cuda-graphs" : "")) +
@@ -1730,8 +1733,9 @@ struct Hy4CudaForward::Impl {
 
         const auto emb_w = make_dense_weight(gl.token_embd, H, cfg.vocab);
         const std::size_t row0_off = std::size_t{bc::proposal_row_offset(df.traits) + n} * H;
+        const bool use_int4_head = (dw.lm_head_int4 != nullptr);
         const DeviceTensor* head_t = (dw.lm_head != nullptr) ? dw.lm_head : gl.output;
-        const auto head_w = make_dense_weight(head_t, H, cfg.vocab);
+        const cc::DenseWeight head_w = use_int4_head ? cc::DenseWeight{} : make_dense_weight(head_t, H, cfg.vocab);
         const cc::DenseArith head_arith =
             (dfly_lm_head_mma1_enabled && k >= 2U) ? cc::DenseArith::mma1 : cc::DenseArith::fp32;
         const bcc::LogitCorrWeightFormat lc_out_fmt = [&] {
@@ -1840,7 +1844,14 @@ struct Hy4CudaForward::Impl {
                            df.x + row0_off, H, static_cast<const float*>(dw.final_norm->data),
                            df.y, H, k, H, cfg.rms_eps, stream),
                        "dfly final_norm");
-            check_cuda(cc::dense_rows(head_w, df.y, d_logits, k, nullptr, stream, head_arith), "dfly lm_head");
+            if (use_int4_head) {
+                check_cuda(i4::enqueue_linear_rows(
+                               static_cast<const std::uint8_t*>(dw.lm_head_int4->data),
+                               df.y, d_logits, k, H, cfg.vocab, stream),
+                           "dfly lm_head int4_g128");
+            } else {
+                check_cuda(cc::dense_rows(head_w, df.y, d_logits, k, nullptr, stream, head_arith), "dfly lm_head");
+            }
 
             // Batch hidden-half W_h @ lc_hnorm(y_0..y_{k-1}) ONCE for all k slots (FP32 unrounded).
             check_cuda(mla::enqueue_rmsnorm_bf16_double(
@@ -2638,8 +2649,15 @@ struct Hy4CudaForward::Impl {
 
             i4::MoeBindings mb{};
             mb.input = z;
-            mb.gate = static_cast<const std::uint8_t*>(lw.ffn_gate_exps->data);
-            mb.up = static_cast<const std::uint8_t*>(lw.ffn_up_exps->data);
+            if (lw.ffn_gate_up_exps != nullptr) {
+                mb.gate = static_cast<const std::uint8_t*>(lw.ffn_gate_up_exps->data);
+                mb.up = nullptr;
+                mb.fused_gate_up = true;
+            } else {
+                mb.gate = static_cast<const std::uint8_t*>(lw.ffn_gate_exps->data);
+                mb.up = static_cast<const std::uint8_t*>(lw.ffn_up_exps->data);
+                mb.fused_gate_up = false;
+            }
             mb.down = static_cast<const std::uint8_t*>(lw.ffn_down_exps->data);
             mb.routes = routes;
             mb.route_weights = rweights;
@@ -2648,7 +2666,6 @@ struct Hy4CudaForward::Impl {
             mb.rawdots = rawdots;
             mb.combined = acc;
             mb.status = moe_status;
-            mb.fused_gate_up = false;
             mb.swiglu_limit = cfg.swiglu_limit;
             mb.combine_mode = i4::CombineMode::bf16_steps;
 
@@ -3163,7 +3180,7 @@ struct Hy4CudaForward::Impl {
             prefill_policy, ::strix::exec::PrefillPassContext{R, speculative, /*cohort=*/false});
         active_tm = timing ? &tm : nullptr;
         const bool chunk_mma = (R >= active_mma_min_rows && opts.q8_prefill_mma1);
-        const bool fuse_hc = fused_hc_expand_enabled && !timing;
+        const bool fuse_hc = fused_hc_expand_enabled;
         const bool fuse_head_hc = fuse_hc && (head_all || (head_last && R == 1U)) && (R <= max_head_rows);
         const bool want_head = head_all || head_last;
         const std::uint32_t head_rows = head_all ? R : 1U;
@@ -3381,18 +3398,18 @@ struct Hy4CudaForward::Impl {
             const Hy4CudaLayerWeights* next_hc_lw = (fuse_hc && next_is_plain) ? &layers[l + 1U] : nullptr;
             const bool fuse_last_head = fuse_head_hc && (l + 1U == active_layers);
             if (timing) {
-                run_attn_post_mla(lw, R, false);
+                run_attn_post_mla(lw, R, fuse_hc);
                 check_cuda(cudaStreamSynchronize(stream), "attn timing sync");
                 tm.attention += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_a0).count();
                 const auto t_f0 = std::chrono::steady_clock::now();
                 const double moe_before = tm.ffn_moe;
-                run_ffn_body(lw, R, false, nullptr, false);
+                run_ffn_body(lw, R, fuse_hc, next_hc_lw, fuse_last_head);
                 check_cuda(cudaStreamSynchronize(stream), "ffn timing sync");
                 const double ffn_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_f0).count();
                 tm.ffn += ffn_ms;
                 tm.ffn_dense += std::max(0.0, ffn_ms - (tm.ffn_moe - moe_before));
                 pre_rope_done = false;
-                attn_hc_done = false;
+                attn_hc_done = (next_hc_lw != nullptr);
             } else {
                 SegmentedGraphPool<TrunkGraphKey>::run_stage(tg, st_base + 2U, stream, [&] {
                     run_attn_post_mla(lw, R, fuse_hc);
@@ -3576,7 +3593,7 @@ struct Hy4CudaForward::Impl {
         // Use Blackwell Tensor Core MMA1 for cohort sizes >= mma1_min_rows_cfg (fallback >= 4 when mma1_r2 off).
         active_mma_min_rows = mma1_r2_enabled ? mma1_min_rows_cfg : 4U;
         const bool cohort_mma = (N >= active_mma_min_rows && opts.q8_prefill_mma1);
-        const bool fuse_hc = fused_hc_expand_enabled && !timing;
+        const bool fuse_hc = fused_hc_expand_enabled;
         const bool fuse_head_hc = fuse_hc;
         const bool use_graphs = graphs_enabled && !timing && (N <= max_head_rows);
         auto* tg = use_graphs ? trunk_graphs.find_or_create(TrunkGraphKey{N, cohort_mma, fuse_head_hc}) : nullptr;
@@ -3619,15 +3636,15 @@ struct Hy4CudaForward::Impl {
             const Hy4CudaLayerWeights* next_hc_lw = (fuse_hc && next_is_plain) ? &layers[l + 1U] : nullptr;
             const bool fuse_last_head = fuse_head_hc && (l + 1U == active_layers);
             if (timing) {
-                run_attn_post_mla(lw, N, false);
+                run_attn_post_mla(lw, N, fuse_hc);
                 check_cuda(cudaStreamSynchronize(stream), "cohort attn timing sync");
                 tm.attention += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_a0).count();
                 const auto t_f0 = std::chrono::steady_clock::now();
-                run_ffn_body(lw, N, false, nullptr, false);
+                run_ffn_body(lw, N, fuse_hc, next_hc_lw, fuse_last_head);
                 check_cuda(cudaStreamSynchronize(stream), "cohort ffn timing sync");
                 tm.ffn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_f0).count();
                 pre_rope_done = false;
-                attn_hc_done = false;
+                attn_hc_done = (next_hc_lw != nullptr);
             } else {
                 SegmentedGraphPool<TrunkGraphKey>::run_stage(tg, st_base + 2U, stream, [&] {
                     run_attn_post_mla(lw, N, fuse_hc);
@@ -3980,6 +3997,8 @@ bool Hy4CudaForward::r1_dp4a_active() const noexcept { return impl_->r1_dp4a_ena
 bool Hy4CudaForward::mma1_r2_active() const noexcept { return impl_->mma1_r2_enabled; }
 bool Hy4CudaForward::fused_hc_expand_active() const noexcept { return impl_->fused_hc_expand_enabled; }
 bool Hy4CudaForward::whole_graphs_active() const noexcept { return impl_->whole_graphs_enabled; }
+bool Hy4CudaForward::dfly_int4_head_active() const noexcept { return impl_->df.on && impl_->df.int4_head; }
+bool Hy4CudaForward::moe_fused_gate_up_active() const noexcept { return impl_->scaffold->moe_fused_gate_up(); }
 ::strix::exec::PrefillTier Hy4CudaForward::prefill_tier() const noexcept { return impl_->prefill_policy.tier; }
 const ::strix::exec::PrefillOperandPolicy& Hy4CudaForward::prefill_policy() const noexcept {
     return impl_->prefill_policy;

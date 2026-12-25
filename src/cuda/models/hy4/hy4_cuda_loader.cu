@@ -853,8 +853,14 @@ void Hy4CudaForwardScaffold::bind_trunk_views(std::uint32_t active_layers) {
             lw.ffn_gate_shexp = req(blk(l, "ffn_gate_shexp.weight"));
             lw.ffn_up_shexp = req(blk(l, "ffn_up_shexp.weight"));
             lw.ffn_down_shexp = req(blk(l, "ffn_down_shexp.weight"));
-            lw.ffn_gate_exps = req(blk(l, "ffn_gate_exps.weight"));
-            lw.ffn_up_exps = req(blk(l, "ffn_up_exps.weight"));
+            lw.ffn_gate_up_exps = opt(blk(l, "ffn_gate_up_exps.weight"));
+            if (lw.ffn_gate_up_exps != nullptr) {
+                lw.ffn_gate_exps = nullptr;
+                lw.ffn_up_exps = nullptr;
+            } else {
+                lw.ffn_gate_exps = req(blk(l, "ffn_gate_exps.weight"));
+                lw.ffn_up_exps = req(blk(l, "ffn_up_exps.weight"));
+            }
             lw.ffn_down_exps = req(blk(l, "ffn_down_exps.weight"));
             if (summary_.moe_split_scales) {
                 lw.ffn_gate_exps_scales = req(blk(l, "ffn_gate_exps.scales"));
@@ -1015,7 +1021,50 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
     // 3. Filter trunk tensors, plan 256-byte aligned slab arena, and commit device allocations.
     namespace g128 = ::strix::weight::int4_g128;
     const bool moe_split_scales = ::strix::envcfg::flag("STRIX_HY4_MOE_SPLIT_SCALES", options.moe_split_scales);
+    const bool want_fused_gate_up =
+        !moe_split_scales && ::strix::envcfg::flag("STRIX_HY4_FUSED_GATE_UP", options.moe_fused_gate_up);
     sum.moe_split_scales = moe_split_scales;
+
+    std::unordered_map<std::string_view, const TensorDesc*> source_by_name;
+    source_by_name.reserve(source->tensors().size() * 2U);
+    for (const auto& desc : source->tensors()) {
+        source_by_name.emplace(desc.name, &desc);
+    }
+
+    struct FusedPairPlan {
+        std::string fused_name;
+        std::size_t res_idx = 0U;
+        std::uint64_t total_bytes = 0ULL;
+        std::uint64_t expert_bytes = 0ULL;
+        std::vector<std::uint64_t> dims;
+        std::uint32_t ggml_type = 0U;
+    };
+    std::unordered_map<std::string, FusedPairPlan> fused_pairs;
+    if (want_fused_gate_up) {
+        constexpr std::string_view kGateSuffix = ".ffn_gate_exps.weight";
+        for (const auto& desc : source->tensors()) {
+            if (!tensor_in_depth(desc.name, options.depth)) continue;
+            if (desc.encoding != TensorEncoding::int4_g128 || !desc.name.ends_with(kGateSuffix)) continue;
+            if (desc.dims.size() != 3U || desc.dims[2] == 0ULL || (desc.byte_size % desc.dims[2]) != 0ULL) continue;
+            const std::string prefix = desc.name.substr(0U, desc.name.size() - kGateSuffix.size());
+            const std::string up_name = prefix + ".ffn_up_exps.weight";
+            const auto up_it = source_by_name.find(up_name);
+            if (up_it == source_by_name.end()) continue;
+            const TensorDesc& up_desc = *up_it->second;
+            if (up_desc.encoding != TensorEncoding::int4_g128 || up_desc.dims != desc.dims ||
+                up_desc.byte_size != desc.byte_size) {
+                continue;
+            }
+            FusedPairPlan fp{};
+            fp.fused_name = prefix + ".ffn_gate_up_exps.weight";
+            fp.total_bytes = desc.byte_size * 2ULL;
+            fp.expert_bytes = desc.byte_size / desc.dims[2];
+            fp.dims = {desc.dims[0], desc.dims[1] * 2ULL, desc.dims[2]};
+            fp.ggml_type = desc.ggml_type;
+            fused_pairs.emplace(prefix, std::move(fp));
+        }
+    }
+    sum.moe_fused_gate_up = !fused_pairs.empty();
 
     struct TrunkPlanEntry {
         const TensorDesc* desc = nullptr;
@@ -1023,15 +1072,39 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
         std::size_t scale_res_idx = std::numeric_limits<std::size_t>::max();
         std::uint64_t main_bytes = 0ULL;
         std::uint64_t scale_bytes = 0ULL;
+        std::uint64_t interleave_expert_bytes = 0ULL;
+        std::uint64_t interleave_half = 0ULL;  // 0 = gate, 1 = up
+        bool register_tensor = true;
     };
     std::vector<TrunkPlanEntry> wanted;
     wanted.reserve(source->tensors().size());
     std::vector<std::uint64_t> sizes;
     sizes.reserve(source->tensors().size() * (moe_split_scales ? 2U : 1U));
+    for (auto& [prefix, fp] : fused_pairs) {
+        fp.res_idx = sizes.size();
+        sizes.push_back(fp.total_bytes);
+    }
     for (const auto& desc : source->tensors()) {
         if (!tensor_in_depth(desc.name, options.depth)) continue;
         TrunkPlanEntry entry{};
         entry.desc = &desc;
+        constexpr std::string_view kGateSuffix = ".ffn_gate_exps.weight";
+        constexpr std::string_view kUpSuffix = ".ffn_up_exps.weight";
+        if (!fused_pairs.empty() && (desc.name.ends_with(kGateSuffix) || desc.name.ends_with(kUpSuffix))) {
+            const bool is_up = desc.name.ends_with(kUpSuffix);
+            const std::size_t suf_len = is_up ? kUpSuffix.size() : kGateSuffix.size();
+            const std::string prefix = desc.name.substr(0U, desc.name.size() - suf_len);
+            if (const auto fp_it = fused_pairs.find(prefix); fp_it != fused_pairs.end()) {
+                entry.main_bytes = desc.byte_size;
+                entry.main_res_idx = fp_it->second.res_idx;
+                entry.interleave_expert_bytes = fp_it->second.expert_bytes;
+                entry.interleave_half = is_up ? 1ULL : 0ULL;
+                entry.register_tensor = false;
+                wanted.push_back(entry);
+                accumulate_encoding(sum, desc);
+                continue;
+            }
+        }
         if (moe_split_scales && desc.encoding == TensorEncoding::int4_g128) {
             if (desc.byte_size % g128::kRowBlockBytes != 0ULL || desc.dims.empty() ||
                 (desc.dims[0] % g128::kGroupSize != 0ULL)) {
@@ -1063,12 +1136,20 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
     std::vector<std::uint8_t*> dst_ptrs(wanted.size(), nullptr);
     std::vector<std::uint8_t*> scale_dst_ptrs(wanted.size(), nullptr);
     out->tensors_.reserve(wanted.size() * (moe_split_scales ? 2U : 1U) + 128U);
+    for (const auto& [prefix, fp] : fused_pairs) {
+        void* ptr = out->trunk_arena_.resolve(reservations[fp.res_idx]);
+        out->tensors_.emplace(
+            fp.fused_name,
+            DeviceTensor{fp.fused_name, ptr, TensorEncoding::int4_g128, fp.ggml_type, fp.dims, fp.total_bytes});
+    }
     for (std::size_t i = 0; i < wanted.size(); ++i) {
         const auto& e = wanted[i];
         const auto& d = *e.desc;
         void* ptr = out->trunk_arena_.resolve(reservations[e.main_res_idx]);
         dst_ptrs[i] = static_cast<std::uint8_t*>(ptr);
-        out->tensors_.emplace(d.name, DeviceTensor{d.name, ptr, d.encoding, d.ggml_type, d.dims, e.main_bytes});
+        if (e.register_tensor) {
+            out->tensors_.emplace(d.name, DeviceTensor{d.name, ptr, d.encoding, d.ggml_type, d.dims, e.main_bytes});
+        }
         if (e.scale_res_idx != std::numeric_limits<std::size_t>::max()) {
             void* sptr = out->trunk_arena_.resolve(reservations[e.scale_res_idx]);
             scale_dst_ptrs[i] = static_cast<std::uint8_t*>(sptr);
@@ -1111,9 +1192,12 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
                 const std::size_t pos = next_idx.fetch_add(1U, std::memory_order_relaxed);
                 if (pos >= order.size()) break;
                 const std::size_t idx = order[pos];
-                const auto& desc = *wanted[idx].desc;
+                const auto& entry = wanted[idx];
+                const auto& desc = *entry.desc;
                 std::uint8_t* dst = dst_ptrs[idx];
                 std::uint8_t* scale_dst = scale_dst_ptrs[idx];
+                const std::uint64_t expert_bytes = entry.interleave_expert_bytes;
+                const std::uint64_t interleave_half = entry.interleave_half;
                 std::uint64_t written = 0;
                 std::size_t carry_len = 0U;
                 std::uint64_t groups_uploaded = 0ULL;
@@ -1122,6 +1206,24 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
                         throw std::runtime_error("hy4 cuda loader: streamed chunk out of range for " + desc.name);
                     }
                     if (chunk.empty()) return;
+                    if (expert_bytes != 0ULL) {
+                        std::uint64_t src_pos = offset;
+                        std::size_t rem = chunk.size();
+                        const std::uint8_t* p = chunk.data();
+                        while (rem > 0U) {
+                            const std::uint64_t e = src_pos / expert_bytes;
+                            const std::uint64_t in_e = src_pos % expert_bytes;
+                            const std::size_t take = static_cast<std::size_t>(
+                                std::min<std::uint64_t>(rem, expert_bytes - in_e));
+                            const std::uint64_t dst_off = (2ULL * e + interleave_half) * expert_bytes + in_e;
+                            ring.upload(dst + dst_off, std::span<const std::uint8_t>(p, take));
+                            src_pos += take;
+                            p += take;
+                            rem -= take;
+                        }
+                        written += chunk.size();
+                        return;
+                    }
                     if (scale_dst == nullptr) {
                         ring.upload(dst + offset, chunk);
                         written += chunk.size();

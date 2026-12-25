@@ -180,4 +180,12 @@ cudaError_t enqueue_build_prefill_csr(const std::uint32_t* routes, std::uint32_t
                                       std::uint32_t experts, const PrefillCsrPlan& csr,
                                       std::uint32_t* status, cudaStream_t stream = nullptr);
 
+// ---- Dense Linear Projection on Native 68 B/group int4_g128 Weights (e.g., compact draft LM head) -------------
+// Computes y[r, o] = sum_k dequant_int4_g128(weight[o, k]) * x[r, k] for r in [0, rows), o in [0, out_rows).
+// Weight is row-major [out_rows, row_block_bytes(in_cols)] (in_cols > 0, in_cols % 128 == 0, 4-byte aligned).
+// Reads each weight row once across up to 8 rows with row-invariant reduction order (0 ULP vs R=1).
+cudaError_t enqueue_linear_rows(const std::uint8_t* weight, const float* x, float* y,
+                                std::uint32_t rows, std::uint32_t in_cols, std::uint32_t out_rows,
+                                cudaStream_t stream = nullptr);
+
 }  // namespace strix::cuda::core::int4_g128

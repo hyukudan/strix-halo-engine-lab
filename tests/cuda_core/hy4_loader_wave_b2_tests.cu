@@ -61,11 +61,13 @@ void test_default_off_invariants() {
     LoaderOptions opts{};
     CHECK(!opts.dfly_int4_head, "LoaderOptions::dfly_int4_head must default false");
     CHECK(!opts.moe_split_scales, "LoaderOptions::moe_split_scales must default false");
+    CHECK(opts.moe_fused_gate_up, "LoaderOptions::moe_fused_gate_up must default true");
 
     Hy4CudaDflyWeights dw{};
     CHECK(dw.lm_head_int4 == nullptr, "Hy4CudaDflyWeights::lm_head_int4 must default nullptr");
 
     Hy4CudaLayerWeights lw{};
+    CHECK(lw.ffn_gate_up_exps == nullptr, "ffn_gate_up_exps must default nullptr");
     CHECK(lw.ffn_gate_exps_scales == nullptr, "ffn_gate_exps_scales must default nullptr");
     CHECK(lw.ffn_up_exps_scales == nullptr, "ffn_up_exps_scales must default nullptr");
     CHECK(lw.ffn_down_exps_scales == nullptr, "ffn_down_exps_scales must default nullptr");
@@ -74,6 +76,7 @@ void test_default_off_invariants() {
     CHECK(!sum.dfly_int4_head, "LoadSummary::dfly_int4_head must default false");
     CHECK(sum.dfly_int4_head_bytes == 0ULL, "LoadSummary::dfly_int4_head_bytes must default 0");
     CHECK(!sum.moe_split_scales, "LoadSummary::moe_split_scales must default false");
+    CHECK(!sum.moe_fused_gate_up, "LoadSummary::moe_fused_gate_up must default false");
 }
 
 void test_vram_and_geometry_math() {

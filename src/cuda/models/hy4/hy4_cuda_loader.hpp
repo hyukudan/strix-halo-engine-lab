@@ -157,6 +157,7 @@ struct Hy4CudaLayerWeights {
     const DeviceTensor* ffn_down_shexp = nullptr;   // Q8_0 {shared_ff, hidden}
     const DeviceTensor* ffn_gate_exps = nullptr;    // int4_g128 {latent, expert_ff, experts}
     const DeviceTensor* ffn_up_exps = nullptr;      // int4_g128 {latent, expert_ff, experts}
+    const DeviceTensor* ffn_gate_up_exps = nullptr; // optional fused int4_g128 {latent, 2*expert_ff, experts}
     const DeviceTensor* ffn_down_exps = nullptr;    // int4_g128 {expert_ff, latent, experts}
 
     // Engram injection weights (layers in Config::engram_layers; lookup tables stay on NVMe).
@@ -308,10 +309,11 @@ struct LoadSummary {
     std::uint64_t host_peak_rss = 0;
     std::uint64_t host_avail_after = 0;
 
-    // Optional opt-in loader views/layouts (all default-off).
+    // Optional loader views/layouts.
     bool dfly_int4_head = false;
     std::uint64_t dfly_int4_head_bytes = 0;
     bool moe_split_scales = false;
+    bool moe_fused_gate_up = false;
 
     [[nodiscard]] std::uint64_t total_resident_bytes() const noexcept {
         return trunk_requested_bytes + dfly_requested_bytes;
@@ -408,6 +410,7 @@ struct LoaderOptions {
     std::uint32_t depth = 0;                             // 0 = all layers; >0 = first N layers (dev smoke)
     bool dfly_int4_head = false;                         // Opt-in compact int4_g128 DFly2 draft head (env STRIX_HY4_DFLY_INT4_HEAD)
     bool moe_split_scales = false;                       // Opt-in 64 B-aligned nibbles + separate FP32 scales (env STRIX_HY4_MOE_SPLIT_SCALES)
+    bool moe_fused_gate_up = true;                       // Interleave MoE gate+up per expert [E, 2*I, L] at 0 B VRAM delta (env STRIX_HY4_FUSED_GATE_UP)
 };
 
 // Canonical DFly2 logit-correction activation predicate (Carbon P3-3):
@@ -497,6 +500,7 @@ public:
     [[nodiscard]] bool has_dfly_int4_head() const noexcept { return dfly_.has_value() && dfly_->lm_head_int4 != nullptr; }
     [[nodiscard]] bool has_engram() const noexcept { return !engram_tables_.empty(); }
     [[nodiscard]] bool moe_split_scales() const noexcept { return summary_.moe_split_scales; }
+    [[nodiscard]] bool moe_fused_gate_up() const noexcept { return summary_.moe_fused_gate_up; }
 
     void release() noexcept;
 
