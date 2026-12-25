@@ -803,6 +803,11 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
         const std::uint64_t dual_bits = dual_role
             ? (1024ULL | (local->forward.has_nextn() ? 2048ULL : 0ULL) | (local->forward.has_dfly() ? 4096ULL : 0ULL))
             : 0ULL;
+        const bool pf_w4a4 = envcfg::strict_flag("STRIX_HY4_PF_W4A4_INT4", false);
+        const std::uint64_t pf_bits = ::strix::hy4::profile::tp_prefill_hello_bits(
+            pf_w4a4,
+            pf_w4a4 ? envcfg::text("STRIX_HY4_PF_W4A4_RULE") : nullptr,
+            envcfg::strict_flag("STRIX_HY4_PF_ROUTER_BF16_HILO", false));
         hello.contract = {local->options.prompt_rows, local->options.verify_rows,
                           envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true), hb::rows::expert_union_enabled(),
                           envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true), envcfg::flag("STRIX_ENGRAM_WINDOW_READ", true),
@@ -817,7 +822,7 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                               (engram::cache_i8_bf16_enabled() ? 64ULL : 0ULL) |
                               (::strix::q6p::kernels_enabled() ? 128ULL : 0ULL) |
                               (hb::rows::tp_allreduce85_enabled(tp_fast) ? 256ULL : 0ULL) |
-                              (hb::rows::tp_ep2_enabled() ? 512ULL : 0ULL) | dual_bits,
+                              (hb::rows::tp_ep2_enabled() ? 512ULL : 0ULL) | dual_bits | pf_bits,
                           local->options.prompt_window_band};
         if (dual_role) {
             const auto [id_hi, id_lo] = pack_instance_id(sv::worker_instance_id());

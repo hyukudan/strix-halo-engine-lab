@@ -16,6 +16,7 @@
 #include "strix/model_family_registry.hpp"
 #include "strix/serve/engine.hpp"
 #include "hy4/serve/lane_request.hpp"
+#include "strix/pair/handshake.hpp"
 #include "strix/pair/link_mux.hpp"
 #include "strix/pair/window_ring.hpp"
 #include "strix/serve/cohort_decode.hpp"
@@ -792,6 +793,95 @@ void shell_tests(const std::filesystem::path& root) {
             else
                 check(router && strix::hy4::forward_profile(router->resolution).pf_router_wmma,
                       "explicit prompt router WMMA runs under FAST/TURBO");
+            // pf_w4a4_int4 and pf_router_bf16_hilo: opt-in in FAST/TURBO, refused in EXACT.
+            for (const auto& [lever_name, env_key] : std::array<std::pair<const char*, const char*>, 2>{
+                     {{"pf_w4a4_int4", "STRIX_HY4_PF_W4A4_INT4"},
+                      {"pf_router_bf16_hilo", "STRIX_HY4_PF_ROUTER_BF16_HILO"}}}) {
+                inputs.env = [](const char*) -> const char* { return nullptr; };
+                const auto base_res = hp::resolve(regime, inputs);
+                const auto* base_entry = base_res->find(lever_name);
+                check(base_entry && base_entry->value == "0" && base_entry->status == sp::Status::builtin,
+                      std::string(lever_name) + " defaults to builtin 0 when unset");
+                inputs.env = [env_key](const char* name) -> const char* {
+                    return std::string_view(name) == env_key ? "1" : nullptr;
+                };
+                if (tier == sp::Name::standard) {
+                    bool refused_exact = false;
+                    try {
+                        (void)hp::resolve(regime, inputs);
+                    } catch (const std::invalid_argument&) {
+                        refused_exact = true;
+                    }
+                    check(refused_exact, std::string(env_key) + "=1 is refused in EXACT");
+                    inputs.env = [env_key](const char* name) -> const char* {
+                        return std::string_view(name) == env_key ? "0" : nullptr;
+                    };
+                    const auto off_res = hp::resolve(regime, inputs);
+                    check(off_res && off_res->find(lever_name)->value == "0",
+                          std::string(env_key) + "=0 is accepted in EXACT");
+                } else {
+                    const auto opt_res = hp::resolve(regime, inputs);
+                    check(opt_res && opt_res->find(lever_name)->value == "1" &&
+                              opt_res->resolution.fingerprint() != base_res->resolution.fingerprint(),
+                          std::string(env_key) + "=1 is admitted in FAST/TURBO and updates fingerprint");
+                }
+                inputs.env = [env_key](const char* name) -> const char* {
+                    return std::string_view(name) == env_key ? "bogus" : nullptr;
+                };
+                bool refused_bad = false;
+                try {
+                    (void)hp::resolve(regime, inputs);
+                } catch (const std::invalid_argument&) {
+                    refused_bad = true;
+                }
+                check(refused_bad, std::string(env_key) + "=bogus throws invalid_argument");
+            }
+        }
+        // TP2 exchange_hello prefill contract bits (W4A4, W4A4_RULE, HILO): non-overlapping & fail-closed on mismatch.
+        {
+            const auto off_bits = hp::tp_prefill_hello_bits(false, nullptr, false);
+            const auto w4_amax = hp::tp_prefill_hello_bits(true, "amax", false);
+            const auto w4_clip = hp::tp_prefill_hello_bits(true, "mse_clip", false);
+            const auto w4_s16 = hp::tp_prefill_hello_bits(true, "mse_s16", false);
+            const auto hilo_on = hp::tp_prefill_hello_bits(false, nullptr, true);
+            const auto both_on = hp::tp_prefill_hello_bits(true, "mse_clip", true);
+            check(off_bits == 0ULL && (w4_amax & 0x1FFFULL) == 0ULL && (w4_clip & 0x1FFFULL) == 0ULL &&
+                      (w4_s16 & 0x1FFFULL) == 0ULL && (hilo_on & 0x1FFFULL) == 0ULL,
+                  "TP2 prefill hello bits sit above legacy contract[8] bits 0..12");
+            check(w4_amax != off_bits && w4_amax != w4_clip && w4_clip != w4_s16 && w4_amax != w4_s16 &&
+                      hilo_on != off_bits && both_on == (w4_clip | hilo_on),
+                  "TP2 prefill hello bits uniquely encode W4A4, W4A4_RULE, and HILO");
+            bool bad_rule = false;
+            try {
+                (void)hp::tp_prefill_hello_bits(true, "invalid_rule", false);
+            } catch (const std::invalid_argument&) {
+                bad_rule = true;
+            }
+            check(bad_rule, "invalid STRIX_HY4_PF_W4A4_RULE is rejected");
+
+            const auto exchange_bits = [](std::uint64_t r0_bits, std::uint64_t r1_bits) -> bool {
+                strix::pair::PairHello h0{};
+                strix::pair::PairHello h1{};
+                h0.protocol = 0x48345431U;
+                h0.rank = 0U;
+                h1.protocol = 0x48345431U;
+                h1.rank = 1U;
+                h0.contract[8] = r0_bits;
+                h1.contract[8] = r1_bits;
+                try {
+                    (void)strix::pair::exchange_hello(h0, [&](std::span<const std::byte>, std::span<std::byte> in) {
+                        std::memcpy(in.data(), &h1, sizeof(h1));
+                    });
+                    return true;
+                } catch (const std::exception&) {
+                    return false;
+                }
+            };
+            check(exchange_bits(both_on, both_on), "matching TP2 W4A4+rule+HILO hello bits succeed");
+            check(!exchange_bits(w4_amax, off_bits), "mismatched TP2 W4A4 bit is refused by exchange_hello");
+            check(!exchange_bits(w4_amax, w4_clip), "mismatched TP2 W4A4_RULE (amax vs mse_clip) is refused");
+            check(!exchange_bits(w4_clip, w4_s16), "mismatched TP2 W4A4_RULE (mse_clip vs mse_s16) is refused");
+            check(!exchange_bits(hilo_on, off_bits), "mismatched TP2 HILO bit is refused by exchange_hello");
         }
         sp::Inputs dense;
         dense.profile = sp::Name::fast;

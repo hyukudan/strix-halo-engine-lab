@@ -129,6 +129,24 @@ inline constexpr sp::Lever table[] = {
                "hy4.1-flash-int4 gfx1151 FAST/TURBO opt-in (+0.58%..+1.53% over MHA+BF16, cos=0.9976..0.9984, top-1 "
                "match; full gate v2 pending)",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "router-f16-wmma-v1"}}}, .omit_builtin_ladder = true},
+    // FAST moe-int4-g128-w4a4-iu4-s64-v1: native int4_g128 -> fwht128 iu4 (W4A4) MoE prefill weight banks
+    // (moe_core/hip_moe_int4_g128_w4a4.hpp; quantization rule STRIX_HY4_PF_W4A4_RULE=amax|mse_clip|mse_s16).
+    // Explicit opt-in for FAST/TURBO; refused in EXACT (full gate v2 pending).
+    {.name = "pf_w4a4_int4", .env = "STRIX_HY4_PF_W4A4_INT4", .option = "", .value = {}, .builtin = "0",
+     .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "Explicit W4A4 iu4 (fwht128) MoE prefill for native int4_g128 checkpoints "
+               "(STRIX_HY4_PF_W4A4_RULE=amax|mse_clip|mse_s16); FAST/TURBO opt-in, refused in EXACT (full gate v2 pending)",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "moe-int4-g128-w4a4-iu4-s64-v1"}}},
+     .omit_builtin_ladder = true},
+    // FAST router-bf16-hilo-wmma-v1: 2-term BF16 ColsHiLo WMMA prompt-window MoE router logits over exact resident
+    // BF16 weights with hi+lo FP32 activations (moe_core/hip_router_bf16_hilo_wmma.hpp). Explicit opt-in for
+    // FAST/TURBO; refused in EXACT (full gate v2 pending).
+    {.name = "pf_router_bf16_hilo", .env = "STRIX_HY4_PF_ROUTER_BF16_HILO", .option = "", .value = {}, .builtin = "0",
+     .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "Explicit 2-term BF16 ColsHiLo WMMA MoE router logits of prompt windows (exact resident BF16 weights, "
+               "hi+lo FP32 activations); FAST/TURBO opt-in, refused in EXACT (full gate v2 pending)",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "router-bf16-hilo-wmma-v1"}}},
+     .omit_builtin_ladder = true},
 };
 
 // decode_iu4 data: the pack of a GGUF part (or normalized HF checkpoint dir) is the part's path + this suffix; a
@@ -541,6 +559,17 @@ struct Resolved {
         if (out->resolution.find("prompt_rows")->value == "0")
             throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 requires a nonzero prompt window");
     }
+    for (auto& entry : out->resolution.entries) {
+        if (entry.lever == nullptr ||
+            (entry.lever->name != "pf_w4a4_int4" && entry.lever->name != "pf_router_bf16_hilo"))
+            continue;
+        const bool on = ::strix::envcfg::parse_strict_flag(
+            std::string(entry.lever->env).c_str(), entry.value.c_str(), false);
+        if (on && tier != sp::Name::fast && tier != sp::Name::turbo)
+            throw std::invalid_argument(std::string(entry.lever->env) + " requires FAST or TURBO (refused in EXACT)");
+        entry.value = on ? "1" : "0";
+        if (!on && entry.status == sp::Status::explicit_env) entry.status = sp::Status::off;
+    }
     if ((tier == sp::Name::fast || tier == sp::Name::turbo) && regime.device == Device::gfx1151) {
         const char* a8 = sp::environment(inputs.env, "STRIX_HY4_PF_EXPERT_A8");
         out->prefill_expert_a8 = a8 != nullptr && std::string_view(a8) == "1";
@@ -622,6 +651,31 @@ struct Resolved {
 [[nodiscard]] inline std::uint32_t pair_prompt_rows(sp::Name tier, std::uint32_t rows, bool /*prompt_q8_f16*/, bool /*explicit_rows*/) {
     if (tier != sp::Name::fast && tier != sp::Name::turbo) return 0U;
     return rows;
+}
+
+// TP2 hello.contract[8] bits for prefill W4A4 int4_g128, W4A4 weight rule, and BF16 HiLo router agreement
+// (used by src/hy4/serve/hip_session.cpp exchange_hello so mismatched ranks are cleanly refused).
+inline constexpr std::uint64_t kTpHelloPfW4A4Bit = 1ULL << 13U;
+inline constexpr unsigned kTpHelloPfW4A4RuleShift = 14U;  // 2 bits: 0=amax, 1=mse_clip, 2=mse_s16
+inline constexpr std::uint64_t kTpHelloPfRouterHiLoBit = 1ULL << 16U;
+
+[[nodiscard]] inline std::uint64_t parse_pf_w4a4_rule_code(const char* raw) {
+    if (raw == nullptr || raw[0] == '\0' || std::string_view(raw) == "amax") return 0ULL;
+    if (std::string_view(raw) == "mse_clip") return 1ULL;
+    if (std::string_view(raw) == "mse_s16") return 2ULL;
+    throw std::invalid_argument(std::string("STRIX_HY4_PF_W4A4_RULE=") + raw +
+                                ": expected amax, mse_clip, or mse_s16");
+}
+
+[[nodiscard]] inline std::uint64_t tp_prefill_hello_bits(bool pf_w4a4_int4, const char* pf_w4a4_rule_raw,
+                                                         bool pf_router_bf16_hilo) {
+    std::uint64_t bits = 0ULL;
+    if (pf_w4a4_int4) {
+        bits |= kTpHelloPfW4A4Bit;
+        bits |= (parse_pf_w4a4_rule_code(pf_w4a4_rule_raw) & 3ULL) << kTpHelloPfW4A4RuleShift;
+    }
+    if (pf_router_bf16_hilo) bits |= kTpHelloPfRouterHiLoBit;
+    return bits;
 }
 
 // The IU4 contract of decode_iu4 (strix/lowprec/iu4_route.hpp): resident copies of Q8_0 attn_gate rows, 0.50x bytes.

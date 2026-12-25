@@ -23,7 +23,9 @@ std::vector<std::uint64_t> resolve_windows(const PrefillDecodeHandoffJob& job) {
 
 state::ImportBinding resolve_binding(const PrefillDecodeContract& contract,
                                      const PrefillDecodeHandoffJob& job) {
-    if (job.binding_override) return *job.binding_override;
+    if (job.binding_override && *job.binding_override != state::ImportBinding{}) {
+        return *job.binding_override;
+    }
     return make_prefill_decode_binding(contract, job.prompt_tokens, job.lookahead_rows);
 }
 
