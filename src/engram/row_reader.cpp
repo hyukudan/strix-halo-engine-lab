@@ -451,6 +451,9 @@ void RowReader::init(const std::filesystem::path* default_file, const ReaderOpti
                          snapshot_opts_.load_path.string().c_str(), loaded.error.c_str());
         }
     }
+    if (options.async_prefetch && options.async_prefetch_queue_depth != 0U && async_prefetch_enabled()) {
+        prefetcher_ = std::make_unique<AsyncPrefetcher>(options.async_prefetch_queue_depth);
+    }
 }
 
 void RowReader::ensure_workers() {
@@ -460,6 +463,10 @@ void RowReader::ensure_workers() {
 }
 
 RowReader::~RowReader() {
+    if (prefetcher_) {
+        prefetcher_->stop();
+        prefetcher_.reset();
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
@@ -775,6 +782,76 @@ void RowReader::discard_speculative() {
     staged_payload_.clear();
 }
 
+std::uint64_t RowReader::prefetch_async(PrefetchKey key, std::vector<RowRequest> requests,
+                                        std::span<std::uint8_t> out,
+                                        std::size_t token_stride, std::uint32_t token_base) {
+    require(out.size() == requests.size() * output_row_bytes_, "Engram prefetch output size");
+    if (key.speculative) {
+        require(token_stride != 0U, "Engram speculative token stride");
+    }
+    if (requests.empty()) return 0ULL;
+    if (!prefetcher_) {
+        if (key.speculative) {
+            read_speculative(requests, out, token_stride, token_base);
+        } else {
+            read(requests, out);
+        }
+        return 0ULL;
+    }
+    return prefetcher_->prefetch(
+        key,
+        [this, reqs = std::move(requests), out, token_stride, token_base](const PrefetchKey& k) {
+            if (k.speculative) {
+                read_speculative(reqs, out, token_stride, token_base);
+            } else {
+                read(reqs, out);
+            }
+        });
+}
+
+std::optional<std::uint64_t> RowReader::try_prefetch_cache(PrefetchKey key, std::vector<RowRequest> requests) {
+    require(!key.speculative, "Engram cache-warm prefetch must be non-speculative");
+    if (!prefetcher_ || !cache_ || requests.empty()) return std::nullopt;
+    return prefetcher_->try_prefetch(
+        key,
+        [this, reqs = std::move(requests)](const PrefetchKey&) {
+            std::vector<std::uint8_t> scratch(reqs.size() * output_row_bytes_);
+            read(reqs, scratch);
+        });
+}
+
+void RowReader::wait_prefetch_layer(std::uint32_t layer) {
+    if (prefetcher_) prefetcher_->wait_for_layer(layer);
+}
+
+bool RowReader::is_prefetch_layer_ready(std::uint32_t layer) const noexcept {
+    return prefetcher_ ? prefetcher_->is_layer_ready(layer) : true;
+}
+
+void RowReader::wait_prefetch_idle() {
+    if (prefetcher_) prefetcher_->wait_idle();
+}
+
+std::size_t RowReader::cancel_prefetch(bool wait_in_flight) noexcept {
+    return prefetcher_ ? prefetcher_->cancel(wait_in_flight) : 0U;
+}
+
+std::size_t RowReader::cancel_speculative_prefetch(bool wait_in_flight) noexcept {
+    return prefetcher_ ? prefetcher_->cancel_speculative(wait_in_flight) : 0U;
+}
+
+AsyncPrefetcher::IdleGuard RowReader::prefetch_idle_guard(bool cancel_pending) noexcept {
+    return AsyncPrefetcher::IdleGuard(prefetcher_.get(), cancel_pending);
+}
+
+bool RowReader::async_prefetch_active() const noexcept {
+    return prefetcher_ != nullptr;
+}
+
+AsyncPrefetcherStats RowReader::prefetch_stats() const noexcept {
+    return prefetcher_ ? prefetcher_->stats() : AsyncPrefetcherStats{};
+}
+
 SnapshotGeometry RowReader::snapshot_geometry() const {
     SnapshotGeometry g{};
     g.disk_row_bytes = row_bytes_;
@@ -1011,6 +1088,10 @@ std::uint64_t default_payload_cache_budget(std::uint64_t default_mib) {
 
 bool cache_i8_bf16_enabled() {
     return ::strix::envcfg::strict_flag("STRIX_ENGRAM_CACHE_I8", false);
+}
+
+bool async_prefetch_enabled() {
+    return ::strix::envcfg::strict_flag("STRIX_ENGRAM_ASYNC_PREFETCH", true);
 }
 
 } // namespace strix::engram

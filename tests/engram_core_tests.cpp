@@ -2708,6 +2708,245 @@ void test_win_iocp_direct_row_fetch() {
 }
 #endif
 
+void test_async_prefetcher_runtime_wiring() {
+    using namespace strix::engram;
+    constexpr std::uint32_t kShards = 4U;
+    constexpr std::uint32_t kRows = 64U;
+    constexpr std::uint32_t kRowBytes = 192U;
+    constexpr std::uint32_t kHeads = 8U;
+    constexpr std::size_t kLayerBytes = std::size_t{kHeads} * kRowBytes;
+
+    std::array<std::filesystem::path, kShards> paths;
+    std::vector<Table> tables;
+    Lcg g{4242};
+    for (std::uint32_t s = 0U; s < kShards; ++s) {
+        std::vector<std::uint8_t> blob(4096U + std::size_t{kRows} * kRowBytes, 0U);
+        for (auto& b : blob) b = static_cast<std::uint8_t>(g.next());
+        const std::string name = "strix_engram_async_wire_" + std::to_string(s) + ".bin";
+        paths[s] = write_file(name.c_str(), blob);
+        tables.push_back({128U, kRows, paths[s]});
+    }
+
+    auto make_reqs = [&](std::uint32_t table, std::uint32_t seed) {
+        std::vector<RowRequest> out;
+        out.reserve(kHeads);
+        for (std::uint32_t h = 0U; h < kHeads; ++h) {
+            out.push_back({table, (std::uint64_t{seed} * 13U + h * 7U + table * 5U) % kRows});
+        }
+        return out;
+    };
+
+    // 1. RowReader built-in AsyncPrefetcher: lazy start, multi-layer FIFO lookahead, per-layer wait,
+    //    speculative commit gating, cache-warming lookahead, IdleGuard unwind, and error propagation.
+    {
+        ReaderOptions ro;
+        ro.row_bytes = kRowBytes;
+        ro.threads = 2U;
+        ro.direct_io = false;
+        ro.ring_io = false;
+        ro.payload_cache_bytes = 1ULL << 20U;
+        RowReader sync_reader(tables, ro);
+        RowReader async_reader(tables, ro);
+
+        expect(async_reader.async_prefetch_active(), "RowReader async prefetcher enabled by default");
+        expect(!async_reader.prefetch_stats().started, "RowReader async prefetcher thread starts lazily");
+
+        const std::array<std::uint32_t, kShards> layers{1U, 11U, 21U, 31U};
+        std::array<std::vector<std::uint8_t>, kShards> sync_bufs;
+        std::array<std::vector<std::uint8_t>, kShards> async_bufs;
+        for (std::uint32_t i = 0U; i < kShards; ++i) {
+            sync_bufs[i].assign(kLayerBytes, 0xCC);
+            async_bufs[i].assign(kLayerBytes, 0xCC);
+            auto reqs = make_reqs(i, 3U);
+            sync_reader.read(reqs, sync_bufs[i]);
+            const auto ticket = async_reader.prefetch_async(
+                PrefetchKey{.layer = layers[i], .pos0 = 0U, .rows = 1U, .speculative = false, .tag = i + 1U},
+                std::move(reqs), async_bufs[i]);
+            expect(ticket > 0ULL, "RowReader::prefetch_async returns non-zero ticket when active");
+        }
+        for (std::uint32_t i = 0U; i < kShards; ++i) {
+            async_reader.wait_prefetch_layer(layers[i]);
+            expect(async_reader.is_prefetch_layer_ready(layers[i]), "layer ready after wait_prefetch_layer");
+            expect(async_bufs[i] == sync_bufs[i], "RowReader::prefetch_async bytes match synchronous read");
+        }
+        const auto pst = async_reader.prefetch_stats();
+        expect(pst.started && pst.submitted == kShards && pst.completed == kShards && pst.failed == 0ULL,
+               "RowReader prefetch_stats tracks submitted and completed lookahead layers");
+
+        // Speculative prefetch + commit_speculative parity on fresh readers.
+        {
+            RowReader spec_sync(tables, ro);
+            RowReader spec_async(tables, ro);
+            std::vector<RowRequest> reqs_tok0 = make_reqs(0U, 21U);
+            std::vector<RowRequest> reqs_tok1 = make_reqs(0U, 22U);
+            std::vector<RowRequest> reqs_both = reqs_tok0;
+            reqs_both.insert(reqs_both.end(), reqs_tok1.begin(), reqs_tok1.end());
+            std::vector<std::uint8_t> s_out(2U * kLayerBytes, 0U);
+            std::vector<std::uint8_t> a_out(2U * kLayerBytes, 0U);
+            spec_sync.read_speculative(reqs_both, s_out, kHeads, 0U);
+            (void)spec_async.prefetch_async(
+                PrefetchKey{.layer = 1U, .pos0 = 0U, .rows = 2U, .speculative = true, .tag = 77U},
+                reqs_both, a_out, kHeads, 0U);
+            spec_async.wait_prefetch_layer(1U);
+            expect(a_out == s_out, "speculative RowReader::prefetch_async matches read_speculative");
+            spec_sync.commit_speculative(1U);
+            spec_async.commit_speculative(1U);
+            expect(spec_async.stats().committed_inserts == spec_sync.stats().committed_inserts &&
+                       spec_async.stats().discarded_spec_misses == spec_sync.stats().discarded_spec_misses,
+                   "speculative prefetch_async preserves commit_speculative cache gating");
+        }
+
+        // Background cache-warming lookahead (try_prefetch_cache) warms PayloadCache for subsequent read().
+        {
+            RowReader warm_reader(tables, ro);
+            const auto reqs = make_reqs(2U, 41U);
+            const auto ticket = warm_reader.try_prefetch_cache(
+                PrefetchKey{.layer = 21U, .pos0 = 41U, .rows = 1U, .speculative = false, .tag = 9U}, reqs);
+            expect(ticket.has_value() && *ticket > 0ULL, "try_prefetch_cache enqueues background cache warm");
+            warm_reader.wait_prefetch_layer(21U);
+            const auto before = warm_reader.stats();
+            std::vector<std::uint8_t> out(kLayerBytes, 0U);
+            warm_reader.read(reqs, out);
+            const auto after = warm_reader.stats();
+            expect(after.payload_misses == before.payload_misses &&
+                       after.payload_hits >= before.payload_hits + reqs.size() - after.batch_duplicates,
+                   "try_prefetch_cache warms PayloadCache so subsequent read() hits RAM with zero misses");
+            expect(throws([&] {
+                (void)warm_reader.try_prefetch_cache(
+                    PrefetchKey{.layer = 21U, .pos0 = 41U, .rows = 1U, .speculative = true}, reqs);
+            }), "try_prefetch_cache rejects speculative keys");
+        }
+
+        // IdleGuard cancellation on unwind + error propagation + recovery.
+        {
+            bool caught = false;
+            try {
+                std::vector<std::uint8_t> tmp(kLayerBytes, 0U);
+                auto guard = async_reader.prefetch_idle_guard(/*cancel_pending=*/true);
+                (void)async_reader.prefetch_async(
+                    PrefetchKey{.layer = 11U, .pos0 = 5U, .rows = 1U, .speculative = true},
+                    make_reqs(1U, 5U), tmp);
+                throw std::runtime_error("simulated rollback");
+            } catch (const std::runtime_error&) {
+                caught = true;
+            }
+            expect(caught && async_reader.is_prefetch_layer_ready(11U),
+                   "prefetch_idle_guard drains/cancels on rollback unwind before local buffer dies");
+
+            // Bad row error propagates cleanly to wait_prefetch_layer and reader remains reusable.
+            std::vector<RowRequest> bad = make_reqs(0U, 1U);
+            bad[2].row = kRows + 10U;
+            std::vector<std::uint8_t> err_buf(kLayerBytes, 0U);
+            (void)async_reader.prefetch_async(
+                PrefetchKey{.layer = 1U, .pos0 = 9U, .rows = 1U, .speculative = false}, bad, err_buf);
+            bool threw_oob = false;
+            try {
+                async_reader.wait_prefetch_layer(1U);
+            } catch (const std::out_of_range&) {
+                threw_oob = true;
+            }
+            expect(threw_oob && async_reader.prefetch_stats().failed == 1ULL,
+                   "RowReader::wait_prefetch_layer rethrows out-of-range reader error");
+
+            std::vector<std::uint8_t> ok_buf(kLayerBytes, 0U);
+            std::vector<std::uint8_t> ok_ref(kLayerBytes, 0U);
+            const auto ok_reqs = make_reqs(0U, 12U);
+            sync_reader.read(ok_reqs, ok_ref);
+            (void)async_reader.prefetch_async(
+                PrefetchKey{.layer = 1U, .pos0 = 12U, .rows = 1U, .speculative = false}, ok_reqs, ok_buf);
+            async_reader.wait_prefetch_idle();
+            expect(ok_buf == ok_ref, "RowReader AsyncPrefetcher remains healthy after error");
+        }
+
+        // Disabled mode via ReaderOptions::async_prefetch = false falls back synchronously with 0 worker threads.
+        {
+            ReaderOptions ro_off = ro;
+            ro_off.async_prefetch = false;
+            RowReader off_reader(tables, ro_off);
+            expect(!off_reader.async_prefetch_active(), "async_prefetch=false disables RowReader AsyncPrefetcher");
+            std::vector<std::uint8_t> out(kLayerBytes, 0U);
+            std::vector<std::uint8_t> ref(kLayerBytes, 0U);
+            const auto reqs = make_reqs(3U, 8U);
+            sync_reader.read(reqs, ref);
+            const auto ticket = off_reader.prefetch_async(
+                PrefetchKey{.layer = 31U, .pos0 = 8U, .rows = 1U}, reqs, out);
+            expect(ticket == 0ULL && out == ref && !off_reader.prefetch_stats().started,
+                   "disabled RowReader::prefetch_async runs synchronously inline without spawning a thread");
+            expect(!off_reader.try_prefetch_cache(PrefetchKey{.layer = 31U}, reqs).has_value(),
+                   "disabled RowReader::try_prefetch_cache is a no-op");
+        }
+
+        // STRIX_ENGRAM_ASYNC_PREFETCH env toggle via strix::envcfg (0 disables, 1 enables, invalid throws).
+        {
+            ScopedEnv guard_env("STRIX_ENGRAM_ASYNC_PREFETCH");
+            set_test_env("STRIX_ENGRAM_ASYNC_PREFETCH", "0");
+            expect(!async_prefetch_enabled(), "STRIX_ENGRAM_ASYNC_PREFETCH=0 disables async_prefetch_enabled()");
+            RowReader env_off_reader(tables, ro);
+            expect(!env_off_reader.async_prefetch_active(),
+                   "STRIX_ENGRAM_ASYNC_PREFETCH=0 disables RowReader built-in AsyncPrefetcher");
+            set_test_env("STRIX_ENGRAM_ASYNC_PREFETCH", "1");
+            expect(async_prefetch_enabled(), "STRIX_ENGRAM_ASYNC_PREFETCH=1 enables async_prefetch_enabled()");
+            set_test_env("STRIX_ENGRAM_ASYNC_PREFETCH", "maybe");
+            expect(throws([&] { (void)async_prefetch_enabled(); }),
+                   "STRIX_ENGRAM_ASYNC_PREFETCH rejects invalid boolean values via strix::envcfg");
+        }
+    }
+
+    // 2. StepPrefetch & ReadAhead AsyncPrefetcher telemetry + per-ordinal wait verification.
+    {
+        ReaderOptions ro;
+        ro.row_bytes = kRowBytes;
+        ro.threads = 2U;
+        ro.direct_io = false;
+        ro.ring_io = false;
+        RowReader reader(tables, ro);
+
+        // ReadAhead lazy start + AsyncPrefetcher stats.
+        {
+            ReadAhead ahead(reader);
+            expect(!ahead.prefetcher_stats().started, "ReadAhead AsyncPrefetcher starts worker lazily");
+            const auto t0 = ahead.submit(make_reqs(0U, 2U));
+            const auto t1 = ahead.submit(make_reqs(1U, 3U));
+            (void)ahead.wait(t0);
+            (void)ahead.wait(t1);
+            ahead.release(t0);
+            ahead.release(t1);
+            const auto st = ahead.prefetcher_stats();
+            expect(st.started && st.submitted == 2ULL && st.completed == 2ULL,
+                   "ReadAhead delegates FIFO block reads to shared AsyncPrefetcher");
+        }
+
+        // StepPrefetch per-ordinal wait + AsyncPrefetcher stats (2 FIFO stages per multi-ordinal step).
+        {
+            StepPrefetch sp;
+            std::vector<std::uint8_t> buf(std::size_t{kShards} * kLayerBytes, 0U);
+            StepPrefetch::StepPlan plan;
+            plan.reader = &reader;
+            plan.rows = 1U;
+            plan.heads = kHeads;
+            plan.raw_row_bytes = kRowBytes;
+            for (std::uint32_t o = 0U; o < kShards; ++o) {
+                plan.ordinals.push_back({o, buf.data() + std::size_t{o} * kLayerBytes, kLayerBytes});
+                const auto r = make_reqs(o, 15U);
+                auto& dst = (o == 0U) ? plan.stage1_requests : plan.stage2_requests;
+                dst.insert(dst.end(), r.begin(), r.end());
+            }
+            std::atomic<std::uint64_t> wm{0U};
+            auto scope = sp.start(std::move(plan), [&](std::uint64_t s) { wm.store(s, std::memory_order_release); });
+            scope.wait_for_ordinal(0U);
+            expect(scope.is_ordinal_ready(0U), "StepPrefetch::Scope::wait_for_ordinal(0) completes Stage 1");
+            scope.wait_for_ordinal(3U);
+            expect(scope.is_ordinal_ready(3U), "StepPrefetch::Scope::wait_for_ordinal(3) completes Stage 2");
+            scope.finish();
+            const auto st = sp.prefetcher_stats();
+            expect(st.started && st.submitted == 2ULL && st.completed == 2ULL && st.failed == 0ULL,
+                   "StepPrefetch executes Stage 1 & Stage 2 on shared AsyncPrefetcher");
+        }
+    }
+
+    for (const auto& p : paths) std::filesystem::remove(p);
+}
+
 } // namespace
 
 int main() {
@@ -2729,6 +2968,7 @@ int main() {
     test_hot_snapshot_comprehensive();
     test_step_prefetch_async_exactness_and_safety();
     test_step_prefetch_tp2_parity_shard();
+    test_async_prefetcher_runtime_wiring();
 #if defined(_WIN32)
     test_win_iocp_direct_row_fetch();
 #endif

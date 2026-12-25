@@ -1,9 +1,9 @@
 #pragma once
 
-// Token-time multi-ordinal asynchronous Engram prefetch over RowReader + StepWorker.
+// Token-time multi-ordinal asynchronous Engram prefetch over RowReader + AsyncPrefetcher.
 //
-// Schedules a step's or verify window's local Engram layers in two stages on one persistent
-// background thread (StepWorker):
+// Schedules a step's or verify window's local Engram layers in two FIFO stages on one persistent
+// background thread (AsyncPrefetcher):
 //   Stage 1: first local Engram ordinal (e.g. Hy4 layer 1 / ordinal 0), published immediately
 //            so layer 1 wakes as soon as its shard finishes while layer 0 runs on the GPU.
 //   Stage 2: remaining local ordinals (e.g. Hy4 layers 11/21/31 / ordinals 1..3) submitted in
@@ -12,23 +12,27 @@
 //
 // Also supports optional single-token bonus-anchor prefetch (started before neural drafting such
 // as MTP/DFly2 and consumed by the next step or verify pass when (pos, ngram_tail) matches;
-// uses read_speculative so unused prefetches never pollute PayloadCache).
+// uses read_speculative + AsyncPrefetcher::cancel_speculative so unused prefetches never pollute
+// PayloadCache and unstarted bonus reads are dropped before touching NVMe).
 //
 // Watermarks published via the caller's Publish callback (e.g. HipHostReady::publish) are
 // strictly monotonically increasing and are ALWAYS published to the job's final watermark even
-// when RowReader throws (after zeroing unwritten slices), so device stream waits never deadlock.
+// when RowReader throws or Scope unwinds (cancelling unstarted Stage 2 via IdleGuard and zeroing
+// unwritten slices), so device stream waits never deadlock.
 //
 // Vendor-free, host-only.
 
+#include "strix/engram/async_prefetcher.hpp"
 #include "strix/engram/row_reader.hpp"
-#include "strix/engram/step_worker.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -72,34 +76,44 @@ public:
 
     // RAII handle for one active step/verify prefetch job.
     // On normal completion call finish() after the GPU stream finishes (rethrows any reader error).
-    // On early exit / exception unwind, destructor joins the worker first (guaranteeing the final
-    // watermark is published so stream waits cannot hang), then runs optional on_unwind (e.g. stream sync).
+    // On early exit / exception unwind, destructor cancels any unstarted Stage 2 read and drains
+    // in-flight reads via AsyncPrefetcher::IdleGuard, publishes the final watermark (after zeroing
+    // unwritten slices) so stream waits cannot hang, then runs optional on_unwind (e.g. stream sync).
     class Scope {
     public:
         Scope() = default;
-        Scope(StepWorker::Active active, std::uint32_t first_ordinal,
-              std::uint64_t stage1_seq, std::uint64_t stage2_seq,
-              std::function<void()> on_unwind = {}) noexcept
-            : active_(std::move(active)),
+        Scope(StepPrefetch* owner, AsyncPrefetcher::IdleGuard guard, std::uint32_t first_ordinal,
+              std::uint32_t stage1_layer_key, std::uint64_t stage1_seq, std::uint64_t stage2_seq,
+              bool has_stage2, std::function<void()> on_unwind = {}) noexcept
+            : owner_(owner),
+              guard_(std::move(guard)),
               first_ordinal_(first_ordinal),
+              stage1_layer_key_(stage1_layer_key),
               stage1_seq_(stage1_seq),
               stage2_seq_(stage2_seq),
+              has_stage2_(has_stage2),
               on_unwind_(std::move(on_unwind)) {}
 
         Scope(Scope&& other) noexcept
-            : active_(std::move(other.active_)),
+            : owner_(std::exchange(other.owner_, nullptr)),
+              guard_(std::move(other.guard_)),
               first_ordinal_(other.first_ordinal_),
+              stage1_layer_key_(other.stage1_layer_key_),
               stage1_seq_(std::exchange(other.stage1_seq_, 0U)),
               stage2_seq_(std::exchange(other.stage2_seq_, 0U)),
+              has_stage2_(other.has_stage2_),
               on_unwind_(std::move(other.on_unwind_)) {}
 
         Scope& operator=(Scope&& other) noexcept {
             if (this != &other) {
                 unwind_noexcept();
-                active_ = std::move(other.active_);
+                owner_ = std::exchange(other.owner_, nullptr);
+                guard_ = std::move(other.guard_);
                 first_ordinal_ = other.first_ordinal_;
+                stage1_layer_key_ = other.stage1_layer_key_;
                 stage1_seq_ = std::exchange(other.stage1_seq_, 0U);
                 stage2_seq_ = std::exchange(other.stage2_seq_, 0U);
+                has_stage2_ = other.has_stage2_;
                 on_unwind_ = std::move(other.on_unwind_);
             }
             return *this;
@@ -110,25 +124,72 @@ public:
 
         ~Scope() { unwind_noexcept(); }
 
-        [[nodiscard]] bool active() const noexcept { return active_.active(); }
+        [[nodiscard]] bool active() const noexcept { return owner_ != nullptr; }
 
         // Watermark required before reading `ordinal`'s pinned host slice (0 if no async job is active).
         [[nodiscard]] std::uint64_t wait_seq(std::uint32_t ordinal) const noexcept {
-            if (!active_.active()) return 0U;
+            if (owner_ == nullptr) return 0U;
             return ordinal == first_ordinal_ ? stage1_seq_ : stage2_seq_;
         }
 
-        // Waits for the worker job to complete and rethrows any RowReader exception.
+        // Host-side per-ordinal readiness wait via AsyncPrefetcher::wait_for_layer (rethrows stage error).
+        void wait_for_ordinal(std::uint32_t ordinal) {
+            if (owner_ == nullptr || !owner_->prefetcher_) return;
+            if (ordinal == first_ordinal_ || !has_stage2_) {
+                owner_->prefetcher_->wait_for_layer(stage1_layer_key_);
+            } else {
+                owner_->prefetcher_->wait_for_layer(kStage2LayerKey);
+            }
+        }
+
+        // Non-blocking readiness check for `ordinal`'s stage.
+        [[nodiscard]] bool is_ordinal_ready(std::uint32_t ordinal) const noexcept {
+            if (owner_ == nullptr || !owner_->prefetcher_) return true;
+            if (ordinal == first_ordinal_ || !has_stage2_) {
+                return owner_->prefetcher_->is_layer_ready(stage1_layer_key_);
+            }
+            return owner_->prefetcher_->is_layer_ready(kStage2LayerKey);
+        }
+
+        // Waits for all stages of the job to complete and rethrows any RowReader exception.
         void finish() {
             on_unwind_ = {};
-            active_.finish();
+            guard_.dismiss();
+            StepPrefetch* const owner = std::exchange(owner_, nullptr);
+            if (owner == nullptr) return;
+            struct ActiveReset {
+                StepPrefetch* o;
+                ~ActiveReset() noexcept { o->job_active_ = false; }
+            } reset{owner};
+            if (owner->prefetcher_) {
+                owner->prefetcher_->wait_idle();
+            }
         }
 
     private:
         void unwind_noexcept() noexcept {
-            const bool had_active = active_.active();
-            active_ = {};  // joins StepWorker::Active noexcept -> guarantees final watermark published
-            if (had_active && on_unwind_) {
+            StepPrefetch* const owner = std::exchange(owner_, nullptr);
+            if (owner == nullptr) {
+                guard_.dismiss();
+                on_unwind_ = {};
+                return;
+            }
+            // Release IdleGuard(cancel_pending=true) first: cancels unstarted Stage 2 and drains any
+            // in-flight Stage 1/Stage 2 read before touching pinned slices or running stream sync.
+            guard_ = AsyncPrefetcher::IdleGuard{};
+            if (!owner->job_state_.final_published.load(std::memory_order_acquire)) {
+                const std::size_t start_ord =
+                    owner->job_state_.stage1_done.load(std::memory_order_acquire) ? 1U : 0U;
+                owner->zero_unwritten_slices(start_ord);
+                if (owner->job_state_.publish) {
+                    try {
+                        owner->job_state_.publish(stage2_seq_);
+                    } catch (...) {}
+                }
+                owner->job_state_.final_published.store(true, std::memory_order_release);
+            }
+            owner->job_active_ = false;
+            if (on_unwind_) {
                 try {
                     on_unwind_();
                 } catch (...) {}
@@ -136,10 +197,13 @@ public:
             on_unwind_ = {};
         }
 
-        StepWorker::Active active_;
+        StepPrefetch* owner_ = nullptr;
+        AsyncPrefetcher::IdleGuard guard_{};
         std::uint32_t first_ordinal_ = 0;
+        std::uint32_t stage1_layer_key_ = 0;
         std::uint64_t stage1_seq_ = 0;
         std::uint64_t stage2_seq_ = 0;
+        bool has_stage2_ = false;
         std::function<void()> on_unwind_;
     };
 
@@ -148,7 +212,7 @@ public:
     StepPrefetch(const StepPrefetch&) = delete;
     StepPrefetch& operator=(const StepPrefetch&) = delete;
 
-    // Starts a 2-stage async read for `plan` on the persistent StepWorker.
+    // Starts a 2-stage async read for `plan` on the persistent AsyncPrefetcher.
     // Cancels any pending bonus job before starting. Returns an inactive Scope if no rows need reading.
     [[nodiscard]] Scope start(StepPlan plan, std::function<void(std::uint64_t)> publish,
                               std::function<void()> on_unwind = {}) {
@@ -177,16 +241,52 @@ public:
             if (plan.stage2_requests.size() != active_rows * rem_ords * plan.heads)
                 throw std::invalid_argument("engram StepPrefetch: masked stage2 request count mismatch");
         }
+        if (job_active_) {
+            throw std::logic_error("engram StepPrefetch: a step job is already active");
+        }
 
+        ensure_prefetcher();
         const std::uint64_t seq1 = ++seq_;
         const std::uint64_t seq2 = ++seq_;
         const std::uint32_t first_ord = plan.ordinals.front().ordinal;
-        plan_ = std::move(plan);
+        const std::uint32_t stage1_key = first_ord < kStage1FallbackKey ? first_ord : kStage1FallbackKey;
+        const bool has_stage2 = (rem_ords != 0U && !plan.stage2_requests.empty());
+        const std::uint32_t span_rows = plan.rows - plan.row_begin;
 
-        auto active = worker_.start([this, pub = std::move(publish), seq1, seq2](StepWorker& w) {
-            execute_plan(w, pub, seq1, seq2);
-        });
-        return Scope(std::move(active), first_ord, seq1, seq2, std::move(on_unwind));
+        plan_ = std::move(plan);
+        job_state_.reset(std::move(publish), seq1, seq2);
+        job_active_ = true;
+
+        AsyncPrefetcher::IdleGuard guard(&*prefetcher_, /*cancel_pending=*/true);
+        try {
+            const PrefetchKey key1{
+                .layer = stage1_key,
+                .pos0 = plan_.row_begin,
+                .rows = span_rows,
+                .speculative = plan_.speculative,
+                .tag = seq1,
+            };
+            (void)prefetcher_->prefetch(key1, [this, has_stage2](const PrefetchKey&) {
+                execute_stage1(has_stage2);
+            });
+            if (has_stage2) {
+                const PrefetchKey key2{
+                    .layer = kStage2LayerKey,
+                    .pos0 = plan_.row_begin,
+                    .rows = span_rows,
+                    .speculative = plan_.speculative,
+                    .tag = seq2,
+                };
+                (void)prefetcher_->prefetch(key2, [this](const PrefetchKey&) {
+                    execute_stage2();
+                });
+            }
+        } catch (...) {
+            guard = AsyncPrefetcher::IdleGuard{};
+            job_active_ = false;
+            throw;
+        }
+        return Scope(this, std::move(guard), first_ord, stage1_key, seq1, seq2, has_stage2, std::move(on_unwind));
     }
 
     // Starts a single-token speculative bonus-anchor prefetch across all local ordinals.
@@ -199,6 +299,7 @@ public:
         }
         if (bonus_valid_ && bonus_key_ == key) return;
         cancel_bonus(&reader);
+        ensure_prefetcher();
         bonus_key_ = key;
         bonus_heads_ = heads;
         bonus_raw_row_bytes_ = raw_row_bytes;
@@ -206,10 +307,23 @@ public:
         bonus_bytes_.resize(bonus_requests_.size() * raw_row_bytes);
         bonus_ok_ = false;
         bonus_valid_ = true;
-        bonus_active_ = worker_.start([this, &reader](StepWorker&) {
-            reader.read_speculative(bonus_requests_, bonus_bytes_, bonus_requests_.size(), 0U);
-            bonus_ok_ = true;
-        });
+        const PrefetchKey pkey{
+            .layer = kBonusLayerKey,
+            .pos0 = key.position,
+            .rows = 1U,
+            .speculative = true,
+            .tag = ++bonus_seq_,
+        };
+        try {
+            (void)prefetcher_->prefetch(pkey, [this, &reader](const PrefetchKey&) {
+                reader.read_speculative(bonus_requests_, bonus_bytes_, bonus_requests_.size(), 0U);
+                bonus_ok_ = true;
+            });
+        } catch (...) {
+            bonus_valid_ = false;
+            bonus_ok_ = false;
+            throw;
+        }
     }
 
     // Joins any pending bonus job. If it succeeded and matches `key`, copies row 0 for each
@@ -219,7 +333,13 @@ public:
     bool consume_bonus(const BonusKey& key, std::span<const OrdinalTarget> ordinals, std::size_t heads_bytes,
                        RowReader* reader = nullptr) noexcept {
         if (!bonus_valid_) return false;
-        bonus_active_ = {};  // joins noexcept; swallows any speculative bonus error
+        if (prefetcher_) {
+            try {
+                prefetcher_->wait_for_layer(kBonusLayerKey);
+            } catch (...) {
+                bonus_ok_ = false;
+            }
+        }
         const bool matched = bonus_ok_ && bonus_key_ == key && ordinals.size() == key.ord_count &&
                              bonus_bytes_.size() == std::size_t{key.ord_count} * heads_bytes;
         bonus_valid_ = false;
@@ -246,10 +366,12 @@ public:
         return true;
     }
 
-    // Joins and clears any pending bonus prefetch; optionally discards its staged speculative misses.
+    // Cancels and drains any pending speculative bonus prefetch; optionally discards its staged misses.
     void cancel_bonus(RowReader* reader = nullptr) noexcept {
         if (!bonus_valid_) return;
-        bonus_active_ = {};
+        if (prefetcher_) {
+            (void)prefetcher_->cancel_speculative(true);
+        }
         bonus_valid_ = false;
         bonus_ok_ = false;
         if (reader != nullptr) {
@@ -262,27 +384,72 @@ public:
     // Stops any in-flight job and joins the persistent worker thread before reader/buffers are freed.
     void stop() noexcept {
         cancel_bonus();
-        worker_.stop();
+        if (prefetcher_) {
+            prefetcher_->stop();
+            prefetcher_.reset();
+        }
+        job_active_ = false;
     }
 
-    [[nodiscard]] bool worker_started() const noexcept { return worker_.started(); }
+    [[nodiscard]] bool worker_started() const noexcept { return prefetcher_ && prefetcher_->started(); }
     [[nodiscard]] std::uint64_t sequence() const noexcept { return seq_; }
     [[nodiscard]] bool bonus_pending() const noexcept { return bonus_valid_; }
+    [[nodiscard]] AsyncPrefetcherStats prefetcher_stats() const noexcept {
+        return prefetcher_ ? prefetcher_->stats() : AsyncPrefetcherStats{};
+    }
 
 private:
+    static constexpr std::uint32_t kStage1FallbackKey = 0xFFFFFFFDU;
+    static constexpr std::uint32_t kStage2LayerKey = 0xFFFFFFFEU;
+    static constexpr std::uint32_t kBonusLayerKey = 0xFFFFFFFFU;
+
+    struct JobState {
+        std::function<void(std::uint64_t)> publish;
+        std::uint64_t seq1 = 0U;
+        std::uint64_t seq2 = 0U;
+        std::atomic<bool> stage1_done{false};
+        std::atomic<bool> stage1_failed{false};
+        std::atomic<bool> final_published{false};
+
+        void reset(std::function<void(std::uint64_t)> pub, std::uint64_t s1, std::uint64_t s2) noexcept {
+            publish = std::move(pub);
+            seq1 = s1;
+            seq2 = s2;
+            stage1_done.store(false, std::memory_order_relaxed);
+            stage1_failed.store(false, std::memory_order_relaxed);
+            final_published.store(false, std::memory_order_relaxed);
+        }
+    };
+
+    void ensure_prefetcher() {
+        if (!prefetcher_) {
+            prefetcher_.emplace(AsyncPrefetcher::kDefaultQueueDepth);
+        }
+    }
+
     static bool row_is_active(const StepPlan& plan, std::uint32_t r) noexcept {
         return plan.row_active.empty() || plan.row_active[r] != 0U;
     }
 
-    void execute_plan(StepWorker& w, const std::function<void(std::uint64_t)>& publish,
-                      std::uint64_t seq1, std::uint64_t seq2) {
+    void zero_unwritten_slices(std::size_t start_ord) noexcept {
+        const auto& p = plan_;
+        const std::size_t heads_bytes = std::size_t{p.heads} * p.raw_row_bytes;
+        for (std::size_t oi = start_ord; oi < p.ordinals.size(); ++oi) {
+            const auto& o = p.ordinals[oi];
+            if (o.dst == nullptr) continue;
+            for (std::uint32_t r = p.row_begin; r < p.rows; ++r) {
+                if (row_is_active(p, r)) {
+                    std::memset(o.dst + std::size_t{r} * o.row_stride_bytes, 0, heads_bytes);
+                }
+            }
+        }
+    }
+
+    void execute_stage1(bool has_stage2) {
         const auto& p = plan_;
         const std::size_t heads_bytes = std::size_t{p.heads} * p.raw_row_bytes;
         const std::uint32_t span_rows = p.rows - p.row_begin;
-        const std::size_t rem_ords = p.ordinals.size() > 1U ? p.ordinals.size() - 1U : 0U;
-        bool stage1_done = false;
         try {
-            // ---- Stage 1: first local ordinal ----
             if (!p.stage1_requests.empty()) {
                 const auto& o0 = p.ordinals.front();
                 if (!p.has_inactive_row) {
@@ -312,11 +479,34 @@ private:
                     }
                 }
             }
-            stage1_done = true;
-            if (publish) publish(seq1);
-            w.signal_stage(1U);
+            job_state_.stage1_done.store(true, std::memory_order_release);
+            if (job_state_.publish) job_state_.publish(job_state_.seq1);
+            if (!has_stage2) {
+                if (job_state_.publish) job_state_.publish(job_state_.seq2);
+                job_state_.final_published.store(true, std::memory_order_release);
+            }
+        } catch (...) {
+            job_state_.stage1_failed.store(true, std::memory_order_release);
+            const std::size_t start_ord =
+                job_state_.stage1_done.load(std::memory_order_acquire) ? 1U : 0U;
+            zero_unwritten_slices(start_ord);
+            if (job_state_.publish) {
+                try {
+                    job_state_.publish(job_state_.seq2);
+                } catch (...) {}
+            }
+            job_state_.final_published.store(true, std::memory_order_release);
+            throw;
+        }
+    }
 
-            // ---- Stage 2: all remaining local ordinals in one multi-shard batch ----
+    void execute_stage2() {
+        if (job_state_.stage1_failed.load(std::memory_order_acquire)) return;
+        const auto& p = plan_;
+        const std::size_t heads_bytes = std::size_t{p.heads} * p.raw_row_bytes;
+        const std::uint32_t span_rows = p.rows - p.row_begin;
+        const std::size_t rem_ords = p.ordinals.size() > 1U ? p.ordinals.size() - 1U : 0U;
+        try {
             if (rem_ords != 0U && !p.stage2_requests.empty()) {
                 const std::size_t row_rem_reqs = rem_ords * p.heads;
                 const std::size_t row_rem_bytes = rem_ords * heads_bytes;
@@ -371,29 +561,27 @@ private:
                     }
                 }
             }
-            if (publish) publish(seq2);
-            w.signal_stage(2U);
+            if (job_state_.publish) job_state_.publish(job_state_.seq2);
+            job_state_.final_published.store(true, std::memory_order_release);
         } catch (...) {
-            const std::size_t start_ord = stage1_done ? 1U : 0U;
-            for (std::size_t oi = start_ord; oi < p.ordinals.size(); ++oi) {
-                const auto& o = p.ordinals[oi];
-                if (o.dst == nullptr) continue;
-                for (std::uint32_t r = p.row_begin; r < p.rows; ++r) {
-                    if (row_is_active(p, r)) {
-                        std::memset(o.dst + std::size_t{r} * o.row_stride_bytes, 0, heads_bytes);
-                    }
-                }
+            zero_unwritten_slices(1U);
+            if (job_state_.publish) {
+                try {
+                    job_state_.publish(job_state_.seq2);
+                } catch (...) {}
             }
-            if (publish) publish(seq2);
-            w.signal_stage(2U);
+            job_state_.final_published.store(true, std::memory_order_release);
             throw;
         }
     }
 
-    StepWorker worker_;
+    std::optional<AsyncPrefetcher> prefetcher_;
     StepPlan plan_;
+    JobState job_state_;
     std::vector<std::uint8_t> scratch_;
     std::uint64_t seq_ = 0;
+    std::uint64_t bonus_seq_ = 0;
+    bool job_active_ = false;
 
     BonusKey bonus_key_{};
     std::uint32_t bonus_heads_ = 0;
@@ -402,7 +590,6 @@ private:
     std::vector<std::uint8_t> bonus_bytes_;
     bool bonus_valid_ = false;
     bool bonus_ok_ = false;
-    StepWorker::Active bonus_active_;
 };
 
 }  // namespace strix::engram

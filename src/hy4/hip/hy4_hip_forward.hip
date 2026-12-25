@@ -195,8 +195,9 @@ struct Forward::Impl {
     bool pf_trace = strix::envcfg::flag("STRIX_HY4_PF_TRACE", false);
     // Opt-in slow FP32 BASE reference for native int4_g128 routed experts (Chunk<int4_g128>, per-layer verification).
     bool int4_g128_fp32_ref = strix::envcfg::strict_flag("STRIX_HY4_INT4_G128_FP32_REF", false);
-    // STRIX_HY4_ENGRAM_ASYNC: token-time 4-layer async Engram prefetch via StepWorker + HipHostReady (EXACT, 0 = sync).
-    bool engram_async = strix::envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true);
+    // STRIX_HY4_ENGRAM_ASYNC: token-time 4-layer async Engram prefetch via AsyncPrefetcher + HipHostReady (EXACT, 0 = sync).
+    bool engram_async = strix::envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true) &&
+                        strix::engram::async_prefetch_enabled();
 
     std::vector<DevMem> mem;  // every allocation (weights, caches, workspace)
     std::map<std::string, Tensor> w;
