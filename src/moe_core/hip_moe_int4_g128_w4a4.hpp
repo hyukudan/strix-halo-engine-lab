@@ -1228,12 +1228,13 @@ __global__ __launch_bounds__(256) void swiglu_quantise_w4a8_fwht128_kernel(
     unsigned assignments,
     unsigned inter,
     float swiglu_limit,
-    const unsigned* __restrict__ gate_status,
+    const unsigned* gate_status,
     ActImageA8 out,
-    unsigned* __restrict__ down_status) {
+    unsigned* down_status) {
 #pragma clang fp contract(off)
     if (gate_status && *gate_status != 0U) {
-        if (blockIdx.x == 0U && threadIdx.x == 0U && down_status) atomicOr(down_status, *gate_status);
+        if (blockIdx.x == 0U && threadIdx.x == 0U && down_status && down_status != gate_status)
+            atomicOr(down_status, *gate_status);
         return;
     }
     const unsigned blocks = inter / kBlock;
@@ -1710,7 +1711,7 @@ struct DecodeRowArgs {
     ActImageA8 inner_a8{};                        // [top_k, inter]
     float* rawdots = nullptr;                     // [top_k, hidden] FP32
     unsigned* gate_status = nullptr;              // single u32 status word (optional)
-    unsigned* down_status = nullptr;              // single u32 status word (optional)
+    unsigned* down_status = nullptr;              // single u32 status word (optional; defaults to gate_status)
 };
 
 // Executes single-row (R=1) routed MoE decode directly from W4A4ExpertBank (HIP-graph-capturable, 4 launches).
@@ -1737,25 +1738,26 @@ inline hipError_t enqueue_decode_w4a8_row(const DecodeRowArgs& args, hipStream_t
                          bank.experts, bank.inter, bank.hidden);
     if ((e = hipGetLastError()) != hipSuccess) return e;
 
+    unsigned* const down_status = args.down_status ? args.down_status : args.gate_status;
     const std::size_t act_blocks = std::size_t{args.top_k} * (bank.inter / kBlock);
     const dim3 swiglu_grid(static_cast<unsigned>((act_blocks + 15U) / 16U));
     if (args.swiglu_limit != ::strix::moe::kSwigluNoClamp) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_kernel<true>),
                              swiglu_grid, dim3(256U), 0, stream,
                              args.pout, args.top_k, bank.inter, args.swiglu_limit, args.gate_status,
-                             args.inner_a8, args.down_status);
+                             args.inner_a8, down_status);
     } else {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_kernel<false>),
                              swiglu_grid, dim3(256U), 0, stream,
                              args.pout, args.top_k, bank.inter, 0.0F, args.gate_status,
-                             args.inner_a8, args.down_status);
+                             args.inner_a8, down_status);
     }
     if ((e = hipGetLastError()) != hipSuccess) return e;
 
     const dim3 down_grid(bank.hidden / kColsPerCta, 1U, args.top_k);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_single_kernel<kWaves, false>),
                          down_grid, dim3(32U * kWaves), 0, stream,
-                         bank.down, bank.down, args.inner_a8, args.routes, args.rawdots, args.down_status,
+                         bank.down, bank.down, args.inner_a8, args.routes, args.rawdots, down_status,
                          bank.experts, bank.hidden, bank.inter);
     return hipGetLastError();
 }
@@ -1774,8 +1776,8 @@ struct DecodeUnionArgs {
     void* plan_buf = nullptr;                     // >= compact_tile_bytes or row_mask::plan_bytes
     std::size_t plan_bytes = 0U;
     bool compact_plan = true;
-    unsigned* gate_status = nullptr;              // single u32 status word (optional)
-    unsigned* down_status = nullptr;              // single u32 status word (optional)
+    unsigned* gate_status = nullptr;              // single u32 status word (required)
+    unsigned* down_status = nullptr;              // single u32 status word (optional; defaults to gate_status)
 };
 
 // Executes multi-row union (R>=1) routed MoE decode/verify directly from W4A4ExpertBank (HIP-graph-capturable, 5 launches).
@@ -1846,31 +1848,32 @@ inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStre
     }
     if ((e = hipGetLastError()) != hipSuccess) return e;
 
+    unsigned* const down_status = args.down_status ? args.down_status : args.gate_status;
     const std::size_t act_blocks = std::size_t{assignments} * (bank.inter / kBlock);
     const dim3 swiglu_grid(static_cast<unsigned>((act_blocks + 15U) / 16U));
     if (args.swiglu_limit != ::strix::moe::kSwigluNoClamp) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_kernel<true>),
                              swiglu_grid, dim3(256U), 0, stream,
                              args.pout, assignments, bank.inter, args.swiglu_limit, args.gate_status,
-                             args.inner_a8, args.down_status);
+                             args.inner_a8, down_status);
     } else {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::swiglu_quantise_w4a8_fwht128_kernel<false>),
                              swiglu_grid, dim3(256U), 0, stream,
                              args.pout, assignments, bank.inter, 0.0F, args.gate_status,
-                             args.inner_a8, args.down_status);
+                             args.inner_a8, down_status);
     }
     if ((e = hipGetLastError()) != hipSuccess) return e;
 
     if (args.compact_plan) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, false, grouped::CompactOutput>),
                              dim3(bank.hidden / kColsPerCta, tiles), dim3(32U * kWaves), 0, stream,
-                             bank.down, bank.down, compact_out, args.inner_a8, args.rawdots, args.down_status,
+                             bank.down, bank.down, compact_out, args.inner_a8, args.rawdots, down_status,
                              bank.experts, args.top_k, bank.hidden, bank.inter);
     } else {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, false, const grouped::row_mask::Plan*>),
                              dim3(bank.hidden / kColsPerCta, tiles), dim3(32U * kWaves), 0, stream,
                              bank.down, bank.down, static_cast<const grouped::row_mask::Plan*>(mask_plan),
-                             args.inner_a8, args.rawdots, args.down_status, bank.experts, args.top_k, bank.hidden, bank.inter);
+                             args.inner_a8, args.rawdots, down_status, bank.experts, args.top_k, bank.hidden, bank.inter);
     }
     return hipGetLastError();
 }

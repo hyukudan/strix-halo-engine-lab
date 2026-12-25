@@ -3454,7 +3454,7 @@ bool enqueue_fast_a8(const Q8A8DensePrefillView& v, unsigned groups, const std::
     d.batch_in = v.width;
     d.batch_out = v.count;
     d.batch_weight_bytes = std::size_t{v.count} * d.row_bytes;
-    if (!q::supported(d)) return false;
+    if (!q::supported_a8(d)) return false;
     const q::A8Output dst{v.a8_codes, v.a8_deltas, v.a8_sums, v.a8_stride};
     if (up) q::enqueue_a8<true>(d, dst, up, limit, as_stream(stream));
     else q::enqueue_a8<false>(d, dst, nullptr, limit, as_stream(stream));
