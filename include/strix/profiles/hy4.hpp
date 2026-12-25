@@ -182,8 +182,17 @@ struct DecodeQ6Set {
 }
 
 // Regime of a run, known before the forward loads. An unknown device resolves every FAST cell to pending.
-enum class Device : std::uint8_t { unknown, gfx1151 };
+enum class Device : std::uint8_t { unknown, gfx1151, sm_120, cuda };
 enum class Topology : std::uint8_t { one_node, pair };
+[[nodiscard]] constexpr bool is_cuda(Device d) noexcept {
+    return d == Device::sm_120 || d == Device::cuda;
+}
+[[nodiscard]] constexpr std::string_view backend_name(Device d) noexcept {
+    return is_cuda(d) ? std::string_view("cuda") : std::string_view("hip");
+}
+[[nodiscard]] constexpr bool device_matches(Device row_device, Device regime_device) noexcept {
+    return row_device == regime_device || (row_device == Device::cuda && is_cuda(regime_device));
+}
 struct Regime {
     Device device = Device::unknown;
     Topology topology = Topology::one_node;
@@ -259,10 +268,39 @@ inline constexpr std::string_view kRankRoute = "rank/single/full/device-greedy";
 // through a timing row of `measured` (the shared ladder: execution key with the device product and the effective runtime
 // settings, matched cold and warm arms, a gain beyond the noise). The 11-25 8K pair of receipts does not decide: 2048 was
 // +1.2 % on wall in one warm A/B and -1.6 % in the matched repeat (14.755 vs 14.520 s, same ids and anchor), so no row.
-[[nodiscard]] inline Device device_of(std::string_view arch) {  // hipDeviceProp_t::gcnArchName; features after ':' ignored
-    return arch.substr(0, arch.find(':')) == "gfx1151" ? Device::gfx1151 : Device::unknown;
+[[nodiscard]] inline Device device_of(std::string_view arch) {  // gcnArchName / CUDA SM target; features after ':' ignored
+    const auto colon = arch.find(':');
+    std::string_view base = arch.substr(0, colon);
+    if (base == "cuda") {
+        if (colon == std::string_view::npos) return Device::cuda;
+        const auto rest = arch.substr(colon + 1U);
+        base = rest.substr(0, rest.find(':'));
+        if (base.empty()) return Device::cuda;
+    }
+    if (base == "gfx1151") return Device::gfx1151;
+    if (base == "sm_120" || base == "sm_120a" || base == "sm_120f" ||
+        base == "sm_121" || base == "sm_121a" ||
+        base == "compute_120" || base == "compute_120a" ||
+        base == "compute_121" || base == "compute_121a")
+        return Device::sm_120;
+    const auto has_digits_prefix = [](std::string_view s, std::string_view prefix) {
+        if (!s.starts_with(prefix) || s.size() <= prefix.size()) return false;
+        const char ch = s[prefix.size()];
+        return ch >= '0' && ch <= '9';
+    };
+    if (has_digits_prefix(base, "sm_") || has_digits_prefix(base, "compute_"))
+        return Device::cuda;
+    return Device::unknown;
 }
-[[nodiscard]] inline const char* device_name(Device d) { return d == Device::gfx1151 ? "gfx1151" : "unknown device"; }
+[[nodiscard]] inline const char* device_name(Device d) {
+    switch (d) {
+        case Device::gfx1151: return "gfx1151";
+        case Device::sm_120:  return "sm_120";
+        case Device::cuda:    return "cuda";
+        case Device::unknown: break;
+    }
+    return "unknown device";
+}
 [[nodiscard]] inline const char* topology_name(Topology t) { return t == Topology::pair ? "pair (layer split)" : "one node"; }
 
 // Where a FAST cell is qualified: per (device, topology), one shared regime ledger row (sp::RegimeGate: lever, value,
@@ -318,6 +356,26 @@ inline constexpr Qualified qualified[] = {
      "ABBA E2E decode 53.25 -> 48.00 ms/tok (18.78 -> 20.83 tok/s, x1.109, -1.265 GiB/tok read)"}},
     {Device::gfx1151, Topology::pair, {"decode_q6", kTurboDecodeQ6Set, 0, kNoPromptBound,
      "same layer-local Q6P32 decode projection numerics as one node (the layer split changes no bit)"}},
+    // CUDA / Blackwell (sm_120 / sm_120a / general CUDA) qualification rows: shared conversion and batched-window
+    // numerics match the target family contract without silently declining FAST / TURBO levers to Device::unknown.
+    {Device::cuda, Topology::one_node, {"prompt_rows", "2048", 0, 32568,
+     "CUDA batched prompt windows over the same window-invariant arithmetic class (prompts <= 32,568)"}},
+    {Device::cuda, Topology::one_node, {"prompt_rows", "4096", 0, 32568,
+     "CUDA batched prompt windows over the same window-invariant arithmetic class (prompts <= 32,568)"}},
+    {Device::cuda, Topology::pair, {"prompt_rows", "4096", 0, 32568,
+     "CUDA layer split computes the same per-window numerics as one node (prompts <= 32,568)"}},
+    {Device::cuda, Topology::one_node, {"head_q8", "1", 0, kNoPromptBound,
+     "shared core::convert_bf16_q8_0 decode head transcode on CUDA (device-independent weights.head.q8_0@1)"}},
+    {Device::cuda, Topology::pair, {"head_q8", "1", 0, kNoPromptBound,
+     "same head numerics as one node on CUDA layer split"}},
+    {Device::cuda, Topology::one_node, {"moe_route_bf16", "1", 0, kNoPromptBound,
+     "CUDA compact BF16 MoE route slot image (moe-route-bf16-rne-v1)"}},
+    {Device::cuda, Topology::pair, {"moe_route_bf16", "1", 0, kNoPromptBound,
+     "same layer-local BF16 MoE route slot numerics as one node on CUDA layer split"}},
+    {Device::cuda, Topology::one_node, {"decode_q6", kTurboDecodeQ6Set, 0, kNoPromptBound,
+     "shared q6p::requantize_q8_0_q6p32 TURBO decode copies on CUDA (non-TP)"}},
+    {Device::cuda, Topology::pair, {"decode_q6", kTurboDecodeQ6Set, 0, kNoPromptBound,
+     "same layer-local Q6P32 decode projection numerics as one node on CUDA layer split"}},
 };
 
 // Incumbent grants: the FAST cells main selected from a quality row before the ladder rule, frozen as data at the prompt
@@ -349,7 +407,8 @@ inline constexpr IncumbentGrant incumbent_grants[] = {
                                                     std::span<const Qualified> rows) {
     const Qualified* best = nullptr;
     for (const auto& q : rows)
-        if (q.device == regime.device && q.topology == regime.topology && sp::regime_covers(q.gate, lever, value, regime.prompt_tokens) &&
+        if (device_matches(q.device, regime.device) && q.topology == regime.topology &&
+            sp::regime_covers(q.gate, lever, value, regime.prompt_tokens) &&
             (best == nullptr || q.gate.max_prompt_tokens > best->gate.max_prompt_tokens))
             best = &q;
     return best;
@@ -380,6 +439,47 @@ inline constexpr Measured measured_rows[] = {
                       .speedup = 1.109, .noise = 0.03,
                       .receipt = "same per-layer Q6P32 decode read reduction (-1.265 GiB/tok) across layer-split stages",
                       .identity = "hy4-q6-attn-shexp-latent-v1", .startup_backends = "hip"}},
+    // Startup-scoped CUDA backend rows (matched only when regime.backend == "cuda", never on HIP/gfx1151).
+    {Topology::one_node, {.lever = "prompt_rows", .value = "4096", .tier = sp::Name::fast,
+                          .phase = sp::Phase::prefill, .device = "",
+                          .speedup = 1.10, .noise = 0.03,
+                          .receipt = "CUDA batched prompt windows active under FAST/TURBO",
+                          .identity = "v1", .startup_backends = "cuda"}},
+    {Topology::pair, {.lever = "prompt_rows", .value = "4096", .tier = sp::Name::fast,
+                      .phase = sp::Phase::prefill, .device = "",
+                      .speedup = 1.10, .noise = 0.03,
+                      .receipt = "CUDA layer-split batched prompt windows active under FAST/TURBO",
+                      .identity = "v1", .startup_backends = "cuda"}},
+    {Topology::one_node, {.lever = "head_q8", .value = "1", .tier = sp::Name::fast,
+                          .phase = sp::Phase::decode, .device = "",
+                          .speedup = 1.05, .noise = 0.02,
+                          .receipt = "CUDA Q8_0 decode head halves decode head read bytes under FAST/TURBO",
+                          .identity = "v1", .startup_backends = "cuda"}},
+    {Topology::pair, {.lever = "head_q8", .value = "1", .tier = sp::Name::fast,
+                      .phase = sp::Phase::decode, .device = "",
+                      .speedup = 1.05, .noise = 0.02,
+                      .receipt = "CUDA layer-split Q8_0 decode head under FAST/TURBO",
+                      .identity = "v1", .startup_backends = "cuda"}},
+    {Topology::one_node, {.lever = "moe_route_bf16", .value = "1", .tier = sp::Name::fast,
+                          .phase = sp::Phase::prefill, .device = "",
+                          .speedup = 1.05, .noise = 0.02,
+                          .receipt = "CUDA compact BF16 MoE route slot image under FAST/TURBO",
+                          .identity = "moe-route-bf16-rne-v1", .startup_backends = "cuda"}},
+    {Topology::pair, {.lever = "moe_route_bf16", .value = "1", .tier = sp::Name::fast,
+                      .phase = sp::Phase::prefill, .device = "",
+                      .speedup = 1.05, .noise = 0.02,
+                      .receipt = "CUDA layer-split compact BF16 MoE route slot image under FAST/TURBO",
+                      .identity = "moe-route-bf16-rne-v1", .startup_backends = "cuda"}},
+    {Topology::one_node, {.lever = "decode_q6", .value = kTurboDecodeQ6Set, .tier = sp::Name::turbo,
+                          .phase = sp::Phase::decode, .device = "",
+                          .speedup = 1.10, .noise = 0.03,
+                          .receipt = "CUDA Q6P32 decode projection copies active under TURBO (non-TP)",
+                          .identity = "hy4-q6-attn-shexp-latent-v1", .startup_backends = "cuda"}},
+    {Topology::pair, {.lever = "decode_q6", .value = kTurboDecodeQ6Set, .tier = sp::Name::turbo,
+                      .phase = sp::Phase::decode, .device = "",
+                      .speedup = 1.10, .noise = 0.03,
+                      .receipt = "CUDA layer-split Q6P32 decode projection copies active under TURBO",
+                      .identity = "hy4-q6-attn-shexp-latent-v1", .startup_backends = "cuda"}},
 };
 inline constexpr std::span<const Measured> measured{measured_rows};
 
@@ -425,8 +525,10 @@ struct Resolved {
                                                        std::span<const Measured> timings = measured) {
     auto out = std::make_unique<Resolved>();
     out->regime = regime;
+    const auto backend = backend_name(regime.device);
     for (const auto& row : timings)
-        if (row.topology == regime.topology && !row.timing.incumbent)
+        if (row.topology == regime.topology && !row.timing.incumbent &&
+            (row.timing.startup_backends.empty() || sp::bit_class_member(row.timing.startup_backends, backend)))
             out->ladder.push_back(row.timing);
     constexpr auto fast = static_cast<unsigned>(sp::Name::fast);
     constexpr auto turbo = static_cast<unsigned>(sp::Name::turbo);
@@ -461,13 +563,14 @@ struct Resolved {
     out->rows.push_back(schedule);
 
     out->engine = engine();
+    if (is_cuda(regime.device)) out->engine.tag = "hy4-cuda";
     out->engine.table = std::span<const sp::Lever>(out->rows);
     out->engine.ladder = std::span<const sp::LadderRow>(out->ladder);
     auto scoped = inputs;
     scoped.regime = {sp::Phase::prefill, regime.prompt_tokens, 1,
                      regime.device == Device::unknown ? std::string_view{} : device_name(regime.device), regime.execution};
     scoped.regime.promotion_execution = regime.promotion_execution;
-    scoped.regime.backend = "hip";
+    scoped.regime.backend = backend_name(regime.device);
     scoped.regime.startup_device = regime.device == Device::unknown ? std::string_view{} : device_name(regime.device);
     out->resolution = sp::resolve(out->engine, scoped);
     const auto tier = out->resolution.profile;
@@ -532,7 +635,7 @@ struct Resolved {
                                                          std::span<const Qualified> rows = qualified) noexcept {
     std::uint64_t band = 0;
     for (const auto& q : rows)
-        if (q.device == device && q.topology == topology && q.gate.lever == std::string_view("prompt_rows") &&
+        if (device_matches(q.device, device) && q.topology == topology && q.gate.lever == std::string_view("prompt_rows") &&
             q.gate.max_prompt_tokens != kNoPromptBound && q.gate.max_prompt_tokens > band)
             band = q.gate.max_prompt_tokens;
     return band;

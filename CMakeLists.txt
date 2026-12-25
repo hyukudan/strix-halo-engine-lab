@@ -3830,6 +3830,11 @@ if(BUILD_TESTING)
     target_compile_features(strix-verify-width-optimizer-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-verify-width-optimizer-tests)
     add_test(NAME strix-verify-width-optimizer-tests COMMAND strix-verify-width-optimizer-tests)
+    add_executable(strix-auto-verify-pricing-tests tests/auto_verify_pricing_tests.cpp)
+    target_link_libraries(strix-auto-verify-pricing-tests PRIVATE strix_spec strix_device strix_core)
+    target_compile_features(strix-auto-verify-pricing-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-auto-verify-pricing-tests)
+    add_test(NAME strix-auto-verify-pricing-tests COMMAND strix-auto-verify-pricing-tests)
     # Block drafter: split-half attention over the clean ring, the shortlist head (hot-rare table, fallback policy,
     # fused top-k), the width planner on the drafter's lanes, the target tap contract and the drafter's lever rows
     # (split-half, shortlist head, ragged head). Host oracles, bitwise.
