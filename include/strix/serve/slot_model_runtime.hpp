@@ -46,6 +46,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -116,6 +117,71 @@ template <class Fwd>
     }
 }
 
+template <class Fwd>
+inline constexpr bool kForwardHasMtpOps =
+    requires(Fwd& f, const std::uint32_t* next, const float* hidden, float* dst, std::size_t n) {
+        f.nextn_rows(next, hidden, std::uint32_t{}, std::uint32_t{}, bool{});
+        { f.alloc_f32(n) } -> std::convertible_to<float*>;
+        f.free_f32(dst);
+        f.copy_f32_async(dst, hidden, n);
+    };
+
+// Lightweight base for CohortDrafts when Fwd has no native MTP / NextN methods (e.g. DFly-only forwards).
+template <class Engine>
+class NoMtpSlotDrafts {
+public:
+    using Rows = typename Engine::Rows;
+    static constexpr bool kDraftState = false;
+    struct DraftSnapshot {};
+    struct Declared {
+        std::uint32_t mtp_rows = 16U;
+        std::span<const std::string_view> arms{};
+    };
+    struct Staged {
+        std::uint32_t lane = 0U, row0 = 0U, rows = 0U;
+    };
+
+    NoMtpSlotDrafts(Engine&, std::uint32_t, Declared declared) : d_(declared) {}
+
+    void set_drafting(bool enabled) noexcept { drafting_ = enabled; }
+    void set_round_drafts(bool, bool = false) noexcept {}
+    void set_round_verify_rows(std::uint32_t) noexcept {}
+    [[nodiscard]] bool on() const noexcept { return false; }
+
+    [[nodiscard]] Rows at(Rows rows, std::size_t) const noexcept { return rows; }
+    void prompt(std::uint32_t, bool, const Rows&, std::span<const std::uint32_t>) noexcept {}
+    void stage(const Rows&, std::span<const Staged>, std::span<const std::uint32_t>,
+               std::span<const std::uint32_t>) noexcept {}
+    void select_successors(std::span<const std::uint32_t>, std::span<const std::uint32_t>) noexcept {}
+    void commit(std::span<const std::uint32_t>) noexcept {}
+    void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>& tokens,
+                 std::vector<double>& probability) noexcept {
+        tokens.clear();
+        probability.clear();
+    }
+    void propose_round(std::span<const CohortProposal>) noexcept {}
+    [[nodiscard]] ::strix::spec::ChainDrafter* lane_chain_drafter(std::uint32_t, std::uint32_t) noexcept {
+        return nullptr;
+    }
+    [[nodiscard]] std::vector<::strix::spec::ChainArm> lane_chain_arms(std::uint32_t, std::uint32_t) {
+        if (!drafting_) return {};
+        return ::strix::spec::bind_declared_arms(d_.arms, [](std::string_view) -> ::strix::spec::ChainDrafter* {
+            return nullptr;
+        });
+    }
+    void release(std::uint32_t) noexcept {}
+
+private:
+    Declared d_;
+    bool drafting_ = true;
+};
+
+template <class Fwd, class Engine>
+using CohortDraftsBase = std::conditional_t<
+    kForwardHasMtpOps<Fwd>,
+    SlotMtpDrafts<Engine, ::strix::spec::EngineChainDev>,
+    NoMtpSlotDrafts<Engine>>;
+
 }  // namespace detail
 
 // ---- Native MTP engine adapter over any backend forward ------------------------------------------------------------
@@ -138,12 +204,30 @@ public:
 
     [[nodiscard]] const Cfg& config() const noexcept { return cfg_; }
 
-    void read_top(const Rows& r, std::uint32_t n, std::uint32_t* host) { f_.read_ids(r.top, n, host); }
+    void read_top(const Rows& r, std::uint32_t n, std::uint32_t* host) {
+        if constexpr (requires(Fwd& f) { f.read_ids(r.top, n, host); }) {
+            f_.read_ids(r.top, n, host);
+        } else {
+            (void)r;
+            (void)n;
+            (void)host;
+            throw std::logic_error("slot runtime: MtpEngine::read_top requires Fwd::read_ids");
+        }
+    }
 
     MtpOut mtp_forward(const std::uint32_t* next, const float* hidden, std::uint32_t rows,
                        std::uint32_t pos0, bool want_top) {
-        const auto o = f_.nextn_rows(next, hidden, rows, pos0, want_top);
-        return {o.top, o.hidden_pre, o.hidden_post};
+        if constexpr (requires(Fwd& f) { f.nextn_rows(next, hidden, rows, pos0, want_top); }) {
+            const auto o = f_.nextn_rows(next, hidden, rows, pos0, want_top);
+            return {o.top, o.hidden_pre, o.hidden_post};
+        } else {
+            (void)next;
+            (void)hidden;
+            (void)rows;
+            (void)pos0;
+            (void)want_top;
+            throw std::logic_error("slot runtime: MtpEngine::mtp_forward requires Fwd::nextn_rows");
+        }
     }
 
     // MtpKvRowsEngine optional hook: only the trailing `outputs` rows' top / hidden are read.
@@ -154,9 +238,31 @@ public:
         return {o.top, o.hidden_pre, o.hidden_post};
     }
 
-    float* alloc_f32(std::size_t n) { return f_.alloc_f32(n); }
-    void free_f32(float* p) { f_.free_f32(p); }
-    void copy_f32_async(float* d, const float* src, std::size_t n) { f_.copy_f32_async(d, src, n); }
+    float* alloc_f32(std::size_t n) {
+        if constexpr (requires(Fwd& f) { { f.alloc_f32(n) } -> std::convertible_to<float*>; }) {
+            return f_.alloc_f32(n);
+        } else {
+            (void)n;
+            throw std::logic_error("slot runtime: MtpEngine::alloc_f32 requires Fwd::alloc_f32");
+        }
+    }
+    void free_f32(float* p) {
+        if constexpr (requires(Fwd& f) { f.free_f32(p); }) {
+            f_.free_f32(p);
+        } else {
+            (void)p;
+        }
+    }
+    void copy_f32_async(float* d, const float* src, std::size_t n) {
+        if constexpr (requires(Fwd& f) { f.copy_f32_async(d, src, n); }) {
+            f_.copy_f32_async(d, src, n);
+        } else {
+            (void)d;
+            (void)src;
+            (void)n;
+            throw std::logic_error("slot runtime: MtpEngine::copy_f32_async requires Fwd::copy_f32_async");
+        }
+    }
 
 private:
     Fwd& f_;
@@ -215,7 +321,7 @@ public:
         if (++live_ == 2U && detail::forward_has_dfly(f_) && !reported_decline_) {
             const std::string_view reason = block_decline_reason_.empty()
                                                 ? kDefaultBlockDeclineReason
-                                                : block_decline_reason_;
+                                                : std::string_view(block_decline_reason_);
             ::strix::profile::record_decline(
                 {"dfly", "on", "off", ::strix::profile::DeclineOrigin::request,
                  ::strix::profile::decline_regime("decode", max_positions(), live_),
@@ -320,7 +426,13 @@ public:
         std::copy_n(greedy.begin(), n, host);
     }
 
-    [[nodiscard]] bool has_mtp() const noexcept { return detail::forward_has_nextn(f_); }
+    [[nodiscard]] bool has_mtp() const noexcept {
+        if constexpr (detail::kForwardHasMtpOps<Fwd>) {
+            return detail::forward_has_nextn(f_);
+        } else {
+            return false;
+        }
+    }
 
     void mtp_slot_rows(const MtpSlotRow* input, std::uint32_t count, bool post)
         requires requires(Fwd& f) { f.mtp_slot_rows(std::span(input, count), post); } {
@@ -345,7 +457,16 @@ public:
 
     MtpOut mtp_forward(const std::uint32_t* next, const float* hidden, std::uint32_t rows,
                        std::uint32_t pos0, bool want_top) {
-        return mtp_.mtp_forward(next, hidden, rows, pos0, want_top);
+        if constexpr (requires(Fwd& f) { f.nextn_rows(next, hidden, rows, pos0, want_top); }) {
+            return mtp_.mtp_forward(next, hidden, rows, pos0, want_top);
+        } else {
+            (void)next;
+            (void)hidden;
+            (void)rows;
+            (void)pos0;
+            (void)want_top;
+            throw std::logic_error("slot runtime: SlotEngine::mtp_forward requires Fwd::nextn_rows");
+        }
     }
 
     MtpOut mtp_forward(const std::uint32_t* next, const float* hidden, std::uint32_t rows,
@@ -354,15 +475,37 @@ public:
         return mtp_.mtp_forward(next, hidden, rows, pos0, want_top, outputs);
     }
 
-    float* alloc_f32(std::size_t n) { return f_.alloc_f32(n); }
-    void free_f32(float* p) { f_.free_f32(p); }
-    void copy_f32_async(float* d, const float* src, std::size_t n) { f_.copy_f32_async(d, src, n); }
+    float* alloc_f32(std::size_t n) {
+        if constexpr (requires(Fwd& f) { { f.alloc_f32(n) } -> std::convertible_to<float*>; }) {
+            return f_.alloc_f32(n);
+        } else {
+            (void)n;
+            throw std::logic_error("slot runtime: SlotEngine::alloc_f32 requires Fwd::alloc_f32");
+        }
+    }
+    void free_f32(float* p) {
+        if constexpr (requires(Fwd& f) { f.free_f32(p); }) {
+            f_.free_f32(p);
+        } else {
+            (void)p;
+        }
+    }
+    void copy_f32_async(float* d, const float* src, std::size_t n) {
+        if constexpr (requires(Fwd& f) { f.copy_f32_async(d, src, n); }) {
+            f_.copy_f32_async(d, src, n);
+        } else {
+            (void)d;
+            (void)src;
+            (void)n;
+            throw std::logic_error("slot runtime: SlotEngine::copy_f32_async requires Fwd::copy_f32_async");
+        }
+    }
 
 private:
     Fwd& f_;
     MtpEngine<Fwd> mtp_;
     std::uint32_t prefill_cap_;
-    std::string_view block_decline_reason_;
+    std::string block_decline_reason_;
     Cfg cfg_;
     Rows rows_{};
     bool prompt_ = false;
@@ -590,9 +733,10 @@ public:
     }
 
     void feed(const float* rows, std::uint32_t p0, std::uint32_t n) {
-        if (p0 != base_ + fed_ || fed_ + n > size_) {
+        if (p0 != base_ + fed_ || std::size_t{fed_} + n > size_) {
             throw std::logic_error("slot runtime dfly: prompt rows out of order");
         }
+        if (n == 0U) return;
         fed_ += n;
         if (fed_ == size_) {
             f_.dfly_hidden(rows + std::size_t{n - 1U} * f_.config().hidden, p0 + n - 1U);
@@ -720,6 +864,13 @@ private:
 
 // ---- Policy-driven parallel block arm construction (zero model/device hardcodes) -----------------------------------
 struct BlockArmPolicy {
+    static constexpr double kV40SeedFlushMs = 8.0;
+    static constexpr double kV40SeedStepMs = 0.5;
+    static constexpr double kV40SurvivalWeight = 8.0;
+    static constexpr double kV41SeedFlushMs = 5.0;
+    static constexpr double kV41SeedStepMs = 0.05;
+    static constexpr double kV41SurvivalWeight = 2.0;
+
     std::string name = "dfly";
     std::uint32_t max_rows = kDefaultMaxVerifyRows;
     double probe_min_tokens = 2.5;
@@ -728,12 +879,22 @@ struct BlockArmPolicy {
     bool copy = true;
     bool suffix_tail = true;
     std::uint32_t suffix_min_match = 3U;
-    double seed_flush_ms = 5.0;
-    double seed_step_ms = 0.05;
-    double survival_weight = 2.0;
+    std::optional<double> seed_flush_ms;
+    std::optional<double> seed_step_ms;
+    std::optional<double> survival_weight;
     std::int64_t block_first_min_context = 0;
     std::vector<double> verify_ms;
     std::vector<double> survival{0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80};
+
+    [[nodiscard]] double effective_seed_flush_ms(bool logit_correction) const noexcept {
+        return seed_flush_ms.value_or(logit_correction ? kV41SeedFlushMs : kV40SeedFlushMs);
+    }
+    [[nodiscard]] double effective_seed_step_ms(bool logit_correction) const noexcept {
+        return seed_step_ms.value_or(logit_correction ? kV41SeedStepMs : kV40SeedStepMs);
+    }
+    [[nodiscard]] double effective_survival_weight(bool logit_correction) const noexcept {
+        return survival_weight.value_or(logit_correction ? kV41SurvivalWeight : kV40SurvivalWeight);
+    }
 };
 
 [[nodiscard]] inline ::strix::spec::ChainArm make_block_arm(
@@ -759,16 +920,20 @@ struct BlockArmPolicy {
         c.suffix_tail.enabled = arm_policy.suffix_tail;
         c.suffix_tail.min_match = arm_policy.suffix_min_match;
         c = ::strix::spec::parallel_block_config(
-            block_policy, arm_policy.seed_flush_ms, std::move(c), arm_policy.seed_step_ms);
+            block_policy,
+            arm_policy.effective_seed_flush_ms(block_policy.logit_correction),
+            std::move(c),
+            arm_policy.effective_seed_step_ms(block_policy.logit_correction));
         c.learn_chain_costs = true;
     };
-    arm.seed = [arm_policy](::strix::spec::BlockDrafter& d) {
+    arm.seed = [arm_policy, logit_correction = block_policy.logit_correction](::strix::spec::BlockDrafter& d) {
         const std::uint32_t max_r = std::max(1U, arm_policy.max_rows);
         if (!arm_policy.verify_ms.empty()) {
             d.seed_verify_curve(std::span<const double>(arm_policy.verify_ms), max_r);
         }
         if (!arm_policy.survival.empty()) {
-            d.seed_chain_survival(std::span<const double>(arm_policy.survival), arm_policy.survival_weight);
+            d.seed_chain_survival(std::span<const double>(arm_policy.survival),
+                                  arm_policy.effective_survival_weight(logit_correction));
         }
     };
     return arm;
@@ -802,8 +967,8 @@ struct BlockArmPolicy {
 
 // ---- Multi-lane drafts adapter (SlotMtpDrafts + optional lone-lane parallel block arm) -----------------------------
 template <class Fwd, class Engine = SlotEngine<Fwd>>
-class CohortDrafts : public SlotMtpDrafts<Engine, ::strix::spec::EngineChainDev> {
-    using Base = SlotMtpDrafts<Engine, ::strix::spec::EngineChainDev>;
+class CohortDrafts : public detail::CohortDraftsBase<Fwd, Engine> {
+    using Base = detail::CohortDraftsBase<Fwd, Engine>;
 
     static constexpr bool kSupportsBlockDrafter = requires(Fwd& f, std::uint32_t lane, std::uint64_t pos,
                                                            std::uint32_t width, std::uint32_t* out, float* conf) {
