@@ -445,7 +445,7 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
     if (k == 0U || k > spec::max_drafts(df.policy, n) || R > max_rows)
         throw std::invalid_argument("hy4 hip forward: DFly2 block rows outside verify rows");
     const bool logit_corr = df.traits.correction == bc::ChainCorrection::logit_low_rank;
-    if (logit_corr && k > df.traits.lc_slots)
+    if (logit_corr && (n > df.traits.lc_slots || k > df.traits.lc_slots - n))
         throw std::invalid_argument("hy4 hip forward: DFly2 proposals exceed logit_correction slots");
     if (!dfly_room(p, R) || df.history[bound].predecessor != p - 1U)
         throw std::invalid_argument("hy4 hip forward: DFly2 block position or predecessor");
@@ -641,7 +641,7 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
         }
         glu::launch_epilogue<glu::Round::bf16>(df.e, nullptr, h, h, df.e, s);
         if (j == 0U && has_image) splice_image_embeddings_range(img, &prev, p + n, 1U, 1U, df.e);
-        const float slot_scale = df.lc_slot_scale.at(j);
+        const float slot_scale = df.lc_slot_scale.at(n + j);
         norm(df.e, t("dfly.lc_enorm").f(), h, c.rms_eps, df.cat);
         const float* gh_bias = df.lc_gh + std::size_t{j} * df.traits.lc_ff;
         const float* uh_bias = df.lc_uh + std::size_t{j} * df.traits.lc_ff;
