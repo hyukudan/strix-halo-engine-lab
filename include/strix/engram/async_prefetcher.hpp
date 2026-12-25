@@ -180,6 +180,7 @@ public:
             const auto after = layers_.find(layer);
             if (after != layers_.end() && after->second.error) {
                 err = std::exchange(after->second.error, nullptr);
+                after->second.error_speculative = false;
             }
         }
         if (err) std::rethrow_exception(err);
@@ -205,6 +206,7 @@ public:
                 } else {
                     state.error = nullptr;
                 }
+                state.error_speculative = false;
             }
         }
         if (err) std::rethrow_exception(err);
@@ -216,6 +218,7 @@ public:
         cv_done_.wait(lock, [this] { return (queue_.empty() && !in_flight_) || stopped_; });
         for (auto& [_, state] : layers_) {
             state.error = nullptr;
+            state.error_speculative = false;
         }
     }
 
@@ -227,13 +230,12 @@ public:
         {
             std::unique_lock<std::mutex> lock(mu_);
             dropped = queue_.size();
-            while (!queue_.empty()) {
-                const auto& item = queue_.front();
-                mark_layer_completed_locked(item.key.layer, item.seq, nullptr);
-                queue_.pop_front();
-                ++cancelled_;
-            }
+            queue_.clear();
+            cancelled_ += dropped;
             if (dropped > 0U) {
+                for (auto& [layer, _] : layers_) {
+                    recompute_layer_completed_locked(layer);
+                }
                 cv_space_.notify_all();
                 cv_done_.notify_all();
             }
@@ -242,6 +244,7 @@ public:
             }
             for (auto& [_, state] : layers_) {
                 state.error = nullptr;
+                state.error_speculative = false;
             }
         }
         return dropped;
@@ -253,25 +256,37 @@ public:
         std::size_t dropped = 0U;
         {
             std::unique_lock<std::mutex> lock(mu_);
-            std::deque<Item> kept;
-            while (!queue_.empty()) {
-                Item item = std::move(queue_.front());
-                queue_.pop_front();
-                if (item.key.speculative) {
-                    mark_layer_completed_locked(item.key.layer, item.seq, nullptr);
+            auto write = queue_.begin();
+            for (auto read = queue_.begin(); read != queue_.end(); ++read) {
+                if (read->key.speculative) {
                     ++cancelled_;
                     ++dropped;
                 } else {
-                    kept.push_back(std::move(item));
+                    if (write != read) {
+                        *write = std::move(*read);
+                    }
+                    ++write;
                 }
             }
-            queue_ = std::move(kept);
+            queue_.erase(write, queue_.end());
+            if (in_flight_ && in_flight_speculative_) {
+                in_flight_speculative_cancelled_ = true;
+            }
             if (dropped > 0U) {
+                for (auto& [layer, _] : layers_) {
+                    recompute_layer_completed_locked(layer);
+                }
                 cv_space_.notify_all();
                 cv_done_.notify_all();
             }
             if (wait_in_flight_speculative) {
                 cv_done_.wait(lock, [this] { return (!in_flight_ || !in_flight_speculative_) || stopped_; });
+            }
+            for (auto& [_, state] : layers_) {
+                if (state.error_speculative) {
+                    state.error = nullptr;
+                    state.error_speculative = false;
+                }
             }
         }
         return dropped;
@@ -281,23 +296,18 @@ public:
     void stop() noexcept {
         std::thread to_join;
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (stopping_ && !worker_.joinable()) {
-                stopped_ = true;
+            std::unique_lock<std::mutex> lock(mu_);
+            if (stopping_) {
+                cv_done_.wait(lock, [this] { return stopped_; });
                 return;
             }
             stopping_ = true;
-            while (!queue_.empty()) {
-                const auto& item = queue_.front();
-                mark_layer_completed_locked(item.key.layer, item.seq, nullptr);
-                queue_.pop_front();
-                ++cancelled_;
-            }
+            cancelled_ += queue_.size();
+            queue_.clear();
             to_join = std::move(worker_);
         }
         cv_work_.notify_all();
         cv_space_.notify_all();
-        cv_done_.notify_all();
         if (to_join.joinable()) {
             to_join.join();
         }
@@ -306,6 +316,12 @@ public:
             stopped_ = true;
             in_flight_ = false;
             in_flight_speculative_ = false;
+            in_flight_speculative_cancelled_ = false;
+            in_flight_seq_ = 0ULL;
+            in_flight_layer_ = 0U;
+            for (auto& [layer, _] : layers_) {
+                recompute_layer_completed_locked(layer);
+            }
         }
         cv_done_.notify_all();
     }
@@ -341,6 +357,7 @@ private:
         std::uint64_t submitted_seq = 0ULL;
         std::uint64_t completed_seq = 0ULL;
         std::exception_ptr error;
+        bool error_speculative = false;
     };
 
     static std::size_t validate_depth(std::size_t depth) {
@@ -354,24 +371,32 @@ private:
         if (!worker_.joinable()) {
             worker_ = std::thread([this] { worker_loop(); });
         }
-        const std::uint64_t seq = ++next_seq_;
+        const std::uint64_t seq = next_seq_ + 1ULL;
         auto& ls = layers_[key.layer];
-        ls.submitted_seq = seq;
         queue_.push_back(Item{seq, key, std::move(work)});
+        next_seq_ = seq;
+        ls.submitted_seq = seq;
         ++submitted_;
         lock.unlock();
         cv_work_.notify_one();
         return seq;
     }
 
-    void mark_layer_completed_locked(std::uint32_t layer, std::uint64_t seq, std::exception_ptr err) noexcept {
-        auto& ls = layers_[layer];
-        if (seq > ls.completed_seq) {
-            ls.completed_seq = seq;
+    void recompute_layer_completed_locked(std::uint32_t layer) noexcept {
+        const auto it = layers_.find(layer);
+        if (it == layers_.end()) return;
+        auto& ls = it->second;
+        if (in_flight_ && in_flight_layer_ == layer) {
+            ls.completed_seq = std::max(ls.completed_seq, in_flight_seq_ - 1ULL);
+            return;
         }
-        if (err && !ls.error) {
-            ls.error = err;
+        for (const auto& q : queue_) {
+            if (q.key.layer == layer) {
+                ls.completed_seq = std::max(ls.completed_seq, q.seq - 1ULL);
+                return;
+            }
         }
+        ls.completed_seq = ls.submitted_seq;
     }
 
     void worker_loop() noexcept {
@@ -381,14 +406,15 @@ private:
                 std::unique_lock<std::mutex> lock(mu_);
                 cv_work_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
                 if (stopping_ && queue_.empty()) {
-                    stopped_ = true;
-                    cv_done_.notify_all();
                     return;
                 }
                 item = std::move(queue_.front());
                 queue_.pop_front();
                 in_flight_ = true;
                 in_flight_speculative_ = item.key.speculative;
+                in_flight_speculative_cancelled_ = false;
+                in_flight_seq_ = item.seq;
+                in_flight_layer_ = item.key.layer;
             }
             cv_space_.notify_one();
 
@@ -401,14 +427,27 @@ private:
 
             {
                 std::lock_guard<std::mutex> lock(mu_);
+                const bool was_spec_cancelled = in_flight_speculative_cancelled_;
                 in_flight_ = false;
                 in_flight_speculative_ = false;
+                in_flight_speculative_cancelled_ = false;
+                in_flight_seq_ = 0ULL;
+                in_flight_layer_ = 0U;
                 if (err) {
                     ++failed_;
                 } else {
                     ++completed_;
                 }
-                mark_layer_completed_locked(item.key.layer, item.seq, err);
+                if (const auto it = layers_.find(item.key.layer); it != layers_.end()) {
+                    auto& ls = it->second;
+                    if (err && !(item.key.speculative && was_spec_cancelled)) {
+                        if (!ls.error || (ls.error_speculative && !item.key.speculative)) {
+                            ls.error = err;
+                            ls.error_speculative = item.key.speculative;
+                        }
+                    }
+                    recompute_layer_completed_locked(item.key.layer);
+                }
             }
             cv_done_.notify_all();
         }
@@ -430,8 +469,11 @@ private:
     std::uint64_t completed_ = 0ULL;
     std::uint64_t cancelled_ = 0ULL;
     std::uint64_t failed_ = 0ULL;
+    std::uint64_t in_flight_seq_ = 0ULL;
+    std::uint32_t in_flight_layer_ = 0U;
     bool in_flight_ = false;
     bool in_flight_speculative_ = false;
+    bool in_flight_speculative_cancelled_ = false;
     bool stopping_ = false;
     bool stopped_ = false;
 };

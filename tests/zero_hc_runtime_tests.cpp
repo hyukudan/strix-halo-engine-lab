@@ -9,6 +9,7 @@
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -186,6 +187,84 @@ struct MockForward {
         for (std::uint32_t i = 0U; i < k; ++i) {
             proposals[i] = (anchor + i + 1U) % cfg.vocab;
             if (conf) conf[i] = 0.9F;
+        }
+    }
+};
+
+// ---- DFly-only mock Forward with ZERO MTP / NextN methods (no nextn_rows/alloc_f32/free_f32/copy_f32_async/read_ids) ----
+struct DflyOnlyMockForward {
+    struct Config {
+        std::uint32_t hidden = 4U;
+        std::uint32_t vocab = 8U;
+    };
+
+    Config cfg{};
+    std::uint32_t context = 64U;
+    std::uint32_t configured_slots = 0U;
+    std::uint32_t configured_prefill_cap = 0U;
+    std::uint32_t bound_slot = 0U;
+    bool dfly_enabled = true;
+    bool dfly_conf = true;
+
+    std::vector<std::uint32_t> slot_pos;
+    std::vector<std::uint32_t> greedy_buf;
+    std::vector<float> prompt_logits_buf;
+    std::vector<float> hidden_buf;
+    std::uint32_t dfly_block_calls = 0U;
+
+    DflyOnlyMockForward() {
+        prompt_logits_buf.assign(cfg.vocab, 0.0F);
+        prompt_logits_buf[2] = 6.0F;  // argmax = 2
+        hidden_buf.assign(std::size_t{16U} * cfg.hidden, 1.0F);
+    }
+
+    [[nodiscard]] const Config& config() const noexcept { return cfg; }
+    [[nodiscard]] std::uint32_t max_positions() const noexcept { return context; }
+    [[nodiscard]] bool has_dfly() const noexcept { return dfly_enabled; }
+    [[nodiscard]] bool dfly_confidence() const noexcept { return dfly_conf; }
+
+    void configure_slots(std::uint32_t n, std::uint32_t prefill_cap) {
+        configured_slots = n;
+        configured_prefill_cap = prefill_cap;
+        slot_pos.assign(n, 0U);
+    }
+    void reset_slot(std::uint32_t slot) { slot_pos.at(slot) = 0U; }
+    void bind_slot(std::uint32_t slot) { bound_slot = slot; }
+    [[nodiscard]] std::uint64_t slot_committed(std::uint32_t slot) const { return slot_pos.at(slot); }
+
+    const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t n,
+                               const std::uint32_t* ids, std::uint32_t prompts) {
+        std::uint32_t total = 0U;
+        for (std::uint32_t i = 0U; i < n; ++i) {
+            total += groups[i].rows;
+            if (i < prompts) slot_pos.at(groups[i].slot) += groups[i].rows;
+        }
+        greedy_buf.resize(total);
+        for (std::uint32_t r = 0U; r < total; ++r) {
+            greedy_buf[r] = (ids[r] + 1U) % cfg.vocab;
+        }
+        if (hidden_buf.size() < std::size_t{total} * cfg.hidden) {
+            hidden_buf.assign(std::size_t{total} * cfg.hidden, 1.0F);
+        }
+        return hidden_buf.data();
+    }
+
+    void commit_slots(const std::uint32_t*) {}
+    [[nodiscard]] const std::vector<float>& slot_prompt_logits() const noexcept { return prompt_logits_buf; }
+    [[nodiscard]] std::span<const std::uint32_t> rows_greedy() const noexcept { return greedy_buf; }
+
+    [[nodiscard]] strix::spec::BlockPolicy dfly_policy() const {
+        return strix::spec::hy4_dfly2_v41();
+    }
+    [[nodiscard]] bool dfly_room(std::uint64_t p, std::uint32_t width) const noexcept {
+        return width >= 2U && p + width <= context;
+    }
+    void dfly_block(std::uint32_t anchor, std::uint32_t, std::uint32_t k,
+                    std::uint32_t* proposals, float* conf) {
+        ++dfly_block_calls;
+        for (std::uint32_t i = 0U; i < k; ++i) {
+            proposals[i] = (anchor + i + 1U) % cfg.vocab;
+            if (conf) conf[i] = 0.85F;
         }
     }
 };
@@ -428,6 +507,208 @@ void test_async_prefetcher_cancel_error_and_destruction() {
         }
         CHECK(done.load() == 1);
     }
+
+    // 3e. Regression [P1]: cancel_speculative() while an older non-speculative job for the SAME layer
+    //     is in-flight or queued MUST NOT mark that layer ready early.
+    {
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool in_inflight_l1 = false;
+        bool release_inflight_l1 = false;
+        std::atomic<bool> inflight_l1_finished{false};
+        std::atomic<bool> queued_l2_finished{false};
+        std::atomic<int> spec_ran{0};
+
+        strix::engram::AsyncPrefetcher prefetcher(8U);
+
+        // Layer 1 non-speculative (seq 1): enters worker and blocks on gate.
+        prefetcher.prefetch({.layer = 1U, .speculative = false}, [&] {
+            {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                in_inflight_l1 = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&] { return release_inflight_l1; });
+            }
+            inflight_l1_finished.store(true);
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&] { return in_inflight_l1; });
+        }
+
+        // Layer 2 non-speculative (seq 2, queued) + Layer 1 speculative (seq 3, queued)
+        // + Layer 2 speculative (seq 4, queued).
+        prefetcher.prefetch({.layer = 2U, .speculative = false}, [&] { queued_l2_finished.store(true); });
+        prefetcher.prefetch({.layer = 1U, .speculative = true}, [&] { spec_ran.fetch_add(1); });
+        prefetcher.prefetch({.layer = 2U, .speculative = true}, [&] { spec_ran.fetch_add(1); });
+
+        std::atomic<bool> waiter_l1_done{false};
+        std::atomic<bool> waiter_l2_done{false};
+        std::thread waiter_l1([&] {
+            prefetcher.wait_for_layer(1U);
+            waiter_l1_done.store(true);
+        });
+        std::thread waiter_l2([&] {
+            prefetcher.wait_for_layer(2U);
+            waiter_l2_done.store(true);
+        });
+
+        const std::size_t dropped = prefetcher.cancel_speculative(/*wait_in_flight_speculative=*/true);
+        CHECK(dropped == 2U);
+        CHECK(!prefetcher.is_layer_ready(1U));
+        CHECK(!prefetcher.is_layer_ready(2U));
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(!waiter_l1_done.load());
+        CHECK(!waiter_l2_done.load());
+        CHECK(!inflight_l1_finished.load());
+        CHECK(!queued_l2_finished.load());
+
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release_inflight_l1 = true;
+        }
+        gate_cv.notify_all();
+
+        waiter_l1.join();
+        waiter_l2.join();
+        CHECK(inflight_l1_finished.load());
+        CHECK(queued_l2_finished.load());
+        CHECK(waiter_l1_done.load());
+        CHECK(waiter_l2_done.load());
+        CHECK(spec_ran.load() == 0);
+        CHECK(prefetcher.is_layer_ready(1U));
+        CHECK(prefetcher.is_layer_ready(2U));
+    }
+
+    // 3f. Regression [P1]: cancel(false) while an older job for the SAME layer is in-flight
+    //     MUST NOT advance completed_seq past the in-flight job.
+    {
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool in_inflight = false;
+        bool release_inflight = false;
+        std::atomic<bool> inflight_done{false};
+
+        strix::engram::AsyncPrefetcher prefetcher(4U);
+        prefetcher.prefetch({.layer = 7U, .speculative = false}, [&] {
+            {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                in_inflight = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&] { return release_inflight; });
+            }
+            inflight_done.store(true);
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&] { return in_inflight; });
+        }
+        prefetcher.prefetch({.layer = 7U, .speculative = false}, [] {});
+
+        const std::size_t dropped = prefetcher.cancel(/*wait_in_flight=*/false);
+        CHECK(dropped == 1U);
+        CHECK(!prefetcher.is_layer_ready(7U));
+
+        std::atomic<bool> waiter_done{false};
+        std::thread waiter([&] {
+            prefetcher.wait_for_layer(7U);
+            waiter_done.store(true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        CHECK(!waiter_done.load());
+
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release_inflight = true;
+        }
+        gate_cv.notify_all();
+        waiter.join();
+        CHECK(inflight_done.load());
+        CHECK(waiter_done.load());
+    }
+
+    // 3g. Regression [P2]: concurrent stop() threads MUST wait until the worker finishes & joins.
+    {
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool in_worker = false;
+        bool release_worker = false;
+        std::atomic<bool> worker_finished{false};
+
+        strix::engram::AsyncPrefetcher prefetcher(4U);
+        prefetcher.prefetch({.layer = 5U}, [&] {
+            {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                in_worker = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&] { return release_worker; });
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            worker_finished.store(true);
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&] { return in_worker; });
+        }
+        prefetcher.prefetch({.layer = 5U}, [] {});
+
+        std::atomic<bool> stop1_returned{false};
+        std::atomic<bool> stop2_returned{false};
+        std::atomic<bool> saw_unfinished_on_return{false};
+        std::thread s1([&] {
+            prefetcher.stop();
+            if (!worker_finished.load()) saw_unfinished_on_return.store(true);
+            stop1_returned.store(true);
+        });
+        std::thread s2([&] {
+            prefetcher.stop();
+            if (!worker_finished.load()) saw_unfinished_on_return.store(true);
+            stop2_returned.store(true);
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(!stop1_returned.load());
+        CHECK(!stop2_returned.load());
+
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release_worker = true;
+        }
+        gate_cv.notify_all();
+
+        s1.join();
+        s2.join();
+        CHECK(worker_finished.load());
+        CHECK(stop1_returned.load());
+        CHECK(stop2_returned.load());
+        CHECK(!saw_unfinished_on_return.load());
+    }
+
+    // 3h. Regression [P2]: speculative job exception cleared by cancel_speculative() does NOT poison
+    //     subsequent non-speculative wait_for_layer() / wait_idle().
+    {
+        strix::engram::AsyncPrefetcher prefetcher(4U);
+        prefetcher.prefetch({.layer = 3U, .speculative = true}, [](const strix::engram::PrefetchKey&) {
+            throw std::runtime_error("speculative boom");
+        });
+        // Wait for the speculative job to finish and fail, then cancel_speculative() must clear its error.
+        prefetcher.cancel_speculative(/*wait_in_flight_speculative=*/true);
+
+        std::atomic<int> non_spec_ran{0};
+        prefetcher.prefetch({.layer = 3U, .speculative = false}, [&](const strix::engram::PrefetchKey&) {
+            non_spec_ran.fetch_add(1);
+        });
+        bool threw = false;
+        try {
+            prefetcher.wait_for_layer(3U);
+            prefetcher.wait_idle();
+        } catch (...) {
+            threw = true;
+        }
+        CHECK(!threw);
+        CHECK(non_spec_ran.load() == 1);
+    }
 }
 
 // ---- Test 4: slot_model_runtime.hpp template compilation & behavior with MockForward ------------------------------
@@ -496,12 +777,35 @@ void test_slot_model_runtime_templates() {
     CHECK(fwd.last_rows_commit == 2U);
     CHECK(fwd.position() == 2U);
 
-    // 4c. DflySource<MockForward> prompt-hidden feed & parallel block drafting.
+    // 4c. DflySource<MockForward> prompt-hidden feed (including n == 0 safe no-op & overflow check) & parallel block drafting.
     strix::serve::DflySource<MockForward> dfly(fwd, /*block=*/0U);
     const std::uint32_t p2[] = {4U, 5U};
     dfly.install(p2);
     CHECK(static_cast<bool>(fwd.prompt_sink));
+    // Safe no-op on n == 0U before feeding rows.
+    fwd.prompt_sink(nullptr, fwd.position(), 0U);
+    CHECK(fwd.dfly_hidden_calls == 0U);
+    // Out-of-order n == 0U must still throw.
+    bool threw_oob = false;
+    try {
+        fwd.prompt_sink(nullptr, fwd.position() + 1U, 0U);
+    } catch (const std::logic_error&) {
+        threw_oob = true;
+    }
+    CHECK(threw_oob);
+    // Overflowing n must throw rather than wrap uint32_t.
+    bool threw_overflow = false;
+    try {
+        fwd.prompt_sink(fwd.rows_hidden(), fwd.position(), std::numeric_limits<std::uint32_t>::max());
+    } catch (const std::logic_error&) {
+        threw_overflow = true;
+    }
+    CHECK(threw_overflow);
+
     fwd.prompt_sink(fwd.rows_hidden(), fwd.position(), 2U);
+    CHECK(fwd.dfly_hidden_calls == 1U);
+    // Safe no-op on n == 0U after all rows fed (must not underflow n - 1U or re-invoke dfly_hidden).
+    fwd.prompt_sink(nullptr, fwd.position() + 2U, 0U);
     CHECK(fwd.dfly_hidden_calls == 1U);
     dfly.finish_prompt(/*anchor=*/6U);
     CHECK(!static_cast<bool>(fwd.prompt_sink));
@@ -515,6 +819,92 @@ void test_slot_model_runtime_templates() {
     // 4d. serve_verify_rows helper.
     CHECK(strix::serve::serve_verify_rows(1U) == strix::serve::kDefaultMaxVerifyRows);
     CHECK(strix::serve::serve_verify_rows(4U) == 4U + strix::serve::kDefaultMaxVerifyRows - 1U);
+
+    // 4e. Regression [P2]: DFly-only Forward with ZERO MTP methods compiles & runs cleanly with
+    //     SlotEngine + CohortDrafts + PackedSlotCohort.
+    {
+        DflyOnlyMockForward dfly_only;
+        using DflyEngine = strix::serve::SlotEngine<DflyOnlyMockForward>;
+        using DflyDrafts = strix::serve::CohortDrafts<DflyOnlyMockForward, DflyEngine>;
+        using DflyCohort = strix::serve::PackedSlotCohort<DflyEngine, DflyDrafts>;
+
+        // Also verifies [P3] owned std::string block_decline_reason_ survives temporary string destruction.
+        std::string temp_reason = "custom temporary dfly decline reason";
+        DflyEngine dfly_engine(dfly_only, /*prefill_cap=*/16U, temp_reason);
+        temp_reason.assign(temp_reason.size(), 'X');
+
+        const std::string_view fallback_arms[] = {"lookup"};
+        DflyCohort dfly_cohort(dfly_engine, /*slots=*/2U, /*row_limit=*/8U, /*context=*/64U,
+                               DflyDrafts::Declared{/*mtp_rows=*/8U, std::span<const std::string_view>(fallback_arms)});
+
+        CHECK(!dfly_engine.has_mtp());
+        CHECK(!dfly_cohort.drafts().on());
+
+        const std::uint32_t prompt_ids[] = {0U, 1U, 2U};
+        dfly_cohort.prefill(0U, prompt_ids, /*first=*/true);
+        CHECK(dfly_cohort.prefill_top(0U) == 2U);
+        CHECK(dfly_engine.lone_slot(0U));
+
+        auto dfly_arms = dfly_cohort.drafts().lane_chain_arms(0U, /*anchor=*/2U);
+        CHECK(dfly_arms.size() == 2U);
+        CHECK(dfly_arms[0].name == "dfly");
+        CHECK(dfly_arms[1].name == "lookup");
+        CHECK(dfly_arms[0].available && dfly_arms[0].available(3U, 4U));
+
+        std::vector<std::uint32_t> block_out;
+        CHECK(dfly_arms[0].chain != nullptr);
+        dfly_arms[0].chain->draft({}, 3U, block_out);
+        CHECK(dfly_only.dfly_block_calls == 1U);
+        CHECK(block_out.size() == 3U);
+        CHECK(block_out[0] == 3U && block_out[1] == 4U && block_out[2] == 5U);
+
+        // Activating a second slot exercises the owned block_decline_reason_ path cleanly.
+        dfly_cohort.prefill(1U, prompt_ids, /*first=*/true);
+        CHECK(!dfly_engine.lone_slot(0U));
+        CHECK(dfly_arms[0].available && !dfly_arms[0].available(3U, 4U));
+    }
+
+    // 4f. Regression [P3]: BlockArmPolicy adapts default seeds for !logit_correction (8.0, 0.5, 8.0)
+    //     vs logit_correction (5.0, 0.05, 2.0), while honoring explicit overrides.
+    {
+        const strix::serve::BlockArmPolicy defaults{};
+        CHECK(defaults.effective_seed_flush_ms(false) == 8.0);
+        CHECK(defaults.effective_seed_step_ms(false) == 0.5);
+        CHECK(defaults.effective_survival_weight(false) == 8.0);
+        CHECK(defaults.effective_seed_flush_ms(true) == 5.0);
+        CHECK(defaults.effective_seed_step_ms(true) == 0.05);
+        CHECK(defaults.effective_survival_weight(true) == 2.0);
+
+        const auto p_v40 = strix::spec::hy4_dfly2();
+        const auto p_v41 = strix::spec::hy4_dfly2_v41();
+        CHECK(!p_v40.logit_correction);
+        CHECK(p_v41.logit_correction);
+
+        auto arm_v40 = strix::serve::make_block_arm(
+            dfly.chain(), p_v40, defaults, [](std::uint64_t, std::uint32_t) { return true; }, false);
+        strix::spec::BlockConfig cfg_v40{};
+        arm_v40.tune(cfg_v40);
+        CHECK(cfg_v40.chain_seed_flush_ms == 8.0);
+        CHECK(cfg_v40.chain_seed_step_ms == 0.5);
+
+        auto arm_v41 = strix::serve::make_block_arm(
+            dfly.chain(), p_v41, defaults, [](std::uint64_t, std::uint32_t) { return true; }, false);
+        strix::spec::BlockConfig cfg_v41{};
+        arm_v41.tune(cfg_v41);
+        CHECK(cfg_v41.chain_seed_flush_ms == 5.0);
+        CHECK(cfg_v41.chain_seed_step_ms == 0.05);
+
+        strix::serve::BlockArmPolicy custom{};
+        custom.seed_flush_ms = 3.25;
+        custom.seed_step_ms = 0.25;
+        custom.survival_weight = 4.5;
+        CHECK(custom.effective_seed_flush_ms(false) == 3.25);
+        CHECK(custom.effective_seed_flush_ms(true) == 3.25);
+        CHECK(custom.effective_seed_step_ms(false) == 0.25);
+        CHECK(custom.effective_seed_step_ms(true) == 0.25);
+        CHECK(custom.effective_survival_weight(false) == 4.5);
+        CHECK(custom.effective_survival_weight(true) == 4.5);
+    }
 }
 
 }  // namespace
