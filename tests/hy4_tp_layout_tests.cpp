@@ -444,6 +444,17 @@ void allreduce_85_plan_and_q8_0_splits() {
     expect(plan0.shexp_saved_bytes_per_rank == 41ULL * 3072ULL * 24ULL * 34ULL,
            "ffn_down_shexp column split saves 102,776,832 B (~102.8 MB) per rank");
     expect(plan0.layer_splits.size() == 42U && plan1.layer_splits.size() == 42U, "all 42 layers validated");
+    // Every Hy4 column-split half aligns to 256-column Q6P32 chunk boundaries (zero re-quantization for TURBO Q6 slices).
+    for (std::uint32_t l = 0; l < c.layers; ++l) {
+        const auto& lp0 = plan0.layer_splits[l];
+        const auto& lp1 = plan1.layer_splits[l];
+        expect((lp0.attn_output.col_first % 256U) == 0U && (lp0.attn_output.col_count % 256U) == 0U &&
+                   (lp1.attn_output.col_first % 256U) == 0U && (lp1.attn_output.col_count % 256U) == 0U,
+               "attn_output Q6P32 256-col chunk alignment at layer " + std::to_string(l));
+        expect((lp0.ffn_down.col_first % 256U) == 0U && (lp0.ffn_down.col_count % 256U) == 0U &&
+                   (lp1.ffn_down.col_first % 256U) == 0U && (lp1.ffn_down.col_count % 256U) == 0U,
+               "ffn_down / ffn_down_shexp Q6P32 256-col chunk alignment at layer " + std::to_string(l));
+    }
 
     // 3. Exact wire byte budgets across R=1..8 (R=1: 257 KiB, R=8: 2.01 MiB, ~6.9x smaller than BF16 E0).
     for (std::uint32_t R = 1U; R <= 8U; ++R) {

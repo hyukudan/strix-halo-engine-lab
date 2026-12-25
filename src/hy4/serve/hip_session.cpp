@@ -650,6 +650,7 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     local->gather.emplace(std::move(opened), rank, std::size_t{2} << 20U, local->forward.stream_handle(), use_channel);
     auto& transport = local->gather->host_transport();
     const dist::PairAbortOnUnwind abort(&transport, rank);
+    const bool tp_turbo = !local->options.decode_q6.empty();
     {
         if (!transport.supports_peer_abort()) throw std::invalid_argument("TP2 serving requires peer cancellation");
         auto hello = pair::native_hello(0x48345431U, rank);  // H4T1
@@ -669,10 +670,11 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
                           decode.tensor_contract(),
                           (use_channel ? 1ULL : 0ULL) | (direct_open ? 2ULL : 0ULL) |
                               (hb::rows::tp_verify_split_head_enabled() ? 4ULL : 0ULL) |
-                              (pair::int8_g256_wire::int8_wire_enabled(false) ? 8ULL : 0ULL) |
+                              (hb::rows::tp_int8_wire_enabled(tp_turbo) ? 8ULL : 0ULL) |
                               (hb::rows::tp_engram_shard_enabled() ? 16ULL : 0ULL) |
                               (envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true) ? 32ULL : 0ULL) |
-                              (engram::cache_i8_bf16_enabled() ? 64ULL : 0ULL),
+                              (engram::cache_i8_bf16_enabled() ? 64ULL : 0ULL) |
+                              (hb::rows::tp_allreduce85_enabled(tp_turbo) ? 128ULL : 0ULL),
                           local->options.prompt_window_band};
         (void)pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); });
     }
@@ -680,14 +682,14 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     std::string priced;
     if (speculative) {  // both ranks, the same collectives at the same point: link probe and agreement, then the step
         const auto cost = local->gather->measure_link();
-        local->forward.enable_tp(rank, local->gather->callback());
+        local->forward.enable_tp(rank, local->gather->callback(), tp_turbo);
         const auto trip_ms = pair::tp::trip_cost(cost).latency_ms;
         const auto gathers = local->forward.tp_gathers_per_step();
         const double step_ms = local->lane.price_collective(trip_ms, gathers);
         priced = " priced step_ms=" + std::to_string(step_ms) + " trip_ms=" + std::to_string(trip_ms) +
                  " gathers=" + std::to_string(gathers) + " link=" + cost.describe();
     } else {
-        local->forward.enable_tp(rank, local->gather->callback());
+        local->forward.enable_tp(rank, local->gather->callback(), tp_turbo);
     }
     const auto gather_route_key = std::string(pair::gather_route_key(local->gather->route()));
     const auto gather_route_label = local->gather->route_label();

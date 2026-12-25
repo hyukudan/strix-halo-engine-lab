@@ -93,6 +93,27 @@ inline bool tp_engram_shard_enabled() noexcept {
     return strix::envcfg::flag("STRIX_HY4_ENGRAM_TP_SHARD", true);
 }
 
+// TP2 Push-2 85-collective column-split AllReduce plan (128 -> 85 joins on 42L Hy4: column-split attn_output,
+// dense ffn_down, and MoE ffn_down_shexp + local routed pre-combine into 1 [R, hidden] AllReduce per sub-block).
+// Default follows `turbo` (off in EXACT/FAST so exact 128-gather parity stays bitwise untouched; on in TURBO,
+// rollback STRIX_HY4_TP_ALLREDUCE85=0; opt-in STRIX_HY4_TP_ALLREDUCE85=1; both ranks must agree).
+inline bool tp_allreduce85_enabled(bool turbo = false) noexcept {
+    return strix::envcfg::flag("STRIX_HY4_TP_ALLREDUCE85", turbo, strix::EnvFlagMatch::exact);
+}
+
+// TP2 INT8_G256 wire compression (strix/pair/int8_g256_wire.hpp).
+// Precedence: STRIX_TP2_WIRE_INT8 (canonical shared lever) > STRIX_TP_INT8_WIRE (alias) > `turbo` default
+// (off in EXACT/FAST so exact BF16/FP32 wire parity stays bitwise untouched; on in TURBO with =0 rollback).
+inline bool tp_int8_wire_enabled(bool turbo = false) noexcept {
+    if (const char* v = strix::envcfg::text("STRIX_TP2_WIRE_INT8"); v != nullptr && *v != '\0') {
+        return strix::envcfg::parse_flag(v, turbo, strix::EnvFlagMatch::exact);
+    }
+    if (const char* v = strix::envcfg::text("STRIX_TP_INT8_WIRE"); v != nullptr && *v != '\0') {
+        return strix::envcfg::parse_flag(v, turbo, strix::EnvFlagMatch::exact);
+    }
+    return turbo;
+}
+
 // Verify-row attention same-input Q8_0 projection group (attn_gate, attn_q_a, attn_kv_a_mqa, indexer.attn_k in one
 // launch per <= 8-row window; bitwise == separate launches). Off switch: STRIX_HY4_VERIFY_ATTN_GROUP=0.
 inline bool verify_attn_group_enabled() noexcept {

@@ -1199,23 +1199,29 @@ void attention_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, t
     const auto& vb = t(blk(l, "attn_v_b.weight"));
     const auto vb_head = row_bytes(vb.type, kl) * vd;
     const std::size_t so = std::size_t{R} * os;
-    float* const om = tp_rows_mine(so);
+    const bool ar85 = tp.ar85.active && l < c.layers;
+    float* const om = ar85 ? vr.o : tp_rows_mine(so);
     if (vb.type == 8U) absorb_vrows(vb.p + h0 * vb_head, Hs, kl, vd, vr.olat, kl, ls, om, vd, os, R);
     else
         for (std::uint32_t r = 0; r < R; ++r)
             linear_groups(vb.p + h0 * vb_head, vb.type, vb_head, Hs, nullptr, Hs, vr.olat + r * ls, kl, kl, vd, om + r * os, vd);
     glu::launch_epilogue<glu::Round::bf16>(om, nullptr, Hs * vd, so, om, s);
     glu::launch_sigmoid_gate<glu::DeclaredExp, glu::Round::bf16>(om, vr.gate, so, om, s);
-    tp_rows_swap(so);  // o = [rank 0 heads | rank 1 heads] per row: the one-node o rows
-    tp_rows_place(vr.o, std::size_t{H} * vd, R, os, so, 0U, os);
-    tp_rows_next();
-    const auto fr = share(h);
-    const std::size_t sf = std::size_t{R} * fr.count;
-    float* const fm = tp_rows_mine(sf);
-    linear_vrows_range(blk(l, "attn_output.weight"), vr.o, H * vd, h, fr, R, fm);
-    tp_rows_swap(sf);
-    tp_rows_place(vr.f, h, R, fr.count, sf, 0U, fr.count);
-    tp_rows_next();
+    if (ar85) {
+        linear_col_split(tp.ar85_attn_out[l], om, R, vr.f);
+        tp_allreduce_hidden(vr.f, vr.f, R, -1, tp_ar85_layer_bytes(R, l));
+    } else {
+        tp_rows_swap(so);  // o = [rank 0 heads | rank 1 heads] per row: the one-node o rows
+        tp_rows_place(vr.o, std::size_t{H} * vd, R, os, so, 0U, os);
+        tp_rows_next();
+        const auto fr = share(h);
+        const std::size_t sf = std::size_t{R} * fr.count;
+        float* const fm = tp_rows_mine(sf);
+        linear_vrows_range(blk(l, "attn_output.weight"), vr.o, H * vd, h, fr, R, fm);
+        tp_rows_swap(sf);
+        tp_rows_place(vr.f, h, R, fr.count, sf, 0U, fr.count);
+        tp_rows_next();
+    }
     norm_rows(vr.f, t(blk(l, "post_attention_norm.weight")).f(), h, R, vr.f);
     check(hipGetLastError(), "attention verify rows launch (tp)");
 }
@@ -1237,9 +1243,25 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* progr
         check(hcc::enqueue_expand<kSub>(hcc::SubSum{vr.f, nullptr, nullptr}, vr.x0, vr.mix, R, h, vr.x1, s),
               "hc expand verify rows");
     };
+    const bool ar85 = tp.ar85.active && l < c.layers;
     if (dense_of(l)) {
         const auto fr = share(c.dense_ff), hr = share(h);
         const std::size_t sa = std::size_t{R} * fr.count;
+        if (ar85) {
+            run_vrows_stage(programs, pre_stage, [&] {
+                hc_in();
+                if (!q8_vrows_glu(l, "ffn_gate.weight", "ffn_up.weight", c.dense_ff, fr.first, fr.count, R, vr.act)) {
+                    linear_vrows_range(blk(l, "ffn_gate.weight"), vr.xn, h, c.dense_ff, fr, R, vr.g);
+                    linear_vrows_range(blk(l, "ffn_up.weight"), vr.xn, h, c.dense_ff, fr, R, vr.up);
+                    glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, sa, glu::no_clamp, vr.act, s);
+                }
+                linear_col_split(tp.ar85_ffn_down[l], vr.act, R, vr.f);
+            });
+            const std::size_t next_b = (l + 1U < last) ? tp_ar85_bytes(R) : 0U;
+            tp_allreduce_hidden(vr.f, vr.f, R, static_cast<int>(l), next_b);
+            run_vrows_stage(programs, post_stage, hc_out);
+            return;
+        }
         float* const am = tp_rows_mine(sa);
         run_vrows_stage(programs, pre_stage, [&] {
             hc_in();
@@ -1267,15 +1289,17 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* progr
         const auto Ks = static_cast<std::uint32_t>(m.slots);
         const auto sr = share(c.shared_ff);
         const std::size_t raw_n = std::size_t{R} * Ks * L, sa = raw_n + std::size_t{R} * sr.count;
-        float* const mine = tp_rows_mine(sa);
-        const bool fuse_tp_combine = !tp.bf16 && !tp.int8_wire && verify_combine_fuse;
+        float* const mine = ar85 ? vr.rawdots : tp_rows_mine(sa);
+        float* const act_dst = ar85 ? vr.act : (mine + raw_n);
+        const bool fuse_tp_combine = ar85 ? (verify_combine_fuse && decode_fuse)
+                                          : (!tp.bf16 && !tp.int8_wire && verify_combine_fuse);
         run_vrows_stage(programs, pre_stage, [&] {
             hc_in();
             linear_vrows(blk(l, "ffn_gate_inp.weight"), vr.xn, h, c.experts, R, vr.rlog, false);
             strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(vr.rlog, t(blk(l, "exp_probs_b.bias")).f(), vr.ids, vr.rw, R, s);
             strix::moe_core::route_tap(l, R, c.top_k, c.experts, vr.ids, vr.rw, s);
             const bool shared_fused = q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, sr.first, sr.count,
-                                                   R, mine + raw_n, "ffn_routed_down.weight", c.latent, vr.z);
+                                                   R, act_dst, "ffn_routed_down.weight", c.latent, vr.z);
             if (!shared_fused) linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
             const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
             const auto& wu = t(blk(l, "ffn_up_exps.weight"));
@@ -1303,14 +1327,40 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* progr
             }
             else
                 for (std::uint32_t r = 0; r < R; ++r) expert_row(l, vr.z + r * L, tp.tids + r * Ks, mine + std::size_t{r} * Ks * L, Ks);
-            if (!fuse_tp_combine)
-                glu::launch_epilogue<glu::Round::bf16>(mine, nullptr, L, raw_n, mine, s);  // each expert's down output
-            if (!shared_fused && !q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, sr.first, sr.count, R, mine + raw_n)) {
+            if (!shared_fused && !q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, sr.first, sr.count, R, act_dst)) {
                 linear_vrows_range(blk(l, "ffn_gate_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.g);
                 linear_vrows_range(blk(l, "ffn_up_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.up);
-                glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, std::size_t{R} * sr.count, glu::no_clamp, mine + raw_n, s);
+                glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, std::size_t{R} * sr.count, glu::no_clamp, act_dst, s);
+            }
+            if (ar85) {
+                const float* rw_local = vr.rw + m.slot_first;
+                if (R > 1U) {
+                    check(hipMemcpy2DAsync(tp.trw, Ks * 4U, vr.rw + m.slot_first, K * 4U, Ks * 4U, R, hipMemcpyDeviceToDevice, s),
+                          "tp slot weights");
+                    rw_local = tp.trw;
+                }
+                if (fuse_tp_combine)
+                    strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, 8U, 1536U>(
+                        rw_local, mine, nullptr, vr.acc, R, s);
+                else {
+                    glu::launch_epilogue<glu::Round::bf16>(mine, nullptr, L, raw_n, mine, s);
+                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 8U, 1536U>(
+                        rw_local, mine, nullptr, vr.acc, R, s);
+                }
+                linear_vrows(blk(l, "ffn_routed_up.weight"), vr.acc, c.latent, h, R, vr.routed);
+                linear_col_split(tp.ar85_ffn_down[l], act_dst, R, vr.shared);
+                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(
+                    nullptr, vr.routed, vr.shared, vr.f, R, s);
+            } else if (!fuse_tp_combine) {
+                glu::launch_epilogue<glu::Round::bf16>(mine, nullptr, L, raw_n, mine, s);  // each expert's down output
             }
         });
+        if (ar85) {
+            const std::size_t next_b = (l + 1U < last) ? tp_ar85_bytes(R) : 0U;
+            tp_allreduce_hidden(vr.f, vr.f, R, static_cast<int>(l), next_b);
+            run_vrows_stage(programs, post_stage, hc_out);
+            return;
+        }
         tp_rows_swap_layer(sa, l);
         tp_rows_place(vr.rawdots, K * L, R, std::size_t{Ks} * L, sa, 0U, std::size_t{Ks} * L);  // 16 slot rows per row, slot order
         tp_rows_place(vr.act, c.shared_ff, R, sr.count, sa, raw_n, sr.count);
@@ -1427,7 +1477,7 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         // FFN and output use flat rows independent of vr.ng (group partition). Keying without vr.ng avoids
         // multi-slot LRU thrashing across varying active lane counts with the same physical row width R.
         const std::uint32_t mode = (tp.world == 2U && !split_head) ? 2U : 1U;
-        programs = vrows_graphs->programs({{WidthGraphKind::verify, R, mode}, vr.x0, vr.expert_union, tp.world});
+        programs = vrows_graphs->programs({{WidthGraphKind::verify, R, mode}, vr.x0, vr.expert_union, tp.world, tp.ar85.active});
     }
     for (std::uint32_t l = first; l < last; ++l) {
         const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);

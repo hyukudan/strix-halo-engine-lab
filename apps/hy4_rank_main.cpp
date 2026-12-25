@@ -1064,6 +1064,7 @@ int run(int argc, char** argv) {
               << (lr.seconds > 0 ? static_cast<double>(lr.bytes) / 1073741824.0 / lr.seconds : 0.0) << "\n"
               << lr.queue_line << std::flush;
     if (gref.on) return run_gate_ref(fwd, prompt, o.verify_rows, gref, dump_path);
+    const bool tp_turbo = profile.profile == strix::profile::Name::turbo;
     std::unique_ptr<strix::xport::tp_gather::HipPairGather> tpg;
     if (tp_rank >= 0) {  // after the load: the peer may load slower; open_pair waits up to its timeout
         if (tp_rank > 1 || o.prompt_rows == 0U || tp_rates.size() != 2U)
@@ -1073,7 +1074,7 @@ int run(int argc, char** argv) {
         const bool channel = strix::envcfg::flag("STRIX_TP_CHANNEL", true);
         const std::uint64_t flags = (spec_on ? 4U : 0U) | (channel ? 8U : 0U) |
             (strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true) ? 16U : 0U) |
-            (strix::pair::int8_g256_wire::int8_wire_enabled(false) ? 2048U : 0U) |
+            (hr::tp_int8_wire_enabled(tp_turbo) ? 2048U : 0U) |
             (strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true) ? 32U : 0U) |
             (hr::expert_union_enabled() ? 64U : 0U) |
             (tp_force ? 128U : 0U) | (opened.direct ? 256U : 0U) | (!dump_path.empty() ? 512U : 0U) |
@@ -1082,7 +1083,8 @@ int run(int argc, char** argv) {
             (hr::tp_engram_shard_enabled() ? 8192U : 0U) |
             (strix::envcfg::flag("STRIX_HY4_ENGRAM_ASYNC", true) ? 16384U : 0U) |
             (strix::engram::cache_i8_bf16_enabled() ? 32768U : 0U) |
-            (timing ? 65536U : 0U);  // both ranks agree on verify split head, engram TP shard, async/i8 format, timing, and pricing probe bypass
+            (timing ? 65536U : 0U) |
+            (hr::tp_allreduce85_enabled(tp_turbo) ? 131072U : 0U);  // both ranks agree on verify split head, engram TP shard, async/i8 format, timing, ar85, and pricing probe bypass
         const auto route_agreement = md::phase_route_fingerprint(prefill_route, phase_cost_text);
         agree_hy4_pair(*opened.host, static_cast<std::uint32_t>(tp_rank), pair_vote, profile.fingerprint(), pair_model_identity, o, prompt,
                        gen, repeat, route_agreement, flags, tp_trip_us, tp_rates, teacher);
@@ -1218,13 +1220,17 @@ int run(int argc, char** argv) {
     std::size_t tp_steps = 0;
     if (measured_phase_admitted && !spec_on) {
         fwd.enable_tp(static_cast<std::uint32_t>(tp_rank), {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn,
-                                                            &strix::xport::tp_gather::HipPairGather::Link::hint});
+                                                            &strix::xport::tp_gather::HipPairGather::Link::hint}, tp_turbo);
         tp_placed = tp_on = true;
         std::cout << fwd.tp_receipt() << "\n" << std::flush;
     }
     const auto tp_place = [&] {
         namespace psp = strix::pair::split;
-        auto stages = strix::hy4::tp::decode_stages(c, [&](const std::string& n) { return fwd.tensor_bytes(n); });
+        const bool want_ar85 = hr::tp_allreduce85_enabled(tp_turbo);
+        const bool want_i8 = hr::tp_int8_wire_enabled(tp_turbo);
+        auto stages = want_ar85
+            ? strix::hy4::tp::decode_stages_allreduce_85(c, [&](const std::string& n) { return fwd.tensor_bytes(n); }, false, want_i8)
+            : strix::hy4::tp::decode_stages(c, [&](const std::string& n) { return fwd.tensor_bytes(n); });
         std::vector<double> bpms;
         for (const double g : tp_rates) bpms.push_back(g * 1e6);  // GB/s -> bytes/ms
         const auto n = tp_calib_ms.size();
@@ -1233,7 +1239,7 @@ int run(int argc, char** argv) {
         // trip cost measured now over the gather form the decode runs, agreed by both ranks (identical bits)
         const auto lc = tpg->measure_link();
         const auto trip = strix::pair::tp::trip_cost(lc, tp_trip_us);
-        const auto plan = psp::plan(stages, psp::Pass{}, psp::Costs{bpms, trip, 0.0, false});
+        const auto plan = psp::plan(stages, psp::Pass{}, psp::Costs{bpms, trip, 0.0, want_ar85});
         const bool wins = plan.tensor.admissible && plan.tensor.ms < plan.single.ms;
         std::cout << "tp calibration: one node pass " << std::setprecision(1) << one_ms << " ms measured (" << kTpCalib
                   << " one-node steps, agreed max), stage model " << cal.model_ms << " ms, fixed residual " << cal.fixed_ms << " ms\n"
@@ -1244,8 +1250,8 @@ int run(int argc, char** argv) {
                   << (wins ? "decode on all ranks" : tp_force ? "group loses, forced" : "decode stays on one node (both ranks)") << "\n";
         if (!wins && !tp_force) return;
         fwd.enable_tp(static_cast<std::uint32_t>(tp_rank), {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn,
-                                                            &strix::xport::tp_gather::HipPairGather::Link::hint});
-        if (plan.tensor.trips != fwd.tp_gathers_per_step())
+                                                            &strix::xport::tp_gather::HipPairGather::Link::hint}, tp_turbo);
+        if (want_ar85 == fwd.tp_allreduce85_active() && plan.tensor.trips != fwd.tp_gathers_per_step())
             throw std::logic_error("tp: planner trips differ from the step's gathers");
         tpg->link().reset_counters();
         tp_on = true;
@@ -1272,7 +1278,7 @@ int run(int argc, char** argv) {
             const auto lc = tpg->measure_link();
             trip_ms = strix::pair::tp::trip_cost(lc, tp_trip_us).latency_ms;
             fwd.enable_tp(rank, {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn,
-                                 &strix::xport::tp_gather::HipPairGather::Link::hint});
+                                 &strix::xport::tp_gather::HipPairGather::Link::hint}, tp_turbo);
             std::cout << fwd.tp_receipt() << "\ntp link cost: " << lc.describe() << "\n";
             // the round message is host control on the pair link, after the last pass (no device copy, shared form)
             auto* gather = tpg.get();
