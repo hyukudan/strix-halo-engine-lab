@@ -316,7 +316,7 @@ void ReplicaProxy::admit_distinct_workers() {
     if (config_.allow_heterogeneous) {
         const bool published_model = std::any_of(states.begin(), states.end(),
             [](const ReplicaState& state) { return !state.model_id.empty(); });
-        if (published_model) {
+        if (published_model || config_.cluster) {
             for (std::size_t r = 0; r < states.size(); ++r) {
                 if (states[r].model_id.empty())
                     throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report model");
@@ -326,6 +326,23 @@ void ReplicaProxy::admit_distinct_workers() {
                         " (model differs)");
             }
             model = states.front().model_id;
+        }
+        if (config_.cluster) {
+            for (std::size_t r = 0; r < states.size(); ++r) {
+                if (states[r].execution_identity.empty())
+                    throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report execution_identity");
+            }
+            for (std::size_t r = 0; r < states.size(); ++r) {
+                if (states[r].cluster.group.empty()) continue;
+                for (std::size_t j = r + 1; j < states.size(); ++j) {
+                    if (states[j].cluster.group != states[r].cluster.group) continue;
+                    if (states[j].execution_identity != states[r].execution_identity)
+                        throw std::invalid_argument(replica_label(config_.replicas[j]) +
+                            " executes a different pack, tier, numerical profile or lever set than " +
+                            replica_label(config_.replicas[r]) + " in cluster group '" + states[r].cluster.group +
+                            "' (execution_identity differs)");
+                }
+            }
         }
     } else {
         // One execution per placement: a request must return the same tokens whichever worker serves it. A pair launch
@@ -344,17 +361,28 @@ void ReplicaProxy::admit_distinct_workers() {
             execution = states.front().execution_identity;
         }
     }
+    std::vector<AdmittedGroupRole> roles;
+    bool has_group = false;
     if (config_.cluster) {
         if (!config_.allow_heterogeneous && execution != config_.cluster->execution_identity)
             throw std::invalid_argument("adaptive cluster: calibration does not match worker execution_identity");
         if (!cluster_members_compatible(*config_.cluster, states))
             throw std::invalid_argument("adaptive cluster: incompatible worker group, ranks or tier");
-        admitted_group_ = states.front().cluster.group;
-        first_rank_ = states.front().cluster.rank;
+        roles.resize(states.size());
+        for (std::size_t r = 0; r < states.size(); ++r) {
+            roles[r].group = states[r].cluster.group;
+            roles[r].rank = states[r].cluster.rank;
+            if (!roles[r].group.empty()) {
+                roles[r].execution_identity = states[r].execution_identity;
+                has_group = true;
+            }
+        }
     }
     ++status_sweep_;
     admitted_execution_ = std::move(execution);
     admitted_model_ = std::move(model);
+    admitted_roles_ = std::move(roles);
+    has_admitted_group_ = has_group;
     connect_hosts_ = std::move(connect_hosts);
     states_ = std::move(states);
 }
@@ -399,17 +427,6 @@ void ReplicaProxy::refresh() {
     // Publish one sweep together so a changed identity cannot temporarily add a duplicate load slot.
     const std::lock_guard lock(mutex_);
     ++status_sweep_;
-    if (config_.cluster) {
-        const auto& first = next.front().cluster;
-        if (!cluster_members_compatible(*config_.cluster, next) || first.group != admitted_group_ ||
-            (!admitted_group_.empty() && (first.rank != first_rank_ ||
-                std::any_of(next.begin(), next.end(), [&](const auto& worker) {
-                    return !worker.healthy ||
-                        (!config_.allow_heterogeneous && worker.execution_identity != admitted_execution_) ||
-                        worker.worker_instance_id.empty();
-                }))))
-            for (auto& worker : next) worker.healthy = false;
-    }
     for (std::size_t r = 0; r < next.size(); ++r) {
         auto& state = next[r];
         const auto& id = state.worker_instance_id;
@@ -421,6 +438,54 @@ void ReplicaProxy::refresh() {
         // or with the admitted model in opt-in heterogeneous mode.
         if (!admitted_execution_.empty() && state.execution_identity != admitted_execution_) state.healthy = false;
         if (!admitted_model_.empty() && state.model_id != admitted_model_) state.healthy = false;
+        if (config_.cluster && config_.allow_heterogeneous && state.execution_identity.empty()) state.healthy = false;
+    }
+    if (config_.cluster) {
+        if (admitted_roles_.size() != next.size()) {
+            for (auto& worker : next) worker.healthy = false;
+        } else {
+            // Standalone workers must remain standalone (cannot silently join a group on refresh).
+            for (std::size_t r = 0; r < next.size(); ++r) {
+                if (admitted_roles_[r].group.empty() && !next[r].cluster.group.empty()) {
+                    next[r].healthy = false;
+                    next[r].cluster = {};
+                }
+            }
+            // Validate each admitted cluster group independently: exact (group, rank, tier, execution_identity)
+            // immutability and health for every member (including followers 1..K-1), without letting an unhealthy
+            // standalone worker mark a healthy TP group unhealthy.
+            std::vector<bool> checked_group(next.size(), false);
+            for (std::size_t r = 0; r < next.size(); ++r) {
+                if (checked_group[r] || admitted_roles_[r].group.empty()) continue;
+                const auto& group = admitted_roles_[r].group;
+                std::vector<std::size_t> members;
+                bool group_ok = true;
+                for (std::size_t j = r; j < next.size(); ++j) {
+                    if (admitted_roles_[j].group != group) continue;
+                    checked_group[j] = true;
+                    members.push_back(j);
+                    const auto& w = next[j];
+                    if (!w.healthy || w.cluster.group != admitted_roles_[j].group ||
+                        w.cluster.rank != admitted_roles_[j].rank || w.cluster.tier != config_.cluster->tier ||
+                        w.execution_identity != admitted_roles_[j].execution_identity) {
+                        group_ok = false;
+                    }
+                }
+                if (!group_ok) {
+                    for (const std::size_t m : members) {
+                        next[m].healthy = false;
+                        next[m].cluster = {};
+                    }
+                }
+            }
+            if (!cluster_members_compatible(*config_.cluster, next)) {
+                for (auto& worker : next) worker.healthy = false;
+            }
+        }
+    }
+    for (std::size_t r = 0; r < next.size(); ++r) {
+        auto& state = next[r];
+        const auto& id = state.worker_instance_id;
         const bool replaced = states_[r].worker_instance_id != id;
         if ((states_[r].healthy && !state.healthy) || replaced) router_.forget(r);
         if (states_[r].healthy != state.healthy || replaced) ++generations_[r];
@@ -468,6 +533,9 @@ Json ReplicaProxy::status() const {
         if (!s.execution_identity.empty()) row.set("execution_identity", Json(s.execution_identity));
         if (!admitted_execution_.empty() && s.execution_identity != admitted_execution_)
             row.set("refusal", Json("execution_identity differs from the admitted workers"));
+        else if (r < admitted_roles_.size() && !admitted_roles_[r].execution_identity.empty() &&
+                 s.execution_identity != admitted_roles_[r].execution_identity)
+            row.set("refusal", Json("execution_identity differs from the admitted cluster group"));
         else if (!admitted_model_.empty() && s.model_id != admitted_model_)
             row.set("refusal", Json("model differs from the admitted workers"));
         row.set("capacity", std::move(capacity));
@@ -661,6 +729,9 @@ ReplicaProxy::Placed ReplicaProxy::place(RouteRequest& route, std::uint64_t excl
 #endif
             placed.generation = generations_[placed.replica];
             placed.expect_worker = states_[placed.replica].worker_instance_id;
+            placed.expect_execution = !admitted_execution_.empty()
+                ? admitted_execution_
+                : (config_.cluster ? states_[placed.replica].execution_identity : std::string{});
             if (config_.cluster && route.holds_slot) {
                 placed.mode = router_.cluster_counters().last.mode;
                 placed.group = states_[placed.replica].cluster.group;
@@ -684,7 +755,7 @@ ReplicaProxy::Placed ReplicaProxy::place(RouteRequest& route, std::uint64_t excl
 }
 
 HttpClientRequest ReplicaProxy::outgoing(const HttpRequest& request, std::size_t replica,
-    const std::string& expect_worker) const {
+    const std::string& expect_worker, const std::string& expect_execution) const {
     HttpClientRequest out;
     out.host = config_.replicas[replica].host;
     out.port = config_.replicas[replica].port;
@@ -703,7 +774,7 @@ HttpClientRequest ReplicaProxy::outgoing(const HttpRequest& request, std::size_t
     // here and executes the admitted identity, and refuses (409 + x-strix-refusal) before any work otherwise.
     // This covers a restart or replacement at the same socket between status sweeps.
     if (!expect_worker.empty()) out.headers.emplace_back(std::string(kExpectWorkerHeader), expect_worker);
-    if (!admitted_execution_.empty()) out.headers.emplace_back(std::string(kExpectExecutionHeader), admitted_execution_);
+    if (!expect_execution.empty()) out.headers.emplace_back(std::string(kExpectExecutionHeader), expect_execution);
     return out;
 }
 
@@ -720,14 +791,20 @@ void ReplicaProxy::delete_session(const HttpRequest& request, HttpResponseWriter
         std::size_t replica;
         std::uint64_t generation;
         std::string expect_worker;
+        std::string expect_execution;
     };
     std::vector<Target> targets;
     std::size_t holder = kNoReplica;
     {
         const std::lock_guard lock(mutex_);
         holder = router_.session_replica(session);
-        for (std::size_t r = 0; r < states_.size(); ++r)
-            if (states_[r].healthy) targets.push_back({r, generations_[r], states_[r].worker_instance_id});
+        for (std::size_t r = 0; r < states_.size(); ++r) {
+            if (!states_[r].healthy) continue;
+            const std::string expect_exec = !admitted_execution_.empty()
+                ? admitted_execution_
+                : (config_.cluster ? states_[r].execution_identity : std::string{});
+            targets.push_back({r, generations_[r], states_[r].worker_instance_id, expect_exec});
+        }
     }
     if (targets.empty()) {
         ++unplaced_;
@@ -744,7 +821,7 @@ void ReplicaProxy::delete_session(const HttpRequest& request, HttpResponseWriter
     std::string failure;
     // One replica after the other, to the end: a client that leaves does not stop a delete half way.
     for (const auto& target : targets) {
-        const auto out = outgoing(request, target.replica, target.expect_worker);
+        const auto out = outgoing(request, target.replica, target.expect_worker, target.expect_execution);
         Answer answer;
         answer.replica = target.replica;
         bool refused = false, unverified = false;
@@ -831,15 +908,33 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
     {
         const std::lock_guard lock(mutex_);
         kv_per_token = kv_bytes_per_token();
-        if (generates_tokens && config_.cluster && !admitted_group_.empty() && route.session_key.empty() &&
+        if (generates_tokens && config_.cluster && has_admitted_group_ && route.session_key.empty() &&
             !route.media_parts && route.prompt_tokens && route.prompt_tokens < config_.cluster->long_prefill_tokens) {
             batch.estimated_tokens = route.estimated_tokens;
-            bool idle = true;
-            for (std::size_t r = 0; r < states_.size(); ++r) {
+            const auto worker_idle = [&](std::size_t r) {
                 const auto& s = states_[r];
-                idle &= s.healthy && !s.capacity.slots_busy && !s.capacity.queue_depth && !router_.inflight(r);
+                return s.healthy && !s.capacity.slots_busy && !s.capacity.queue_depth && !router_.inflight(r);
+            };
+            bool any_healthy_busy = false;
+            for (std::size_t r = 0; r < states_.size(); ++r) {
+                if (states_[r].healthy && !worker_idle(r)) { any_healthy_busy = true; break; }
             }
-            if (idle) batch.gather = std::chrono::milliseconds(config_.cluster->arrival_gather_ms);
+            bool any_group_ready = false;
+            if (!any_healthy_busy && admitted_roles_.size() == states_.size()) {
+                std::vector<bool> checked(states_.size(), false);
+                for (std::size_t r = 0; r < states_.size(); ++r) {
+                    if (checked[r] || admitted_roles_[r].group.empty()) continue;
+                    const auto& g = admitted_roles_[r].group;
+                    bool all_idle = true;
+                    for (std::size_t j = r; j < states_.size(); ++j) {
+                        if (admitted_roles_[j].group != g) continue;
+                        checked[j] = true;
+                        all_idle &= worker_idle(j);
+                    }
+                    if (all_idle) { any_group_ready = true; break; }
+                }
+            }
+            if (any_group_ready) batch.gather = std::chrono::milliseconds(config_.cluster->arrival_gather_ms);
         }
         if (max_queued == ReplicaProxyConfig::kAutoMaxQueued) {
             std::uint64_t slots = 0;
@@ -904,7 +999,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             }
             ~Placement() { release(); }
         } placement{*this, replica, route};
-        auto out = outgoing(request, replica, expect_worker);
+        auto out = outgoing(request, replica, expect_worker, placed.expect_execution);
         if (!placed.ownership.empty()) {
             out.headers.emplace_back(std::string(kClusterOwnershipHeader), placed.ownership);
             out.headers.emplace_back(std::string(kClusterPeerHeader), placed.peer);

@@ -170,12 +170,32 @@ bool cluster_members_compatible(const ClusterPolicy& policy, std::span<const Rep
         return states.size() == 1U && states.front().cluster.group.empty();
     }
     if (states.size() < 2U || states.size() > ReplicaRouter::kMaxReplicas) return false;
+    // Enforce distinct non-empty worker_instance_id across ALL workers (not just within each group).
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        if (states[i].worker_instance_id.empty()) continue;
+        for (std::size_t j = i + 1; j < states.size(); ++j) {
+            if (states[i].worker_instance_id == states[j].worker_instance_id) return false;
+        }
+    }
+    // If any healthy worker publishes model_id, all healthy workers must match it.
+    std::string_view common_model;
+    for (const auto& s : states) {
+        if (!s.healthy || s.model_id.empty()) continue;
+        if (common_model.empty()) common_model = s.model_id;
+        else if (s.model_id != common_model) return false;
+    }
+    if (!common_model.empty()) {
+        for (const auto& s : states) {
+            if (s.healthy && s.model_id != common_model) return false;
+        }
+    }
     const bool any_group = std::any_of(states.begin(), states.end(),
         [](const ReplicaState& s) { return !s.cluster.group.empty(); });
     if (!any_group) return true;
 
     // Validate each non-empty lockstep/TP group independently: every group must have
-    // size >= 2, matching tier, contiguous unique ranks 0..(size-1), and distinct instances.
+    // size >= 2, matching tier, non-empty matching execution_identity, non-empty distinct
+    // worker_instance_id, and contiguous unique ranks 0..(size-1).
     std::vector<bool> visited(states.size(), false);
     for (std::size_t i = 0; i < states.size(); ++i) {
         if (visited[i] || states[i].cluster.group.empty()) continue;
@@ -188,16 +208,16 @@ bool cluster_members_compatible(const ClusterPolicy& policy, std::span<const Rep
             }
         }
         if (members.size() < 2U) return false;
+        const auto& group_exec = states[members.front()].execution_identity;
+        if (group_exec.empty()) return false;
         std::uint64_t rank_mask = 0;
-        for (std::size_t a = 0; a < members.size(); ++a) {
-            const auto& sa = states[members[a]];
+        for (const std::size_t m : members) {
+            const auto& sa = states[m];
+            if (sa.worker_instance_id.empty() || sa.execution_identity != group_exec) return false;
             if (sa.cluster.tier != policy.tier || sa.cluster.rank >= members.size()) return false;
             const std::uint64_t bit = 1ULL << sa.cluster.rank;
             if (rank_mask & bit) return false;
             rank_mask |= bit;
-            for (std::size_t b = a + 1; b < members.size(); ++b) {
-                if (sa.worker_instance_id == states[members[b]].worker_instance_id) return false;
-            }
         }
         const std::uint64_t expected_ranks =
             members.size() == 64U ? ~std::uint64_t{0} : ((1ULL << members.size()) - 1ULL);
@@ -248,7 +268,8 @@ ReplicaRouter::ReplicaRouter(std::size_t replicas, const ReplicaRouterOptions& o
       ewma_decode_(replicas), ewma_prefill_(replicas),
       sessions_(options.affinity_entries), chains_(options.affinity_entries),
       session_ways_(std::clamp<std::size_t>(options.affinity_entries, 1U, kSessionWays)),
-      prefix_ways_(std::clamp<std::size_t>(options.affinity_entries, 1U, kPrefixWays)) {
+      prefix_ways_(std::clamp<std::size_t>(options.affinity_entries, 1U, kPrefixWays)),
+      group_ownership_(replicas), member_leader_(replicas, kNoReplica) {
     if (replicas == 0 || replicas > kMaxReplicas) throw std::invalid_argument("replica router: 1..64 replicas");
     if (options.cluster) {
         validate_cluster_policy(*options.cluster);
@@ -363,10 +384,12 @@ void ReplicaRouter::clear_chain(std::uint64_t key, std::size_t replica) noexcept
 }
 
 void ReplicaRouter::observe_ownership(std::size_t leader, bool joint, std::uint64_t epoch) noexcept {
-    if (confirmed_epoch_ && epoch <= *confirmed_epoch_) return;
-    confirmed_epoch_ = epoch;
-    joint_leader_ = joint ? leader : kNoReplica;
-    if (!joint) split_at_ = std::chrono::steady_clock::now();
+    if (leader >= group_ownership_.size()) return;
+    auto& state = group_ownership_[leader];
+    if (state.confirmed_epoch && epoch <= *state.confirmed_epoch) return;
+    state.confirmed_epoch = epoch;
+    state.joint = joint;
+    if (!joint) state.split_at = std::chrono::steady_clock::now();
 }
 
 void ReplicaRouter::confirm_ownership(std::size_t leader, bool joint, std::uint64_t epoch) noexcept {
@@ -385,42 +408,61 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
     const std::lock_guard lock(mutex_);
     const std::size_t n = inflight_.size();
     const auto* policy = options_.cluster ? &*options_.cluster : nullptr;
-    // Track lockstep/TP group consistency across N workers (supports N == 2 pairs and N >= 3 cliques).
-    std::uint64_t group_mask = 0;
-    std::size_t group_leader = kNoReplica;
-    bool grouped = false;
-    bool consistent = false;
+    // Track lockstep/TP group consistency across all disjoint groups (supports pairs, cliques, and multi-group topologies).
+    struct GroupInfo {
+        std::string_view name;
+        std::uint64_t mask = 0;
+        std::size_t leader = kNoReplica;
+        bool consistent = false;
+    };
+    std::vector<GroupInfo> groups;
+    std::array<int, kMaxReplicas> worker_group{};
+    worker_group.fill(-1);
+    std::uint64_t inconsistent_group_mask = 0;
+    const std::uint64_t all_workers_mask = n == kMaxReplicas ? ~std::uint64_t{0} : ((1ULL << n) - 1ULL);
     if (policy && n >= 2U && cluster_members_compatible(*policy, states)) {
-        std::string_view primary_group;
         for (std::size_t r = 0; r < n; ++r) {
-            if (!states[r].cluster.group.empty()) { primary_group = states[r].cluster.group; break; }
-        }
-        if (!primary_group.empty()) {
-            grouped = true;
+            if (states[r].cluster.group.empty()) {
+                member_leader_[r] = kNoReplica;
+                continue;
+            }
+            if (worker_group[r] != -1) continue;
+            const int gidx = static_cast<int>(groups.size());
+            GroupInfo info;
+            info.name = states[r].cluster.group;
+            info.consistent = true;
             std::optional<std::uint64_t> epoch;
             bool all_joint = false;
             bool first_member = true;
-            consistent = true;
-            for (std::size_t r = 0; r < n; ++r) {
-                if (states[r].cluster.group != primary_group) continue;
-                group_mask |= 1ULL << r;
-                if (states[r].cluster.rank == 0) group_leader = r;
-                if (!states[r].ownership_epoch) {
-                    consistent = false;
+            for (std::size_t j = r; j < n; ++j) {
+                if (states[j].cluster.group != info.name) continue;
+                worker_group[j] = gidx;
+                info.mask |= 1ULL << j;
+                if (states[j].cluster.rank == 0) info.leader = j;
+                if (!states[j].ownership_epoch) {
+                    info.consistent = false;
                 } else if (first_member) {
-                    epoch = states[r].ownership_epoch;
-                    all_joint = states[r].joint;
+                    epoch = states[j].ownership_epoch;
+                    all_joint = states[j].joint;
                     first_member = false;
-                } else if (states[r].ownership_epoch != epoch || states[r].joint != all_joint) {
-                    consistent = false;
+                } else if (states[j].ownership_epoch != epoch || states[j].joint != all_joint) {
+                    info.consistent = false;
                 }
             }
-            if (group_leader == kNoReplica) consistent = false;
-            if (consistent) observe_ownership(group_leader, all_joint, *epoch);
+            if (info.leader == kNoReplica) info.consistent = false;
+            for (std::size_t j = r; j < n; ++j) {
+                if (worker_group[j] == gidx) member_leader_[j] = info.leader;
+            }
+            if (info.consistent) observe_ownership(info.leader, all_joint, *epoch);
+            else inconsistent_group_mask |= info.mask;
+            groups.push_back(info);
         }
     }
+    const bool whole_cluster_group = groups.size() == 1U && groups.front().mask == all_workers_mask;
     const auto shadow = [&](std::size_t r) {
-        return consistent && ((group_mask >> r) & 1U) && states[r].joint && states[r].cluster.rank > 0 &&
+        const int gidx = worker_group[r];
+        return gidx >= 0 && groups[static_cast<std::size_t>(gidx)].consistent &&
+            states[r].joint && states[r].cluster.rank > 0 &&
             states[r].ownership_epoch && states[r].capacity.shadow_epoch == *states[r].ownership_epoch;
     };
     const auto load = [&](std::size_t r) -> std::uint64_t {
@@ -437,7 +479,14 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
     const auto candidate = [&](std::size_t r) {
         return states[r].healthy && !((excluded >> r) & 1U) &&
             (!policy || (!states[r].worker_instance_id.empty() &&
-                         (options_.allow_heterogeneous || states[r].execution_identity == policy->execution_identity)));
+                         (options_.allow_heterogeneous ? !states[r].execution_identity.empty()
+                                                       : states[r].execution_identity == policy->execution_identity)));
+    };
+    const auto local_capable = [&](std::size_t r) -> bool {
+        if (!policy || policy->curve.worker_local_ms.empty()) return true;
+        if (r >= policy->curve.worker_local_ms.size()) return false;
+        const auto& wc = policy->curve.worker_local_ms[r];
+        return !wc.empty() && std::isfinite(wc.front()) && wc.front() > 0.0;
     };
     // A request that holds no slot (a control request) is outside the cap, the KV credit and every ledger.
     const bool holds = request.holds_slot;
@@ -459,10 +508,20 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         const auto held = without_own_reservations ? 0U : std::min(free, reserved_kv_outstanding(r));
         return required <= free - held;
     };
-    const auto usable = [&](std::size_t r) { return candidate(r) && slot_free(r) && kv_fits(r, false); };
-    // Healthy, and only work already admitted stands in the way: a completion can make it usable.
+    const auto slot_and_kv_ready = [&](std::size_t r) {
+        return candidate(r) && slot_free(r) && kv_fits(r, false);
+    };
+    const auto usable = [&](std::size_t r) {
+        if (!slot_and_kv_ready(r)) return false;
+        if (holds && policy) {
+            if (!local_capable(r)) return false;
+            if (!whole_cluster_group && ((inconsistent_group_mask >> r) & 1U)) return false;
+        }
+        return true;
+    };
+    // Healthy, local-capable, and only work or a transient group transition stands in the way.
     const auto waits_for_capacity = [&](std::size_t r) {
-        return options_.slot_cap && holds && candidate(r) && !usable(r) && kv_fits(r, true);
+        return options_.slot_cap && holds && candidate(r) && local_capable(r) && !usable(r) && kv_fits(r, true);
     };
     const auto refused = [&](bool saturated) {
         last_reason_ = saturated ? RouteReason::saturated : RouteReason::none;
@@ -802,84 +861,113 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         }
         demand.prefill_pressure |= price.uncached_tokens >= policy->long_prefill_tokens;
         if (!cluster_members_compatible(*policy, states)) return refused(false);
-        std::size_t leader = kNoReplica;
-        if (grouped) {
+        if (whole_cluster_group) {
             bool all_group_candidates = true;
             for (std::size_t r = 0; r < n; ++r) {
-                if (!((group_mask >> r) & 1U)) continue;
-                all_group_candidates &= candidate(r);
+                if ((groups.front().mask >> r) & 1U) all_group_candidates &= candidate(r);
             }
-            const bool whole_cluster_group =
-                group_mask == (n == kMaxReplicas ? ~std::uint64_t{0} : ((1ULL << n) - 1ULL));
-            if (!all_group_candidates && whole_cluster_group) return refused(false);
-            if (!consistent && whole_cluster_group) return refused(true); // sweep straddled a transition
-            if (all_group_candidates && consistent) {
-                leader = group_leader;
-                demand.pair_active = joint_leader_ == leader && inflight_[leader] > 0;
-                if (drain && drain->batch_size > 1 && !request.local_only && !demand.prefill_pressure &&
-                    request.session_key.empty() && !request.media_parts && price.prefix_saved_ms <= 0)
-                    demand.batch_size = drain->batch_size;
-                // Account for joint lanes on shadows without counting them a
-                // second time in C. At split the old shadow may be retired in place.
-                const auto fits_batch = [&](std::size_t r) {
-                    const auto need = estimated_kv_bytes(request, states[r]);
-                    if (!need) return true;
-                    const auto free = free_kv(r).value_or(0);
-                    auto outstanding = r == leader ? 0U : reserved_kv_bytes_[leader];
-                    if (shadow(r) && confirmed_epoch_ == states[r].ownership_epoch)
-                        outstanding -= std::min(outstanding, states[r].capacity.shadow_kv_bytes);
-                    return outstanding <= free && need <= (free - outstanding) / demand.batch_size;
-                };
-                bool peers_idle = true;
-                bool peers_zero_load = true;
-                bool group_usable = usable(leader) && fits_batch(leader);
-                bool group_exact = states[leader].cluster.exact;
-                bool group_can_split = states[leader].cluster.can_split;
-                std::uint64_t min_group_slots = std::min(std::uint64_t{states[leader].cluster.lockstep_slots},
-                                                         states[leader].capacity.slots_total);
-                for (std::size_t r = 0; r < n; ++r) {
-                    if (r == leader || !((group_mask >> r) & 1U)) continue;
-                    peers_idle &= idle(r);
-                    peers_zero_load &= load(r) == 0U;
-                    group_usable &= usable(r) && fits_batch(r);
-                    group_exact &= states[r].cluster.exact;
-                    group_can_split &= states[r].cluster.can_split;
-                    min_group_slots = std::min({min_group_slots, std::uint64_t{states[r].cluster.lockstep_slots},
-                                                states[r].capacity.slots_total});
+            if (!all_group_candidates) return refused(false);
+            if (!groups.front().consistent) return refused(true); // sweep straddled a transition
+        }
+        ClusterDecision decision;
+        bool has_decision = false;
+        std::size_t lockstep_leader = kNoReplica;
+        bool has_lockstep = false;
+        for (std::size_t gidx = 0; gidx < groups.size(); ++gidx) {
+            const auto& g = groups[gidx];
+            bool all_group_candidates = true;
+            for (std::size_t r = 0; r < n; ++r) {
+                if ((g.mask >> r) & 1U) all_group_candidates &= candidate(r);
+            }
+            if (!all_group_candidates || !g.consistent) continue;
+            const std::size_t leader = g.leader;
+            const auto& own = group_ownership_[leader];
+            ClusterDemand group_demand = demand;
+            group_demand.pair_active = own.joint && inflight_[leader] > 0;
+            if (drain && drain->batch_size > 1 && !request.local_only && !group_demand.prefill_pressure &&
+                request.session_key.empty() && !request.media_parts && price.prefix_saved_ms <= 0)
+                group_demand.batch_size = drain->batch_size;
+            // Account for joint lanes on shadows without counting them a
+            // second time in C. At split the old shadow may be retired in place.
+            const auto fits_batch = [&](std::size_t r) {
+                const auto need = estimated_kv_bytes(request, states[r]);
+                if (!need) return true;
+                const auto free = free_kv(r).value_or(0);
+                auto outstanding = r == leader ? 0U : reserved_kv_bytes_[leader];
+                if (shadow(r) && own.confirmed_epoch == states[r].ownership_epoch)
+                    outstanding -= std::min(outstanding, states[r].capacity.shadow_kv_bytes);
+                return outstanding <= free && need <= (free - outstanding) / group_demand.batch_size;
+            };
+            bool peers_idle = true;
+            bool peers_zero_load = true;
+            bool group_usable = slot_and_kv_ready(leader) && fits_batch(leader);
+            bool group_exact = states[leader].cluster.exact;
+            bool group_can_split = states[leader].cluster.can_split;
+            std::uint64_t min_group_slots = std::min(std::uint64_t{states[leader].cluster.lockstep_slots},
+                                                     states[leader].capacity.slots_total);
+            for (std::size_t r = 0; r < n; ++r) {
+                if (r == leader || !((g.mask >> r) & 1U)) continue;
+                peers_idle &= idle(r);
+                peers_zero_load &= load(r) == 0U;
+                group_usable &= slot_and_kv_ready(r) && fits_batch(r);
+                group_exact &= states[r].cluster.exact;
+                group_can_split &= states[r].cluster.can_split;
+                min_group_slots = std::min({min_group_slots, std::uint64_t{states[r].cluster.lockstep_slots},
+                                            states[r].capacity.slots_total});
+            }
+            const bool owned = group_demand.requests == 1 ||
+                (group_demand.pair_active && peers_zero_load && load(leader) == inflight_[leader]);
+            const bool rejoining = group_demand.requests == 1 && !own.joint;
+            const bool dwell = std::chrono::steady_clock::now() - own.split_at >=
+                std::chrono::milliseconds(policy->rejoin_dwell_ms);
+            const bool rejoin_ok = !rejoining || cluster_rejoin_worthwhile(*policy,
+                {generation_work(request, options_.default_generation_tokens), price.prefix_saved_ms, peers_idle, dwell});
+            const bool pair_eligible = !request.local_only && owned && group_usable &&
+                group_demand.priced_width() <= min_group_slots &&
+                (reason != RouteReason::session || chosen == leader);
+            group_demand.lockstep_capable = pair_eligible && rejoin_ok;
+            group_demand.lockstep_eligible_mask = group_demand.lockstep_capable ? g.mask : 0U;
+            group_demand.ring_prefill_capable = pair_eligible && (!rejoining || (peers_idle && dwell));
+            group_demand.lockstep_exact = group_exact;
+            group_demand.can_split = group_can_split;
+
+            auto cand = choose_cluster_mode(*policy, group_demand);
+            if (cand.mode == Mode::lockstep_pair && cand.tp_mask == g.mask) {
+                const bool better = !has_lockstep || cand.pair_ms < decision.pair_ms ||
+                    (cand.pair_ms == decision.pair_ms &&
+                     (cand.tp_size < decision.tp_size ||
+                      (cand.tp_size == decision.tp_size && cand.tp_mask < decision.tp_mask)));
+                if (better) {
+                    decision = cand;
+                    lockstep_leader = leader;
+                    has_lockstep = true;
+                    has_decision = true;
                 }
-                const bool owned = demand.requests == 1 ||
-                    (demand.pair_active && peers_zero_load && load(leader) == inflight_[leader]);
-                const bool rejoining = demand.requests == 1 && joint_leader_ == kNoReplica;
-                const bool dwell = std::chrono::steady_clock::now() - split_at_ >=
-                    std::chrono::milliseconds(policy->rejoin_dwell_ms);
-                const bool rejoin_ok = !rejoining || cluster_rejoin_worthwhile(*policy,
-                    {generation_work(request, options_.default_generation_tokens), price.prefix_saved_ms, peers_idle, dwell});
-                const bool pair_eligible = !request.local_only && owned && group_usable &&
-                    demand.priced_width() <= min_group_slots &&
-                    (reason != RouteReason::session || chosen == leader);
-                demand.lockstep_capable = pair_eligible && rejoin_ok;
-                demand.lockstep_eligible_mask = demand.lockstep_capable ? group_mask : 0U;
-                demand.ring_prefill_capable = pair_eligible && (!rejoining || (peers_idle && dwell));
-                demand.lockstep_exact = group_exact;
-                demand.can_split = group_can_split;
+            } else if (!has_lockstep) {
+                const bool is_chosen_group = worker_group[chosen] == static_cast<int>(gidx);
+                if (!has_decision || (cand.prefill_ring && !decision.prefill_ring) ||
+                    (is_chosen_group && !decision.prefill_ring)) {
+                    decision = cand;
+                    has_decision = true;
+                }
             }
         }
-        auto decision = choose_cluster_mode(*policy, demand);
+        if (!has_decision) decision = choose_cluster_mode(*policy, demand);
         if (request.local_only) decision.reason = "joint_admission_declined";
-        if (decision.mode == Mode::lockstep_pair) {
-            if (decision.tp_mask != 0 && (leader == kNoReplica || !((decision.tp_mask >> leader) & 1U))) {
-                for (std::size_t r = 0; r < n; ++r) {
-                    if ((decision.tp_mask >> r) & 1U) { leader = r; break; }
-                }
-            }
-            chosen = leader;
+        if (decision.mode == Mode::lockstep_pair && has_lockstep && lockstep_leader != kNoReplica) {
+            chosen = lockstep_leader;
             if (reason == RouteReason::prefix) reason = RouteReason::load;
         } else {
-            // No live multi-lane reshuffle. Wait for a legal boundary, then
-            // place the newcomer on the released peer whenever possible.
-            if (joint_leader_ != kNoReplica && inflight_[joint_leader_] > 1) {
-                if (drain) drain->requested = 1ULL << joint_leader_;
-                return refused(true);
+            // No live multi-lane reshuffle within a group currently executing a multi-lane joint cohort.
+            // Wait for a legal boundary, then place the newcomer on the released peer whenever possible.
+            const int chosen_gidx = worker_group[chosen];
+            if (chosen_gidx >= 0) {
+                const std::size_t g_leader = groups[static_cast<std::size_t>(chosen_gidx)].leader;
+                if (g_leader < group_ownership_.size() && group_ownership_[g_leader].joint &&
+                    inflight_[g_leader] > 1) {
+                    if (drain) drain->requested = 1ULL << g_leader;
+                    return refused(true);
+                }
             }
         }
         decision.selected = chosen;
@@ -960,8 +1048,9 @@ void ReplicaRouter::finished(std::size_t replica, const RouteRequest& request, c
 void ReplicaRouter::forget(std::size_t replica) noexcept {
     const std::lock_guard lock(mutex_);
     if (replica >= inflight_.size()) return;
-    confirmed_epoch_.reset();
-    joint_leader_ = kNoReplica;
+    const std::size_t leader = member_leader_[replica];
+    if (leader < group_ownership_.size()) group_ownership_[leader] = GroupOwnership{};
+    group_ownership_[replica] = GroupOwnership{};
     for (auto& s : sessions_) if (s.replica_plus_one == replica + 1U) s = Session{};
     for (auto& c : chains_) {
         c.mask &= ~(1ULL << replica);

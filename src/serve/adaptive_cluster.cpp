@@ -467,19 +467,31 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
     };
 
     if (!p.curve.tp_cliques.empty()) {
-        const std::uint64_t eval_mask = lockstep_mask ? lockstep_mask : active_mask;
-        for (const auto& clique : p.curve.tp_cliques) {
-            if ((clique.member_mask & eval_mask) != clique.member_mask) continue;
-            consider_clique(clique.member_mask, clique.step_ms, d.lockstep_capable);
+        if (d.lockstep_eligible_mask != 0) {
+            // A bound runtime cluster.group is all-or-nothing: match only the exact group mask.
+            if (lockstep_mask == d.lockstep_eligible_mask && std::popcount(lockstep_mask) >= 2) {
+                for (const auto& clique : p.curve.tp_cliques) {
+                    if (clique.member_mask != lockstep_mask) continue;
+                    consider_clique(clique.member_mask, clique.step_ms, d.lockstep_capable);
+                }
+            }
+        } else {
+            const std::uint64_t eval_mask = lockstep_mask ? lockstep_mask : active_mask;
+            for (const auto& clique : p.curve.tp_cliques) {
+                if ((clique.member_mask & eval_mask) != clique.member_mask) continue;
+                consider_clique(clique.member_mask, clique.step_ms, d.lockstep_capable);
+            }
         }
         if (!best_clique_curve && !d.lockstep_capable && !p.curve.lockstep_ms.empty()) {
             best_clique_ms = at(p.curve.lockstep_ms, priced);
         }
     } else {
-        const std::uint64_t mask = lockstep_mask ? lockstep_mask : active_mask;
+        const std::uint64_t mask = d.lockstep_eligible_mask
+            ? (lockstep_mask == d.lockstep_eligible_mask ? lockstep_mask : 0U)
+            : (lockstep_mask ? lockstep_mask : active_mask);
         if (std::popcount(mask) >= 2) {
             consider_clique(mask, p.curve.lockstep_ms, false);
-        } else {
+        } else if (!d.lockstep_capable) {
             best_clique_ms = at(p.curve.lockstep_ms, priced);
         }
     }
@@ -502,8 +514,9 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
             const auto inflight_of = [&](std::size_t r) -> std::uint64_t {
                 return r < d.worker_inflight.size() ? d.worker_inflight[r] : 0U;
             };
-            if (d.decode_busy_mask != 0) {
-                d_mask = d.decode_busy_mask & local_capable_mask;
+            const std::uint64_t busy_local_mask = d.decode_busy_mask & local_capable_mask;
+            if (busy_local_mask != 0) {
+                d_mask = busy_local_mask;
                 const std::uint64_t idle_candidates =
                     (d.prefill_capable_mask ? d.prefill_capable_mask : local_capable_mask) &
                     local_capable_mask & ~d_mask;
@@ -522,8 +535,6 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
                         if (better) best_p = r;
                     }
                     p_mask = 1ULL << best_p;
-                    d_mask = local_capable_mask & ~p_mask;
-                } else if (d_mask == 0) {
                     d_mask = local_capable_mask & ~p_mask;
                 }
             } else if (d.prefill_capable_mask != 0 &&

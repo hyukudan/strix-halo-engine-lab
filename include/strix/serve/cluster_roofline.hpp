@@ -60,15 +60,62 @@ namespace detail {
     if (total_cap + 1e-12 < 1.0) return false;
 
     if (split_units > 0U) {
-        const auto shares = pair::tp::fractions(pair::tp::split_units(split_units, rates));
-        bool fits = true;
+        std::vector<std::uint32_t> unit_caps(k, split_units);
+        std::uint64_t total_unit_cap = 0;
         for (std::size_t i = 0; i < k; ++i) {
-            if (shares[i] > caps[i] + 1e-12) { fits = false; break; }
+            const double raw = std::floor(caps[i] * static_cast<double>(split_units) + 1e-9);
+            std::uint32_t cap_u = raw <= 0.0 ? 0U
+                : raw >= static_cast<double>(split_units) ? split_units
+                : static_cast<std::uint32_t>(raw);
+            while (cap_u > 0U && static_cast<double>(cap_u) / static_cast<double>(split_units) > caps[i] + 1e-12) {
+                --cap_u;
+            }
+            unit_caps[i] = cap_u;
+            total_unit_cap += cap_u;
         }
-        if (fits) {
-            out_shares = shares;
-            return true;
+        if (total_unit_cap < split_units) return false;
+
+        // Discrete water-fill: preserve exact split_units quantization even when memory caps clamp ranks.
+        std::vector<std::uint32_t> alloc(k, 0U);
+        std::vector<bool> pinned(k, false);
+        std::uint32_t remaining = split_units;
+        for (std::size_t iter = 0; iter <= k && remaining > 0U; ++iter) {
+            std::vector<std::size_t> active_idx;
+            std::vector<double> active_rates;
+            active_idx.reserve(k);
+            active_rates.reserve(k);
+            for (std::size_t i = 0; i < k; ++i) {
+                if (!pinned[i] && unit_caps[i] > 0U) {
+                    active_idx.push_back(i);
+                    active_rates.push_back(rates[i]);
+                }
+            }
+            if (active_idx.empty()) return false;
+            const auto sub_shares = pair::tp::split_units(remaining, active_rates);
+            bool exceeded = false;
+            for (std::size_t a = 0; a < active_idx.size(); ++a) {
+                const std::size_t i = active_idx[a];
+                const std::uint32_t u = sub_shares[a].size();
+                if (u > unit_caps[i]) {
+                    alloc[i] = unit_caps[i];
+                    pinned[i] = true;
+                    remaining -= unit_caps[i];
+                    exceeded = true;
+                }
+            }
+            if (!exceeded) {
+                for (std::size_t a = 0; a < active_idx.size(); ++a) {
+                    alloc[active_idx[a]] = sub_shares[a].size();
+                }
+                remaining = 0U;
+                break;
+            }
         }
+        if (remaining != 0U) return false;
+        for (std::size_t i = 0; i < k; ++i) {
+            out_shares[i] = static_cast<double>(alloc[i]) / static_cast<double>(split_units);
+        }
+        return true;
     }
 
     // Water-fill proportional to rank read rates subject to per-rank memory caps.

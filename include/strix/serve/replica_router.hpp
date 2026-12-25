@@ -277,10 +277,14 @@ private:
     std::size_t cursor_ = 0;
     RouteReason last_reason_ = RouteReason::none;
     ClusterCounters cluster_;
+    struct GroupOwnership {
+        std::optional<std::uint64_t> confirmed_epoch{};
+        bool joint = false;
+        std::chrono::steady_clock::time_point split_at{};
+    };
     void observe_ownership(std::size_t leader, bool joint, std::uint64_t epoch) noexcept;
-    std::optional<std::uint64_t> confirmed_epoch_;
-    std::size_t joint_leader_ = kNoReplica;
-    std::chrono::steady_clock::time_point split_at_{};
+    std::vector<GroupOwnership> group_ownership_;
+    std::vector<std::size_t> member_leader_;
 };
 
 // Bounded wait for a slot. A request that place() answered `saturated` parks its thread here; a completion calls
