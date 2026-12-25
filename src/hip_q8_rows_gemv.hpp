@@ -707,6 +707,12 @@ template <class Site, unsigned P> struct PaddedRows : Site {
 // call (8192 -> 3072: R6 254 / R7 259 us vs 151 us), the stepped kernel at 6144 -> 2560 R6 176 / R7 217 us vs 93 us;
 // 1024-wide inputs lose (1024 -> 8192: R6 63 vs 77 us).
 constexpr std::uint32_t kPaddedMinWidth = 1536U;
+template <class Site>
+__device__ __forceinline__ const typename Site::Input* wide_row_input(const Site& site, unsigned r, std::uint32_t first_out) {
+    if constexpr (head_input_of<Site>())
+        return row_input(site, r) + ::strix::decode::head_input_offset(first_out, site.head_outputs, site.input_stride);
+    else return row_input(site, r);
+}
 template <class Site, unsigned Outs, unsigned Sub>
 __global__ __launch_bounds__(kThreads) void project_wide_rows_kernel(Site site) {
     using Input = typename Site::Input;
@@ -722,7 +728,7 @@ __global__ __launch_bounds__(kThreads) void project_wide_rows_kernel(Site site) 
     group_rows(site.segments, g, site.outputs, width, w);
     const Input* x_row[Sub];
 #pragma unroll
-    for (unsigned r = 0; r < Sub; ++r) x_row[r] = row_input(site, first + r);
+    for (unsigned r = 0; r < Sub; ++r) x_row[r] = wide_row_input(site, first + r, g * Outs);
     float v[N]{};
     Q8Fetch<Outs> next[Depth];
 #pragma unroll
@@ -1055,7 +1061,7 @@ __global__ __launch_bounds__((32U * coef_waves<Site, Sub, W>())) void project_wi
     }
     const Input* x_row[Sub];
 #pragma unroll
-    for (unsigned r = 0; r < Sub; ++r) x_row[r] = row_input(site, first + r);
+    for (unsigned r = 0; r < Sub; ++r) x_row[r] = wide_row_input(site, first + r, g * Outs);
     float v[N]{};
     typename Producer::Fetch ring[2]{producer.fetch(umin(1U, chunks - 1U)), producer.fetch(umin(2U, chunks - 1U))};
     producer.produce(producer.fetch(0U), coef[0]);
@@ -2011,8 +2017,12 @@ template <class Site> void launch_dense_a8_quantized(const Site& site, const Den
 inline bool lane_enabled() { static const bool on = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE", 1U) != 0U; return on; }
 inline std::atomic<unsigned>& lane_epoch() { static std::atomic<unsigned> epoch{0U}; return epoch; }
 inline void invalidate_lane_weights() { lane_epoch().fetch_add(1U, std::memory_order_relaxed); }
+template <class Site> constexpr bool allow_lane_of() {
+    if constexpr (requires { Site::allow_lane; }) return Site::allow_lane;
+    else return true;
+}
 template <class Site> constexpr bool lane_site() {
-    return Site::rows >= 16U && Site::rows % 16U == 0U && fused_fma_of<Site>();
+    return allow_lane_of<Site>() && Site::rows >= 16U && Site::rows % 16U == 0U && fused_fma_of<Site>();
 }
 // Even chunk counts (two steps per asm block), at least 32 output groups and at least 32 rows: the shared rule and
 // its measured regimes are in strix/core/q8_lane_policy.hpp (STRIX_Q8_ROWS_LANE_MIN_OUTPUTS, STRIX_Q8_ROWS_LANE_MIN_ROWS;
@@ -2465,15 +2475,42 @@ void launch_resident_q8_rows(const Site& site, const std::array<std::uintptr_t, 
 // the same lane order for any number of pairs, so a row of an R-row launch has the bits of the one-row launch while
 // the weight is read once for all R rows.
 template <class Site> void launch_heads(const Site& site, hipStream_t stream) {
-    static_assert(head_input_of<Site>() && Site::rows >= 1U && Site::rows <= 8U, "q8_rows heads: 1..8 rows, head-input Site");
-    constexpr unsigned Outs = outs_of<Site, false>();
+    static_assert(head_input_of<Site>() && Site::rows >= 1U &&
+                      (Site::rows <= 8U || (Site::rows % 16U == 0U && Site::rows <= 32U)),
+                  "q8_rows heads: 1..8, 16 or 32 rows, head-input Site");
     const ::strix::decode::HeadRows plan{site.outputs / (site.head_outputs ? site.head_outputs : 1U), site.head_outputs,
                                          site.input_stride};
-    if (const char* refusal = ::strix::decode::head_rows_refusal(plan, site.width, Outs)) throw std::invalid_argument(refusal);
     if (plan.heads * site.head_outputs != site.outputs || site.width % 32U != 0U)
         throw std::invalid_argument("q8_rows heads: outputs must be heads x head_outputs, width a multiple of 32");
-    const unsigned blocks = ((site.outputs + Outs - 1U) / Outs + kWaves - 1U) / kWaves;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_kernel<Site, Outs, false>), dim3(blocks), dim3(kThreads), 0, stream, site);
+    if constexpr (Site::rows > 8U) {
+        if constexpr (fused_fma_of<Site>() && sizeof(typename Site::Input) == 4U && Site::rows % 16U == 0U) {
+            if (wide_kernel() == 2U && !wide_stage() && narrow_vopd() != 0U && site.width >= 128U &&
+                ::strix::decode::head_rows_refusal(plan, site.width, 4U) == nullptr) {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wide_rows_coef_kernel<Site, 4U, 4U, 4U, true>),
+                                     dim3((site.outputs + 3U) / 4U * (Site::rows / 16U)), dim3(128U), 0, stream, site);
+                return;
+            }
+        }
+        if (::strix::decode::head_rows_refusal(plan, site.width, 2U) == nullptr) {
+            const unsigned blocks = ((site.outputs + 1U) / 2U + kWaves - 1U) / kWaves * (Site::rows / 8U);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wide_rows_kernel<Site, 2U, 8U>), dim3(blocks),
+                                 dim3(kThreads), 0, stream, site);
+            return;
+        }
+        if (const char* refusal = ::strix::decode::head_rows_refusal(plan, site.width, 1U))
+            throw std::invalid_argument(refusal);
+        const unsigned blocks = (site.outputs + kWaves - 1U) / kWaves * (Site::rows / 16U);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wide_rows_kernel<Site, 1U, 16U>), dim3(blocks),
+                             dim3(kThreads), 0, stream, site);
+        return;
+    } else {
+        constexpr unsigned Outs = outs_of<Site, false>();
+        if (const char* refusal = ::strix::decode::head_rows_refusal(plan, site.width, Outs))
+            throw std::invalid_argument(refusal);
+        const unsigned blocks = ((site.outputs + Outs - 1U) / Outs + kWaves - 1U) / kWaves;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_kernel<Site, Outs, false>), dim3(blocks),
+                             dim3(kThreads), 0, stream, site);
+    }
 }
 
 #include "core/lowprec_hip/bound_q8_a8_g64.hpp"

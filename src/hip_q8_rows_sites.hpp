@@ -30,11 +30,20 @@ struct StockQ8Arithmetic {
     // shared 4 x 4 VOPD coefficient kernels (hip_q8_rows_gemv.hpp launch) like every other fused site: same chains and
     // trees, the bits of LinearF32 on each row.
     static constexpr bool fused_fma = true;
+    static constexpr bool tree_upper_src0 = false;
     __device__ static float coefficient(unsigned scale, std::int8_t code) {
         return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<std::uint16_t>(scale))) * static_cast<float>(code);
     }
     __device__ static void fma(float& acc, float c, float x) { acc = __builtin_fmaf(c, x, acc); }
-    __device__ static float add(float lower, float upper) { return lower + upper; }
+    __device__ static float add(float lower, float upper) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        float result;
+        asm("v_add_f32 %0, %1, %2" : "=v"(result) : "v"(lower), "v"(upper));
+        return result;
+#else
+        return lower + upper;
+#endif
+    }
 };
 
 struct HeadsF32 : StockQ8Arithmetic {
@@ -71,6 +80,7 @@ template <unsigned R>
 struct LinearRowsF32 : StockQ8Arithmetic {
     using Input = float;
     static constexpr unsigned rows = R;
+    static constexpr bool allow_lane = false;  // read Q8_0 in-place (no repacked residency cache / graph capture repack)
     static constexpr unsigned turbo_group = kIu4AnyCopy;  // rows <= 8: the copy LinearF32 reads, same bits per row
     const void* input[R];
     Segments segments;
@@ -83,12 +93,70 @@ struct LinearRowsF32 : StockQ8Arithmetic {
     }
 };
 
+// Maximum rows per stock Q8_0 projection launch (32 default; 16 or 8 rolls back to narrower windows via
+// STRIX_Q8_ROWS_WINDOW_MAX). Windows of 16 and 32 rows use the shared wide kernels reading Q8_0 weights once per
+// window with 0-ULP parity against 1-row and 8-row launches. When any segment has a registered IU4 or Q6P32 copy
+// (or IU4 calibration tap is active), windows stay <= 8 rows so those copy paths remain active.
+inline constexpr std::uint32_t kWideWindowRows = 32U;
+
+inline std::uint32_t q8_window_max_rows() {
+    static const std::uint32_t max_rows = [] {
+        const auto v = strix::envcfg::number<unsigned>("STRIX_Q8_ROWS_WINDOW_MAX", kWideWindowRows,
+                                                       decode::kQ8WindowRows, kWideWindowRows);
+        if (v != 8U && v != 16U && v != 32U)
+            throw std::invalid_argument("STRIX_Q8_ROWS_WINDOW_MAX=" + std::to_string(v) + ": expected 8, 16 or 32");
+        return static_cast<std::uint32_t>(v);
+    }();
+    return max_rows;
+}
+
+inline bool q8_wide_window_admitted(const std::uint8_t* w) {
+    if (q6p::iu4::tap_active()) return false;
+    if (q6p::iu4::count() && !q6p::iu4::suspended() && q6p::iu4::find_rows(w)) return false;
+    if (q6p::registered_count() && q6p::find(w)) return false;
+    return true;
+}
+
+template <class Run>
+inline void for_q8_site_windows(std::uint32_t rows, std::uint32_t max_window, Run&& run) {
+    std::uint32_t first = 0U;
+    if (max_window >= 32U) {
+        while (rows - first >= 32U) {
+            run.template operator()<32U>(first);
+            first += 32U;
+        }
+    }
+    if (max_window >= 16U) {
+        while (rows - first >= 16U) {
+            run.template operator()<16U>(first);
+            first += 16U;
+        }
+    }
+    while (rows - first >= decode::kQ8WindowRows) {
+        run.template operator()<decode::kQ8WindowRows>(first);
+        first += decode::kQ8WindowRows;
+    }
+    switch (rows - first) {
+    case 1U: run.template operator()<1U>(first); break;
+    case 2U: run.template operator()<2U>(first); break;
+    case 3U: run.template operator()<3U>(first); break;
+    case 4U: run.template operator()<4U>(first); break;
+    case 5U: run.template operator()<5U>(first); break;
+    case 6U: run.template operator()<6U>(first); break;
+    case 7U: run.template operator()<7U>(first); break;
+    default: break;
+    }
+}
+
 // Tight FP32 rows, including packed batches wider than a stock Q8 site. Each
 // window reuses the same weights, bias, reduction order and store epilogue.
 inline void launch_linear_rows_f32(const std::uint8_t* w, std::uint32_t width, std::uint32_t outputs,
                                    const float* x, float* y, std::uint32_t rows, bool round,
                                    const float* bias, hipStream_t stream) {
-    decode::for_q8_windows(rows, x, width, y, outputs, [&]<unsigned R>(const float* xr, float* yr) {
+    const std::uint32_t max_window = q8_wide_window_admitted(w) ? q8_window_max_rows() : decode::kQ8WindowRows;
+    for_q8_site_windows(rows, max_window, [&]<unsigned R>(std::uint32_t first_row) {
+        const float* xr = x + std::size_t{first_row} * width;
+        float* yr = y + std::size_t{first_row} * outputs;
         std::conditional_t<R == 1U, LinearF32, LinearRowsF32<R>> site{};
         for (unsigned r = 0; r < R; ++r) site.input[r] = xr + std::size_t{r} * width;
         site.segments = segments({{w, outputs}});
@@ -130,6 +198,7 @@ template <unsigned R>
 struct LinearGroupRowsF32 : StockQ8Arithmetic {
     using Input = float;
     static constexpr unsigned rows = R;
+    static constexpr bool allow_lane = false;  // read Q8_0 in-place (no repacked residency cache / graph capture repack)
     const void* input[R];
     Segments segments;
     std::uint32_t width, outputs;
@@ -155,12 +224,19 @@ struct LinearGroupSegment {
     bool round = true;
 };
 
-// Same-input Q8_0 projection group over tight FP32 rows, chunked in <= kQ8WindowRows windows.
+// Same-input Q8_0 projection group over tight FP32 rows, chunked in <= q8_window_max_rows() windows.
 inline void launch_linear_group_rows_f32(std::span<const LinearGroupSegment> parts, std::uint32_t width,
                                          const float* x, std::uint32_t rows, hipStream_t stream) {
     if (parts.empty() || parts.size() > kMaxSegments || rows == 0U) return;
-    std::uint32_t first_row = 0U;
-    const auto launch_window = [&]<unsigned R>() {
+    bool wide_ok = true;
+    for (const auto& p : parts) {
+        if (!q8_wide_window_admitted(p.weights)) {
+            wide_ok = false;
+            break;
+        }
+    }
+    const std::uint32_t max_window = wide_ok ? q8_window_max_rows() : decode::kQ8WindowRows;
+    for_q8_site_windows(rows, max_window, [&]<unsigned R>(std::uint32_t first_row) {
         if constexpr (R == 1U) {
             LinearGroupF32 site{};
             site.input[0] = x + std::size_t{first_row} * width;
@@ -195,21 +271,7 @@ inline void launch_linear_group_rows_f32(std::span<const LinearGroupSegment> par
             }
             launch(site, false, stream);
         }
-    };
-    while (rows - first_row >= decode::kQ8WindowRows) {
-        launch_window.template operator()<decode::kQ8WindowRows>();
-        first_row += decode::kQ8WindowRows;
-    }
-    switch (rows - first_row) {
-    case 1U: launch_window.template operator()<1U>(); break;
-    case 2U: launch_window.template operator()<2U>(); break;
-    case 3U: launch_window.template operator()<3U>(); break;
-    case 4U: launch_window.template operator()<4U>(); break;
-    case 5U: launch_window.template operator()<5U>(); break;
-    case 6U: launch_window.template operator()<6U>(); break;
-    case 7U: launch_window.template operator()<7U>(); break;
-    default: break;
-    }
+    });
 }
 
 // HeadsF32 over R input rows in one launch (R <= 8 on the shared heads kernel: verify windows of MLA absorb projections):
@@ -268,7 +330,9 @@ void launch_heads_window_f32(const std::uint8_t* w, std::uint32_t heads, std::ui
 inline void launch_heads_rows_f32(const std::uint8_t* w, std::uint32_t heads, std::uint32_t width, std::uint32_t head_outputs,
                                   const float* x, std::uint32_t x_stride, std::size_t x_row, float* y, std::uint32_t y_stride,
                                   std::size_t y_row, std::uint32_t rows, hipStream_t s) {
-    decode::for_q8_windows(rows, x, x_row, y, y_row, [&]<unsigned R>(const float* xr, float* yr) {
+    for_q8_site_windows(rows, q8_window_max_rows(), [&]<unsigned R>(std::uint32_t first_row) {
+        const float* xr = x + std::size_t{first_row} * x_row;
+        float* yr = y + std::size_t{first_row} * y_row;
         if constexpr (R == 1U) launch_heads_f32(w, heads, width, head_outputs, xr, x_stride, yr, y_stride, s);
         else launch_heads_window_f32<R>(w, heads, width, head_outputs, xr, x_stride, x_row, yr, y_stride, y_row, s);
     });
