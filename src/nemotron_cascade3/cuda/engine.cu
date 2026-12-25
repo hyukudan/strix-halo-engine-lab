@@ -1,5 +1,6 @@
 #include "engine_internal.cuh"
 
+#include "cuda/core/moe_grouped_csr.cuh"
 #include "strix/serve/json.hpp"
 #include "strix/weight/admission.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
@@ -853,6 +854,9 @@ void allocate_engine_storage(CudaEngine::Impl& impl) {
         impl.d_routed_decode_act = alloc_ws_f32(K * c.moe_intermediate_size);
         impl.d_sorted_tok_idx = alloc_ws_u32(chunk_sz * K);
         impl.d_tok_to_sorted = alloc_ws_u32(chunk_sz * K);
+        impl.moe_csr_ws_bytes =
+            cuda::core::moe_grouped_csr::csr_workspace_bytes(chunk, c.num_experts_per_tok, c.n_routed_experts);
+        impl.d_moe_csr_ws = alloc_ws_raw(impl.moe_csr_ws_bytes);
         impl.d_moe_gathered_x = alloc_ws_bf16(chunk_sz * K * H);
         impl.d_moe_up_f32 = alloc_ws_f32(chunk_sz * K * c.moe_intermediate_size);
         impl.d_moe_act_bf16 = alloc_ws_bf16(chunk_sz * K * c.moe_intermediate_size);

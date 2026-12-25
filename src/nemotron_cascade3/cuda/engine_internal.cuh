@@ -247,6 +247,8 @@ struct strix::nemotron_cascade3::CudaEngine::Impl {
 
     std::uint32_t* d_sorted_tok_idx = nullptr;  // [chunk * K] uint32
     std::uint32_t* d_tok_to_sorted = nullptr;   // [chunk * K] uint32
+    void* d_moe_csr_ws = nullptr;               // device-side CSR metadata scratch (moe_grouped_csr)
+    std::size_t moe_csr_ws_bytes = 0U;
     __nv_bfloat16* d_moe_gathered_x = nullptr;  // [chunk * K, hidden] BF16
     float* d_moe_up_f32 = nullptr;              // [chunk * K, moe_inter] FP32
     __nv_bfloat16* d_moe_act_bf16 = nullptr;    // [chunk * K, moe_inter] BF16
