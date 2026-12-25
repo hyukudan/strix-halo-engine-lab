@@ -7,6 +7,7 @@
 #include "ops/glu/glu.hpp"
 #include "ops/norm/norm.hpp"
 #include "ops/norm/row_reduction.hpp"
+#include "ptx.cuh"
 #include "route_pick_ordered.cuh"
 #include "strix/attn/group_indexer.hpp"
 #include "strix/numeric/declared.hpp"
@@ -1181,6 +1182,245 @@ __global__ __launch_bounds__(128) void mla_attn_reduce_kernel(
     }
 }
 
+// BF16 Tensor Core Multi-Query FlashMLA Prefill Kernel (BM=32 queries x BN=32 keys, 1 head/CTA, 8 warps):
+//   - Shares every 32-key KV tile across 32 query rows using mma.sync.aligned.m16n8k16.f32.bf16.bf16.f32!
+//   - Supports both causal dense (window == 0) and sliding window ring (window > 0, ring_mask) + learnable sinks.
+//   - Static SMEM = 43.6 KB (< 48 KB -> 2 CTAs/SM on sm_120 without cudaFuncSetAttribute!).
+__global__ __launch_bounds__(256) void mla_attn_flash_bf16_kernel(
+    const std::uint16_t* __restrict__ qt, const std::uint16_t* __restrict__ latent,
+    const float* __restrict__ sinks, float* __restrict__ out,
+    std::uint32_t rows, std::uint32_t heads, std::uint32_t pos0,
+    std::uint32_t window, std::uint32_t ring_mask, float scale) {
+    const std::uint32_t q_row0 = blockIdx.x * 32U;
+    const std::uint32_t h = blockIdx.y;
+    if (q_row0 >= rows || h >= heads) return;
+
+    const std::uint32_t q_count = (rows - q_row0 < 32U) ? (rows - q_row0) : 32U;
+    const std::uint32_t q_pos_first = pos0 + q_row0;
+    const std::uint32_t q_pos_last = q_pos_first + q_count - 1U;
+    const std::uint32_t kv_end = q_pos_last + 1U;
+    const std::uint32_t kv_begin = (window > 0U && q_pos_first + 1U > window) ? (q_pos_first + 1U - window) : 0U;
+
+    __shared__ __align__(16) std::uint16_t s_q[32][584];
+    union KvOrScores {
+        __align__(16) std::uint16_t kv[32][72];
+        float s[32][32];
+    };
+    __shared__ KvOrScores sm;
+    __shared__ __align__(8) std::uint16_t s_p[32][36];
+    __shared__ float s_m[32];
+    __shared__ float s_l[32];
+    __shared__ float s_alpha[32];
+
+    const unsigned t = threadIdx.x;
+    const unsigned warp = t >> 5U;
+    const unsigned lane = t & 31U;
+    const unsigned wm = warp >> 2U;     // 0..1 (rows 0..15, 16..31)
+    const unsigned wn = warp & 3U;      // 0..3 (8-col / 16-col groups)
+    const unsigned gid = lane >> 2U;
+    const unsigned tig = lane & 3U;
+
+    // 1. Load Q[32][576] BF16 into s_q ONCE per CTA (2304 uint4 = 9 per thread).
+    for (unsigned idx = t; idx < 32U * 72U; idx += 256U) {
+        const unsigned r = idx / 72U;
+        const unsigned c8 = idx - r * 72U;
+        const std::uint32_t qr = q_row0 + r;
+        uint4 v = make_uint4(0U, 0U, 0U, 0U);
+        if (qr < rows) {
+            v = __ldg(reinterpret_cast<const uint4*>(
+                          qt + (static_cast<std::size_t>(qr) * heads + h) * kMlaRow) +
+                      c8);
+        }
+        reinterpret_cast<uint4*>(s_q[r])[c8] = v;
+    }
+    if (t < 32U) {
+        s_m[t] = -3.402823466e+38F;
+        s_l[t] = 0.0F;
+        s_alpha[t] = 0.0F;
+    }
+    __syncthreads();
+
+    float o_acc[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) o_acc[i][j] = 0.0F;
+
+    // 2. Sweep KV tiles [kv_begin .. kv_end) in 32-key blocks.
+    for (std::uint32_t t0 = kv_begin; t0 < kv_end; t0 += 32U) {
+        // Phase 1: S[32][32] = Q[32][576] x K[32][576]^T in 9 strips of BK=64.
+        float s_acc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+        for (unsigned d0 = 0U; d0 < kMlaRow; d0 += 64U) {
+            {
+                const unsigned ti = t >> 3U;
+                const unsigned c8 = t & 7U;
+                const std::uint32_t tk = t0 + ti;
+                uint4 v = make_uint4(0U, 0U, 0U, 0U);
+                if (tk < kv_end) {
+                    const std::uint32_t slot = (window > 0U) ? (tk & ring_mask) : tk;
+                    v = __ldg(reinterpret_cast<const uint4*>(
+                                  latent + static_cast<std::size_t>(slot) * kMlaRow + d0) +
+                              c8);
+                }
+                reinterpret_cast<uint4*>(sm.kv[ti])[c8] = v;
+            }
+            __syncthreads();
+
+            const unsigned r_lo = wm * 16U + gid;
+            const unsigned r_hi = r_lo + 8U;
+            const unsigned k_row = wn * 8U + gid;
+#pragma unroll
+            for (unsigned k16 = 0U; k16 < 64U; k16 += 16U) {
+                const auto* ql = reinterpret_cast<const std::uint32_t*>(s_q[r_lo] + d0 + k16);
+                const auto* qh = reinterpret_cast<const std::uint32_t*>(s_q[r_hi] + d0 + k16);
+                const auto* kr = reinterpret_cast<const std::uint32_t*>(sm.kv[k_row] + k16);
+                ::strix::cuda::core::ptx::mma_bf16(
+                    s_acc, ql[tig], qh[tig], ql[4U + tig], qh[4U + tig], kr[tig], kr[4U + tig]);
+            }
+            __syncthreads();
+        }
+
+        // Write S[32][32] into sm.s (all threads finished reading sm.kv at the barrier above).
+        {
+            const unsigned r_lo = wm * 16U + gid;
+            const unsigned c_lo = wn * 8U + 2U * tig;
+            sm.s[r_lo][c_lo] = s_acc[0];
+            sm.s[r_lo][c_lo + 1U] = s_acc[1];
+            sm.s[r_lo + 8U][c_lo] = s_acc[2];
+            sm.s[r_lo + 8U][c_lo + 1U] = s_acc[3];
+        }
+        __syncthreads();
+
+        // Phase 2: Online softmax across 32 keys (1 warp = 32 lanes = all 32 keys for 4 rows/warp!).
+        for (unsigned r = warp; r < 32U; r += 8U) {
+            const std::uint32_t qr = q_row0 + r;
+            const std::uint32_t q_pos = pos0 + qr;
+            const std::uint32_t r_max_t = q_pos + 1U;
+            const std::uint32_t r_min_t = (window > 0U && r_max_t > window) ? (r_max_t - window) : 0U;
+            const std::uint32_t tk = t0 + lane;
+            const bool valid_key = (qr < rows) && (tk >= r_min_t) && (tk < r_max_t);
+            const unsigned any_valid = __ballot_sync(kFullMask, valid_key);
+            if (any_valid == 0U) {
+                if (lane == 0U) s_alpha[r] = 1.0F;
+                s_p[r][lane] = 0U;
+            } else {
+                const float score = valid_key ? (sm.s[r][lane] * scale) : -3.402823466e+38F;
+                float rmax = score;
+#pragma unroll
+                for (int d = 16; d > 0; d >>= 1) {
+                    const float o = __shfl_xor_sync(kFullMask, rmax, d, 32);
+                    rmax = (o > rmax) ? o : rmax;
+                }
+                const float m_old = s_m[r];
+                const float l_old = s_l[r];
+                const float m_new = (l_old > 0.0F && m_old > rmax) ? m_old : rmax;
+                const float alpha = (l_old > 0.0F) ? __expf(m_old - m_new) : 0.0F;
+                const float p_val = valid_key ? __expf(score - m_new) : 0.0F;
+                const float rsum = warp_sum(p_val);
+                if (lane == 0U) {
+                    s_m[r] = m_new;
+                    s_l[r] = l_old * alpha + rsum;
+                    s_alpha[r] = alpha;
+                }
+                s_p[r][lane] = f32_to_bf16_u16(p_val);
+            }
+        }
+        __syncthreads();
+
+        // Rescale running O accumulators.
+        {
+            const float a_lo = s_alpha[wm * 16U + gid];
+            const float a_hi = s_alpha[wm * 16U + gid + 8U];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                o_acc[i][0] *= a_lo;
+                o_acc[i][1] *= a_lo;
+                o_acc[i][2] *= a_hi;
+                o_acc[i][3] *= a_hi;
+            }
+        }
+
+        // Phase 3: O[32][512] += P[32][32] x V[32][512] in 8 strips of 64 output dims.
+        for (unsigned strip = 0U; strip < 8U; ++strip) {
+            const unsigned d0 = strip * 64U;
+            {
+                const unsigned ti = t >> 3U;
+                const unsigned c8 = t & 7U;
+                const std::uint32_t tk = t0 + ti;
+                uint4 v = make_uint4(0U, 0U, 0U, 0U);
+                if (tk < kv_end) {
+                    const std::uint32_t slot = (window > 0U) ? (tk & ring_mask) : tk;
+                    v = __ldg(reinterpret_cast<const uint4*>(
+                                  latent + static_cast<std::size_t>(slot) * kMlaRow + d0) +
+                              c8);
+                }
+                reinterpret_cast<uint4*>(sm.kv[ti])[c8] = v;
+            }
+            __syncthreads();
+
+            const unsigned r_lo = wm * 16U + gid;
+            const unsigned r_hi = r_lo + 8U;
+#pragma unroll
+            for (unsigned k16 = 0U; k16 < 32U; k16 += 16U) {
+                const auto* pl = reinterpret_cast<const std::uint32_t*>(s_p[r_lo] + k16);
+                const auto* ph = reinterpret_cast<const std::uint32_t*>(s_p[r_hi] + k16);
+                const std::uint32_t a0 = pl[tig];
+                const std::uint32_t a1 = ph[tig];
+                const std::uint32_t a2 = pl[4U + tig];
+                const std::uint32_t a3 = ph[4U + tig];
+#pragma unroll
+                for (unsigned nt = 0U; nt < 2U; ++nt) {
+                    const unsigned col = wn * 16U + nt * 8U + gid;
+                    const std::uint32_t b0 =
+                        static_cast<std::uint32_t>(sm.kv[k16 + 2U * tig][col]) |
+                        (static_cast<std::uint32_t>(sm.kv[k16 + 2U * tig + 1U][col]) << 16U);
+                    const std::uint32_t b1 =
+                        static_cast<std::uint32_t>(sm.kv[k16 + 8U + 2U * tig][col]) |
+                        (static_cast<std::uint32_t>(sm.kv[k16 + 8U + 2U * tig + 1U][col]) << 16U);
+                    ::strix::cuda::core::ptx::mma_bf16(o_acc[strip * 2U + nt], a0, a1, a2, a3, b0, b1);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // 3. Final sink + softmax normalization epilogue.
+    const float sink = sinks[h];
+    const unsigned r_lo = wm * 16U + gid;
+    const unsigned r_hi = r_lo + 8U;
+    auto finish_scale = [&](unsigned r) -> float {
+        const float m = s_m[r];
+        const float l = s_l[r];
+        const float m_fin = (l > 0.0F && m > sink) ? m : sink;
+        const float alpha = (l > 0.0F) ? __expf(m - m_fin) : 0.0F;
+        const float l_fin = __expf(sink - m_fin) + l * alpha;
+        return alpha / l_fin;
+    };
+    const float sc_lo = (q_row0 + r_lo < rows) ? finish_scale(r_lo) : 0.0F;
+    const float sc_hi = (q_row0 + r_hi < rows) ? finish_scale(r_hi) : 0.0F;
+    const bool v_lo = (q_row0 + r_lo < rows);
+    const bool v_hi = (q_row0 + r_hi < rows);
+    float* dst_lo = v_lo ? (out + (static_cast<std::size_t>(q_row0 + r_lo) * heads + h) * kMlaLat) : nullptr;
+    float* dst_hi = v_hi ? (out + (static_cast<std::size_t>(q_row0 + r_hi) * heads + h) * kMlaLat) : nullptr;
+
+#pragma unroll
+    for (unsigned strip = 0U; strip < 8U; ++strip) {
+#pragma unroll
+        for (unsigned nt = 0U; nt < 2U; ++nt) {
+            const std::uint32_t d_col = strip * 64U + wn * 16U + nt * 8U + 2U * tig;
+            const unsigned oi = strip * 2U + nt;
+            if (v_lo) {
+                dst_lo[d_col] = o_acc[oi][0] * sc_lo;
+                dst_lo[d_col + 1U] = o_acc[oi][1] * sc_lo;
+            }
+            if (v_hi) {
+                dst_hi[d_col] = o_acc[oi][2] * sc_hi;
+                dst_hi[d_col + 1U] = o_acc[oi][3] * sc_hi;
+            }
+        }
+    }
+}
+
 // ---- 8. Compressed Group Indexer: Pool closed groups & 16-head ReLU score + exact radix top-511 --------------------
 
 constexpr unsigned kIdxDim = 128U;
@@ -1743,6 +1983,13 @@ cudaError_t enqueue_head_q8_linear_f32(const std::uint8_t* w, const float* x, fl
 cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stream) {
     if (!p.qt || !p.latent || !p.sinks || !p.out || p.rows == 0U || p.heads == 0U) {
         return cudaErrorInvalidValue;
+    }
+    if (p.fast_flash_prefill && p.rows >= 32U && p.sparse_lists == nullptr &&
+        p.positions == nullptr && p.slot_ids == nullptr && p.d_pos0 == nullptr) {
+        const dim3 grid((p.rows + 31U) / 32U, p.heads);
+        mla_attn_flash_bf16_kernel<<<grid, 256U, 0, stream>>>(
+            p.qt, p.latent, p.sinks, p.out, p.rows, p.heads, p.pos0, p.window, p.ring_mask, p.scale);
+        return cudaGetLastError();
     }
     // Keep sliding-window wrapping rows (and d_pos0 SWA graphs) on mla_attn_split_kernel so 64-key split
     // boundaries stay row-invariant (0-ULP vs R=1) across window wraparound.

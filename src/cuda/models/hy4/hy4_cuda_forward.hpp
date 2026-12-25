@@ -49,7 +49,12 @@ struct StepTimingMs {
     double engram_io = 0.0;
     double engram_gpu = 0.0;
     double attention = 0.0;
+    double attn_proj = 0.0;
+    double attn_head_q8 = 0.0;
+    double attn_mla = 0.0;
     double ffn = 0.0;
+    double ffn_moe = 0.0;
+    double ffn_dense = 0.0;
     double head = 0.0;
     double total = 0.0;
 };
@@ -146,6 +151,8 @@ public:
     [[nodiscard]] bool mma1_r2_active() const noexcept;
     [[nodiscard]] bool fused_hc_expand_active() const noexcept;
     [[nodiscard]] bool whole_graphs_active() const noexcept;
+    [[nodiscard]] bool prefill_imma_active() const noexcept;
+    void set_prefill_imma(bool on) noexcept;
     [[nodiscard]] bool parallel_csr_active() const noexcept;
     [[nodiscard]] std::uint32_t csr_max_blocks() const noexcept;
     [[nodiscard]] const StepTimingMs& last_timing() const noexcept;

@@ -27,4 +27,25 @@ struct PackedQ8A8Rows {
 };
 cudaError_t launch_packed_q8_a8(const PackedQ8A8Rows& v, cudaStream_t stream);
 
+// Wide-tile 64x64 SMEM-tiled raw Q8_0 x A8 IMMA (m16n8k32.s8) prefill GEMM:
+//   - Reads raw 34 B/block Q8_0 weights directly (no weight repack!), supports batched per_group (e.g. MLA k_b/v_b),
+//     and fuses optional broadcast bias + BF16 output rounding in the store epilogue.
+//   - Requirements: width % 64 == 0, (per_group == count || per_group % 64 == 0), count > 0, rows > 0.
+struct RawQ8A8GemmDesc {
+    const std::uint8_t* weight = nullptr;
+    const float* bias = nullptr;
+    std::size_t weight_row_bytes = 0;
+    std::uint32_t count = 0;
+    std::uint32_t per_group = 0;
+    std::uint32_t width = 0;
+    const std::int8_t* codes = nullptr;
+    const float* deltas = nullptr;
+    std::uint32_t rows = 0;
+    std::uint32_t x_stride = 0;
+    float* out = nullptr;
+    std::uint32_t out_stride = 0;
+    bool round_bf16 = false;
+};
+cudaError_t launch_q8_0_a8_gemm_prefill(const RawQ8A8GemmDesc& v, cudaStream_t stream);
+
 }  // namespace strix::cuda::core::dense
