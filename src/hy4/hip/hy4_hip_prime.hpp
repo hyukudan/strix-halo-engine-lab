@@ -331,12 +331,16 @@ inline Prime prime_ring(Forward& f, const std::vector<std::uint32_t>& prompt, ro
                                  [&t](const std::string& why) { t.abort(why); }, 1U, std::size_t{16} << 20U);
         const ring::Link lk{[&mux](std::span<const std::byte> d) { mux.send(0U, d); }, [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
                             [&mux](const std::string& why) { mux.abort(why); }};
+        struct SyncOnFailure {
+            hipStream_t stream;
+            ~SyncOnFailure() { if (stream) (void)hipStreamSynchronize(stream); }
+        } guard{stream};
         rs = ring::prefill(chunks, L, rank, identity, lk, ops, 16U);
         mux.close();
         f.sync();
+        guard.stream = nullptr;
     }
     if (rs.cancelled) {
-        f.sync();
         f.reset();
         return {0U, {}, true};
     }
