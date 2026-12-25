@@ -1693,10 +1693,9 @@ template <class Site> bool q6_site(const Site& site, Site& result) {
     if (!q6p::registered_count()) return false;
     result = site;
     for (unsigned m = 0; m < site.segments.count; ++m) {
-        const auto* t = q6p::find(site.segments.weights[m]);
-        if (!t || t->kind != q6p::Kind::q6p32 || t->cols != site.width ||
-            t->rows != site.segments.first[m + 1U] - site.segments.first[m])
-            return false;
+        const auto seg_rows = site.segments.first[m + 1U] - site.segments.first[m];
+        const auto t = q6p::find_q6p32_slice(site.segments.weights[m], seg_rows, site.width, true);
+        if (!t) return false;
         result.segments.weights[m] = t->base;
     }
     return true;
@@ -1704,9 +1703,12 @@ template <class Site> bool q6_site(const Site& site, Site& result) {
 // A decode-window replacement is selected for the whole site so the step, drafter, and verifier read one weight image.
 template <class Site> bool q6_decode_window_site(const Site& site) {
     if (!q6p::registered_count()) return false;
-    const void* originals[kMaxSegments];
-    for (unsigned m = 0; m < site.segments.count; ++m) originals[m] = site.segments.weights[m];
-    return q6p::decode_window_copies(originals, site.segments.count);
+    for (unsigned m = 0; m < site.segments.count; ++m) {
+        const auto seg_rows = site.segments.first[m + 1U] - site.segments.first[m];
+        const auto t = q6p::find_q6p32_slice(site.segments.weights[m], seg_rows, site.width, false);
+        if (!t || !t->lossy || !t->replace_decode_windows) return false;
+    }
+    return true;
 }
 
 // Rows > 8 tuning overrides: STRIX_Q8_ROWS_WIDE_KERNEL = 0 (one output group per wave,

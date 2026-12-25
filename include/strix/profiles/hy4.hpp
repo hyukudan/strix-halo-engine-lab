@@ -12,7 +12,7 @@
 // not a profile lever; on the pair, when no width is given, the width and the interleaved stage map per prompt length
 // come from the shared planner over the measured pair cost (src/hy4/hip/hy4_hip_plan.hpp pair_stage_plan; the resolver
 // stamps the width). TURBO nests FAST and adds the qualified lossy 6-bit Q6P32 decode projection copies (decode_q6) on
-// gfx1151 one node / layer pair; decode_iu4 stays opt-in until an offline calibrated pack exists. Host-only.
+// gfx1151 one node, layer pair, and TP2; decode_iu4 stays opt-in until an offline calibrated pack exists. Host-only.
 #include "strix/decode_iu4_pack.hpp"
 #include "strix/engine_profile.hpp"
 #include "strix/lowprec/iu4_route.hpp"
@@ -73,8 +73,8 @@ inline constexpr sp::Lever table[] = {
     // of these Q8_0 classes, made at load (also works on PackTensorSource transcoded Q8_0 linears), read by the shared
     // q8_rows Q6P32 rows (decode step, drafter and verify rows, <= 8 rows; prompt windows keep Q8_0). Sets on
     // Hy4.1-flash-INT4 42L: attn_gate+attn_output (-0.844 GiB/tok), attn (-1.039 GiB/tok), attn+shexp+latent (-1.265 GiB/tok,
-    // keeps the attention input group fused and wins decode throughput +11.9%), hy4-q6-d-v1 (-1.227 GiB/tok). One node or
-    // layer split (tensor-parallel row shares: declined in resolver / refused in enable_tp). FAST/EXACT stay off.
+    // keeps the attention input group fused and wins decode throughput +11.9%), hy4-q6-d-v1 (-1.227 GiB/tok). Supported on
+    // one node, layer split, and TP2 (row shares bind via q6p::find_q6p32_slice). FAST/EXACT stay off.
     {.name = "decode_q6", .env = "STRIX_HY4_DECODE_Q6", .option = "", .value = {"", "", "", kTurboDecodeQ6Set},
      .builtin = "off", .kind = sp::Kind::pack, .ready = {false, false, false, false},
      .runnable = {false, false, false, true},
@@ -487,7 +487,7 @@ struct Resolved {
         row.ready[fast] = qualification(lever.name, nominal, regime, rows) != nullptr;
         const auto nominal_turbo = lever.value[turbo];
         if (!nominal_turbo.empty()) {
-            const bool tp_blocked = regime.tensor_split && (lever.name == "decode_q6" || lever.name == "decode_iu4");
+            const bool tp_blocked = regime.tensor_split && (lever.name == "decode_iu4");
             row.ready[turbo] = !tp_blocked && qualification(lever.name, nominal_turbo, regime, rows) != nullptr;
         }
         if (lever.kind != sp::Kind::exact)
@@ -559,7 +559,7 @@ struct Resolved {
     out->resolution.entries.pop_back();
     for (auto& entry : out->resolution.entries) {
         if (entry.status != sp::Status::pending && entry.status != sp::Status::unqualified) continue;
-        if (regime.tensor_split && (entry.lever->name == "decode_q6" || entry.lever->name == "decode_iu4")) {
+        if (regime.tensor_split && entry.lever->name == "decode_iu4") {
             entry.reason = "tensor-parallel rows unbound (one node / layer split only)";
             continue;
         }

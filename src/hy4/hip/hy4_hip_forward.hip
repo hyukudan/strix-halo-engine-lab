@@ -559,9 +559,10 @@ struct Forward::Impl {
         strix::exec::WidthGraphShape shape;
         const float* input;
         bool expert_union;
+        std::uint32_t world = 1U;
         bool operator==(const VrowsGraphKey&) const = default;
     };
-    using VrowsGraphs = strix::serve::ForwardGraphs<VrowsGraphKey, strix::exec::kWidthGraphCacheEntries>;
+    using VrowsGraphs = strix::serve::ForwardGraphs<VrowsGraphKey, 2U * strix::exec::kWidthGraphCacheEntries>;
     // One FFN stage per local layer and one output stage, shared across decode (C1) and verify/cohort passes.
     std::optional<VrowsGraphs> vrows_graphs;
     template <class Work>
@@ -595,6 +596,8 @@ struct Forward::Impl {
         std::uint32_t* rows_wire_i8 = nullptr;
         // Split TP2 verify head for greedy passes (STRIX_HY4_TP_VERIFY_SPLIT_HEAD, default on; both ranks must agree).
         bool verify_split_head = true;
+        // Segmented HIP graphs around TP2 collective boundaries (STRIX_HY4_TP_WIDTH_GRAPHS, default on; 0 rollback).
+        bool width_graphs = true;
         // TP2 cross-node Engram ordinal sharding (STRIX_HY4_ENGRAM_TP_SHARD, default on; both ranks must agree):
         // Rank 0 reads/caches ordinals {0,2}, Rank 1 reads/caches {1,3}; pairs exchange piggybacked on L0/L10 joins.
         bool engram_shard = true;
@@ -1002,7 +1005,7 @@ struct Forward::Impl {
             greedy_device_reply = static_cast<strix::HipGreedyRowsReply*>(mapped_reply);
         }
         if (!vrows_graphs && strix::serve::resolve_forward_graph_opt_in("STRIX_HY4_WIDTH_GRAPHS"))
-            vrows_graphs.emplace(std::size_t{last - first} + 1U);
+            vrows_graphs.emplace(2U * std::size_t{last - first} + 1U);
         if (c.layers > 64U) throw std::runtime_error("hy4 hip forward: more than 64 layers (decode staging)");
         void* st = nullptr;
         check(hipHostMalloc(&st, sizeof(Staging), hipHostMallocDefault), "decode staging");
@@ -2760,6 +2763,7 @@ struct Forward::Impl {
                     dq.weight_type = a8::ggml_type_of(down_op);
                     dq.weight_operand = down_op;
                     dq.swiglu_limit = c.swiglu_limit;
+                    dq.allow_graph_capture = true;
                     a8::DownBindings db{dev(pout, K * 2U * I * 4U), dev(wd.p, wd.bytes), dev(sid, K * 4U), dev(dcodes, K * I),
                                         dev(ddeltas, K * I / 32U * 4U), dev(dsums, K * I / 32U * 4U), dev(raw, K * L * 4U),
                                         dev(ds, 4U), {0U, 0U}};
@@ -2795,6 +2799,130 @@ struct Forward::Impl {
         }
         norm(f, t(blk(l, "post_ffw_norm.weight")).f(), h, c.rms_eps, f);
         check(hipGetLastError(), "ffn launch");
+    }
+
+    // Segmented TP2 step FFN site: captures pre-collective (hc_ffn + norm + router/experts/shexp) and post-collective
+    // (combine + routed_up + shexp_down + post_ffw_norm + hc_expand) as separate HIP graphs around the live collective
+    // boundary (compatible with Channel, usb4gpu, and L0/L10 Engram piggybacks; bit-identical to eager TP2 ffn()).
+    void run_step_ffn_tp(std::uint32_t l, VrowsGraphs::Programs* programs) {
+        const std::size_t pre_stage = 2U * std::size_t{l - first};
+        const std::size_t post_stage = pre_stage + 1U;
+        const std::uint32_t h = c.hidden;
+        const auto hc_in = [&] {
+            hc_mix_collapse_norm<kSub>(x0, t(blk(l, "hc_ffn_fn.weight")).f(),
+                                       t(blk(l, "hc_ffn_base.weight")).f(),
+                                       t(blk(l, "hc_ffn_scale.weight")).f(),
+                                       t(blk(l, "ffn_norm.weight")).f(), 1U, mix, partial, u, xn, "hc site");
+        };
+        const auto hc_out = [&] {
+            norm(f, t(blk(l, "post_ffw_norm.weight")).f(), h, c.rms_eps, f);
+            check(hipGetLastError(), "ffn launch");
+            check(hcc::enqueue_expand<kSub>(hcc::SubSum{f, nullptr, nullptr}, x0, mix, 1U, h, x1, s), "hc expand");
+        };
+        if (dense_of(l)) {
+            const auto fr = share(c.dense_ff), hr = share(h);
+            run_vrows_stage(programs, pre_stage, [&] {
+                hc_in();
+                linear_rows(blk(l, "ffn_gate.weight"), xn, h, c.dense_ff, fr, g);
+                linear_rows(blk(l, "ffn_up.weight"), xn, h, c.dense_ff, fr, up);
+                glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + fr.first, up + fr.first, fr.count,
+                                                                       glu::no_clamp, act + fr.first, s);
+            });
+            const bool piggy_down =
+                tp_engram_ex.active && htp::engram_exchange_pair_at_layer(tp_engram_ex.plan, l) >= 0;
+            const std::size_t down_next_bytes =
+                piggy_down ? htp::make_piggyback_layout(tp_join_bytes(hr.count), tp_engram_ex.ord_bytes).slot_bytes : 0U;
+            tp_join(act, fr.count, hr.count, down_next_bytes);
+            linear_rows(blk(l, "ffn_down.weight"), act, c.dense_ff, h, hr, f);
+            tp_join_layer(f, hr.count, l);
+            run_vrows_stage(programs, post_stage, hc_out);
+            return;
+        }
+        const htp::MoeLayout m = htp::moe(tp.rank, c.top_k, c.latent, c.shared_ff);
+        const auto sr = share(c.shared_ff);
+        run_vrows_stage(programs, pre_stage, [&] {
+            hc_in();
+            linear(blk(l, "ffn_gate_inp.weight"), xn, h, c.experts, rlog, false);
+            strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(
+                rlog, t(blk(l, "exp_probs_b.bias")).f(), ids, rw, 1U, s);
+            strix::moe_core::route_tap(l, 1U, c.top_k, c.experts, ids, rw, s);
+            linear(blk(l, "ffn_routed_down.weight"), xn, h, c.latent, z);
+            const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
+            const auto& wu = t(blk(l, "ffn_up_exps.weight"));
+            const auto& wd = t(blk(l, "ffn_down_exps.weight"));
+            std::uint32_t* const ps = dstatus_all + 8U * std::size_t{l};
+            std::uint32_t* const ds = ps + 4;
+            const auto dev = [](const void* p, std::uint64_t bytes) {
+                return a8::DeviceBytes{reinterpret_cast<std::uintptr_t>(p), bytes};
+            };
+            float* const raw = tp.moe + m.raw_mine;
+            const std::uint32_t* const sid = ids + m.slot_first;
+            const std::uint64_t K = m.slots, L = c.latent;
+            if (wg.type == kTypeBf16 || wg.type == 8U) {
+                experts_dense(wg, wu, wd, z, sid, raw, static_cast<std::uint32_t>(K));
+            } else {
+                const a8::WeightOperand gate_op = weight_operand_of(wg.type);
+                const a8::WeightOperand up_op = weight_operand_of(wu.type);
+                const a8::WeightOperand down_op = weight_operand_of(wd.type);
+                if (int4_g128_fp32_ref && gate_op == a8::WeightOperand::int4_g128 &&
+                    up_op == a8::WeightOperand::int4_g128 && down_op == a8::WeightOperand::int4_g128) {
+                    const a8::Int4G128Fp32RefShape rs{c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
+                    const a8::Int4G128Fp32RefBindings rb{z, wg.p, wu.p, wd.p, sid, nullptr, pout, raw, nullptr, ps};
+                    a8::enqueue_int4_g128_fp32_reference(rs, a8::InputKind::fp32, c.swiglu_limit, rb, s);
+                } else {
+                    const std::uint64_t I = c.expert_ff;
+                    a8::Request rq;
+                    rq.enabled = true;
+                    rq.approved_numerical_identity = a8::numerical_identity_for_gate(gate_op);
+                    rq.input = a8::InputKind::fp32;
+                    rq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K), 1U};
+                    rq.gate_type = a8::ggml_type_of(gate_op);
+                    rq.up_type = a8::ggml_type_of(up_op);
+                    rq.gate_operand = gate_op;
+                    rq.up_operand = up_op;
+                    a8::Bindings b{dev(z, L * 4U), dev(wg.p, wg.bytes), dev(wu.p, wu.bytes), dev(sid, K * 4U),
+                                   dev(pcodes, L), dev(pdeltas, L / 32U * 4U), dev(psums, L / 32U * 4U),
+                                   dev(ps, 4U), dev(pout, K * 2U * I * 4U)};
+                    a8::enqueue_probe(rq, b, s);
+                    a8::DownRequest dq;
+                    dq.enabled = true;
+                    dq.approved_numerical_identity = a8::down_numerical_identity(down_op);
+                    dq.shape = {c.latent, c.expert_ff, c.experts, static_cast<std::uint32_t>(K)};
+                    dq.weight_type = a8::ggml_type_of(down_op);
+                    dq.weight_operand = down_op;
+                    dq.swiglu_limit = c.swiglu_limit;
+                    dq.allow_graph_capture = true;
+                    a8::DownBindings db{dev(pout, K * 2U * I * 4U), dev(wd.p, wd.bytes), dev(sid, K * 4U),
+                                        dev(dcodes, K * I), dev(ddeltas, K * I / 32U * 4U), dev(dsums, K * I / 32U * 4U),
+                                        dev(raw, K * L * 4U), dev(ds, 4U), {0U, 0U}};
+                    a8::enqueue_down_activation_quantize(dq, db, s);
+                    a8::enqueue_down_rawdots(dq, db, s);
+                }
+            }
+            if (!decode_fuse || (tp.bf16 && !tp.int8_wire))
+                glu::launch_epilogue<glu::Round::bf16>(raw, nullptr, L, K * L, raw, s);
+            linear_rows(blk(l, "ffn_gate_shexp.weight"), xn, h, c.shared_ff, sr, g);
+            linear_rows(blk(l, "ffn_up_shexp.weight"), xn, h, c.shared_ff, sr, up);
+            glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + sr.first, up + sr.first, sr.count,
+                                                                   glu::no_clamp, tp.moe + m.act_mine, s);
+        });
+        tp_join_layer(tp.moe, m.slot, l);
+        run_vrows_stage(programs, post_stage, [&] {
+            check(hipMemcpy2DAsync(act, sr.count * 4U, tp.moe + m.act_first, m.act_pitch * 4U, sr.count * 4U, 2U,
+                                   hipMemcpyDeviceToDevice, s),
+                  "shared activation join");
+            if (decode_fuse)
+                strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
+                    rw, tp.moe + m.raw_all, nullptr, acc, 1U, s);
+            else
+                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
+                    rw, tp.moe + m.raw_all, nullptr, acc, 1U, s);
+            linear(blk(l, "ffn_routed_up.weight"), acc, c.latent, h, routed);
+            linear(blk(l, "ffn_down_shexp.weight"), act, c.shared_ff, h, shared);
+            strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(
+                nullptr, routed, shared, f, 1U, s);
+            hc_out();
+        });
     }
 
     // Shared HC mix + collapse + RMSNorm (core/hc_collapse_rms.hpp when fused_hc and hidden == S.hidden; bit-identical
@@ -3735,10 +3863,10 @@ struct Forward::Impl {
         sync_time(times.embed, mark);
         VrowsGraphs::Programs* programs = nullptr;
         const auto* step_img = slot_image(bound);
-        if (vrows_graphs && tp.world == 1U && !timing && !strix::moe_core::route_tap_active() &&
+        if (vrows_graphs && (tp.world == 1U || tp.width_graphs) && !timing && !strix::moe_core::route_tap_active() &&
             (!step_img || pos >= step_img->override_until)) {
             using strix::exec::WidthGraphKind;
-            programs = vrows_graphs->programs({{WidthGraphKind::decode, 1U, greedy ? 1U : 2U}, x0, false});
+            programs = vrows_graphs->programs({{WidthGraphKind::decode, 1U, greedy ? 1U : 2U}, x0, false, tp.world});
         }
         for (std::uint32_t l = first; l < last; ++l) {
             const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
@@ -3749,46 +3877,61 @@ struct Forward::Impl {
             }
             site(l, "hc_attn", "attn_norm.weight", [&] { attention(l); });
             sync_time(times.attention, mark);
-            run_vrows_stage(programs, l - first, [&] {
-                enqueue_site(l, "hc_ffn", "ffn_norm.weight", [&] { ffn(l); });
-            });
+            if (tp.world == 2U) {
+                run_step_ffn_tp(l, programs);
+            } else {
+                run_vrows_stage(programs, l - first, [&] {
+                    enqueue_site(l, "hc_ffn", "ffn_norm.weight", [&] { ffn(l); });
+                });
+            }
             std::swap(x0, x1);
             sync_time(times.ffn, mark);
         }
         ++pos;
         std::uint32_t bad = 0;
         if (last == c.layers) {
-            const auto run_head = [&] {
-                hc_mix_collapse_norm<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
-                                            t("output_hc_scale.weight").f(), t("output_norm.weight").f(), 1U, mixh,
-                                            partial, u, xn, "head site");
-                const auto vocab_rows = share(c.vocab);  // enable_tp: this rank's vocabulary rows, then the logits joined
-                if (tp.world == 1U && greedy && screened_head && screened_head->usable()) {
-                    check(screened_head->enqueue(xn, greedy_device_reply, s), "screened head");
-                } else {
+            const auto vocab_rows = share(c.vocab);  // enable_tp: this rank's vocabulary rows, then the logits joined
+            if (tp.world == 2U) {
+                run_vrows_stage(programs, 2U * std::size_t{last - first}, [&] {
+                    hc_mix_collapse_norm<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
+                                                t("output_hc_scale.weight").f(), t("output_norm.weight").f(), 1U, mixh,
+                                                partial, u, xn, "head site");
                     linear_rows("output.weight", xn, c.hidden, c.vocab, vocab_rows, logits_d, false);
-                    if (tp.world == 2U && greedy) {
+                    if (greedy) {
                         // Exact 8 B split argmax across TP2 ranks (241.7 KB -> 8 B wire): bitwise identical to full gather +
                         // enqueue_hip_greedy_rows_device (lowest token on ties, NaN/Inf detection via status).
                         hipLaunchKernelGGL(strix::core::tp_join::tp_pick_finite_kernel, dim3(1U), dim3(1024U), 0U, s,
                                            logits_d + vocab_rows.first, static_cast<unsigned>(vocab_rows.count),
                                            static_cast<int>(vocab_rows.first), tp.pick + 2U * tp.rank);
                         check(hipGetLastError(), "tp split argmax pick");
-                        tp_gather(tp.pick, 2U * sizeof(float));
-                        hipLaunchKernelGGL(strix::core::tp_join::tp_pick_join_finite_kernel, dim3(1U), dim3(32U), 0U, s,
-                                           tp.pick, 2U, &greedy_device_reply->token, &greedy_device_reply->status);
-                        check(hipGetLastError(), "tp split argmax join");
+                    }
+                });
+                if (greedy) {
+                    tp_gather(tp.pick, 2U * sizeof(float));
+                    hipLaunchKernelGGL(strix::core::tp_join::tp_pick_join_finite_kernel, dim3(1U), dim3(32U), 0U, s,
+                                       tp.pick, 2U, &greedy_device_reply->token, &greedy_device_reply->status);
+                    check(hipGetLastError(), "tp split argmax join");
+                } else {
+                    tp_gather(logits_d, vocab_rows.count * 4U);
+                }
+            } else {
+                const auto run_head = [&] {
+                    hc_mix_collapse_norm<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
+                                                t("output_hc_scale.weight").f(), t("output_norm.weight").f(), 1U, mixh,
+                                                partial, u, xn, "head site");
+                    if (greedy && screened_head && screened_head->usable()) {
+                        check(screened_head->enqueue(xn, greedy_device_reply, s), "screened head");
                     } else {
-                        if (tp.world == 2U) tp_gather(logits_d, vocab_rows.count * 4U);
+                        linear_rows("output.weight", xn, c.hidden, c.vocab, vocab_rows, logits_d, false);
                         if (greedy) {  // the shared device greedy row: first max, lowest token on ties (no logits copy)
                             const strix::ExecutionBufferAddress lg{{}, reinterpret_cast<std::uintptr_t>(logits_d), std::uint64_t{c.vocab} * 4U, 0U};
                             const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(greedy_partials), greedy_bytes, 0U};
                             strix::enqueue_hip_greedy_rows_device(std::span<const strix::ExecutionBufferAddress>(&lg, 1U), c.vocab, pa, greedy_device_reply, s);
                         }
                     }
-                }
-            };
-            run_vrows_stage(programs, last - first, run_head);
+                };
+                run_vrows_stage(programs, last - first, run_head);
+            }
             if (!greedy) {
                 check(hipMemcpyAsync(logits.data(), logits_d, logits.size() * 4U, hipMemcpyDeviceToHost, s), "logits read");
             }
@@ -4816,8 +4959,8 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather) {
         throw std::logic_error("hy4 hip forward: decode_iu4 copies are one node / layer split only (tensor-parallel rows unbound)");
     if (im.rot_head.rows != 0U)  // the head launch reads the whole matrix: a vocabulary half is not a bound form
         throw std::logic_error("hy4 hip forward: the rot-lut head is one node / layer split only (tensor-parallel rows unbound)");
-    if (!im.q6.copies.empty())  // same rule as decode_iu4: a row share is not a registered whole tensor
-        throw std::logic_error("hy4 hip forward: decode_q6 copies are one node / layer split only (tensor-parallel rows unbound)");
+    // decode_q6 copies (im.q6) bind cleanly to TP2 row shares via strix::q6p::find_q6p32_slice (row-major Q6P32).
+    // Both ranks agree on decode_q6 via the resolved profile fingerprint in exchange_hello; opt-out: STRIX_HY4_DECODE_Q6=off / STRIX_Q6P=0.
     // the joins assume the flash presets (32 indexed / 64 sliding heads), the combine's 16 x 1536 slot rows and even
     // split dimensions (tp::half refuses odd ones)
     for (std::uint32_t l = 0; l < c.layers; ++l)
@@ -4837,6 +4980,7 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather) {
     // both ranks must agree (the wire halves the message: a disagreement fails at the first gather's size check)
     im.tp.bf16 = strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true);
     im.tp.verify_split_head = rows::tp_verify_split_head_enabled();
+    im.tp.width_graphs = strix::envcfg::flag("STRIX_HY4_TP_WIDTH_GRAPHS", true);
 }
 std::uint32_t Forward::tp_gathers_per_step() const noexcept {
     return impl_->tp.world == 2U ? htp::step_count(htp::dims_of(impl_->c)).gathers : 0U;

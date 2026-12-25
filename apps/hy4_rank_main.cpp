@@ -734,8 +734,9 @@ int run(int argc, char** argv) {
         else if (a == "--pair-receipt" && more) pair_receipt = args[++i];
         else if (a == "--pair-placement" && more) {
             pair_placement = md::parse_form(args[++i]);
-            if (pair_placement != md::Form::layers && pair_placement != md::Form::tensor)
-                throw std::invalid_argument("--pair-placement layers|tensor");
+            if (pair_placement != md::Form::layers && pair_placement != md::Form::tensor &&
+                pair_placement != md::Form::ring)
+                throw std::invalid_argument("--pair-placement layers|tensor|ring");
         }
         else if (a == "--verify-ms" && more) verify_seeds = strix::hy4::hipbind::rows::parse_verify_seeds(args[++i]);
         else if (a == "--tp-rank" && more) tp_rank = static_cast<int>(std::stoul(args[++i]));
@@ -832,9 +833,9 @@ int run(int argc, char** argv) {
         placement_config = decision.json(policy, q);
         pair_vote = md::placement_vote(decision.form, decision.ladder_reference);
         if (!print_config && !deploy_check) std::cout << "pair placement " << placement_config->dump() << '\n';
-        if (decision.form == md::Form::tensor && (!print_config || deployment)) {
+        if ((decision.form == md::Form::tensor || decision.form == md::Form::ring) && (!print_config || deployment)) {
             if (!stage_route || o.depth != 0 || rows == 0U)
-                throw std::invalid_argument("tensor placement needs a whole model, windows and no stage overrides");
+                throw std::invalid_argument("tensor/ring placement needs a whole model, windows and no stage overrides");
             if (tp_rates.empty()) for (const auto& node : topology.nodes) tp_rates.push_back(node.memory_gbytes_ps);
             // A topology without read rates (the default two-node declaration): the form's equal expert shares.
             if (std::any_of(tp_rates.begin(), tp_rates.end(), [](double g) { return !(g > 0.0); })) tp_rates.assign(2U, 1.0);
@@ -843,6 +844,7 @@ int run(int argc, char** argv) {
             tp_rank = static_cast<int>(rank);
             tp_spec = transport ? transport : "usb4auto";
             measured_tp = !decision.ladder_reference.empty();
+            if (decision.form == md::Form::ring && prefill_route == "auto") prefill_route = "ring";
         }
     }
     // A pair width picked from --window-costs is a prompt_rows setting like --prompt-rows: the resolver stamps it.

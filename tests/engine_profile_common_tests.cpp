@@ -471,11 +471,11 @@ int main() try {
             for (const auto& entry : fast->resolution.entries) {
                 const auto* selected = turbo->find(entry.lever->name);
                 if (entry.lever->name == "decode_q6") {
-                    const bool qualified_q6 = regime.device == hy::Device::gfx1151 && !regime.tensor_split;
+                    const bool qualified_q6 = regime.device == hy::Device::gfx1151;
                     require(selected != nullptr &&
                                 (qualified_q6 ? (selected->value == hy::kTurboDecodeQ6Set && selected->status == Status::set)
                                               : (selected->value == "off" && selected->status == Status::pending)),
-                            "Hy4 TURBO decode_q6 promotes only on qualified gfx1151 non-TP regimes");
+                            "Hy4 TURBO decode_q6 promotes only on qualified gfx1151 regimes");
                 } else {
                     require(selected != nullptr && selected->value == entry.value, "Hy4 TURBO nests FAST");
                 }
@@ -493,8 +493,11 @@ int main() try {
             in.profile = Name::turbo;
             const auto tp_res = hy::resolve(tp, in);
             const auto* q6 = tp_res->find("decode_q6");
-            require(q6 != nullptr && q6->value == "off" && q6->status == Status::pending,
-                    "Hy4 TURBO declines decode_q6 on tensor-parallel ranks");
+            require(q6 != nullptr && q6->value == hy::kTurboDecodeQ6Set && q6->status == Status::set,
+                    "Hy4 TURBO promotes decode_q6 on tensor-parallel ranks");
+            const auto* iu4 = tp_res->find("decode_iu4");
+            require(iu4 != nullptr && iu4->value == "off" && iu4->status == Status::pending,
+                    "Hy4 TURBO still declines decode_iu4 on tensor-parallel ranks");
         }
         require(hy::decode_iu4_pack("/models/hy4.1-flash-int4/") == "/models/hy4.1-flash-int4.decode-iu4.lowbit-pack" &&
                     hy::decode_iu4_pack("/models/hy4.1-flash-int4") == "/models/hy4.1-flash-int4.decode-iu4.lowbit-pack" &&

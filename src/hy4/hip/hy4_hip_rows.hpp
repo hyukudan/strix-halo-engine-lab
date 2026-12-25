@@ -67,6 +67,8 @@ inline constexpr double kDflySeedStepMs = draft_data::block_step_ms, kDflySeedFl
 inline constexpr double kDflyV41SeedStepMs = 0.05, kDflyV41SeedFlushMs = 5.0;
 inline constexpr double kDflyProbeMinTokens = draft_data::block_probe_min_tokens;
 inline constexpr double kDflyProbeMinTokensPair = draft_data::block_probe_min_tokens_pair;
+inline constexpr double kDflyV41ProbeMinTokensPair =
+    ::strix::model_data::hy4_1_flash_int4::drafter::policy::block_probe_min_tokens_pair;
 // The selector's DFly2 arm starts from this stated confidence (conditional survival by depth, BlockDrafter::
 // seed_chain_survival): without it the arm's Arbiter opens depth one frontier probe at a time and a probe episode measures
 // only that cold start (measured code workload: 6 probe passes at 2.67 tokens / pass vs 3.88 for DFly2 alone). Flat 0.80 =
@@ -886,7 +888,8 @@ inline std::array<spec::ChainArm, 2> ordered_arms(spec::ChainArm mtp, spec::Chai
 // pair: the TP2 route, where a block pass costs more bundled-head tokens (kDflyProbeMinTokensPair).
 inline spec::ChainArm block_arm(spec::ChainDrafter& chain, const spec::BlockPolicy& policy,
                                const SpecOptions& options, spec::ArmSelector::Available room, bool with_mtp, bool pair = false) {
-    const double gate = !with_mtp ? 0.0 : pair ? kDflyProbeMinTokensPair : kDflyProbeMinTokens;
+    const double pair_gate = policy.logit_correction ? kDflyV41ProbeMinTokensPair : kDflyProbeMinTokensPair;
+    const double gate = !with_mtp ? 0.0 : pair ? pair_gate : kDflyProbeMinTokens;
     spec::ChainArm arm{&chain, "dfly", gate, draft_data::block_wins_ties};
     arm.available = [room = std::move(room), policy](std::uint64_t position, std::uint32_t width) {
         const std::uint32_t draft_rows = spec::block_chain::arm_draft_rows(policy, width);
