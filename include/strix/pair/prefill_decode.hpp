@@ -313,8 +313,9 @@ struct Progress {
     std::atomic<std::uint64_t> windows{0};   // producer: windows completed
     std::atomic<std::uint64_t> frames{0};    // frames handed to (producer) or taken from (decoder) the pipe
     std::atomic<std::uint64_t> bytes{0};     // their payload
-    // Decoder: the request was published and the final acknowledgement did not complete. The request is visible
-    // here; the producer cannot know and must deduplicate by Request::id.
+    // Decoder: the request was published and the final acknowledgement did not complete.
+    // Producer: the link failed after continuation handover, so publication on the decoder is unknown.
+    // In both cases the scheduler must deduplicate by Request::id before retrying.
     std::atomic<bool> ack_uncertain{false};
     // Text of an exception that a cancellation absorbed. A side whose cancel flag is set reports `cancelled` for
     // any exception (a wait interrupted by aborting the link ends in one by design), so a real fault raised at the
@@ -514,6 +515,8 @@ TransferResult send(Transport& link, const Plan& plan, const Request& request, A
             detail::note_absorbed(control);
             return detail::cancel(link, control, "prefill/decode: producer cancelled");
         }
+        if (handed_over && control.progress)
+            control.progress->ack_uncertain.store(true, std::memory_order_release);
         link.abort("prefill/decode: producer failed");
         detail::enter(control, Stage::failed);
         throw;
