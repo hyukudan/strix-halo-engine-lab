@@ -890,6 +890,42 @@ void adaptive_dispatch() {
     const auto receipt = *gathered.status().find("adaptive_cluster");
     require(whole && number(receipt, "changes") == 0 &&
             number(*receipt.find("acknowledged"), "lockstep_pair") == 4, "queued burst changed modes");
+
+    // Opus #3: planner may emit asymmetric_dp_with_prefill_offload under prefill pressure,
+    // but the proxy wire reports the actually executed mode ("replicated_dp") until P/D offload is wired.
+    release = false;
+    config.cluster->arrival_gather_ms = 0;
+    config.cluster->long_prefill_tokens = 16;
+    config.cluster->curve = {{10, 12}, {7, 11}};
+    ReplicaProxy pd_proxy(config);
+    pd_proxy.admit_distinct_workers();
+    Served pd_front([&](const HttpRequest& q, HttpResponseWriter& r) { pd_proxy.handle(q, r); });
+    const auto post_body = [&](std::uint16_t port, std::string body) {
+        HttpClientRequest q;
+        q.host = "127.0.0.1"; q.port = port; q.method = "POST"; q.target = "/v1/completions";
+        q.body = std::move(body);
+        std::string reply;
+        return http_fetch(q, reply);
+    };
+    const int joint_before = joint.load();
+    int first_status = 0;
+    std::thread pd_first([&] {
+        const auto res = post_body(pd_front.port, R"({"prompt":"abc","max_tokens":32})");
+        first_status = res.head.status;
+    });
+    require(eventually([&] { return joint.load() == joint_before + 1; }, 5s), "Opus #3: first request did not enter pair");
+    const std::string long_prompt = R"({"prompt":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20],"max_tokens":32})";
+    const auto pd_second = post_body(pd_front.port, long_prompt);
+    release = true;
+    pd_first.join();
+    require(first_status == 200 && pd_second.head.status == 200 &&
+            pd_second.head.header("x-strix-cluster-mode") == "replicated_dp",
+            "Opus #3: proxy wire must report replicated_dp instead of unwired asymmetric_dp_with_prefill_offload");
+    const auto pd_stats = *pd_proxy.status().find("adaptive_cluster");
+    require(number(*pd_stats.find("decisions"), "asymmetric_dp_with_prefill_offload") >= 1 &&
+            number(*pd_stats.find("acknowledged"), "asymmetric_dp_with_prefill_offload") == 0 &&
+            number(*pd_stats.find("acknowledged"), "replicated_dp") >= 1,
+            "Opus #3: planner keeps asymmetric_dp_with_prefill_offload decision while wire acknowledges replicated_dp");
 }
 
 // The three policies that have no device qualification yet, switched on together; every sample is taken (no

@@ -1070,8 +1070,11 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
                             router_.confirm_ownership(leader, placed.ownership == "joint", epoch);
                         }
                     }
-                    ++acknowledged_[static_cast<std::size_t>(placed.mode)];
-                    headers.emplace_back("X-Strix-Cluster-Mode", cluster_mode_name(placed.mode));
+                    const auto executed_mode = placed.mode == ClusterExecutionMode::asymmetric_dp_with_prefill_offload
+                        ? ClusterExecutionMode::replicated_dp
+                        : placed.mode;
+                    ++acknowledged_[static_cast<std::size_t>(executed_mode)];
+                    headers.emplace_back("X-Strix-Cluster-Mode", cluster_mode_name(executed_mode));
                 }
             }
             content_type = head.header("content-type");

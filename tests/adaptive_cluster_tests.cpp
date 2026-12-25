@@ -1263,11 +1263,19 @@ void n_node_router_placement() {
         require(r_multi.place(req_d, dual) == 0U && r_multi.cluster_counters().last.mode == Mode::lockstep_pair,
                 "multi-lane pair-a lane 2");
         r_multi.first_token(0, req_d);
-        // Lane 3 should place locally on pair-b (replica 2 or 3) without being blocked by pair-a's 2-lane joint cohort!
+        // Lane 3 should place on idle pair-b (leader 3) in lockstep_pair even while pair-a holds 2 joint lanes!
+        const auto d_pair_b = r_multi.place(req_d, dual);
+        const auto dec_pair_b = r_multi.cluster_counters().last;
+        require(d_pair_b == 3U && dec_pair_b.mode == Mode::lockstep_pair &&
+                dec_pair_b.tp_mask == 0b1100ULL && dec_pair_b.priced_width == 1U && dec_pair_b.requests == 3U,
+                "idle pair-b must enter lockstep_pair while pair-a holds a 2-lane joint cohort");
+        r_multi.first_token(3, req_d);
+        // Lane 4 splits pair-b onto replica 2 in replicated_dp without being blocked by pair-a's 2-lane joint cohort!
         const auto d_other = r_multi.place(req_d, dual);
-        require((d_other == 2U || d_other == 3U) && r_multi.cluster_counters().last.mode == Mode::replicated_dp,
+        require(d_other == 2U && r_multi.cluster_counters().last.mode == Mode::replicated_dp,
                 "multi-lane joint cohort on pair-a must not block local dispatch onto pair-b");
         r_multi.finished(d_other, req_d);
+        r_multi.finished(3, req_d, {true});
         r_multi.finished(0, req_d, {true});
         r_multi.finished(0, req_d, {true});
     }
@@ -1329,6 +1337,239 @@ void n_node_router_placement() {
     router4.finished(w0, req);
     router4.finished(w1, req);
 }
+void router_p2_and_rejoin_tests() {
+    const auto req = job(100, 64);
+
+    // Helper: 3-node topology with pair {0,1} + standalone {2}.
+    const auto make_pair_plus_standalone = [] {
+        std::vector<ReplicaState> st(3);
+        for (unsigned r = 0; r < 3; ++r) {
+            st[r].healthy = true;
+            st[r].worker_instance_id = "p2-node-" + std::to_string(r);
+            st[r].execution_identity = "fixture-v1";
+            st[r].capacity.slots_total = 4;
+            st[r].routed_at_probe = 0;
+            if (r < 2) {
+                st[r].ownership_epoch = 0;
+                st[r].joint = true;
+                st[r].cluster = {"pair-01", r, 4, strix::profile::Name::standard, true, true};
+            }
+        }
+        return st;
+    };
+
+    // Carbon P2-1: cursor_ == 1 with busy multi-lane joint pair {0,1} + idle standalone {2}.
+    {
+        auto st = make_pair_plus_standalone();
+        auto p = policy();
+        p.rejoin_dwell_ms = 0;
+        p.curve.worker_local_ms = {
+            {10, 12, 14, 16},
+            {10, 12, 14, 16},
+            {10, 12, 14, 16},
+        };
+        p.curve.tp_cliques = {
+            {0b011ULL, {5.0, 5.5, 13.0, 16.0}}, // wins at C=1,2; loses at C=3
+        };
+        ReplicaRouter router(3, options(p));
+        // Bind a session to leader 0 so lane 2 does not advance cursor_ past 1.
+        router.bind_session("keep-cursor-1", 0);
+        require(router.place(req, st) == 0U && router.cluster_counters().last.mode == Mode::lockstep_pair,
+                "P2-1: lane 1 must enter lockstep_pair on leader 0 (cursor_ -> 1)");
+        router.first_token(0, req);
+        auto req_s = req;
+        req_s.session_key = "keep-cursor-1";
+        require(router.place(req_s, st) == 0U && router.cluster_counters().last.mode == Mode::lockstep_pair,
+                "P2-1: lane 2 must widen lockstep_pair on leader 0 while keeping cursor_ == 1");
+        router.first_token(0, req_s);
+        // Lane 3 with cursor_ == 1 must fence {0,1} out of local usable() and place on idle standalone {2}.
+        const auto r3 = router.place(req, st);
+        require(r3 == 2U && router.cluster_counters().last.mode == Mode::replicated_dp,
+                "P2-1: cursor_ == 1 with multi-lane pair {0,1} must route to idle standalone {2}");
+        router.finished(r3, req);
+
+        // Even if standalone {2} is slower than {0,1}, multi-lane joint pair {0,1} must stay fenced out of local usable().
+        auto p_slow = p;
+        p_slow.curve.worker_local_ms[2] = {16, 20, 24, 28};
+        ReplicaRouter r_slow(3, options(p_slow));
+        require(r_slow.place(req, st) == 0U, "P2-1 slow standalone: lane 1");
+        r_slow.first_token(0, req);
+        require(r_slow.place(req, st) == 0U, "P2-1 slow standalone: lane 2");
+        r_slow.first_token(0, req);
+        require(r_slow.place(req, st) == 2U && r_slow.cluster_counters().last.mode == Mode::replicated_dp,
+                "P2-1: multi-lane pair {0,1} must fence follower 1 even when standalone {2} is slower");
+
+        // When standalone {2} is full, a multi-lane pair that CANNOT widen returns saturated (waits_for_capacity).
+        st[2].capacity.slots_busy = 4;
+        AdmissionDrain drain;
+        require(router.place(req, st, 0, &drain) == kNoReplica &&
+                router.last_reason() == RouteReason::saturated && drain.requested == (1ULL << 0),
+                "P2-1: full standalone + non-widening multi-lane pair must return saturated");
+
+        // Keeping slot_and_kv_ready(r) true still lets the multi-lane pair widen in lockstep_pair when C=3 wins,
+        // both when standalone {2} is idle and when standalone {2} is full.
+        auto p_widen = p;
+        p_widen.curve.tp_cliques = {{0b011ULL, {5.0, 5.5, 6.0, 6.5}}};
+        ReplicaRouter r_widen(3, options(p_widen));
+        auto st_widen = make_pair_plus_standalone();
+        require(r_widen.place(req, st_widen) == 0U, "P2-1 widen: lane 1");
+        r_widen.first_token(0, req);
+        require(r_widen.place(req, st_widen) == 0U, "P2-1 widen: lane 2");
+        r_widen.first_token(0, req);
+        require(r_widen.place(req, st_widen) == 0U && r_widen.cluster_counters().last.mode == Mode::lockstep_pair,
+                "P2-1: multi-lane pair must still widen to lane 3 while standalone is idle");
+        r_widen.first_token(0, req);
+        st_widen[2].capacity.slots_busy = 4; // standalone full
+        require(r_widen.place(req, st_widen) == 0U && r_widen.cluster_counters().last.mode == Mode::lockstep_pair,
+                "P2-1: multi-lane pair must still widen to lane 4 even when standalone is full");
+    }
+
+    // Carbon P2-2: dead rank 0 in {0,1} fails over cleanly to standalone {2} (and never marks broken follower saturated).
+    {
+        auto st = make_pair_plus_standalone();
+        auto p = policy();
+        p.curve.worker_local_ms = {
+            {10, 12, 14, 16},
+            {10, 12, 14, 16},
+            {16, 20, 24, 28}, // slower than follower 1, so follower 1 would win without broken_group_mask
+        };
+        p.curve.tp_cliques = {{0b011ULL, {6.5, 11.0, 13.0, 16.0}}};
+        ReplicaRouter router(3, options(p));
+
+        st[0].healthy = false; // rank 0 dead; rank 1 still healthy
+        const auto placed = router.place(req, st);
+        require(placed == 2U && router.cluster_counters().last.mode == Mode::local_single,
+                "P2-2: dead rank 0 in {0,1} must fail over cleanly to standalone {2}");
+        router.finished(placed, req);
+
+        // When standalone {2} is also unhealthy, broken follower 1 must NOT trigger RouteReason::saturated.
+        st[2].healthy = false;
+        require(router.place(req, st) == kNoReplica && router.last_reason() == RouteReason::none,
+                "P2-2: broken group follower must be excluded from waits_for_capacity (RouteReason::none)");
+
+        // When standalone {2} is healthy but full, RouteReason::saturated reflects standalone {2}, not broken {1}.
+        st[2].healthy = true;
+        st[2].capacity.slots_busy = 4;
+        require(router.place(req, st) == kNoReplica && router.last_reason() == RouteReason::saturated,
+                "P2-2: full healthy standalone should still mark RouteReason::saturated");
+    }
+
+    // Carbon P2-3: group-local load (1 + group_load) & tie-break favoring non-active-joint replicas.
+    {
+        // (a) 4-node dual-pair: idle pair-b enters lockstep_pair while pair-a is busy.
+        std::vector<ReplicaState> dual(4);
+        for (unsigned r = 0; r < 4; ++r) {
+            dual[r].healthy = true;
+            dual[r].worker_instance_id = "p23-dual-" + std::to_string(r);
+            dual[r].execution_identity = "fixture-v1";
+            dual[r].capacity.slots_total = 4;
+            dual[r].routed_at_probe = 0;
+            dual[r].ownership_epoch = 0;
+            dual[r].joint = true;
+            dual[r].cluster = {r < 2 ? "pair-a" : "pair-b", r % 2U, 4, strix::profile::Name::standard, true, true};
+        }
+        auto p_dual = policy();
+        p_dual.rejoin_dwell_ms = 0;
+        p_dual.curve.worker_local_ms = {{10, 12, 14, 16}, {10, 12, 14, 16}, {10, 12, 14, 16}, {10, 12, 14, 16}};
+        p_dual.curve.tp_cliques = {
+            {0b0011ULL, {6.0, 11.0, 13.0, 16.0}}, // pair-a wins at C=1, loses at C=2
+            {0b1100ULL, {6.5, 11.0, 13.0, 16.0}}, // pair-b wins at C=1, loses at C=2
+        };
+        ReplicaRouter r_dual(4, options(p_dual));
+        require(r_dual.place(req, dual) == 0U && r_dual.cluster_counters().last.mode == Mode::lockstep_pair &&
+                r_dual.cluster_counters().last.tp_mask == 0b0011ULL,
+                "P2-3a: req 1 enters lockstep_pair on pair-a");
+        r_dual.first_token(0, req);
+        const auto d2 = r_dual.place(req, dual);
+        const auto dec2 = r_dual.cluster_counters().last;
+        require(d2 == 2U && dec2.mode == Mode::lockstep_pair && dec2.tp_mask == 0b1100ULL &&
+                dec2.priced_width == 1U && dec2.requests == 2U,
+                "P2-3a: idle pair-b must enter lockstep_pair while pair-a is busy");
+
+        // (b) 3-node: active 1-lane joint pair {0,1} priced at group-local width 2 while standalone {2} has traffic
+        // (fleet-wide width 3 would lose, group-local width 2 wins).
+        auto st3 = make_pair_plus_standalone();
+        auto p3 = policy();
+        p3.rejoin_dwell_ms = 0;
+        p3.curve.worker_local_ms = {{10, 12, 14, 16}, {10, 12, 14, 16}, {10, 12, 14, 16}};
+        p3.curve.tp_cliques = {{0b011ULL, {6.0, 7.5, 13.0, 16.0}}}; // wins at width 1 & 2, loses at width 3
+        ReplicaRouter r3(3, options(p3));
+        require(r3.place(req, st3) == 0U && r3.cluster_counters().last.mode == Mode::lockstep_pair,
+                "P2-3b: req 1 enters lockstep_pair on {0,1}");
+        r3.first_token(0, req);
+        st3[2].capacity.slots_busy = 1; // standalone {2} has active traffic -> fleet demand is 3, group load is 1
+        const auto w2 = r3.place(req, st3);
+        const auto dec_w2 = r3.cluster_counters().last;
+        require(w2 == 0U && dec_w2.mode == Mode::lockstep_pair && dec_w2.priced_width == 2U &&
+                dec_w2.requests == 3U,
+                "P2-3b: active 1-lane joint group must be priced at width 2, not fleet-wide width 3");
+
+        // (c) Tie-break favors genuinely idle standalone {2} over follower {1} of active joint pair {0,1}
+        // even when cursor_ == 1 and local costs/loads are equal.
+        auto st_tie = make_pair_plus_standalone();
+        auto p_tie = policy();
+        p_tie.rejoin_dwell_ms = 0;
+        p_tie.curve.worker_local_ms = {{10, 12, 14, 16}, {10, 12, 14, 16}, {10, 12, 14, 16}};
+        p_tie.curve.tp_cliques = {{0b011ULL, {6.5, 11.0, 13.0, 16.0}}}; // wins at C=1, loses at C=2
+        ReplicaRouter r_tie(3, options(p_tie));
+        require(r_tie.place(req, st_tie) == 0U && r_tie.cluster_counters().last.mode == Mode::lockstep_pair,
+                "P2-3c: req 1 enters lockstep_pair on {0,1} (cursor_ -> 1)");
+        r_tie.first_token(0, req);
+        const auto t2 = r_tie.place(req, st_tie);
+        require(t2 == 2U && r_tie.cluster_counters().last.mode == Mode::replicated_dp,
+                "P2-3c: equal-cost/load tie-break must pick idle standalone {2} instead of splitting active pair {0,1}");
+    }
+
+    // Opus #2: clique-aware cluster_rejoin_worthwhile().
+    {
+        // Preserves existing 2-rank behavior when tp_cliques is empty.
+        auto p_legacy = policy();
+        require(!cluster_rejoin_worthwhile(p_legacy, {1, 50, true, true, 0b011ULL}), "rejoin legacy short");
+        require(cluster_rejoin_worthwhile(p_legacy, {100, 50, true, true, 0b011ULL}), "rejoin legacy paid");
+
+        // Policy with tp_cliques ONLY (lockstep_ms empty) and heterogeneous worker_local_ms.
+        auto p_clique = policy();
+        p_clique.curve.lockstep_ms.clear();
+        p_clique.curve.local_ms = {10, 12, 14, 16};
+        p_clique.curve.worker_local_ms = {
+            {10, 12, 14, 16},
+            {10, 12, 14, 16},
+            {18, 22, 26, 30},
+            {18, 22, 26, 30},
+        };
+        p_clique.curve.tp_cliques = {
+            {0b0011ULL, {6.0, 11.0}},  // beats 10ms local
+            {0b1100ULL, {11.0, 18.0}}, // beats 18ms local for {2,3}, even though > global local_ms[0]=10ms!
+            {0b0101ULL, {9.9, 12.0}},  // loses to 10ms local after min_gain=0.03
+        };
+        validate_cluster_policy(p_clique);
+        require(cluster_rejoin_worthwhile(p_clique, {100, 50, true, true, 0b0011ULL}),
+                "Opus #2: tp_cliques-only fast clique {0,1} rejoin should be worthwhile");
+        require(cluster_rejoin_worthwhile(p_clique, {100, 50, true, true, 0b1100ULL}),
+                "Opus #2: heterogeneous clique {2,3} rejoin must compare against its own worker_local_ms");
+        require(!cluster_rejoin_worthwhile(p_clique, {100, 50, true, true, 0b0101ULL}),
+                "Opus #2: losing clique {0,2} rejoin must be rejected");
+        require(!cluster_rejoin_worthwhile(p_clique, {100, 50, true, true, 0ULL}),
+                "Opus #2: empty lockstep_ms without member_mask must return false");
+
+        // Matched clique with unqualified width-1 price (0.0) must NOT fall back to global lockstep_ms.
+        auto p_zero = p_clique;
+        p_zero.curve.lockstep_ms = {5.0, 9.0};
+        p_zero.curve.tp_cliques = {{0b0011ULL, {0.0, 9.0}}};
+        require(!cluster_rejoin_worthwhile(p_zero, {100, 50, true, true, 0b0011ULL}),
+                "Opus #2: matched clique with 0.0 width-1 price must not fall back to global lockstep_ms");
+
+        // Router integration: after confirmed split, tp_cliques-only policy rejoins via g.mask.
+        auto st = make_pair_plus_standalone();
+        p_clique.rejoin_dwell_ms = 0;
+        p_clique.curve.worker_local_ms = {{10, 12, 14, 16}, {10, 12, 14, 16}, {16, 20, 24, 28}};
+        p_clique.curve.tp_cliques = {{0b011ULL, {6.0, 11.0}}};
+        ReplicaRouter r_rejoin(3, options(p_clique));
+        r_rejoin.confirm_ownership(0, false, 1);
+        require(r_rejoin.place(req, st) == 0U && r_rejoin.cluster_counters().last.mode == Mode::lockstep_pair,
+                "Opus #2: router must pass g.mask so tp_cliques-only group can rejoin after split");
+    }
+}
 } // namespace
 
 int main() try {
@@ -1347,6 +1588,7 @@ int main() try {
     heterogeneous_n_node_projection();
     n_node_decisions_and_hybrid_pd();
     n_node_router_placement();
+    router_p2_and_rejoin_tests();
     std::cout << "adaptive cluster tests passed\n";
     return 0;
 } catch (const std::exception& e) {
