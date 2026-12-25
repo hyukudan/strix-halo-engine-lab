@@ -803,6 +803,296 @@ void simulation() {
     for (unsigned r = 0; r < 2; ++r)
         require(!router.inflight(r) && !router.prefill_tokens_inflight(r), "work leak");
 }
+
+void heterogeneous_n_node_projection() {
+    // 1. 2x Strix Halo 128G + 1x 64G with USB4 on {0,1} and TCP to node 2.
+    strix::pair::partition::Spec model{};
+    model.layers = 32;
+    model.resident_bytes = 40e9; // fits all 3 locally, 64G has lower bandwidth & fewer KV slots
+    strix::pair::partition::Cluster cluster;
+    cluster.rates = {256e6, 256e6, 160e6}; // bytes/ms (256 GB/s, 256 GB/s, 160 GB/s)
+    cluster.memory_bytes = {128e9, 128e9, 64e9};
+    cluster.link = {0.40, 1.25e6}; // TCP default: 400 us latency, 1.25 GB/s
+    ClusterRoofline shape;
+    shape.base.fixed_ms = 0.5;
+    shape.base.split_bytes = 2560e6; // 2.56 GB read/step -> ~10.5 ms on 256 GB/s, ~16.5 ms on 160 GB/s
+    shape.base.replicated_bytes = 0;
+    shape.base.trips.assign(16, {64e3}); // 16 trips x 64 KB
+    shape.replicated_lane_bytes = 1000e6; // per-lane KV/replicated work so DP(N) beats TP(N) at C >= N
+    shape.pairwise_links = {{0, 1, {0.04, 4.0e6}}}; // USB4 between Strix Halo pair: 40 us, 4 GB/s
+
+    auto p = policy();
+    p.curve = project_cluster_curve(model, cluster, shape, 8);
+    validate_cluster_policy(p);
+    require(p.curve.worker_local_ms.size() == 3, "expected 3 per-worker curves");
+    near(p.curve.worker_local_ms[0][0], p.curve.worker_local_ms[1][0]);
+    require(p.curve.worker_local_ms[0][0] < p.curve.worker_local_ms[2][0], "64G node slower than 128G nodes");
+    near(p.curve.local_ms[0], p.curve.worker_local_ms[0][0]);
+    require(p.curve.tp_cliques.size() == 4, "3 nodes produce 4 cliques of size >= 2");
+
+    // JSON round-trip preserves worker_local_ms and tp_cliques.
+    const auto roundtrip_json = cluster_policy_json(p);
+    require(roundtrip_json.find("worker_local_ms") && roundtrip_json.find("tp_cliques"),
+            "N-node JSON omitted per-worker curves or cliques");
+    const auto reparsed = parse_cluster_policy(parse_json_unique(roundtrip_json.dump()));
+    require(cluster_policy_json(reparsed).dump() == roundtrip_json.dump(), "N-node policy JSON round trip");
+
+    // At C=1, USB4 pair {0,1} beats TCP triple {0,1,2} and beats SINGLE_LOCAL(0).
+    ClusterDemand d1{1, true, true, false, true};
+    d1.local_limits = {8, 8, 2};
+    const auto c1 = choose_cluster_mode(p, d1);
+    require(c1.mode == Mode::lockstep_pair && c1.tp_mask == 0b011ULL && c1.tp_size == 2U,
+            "USB4 pair {0,1} should beat TCP triple {0,1,2} at C=1");
+    require(c1.fastest_single == 0U, "fastest single node is 0");
+
+    // When all 3 nodes share fast USB4 links (homogeneous N=3), monotonic TP(3) beats TP(2) beats SINGLE_LOCAL.
+    auto homo3_cluster = cluster;
+    homo3_cluster.rates = {256e6, 256e6, 256e6};
+    homo3_cluster.memory_bytes = {128e9, 128e9, 128e9};
+    homo3_cluster.link = {0.03, 4.0e6};
+    auto homo3_shape = shape;
+    homo3_shape.pairwise_links.clear();
+    auto p3 = policy();
+    p3.curve = project_cluster_curve(model, homo3_cluster, homo3_shape, 8);
+    validate_cluster_policy(p3);
+    const auto c1_tp3 = choose_cluster_mode(p3, {1, true, true, false, true});
+    require(c1_tp3.mode == Mode::lockstep_pair && c1_tp3.tp_mask == 0b111ULL && c1_tp3.tp_size == 3U,
+            "homogeneous 3x USB4 should pick TP(3) at C=1");
+    // Compare TP(3) < TP(2) < SINGLE_LOCAL monotonically at C=1.
+    double tp2_ms = 0, tp3_ms = 0;
+    for (const auto& cl : p3.curve.tp_cliques) {
+        if (cl.member_mask == 0b011ULL) tp2_ms = cl.step_ms[0];
+        if (cl.member_mask == 0b111ULL) tp3_ms = cl.step_ms[0];
+    }
+    require(tp3_ms > 0 && tp2_ms > 0 && tp3_ms < tp2_ms && tp2_ms < p3.curve.local_ms[0],
+            "monotonic TP(3) < TP(2) < SINGLE_LOCAL violated");
+    // At C=3, DP(3) beats TP(3).
+    const auto c3_dp = choose_cluster_mode(p3, {3, true, true, false, true});
+    require(c3_dp.mode == Mode::replicated_dp && c3_dp.dp_active_mask == 0b111ULL &&
+            c3_dp.dp_lanes[0] == 1 && c3_dp.dp_lanes[1] == 1 && c3_dp.dp_lanes[2] == 1,
+            "DP(3) should beat TP(3) at C=3 with 1 lane per node");
+
+    // 2. Large 80 GB model on 2x 128G + 1x 64G: 64G cannot run local whole-model, but joins TP(3) via capped share.
+    auto large_model = model;
+    large_model.resident_bytes = 80e9;
+    auto large_cluster = cluster;
+    large_cluster.link = {0.03, 4.0e6}; // uniform fast link
+    auto large_shape = shape;
+    large_shape.replicated_lane_bytes = 128e6; // small C=1 KV read so TP(3) beats TP(2)
+    large_shape.pairwise_links.clear();
+    auto p_large = policy();
+    p_large.curve = project_cluster_curve(large_model, large_cluster, large_shape, 4);
+    validate_cluster_policy(p_large);
+    require(!p_large.curve.worker_local_ms[0].empty() && !p_large.curve.worker_local_ms[1].empty() &&
+            p_large.curve.worker_local_ms[2].empty(),
+            "64G node must have empty local curve for 80G model");
+    const auto c1_large = choose_cluster_mode(p_large, {1, true, true, false, true});
+    require(c1_large.mode == Mode::lockstep_pair && c1_large.tp_mask == 0b111ULL && c1_large.tp_size == 3U,
+            "64G node should participate in TP(3) with memory-capped share");
+    const auto c4_large = choose_cluster_mode(p_large, {4, false, false, false, true});
+    require(c4_large.mode == Mode::replicated_dp && c4_large.dp_lanes[2] == 0 &&
+            c4_large.dp_lanes[0] + c4_large.dp_lanes[1] == 4,
+            "DP must never assign local lanes to 64G node that cannot hold whole model");
+
+    // 3. Homogeneous & heterogeneous N=4 and scalability check up to N=64.
+    strix::pair::partition::Cluster cluster4;
+    cluster4.rates = {256e6, 256e6, 160e6, 128e6};
+    cluster4.memory_bytes = {128e9, 128e9, 64e9, 64e9};
+    cluster4.link = {0.03, 4.0e6};
+    auto p4 = policy();
+    p4.curve = project_cluster_curve(model, cluster4, homo3_shape, 8);
+    validate_cluster_policy(p4);
+    require(p4.curve.worker_local_ms.size() == 4 && p4.curve.tp_cliques.size() == 11,
+            "N=4 projection curves and cliques");
+    ClusterDemand d4{6, true, true, false, true};
+    d4.local_limits = {8, 8, 2, 2};
+    const auto dec4 = choose_cluster_mode(p4, d4);
+    require(dec4.mode == Mode::replicated_dp &&
+            dec4.dp_lanes[0] + dec4.dp_lanes[1] + dec4.dp_lanes[2] + dec4.dp_lanes[3] == 6 &&
+            dec4.dp_lanes[0] >= dec4.dp_lanes[3],
+            "N=4 heterogeneous greedy DP favors faster workers");
+
+    strix::pair::partition::Cluster cluster64;
+    cluster64.rates.assign(64, 256e6);
+    cluster64.link = {0.05, 4.0e6};
+    auto p64 = policy();
+    p64.curve = project_cluster_curve(model, cluster64, homo3_shape, 4);
+    validate_cluster_policy(p64);
+    require(p64.curve.worker_local_ms.size() == 64 && !p64.curve.tp_cliques.empty(),
+            "N=64 projection scales cleanly");
+    ClusterDemand d64{64, true, true, false, true};
+    d64.local_limits = std::vector<std::uint64_t>(64, 4);
+    const auto dec64 = choose_cluster_mode(p64, d64);
+    require(dec64.mode == Mode::replicated_dp && dec64.dp_active_mask == ~std::uint64_t{0} &&
+            dec64.dp_lanes[0] == 1 && dec64.dp_lanes[63] == 1,
+            "N=64 greedy DP spreads 64 requests 1 per worker");
+}
+
+void n_node_decisions_and_hybrid_pd() {
+    // Greedy convex assignment on heterogeneous 3-node cluster: 2x fast (10,12,14,16) + 1x slow (18,22,26,30).
+    auto p = policy();
+    p.curve.worker_local_ms = {
+        {10, 12, 14, 16},
+        {10, 12, 14, 16},
+        {18, 22, 26, 30},
+    };
+    p.curve.local_ms = {10, 12, 14, 16};
+    p.curve.lockstep_ms = {6, 11, 13, 16};
+    p.curve.tp_cliques = {
+        {0b011ULL, {6.5, 11, 13, 16}},
+        {0b111ULL, {9.5, 13, 15, 18}}, // slow link/node makes TP(3) slower than TP(2)
+    };
+    validate_cluster_policy(p);
+
+    // C=1 with only slow clique {0,1,2} vs fast single worker: when worker 2 is fastest single (no TP win).
+    {
+        auto pf = p;
+        pf.curve.worker_local_ms = {{18, 22, 26, 30}, {18, 22, 26, 30}, {8, 10, 12, 14}};
+        pf.curve.local_ms = {8, 10, 12, 14};
+        pf.curve.tp_cliques = {{0b011ULL, {11, 15, 19, 23}}, {0b111ULL, {8.2, 11, 14, 17}}};
+        const auto single_wins = choose_cluster_mode(pf, {1, true, true, false, true});
+        require(single_wins.mode == Mode::local_single && single_wins.fastest_single == 2U &&
+                single_wins.reason == "one_worker_faster",
+                "SINGLE_LOCAL(r_fast=2) must beat slower TP(K) cliques");
+    }
+
+    // Greedy DP progression on 2x fast + 1x slow:
+    // C=2 -> [1,1,0], C=3 -> [2,1,0] (fast marginal +66.7 > slow +55.6), C=5 -> [2,2,1].
+    for (const auto [c, e0, e1, e2] : std::array<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, 3>{
+             {{2, 1, 1, 0}, {3, 2, 1, 0}, {5, 2, 2, 1}}}) {
+        ClusterDemand d{c, false, false, false, true};
+        d.local_limits = {4, 4, 4};
+        const auto dec = choose_cluster_mode(p, d);
+        require(dec.mode == Mode::replicated_dp &&
+                dec.dp_lanes[0] == e0 && dec.dp_lanes[1] == e1 && dec.dp_lanes[2] == e2,
+                "greedy convex DP assignment mismatch on 3 heterogeneous workers");
+    }
+
+    // HYBRID_PD(D_mask, P_mask) hints under prefill pressure.
+    ClusterDemand pd{3, true, true, false, true, true}; // prefill_pressure = true
+    pd.local_limits = {4, 4, 4};
+    pd.decode_busy_mask = 0b011ULL;    // workers 0 and 1 decoding
+    pd.prefill_capable_mask = 0b100ULL; // worker 2 idle for prefill offload
+    const auto pd_dec = choose_cluster_mode(p, pd);
+    require(pd_dec.mode == Mode::asymmetric_dp_with_prefill_offload &&
+            pd_dec.decode_mask == 0b011ULL && pd_dec.prefill_mask == 0b100ULL,
+            "HYBRID_PD did not preserve busy decode mask and idle prefill mask");
+    ClusterCounters counters;
+    counters.record(pd_dec);
+    const auto cj = counters.json();
+    require(cj.find("last")->find("decode_mask")->as_int() == 0b011 &&
+            cj.find("last")->find("prefill_mask")->as_int() == 0b100,
+            "ClusterCounters JSON omitted HYBRID_PD masks");
+
+    // When no busy mask is supplied, explicit worker_prefill_ms_per_ktok routes fastest prefiller to P_mask.
+    ClusterDemand pd_speed{4, false, false, false, true, true};
+    pd_speed.local_limits = {4, 4, 4};
+    pd_speed.worker_prefill_ms_per_ktok = {120.0, 40.0, 110.0}; // worker 1 fastest prefill
+    const auto pd_speed_dec = choose_cluster_mode(p, pd_speed);
+    require(pd_speed_dec.mode == Mode::asymmetric_dp_with_prefill_offload &&
+            pd_speed_dec.prefill_mask == 0b010ULL && pd_speed_dec.decode_mask == 0b101ULL,
+            "HYBRID_PD did not select fastest prefill worker for P_mask");
+}
+
+void n_node_router_placement() {
+    // 3-node heterogeneous cluster: 2x Strix Halo 128G (USB4 pair) + 1x 64G standalone (TCP / slower).
+    auto p = policy();
+    p.rejoin_dwell_ms = 0;
+    p.curve.worker_local_ms = {
+        {10, 12, 14, 16, 18, 20, 22, 24},
+        {10, 12, 14, 16, 18, 20, 22, 24},
+        {16, 20, 24, 28, 32, 36, 40, 44},
+    };
+    p.curve.local_ms = {10, 12, 14, 16, 18, 20, 22, 24};
+    p.curve.lockstep_ms = {6.5, 11, 13, 16, 18, 20, 22, 24};
+    p.curve.tp_cliques = {
+        {0b011ULL, {6.5, 11, 13, 16, 18, 20, 22, 24}},
+        {0b111ULL, {9.8, 14, 16, 19, 21, 23, 25, 27}},
+    };
+
+    std::vector<ReplicaState> states(3);
+    for (unsigned r = 0; r < 3; ++r) {
+        states[r].healthy = true;
+        states[r].worker_instance_id = "node-" + std::to_string(r);
+        states[r].execution_identity = r < 2 ? "strix-halo-hip-128g" : "strix-halo-hip-64g";
+        states[r].capacity.slots_total = r < 2 ? 8 : 2;
+        states[r].routed_at_probe = 0;
+        if (r < 2) {
+            states[r].ownership_epoch = 0;
+            states[r].joint = true;
+            states[r].cluster = {"usb4-pair", r, 8, strix::profile::Name::standard, true, true};
+        }
+    }
+    require(cluster_members_compatible(p, states), "hybrid USB4 pair + standalone node should be compatible");
+
+    // Verify 3-node single group and 4-node dual pair compatibility + invalid rank rejection.
+    {
+        auto grp3 = states;
+        grp3[2].cluster = {"usb4-pair", 2, 8, strix::profile::Name::standard, true, true};
+        require(cluster_members_compatible(p, grp3), "3-node single group compatible");
+        grp3[2].cluster.rank = 3;
+        require(!cluster_members_compatible(p, grp3), "non-contiguous rank must be rejected");
+        grp3[2].cluster.rank = 1;
+        require(!cluster_members_compatible(p, grp3), "duplicate rank must be rejected");
+    }
+
+    auto opts = options(p);
+    opts.allow_heterogeneous = true;
+    ReplicaRouter router(3, opts);
+
+    // C=1 selects USB4 TP(2) clique {0,1} and dispatches on leader 0.
+    const auto req = job(100, 64);
+    require(router.place(req, states) == 0U, "C=1 should dispatch on USB4 clique leader 0");
+    auto last = router.cluster_counters().last;
+    require(last.mode == Mode::lockstep_pair && last.tp_mask == 0b011ULL && last.tp_size == 2U,
+            "router should select USB4 TP(2) clique {0,1}");
+    router.first_token(0, req);
+
+    // C=2 splits to replicated_dp onto fast idle worker 1 (faster than 64G worker 2).
+    const auto r2 = router.place(req, states);
+    require(r2 == 1U && router.cluster_counters().last.mode == Mode::replicated_dp,
+            "C=2 should place on second fast 128G worker in DP");
+    router.confirm_ownership(0, false, 1);
+    router.first_token(1, req);
+
+    // Long prompt while workers 0 and 1 are decoding offloads to idle worker 2 with HYBRID_PD hint!
+    const auto long_req = job(8192, 32);
+    const auto r3 = router.place(long_req, states);
+    last = router.cluster_counters().last;
+    require(r3 == 2U && last.mode == Mode::asymmetric_dp_with_prefill_offload &&
+            last.decode_mask == 0b011ULL && last.prefill_mask == 0b100ULL,
+            "long prompt should offload to idle 64G worker with HYBRID_PD(D=0b011, P=0b100)");
+
+    router.finished(2, long_req);
+    router.finished(1, req, {true});
+    router.finished(0, req, {true});
+
+    // 4-node independent heterogeneous router with allow_heterogeneous=true.
+    std::vector<ReplicaState> states4(4);
+    for (unsigned r = 0; r < 4; ++r) {
+        states4[r].healthy = true;
+        states4[r].worker_instance_id = "w-" + std::to_string(r);
+        states4[r].execution_identity = r < 2 ? "backend-hip" : "backend-cuda";
+        states4[r].capacity.slots_total = 4;
+        states4[r].routed_at_probe = 0;
+    }
+    auto p4 = policy();
+    p4.curve.worker_local_ms = {
+        {10, 12, 14, 16},
+        {10, 12, 14, 16},
+        {14, 17, 20, 23},
+        {14, 17, 20, 23},
+    };
+    auto opts4 = options(p4);
+    opts4.allow_heterogeneous = true;
+    ReplicaRouter router4(4, opts4);
+    const auto w0 = router4.place(req, states4);
+    const auto w1 = router4.place(req, states4);
+    require((w0 == 0U && w1 == 1U) || (w0 == 1U && w1 == 0U),
+            "4-node heterogeneous router prefers the two faster workers first");
+    router4.finished(w0, req);
+    router4.finished(w1, req);
+}
 } // namespace
 
 int main() try {
@@ -818,6 +1108,9 @@ int main() try {
     session_prefix_pricing();
     protect_decode();
     simulation();
+    heterogeneous_n_node_projection();
+    n_node_decisions_and_hybrid_pd();
+    n_node_router_placement();
     std::cout << "adaptive cluster tests passed\n";
     return 0;
 } catch (const std::exception& e) {

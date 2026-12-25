@@ -146,11 +146,12 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
     if (guard) proxy.idle_peer_guard = *guard;
     if (cap) proxy.slot_cap = *cap;
     if (escape) proxy.session_escape_when_full = *escape;
-    if (proxy.allow_heterogeneous && proxy.cluster)
-        throw std::invalid_argument("--allow-heterogeneous cannot be combined with --adaptive-cluster");
     if (proxy.cluster) {
-        if (proxy.replicas.size() != (proxy.cluster->memory_fit_single_node ? 2U : 1U))
-            throw std::invalid_argument("--adaptive-cluster: need two whole workers or one sharded leader");
+        const bool valid_replicas = proxy.cluster->memory_fit_single_node
+            ? (proxy.replicas.size() >= 2U && proxy.replicas.size() <= ReplicaRouter::kMaxReplicas)
+            : (proxy.replicas.size() == 1U);
+        if (!valid_replicas)
+            throw std::invalid_argument("--adaptive-cluster: need at least two whole workers or one sharded leader");
         if (!proxy.slot_cap || proxy.work != WorkPolicy::priced || proxy.cohort_dilation != 0 ||
             !(proxy.queue_aging_tokens_per_ms > 0))
             throw std::invalid_argument("--adaptive-cluster: need priced work, slot cap, positive aging and no scalar dilation");
@@ -194,10 +195,9 @@ std::string_view router_usage() noexcept {
         "usage: strix-router --replica http://HOST:PORT [--replica ...] [options]\n"
         "  --listen HOST:PORT        address to serve on (default 127.0.0.1:8090)\n"
         "  --pair                    route a model across 2..64 running replicas\n"
-        "  --adaptive-cluster FILE   identity-pinned v1 JSON prices for two replicas or one sharded leader\n"
+        "  --adaptive-cluster FILE   identity-pinned v1 JSON prices for 2..64 replicas or one sharded leader\n"
         "  --allow-heterogeneous     admit replicas with differing execution_identity (e.g. CUDA + HIP); requires\n"
-        "                            matching model and distinct worker instances (default off; incompatible with\n"
-        "                            --adaptive-cluster)\n"
+        "                            matching model and distinct worker instances (default off)\n"
         "  --print-effective-config  print the resolved placement policy (and, with --description, the replica\n"
         "                            admission) without connecting to the workers\n"
         "  --preset optimal|incumbent  policy preset (default optimal). optimal = --work-aware=priced\n"

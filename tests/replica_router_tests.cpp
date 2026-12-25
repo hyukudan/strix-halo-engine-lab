@@ -1601,6 +1601,103 @@ void prefix_table_associative_and_forget() {
     router.finished(1, request(multi));
 }
 
+void n_node_prefix_stickiness_and_heterogeneous_cluster() {
+    // Prefix stickiness across a mask of 4 nodes: verify multi-holder bitmask tracking,
+    // cheapest-holder selection among 3+ nodes, and targeted forget_prefix.
+    ReplicaRouterOptions opts;
+    opts.affinity_entries = 256;
+    opts.block_bytes = 64;
+    opts.work = WorkPolicy::priced;
+    opts.slot_cap = true;
+    opts.idle_peer_guard = true;
+    ReplicaRouter router(4, opts);
+
+    std::vector<ReplicaState> idle4(4, replica(0));
+    const std::string shared = prompt('P', 6, 'a', 8);
+
+    // Seed the same prefix on nodes 0, 2, and 3 by excluding the others during warmup.
+    for (const std::size_t target : {std::size_t{0}, std::size_t{2}, std::size_t{3}}) {
+        const std::uint64_t excl = 0b1111ULL & ~(1ULL << target);
+        auto req = request(shared);
+        req.prompt_tokens = 2048;
+        req.estimated_tokens = 2100;
+        const auto placed = router.place(req, idle4, excl);
+        require(placed == target, "seeded prefix on expected node");
+        router.first_token(placed, req);
+        router.finished(placed, req, {true});
+        require(router.matching_blocks(shared, target) == 8, "8 blocks recorded for node");
+    }
+    require(router.matching_blocks(shared, 1) == 0, "node 1 does not hold prefix");
+
+    // Make nodes 0 and 2 busy while nodes 1 (cold) and 3 (warm) are idle:
+    // router must stick to idle prefix holder node 3 (not cold node 1, not busy 0/2).
+    std::vector<ReplicaState> mixed = idle4;
+    mixed[0].capacity.slots_busy = 3;
+    mixed[2].capacity.slots_busy = 2;
+    auto followup = request(prompt('P', 6, 'b', 8));
+    followup.prompt_tokens = 2048;
+    followup.estimated_tokens = 2100;
+    const auto chosen = router.place(followup, mixed);
+    require(chosen == 3 && router.last_reason() == RouteReason::prefix,
+        "prefix mask across 3+ holders picks idle holder node 3");
+    router.finished(chosen, followup);
+
+    // Forgetting followup prefix on node 3 leaves holders 0 and 2 intact on the shared 6-block prefix;
+    // with node 0 busy and node 2 idle, node 2 wins.
+    router.forget_prefix(followup.prompt_bytes, 3);
+    require(router.matching_blocks(followup.prompt_bytes, 3) == 0 &&
+        router.matching_blocks(followup.prompt_bytes, 0) == 6 &&
+        router.matching_blocks(followup.prompt_bytes, 2) == 6,
+        "forget_prefix clears only target bit in 4-node mask");
+    mixed[2].capacity.slots_busy = 0;
+    const auto chosen2 = router.place(followup, mixed);
+    require(chosen2 == 2 && router.last_reason() == RouteReason::prefix,
+        "remaining holder node 2 in mask wins after node 3 evicted");
+    router.finished(chosen2, followup);
+
+    // Heterogeneous 3-node adaptive cluster with differing execution_identity and per-worker curves.
+    ClusterPolicy policy;
+    policy.execution_identity = "hetero-3node";
+    policy.curve.local_ms = {10, 12, 14, 16};
+    policy.curve.worker_local_ms = {
+        {10, 12, 14, 16}, // 128G fast
+        {10, 12, 14, 16}, // 128G fast
+        {18, 22, 26, 30}, // 64G slower
+    };
+    policy.prefill_ms_per_ktok = 100;
+    policy.long_prefill_tokens = 4096;
+    policy.prefix_credit = 0.9;
+    policy.min_gain = 0.03;
+
+    ReplicaRouterOptions hopts = opts;
+    hopts.allow_heterogeneous = true;
+    hopts.cluster = policy;
+    ReplicaRouter hrouter(3, hopts);
+
+    std::vector<ReplicaState> hstates(3, replica(0));
+    hstates[0].worker_instance_id = "halo-a";
+    hstates[0].execution_identity = "hip-128g";
+    hstates[1].worker_instance_id = "halo-b";
+    hstates[1].execution_identity = "hip-128g";
+    hstates[2].worker_instance_id = "node-c";
+    hstates[2].execution_identity = "cuda-64g";
+    hstates[2].capacity.slots_total = 2;
+
+    auto req = request(shared);
+    req.prompt_tokens = 256;
+    req.estimated_tokens = 512;
+    const auto a = hrouter.place(req, hstates);
+    hrouter.first_token(a, req);
+    const auto b = hrouter.place(req, hstates);
+    hrouter.first_token(b, req);
+    require((a == 0 && b == 1) || (a == 1 && b == 0),
+        "heterogeneous 3-node cluster places first two requests on the two fast nodes");
+    require(hrouter.cluster_counters().last.mode == ClusterExecutionMode::replicated_dp,
+        "C=2 on 3 heterogeneous independent nodes enters replicated_dp");
+    hrouter.finished(a, req, {true});
+    hrouter.finished(b, req, {true});
+}
+
 } // namespace
 
 int main() {
@@ -1640,6 +1737,7 @@ int main() {
         cohort_dilation_steers_from_heavy_decode();
         session_escape_when_full();
         prefix_table_associative_and_forget();
+        n_node_prefix_stickiness_and_heterogeneous_cluster();
     } catch (const std::exception& e) {
         std::cerr << "replica_router_tests: " << e.what() << "\n";
         return 1;

@@ -132,6 +132,7 @@ ReplicaRouterOptions router_options(const ReplicaProxyConfig& config) {
     options.cohort_dilation = config.cohort_dilation;
     options.estimator_warmup_samples = config.estimator_warmup_samples;
     options.estimator_stale_placements = config.estimator_stale_placements;
+    options.allow_heterogeneous = config.allow_heterogeneous;
     options.cluster = config.cluster;
     return options;
 }
@@ -249,10 +250,7 @@ private:
 ReplicaProxy::ReplicaProxy(ReplicaProxyConfig config)
     : config_(std::move(config)), router_(config_.replicas.size(), router_options(config_)),
       states_(config_.replicas.size()), generations_(config_.replicas.size()), counters_(config_.replicas.size()),
-      queue_(config_.queue_aging_tokens_per_ms) {
-    if (config_.allow_heterogeneous && config_.cluster)
-        throw std::invalid_argument("replica proxy: allow_heterogeneous cannot be combined with adaptive cluster");
-}
+      queue_(config_.queue_aging_tokens_per_ms) {}
 
 void ReplicaProxy::capacity_changed() {
     queue_.wake();
@@ -316,8 +314,6 @@ void ReplicaProxy::admit_distinct_workers() {
     std::string execution;
     std::string model;
     if (config_.allow_heterogeneous) {
-        if (config_.cluster)
-            throw std::invalid_argument("--allow-heterogeneous cannot be combined with --adaptive-cluster");
         const bool published_model = std::any_of(states.begin(), states.end(),
             [](const ReplicaState& state) { return !state.model_id.empty(); });
         if (published_model) {
@@ -349,7 +345,7 @@ void ReplicaProxy::admit_distinct_workers() {
         }
     }
     if (config_.cluster) {
-        if (execution != config_.cluster->execution_identity)
+        if (!config_.allow_heterogeneous && execution != config_.cluster->execution_identity)
             throw std::invalid_argument("adaptive cluster: calibration does not match worker execution_identity");
         if (!cluster_members_compatible(*config_.cluster, states))
             throw std::invalid_argument("adaptive cluster: incompatible worker group, ranks or tier");
@@ -408,7 +404,9 @@ void ReplicaProxy::refresh() {
         if (!cluster_members_compatible(*config_.cluster, next) || first.group != admitted_group_ ||
             (!admitted_group_.empty() && (first.rank != first_rank_ ||
                 std::any_of(next.begin(), next.end(), [&](const auto& worker) {
-                    return !worker.healthy || worker.execution_identity != admitted_execution_ || worker.worker_instance_id.empty();
+                    return !worker.healthy ||
+                        (!config_.allow_heterogeneous && worker.execution_identity != admitted_execution_) ||
+                        worker.worker_instance_id.empty();
                 }))))
             for (auto& worker : next) worker.healthy = false;
     }
@@ -668,7 +666,12 @@ ReplicaProxy::Placed ReplicaProxy::place(RouteRequest& route, std::uint64_t excl
                 placed.group = states_[placed.replica].cluster.group;
                 if (!placed.group.empty()) {
                     placed.ownership = placed.mode == ClusterExecutionMode::lockstep_pair ? "joint" : "local";
-                    placed.peer = states_.at(1U - placed.replica).worker_instance_id;
+                    std::size_t peer_idx = kNoReplica;
+                    for (std::size_t j = 0; j < states_.size(); ++j) {
+                        if (j == placed.replica || states_[j].cluster.group != placed.group) continue;
+                        if (peer_idx == kNoReplica || states_[j].cluster.rank == 0) peer_idx = j;
+                    }
+                    if (peer_idx != kNoReplica) placed.peer = states_[peer_idx].worker_instance_id;
                 }
             }
         } catch (...) {
@@ -961,8 +964,14 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
                             unverified = true;
                             return false;
                         }
-                        if (generations_[replica] == generation && states_[1U - replica].worker_instance_id == placed.peer) {
-                            const auto leader = states_[replica].cluster.rank == 0 ? replica : 1U - replica;
+                        bool peer_match = false;
+                        std::size_t leader = kNoReplica;
+                        for (std::size_t j = 0; j < states_.size(); ++j) {
+                            if (states_[j].cluster.group != placed.group) continue;
+                            if (states_[j].cluster.rank == 0) leader = j;
+                            if (j != replica && states_[j].worker_instance_id == placed.peer) peer_match = true;
+                        }
+                        if (generations_[replica] == generation && peer_match && leader != kNoReplica) {
                             router_.confirm_ownership(leader, placed.ownership == "joint", epoch);
                         }
                     }

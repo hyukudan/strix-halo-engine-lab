@@ -152,6 +152,7 @@ struct ReplicaRouterOptions {
     // the sample of that request replaces it. In between the estimate moves linearly, and a new sample weighs
     // against the old estimate by the same fraction. 0 = an estimate never ages.
     std::uint32_t estimator_stale_placements = 32;
+    bool allow_heterogeneous = false;
     std::optional<ClusterPolicy> cluster{};
 };
 
