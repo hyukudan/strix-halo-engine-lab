@@ -1569,6 +1569,126 @@ void router_p2_and_rejoin_tests() {
         require(r_rejoin.place(req, st) == 0U && r_rejoin.cluster_counters().last.mode == Mode::lockstep_pair,
                 "Opus #2: router must pass g.mask so tp_cliques-only group can rejoin after split");
     }
+
+    // Carbon ceedeeaa P2-1: slower clique {2,3} enters lockstep_pair when fast {0,1} is busy/full,
+    // and does NOT override idle fast {0}.
+    {
+        std::vector<ReplicaState> st(4);
+        for (unsigned r = 0; r < 4; ++r) {
+            st[r].healthy = true;
+            st[r].worker_instance_id = "p2b-w-" + std::to_string(r);
+            st[r].execution_identity = "fixture-v1";
+            st[r].capacity.slots_total = 4;
+            st[r].routed_at_probe = 0;
+            if (r >= 2) {
+                st[r].ownership_epoch = 0;
+                st[r].joint = true;
+                st[r].cluster = {"slow-pair", r - 2U, 4, strix::profile::Name::standard, true, true};
+            }
+        }
+        auto p = policy();
+        p.rejoin_dwell_ms = 0;
+        p.curve.worker_local_ms = {
+            {10, 12, 14, 16},
+            {10, 12, 14, 16},
+            {18, 22, 26, 30},
+            {18, 22, 26, 30},
+        };
+        p.curve.tp_cliques = {{0b1100ULL, {11.0, 19.0}}};
+        ReplicaRouter router(4, options(p));
+
+        // Idle fast {0} (10 ms <= 11 ms) must NOT be overridden by slower clique {2,3}.
+        const auto idle_sel = router.place(req, st);
+        require(idle_sel == 0U && router.cluster_counters().last.mode == Mode::local_single,
+                "ceedeeaa P2-1: slower clique {2,3} must not override idle fast worker {0}");
+        router.finished(idle_sel, req);
+
+        // When fast {0,1} are busy (next local step 12 ms > 11 ms), idle slower clique {2,3} enters lockstep_pair.
+        st[0].capacity.slots_busy = 1;
+        st[1].capacity.slots_busy = 1;
+        const auto busy_sel = router.place(req, st);
+        require(busy_sel == 2U && router.cluster_counters().last.mode == Mode::lockstep_pair &&
+                router.cluster_counters().last.tp_mask == 0b1100ULL,
+                "ceedeeaa P2-1: slower clique {2,3} must enter lockstep_pair when fast {0,1} are busy");
+        router.finished(busy_sel, req);
+
+        // When fast {0,1} are full, idle slower clique {2,3} enters lockstep_pair.
+        st[0].capacity.slots_busy = 4;
+        st[1].capacity.slots_busy = 4;
+        const auto full_sel = router.place(req, st);
+        require(full_sel == 2U && router.cluster_counters().last.mode == Mode::lockstep_pair &&
+                router.cluster_counters().last.tp_mask == 0b1100ULL,
+                "ceedeeaa P2-1: slower clique {2,3} must enter lockstep_pair when fast {0,1} are full");
+        router.finished(full_sel, req);
+    }
+
+    // Carbon ceedeeaa P2-2: session bound to g.leader widens multi-lane joint group when profitable,
+    // and sets drain->requested = 1ULL << g.leader when waiting (both leader and follower sessions).
+    {
+        auto st = make_pair_plus_standalone();
+        auto p_widen = policy();
+        p_widen.rejoin_dwell_ms = 0;
+        p_widen.curve.worker_local_ms = {{10, 12, 14, 16}, {10, 12, 14, 16}, {10, 12, 14, 16}};
+        p_widen.curve.tp_cliques = {{0b011ULL, {5.0, 5.5, 6.0, 6.5}}};
+        ReplicaRouter r_widen(3, options(p_widen));
+        r_widen.bind_session("sess-leader", 0);
+        require(r_widen.place(req, st) == 0U, "ceedeeaa P2-2 widen lane 1");
+        r_widen.first_token(0, req);
+        require(r_widen.place(req, st) == 0U, "ceedeeaa P2-2 widen lane 2");
+        r_widen.first_token(0, req);
+        auto req_leader = req;
+        req_leader.session_key = "sess-leader";
+        require(r_widen.place(req_leader, st) == 0U && r_widen.last_reason() == RouteReason::session &&
+                r_widen.cluster_counters().last.mode == Mode::lockstep_pair,
+                "ceedeeaa P2-2: session bound to g.leader must widen profitable multi-lane joint group");
+
+        auto p_wait = p_widen;
+        p_wait.curve.tp_cliques = {{0b011ULL, {5.0, 5.5, 13.0, 16.0}}};
+        ReplicaRouter r_wait(3, options(p_wait));
+        r_wait.bind_session("sess-leader", 0);
+        r_wait.bind_session("sess-follower", 1);
+        require(r_wait.place(req, st) == 0U, "ceedeeaa P2-2 wait lane 1");
+        r_wait.first_token(0, req);
+        require(r_wait.place(req, st) == 0U, "ceedeeaa P2-2 wait lane 2");
+        r_wait.first_token(0, req);
+        AdmissionDrain drain;
+        require(r_wait.place(req_leader, st, 0, &drain) == kNoReplica &&
+                r_wait.last_reason() == RouteReason::saturated && drain.requested == (1ULL << 0),
+                "ceedeeaa P2-2: waiting g.leader session must set drain->requested = 1ULL << g_leader");
+        auto req_follower = req;
+        req_follower.session_key = "sess-follower";
+        require(r_wait.place(req_follower, st, 0, &drain) == kNoReplica &&
+                r_wait.last_reason() == RouteReason::saturated && drain.requested == (1ULL << 0),
+                "ceedeeaa P2-2: waiting follower session must set drain->requested = 1ULL << g_leader");
+    }
+
+    // Carbon ceedeeaa P3-1: excluded or broken-group worker load is omitted from demand.requests.
+    {
+        auto st = make_pair_plus_standalone();
+        auto p = policy();
+        p.curve.worker_local_ms = {{10, 12, 14, 16}, {10, 12, 14, 16}, {10, 12, 14, 16}};
+        p.curve.tp_cliques = {{0b011ULL, {6.5, 11.0, 13.0, 16.0}}};
+        ReplicaRouter router(3, options(p));
+
+        // Broken group follower {1} (rank 0 unhealthy) has slots_busy = 2: omitted from demand.requests.
+        st[0].healthy = false;
+        st[1].capacity.slots_busy = 2;
+        const auto placed_broken = router.place(req, st);
+        require(placed_broken == 2U && router.cluster_counters().last.requests == 1U &&
+                router.cluster_counters().last.mode == Mode::local_single,
+                "ceedeeaa P3-1: broken-group worker load must be omitted from demand.requests");
+        router.finished(placed_broken, req);
+
+        // Excluded worker {2} has slots_busy = 2: omitted from demand.requests.
+        st[0].healthy = true;
+        st[1].capacity.slots_busy = 0;
+        st[2].capacity.slots_busy = 2;
+        const auto placed_excl = router.place(req, st, /*excluded=*/1ULL << 2);
+        require(placed_excl == 0U && router.cluster_counters().last.requests == 1U &&
+                router.cluster_counters().last.mode == Mode::lockstep_pair,
+                "ceedeeaa P3-1: excluded worker load must be omitted from demand.requests");
+        router.finished(placed_excl, req);
+    }
 }
 } // namespace
 
