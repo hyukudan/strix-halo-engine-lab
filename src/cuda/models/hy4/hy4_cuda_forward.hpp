@@ -14,7 +14,9 @@
 #include "cuda/models/hy4/hy4_cuda_loader.hpp"
 #include "strix/exec/prefill_operand.hpp"
 #include "strix/spec/block/block_parallel.hpp"
+#include "strix/vision/image_prompt.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -82,8 +84,17 @@ public:
     // Resets all slots' sequence positions and token histories to 0 (caches are overwritten on next pass).
     void reset() noexcept;
 
-    // Resets a single slot's sequence position and token history to 0.
+    // Resets a single slot's sequence position, token history, and any bound image plan to 0.
     void reset_slot(std::uint32_t slot);
+
+    // Multimodal image prompt binding for a slot (0..slots()-1):
+    // uploads the BF16 image rows and builds KV-aligned M-RoPE cos/sin prefixes for [0, plan.override_until(4))
+    // (attention Q/K and indexer Q/group-keys). An empty plan clears any prior binding. Text-only slots stay null
+    // and execute the bit-identical native embedding, 1D RoPE, and CUDA Graph paths.
+    void bind_slot_image(std::uint32_t slot, const ::strix::vision::ImagePromptPlan& plan,
+                         const std::array<std::uint8_t, 32>& axis);
+    void clear_slot_image(std::uint32_t slot);
+    [[nodiscard]] bool has_slot_image(std::uint32_t slot) const noexcept;
 
     // Advances slot 0 by one token, returning FP32 logits [vocab].
     const std::vector<float>& step(std::uint32_t token);
