@@ -95,6 +95,22 @@ struct Toy {
             at += static_cast<std::size_t>(s.span[i].rows);
         }
     }
+    // Verify 1-token post-prefill decode logits at position `P` using only this rank's local KV (0 B relayout).
+    std::uint64_t decode_next_logit(std::uint32_t next_tok) const {
+        std::uint64_t h = mix(next_tok, 7U);
+        for (std::uint32_t l = 0; l < layers_n; ++l) {
+            const std::uint64_t k_new = mix(h, 2U * l + 1U);
+            const std::uint64_t r_new = mix(h, 2U * l + 2U);
+            std::uint64_t acc = h;
+            for (std::uint32_t q = 0; q < P; ++q) acc = mix(acc, full[l][q]);
+            acc = mix(acc, k_new);
+            const std::uint32_t q0 = P + 1U > win ? P + 1U - win : 0U;
+            for (std::uint32_t q = q0; q < P; ++q) acc = mix(acc, rng[l][cr::slot(ring_rows, q)]);
+            acc = mix(acc, r_new);
+            h = acc;
+        }
+        return h;
+    }
 };
 
 // Ordered in-memory byte stream both ways: q[r] carries bytes from rank r.
@@ -384,6 +400,56 @@ struct HybridToy {
             std::memcpy(conv[l].data(), in.data() + s_bytes, c_bytes);
         }
     }
+    // Verify 1-token post-prefill decode logits at position `P` using only this rank's local KV + recurrent state (0 B relayout).
+    std::vector<float> decode_next_logits(std::uint32_t seed_tok) const {
+        std::vector<float> cur(kDim, 0.0f);
+        for (std::uint32_t d = 0; d < kDim; ++d) {
+            const std::uint64_t h = mix(std::uint64_t{seed_tok} * 31U + d, 54321ULL);
+            cur[d] = static_cast<float>(static_cast<std::int64_t>(h & 0xFFULL) - 128) * 0.015625f;
+        }
+        const std::uint32_t p = P;
+        for (std::uint32_t l = 0; l < layers_n; ++l) {
+            const float l_scale = 0.0625f * static_cast<float>(l + 1U);
+            if (is_attn[l]) {
+                float k_new[kDim]{}, v_new[kDim]{};
+                for (std::uint32_t d = 0; d < kDim; ++d) {
+                    k_new[d] = cur[d] * (0.75f + l_scale) + static_cast<float>((p + d) & 3U) * 0.03125f;
+                    v_new[d] = cur[d] * (0.5f - l_scale) - static_cast<float>((p + l) & 3U) * 0.015625f;
+                }
+                float denom = 1.0f;
+                float out[kDim]{};
+                for (std::uint32_t q = 0; q <= p; ++q) {
+                    float dot = 0.0f;
+                    for (std::uint32_t d = 0; d < kDim; ++d)
+                        dot += cur[d] * (q < p ? K[l][std::size_t{q} * kDim + d] : k_new[d]);
+                    const float wgt = 1.0f / (1.0f + (dot < 0.0f ? -dot : dot));
+                    denom += wgt;
+                    for (std::uint32_t d = 0; d < kDim; ++d)
+                        out[d] += wgt * (q < p ? V[l][std::size_t{q} * kDim + d] : v_new[d]);
+                }
+                for (std::uint32_t d = 0; d < kDim; ++d) cur[d] += out[d] / denom;
+            } else {
+                float u[kDim]{};
+                for (std::uint32_t d = 0; d < kDim; ++d) {
+                    const float c0 = conv[l][0U * kDim + d];
+                    const float c1 = conv[l][1U * kDim + d];
+                    u[d] = cur[d] * 0.5f + c1 * 0.25f + c0 * 0.125f;
+                }
+                std::vector<float> next(kDim, 0.0f);
+                const float decay = 0.875f;
+                for (std::uint32_t i = 0; i < kDim; ++i) {
+                    float acc = 0.0f;
+                    for (std::uint32_t j = 0; j < kDim; ++j) {
+                        const float s = decay * S[l][std::size_t{i} * kDim + j] + u[i] * (cur[j] + l_scale);
+                        acc += s * u[j];
+                    }
+                    next[i] = cur[i] + acc * 0.125f;
+                }
+                cur = std::move(next);
+            }
+        }
+        return cur;
+    }
 };
 
 struct HybridResult {
@@ -483,6 +549,248 @@ void check_hybrid_case(std::uint32_t P, std::uint32_t width, const std::vector<b
     expect(res[0].st.sent == res[1].st.received && res[1].st.sent == res[0].st.received, tag + " every sent byte received");
 }
 
+// Ordered in-memory 1D directed ring wire for arbitrary world >= 2:
+// q[r] carries bytes sent by rank r to (r + 1) % world; rank r receives from q[(r + world - 1) % world].
+struct RingWire {
+    unsigned world = 2U;
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<std::deque<std::byte>> q;
+    bool aborted = false;
+    explicit RingWire(unsigned w) : world(w), q(w) {}
+    void send(unsigned r, std::span<const std::byte> b) {
+        std::lock_guard<std::mutex> g(m);
+        if (aborted) throw std::runtime_error("ring wire aborted");
+        q[r].insert(q[r].end(), b.begin(), b.end());
+        cv.notify_all();
+    }
+    void receive(unsigned r, std::span<std::byte> b) {
+        std::unique_lock<std::mutex> g(m);
+        auto& in = q[(r + world - 1U) % world];
+        for (auto& v : b) {
+            cv.wait(g, [&] { return aborted || !in.empty(); });
+            if (in.empty()) throw std::runtime_error("ring wire aborted");
+            v = in.front();
+            in.pop_front();
+        }
+    }
+    void abort() {
+        std::lock_guard<std::mutex> g(m);
+        aborted = true;
+        cv.notify_all();
+    }
+};
+
+std::vector<layers::Window> windows_after_prefix(std::uint32_t P, std::uint32_t prefix, std::uint32_t width) {
+    auto ws = layers::windows(P - prefix, width);
+    for (auto& w : ws) w.start += prefix;
+    return ws;
+}
+
+void ring_rank_n(RingWire& wire, unsigned r, unsigned world, std::uint64_t identity, const std::vector<layers::Window>& ws,
+                 std::function<bool()> cancel_fn, Result& out, std::size_t max_queued = 2U) {
+    try {
+        strix::pair::LinkMux mux([&wire, r](std::span<const std::byte> d) { wire.send(r, d); },
+                                 [&wire, r](std::span<std::byte> d) { wire.receive(r, d); },
+                                 [&wire](const std::string&) { wire.abort(); }, 1U, std::size_t{64});
+        ring::Link link{[&mux](std::span<const std::byte> d) { mux.send(0U, d); },
+                        [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
+                        [&mux](const std::string& why) { mux.abort(why); }};
+        Toy& t = out.toy;
+        ring::Ops ops;
+        ops.run = [&t](std::size_t, const layers::Window& w, std::uint32_t l) { t.run(w, l); };
+        ops.bytes = [&t](const layers::Window& w, std::uint32_t l) { return t.bytes(w, l); };
+        ops.save = [&t](const layers::Window& w, std::uint32_t l, std::span<std::byte> b) {
+            t.pieces(w, l, [&b](const std::uint64_t* src, std::size_t n, std::size_t at) {
+                std::memcpy(b.data() + at * sizeof(std::uint64_t), src, n * sizeof(std::uint64_t));
+            });
+        };
+        ops.load = [&t](const layers::Window& w, std::uint32_t l, std::span<const std::byte> b) {
+            t.pieces(w, l, [&b](std::uint64_t* dst, std::size_t n, std::size_t at) {
+                std::memcpy(dst, b.data() + at * sizeof(std::uint64_t), n * sizeof(std::uint64_t));
+            });
+        };
+        ops.cancelled = std::move(cancel_fn);
+        out.st = ring::prefill(ws, t.layers_n, r, identity, link, ops, max_queued, world);
+        mux.close();
+    } catch (const std::exception& e) {
+        out.error = e.what();
+        wire.abort();
+    }
+}
+
+void check_case_world(unsigned world, std::uint32_t P, std::uint32_t prefix, std::uint32_t width, std::uint32_t nl,
+                      std::uint32_t win) {
+    const std::string tag = "W=" + std::to_string(world) + " P=" + std::to_string(P) + " pfx=" + std::to_string(prefix) +
+                            " R=" + std::to_string(width) + " L=" + std::to_string(nl) + " win=" + std::to_string(win);
+    Toy ref(P, width, nl, win);
+    if (prefix > 0U) {
+        for (const auto& w : layers::windows(prefix, width))
+            for (std::uint32_t l = 0; l < nl; ++l) ref.run(w, l);
+    }
+    const auto ws = windows_after_prefix(P, prefix, width);
+    std::vector<Result> res;
+    res.reserve(world);
+    for (unsigned r = 0; r < world; ++r) res.push_back({ref, {}, {}});  // start every rank with identical cached prefix
+    for (const auto& w : ws)
+        for (std::uint32_t l = 0; l < nl; ++l) ref.run(w, l);
+    const std::uint64_t ref_logit = ref.decode_next_logit(999U);
+
+    RingWire wire(world);
+    std::vector<std::thread> threads;
+    for (unsigned r = 0; r < world; ++r)
+        threads.emplace_back(ring_rank_n, std::ref(wire), r, world, 77ULL + world, std::cref(ws), std::function<bool()>{},
+                             std::ref(res[r]), std::size_t{2});
+    for (auto& th : threads) th.join();
+
+    for (unsigned r = 0; r < world; ++r) {
+        expect(res[r].error.empty(), tag + " rank " + std::to_string(r) + " error: " + res[r].error);
+        expect(res[r].toy.full == ref.full, tag + " rank " + std::to_string(r) + " by-position caches equal world=1");
+        expect(res[r].toy.rng == ref.rng, tag + " rank " + std::to_string(r) + " ring caches equal world=1");
+        expect(res[r].toy.decode_next_logit(999U) == ref_logit,
+               tag + " rank " + std::to_string(r) + " post-prefill decode logits equal world=1 (0 B relayout)");
+        const std::size_t want_wins = r < ws.size() ? 1U + (ws.size() - 1U - r) / world : 0U;
+        expect(res[r].st.windows_here == want_wins, tag + " windows on rank " + std::to_string(r));
+        expect(res[r].st.sent == res[(r + 1U) % world].st.received,
+               tag + " edge " + std::to_string(r) + "->" + std::to_string((r + 1U) % world) + " sent == received");
+    }
+    const auto& last = ws.back();
+    const auto& own = res[ring::owner(ws.size() - 1U, world)].toy;
+    expect(std::equal(ref.x.begin() + last.start, ref.x.begin() + last.start + last.rows, own.x.begin() + last.start),
+           tag + " last window output rows equal world=1");
+}
+
+void hybrid_ring_rank_n(RingWire& wire, unsigned r, unsigned world, std::uint64_t identity, const std::vector<layers::Window>& ws,
+                        std::size_t max_queued, int send_delay_ms, SnapshotLog* snaps, HybridResult& out) {
+    try {
+        strix::pair::LinkMux mux(
+            [&wire, r, send_delay_ms](std::span<const std::byte> d) {
+                if (send_delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(send_delay_ms));
+                wire.send(r, d);
+            },
+            [&wire, r](std::span<std::byte> d) { wire.receive(r, d); }, [&wire](const std::string&) { wire.abort(); }, 1U,
+            std::size_t{64});
+        ring::Link link{[&mux](std::span<const std::byte> d) { mux.send(0U, d); },
+                        [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
+                        [&mux](const std::string& why) { mux.abort(why); }};
+        HybridToy& t = out.toy;
+        ring::Ops ops;
+        ops.run = [&t](std::size_t, const layers::Window& w, std::uint32_t l) { t.run(w, l); };
+        ops.bytes = [&t](const layers::Window& w, std::uint32_t l) { return t.bytes(w, l); };
+        ops.save = [&t, snaps](const layers::Window& w, std::uint32_t l, std::span<std::byte> b) {
+            t.save(w, l, b);
+            if (snaps) snaps->record(w.start, l, b);
+        };
+        ops.load = [&t, snaps, &out](const layers::Window& w, std::uint32_t l, std::span<const std::byte> b) {
+            if (snaps && !snaps->matches(w.start, l, b)) ++out.clobber_errors;
+            t.load(w, l, b);
+        };
+        out.st = ring::prefill(ws, t.layers_n, r, identity, link, ops, max_queued, world);
+        mux.close();
+    } catch (const std::exception& e) {
+        out.error = e.what();
+        wire.abort();
+    }
+}
+
+void check_hybrid_case_world(unsigned world, std::uint32_t P, std::uint32_t prefix, std::uint32_t width,
+                             const std::vector<bool>& attn_mask, std::size_t max_queued = 2U, int send_delay_ms = 0) {
+    const auto ws = windows_after_prefix(P, prefix, width);
+    const std::string tag = "Hybrid W=" + std::to_string(world) + " P=" + std::to_string(P) + " pfx=" + std::to_string(prefix) +
+                            " R=" + std::to_string(width) + " wins=" + std::to_string(ws.size()) +
+                            " L=" + std::to_string(attn_mask.size()) + (send_delay_ms > 0 ? " delayed" : "");
+    HybridToy ref(P, attn_mask);
+    if (prefix > 0U) {
+        for (const auto& w : layers::windows(prefix, width))
+            for (std::uint32_t l = 0; l < ref.layers_n; ++l) ref.run(w, l);
+    }
+    std::vector<HybridResult> res;
+    res.reserve(world);
+    for (unsigned r = 0; r < world; ++r) res.push_back({ref, {}, {}, 0});
+    for (const auto& w : ws)
+        for (std::uint32_t l = 0; l < ref.layers_n; ++l) ref.run(w, l);
+    const auto ref_logits = ref.decode_next_logits(777U);
+
+    RingWire wire(world);
+    SnapshotLog snaps;
+    std::vector<std::thread> threads;
+    for (unsigned r = 0; r < world; ++r)
+        threads.emplace_back(hybrid_ring_rank_n, std::ref(wire), r, world, 199ULL + world, std::cref(ws), max_queued,
+                             send_delay_ms, &snaps, std::ref(res[r]));
+    for (auto& th : threads) th.join();
+
+    for (unsigned r = 0; r < world; ++r) {
+        expect(res[r].error.empty(), tag + " rank " + std::to_string(r) + " error: " + res[r].error);
+        expect(res[r].clobber_errors == 0U, tag + " rank " + std::to_string(r) + " no stale/clobbered in-flight save/load");
+        for (std::uint32_t l = 0; l < ref.layers_n; ++l) {
+            if (attn_mask[l]) {
+                expect(vec_bit_equal(res[r].toy.K[l], ref.K[l]), tag + " rank " + std::to_string(r) + " L" + std::to_string(l) + " K bit-exact");
+                expect(vec_bit_equal(res[r].toy.V[l], ref.V[l]), tag + " rank " + std::to_string(r) + " L" + std::to_string(l) + " V bit-exact");
+            } else {
+                expect(vec_bit_equal(res[r].toy.S[l], ref.S[l]), tag + " rank " + std::to_string(r) + " L" + std::to_string(l) + " S bit-exact");
+                expect(vec_bit_equal(res[r].toy.conv[l], ref.conv[l]),
+                       tag + " rank " + std::to_string(r) + " L" + std::to_string(l) + " conv bit-exact");
+            }
+        }
+        expect(vec_bit_equal(res[r].toy.decode_next_logits(777U), ref_logits),
+               tag + " rank " + std::to_string(r) + " post-prefill decode logits bit-exact (0 B relayout)");
+        const std::size_t want_wins = r < ws.size() ? 1U + (ws.size() - 1U - r) / world : 0U;
+        expect(res[r].st.windows_here == want_wins, tag + " windows on rank " + std::to_string(r));
+        expect(res[r].st.sent == res[(r + 1U) % world].st.received,
+               tag + " edge " + std::to_string(r) + "->" + std::to_string((r + 1U) % world) + " sent == received");
+    }
+    const auto& last = ws.back();
+    const auto& own = res[ring::owner(ws.size() - 1U, world)].toy;
+    const std::size_t off = std::size_t{last.start} * HybridToy::kDim;
+    const std::size_t nbytes = std::size_t{last.rows} * HybridToy::kDim * sizeof(float);
+    expect(std::memcmp(ref.x.data() + off, own.x.data() + off, nbytes) == 0, tag + " last window output rows bit-exact");
+}
+
+void check_cancel_then_reuse_world(unsigned world, const std::string& label, std::uint32_t P, std::uint32_t width,
+                                   std::uint32_t nl, std::uint32_t win, unsigned cancel_rank, unsigned cancel_poll_threshold) {
+    RingWire wire(world);
+    const auto ws = layers::windows(P, width);
+    std::atomic<unsigned> polls{0};
+    std::vector<Result> res;
+    res.reserve(world);
+    for (unsigned r = 0; r < world; ++r) res.push_back({Toy(P, width, nl, win), {}, {}});
+    std::vector<std::thread> threads;
+    for (unsigned r = 0; r < world; ++r) {
+        std::function<bool()> cancel_fn;
+        if (r == cancel_rank)
+            cancel_fn = [&polls, cancel_poll_threshold]() -> bool {
+                return polls.fetch_add(1U, std::memory_order_relaxed) >= cancel_poll_threshold;
+            };
+        threads.emplace_back(ring_rank_n, std::ref(wire), r, world, 301ULL + world, std::cref(ws), cancel_fn, std::ref(res[r]),
+                             std::size_t{2});
+    }
+    for (auto& th : threads) th.join();
+    for (unsigned r = 0; r < world; ++r) {
+        expect(res[r].error.empty(), label + " W=" + std::to_string(world) + " rank " + std::to_string(r) + " error: " + res[r].error);
+        expect(res[r].st.cancelled, label + " W=" + std::to_string(world) + " rank " + std::to_string(r) + " observes cancelled");
+    }
+    expect(!wire.aborted, label + " W=" + std::to_string(world) + " shared ring wire stays alive after cancel");
+
+    // Reuse the EXACT SAME RingWire for a full uncancelled prefill: proves every edge stayed aligned with zero unread bytes.
+    Toy ref(P, width, nl, win);
+    for (const auto& w : ws)
+        for (std::uint32_t l = 0; l < nl; ++l) ref.run(w, l);
+    std::vector<Result> after;
+    after.reserve(world);
+    for (unsigned r = 0; r < world; ++r) after.push_back({Toy(P, width, nl, win), {}, {}});
+    threads.clear();
+    for (unsigned r = 0; r < world; ++r)
+        threads.emplace_back(ring_rank_n, std::ref(wire), r, world, 402ULL + world, std::cref(ws), std::function<bool()>{},
+                             std::ref(after[r]), std::size_t{2});
+    for (auto& th : threads) th.join();
+    for (unsigned r = 0; r < world; ++r) {
+        expect(after[r].error.empty(), label + " reuse W=" + std::to_string(world) + " rank " + std::to_string(r) + " error: " + after[r].error);
+        expect(!after[r].st.cancelled, label + " reuse W=" + std::to_string(world) + " rank " + std::to_string(r) + " not cancelled");
+        expect(after[r].toy.full == ref.full && after[r].toy.rng == ref.rng,
+               label + " reuse W=" + std::to_string(world) + " rank " + std::to_string(r) + " caches match world=1");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -579,6 +887,61 @@ int main() {
                 threw = true;
             }
             expect(threw, "hybrid single window refused by ring::prefill");
+        }
+    }
+    // Generalized world = 2, 3, 4 tests: Toy (by-position + sliding ring KV + final logits) and HybridToy (recurrent + attention),
+    // both WITHOUT cached prefix (prefix=0) and WITH cached prefix (prefix>0), plus cancellation/reuse and error handling.
+    {
+        const std::vector<bool> nano_mix{false, false, true, false, false, true};
+        for (unsigned world : {2U, 3U, 4U}) {
+            expect(ring::admits(32U, 16U, world) && !ring::admits(16U, 16U, world),
+                   "admits W=" + std::to_string(world));
+            // Without cached prefix (including ws.size() < world, == world, > world, short tail, ring wrap)
+            check_case_world(world, 32U, 0U, 16U, 3U, 8U);   // 2 windows (fewer than world for W=3,4)
+            check_case_world(world, 48U, 0U, 16U, 3U, 8U);   // 3 windows
+            check_case_world(world, 64U, 0U, 16U, 3U, 12U);  // 4 windows
+            check_case_world(world, 88U, 0U, 16U, 3U, 10U);  // 6 windows with short last window (8 rows)
+            check_case_world(world, 96U, 0U, 24U, 2U, 16U);  // ring wrap inside window
+            // With cached prefix (prefix already populated on all ranks; ring prefills remaining suffix windows only)
+            check_case_world(world, 64U, 32U, 16U, 3U, 8U);  // 2 suffix windows after 32-token cached prefix
+            check_case_world(world, 96U, 32U, 16U, 3U, 12U); // 4 suffix windows after 32-token cached prefix
+            check_case_world(world, 105U, 24U, 16U, 3U, 10U);// 6 suffix windows with 1-row short tail after 24-token prefix
+            // Hybrid recurrent + attention without and with cached prefix
+            check_hybrid_case_world(world, 32U, 0U, 16U, nano_mix);           // 2 windows
+            check_hybrid_case_world(world, 83U, 0U, 16U, nano_mix);           // 6 windows, 3-row tail
+            check_hybrid_case_world(world, 97U, 32U, 16U, nano_mix);          // 5 suffix windows, 1-row tail, 32-token prefix
+            check_hybrid_case_world(world, 80U, 16U, 16U, {false, false, false, false}, 1U, 1);  // delayed backpressure + prefix
+        }
+        // Cooperative cancel + RingWire reuse for world = 3, 4 (including late cancel during trailing receive)
+        for (unsigned world : {3U, 4U}) {
+            check_cancel_then_reuse_world(world, "early cancel rank 0", 64U, 16U, 4U, 8U, 0U, 0U);
+            check_cancel_then_reuse_world(world, "mid cancel rank 1", 80U, 16U, 4U, 8U, 1U, 3U);
+            check_cancel_then_reuse_world(world, "late trailing cancel rank 0", 32U, 16U, 4U, 8U, 0U, 10U);
+            // Identity disagreement on world >= 3 fails every rank cleanly
+            RingWire wire(world);
+            const auto ws = layers::windows(64U, 16U);
+            std::vector<Result> res;
+            for (unsigned r = 0; r < world; ++r) res.push_back({Toy(64U, 16U, 2U, 8U), {}, {}});
+            std::vector<std::thread> threads;
+            for (unsigned r = 0; r < world; ++r)
+                threads.emplace_back(ring_rank_n, std::ref(wire), r, world, r == world - 1U ? 999ULL : 555ULL,
+                                     std::cref(ws), std::function<bool()>{}, std::ref(res[r]), std::size_t{2});
+            for (auto& th : threads) th.join();
+            for (unsigned r = 0; r < world; ++r)
+                expect(!res[r].error.empty(), "identity disagreement W=" + std::to_string(world) + " fails rank " + std::to_string(r));
+        }
+        // Invalid world / rank refused before any message
+        {
+            ring::Link l{[](std::span<const std::byte>) {}, [](std::span<std::byte>) {}, [](const std::string&) {}};
+            ring::Ops o{[](std::size_t, const layers::Window&, std::uint32_t) {},
+                        [](const layers::Window&, std::uint32_t) { return std::size_t{0}; },
+                        [](const layers::Window&, std::uint32_t, std::span<std::byte>) {},
+                        [](const layers::Window&, std::uint32_t, std::span<const std::byte>) {}};
+            const auto ws = layers::windows(32U, 16U);
+            bool threw_world = false, threw_rank = false;
+            try { (void)ring::prefill(ws, 2U, 0U, 1ULL, l, o, 2U, 1U); } catch (const std::invalid_argument&) { threw_world = true; }
+            try { (void)ring::prefill(ws, 2U, 3U, 1ULL, l, o, 2U, 3U); } catch (const std::invalid_argument&) { threw_rank = true; }
+            expect(threw_world && threw_rank && !ring::admits(32U, 16U, 1U), "invalid world or rank refused");
         }
     }
     if (failures == 0) std::printf("pair window ring tests: OK\n");
