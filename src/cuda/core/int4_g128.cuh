@@ -9,11 +9,11 @@
 //      - Decode R=1: fused coalesced half-warp gate/up + SwiGLU, down, deterministic combine.
 //      - Verify union R=2..8: GPU expert-union plan builder + weight-reusing gate/up + SwiGLU + down + combine
 //        (0 ULP bitwise match against R independent R=1 decode calls).
-//      - Grouped prefill R=16..128: GPU CSR expert-tile schedule + adaptive register-tiled (count <= 8) /
+//      - Grouped prefill R=1..4096: GPU CSR expert-tile schedule + adaptive register-tiled (count <= 8) /
 //        TF32 Tensor Core mma.m16n8k8 (count > 8) gate/up + SwiGLU + down + combine.
 //   2. PR-B A8 g32 bit-exact MoE (0 ULP vs strix::moe_q4k_a8::evaluate_int4_g128_row):
 //      - A8 g32 activation quantizer (FP32 / BF16 -> int8[-127..127], deltas, sums).
-//      - __dp4a decode (R=1) and IMMA m16n8k32.s8.s8 grouped prefill (R=16..128).
+//      - __dp4a decode (R=1) and IMMA m16n8k32.s8.s8 grouped prefill (R=1..4096).
 //
 // Home: shared CUDA core (src/cuda/core); model-agnostic.
 
@@ -34,7 +34,7 @@ inline constexpr std::uint32_t kWordsPerGroup = ::strix::weight::int4_g128::kWor
 inline constexpr std::uint32_t kMaxUnionRows = ::strix::moe::expert_union::max_rows;          // 8
 inline constexpr std::uint32_t kMaxUnionTopK = ::strix::moe::expert_union::max_top_k;         // 16
 inline constexpr std::uint32_t kPrefillTileM = 32U;                                           // max tokens per CSR tile
-inline constexpr std::uint32_t kMaxPrefillRows = 128U;
+inline constexpr std::uint32_t kMaxPrefillRows = 4096U;
 
 // Weighted expert combine mode for the MoE combine epilogue.
 enum class CombineMode : std::uint8_t {
@@ -52,7 +52,7 @@ struct MoeShape {
     std::uint32_t rows = 1;          // token rows R
 };
 
-// Device bindings for native FP32/TF32 int4_g128 MoE (decode R=1, union R=2..8, grouped prefill R=16..128).
+// Device bindings for native FP32/TF32 int4_g128 MoE (decode R=1, union R=2..8, grouped prefill R=1..4096).
 // Weight layout:
 //   - Separate gate [E, I, row_block_bytes(L)] and up [E, I, row_block_bytes(L)], OR
 //   - Fused gate_up [E, 2*I, row_block_bytes(L)] when `fused_gate_up` is true (pass gate_up as `gate`, `up = nullptr`).
@@ -74,7 +74,7 @@ struct MoeBindings {
     CombineMode combine_mode = CombineMode::plain_f32;
 };
 
-// Device-resident CSR schedule for grouped prefill (R=16..128).
+// Device-resident CSR schedule for grouped prefill (R=1..4096).
 struct PrefillCsrPlan {
     std::uint32_t* counts = nullptr;        // [experts]
     std::uint32_t* offsets = nullptr;       // [experts + 1]
@@ -85,12 +85,17 @@ struct PrefillCsrPlan {
     std::uint32_t* tile_begins = nullptr;   // [max_tiles + 1]
     std::uint32_t* tile_count = nullptr;    // [1]
     std::uint32_t max_tiles = 0;
+    std::uint32_t* block_counts = nullptr;  // optional [max_blocks * experts] scratch for multi-CTA scatter
+    std::uint32_t max_blocks = 0;
 };
 
-// Maximum CSR tiles needed for (rows, top_k, experts) with tile size kPrefillTileM.
+// Exact tight upper bound on CSR tiles needed for (rows, top_k, experts) with tile size kPrefillTileM:
+//   sum_{c_e > 0} ceil(c_e / M) <= min(assign, experts + floor(assign / M)).
 [[nodiscard]] constexpr std::uint32_t max_prefill_tiles(std::uint32_t rows, std::uint32_t top_k,
                                                         std::uint32_t experts) noexcept {
-    return rows * top_k + experts;
+    const std::uint64_t assign = static_cast<std::uint64_t>(rows) * top_k;
+    const std::uint64_t tight = static_cast<std::uint64_t>(experts) + assign / kPrefillTileM;
+    return static_cast<std::uint32_t>(assign < tight ? assign : tight);
 }
 
 // Total workspace bytes required for a contiguous PrefillCsrPlan buffer (256-byte aligned sub-allocations).
@@ -112,7 +117,7 @@ cudaError_t enqueue_moe_decode_r1(const MoeShape& shape, const MoeBindings& b, c
 cudaError_t enqueue_moe_union(const MoeShape& shape, const MoeBindings& b,
                               ::strix::moe::expert_union::Plan* union_plan, cudaStream_t stream = nullptr);
 
-// R=16..128 grouped/batched prefill: builds CSR expert tiles on device, then runs grouped gate/up + SwiGLU -> down -> combine.
+// R=1..4096 grouped/batched prefill: builds CSR expert tiles on device, then runs grouped gate/up + SwiGLU -> down -> combine.
 // Tiles with count <= 8 use the register-tiled FP32 body; tiles with count > 8 use the TF32 Tensor Core (m16n8k8) body.
 // Both paths apply the 128-group FP32 scale outside the integer nibble dot so sub-FP16 BF16 scales remain lossless.
 cudaError_t enqueue_moe_prefill(const MoeShape& shape, const MoeBindings& b, const PrefillCsrPlan& csr,
