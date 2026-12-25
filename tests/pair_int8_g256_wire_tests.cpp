@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -115,6 +117,131 @@ int main() {
     check(!w::int8_wire_enabled(true), "STRIX_TP2_WIRE_INT8=0 disables inside turbo");
     set_env("STRIX_TP2_WIRE_INT8", "1extra");
     check(!w::int8_wire_enabled(false), "exact match rejects non-exact value");
+
+    // [R, hidden] AllReduce sum verification across R=1..8:
+    // - exact byte budget (R=1: 257 KiB, R=8: 2.01 MiB, 6.9x smaller than BF16 E0)
+    // - 16B slot alignment for both rank 0 and rank 1 slots in [2][aligned_slot_words]
+    // - round-trip accuracy, rank-order bitwise determinism, and zero out-of-bounds write overflow
+    for (const std::size_t hidden : {std::size_t{3072U}, std::size_t{2688U}, std::size_t{333U}}) {
+        for (std::uint32_t R = 1U; R <= 8U; ++R) {
+            const std::size_t n = w::rows_elems(R, hidden);
+            const std::size_t w_bytes = w::wire_bytes(n);
+            const std::size_t slot_words = w::aligned_slot_words(n);
+            const std::size_t slot_bytes = w::aligned_slot_bytes(n);
+            check((slot_bytes % 16U) == 0U && slot_bytes >= w_bytes && slot_bytes < w_bytes + 16U,
+                  "aligned_slot_bytes is minimal 16B-aligned stride >= wire_bytes");
+
+            if (hidden == 3072U) {
+                const std::uint64_t total_85 =
+                    84ULL * w_bytes + 8ULL * R + 2ULL * R * 16ULL * 98ULL;  // 84 AR + 8B/row argmax + i8_bf16 Engram
+                const std::uint64_t bf16_e0 = std::uint64_t{R} * 1812488ULL;
+                const double ratio = static_cast<double>(bf16_e0) / static_cast<double>(total_85);
+                check(ratio > 6.85 && ratio < 6.95, "85-join int8_g256 payload is ~6.9x smaller than BF16 E0");
+                if (R == 1U) {
+                    check(w_bytes == 3096U && slot_bytes == 3104U && total_85 == 263208ULL,
+                          "R=1 hidden=3072 exact wire budget (257.0 KiB total, 3104B 16B-aligned slot)");
+                }
+                if (R == 8U) {
+                    check(w_bytes == 24768U && slot_bytes == 24768U && total_85 == 2105664ULL,
+                          "R=8 hidden=3072 exact wire budget (2.01 MiB total, 24768B 16B-aligned slot)");
+                }
+            }
+
+            // Build rank 0 and rank 1 partials with diverse per-group amplitudes.
+            std::vector<float> a(n), b(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                const std::size_t g = i / w::kGroupElems;
+                const float amp_a = 0.25F + static_cast<float>((g * 7U + R) % 13U) * 0.5F;
+                const float amp_b = 0.20F + static_cast<float>((g * 11U + R * 3U) % 9U) * 0.6F;
+                a[i] = std::sin(static_cast<float>(i) * 0.17F + static_cast<float>(R)) * amp_a;
+                b[i] = std::cos(static_cast<float>(i) * 0.23F - static_cast<float>(R)) * amp_b;
+            }
+
+            // Allocate 16B-aligned [2][slot_words] exchange buffer with trailing canary words.
+            constexpr std::uint32_t kWireCanary = 0xA55A5AA5U;
+            struct alignas(16) AlignedWord {
+                std::uint32_t v[4];
+            };
+            const std::size_t total_words = 2U * slot_words + 4U;
+            std::vector<AlignedWord> raw_wire((total_words + 3U) / 4U);
+            auto* wire = reinterpret_cast<std::uint32_t*>(raw_wire.data());
+            for (std::size_t i = 0; i < total_words; ++i) wire[i] = kWireCanary;
+            std::uint32_t* slot0 = wire;
+            std::uint32_t* slot1 = wire + slot_words;
+            check((reinterpret_cast<std::uintptr_t>(slot0) & 15U) == 0U &&
+                      (reinterpret_cast<std::uintptr_t>(slot1) & 15U) == 0U,
+                  "both rank 0 and rank 1 wire slots are 16B aligned");
+
+            w::pack_ref(a.data(), n, slot0);
+            w::pack_ref(b.data(), n, slot1);
+            // Zero overflow into trailing canary words after slot 1.
+            for (std::size_t c = 0; c < 4U; ++c) {
+                check(wire[2U * slot_words + c] == kWireCanary, "pack_ref does not overflow past slot 1");
+            }
+
+            // Sum in canonical (slot0, slot1) order AND verify commutativity with (slot1, slot0) + canary guard.
+            constexpr float kOutCanary = -987654.25F;
+            std::vector<float> out01(n + 8U, kOutCanary);
+            std::vector<float> out10(n + 8U, kOutCanary);
+            w::sum_ref(slot0, slot1, n, out01.data());
+            w::sum_ref(slot1, slot0, n, out10.data());
+
+            bool canary_ok = true;
+            for (std::size_t c = 0; c < 8U; ++c) {
+                canary_ok = canary_ok && out01[n + c] == kOutCanary && out10[n + c] == kOutCanary;
+            }
+            check(canary_ok, "sum_ref has zero out-of-bounds write overflow");
+            check(std::memcmp(out01.data(), out10.data(), n * sizeof(float)) == 0,
+                  "sum_ref is bitwise deterministic across rank order");
+
+            double sq_err = 0.0, sq_ref = 0.0;
+            bool all_finite = true;
+            for (std::size_t i = 0; i < n; ++i) {
+                const float ref = a[i] + b[i];
+                const float got = out01[i];
+                all_finite = all_finite && std::isfinite(got);
+                const double d = static_cast<double>(got) - static_cast<double>(ref);
+                sq_err += d * d;
+                sq_ref += static_cast<double>(ref) * static_cast<double>(ref);
+            }
+            const double rel_rms = std::sqrt(sq_err / (sq_ref + 1e-12));
+            check(all_finite, "sum_ref outputs are all finite");
+            check(rel_rms < 0.015, "sum_ref relative RMS error < 1.5% across R=1..8");
+        }
+    }
+
+    // Overflow & extreme-scale hardening: huge outliers, +/-FLT_MAX, +/-Inf, zeros, subnormals -> 0 NaN, 0 Inf scales.
+    {
+        constexpr std::size_t n = 512U;
+        std::vector<float> extreme_a(n, 0.0F), extreme_b(n, 0.0F);
+        extreme_a[0] = 1e9F;                                      // exceeds 65504 * 127 (~8.32e6)
+        extreme_a[1] = -1e9F;
+        extreme_a[2] = std::numeric_limits<float>::max();
+        extreme_a[3] = std::numeric_limits<float>::infinity();
+        extreme_a[256] = 1e-10F;                                  // tiny subnormal group
+        extreme_b[0] = -8.0e6F;
+        extreme_b[1] = 8.0e6F;
+        extreme_b[256] = -1e-10F;
+        extreme_b[257] = w::kMinScale;
+
+        const std::size_t sw = w::aligned_slot_words(n);
+        std::vector<std::uint32_t> wire(2U * sw, 0U);
+        w::pack_ref(extreme_a.data(), n, wire.data());
+        w::pack_ref(extreme_b.data(), n, wire.data() + sw);
+
+        // Verify no scale encoded as +Inf (0x7C00) or NaN (> 0x7C00).
+        const auto* sa = reinterpret_cast<const std::uint16_t*>(wire.data() + w::scale_offset_words(w::groups(n)));
+        const auto* sb = reinterpret_cast<const std::uint16_t*>(wire.data() + sw + w::scale_offset_words(w::groups(n)));
+        for (std::size_t g = 0; g < w::groups(n); ++g) {
+            check((sa[g] & 0x7FFFU) <= 0x7BFFU && (sb[g] & 0x7FFFU) <= 0x7BFFU,
+                  "clamped FP16 scale never overflows to Inf or NaN");
+        }
+        std::vector<float> sum_out(n, 0.0F);
+        w::sum_ref(wire.data(), wire.data() + sw, n, sum_out.data());
+        bool finite_ok = true;
+        for (std::size_t i = 0; i < n; ++i) finite_ok = finite_ok && std::isfinite(sum_out[i]);
+        check(finite_ok, "sum_ref produces zero NaN and zero Inf on extreme/outlier inputs");
+    }
 
     if (failures != 0) return 1;
     std::printf("pair int8_g256 wire tests: PASS\n");
