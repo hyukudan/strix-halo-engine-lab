@@ -3019,6 +3019,11 @@ endif()
 add_executable(strix-tokenize apps/tokenize_main.cpp)
 target_link_libraries(strix-tokenize PRIVATE strix_serve)
 strix_target_warnings(strix-tokenize)
+if(BUILD_TESTING)
+    add_test(NAME strix-tokenize-cli-tests
+        COMMAND "${CMAKE_COMMAND}" "-DTOKENIZE=$<TARGET_FILE:strix-tokenize>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_tokenize_cli.cmake")
+    set_tests_properties(strix-tokenize-cli-tests PROPERTIES LABELS "cpu;cli")
+endif()
 
 option(STRIX_NEMOCHONK_HIP "Build experimental NemoChonk-Nano-95B HIP HTTP worker" OFF)
 if(STRIX_NEMOCHONK_HIP)

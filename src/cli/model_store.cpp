@@ -1208,9 +1208,15 @@ bool remove_model(std::string_view model_id_or_alias, const fs::path& store_dir,
     if (!is_safe_model_id(id)) {
         throw std::invalid_argument("unsafe model id for removal: '" + id + "'");
     }
-    const fs::path norm_store = store_dir.lexically_normal();
+    fs::path norm_store = store_dir.lexically_normal();
+    while (!norm_store.has_filename() && norm_store.has_parent_path() && norm_store.parent_path() != norm_store) {
+        norm_store = norm_store.parent_path();
+    }
     const fs::path target = (norm_store / id).lexically_normal();
-    if (target.parent_path() != norm_store || target == norm_store) {
+    const bool is_direct_child =
+        (norm_store == "." ? target.parent_path().empty() : target.parent_path() == norm_store) &&
+        target != norm_store && target.filename() == id;
+    if (!is_direct_child) {
         throw std::invalid_argument("refusing to remove path outside model store: '" + target.string() + "'");
     }
     if (!fs::exists(target, ec)) return false;
