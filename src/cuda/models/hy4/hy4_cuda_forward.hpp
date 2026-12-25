@@ -29,15 +29,18 @@ struct ForwardOptions {
     LoaderOptions loader{};
     std::uint32_t context = 4096U;
     std::uint32_t max_chunk_rows = 128U;  // Prefill / verify chunk ceiling (clamped to <= 128)
+    std::uint32_t slots = 1U;             // Concurrent KV/indexer slots (default 1 preserves C1 behavior & CUDA Graphs)
     bool enable_engram = true;
     bool engram_direct_io = true;
     unsigned engram_threads = 16U;
     std::optional<std::uint64_t> engram_cache_bytes;
     bool timing = false;
     bool q8_prefill_mma1 = true;          // Use Tensor Core MMA1 for Q8_0 linears when rows >= 9
-    bool enable_cuda_graphs = true;       // Segmented CUDA Graphs for R=1..8 decode/verify & DFly2 block steps
+    bool enable_cuda_graphs = true;       // Segmented CUDA Graphs for R=1..8 decode/verify, cohort decode & DFly2 block steps
     bool dfly_lm_head_mma1 = false;       // Use BF16 MMA1 for DFly2 base LM head (default FP32: faster & exact for k<=7)
 };
+
+using Hy4CudaOptions = ForwardOptions;
 
 struct StepTimingMs {
     double embed = 0.0;
@@ -67,19 +70,22 @@ public:
     Hy4CudaForward(const Hy4CudaForward&) = delete;
     Hy4CudaForward& operator=(const Hy4CudaForward&) = delete;
 
-    // Resets sequence position and token history to 0 (caches are overwritten on next pass).
+    // Resets all slots' sequence positions and token histories to 0 (caches are overwritten on next pass).
     void reset() noexcept;
 
-    // Advances the sequence by one token, returning FP32 logits [vocab].
+    // Resets a single slot's sequence position and token history to 0.
+    void reset_slot(std::uint32_t slot);
+
+    // Advances slot 0 by one token, returning FP32 logits [vocab].
     const std::vector<float>& step(std::uint32_t token);
 
-    // Advances the sequence by one token and returns the greedy argmax token ID (no logits D2H copy).
+    // Advances slot 0 by one token and returns the greedy argmax token ID (no logits D2H copy).
     std::uint32_t step_greedy(std::uint32_t token);
 
-    // Rolls back the most recent single-token step/step_greedy (used by spec::probe_verify_step).
+    // Rolls back the most recent single-token step/step_greedy on slot 0 (used by spec::probe_verify_step).
     void rewind();
 
-    // Runs a multi-row verify/batch pass of R tokens (1 <= R <= min(max_chunk_rows, 16)) at positions [pos .. pos + R - 1].
+    // Runs a multi-row verify/batch pass of R tokens (1 <= R <= min(max_chunk_rows, 16)) on slot 0 at [pos .. pos + R - 1].
     // Uses R=1 decode, R=2..8 verify expert union, or R=9..16 grouped prefill automatically.
     // Note: does NOT advance pos_ until commit_rows(k) is called (allowing speculative rollback).
     void forward_rows(std::span<const std::uint32_t> tokens, bool fetch_logits = false);
@@ -88,12 +94,26 @@ public:
     [[nodiscard]] const float* rows_hidden() const noexcept;
     void commit_rows(std::uint32_t accepted);
 
-    // Prefills an arbitrary prompt in chunks of up to `chunk_rows` (0 = options.max_chunk_rows),
+    // Prefills an arbitrary prompt into slot 0 in chunks of up to `chunk_rows` (0 = options.max_chunk_rows),
     // projecting the final prompt token through the LM head. Returns greedy next token ID
     // (and populates last_logits() if `fetch_last_logits` is true).
     std::uint32_t prefill(std::span<const std::uint32_t> prompt,
                           std::uint32_t chunk_rows = 0U,
                           bool fetch_last_logits = false);
+
+    // Prefills an arbitrary prompt into `slot` (0 <= slot < slots()) in chunks of up to `chunk_rows`.
+    std::uint32_t prefill_slot(std::uint32_t slot,
+                               std::span<const std::uint32_t> prompt,
+                               std::uint32_t chunk_rows = 0U,
+                               bool fetch_last_logits = false);
+
+    // Batched multi-slot decode: runs one decode step across all N active slots in a single forward pass
+    // (reading trunk weights ONCE across all N slots). `slot_ids` must contain distinct valid slots with no
+    // pending uncommitted forward_rows. Advances each active slot's position by 1 and returns greedy next
+    // token IDs [N] (populating last_logits() with [N * vocab] floats if `fetch_logits` is true).
+    std::span<const std::uint32_t> forward_cohort(std::span<const std::uint32_t> slot_ids,
+                                                  std::span<const std::uint32_t> token_ids,
+                                                  bool fetch_logits = false);
 
     // ---- DFly2 v4.1 Parallel Block Drafter interface ----
     [[nodiscard]] bool has_dfly() const noexcept;
@@ -111,9 +131,12 @@ public:
     [[nodiscard]] const std::vector<float>& last_logits() const noexcept;
     [[nodiscard]] const Config& config() const noexcept;
     [[nodiscard]] std::uint32_t active_layers() const noexcept;
+    [[nodiscard]] std::uint32_t slots() const noexcept;
     [[nodiscard]] std::uint32_t position() const noexcept;
+    [[nodiscard]] std::uint32_t position(std::uint32_t slot) const;
     [[nodiscard]] std::uint32_t context() const noexcept;
     [[nodiscard]] const std::vector<std::uint32_t>& token_history() const noexcept;
+    [[nodiscard]] const std::vector<std::uint32_t>& token_history(std::uint32_t slot) const;
     [[nodiscard]] const Hy4CudaForwardScaffold& scaffold() const noexcept;
     [[nodiscard]] const StepTimingMs& last_timing() const noexcept;
     void set_timing(bool on) noexcept;

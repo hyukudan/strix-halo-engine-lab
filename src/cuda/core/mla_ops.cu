@@ -173,6 +173,24 @@ __global__ __launch_bounds__(256) void store_bf16_rows_kernel(
         f32_to_bf16_u16(src[static_cast<std::size_t>(r) * src_stride + c]);
 }
 
+__global__ __launch_bounds__(256) void store_bf16_rows_batched_kernel(
+    const float* __restrict__ src, std::uint32_t src_stride, std::uint16_t* __restrict__ dst,
+    std::uint32_t rows, std::uint32_t width, const std::uint32_t* __restrict__ slot_ids,
+    const std::uint32_t* __restrict__ positions, std::size_t slot_elem_stride, std::uint32_t ring_slots) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(rows) * width;
+    if (idx >= total) return;
+    const std::uint32_t r = static_cast<std::uint32_t>(idx / width);
+    const std::uint32_t c = static_cast<std::uint32_t>(idx % width);
+    const std::uint32_t pos = positions[r];
+    const std::uint32_t cache_row = (ring_slots != 0U)
+        ? (((ring_slots & (ring_slots - 1U)) == 0U) ? (pos & (ring_slots - 1U)) : (pos % ring_slots))
+        : pos;
+    const std::size_t dst_base = static_cast<std::size_t>(slot_ids[r]) * slot_elem_stride;
+    dst[dst_base + static_cast<std::size_t>(cache_row) * width + c] =
+        f32_to_bf16_u16(src[static_cast<std::size_t>(r) * src_stride + c]);
+}
+
 __global__ __launch_bounds__(256) void pack_mla_query_bf16_kernel(
     const float* __restrict__ q_lat, const float* __restrict__ qv, std::uint16_t* __restrict__ qt,
     std::uint32_t rows, std::uint32_t heads, std::uint32_t kv_lora,
@@ -425,13 +443,18 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
     const std::uint32_t* __restrict__ sparse_lists, const std::uint32_t* __restrict__ sparse_counts,
     std::uint32_t list_stride, std::uint32_t heads, std::uint32_t pos0,
     std::uint32_t window, std::uint32_t ring_mask, std::uint32_t num_splits, float scale,
-    bool shared_sparse_list) {
+    bool shared_sparse_list, const std::uint32_t* __restrict__ slot_ids,
+    const std::uint32_t* __restrict__ positions, std::size_t latent_slot_stride) {
     __shared__ __align__(16) std::uint16_t s_kv[kMlaTileK][kMlaRow];
     const std::uint32_t wib = threadIdx.x >> 5U;
     const std::uint32_t lane = threadIdx.x & 31U;
     const std::uint32_t h = blockIdx.x * kMlaHeadsPerCta + wib;
     const std::uint32_t sp = blockIdx.y;
     const std::uint32_t r = blockIdx.z;
+
+    const std::uint32_t pos = (positions != nullptr) ? positions[r] : (pos0 + r);
+    const std::uint16_t* row_latent =
+        (slot_ids != nullptr) ? (latent + static_cast<std::size_t>(slot_ids[r]) * latent_slot_stride) : latent;
 
     std::uint32_t total_kv = 0U;
     std::uint32_t base_sparse_cnt = 0U;
@@ -444,11 +467,10 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
             total_kv = sparse_counts[r];
         }
     } else if (window != 0U) {
-        const std::uint32_t pos = pos0 + r;
         win_begin = (pos + 1U > window) ? (pos + 1U - window) : 0U;
         total_kv = pos + 1U - win_begin;
     } else {
-        total_kv = pos0 + r + 1U;
+        total_kv = pos + 1U;
     }
 
     constexpr std::uint32_t kMlaSplitChunk = 64U;
@@ -512,7 +534,7 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
             } else if (window != 0U) {
                 slot = (win_begin + t) & ring_mask;
             }
-            const uint4* src = reinterpret_cast<const uint4*>(latent + static_cast<std::size_t>(slot) * kMlaRow);
+            const uint4* src = reinterpret_cast<const uint4*>(row_latent + static_cast<std::size_t>(slot) * kMlaRow);
             reinterpret_cast<uint4*>(s_kv[ti])[u4i] = __ldg(src + u4i);
         }
         __syncthreads();
@@ -647,18 +669,23 @@ __global__ __launch_bounds__(128) void indexer_pool_groups_kernel(
     const std::uint8_t* __restrict__ w_value_q8, const std::uint8_t* __restrict__ w_gate_q8,
     const float* __restrict__ ape, const float* __restrict__ norm_w,
     const float* __restrict__ cos_table, const float* __restrict__ sin_table,
-    std::uint16_t* __restrict__ group_keys, std::uint32_t first_group, float rms_eps) {
+    std::uint16_t* __restrict__ group_keys, std::uint32_t first_group, float rms_eps,
+    const std::uint32_t* __restrict__ slot_ids, const std::uint32_t* __restrict__ group_ids,
+    std::size_t token_slot_stride, std::size_t group_slot_stride) {
     __shared__ float s_tk[kIdxRatio][kIdxDim];
     __shared__ float s_pool[kIdxDim];
     __shared__ float s_sq[128];
 
-    const std::uint32_t g = first_group + blockIdx.x;
+    const std::uint32_t g = (group_ids != nullptr) ? group_ids[blockIdx.x] : (first_group + blockIdx.x);
+    const std::uint32_t sid = (slot_ids != nullptr) ? slot_ids[blockIdx.x] : 0U;
+    const std::uint16_t* tr = token_ring + static_cast<std::size_t>(sid) * token_slot_stride;
+    std::uint16_t* gk = group_keys + static_cast<std::size_t>(sid) * group_slot_stride;
     const std::uint32_t ch = threadIdx.x;  // 0..127
 
     // Load 4 token keys for group g into SMEM.
     for (std::uint32_t s = 0U; s < kIdxRatio; ++s) {
         const std::uint32_t slot = (g * kIdxRatio + s) % ring_slots;
-        s_tk[s][ch] = bf16_u16_to_f32(token_ring[static_cast<std::size_t>(slot) * kIdxDim + ch]);
+        s_tk[s][ch] = bf16_u16_to_f32(tr[static_cast<std::size_t>(slot) * kIdxDim + ch]);
     }
     __syncthreads();
 
@@ -699,19 +726,24 @@ __global__ __launch_bounds__(128) void indexer_pool_groups_kernel(
     }
     __syncthreads();
 
-    group_keys[static_cast<std::size_t>(g) * kIdxDim + ch] = f32_to_bf16_u16(s_pool[ch]);
+    gk[static_cast<std::size_t>(g) * kIdxDim + ch] = f32_to_bf16_u16(s_pool[ch]);
 }
 
 __global__ __launch_bounds__(128) void indexer_score_kernel(
     const std::uint16_t* __restrict__ group_keys, const float* __restrict__ iq,
     const float* __restrict__ hw, std::uint32_t* __restrict__ score_keys,
-    std::uint32_t pos0, std::uint32_t ratio, std::uint32_t group_cap, float head_scale) {
+    std::uint32_t pos0, std::uint32_t ratio, std::uint32_t group_cap, float head_scale,
+    const std::uint32_t* __restrict__ slot_ids, const std::uint32_t* __restrict__ positions,
+    std::size_t group_slot_stride) {
     const std::uint32_t r = blockIdx.y;
     const std::uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
-    const std::uint32_t own = (pos0 + r) / ratio;
+    const std::uint32_t pos = (positions != nullptr) ? positions[r] : (pos0 + r);
+    const std::uint32_t own = pos / ratio;
     if (g >= own) return;
 
-    const std::uint16_t* gk = group_keys + static_cast<std::size_t>(g) * kIdxDim;
+    const std::uint16_t* gk_base =
+        (slot_ids != nullptr) ? (group_keys + static_cast<std::size_t>(slot_ids[r]) * group_slot_stride) : group_keys;
+    const std::uint16_t* gk = gk_base + static_cast<std::size_t>(g) * kIdxDim;
     const float* qr = iq + static_cast<std::size_t>(r) * kIdxHeads * kIdxDim;
     const float* hwr = hw + static_cast<std::size_t>(r) * kIdxHeads;
 
@@ -740,7 +772,8 @@ __global__ __launch_bounds__(128) void indexer_score_kernel(
 __global__ __launch_bounds__(256) void indexer_radix_select_kernel(
     const std::uint32_t* __restrict__ score_keys, std::uint32_t* __restrict__ lists,
     std::uint32_t* __restrict__ counts, std::uint32_t pos0, std::uint32_t group_cap,
-    std::uint32_t pick_groups, std::uint32_t ratio, std::uint32_t list_stride) {
+    std::uint32_t pick_groups, std::uint32_t ratio, std::uint32_t list_stride,
+    const std::uint32_t* __restrict__ positions) {
     __shared__ std::uint32_t hist[256];
     __shared__ std::uint32_t s_prefix;
     __shared__ std::uint32_t s_need;
@@ -749,7 +782,7 @@ __global__ __launch_bounds__(256) void indexer_radix_select_kernel(
 
     const std::uint32_t r = blockIdx.x;
     const std::uint32_t tid = threadIdx.x;
-    const std::uint32_t pos = pos0 + r;
+    const std::uint32_t pos = (positions != nullptr) ? positions[r] : (pos0 + r);
     const std::uint32_t own = pos / ratio;
     const std::uint32_t* sk = score_keys + static_cast<std::size_t>(r) * group_cap;
     std::uint32_t* out_list = lists + static_cast<std::size_t>(r) * list_stride;
@@ -1021,6 +1054,21 @@ cudaError_t enqueue_store_bf16_rows(const float* src, std::uint32_t src_stride, 
     return cudaGetLastError();
 }
 
+cudaError_t enqueue_store_bf16_rows_batched(const float* src, std::uint32_t src_stride, std::uint16_t* dst,
+                                            std::uint32_t rows, std::uint32_t width,
+                                            const std::uint32_t* slot_ids, const std::uint32_t* positions,
+                                            std::size_t slot_elem_stride, std::uint32_t ring_slots,
+                                            cudaStream_t stream) {
+    if (!src || !dst || !slot_ids || !positions || rows == 0U || width == 0U || src_stride < width) {
+        return cudaErrorInvalidValue;
+    }
+    const std::size_t total = static_cast<std::size_t>(rows) * width;
+    const unsigned blocks = static_cast<unsigned>((total + 255U) / 256U);
+    store_bf16_rows_batched_kernel<<<blocks, 256U, 0, stream>>>(
+        src, src_stride, dst, rows, width, slot_ids, positions, slot_elem_stride, ring_slots);
+    return cudaGetLastError();
+}
+
 cudaError_t enqueue_pack_mla_query_bf16(const float* q_lat, const float* qv, std::uint16_t* qt,
                                         std::uint32_t rows, std::uint32_t heads, std::uint32_t kv_lora,
                                         std::uint32_t qk_nope, std::uint32_t qk_rope,
@@ -1116,7 +1164,7 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
     if (!p.qt || !p.latent || !p.sinks || !p.out || p.rows == 0U || p.heads == 0U) {
         return cudaErrorInvalidValue;
     }
-    std::uint32_t max_kv = p.pos0 + p.rows;
+    std::uint32_t max_kv = (p.positions != nullptr) ? (p.max_pos + 1U) : (p.pos0 + p.rows);
     if (p.sparse_lists != nullptr) {
         max_kv = p.shared_sparse_list ? (p.list_stride + p.rows) : p.list_stride;
     } else if (p.window != 0U) {
@@ -1125,7 +1173,7 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
 
     constexpr std::uint32_t kMlaSplitChunk = 64U;
     std::uint32_t num_splits = 1U;
-    if (p.rows <= 8U && max_kv > kMlaSplitChunk && p.split_m && p.split_l && p.split_o && p.max_splits > 1U) {
+    if (p.rows <= p.split_max_rows && max_kv > kMlaSplitChunk && p.split_m && p.split_l && p.split_o && p.max_splits > 1U) {
         const std::uint32_t cap = std::min<std::uint32_t>(p.max_splits, 64U);
         num_splits = std::clamp((max_kv + kMlaSplitChunk - 1U) / kMlaSplitChunk, 1U, cap);
     }
@@ -1134,7 +1182,8 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
     mla_attn_split_kernel<<<split_grid, kMlaHeadsPerCta * 32U, 0, stream>>>(
         p.qt, p.latent, p.sinks, p.out, p.split_m, p.split_l, p.split_o,
         p.sparse_lists, p.sparse_counts, p.list_stride, p.heads, p.pos0,
-        p.window, p.ring_mask, num_splits, p.scale, p.shared_sparse_list);
+        p.window, p.ring_mask, num_splits, p.scale, p.shared_sparse_list,
+        p.slot_ids, p.positions, p.latent_slot_stride);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
 
     if (num_splits > 1U) {
@@ -1153,7 +1202,8 @@ cudaError_t enqueue_indexer_pool_groups(const IndexerPoolParams& p, cudaStream_t
     }
     indexer_pool_groups_kernel<<<p.num_groups, kIdxDim, 0, stream>>>(
         p.token_ring, p.ring_slots, p.w_value_q8, p.w_gate_q8, p.ape, p.norm_w,
-        p.cos_table, p.sin_table, p.group_keys, p.first_group, p.rms_eps);
+        p.cos_table, p.sin_table, p.group_keys, p.first_group, p.rms_eps,
+        p.slot_ids, p.group_ids, p.token_slot_stride, p.group_slot_stride);
     return cudaGetLastError();
 }
 
@@ -1169,18 +1219,22 @@ cudaError_t enqueue_indexer_score_select(const IndexerSelectParams& p, cudaStrea
     if (static_cast<std::uint64_t>(p.list_stride) < required_stride) {
         return cudaErrorInvalidValue;
     }
-    const std::uint64_t last_pos = static_cast<std::uint64_t>(p.pos0) + (p.rows - 1U);
+    const std::uint64_t last_pos = (p.positions != nullptr)
+        ? static_cast<std::uint64_t>(p.max_pos)
+        : (static_cast<std::uint64_t>(p.pos0) + (p.rows - 1U));
     const std::uint64_t max_own64 = last_pos / p.ratio;
     if (max_own64 > p.group_cap) return cudaErrorInvalidValue;
     const auto max_own = static_cast<std::uint32_t>(max_own64);
     if (max_own > 0U) {
         const dim3 score_grid((max_own + 127U) / 128U, p.rows);
         indexer_score_kernel<<<score_grid, 128U, 0, stream>>>(
-            p.group_keys, p.iq, p.hw, p.score_keys, p.pos0, p.ratio, p.group_cap, p.head_scale);
+            p.group_keys, p.iq, p.hw, p.score_keys, p.pos0, p.ratio, p.group_cap, p.head_scale,
+            p.slot_ids, p.positions, p.group_slot_stride);
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
     }
     indexer_radix_select_kernel<<<p.rows, 256U, 0, stream>>>(
-        p.score_keys, p.lists, p.counts, p.pos0, p.group_cap, p.pick_groups, p.ratio, p.list_stride);
+        p.score_keys, p.lists, p.counts, p.pos0, p.group_cap, p.pick_groups, p.ratio, p.list_stride,
+        p.positions);
     return cudaGetLastError();
 }
 
