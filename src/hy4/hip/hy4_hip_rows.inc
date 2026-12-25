@@ -344,6 +344,20 @@ void select_vrows(std::uint32_t l, std::uint32_t row0, std::uint32_t a, std::uin
 }
 
 
+static constexpr std::uint32_t kMaxVrowsEngramNgram = 8U;
+
+[[nodiscard]] std::uint32_t engram_tail_at(
+    std::uint32_t position,
+    std::array<std::uint32_t, kMaxVrowsEngramNgram>& tail) const noexcept {
+    const std::uint32_t max_n = std::min<std::uint32_t>(std::max<std::uint32_t>(1U, c.ngram), kMaxVrowsEngramNgram);
+    const std::uint32_t n = std::min<std::uint32_t>(position, max_n - 1U) + 1U;
+    for (std::uint32_t k = 0; k < n; ++k) {
+        const std::uint32_t pos_k = position + 1U - n + k;
+        tail[k] = engram_token_at(pos_k, tokens[pos_k]);
+    }
+    return n;
+}
+
 [[nodiscard]] strix::engram::StepPrefetch::Scope start_vrows_engram_async(std::uint32_t R, bool& preloaded) {
     preloaded = false;
     tp_engram_ex.reset();
@@ -357,7 +371,7 @@ void select_vrows(std::uint32_t l, std::uint32_t row0, std::uint32_t a, std::uin
     std::vector<std::uint8_t> active(R, 1U);
     for_groups(R, [&](std::uint32_t row0, std::uint32_t nr, std::uint32_t p0) {
         for (std::uint32_t i = 0; i < nr; ++i) {
-            if (tokens[std::size_t{p0} + i] == c.pad_token) {
+            if (engram_position_off(p0 + i, tokens[std::size_t{p0} + i])) {
                 active[row0 + i] = 0U;
                 any_pad = true;
             }
@@ -446,13 +460,16 @@ void select_vrows(std::uint32_t l, std::uint32_t row0, std::uint32_t a, std::uin
 
     auto& row_ids = engram_row_ids;
     row_ids.resize(eheads);
+    std::array<std::uint32_t, kMaxVrowsEngramNgram> tail{};
     for_groups(R, [&](std::uint32_t row0, std::uint32_t nr, std::uint32_t p0) {
         for (std::uint32_t i = 0; i < nr; ++i) {
             const std::uint32_t r = row0 + i;
             if (r < plan.row_begin || active[r] == 0U) continue;
-            fill_engram_requests(tokens, p0 + i, ord_begin, row_ids, plan.stage1_requests);
+            const std::uint32_t n = engram_tail_at(p0 + i, tail);
+            const std::span<const std::uint32_t> tail_span(tail.data(), n);
+            fill_engram_requests(tail_span, n - 1U, ord_begin, row_ids, plan.stage1_requests);
             for (std::uint32_t k = 1U; k < ord_count; ++k)
-                fill_engram_requests(tokens, p0 + i, ord_begin + k * ord_step, row_ids, plan.stage2_requests);
+                fill_engram_requests(tail_span, n - 1U, ord_begin + k * ord_step, row_ids, plan.stage2_requests);
         }
     });
     if (vr.ng > 1U) bind_slot(saved_slot);
@@ -470,12 +487,16 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R,
     const bool remote_ready = tp_engram_ex.active && (tp_engram_ex.exchanged_mask & (1U << ordinal)) != 0U;
     if (!remote_ready && preloaded && wait_seq != 0U) engram_ready->wait_on_stream(s, wait_seq);
     const std::size_t n = 4U * std::size_t{c.hidden};
-    // The window form needs every group's rows free of the pad id (each group reads its own slot's token history).
+    // The window form needs every group's rows active for Engram (no pad token or image position).
+    const std::uint32_t saved_slot = bound;
     bool window = R >= 2U && verify_window;
-    if (window)
+    if (window) {
         for_groups(R, [&](std::uint32_t, std::uint32_t nr, std::uint32_t p0) {
-            window = window && !rows::window_has_pad(tokens, p0, nr, c.pad_token);
+            for (std::uint32_t r = 0; window && r < nr; ++r)
+                if (engram_position_off(p0 + r, tokens[std::size_t{p0} + r])) window = false;
         });
+        if (vr.ng > 1U) bind_slot(saved_slot);
+    }
     if (!window) {
         for (std::uint32_t r = 0; r < R; ++r) {
             if (vr.ng > 1U) bind_slot(slot_row_slot[r]);  // the row's own token history (before RowBind saves pos)
@@ -492,8 +513,10 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R,
     } else {
         auto& row_ids = engram_row_ids;
         row_ids.resize(eheads);
+        std::array<std::uint32_t, kMaxVrowsEngramNgram> tail{};
         const auto request_row = [&](std::uint32_t position, auto& requests) {
-            fill_engram_requests(tokens, position, ordinal, row_ids, requests);
+            const std::uint32_t n = engram_tail_at(position, tail);
+            fill_engram_requests(std::span<const std::uint32_t>(tail.data(), n), n - 1U, ordinal, row_ids, requests);
         };
         if (vr.engram_window_host != nullptr) {
             const std::span<std::uint8_t> host(vr.engram_window_host + std::size_t{ordinal} * vr.max * bytes,
@@ -504,6 +527,7 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R,
                         for (std::uint32_t r = 0; r < nr; ++r) request_row(p0 + r, requests);
                     });
                 });
+                if (vr.ng > 1U) bind_slot(saved_slot);
             }
             check(hipMemcpyAsync(vr.erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify window upload");
         } else {
@@ -519,6 +543,7 @@ void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R,
                     check(hipMemcpyAsync(vr.erows + r * bytes, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram verify rows upload");
                 }
             });
+            if (vr.ng > 1U) bind_slot(saved_slot);
         }
     }
     strix::engram::RowPrepView pv;
