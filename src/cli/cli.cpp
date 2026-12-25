@@ -760,7 +760,8 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
         // the query goes to the planner's admission like on strix-serve.
         const bool native_pair = !pair_query && route.kind == model::LaunchKind::pair_rank && query.devices == 2 &&
             (!query.placement || query.placement == profile::multi_device::Form::layers ||
-             query.placement == profile::multi_device::Form::tensor);
+             query.placement == profile::multi_device::Form::tensor ||
+             query.placement == profile::multi_device::Form::ring);
         Command cmd{executable, {}};
         cmd.backend = std::string(route.backend);
         cmd.launch_kind = route.kind;

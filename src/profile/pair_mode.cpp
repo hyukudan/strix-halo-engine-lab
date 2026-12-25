@@ -55,7 +55,7 @@ std::optional<serve::Json> resolve_launcher_pair_mode(pair::StartupMode requeste
             refuse("declares no prefill_decode form in [multi_device]");
         placement.placement = md::Form::prefill_decode;
     } else {
-        constexpr md::Form split_forms[] = {md::Form::hybrid_ep_tp, md::Form::tensor, md::Form::layers,
+        constexpr md::Form split_forms[] = {md::Form::hybrid_ep_tp, md::Form::tensor, md::Form::ring, md::Form::layers,
                                             md::Form::rotated, md::Form::grouped, md::Form::rows};
         const auto is_split = [&](md::Form form) { return std::ranges::find(split_forms, form) != std::end(split_forms); };
         // The planner's own choice for two devices when it is a split form, else the first declared one. The

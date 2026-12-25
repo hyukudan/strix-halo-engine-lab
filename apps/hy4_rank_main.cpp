@@ -832,7 +832,7 @@ int run(int argc, char** argv) {
         const auto description = strix::model_description::load(pair_model);
         const auto policy = md::parse_policy(description);
         auto decision = strix::hy4::resolve_pair_placement(description, q);
-        if (!pair_placement && (!stage_route || o.depth != 0) && decision.form == md::Form::ring &&
+        if (!pair_placement && (!stage_route || o.depth != 0 || rows == 0U) && decision.form == md::Form::ring &&
             policy.forms.contains(md::Form::layers)) {
             q.placement = md::Form::layers;
             decision = strix::hy4::resolve_pair_placement(description, q);
