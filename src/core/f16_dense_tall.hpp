@@ -659,6 +659,8 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
         }
         // Hi/lo blocked: after every kHiLoBlockUnits units and the last one, s = s + (h + l * unscale), chains to +0.
         if constexpr (ColsHiLo<Cols>) {
+            static_assert(!kSingleStage<Cols> || Cols::kHiLoBlockUnits == 0U,
+                          "blocked ColsHiLo closes on 8-unit panels and is not paired with kSingleStage");
             if constexpr (Cols::kHiLoBlockUnits != 0U) {
                 if (f16_hilo::merge_after(base + 7U, units, Cols::kHiLoBlockUnits)) {
 #pragma unroll

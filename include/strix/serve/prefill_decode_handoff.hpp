@@ -209,7 +209,7 @@ struct PrefillDecodeHandoffJob {
     // Extra rows reserved on worker D beyond prompt rows. Always engages pre-prefill landing_vote
     // (0 reserves prompt backing only).
     std::uint64_t lookahead_rows = 0;
-    // Optional explicit ImportBinding override; if all-zero, derived via make_prefill_decode_binding().
+    // Optional explicit ImportBinding override; if unset or all-zero, derived via make_prefill_decode_binding().
     std::optional<pair::state::ImportBinding> binding_override{};
 };
 

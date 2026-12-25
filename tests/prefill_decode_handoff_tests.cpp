@@ -1066,6 +1066,72 @@ void test_duplicate_discard_after_fifo_eviction() {
             "is_duplicate_discard must never fall through to publish_landing(..., nullptr, ...)");
 }
 
+// ------------------------------------------------------------------------------------------------
+// Test 7: Engaged all-zero binding_override derives via make_prefill_decode_binding() (matching
+// the header contract), deduplicates identically to std::nullopt, and preserves non-zero overrides.
+// ------------------------------------------------------------------------------------------------
+void test_zero_binding_override_derives_binding() {
+    MockWorker worker_p("worker-P", 4, make_model_pieces());
+    MockWorker worker_d("worker-D", 4, make_model_pieces());
+    serve::PrefillDecodeSender sender(worker_p);
+    serve::PrefillDecodeReceiver receiver(worker_d);
+
+    serve::PrefillDecodeHandoffJob job{7001, {3, 6, 9, 12, 15, 18, 21, 24}, {4, 8}, 2};
+    job.binding_override = state::ImportBinding{};  // engaged, all-zero -> must derive!
+
+    const auto expected_binding = serve::make_prefill_decode_binding(
+        worker_d.contract(), job.prompt_tokens, job.lookahead_rows);
+    require(expected_binding != state::ImportBinding{}, "derived binding must be non-zero");
+
+    Mailboxes boxes;
+    LoopbackEnd lp(boxes, 0), ld(boxes, 1);
+    serve::HandoffOutcome recv_out;
+    std::thread td([&] { recv_out = receiver.receive(ld, job, &worker_p.contract()); });
+
+    serve::PrefillDecodeCoordinator coord(
+        sender,
+        worker_d.contract(),
+        [&](const auto&) { return serve::PrefillDecodeCoordinator::TransportLease{&lp, {}}; },
+        [&](std::uint64_t id, const state::ImportBinding& b) { return receiver.lookup_committed(id, b); });
+
+    const auto send_out = coord.dispatch(job);
+    td.join();
+
+    require(send_out.status == serve::HandoffStatus::committed && recv_out.status == serve::HandoffStatus::committed,
+            "handoff with all-zero binding_override must commit cleanly");
+    const auto committed = worker_d.get_committed(recv_out.committed_slot_id);
+    require(committed.binding == expected_binding,
+            "all-zero binding_override must derive via make_prefill_decode_binding()");
+
+    // Retrying the same Request::id with binding_override unset must deduplicate identically.
+    serve::PrefillDecodeHandoffJob retry_job = job;
+    retry_job.binding_override.reset();
+    const auto dedup_out = coord.dispatch(retry_job);
+    require(dedup_out.status == serve::HandoffStatus::deduplicated && dedup_out.deduplicated &&
+                dedup_out.committed_slot_id == recv_out.committed_slot_id,
+            "all-zero binding_override and unset binding_override must produce the same dedup binding");
+
+    // A non-zero explicit binding_override must still be preserved verbatim.
+    serve::PrefillDecodeHandoffJob custom_job{7002, {3, 6, 9, 12}, {4}, 1};
+    state::ImportBinding custom_binding{};
+    custom_binding[0] = 0x5AU;
+    custom_binding[31] = 0xA5U;
+    custom_job.binding_override = custom_binding;
+
+    Mailboxes boxes2;
+    LoopbackEnd lp2(boxes2, 0), ld2(boxes2, 1);
+    serve::HandoffOutcome recv_custom;
+    std::thread td2([&] { recv_custom = receiver.receive(ld2, custom_job, &worker_p.contract()); });
+    const auto send_custom = sender.send(lp2, custom_job, &worker_d.contract());
+    td2.join();
+
+    require(send_custom.status == serve::HandoffStatus::committed &&
+                recv_custom.status == serve::HandoffStatus::committed,
+            "handoff with explicit non-zero binding_override must commit cleanly");
+    require(worker_d.get_committed(recv_custom.committed_slot_id).binding == custom_binding,
+            "explicit non-zero binding_override must be preserved verbatim");
+}
+
 } // namespace
 
 int main() {
@@ -1076,6 +1142,7 @@ int main() {
         test_fail_closed_mismatches();
         test_midstream_cancellation_releases_lease();
         test_duplicate_discard_after_fifo_eviction();
+        test_zero_binding_override_derives_binding();
     } catch (const std::exception& e) {
         std::cerr << "prefill_decode_handoff_tests: FAILED: " << e.what() << '\n';
         return 1;
