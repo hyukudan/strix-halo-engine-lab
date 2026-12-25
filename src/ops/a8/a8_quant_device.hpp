@@ -47,12 +47,21 @@ struct NormStore {
     }
 };
 
-// Elementwise pre-ops: the shared glu functions on two FP32 rows (index i = row * width + column).
+// Elementwise pre-ops: the shared glu functions on two FP32 rows (or FP32 x + BF16 gate; index i = row * width + column).
 template <class Exp, glu::Round R>
 struct SigmoidGate {
     const float* x;
     const float* gate;
     __device__ float operator()(std::size_t i) const { return glu::sigmoid_gate<Exp, R>(x[i], gate[i]); }
+};
+template <class Exp, glu::Round R>
+struct SigmoidGateBf16 {
+    const float* x;
+    const std::uint16_t* gate;
+    __device__ float operator()(std::size_t i) const {
+        const float g = __builtin_bit_cast(float, static_cast<std::uint32_t>(gate[i]) << 16U);
+        return glu::sigmoid_gate<Exp, R>(x[i], g);
+    }
 };
 template <class Exp, glu::Round R>
 struct Swiglu {

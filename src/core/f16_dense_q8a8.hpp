@@ -244,6 +244,28 @@ template <class E> struct StoreImage {
     template <class F> __device__ __forceinline__ void run(F&& f) { f(*this); }
 };
 
+// Direct coalesced 16-bit BF16 store epilogue (identical CFG to StoreRounded: all 16 lanes store contiguous
+// uint16_t with zero __shfl_xor, zero lane divergence, and zero finite-flag / atomicOr overhead).
+struct StoreBf16 {
+    std::uint32_t count, tile0;
+    std::uint16_t* image;
+    struct Tile {
+        std::uint16_t* y;
+        unsigned stride, c;
+        bool live;
+    };
+    __device__ __forceinline__ Tile open(unsigned i, const ColumnTile& ct, unsigned c) const {
+        const unsigned o = 16U * (tile0 + i) + c;
+        return {f16_dense_tall::detail::uniform(image + 16U * (tile0 + i)), f16_dense_tall::detail::uni(ct.stride), c, o < count};
+    }
+    __device__ __forceinline__ void put(const Tile& t, unsigned r, float value) const {
+        if (!t.live) return;
+        t.y[static_cast<std::size_t>(r) * t.stride + t.c] = attn_core::tile::to_bf16(value);
+    }
+    __device__ __forceinline__ void close() const {}
+    template <class F> __device__ __forceinline__ void run(F&& f) { f(*this); }
+};
+
 // Product blockIdx.z of a batched launch (CTA-uniform): its weight, A8 rows and output columns.
 __device__ __forceinline__ void select_product(View& v) {
     if (v.batch > 1U) {
@@ -368,6 +390,76 @@ inline void enqueue_a8(View v, A8Output dst, const std::uint8_t* up, float limit
     const dim3 grid((v.count + width - 1U) / width, (v.rows + kRows - 1U) / kRows, v.batch ? v.batch : 1U);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_a8<Glu, RoundBf16>), grid, dim3(256), 0, stream, v, dst, up, limit);
 }
+
+// Fused SigmoidGate (BF16 gate) + A8 quantize store epilogue for single/batched Q8A8 projections (e.g. attn_v_b):
+// 0-ULP identical to StoreRounded(bf16) + ops::a8::SigmoidGate<Exp, R> + A8 quantize (skips FP32 output roundtrip).
+// Burst-preloads all 8 rows' gate BF16 pairs per (t, rt) before sigmoid_gate to overlap DRAM latency across rows.
+template <class Exp = ::strix::ops::glu::DeclaredExp, ::strix::ops::glu::Round R = ::strix::ops::glu::Round::bf16>
+struct StoreSigmoidGateA8 {
+    A8Output dst;
+    const std::uint16_t* gate;  // BF16 [rows][gate_stride], already offset by blockIdx.z * batch_out
+    unsigned count, gate_stride;
+    __device__ __forceinline__ void put_wave(const Float8* acc, unsigned tile, unsigned row0, unsigned nr, unsigned lane) const {
+        const unsigned c = lane & 15U;
+#pragma unroll
+        for (unsigned t = 0U; t < 2U; ++t) {
+            const unsigned group = tile / 2U + t;
+            if (group >= count / 32U) continue;
+#pragma unroll
+            for (unsigned rt = 0U; rt < 4U; ++rt) {
+                const unsigned a = rt * 4U + t * 2U;
+#pragma unroll
+                for (unsigned j = 0U; j < 8U; ++j) {
+                    const unsigned r = row0 + 16U * rt + 2U * j + (lane >> 4U);
+                    if (r >= nr) continue;
+                    const std::uint16_t* gp = gate + static_cast<std::size_t>(r) * gate_stride + group * 32U + c;
+                    const float glo = __builtin_bit_cast(float, static_cast<std::uint32_t>(gp[0]) << 16U);
+                    const float ghi = __builtin_bit_cast(float, static_cast<std::uint32_t>(gp[16]) << 16U);
+                    const float lo = ::strix::ops::glu::sigmoid_gate<Exp, R>(acc[a][j], glo);
+                    const float hi = ::strix::ops::glu::sigmoid_gate<Exp, R>(acc[a + 1U][j], ghi);
+                    dst.write(group, r, c, lo, hi);
+                }
+            }
+        }
+    }
+    template <class F> __device__ void run(F&& f) { f(*this); }
+    __device__ void close() const {}
+};
+// 32-k stages with kHold load hiding (form 61: 30,720 B LDS -> 2 CTAs/WGP, 0 scratch, overlapped loads).
+inline constexpr unsigned kSigmoidA8Form = kWPacked | kStageA | kColFast | kRows4 | kStage32;
+template <class Exp = ::strix::ops::glu::DeclaredExp, ::strix::ops::glu::Round R = ::strix::ops::glu::Round::bf16>
+__global__ __launch_bounds__(256) void kernel_sigmoid_gate_a8(View v, A8Output dst, const std::uint16_t* gate_bf16) {
+    __shared__ LdsOf<16, 8, kSigmoidA8Form> lds;
+    select_product(v);
+    const std::size_t out_off = v.batch > 1U ? static_cast<std::size_t>(blockIdx.z) * v.batch_out : 0U;
+    dst.codes += out_off;
+    dst.deltas += out_off / 32U;
+    dst.sums += out_off / 32U;
+    gate_bf16 += out_off;
+    const auto cols = cols_of<8, kSigmoidA8Form>(v);
+    const StoreSigmoidGateA8<Exp, R> store{dst, gate_bf16, v.count, v.out_stride};
+    core<16>(nullptr, v.in, v.rows, cols, lds, store);
+}
+template <class Exp = ::strix::ops::glu::DeclaredExp, ::strix::ops::glu::Round R = ::strix::ops::glu::Round::bf16>
+inline void enqueue_sigmoid_gate_a8(View v, A8Output dst, const std::uint16_t* gate_bf16, hipStream_t stream) {
+    v.tile0 = 0U;
+    const dim3 grid((v.count + 255U) / 256U, (v.rows + kRows - 1U) / kRows, v.batch ? v.batch : 1U);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_sigmoid_gate_a8<Exp, R>), grid, dim3(256), 0, stream, v, dst, gate_bf16);
+}
+// Direct coalesced BF16 store kernels (same grid/schedule as kernel_linear, zero __shfl_xor / atomicOr).
+template <unsigned TC, unsigned Waves, unsigned Form, bool SingleStage = false>
+__global__ __launch_bounds__(32 * Waves) void kernel_bf16(View v, std::uint16_t* image) {
+    __shared__ LdsOf<TC, Waves, Form> lds;
+    if (v.batch > 1U) image += static_cast<std::size_t>(blockIdx.z) * v.batch_out;
+    select_product(v);
+    core<TC>(nullptr, v.in, v.rows, cols_for<Waves, Form, SingleStage>(v), lds, StoreBf16{v.count, v.tile0, image});
+}
+template <unsigned Form, unsigned R16Waves = kR16Waves>
+__global__ __launch_bounds__(32 * R16Waves) void kernel_bf16_r16(View v, std::uint16_t* image, unsigned total_tiles) {
+    if (v.batch > 1U) image += static_cast<std::size_t>(blockIdx.z) * v.batch_out;
+    select_product(v);
+    core_r16<R16Waves, (Form & kWPacked) != 0U>(nullptr, v.in, v.rows, total_tiles, Cols<R16Waves, Form>{v}, StoreBf16{v.count, v.tile0, image});
+}
 // The same chains with the View's Linear epilogue in the store (round_bf16 != 0; batched form without a bias).
 template <unsigned TC, unsigned Waves, unsigned Form, bool SingleStage = false>
 __global__ __launch_bounds__(32 * Waves) void kernel_linear(View v) {
@@ -454,6 +546,11 @@ inline bool supported(const View& v) {
 inline bool supported_a8(const View& v) {
     // kernel_a8 stages 128-k panels (kA8Form = ... | kStage32 | kLate) without accumulation.
     return supported(v) && v.in % 128U == 0U && v.accumulate == 0U;
+}
+
+inline bool supported_sigmoid_gate_a8(const View& v, const std::uint16_t* gate_bf16) {
+    return supported_a8(v) && gate_bf16 != nullptr && v.count % 32U == 0U &&
+           (v.batch <= 1U || v.batch_out % 32U == 0U);
 }
 
 // Rows per weight read = 16 * waves (the same bits either way). waves 0 = the rule: STRIX_F16_Q8A8_WAVES (8 or 16) when
@@ -765,6 +862,52 @@ inline void enqueue_image(const View& v, std::uint16_t* image, typename E::Args 
     if (waves_of(v, waves, f) == 16U) launch_image_form<16, E>(v, image, e, f, stream);
     else launch_image_form<8, E>(v, image, e, f, stream);
 }
+template <unsigned Waves, unsigned Form>
+inline void launch_bf16(View v, std::uint16_t* image, unsigned sched, hipStream_t stream) {
+    sched = resolve_grid(v, sched);
+    const unsigned tiles = (v.count + 15U) / 16U, gx = (v.rows + 16U * Waves - 1U) / (16U * Waves);
+    const Plan pl = plan(tiles, v.rows, true);
+    const unsigned gz = v.batch > 1U ? v.batch : 1U;
+    v.tile0 = 0U;
+    if (v.in % 128U != 0U) {
+        if (pl.full) with_schedule_k64<Waves, Form>(sched, [&]<unsigned F>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_bf16<16, Waves, F, true>), full_grid<F>(gx, pl.full, gz), dim3(32U * Waves), 0, stream, v, image);
+        });
+        v.tile0 = 16U * pl.full;
+        if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_bf16<1, Waves, Form, true>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v, image);
+        if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_bf16<2, Waves, Form, true>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v, image);
+        if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_bf16<4, Waves, Form, true>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v, image);
+        return;
+    }
+    if (pl.full) with_schedule<Waves, Form>(sched, [&]<unsigned F>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_bf16<16, Waves, F>), full_grid<F>(gx, pl.full, gz), dim3(32U * Waves), 0, stream, v, image);
+    });
+    v.tile0 = 16U * pl.full;
+    if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_bf16<1, Waves, Form>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v, image);
+    if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_bf16<2, Waves, Form>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v, image);
+    if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_bf16<4, Waves, Form>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v, image);
+}
+template <unsigned Waves>
+inline void launch_bf16_form(const View& v, std::uint16_t* image, unsigned form, hipStream_t stream) {
+    const unsigned sched = form & (kSchedule | kColAuto | kStage32Auto);
+    if ((form & kWPacked) != 0U) launch_bf16<Waves, kWPacked>(v, image, sched, stream);
+    else launch_bf16<Waves, 0U>(v, image, sched, stream);
+}
+inline void enqueue_bf16(const View& v, std::uint16_t* image, hipStream_t stream, unsigned waves = 0U,
+                         unsigned form = kFormRule) {
+    const unsigned f = form_for(form);
+    if (waves == 0U && v.rows <= 16U && r16_wmma_enabled()) {
+        View w = v;
+        w.tile0 = 0U;
+        const unsigned tiles = (w.count + 15U) / 16U, gz = w.batch > 1U ? w.batch : 1U;
+        const dim3 grid((tiles + kR16Waves - 1U) / kR16Waves, 1U, gz);
+        if ((f & kWPacked) != 0U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_bf16_r16<kWPacked>), grid, dim3(32U * kR16Waves), 0, stream, w, image, tiles);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_bf16_r16<0U>), grid, dim3(32U * kR16Waves), 0, stream, w, image, tiles);
+        return;
+    }
+    if (waves_of(v, waves, f) == 16U) launch_bf16_form<16>(v, image, f, stream);
+    else launch_bf16_form<8>(v, image, f, stream);
+}
 // Independent FP32 chains per K part, added in unfused order by Store.
 // Caller validates each equal-width part; the stream orders the output additions. The store epilogue (round_bf16, bias)
 // runs on the last part only, on the full sum: the bits of the unfused parts followed by one epilogue pass.
@@ -885,15 +1028,16 @@ template <bool RoundBf16> struct StoreMulti {
         bool live;
     };
     __device__ __forceinline__ Tile open(unsigned i, const ColumnTile&, unsigned c) const {
-        const unsigned o = 16U * (v.tile0 + i) + c;
-        if (o >= v.count) return {nullptr, 0U, false};
-        float* base = v.out0;
-        unsigned st = v.stride0;
-        unsigned lo = o;
-        if (o >= v.end0) { base = v.out1; st = v.stride1; lo = o - v.end0; }
-        if (o >= v.end1) { base = v.out2; st = v.stride2; lo = o - v.end1; }
-        if (o >= v.end2) { base = v.out3; st = v.stride3; lo = o - v.end2; }
-        return {base + lo, st, true};
+        // Every segment width is a multiple of 16, so all 16 columns of tile i share one uniform segment.
+        const unsigned o_tile = f16_dense_tall::detail::uni(16U * (v.tile0 + i));
+        if (o_tile >= v.count) return {nullptr, 0U, false};
+        float* base = f16_dense_tall::detail::uniform(v.out0);
+        unsigned st = f16_dense_tall::detail::uni(v.stride0);
+        unsigned lo_tile = o_tile;
+        if (o_tile >= v.end0) { base = f16_dense_tall::detail::uniform(v.out1); st = f16_dense_tall::detail::uni(v.stride1); lo_tile = o_tile - v.end0; }
+        if (o_tile >= v.end1) { base = f16_dense_tall::detail::uniform(v.out2); st = f16_dense_tall::detail::uni(v.stride2); lo_tile = o_tile - v.end1; }
+        if (o_tile >= v.end2) { base = f16_dense_tall::detail::uniform(v.out3); st = f16_dense_tall::detail::uni(v.stride3); lo_tile = o_tile - v.end2; }
+        return {base + lo_tile + c, st, o_tile + c < v.count};
     }
     __device__ __forceinline__ void put(const Tile& t, unsigned r, float value) const {
         if (!t.live) return;
@@ -941,24 +1085,38 @@ inline void launch_multi(MultiView v, unsigned sched, hipStream_t stream) {
     proxy.batch = 1U;
     sched = resolve_grid(proxy, sched);
     const unsigned tiles = (v.count + 15U) / 16U;
-    const unsigned full = (tiles + 15U) / 16U;
+    // 0 = padded TC=16, 1 = TC=4 tail when rest <= 8 (avoids >=50% wasted TC=16 CTA; keeps 1 launch when >50% live),
+    // 2 = always TC=4 tail (plan(tiles, rows, false)).
+    static const int multi_tail = envcfg::integer("STRIX_F16_Q8A8_MULTI_TAIL", 1);
     const unsigned gx = (v.rows + 16U * Waves - 1U) / (16U * Waves);
     v.tile0 = 0U;
     const std::uint32_t end0 = v.seg_count > 1U ? v.end0 : ~0U;
     const std::uint32_t end1 = v.seg_count > 2U ? v.end1 : ~0U;
     const std::uint32_t end2 = v.seg_count > 3U ? v.end2 : ~0U;
-    const MultiIn in_v{v.w0, v.w1, v.w2, v.w3, end0, end1, end2,
-                       v.codes, v.deltas, v.row_bytes, v.k_bytes, v.count, v.x_stride, 0U};
-    const MultiOut out_v{v.out0, v.out1, v.out2, v.out3,
-                         v.stride0, v.stride1, v.stride2, v.stride3, end0, end1, end2, v.count, 0U};
+    MultiIn in_v{v.w0, v.w1, v.w2, v.w3, end0, end1, end2,
+                 v.codes, v.deltas, v.row_bytes, v.k_bytes, v.count, v.x_stride, 0U};
+    MultiOut out_v{v.out0, v.out1, v.out2, v.out3,
+                   v.stride0, v.stride1, v.stride2, v.stride3, end0, end1, end2, v.count, 0U};
+    const unsigned rest = tiles % 16U;
+    const bool split_tail = rest != 0U && (multi_tail >= 2 || (multi_tail == 1 && rest <= 8U));
+    const unsigned full = split_tail ? (tiles / 16U) : ((tiles + 15U) / 16U);
+    const unsigned tail_gy = split_tail ? ((rest + 3U) / 4U) : 0U;
     if (v.round_bf16 != 0U) {
-        with_schedule_k64<Waves, Form>(sched, [&]<unsigned F>() {
+        if (full) with_schedule_k64<Waves, Form>(sched, [&]<unsigned F>() {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_multi<16, Waves, F, true>), full_grid<F>(gx, full, 1U), dim3(32U * Waves), 0, stream, in_v, out_v, v.in, v.rows);
         });
+        if (tail_gy) {
+            in_v.tile0 = out_v.tile0 = 16U * full;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_multi<4, Waves, Form, true>), dim3(gx, tail_gy, 1U), dim3(32U * Waves), 0, stream, in_v, out_v, v.in, v.rows);
+        }
     } else {
-        with_schedule_k64<Waves, Form>(sched, [&]<unsigned F>() {
+        if (full) with_schedule_k64<Waves, Form>(sched, [&]<unsigned F>() {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_multi<16, Waves, F, false>), full_grid<F>(gx, full, 1U), dim3(32U * Waves), 0, stream, in_v, out_v, v.in, v.rows);
         });
+        if (tail_gy) {
+            in_v.tile0 = out_v.tile0 = 16U * full;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_multi<4, Waves, Form, false>), dim3(gx, tail_gy, 1U), dim3(32U * Waves), 0, stream, in_v, out_v, v.in, v.rows);
+        }
     }
 }
 
