@@ -2,9 +2,11 @@
 #include "strix/cli/model_store.hpp"
 #include "strix/serve/json.hpp"
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -405,6 +407,40 @@ void test_pull_resume_verify_and_offline_guard() {
             const auto doc = strix::serve::parse_json(out.str());
             expect(!doc.find("removed")->as_bool(), "rm removed false when absent");
         }
+        // models rm works when --store-dir has a trailing slash (and still rejects path escapes).
+        {
+            write_bytes(store_dir / "tiny_demo" / "tiny.gguf", model_bytes);
+            const std::string trailing_fwd = store_dir.string() + "/";
+            std::ostringstream out;
+            const int rc = cli::dispatch(
+                cli::parse({"models", "rm", "td", "--json", "--store-dir", trailing_fwd,
+                            "--catalog", catalog_path.string()}),
+                "bin", tmp.path, probes, exists, out);
+            expect(rc == 0, "models rm with trailing '/' exits 0");
+            const auto doc = strix::serve::parse_json(out.str());
+            expect(doc.find("removed")->as_bool(), "models rm with trailing '/' removed true");
+            expect(!fs::exists(store_dir / "tiny_demo"), "models rm with trailing '/' deleted dir");
+        }
+#ifdef _WIN32
+        {
+            write_bytes(store_dir / "tiny_demo" / "tiny.gguf", model_bytes);
+            const std::string trailing_back = store_dir.string() + "\\";
+            std::ostringstream out;
+            const int rc = cli::dispatch(
+                cli::parse({"models", "rm", "td", "--json", "--store-dir", trailing_back,
+                            "--catalog", catalog_path.string()}),
+                "bin", tmp.path, probes, exists, out);
+            expect(rc == 0, "models rm with trailing '\\\\' exits 0");
+            expect(!fs::exists(store_dir / "tiny_demo"), "models rm with trailing '\\\\' deleted dir");
+        }
+#endif
+        expect_refusal([&] {
+            std::ostringstream out;
+            (void)cli::dispatch(
+                cli::parse({"models", "rm", "../escape", "--store-dir", store_dir.string() + "/",
+                            "--catalog", catalog_path.string()}),
+                "bin", tmp.path, probes, exists, out);
+        }, "unsafe model id", "models rm still refuses path escape with trailing slash");
         {
             std::ostringstream out;
             const int rc = cli::dispatch(
@@ -541,6 +577,153 @@ void test_serve_and_run_auto_resolve_model_store(const fs::path& repo_root) {
                         "--replica", "http://b:8080", "--store-dir", store_dir.string(), "--dry-run"}),
             "bin", repo_root, probes, exists, out);
     }, "--pair routes to running workers", "serve --pair refuses --store-dir");
+
+    // 6. Catalog aliases (qwen, qwen3.8-flash, ds41, glm, minimax) resolve in serve/run.
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"serve", "qwen", "--store-dir", store_dir.string(),
+                        "--catalog", catalog_path.string(), "--dry-run"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "serve catalog alias 'qwen' exits 0");
+        expect(out.str().find(expected_default.string()) != std::string::npos,
+               "serve catalog alias 'qwen' resolves pulled model from store");
+    }
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"run", "qwen3.8-flash", "--store-dir", store_dir.string(),
+                        "--catalog", catalog_path.string(), "--dry-run", "--", "--generate", "8"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "run catalog alias 'qwen3.8-flash' exits 0");
+        expect(out.str().find(expected_default.string()) != std::string::npos,
+               "run catalog alias 'qwen3.8-flash' resolves pulled model from store");
+        expect(out.str().find("--generate") != std::string::npos, "run alias preserves engine args");
+    }
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"serve", "ds41", "--asset", "/tmp/ds41.gguf", "--dry-run",
+                        "--", "--rank", "0", "--transport", "usb4auto"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "serve catalog alias 'ds41' resolves via real catalog");
+        expect(out.str().find("strix-deepseek41-serve") != std::string::npos &&
+                   out.str().find("/tmp/ds41.gguf") != std::string::npos,
+               "serve 'ds41' routes to strix-deepseek41-serve");
+    }
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"run", "ds41", "--asset", "/tmp/ds41.gguf", "--dry-run",
+                        "--", "--rank", "0", "--transport", "usb4auto"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "run catalog alias 'ds41' resolves via real catalog");
+        expect(out.str().find("strix-deepseek41-serve") != std::string::npos,
+               "run 'ds41' routes to deepseek41 engine");
+    }
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"serve", "glm", "--asset", "/tmp/glm_dir", "--dry-run",
+                        "--", "--world", "2", "--rank", "0", "--transport", "usb4-auto"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "serve catalog alias 'glm' resolves via real catalog");
+        expect(out.str().find("strix-glm5-serve") != std::string::npos &&
+                   out.str().find("/tmp/glm_dir") != std::string::npos,
+               "serve 'glm' routes to strix-glm5-serve");
+    }
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"run", "glm", "--asset", "/tmp/glm_dir", "--dry-run",
+                        "--", "--world", "2", "--rank", "0", "--transport", "usb4-auto"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "run catalog alias 'glm' resolves via real catalog");
+        expect(out.str().find("strix-glm5-rank") != std::string::npos,
+               "run 'glm' routes to strix-glm5-rank");
+    }
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"serve", "minimax", "--asset", "/tmp/mm_dir", "--dry-run",
+                        "--", "--rank", "0", "--transport", "usb4-auto"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "serve catalog alias 'minimax' resolves via real catalog");
+        expect(out.str().find("strix-minimax-serve") != std::string::npos &&
+                   out.str().find("/tmp/mm_dir") != std::string::npos,
+               "serve 'minimax' routes to strix-minimax-serve");
+    }
+    {
+        std::ostringstream out;
+        const int rc = cli::dispatch(
+            cli::parse({"run", "minimax", "--asset", "/tmp/mm_dir", "--dry-run",
+                        "--", "0", "usb4-auto", "/tmp/mm_out"}),
+            "bin", repo_root, probes, exists, out);
+        expect(rc == 0, "run catalog alias 'minimax' resolves via real catalog");
+        expect(out.str().find("strix-minimax-rank") != std::string::npos,
+               "run 'minimax' routes to strix-minimax-rank");
+    }
+
+    // 7. Explicit --store-dir / --catalog / --store-profile overrides launch/<model>.toml defaults.
+    {
+        struct EnvGuard {
+            std::string name;
+            std::optional<std::string> prev;
+            EnvGuard(std::string n, const std::string& val) : name(std::move(n)) {
+                if (const char* cur = std::getenv(name.c_str())) prev = cur;
+#ifdef _WIN32
+                _putenv_s(name.c_str(), val.c_str());
+#else
+                setenv(name.c_str(), val.c_str(), 1);
+#endif
+            }
+            ~EnvGuard() {
+#ifdef _WIN32
+                _putenv_s(name.c_str(), prev ? prev->c_str() : "");
+#else
+                if (prev) setenv(name.c_str(), prev->c_str(), 1);
+                else unsetenv(name.c_str());
+#endif
+            }
+        };
+        const fs::path cfg_root = tmp.path / "cfg_root";
+        const fs::path launch_toml = cfg_root / "strix" / "launch" / "qwen3.8-flash-next.toml";
+        write_bytes(launch_toml, "[serve]\nasset = '/launch-default/local.gguf'\n");
+#ifdef _WIN32
+        EnvGuard cfg_env("APPDATA", cfg_root.string());
+#else
+        EnvGuard cfg_env("XDG_CONFIG_HOME", cfg_root.string());
+#endif
+        {
+            std::ostringstream out;
+            const int rc = cli::dispatch(
+                cli::parse({"serve", "qwen3.8-flash-next", "--dry-run"}),
+                "bin", repo_root, probes, exists, out);
+            expect(rc == 0 && out.str().find("/launch-default/local.gguf") != std::string::npos,
+                   "without explicit store flags, launch/<model>.toml default is used");
+        }
+        {
+            std::ostringstream out;
+            const int rc = cli::dispatch(
+                cli::parse({"serve", "qwen3.8-flash-next", "--store-dir", store_dir.string(),
+                            "--catalog", catalog_path.string(), "--dry-run"}),
+                "bin", repo_root, probes, exists, out);
+            expect(rc == 0, "explicit --store-dir with launch/<model>.toml present exits 0");
+            expect(out.str().find(expected_default.string()) != std::string::npos,
+                   "explicit --store-dir overrides launch/<model>.toml");
+            expect(out.str().find("/launch-default/local.gguf") == std::string::npos,
+                   "launch/<model>.toml asset ignored when explicit --store-dir passed");
+        }
+        {
+            std::ostringstream out;
+            const int rc = cli::dispatch(
+                cli::parse({"serve", "qwen", "--store-profile=gsq", "--store-dir", store_dir.string(),
+                            "--catalog", catalog_path.string(), "--dry-run"}),
+                "bin", repo_root, probes, exists, out);
+            expect(rc == 0 && out.str().find("hybrid-q2.gguf") != std::string::npos,
+                   "explicit --store-profile with alias overrides launch/<model>.toml");
+        }
+    }
 }
 
 } // namespace

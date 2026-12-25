@@ -65,7 +65,11 @@ int main(int argc, char** argv) try {
             const std::string_view arg(argv[i]);
             if (arg == "--space") {
                 sep = ' ';
-            } else if (arg == "--sep" && i + 1 < argc) {
+            } else if (arg == "--sep") {
+                if (i + 1 >= argc) {
+                    std::cerr << "strix-tokenize: --sep expects comma or space\n";
+                    return 2;
+                }
                 const std::string_view val(argv[++i]);
                 if (val == "space") sep = ' ';
                 else if (val == "comma") sep = ',';

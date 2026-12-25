@@ -145,7 +145,7 @@ bool alias(const model_registry::Entry& entry, std::string_view name) {
     return entry.id == name || entry.name == name;
 }
 
-const model_registry::Entry& model(const std::vector<model_registry::Entry>& entries, const std::string& name) {
+const model_registry::Entry* find_model(const std::vector<model_registry::Entry>& entries, const std::string& name) {
     auto found = std::ranges::find_if(entries, [&](const auto& entry) { return alias(entry, name); });
     if (found == entries.end()) {
         const auto path = std::filesystem::path(name).lexically_normal();
@@ -153,8 +153,12 @@ const model_registry::Entry& model(const std::vector<model_registry::Entry>& ent
         const auto base = filename.extension() == ".gguf" ? filename.stem().string() : filename.string();
         found = std::ranges::find_if(entries, [&](const auto& entry) { return alias(entry, base); });
     }
-    if (found == entries.end()) invalid("unknown model '" + name + "'; see strix models list");
-    return *found;
+    return found == entries.end() ? nullptr : &*found;
+}
+
+const model_registry::Entry& model(const std::vector<model_registry::Entry>& entries, const std::string& name) {
+    if (const auto* found = find_model(entries, name)) return *found;
+    invalid("unknown model '" + name + "'; see strix models list");
 }
 
 std::string_view option(const std::vector<std::string>& args, std::string_view flag) {
@@ -263,6 +267,28 @@ std::optional<model_store::Catalog> load_optional_catalog(const Request& req, co
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec)) return std::nullopt;
     return model_store::load_catalog(path);
+}
+
+const model_registry::Entry& resolve_launch_model(
+    Request& req, const std::vector<model_registry::Entry>& entries, const std::filesystem::path& data,
+    std::optional<model_store::Catalog>& cached_catalog, bool& catalog_loaded) {
+    if (const auto* found = find_model(entries, req.model)) return *found;
+    if (!catalog_loaded) {
+        cached_catalog = load_optional_catalog(req, data);
+        catalog_loaded = true;
+    }
+    if (cached_catalog) {
+        if (const auto* cat_entry = cached_catalog->find(req.model)) {
+            const auto found = std::ranges::find_if(entries, [&](const auto& entry) {
+                return alias(entry, cat_entry->name) || alias(entry, cat_entry->id);
+            });
+            if (found != entries.end()) {
+                req.model = found->name;
+                return *found;
+            }
+        }
+    }
+    invalid("unknown model '" + req.model + "'; see strix models list");
 }
 
 int dispatch_models_store(const Request& req, const std::filesystem::path& data, std::ostream& out) {
@@ -821,7 +847,9 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
            const std::filesystem::path& data, const DoctorProbes& probes, const ExecutableExists& exists,
            std::ostream& out) {
     auto req = request;
-    const auto& entry = model(entries, req.model);
+    std::optional<model_store::Catalog> catalog;
+    bool catalog_loaded = false;
+    const auto& entry = resolve_launch_model(req, entries, data, catalog, catalog_loaded);
     if (req.pair || !req.pair_replicas.empty()) {
         if (!req.pair || req.verb != Verb::serve) invalid("--replica requires serve --pair");
         if (req.pair_replicas.size() < 2U || req.pair_replicas.size() > serve::ReplicaRouter::kMaxReplicas)
@@ -861,27 +889,29 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     }
     if (!req.router_args.empty())
         invalid(req.router_args.front() + " is a strix-router option: it requires serve --pair --replica URL --replica URL");
-    if (description && req.asset.empty() && req.args.empty() && alias(entry, req.model)) {
+    const bool explicit_store = !req.store_dir.empty() || !req.catalog.empty() || !req.store_profile.empty();
+    if (description && !explicit_store && req.asset.empty() && req.args.empty() && alias(entry, req.model)) {
         auto local = profile::load_model_launch_defaults(entry.name, req.verb == Verb::serve ? "serve" : "run");
         req.asset = std::move(local.asset);
         req.args = std::move(local.args);
         req.moe_expansion.inherit(req.args);
         if (req.backend.empty()) req.backend = std::move(local.backend);
     }
-    const bool explicit_store = !req.store_dir.empty() || !req.catalog.empty() || !req.store_profile.empty();
     const bool asset_from_args = !req.args.empty() && value_token(req.args.front());
     const bool skip_default_store_for_inspection =
         req.print_effective_config && !req.dry_run && !explicit_store;
     if (req.asset.empty() && alias(entry, req.model) && !asset_from_args && !skip_default_store_for_inspection) {
         const auto catalog_path = effective_catalog_path(req, data);
-        const auto catalog = load_optional_catalog(req, data);
+        if (!catalog_loaded) {
+            catalog = load_optional_catalog(req, data);
+            catalog_loaded = true;
+        }
         if (!catalog) {
             if (explicit_store)
                 invalid("model catalog not found at " + catalog_path.string() + "; pass --catalog FILE");
         } else {
             const auto* cat_entry = catalog->find(entry.name);
             if (!cat_entry) cat_entry = catalog->find(entry.id);
-            if (!cat_entry) cat_entry = catalog->find(req.model);
             if (cat_entry) {
                 const auto store_dir = effective_store_dir(req);
                 const auto resolved = model_store::resolve_alias(*catalog, cat_entry->name, store_dir, req.store_profile);
@@ -1044,7 +1074,10 @@ int dispatch(const Request& req, const std::filesystem::path& bin, const std::fi
         out << (req.json ? result.dump() : result.dump_spaced()) << '\n';
         return 0;
     }
-    const auto& entry = model(entries, req.model);
+    auto launch_req = req;
+    std::optional<model_store::Catalog> catalog;
+    bool catalog_loaded = false;
+    const auto& entry = resolve_launch_model(launch_req, entries, data, catalog, catalog_loaded);
     const auto path = (data / entry.description).lexically_normal();
     if (path.parent_path() != (data / "models").lexically_normal())
         invalid("registry description must be a file under models/");
@@ -1053,7 +1086,7 @@ int dispatch(const Request& req, const std::filesystem::path& bin, const std::fi
     if (!name || std::get_if<std::string>(&name->data) == nullptr || std::get<std::string>(name->data) != entry.name)
         invalid("description name disagrees with the registry for " + entry.name);
     // The description always reaches launch: placement validation does not depend on preset argument injection.
-    return launch(req, entries, &description, bin, data, probes, exists, out);
+    return launch(launch_req, entries, &description, bin, data, probes, exists, out);
 }
 
 } // namespace strix::cli

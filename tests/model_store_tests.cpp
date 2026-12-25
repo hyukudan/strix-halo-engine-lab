@@ -268,7 +268,9 @@ void test_resolve_verify_pull_list_remove() {
     expect(installed.size() == 2, "list_installed finds demo_qwen and unpinned");
     expect(ms::remove_model("dq", tmp.path, &catalog), "remove_model removes demo_qwen by alias once literal gone");
     expect(!ms::remove_model("dq", tmp.path, &catalog), "second remove_model returns false");
-    expect(ms::remove_model("unpinned", tmp.path, &catalog), "remove_model removes unpinned");
+    const fs::path trailing_store(tmp.path.string() + "/");
+    expect(ms::remove_model("unpinned", trailing_store, &catalog), "remove_model accepts trailing separator on store_dir");
+    expect(!fs::exists(tmp.path / "unpinned"), "unpinned removed via trailing separator store_dir");
     expect(ms::list_installed(tmp.path, &catalog).empty(), "store empty after remove");
 }
 
