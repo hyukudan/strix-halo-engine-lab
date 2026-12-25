@@ -38,6 +38,13 @@ fi
 [ -f include/linux/thunderbolt.h ] && [ -f include/uapi/linux/strix_gpu_stream.h ] ||
     fail "the patched sources are missing; stage them with ds41-pair driver --dkms"
 
+if [ -f drivers/thunderbolt/gpu_stream.c ] && [ -f patches/0001-sgu-batch-step-ioctl.patch ] &&
+   ! grep -q 'SGU_IOC_STEP' drivers/thunderbolt/gpu_stream.c; then
+    command -v patch >/dev/null 2>&1 || fail "patch is required to apply DKMS overlay patches"
+    patch -p1 --forward --batch -i patches/0001-sgu-batch-step-ioctl.patch ||
+        fail "failed to apply patches/0001-sgu-batch-step-ioctl.patch"
+fi
+
 # Build together so modpost binds the two clients to the replacement core.
 # The distro supplies the configuration, toolchain settings and kernel symbols.
 make -C "$kernel" M="$PWD" CONFIG_USB4_STREAM=m CONFIG_USB4_NET=m \

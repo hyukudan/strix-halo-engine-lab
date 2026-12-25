@@ -263,6 +263,9 @@ class PairSetupTests(unittest.TestCase):
         for path in paths:
             self.assertEqual((source / path).read_text(), path)
         self.assertTrue((source / 'dkms.conf').is_file())
+        self.assertTrue((source / 'sgu_step.h').is_file())
+        self.assertTrue((source / 'patches/0001-sgu-batch-step-ioctl.patch').is_file())
+        self.assertIn('SGU_IOC_STEP', (source / 'build.sh').read_text())
         self.assertFalse((source / 'drivers/thunderbolt/thunderbolt.mod.c').exists())
         self.assertFalse((source / 'drivers/thunderbolt/thunderbolt.ko').exists())
 
