@@ -387,12 +387,12 @@ private:
         if (it == layers_.end()) return;
         auto& ls = it->second;
         if (in_flight_ && in_flight_layer_ == layer) {
-            ls.completed_seq = std::max(ls.completed_seq, in_flight_seq_ - 1ULL);
+            ls.completed_seq = std::max<std::uint64_t>(ls.completed_seq, in_flight_seq_ - 1U);
             return;
         }
         for (const auto& q : queue_) {
             if (q.key.layer == layer) {
-                ls.completed_seq = std::max(ls.completed_seq, q.seq - 1ULL);
+                ls.completed_seq = std::max<std::uint64_t>(ls.completed_seq, q.seq - 1U);
                 return;
             }
         }

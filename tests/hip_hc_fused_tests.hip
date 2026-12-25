@@ -356,7 +356,22 @@ void run_pingpong_and_normtraits_test() {
                        Rt * (sizeof(M) / sizeof(float))) && ok;
         ok = same_bits("hc_collapse_rms.hpp", "out", dt_out.get(s_t.size()).data(), dt_ref_out.get(s_t.size()).data(),
                        s_t.size()) && ok;
-        if (ok) std::printf("[PASS] %-34s R=%-4u H=%-4u (NormTraits wrapper 0-ULP)\n", "hc_collapse_rms.hpp", Rt, H);
+        // Also verify aliased prev_mixes == next_mixes (single-buffer reuse across sublayer boundaries).
+        strix::hip_check(hipMemcpy(dt_mix.p, dt_pmix.p, Rt * sizeof(M), hipMemcpyDeviceToDevice), "nt alias pmix");
+        strix::hip_check(hipMemset(dt_x1.p, 0, x0_t.size() * sizeof(float)), "nt alias zero stream");
+        strix::hip_check(hipMemset(dt_out.p, 0, s_t.size() * sizeof(float)), "nt alias zero out");
+        strix::hip_check(hcc::enqueue_expand_mix_collapse_rms<kSub, kSub, kSub.store, NormTraits, H>(
+                             sv_t, dt_x0.p, dt_mix.p, d_fn.p, d_base.p, d_scale.p, Rt, 1U, kSub.pre_eps, kSub.norm_eps,
+                             d_gain.p, kSub.norm_eps, dt_x1.p, dt_part.p, dt_mix.p, dt_out.p, s),
+                         "nt fused alias");
+        strix::hip_check(hipDeviceSynchronize(), "nt alias sync");
+        ok = same_bits("hc_collapse_rms.hpp/alias", "stream", dt_x1.get(x0_t.size()).data(),
+                       dt_ref_x1.get(x0_t.size()).data(), x0_t.size()) && ok;
+        ok = same_bits("hc_collapse_rms.hpp/alias", "mix", dt_mix.get(Rt).data(), dt_ref_mix.get(Rt).data(),
+                       Rt * (sizeof(M) / sizeof(float))) && ok;
+        ok = same_bits("hc_collapse_rms.hpp/alias", "out", dt_out.get(s_t.size()).data(),
+                       dt_ref_out.get(s_t.size()).data(), s_t.size()) && ok;
+        if (ok) std::printf("[PASS] %-34s R=%-4u H=%-4u (NormTraits + alias 0-ULP)\n", "hc_collapse_rms.hpp", Rt, H);
     }
 }
 

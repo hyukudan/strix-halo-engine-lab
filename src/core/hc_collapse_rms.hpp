@@ -8,8 +8,77 @@
 
 namespace strix::core::hc {
 
-// Finalize the mixes on the first wave, then use the wide RMS block's original lane ownership and reduction tree.
-// Optional NormStore runs inside rmsnorm_row's output store (e.g. ops::a8::NormStore for A8 activation rows; default
+// Register-resident collapse + 256-lane FMA LDS-halving RMSNorm + optional NormStore (zero collapsed[Hidden] LDS
+// footprint; exact kRegs = ceil(Hidden/256) VGPRs instead of kRowRegs=32, 0-ULP identical to collapse + rmsnorm_row).
+template <Spec NextS, Store CollapseStore, class Norm, unsigned Hidden, class NormStore = ops::norm::NoStore>
+__device__ __forceinline__ void collapse_rms_norm_row(float* sums, const float* row_stream, const float* pre,
+                                                      const typename Norm::Scale* gain, float rms_eps, unsigned row,
+                                                      float* output, NormStore norm_store = {}) {
+    constexpr unsigned lanes = 256U;
+    constexpr unsigned kRegs = (Hidden + lanes - 1U) / lanes;
+    constexpr bool weighted = !requires(float vx, typename Norm::ScaleFormat f) { Norm::finish(vx, f); };
+    static_assert(Norm::reduction_order == ops::norm::ReductionOrder::lane_strided_fma_lds_halving);
+
+    float p[NextS.streams];
+#pragma unroll
+    for (unsigned c = 0; c < NextS.streams; ++c) p[c] = pre[c];
+
+    float* const row_out = ops::norm::replaces_row_store<NormStore> ? nullptr : output + std::size_t{row} * Hidden;
+    const std::size_t row_base = std::size_t{row} * Hidden;
+
+    if constexpr (kRegs <= kFusedRmsRegs) {
+        float v[kRegs];
+        float wv[kRegs];
+#pragma unroll
+        for (unsigned k = 0; k < kRegs; ++k) {
+            const unsigned i = threadIdx.x + k * lanes;
+            v[k] = (i < Hidden) ? ::strix::hc::collapse_at(row_stream, Hidden, i, p, NextS.streams, CollapseStore)
+                                : 0.0F;
+        }
+        float a = 0.0F;
+#pragma unroll
+        for (unsigned k = 0; k < kRegs; ++k) {
+            const unsigned i = threadIdx.x + k * lanes;
+            if (i < Hidden) a = ops::norm::square_step<ops::norm::square_form_of<Norm>()>(a, v[k]);
+        }
+#pragma unroll
+        for (unsigned k = 0; k < kRegs; ++k) wv[k] = 1.0F;
+        if constexpr (weighted) {
+            if (gain != nullptr) {
+#pragma unroll
+                for (unsigned k = 0; k < kRegs; ++k) {
+                    const unsigned i = threadIdx.x + k * lanes;
+                    wv[k] = (i < Hidden) ? Norm::load(gain, 0, i) : 1.0F;
+                }
+            }
+        }
+        const float ss = rms_lds_halving_core<lanes>(sums, a);
+        const float r = Norm::inv_sqrt(ss / static_cast<float>(Hidden) + rms_eps);
+#pragma unroll
+        for (unsigned k = 0; k < kRegs; ++k) {
+            const unsigned i = threadIdx.x + k * lanes;
+            if (i < Hidden) ops::norm::rmsnorm_emit<Norm>(gain, 0, row_out, row_base, norm_store, i, v[k], r, wv[k]);
+        }
+        return;
+    }
+
+    float a = 0.0F;
+    for (unsigned i = threadIdx.x; i < Hidden; i += lanes) {
+        const float cv = ::strix::hc::collapse_at(row_stream, Hidden, i, p, NextS.streams, CollapseStore);
+        a = ops::norm::square_step<ops::norm::square_form_of<Norm>()>(a, cv);
+    }
+    const float ss = rms_lds_halving_core<lanes>(sums, a);
+    const float r = Norm::inv_sqrt(ss / static_cast<float>(Hidden) + rms_eps);
+    for (unsigned i = threadIdx.x; i < Hidden; i += lanes) {
+        const float cv = ::strix::hc::collapse_at(row_stream, Hidden, i, p, NextS.streams, CollapseStore);
+        float wi = 1.0F;
+        if constexpr (weighted) wi = gain ? Norm::load(gain, 0, i) : 1.0F;
+        ops::norm::rmsnorm_emit<Norm>(gain, 0, row_out, row_base, norm_store, i, cv, r, wi);
+    }
+}
+
+// Finalize the mixes on the first wave, then run register-resident collapse + wide RMS (+ optional NormStore).
+// Optional NormStore runs inside rmsnorm_emit (e.g. ops::a8::NormStore for A8 activation rows; default
 // ops::norm::NoStore writes the FP32 output only).
 template <Spec S, Store CollapseStore, class Norm, unsigned Hidden, MixEpsilon Epsilon, class M,
           class NormStore = ops::norm::NoStore>
@@ -22,19 +91,14 @@ __global__ __launch_bounds__(256) void mix_collapse_rms_kernel(
     constexpr unsigned chunks = (flat + chunk - 1U) / chunk;
     static_assert(Hidden > lanes && flat % wave == 0U);
     static_assert(Norm::reduction_order == ops::norm::ReductionOrder::lane_strided_fma_lds_halving);
-    __shared__ float collapsed[Hidden];
     __shared__ float sums[lanes];
+    __shared__ float s_pre[S.streams];
     const unsigned row = blockIdx.x;
     if (threadIdx.x < wave)
-        mix_final_wave<S, Epsilon>(partial, base, scale, flat, chunks, iters, hc_eps, mix_eps, mixes, row);
+        mix_final_wave<S, Epsilon>(partial, base, scale, flat, chunks, iters, hc_eps, mix_eps, mixes, row, s_pre);
     __syncthreads();
-    const float* x = stream + std::size_t{row} * flat;
-    for (unsigned i = threadIdx.x; i < Hidden; i += lanes)
-        collapsed[i] = ::strix::hc::collapse_at(x, Hidden, i, mixes[row].pre, S.streams, CollapseStore);
-    // Each lane reads the same columns it wrote, before the RMS reduction's block barrier.
-    float* const row_out = ops::norm::replaces_row_store<NormStore> ? nullptr : output + std::size_t{row} * Hidden;
-    ops::norm::rmsnorm_row<Norm, lanes, false>(sums, collapsed, nullptr, nullptr, gain, 0, Hidden, rms_eps,
-        row_out, std::size_t{row} * Hidden, norm_store);
+    collapse_rms_norm_row<S, CollapseStore, Norm, Hidden, NormStore>(
+        sums, stream + std::size_t{row} * flat, s_pre, gain, rms_eps, row, output, norm_store);
 }
 
 template <Spec S, Store CollapseStore, class Norm, unsigned Hidden, MixEpsilon Epsilon = MixEpsilon::inside_sqrt,
@@ -55,13 +119,14 @@ hipError_t enqueue_mix_collapse_rms(const float* stream, const FnElem<S>* fn, co
 
 // Single-kernel fused boundary with NormTraits + optional NormStore (1 row / 256-thread WG): eliminates the
 // stream_out UMA round-trip on wide prefill batches where stream_out exceeds MALL while preserving 0-ULP parity.
+// Keeps collapsed values in registers (zero collapsed[Hidden] LDS footprint, exact kRegs = ceil(Hidden/256)).
 template <Spec ExpandS, Spec NextS, Store CollapseStore, class Norm, unsigned Hidden, MixEpsilon Epsilon,
           class MPrev, class MNext, class Sub, bool Packed = false, class NormStore = ops::norm::NoStore>
 __global__ __launch_bounds__(256) void expand_mix_collapse_rms_norm_kernel(
-    Sub sub, const float* residual, const MPrev* __restrict__ prev_mixes, const FnElem<NextS>* __restrict__ next_fn,
+    Sub sub, const float* residual, const MPrev* prev_mixes, const FnElem<NextS>* __restrict__ next_fn,
     const float* __restrict__ next_base, const float* __restrict__ next_scale, unsigned next_iters, float next_hc_eps,
     float next_mix_eps, const typename Norm::Scale* gain, float rms_eps, float* stream_out,
-    MNext* __restrict__ next_mixes, float* output, NormStore norm_store = {}) {
+    MNext* next_mixes, float* output, NormStore norm_store = {}) {
     static_assert(ExpandS.post_rows() != 0U && ExpandS.streams == NextS.streams);
     constexpr unsigned lanes = 256U;
     constexpr unsigned flat = Hidden * NextS.streams;
@@ -72,7 +137,6 @@ __global__ __launch_bounds__(256) void expand_mix_collapse_rms_norm_kernel(
 
     __shared__ float s_x[2][chunk];
     __shared__ float s_d[mix_waves<NextS>];
-    __shared__ float collapsed[Hidden];
     __shared__ float sums[lanes];
     __shared__ float s_pre[NextS.streams];
 
@@ -170,13 +234,8 @@ __global__ __launch_bounds__(256) void expand_mix_collapse_rms_norm_kernel(
     }
     __syncthreads();
 
-    const float* x = stream_out + std::size_t{row} * flat;
-    for (unsigned i = threadIdx.x; i < Hidden; i += lanes) {
-        collapsed[i] = ::strix::hc::collapse_at(x, Hidden, i, s_pre, NextS.streams, CollapseStore);
-    }
-    float* const row_out = ops::norm::replaces_row_store<NormStore> ? nullptr : output + std::size_t{row} * Hidden;
-    ops::norm::rmsnorm_row<Norm, lanes, false>(sums, collapsed, nullptr, nullptr, gain, 0, Hidden, rms_eps,
-        row_out, std::size_t{row} * Hidden, norm_store);
+    collapse_rms_norm_row<NextS, CollapseStore, Norm, Hidden, NormStore>(
+        sums, stream_out + std::size_t{row} * flat, s_pre, gain, rms_eps, row, output, norm_store);
 }
 
 // Fused HC boundary with NormTraits + optional NormStore (e.g. ops::a8::NormStore):

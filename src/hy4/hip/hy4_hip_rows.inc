@@ -1375,39 +1375,50 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f (post_ff
         [](bool, auto&& fn) { fn(); });
 }
 
-// Segmented TP2 verify-rows FFN site for trunk layers: captures pre-collective (hc_ffn + norm + router/experts/shexp)
-// and post-collective (combine + routed_up + shexp_down + post_ffw_norm + hc_expand) around the live collective boundary.
-void run_vrows_ffn_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* programs) {  // vr.x0 -> vr.x1
+// Post-FFN HC boundary for verify/cohort rows: expands vr.f + vr.x1 (post-attn stream) -> vr.x0, fusing with either
+// next layer's hc_attn (when l+1 < last and not an Engram layer) or the output head (when l+1 == last == c.layers).
+void hc_vrows_ffn_out(std::uint32_t l, std::uint32_t R) {
+    if (l + 1U < last && !is_engram_layer(l + 1U)) {
+        hc_expand_mix_collapse_norm<kSub, kSub>(vr.f, vr.x1, vr.mix, t(blk(l + 1U, "hc_attn_fn.weight")).f(),
+                                                t(blk(l + 1U, "hc_attn_base.weight")).f(),
+                                                t(blk(l + 1U, "hc_attn_scale.weight")).f(),
+                                                t(blk(l + 1U, "attn_norm.weight")).f(), R, vr.x0, vr.mix, vr.partial,
+                                                vr.u, vr.xn, "hc expand+next_attn verify rows");
+        return;
+    }
+    if (l + 1U == last && last == c.layers) {
+        hc_expand_mix_collapse_norm<kSub, kHead>(vr.f, vr.x1, vr.mix, t("output_hc_fn.weight").f(),
+                                                 t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(),
+                                                 t("output_norm.weight").f(), R, vr.x0, vr.mixh, vr.partial, vr.u,
+                                                 vr.xn, "hc expand+head verify rows");
+        return;
+    }
+    check(hcc::enqueue_expand<kSub>(hcc::SubSum{vr.f, nullptr, nullptr}, vr.x1, vr.mix, R, c.hidden, vr.x0, s),
+          "hc expand verify rows");
+}
+
+// Segmented TP2 verify-rows FFN site for trunk layers: captures pre-collective (fused attn->ffn HC boundary +
+// router/experts/shexp) and post-collective (combine + routed_up + shexp_down + post_ffw_norm + fused ffn->next HC
+// boundary) around the live collective boundary.
+void run_vrows_ffn_tp(std::uint32_t l, std::uint32_t R, VrowsGraphs::Programs* programs) {  // vr.x0 -> vr.x1 -> vr.x0
     const std::size_t pre_stage = 2U * std::size_t{l - first};
     const std::size_t post_stage = pre_stage + 1U;
     const std::uint32_t h = c.hidden;
     const auto hc_in = [&] {
-        hc_mix_collapse_norm<kSub>(vr.x0, t(blk(l, "hc_ffn_fn.weight")).f(),
-                                   t(blk(l, "hc_ffn_base.weight")).f(),
-                                   t(blk(l, "hc_ffn_scale.weight")).f(),
-                                   t(blk(l, "ffn_norm.weight")).f(), R, vr.mix, vr.partial, vr.u, vr.xn,
-                                   "hc site verify rows");
+        hc_expand_mix_collapse_norm<kSub, kSub>(vr.f, vr.x0, vr.mix, t(blk(l, "hc_ffn_fn.weight")).f(),
+                                                t(blk(l, "hc_ffn_base.weight")).f(),
+                                                t(blk(l, "hc_ffn_scale.weight")).f(),
+                                                t(blk(l, "ffn_norm.weight")).f(), R, vr.x1, vr.mix, vr.partial, vr.u,
+                                                vr.xn, "hc expand+ffn verify rows");
     };
     const auto hc_out = [&] {
         norm_rows(vr.f, t(blk(l, "post_ffw_norm.weight")).f(), h, R, vr.f);
         check(hipGetLastError(), "ffn verify rows launch (tp)");
-        check(hcc::enqueue_expand<kSub>(hcc::SubSum{vr.f, nullptr, nullptr}, vr.x0, vr.mix, R, h, vr.x1, s),
-              "hc expand verify rows");
+        hc_vrows_ffn_out(l, R);
     };
     ffn_vrows_tp_body(l, R, hc_in, hc_out, [&](bool post, auto&& fn) {
         run_vrows_stage(programs, post ? post_stage : pre_stage, std::forward<decltype(fn)>(fn));
     });
-}
-
-template <class Sub>
-void enqueue_vrows_site(std::uint32_t l, const char* prefix, const char* norm_name, std::uint32_t R, Sub&& sub) {
-    const std::string p(prefix);
-    hc_mix_collapse_norm<kSub>(vr.x0, t(blk(l, (p + "_fn.weight").c_str())).f(),
-                               t(blk(l, (p + "_base.weight").c_str())).f(),
-                               t(blk(l, (p + "_scale.weight").c_str())).f(), t(blk(l, norm_name)).f(), R, vr.mix,
-                               vr.partial, vr.u, vr.xn, "hc site verify rows");
-    sub();
-    check(hcc::enqueue_expand<kSub>(hcc::SubSum{vr.f, nullptr, nullptr}, vr.x0, vr.mix, R, c.hidden, vr.x1, s), "hc expand verify rows");
 }
 
 // One verify pass: rows r = 0 .. R-1 = tokens[r] at positions pos + r; greedy id per row (vr.greedy), logits rows on the
@@ -1499,25 +1510,37 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         const std::uint32_t mode = (tp.world == 2U && !split_head) ? 2U : 1U;
         programs = vrows_graphs->programs({{WidthGraphKind::verify, R, mode}, vr.x0, vr.expert_union, tp.world, tp.ar85.active});
     }
+    bool attn_ready = false;
+    bool head_ready = false;
     for (std::uint32_t l = first; l < last; ++l) {
         const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
         if (found != c.engram_layers.end()) {
             const auto ordinal = static_cast<std::uint32_t>(found - c.engram_layers.begin());
             engram_vrows(l, ordinal, R, vrows_engram_preloaded, engram_wait_seq(vrows_engram_job, ordinal));
         }
-        enqueue_vrows_site(l, "hc_attn", "attn_norm.weight", R, [&] {
-            if (tp.world == 2U) attention_vrows_tp(l, R);
-            else attention_vrows(l, R);
-        });
-        std::swap(vr.x0, vr.x1);
+        if (!attn_ready) {
+            hc_mix_collapse_norm<kSub>(vr.x0, t(blk(l, "hc_attn_fn.weight")).f(),
+                                       t(blk(l, "hc_attn_base.weight")).f(),
+                                       t(blk(l, "hc_attn_scale.weight")).f(), t(blk(l, "attn_norm.weight")).f(), R,
+                                       vr.mix, vr.partial, vr.u, vr.xn, "hc site verify rows");
+        }
+        if (tp.world == 2U) attention_vrows_tp(l, R);
+        else attention_vrows(l, R);
         if (tp.world == 2U) {
             run_vrows_ffn_tp(l, R, programs);
         } else {
             run_vrows_stage(programs, l - first, [&] {
-                enqueue_vrows_site(l, "hc_ffn", "ffn_norm.weight", R, [&] { ffn_vrows(l, R); });
+                hc_expand_mix_collapse_norm<kSub, kSub>(vr.f, vr.x0, vr.mix, t(blk(l, "hc_ffn_fn.weight")).f(),
+                                                        t(blk(l, "hc_ffn_base.weight")).f(),
+                                                        t(blk(l, "hc_ffn_scale.weight")).f(),
+                                                        t(blk(l, "ffn_norm.weight")).f(), R, vr.x1, vr.mix, vr.partial,
+                                                        vr.u, vr.xn, "hc expand+ffn verify rows");
+                ffn_vrows(l, R);
+                hc_vrows_ffn_out(l, R);
             });
         }
-        std::swap(vr.x0, vr.x1);
+        attn_ready = (l + 1U < last && !is_engram_layer(l + 1U));
+        if (l + 1U == last && last == c.layers) head_ready = true;
     }
     if (vr.ng > 1U)
         for (std::uint32_t i = 0; i < vr.ng; ++i) {
@@ -1532,9 +1555,11 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
             // Exact 8 B/row split argmax across TP2 ranks (each rank projects vocab/2 rows):
             // bitwise identical to full head + enqueue_hip_greedy_rows_device (lowest token on ties, NaN/Inf status).
             run_vrows_stage(programs, 2U * std::size_t{last - first}, [&] {
-                hc_mix_collapse_norm<kHead>(vr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
-                                            t("output_hc_scale.weight").f(), t("output_norm.weight").f(), R, vr.mixh,
-                                            vr.partial, vr.u, vr.xn, "head site verify rows");
+                if (!head_ready) {
+                    hc_mix_collapse_norm<kHead>(vr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
+                                                t("output_hc_scale.weight").f(), t("output_norm.weight").f(), R,
+                                                vr.mixh, vr.partial, vr.u, vr.xn, "head site verify rows");
+                }
                 const auto vocab_rows = share(c.vocab);
                 const auto count = static_cast<unsigned>(vocab_rows.count);
                 linear_vrows_range("output.weight", vr.xn, c.hidden, c.vocab, vocab_rows, R, vr.logits, false);
@@ -1551,9 +1576,11 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, boo
         } else {
             const std::size_t head_stage = tp.world == 2U ? 2U * std::size_t{last - first} : std::size_t{last - first};
             run_vrows_stage(programs, head_stage, [&] {
-                hc_mix_collapse_norm<kHead>(vr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
-                                            t("output_hc_scale.weight").f(), t("output_norm.weight").f(), R, vr.mixh,
-                                            vr.partial, vr.u, vr.xn, "head site verify rows");
+                if (!head_ready) {
+                    hc_mix_collapse_norm<kHead>(vr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(),
+                                                t("output_hc_scale.weight").f(), t("output_norm.weight").f(), R,
+                                                vr.mixh, vr.partial, vr.u, vr.xn, "head site verify rows");
+                }
                 linear_vrows("output.weight", vr.xn, c.hidden, c.vocab, R, vr.logits, false);
                 enqueue_vrows_greedy(R, vr.device_replies);
             });
