@@ -3443,16 +3443,279 @@ void run_prefill_r2048_benchmarks(std::mt19937& rng) {
     }
 }
 
+// ============================================================================================================
+// Test 10 (C1): Q8_0 x A8 IMMA Prefill GEMM (Raw V2 BM=128xBN=128 + Q8SplitPack) 0-ULP Parity & R=2048 Bench
+// ============================================================================================================
+
+float q8_a8_gemm_cpu_oracle_elem(const std::uint8_t* raw_w, std::size_t row_bytes,
+                                 const std::int8_t* x_codes, const float* x_deltas,
+                                 std::uint32_t width, std::uint32_t per_group, std::uint32_t x_stride,
+                                 std::uint32_t r, std::uint32_t o,
+                                 const float* bias, bool round_bf16) {
+    const std::uint32_t xg = o / per_group;
+    const std::size_t xoff = static_cast<std::size_t>(xg) * width;
+    const std::int8_t* xc = x_codes + static_cast<std::size_t>(r) * x_stride + xoff;
+    const float* xd = x_deltas + (static_cast<std::size_t>(r) * x_stride + xoff) / 32U;
+    const std::uint8_t* wrow = raw_w + static_cast<std::size_t>(o) * row_bytes;
+    const std::uint32_t groups = width / 32U;
+    float acc = 0.0F;
+    for (std::uint32_t g = 0U; g < groups; ++g) {
+        const std::uint8_t* blk = wrow + static_cast<std::size_t>(g) * 34U;
+        const std::uint16_t d_bits =
+            static_cast<std::uint16_t>(static_cast<std::uint16_t>(blk[0]) | (static_cast<std::uint16_t>(blk[1]) << 8U));
+        const float sc = strix::weight::ieee_half::decode(d_bits);
+        int dot = 0;
+        for (std::uint32_t j = 0U; j < 32U; ++j) {
+            dot += static_cast<int>(static_cast<std::int8_t>(blk[2U + j])) *
+                   static_cast<int>(xc[static_cast<std::size_t>(g) * 32U + j]);
+        }
+        acc = std::fmaf(static_cast<float>(dot), sc * xd[g], acc);
+    }
+    if (bias != nullptr) acc = acc + bias[o];
+    if (round_bf16) acc = strix::numeric::round_to_bf16(acc);
+    return acc;
+}
+
+void test_q8_a8_prefill_c1_parity(std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.0F, 1.25F);
+    std::normal_distribution<float> bd(0.0F, 0.25F);
+
+    struct Case {
+        const char* name;
+        std::uint32_t R;
+        std::uint32_t count;
+        std::uint32_t per_group;
+        std::uint32_t width;
+        bool has_bias;
+        bool round_bf16;
+    };
+    const std::array<Case, 8> cases = {{
+        {"BM64xBN64 1-step (R=64, 64x64)", 64U, 64U, 64U, 64U, false, false},
+        {"BM128xBN128 2-step odd tail (R=131, 197x128)", 131U, 197U, 197U, 128U, true, false},
+        {"Hy4 3072x1024 partial-M bias+bf16 (R=137)", 137U, 3072U, 3072U, 1024U, true, true},
+        {"Hy4 3072x1536 full-tile f32 (R=256)", 256U, 3072U, 3072U, 1536U, false, false},
+        {"Hy4 6144x3072 bf16 (R=128)", 128U, 6144U, 6144U, 3072U, false, true},
+        {"Hy4 k_b H=4 512x192 204B/row (R=128)", 128U, 2048U, 512U, 192U, false, false},
+        {"Hy4 v_b H=4 256x512 BN128 (R=128)", 128U, 1024U, 256U, 512U, true, true},
+        {"Hy4 v_b_swa H=4 192x512 BN64 (R=128)", 128U, 768U, 192U, 512U, false, true},
+    }};
+
+    for (const auto& tc : cases) {
+        const std::uint32_t groups_h = tc.count / tc.per_group;
+        const std::uint32_t x_stride = groups_h * tc.width;
+        const std::size_t row_bytes = static_cast<std::size_t>(tc.width / 32U) * 34U;
+        const auto w_h = make_q8_0_matrix(tc.count, tc.width, rng);
+        std::vector<float> x_h(static_cast<std::size_t>(tc.R) * x_stride);
+        for (float& v : x_h) v = nd(rng);
+        std::vector<float> bias_h(tc.has_bias ? tc.count : 0U);
+        for (float& v : bias_h) v = bd(rng);
+
+        DevBuf d_w(w_h.size()), d_x(x_h.size() * 4ULL),
+            d_codes(static_cast<std::size_t>(tc.R) * x_stride),
+            d_deltas(static_cast<std::size_t>(tc.R) * (x_stride / 32U) * 4ULL),
+            d_bias(tc.has_bias ? tc.count * 4ULL : 16ULL),
+            d_out_raw(static_cast<std::size_t>(tc.R) * tc.count * 4ULL),
+            d_out_split(static_cast<std::size_t>(tc.R) * tc.count * 4ULL),
+            d_w_codes(cuda_q8a8::q8_split_code_bytes(tc.count, tc.width)),
+            d_w_scales(cuda_q8a8::q8_split_scale_count(tc.count, tc.width) * sizeof(std::uint16_t));
+        d_w.upload(w_h.data(), d_w.bytes);
+        d_x.upload(x_h.data(), d_x.bytes);
+        if (tc.has_bias) d_bias.upload(bias_h.data(), bias_h.size() * 4ULL);
+
+        ck(cuda_q8a8::launch_quantize_a8(d_x.as<float>(), tc.R, x_stride / 32U, x_stride,
+                                         d_codes.as<std::int8_t>(), d_deltas.as<float>(), nullptr, x_stride, nullptr),
+           "c1 quantize_a8");
+
+        cuda_q8a8::RawQ8A8GemmDesc rd{};
+        rd.weight = d_w.as<std::uint8_t>();
+        rd.bias = tc.has_bias ? d_bias.as<float>() : nullptr;
+        rd.weight_row_bytes = row_bytes;
+        rd.count = tc.count;
+        rd.per_group = tc.per_group;
+        rd.width = tc.width;
+        rd.codes = d_codes.as<std::int8_t>();
+        rd.deltas = d_deltas.as<float>();
+        rd.rows = tc.R;
+        rd.x_stride = x_stride;
+        rd.out = d_out_raw.as<float>();
+        rd.out_stride = tc.count;
+        rd.round_bf16 = tc.round_bf16;
+        ck(cuda_q8a8::launch_q8_0_a8_gemm_prefill(rd, nullptr), "c1 raw gemm prefill");
+
+        ck(cuda_q8a8::launch_q8_0_split_pack(d_w.as<std::uint8_t>(), row_bytes, tc.count, tc.width,
+                                             d_w_codes.as<std::int8_t>(), d_w_scales.as<std::uint16_t>(), nullptr),
+           "c1 split_pack");
+        cuda_q8a8::SplitQ8A8GemmDesc sd{};
+        sd.w_codes = d_w_codes.as<std::int8_t>();
+        sd.w_scales = d_w_scales.as<std::uint16_t>();
+        sd.bias = tc.has_bias ? d_bias.as<float>() : nullptr;
+        sd.count = tc.count;
+        sd.per_group = tc.per_group;
+        sd.width = tc.width;
+        sd.codes = d_codes.as<std::int8_t>();
+        sd.deltas = d_deltas.as<float>();
+        sd.rows = tc.R;
+        sd.x_stride = x_stride;
+        sd.out = d_out_split.as<float>();
+        sd.out_stride = tc.count;
+        sd.round_bf16 = tc.round_bf16;
+        ck(cuda_q8a8::launch_q8_0_split_a8_gemm_prefill(sd, nullptr), "c1 split gemm prefill");
+        ck(cudaDeviceSynchronize(), "c1 parity sync");
+
+        const auto h_codes = d_codes.download<std::int8_t>(static_cast<std::size_t>(tc.R) * x_stride);
+        const auto h_deltas = d_deltas.download<float>(static_cast<std::size_t>(tc.R) * (x_stride / 32U));
+        const auto h_raw = d_out_raw.download<float>(static_cast<std::size_t>(tc.R) * tc.count);
+        const auto h_split = d_out_split.download<float>(static_cast<std::size_t>(tc.R) * tc.count);
+
+        const auto split_vs_raw = compare_f32(h_raw, h_split);
+        expect(split_vs_raw.bit_diffs == 0U,
+               std::string(tc.name) + ": Q8SplitPack vs Raw bit_diffs=" + std::to_string(split_vs_raw.bit_diffs));
+
+        // Check exact 0-ULP vs CPU oracle across sampled rows & cols (first, mid, last, tile boundaries).
+        std::vector<std::uint32_t> check_rows = {0U, 7U, 15U, 31U, 63U, tc.R / 2U, tc.R - 1U};
+        if (tc.R > 128U) {
+            check_rows.push_back(127U);
+            check_rows.push_back(128U);
+        }
+        std::vector<std::uint32_t> check_cols = {0U, 1U, 7U, 15U, 31U, 63U, tc.count / 2U, tc.count - 1U};
+        if (tc.count > 128U) {
+            check_cols.push_back(127U);
+            check_cols.push_back(128U);
+        }
+        if (tc.per_group < tc.count) {
+            check_cols.push_back(tc.per_group - 1U);
+            check_cols.push_back(tc.per_group);
+            check_cols.push_back(tc.per_group + 17U);
+        }
+        std::size_t oracle_raw_diffs = 0U, oracle_split_diffs = 0U;
+        for (std::uint32_t r : check_rows) {
+            if (r >= tc.R) continue;
+            for (std::uint32_t o : check_cols) {
+                if (o >= tc.count) continue;
+                const float ref = q8_a8_gemm_cpu_oracle_elem(
+                    w_h.data(), row_bytes, h_codes.data(), h_deltas.data(),
+                    tc.width, tc.per_group, x_stride, r, o,
+                    tc.has_bias ? bias_h.data() : nullptr, tc.round_bf16);
+                const float got_r = h_raw[static_cast<std::size_t>(r) * tc.count + o];
+                const float got_s = h_split[static_cast<std::size_t>(r) * tc.count + o];
+                if (std::bit_cast<std::uint32_t>(ref) != std::bit_cast<std::uint32_t>(got_r)) ++oracle_raw_diffs;
+                if (std::bit_cast<std::uint32_t>(ref) != std::bit_cast<std::uint32_t>(got_s)) ++oracle_split_diffs;
+            }
+        }
+        expect(oracle_raw_diffs == 0U && oracle_split_diffs == 0U,
+               std::string(tc.name) + ": oracle 0-ULP failed (raw=" + std::to_string(oracle_raw_diffs) +
+                   " split=" + std::to_string(oracle_split_diffs) + ")");
+        std::cout << "[PASS] C1 Q8_0xA8 Prefill " << tc.name
+                  << ": split_vs_raw_diffs=" << split_vs_raw.bit_diffs
+                  << " oracle_raw_diffs=" << oracle_raw_diffs
+                  << " oracle_split_diffs=" << oracle_split_diffs << "\n";
+    }
+}
+
+void run_q8_a8_prefill_r2048_benchmarks(std::mt19937& rng) {
+    cudaDeviceProp prop{};
+    ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
+    std::cout << "\n=== RTX PRO 6000 (sm_" << prop.major << prop.minor << ", "
+              << prop.multiProcessorCount << " SMs) C1 Q8_0 x A8 IMMA Prefill Bench (R=2048) ===\n"
+              << std::fixed << std::setprecision(2);
+
+    constexpr std::uint32_t R = 2048U;
+    struct Shape {
+        const char* name;
+        std::uint32_t count;
+        std::uint32_t per_group;
+        std::uint32_t width;
+    };
+    const std::array<Shape, 8> shapes = {{
+        {"3072x1024",            3072U,  3072U, 1024U},
+        {"3072x1536",            3072U,  3072U, 1536U},
+        {"6144x3072",            6144U,  6144U, 3072U},
+        {"8192x3072",            8192U,  8192U, 3072U},
+        {"k_b H=32 (512x192)",  16384U,   512U,  192U},
+        {"k_b H=64 (512x192)",  32768U,   512U,  192U},
+        {"v_b H=32 (256x512)",   8192U,   256U,  512U},
+        {"v_b H=64 (192x512)",  12288U,   192U,  512U},
+    }};
+
+    double sum_raw_us = 0.0, sum_split_us = 0.0;
+    for (const auto& sh : shapes) {
+        const std::uint32_t groups_h = sh.count / sh.per_group;
+        const std::uint32_t x_stride = groups_h * sh.width;
+        const std::size_t row_bytes = static_cast<std::size_t>(sh.width / 32U) * 34U;
+        const std::size_t w_bytes = static_cast<std::size_t>(sh.count) * row_bytes;
+        DevBuf d_w(w_bytes), d_codes(static_cast<std::size_t>(R) * x_stride),
+            d_deltas(static_cast<std::size_t>(R) * (x_stride / 32U) * 4ULL),
+            d_out(static_cast<std::size_t>(R) * sh.count * 4ULL),
+            d_w_codes(cuda_q8a8::q8_split_code_bytes(sh.count, sh.width)),
+            d_w_scales(cuda_q8a8::q8_split_scale_count(sh.count, sh.width) * sizeof(std::uint16_t));
+        ck(cudaMemset(d_w.ptr, 0x11, w_bytes), "memset q8 w");
+        ck(cudaMemset(d_codes.ptr, 0x05, d_codes.bytes), "memset a8 codes");
+        ck(cudaMemset(d_deltas.ptr, 0x3C, d_deltas.bytes), "memset a8 deltas");
+        ck(cuda_q8a8::launch_q8_0_split_pack(d_w.as<std::uint8_t>(), row_bytes, sh.count, sh.width,
+                                             d_w_codes.as<std::int8_t>(), d_w_scales.as<std::uint16_t>(), nullptr),
+           "bench split_pack");
+        ck(cudaDeviceSynchronize(), "bench split_pack sync");
+
+        cuda_q8a8::RawQ8A8GemmDesc rd{};
+        rd.weight = d_w.as<std::uint8_t>();
+        rd.weight_row_bytes = row_bytes;
+        rd.count = sh.count;
+        rd.per_group = sh.per_group;
+        rd.width = sh.width;
+        rd.codes = d_codes.as<std::int8_t>();
+        rd.deltas = d_deltas.as<float>();
+        rd.rows = R;
+        rd.x_stride = x_stride;
+        rd.out = d_out.as<float>();
+        rd.out_stride = sh.count;
+        rd.round_bf16 = true;
+
+        cuda_q8a8::SplitQ8A8GemmDesc sd{};
+        sd.w_codes = d_w_codes.as<std::int8_t>();
+        sd.w_scales = d_w_scales.as<std::uint16_t>();
+        sd.count = sh.count;
+        sd.per_group = sh.per_group;
+        sd.width = sh.width;
+        sd.codes = d_codes.as<std::int8_t>();
+        sd.deltas = d_deltas.as<float>();
+        sd.rows = R;
+        sd.x_stride = x_stride;
+        sd.out = d_out.as<float>();
+        sd.out_stride = sh.count;
+        sd.round_bf16 = true;
+
+        const double us_raw = bench_us([&] { ck(cuda_q8a8::launch_q8_0_a8_gemm_prefill(rd, nullptr), "b raw"); }, 5, 25);
+        const double us_split =
+            bench_us([&] { ck(cuda_q8a8::launch_q8_0_split_a8_gemm_prefill(sd, nullptr), "b split"); }, 5, 25);
+        const double ops = 2.0 * static_cast<double>(R) * static_cast<double>(sh.count) * static_cast<double>(sh.width);
+        const double tops_raw = (ops / 1e12) / (us_raw * 1e-6);
+        const double tops_split = (ops / 1e12) / (us_split * 1e-6);
+        sum_raw_us += us_raw;
+        sum_split_us += us_split;
+        std::cout << "  " << std::setw(20) << sh.name
+                  << " | raw=" << std::setw(7) << us_raw << " us (" << std::setw(6) << tops_raw << " TOPS)"
+                  << " | split=" << std::setw(7) << us_split << " us (" << std::setw(6) << tops_split << " TOPS)"
+                  << " | split/raw=" << std::setw(4) << (us_raw / us_split) << "x\n";
+    }
+    std::cout << "  " << std::setw(20) << "TOTAL (8 shapes)"
+              << " | raw=" << std::setw(7) << sum_raw_us << " us"
+              << " | split=" << std::setw(7) << sum_split_us << " us"
+              << " | split/raw=" << std::setw(4) << (sum_raw_us / sum_split_us) << "x\n";
+    (void)rng;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool check_only = false;
     bool wave_b1_only = false;
     bool prefill_r2048_only = false;
+    bool q8_prefill_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check-only") == 0) check_only = true;
         if (std::strcmp(argv[i], "--wave-b1-bench") == 0) wave_b1_only = true;
         if (std::strcmp(argv[i], "--prefill-r2048-bench") == 0) prefill_r2048_only = true;
+        if (std::strcmp(argv[i], "--q8-prefill-bench") == 0) q8_prefill_only = true;
     }
 
     int count = 0;
@@ -3463,24 +3726,32 @@ int main(int argc, char** argv) {
 
     try {
         std::mt19937 rng(0x57A11C41U);
-        test_int4_g128_moe_parity(rng);
-        test_prb_a8_int4_g128_parity(rng);
-        test_fused_hc_parity(rng);
-        test_engram_row_prep_parity(rng);
-        test_dfly2_block_chain_parity(rng);
-        test_wave_b1_dense_and_q8_a8_parity(rng);
-        test_mla_ops_parity(rng);
-        test_mla_ops_dpos0_graph_parity(rng);
-        test_int4_g128_prefill_r2048_scaling(rng);
-        if (!check_only) {
-            if (prefill_r2048_only) {
-                run_prefill_r2048_benchmarks(rng);
-            } else {
-                if (!wave_b1_only) {
-                    run_rtx_benchmarks(rng);
+        if (q8_prefill_only) {
+            test_q8_a8_prefill_c1_parity(rng);
+            run_q8_a8_prefill_r2048_benchmarks(rng);
+        } else {
+            test_int4_g128_moe_parity(rng);
+            test_prb_a8_int4_g128_parity(rng);
+            test_fused_hc_parity(rng);
+            test_engram_row_prep_parity(rng);
+            test_dfly2_block_chain_parity(rng);
+            test_wave_b1_dense_and_q8_a8_parity(rng);
+            test_mla_ops_parity(rng);
+            test_mla_ops_dpos0_graph_parity(rng);
+            test_int4_g128_prefill_r2048_scaling(rng);
+            test_q8_a8_prefill_c1_parity(rng);
+            if (!check_only) {
+                if (prefill_r2048_only) {
                     run_prefill_r2048_benchmarks(rng);
+                    run_q8_a8_prefill_r2048_benchmarks(rng);
+                } else {
+                    if (!wave_b1_only) {
+                        run_rtx_benchmarks(rng);
+                        run_prefill_r2048_benchmarks(rng);
+                        run_q8_a8_prefill_r2048_benchmarks(rng);
+                    }
+                    run_wave_b1_benchmarks(rng);
                 }
-                run_wave_b1_benchmarks(rng);
             }
         }
     } catch (const std::exception& e) {
