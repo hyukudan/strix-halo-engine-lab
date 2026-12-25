@@ -782,7 +782,16 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         if (const Session* session = find_session(session_key)) {
             const std::size_t holder = session->replica_plus_one - 1U;
             if (holder < n && states[holder].healthy && !((excluded >> holder) & 1U)) {
-                if (!usable(holder)) {
+                const int holder_gidx = worker_group[holder];
+                const bool in_joint_multilane = holds && policy && !whole_cluster_group &&
+                    ((joint_multilane_group_mask >> holder) & 1U);
+                const bool joint_leader_widening = in_joint_multilane && holder_gidx >= 0 &&
+                    !(((inconsistent_group_mask | broken_group_mask) >> holder) & 1U) &&
+                    groups[static_cast<std::size_t>(holder_gidx)].consistent &&
+                    groups[static_cast<std::size_t>(holder_gidx)].all_candidates &&
+                    groups[static_cast<std::size_t>(holder_gidx)].leader == holder &&
+                    slot_and_kv_ready(holder) && local_capable(holder);
+                if (!usable(holder) && !joint_leader_widening) {
                     // Only escape when opted in, holder is at slot capacity, the request carries its full prompt
                     // (not worker-only session state), and another usable replica is genuinely idle.
                     const bool full_holder = options_.slot_cap && holds && !slot_free(holder);
@@ -793,7 +802,15 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
                             if (r != holder && usable(r) && idle(r)) { has_idle_peer = true; break; }
                         }
                     }
-                    if (!has_idle_peer) return refused(waits_for_capacity(holder));
+                    if (!has_idle_peer) {
+                        const bool waits = waits_for_capacity(holder);
+                        if (waits && drain && in_joint_multilane) {
+                            const std::size_t g_leader = holder_gidx >= 0
+                                ? groups[static_cast<std::size_t>(holder_gidx)].leader : kNoReplica;
+                            if (g_leader != kNoReplica) drain->requested = 1ULL << g_leader;
+                        }
+                        return refused(waits);
+                    }
                 } else {
                     chosen = holder;
                     reason = RouteReason::session;
@@ -915,10 +932,9 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         for (std::size_t r = 0; r < n; ++r) {
             demand.worker_prefill_ms_per_ktok[r] = prefill_cost[r];
             demand.worker_inflight[r] = load(r);
-            if (!states[r].healthy) continue;
+            if (!candidate(r) || (!whole_cluster_group && ((broken_group_mask >> r) & 1U))) continue;
             demand.requests += std::min(load(r), ~std::uint64_t{0} - demand.requests);
             demand.prefill_pressure |= inflight_tokens_[r] >= policy->long_prefill_tokens;
-            if (!candidate(r) || (!whole_cluster_group && ((broken_group_mask >> r) & 1U))) continue;
             demand.active_workers_mask |= 1ULL << r;
             demand.local_limits[r] = states[r].capacity.slots_total;
             const auto need = estimated_kv_bytes(request, states[r]);
@@ -943,12 +959,23 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         bool has_decision = false;
         std::size_t lockstep_leader = kNoReplica;
         bool has_lockstep = false;
+        std::uint64_t decision_active_mask = 0;
+        const auto local_step_ms = [&](std::size_t r, std::uint64_t w) -> double {
+            if (w == 0U) return 0.0;
+            const std::vector<double>* curve = &policy->curve.local_ms;
+            if (!policy->curve.worker_local_ms.empty()) {
+                if (r >= policy->curve.worker_local_ms.size()) return 0.0;
+                curve = &policy->curve.worker_local_ms[r];
+            }
+            return w <= curve->size() ? (*curve)[static_cast<std::size_t>(w - 1U)] : 0.0;
+        };
         for (std::size_t gidx = 0; gidx < groups.size(); ++gidx) {
             const auto& g = groups[gidx];
             if (!g.all_candidates || !g.consistent) continue;
             const std::size_t leader = g.leader;
             const auto& own = group_ownership_[leader];
             ClusterDemand group_demand = demand;
+            group_demand.active_workers_mask = demand.active_workers_mask & g.mask;
             std::uint64_t group_load = 0;
             bool group_prefill_pressure = price.uncached_tokens >= policy->long_prefill_tokens;
             for (std::size_t r = 0; r < n; ++r) {
@@ -1008,7 +1035,13 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
             group_demand.can_split = group_can_split;
 
             auto cand = choose_cluster_mode(*policy, group_demand);
-            if (cand.mode == Mode::lockstep_pair && cand.tp_mask == g.mask) {
+            bool allow_lockstep = cand.mode == Mode::lockstep_pair && cand.tp_mask == g.mask;
+            if (allow_lockstep && least != kNoReplica && worker_group[chosen] != static_cast<int>(gidx)) {
+                const auto cur = load(chosen);
+                const double chosen_ms = cur < ~std::uint64_t{0} ? local_step_ms(chosen, cur + 1U) : 0.0;
+                if (chosen_ms > 0.0 && chosen_ms <= cand.pair_ms) allow_lockstep = false;
+            }
+            if (allow_lockstep) {
                 const bool better = !has_lockstep || cand.pair_ms < decision.pair_ms ||
                     (cand.pair_ms == decision.pair_ms &&
                      (cand.tp_size < decision.tp_size ||
@@ -1019,16 +1052,18 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
                     has_lockstep = true;
                     has_decision = true;
                 }
-            } else if (!has_lockstep) {
+            } else if (!has_lockstep && cand.mode != Mode::lockstep_pair) {
                 const bool is_chosen_group = worker_group[chosen] == static_cast<int>(gidx);
                 if (!has_decision || (cand.prefill_ring && !decision.prefill_ring) ||
                     (is_chosen_group && !decision.prefill_ring)) {
                     decision = cand;
+                    decision_active_mask = group_demand.active_workers_mask;
                     has_decision = true;
                 }
             }
         }
-        if (!has_decision || (!has_lockstep && !decision.prefill_ring && decision.requests != demand.requests))
+        if (!has_decision || (!has_lockstep && !decision.prefill_ring &&
+            (decision.requests != demand.requests || decision_active_mask != demand.active_workers_mask)))
             decision = choose_cluster_mode(*policy, demand);
         if (request.local_only) decision.reason = "joint_admission_declined";
         if (decision.mode == Mode::lockstep_pair && has_lockstep && lockstep_leader != kNoReplica) {
