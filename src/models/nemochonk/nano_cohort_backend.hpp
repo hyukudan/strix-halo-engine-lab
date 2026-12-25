@@ -17,7 +17,10 @@
 //                          (reuses multislot_decode_graph when width == slots),
 //                          argmax_batch_device(width). Free gap slots < width
 //                          receive dummy (tok=0, pos=0) and are reset on their
-//                          next prefill(..., first=true).
+//                          next prefill(..., first=true). If any inactive gap
+//                          slot < max_lane holds live state (pos > 0, e.g. a
+//                          restored slot), verify falls back to verify_single
+//                          per active lane so the gap slot is never clobbered.
 
 #include "gguf_nano_adapter.cuh"
 #include "strix/serve/cohort_decode.hpp"
@@ -127,7 +130,28 @@ public:
         if (groups.size() == 1U) {
             verify_single(groups[0].lane, tokens[0], top[0]);
         } else {
-            verify_multislot(groups, tokens, top);
+            std::uint32_t max_lane = 0U;
+            for (const auto& g : groups) {
+                if (g.lane > max_lane) max_lane = g.lane;
+            }
+            std::fill_n(slot_active_.begin(), max_lane + 1U, 0U);
+            for (const auto& g : groups) {
+                slot_active_[g.lane] = 1U;
+            }
+            bool has_live_gap = false;
+            for (unsigned s = 0U; s < max_lane; ++s) {
+                if (!slot_active_[s] && pos_[s] != 0U) {
+                    has_live_gap = true;
+                    break;
+                }
+            }
+            if (has_live_gap) {
+                for (std::size_t i = 0; i < groups.size(); ++i) {
+                    verify_single(groups[i].lane, tokens[i], top[i]);
+                }
+            } else {
+                verify_multislot(groups, tokens, top);
+            }
         }
         last_group_count_ = groups.size();
     }
@@ -171,14 +195,16 @@ public:
             throw std::logic_error("NanoCohortBackend::capture_lane: GDP mem/hist slot map mismatch");
         }
 
-        auto snap = std::make_shared<LaneSnapshot>();
+        std::shared_ptr<LaneSnapshot> snap(new LaneSnapshot(), LaneSnapshotDeleter{});
         snap->rows = rows;
         snap->max_positions = max_positions_;
-        snap->prefill_top = prefill_top_[lane];
+        snap->prefill_top = has_prefill_top_[lane] ? prefill_top_[lane] : 0U;
         snap->has_prefill_top = has_prefill_top_[lane];
         snap->gdp.reserve(runner_.gdp_mem_slots.size());
         snap->attn.reserve(runner_.attn_cache_slots.size());
 
+        // Pre-validate every buffer and pre-allocate all host slices before queuing any async D2H
+        // copies so validation or allocation failures never unwind with DMA still writing into host memory.
         std::uint64_t payload_bytes = 0U;
         for (const auto& [l, ms_ptr] : runner_.gdp_mem_slots) {
             const auto hist_it = runner_.gdp_hist_slots.find(l);
@@ -197,12 +223,6 @@ public:
             slice.layer = l;
             slice.mem.resize(mem_elems);
             slice.hist.resize(hist_elems);
-            gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
-                slice.mem.data(), ms.p + size_t(lane) * mem_elems,
-                mem_elems * sizeof(float), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
-            gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
-                slice.hist.data(), hs.p + size_t(lane) * hist_elems,
-                hist_elems * sizeof(float), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
             payload_bytes += (mem_elems + hist_elems) * sizeof(float);
             snap->gdp.push_back(std::move(slice));
         }
@@ -231,12 +251,6 @@ public:
             slice.m = as.m;
             slice.kv.resize(kv_elems);
             slice.kv_scales.resize(kv_sc_elems);
-            gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
-                slice.kv.data(), as.kv.p + size_t(lane) * as.kv_stride,
-                kv_elems * sizeof(gn::Byte), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
-            gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
-                slice.kv_scales.data(), as.kv_scales.p + size_t(lane) * as.kv_sc_stride,
-                kv_sc_elems * sizeof(float), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
             payload_bytes += kv_elems * sizeof(gn::Byte) + kv_sc_elems * sizeof(float);
             if (as.m > 0U) {
                 const std::size_t m_groups = (static_cast<std::size_t>(as.m) + 127U) >> 7U;
@@ -249,18 +263,44 @@ public:
                 }
                 slice.index.resize(idx_elems);
                 slice.index_scales.resize(idx_sc_elems);
-                gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
-                    slice.index.data(), as.index.p + size_t(lane) * as.idx_stride,
-                    idx_elems * sizeof(gn::Byte), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
-                gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
-                    slice.index_scales.data(), as.index_scales.p + size_t(lane) * as.idx_sc_stride,
-                    idx_sc_elems * sizeof(float), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
                 payload_bytes += idx_elems * sizeof(gn::Byte) + idx_sc_elems * sizeof(float);
             }
             snap->attn.push_back(std::move(slice));
         }
 
-        gpu::check(STRIX_NANO_COHORT_API(StreamSynchronize)(runner_.stream));
+        try {
+            for (auto& slice : snap->gdp) {
+                const auto& ms = *runner_.gdp_mem_slots.at(slice.layer);
+                const auto& hs = *runner_.gdp_hist_slots.at(slice.layer);
+                gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
+                    slice.mem.data(), ms.p + size_t(lane) * slice.mem.size(),
+                    slice.mem.size() * sizeof(float), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
+                gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
+                    slice.hist.data(), hs.p + size_t(lane) * slice.hist.size(),
+                    slice.hist.size() * sizeof(float), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
+            }
+            for (auto& slice : snap->attn) {
+                const auto& as = *runner_.attn_cache_slots.at(slice.layer);
+                gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
+                    slice.kv.data(), as.kv.p + size_t(lane) * as.kv_stride,
+                    slice.kv.size() * sizeof(gn::Byte), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
+                gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
+                    slice.kv_scales.data(), as.kv_scales.p + size_t(lane) * as.kv_sc_stride,
+                    slice.kv_scales.size() * sizeof(float), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
+                if (as.m > 0U) {
+                    gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
+                        slice.index.data(), as.index.p + size_t(lane) * as.idx_stride,
+                        slice.index.size() * sizeof(gn::Byte), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
+                    gpu::check(STRIX_NANO_COHORT_API(MemcpyAsync)(
+                        slice.index_scales.data(), as.index_scales.p + size_t(lane) * as.idx_sc_stride,
+                        slice.index_scales.size() * sizeof(float), STRIX_NANO_COHORT_API(MemcpyDeviceToHost), runner_.stream));
+                }
+            }
+            gpu::check(STRIX_NANO_COHORT_API(StreamSynchronize)(runner_.stream));
+        } catch (...) {
+            (void)STRIX_NANO_COHORT_API(StreamSynchronize)(runner_.stream);
+            throw;
+        }
         snap->payload_bytes = payload_bytes;
         return {std::move(snap), payload_bytes};
     }
@@ -269,6 +309,9 @@ public:
                                     std::uint64_t rows) override {
         check_lane(lane);
         if (last_group_count_ != 0U || !state.owner || rows == 0U || rows > max_positions_) {
+            return false;
+        }
+        if (!std::get_deleter<LaneSnapshotDeleter>(state.owner)) {
             return false;
         }
         const auto* snap = static_cast<const LaneSnapshot*>(state.owner.get());
@@ -371,6 +414,7 @@ public:
             }
             gpu::check(STRIX_NANO_COHORT_API(StreamSynchronize)(runner_.stream));
         } catch (...) {
+            (void)STRIX_NANO_COHORT_API(StreamSynchronize)(runner_.stream);
             pos_[lane] = 0U;
             prefill_top_[lane] = 0U;
             has_prefill_top_[lane] = false;
@@ -414,6 +458,10 @@ private:
         std::uint64_t payload_bytes = 0U;
         std::vector<GdpLayerSlice> gdp;
         std::vector<AttnLayerSlice> attn;
+    };
+
+    struct LaneSnapshotDeleter {
+        void operator()(const LaneSnapshot* p) const noexcept { delete p; }
     };
 
     [[nodiscard]] std::pair<std::size_t, std::size_t> gdp_slot_elems(
@@ -508,6 +556,9 @@ private:
             }
             prefill_top_[lane] = next_id;
             has_prefill_top_[lane] = true;
+        } else {
+            prefill_top_[lane] = 0U;
+            has_prefill_top_[lane] = false;
         }
 
         runner_.copy_single_state_to_slot(lane);
@@ -547,6 +598,8 @@ private:
         }
         runner_.copy_single_state_to_slot(lane);
         pos_[lane] = u_pos + 1U;
+        prefill_top_[lane] = 0U;
+        has_prefill_top_[lane] = false;
         out_top = next_id;
     }
 
@@ -612,6 +665,8 @@ private:
             const std::uint32_t lane = groups[i].lane;
             top[i] = best_ids_[lane];
             pos_[lane] += 1U;
+            prefill_top_[lane] = 0U;
+            has_prefill_top_[lane] = false;
         }
     }
 

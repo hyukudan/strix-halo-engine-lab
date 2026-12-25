@@ -1967,6 +1967,35 @@ void prefix_eviction_epoch_sync_n3() {
     require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0",
             "prefix eviction sync preserves active named session binding on worker 0");
 
+    // Epoch jump > 1 (missed intermediate eviction epoch): treat as full_invalidation so no
+    // intermediate evicted prefix stays falsely sticky even when full_invalidation is false and
+    // evicted_chains only names an unrelated prompt.
+    const std::string body_c = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"" +
+                               std::string(320, 'C') + "\"}]}";
+    w0.busy = 0; w1.busy = 3; w2.busy = 3;
+    proxy.refresh();
+    r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_c), reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0", "warmup prompt C placed on worker 0");
+    w0.busy = 1; w1.busy = 0; w2.busy = 0;
+    proxy.refresh();
+    r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_c), reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0", "before epoch jump, prompt C sticks to worker 0");
+    {
+        const std::lock_guard lock(w0.prefix_cache_mutex);
+        w0.prefix_eviction_epoch = 4; // jump 2 -> 4 (missed epoch 3)
+        w0.prefix_full_invalidation = false;
+        w0.evicted_chains = chains_a; // unrelated to prompt C
+    }
+    proxy.refresh();
+    require(proxy.status().find("replicas")->as_array()[0].find("prefix_evictions_synced")->as_int() == 3,
+            "epoch jump > 1 synced");
+    r = http_fetch(to(front.port, "POST", "/v1/chat/completions", body_c), reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") != "0",
+            "epoch jump > 1 triggers full invalidation and drops prompt C stickiness on worker 0");
+    r = http_fetch(sq, reply);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "0",
+            "epoch jump > 1 full invalidation preserves active named session binding on worker 0");
+
     // Verify ApiService /api/status serialization via ApiConfig::prefix_cache_provider round-trips
     // cleanly through replica_state_from_status (both unset = omitted, and set = exact 64-bit chains + digests).
     {

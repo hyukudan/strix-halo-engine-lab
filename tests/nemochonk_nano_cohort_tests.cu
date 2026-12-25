@@ -29,6 +29,15 @@ struct NanoCohortBackendTestAccess {
         backend.prefill_top_.at(lane) = prefill_top;
         backend.has_prefill_top_.at(lane) = has_prefill_top;
     }
+
+    static session::RankState make_bad_magic_snapshot(std::uint64_t bytes, std::uint64_t rows) {
+        std::shared_ptr<NanoCohortBackend::LaneSnapshot> bad(
+            new NanoCohortBackend::LaneSnapshot(), NanoCohortBackend::LaneSnapshotDeleter{});
+        bad->magic = 0xDEADBEEFCAFEBABEULL;
+        bad->rows = rows;
+        bad->payload_bytes = bytes;
+        return {std::move(bad), bytes};
+    }
 };
 
 } // namespace strix::nemochonk::nano_serve
@@ -330,9 +339,12 @@ void test_round_trip(bool skip_indexer) {
     auto bad_bytes = snap;
     bad_bytes.bytes += 4U;
     require(!backend.restore_lane(1U, bad_bytes, kRows), tag + ": mismatched byte count declined");
-    // Foreign payload with wrong magic must decline cleanly.
-    auto foreign = std::make_shared<std::vector<std::uint64_t>>(8U, 0xDEADBEEFULL);
-    require(!backend.restore_lane(1U, {foreign, snap.bytes}, kRows), tag + ": foreign magic declined");
+    // Foreign non-LaneSnapshot payload must decline cleanly without UB via deleter guard.
+    auto foreign = std::make_shared<int>(42);
+    require(!backend.restore_lane(1U, {foreign, snap.bytes}, kRows), tag + ": foreign non-LaneSnapshot declined");
+    // Corrupted LaneSnapshot magic must decline cleanly without UB.
+    const auto bad_magic = ns::NanoCohortBackendTestAccess::make_bad_magic_snapshot(snap.bytes, kRows);
+    require(!backend.restore_lane(1U, bad_magic, kRows), tag + ": bad magic LaneSnapshot declined");
 
     // Verify lane 1 remained completely untouched after all declined restores.
     require(backend.lane_position(1U) == kRows && backend.prefill_top(1U) == 17U, tag + ": declined restores untouched host");
@@ -355,6 +367,131 @@ void test_round_trip(bool skip_indexer) {
     require(threw, tag + ": capture_lane rejects non-frontier rows");
 }
 
+void add_resident_tensor_bytes(gn::NanoRunner& runner, const std::string& name, gn::GgmlType dtype,
+                               const void* host_data, std::size_t nbytes) {
+    auto buf = std::make_unique<gpu::Buffer<gn::Byte>>(nbytes);
+    gpu::check(STRIX_NANO_TEST_API(MemcpyAsync)(
+        buf->p, host_data, nbytes, STRIX_NANO_TEST_API(MemcpyHostToDevice), runner.stream));
+    gpu::check(STRIX_NANO_TEST_API(StreamSynchronize)(runner.stream));
+    gn::ResidentTensor rt;
+    rt.owned_info = std::make_unique<gn::TensorInfo>();
+    rt.owned_info->name = name;
+    rt.owned_info->type = dtype;
+    rt.owned_info->nbytes = nbytes;
+    rt.info = rt.owned_info.get();
+    rt.dtype = dtype;
+    rt.dev = std::move(buf);
+    runner.store.map.emplace(name, std::move(rt));
+}
+
+void install_zero_layer_head_weights(gn::NanoRunner& runner) {
+    const unsigned H = runner.cfg.hidden;
+    const unsigned V = runner.cfg.vocab;
+    const unsigned HC = runner.cfg.hc_count;
+    constexpr std::uint16_t kBf16One = 0x3F80U; // 1.0f in BF16
+
+    // Embed token t as one-hot at dim t (since V <= H).
+    std::vector<std::uint16_t> emb(size_t(V) * H, 0U);
+    for (unsigned t = 0U; t < V; ++t) {
+        emb[size_t(t) * H + (t % H)] = kBf16One;
+    }
+    // Output row v matches dim k where v = (k + 7) % V, so argmax(t) == (t + 7) % V.
+    std::vector<std::uint16_t> out_w(size_t(V) * H, 0U);
+    for (unsigned t = 0U; t < V; ++t) {
+        const unsigned v = (t + 7U) % V;
+        out_w[size_t(v) * H + (t % H)] = kBf16One;
+    }
+    std::vector<float> hc_read(HC, 0.0f);
+    hc_read[0] = 1.0f;
+    std::vector<float> out_norm(H, 1.0f);
+
+    add_resident_tensor_bytes(runner, "token_embd.weight", gn::GgmlType::BF16, emb.data(), emb.size() * sizeof(std::uint16_t));
+    add_resident_tensor_bytes(runner, "output.weight", gn::GgmlType::BF16, out_w.data(), out_w.size() * sizeof(std::uint16_t));
+    add_resident_tensor_bytes(runner, "hc_head_read.weight", gn::GgmlType::F32, hc_read.data(), hc_read.size() * sizeof(float));
+    add_resident_tensor_bytes(runner, "output_norm.weight", gn::GgmlType::F32, out_norm.data(), out_norm.size() * sizeof(float));
+}
+
+// Regression test for P1 + P3-2:
+//  - restore_lane on gap slot 1 followed by verify on {slot 0, slot 2} must fall back to
+//    verify_single per active lane instead of calling verify_multislot (which would either
+//    throw std::logic_error or clobber slot 1), keeping slot 1's GPU state bit-exact.
+//  - verify (both verify_single fallback and verify_multislot) must clear has_prefill_top_
+//    so post-decode capture_lane never persists a stale prefill_top_.
+void test_live_gap_verify_and_prefill_top_clear() {
+    gn::ModelConfig cfg = make_tiny_config();
+    cfg.n_layers = 0; // Runs embed -> head_norm -> argmax on GPU while still exercising full GDP+KV slot copies.
+    constexpr unsigned kCap = 32U;
+    constexpr unsigned kSlots = 3U;
+    constexpr unsigned kRows = 9U;
+
+    gn::NanoRunner runner(cfg, kCap, /*graph=*/false, /*max_batch=*/8U);
+    init_synthetic_runner(runner, kSlots, /*skip_indexer=*/false);
+    install_zero_layer_head_weights(runner);
+
+    ns::NanoCohortBackend backend(runner, kSlots, kCap);
+
+    // Seed all 3 slots with distinct GPU state; capture slot 1, clobber+release it, then restore slot 1.
+    const auto pat0 = build_pattern(runner, 301U, kRows);
+    const auto pat1 = build_pattern(runner, 402U, kRows);
+    const auto pat2 = build_pattern(runner, 503U, kRows);
+    write_slot_device(runner, 0U, pat0);
+    write_slot_device(runner, 1U, pat1);
+    write_slot_device(runner, 2U, pat2);
+    ns::NanoCohortBackendTestAccess::seed_lane(backend, 0U, kRows, 11U, true);
+    ns::NanoCohortBackendTestAccess::seed_lane(backend, 1U, kRows, 22U, true);
+    ns::NanoCohortBackendTestAccess::seed_lane(backend, 2U, kRows, 33U, true);
+
+    const auto snap1 = backend.capture_lane(1U, kRows, sv::CohortBackend::LaneStatePurpose::prompt);
+    clobber_slot_device(runner, 1U);
+    backend.release(1U);
+    require(backend.restore_lane(1U, snap1, kRows), "live-gap test: restore_lane into gap slot 1 succeeded");
+
+    // Verify active groups {slot 0, slot 2} while gap slot 1 is live (restored).
+    const std::vector<sv::CohortGroup> groups{{0U, 1U}, {2U, 1U}};
+    const std::vector<std::uint32_t> toks{3U, 10U};
+    std::vector<std::uint32_t> out_top(2U, 0U);
+    backend.verify(groups, toks, out_top);
+    gpu::check(STRIX_NANO_TEST_API(GetLastError)());
+    backend.commit(std::vector<std::uint32_t>{1U, 1U});
+
+    require(out_top[0] == (3U + 7U) % cfg.vocab && out_top[1] == (10U + 7U) % cfg.vocab,
+            "live-gap test: verify_single fallback produced exact greedy tokens for slots 0 & 2 (got " +
+            std::to_string(out_top[0]) + ", " + std::to_string(out_top[1]) + ")");
+    require(backend.lane_position(0U) == kRows + 1U && backend.lane_position(2U) == kRows + 1U,
+            "live-gap test: active slots 0 & 2 advanced position");
+    require(backend.lane_position(1U) == kRows && backend.prefill_top(1U) == 22U,
+            "live-gap test: gap slot 1 host metadata untouched");
+    require_mirror_bit_exact(pat1, read_slot_device(runner, 1U, kRows), "live-gap test: gap slot 1 GPU state bit-exact");
+
+    // P3-2 check: verify_single cleared has_prefill_top_ on slots 0 & 2 so post-decode capture_lane
+    // does not persist stale prefill_top_.
+    bool threw_top0 = false;
+    try { (void)backend.prefill_top(0U); } catch (const std::logic_error&) { threw_top0 = true; }
+    require(threw_top0, "P3-2: prefill_top(0) throws after verify_single advances pos");
+    const auto post_dec_snap0 = backend.capture_lane(0U, kRows + 1U, sv::CohortBackend::LaneStatePurpose::resume);
+    backend.release(0U);
+    require(backend.restore_lane(0U, post_dec_snap0, kRows + 1U), "P3-2: post-decode snapshot restores cleanly");
+    bool threw_restored0 = false;
+    try { (void)backend.prefill_top(0U); } catch (const std::logic_error&) { threw_restored0 = true; }
+    require(threw_restored0, "P3-2: restored post-decode snapshot has no stale prefill_top");
+
+    // Now release gap slot 1 (pos_[1] == 0) and verify {slot 0, slot 2} via verify_multislot path;
+    // also confirm verify_multislot clears has_prefill_top_.
+    backend.release(1U);
+    ns::NanoCohortBackendTestAccess::seed_lane(backend, 0U, kRows + 1U, 55U, true);
+    ns::NanoCohortBackendTestAccess::seed_lane(backend, 2U, kRows + 1U, 66U, true);
+    const std::vector<std::uint32_t> toks2{4U, 12U};
+    backend.verify(groups, toks2, out_top);
+    gpu::check(STRIX_NANO_TEST_API(GetLastError)());
+    backend.commit(std::vector<std::uint32_t>{1U, 1U});
+    require(out_top[0] == (4U + 7U) % cfg.vocab && out_top[1] == (12U + 7U) % cfg.vocab,
+            "multislot path after releasing gap slot 1 produced exact greedy tokens");
+    bool threw_ms0 = false, threw_ms2 = false;
+    try { (void)backend.prefill_top(0U); } catch (const std::logic_error&) { threw_ms0 = true; }
+    try { (void)backend.prefill_top(2U); } catch (const std::logic_error&) { threw_ms2 = true; }
+    require(threw_ms0 && threw_ms2, "P3-2: verify_multislot clears has_prefill_top on all active lanes");
+}
+
 } // namespace
 
 int main() {
@@ -365,11 +502,26 @@ int main() {
             std::cerr << "nemochonk_nano_cohort_tests: no GPU device available\n";
             return 1;
         }
-        gpu::check(STRIX_NANO_TEST_API(SetDevice)(0));
+        int best_dev = 0;
+#ifndef __HIPCC__
+        int best_cc = -1;
+        for (int d = 0; d < device_count; ++d) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, d) == cudaSuccess) {
+                const int cc = prop.major * 10 + prop.minor;
+                if (cc > best_cc) {
+                    best_cc = cc;
+                    best_dev = d;
+                }
+            }
+        }
+#endif
+        gpu::check(STRIX_NANO_TEST_API(SetDevice)(best_dev));
 
         test_round_trip(/*skip_indexer=*/false);
         test_round_trip(/*skip_indexer=*/true);
-        std::cout << "nemochonk_nano_cohort_tests: ok (skip_indexer=0 and skip_indexer=1 bit-exact GDP+KV parity)\n";
+        test_live_gap_verify_and_prefill_top_clear();
+        std::cout << "nemochonk_nano_cohort_tests: ok (skip_indexer=0/1 bit-exact GDP+KV parity, live-gap verify fallback, prefill_top clear)\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

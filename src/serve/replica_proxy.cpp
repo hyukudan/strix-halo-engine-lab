@@ -259,7 +259,9 @@ void ReplicaProxy::capacity_changed() {
 void ReplicaProxy::sync_prefix_evictions(std::size_t replica, const ReplicaState& prev, const ReplicaState& next) {
     if (!prev.healthy || !next.healthy) return;
     if (next.prefix_eviction_epoch == prev.prefix_eviction_epoch) return;
-    if (next.prefix_eviction_epoch < prev.prefix_eviction_epoch || next.prefix_full_invalidation ||
+    if (next.prefix_eviction_epoch < prev.prefix_eviction_epoch ||
+        (next.prefix_eviction_epoch - prev.prefix_eviction_epoch) > 1U ||
+        next.prefix_full_invalidation ||
         (next.evicted_prefix_chains.empty() && next.evicted_prefix_prompts.empty())) {
         router_.forget_all_prefixes(replica);
     } else {
