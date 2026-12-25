@@ -65,12 +65,14 @@ struct View {
 //   kLate    : (with kStage32) the core's kStageLate: the next stage's loads are issued after the stage's WMMAs. Under 192
 //              VGPRs, so four CTAs per work group instead of three. kStage32 | kRows2 runs in this form only.
 //   kColAuto : (launch rule, not a kernel bit; with kStageA) picks kColFast per launch by col_fast_rule().
+//   kStage32Auto : (launch rule, not a kernel bit; with kStageA) picks kStage32 / kStage32 | kLate per launch on
+//              high-CTA wide-output bounded-K shapes where 30,720 B LDS occupancy wins on gfx1151 (resolve_grid()).
 //   kHold    : (with kRows4, 64-k stages) the core's kStageHold: the next stage's loads are issued with no branch around
 //              them, so no stager waits for its weight load ahead of the stage's WMMAs (the kRows4 form does: ISA,
 //              s_waitcnt vmcnt(4) directly after the weight load clause). The kStage32 forms without kLate always run
 //              this way (no bit, no second kernel). Same chains, same bits.
 inline constexpr unsigned kWPacked = 1U, kRows2 = 2U, kStageA = 4U, kColFast = 8U, kRows4 = 16U, kStage32 = 32U, kColAuto = 64U,
-                          kLate = 128U, kHold = 256U;
+                          kLate = 128U, kHold = 256U, kStage32Auto = 512U;
 // The schedule bits of the 16-tile launch (the remainder launches keep the one-row-tile form).
 inline constexpr unsigned kSchedule = kRows2 | kStageA | kColFast | kRows4 | kStage32 | kLate | kHold;
 
@@ -437,20 +439,20 @@ inline unsigned waves_for(unsigned rows, unsigned in, unsigned waves = 0U) {
 //             (dropped otherwise); its calls run 128-row CTAs (8 waves) on the 16-tile launch.
 //   kColFast: STRIX_F16_Q8A8_COLFAST (default on, 0 = the rows-fast grid; an EXACT schedule switch). With kStageA only (dropped otherwise).
 //   kRows4  : STRIX_F16_Q8A8_ROWS4 (default on, 0 = the one-row-tile form; an EXACT schedule switch). Implies kStageA and replaces kRows2.
-//   kStage32: STRIX_F16_Q8A8_STAGE32 (default 0 = off; an EXACT schedule switch). 1 = the 32-k stages, 2 = the 32-k stages
-//   kLate     with the late loads (kLate). With kStageA and kRows2 or kRows4 only (dropped otherwise); kRows2 takes the
-//             late form at either value.
+//   kStage32: STRIX_F16_Q8A8_STAGE32 (default -1 = auto per-launch selection; 0 = rollback/off; an EXACT schedule switch).
+//   kLate     1 = force 32-k stages, 2 = force 32-k stages with late loads (kLate). With kStageA and kRows2 or kRows4 only
+//             (dropped otherwise); kRows2 takes the late form at either explicit value.
 //   kHold   : STRIX_F16_Q8A8_STAGE_HOLD (default on, 0 = the kRows4 kernel; an EXACT schedule switch). With kRows4 and the 64-k stages only
 //             (dropped otherwise; the 32-k stages without kLate hold their loads already).
 //   kColAuto: STRIX_F16_Q8A8_COLFAST_AUTO (default on unless STRIX_F16_Q8A8_COLFAST is set; an EXACT schedule switch). With kStageA only; it then decides
 //             kColFast per launch (col_fast_rule) whatever STRIX_F16_Q8A8_COLFAST says.
-// The default rule is therefore kWPacked | kRows4 (with its A stage) | kHold | kColFast | kColAuto: the device-verified form (no
-// scratch, bitwise against the one-row-tile form). Each switch at 0 drops its bit; all three at 0 restore the previous
-// default (kWPacked alone).
+// The default rule is therefore kWPacked | kRows4 (with its A stage) | kHold | kColFast | kColAuto | kStage32Auto: the
+// device-verified form (no scratch, bitwise against the one-row-tile form). Setting STRIX_F16_Q8A8_STAGE32=0 restores
+// 64-k staging on every launch; setting ROWS4=0, STAGE_HOLD=0, COLFAST=0 restores kWPacked alone.
 // An explicit form (a test, a bench) names its bits itself (the same admission applies).
 inline constexpr unsigned kFormRule = ~0U;
 inline unsigned form_for(unsigned form = kFormRule) {
-    static const int stage32 = envcfg::integer("STRIX_F16_Q8A8_STAGE32", 0);
+    static const int stage32 = envcfg::integer("STRIX_F16_Q8A8_STAGE32", -1);
     static const bool colfast_explicit = [] {
         const char* raw = envcfg::lookup_unrecorded("STRIX_F16_Q8A8_COLFAST");
         return raw != nullptr && raw[0] != '\0';
@@ -461,37 +463,68 @@ inline unsigned form_for(unsigned form = kFormRule) {
                                  (envcfg::flag("STRIX_F16_Q8A8_STAGE_A", false) ? kStageA : 0U) |
                                  (envcfg::flag("STRIX_F16_Q8A8_COLFAST", true) ? kColFast : 0U) |
                                  (envcfg::flag("STRIX_F16_Q8A8_ROWS4", true) ? kRows4 : 0U) |
-                                 (stage32 >= 1 ? kStage32 : 0U) | (stage32 >= 2 ? kLate : 0U) |
+                                 (stage32 < 0 ? kStage32Auto : (stage32 >= 1 ? kStage32 : 0U) | (stage32 >= 2 ? kLate : 0U)) |
                                  (envcfg::flag("STRIX_F16_Q8A8_STAGE_HOLD", true) ? kHold : 0U) |
                                  (colfast_auto ? kColAuto : 0U);
-    unsigned f = (form == kFormRule ? rule : form) & (kWPacked | kSchedule | kColAuto);
+    unsigned f = (form == kFormRule ? rule : form) & (kWPacked | kSchedule | kColAuto | kStage32Auto);
     if ((f & kRows4) != 0U) f = (f & ~kRows2) | kStageA;
     if ((f & kWPacked) == 0U) f &= ~(kStageA | kColFast | kRows4);  // kStageA binds the packed stagers only
-    if ((f & kStageA) == 0U) f &= ~(kColFast | kColAuto | kStage32);
+    if ((f & kStageA) == 0U) f &= ~(kColFast | kColAuto | kStage32 | kStage32Auto);
     // The in-register kRows2 form (no A stage) is built under kCapRegisterForms only (register_schedule.hpp); elsewhere
     // the request runs the one-row-tile form (same bits).
     if (!kCapRegisterForms && (f & kStageA) == 0U) f &= ~kRows2;
-    if ((f & (kRows2 | kRows4)) == 0U) f &= ~kStage32;
+    if ((f & (kRows2 | kRows4)) == 0U) f &= ~(kStage32 | kStage32Auto);
     if ((f & kStage32) == 0U) f &= ~kLate;
-    else if ((f & kRows2) != 0U) f |= kLate;
+    else {
+        f &= ~kStage32Auto;
+        if ((f & kRows2) != 0U) f |= kLate;
+    }
     if ((f & kRows4) == 0U || (f & kStage32) != 0U) f &= ~kHold;
     return f;
 }
-// kColAuto's rule. A rows-fast grid runs the row blocks of one column block together (they share its weights, each reads
-// its own A rows); a column-fast grid runs the column blocks of one row block together (they share its A rows, each reads
-// its own weights). The first rule here re-read the smaller operand in total bytes (column-fast when count * 34 <
-// rows * 32). The gfx1151 receipt of strix-hip-q8a8-rows2-tests refuted it: column-fast was the faster grid of every
-// staged form on all 13 timed shapes (2 to 32 column blocks, 16 and 64 row blocks), the four the byte rule sent rows-fast
-// included. Subsequent gfx1151 cold-MALL measurements on 1,024-row wide single-product shapes (batch <= 1,
-// rows <= 1024, count > rows) showed rows-fast ahead, so col_fast_rule keeps those rows-fast and column-fast elsewhere.
+// kColAuto's MALL-aware grid rule (gfx1151: 32 MiB MALL). A rows-fast grid runs the row blocks of one column block
+// together (reusing its weights and streaming A); a column-fast grid runs the column blocks of one row block together
+// (reusing its A rows in L2/MALL and streaming weights).
+//   - Single column or row block (count <= 256 || rows <= 128): rows-fast (1D grid).
+//   - Batched launches (batch > 1): column-fast (per-product weights are small).
+//   - Small-row wide single-product shapes (rows <= 1024 && count > rows): rows-fast (activations fit in L2/MALL).
+//   - MALL-exceeding single-product weights (w_bytes > 20 MiB && w_bytes + a_bytes > 32 MiB && w_bytes > a_bytes):
+//     sweeping all columns per 128-row block evicts the weight matrix from the 32 MiB MALL on every row block (e.g.
+//     R=2048 51 MiB attn_output/attn_gate and 43 MiB L0 FFN); rows-fast streams each weight column block once.
 inline bool col_fast_rule(const View& v) {
-    // At <= 1024 rows with wide weights (outputs > rows, single product), activations fit in L2/MALL while column-fast
-    // streams the weights out of cache; rows-fast reuses each column tile across all row blocks (gfx1151 DS41 q_b / wo_b).
-    return v.count > 256U && v.rows > 128U && !(v.batch <= 1U && v.rows <= 1024U && v.count > v.rows);
+    if (v.count <= 256U || v.rows <= 128U) return false;
+    if (v.batch > 1U) return true;
+    if (v.rows <= 1024U && v.count > v.rows) return false;
+    const std::size_t w_bytes = static_cast<std::size_t>(v.count) * (v.in / 32U) * 34U;
+    const std::size_t a_bytes = static_cast<std::size_t>(v.rows) * (v.in / 32U) * 34U;
+    constexpr std::size_t kMallFitBytes = 20ULL << 20U;
+    constexpr std::size_t kMallBytes = 32ULL << 20U;
+    return !(w_bytes > kMallFitBytes && w_bytes + a_bytes > kMallBytes && w_bytes > a_bytes);
 }
+// Resolves per-launch auto rules (kColAuto and kStage32Auto) into concrete schedule bits in kSchedule.
 inline unsigned resolve_grid(const View& v, unsigned sched) {
-    if ((sched & kColAuto) == 0U) return sched;
-    return col_fast_rule(v) ? sched | kColFast : sched & ~kColFast;
+    if ((sched & kColAuto) != 0U) {
+        sched = col_fast_rule(v) ? (sched | kColFast) : (sched & ~kColFast);
+    }
+    if ((sched & kStage32Auto) != 0U && (sched & kStageA) != 0U && (sched & kStage32) == 0U && v.batch <= 1U &&
+        v.in <= 4096U && v.rows >= 2048U) {
+        const unsigned col_blocks = v.count / 256U;
+        const unsigned row_blocks = (v.rows + 127U) / 128U;
+        const unsigned ctas = col_blocks * row_blocks;
+        // 32-k stages (30,720 B LDS vs 55,296 B -> 3-4 CTAs/WGP = 1.5-2 CTAs/CU on gfx1151) win on high-CTA
+        // wide-output bounded-K launches (deep-K / low-CTA launches keep 64-k stages to avoid 2x barriers):
+        //   - Ultra-wide (col_blocks >= 64, ctas >= 1024): kRows2 | kStage32 | kLate hits 192 VGPRs (8 waves/SIMD,
+        //     2 CTAs/CU, 0 spills) with kAhead=1 B-fragment prefetching.
+        //   - Wide MALL-resident col-fast (col_blocks >= 32, ctas >= 512): kRows4 | kStage32 hits 215 VGPRs
+        //     (7 waves/SIMD, 1.5 CTAs/CU, 0 spills) while keeping kHold load-hiding.
+        // Honor an explicit STRIX_F16_Q8A8_COLFAST=0 (kColAuto off, kColFast off) without overriding the grid.
+        if (col_blocks >= 64U && ctas >= 1024U && ((sched & kColAuto) != 0U || (sched & kColFast) != 0U)) {
+            sched = (sched & ~(kRows4 | kHold)) | kRows2 | kStage32 | kLate | kColFast;
+        } else if (col_blocks >= 32U && ctas >= 512U && (sched & kRows4) != 0U && (sched & kColFast) != 0U) {
+            sched = (sched & ~kHold) | kStage32;
+        }
+    }
+    return sched;
 }
 // CTA waves of a call: kStageA runs 128-row CTAs (its weight and A stages take 55,296 bytes of LDS, 30,720 with kStage32;
 // 256 rows would need 73,728 / 40,960 and 16 waves per CTA), every other form the rule of waves_for.
@@ -562,7 +595,7 @@ template <unsigned Waves, unsigned Form> inline void launch(View v, unsigned sch
     if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel<4, Waves, Form>), dim3(gx, pl.gy, gz), dim3(32U * Waves), 0, stream, v);
 }
 template <unsigned Waves> inline void launch_form(const View& v, unsigned form, hipStream_t stream) {
-    const unsigned sched = form & (kSchedule | kColAuto);
+    const unsigned sched = form & (kSchedule | kColAuto | kStage32Auto);
     if ((form & kWPacked) != 0U) launch<Waves, kWPacked>(v, sched, stream);
     else launch<Waves, 0U>(v, sched, stream);
 }
@@ -619,7 +652,7 @@ inline void launch_image(View v, std::uint16_t* image, typename E::Args e, unsig
 }
 template <unsigned Waves, class E>
 inline void launch_image_form(const View& v, std::uint16_t* image, typename E::Args e, unsigned form, hipStream_t stream) {
-    const unsigned sched = form & (kSchedule | kColAuto);
+    const unsigned sched = form & (kSchedule | kColAuto | kStage32Auto);
     if ((form & kWPacked) != 0U) launch_image<Waves, kWPacked, E>(v, image, e, sched, stream);
     else launch_image<Waves, 0U, E>(v, image, e, sched, stream);
 }
