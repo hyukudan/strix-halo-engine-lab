@@ -1341,6 +1341,362 @@ void test_w4a8_grid_guards_and_status_propagation(std::mt19937& rng, hipStream_t
     std::cout << "W4A8 grid guards (<=65535) & kNonFiniteFlag/down_status propagation: PASS\n";
 }
 
+// Test 8: W4A4ExpertBank EP2 expert-range sharding (view slice + owned compact D2D copy) produces 0-ULP
+// bit-identical W4A8 decode row & union (compact + row_mask) outputs vs unsharded bank for [e0, e0 + count),
+// skips peer-owned slots cleanly (even with stale NaNs in pout), and fails closed on invalid global routes.
+void test_w4a8_ep2_expert_range_shard(std::mt19937& rng, hipStream_t s) {
+    constexpr unsigned L = 1536U, I = 1536U, E = 24U, K = 16U, R = 6U;
+    const float swiglu_limit = 7.0F;
+
+    const auto g_src = make_g128_matrix(std::size_t{E} * I, L, rng, true, true);
+    const auto u_src = make_g128_matrix(std::size_t{E} * I, L, rng, true, true);
+    const auto d_src = make_g128_matrix(std::size_t{E} * L, I, rng, true, true);
+
+    const auto full_bytes = w4::expert_range_bytes(E, L, I);
+    std::vector<std::uint8_t> h_gc(full_bytes.gate_codes), h_uc(full_bytes.up_codes), h_dc(full_bytes.down_codes);
+    std::vector<float> h_gs(full_bytes.gate_steps / sizeof(float)),
+        h_us(full_bytes.up_steps / sizeof(float)), h_ds(full_bytes.down_steps / sizeof(float));
+    w4::convert_int4_g128_matrix_host(g_src.data(), E, I, L, rot::WeightRule::mse_s16, h_gc.data(), h_gs.data());
+    w4::convert_int4_g128_matrix_host(u_src.data(), E, I, L, rot::WeightRule::mse_s16, h_uc.data(), h_us.data());
+    w4::convert_int4_g128_matrix_host(d_src.data(), E, L, I, rot::WeightRule::mse_s16, h_dc.data(), h_ds.data());
+
+    Buffer d_gc(full_bytes.gate_codes), d_gs(full_bytes.gate_steps),
+        d_uc(full_bytes.up_codes), d_us(full_bytes.up_steps),
+        d_dc(full_bytes.down_codes), d_ds(full_bytes.down_steps);
+    d_gc.upload(h_gc.data(), full_bytes.gate_codes);
+    d_gs.upload(h_gs.data(), full_bytes.gate_steps);
+    d_uc.upload(h_uc.data(), full_bytes.up_codes);
+    d_us.upload(h_us.data(), full_bytes.up_steps);
+    d_dc.upload(h_dc.data(), full_bytes.down_codes);
+    d_ds.upload(h_ds.data(), full_bytes.down_steps);
+
+    w4::W4A4ExpertBank full_bank{};
+    full_bank.gate = {static_cast<const std::uint8_t*>(d_gc.p), static_cast<const float*>(d_gs.p)};
+    full_bank.up = {static_cast<const std::uint8_t*>(d_uc.p), static_cast<const float*>(d_us.p)};
+    full_bank.down = {static_cast<const std::uint8_t*>(d_dc.p), static_cast<const float*>(d_ds.p)};
+    full_bank.experts = E;
+    full_bank.hidden = L;
+    full_bank.inter = I;
+
+    // 1) Pure host validation for supported_ep2_shard, shard_expert_range, and ExpertRange.
+    expect(w4::supported_ep2_shard(full_bank, 0U, E / 2U), "supported_ep2_shard accepts rank-0 half");
+    expect(w4::supported_ep2_shard(full_bank, E / 2U, E / 2U), "supported_ep2_shard accepts rank-1 half");
+    expect(w4::supported_ep2_shard(full_bank, 5U, 12U), "supported_ep2_shard accepts interior slice");
+    expect(!w4::supported_ep2_shard(full_bank, 0U, 0U), "supported_ep2_shard rejects zero count");
+    expect(!w4::supported_ep2_shard(full_bank, E, 1U), "supported_ep2_shard rejects first == E");
+    expect(!w4::supported_ep2_shard(full_bank, E - 4U, 5U), "supported_ep2_shard rejects first+count > E");
+    expect(!w4::supported_ep2_shard(full_bank, 0xFFFFFFFFU, 2U), "supported_ep2_shard rejects u32 wrap");
+    expect(!w4::supported_ep2_shard(w4::W4A4ExpertBank{}, 0U, 1U), "supported_ep2_shard rejects empty bank");
+    const auto bad_view = w4::shard_expert_range(full_bank, E - 1U, 2U);
+    expect(bad_view.experts == 0U && bad_view.gate.codes == nullptr && bad_view.down.steps == nullptr,
+           "shard_expert_range returns empty bank on invalid range");
+    expect(!(w4::ExpertRange{}).active() && (w4::ExpertRange{}).valid_for(E), "default ExpertRange inactive & valid");
+    expect((w4::ExpertRange{5U, 0U, E}).active() && !(w4::ExpertRange{5U, 0U, E}).valid_for(E),
+           "half-populated ExpertRange rejected");
+    expect(!(w4::ExpertRange{0U, 12U, E}).valid_for(E), "ExpertRange rejects mismatched bank.experts");
+    expect((w4::ExpertRange{12U, 24U, E}).valid_for(12U), "ExpertRange accepts matching local bank.experts");
+
+    // 2) Inputs & global routes spanning [0, E) across R rows.
+    std::normal_distribution<float> nd(0.0F, 0.7F);
+    std::vector<float> h_in(std::size_t{R} * L);
+    for (float& v : h_in) v = nd(rng);
+    std::vector<unsigned> h_ids(std::size_t{R} * K);
+    std::vector<unsigned> perm(E);
+    std::iota(perm.begin(), perm.end(), 0U);
+    for (unsigned r = 0U; r < R; ++r) {
+        std::shuffle(perm.begin(), perm.end(), rng);
+        for (unsigned k = 0U; k < K; ++k) h_ids[std::size_t{r} * K + k] = perm[k];
+    }
+
+    Buffer d_in(h_in.size() * 4ULL), d_ids(h_ids.size() * 4ULL);
+    d_in.upload(h_in.data(), d_in.bytes);
+    d_ids.upload(h_ids.data(), d_ids.bytes);
+    Buffer d_tc(std::size_t{R} * L), d_td(std::size_t{R} * (L / 32U) * 4ULL), d_ts(std::size_t{R} * (L / 32U) * 4ULL);
+    Buffer d_pout(std::size_t{R} * K * 2U * I * 4ULL);
+    Buffer d_ic(std::size_t{R} * K * I), d_id(std::size_t{R} * K * (I / 32U) * 4ULL), d_is(std::size_t{R} * K * (I / 32U) * 4ULL);
+    Buffer d_raw_ref(std::size_t{R} * K * L * 4ULL), d_raw_got(std::size_t{R} * K * L * 4ULL);
+    Buffer d_st(8ULL);
+    const std::size_t plan_b = std::max<std::size_t>(
+        strix::moe_core::expert_batch_decode::compact_tile_bytes(R, K, E),
+        strix::moe::expert_union::plan_bytes);
+    Buffer d_plan(plan_b);
+
+    // Unsharded full-bank baseline.
+    {
+        hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st ref");
+        w4::DecodeUnionArgs ua{};
+        ua.bank = &full_bank;
+        ua.input = static_cast<const float*>(d_in.p);
+        ua.routes = static_cast<const unsigned*>(d_ids.p);
+        ua.rows = R;
+        ua.top_k = K;
+        ua.swiglu_limit = swiglu_limit;
+        ua.tok_a8 = {static_cast<std::int8_t*>(d_tc.p), static_cast<float*>(d_td.p), static_cast<std::int32_t*>(d_ts.p)};
+        ua.pout = static_cast<float*>(d_pout.p);
+        ua.inner_a8 = {static_cast<std::int8_t*>(d_ic.p), static_cast<float*>(d_id.p), static_cast<std::int32_t*>(d_is.p)};
+        ua.rawdots = static_cast<float*>(d_raw_ref.p);
+        ua.plan_buf = d_plan.p;
+        ua.plan_bytes = plan_b;
+        ua.compact_plan = true;
+        ua.gate_status = static_cast<unsigned*>(d_st.p);
+        ua.down_status = static_cast<unsigned*>(d_st.p) + 1U;
+        hip_ok(w4::enqueue_decode_w4a8_union(ua, s), "ep2 ref unsharded union");
+        hip_ok(hipStreamSynchronize(s), "ep2 ref sync");
+    }
+    const auto ref_raw = d_raw_ref.host_floats();
+
+    const float sentinel_val = -42.5F;
+    const std::uint32_t sentinel_bits = std::bit_cast<std::uint32_t>(sentinel_val);
+    const std::vector<float> sentinel(std::size_t{R} * K * L, sentinel_val);
+    const std::vector<float> nan_pout(std::size_t{R} * K * 2U * I, std::numeric_limits<float>::quiet_NaN());
+
+    auto verify_shard = [&](const w4::W4A4ExpertBank& shard_bank, unsigned e0, unsigned count,
+                            const char* tag, std::vector<float>* merged_ep2) {
+        const w4::ExpertRange range{e0, e0 + count, E};
+        const std::size_t shard_plan_b = std::max<std::size_t>(
+            strix::moe_core::expert_batch_decode::compact_tile_bytes(R, K, count),
+            strix::moe::expert_union::plan_bytes);
+
+        auto check_outputs = [&](const std::vector<float>& got, const char* mode) {
+            bool owned_exact = true;
+            bool peer_intact = true;
+            for (unsigned r = 0U; r < R; ++r) {
+                for (unsigned k = 0U; k < K; ++k) {
+                    const unsigned e = h_ids[std::size_t{r} * K + k];
+                    const bool owned = (e >= e0 && e < e0 + count);
+                    const std::size_t base = (std::size_t{r} * K + k) * L;
+                    for (unsigned col = 0U; col < L; ++col) {
+                        const std::uint32_t gb = std::bit_cast<std::uint32_t>(got[base + col]);
+                        if (owned) {
+                            if (gb != std::bit_cast<std::uint32_t>(ref_raw[base + col])) owned_exact = false;
+                            if (merged_ep2) (*merged_ep2)[base + col] = got[base + col];
+                        } else if (gb != sentinel_bits) {
+                            peer_intact = false;
+                        }
+                    }
+                }
+            }
+            expect(owned_exact, std::string("EP2 ") + tag + " " + mode + ": owned slots 0-ULP == unsharded");
+            expect(peer_intact, std::string("EP2 ") + tag + " " + mode + ": peer-owned slots untouched");
+        };
+
+        // (a) Row-by-row decode
+        d_pout.upload(nan_pout.data(), d_pout.bytes);
+        d_raw_got.upload(sentinel.data(), d_raw_got.bytes);
+        for (unsigned r = 0U; r < R; ++r) {
+            hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st ep2 row");
+            w4::DecodeRowArgs ra{};
+            ra.bank = &shard_bank;
+            ra.input = static_cast<const float*>(d_in.p) + std::size_t{r} * L;
+            ra.routes = static_cast<const unsigned*>(d_ids.p) + std::size_t{r} * K;
+            ra.top_k = K;
+            ra.swiglu_limit = swiglu_limit;
+            ra.tok_a8 = {static_cast<std::int8_t*>(d_tc.p), static_cast<float*>(d_td.p), static_cast<std::int32_t*>(d_ts.p)};
+            ra.pout = static_cast<float*>(d_pout.p);
+            ra.inner_a8 = {static_cast<std::int8_t*>(d_ic.p), static_cast<float*>(d_id.p), static_cast<std::int32_t*>(d_is.p)};
+            ra.rawdots = static_cast<float*>(d_raw_got.p) + std::size_t{r} * K * L;
+            ra.gate_status = static_cast<unsigned*>(d_st.p);
+            ra.down_status = static_cast<unsigned*>(d_st.p) + 1U;
+            ra.expert_range = range;
+            hip_ok(w4::enqueue_decode_w4a8_row(ra, s), "ep2 row");
+            hip_ok(hipStreamSynchronize(s), "ep2 row sync");
+            unsigned st_h[2] = {};
+            hip_ok(hipMemcpy(st_h, d_st.p, 8U, hipMemcpyDeviceToHost), "read st ep2 row");
+            expect(st_h[0] == 0U && st_h[1] == 0U, std::string("EP2 ") + tag + " row: status == 0 despite NaN peer pout");
+        }
+        check_outputs(d_raw_got.host_floats(), "row");
+
+        // (b) Union decode (compact=true & compact=false)
+        for (bool compact : {true, false}) {
+            d_pout.upload(nan_pout.data(), d_pout.bytes);
+            d_raw_got.upload(sentinel.data(), d_raw_got.bytes);
+            hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st ep2 union");
+            w4::DecodeUnionArgs ua{};
+            ua.bank = &shard_bank;
+            ua.input = static_cast<const float*>(d_in.p);
+            ua.routes = static_cast<const unsigned*>(d_ids.p);
+            ua.rows = R;
+            ua.top_k = K;
+            ua.swiglu_limit = swiglu_limit;
+            ua.tok_a8 = {static_cast<std::int8_t*>(d_tc.p), static_cast<float*>(d_td.p), static_cast<std::int32_t*>(d_ts.p)};
+            ua.pout = static_cast<float*>(d_pout.p);
+            ua.inner_a8 = {static_cast<std::int8_t*>(d_ic.p), static_cast<float*>(d_id.p), static_cast<std::int32_t*>(d_is.p)};
+            ua.rawdots = static_cast<float*>(d_raw_got.p);
+            ua.plan_buf = d_plan.p;
+            ua.plan_bytes = shard_plan_b;
+            ua.compact_plan = compact;
+            ua.gate_status = static_cast<unsigned*>(d_st.p);
+            ua.down_status = static_cast<unsigned*>(d_st.p) + 1U;
+            ua.expert_range = range;
+            hip_ok(w4::enqueue_decode_w4a8_union(ua, s), "ep2 union");
+            hip_ok(hipStreamSynchronize(s), "ep2 union sync");
+            unsigned st_h[2] = {};
+            hip_ok(hipMemcpy(st_h, d_st.p, 8U, hipMemcpyDeviceToHost), "read st ep2 union");
+            expect(st_h[0] == 0U && st_h[1] == 0U,
+                   std::string("EP2 ") + tag + (compact ? " union-compact" : " union-mask") +
+                       ": status == 0 despite NaN peer pout");
+            check_outputs(d_raw_got.host_floats(), compact ? "union-compact" : "union-mask");
+        }
+    };
+
+    // 3) Verify EP2 rank-0 [0, E/2), rank-1 [E/2, E) view slices AND interior slice [5, 17).
+    std::vector<float> merged_ep2(std::size_t{R} * K * L, sentinel_val);
+    const w4::W4A4ExpertBank view_r0 = w4::shard_expert_range(full_bank, 0U, E / 2U);
+    const w4::W4A4ExpertBank view_r1 = w4::shard_expert_range(full_bank, E / 2U, E / 2U);
+    const w4::W4A4ExpertBank view_mid = w4::shard_expert_range(full_bank, 5U, 12U);
+    verify_shard(view_r0, 0U, E / 2U, "view[0,12)", &merged_ep2);
+    verify_shard(view_r1, E / 2U, E / 2U, "view[12,24)", &merged_ep2);
+    verify_shard(view_mid, 5U, 12U, "view[5,17)", nullptr);
+
+    bool merged_exact = true;
+    for (std::size_t i = 0U; i < ref_raw.size(); ++i) {
+        if (std::bit_cast<std::uint32_t>(merged_ep2[i]) != std::bit_cast<std::uint32_t>(ref_raw[i])) {
+            merged_exact = false;
+            break;
+        }
+    }
+    expect(merged_exact, "EP2 rank0 + rank1 combined cover 100% of slots 0-ULP == unsharded");
+
+    // 4) Verify owned compact D2D copy via enqueue_copy_expert_range (simulates freeing full bank for -50% RAM).
+    const auto half_bytes = w4::expert_range_bytes(E / 2U, L, I);
+    expect(half_bytes.total_bytes * 2U == full_bytes.total_bytes, "EP2 half shard uses exact 50% bank bytes");
+    Buffer c_gc(half_bytes.gate_codes), c_gs(half_bytes.gate_steps),
+        c_uc(half_bytes.up_codes), c_us(half_bytes.up_steps),
+        c_dc(half_bytes.down_codes), c_ds(half_bytes.down_steps);
+    w4::W4A4ExpertBank owned_r1{};
+    expect(w4::enqueue_copy_expert_range(
+               full_bank, E, 1U,
+               static_cast<std::uint8_t*>(c_gc.p), static_cast<float*>(c_gs.p),
+               static_cast<std::uint8_t*>(c_uc.p), static_cast<float*>(c_us.p),
+               static_cast<std::uint8_t*>(c_dc.p), static_cast<float*>(c_ds.p),
+               owned_r1, s) == hipErrorInvalidValue && owned_r1.experts == 0U,
+           "enqueue_copy_expert_range rejects out-of-range slice fail-closed");
+    hip_ok(w4::enqueue_copy_expert_range(
+               full_bank, E / 2U, E / 2U,
+               static_cast<std::uint8_t*>(c_gc.p), static_cast<float*>(c_gs.p),
+               static_cast<std::uint8_t*>(c_uc.p), static_cast<float*>(c_us.p),
+               static_cast<std::uint8_t*>(c_dc.p), static_cast<float*>(c_ds.p),
+               owned_r1, s),
+           "enqueue_copy_expert_range rank1");
+    hip_ok(hipStreamSynchronize(s), "copy shard sync");
+    verify_shard(owned_r1, E / 2U, E / 2U, "owned_copy[12,24)", nullptr);
+
+    // 5) Edge case: zero owned experts on this rank (all routes in [0, 12), rank owns [12, 24)).
+    {
+        std::vector<unsigned> peer_only_ids(std::size_t{R} * 8U);
+        for (unsigned r = 0U; r < R; ++r) {
+            for (unsigned k = 0U; k < 8U; ++k) peer_only_ids[std::size_t{r} * 8U + k] = (r + k) % 12U;
+        }
+        Buffer d_peer_ids(peer_only_ids.size() * 4ULL);
+        d_peer_ids.upload(peer_only_ids.data(), d_peer_ids.bytes);
+        const w4::ExpertRange r1_range{12U, 24U, E};
+        for (bool compact : {true, false}) {
+            d_pout.upload(nan_pout.data(), d_pout.bytes);
+            d_raw_got.upload(sentinel.data(), d_raw_got.bytes);
+            hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st zero-owned");
+            w4::DecodeUnionArgs ua{};
+            ua.bank = &owned_r1;
+            ua.input = static_cast<const float*>(d_in.p);
+            ua.routes = static_cast<const unsigned*>(d_peer_ids.p);
+            ua.rows = R;
+            ua.top_k = 8U;
+            ua.swiglu_limit = swiglu_limit;
+            ua.tok_a8 = {static_cast<std::int8_t*>(d_tc.p), static_cast<float*>(d_td.p), static_cast<std::int32_t*>(d_ts.p)};
+            ua.pout = static_cast<float*>(d_pout.p);
+            ua.inner_a8 = {static_cast<std::int8_t*>(d_ic.p), static_cast<float*>(d_id.p), static_cast<std::int32_t*>(d_is.p)};
+            ua.rawdots = static_cast<float*>(d_raw_got.p);
+            ua.plan_buf = d_plan.p;
+            ua.plan_bytes = plan_b;
+            ua.compact_plan = compact;
+            ua.gate_status = static_cast<unsigned*>(d_st.p);
+            ua.down_status = static_cast<unsigned*>(d_st.p) + 1U;
+            ua.expert_range = r1_range;
+            hip_ok(w4::enqueue_decode_w4a8_union(ua, s), "ep2 zero-owned union");
+            hip_ok(hipStreamSynchronize(s), "ep2 zero-owned sync");
+            unsigned st_h[2] = {};
+            hip_ok(hipMemcpy(st_h, d_st.p, 8U, hipMemcpyDeviceToHost), "read st zero-owned");
+            expect(st_h[0] == 0U && st_h[1] == 0U, "EP2 zero-owned rank: status == 0");
+            const auto got = d_raw_got.host_floats();
+            bool intact = true;
+            for (std::size_t i = 0U; i < std::size_t{R} * 8U * L; ++i) {
+                if (std::bit_cast<std::uint32_t>(got[i]) != sentinel_bits) { intact = false; break; }
+            }
+            expect(intact, "EP2 zero-owned rank: rawdots sentinel preserved");
+        }
+    }
+
+    // 6) Fail-closed invalid global route (>= total_experts) & synchronous host rejection of bad ExpertRange.
+    {
+        auto bad_ids = h_ids;
+        bad_ids[0] = E;
+        d_ids.upload(bad_ids.data(), d_ids.bytes);
+        const w4::ExpertRange r1_range{12U, 24U, E};
+
+        // Host guard rejects malformed ExpertRange synchronously.
+        w4::DecodeRowArgs bad_ra{};
+        bad_ra.bank = &owned_r1;
+        bad_ra.input = static_cast<const float*>(d_in.p);
+        bad_ra.routes = static_cast<const unsigned*>(d_ids.p);
+        bad_ra.top_k = K;
+        bad_ra.tok_a8 = {static_cast<std::int8_t*>(d_tc.p), static_cast<float*>(d_td.p), static_cast<std::int32_t*>(d_ts.p)};
+        bad_ra.pout = static_cast<float*>(d_pout.p);
+        bad_ra.inner_a8 = {static_cast<std::int8_t*>(d_ic.p), static_cast<float*>(d_id.p), static_cast<std::int32_t*>(d_is.p)};
+        bad_ra.rawdots = static_cast<float*>(d_raw_got.p);
+        bad_ra.gate_status = static_cast<unsigned*>(d_st.p);
+        bad_ra.down_status = static_cast<unsigned*>(d_st.p) + 1U;
+        bad_ra.expert_range = {10U, 24U, E};  // 14 != owned_r1.experts (12)
+        expect(w4::enqueue_decode_w4a8_row(bad_ra, s) == hipErrorInvalidValue,
+               "EP2 decode row rejects mismatched ExpertRange");
+
+        // Device fail-closed on global route >= total_experts (row & union).
+        bad_ra.expert_range = r1_range;
+        d_raw_got.upload(sentinel.data(), d_raw_got.bytes);
+        hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st bad ep2 row");
+        hip_ok(w4::enqueue_decode_w4a8_row(bad_ra, s), "bad ep2 row");
+        hip_ok(hipStreamSynchronize(s), "bad ep2 row sync");
+        unsigned st_h[2] = {};
+        hip_ok(hipMemcpy(st_h, d_st.p, 8U, hipMemcpyDeviceToHost), "read st bad ep2 row");
+        expect((st_h[0] & w4::kInvalidRouteFlag) != 0U && (st_h[1] & w4::kInvalidRouteFlag) != 0U,
+               "EP2 row flags invalid global route and propagates to down_status");
+
+        for (bool compact : {true, false}) {
+            d_raw_got.upload(sentinel.data(), d_raw_got.bytes);
+            hip_ok(hipMemsetAsync(d_st.p, 0, 8U, s), "clear st bad ep2 union");
+            w4::DecodeUnionArgs ua{};
+            ua.bank = &owned_r1;
+            ua.input = static_cast<const float*>(d_in.p);
+            ua.routes = static_cast<const unsigned*>(d_ids.p);
+            ua.rows = R;
+            ua.top_k = K;
+            ua.swiglu_limit = swiglu_limit;
+            ua.tok_a8 = bad_ra.tok_a8;
+            ua.pout = bad_ra.pout;
+            ua.inner_a8 = bad_ra.inner_a8;
+            ua.rawdots = bad_ra.rawdots;
+            ua.plan_buf = d_plan.p;
+            ua.plan_bytes = plan_b;
+            ua.compact_plan = compact;
+            ua.gate_status = static_cast<unsigned*>(d_st.p);
+            ua.down_status = static_cast<unsigned*>(d_st.p) + 1U;
+            ua.expert_range = r1_range;
+            hip_ok(w4::enqueue_decode_w4a8_union(ua, s), "bad ep2 union");
+            hip_ok(hipStreamSynchronize(s), "bad ep2 union sync");
+            hip_ok(hipMemcpy(st_h, d_st.p, 8U, hipMemcpyDeviceToHost), "read st bad ep2 union");
+            expect((st_h[0] & w4::kInvalidRouteFlag) != 0U && (st_h[1] & w4::kInvalidRouteFlag) != 0U,
+                   std::string("EP2 union (compact=") + (compact ? "1" : "0") +
+                       ") flags invalid global route and propagates to down_status");
+            const auto got = d_raw_got.host_floats();
+            bool intact = true;
+            for (std::size_t i = 0U; i < sentinel.size(); ++i) {
+                if (std::bit_cast<std::uint32_t>(got[i]) != sentinel_bits) { intact = false; break; }
+            }
+            expect(intact, "EP2 invalid global route bails early (rawdots sentinel preserved)");
+        }
+    }
+
+    std::cout << "W4A8 EP2 expert-range sharding (view + owned D2D copy, row + union, 0-ULP parity): PASS\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1375,6 +1731,9 @@ int main(int argc, char** argv) {
 
         // Carbon b2b1babb P3-2 grid.z / grid.y <= 65535U guards & kNonFiniteFlag / down_status propagation
         test_w4a8_grid_guards_and_status_propagation(rng, s);
+
+        // EP2 expert-range sharding helper (view slice + owned compact copy, 0-ULP parity vs unsharded bank)
+        test_w4a8_ep2_expert_range_shard(rng, s);
 
         if (do_bench) run_bench(rng, s);
 
