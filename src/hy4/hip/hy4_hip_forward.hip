@@ -561,6 +561,7 @@ struct Forward::Impl {
         const float* input;
         bool expert_union;
         std::uint32_t world = 1U;
+        bool ar85 = false;
         bool operator==(const VrowsGraphKey&) const = default;
     };
     using VrowsGraphs = strix::serve::ForwardGraphs<VrowsGraphKey, 2U * strix::exec::kWidthGraphCacheEntries>;
@@ -591,10 +592,22 @@ struct Forward::Impl {
         bool bf16 = true;
         strix::pair::WireRing<std::uint16_t> wire;
         std::uint16_t* rows_wire = nullptr;  // the wire of the last tp_rows_swap (its tp_rows_place reads it)
-        // opt-in INT8_G256 wire (strix/pair/int8_g256_wire.hpp; STRIX_TP2_WIRE_INT8=1; default off to keep exact BF16 wire)
+        // opt-in INT8_G256 wire (strix/pair/int8_g256_wire.hpp; STRIX_TP2_WIRE_INT8 / STRIX_TP_INT8_WIRE / TURBO)
         bool int8_wire = false;
         strix::pair::WireRing<std::uint32_t> wire_i8;
         std::uint32_t* rows_wire_i8 = nullptr;
+        // TP2 Push-2 85-collective column-split AllReduce plan (STRIX_HY4_TP_ALLREDUCE85 / TURBO; 128 -> 85 collectives).
+        struct ColSplitWeight {
+            const std::uint8_t* p = nullptr;
+            std::uint32_t in_cols = 0;
+            std::uint32_t out_rows = 0;
+        };
+        htp::AllReduce85Plan ar85{};
+        std::vector<ColSplitWeight> ar85_attn_out;
+        std::vector<ColSplitWeight> ar85_ffn_down;
+        float* ar85_f32 = nullptr;
+        strix::pair::WireRing<std::uint32_t> ar85_i8;
+        float* trw = nullptr;
         // Split TP2 verify head for greedy passes (STRIX_HY4_TP_VERIFY_SPLIT_HEAD, default on; both ranks must agree).
         bool verify_split_head = true;
         // Segmented HIP graphs around TP2 collective boundaries (STRIX_HY4_TP_WIDTH_GRAPHS, default on; 0 rollback).
@@ -2129,6 +2142,105 @@ struct Forward::Impl {
         if (tp.bf16) return strix::pair::bf16_wire::wire_bytes(per_rank);
         return per_rank * 4U;
     }
+    [[nodiscard]] std::size_t tp_ar85_bytes(std::uint32_t R) const noexcept {
+        return tp_join_bytes(std::size_t{R} * c.hidden);
+    }
+    [[nodiscard]] std::size_t tp_ar85_layer_bytes(std::uint32_t R, std::uint32_t layer) const noexcept {
+        const std::size_t base = tp_ar85_bytes(R);
+        if (tp_engram_ex.active && htp::engram_exchange_pair_at_layer(tp_engram_ex.plan, layer) >= 0) {
+            return htp::make_piggyback_layout(base, tp_engram_ex.ord_bytes).slot_bytes;
+        }
+        return base;
+    }
+    void linear_col_split(const Tp::ColSplitWeight& cw, const float* x, std::uint32_t R, float* y, bool round = true) {
+        if (R == 1U) linear(cw.p, 8U, x, cw.in_cols, cw.out_rows, y, round);
+        else linear_vrows_w(cw.p, 8U, x, cw.in_cols, cw.out_rows, R, y, round, nullptr);
+    }
+    // TP2 Push-2 [R, hidden] AllReduce (rank0 + rank1 -> BF16-rounded dst) with optional L0/L10 Engram piggyback.
+    void tp_allreduce_hidden(const float* local_partial, float* dst, std::uint32_t R, int engram_layer = -1,
+                             std::size_t next_bytes = 0U) {
+        const std::size_t elems = std::size_t{R} * c.hidden;
+        const int pair = (engram_layer >= 0 && tp_engram_ex.active)
+                             ? htp::engram_exchange_pair_at_layer(tp_engram_ex.plan, static_cast<std::uint32_t>(engram_layer))
+                             : -1;
+        if (pair >= 0) {
+            const std::uint32_t local_ord = htp::engram_local_ordinal_for_pair(static_cast<std::uint32_t>(pair), tp.rank);
+            const std::uint32_t peer_ord = htp::engram_peer_ordinal_for_pair(static_cast<std::uint32_t>(pair), tp.rank);
+            if (tp_engram_ex.job != nullptr) {
+                if (const auto wseq = tp_engram_ex.job->wait_seq(local_ord); wseq != 0U) {
+                    engram_ready->wait_on_stream(s, wseq);
+                    tp_engram_ex.waited_mask |= (1U << local_ord);
+                }
+            }
+            const auto layout = htp::make_piggyback_layout(tp_ar85_bytes(R), tp_engram_ex.ord_bytes);
+            std::uint8_t* const pbuf = tp_engram_wire_next(layout.slot_bytes);
+            std::uint8_t* const slot_mine = pbuf + std::size_t{tp.rank} * layout.slot_bytes;
+            std::uint8_t* const slot_peer = pbuf + std::size_t{1U - tp.rank} * layout.slot_bytes;
+            if (tp.int8_wire) {
+                namespace xiw = strix::xport::int8_g256_wire;
+                check(xiw::enqueue_pack_rows(local_partial, reinterpret_cast<std::uint32_t*>(slot_mine), R, c.hidden, s),
+                      "tp ar85 engram piggyback int8 pack");
+            } else if (tp.bf16) {
+                check(xbw::enqueue_pack(local_partial, reinterpret_cast<std::uint16_t*>(slot_mine), elems, flag, s),
+                      "tp ar85 engram piggyback bf16 pack");
+            } else {
+                check(hipMemcpyAsync(slot_mine, local_partial, layout.payload_bytes, hipMemcpyDeviceToDevice, s),
+                      "tp ar85 engram piggyback f32 pack");
+            }
+            check(hipMemcpyAsync(slot_mine + layout.engram_offset, tp_engram_ex.local_host[local_ord],
+                                 layout.engram_bytes, hipMemcpyHostToDevice, s),
+                  "tp ar85 engram piggyback upload");
+            strix::xport::tp_join_exec::swap(tp.gather, s, pbuf, layout.slot_bytes, layout.slot_bytes, tp.calls, next_bytes);
+            if (tp.int8_wire) {
+                namespace xiw = strix::xport::int8_g256_wire;
+                check(xiw::enqueue_sum_rows(reinterpret_cast<const std::uint32_t*>(pbuf),
+                                            reinterpret_cast<const std::uint32_t*>(pbuf + layout.slot_bytes),
+                                            dst, R, c.hidden, s),
+                      "tp ar85 engram piggyback int8 sum");
+            } else if (tp.bf16) {
+                check(xbw::enqueue_place({reinterpret_cast<const std::uint16_t*>(pbuf), layout.slot_bytes / 2U, 0U,
+                                          elems, elems, 1U, tp.ar85_f32, 2U * elems},
+                                         s),
+                      "tp ar85 engram piggyback bf16 widen");
+                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(
+                    nullptr, tp.ar85_f32, tp.ar85_f32 + elems, dst, R, s);
+            } else {
+                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(
+                    nullptr, reinterpret_cast<const float*>(pbuf),
+                    reinterpret_cast<const float*>(pbuf + layout.slot_bytes), dst, R, s);
+            }
+            check(hipMemcpyAsync(tp.engram_remote + std::size_t{peer_ord} * tp.engram_remote_stride,
+                                 slot_peer + layout.engram_offset, layout.engram_bytes, hipMemcpyDeviceToDevice, s),
+                  "tp ar85 engram piggyback store peer");
+            tp_engram_ex.exchanged_mask |= (1U << peer_ord);
+            return;
+        }
+        if (tp.int8_wire) {
+            const std::size_t slot_words = strix::pair::int8_g256_wire::aligned_slot_words(elems);
+            std::uint32_t* const wbuf = tp.ar85_i8.next(slot_words);
+            strix::xport::tp_join_exec::allreduce_int8_g256_wire(
+                tp.gather, s, local_partial, dst, wbuf, R, c.hidden, tp.rank, tp.calls,
+                [](hipError_t e, const char* what) { check(e, what); }, next_bytes);
+            return;
+        }
+        if (tp.bf16) {
+            std::uint16_t* const wbuf = tp_wire(elems);
+            check(xbw::enqueue_pack(local_partial, wbuf + std::size_t{tp.rank} * elems, elems, flag, s), "tp ar85 bf16 pack");
+            const std::size_t bytes = bf16_wire::wire_bytes(elems);
+            strix::xport::tp_join_exec::swap(tp.gather, s, wbuf, bytes, bytes, tp.calls, next_bytes);
+            check(xbw::enqueue_place({wbuf, elems, 0U, elems, elems, 1U, tp.ar85_f32, 2U * elems}, s),
+                  "tp ar85 bf16 widen");
+            strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(
+                nullptr, tp.ar85_f32, tp.ar85_f32 + elems, dst, R, s);
+            return;
+        }
+        float* const tmp = tp.ar85_f32;
+        check(hipMemcpyAsync(tmp + std::size_t{tp.rank} * elems, local_partial, elems * sizeof(float), hipMemcpyDeviceToDevice, s),
+              "tp ar85 f32 copy");
+        strix::xport::tp_join_exec::swap(tp.gather, s, tmp, elems * sizeof(float), elems * sizeof(float), tp.calls, next_bytes);
+        strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(
+            nullptr, tmp, tmp + elems, dst, R, s);
+    }
     std::uint8_t* tp_engram_wire_next(std::size_t slot_bytes) {
         if (slot_bytes > tp.engram_wire_slot)
             throw std::logic_error("hy4 hip forward: tp engram piggyback larger than its slot");
@@ -2214,15 +2326,21 @@ struct Forward::Impl {
     }
     void allocate_tp() {
         const std::size_t m = htp::moe(0U, c.top_k, c.latent, c.shared_ff).slot;
+        const std::size_t max_rows = std::max<std::size_t>(1U, vr.max);
+        const std::size_t ar_elems = max_rows * std::size_t{c.hidden};
         if (tp.moe == nullptr) tp.moe = alloc<float>(2U * m);
-        if (tp.pick == nullptr) tp.pick = alloc<float>(4U * std::max<std::size_t>(1U, vr.max));
+        if (tp.pick == nullptr) tp.pick = alloc<float>(4U * max_rows);
         if (vr.max != 0U && tp.rows == nullptr) {  // the largest join of a verify pass, per rank: o, f, dense act, MoE slot
             tp.rows_slot = std::size_t{vr.max} * std::max({std::size_t{32U} * c.v_head, std::size_t{c.hidden} / 2U,
                                                              std::size_t{c.dense_ff} / 2U, m});
             tp.rows = alloc<float>(4U * tp.rows_slot);
             tp.tids = alloc<std::uint32_t>(std::size_t{vr.max} * c.top_k);
         }
-        const std::size_t wire_slot = std::max({tp.rows_slot, std::size_t{32U} * c.v_head, std::size_t{c.hidden} / 2U, std::size_t{c.dense_ff} / 2U, m});
+        if (vr.max != 0U && tp.trw == nullptr) {
+            tp.trw = alloc<float>(std::size_t{vr.max} * (c.top_k / 2U));
+        }
+        const std::size_t wire_slot = std::max({tp.rows_slot, ar_elems, std::size_t{32U} * c.v_head,
+                                                std::size_t{c.hidden} / 2U, std::size_t{c.dense_ff} / 2U, m});
         if (tp.wire.base() == nullptr) {  // the largest bf16 join: a verify pass's (rows_slot) or a step's (o, f, dense act, MoE)
             tp.wire.bind(alloc<std::uint16_t>(4U * wire_slot), wire_slot);
         }
@@ -2230,8 +2348,14 @@ struct Forward::Impl {
             const std::size_t i8_slot = strix::pair::int8_g256_wire::wire_words(wire_slot);
             tp.wire_i8.bind(alloc<std::uint32_t>(4U * i8_slot), i8_slot);
         }
+        if (tp.ar85.active) {
+            if (tp.ar85_f32 == nullptr) tp.ar85_f32 = alloc<float>(2U * ar_elems);
+            if (tp.int8_wire && tp.ar85_i8.base() == nullptr) {
+                const std::size_t ar_i8_slot = strix::pair::int8_g256_wire::aligned_slot_words(ar_elems);
+                tp.ar85_i8.bind(alloc<std::uint32_t>(4U * ar_i8_slot), ar_i8_slot);
+            }
+        }
         if (tp.engram_shard && !c.engram_layers.empty()) {
-            const std::size_t max_rows = std::max<std::size_t>(1U, vr.max);
             const std::size_t max_ord_bytes = max_rows * std::size_t{c.engram_heads()} * engram_raw_row_bytes();
             const std::size_t max_base_bytes = wire_slot * 4U;
             const auto layout = htp::make_piggyback_layout(max_base_bytes, max_ord_bytes);
@@ -2244,6 +2368,59 @@ struct Forward::Impl {
                 tp.engram_remote = alloc<std::uint8_t>(c.engram_layers.size() * tp.engram_remote_stride);
             }
         }
+    }
+    bool ar85_weights_compatible() const {
+        for (std::uint32_t l = 0; l < c.layers; ++l) {
+            const std::string ao = blk(l, "attn_output.weight");
+            const std::string fd = blk(l, c.dense[l] != 0U ? "ffn_down.weight" : "ffn_down_shexp.weight");
+            if (rot_dense.count(ao) != 0U || rot_dense.count(fd) != 0U) return false;
+            const auto ito = w.find(ao), itd = w.find(fd);
+            if (ito == w.end() || itd == w.end()) return false;
+            if (ito->second.type != 8U || itd->second.type != 8U) return false;
+            const auto& lp = tp.ar85.layer_splits[l];
+            if (ito->second.bytes != lp.attn_output.full_bytes() || itd->second.bytes != lp.ffn_down.full_bytes())
+                return false;
+        }
+        return true;
+    }
+    void build_ar85_col_splits() {
+        if (!tp.ar85.active || !tp.ar85_attn_out.empty()) return;
+        tp.ar85_attn_out.resize(c.layers);
+        tp.ar85_ffn_down.resize(c.layers);
+        const auto slice_one = [&](const std::string& name, const htp::Q8_0ColSplit& sp) -> Tp::ColSplitWeight {
+            const auto& tw = t(name);
+            auto* dst = alloc<std::uint8_t>(static_cast<std::size_t>(sp.shard_bytes()));
+            check(hipMemcpy2DAsync(dst, sp.row_bytes, tw.p + sp.row_byte_offset, sp.full_row_bytes, sp.row_bytes,
+                                   sp.out_rows, hipMemcpyDeviceToDevice, s),
+                  "ar85 q8 col split copy");
+            if (const auto* orig_q6 = strix::q6p::find(tw.p);
+                orig_q6 != nullptr && orig_q6->kind == strix::q6p::Kind::q6p32 &&
+                orig_q6->rows == sp.out_rows && orig_q6->cols == sp.in_cols &&
+                (sp.col_first % 256U) == 0U && (sp.col_count % 256U) == 0U) {
+                const std::size_t q6_full_row = (sp.in_cols / 32U) * 26U;
+                const std::size_t q6_slice_row = (sp.col_count / 32U) * 26U;
+                const std::size_t q6_slice_off = (sp.col_first / 32U) * 26U;
+                const std::size_t q6_bytes = sp.out_rows * q6_slice_row;
+                void* d_q6 = nullptr;
+                check(hipMalloc(&d_q6, q6_bytes), "ar85 q6 col split alloc");
+                q6.copies.emplace_back(dst, d_q6);
+                check(hipMemcpy2DAsync(d_q6, q6_slice_row, orig_q6->base + q6_slice_off, q6_full_row, q6_slice_row,
+                                       sp.out_rows, hipMemcpyDeviceToDevice, s),
+                      "ar85 q6 col split copy");
+                strix::q6p::register_tensor(
+                    dst, {static_cast<const unsigned char*>(d_q6), static_cast<std::uint32_t>(sp.out_rows),
+                          static_cast<std::uint32_t>(sp.col_count), strix::q6p::Kind::q6p32, orig_q6->lossy,
+                          orig_q6->replace_decode_windows});
+                q6.sources.insert(dst);
+            }
+            return {dst, static_cast<std::uint32_t>(sp.col_count), static_cast<std::uint32_t>(sp.out_rows)};
+        };
+        for (std::uint32_t l = 0; l < c.layers; ++l) {
+            const auto& lp = tp.ar85.layer_splits[l];
+            tp.ar85_attn_out[l] = slice_one(blk(l, "attn_output.weight"), lp.attn_output);
+            tp.ar85_ffn_down[l] = slice_one(blk(l, lp.dense ? "ffn_down.weight" : "ffn_down_shexp.weight"), lp.ffn_down);
+        }
+        check(hipStreamSynchronize(s), "ar85 col split sync");
     }
 
     void sync_time(double& slot, std::chrono::steady_clock::time_point& mark) {
@@ -2622,10 +2799,16 @@ struct Forward::Impl {
             linear_groups(vb.p + h0 * vb_head, vb.type, vb_head, Hs, nullptr, Hs, olat + l0, kl, kl, vd, o + v0, vd);
         glu::launch_epilogue<glu::Round::bf16>(o + v0, nullptr, Hs * vd, std::size_t{Hs} * vd, o + v0, s);
         glu::launch_sigmoid_gate<glu::DeclaredExp, glu::Round::bf16>(o + v0, gate + v0, std::size_t{Hs} * vd, o + v0, s);
-        const auto fr = share(c.hidden);
-        if (par) tp_join(o, std::size_t{Hs} * vd, fr.count);  // o = [rank 0 heads | rank 1 heads]: the one-node o
-        linear_rows(blk(l, "attn_output.weight"), o, H * vd, c.hidden, fr, f);
-        if (par) tp_join(f, fr.count);
+        const bool ar85 = par && tp.ar85.active && l < c.layers;
+        if (ar85) {
+            linear_col_split(tp.ar85_attn_out[l], o + v0, 1U, f);
+            tp_allreduce_hidden(f, f, 1U, -1, tp_ar85_layer_bytes(1U, l));
+        } else {
+            const auto fr = share(c.hidden);
+            if (par) tp_join(o, std::size_t{Hs} * vd, fr.count);  // o = [rank 0 heads | rank 1 heads]: the one-node o
+            linear_rows(blk(l, "attn_output.weight"), o, H * vd, c.hidden, fr, f);
+            if (par) tp_join(f, fr.count);
+        }
         norm(f, t(blk(l, "post_attention_norm.weight")).f(), c.hidden, c.rms_eps, f);
         check(hipGetLastError(), "attention launch");
     }
@@ -2690,6 +2873,7 @@ struct Forward::Impl {
     void ffn(std::uint32_t l) {  // xn -> f (with enable_tp: this rank's rows / slots, joined with the peer's)
         const std::uint32_t h = c.hidden;
         const bool par = tp.world == 2U;
+        const bool ar85 = par && tp.ar85.active && l < c.layers;
         if (dense_of(l)) {
             const auto fr = share(c.dense_ff), hr = share(h);
             if (!par) {  // one node: gate / up -> act in one launch (ffn_input_group)
@@ -2699,15 +2883,21 @@ struct Forward::Impl {
                 linear_rows(blk(l, "ffn_up.weight"), xn, h, c.dense_ff, fr, up);
                 glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + fr.first, up + fr.first, fr.count, glu::no_clamp, act + fr.first, s);
             }
-            if (par) {
-                const bool piggy_down =
-                    tp_engram_ex.active && htp::engram_exchange_pair_at_layer(tp_engram_ex.plan, l) >= 0;
-                const std::size_t down_next_bytes =
-                    piggy_down ? htp::make_piggyback_layout(tp_join_bytes(hr.count), tp_engram_ex.ord_bytes).slot_bytes : 0U;
-                tp_join(act, fr.count, hr.count, down_next_bytes);
+            if (ar85) {
+                linear_col_split(tp.ar85_ffn_down[l], act + fr.first, 1U, f);
+                const std::size_t next_b = (l + 1U < last) ? tp_ar85_bytes(1U) : 0U;
+                tp_allreduce_hidden(f, f, 1U, static_cast<int>(l), next_b);
+            } else {
+                if (par) {
+                    const bool piggy_down =
+                        tp_engram_ex.active && htp::engram_exchange_pair_at_layer(tp_engram_ex.plan, l) >= 0;
+                    const std::size_t down_next_bytes =
+                        piggy_down ? htp::make_piggyback_layout(tp_join_bytes(hr.count), tp_engram_ex.ord_bytes).slot_bytes : 0U;
+                    tp_join(act, fr.count, hr.count, down_next_bytes);
+                }
+                linear_rows(blk(l, "ffn_down.weight"), act, c.dense_ff, h, hr, f);
+                if (par) tp_join_layer(f, hr.count, l);
             }
-            linear_rows(blk(l, "ffn_down.weight"), act, c.dense_ff, h, hr, f);
-            if (par) tp_join_layer(f, hr.count, l);
         } else {
             linear(blk(l, "ffn_gate_inp.weight"), xn, h, c.experts, rlog, false);
             strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(rlog, t(blk(l, "exp_probs_b.bias")).f(), ids, rw, 1U, s);
@@ -2727,7 +2917,7 @@ struct Forward::Impl {
             htp::MoeLayout m;
             m.slots = c.top_k;
             if (par) m = htp::moe(tp.rank, c.top_k, c.latent, c.shared_ff);
-            float* const raw = par ? tp.moe + m.raw_mine : rawdots;
+            float* const raw = (par && !ar85) ? tp.moe + m.raw_mine : rawdots;
             const std::uint32_t* const sid = ids + m.slot_first;
             const std::uint64_t K = m.slots, L = c.latent;
             if (!par && rot_moe_active(l)) {
@@ -2772,31 +2962,52 @@ struct Forward::Impl {
                     a8::enqueue_down_rawdots(dq, db, s);
                 }
             }
-            // each expert's down Linear output is its bf16 rounding: read so by the combine (decode_fuse, one launch fewer;
-            // under tensor parallelism the peer's slots arrive unrounded and are rounded on the same read) or stored here.
-            // The exact bfloat16 TP-join wire carries only bfloat16 words: a TP rank rounds its slots before the join
-            // (the combine's rounding of a bfloat16 value is the identity: same bits as one node).
-            if (!decode_fuse || (par && tp.bf16 && !tp.int8_wire)) glu::launch_epilogue<glu::Round::bf16>(raw, nullptr, L, K * L, raw, s);
-            if (par) {  // shared gate/up rows of this rank into its slot, one join, the activation halves into act
+            if (ar85) {
+                // AllReduce85Plan: local 8-slot pre-combine + routed_up + column-split shared_down -> 1 [1, hidden] AllReduce.
+                if (decode_fuse)
+                    strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, 8U, 1536U>(
+                        rw + m.slot_first, raw, nullptr, acc, 1U, s);
+                else {
+                    glu::launch_epilogue<glu::Round::bf16>(raw, nullptr, L, K * L, raw, s);
+                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 8U, 1536U>(
+                        rw + m.slot_first, raw, nullptr, acc, 1U, s);
+                }
+                linear(blk(l, "ffn_routed_up.weight"), acc, c.latent, h, routed);
                 const auto sr = share(c.shared_ff);
                 linear_rows(blk(l, "ffn_gate_shexp.weight"), xn, h, c.shared_ff, sr, g);
                 linear_rows(blk(l, "ffn_up_shexp.weight"), xn, h, c.shared_ff, sr, up);
-                glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + sr.first, up + sr.first, sr.count, glu::no_clamp,
-                                                                      tp.moe + m.act_mine, s);
-                tp_join_layer(tp.moe, m.slot, l);
-                check(hipMemcpy2DAsync(act, sr.count * 4U, tp.moe + m.act_first, m.act_pitch * 4U, sr.count * 4U, 2U,
-                                       hipMemcpyDeviceToDevice, s),
-                      "shared activation join");
+                glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + sr.first, up + sr.first, sr.count, glu::no_clamp, act, s);
+                linear_col_split(tp.ar85_ffn_down[l], act, 1U, shared);
+                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(nullptr, routed, shared, f, 1U, s);
+                const std::size_t next_b = (l + 1U < last) ? tp_ar85_bytes(1U) : 0U;
+                tp_allreduce_hidden(f, f, 1U, static_cast<int>(l), next_b);
+            } else {
+                // each expert's down Linear output is its bf16 rounding: read so by the combine (decode_fuse, one launch fewer;
+                // under tensor parallelism the peer's slots arrive unrounded and are rounded on the same read) or stored here.
+                // The exact bfloat16 TP-join wire carries only bfloat16 words: a TP rank rounds its slots before the join
+                // (the combine's rounding of a bfloat16 value is the identity: same bits as one node).
+                if (!decode_fuse || (par && tp.bf16 && !tp.int8_wire)) glu::launch_epilogue<glu::Round::bf16>(raw, nullptr, L, K * L, raw, s);
+                if (par) {  // shared gate/up rows of this rank into its slot, one join, the activation halves into act
+                    const auto sr = share(c.shared_ff);
+                    linear_rows(blk(l, "ffn_gate_shexp.weight"), xn, h, c.shared_ff, sr, g);
+                    linear_rows(blk(l, "ffn_up_shexp.weight"), xn, h, c.shared_ff, sr, up);
+                    glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + sr.first, up + sr.first, sr.count, glu::no_clamp,
+                                                                          tp.moe + m.act_mine, s);
+                    tp_join_layer(tp.moe, m.slot, l);
+                    check(hipMemcpy2DAsync(act, sr.count * 4U, tp.moe + m.act_first, m.act_pitch * 4U, sr.count * 4U, 2U,
+                                           hipMemcpyDeviceToDevice, s),
+                          "shared activation join");
+                }
+                if (decode_fuse)
+                    strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
+                        rw, par ? tp.moe + m.raw_all : rawdots, nullptr, acc, 1U, s);
+                else
+                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
+                        rw, par ? tp.moe + m.raw_all : rawdots, nullptr, acc, 1U, s);
+                linear(blk(l, "ffn_routed_up.weight"), acc, c.latent, h, routed);
+                linear(blk(l, "ffn_down_shexp.weight"), act, c.shared_ff, h, shared);
+                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(nullptr, routed, shared, f, 1U, s);
             }
-            if (decode_fuse)
-                strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
-                    rw, par ? tp.moe + m.raw_all : rawdots, nullptr, acc, 1U, s);
-            else
-                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
-                    rw, par ? tp.moe + m.raw_all : rawdots, nullptr, acc, 1U, s);
-            linear(blk(l, "ffn_routed_up.weight"), acc, c.latent, h, routed);
-            linear(blk(l, "ffn_down_shexp.weight"), act, c.shared_ff, h, shared);
-            strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(nullptr, routed, shared, f, 1U, s);
         }
         norm(f, t(blk(l, "post_ffw_norm.weight")).f(), h, c.rms_eps, f);
         check(hipGetLastError(), "ffn launch");
@@ -2820,8 +3031,23 @@ struct Forward::Impl {
             check(hipGetLastError(), "ffn launch");
             check(hcc::enqueue_expand<kSub>(hcc::SubSum{f, nullptr, nullptr}, x0, mix, 1U, h, x1, s), "hc expand");
         };
+        const bool ar85 = tp.ar85.active && l < c.layers;
         if (dense_of(l)) {
             const auto fr = share(c.dense_ff), hr = share(h);
+            if (ar85) {
+                run_vrows_stage(programs, pre_stage, [&] {
+                    hc_in();
+                    linear_rows(blk(l, "ffn_gate.weight"), xn, h, c.dense_ff, fr, g);
+                    linear_rows(blk(l, "ffn_up.weight"), xn, h, c.dense_ff, fr, up);
+                    glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + fr.first, up + fr.first, fr.count,
+                                                                           glu::no_clamp, act + fr.first, s);
+                    linear_col_split(tp.ar85_ffn_down[l], act + fr.first, 1U, f);
+                });
+                const std::size_t next_b = (l + 1U < last) ? tp_ar85_bytes(1U) : 0U;
+                tp_allreduce_hidden(f, f, 1U, static_cast<int>(l), next_b);
+                run_vrows_stage(programs, post_stage, hc_out);
+                return;
+            }
             run_vrows_stage(programs, pre_stage, [&] {
                 hc_in();
                 linear_rows(blk(l, "ffn_gate.weight"), xn, h, c.dense_ff, fr, g);
@@ -2856,7 +3082,7 @@ struct Forward::Impl {
             const auto dev = [](const void* p, std::uint64_t bytes) {
                 return a8::DeviceBytes{reinterpret_cast<std::uintptr_t>(p), bytes};
             };
-            float* const raw = tp.moe + m.raw_mine;
+            float* const raw = ar85 ? rawdots : (tp.moe + m.raw_mine);
             const std::uint32_t* const sid = ids + m.slot_first;
             const std::uint64_t K = m.slots, L = c.latent;
             if (wg.type == kTypeBf16 || wg.type == 8U) {
@@ -2900,13 +3126,38 @@ struct Forward::Impl {
                     a8::enqueue_down_rawdots(dq, db, s);
                 }
             }
-            if (!decode_fuse || (tp.bf16 && !tp.int8_wire))
-                glu::launch_epilogue<glu::Round::bf16>(raw, nullptr, L, K * L, raw, s);
-            linear_rows(blk(l, "ffn_gate_shexp.weight"), xn, h, c.shared_ff, sr, g);
-            linear_rows(blk(l, "ffn_up_shexp.weight"), xn, h, c.shared_ff, sr, up);
-            glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + sr.first, up + sr.first, sr.count,
-                                                                   glu::no_clamp, tp.moe + m.act_mine, s);
+            if (ar85) {
+                if (decode_fuse)
+                    strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, 8U, 1536U>(
+                        rw + m.slot_first, raw, nullptr, acc, 1U, s);
+                else {
+                    glu::launch_epilogue<glu::Round::bf16>(raw, nullptr, L, K * L, raw, s);
+                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 8U, 1536U>(
+                        rw + m.slot_first, raw, nullptr, acc, 1U, s);
+                }
+                linear(blk(l, "ffn_routed_up.weight"), acc, c.latent, h, routed);
+                linear_rows(blk(l, "ffn_gate_shexp.weight"), xn, h, c.shared_ff, sr, g);
+                linear_rows(blk(l, "ffn_up_shexp.weight"), xn, h, c.shared_ff, sr, up);
+                glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + sr.first, up + sr.first, sr.count,
+                                                                       glu::no_clamp, act, s);
+                linear_col_split(tp.ar85_ffn_down[l], act, 1U, shared);
+                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(
+                    nullptr, routed, shared, f, 1U, s);
+            } else {
+                if (!decode_fuse || (tp.bf16 && !tp.int8_wire))
+                    glu::launch_epilogue<glu::Round::bf16>(raw, nullptr, L, K * L, raw, s);
+                linear_rows(blk(l, "ffn_gate_shexp.weight"), xn, h, c.shared_ff, sr, g);
+                linear_rows(blk(l, "ffn_up_shexp.weight"), xn, h, c.shared_ff, sr, up);
+                glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + sr.first, up + sr.first, sr.count,
+                                                                       glu::no_clamp, tp.moe + m.act_mine, s);
+            }
         });
+        if (ar85) {
+            const std::size_t next_b = (l + 1U < last) ? tp_ar85_bytes(1U) : 0U;
+            tp_allreduce_hidden(f, f, 1U, static_cast<int>(l), next_b);
+            run_vrows_stage(programs, post_stage, hc_out);
+            return;
+        }
         tp_join_layer(tp.moe, m.slot, l);
         run_vrows_stage(programs, post_stage, [&] {
             check(hipMemcpy2DAsync(act, sr.count * 4U, tp.moe + m.act_first, m.act_pitch * 4U, sr.count * 4U, 2U,
@@ -3867,7 +4118,7 @@ struct Forward::Impl {
         if (vrows_graphs && (tp.world == 1U || tp.width_graphs) && !timing && !strix::moe_core::route_tap_active() &&
             (!step_img || pos >= step_img->override_until)) {
             using strix::exec::WidthGraphKind;
-            programs = vrows_graphs->programs({{WidthGraphKind::decode, 1U, greedy ? 1U : 2U}, x0, false, tp.world});
+            programs = vrows_graphs->programs({{WidthGraphKind::decode, 1U, greedy ? 1U : 2U}, x0, false, tp.world, tp.ar85.active});
         }
         for (std::uint32_t l = first; l < last; ++l) {
             const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
@@ -4951,7 +5202,7 @@ std::uint64_t Forward::tensor_bytes(const std::string& name) const noexcept {
     const auto it = impl_->w.find(name);
     return it == impl_->w.end() ? 0U : it->second.bytes;
 }
-void Forward::enable_tp(std::uint32_t rank, TpGather gather) {
+void Forward::enable_tp(std::uint32_t rank, TpGather gather, bool turbo) {
     auto& im = *impl_;
     const Config& c = im.c;
     if (rank > 1U || gather.fn == nullptr) throw std::invalid_argument("hy4 hip forward: tensor parallelism needs rank 0|1 and a gather");
@@ -4971,29 +5222,56 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather) {
     (void)htp::half(c.dense_ff, rank);
     (void)htp::moe(rank, c.top_k, c.latent, c.shared_ff);
     im.screened_head.reset();
-    im.tp.int8_wire = strix::pair::int8_g256_wire::int8_wire_enabled(false);
+    im.tp.int8_wire = rows::tp_int8_wire_enabled(turbo);
+    im.tp.bf16 = strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true);
     im.tp.engram_shard = rows::tp_engram_shard_enabled();
+    const bool want_ar85 = rows::tp_allreduce85_enabled(turbo);
+    im.tp.ar85 = htp::make_allreduce_85_plan(c, rank, 2U, want_ar85);
+    if (im.tp.ar85.active && !im.ar85_weights_compatible()) {
+        im.tp.ar85 = htp::make_allreduce_85_plan(c, rank, 2U, false);
+    }
     im.allocate_tp();
+    im.build_ar85_col_splits();
     im.tp.rank = rank;
     im.tp.world = 2U;
     im.tp.gather = gather;
     im.tp.calls = 0;
     // both ranks must agree (the wire halves the message: a disagreement fails at the first gather's size check)
-    im.tp.bf16 = strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true);
     im.tp.verify_split_head = rows::tp_verify_split_head_enabled();
     im.tp.width_graphs = strix::envcfg::flag("STRIX_HY4_TP_WIDTH_GRAPHS", true);
 }
 std::uint32_t Forward::tp_gathers_per_step() const noexcept {
-    return impl_->tp.world == 2U ? htp::step_count(htp::dims_of(impl_->c)).gathers : 0U;
+    if (impl_->tp.world != 2U) return 0U;
+    if (impl_->tp.ar85.active) return impl_->tp.ar85.total_collectives;
+    return htp::step_count(htp::dims_of(impl_->c)).gathers;
+}
+bool Forward::tp_allreduce85_active() const noexcept {
+    return impl_->tp.world == 2U && impl_->tp.ar85.active;
+}
+bool Forward::tp_int8_wire_active() const noexcept {
+    return impl_->tp.world == 2U && impl_->tp.int8_wire;
 }
 std::string Forward::tp_receipt() const {
     if (impl_->tp.world != 2U) return "hy4 tp: off (one node)";
+    const auto eshard = impl_->tp_engram_shard_plan();
+    if (impl_->tp.ar85.active) {
+        const auto wb = impl_->tp.ar85.wire_budget(1U);
+        const std::uint64_t sent = impl_->tp.int8_wire ? wb.int8_total_bytes
+                                 : impl_->tp.bf16      ? wb.bf16_total_bytes
+                                                       : std::uint64_t{wb.hidden_allreduces} * wb.elems_per_allreduce * 4U + wb.head_pick_bytes;
+        return "hy4 tp: rank " + std::to_string(impl_->tp.rank) +
+               " of 2 (allreduce85 col-split attn_output/ffn_down/shexp_down, routed slots 8 + 8 local pre-combine, vocab halves" +
+               (eshard.active ? ", engram ordinal shard" : "") + "); " +
+               std::to_string(wb.collectives) + " collectives per step, " + std::to_string(sent / 1024U) +
+               " KiB sent per rank per step (joins " +
+               (impl_->tp.int8_wire ? "int8_g256 wire" : impl_->tp.bf16 ? "bf16 exact wire" : "f32") + "); " +
+               std::to_string(impl_->tp.calls) + " collectives so far";
+    }
     const auto n = htp::step_count(htp::dims_of(impl_->c));
     const std::uint64_t logits = 4U * std::uint64_t{impl_->c.vocab / 2U};  // the FP32 logits join (not BF16-rounded)
     const std::uint64_t sent = impl_->tp.int8_wire ? (n.bytes - logits) / 4U + logits
                              : impl_->tp.bf16      ? (n.bytes - logits) / 2U + logits
                                                    : n.bytes;
-    const auto eshard = impl_->tp_engram_shard_plan();
     return "hy4 tp: rank " + std::to_string(impl_->tp.rank) + " of 2 (heads, o_proj / FFN / shared rows, routed slots 8 + 8, vocab halves" +
            (eshard.active ? ", engram ordinal shard" : "") + "); " +
            std::to_string(n.gathers) + " gathers per step, " + std::to_string(sent / 1024U) + " KiB sent per rank per step (joins " +

@@ -57,6 +57,50 @@ void check_tp_verify_split_head_switch() {
     strix::env_arms::set_env(key, saved);
 }
 
+void check_tp_push2_switches() {
+    // AllReduce85Plan gate: off in EXACT/FAST (turbo=false), on in TURBO (turbo=true), exact-match override.
+    {
+        const char* key = "STRIX_HY4_TP_ALLREDUCE85";
+        const char* raw = strix::envcfg::text(key);
+        const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+        strix::env_arms::set_env(key, std::nullopt);
+        CHECK(!hb::rows::tp_allreduce85_enabled(false));
+        CHECK(hb::rows::tp_allreduce85_enabled(true));
+        strix::env_arms::set_env(key, "1");
+        CHECK(hb::rows::tp_allreduce85_enabled(false));
+        strix::env_arms::set_env(key, "0");
+        CHECK(!hb::rows::tp_allreduce85_enabled(true));
+        strix::env_arms::set_env(key, "1extra");
+        CHECK(!hb::rows::tp_allreduce85_enabled(false));
+        strix::env_arms::set_env(key, saved);
+    }
+    // INT8_G256 wire gate: STRIX_TP2_WIRE_INT8 > STRIX_TP_INT8_WIRE > turbo default (off in EXACT/FAST).
+    {
+        const char* k1 = "STRIX_TP2_WIRE_INT8";
+        const char* k2 = "STRIX_TP_INT8_WIRE";
+        const char* r1 = strix::envcfg::text(k1);
+        const char* r2 = strix::envcfg::text(k2);
+        const auto s1 = r1 ? std::optional<std::string>(r1) : std::nullopt;
+        const auto s2 = r2 ? std::optional<std::string>(r2) : std::nullopt;
+        strix::env_arms::set_env(k1, std::nullopt);
+        strix::env_arms::set_env(k2, std::nullopt);
+        CHECK(!hb::rows::tp_int8_wire_enabled(false));
+        CHECK(hb::rows::tp_int8_wire_enabled(true));
+        strix::env_arms::set_env(k2, "1");
+        CHECK(hb::rows::tp_int8_wire_enabled(false));
+        strix::env_arms::set_env(k2, "0");
+        CHECK(!hb::rows::tp_int8_wire_enabled(true));
+        // Canonical STRIX_TP2_WIRE_INT8 takes precedence over alias STRIX_TP_INT8_WIRE.
+        strix::env_arms::set_env(k1, "1");
+        CHECK(hb::rows::tp_int8_wire_enabled(false));
+        strix::env_arms::set_env(k1, "0");
+        strix::env_arms::set_env(k2, "1");
+        CHECK(!hb::rows::tp_int8_wire_enabled(true));
+        strix::env_arms::set_env(k1, s1);
+        strix::env_arms::set_env(k2, s2);
+    }
+}
+
 void check_verify_fusion_switches() {
     {
         const char* key = "STRIX_HY4_VERIFY_ATTN_GROUP";
@@ -948,6 +992,7 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::filesystem::exists(argv[1])) check_rings(strix::hy4::Config::from_gguf(argv[1]), "pack");
         check_expert_union_switch();
         check_tp_verify_split_head_switch();
+        check_tp_push2_switches();
         check_verify_fusion_switches();
         check_rows_target_device_logits();
         check_words();
