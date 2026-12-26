@@ -44,6 +44,7 @@
 #include "core/dense_linear.hpp"
 #include "core/hip_screened_head.hpp"
 #include "core/iu4_onfly.hpp"
+#include "hip/core/q8_soa_to_bf16.cuh"
 #include "hip/core/attn_splitkv_hip.cuh"
 #include "hip/core/nano_slot_kernels_hip.cuh"
 #include "models/nemochonk/flash_w4a16.cuh"
@@ -69,6 +70,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include "cuda/core/dense/q8_soa_to_bf16.cuh"
 #include "attn_core/split_decode_e4m3.cuh"
 #include "strix/moe/mxfp4_soa.hpp"
 #ifdef STRIX_NANO_USE_CUBLAS
@@ -429,21 +431,6 @@ __global__ void bf16_to_iu4_g64_soa_kernel(const std::uint16_t *__restrict__ src
 #pragma unroll
     for (unsigned j = 0; j < 32U; ++j)
         out[j] = static_cast<std::uint8_t>((unsigned(q[2U * j]) & 15U) | ((unsigned(q[2U * j + 1U]) & 15U) << 4U));
-}
-
-// On-the-fly dequant -> BF16 scratch for prefill (T > 8) WMMA hipBLAS GEMM
-__global__ void dequant_q8_0_soa_to_bf16_kernel(const std::int8_t *__restrict__ codes,
-                                                const std::uint16_t *__restrict__ scales,
-                                                std::uint16_t *__restrict__ dst,
-                                                size_t n_blocks) {
-    const size_t b = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (b >= n_blocks) return;
-    const float d = strix::core::onfly::f16_bits_to_f32(scales[b]);
-    const std::int8_t *c = codes + b * 32U;
-    std::uint16_t *o = dst + b * 32U;
-#pragma unroll
-    for (unsigned j = 0; j < 32U; ++j)
-        o[j] = f32_to_bf16_rne(d * float(c[j]));
 }
 
 // Coalesced BF16 dequant: 1 thread per uint32_t (8 nibbles -> 1 uint4 = 16B store).
@@ -851,9 +838,7 @@ __global__ void matmat_iu4_g64_soa_pair_hip_kernel(
 // ---------------------------------------------------------------------------
 // CUDA (sm_120a) in-memory Q8_0_SOA / IU4_G64_SOA converters & fast kernels
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ float cuda_f16_bits_to_f32(std::uint16_t h) {
-    return __half2float(__ushort_as_half(h));
-}
+using ::strix::cuda::core::dense::cuda_f16_bits_to_f32;
 
 __device__ __forceinline__ std::uint16_t cuda_f32_to_f16_bits(float v) {
     return __half_as_ushort(__float2half_rn(v));
@@ -863,13 +848,7 @@ __device__ __forceinline__ float cuda_dot_f4_f4(float4 a, float4 b) {
     return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
 }
 
-__device__ __forceinline__ float4 cuda_decode_i8x4(std::uint32_t packed) {
-    return make_float4(
-        float(static_cast<std::int8_t>(packed)),
-        float(static_cast<std::int8_t>(packed >> 8U)),
-        float(static_cast<std::int8_t>(packed >> 16U)),
-        float(static_cast<std::int8_t>(packed >> 24U)));
-}
+using ::strix::cuda::core::dense::cuda_decode_i8x4;
 
 __device__ __forceinline__ void cuda_decode_i4x8(std::uint32_t packed, float4 &wa, float4 &wb) {
     // Bit-exact magic-bias LOP3 + FFMA: map signed [-8,7] -> unsigned [0,15] via XOR 8,
@@ -950,31 +929,6 @@ __global__ void bf16_to_iu4_g64_soa_cuda_kernel(const std::uint16_t *__restrict_
         q1 = max(-8, min(7, q1));
         out[j] = static_cast<std::uint8_t>((unsigned(q0) & 15U) | ((unsigned(q1) & 15U) << 4U));
     }
-}
-
-// Fast coalesced vectorized on-the-fly dequant -> BF16 scratch for prefill (T > 8) cublasGemmEx BF16 Tensor Cores
-// 4 threads per 32-weight Q8_0 block: each thread reads 8 int8 (uint2) and stores 8 BF16 (uint4) coalesced.
-__global__ void dequant_q8_0_soa_to_bf16_cuda_kernel(const std::int8_t *__restrict__ codes,
-                                                     const std::uint16_t *__restrict__ scales,
-                                                     std::uint16_t *__restrict__ dst,
-                                                     size_t n_blocks) {
-    const size_t tid = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t b = tid >> 2U;
-    if (b >= n_blocks) return;
-    const float d = cuda_f16_bits_to_f32(__ldg(scales + b));
-    const uint2 cv = __ldg(reinterpret_cast<const uint2 *>(codes) + tid);
-    const float4 f0 = cuda_decode_i8x4(cv.x);
-    const float4 f1 = cuda_decode_i8x4(cv.y);
-    uint4 ov;
-    const __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(d * f0.x, d * f0.y));
-    const __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(d * f0.z, d * f0.w));
-    const __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(d * f1.x, d * f1.y));
-    const __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(d * f1.z, d * f1.w));
-    ov.x = *reinterpret_cast<const std::uint32_t *>(&b0);
-    ov.y = *reinterpret_cast<const std::uint32_t *>(&b1);
-    ov.z = *reinterpret_cast<const std::uint32_t *>(&b2);
-    ov.w = *reinterpret_cast<const std::uint32_t *>(&b3);
-    reinterpret_cast<uint4 *>(dst)[tid] = ov;
 }
 
 // 8 threads per 64-weight IU4 group: each thread reads 8 nibbles (uint32_t) and stores 8 BF16 (uint4) coalesced.
@@ -11065,7 +11019,7 @@ struct NanoRunner {
         } else if (rt.dtype == GgmlType::Q8_0_SOA) {
             const size_t n_blocks = need / 32U;
             const auto *bytes = static_cast<const std::uint8_t *>(rt.dev->p);
-            dequant_q8_0_soa_to_bf16_cuda_kernel<<<unsigned((n_blocks + 63U) / 64U), 256, 0, stream>>>(
+            ::strix::cuda::core::dense::dequant_q8_0_soa_to_bf16_cuda_kernel<<<unsigned((n_blocks + 63U) / 64U), 256, 0, stream>>>(
                 reinterpret_cast<const std::int8_t *>(bytes),
                 reinterpret_cast<const std::uint16_t *>(bytes + need), dst, n_blocks);
         }
@@ -11186,12 +11140,12 @@ struct NanoRunner {
                     const size_t n_blocks = need / 32U;
                     const auto *bytes = static_cast<const std::uint8_t *>(w);
 #ifdef __HIPCC__
-                    dequant_q8_0_soa_to_bf16_kernel<<<unsigned((n_blocks + 255U) / 256U), 256, 0, stream>>>(
+                    ::strix::hip::core::dequant_q8_0_soa_to_bf16_kernel<<<unsigned((n_blocks + 255U) / 256U), 256, 0, stream>>>(
                         reinterpret_cast<const std::int8_t *>(bytes),
                         reinterpret_cast<const std::uint16_t *>(bytes + need),
                         pf.w_bf16_tmp->p, n_blocks);
 #else
-                    dequant_q8_0_soa_to_bf16_cuda_kernel<<<unsigned((n_blocks + 63U) / 64U), 256, 0, stream>>>(
+                    ::strix::cuda::core::dense::dequant_q8_0_soa_to_bf16_cuda_kernel<<<unsigned((n_blocks + 63U) / 64U), 256, 0, stream>>>(
                         reinterpret_cast<const std::int8_t *>(bytes),
                         reinterpret_cast<const std::uint16_t *>(bytes + need),
                         pf.w_bf16_tmp->p, n_blocks);
