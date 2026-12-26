@@ -56,7 +56,8 @@ class MappedReduction {
         std::uint32_t reserved = 0;
         std::uint64_t replay_capacity = 0;
     };
-    hipStream_t negotiated_stream_{};
+    hipStream_t comm_stream_{};
+    decltype(comm_stream_) negotiated_stream_{};
     DeviceReplay* negotiated_replay_=nullptr;
     std::size_t negotiated_local_cap_=0;
     std::size_t agreed_replay_cap_=0;
@@ -85,7 +86,6 @@ class MappedReduction {
     }
     unsigned capacity_;
     static constexpr unsigned kMaxOverlapChunks = 5;
-    hipStream_t comm_stream_{};
     hipEvent_t ev_pack_[kMaxOverlapChunks]{};
     hipEvent_t ev_rx_{};
     void ensure_comm() {
@@ -182,6 +182,7 @@ public:
         const std::size_t local_cap=direct_->capacity();
         if (!negotiated_ || stream!=negotiated_stream_ || replay!=negotiated_replay_ ||
             local_cap!=negotiated_local_cap_) {
+            negotiated_=false;
             const auto head=order_.header();
             StepHandshake out{head.round,head.ack_round,head.rank,0U,
                               replay ? static_cast<std::uint64_t>(local_cap) : std::uint64_t{0}};

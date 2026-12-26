@@ -516,7 +516,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     bool local_peaks_ = false;
     unsigned ar_chunks_ = 3U;
 
-    pair::int8_g256_wire::WireFormat resolve_wire(unsigned count, unsigned n, bool allow_prefill_wire = true) const noexcept {
+    pair::int8_g256_wire::WireFormat select_wire(unsigned count, unsigned n, bool allow_prefill_wire = true) const noexcept {
         namespace wire = pair::int8_g256_wire;
         const std::size_t elems = std::size_t{count} * n;
         if (allow_prefill_wire && count > block_) {
@@ -535,7 +535,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     unsigned max_wire_floats(unsigned count, bool allow_prefill_wire, bool include_fc) const noexcept {
         namespace wire = pair::int8_g256_wire;
         const std::size_t elems = std::size_t{count} * hidden;
-        const auto fmt = resolve_wire(count, hidden, allow_prefill_wire);
+        const auto fmt = select_wire(count, hidden, allow_prefill_wire);
         unsigned need = std::max(count, static_cast<unsigned>(wire::wire_floats(fmt, elems)));
         if (include_fc) {
             const unsigned fc_floats = fc_compact_bf16(count) ? (count * (hidden / 4U)) : (count * (hidden / 2U));
@@ -688,7 +688,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             float* partial=dst;
 #if defined(__HIPCC__)
             const unsigned parts=split && !peer_ ? 2 : 1;
-            const auto wire_fmt=distributed ? resolve_wire(count, n, true) : pair::int8_g256_wire::WireFormat::fp32;
+            const auto wire_fmt=distributed ? select_wire(count, n, true) : pair::int8_g256_wire::WireFormat::fp32;
             const bool int8_wire=wire_fmt==pair::int8_g256_wire::WireFormat::int8_g256;
             const bool compact_wire=wire_fmt!=pair::int8_g256_wire::WireFormat::fp32;
             const bool use_wmma=!nv && wmma_ && count>0 && n%64==0 && width%(256*parts)==0;
@@ -1164,7 +1164,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             // in the ordinary pre-norm for the shared Q/K/V/gate and gate/up inputs.
             float* const norm_peaks = wmma_ && !nv && rows >= 16 ? input_.data() : nullptr;
             const bool fuse_norms = norm_peaks && (rows % 16) == 0;
-            const auto step_wire = peer_ ? resolve_wire(rows, hidden, true) : pair::int8_g256_wire::WireFormat::fp32;
+            const auto step_wire = peer_ ? select_wire(rows, hidden, true) : pair::int8_g256_wire::WireFormat::fp32;
             const bool fuse_int8_norm = fuse_norms && step_wire == pair::int8_g256_wire::WireFormat::int8_g256;
             const bool fuse_bf16_norm = fuse_norms && step_wire == pair::int8_g256_wire::WireFormat::bf16;
             dist::ColChunks col_chunks{};
@@ -1745,6 +1745,7 @@ public:
         prefill_tile_=first.prefill_tile_;
         aligned_body_=first.aligned_body_;
         int8_wire_=first.int8_wire_;
+        decode_wire_=first.decode_wire_;
         local_peaks_=first.local_peaks_;
         ar_chunks_=first.ar_chunks_;
 #endif
@@ -2217,7 +2218,7 @@ public:
         float* partial = dst;
 #if defined(__HIPCC__)
         const unsigned parts = split && !peer_ ? 2 : 1;
-        const auto wire_fmt = distributed ? resolve_wire(count, n, allow_wire_compress)
+        const auto wire_fmt = distributed ? select_wire(count, n, allow_wire_compress)
                                           : pair::int8_g256_wire::WireFormat::fp32;
         const bool int8_wire = wire_fmt == pair::int8_g256_wire::WireFormat::int8_g256;
         const bool compact_wire = wire_fmt != pair::int8_g256_wire::WireFormat::fp32;
@@ -2455,7 +2456,7 @@ public:
         auto cache_q4 = w.kv_q4.data();
 #if defined(__HIPCC__)
         const bool fuse_norms = wmma_ && !nv && total_rows >= 16 && (total_rows % 16) == 0;
-        const auto step_wire = peer_ ? resolve_wire(total_rows, hidden, allow_wire)
+        const auto step_wire = peer_ ? select_wire(total_rows, hidden, allow_wire)
                                      : pair::int8_g256_wire::WireFormat::fp32;
         const bool fuse_int8_norm = fuse_norms && step_wire == pair::int8_g256_wire::WireFormat::int8_g256;
         const bool fuse_bf16_norm = fuse_norms && step_wire == pair::int8_g256_wire::WireFormat::bf16;
