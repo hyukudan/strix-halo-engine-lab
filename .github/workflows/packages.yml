@@ -202,7 +202,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install CUDA 13.0 toolkit
-        uses: Jimver/cuda-toolkit@v0.2.21
+        uses: Jimver/cuda-toolkit@v0.2.29
         with:
           cuda: '13.0.2'
           method: 'network'

@@ -33,7 +33,7 @@ case "$mode" in
     hip) opts=(-DSTRIX_ENABLE_HIP_RUNTIME=ON "-DSTRIX_HIP_ARCHS=$hip_archs" "-DCMAKE_HIP_ARCHITECTURES=$hip_archs") ;;
     cuda-qwen) opts=(-DSTRIX_CUDA_QWEN_ONLY=ON "-DCMAKE_CUDA_ARCHITECTURES=$cuda_archs") ;;
     cuda-full) opts=(-DSTRIX_CUDA_CORE=ON -DSTRIX_ENABLE_CUDA=ON -DSTRIX_ENABLE_CUDA_RUNTIME=ON
-        -DSTRIX_FAMILY_NEMOTRON_CASCADE3=ON -DSTRIX_FAMILY_H3=ON -DSTRIX_MINIMAX_CUDA=ON
+        -DSTRIX_FAMILY_NEMOTRON_CASCADE3=ON -DSTRIX_FAMILY_H3=ON -DSTRIX_MINIMAX_CUDA=OFF
         -DSTRIX_ENABLE_HIP_RUNTIME=OFF "-DCMAKE_CUDA_ARCHITECTURES=$cuda_archs") ;;
     *) echo "package.sh: mode is host, hip, cuda-qwen or cuda-full" >&2; exit 2 ;;
 esac
