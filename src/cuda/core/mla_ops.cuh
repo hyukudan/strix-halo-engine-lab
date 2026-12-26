@@ -67,6 +67,20 @@ cudaError_t enqueue_sigmoid_gate_bf16(const float* o, const float* gate, float* 
 cudaError_t enqueue_add_bf16(const float* a, const float* b, float* out, std::size_t count,
                              cudaStream_t stream = nullptr);
 
+// Cache-only variants leave the FP32 input untouched. CKV rows contain width
+// normalized channels followed by 2*pairs rotary channels. IK rows contain width
+// channels. Both use the same slot mapping as enqueue_store_bf16_rows.
+cudaError_t enqueue_ckv_norm_rope_store_bf16(
+    const float* x, const float* gain, std::uint16_t* dst, std::uint32_t rows, std::uint32_t width, float eps,
+    std::uint32_t pairs, const float* cos_table, const float* sin_table,
+    std::uint32_t pos0, std::uint32_t ring_slots, cudaStream_t stream = nullptr,
+    const std::uint32_t* d_pos0 = nullptr);
+
+cudaError_t enqueue_ik_norm_store_bf16(
+    const float* x, const float* gain, std::uint16_t* dst, std::uint32_t rows, std::uint32_t width, float eps,
+    std::uint32_t pos0, std::uint32_t ring_slots, cudaStream_t stream = nullptr,
+    const std::uint32_t* d_pos0 = nullptr);
+
 // Stores FP32 rows [rows, width] (stride src_stride) as BF16 uint16_t into cache at slot:
 //   ring_slots == 0 ? (eff_pos0 + r) : ((eff_pos0 + r) & (ring_slots - 1)) [or % ring_slots],
 // where eff_pos0 = (d_pos0 != nullptr) ? *d_pos0 : pos0.
@@ -108,12 +122,15 @@ cudaError_t enqueue_q8_linear_f32_multi(const Q8MultiDesc& desc, const float* x,
 //   x: [rows, heads, head_in] with strides (x_row_stride, x_head_stride)
 //   y: [rows, heads, head_out] with strides (y_row_stride, y_head_stride)
 // Alignment-safe for any head_in % 32 == 0 (including 192 -> 204 B/row and 512 -> 544 B/row).
+// Supply exactly one output. Fast shapes can write BF16 directly with y strides
+// in elements (e.g. 576 per head), leaving the trailing RoPE channels untouched.
 cudaError_t enqueue_head_q8_linear_f32(const std::uint8_t* w, const float* x, float* y,
                                        std::uint32_t rows, std::uint32_t heads,
                                        std::uint32_t head_in, std::uint32_t head_out,
                                        std::uint32_t x_row_stride, std::uint32_t x_head_stride,
                                        std::uint32_t y_row_stride, std::uint32_t y_head_stride,
-                                       bool round_bf16, cudaStream_t stream = nullptr);
+                                       bool round_bf16, cudaStream_t stream = nullptr,
+                                       std::uint16_t* dst_bf16 = nullptr);
 
 // Absorbed MLA attention over BF16 latent cache [slots, 576] (kv_lora=512, qk_rope=64) with learnable sinks.
 // Supports:
