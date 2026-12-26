@@ -1226,10 +1226,12 @@ std::span<const KernelEntry* const> Catalog::find(const KernelKey& key, const de
     if (!caps.hip_arch.empty()) {
         if (caps.major || caps.minor || caps.module) return {};
         const ArchMask arch = device::arch_mask(caps.hip_arch);
-        const auto family = hip::arch::family_from_name(caps.hip_arch);
-        const unsigned expected_wave =
-            (family == hip::arch::Family::Cdna3 || family == hip::arch::Family::Cdna4) ? 64U : 32U;
-        if (arch == ArchMask::none || family == hip::arch::Family::Unknown || caps.wave_size != expected_wave)
+        const auto target = hip::arch::target_from_name(caps.hip_arch);
+        // Related RDNA 3.5 members have catalogue masks but no individual tuning row.
+        const unsigned expected_wave = target == hip::arch::Target::Unknown &&
+                hip::arch::family_from_name(caps.hip_arch) == hip::arch::Family::Rdna35
+            ? 32U : hip::arch::caps(target).wave_size;
+        if (arch == ArchMask::none || !expected_wave || caps.wave_size != expected_wave)
             return {};
         return find(key, arch);
     }

@@ -4,6 +4,7 @@
 #include "core/lds_barrier.hpp"
 #include "moe_core/decode_schedule.hpp"
 #include "moe_core/exl3_trellis.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/moe/declared_exp.hpp"
 #include <hip/hip_runtime.h>
 #include <type_traits>
@@ -727,7 +728,7 @@ __device__ __forceinline__ void matrix_rows(const std::uint32_t* w, unsigned out
             Reader::decode16(norm, own);
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
-                const std::uint32_t other = __builtin_amdgcn_permlanex16(own[j], own[j], 0x76543210U, 0xfedcba98U, false, false);
+                const std::uint32_t other = STRIX_HIP_EXCHANGE16(own[j], own[j], false, false);
                 even[j] = upper == 0U ? own[j] : other;
                 odd[j] = upper == 0U ? other : own[j];
             }
