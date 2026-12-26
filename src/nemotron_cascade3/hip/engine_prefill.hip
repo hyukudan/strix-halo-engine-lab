@@ -5,6 +5,7 @@
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "attn_core/dense_flash_prefill.hpp"
+#include "core/lowprec_hip/wmma_prefill_tile.hpp"
 #include "moe_core/hip_router_f16_wmma.hpp"
 #include "moe_iu4a4_turbo.hpp"
 #endif
@@ -109,21 +110,6 @@ __global__ __launch_bounds__(128) void matrix_gemm_small_m_kernel(
 // ============================================================================
 
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
-
-using Frag32x8 = std::uint32_t __attribute__((ext_vector_type(8), aligned(16)));
-
-__device__ __forceinline__ Frag32x8 load_frag32x8(const std::uint32_t* p) noexcept {
-    struct { uint4 l, h; } v{*reinterpret_cast<const uint4*>(p), *reinterpret_cast<const uint4*>(p + 4U)};
-    return __builtin_bit_cast(Frag32x8, v);
-}
-
-template <::strix::attn_core::tile::Operand O>
-__device__ __forceinline__ ::strix::attn_core::tile::Acc mma_u32x8(
-    Frag32x8 a, Frag32x8 b, ::strix::attn_core::tile::Acc c) noexcept {
-    return ::strix::attn_core::tile::mma<O>(
-        __builtin_bit_cast(::strix::attn_core::tile::Frag, a),
-        __builtin_bit_cast(::strix::attn_core::tile::Frag, b), c);
-}
 
 template <WeightFormat Fmt>
 struct StageWReg {
@@ -304,94 +290,13 @@ __device__ __forceinline__ void wmma_bk64_tile_body(
         publish_w_k64<Fmt>(rb, &b_lds[tid][0]);
     };
 
-    const std::uint32_t wave_row0 = wm * (kRowTiles * 16U);
-    const std::uint32_t wave_col0 = wn * (kColTiles * 16U);
-    const std::uint32_t live_m_tiles =
-        (wave_row0 >= row_cnt) ? 0U : (((row_cnt - wave_row0) >= kRowTiles * 16U) ? kRowTiles : ((row_cnt - wave_row0 + 15U) >> 4U));
-    const std::uint32_t col_cnt = (c0 < N) ? (((N - c0) < BN) ? (N - c0) : BN) : 0U;
-    const std::uint32_t live_n_tiles =
-        (wave_col0 >= col_cnt) ? 0U : (((col_cnt - wave_col0) >= kColTiles * 16U) ? kColTiles : ((col_cnt - wave_col0 + 15U) >> 4U));
-
-    load_stage(0U);
-    for (std::uint32_t k0 = 0U; k0 < K; k0 += 64U) {
-        if (k0 > 0U) __syncthreads();
-        publish_stage();
-        __syncthreads();
-        // Unconditional clamped prefetch eliminates divergent s_waitcnt vmcnt(0) stalls.
-        const std::uint32_t k_next = (k0 + 64U < K) ? (k0 + 64U) : k0;
-        load_stage(k_next);
-        if (live_m_tiles == 0U || live_n_tiles == 0U) continue;
-
-        const std::uint32_t l16 = lane & 15U;
-#pragma unroll
-        for (std::uint32_t u = 0U; u < 4U; ++u) {
-            Frag32x8 fa[kRowTiles];
-            Frag32x8 fb[kColTiles];
-#pragma unroll
-            for (std::uint32_t i = 0U; i < kRowTiles; ++i) {
-                if (i < live_m_tiles) {
-                    fa[i] = load_frag32x8(&a_lds[wave_row0 + i * 16U + l16][u * 8U]);
-                }
-            }
-#pragma unroll
-            for (std::uint32_t j = 0U; j < kColTiles; ++j) {
-                if (j < live_n_tiles) {
-                    fb[j] = load_frag32x8(&b_lds[wave_col0 + j * 16U + l16][u * 8U]);
-                }
-            }
-#pragma unroll
-            for (std::uint32_t i = 0U; i < kRowTiles; ++i) {
-                if (i < live_m_tiles) {
-#pragma unroll
-                    for (std::uint32_t j = 0U; j < kColTiles; ++j) {
-                        if (j < live_n_tiles) {
-                            acc[i][j] = mma_u32x8<kOp>(fa[i], fb[j], acc[i][j]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    const std::uint32_t half_wave = lane >> 4U;
-    const std::uint32_t lane16 = lane & 15U;
-#pragma unroll
-    for (std::uint32_t i = 0U; i < kRowTiles; ++i) {
-        if (i >= live_m_tiles) break;
-#pragma unroll
-        for (std::uint32_t e = 0U; e < 8U; ++e) {
-            const std::uint32_t r_loc = wave_row0 + i * 16U + 2U * e + half_wave;
-            if (r_loc >= row_cnt) continue;
-            const std::uint32_t r_idx = r0 + r_loc;
-            std::size_t dst_row_off = 0U;
-            float row_wt = 1.0f;
-            if constexpr (Epilogue == GemmEpilogue::weighted_atomic_add) {
-                dst_row_off = static_cast<std::size_t>(sorted_tok_idx[r_idx]) * N;
-                row_wt = sorted_weights[r_idx];
-            } else {
-                dst_row_off = static_cast<std::size_t>(r_idx) * N;
-            }
-#pragma unroll
-            for (std::uint32_t j = 0U; j < kColTiles; ++j) {
-                if (j >= live_n_tiles) break;
-                const std::uint32_t c = c0 + wave_col0 + j * 16U + lane16;
-                if (c < N) {
-                    const std::size_t dst_idx = dst_row_off + c;
-                    const float val = acc[i][j][e];
-                    if constexpr (Epilogue == GemmEpilogue::add_inplace) {
-                        c_f32[dst_idx] += val;
-                    } else if constexpr (Epilogue == GemmEpilogue::weighted_atomic_add) {
-                        atomicAdd(&c_f32[dst_idx], val * row_wt);
-                    } else if constexpr (Epilogue == GemmEpilogue::relu2_to_16) {
-                        const float r = c3_relu2(val);
-                        c_16[dst_idx] = (Fmt == WeightFormat::bf16) ? c3_f32_to_bf16(r) : c3_f32_to_fp16(r);
-                    } else {
-                        c_f32[dst_idx] = val;
-                    }
-                }
-            }
-        }
-    }
+    auto encode_relu2 = [](float val) __attribute__((always_inline)) {
+        const float r = c3_relu2(val);
+        return (Fmt == WeightFormat::bf16) ? c3_f32_to_bf16(r) : c3_f32_to_fp16(r);
+    };
+    ::strix::core::wmma_lds::run_tile<64U, kRowTiles, kColTiles, BN, kOp, Epilogue>(
+        a_lds, b_lds, acc, lane, wm, wn, r0, row_cnt, c0, N, K, sorted_tok_idx, sorted_weights,
+        c_f32, c_16, load_stage, publish_stage, encode_relu2);
 }
 
 template <WeightFormat Fmt>
@@ -531,93 +436,13 @@ __device__ __forceinline__ void wmma_bk32_tile_body(
         publish_w_k16<Fmt>(rb, lane, &b_lds[ar][half * 8U]);
     };
 
-    const std::uint32_t wave_row0 = wm * (kRowTiles * 16U);
-    const std::uint32_t wave_col0 = wn * (kColTiles * 16U);
-    const std::uint32_t live_m_tiles =
-        (wave_row0 >= row_cnt) ? 0U : (((row_cnt - wave_row0) >= kRowTiles * 16U) ? kRowTiles : ((row_cnt - wave_row0 + 15U) >> 4U));
-    const std::uint32_t col_cnt = (c0 < N) ? (((N - c0) < BN) ? (N - c0) : BN) : 0U;
-    const std::uint32_t live_n_tiles =
-        (wave_col0 >= col_cnt) ? 0U : (((col_cnt - wave_col0) >= kColTiles * 16U) ? kColTiles : ((col_cnt - wave_col0 + 15U) >> 4U));
-
-    load_stage(0U);
-    for (std::uint32_t k0 = 0U; k0 < K; k0 += 32U) {
-        if (k0 > 0U) __syncthreads();
-        publish_stage();
-        __syncthreads();
-        const std::uint32_t k_next = (k0 + 32U < K) ? (k0 + 32U) : k0;
-        load_stage(k_next);
-        if (live_m_tiles == 0U || live_n_tiles == 0U) continue;
-
-        const std::uint32_t l16 = lane & 15U;
-#pragma unroll
-        for (std::uint32_t u = 0U; u < 2U; ++u) {
-            Frag32x8 fa[kRowTiles];
-            Frag32x8 fb[kColTiles];
-#pragma unroll
-            for (std::uint32_t i = 0U; i < kRowTiles; ++i) {
-                if (i < live_m_tiles) {
-                    fa[i] = load_frag32x8(&a_lds[wave_row0 + i * 16U + l16][u * 8U]);
-                }
-            }
-#pragma unroll
-            for (std::uint32_t j = 0U; j < kColTiles; ++j) {
-                if (j < live_n_tiles) {
-                    fb[j] = load_frag32x8(&b_lds[wave_col0 + j * 16U + l16][u * 8U]);
-                }
-            }
-#pragma unroll
-            for (std::uint32_t i = 0U; i < kRowTiles; ++i) {
-                if (i < live_m_tiles) {
-#pragma unroll
-                    for (std::uint32_t j = 0U; j < kColTiles; ++j) {
-                        if (j < live_n_tiles) {
-                            acc[i][j] = mma_u32x8<kOp>(fa[i], fb[j], acc[i][j]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    const std::uint32_t half_wave = lane >> 4U;
-    const std::uint32_t lane16 = lane & 15U;
-#pragma unroll
-    for (std::uint32_t i = 0U; i < kRowTiles; ++i) {
-        if (i >= live_m_tiles) break;
-#pragma unroll
-        for (std::uint32_t e = 0U; e < 8U; ++e) {
-            const std::uint32_t r_loc = wave_row0 + i * 16U + 2U * e + half_wave;
-            if (r_loc >= row_cnt) continue;
-            const std::uint32_t r_idx = r0 + r_loc;
-            std::size_t dst_row_off = 0U;
-            float row_wt = 1.0f;
-            if constexpr (Epilogue == GemmEpilogue::weighted_atomic_add) {
-                dst_row_off = static_cast<std::size_t>(sorted_tok_idx[r_idx]) * N;
-                row_wt = sorted_weights[r_idx];
-            } else {
-                dst_row_off = static_cast<std::size_t>(r_idx) * N;
-            }
-#pragma unroll
-            for (std::uint32_t j = 0U; j < kColTiles; ++j) {
-                if (j >= live_n_tiles) break;
-                const std::uint32_t c = c0 + wave_col0 + j * 16U + lane16;
-                if (c < N) {
-                    const std::size_t dst_idx = dst_row_off + c;
-                    const float val = acc[i][j][e];
-                    if constexpr (Epilogue == GemmEpilogue::add_inplace) {
-                        c_f32[dst_idx] += val;
-                    } else if constexpr (Epilogue == GemmEpilogue::weighted_atomic_add) {
-                        atomicAdd(&c_f32[dst_idx], val * row_wt);
-                    } else if constexpr (Epilogue == GemmEpilogue::relu2_to_16) {
-                        const float r = c3_relu2(val);
-                        c_16[dst_idx] = (Fmt == WeightFormat::bf16) ? c3_f32_to_bf16(r) : c3_f32_to_fp16(r);
-                    } else {
-                        c_f32[dst_idx] = val;
-                    }
-                }
-            }
-        }
-    }
+    auto encode_relu2 = [](float val) __attribute__((always_inline)) {
+        const float r = c3_relu2(val);
+        return (Fmt == WeightFormat::bf16) ? c3_f32_to_bf16(r) : c3_f32_to_fp16(r);
+    };
+    ::strix::core::wmma_lds::run_tile<32U, kRowTiles, kColTiles, BN, kOp, Epilogue>(
+        a_lds, b_lds, acc, lane, wm, wn, r0, row_cnt, c0, N, K, sorted_tok_idx, sorted_weights,
+        c_f32, c_16, load_stage, publish_stage, encode_relu2);
 }
 
 template <WeightFormat Fmt, std::uint32_t BM, std::uint32_t BN, std::uint32_t WavesM, std::uint32_t WavesN,
