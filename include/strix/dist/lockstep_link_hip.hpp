@@ -16,6 +16,15 @@ struct Traffic {
     void add(const Traffic& other) noexcept;
 };
 enum class Payload { other, experts, head, draft, join, trunk };
+// Ordering boundary for host control messages:
+// - quiesce_stream (default): drains stream() before the host exchange,
+//   preserving GPU-dependent control, ownership, and recovery boundaries.
+// - host_only: pure host-side metadata independent of in-flight GPU work on
+//   stream(). Skips hipStreamSynchronize(stream()) when the host control wire
+//   is independent of the GPU stream (pure GPU-direct link without Channel).
+//   Channel-backed links still drain stream() inside Channel::exchange_control
+//   because Channel shares TX/RX slots and publication flags with stream().
+enum class HostControl { quiesce_stream, host_only };
 
 struct Ticket {
     std::uint64_t number;
@@ -34,8 +43,11 @@ public:
     void exchange(hipStream_t stream, const void* tx, void* rx, std::size_t bytes,
                   std::size_t next_hint, Tag tag, Payload payload = Payload::other,
                   const std::function<void()>& independent = {});
-    void exchange_host(std::span<const std::byte> out, std::span<std::byte> in);
-    void agree(std::span<const std::byte> local, std::string_view what);
+    void exchange_host(std::span<const std::byte> out, std::span<std::byte> in,
+                       HostControl control = HostControl::quiesce_stream);
+    void agree(std::span<const std::byte> local, std::string_view what,
+               HostControl control = HostControl::quiesce_stream);
+    [[nodiscard]] bool host_control_drains_stream(HostControl control) const noexcept;
     // Both peers call this outside capture. Zero disables the control
     // worker. A nonzero interval applies only to direct replay epochs.
     void configure_pulse(unsigned interval_us);
