@@ -219,19 +219,19 @@ __global__ __launch_bounds__(256) void hc_expand_kernel(
 }
 
 template <unsigned Streams, bool HasPrevComb, ::strix::hc::Store ExpandStore,
-          unsigned NextMixRows, bool NextFnIsF16>
-__global__ __launch_bounds__(32U * (NextMixRows + 1U)) void hc_expand_mix_partial_kernel(
+          unsigned NextMixRows, bool NextFnIsF16, unsigned Waves>
+__global__ __launch_bounds__(32U * Waves) void hc_expand_mix_partial_kernel(
     const float* __restrict__ sub, const float* residual, const float* __restrict__ prev_mixes,
     const void* __restrict__ next_fn, unsigned hidden, unsigned rows, unsigned chunks, unsigned row_tile,
     float* stream_out, float* __restrict__ next_partial) {
     constexpr unsigned prev_mix_rows = HasPrevComb ? (2U * Streams + Streams * Streams) : (2U * Streams);
     constexpr unsigned mix_waves = NextMixRows + 1U;
-    constexpr unsigned block_threads = kWave * mix_waves;
+    constexpr unsigned block_threads = kWave * Waves;
 
-    // Double-buffered chunk tile [2][640] (5,120 B) so each row requires only one __syncthreads().
-    __shared__ float s_x[2][kChunk];
+    // Split decode CTAs process one row. Multi-row tiles need double buffering.
+    __shared__ float s_x[Waves == mix_waves ? 2 : 1][kChunk];
 
-    const unsigned m = threadIdx.x / kWave;
+    const unsigned m = (Waves == mix_waves ? 0U : blockIdx.z * Waves) + threadIdx.x / kWave;
     const unsigned l = threadIdx.x % kWave;
     const unsigned n = Streams * hidden;
     const unsigned c = blockIdx.x;
@@ -254,7 +254,7 @@ __global__ __launch_bounds__(32U * (NextMixRows + 1U)) void hc_expand_mix_partia
     const unsigned i0 = c0 - k0 * hidden;
     const bool fast_div = (hidden >= kChunk);
     for (unsigned r = r0; r < r_end; ++r) {
-        float* sx = s_x[(r - r0) & 1U];
+        float* sx = s_x[Waves == mix_waves ? ((r - r0) & 1U) : 0U];
         const float* sub_r = sub + static_cast<std::size_t>(r) * hidden;
         const float* res_r = residual + static_cast<std::size_t>(r) * n;
         const float* pm = prev_mixes + static_cast<std::size_t>(r) * prev_mix_rows;
@@ -278,7 +278,7 @@ __global__ __launch_bounds__(32U * (NextMixRows + 1U)) void hc_expand_mix_partia
             }
             const float val = ::strix::hc::expand_at(sub_r[i], res_r, hidden, i, k_stream,
                                                      pm[Streams + k_stream], comb, Streams, ExpandStore);
-            out_r[t] = val;
+            if (Waves == mix_waves || blockIdx.z == 0U) out_r[t] = val;
             sx[t] = val;
         }
         __syncthreads();
@@ -367,7 +367,7 @@ cudaError_t dispatch_collapse_rms(const FusedHcRmsView& v, cudaStream_t s) {
     return dispatch_mix_eps<HasPost, HasComb, ::strix::hc::Store::f32>(v, s);
 }
 
-template <bool HasPrevComb, ::strix::hc::Store ExpandStore, unsigned NextMixRows>
+template <bool HasPrevComb, ::strix::hc::Store ExpandStore, unsigned NextMixRows, unsigned Slices = 1U>
 cudaError_t launch_expand_mix_partial_typed(const HcExpandMixPartialView& v, cudaStream_t s) {
     constexpr unsigned kStreams = 4U;
     const unsigned flat = kStreams * v.next_spec.hidden;
@@ -375,15 +375,17 @@ cudaError_t launch_expand_mix_partial_typed(const HcExpandMixPartialView& v, cud
     // Spread rows across grid.y for decode/verify (R<=8 -> 1 row/CTA -> up to 160 CTAs for hidden=3072, 1 barrier)
     // and medium batches (R<=32 -> 2 rows/CTA -> up to 320 CTAs), keeping next_fn L2-hot across CTAs.
     const unsigned row_tile = (v.rows <= 8U) ? 1U : ((v.rows <= 32U) ? 2U : kMixTile);
-    const dim3 part_grid(chunks, (v.rows + row_tile - 1U) / row_tile);
-    const dim3 part_block(kWave * (NextMixRows + 1U));
+    static_assert((NextMixRows + 1U) % Slices == 0U);
+    constexpr unsigned waves = (NextMixRows + 1U) / Slices;
+    const dim3 part_grid(chunks, (v.rows + row_tile - 1U) / row_tile, Slices);
+    const dim3 part_block(kWave * waves);
     if (v.next_spec.fn == ::strix::hc::FnType::f16) {
-        hc_expand_mix_partial_kernel<kStreams, HasPrevComb, ExpandStore, NextMixRows, true>
+        hc_expand_mix_partial_kernel<kStreams, HasPrevComb, ExpandStore, NextMixRows, true, waves>
             <<<part_grid, part_block, 0, s>>>(v.sub, v.residual, v.prev_mixes, v.next_fn_f16,
                                               v.next_spec.hidden, v.rows, chunks, row_tile, v.stream_out,
                                               v.next_partial);
     } else {
-        hc_expand_mix_partial_kernel<kStreams, HasPrevComb, ExpandStore, NextMixRows, false>
+        hc_expand_mix_partial_kernel<kStreams, HasPrevComb, ExpandStore, NextMixRows, false, waves>
             <<<part_grid, part_block, 0, s>>>(v.sub, v.residual, v.prev_mixes, v.next_fn_f32,
                                               v.next_spec.hidden, v.rows, chunks, row_tile, v.stream_out,
                                               v.next_partial);
@@ -397,6 +399,11 @@ cudaError_t dispatch_expand_next_site(const HcExpandMixPartialView& v, cudaStrea
         return launch_expand_mix_partial_typed<HasPrevComb, ExpandStore, 4U>(v, s);
     }
     if (v.next_spec.comb == ::strix::hc::Comb::sinkhorn) {
+        // Five equal slices cover the 24 projections and the squares warp.
+        // Each CTA recomputes expansion, so in-place updates must stay unsplit.
+        if (v.rows == 1U && v.stream_out != v.residual) {
+            return launch_expand_mix_partial_typed<HasPrevComb, ExpandStore, 24U, 5U>(v, s);
+        }
         return launch_expand_mix_partial_typed<HasPrevComb, ExpandStore, 24U>(v, s);
     }
     return launch_expand_mix_partial_typed<HasPrevComb, ExpandStore, 8U>(v, s);
