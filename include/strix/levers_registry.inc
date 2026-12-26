@@ -629,6 +629,7 @@
 {"STRIX_F422_PF_PROF", "text", "site", "unclassified", ""},
 {"STRIX_F422_PLAN_IU4A4", "integer", "site", "unclassified", ""},
 {"STRIX_F422_PROF", "text", "site", "unclassified", ""},
+{"STRIX_F422_REPLICATE_SHARED", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_F422_SH_OVERLAP", "integer", "site", "unclassified", ""},
 {"STRIX_F422_SMALLM_TILES", "flag", "on", "unclassified", "docs/toggles.md"},
 {"STRIX_F422_TS_1PASS", "text", "site", "unclassified", ""},
