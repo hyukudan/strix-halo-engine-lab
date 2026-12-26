@@ -21,7 +21,12 @@
 //     in 32 MiB MALL) with zero intermediate FP32 h buffer and zero extra quantize launch.
 //
 // Model-agnostic; home: shared (src/moe_core/).
+#if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
+#endif
+
 #include "core/iu4a4_rot.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/moe/activation_policy.hpp"
 #include "strix/moe_route_bf16.hpp"
 #include "strix/weight/formats/int4_g128.hpp"
@@ -31,6 +36,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #if defined(__HIPCC__)
@@ -38,7 +45,6 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_wave32_dpp.hpp"
-#include <hip/hip_runtime.h>
 #define STRIX_G128_W4A4_HD __host__ __device__
 #else
 #define STRIX_G128_W4A4_HD
@@ -55,14 +61,96 @@ inline constexpr unsigned kGroupA = rot::kGroupA;                  // 32
 inline constexpr unsigned kGroupsPerBlock = rot::kGroupsPerBlock;  // 4
 inline constexpr unsigned kTileCols = 16U;                         // WMMA N-tile width
 inline constexpr unsigned kBatchCap = 64U;                         // 4 x 16-row WMMA sub-batches
-inline constexpr unsigned kPhaseBlocks = 12U;                      // 12 x 128 = 1536 in 1 phase (54.5 KiB LDS)
+inline constexpr unsigned kPhaseBlocks = 12U;                      // 12 x 128 = 1536 in 1 phase (54.25-54.50 KiB LDS, incumbent)
+inline constexpr unsigned kPhaseBlocksCompact = 6U;                // 6 x 128 = 768/phase (27.25-27.50 KiB LDS <= 32 KiB, opt-in)
 inline constexpr unsigned kNonFiniteFlag = 1U;
 inline constexpr unsigned kInvalidRouteFlag = 2U;
 inline constexpr unsigned kDecodeStageBlocks = 12U;                // 12 x 128 = 1536 in 1 phase (15 KiB LDS for 8 rows)
 inline constexpr unsigned kDecodeChunkRows = 8U;                   // max union assignments staged in LDS per pass
+inline constexpr std::size_t kMaxHardwareLdsBytes = 65536U;        // 64 KiB LDS per CU on gfx1151
+inline constexpr std::size_t kHalfHardwareLdsBytes = kMaxHardwareLdsBytes / 2U;  // 32 KiB (2 CTAs/CU, 4 CTAs/WGP)
 
 static_assert(kBlock == g128::kGroupSize, "FWHT-128 block must match int4_g128 group size");
 static_assert(kGroupsPerBlock == 4U, "128-block splits into 4 x 32-element activation groups");
+
+[[nodiscard]] STRIX_G128_W4A4_HD constexpr bool supported_phase_blocks(unsigned phase_blocks) noexcept {
+    return phase_blocks == kPhaseBlocks || phase_blocks == kPhaseBlocksCompact;
+}
+
+// Exact LDS byte math per (PhaseBlocks, BatchCap = 16 * SubBatches), 72 B / (block * row):
+//   a:    PhaseBlocks * 4 * SubBatches * 16 * 16 B = PhaseBlocks * BatchCap * 64 B
+//   u:    PhaseBlocks * SubBatches * 16 * 4 B      = PhaseBlocks * BatchCap *  4 B
+//   base: PhaseBlocks * SubBatches * 16 * 4 B      = PhaseBlocks * BatchCap *  4 B
+//   stage_bytes = PhaseBlocks * BatchCap * 72 B
+[[nodiscard]] STRIX_G128_W4A4_HD constexpr std::size_t wmma_stage_lds_bytes(
+    unsigned phase_blocks, unsigned batch_cap) noexcept {
+    return std::size_t{phase_blocks} * batch_cap * 72U;
+}
+
+// Project epilogue rows staged in union LDS per pass:
+//   - 12-block schedule (55,296 B stage): 32 rows -> 2 * 32 * 132 * 4 = 33,792 B <= 55,296 B (2 half-passes, incumbent).
+//   - 6-block schedule  (27,648 B stage): 16 rows -> 2 * 16 * 132 * 4 = 16,896 B <= 27,648 B (1 pass/sub-batch;
+//     keeps project total LDS at 27,904 B <= 32,768 B instead of spilling to 34,048 B > 32 KiB).
+[[nodiscard]] STRIX_G128_W4A4_HD constexpr unsigned wmma_project_epilogue_rows(unsigned phase_blocks) noexcept {
+    return phase_blocks < kPhaseBlocks ? 16U : 32U;
+}
+
+[[nodiscard]] STRIX_G128_W4A4_HD constexpr std::size_t wmma_project_lds_bytes(unsigned phase_blocks) noexcept {
+    constexpr unsigned kTileStride = 128U + 4U;  // 132 floats (bank-conflict-free float4 reads)
+    const std::size_t stage = wmma_stage_lds_bytes(phase_blocks, kBatchCap);
+    const std::size_t epilogue =
+        std::size_t{2U} * wmma_project_epilogue_rows(phase_blocks) * kTileStride * sizeof(float);
+    const std::size_t union_bytes = stage > epilogue ? stage : epilogue;
+    return union_bytes + std::size_t{kBatchCap} * sizeof(unsigned);
+}
+
+[[nodiscard]] STRIX_G128_W4A4_HD constexpr std::size_t wmma_down_lds_bytes(unsigned phase_blocks) noexcept {
+    constexpr unsigned kDownStageStride = 20U;  // 16 cols + 4 pad floats per wave-private 16x16 staging tile
+    const std::size_t stage = wmma_stage_lds_bytes(phase_blocks, kBatchCap);
+    const std::size_t epilogue = std::size_t{16U} * 16U * kDownStageStride * sizeof(float);
+    const std::size_t union_bytes = stage > epilogue ? stage : epilogue;
+    return union_bytes + std::size_t{2U} * kBatchCap * sizeof(unsigned);
+}
+
+static_assert(wmma_stage_lds_bytes(kPhaseBlocks, kBatchCap) == 55296U);
+static_assert(wmma_project_lds_bytes(kPhaseBlocks) == 55552U &&
+              wmma_project_lds_bytes(kPhaseBlocks) <= kMaxHardwareLdsBytes);
+static_assert(wmma_down_lds_bytes(kPhaseBlocks) == 55808U &&
+              wmma_down_lds_bytes(kPhaseBlocks) <= kMaxHardwareLdsBytes);
+static_assert(wmma_stage_lds_bytes(kPhaseBlocksCompact, kBatchCap) == 27648U);
+static_assert(wmma_project_lds_bytes(kPhaseBlocksCompact) == 27904U &&
+              wmma_project_lds_bytes(kPhaseBlocksCompact) <= kHalfHardwareLdsBytes,
+              "6-block 64-row project schedule must fit <= 32 KiB LDS (2 CTAs/CU, 4 CTAs/WGP)");
+static_assert(wmma_down_lds_bytes(kPhaseBlocksCompact) == 28160U &&
+              wmma_down_lds_bytes(kPhaseBlocksCompact) <= kHalfHardwareLdsBytes,
+              "6-block 64-row down schedule must fit <= 32 KiB LDS (2 CTAs/CU, 4 CTAs/WGP)");
+static_assert(wmma_stage_lds_bytes(kPhaseBlocks, 128U) == 110592U &&
+              wmma_stage_lds_bytes(kPhaseBlocks, 128U) > kMaxHardwareLdsBytes,
+              "1-phase K=1536 at kBatchCap=128 exceeds 64 KiB hardware LDS");
+
+// Governed opt-in schedule & non-temporal weight-load switches (0-ULP bit-identical; incumbent defaults unchanged):
+//   - STRIX_HIP_MOE_W4A4_PHASE_BLOCKS=12|6 (default 12 = 1-phase 54.25-54.50 KiB LDS; 6 = 2-phase <= 32 KiB LDS)
+//   - STRIX_HIP_MOE_W4A4_NT_WEIGHTS=0|1    (default 0 = cached weight loads; 1 = __builtin_nontemporal_load for MALL)
+[[nodiscard]] inline unsigned parse_prefill_phase_blocks(const char* raw) {
+    if (raw == nullptr || raw[0] == '\0') return kPhaseBlocks;
+    if (std::strcmp(raw, "12") == 0) return kPhaseBlocks;
+    if (std::strcmp(raw, "6") == 0) return kPhaseBlocksCompact;
+    throw std::invalid_argument(
+        std::string("STRIX_HIP_MOE_W4A4_PHASE_BLOCKS=") + raw + ": expected 12 or 6");
+}
+
+[[nodiscard]] inline unsigned prefill_phase_blocks_switch() {
+    static const unsigned blocks = []() {
+        const char* raw = ::strix::envcfg::text("STRIX_HIP_MOE_W4A4_PHASE_BLOCKS");
+        return parse_prefill_phase_blocks(raw);
+    }();
+    return blocks;
+}
+
+[[nodiscard]] inline bool prefill_nontemporal_weights_switch() {
+    static const bool enabled = ::strix::envcfg::strict_flag("STRIX_HIP_MOE_W4A4_NT_WEIGHTS", false);
+    return enabled;
+}
 
 [[nodiscard]] STRIX_G128_W4A4_HD constexpr std::size_t align256(std::size_t n) noexcept {
     return (n + 255U) & ~std::size_t{255U};
@@ -745,19 +833,17 @@ __global__ __launch_bounds__(256) void quantise_input_fwht128_kernel(
     }
 }
 
-// --- 3. 1-Phase 64-Row LDS Stage & v_wmma_i32_16x16x16_iu4 Inner Loop ---
-// Exact LDS byte math per (PhaseBlocks, BatchCap = 16 * SubBatches), 72 B / (block * row):
-//   a:    PhaseBlocks * 4 * SubBatches * 16 * 16 B = PhaseBlocks * BatchCap * 64 B
-//   u:    PhaseBlocks * SubBatches * 16 * 4 B      = PhaseBlocks * BatchCap *  4 B
-//   base: PhaseBlocks * SubBatches * 16 * 4 B      = PhaseBlocks * BatchCap *  4 B
-//   stage_bytes = PhaseBlocks * BatchCap * 72 B
-//
-// kBatchCap = 64 vs 128 hardware limit study on gfx1151 (64 KiB = 65,536 B max LDS/CU, 16 waves = 8 waves/SIMD):
-//   - kBatchCap = 64, PhaseBlocks = 12 (1-phase K = 1536, 0 mid-K __syncthreads()):
+// --- 3. 1-Phase (12-Block) / 2-Phase (6-Block) 64-Row LDS Stage & v_wmma_i32_16x16x16_iu4 Inner Loop ---
+// kBatchCap = 64 vs 128 hardware limit study on gfx1151 (64 KiB = 65,536 B max LDS/CU, 128 KiB/WGP):
+//   - kBatchCap = 64, PhaseBlocks = 12 (incumbent 1-phase K = 1536, 0 mid-K __syncthreads()):
 //       stage  = 12 * 64 * 72 = 55,296 B (54.00 KiB: a=49,152 B, u=3,072 B, base=3,072 B)
-//       project total = 55,296 + 256 (row_of[64])             = 55,552 B (54.25 KiB <= 65,536 B)
-//       down    total = 55,296 + 512 (row_of[64]+slot_of[64]) = 55,808 B (54.50 KiB <= 65,536 B)
-//       hipcc gfx1151: 161-162 VGPRs, 0 VGPR spills, 0 B scratch (private_segment_fixed_size = 0).
+//       project total = 55,296 + 256 (row_of[64])             = 55,552 B (54.25 KiB <= 65,536 B, 1 CTA/CU, 2 CTAs/WGP)
+//       down    total = 55,296 + 512 (row_of[64]+slot_of[64]) = 55,808 B (54.50 KiB <= 65,536 B, 1 CTA/CU, 2 CTAs/WGP)
+//       hipcc gfx1151: 125-162 VGPRs, 0 VGPR spills, 0 B scratch (private_segment_fixed_size = 0).
+//   - kBatchCap = 64, PhaseBlocks = 6 (opt-in 2-phase K = 1536, +1 mid-K __syncthreads(), 0-ULP identical):
+//       stage  =  6 * 64 * 72 = 27,648 B (27.00 KiB: a=24,576 B, u=1,536 B, base=1,536 B)
+//       project total (16-row epilogue tile=16,896 B) = 27,648 + 256 = 27,904 B (27.25 KiB <= 32,768 B -> 2 CTAs/CU, 4 CTAs/WGP)
+//       down    total (st=20,480 B)                   = 27,648 + 512 = 28,160 B (27.50 KiB <= 32,768 B -> 2 CTAs/CU, 4 CTAs/WGP)
 //   - kBatchCap = 128, PhaseBlocks = 12 (1-phase K = 1536):
 //       stage  = 12 * 128 * 72 = 110,592 B (108.00 KiB: a=98,304 B alone > 65,536 B!)
 //       project total = 110,592 +   512 = 111,104 B (108.50 KiB, +45,568 B over 64 KiB cap)
@@ -767,13 +853,8 @@ __global__ __launch_bounds__(256) void quantise_input_fwht128_kernel(
 //       HOWEVER doubling SubBatches 4->8 doubles live acc[8][8] (64 VGPRs) + t[8] (64 VGPRs) + ub[8]:
 //       hipcc gfx1151 w/ amdgpu_waves_per_eu(8,8): 192 VGPRs, 140 VGPR spills, 560 B/lane scratch;
 //       even without waves_per_eu(8,8): 237 VGPRs (breaks 8 waves/SIMD fit) + 272 B/lane scratch!
-//   Therefore kBatchCap = 64 is the exact hardware ceiling on gfx1151 for 0-spill 1-phase W4A4 prefill.
-inline constexpr std::size_t kMaxHardwareLdsBytes = 65536U;
-
-[[nodiscard]] STRIX_G128_W4A4_HD constexpr std::size_t wmma_stage_lds_bytes(
-    unsigned phase_blocks, unsigned batch_cap) noexcept {
-    return std::size_t{phase_blocks} * batch_cap * 72U;
-}
+//   Therefore kBatchCap = 64 is the exact hardware ceiling on gfx1151 for 0-spill W4A4 prefill, and
+//   PhaseBlocks = 6 (STRIX_HIP_MOE_W4A4_PHASE_BLOCKS=6) is the opt-in <= 32 KiB LDS occupancy variant.
 
 template <unsigned PhaseBlocks>
 struct WmmaRowsStage64Iu4 {
@@ -784,11 +865,8 @@ struct WmmaRowsStage64Iu4 {
 
 static_assert(sizeof(WmmaRowsStage64Iu4<kPhaseBlocks>) == 55296U);
 static_assert(sizeof(WmmaRowsStage64Iu4<kPhaseBlocks>) == wmma_stage_lds_bytes(kPhaseBlocks, kBatchCap));
-static_assert(wmma_stage_lds_bytes(kPhaseBlocks, kBatchCap) + 2U * kBatchCap * sizeof(unsigned) == 55808U &&
-              wmma_stage_lds_bytes(kPhaseBlocks, kBatchCap) + 2U * kBatchCap * sizeof(unsigned) <= kMaxHardwareLdsBytes);
-static_assert(wmma_stage_lds_bytes(kPhaseBlocks, 128U) == 110592U &&
-              wmma_stage_lds_bytes(kPhaseBlocks, 128U) > kMaxHardwareLdsBytes,
-              "1-phase K=1536 at kBatchCap=128 exceeds 64 KiB hardware LDS");
+static_assert(sizeof(WmmaRowsStage64Iu4<kPhaseBlocksCompact>) == 27648U);
+static_assert(sizeof(WmmaRowsStage64Iu4<kPhaseBlocksCompact>) == wmma_stage_lds_bytes(kPhaseBlocksCompact, kBatchCap));
 
 template <unsigned PhaseBlocks, class CodesRow, class URow, class BaseRow>
 __device__ __forceinline__ void stage_rows64_iu4(
@@ -914,11 +992,14 @@ __device__ __forceinline__ void iu4_chains_s64_phase(
     }
 }
 
-// --- 4. Project (Gate/Up) 1-Phase 64-Row Kernel with Fused SwiGLU + FWHT-128 + IU4 Quantize ---
+// --- 4. Project (Gate/Up) 64-Row Kernel with Fused SwiGLU + FWHT-128 + IU4 Quantize ---
 // Waves = 16 -> 8 gate waves + 8 up waves -> Outs = 128 output columns = EXACTLY ONE fwht128 block per CTA!
 // Grid: x = outputs / 128, y = num_batches (all 12 output blocks of one CSR batch share prompt rows in MALL).
-template <unsigned Waves = 16U, bool NtW = false>
-__global__ __launch_bounds__(32U * Waves) __attribute__((amdgpu_waves_per_eu(8, 8)))
+// PhaseBlocks = 12 (incumbent, 54.25 KiB LDS, 32-row epilogue, waves_per_eu(8,8)) or
+// PhaseBlocks =  6 (opt-in,    27.25 KiB LDS <= 32 KiB, 16-row epilogue, waves_per_eu(8,16)).
+template <unsigned Waves = 16U, bool NtW = false, unsigned PhaseBlocks = kPhaseBlocks>
+__global__ __launch_bounds__(32U * Waves)
+__attribute__((amdgpu_waves_per_eu(8, PhaseBlocks < kPhaseBlocks ? 16 : 8)))
 void project_prefill_w4a4_stage64(
     W4A4Matrix gate,
     W4A4Matrix up,
@@ -931,8 +1012,10 @@ void project_prefill_w4a4_stage64(
     unsigned* __restrict__ status) {
 #pragma clang fp contract(off)
     static_assert(Waves == 16U, "project_prefill_w4a4_stage64 uses 16 waves = 128 outputs = 1 fwht128 block");
+    static_assert(supported_phase_blocks(PhaseBlocks), "project_prefill_w4a4_stage64 supports PhaseBlocks in {12, 6}");
     constexpr unsigned kOuts = 8U * Waves;       // 128
     constexpr unsigned kTileStride = kOuts + 4U; // 132 (padded for bank-conflict-free float4 reads)
+    constexpr unsigned kEpRows = wmma_project_epilogue_rows(PhaseBlocks);  // 32 (PhaseBlocks=12) or 16 (PhaseBlocks=6)
     const unsigned bx = blockIdx.y;
     const unsigned by = blockIdx.x;
     if (bx >= csr.summary[2]) return;
@@ -943,10 +1026,11 @@ void project_prefill_w4a4_stage64(
     const unsigned sub_batches = (count + 15U) >> 4U;
 
     __shared__ union {
-        WmmaRowsStage64Iu4<kPhaseBlocks> s;
-        float tile[2U][32U][kTileStride];  // 2 * 32 * 132 * 4 = 33,792 B <= 55,296 B
+        WmmaRowsStage64Iu4<PhaseBlocks> s;
+        float tile[2U][kEpRows][kTileStride];  // 33,792 B (kEpRows=32) or 16,896 B (kEpRows=16) <= sizeof(s)
     } lds;
     __shared__ unsigned row_of[kBatchCap];
+    static_assert(sizeof(lds) + sizeof(row_of) == wmma_project_lds_bytes(PhaseBlocks));
 
     if (threadIdx.x < count) {
         row_of[threadIdx.x] = csr.rows[batch_begin + threadIdx.x];
@@ -976,37 +1060,28 @@ void project_prefill_w4a4_stage64(
 
     const std::size_t row_code_stride = hidden / 2U;
 #pragma unroll 1
-    for (unsigned b0 = 0U; b0 < blocks; b0 += kPhaseBlocks) {
+    for (unsigned b0 = 0U; b0 < blocks; b0 += PhaseBlocks) {
         if (b0 != 0U) __syncthreads();
-        const unsigned phase_blocks = (blocks - b0 < kPhaseBlocks) ? (blocks - b0) : kPhaseBlocks;
-        stage_rows64_iu4<kPhaseBlocks>(
+        const unsigned phase_blocks = (blocks - b0 < PhaseBlocks) ? (blocks - b0) : PhaseBlocks;
+        stage_rows64_iu4<PhaseBlocks>(
             lds.s, count, sub_batches, phase_blocks, 32U * Waves,
             [&](unsigned a) { return tok_act.codes + std::size_t{row_of[a]} * row_code_stride + std::size_t{b0} * 64U; },
             [&](unsigned a) { return tok_act.u + std::size_t{row_of[a]} * blocks + b0; },
             [&](unsigned a) { return tok_act.base + std::size_t{row_of[a]} * blocks + b0; });
         __syncthreads();
-        iu4_chains_s64_phase<kPhaseBlocks, NtW>(
+        iu4_chains_s64_phase<PhaseBlocks, NtW>(
             w_tile_codes, w_tile_steps, b0, phase_blocks, lds.s, sub_batches, l16, h, acc);
     }
 
-    // Fused epilogue in 2 halves (rows [0..31], then [32..63] if count > 32):
-    // 16 waves = 32 half-waves -> 1 half-wave per row -> SwiGLU + fwht128 + iu4 quantize in registers!
-    const unsigned half_id = threadIdx.x >> 4U;  // 0..31 (row within epilogue half)
+    // Fused epilogue: 2 halves of 32 rows (PhaseBlocks=12, 32 half-waves) or up to 4 quarters of 16 rows
+    // (PhaseBlocks=6, 16 half-waves in waves 0..7 so lds.tile fits in 16.5 KiB -> total LDS 27.25 KiB <= 32 KiB).
+    // Every row is independent -> 0-ULP bit-identical across PhaseBlocks=12 and PhaseBlocks=6!
+    const unsigned half_id = threadIdx.x >> 4U;  // 0..31 (row within epilogue slice)
     const unsigned sub = threadIdx.x & 15U;      // 0..15 (8 cols: sub*8 .. sub*8+7)
     const unsigned out_blocks = outputs / kBlock;
     const std::size_t inner_code_stride = outputs / 2U;
 
-    const auto run_epilogue_half = [&](unsigned ep_first, const float (&r0)[8], const float (&r1)[8]) {
-        const unsigned ep_rem = count - ep_first;
-        const unsigned ep_count = ep_rem < 32U ? ep_rem : 32U;
-        __syncthreads();
-#pragma unroll
-        for (unsigned e = 0U; e < 8U; ++e) {
-            if (l16 < ep_count) lds.tile[m][l16][16U * t + 2U * e + h] = r0[e];
-            if (16U + l16 < ep_count) lds.tile[m][16U + l16][16U * t + 2U * e + h] = r1[e];
-        }
-        __syncthreads();
-
+    const auto finish_epilogue_slice = [&](unsigned ep_first, unsigned ep_count) {
         const bool live = half_id < ep_count;
         float v[8];
         bool local_bad = false;
@@ -1100,15 +1175,48 @@ void project_prefill_w4a4_stage64(
         }
     };
 
-    run_epilogue_half(0U, acc[0], acc[1]);
-    if (count > 32U) run_epilogue_half(32U, acc[2], acc[3]);
+    if constexpr (kEpRows == 32U) {
+        const auto run_epilogue_half = [&](unsigned ep_first, const float (&r0)[8], const float (&r1)[8]) {
+            const unsigned ep_rem = count - ep_first;
+            const unsigned ep_count = ep_rem < 32U ? ep_rem : 32U;
+            __syncthreads();
+#pragma unroll
+            for (unsigned e = 0U; e < 8U; ++e) {
+                if (l16 < ep_count) lds.tile[m][l16][16U * t + 2U * e + h] = r0[e];
+                if (16U + l16 < ep_count) lds.tile[m][16U + l16][16U * t + 2U * e + h] = r1[e];
+            }
+            __syncthreads();
+            finish_epilogue_slice(ep_first, ep_count);
+        };
+        run_epilogue_half(0U, acc[0], acc[1]);
+        if (count > 32U) run_epilogue_half(32U, acc[2], acc[3]);
+    } else {
+        const auto run_epilogue_quarter = [&](unsigned ep_first, const float (&r0)[8]) {
+            const unsigned ep_rem = count - ep_first;
+            const unsigned ep_count = ep_rem < 16U ? ep_rem : 16U;
+            __syncthreads();
+#pragma unroll
+            for (unsigned e = 0U; e < 8U; ++e) {
+                if (l16 < ep_count) lds.tile[m][l16][16U * t + 2U * e + h] = r0[e];
+            }
+            __syncthreads();
+            if (wave < 8U) finish_epilogue_slice(ep_first, ep_count);
+        };
+        run_epilogue_quarter(0U, acc[0]);
+        if (count > 16U) run_epilogue_quarter(16U, acc[1]);
+        if (count > 32U) run_epilogue_quarter(32U, acc[2]);
+        if (count > 48U) run_epilogue_quarter(48U, acc[3]);
+    }
 }
 
-// --- 5. Down 1-Phase 64-Row Kernel with Coalesced Wave-Private LDS Store Epilogue ---
+// --- 5. Down 64-Row Kernel with Coalesced Wave-Private LDS Store Epilogue ---
 // Waves = 16 -> 16 waves = 256 hidden output columns per CTA (handles any hidden % 128 == 0 via live_wave guard).
 // Reads sequential CSR-ordered inner_act (resident in 32 MiB MALL!) and writes rawdots in FP32 or compact BF16.
-template <unsigned Waves = 16U, bool CompactBf16 = true, bool NtW = false>
-__global__ __launch_bounds__(32U * Waves) __attribute__((amdgpu_waves_per_eu(8, 8)))
+// PhaseBlocks = 12 (incumbent, 54.50 KiB LDS, waves_per_eu(8,8)) or
+// PhaseBlocks =  6 (opt-in,    27.50 KiB LDS <= 32 KiB, waves_per_eu(8,16)).
+template <unsigned Waves = 16U, bool CompactBf16 = true, bool NtW = false, unsigned PhaseBlocks = kPhaseBlocks>
+__global__ __launch_bounds__(32U * Waves)
+__attribute__((amdgpu_waves_per_eu(8, PhaseBlocks < kPhaseBlocks ? 16 : 8)))
 void down_prefill_w4a4_stage64(
     W4A4Matrix down,
     ActImage inner_act,
@@ -1118,6 +1226,7 @@ void down_prefill_w4a4_stage64(
     unsigned hidden,
     unsigned width) {
 #pragma clang fp contract(off)
+    static_assert(supported_phase_blocks(PhaseBlocks), "down_prefill_w4a4_stage64 supports PhaseBlocks in {12, 6}");
     constexpr unsigned kDownStageStride = 20U;    // 16 cols + 4 pad floats per wave-private 16x16 staging tile
     const unsigned bx = blockIdx.y;
     const unsigned by = blockIdx.x;
@@ -1129,10 +1238,11 @@ void down_prefill_w4a4_stage64(
     const unsigned sub_batches = (count + 15U) >> 4U;
 
     __shared__ union {
-        WmmaRowsStage64Iu4<kPhaseBlocks> s;
-        float st[Waves][16U][kDownStageStride];  // 16 * 16 * 20 * 4 = 20,480 B <= 55,296 B
+        WmmaRowsStage64Iu4<PhaseBlocks> s;
+        float st[Waves][16U][kDownStageStride];  // 16 * 16 * 20 * 4 = 20,480 B <= 27,648 B <= 55,296 B
     } lds;
     __shared__ unsigned row_of[kBatchCap], slot_of[kBatchCap];
+    static_assert(sizeof(lds) + sizeof(row_of) + sizeof(slot_of) == wmma_down_lds_bytes(PhaseBlocks));
 
     if (threadIdx.x < count) {
         row_of[threadIdx.x] = csr.rows[batch_begin + threadIdx.x];
@@ -1162,10 +1272,10 @@ void down_prefill_w4a4_stage64(
 
     const std::size_t inner_code_stride = width / 2U;
 #pragma unroll 1
-    for (unsigned b0 = 0U; b0 < blocks; b0 += kPhaseBlocks) {
+    for (unsigned b0 = 0U; b0 < blocks; b0 += PhaseBlocks) {
         if (b0 != 0U) __syncthreads();
-        const unsigned phase_blocks = (blocks - b0 < kPhaseBlocks) ? (blocks - b0) : kPhaseBlocks;
-        stage_rows64_iu4<kPhaseBlocks>(
+        const unsigned phase_blocks = (blocks - b0 < PhaseBlocks) ? (blocks - b0) : PhaseBlocks;
+        stage_rows64_iu4<PhaseBlocks>(
             lds.s, count, sub_batches, phase_blocks, 32U * Waves,
             [&](unsigned a) {
                 return inner_act.codes + std::size_t{batch_begin + a} * inner_code_stride + std::size_t{b0} * 64U;
@@ -1174,7 +1284,7 @@ void down_prefill_w4a4_stage64(
             [&](unsigned a) { return inner_act.base + std::size_t{batch_begin + a} * blocks + b0; });
         __syncthreads();
         if (live_wave) {
-            iu4_chains_s64_phase<kPhaseBlocks, NtW>(
+            iu4_chains_s64_phase<PhaseBlocks, NtW>(
                 w_tile_codes, w_tile_steps, b0, phase_blocks, lds.s, sub_batches, l16, h, acc);
         }
     }
@@ -1941,7 +2051,64 @@ struct PrefillLaunchArgs {
     bool compact_bf16 = true;
     unsigned* status = nullptr;                   // optional [rows] non-finite status words
     bool nontemporal_weights = false;             // optional NT streaming weight loads (MALL protection)
+    unsigned phase_blocks = kPhaseBlocks;         // LDS stage blocks/phase: 12 (incumbent, 54.5 KiB) or 6 (opt-in, <= 32 KiB)
 };
+
+namespace detail {
+
+template <unsigned PhaseBlocks>
+inline hipError_t launch_prefill_w4a4_stage64_phase(
+    const PrefillLaunchArgs& args,
+    ActImage tok_act,
+    ActImage inner_act,
+    dim3 project_grid,
+    dim3 down_grid,
+    hipStream_t stream) {
+    constexpr unsigned kWaves = 16U;
+    const auto& bank = *args.bank;
+    if (args.nontemporal_weights) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (project_prefill_w4a4_stage64<kWaves, true, PhaseBlocks>),
+                             project_grid, dim3(32U * kWaves), 0, stream,
+                             bank.gate, bank.up, tok_act, inner_act, args.csr,
+                             bank.hidden, bank.inter, args.swiglu_limit, args.status);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (project_prefill_w4a4_stage64<kWaves, false, PhaseBlocks>),
+                             project_grid, dim3(32U * kWaves), 0, stream,
+                             bank.gate, bank.up, tok_act, inner_act, args.csr,
+                             bank.hidden, bank.inter, args.swiglu_limit, args.status);
+    }
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess) return e;
+
+    if (args.compact_bf16) {
+        if (args.nontemporal_weights) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down_prefill_w4a4_stage64<kWaves, true, true, PhaseBlocks>),
+                                 down_grid, dim3(32U * kWaves), 0, stream,
+                                 bank.down, inner_act, args.csr, args.rawdots, args.rawdots_row_stride_bytes,
+                                 bank.hidden, bank.inter);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down_prefill_w4a4_stage64<kWaves, true, false, PhaseBlocks>),
+                                 down_grid, dim3(32U * kWaves), 0, stream,
+                                 bank.down, inner_act, args.csr, args.rawdots, args.rawdots_row_stride_bytes,
+                                 bank.hidden, bank.inter);
+        }
+    } else {
+        if (args.nontemporal_weights) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down_prefill_w4a4_stage64<kWaves, false, true, PhaseBlocks>),
+                                 down_grid, dim3(32U * kWaves), 0, stream,
+                                 bank.down, inner_act, args.csr, args.rawdots, args.rawdots_row_stride_bytes,
+                                 bank.hidden, bank.inter);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down_prefill_w4a4_stage64<kWaves, false, false, PhaseBlocks>),
+                                 down_grid, dim3(32U * kWaves), 0, stream,
+                                 bank.down, inner_act, args.csr, args.rawdots, args.rawdots_row_stride_bytes,
+                                 bank.hidden, bank.inter);
+        }
+    }
+    return hipGetLastError();
+}
+
+}  // namespace detail
 
 // Launches the full 3-kernel W4A4 IU4 MoE prefill pass (quantise_input -> project_stage64 -> down_stage64).
 // Assumes `args.csr` is already populated on `stream` with batch cap <= 64.
@@ -1950,6 +2117,7 @@ inline hipError_t enqueue_prefill_w4a4_stage64(const PrefillLaunchArgs& args, hi
         !args.csr.summary || !args.csr.rows || !args.csr.slots || !args.csr.experts || !args.csr.begins) {
         return hipErrorInvalidValue;
     }
+    if (!supported_phase_blocks(args.phase_blocks)) return hipErrorInvalidValue;
     const auto& bank = *args.bank;
     if (!bank.gate.codes || !bank.gate.steps || !bank.up.codes || !bank.up.steps ||
         !bank.down.codes || !bank.down.steps || bank.experts == 0U ||
@@ -1983,45 +2151,12 @@ inline hipError_t enqueue_prefill_w4a4_stage64(const PrefillLaunchArgs& args, hi
     const dim3 project_grid(bank.inter / (8U * kWaves), args.max_batches);
     const dim3 down_grid((bank.hidden + 16U * kWaves - 1U) / (16U * kWaves), args.max_batches);
 
-    if (args.nontemporal_weights) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::project_prefill_w4a4_stage64<kWaves, true>),
-                             project_grid, dim3(32U * kWaves), 0, stream,
-                             bank.gate, bank.up, tok_act, inner_act, args.csr,
-                             bank.hidden, bank.inter, args.swiglu_limit, args.status);
-    } else {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::project_prefill_w4a4_stage64<kWaves, false>),
-                             project_grid, dim3(32U * kWaves), 0, stream,
-                             bank.gate, bank.up, tok_act, inner_act, args.csr,
-                             bank.hidden, bank.inter, args.swiglu_limit, args.status);
+    if (args.phase_blocks == kPhaseBlocksCompact) {
+        return detail::launch_prefill_w4a4_stage64_phase<kPhaseBlocksCompact>(
+            args, tok_act, inner_act, project_grid, down_grid, stream);
     }
-    if ((e = hipGetLastError()) != hipSuccess) return e;
-
-    if (args.compact_bf16) {
-        if (args.nontemporal_weights) {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::down_prefill_w4a4_stage64<kWaves, true, true>),
-                                 down_grid, dim3(32U * kWaves), 0, stream,
-                                 bank.down, inner_act, args.csr, args.rawdots, args.rawdots_row_stride_bytes,
-                                 bank.hidden, bank.inter);
-        } else {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::down_prefill_w4a4_stage64<kWaves, true, false>),
-                                 down_grid, dim3(32U * kWaves), 0, stream,
-                                 bank.down, inner_act, args.csr, args.rawdots, args.rawdots_row_stride_bytes,
-                                 bank.hidden, bank.inter);
-        }
-    } else {
-        if (args.nontemporal_weights) {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::down_prefill_w4a4_stage64<kWaves, false, true>),
-                                 down_grid, dim3(32U * kWaves), 0, stream,
-                                 bank.down, inner_act, args.csr, args.rawdots, args.rawdots_row_stride_bytes,
-                                 bank.hidden, bank.inter);
-        } else {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::down_prefill_w4a4_stage64<kWaves, false, false>),
-                                 down_grid, dim3(32U * kWaves), 0, stream,
-                                 bank.down, inner_act, args.csr, args.rawdots, args.rawdots_row_stride_bytes,
-                                 bank.hidden, bank.inter);
-        }
-    }
-    return hipGetLastError();
+    return detail::launch_prefill_w4a4_stage64_phase<kPhaseBlocks>(
+        args, tok_act, inner_act, project_grid, down_grid, stream);
 }
 
 // Async D2D copy of experts `[expert_first, expert_first + expert_count)` from a resident W4A4Matrix into

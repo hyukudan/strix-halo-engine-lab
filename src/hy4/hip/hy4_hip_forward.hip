@@ -291,6 +291,8 @@ struct Forward::Impl {
     // STRIX_HY4_PF_ROUTER_BF16_HILO: 2-term BF16 ColsHiLo WMMA router (exact resident BF16 weights, hi+lo FP32 x).
     bool pf_router_bf16_hilo = strix::envcfg::strict_flag("STRIX_HY4_PF_ROUTER_BF16_HILO", false);
     strix::core::iu4a4_rot::WeightRule w4a4_int4_rule = strix::core::iu4a4_rot::WeightRule::amax;
+    unsigned w4a4_int4_phase_blocks = w4_int4::kPhaseBlocks;
+    bool w4a4_int4_nt_weights = false;
     std::vector<std::optional<w4_int4::W4A4ExpertBank>> w4a4_int4_layers;
     bool w4a4_int4_replaced = false;
     // STRIX_HY4_ENGRAM_ASYNC: token-time 4-layer async Engram prefetch via AsyncPrefetcher + HipHostReady (EXACT, 0 = sync).
@@ -2125,6 +2127,8 @@ struct Forward::Impl {
         w4a4_int4_replaced = false;
         if (!pf_w4a4_int4 || rmax == 0U || int4_g128_fp32_ref) return;
         w4a4_int4_rule = parse_w4a4_int4_rule();
+        w4a4_int4_phase_blocks = w4_int4::prefill_phase_blocks_switch();
+        w4a4_int4_nt_weights = w4_int4::prefill_nontemporal_weights_switch();
         const unsigned L = c.latent, I = c.expert_ff, E = c.experts, K = c.top_k;
         const unsigned max_assignments = rmax * K;
         const unsigned max_batches = std::min(max_assignments, E + (max_assignments + w4_int4::kBatchCap - 1U) / w4_int4::kBatchCap);
@@ -2215,14 +2219,17 @@ struct Forward::Impl {
         const double ws_mib = static_cast<double>(ws_lay.total_bytes + csr_scratch_bytes) / 1048576.0;
         report.queue_line += "prefill w4a4_int4 contract=" + std::string(w4_int4::kContractIdentity) +
                              " rule=" + w4a4_int4_rule_name(w4a4_int4_rule) +
+                             " phase_blocks=" + std::to_string(w4a4_int4_phase_blocks) +
+                             " nt_weights=" + (w4a4_int4_nt_weights ? "1" : "0") +
                              " layers=" + std::to_string(eligible.size()) +
                              " GiB=" + std::to_string(gib) +
                              " ws_MiB=" + std::to_string(ws_mib) +
                              " freed_source=" + (keep_source ? "0" : "1") +
                              " s=" + std::to_string(sec) + "\n";
         std::fprintf(stderr,
-                     "hy4 W4A4 int4_g128 prefill experts: %zu layers (rule=%s, %.2f GiB, ws %.2f MiB, freed_source=%d), built in %.2f s\n",
-                     eligible.size(), w4a4_int4_rule_name(w4a4_int4_rule), gib, ws_mib, keep_source ? 0 : 1, sec);
+                     "hy4 W4A4 int4_g128 prefill experts: %zu layers (rule=%s, phase_blocks=%u, nt_weights=%d, %.2f GiB, ws %.2f MiB, freed_source=%d), built in %.2f s\n",
+                     eligible.size(), w4a4_int4_rule_name(w4a4_int4_rule), w4a4_int4_phase_blocks,
+                     w4a4_int4_nt_weights ? 1 : 0, gib, ws_mib, keep_source ? 0 : 1, sec);
     }
 
     void build_q6() {
@@ -4503,8 +4510,9 @@ struct Forward::Impl {
         }
         if (l < w4a4_int4_layers.size() && w4a4_int4_layers[l]) {
             static const bool witness = [&] {
-                std::fprintf(stderr, "hy4 routed prefill active: %s (rule=%s)\n",
-                             w4_int4::kContractIdentity, w4a4_int4_rule_name(w4a4_int4_rule));
+                std::fprintf(stderr, "hy4 routed prefill active: %s (rule=%s, phase_blocks=%u, nt_weights=%d)\n",
+                             w4_int4::kContractIdentity, w4a4_int4_rule_name(w4a4_int4_rule),
+                             w4a4_int4_phase_blocks, w4a4_int4_nt_weights ? 1 : 0);
                 return true;
             }();
             (void)witness;
@@ -4537,7 +4545,8 @@ struct Forward::Impl {
             args.rawdots = args.compact_bf16 ? static_cast<void*>(pr.compact_dots) : static_cast<void*>(pr.rawdots);
             args.rawdots_row_stride_bytes = strix::moe_route_row_bytes(c.latent, c.top_k, args.compact_bf16);
             args.status = pr.status;
-            args.nontemporal_weights = false;
+            args.nontemporal_weights = w4a4_int4_nt_weights;
+            args.phase_blocks = w4a4_int4_phase_blocks;
             check(w4_int4::enqueue_prefill_w4a4_stage64(args, s), "w4a4 int4 prefill launch");
             strix::core::enqueue_first_nonzero_u32(pr.status, R, pr.layer_fault + l, s);
             check(hipGetLastError(), "w4a4 int4 prefill status fold launch");

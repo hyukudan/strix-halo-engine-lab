@@ -414,17 +414,45 @@ void test_w4a4_vs_host_oracle(
     args.rawdots_row_stride_bytes = raw_row_bytes;
     args.compact_bf16 = compact_bf16;
     args.nontemporal_weights = ntw;
+    args.phase_blocks = w4::kPhaseBlocks;
 
-    hip_ok(w4::enqueue_prefill_w4a4_stage64(args, s), "enqueue_prefill_w4a4_stage64");
-    hip_ok(hipStreamSynchronize(s), "w4a4 sync");
+    hip_ok(w4::enqueue_prefill_w4a4_stage64(args, s), "enqueue_prefill_w4a4_stage64 (12-block)");
+    hip_ok(hipStreamSynchronize(s), "w4a4 sync (12-block)");
 
     std::vector<float> gpu_raw(std::size_t{R} * K * L);
+    std::vector<std::uint16_t> gpu_raw_u16;
     if (compact_bf16) {
-        const auto raw_u16 = d_raw.host_u16();
-        gpu_raw = from_bf16(raw_u16);
+        gpu_raw_u16 = d_raw.host_u16();
+        gpu_raw = from_bf16(gpu_raw_u16);
     } else {
         gpu_raw = d_raw.host_floats();
     }
+
+    // Verify opt-in 6-block 64-row schedule (<= 32 KiB LDS) is 0-ULP bit-identical to 12-block incumbent.
+    Buffer d_ws6(ws_lay.total_bytes);
+    Buffer d_raw6(std::size_t{R} * raw_row_bytes);
+    args.workspace = static_cast<std::uint8_t*>(d_ws6.p);
+    args.rawdots = d_raw6.p;
+    args.phase_blocks = w4::kPhaseBlocksCompact;
+    hip_ok(w4::enqueue_prefill_w4a4_stage64(args, s), "enqueue_prefill_w4a4_stage64 (6-block)");
+    hip_ok(hipStreamSynchronize(s), "w4a4 sync (6-block)");
+    bool phase6_exact = true;
+    if (compact_bf16) {
+        const auto raw6_u16 = d_raw6.host_u16();
+        phase6_exact = (raw6_u16 == gpu_raw_u16);
+    } else {
+        const auto raw6_f32 = d_raw6.host_floats();
+        for (std::size_t i = 0; i < raw6_f32.size(); ++i) {
+            if (std::bit_cast<std::uint32_t>(raw6_f32[i]) != std::bit_cast<std::uint32_t>(gpu_raw[i])) {
+                phase6_exact = false;
+                break;
+            }
+        }
+    }
+    expect(phase6_exact,
+           "W4A4 6-block schedule is 0-ULP bit-identical to 12-block incumbent (L=" + std::to_string(L) +
+               " I=" + std::to_string(I) + " R=" + std::to_string(R) + " bf16=" + std::to_string(compact_bf16) +
+               " ntw=" + std::to_string(ntw) + ")");
 
     // Host exact W4A4 oracle over a sample of rows (or all rows for small R).
     const unsigned check_rows = std::min(R, 12U);
@@ -668,10 +696,14 @@ void print_kernel_attrs() {
     };
     show("convert_int4_g128_to_w4a4<-8>", reinterpret_cast<const void*>(w4::detail::convert_int4_g128_to_w4a4_kernel<-8>));
     show("quantise_input_fwht128<BF16>", reinterpret_cast<const void*>(w4::detail::quantise_input_fwht128_kernel<true>));
-    show("project_prefill_w4a4_stage64<16,0>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, false>));
-    show("project_prefill_w4a4_stage64<16,1>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, true>));
-    show("down_prefill_w4a4_stage64<16,bf16,0>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, false>));
-    show("down_prefill_w4a4_stage64<16,bf16,1>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, true>));
+    show("project_prefill_w4a4_stage64<16,0,12>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, false, w4::kPhaseBlocks>));
+    show("project_prefill_w4a4_stage64<16,1,12>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, true, w4::kPhaseBlocks>));
+    show("project_prefill_w4a4_stage64<16,0,6>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, false, w4::kPhaseBlocksCompact>));
+    show("project_prefill_w4a4_stage64<16,1,6>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, true, w4::kPhaseBlocksCompact>));
+    show("down_prefill_w4a4_stage64<16,bf16,0,12>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, false, w4::kPhaseBlocks>));
+    show("down_prefill_w4a4_stage64<16,bf16,1,12>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, true, w4::kPhaseBlocks>));
+    show("down_prefill_w4a4_stage64<16,bf16,0,6>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, false, w4::kPhaseBlocksCompact>));
+    show("down_prefill_w4a4_stage64<16,bf16,1,6>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, true, w4::kPhaseBlocksCompact>));
 }
 
 // Test 5 (--bench): Direct A/B HY4-1L (L=1536, I=1536, E=512, K=16, R=2048) vs WmmaRowsStage64<24>.
@@ -823,71 +855,94 @@ void run_bench(std::mt19937& rng, hipStream_t s) {
         E, L, I};
     const w4::CsrView csr_view{v.csr.summary, v.csr.rows, v.csr.slots, v.csr.experts, v.csr.begins};
 
-    for (bool ntw : {false, true}) {
-        w4::PrefillLaunchArgs args{};
-        args.bank = &bank;
-        args.input = p_in.p;
-        args.input_row_stride_bytes = std::size_t{L} * 2U;
-        args.input_bf16 = true;
-        args.csr = csr_view;
-        args.rows = R;
-        args.assignments = R * K;
-        args.max_batches = max_batches;
-        args.swiglu_limit = swiglu_limit;
-        args.workspace = static_cast<std::uint8_t*>(d_ws.p);
-        args.workspace_bytes = ws_lay.total_bytes;
-        args.rawdots = p_compact_w4.p;
-        args.rawdots_row_stride_bytes = compact_row_bytes;
-        args.compact_bf16 = true;
-        args.nontemporal_weights = ntw;
+    for (unsigned pb : {w4::kPhaseBlocks, w4::kPhaseBlocksCompact}) {
+        for (bool ntw : {false, true}) {
+            w4::PrefillLaunchArgs args{};
+            args.bank = &bank;
+            args.input = p_in.p;
+            args.input_row_stride_bytes = std::size_t{L} * 2U;
+            args.input_bf16 = true;
+            args.csr = csr_view;
+            args.rows = R;
+            args.assignments = R * K;
+            args.max_batches = max_batches;
+            args.swiglu_limit = swiglu_limit;
+            args.workspace = static_cast<std::uint8_t*>(d_ws.p);
+            args.workspace_bytes = ws_lay.total_bytes;
+            args.rawdots = p_compact_w4.p;
+            args.rawdots_row_stride_bytes = compact_row_bytes;
+            args.compact_bf16 = true;
+            args.nontemporal_weights = ntw;
+            args.phase_blocks = pb;
 
-        const float ms_w4 = time_ms(2, 6, [&] {
-            hip_ok(w4::enqueue_prefill_w4a4_stage64(args, s), "bench w4a4");
-        });
-        const float delta_41l = 41.0F * (ms_w4 - ms_a8);
-        std::printf("BENCH W4A4 IU4 stage64 (NtW=%d) HY4-1L: %.3f ms/L (41L=%.1f ms, delta=%.1f ms, speedup=%.2fx)\n",
-                    ntw ? 1 : 0, ms_w4, 41.0 * ms_w4, delta_41l, ms_a8 / ms_w4);
+            const float ms_w4 = time_ms(2, 6, [&] {
+                hip_ok(w4::enqueue_prefill_w4a4_stage64(args, s), "bench w4a4");
+            });
+            const float delta_41l = 41.0F * (ms_w4 - ms_a8);
+            std::printf("BENCH W4A4 IU4 stage64 (PB=%2u NtW=%d) HY4-1L: %.3f ms/L (41L=%.1f ms, delta=%.1f ms, speedup=%.2fx)\n",
+                        pb, ntw ? 1 : 0, ms_w4, 41.0 * ms_w4, delta_41l, ms_a8 / ms_w4);
 
-        // Per-stage breakdown
-        const w4::ActImage tok_act{
-            args.workspace + ws_lay.token_codes,
-            reinterpret_cast<std::uint32_t*>(args.workspace + ws_lay.token_u),
-            reinterpret_cast<float*>(args.workspace + ws_lay.token_base),
-        };
-        const w4::ActImage inner_act{
-            args.workspace + ws_lay.inner_codes,
-            reinterpret_cast<std::uint32_t*>(args.workspace + ws_lay.inner_u),
-            reinterpret_cast<float*>(args.workspace + ws_lay.inner_base),
-        };
-        const float ms_q = time_ms(2, 10, [&] {
-            hip_ok(w4::enqueue_quantise_input<true>(p_in.p, std::size_t{L} * 2U, R, L, tok_act, nullptr, s), "q");
-        });
-        const dim3 proj_grid(I / 128U, max_batches);
-        const dim3 down_grid((L + 255U) / 256U, max_batches);
-        const float ms_proj = time_ms(2, 6, [&] {
-            if (ntw) {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::project_prefill_w4a4_stage64<16U, true>),
-                                     proj_grid, dim3(512U), 0, s,
-                                     bank.gate, bank.up, tok_act, inner_act, csr_view, L, I, swiglu_limit, nullptr);
-            } else {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::project_prefill_w4a4_stage64<16U, false>),
-                                     proj_grid, dim3(512U), 0, s,
-                                     bank.gate, bank.up, tok_act, inner_act, csr_view, L, I, swiglu_limit, nullptr);
-            }
-        });
-        const float ms_down = time_ms(2, 6, [&] {
-            if (ntw) {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::down_prefill_w4a4_stage64<16U, true, true>),
-                                     down_grid, dim3(512U), 0, s,
-                                     bank.down, inner_act, csr_view, p_compact_w4.p, compact_row_bytes, L, I);
-            } else {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::down_prefill_w4a4_stage64<16U, true, false>),
-                                     down_grid, dim3(512U), 0, s,
-                                     bank.down, inner_act, csr_view, p_compact_w4.p, compact_row_bytes, L, I);
-            }
-        });
-        std::printf("  Breakdown (NtW=%d): quantise=%.3f ms | project(gate+up+SwiGLU+fwht+q)=%.3f ms | down=%.3f ms | sum=%.3f ms\n",
-                    ntw ? 1 : 0, ms_q, ms_proj, ms_down, ms_q + ms_proj + ms_down);
+            // Per-stage breakdown
+            const w4::ActImage tok_act{
+                args.workspace + ws_lay.token_codes,
+                reinterpret_cast<std::uint32_t*>(args.workspace + ws_lay.token_u),
+                reinterpret_cast<float*>(args.workspace + ws_lay.token_base),
+            };
+            const w4::ActImage inner_act{
+                args.workspace + ws_lay.inner_codes,
+                reinterpret_cast<std::uint32_t*>(args.workspace + ws_lay.inner_u),
+                reinterpret_cast<float*>(args.workspace + ws_lay.inner_base),
+            };
+            const float ms_q = time_ms(2, 10, [&] {
+                hip_ok(w4::enqueue_quantise_input<true>(p_in.p, std::size_t{L} * 2U, R, L, tok_act, nullptr, s), "q");
+            });
+            const dim3 proj_grid(I / 128U, max_batches);
+            const dim3 down_grid((L + 255U) / 256U, max_batches);
+            const float ms_proj = time_ms(2, 6, [&] {
+                if (pb == w4::kPhaseBlocksCompact) {
+                    if (ntw) {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::project_prefill_w4a4_stage64<16U, true, w4::kPhaseBlocksCompact>),
+                                             proj_grid, dim3(512U), 0, s,
+                                             bank.gate, bank.up, tok_act, inner_act, csr_view, L, I, swiglu_limit, nullptr);
+                    } else {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::project_prefill_w4a4_stage64<16U, false, w4::kPhaseBlocksCompact>),
+                                             proj_grid, dim3(512U), 0, s,
+                                             bank.gate, bank.up, tok_act, inner_act, csr_view, L, I, swiglu_limit, nullptr);
+                    }
+                } else if (ntw) {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::project_prefill_w4a4_stage64<16U, true, w4::kPhaseBlocks>),
+                                         proj_grid, dim3(512U), 0, s,
+                                         bank.gate, bank.up, tok_act, inner_act, csr_view, L, I, swiglu_limit, nullptr);
+                } else {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::project_prefill_w4a4_stage64<16U, false, w4::kPhaseBlocks>),
+                                         proj_grid, dim3(512U), 0, s,
+                                         bank.gate, bank.up, tok_act, inner_act, csr_view, L, I, swiglu_limit, nullptr);
+                }
+            });
+            const float ms_down = time_ms(2, 6, [&] {
+                if (pb == w4::kPhaseBlocksCompact) {
+                    if (ntw) {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::down_prefill_w4a4_stage64<16U, true, true, w4::kPhaseBlocksCompact>),
+                                             down_grid, dim3(512U), 0, s,
+                                             bank.down, inner_act, csr_view, p_compact_w4.p, compact_row_bytes, L, I);
+                    } else {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::down_prefill_w4a4_stage64<16U, true, false, w4::kPhaseBlocksCompact>),
+                                             down_grid, dim3(512U), 0, s,
+                                             bank.down, inner_act, csr_view, p_compact_w4.p, compact_row_bytes, L, I);
+                    }
+                } else if (ntw) {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::down_prefill_w4a4_stage64<16U, true, true, w4::kPhaseBlocks>),
+                                         down_grid, dim3(512U), 0, s,
+                                         bank.down, inner_act, csr_view, p_compact_w4.p, compact_row_bytes, L, I);
+                } else {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::down_prefill_w4a4_stage64<16U, true, false, w4::kPhaseBlocks>),
+                                         down_grid, dim3(512U), 0, s,
+                                         bank.down, inner_act, csr_view, p_compact_w4.p, compact_row_bytes, L, I);
+                }
+            });
+            std::printf("  Breakdown (PB=%2u NtW=%d): quantise=%.3f ms | project(gate+up+SwiGLU+fwht+q)=%.3f ms | down=%.3f ms | sum=%.3f ms\n",
+                        pb, ntw ? 1 : 0, ms_q, ms_proj, ms_down, ms_q + ms_proj + ms_down);
+        }
     }
 
     // 4. Full HY4-1L (R=2048) cosine / max-abs quality of W4A4 (mse_s16) vs A8 iu8 baseline
@@ -1211,6 +1266,22 @@ void test_w4a8_grid_guards_and_status_propagation(std::mt19937& rng, hipStream_t
         pa.rows = 1U; pa.assignments = 1U; pa.max_batches = 65536U;
         expect(w4::enqueue_prefill_w4a4_stage64(pa, s) == hipErrorInvalidValue,
                "prefill_w4a4_stage64 rejects max_batches > 65535 (grid.y)");
+        pa.max_batches = 1U;
+        pa.phase_blocks = 8U;
+        expect(w4::enqueue_prefill_w4a4_stage64(pa, s) == hipErrorInvalidValue,
+               "prefill_w4a4_stage64 rejects unsupported phase_blocks");
+        expect(w4::parse_prefill_phase_blocks(nullptr) == w4::kPhaseBlocks &&
+                   w4::parse_prefill_phase_blocks("") == w4::kPhaseBlocks &&
+                   w4::parse_prefill_phase_blocks("12") == w4::kPhaseBlocks &&
+                   w4::parse_prefill_phase_blocks("6") == w4::kPhaseBlocksCompact,
+               "parse_prefill_phase_blocks accepts unset/empty/12/6");
+        bool bad_pb = false;
+        try {
+            (void)w4::parse_prefill_phase_blocks("8");
+        } catch (const std::invalid_argument&) {
+            bad_pb = true;
+        }
+        expect(bad_pb, "parse_prefill_phase_blocks rejects invalid value");
     }
 
     const std::vector<float> sentinel(std::size_t{R} * K * L, -42.5F);
