@@ -116,6 +116,12 @@ class CohortService final : public sv::SessionService {
             hooks.prepare = assets.prepare_embeds;
             hooks.withdraw = assets.withdraw_embeds;
         }
+        if (assets.cohort_config.sampled_drafts) {
+            hooks.prepare = [prepare = std::move(hooks.prepare)](const sv::GenerationJob& job, sv::CohortRequest& request) {
+                if (prepare) prepare(job, request);
+                request.sampler_options.acceptance = SampledAcceptance::coupled;
+            };
+        }
         hooks.validate = [vocab = assets.vocab, has_vision](const sv::GenerationJob& job) {
             if (job.copy_rows) throw std::invalid_argument("hy4_flash slots do not support copy_rows");
             if (job.window_rows) throw std::invalid_argument("hy4_flash slots do not support window_rows");

@@ -652,9 +652,9 @@ SessionAssets load_cuda_service(const Options& options, const PackFacts& pack) {
     assets.execution_identity = std::move(execution_identity);
     assets.cohort = &state->backend;
     assets.cohort_config.prompt_slice = state->options.context;
-    assets.cohort_config.context_draft = speculative && draft_data::lookup;
+    assets.cohort_config.context_draft = false;  // LaneSpeculator owns lookup.
     assets.cohort_config.lane_speculation.enabled = speculative;
-    assets.cohort_config.sampled_drafts = false;
+    assets.cohort_config.sampled_drafts = speculative;
     assets.cohort_config.max_draft = 0U;
     assets.cohort_config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
     assets.context_tokens = state->options.context;

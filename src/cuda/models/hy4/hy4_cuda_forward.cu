@@ -611,7 +611,8 @@ struct Hy4CudaForward::Impl {
         bool can_rewind = false;
 
         // Sparse DSA selection ring for pos >= 2048 (P2-1 fix).
-        std::uint32_t sel_slots = 16U;
+        // A full 16-row verify must leave pos0 - 1 intact for rollback.
+        static constexpr std::uint32_t sel_slots = 32U;
         std::uint32_t* sel_lists = nullptr;   // [layers * sel_slots * 2048]
         std::uint32_t* sel_counts = nullptr;  // [layers * sel_slots]
         std::vector<std::uint32_t> sel_pos;   // [layers * sel_slots]
@@ -2229,7 +2230,6 @@ struct Hy4CudaForward::Impl {
         df.prev_pos_backup = UINT32_MAX;
         df.can_rewind = false;
 
-        df.sel_slots = 16U;
         const std::size_t sel_rows = std::size_t{df.layers} * df.sel_slots;
         df.sel_lists = alloc_ws<std::uint32_t>(sel_rows * gi::max_tokens(preset::indexer));
         df.sel_counts = alloc_ws<std::uint32_t>(sel_rows);
@@ -2328,9 +2328,8 @@ struct Hy4CudaForward::Impl {
         if (k == 0U || k > ::strix::spec::max_drafts(df.policy, n) || R > df.max_rows) {
             throw std::invalid_argument("hy4 cuda forward: DFly2 block rows outside max_rows");
         }
-        if (n > df.traits.lc_slots || k > df.traits.lc_slots - n ||
-            static_cast<std::size_t>(n) + k > scaffold->dfly()->lc_slot_scale_host.size()) {
-            throw std::invalid_argument("hy4 cuda forward: DFly2 prefix + proposals exceed logit_correction slots");
+        if (k > df.traits.lc_slots || k > scaffold->dfly()->lc_slot_scale_host.size()) {
+            throw std::invalid_argument("hy4 cuda forward: DFly2 proposals exceed logit_correction slots");
         }
         if (!dfly_room_check(p, R)) {
             throw std::invalid_argument("hy4 cuda forward: DFly2 block position or predecessor not ready");
@@ -2404,14 +2403,23 @@ struct Hy4CudaForward::Impl {
                        "dfly hnorm");
             linear_q8_single(dw.eh_proj, df.cat, df.eh, 2U * H, H, 1U, true);
             if (df.traits.fusion == ::strix::spec::Fusion::fuse012) {
-                const std::uint32_t fslots = bc::fusion_slots(df.traits, R);
+                // Gate the anchor and first two masks, skipping lexical prefix rows.
+                const std::uint32_t fslots = bc::fusion_slots(df.traits, R - n);
                 check_cuda(bcc::enqueue_fuse_slots_bf16(
                                df.x, df.eh,
                                static_cast<const float*>(dw.fusion_gate0->data),
                                static_cast<const float*>(dw.fusion_gate1->data),
                                static_cast<const float*>(dw.fusion_gate2->data),
-                               H, fslots, stream),
+                               H, n == 0U ? fslots : 1U, stream),
                            "dfly fuse012");
+                if (n != 0U && fslots > 1U) {
+                    check_cuda(bcc::enqueue_fuse_slots_bf16(
+                                   df.x + std::size_t{n + 1U} * H, df.eh,
+                                   static_cast<const float*>(dw.fusion_gate1->data),
+                                   static_cast<const float*>(dw.fusion_gate2->data), nullptr,
+                                   H, fslots - 1U, stream),
+                               "dfly fuse012 masks");
+                }
             } else {
                 check_cuda(mla::enqueue_add_bf16(df.x, df.eh, df.x, H, stream), "dfly slot0 fuse");
             }
@@ -2495,7 +2503,7 @@ struct Hy4CudaForward::Impl {
             // Autoregressive k-slot LC chain entirely on device (zero host syncs, L2-resident W_e, full-vocab int4 lc_out!).
             for (std::uint32_t j = 0U; j < k; ++j) {
                 const float* yj = df.y + std::size_t{j} * H;
-                const float slot_scale = dw.lc_slot_scale_host.at(n + j);
+                const float slot_scale = dw.lc_slot_scale_host.at(j);
                 const std::uint32_t* tok_dev = (j == 0U) ? df.block_toks_dev + n : (df.picks_dev + (j - 1U));
                 check_cuda(cc::embedding_rows(emb_w, tok_dev, df.e, 1U, stream), "dfly lc emb");
                 if (emb_w.format != cc::WeightFormat::bf16) {
