@@ -707,12 +707,12 @@ __global__ __launch_bounds__(kHeadQ8Warps * 32U) void head_q8_linear_f32_fast_ke
 
 // General per-head Q8_0 linear kernel (multi-chunk head_in > 512, non-multiple-of-8 head_out, or unaligned w).
 template <int R>
-__global__ __launch_bounds__(kHeadQ8Warps * 32U) void head_q8_linear_f32_kernel(
+__global__ __launch_bounds__(kHeadQ8Warps * 32U, 4) void head_q8_linear_f32_kernel(
     const std::uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
     std::uint32_t rows, std::uint32_t heads, std::uint32_t head_in, std::uint32_t head_out,
     std::uint32_t x_row_stride, std::uint32_t x_head_stride,
     std::uint32_t y_row_stride, std::uint32_t y_head_stride, bool round_bf16) {
-    __shared__ __align__(16) std::uint8_t stage[2][kHeadQ8Warps * kQ8ChunkPadBytes];
+    __shared__ __align__(16) std::uint8_t stage[kHeadQ8Warps * kQ8ChunkPadBytes];
     __shared__ __align__(16) float sx[R][kQ8ChunkBlocks * 32U];
 
     const std::uint32_t tid = threadIdx.x;
@@ -737,11 +737,10 @@ __global__ __launch_bounds__(kHeadQ8Warps * 32U) void head_q8_linear_f32_kernel(
         const std::uint32_t b0 = c * kQ8ChunkBlocks;
         const std::uint32_t nblk = (nb - b0 < kQ8ChunkBlocks) ? (nb - b0) : kQ8ChunkBlocks;
         const std::uint32_t chunk_elems = nblk * 32U;
-        const unsigned buf_idx = c & 1U;
         if (active_row) {
             const std::uint32_t bytes = nblk * 34U;
             const std::uint8_t* src = wrow + static_cast<std::size_t>(b0) * 34U;
-            std::uint8_t* dst = stage[buf_idx] + static_cast<std::size_t>(wib) * kQ8ChunkPadBytes;
+            std::uint8_t* dst = stage + static_cast<std::size_t>(wib) * kQ8ChunkPadBytes;
             if (((reinterpret_cast<std::uintptr_t>(src) & 15U) == 0U) && ((bytes & 15U) == 0U)) {
                 const std::uint32_t v16 = bytes >> 4U;
                 const uint4* s4 = reinterpret_cast<const uint4*>(src);
@@ -779,7 +778,7 @@ __global__ __launch_bounds__(kHeadQ8Warps * 32U) void head_q8_linear_f32_kernel(
         __syncthreads();
 
         if (active_row) {
-            const std::uint8_t* s_row = stage[buf_idx] + static_cast<std::size_t>(wib) * kQ8ChunkPadBytes;
+            const std::uint8_t* s_row = stage + static_cast<std::size_t>(wib) * kQ8ChunkPadBytes;
 #pragma unroll 4
             for (std::uint32_t bi = 0U; bi < nblk; ++bi) {
                 const std::uint8_t* blk_p = s_row + bi * 34U;
@@ -2489,25 +2488,60 @@ constexpr unsigned kIdxDim = 128U;
 constexpr unsigned kIdxRatio = 4U;
 constexpr unsigned kIdxHeads = 16U;
 
-__device__ __forceinline__ float q8_dot_128(const std::uint8_t* wrow, const float* x) {
-    float total = 0.0F;
-#pragma unroll
+__device__ __forceinline__ void q8_dot_128_x4(
+    const std::uint8_t* __restrict__ wrow, const float s_tk[kIdxRatio][kIdxDim], float out[kIdxRatio]) {
+    float t0 = 0.0F, t1 = 0.0F, t2 = 0.0F, t3 = 0.0F;
+#pragma unroll 1
     for (unsigned b = 0U; b < 4U; ++b) {
         const std::uint8_t* bp = wrow + b * 34U;
-        const std::uint16_t db = static_cast<std::uint16_t>(bp[0]) | (static_cast<std::uint16_t>(bp[1]) << 8U);
+        const std::uint16_t db = static_cast<std::uint16_t>(__ldg(bp)) |
+                                 (static_cast<std::uint16_t>(__ldg(bp + 1U)) << 8U);
         const float d = ::strix::numeric::f16_to_float(db);
-        float s = 0.0F;
-        const float* xb = x + b * 32U;
-#pragma unroll
-        for (unsigned j = 0U; j < 32U; ++j) {
-            s = s + static_cast<float>(static_cast<std::int8_t>(bp[2U + j])) * xb[j];
+        float s0 = 0.0F, s1 = 0.0F, s2 = 0.0F, s3 = 0.0F;
+        const float4* x0 = reinterpret_cast<const float4*>(s_tk[0] + b * 32U);
+        const float4* x1 = reinterpret_cast<const float4*>(s_tk[1] + b * 32U);
+        const float4* x2 = reinterpret_cast<const float4*>(s_tk[2] + b * 32U);
+        const float4* x3 = reinterpret_cast<const float4*>(s_tk[3] + b * 32U);
+#pragma unroll 2
+        for (unsigned j4 = 0U; j4 < 8U; ++j4) {
+            const float4 v0 = x0[j4];
+            const float4 v1 = x1[j4];
+            const float4 v2 = x2[j4];
+            const float4 v3 = x3[j4];
+            const std::uint8_t* qp = bp + 2U + j4 * 4U;
+            const float w0 = static_cast<float>(static_cast<std::int8_t>(__ldg(qp + 0U)));
+            const float w1 = static_cast<float>(static_cast<std::int8_t>(__ldg(qp + 1U)));
+            const float w2 = static_cast<float>(static_cast<std::int8_t>(__ldg(qp + 2U)));
+            const float w3 = static_cast<float>(static_cast<std::int8_t>(__ldg(qp + 3U)));
+            s0 = s0 + w0 * v0.x;
+            s1 = s1 + w0 * v1.x;
+            s2 = s2 + w0 * v2.x;
+            s3 = s3 + w0 * v3.x;
+            s0 = s0 + w1 * v0.y;
+            s1 = s1 + w1 * v1.y;
+            s2 = s2 + w1 * v2.y;
+            s3 = s3 + w1 * v3.y;
+            s0 = s0 + w2 * v0.z;
+            s1 = s1 + w2 * v1.z;
+            s2 = s2 + w2 * v2.z;
+            s3 = s3 + w2 * v3.z;
+            s0 = s0 + w3 * v0.w;
+            s1 = s1 + w3 * v1.w;
+            s2 = s2 + w3 * v2.w;
+            s3 = s3 + w3 * v3.w;
         }
-        total = total + d * s;
+        t0 = t0 + d * s0;
+        t1 = t1 + d * s1;
+        t2 = t2 + d * s2;
+        t3 = t3 + d * s3;
     }
-    return total;
+    out[0] = t0;
+    out[1] = t1;
+    out[2] = t2;
+    out[3] = t3;
 }
 
-__global__ __launch_bounds__(128) void indexer_pool_groups_kernel(
+__global__ __launch_bounds__(128, 8) void indexer_pool_groups_kernel(
     const std::uint16_t* __restrict__ token_ring, std::uint32_t ring_slots,
     const std::uint8_t* __restrict__ w_value_q8, const std::uint8_t* __restrict__ w_gate_q8,
     const float* __restrict__ ape, const float* __restrict__ norm_w,
@@ -2516,7 +2550,7 @@ __global__ __launch_bounds__(128) void indexer_pool_groups_kernel(
     const std::uint32_t* __restrict__ slot_ids, const std::uint32_t* __restrict__ group_ids,
     std::size_t token_slot_stride, std::size_t group_slot_stride,
     const std::uint32_t* __restrict__ d_pos0, std::uint32_t rows) {
-    __shared__ float s_tk[kIdxRatio][kIdxDim];
+    __shared__ __align__(16) float s_tk[kIdxRatio][kIdxDim];
     __shared__ float s_pool[kIdxDim];
     __shared__ float s_sq[128];
 
@@ -2553,9 +2587,11 @@ __global__ __launch_bounds__(128) void indexer_pool_groups_kernel(
 
     float vals[kIdxRatio];
     float gates[kIdxRatio];
+    q8_dot_128_x4(wv_row, s_tk, vals);
+    q8_dot_128_x4(wg_row, s_tk, gates);
+#pragma unroll
     for (std::uint32_t s = 0U; s < kIdxRatio; ++s) {
-        vals[s] = q8_dot_128(wv_row, s_tk[s]);
-        gates[s] = q8_dot_128(wg_row, s_tk[s]) + ape[s * kIdxDim + ch];
+        gates[s] = gates[s] + ape[s * kIdxDim + ch];
     }
 
     const float pooled = ::strix::attn::group_indexer::gated_pool_channel<kIdxRatio>(
@@ -2592,7 +2628,7 @@ __global__ __launch_bounds__(128) void indexer_pool_groups_kernel(
 //   - 128 threads = 8 group-quads x 16 heads: each thread evaluates 4 independent groups in parallel (4x FMA ILP +
 //     4x s_q SMEM reuse), preserving exact ascending i=0..127 and h=0..15 FMA chains (0-ULP vs score_group).
 template <unsigned TilesPerCta, bool Aligned16>
-__global__ __launch_bounds__(128, 3) void indexer_score_kernel(
+__global__ __launch_bounds__(128, 4) void indexer_score_kernel(
     const std::uint16_t* __restrict__ group_keys, const float* __restrict__ iq,
     const float* __restrict__ hw, std::uint32_t* __restrict__ score_keys,
     std::uint32_t pos0_arg, std::uint32_t pick_groups, std::uint32_t ratio, std::uint32_t group_cap,
@@ -2608,9 +2644,9 @@ __global__ __launch_bounds__(128, 3) void indexer_score_kernel(
     const std::uint32_t own = pos / ratio;
     if (own <= pick_groups || cta_g0 >= own) return;
 
-    __shared__ __align__(16) float s_q[kIdxHeads][kIdxDim + 4U];
-    __shared__ __align__(16) uint4 s_k[2][kTileG][17];
-    __shared__ float s_hw[kIdxHeads];
+    // 24,576 B static SMEM (8,192 B XOR-swizzled s_q + 16,384 B XOR-swizzled s_k) + 1,024 B SM120 reserved = 25,600 B/CTA -> 4 CTAs/SM.
+    __shared__ __align__(16) float s_q[kIdxHeads][kIdxDim];
+    __shared__ __align__(16) uint4 s_k[2][kTileG][16];
 
     const unsigned tid = threadIdx.x;    // 0..127
     const unsigned gq = tid >> 4U;       // 0..7 (each quad handles 4 consecutive groups)
@@ -2623,9 +2659,7 @@ __global__ __launch_bounds__(128, 3) void indexer_score_kernel(
     const float* qr = iq + static_cast<std::size_t>(r) * kIdxHeads * kIdxDim;
     const float* hwr = hw + static_cast<std::size_t>(r) * kIdxHeads;
 
-    if (tid < kIdxHeads) {
-        s_hw[tid] = hwr[tid] * head_scale;
-    }
+    const float hw_h = __ldg(hwr + h) * head_scale;
 
     if constexpr (Aligned16) {
         const float4* q4_src = reinterpret_cast<const float4*>(qr);
@@ -2634,13 +2668,14 @@ __global__ __launch_bounds__(128, 3) void indexer_score_kernel(
 #pragma unroll
         for (unsigned k = 0U; k < 4U; ++k) {
             const unsigned hh = h0 + k * 4U;
-            reinterpret_cast<float4*>(s_q[hh])[c4] = __ldg(q4_src + hh * 32U + c4);
+            reinterpret_cast<float4*>(s_q[hh])[c4 ^ (hh & 7U)] = __ldg(q4_src + hh * 32U + c4);
         }
     } else {
         for (unsigned idx = tid; idx < kIdxHeads * kIdxDim; idx += 128U) {
             const unsigned hh = idx >> 7U;
             const unsigned cc = idx & 127U;
-            s_q[hh][cc] = __ldg(qr + idx);
+            const unsigned c4_sw = (cc >> 2U) ^ (hh & 7U);
+            s_q[hh][(c4_sw << 2U) | (cc & 3U)] = __ldg(qr + idx);
         }
     }
 
@@ -2657,7 +2692,7 @@ __global__ __launch_bounds__(128, 3) void indexer_score_kernel(
                 const uint4* src = reinterpret_cast<const uint4*>(
                     gk_base + static_cast<std::size_t>(valid_ld ? g_ld : 0U) * kIdxDim);
                 ::strix::cuda::core::ptx::cp_async16_zfill(
-                    ::strix::cuda::core::ptx::smem_addr(&s_k[stage][g_loc][h]), src + h, valid_ld);
+                    ::strix::cuda::core::ptx::smem_addr(&s_k[stage][g_loc][h ^ (g_loc & 7U)]), src + h, valid_ld);
             }
             ::strix::cuda::core::ptx::cp_async_commit();
         } else {
@@ -2665,7 +2700,7 @@ __global__ __launch_bounds__(128, 3) void indexer_score_kernel(
             for (unsigned u = 0U; u < 4U; ++u) {
                 const unsigned g_loc = g_base + u;
                 const std::uint32_t g_ld = tile_g0 + g_loc;
-                auto* dst = reinterpret_cast<std::uint16_t*>(&s_k[stage][g_loc][h]);
+                auto* dst = reinterpret_cast<std::uint16_t*>(&s_k[stage][g_loc][h ^ (g_loc & 7U)]);
                 if (g_ld < own) {
                     const std::uint16_t* src = gk_base + static_cast<std::size_t>(g_ld) * kIdxDim + h * 8U;
 #pragma unroll
@@ -2681,6 +2716,7 @@ __global__ __launch_bounds__(128, 3) void indexer_score_kernel(
     issue_k_tile(0U, cta_g0);
 
     const float4* q4_row = reinterpret_cast<const float4*>(s_q[h]);
+    const unsigned q_sw = h & 7U;
     const unsigned half_base = lane & 16U;
 
     for (std::uint32_t tile = 0U; tile < num_tiles; ++tile) {
@@ -2697,19 +2733,21 @@ __global__ __launch_bounds__(128, 3) void indexer_score_kernel(
             }
         }
 
-        const uint4* k0 = s_k[cur][g_base + 0U];
-        const uint4* k1 = s_k[cur][g_base + 1U];
-        const uint4* k2 = s_k[cur][g_base + 2U];
-        const uint4* k3 = s_k[cur][g_base + 3U];
+        const unsigned sw4 = g_base & 4U;
+        const unsigned base_u4 = g_base * 16U;
+        const uint4* sk_flat = &s_k[cur][0][0];
+        const uint4* kp = sk_flat + (base_u4 + sw4);
+        const uint4* km = sk_flat + (base_u4 - sw4);
         float d0 = 0.0F, d1 = 0.0F, d2 = 0.0F, d3 = 0.0F;
 #pragma unroll
         for (unsigned j = 0U; j < 16U; ++j) {
-            const float4 q0 = q4_row[2U * j];
-            const float4 q1 = q4_row[2U * j + 1U];
-            const uint4 v0 = k0[j];
-            const uint4 v1 = k1[j];
-            const uint4 v2 = k2[j];
-            const uint4 v3 = k3[j];
+            const float4 q0 = q4_row[(2U * j) ^ q_sw];
+            const float4 q1 = q4_row[(2U * j + 1U) ^ q_sw];
+            const uint4* ks = ((j & 4U) == 0U) ? kp : km;
+            const uint4 v0 = ks[0U * 16U + (j ^ 0U)];
+            const uint4 v1 = ks[1U * 16U + (j ^ 1U)];
+            const uint4 v2 = ks[2U * 16U + (j ^ 2U)];
+            const uint4 v3 = ks[3U * 16U + (j ^ 3U)];
             d0 = __fmaf_rn(q0.x, __uint_as_float(v0.x << 16U), d0);
             d1 = __fmaf_rn(q0.x, __uint_as_float(v1.x << 16U), d1);
             d2 = __fmaf_rn(q0.x, __uint_as_float(v2.x << 16U), d2);
@@ -2763,8 +2801,8 @@ __global__ __launch_bounds__(128, 3) void indexer_score_kernel(
             const float r1 = __shfl_sync(kFullMask, rel1, src_lane, 32);
             const float r2 = __shfl_sync(kFullMask, rel2, src_lane, 32);
             const float r3 = __shfl_sync(kFullMask, rel3, src_lane, 32);
+            const float w = __shfl_sync(kFullMask, hw_h, src_lane, 32);
             if (h == 0U) {
-                const float w = s_hw[hh];
                 t0 = __fmaf_rn(w, r0, t0);
                 t1 = __fmaf_rn(w, r1, t1);
                 t2 = __fmaf_rn(w, r2, t2);
