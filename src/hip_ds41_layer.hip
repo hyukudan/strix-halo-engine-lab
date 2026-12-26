@@ -303,9 +303,8 @@ __device__ __forceinline__ void site_body(const HcSiteView& v, auto sub, const f
         if (l == 0) sq[cc] = acc;
     }
     __syncthreads();
-    float total = 0.0F;
-    for (unsigned j = 0; j < norm_chunks; ++j) total = total + sq[j];
-    const float rr = declared_rsqrt(total / static_cast<float>(H) + v.norm_eps);
+    const float rr = ops::norm::rmsnorm_chunk_factor(sq, norm_chunks, H, v.norm_eps,
+                                                      [](float x) { return declared_rsqrt(x); });
     const unsigned b0 = cb * chunk;
     for (unsigned gg = w; gg < chunk_k; gg += site_waves) {
         const unsigned i = b0 + gg * wave + l;
@@ -682,9 +681,8 @@ __device__ __forceinline__ void site_fast_norm(const HcSiteView& v, auto sub, co
         wt[q] = v.norm_weight[b0 + gg * wave + l];
     }
     __syncthreads();
-    float total = 0.0F;
-    for (unsigned j = 0; j < norm_chunks; ++j) total = total + sq[j];
-    const float rr = declared_rsqrt(total / static_cast<float>(H) + v.norm_eps);
+    const float rr = ops::norm::rmsnorm_chunk_factor(sq, norm_chunks, H, v.norm_eps,
+                                                      [](float x) { return declared_rsqrt(x); });
 #pragma unroll
     for (unsigned q = 0; q < site_norm_groups_max; ++q) {
         const unsigned gg = w + q * site_waves;
