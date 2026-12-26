@@ -34,6 +34,7 @@
 #include "../hip/weight/arch/gfx1151_sources.hpp"
 #include "f16_hilo_math.hpp"
 #include "register_schedule.hpp"
+#include "lowprec_hip/wmma_fragment.hpp"
 
 #include <concepts>
 #include <cstddef>
@@ -124,10 +125,9 @@ static_assert(b_ring_ok(1, 1) && b_ring_ok(2, 2) && b_ring_ok(4, 2) && b_ring_ok
 // held across the ring makes gfx11 true16 codegen split and re-pack every dword (v_lshrrev_b32 16 + v_mov_b16 .h per
 // dword: 16 no-op VALU per WMMA, measured 1,026 of 1,458 VALU per 64 WMMA in the q8a8 loop). Bits identical either way
 // (the same fix as tiled_core.hpp / f16_tile_gemm.hpp / hip_moe_prefill_core2.inc).
-typedef std::uint32_t Frag __attribute__((ext_vector_type(8), aligned(16)));
+using wmma_lds::Frag;
 __device__ __forceinline__ Frag staged_fragment(const std::uint32_t* p) {
-    struct { U4 l, h; } v{*reinterpret_cast<const U4*>(p), *reinterpret_cast<const U4*>(p + 4)};
-    return __builtin_bit_cast(Frag, v);
+    return wmma_lds::staged_fragment<U4>(p);
 }
 template <bool Bf16>
 __device__ __forceinline__ Float8 wmma_16x16x16(const std::conditional_t<Bf16, Short16, Half16>& a, const Frag& b, Float8 acc) {
