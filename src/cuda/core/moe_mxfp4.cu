@@ -377,21 +377,35 @@ cudaError_t enqueue_mxfp4_subset(const Mxfp4Subset& v, cudaStream_t st) {
     return cudaGetLastError();
 }
 
-cudaError_t enqueue_mxfp4_stage(Mxfp4Routes v, cudaStream_t st, bool fast, bool gate) {
+cudaError_t enqueue_mxfp4_stage(Mxfp4Routes v, cudaStream_t st, bool fast, bool gate, bool direct) {
     if (!v.arena || !v.input || !v.hidden || !v.inter || v.hidden%64 || v.inter%64)
+        return cudaErrorInvalidValue;
+    if (!direct && (!v.experts || !v.counts))
         return cudaErrorInvalidValue;
     const unsigned blocks = (gate ? v.inter : v.hidden) / (fast ? 64 : 4);
     const bool vec_pipe = fast && mxfp4_fast_pipe_enabled() &&
                           (v.hidden % 128U == 0U) && (v.inter % 128U == 0U) &&
                           (reinterpret_cast<uintptr_t>(v.arena) % 16U == 0U);
     if (gate) {
-        if (vec_pipe) grouped<true,true,false,true,false,Mxfp4Routes,true><<<blocks,128,0,st>>>(v);
-        else if (fast) grouped<true,true,false,true><<<blocks,128,0,st>>>(v);
-        else grouped<true,false,false,true><<<blocks,128,0,st>>>(v);
+        if (direct) {
+            if (vec_pipe) grouped<true,true,false,true,false,Mxfp4Routes,true><<<blocks,128,0,st>>>(v);
+            else if (fast) grouped<true,true,false,true><<<blocks,128,0,st>>>(v);
+            else grouped<true,false,false,true><<<blocks,128,0,st>>>(v);
+        } else {
+            if (vec_pipe) grouped<true,true,false,false,false,Mxfp4Routes,true><<<blocks,128,0,st>>>(v);
+            else if (fast) grouped<true,true><<<blocks,128,0,st>>>(v);
+            else grouped<true,false><<<blocks,128,0,st>>>(v);
+        }
     } else {
-        if (vec_pipe) grouped<false,true,false,true,false,Mxfp4Routes,true><<<blocks,128,0,st>>>(v);
-        else if (fast) grouped<false,true,false,true><<<blocks,128,0,st>>>(v);
-        else grouped<false,false,false,true><<<blocks,128,0,st>>>(v);
+        if (direct) {
+            if (vec_pipe) grouped<false,true,false,true,false,Mxfp4Routes,true><<<blocks,128,0,st>>>(v);
+            else if (fast) grouped<false,true,false,true><<<blocks,128,0,st>>>(v);
+            else grouped<false,false,false,true><<<blocks,128,0,st>>>(v);
+        } else {
+            if (vec_pipe) grouped<false,true,false,false,false,Mxfp4Routes,true><<<blocks,128,0,st>>>(v);
+            else if (fast) grouped<false,true><<<blocks,128,0,st>>>(v);
+            else grouped<false,false><<<blocks,128,0,st>>>(v);
+        }
     }
     return cudaGetLastError();
 }

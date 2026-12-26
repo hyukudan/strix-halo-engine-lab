@@ -298,8 +298,25 @@ void test_moe_mxfp4_ptrs_and_stage_parity(std::mt19937& rng) {
         CHECK(std::memcmp(stg_act.data(), ref_act.data(), ref_act.size() * sizeof(float)) == 0 &&
                   std::memcmp(stg_raw.data(), ref_raw.data(), ref_raw.size() * sizeof(float)) == 0,
               "R=%u enqueue_mxfp4_stage differs from enqueue_mxfp4", R);
+
+        // Check enqueue_mxfp4_stage (device-resolved single-expert stage, direct=false)
+        ck(cudaMemset(d_act.ptr, 0xFF, d_act.count * sizeof(float)), "memset act stage indirect");
+        ck(cudaMemset(d_raw.ptr, 0xFF, d_raw.count * sizeof(float)), "memset raw stage indirect");
+        for (unsigned g = 0; g < 2U; ++g) {
+            mx::Mxfp4Routes vs = vp;
+            vs.groups = 1U;
+            vs.first = g;
+            ck(mx::enqueue_mxfp4_stage(vs, nullptr, true, true, false), "enqueue_mxfp4_stage indirect gate");
+            ck(mx::enqueue_mxfp4_stage(vs, nullptr, true, false, false), "enqueue_mxfp4_stage indirect down");
+        }
+        ck(cudaDeviceSynchronize(), "sync stage indirect");
+        const auto istg_act = d_act.download(d_act.count);
+        const auto istg_raw = d_raw.download(d_raw.count);
+        CHECK(std::memcmp(istg_act.data(), ref_act.data(), ref_act.size() * sizeof(float)) == 0 &&
+                  std::memcmp(istg_raw.data(), ref_raw.data(), ref_raw.size() * sizeof(float)) == 0,
+              "R=%u enqueue_mxfp4_stage(direct=false) differs from enqueue_mxfp4", R);
     }
-    std::printf("[moe-mxfp4] ptrs(inline/packed) == subset == stage == decode_packed: 0-bit-diff (R=1..20)\n");
+    std::printf("[moe-mxfp4] ptrs(inline/packed) == subset == stage(direct/indirect) == decode_packed: 0-bit-diff (R=1..20)\n");
 }
 
 void bench_all(std::mt19937& rng) {
