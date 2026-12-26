@@ -927,6 +927,7 @@ Removal candidates, not proven dead.
 | `STRIX_F422_2STREAM_AR` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_BATCH_IDX` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_COMPACT_W4A16` | integer | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_F422_COST_OVERLAP` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_F422_CUDA_GRAPHS` | text | site | unclassified | `README.md` |
 | `STRIX_F422_DSA_WMMA` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_EP2_WIRE` | text | site | unclassified | **UNDOCUMENTED** |
@@ -940,6 +941,7 @@ Removal candidates, not proven dead.
 | `STRIX_F422_PLAN_IU4A4` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_PROF` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_SH_OVERLAP` | integer | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_F422_SMALLM_TILES` | flag | off | unclassified | `docs/toggles.md` |
 | `STRIX_F422_TS_1PASS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F422_TS_T1_OVERLAP` | text | site | unclassified | `docs/toggles.md` |
 | `STRIX_F422_W4A16` | integer | site | unclassified | **UNDOCUMENTED** |

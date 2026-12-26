@@ -32,6 +32,7 @@
 #include <hip/hip_runtime.h>
 #include "strix/hip/legacy_launch.hpp"
 #include "../hip/weight/arch/gfx1151_sources.hpp"
+#include "f16_dense_tall_plan.hpp"
 #include "f16_hilo_math.hpp"
 #include "register_schedule.hpp"
 #include "lowprec_hip/wmma_fragment.hpp"
@@ -120,7 +121,7 @@ constexpr bool b_ring_ok(unsigned tc, unsigned ahead) {
     }
     return true;
 }
-static_assert(b_ring_ok(1, 1) && b_ring_ok(2, 2) && b_ring_ok(4, 2) && b_ring_ok(16, 2) && b_ring_ok(16, 3));
+static_assert(b_ring_ok(1, 1) && b_ring_ok(2, 2) && b_ring_ok(4, 2) && b_ring_ok(8, 2) && b_ring_ok(16, 2) && b_ring_ok(16, 3));
 // B fragment as 8 dwords (two 16-byte LDS loads), bit-cast to 16 halves only as the WMMA operand: a <16 x half> value
 // held across the ring makes gfx11 true16 codegen split and re-pack every dword (v_lshrrev_b32 16 + v_mov_b16 .h per
 // dword: 16 no-op VALU per WMMA, measured 1,026 of 1,458 VALU per 64 WMMA in the q8a8 loop). Bits identical either way
@@ -256,7 +257,7 @@ template <class S> concept PairStoreMode = requires(S& s, const typename S::Tile
 template <unsigned TC, unsigned StageK = 64U> struct alignas(16) Storage {
     std::uint32_t w[16U * TC][StageK / 2U + 4U];
 };
-static_assert(sizeof(Storage<16>) == 36864 && sizeof(Storage<4>) == 9216 && sizeof(Storage<1>) == 2304);
+static_assert(sizeof(Storage<16>) == 36864 && sizeof(Storage<8>) == 18432 && sizeof(Storage<4>) == 9216 && sizeof(Storage<1>) == 2304);
 // LDS of a kStageA launch: the weight stage plus the A stage, row r's 64 FP16 k values at a[r], the weight stage's pitch
 // (36 dwords: a wave's 16 rows rotate through all 64 banks, conflict-free b128 reads). 128 rows: 55,296 bytes.
 template <unsigned TC, unsigned CtaRows, unsigned StageK = 64U> struct alignas(16) StorageA : Storage<TC, StageK> {
@@ -404,7 +405,8 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     constexpr unsigned RowTiles = kWaveRowTiles<Cols>;
     constexpr unsigned Groups = TC / WaveTiles, RowWaves = kCtaWaves<Cols> / Groups;
     static_assert(TC % WaveTiles == 0U && kCtaWaves<Cols> % Groups == 0U);
-    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 16 || (TC == 8 && Groups > 1U));
+    static_assert(legal_cta_geometry(kCtaWaves<Cols>, TC),
+                  "f16_dense_tall::core requires Wave32 CTA with 32 * kWaves >= 16 * TC stager threads");
     // the 2- and 4-row-tile limits are asserted in their own store branch below; 4 row tiles read A from the A stage only
     static_assert(RowTiles == 1U || RowTiles == 2U || (RowTiles == 4U && kStageA<Cols>));
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, c = lane & 15U;

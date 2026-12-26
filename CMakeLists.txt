@@ -5498,6 +5498,12 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-bf16-rows-f16-plan-tests)
     add_test(NAME strix-bf16-rows-f16-plan-tests COMMAND strix-bf16-rows-f16-plan-tests)
 
+    add_executable(strix-f16-dense-tall-smallm-plan-tests tests/f16_dense_tall_smallm_plan_tests.cpp)
+    target_compile_features(strix-f16-dense-tall-smallm-plan-tests PRIVATE cxx_std_20)
+    target_include_directories(strix-f16-dense-tall-smallm-plan-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    strix_target_warnings(strix-f16-dense-tall-smallm-plan-tests)
+    add_test(NAME strix-f16-dense-tall-smallm-plan-tests COMMAND strix-f16-dense-tall-smallm-plan-tests)
+
     add_executable(strix-ple-direct-tests tests/ple_direct_tests.cpp)
     target_link_libraries(strix-ple-direct-tests PRIVATE strix_core)
     strix_target_warnings(strix-ple-direct-tests)
