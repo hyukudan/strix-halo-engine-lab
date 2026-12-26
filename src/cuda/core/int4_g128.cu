@@ -1543,7 +1543,9 @@ __global__ __launch_bounds__(256) void build_prefill_csr_kernel(
 //   - count in [2..8]: register-tiled half-warp path (32 outputs/CTA, 0 ULP vs decode/union!).
 //   - count in [9..32]: TF32 Tensor Core m16n8k8 (32 rows x 32 outputs/CTA; each warp computes 16 rows x 16 cols
 //     [2 N-tiles of 8], sharing A across both N-tiles for 2x arithmetic intensity!).
-__global__ __launch_bounds__(256) void moe_prefill_gate_up_swiglu_kernel(
+// __launch_bounds__(256, 4) caps regs at 64/thread -> 4 active CTAs/SM (32 warps/SM, 20.99 KB smem * 4 = 84 KB)
+// on sm_120a, preventing the count<=8 half-warp path from dragging the TF32 path down to 3 CTAs/SM (71..80 regs).
+__global__ __launch_bounds__(256, 4) void moe_prefill_gate_up_swiglu_kernel(
     const float* __restrict__ input, const std::uint8_t* __restrict__ gate, const std::uint8_t* __restrict__ up,
     PrefillCsrPlan csr, std::uint32_t hidden, std::uint32_t intermediate, std::uint32_t top_k,
     bool fused_gate_up, float swiglu_limit, float* __restrict__ act_scratch) {
@@ -1679,6 +1681,7 @@ __global__ __launch_bounds__(256) void moe_prefill_gate_up_swiglu_kernel(
 
     for (unsigned grp = 0U; grp < groups; ++grp) {
         // Vectorized float4 load of A[32][128] -> TF32 in smem_a (1024 float4 -> 4 float4/thread).
+#pragma unroll
         for (unsigned i = t; i < (kPrefillTileM * kGroupSize) >> 2; i += 256U) {
             const unsigned r = i >> 5;
             const unsigned c4 = i & 31U;
@@ -1692,6 +1695,7 @@ __global__ __launch_bounds__(256) void moe_prefill_gate_up_swiglu_kernel(
             smem_a[dst + 3U] = f32_to_tf32(v.w);
         }
         // Stage W[2][32][16] (1024 uint32 -> 4 words/thread) + scales[2][32].
+#pragma unroll
         for (unsigned i = t; i < 2U * 32U * kWordsPerGroup; i += 256U) {
             const unsigned mi = i >> 9;
             const unsigned oi = (i >> 4) & 31U;
@@ -1726,12 +1730,13 @@ __global__ __launch_bounds__(256) void moe_prefill_gate_up_swiglu_kernel(
 #pragma unroll
                 for (unsigned nt = 0U; nt < 2U; ++nt) {
                     const std::uint32_t packed = smem_w[m_idx][n_base + nt * 8U + g_lane][kw];
+                    // Keep plain bit-ops + f32_to_tf32 here: on sm_120a inline lop3.b32 + raw __float_as_uint
+                    // causes ptxas to reuse the same B register pair across nt=0/1 (8-cycle HMMA WAR stalls).
                     const float w0 =
-                        __fsub_rn(__uint_as_float(lop3_and_or(packed >> (4U * q_lane), 0xFU, 0x4B000000U)), kBias);
+                        __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> (4U * q_lane)) & 0xFU)), kBias);
                     const float w1 =
-                        __fsub_rn(__uint_as_float(lop3_and_or(packed >> (4U * (q_lane + 4U)), 0xFU, 0x4B000000U)), kBias);
-                    // All integers in [-8, +7] have zero low-13 mantissa bits, so FP32 bits == TF32 bits exactly.
-                    std::uint32_t b[2] = {__float_as_uint(w0), __float_as_uint(w1)};
+                        __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> (4U * (q_lane + 4U))) & 0xFU)), kBias);
+                    std::uint32_t b[2] = {f32_to_tf32(w0), f32_to_tf32(w1)};
                     mma_tf32_m16n8k8(gd[nt], a, b);
                 }
             }
@@ -1781,7 +1786,8 @@ __global__ __launch_bounds__(256) void moe_prefill_gate_up_swiglu_kernel(
 //   - count == 1: 2 calls to single_row_down (64 outputs/CTA, 2-group pipelined).
 //   - count in [2..8]: register-tiled half-warp path (64 outputs/CTA).
 //   - count in [9..32]: TF32 Tensor Core m16n8k8 (32 rows x 64 outputs/CTA; 2 wm x 4 wn_pair, 2 N-tiles/warp!).
-__global__ __launch_bounds__(256) void moe_prefill_down_kernel(
+// __launch_bounds__(256, 4) caps regs at 64/thread -> 4 active CTAs/SM (32 warps/SM, 20.86 KB smem * 4 = 83.5 KB).
+__global__ __launch_bounds__(256, 4) void moe_prefill_down_kernel(
     const float* __restrict__ act_scratch, const std::uint8_t* __restrict__ down,
     PrefillCsrPlan csr, std::uint32_t hidden, std::uint32_t intermediate, std::uint32_t top_k,
     float* __restrict__ rawdots) {
@@ -1909,6 +1915,7 @@ __global__ __launch_bounds__(256) void moe_prefill_down_kernel(
     constexpr float kBias = 8388616.0F;
 
     for (unsigned grp = 0U; grp < groups; ++grp) {
+#pragma unroll
         for (unsigned i = t; i < (kPrefillTileM * kGroupSize) >> 2; i += 256U) {
             const unsigned r = i >> 5;
             const unsigned c4 = i & 31U;
@@ -1921,6 +1928,7 @@ __global__ __launch_bounds__(256) void moe_prefill_down_kernel(
             smem_a[dst + 2U] = f32_to_tf32(v.z);
             smem_a[dst + 3U] = f32_to_tf32(v.w);
         }
+#pragma unroll
         for (unsigned i = t; i < 64U * kWordsPerGroup; i += 256U) {
             const unsigned oi = i >> 4;
             const unsigned wi = i & 15U;
@@ -1953,12 +1961,13 @@ __global__ __launch_bounds__(256) void moe_prefill_down_kernel(
 #pragma unroll
                 for (unsigned nt = 0U; nt < 2U; ++nt) {
                     const std::uint32_t packed = smem_w[n_base + nt * 8U + g_lane][kw];
+                    // Keep plain bit-ops + f32_to_tf32 here: on sm_120a inline lop3.b32 + raw __float_as_uint
+                    // causes ptxas to reuse the same B register pair across nt=0/1 (8-cycle HMMA WAR stalls).
                     const float w0 =
-                        __fsub_rn(__uint_as_float(lop3_and_or(packed >> (4U * q_lane), 0xFU, 0x4B000000U)), kBias);
+                        __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> (4U * q_lane)) & 0xFU)), kBias);
                     const float w1 =
-                        __fsub_rn(__uint_as_float(lop3_and_or(packed >> (4U * (q_lane + 4U)), 0xFU, 0x4B000000U)), kBias);
-                    // All integers in [-8, +7] have zero low-13 mantissa bits, so FP32 bits == TF32 bits exactly.
-                    std::uint32_t b[2] = {__float_as_uint(w0), __float_as_uint(w1)};
+                        __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> (4U * (q_lane + 4U))) & 0xFU)), kBias);
+                    std::uint32_t b[2] = {f32_to_tf32(w0), f32_to_tf32(w1)};
                     mma_tf32_m16n8k8(gd[nt], a, b);
                 }
             }
