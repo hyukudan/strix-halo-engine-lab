@@ -18,6 +18,7 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/run_ahead.hpp"
 #include "hip_ds41_staged_ready.hpp"
+#include "decode_wire.hpp"
 #include "xport/ds41_adapter.hpp"
 #include "xport/pair_exchange_adapter_hip.hpp"
 #include "hip_deepseek41_prefill_xport.hpp"
@@ -83,18 +84,6 @@ namespace strix::deepseek41 {
 namespace batch_forward_detail {
 
 constexpr std::size_t control_bytes = 64U << 10U;
-
-inline constexpr xport::PairWireCapability kDs41DecodeWireCaps[] = {
-    {xport::ExchangeFormat::bf16, profile::Name::fast, "bf16-rne-v1"},
-};
-inline constexpr xport::PairWireBinding kDs41DecodeWire{"ds41", "STRIX_DS41_DECODE_WIRE", kDs41DecodeWireCaps};
-
-inline xport::ExchangeFormat parse_ds41_decode_wire(const char* raw, profile::Name tier, bool baseline) {
-    if (raw == nullptr || *raw == '\0') return xport::ExchangeFormat::f32;
-    const std::string_view v(raw);
-    const char* normalized = (v == "fp32") ? "f32" : raw;
-    return xport::resolve_pair_wire(kDs41DecodeWire, normalized, tier, baseline).format;
-}
 
 inline void check(hipError_t e, const char* what) {
     ::strix::hip_check_prefixed("deepseek41 batch forward: ", e, what);
