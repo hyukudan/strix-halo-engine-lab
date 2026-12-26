@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/dist/cooperative_decode.hpp"
+#include "strix/pair/int8_g256_wire.hpp"
 
 namespace strix::dist::lockstep {
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -8,7 +9,7 @@ namespace strix::dist::lockstep {
 #define STRIX_LOCKSTEP_HD
 #endif
 
-enum class WireMode : unsigned { exact_slots, fast_fp32_reduce, fast_bf16_reduce };
+enum class WireMode : unsigned { exact_slots, fast_fp32_reduce, fast_bf16_reduce, int8_g256 };
 
 // The per-row cut is a new numerical identity for the reduced wires.
 // EXACT reconstructs the native sum independent of physical slot order.
@@ -16,6 +17,7 @@ constexpr const char* wire_identity(WireMode mode, bool row_cuts) noexcept {
     if (mode == WireMode::exact_slots) return "exact_slots@1";
     if (mode == WireMode::fast_fp32_reduce)
         return row_cuts ? "fast_fp32_reduce@2" : "fast_fp32_reduce@1";
+    if (mode == WireMode::int8_g256) return row_cuts ? "int8_g256@2" : "int8_g256@1";
     return row_cuts ? "fast_bf16_reduce@2" : "fast_bf16_reduce@1";
 }
 
@@ -48,6 +50,8 @@ STRIX_LOCKSTEP_HD constexpr std::size_t wire_bytes(WireMode mode, unsigned rows,
                                                   unsigned top_k, unsigned delta_assign = 0) noexcept {
     if (mode == WireMode::exact_slots)
         return aligned_bytes(4U + exact_slot_cap(rows, top_k, delta_assign) * hidden * sizeof(float));
+    if (mode == WireMode::int8_g256)
+        return aligned_bytes(pair::int8_g256_wire::wire_bytes(rows * hidden));
     return aligned_bytes(rows * hidden * (mode == WireMode::fast_fp32_reduce ? 4U : 2U));
 }
 

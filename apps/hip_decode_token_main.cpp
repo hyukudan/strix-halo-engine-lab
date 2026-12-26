@@ -1352,7 +1352,7 @@ static int run_decode_entry(
             "  --prefetch-q8-qsa-input (opt-in exact-tree Q8 input projections)\n"
             "  --prefetch-q8-shared-expert (opt-in exact-tree Q8 gate/up/down)\n"
             "  --lockstep-rank 0|1|local [--lockstep-transport usb4gpu|usb4auto] [--lockstep-repeat N]\n"
-            "  --lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce (reduced wires: FAST/TURBO) [--lockstep-head] [--lockstep-eager] [--lockstep-tp] [--lockstep-output-sum] [--lockstep-pulse-us N]\n"
+            "  --lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce|int8_g256 (reduced wires: FAST/TURBO) [--lockstep-head] [--lockstep-eager] [--lockstep-tp] [--lockstep-output-sum] [--lockstep-pulse-us N]\n"
             "  [--parallel-draft] [--lockstep-draft-tp off|ffn|all] [--lockstep-mtp-head]\n"
             "  [--pair-graph] [--lockstep-row-cuts] [--attention-tp heads|sum [--attention-output]] (paired-drafter spellings)\n"
             "  --execution-mode eager|graph (default eager); --no-graph disables serial/MTP/DFlash replay\n"

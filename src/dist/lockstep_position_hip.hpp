@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/dist/cooperative_decode.hpp"
 #include <cstdint>
 #include <stdexcept>
 
@@ -8,7 +9,7 @@ namespace strix::dist::lockstep {
 // invocation of that lease can replace the token/position inputs.
 struct WindowInputs {
     std::uint64_t position;
-    std::uint32_t tokens[8];
+    std::uint32_t tokens[coop::max_rows];
 };
 
 class WindowFrontier {

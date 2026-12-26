@@ -41,7 +41,7 @@ if (lockstep.logit_witness) {
     constexpr auto width = static_cast<unsigned>(dims::hidden);
     constexpr auto vocab = static_cast<unsigned>(dims::vocab);
     const auto capacity = options.tokens.size() + std::size_t{options.generate_tokens} *
-        (options.mtp.enabled ? 8U : 1U);
+        (options.mtp.enabled ? strix::dist::coop::max_rows : 1U);
     logit_witness = std::make_unique<strix::dist::lockstep::LogitWitness>(
         width, vocab, capacity, options.mtp.enabled,
         [bank = lockstep_head_bank(), split = lockstep.paired()](const std::uint16_t* hidden, float* logits,
@@ -78,7 +78,7 @@ const auto open_lockstep = [&](hipStream_t queue) {
         options.mtp.candidate_depth, options.mtp.window_rows, options.mtp.policy_identity, lockstep.repeats,
         options.tokens.size()};
     const bool block = strix::qwen_dflash::arm(options) == strix::qwen_dflash::Arm::speculation;
-    constexpr unsigned max_rows = 8U;
+    constexpr unsigned max_rows = strix::dist::coop::max_rows;
     const ls::TargetGeometry geometry{width, static_cast<unsigned>(model.num_experts_per_token),
         static_cast<unsigned>(model.num_experts), max_rows, vocab, lockstep.wire,
         lockstep.columns ? max_rows * 4ULL * width * sizeof(float) : 0U, lockstep.output_sum, lockstep.output_columns};

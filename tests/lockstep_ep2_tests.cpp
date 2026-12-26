@@ -1,4 +1,5 @@
 #include "strix/dist/lockstep_ep.hpp"
+#include "strix/pair/handshake.hpp"
 #include "strix/dist/lockstep_hybrid.hpp"
 #include "strix/dist/lockstep_head_tp.hpp"
 #include "strix/dist/lockstep_options.hpp"
@@ -153,10 +154,10 @@ void split_head() {
         require(!a.first && a.count && b.first == a.count && a.count + b.count == vocab && b.count - a.count <= 1U);
     }
     // One exchange carries one candidate per row for every admitted window.
-    for (unsigned rows : {1U, 2U, 4U, 8U}) require(head_bytes(rows) >= rows * sizeof(coop::Candidate));
+    for (unsigned rows : {1U, 2U, 4U, 8U, 16U}) require(head_bytes(rows) >= rows * sizeof(coop::Candidate));
     std::mt19937 rng(2048);
     for (unsigned vocab : {2U, 3U, 257U, 1031U}) {
-        std::vector<float> logits(std::size_t{8} * vocab);
+        std::vector<float> logits(std::size_t{coop::max_rows} * vocab);
         for (unsigned trial = 0; trial < 2000U; ++trial) {
             // Few distinct levels force frequent ties, also across the cut.
             const unsigned levels = 1U + trial % 7U;
@@ -165,7 +166,7 @@ void split_head() {
                 const auto cut = head_slice(vocab, 1U).first;
                 logits[cut] = logits[cut - 1U] = 9.0F;  // straddling tie: the lower id wins
             }
-            for (unsigned rows : {1U, 2U, 4U, 8U}) {
+            for (unsigned rows : {1U, 2U, 4U, 8U, 16U}) {
                 for (unsigned r = 0; r < rows; ++r) {
                     const float* row = logits.data() + std::size_t{r} * vocab;
                     require(split_argmax(row, vocab, ticket(trial, r)) == full_argmax(row, vocab));
@@ -187,18 +188,51 @@ void split_head() {
 // The routed combine payload per exchange at the Qwen4 geometry. The BF16
 // reduction is half of the FP32 reduction for every verify window.
 void qwen4_wire() {
+    namespace codec = strix::pair::int8_g256_wire;
+    for (unsigned rows = 1U; rows <= 16U; ++rows) {
+        const auto n = rows * kQwen4Width;
+        const auto bytes = wire_bytes(WireMode::int8_g256, rows, kQwen4Width, kQwen4TopK);
+        require(bytes == aligned_bytes(codec::wire_bytes(n)));
+        std::vector<unsigned> tx(bytes / 4U), rx(bytes / 4U);
+        std::vector<float> partial(n);
+        for (unsigned i = 0; i < n; ++i) partial[i] = static_cast<float>(i % 128U);
+        codec::pack_ref(partial.data(), n, tx.data());
+        for (auto& value : partial) value *= -0.5F;
+        codec::pack_ref(partial.data(), n, rx.data());
+        for (unsigned i = 0; i < n; ++i) {
+            const auto left = codec::decode_at_ref(tx.data(), codec::groups(n), i);
+            const auto right = codec::decode_at_ref(rx.data(), codec::groups(n), i);
+            require(left + right == -partial[i]);
+        }
+    }
+    static_assert(OutputProjection::limit >= 16U && ColumnGroup::limit >= 16U);
+    static_assert(wire_bytes(WireMode::int8_g256, 1, kQwen4Width, kQwen4TopK) == 2112U);
+    static_assert(wire_bytes(WireMode::int8_g256, 16, kQwen4Width, kQwen4TopK) == 33024U);
+    strix::pair::PairHello a{};
+    a.protocol = 1U;
+    a.rank = 0U;
+    a.max_rows = 16U;
+    a.placement = static_cast<unsigned>(WireMode::int8_g256);
+    auto b = a;
+    b.rank = 1U;
+    require(hello_mismatch(a, b).empty() && hello_mismatch(b, a).empty());
+    b.max_rows = 8U;
+    require(!hello_mismatch(a, b).empty() && !hello_mismatch(b, a).empty());
+    b.max_rows = a.max_rows;
+    b.placement = static_cast<unsigned>(WireMode::fast_bf16_reduce);
+    require(!hello_mismatch(a, b).empty() && !hello_mismatch(b, a).empty());
     static_assert(wire_bytes(WireMode::exact_slots, 1, kQwen4Width, kQwen4TopK) == 32832U);
     static_assert(wire_bytes(WireMode::exact_slots, 8, kQwen4Width, kQwen4TopK) == 294976U);
     static_assert(wire_bytes(WireMode::fast_fp32_reduce, 1, kQwen4Width, kQwen4TopK) == 8192U);
     static_assert(wire_bytes(WireMode::fast_bf16_reduce, 1, kQwen4Width, kQwen4TopK) == 4096U);
     static_assert(wire_bytes(WireMode::fast_bf16_reduce, 8, kQwen4Width, kQwen4TopK) == 32768U);
-    for (unsigned rows : {1U, 2U, 4U, 8U}) {
+    for (unsigned rows : {1U, 2U, 4U, 8U, 16U}) {
         const auto exact = wire_bytes(WireMode::exact_slots, rows, kQwen4Width, kQwen4TopK);
         const auto fp32 = wire_bytes(WireMode::fast_fp32_reduce, rows, kQwen4Width, kQwen4TopK);
         const auto bf16 = wire_bytes(WireMode::fast_bf16_reduce, rows, kQwen4Width, kQwen4TopK);
         require(2U * bf16 == fp32 && bf16 < exact && bf16 % 64U == 0U);
     }
-    for (auto mode : {WireMode::exact_slots, WireMode::fast_fp32_reduce, WireMode::fast_bf16_reduce})
+    for (auto mode : {WireMode::exact_slots, WireMode::fast_fp32_reduce, WireMode::fast_bf16_reduce, WireMode::int8_g256})
         require(wire_mode(wire_name(mode)) == mode);
     require(std::string_view(wire_identity(WireMode::fast_bf16_reduce, true)) == "fast_bf16_reduce@2");
     require(std::string_view(wire_identity(WireMode::exact_slots, true)) == "exact_slots@1");
@@ -529,6 +563,10 @@ void options() {
         try { o.admit_tier(exact); } catch (const std::invalid_argument&) { return false; }
         return true;
     };
+    const auto compact = parse({"test", "model", "--lockstep-rank", "0", "--lockstep-tp",
+        "--lockstep-wire", "int8_g256"});
+    require(!admits(compact, true) && admits(compact, false));
+    require(std::string_view(compact.identity()) == "int8_g256@2");
     const auto bf16 = parse({"test", "model", "--lockstep-rank", "0", "--lockstep-head",
         "--lockstep-wire", "fast_bf16_reduce"});
     const auto fp32 = parse({"test", "model", "--lockstep-rank", "1", "--lockstep-wire", "fast_fp32_reduce"});

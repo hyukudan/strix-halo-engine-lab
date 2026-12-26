@@ -5,7 +5,7 @@ namespace quantized_pair {
 namespace ls = dist::lockstep;
 using Batch = moe_q4k_a8::known_rows::CsrRows;
 struct Local {
-    static constexpr unsigned capacity = 40U;  // 8 rows * 10 slots / 2
+    static constexpr unsigned capacity = dist::coop::max_rows * 10U / 2U;
     unsigned header[32], rows[capacity], slots[capacity], experts[capacity], begins[capacity + 1U];
 };
 static_assert(sizeof(Local) <= ls::RoutedWork::plan_bytes(0));
@@ -125,7 +125,7 @@ struct Visit {
         check_hip(hipGetLastError(), "pack lockstep A8 routed rows");
         // Even top-k splits into equal per-row halves. No midpoint slack.
         w.exchange(Exact ? ls::aligned_bytes(4U + static_cast<std::size_t>(active * w.top_k / 2U) * w.width * 4U)
-                         : ls::wire_bytes(w.mode, active, w.width, w.top_k));
+                         : ls::wire_bytes(w.mode, active, w.width, w.top_k), active);
         const auto* left = ls::rank_part(0, w.rank, tx, rx);
         const auto* right = ls::rank_part(1, w.rank, tx, rx);
         if constexpr (Exact) merge(SlotView{view, w.owner, left, right, active});
@@ -135,6 +135,7 @@ struct Visit {
     void exchange(const Merge& merge) const {
         switch (w.mode) {
         case ls::WireMode::exact_slots: finish<float, true>(merge); break;
+        case ls::WireMode::int8_g256:
         case ls::WireMode::fast_fp32_reduce: finish<float, false>(merge); break;
         case ls::WireMode::fast_bf16_reduce: finish<std::uint16_t, false>(merge); break;
         }

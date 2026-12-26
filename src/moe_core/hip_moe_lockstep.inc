@@ -221,7 +221,7 @@ struct Visit {
                 w.slots, x.weights, w.owner, w.rank, w.width, w.top_k, status, tx);
             check_hip(hipGetLastError(), "compress lockstep expert union");
         }
-        w.exchange(ls::wire_bytes(w.mode, rows, w.width, w.top_k));
+        w.exchange(ls::wire_bytes(w.mode, rows, w.width, w.top_k), rows);
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(combine<Wire, Exact>), grid, dim3(kThreads), 0, stream,
             ls::rank_part(0, w.rank, tx, rx), ls::rank_part(1, w.rank, tx, rx), x.weights, w.owner,
             w.width, w.top_k, rows, plan, x.accumulation, status, hip_graph_status());
@@ -242,7 +242,7 @@ struct Visit {
         STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_activation_kernel<ActivationImage>, grid,
             dim3(kThreads), 0, stream, image, w.top_k, intermediate, status);
         check_hip(hipGetLastError(), "publish expert activations");
-        w.exchange(ls::wire_bytes(w.mode, rows, intermediate, w.top_k));
+        w.exchange(ls::wire_bytes(w.mode, rows, intermediate, w.top_k), rows);
 
         const auto half = w.width / 2U;
         ls::ColumnGroup group;
@@ -280,6 +280,7 @@ struct Visit {
         check_hip(hipGetLastError(), "lockstep raw expert dots");
         switch (w.mode) {
         case ls::WireMode::exact_slots: finish<float, true>(x); break;
+        case ls::WireMode::int8_g256:
         case ls::WireMode::fast_fp32_reduce: finish<float, false>(x); break;
         case ls::WireMode::fast_bf16_reduce: finish<std::uint16_t, false>(x); break;
         }
