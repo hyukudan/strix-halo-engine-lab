@@ -1,5 +1,7 @@
 #include "strix/env_flags.hpp"
 #if defined(__HIPCC__)
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "core/iu4a4_dense.hpp"
 #include "strix/weight/formats/fractional_wmma.hpp"
 #include "strix/dist/mapped_reduction_hip.hpp"
 #endif
@@ -39,6 +41,9 @@
 namespace strix::models::muse_glimmer {
 namespace {
 namespace gpu = device::native;
+#if defined(__HIPCC__)
+namespace a4 = strix::core::iu4a4_dense;
+#endif
 
 __global__ void splice_bf16_rows_kernel(float* dst, unsigned width,
                                         const std::uint16_t* src, unsigned count,
@@ -421,6 +426,56 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     bool wmma_ = false, sharded_draft_ = false, kv4_pack_ = false;
     unsigned block_ = 16U;
 #if defined(__HIPCC__)
+    struct MlpImage {
+        gpu::Buffer<std::uint8_t> codes;
+        gpu::Buffer<float> steps;
+        explicit MlpImage(unsigned ff)
+            : codes(a4::weight_code_bytes(hidden,ff)),
+              steps(a4::weight_step_bytes(hidden,ff)/sizeof(float)) {}
+    };
+    // Immutable gate/up pairs in layer order. Engine copies share the load-time pack.
+    std::vector<std::shared_ptr<MlpImage>> mlp_images_;
+
+    void prepare_mlp_images() {
+        const unsigned ff = peer_ ? 9984U : 19968U;
+        static_assert(hidden % 256U == 0);
+        if (!a4::supported(hidden,ff)) throw std::invalid_argument("unsupported IU4A4 MLP shape");
+        for (unsigned l=0; l<52; ++l) {
+            for (const auto* role : {"gate_proj","up_proj"}) {
+                const auto base = std::string(root)+"layers."+std::to_string(l)+".mlp."+role;
+                const auto codes = model_.tensor(base+".weight_packed");
+                const auto scales = model_.tensor(base+".weight_scale");
+                const auto offsets = model_.tensor(base+".weight_offset");
+                auto image = std::make_shared<MlpImage>(ff);
+                if (codes.size()!=image->codes.span().size() || scales.size()!=codes.size()/64U ||
+                    offsets.size()!=scales.size()) throw std::invalid_argument("invalid G256 layout for "+base);
+                const a4::FractionalG256Source source{codes.data(),
+                    reinterpret_cast<const std::uint16_t*>(scales.data()),
+                    reinterpret_cast<const std::uint16_t*>(offsets.data()),hidden};
+                a4::enqueue_requantise_source(source,hidden,ff,image->codes.data(),image->steps.data(),stream_.get());
+                gpu::check(hipGetLastError(),"MLP G256 requantisation");
+                mlp_images_.push_back(std::move(image));
+            }
+        }
+        gpu::synchronize(stream_.get());
+    }
+
+    void project_mlp_pair(unsigned layer, unsigned rows, unsigned ff) {
+        auto& w = *work_;
+        // Gate/up replace the two fragment consumers. Down repacks after both reads.
+        auto* codes = reinterpret_cast<std::uint8_t*>(w.fragments.data());
+        auto* u = reinterpret_cast<std::uint32_t*>(codes + a4::act_code_bytes(rows,hidden));
+        auto* base = reinterpret_cast<float*>(u + a4::act_u_bytes(rows,hidden)/sizeof(*u));
+        const a4::Act act{codes,u,base,rows,hidden};
+        a4::enqueue_quantise(w.y.data(),hidden,act,stream_.get());
+        for (unsigned j=0; j<2; ++j) {
+            const auto& image = *mlp_images_[2U*layer+j];
+            const a4::Weights weights{image.codes.data(),image.steps.data(),hidden,ff};
+            a4::enqueue_gemm(weights,act,a4::OutCols{j ? w.up.data() : w.gate.data(),ff,ff/16U},stream_.get());
+        }
+        gpu::check(hipGetLastError(),"IU4A4 MLP gate/up");
+    }
+
     unsigned prefill_tile_ = 256U;
     bool aligned_body_ = false;
     bool int8_wire_ = false;
@@ -1198,9 +1253,16 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     norm(prefix+"post_attention_layernorm",true);
                     norm(prefix+"pre_feedforward_layernorm",false,true,norm_peaks);
                 }
-                const bool reuse_mlp = reuse && (!nv || scales_.at(prefix+"mlp.gate_proj.input_scale") == scales_.at(prefix+"mlp.up_proj.input_scale"));
-                linear(prefix+"mlp.gate_proj",y,w.gate.data(),hidden,ff,false,false,0,0,q_prepacked,norm_peaks);
-                linear(prefix+"mlp.up_proj",y,w.up.data(),hidden,ff,false,false,0,0,reuse_mlp);
+#if defined(__HIPCC__)
+                if (!mlp_images_.empty() && !proposals && rows>block_) {
+                    project_mlp_pair(l,rows,ff);
+                } else
+#endif
+                {
+                    const bool reuse_mlp = reuse && (!nv || scales_.at(prefix+"mlp.gate_proj.input_scale") == scales_.at(prefix+"mlp.up_proj.input_scale"));
+                    linear(prefix+"mlp.gate_proj",y,w.gate.data(),hidden,ff,false,false,0,0,q_prepacked,norm_peaks);
+                    linear(prefix+"mlp.up_proj",y,w.up.data(),hidden,ff,false,false,0,0,reuse_mlp);
+                }
 #if defined(__HIPCC__)
                 if (fuse_norms) {
                     float* peak_dst = peer_ ? mapped_->local() : input_.data();
@@ -1467,6 +1529,8 @@ public:
                 std::string_view(prop.gcnArchName).starts_with("gfx1151");
         }
         if (wmma_) {
+            if (wide_ && envcfg::flag("STRIX_MUSE_MLP_IU4A4",false,EnvFlagMatch::exact))
+                prepare_mlp_images();
             prefill_tile_ = 512U;
             aligned_body_ = envcfg::flag("STRIX_MUSE_PREFILL_ALIGNED_BODY", false, EnvFlagMatch::exact);
             if (const char* env = envcfg::lookup_unrecorded("STRIX_MUSE_PREFILL_TILE")) {
@@ -1564,6 +1628,7 @@ public:
         wide_=first.wide_;
         wmma_=first.wmma_;
 #if defined(__HIPCC__)
+        mlp_images_=first.mlp_images_;
         prefill_tile_=first.prefill_tile_;
         aligned_body_=first.aligned_body_;
         int8_wire_=first.int8_wire_;
@@ -1919,6 +1984,9 @@ public:
             stats.engine_extra.emplace_back("selector_calls",std::to_string(selector_calls));
             stats.engine_extra.emplace_back("draft_bailout",plain?"1":"0");
         }
+#if defined(__HIPCC__)
+        if (!mlp_images_.empty()) stats.engine_extra.emplace_back("mlp_prefill_gate_up",a4::kIdentity);
+#endif
         if (wmma_) stats.engine_extra.emplace_back("fractional_wmma_v2","1");
 #if defined(__HIPCC__)
         if (wmma_ && wide_) {
@@ -2453,15 +2521,22 @@ public:
                 norm(prefix + "post_attention_layernorm", true);
                 norm(prefix + "pre_feedforward_layernorm");
             }
-            const bool reuse_mlp = (reuse_qkv && (!nv || scales_.at(prefix+"mlp.gate_proj.input_scale") == scales_.at(prefix+"mlp.up_proj.input_scale"))) || reuse_a8;
-            linear_batched(prefix + "mlp.gate_proj", w.y.data(), w.gate.data(), hidden, ff, total_rows, false, false, q_prepacked, 0,
 #if defined(__HIPCC__)
-                           fuse_norms ? scratch_in : nullptr
-#else
-                           nullptr
+            if (!mlp_images_.empty() && solo_slot && total_rows>block_) {
+                project_mlp_pair(l,total_rows,ff);
+            } else
 #endif
-                           );
-            linear_batched(prefix + "mlp.up_proj", w.y.data(), w.up.data(), hidden, ff, total_rows, false, false, reuse_mlp);
+            {
+                const bool reuse_mlp = (reuse_qkv && (!nv || scales_.at(prefix+"mlp.gate_proj.input_scale") == scales_.at(prefix+"mlp.up_proj.input_scale"))) || reuse_a8;
+                linear_batched(prefix + "mlp.gate_proj", w.y.data(), w.gate.data(), hidden, ff, total_rows, false, false, q_prepacked, 0,
+#if defined(__HIPCC__)
+                               fuse_norms ? scratch_in : nullptr
+#else
+                               nullptr
+#endif
+                               );
+                linear_batched(prefix + "mlp.up_proj", w.y.data(), w.up.data(), hidden, ff, total_rows, false, false, reuse_mlp);
+            }
 #if defined(__HIPCC__)
             if (fuse_norms) {
                 float* peak_dst = peer_ ? mapped_->local() : scratch_in;
