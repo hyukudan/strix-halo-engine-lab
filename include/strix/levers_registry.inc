@@ -618,6 +618,7 @@
 {"STRIX_F422_CUDA_GRAPHS", "text", "site", "unclassified", "README.md"},
 {"STRIX_F422_DSA_WMMA", "integer", "site", "unclassified", ""},
 {"STRIX_F422_EP2_WIRE", "text", "site", "unclassified", ""},
+{"STRIX_F422_GPU_GROUPED_MOE", "flag", "off", "unclassified", "docs/toggles.md"},
 {"STRIX_F422_HEAD_FMT", "text", "site", "unclassified", ""},
 {"STRIX_F422_MAPPED_JOIN", "text", "site", "unclassified", ""},
 {"STRIX_F422_MTP_PROF", "text", "site", "unclassified", ""},

@@ -15,6 +15,7 @@
 
 #include "gguf_nano_adapter.cuh"
 #include "flash_w4a16.cuh"
+#include "moe_core/grouped_mxfp4_dispatch.hpp"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
 #include "strix/exec/gpu_rows.cuh"
@@ -2625,6 +2626,7 @@ class FlashFastRunner {
     hipEvent_t ev_ep_pack_ = nullptr;
     hipEvent_t ev_ar_comp_ = nullptr;
     hipEvent_t ev_ar_done_ = nullptr;
+    hipEvent_t ev_moe_ids_ = nullptr;
 #ifdef STRIX_ROW_EP2
     dist::DeviceExchange *direct_ = nullptr;
     std::uint64_t direct_req_ = 0;
@@ -2638,6 +2640,7 @@ class FlashFastRunner {
     bool batch_idx_en_ = true;
     bool plan_iu4a4_en_ = false;
     bool compact_w4a16_en_ = true;
+    bool gpu_grouped_moe_en_ = false;
     bool sh_overlap_en_ = false;
     bool pf_ar_overlap_en_ = true;
     bool decode_ar_overlap_en_ = false;
@@ -2747,6 +2750,7 @@ private:
     float *d_pf_tok_wts_ = nullptr;           // [pf_cap * kTopK]
     unsigned *h_pf_tok_idx_ = nullptr;        // pinned [pf_cap * kTopK]
     float *h_pf_tok_wts_ = nullptr;           // pinned [pf_cap * kTopK]
+    strix::moe_core::grouped_mxfp4::Workspace pf_grouped_moe_{};
     std::uint16_t *d_pf_ep_tx_bf16_ = nullptr; // mapped pinned [pf_cap, kLatent]
     std::uint16_t *h_pf_ep_tx_bf16_ = nullptr;
     std::uint16_t *d_pf_ep_rx_bf16_ = nullptr; // mapped pinned [pf_cap, kLatent]
@@ -3177,6 +3181,7 @@ private:
           batch_idx_en_(strix::envcfg::integer("STRIX_F422_BATCH_IDX", 1) != 0),
           plan_iu4a4_en_(strix::envcfg::integer("STRIX_F422_PLAN_IU4A4", 0) != 0),
           compact_w4a16_en_(strix::envcfg::integer("STRIX_F422_COMPACT_W4A16", 1) != 0),
+          gpu_grouped_moe_en_(strix::envcfg::flag("STRIX_F422_GPU_GROUPED_MOE", false, strix::EnvFlagMatch::exact)),
           sh_overlap_en_(strix::envcfg::integer("STRIX_F422_SH_OVERLAP", 0) != 0),
           pf_ar_overlap_en_(strix::envcfg::integer("STRIX_F422_PF_AR_OVERLAP", 1) != 0),
           decode_ar_overlap_en_(parse_strict_bool_env("STRIX_F422_DECODE_AR_OVERLAP", false)),
@@ -3211,6 +3216,7 @@ private:
         gpu::check(hipEventCreateWithFlags(&ev_ep_pack_, hipEventDisableTiming));
         gpu::check(hipEventCreateWithFlags(&ev_ar_comp_, hipEventDisableTiming));
         gpu::check(hipEventCreateWithFlags(&ev_ar_done_, hipEventDisableTiming));
+        gpu::check(hipEventCreateWithFlags(&ev_moe_ids_, hipEventDisableTiming));
         if (kVocab % world_ != 0)
             throw std::invalid_argument("flash_fast: kVocab must be divisible by ep_world");
         if (40U % world_ != 0 || 32U % world_ != 0 || 22528U % world_ != 0 || kHidden % world_ != 0)
@@ -3568,6 +3574,7 @@ private:
         if (h_pf_tok_wts_) { (void)hipHostFree(h_pf_tok_wts_); h_pf_tok_wts_ = nullptr; }
         if (h_pf_ep_tx_bf16_) { (void)hipHostFree(h_pf_ep_tx_bf16_); h_pf_ep_tx_bf16_ = nullptr; d_pf_ep_tx_bf16_ = nullptr; }
         if (h_pf_ep_rx_bf16_) { (void)hipHostFree(h_pf_ep_rx_bf16_); h_pf_ep_rx_bf16_ = nullptr; d_pf_ep_rx_bf16_ = nullptr; }
+        strix::moe_core::grouped_mxfp4::free_workspace(pf_grouped_moe_);
         pf_cap_ = 0;
     }
 
@@ -3668,6 +3675,7 @@ private:
         if (ev_ep_pack_) (void)hipEventDestroy(ev_ep_pack_);
         if (ev_ar_comp_) (void)hipEventDestroy(ev_ar_comp_);
         if (ev_ar_done_) (void)hipEventDestroy(ev_ar_done_);
+        if (ev_moe_ids_) (void)hipEventDestroy(ev_moe_ids_);
         if (stream_comm_) (void)hipStreamDestroy(stream_comm_);
         if (stream_sh_) (void)hipStreamDestroy(stream_sh_);
         if (stream_) (void)hipStreamDestroy(stream_);
@@ -3852,6 +3860,10 @@ private:
         gpu::check(hipHostMalloc(&h_pf_moe_mixed_, T * kLatent * sizeof(float), hipHostMallocDefault));
         gpu::check(hipHostMalloc(&h_pf_moe_ids_, T * kTopK * sizeof(unsigned), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostMalloc(&h_pf_moe_wts_, T * kTopK * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
+        if (gpu_grouped_moe_en_) {
+            gpu::check(strix::moe_core::grouped_mxfp4::allocate_workspace<kExperts, kTopK>(
+                pf_grouped_moe_, max_t, kLatent, kHidden));
+        }
         pf_cap_ = max_t;
     }
 
@@ -4404,6 +4416,101 @@ private:
                     }
                     gguf_nano::route_fast_batch_kernel<<<T, 32, 0, stream_>>>(
                         d_pf_moe_logits_, m.router_biases->p, kExperts, kTopK, d_pf_moe_ids_, d_pf_moe_wts_);
+                    const bool use_gpu_grouped =
+                        gpu_grouped_moe_en_ && w4a16_en_ &&
+                        (compact_w4a16_en_ || slot >= n_compact_) &&
+                        !(plan_iu4a4_en_ && slot >= n_compact_);
+                    PFClk::time_point t0_me{};
+                    if (use_gpu_grouped) {
+                        if (world_ > 1) {
+                            gpu::check(hipMemcpyAsync(h_pf_moe_ids_, d_pf_moe_ids_,
+                                                      std::size_t(T) * kTopK * sizeof(unsigned),
+                                                      hipMemcpyDeviceToHost, stream_));
+                            gpu::check(hipEventRecord(ev_moe_ids_, stream_));
+                        }
+                        pfsync();
+                        if (pf_prof_en_) pf_moe_route += pfdiff(t0_mr, pfnow());
+                        t0_me = pf_prof_en_ ? pfnow() : PFClk::time_point{};
+                        if (pf_prof_en_) {
+                            if (slot < n_compact_) pf_comp_cnt++; else pf_plan_cnt++;
+                        }
+                        gpu::check(strix::moe_core::grouped_mxfp4::enqueue_f32_to_f16_rows(
+                            d_pf_z_, pf_grouped_moe_.d_z_f16, T, kLatent, stream_));
+
+                        auto run_grouped_range = [&](unsigned begin_gid, unsigned end_gid, bool accum_init) {
+                            const strix::moe_core::expert_rows::OwnerRange range{begin_gid, end_gid};
+                            if (slot < n_compact_) {
+                                const auto view = compact_slots_[slot]->view();
+                                gpu::check(strix::moe_core::grouped_mxfp4::enqueue_compact_range<kExperts, kTopK>(
+                                    pf_grouped_moe_, d_pf_moe_ids_, d_pf_moe_wts_, pf_grouped_moe_.d_z_f16,
+                                    d_pf_moe_mixed_, T, range, first_expert_, view,
+                                    kClamp, kRoutedScale, accum_init, stream_));
+                            } else {
+                                const auto &pl = *planar_slots_[slot];
+                                const strix::moe_core::grouped_mxfp4::PlanarLayerView pview{
+                                    pl.bytes->p, pl.stride, kLatent, kHidden, expert_count_, first_expert_};
+                                gpu::check(strix::moe_core::grouped_mxfp4::enqueue_planar_range<kExperts, kTopK>(
+                                    pf_grouped_moe_, d_pf_moe_ids_, d_pf_moe_wts_, pf_grouped_moe_.d_z_f16,
+                                    d_pf_moe_mixed_, T, range, first_expert_, pview,
+                                    kClamp, kRoutedScale, accum_init, stream_));
+                            }
+                        };
+
+                        auto run_grouped_with_ar = [&](TpArState &ar, unsigned begin_gid, unsigned end_gid, bool accum_init) {
+                            bool accum = accum_init;
+#ifdef STRIX_ROW_EP2
+                            if (ar.split && ar.split->has_more()) {
+                                auto &split = *ar.split;
+                                const std::size_t n_chunks = split.chunk_count();
+                                const unsigned total_e = end_gid - begin_gid;
+                                unsigned cur = begin_gid;
+                                while (split.has_more()) {
+                                    const std::size_t next_idx = split.current_chunk() + 1U;
+                                    const unsigned target =
+                                        begin_gid + unsigned((std::uint64_t(total_e) * next_idx) / n_chunks);
+                                    if (target > cur) {
+                                        run_grouped_range(cur, target, accum);
+                                        accum = true;
+                                        cur = target;
+                                    }
+                                    split.advance();
+                                }
+                                begin_gid = cur;
+                            }
+#else
+                            (void)ar;
+#endif
+                            if (begin_gid < end_gid) {
+                                run_grouped_range(begin_gid, end_gid, accum);
+                            } else if (!accum) {
+                                gpu::check(hipMemsetAsync(d_pf_moe_mixed_, 0,
+                                                          std::size_t(T) * kLatent * sizeof(float), stream_));
+                            }
+                        };
+
+                        if (do_ar_overlap) {
+                            const unsigned mid_gid = first_expert_ + expert_count_ / 2U;
+                            run_grouped_with_ar(attn_ar, first_expert_, mid_gid, false);
+                            tp_allreduce_prefill_finish(attn_ar, exchange_batch);
+                            wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
+                                d_pf_lanes_, fl.attn_write, d_pf_tmp_, kD, T);
+                            wide_read_rms_norm_batch_kernel<<<T, 256, 0, stream_>>>(
+                                d_pf_lanes_, fl.ffn_read, fl.ffn_norm->p, d_pf_x_norm_, kD, 1e-5f);
+                            gemm_dense(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp);
+                            gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
+                            gpu::check(hipEventSynchronize(ev_moe_ids_));
+                            auto sh_ar = tp_allreduce_prefill_start(
+                                d_pf_sh_out_, std::size_t(T) * kD, l, true, ep_wire_bytes, true,
+                                std::span<const unsigned>(h_pf_moe_ids_, std::size_t(T) * kTopK));
+                            run_grouped_with_ar(sh_ar, mid_gid, first_expert_ + expert_count_, true);
+                            tp_allreduce_prefill_finish(sh_ar, exchange_batch);
+                        } else {
+                            run_grouped_range(first_expert_, first_expert_ + expert_count_, false);
+                            if (world_ > 1) {
+                                gpu::check(hipEventSynchronize(ev_moe_ids_));
+                            }
+                        }
+                    } else {
                     gpu::check(hipMemsetAsync(d_pf_moe_mixed_, 0, std::size_t(T) * kLatent * sizeof(float), stream_));
                     gpu::check(hipMemcpyAsync(h_pf_moe_ids_, d_pf_moe_ids_, std::size_t(T) * kTopK * sizeof(unsigned),
                                               hipMemcpyDeviceToHost, stream_));
@@ -4442,7 +4549,7 @@ private:
                                                   hipMemcpyHostToDevice, stream_));
                     }
 
-                    const auto t0_me = pf_prof_en_ ? pfnow() : PFClk::time_point{};
+                    t0_me = pf_prof_en_ ? pfnow() : PFClk::time_point{};
                     auto run_expert_range = [&](unsigned lid_begin, unsigned lid_end) {
                     for (unsigned lid = lid_begin; lid < lid_end; ++lid) {
                         const auto &bin = exp_bins[lid];
@@ -4652,6 +4759,7 @@ private:
                         tp_allreduce_prefill_finish(sh_ar, exchange_batch);
                     } else {
                         run_expert_range(0U, expert_count_);
+                    }
                     }
 
                     // Overlap shared_experts (batched GEMM!) with 1 batched EP2 USB4 exchange per MoE layer!
