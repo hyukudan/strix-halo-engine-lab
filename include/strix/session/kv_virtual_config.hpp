@@ -81,7 +81,8 @@ inline std::optional<KvVirtualPlan> resolve_virtual_kv(
     const KvVirtualOptions& options, KvVirtualConfig pool) {
     const auto bytes = kv_ram_bytes(options.kv_ram_gib);
     if (!options.enabled) return std::nullopt;
-    if (!((pool.block_bytes == 8192 && options.super_extent_bytes == 8192) ||
+    if (!((pool.block_bytes == 8192 &&
+           (options.super_extent_bytes == 8192 || options.super_extent_bytes == 65536)) ||
           (pool.block_bytes == 4608 && options.super_extent_bytes == 36864)))
         throw std::invalid_argument("unsupported virtual KV block and super-extent sizes");
     pool.uma = options.uma;
