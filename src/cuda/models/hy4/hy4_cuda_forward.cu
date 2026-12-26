@@ -312,6 +312,7 @@ struct Hy4CudaForward::Impl {
     std::vector<std::uint32_t> engram_ordinals;  // layer -> active slot index or UINT32_MAX
 
     cudaStream_t stream = nullptr;
+    cudaStream_t engram_copy_stream = nullptr;
     std::vector<DevBuf> kv_allocs;
     std::vector<DevBuf> ws_allocs;
     std::uint64_t kv_bytes = 0;
@@ -434,14 +435,18 @@ struct Hy4CudaForward::Impl {
     std::unordered_map<Q8SplitMultiKey, Q8SplitEntry, Q8SplitMultiKeyHash> q8_split_multi_cache;
     cc::BigCtx* big_ctx = nullptr;
 
-    // Engram scratch & persistent async read-ahead worker (overlaps NVMe Engram reads with GPU layers 0..41,
-    // double-buffered across prefill chunks so chunk c+1 Ord 0 prefetches during chunk c layers 31..41).
+    // Engram scratch & persistent async read-ahead worker (overlaps NVMe Engram reads and dedicated-stream H2D
+    // staging with GPU layers 0..41, double-buffered across prefill chunks so chunk c+1 Ord 0 prefetches and
+    // transfers into its own device bank during chunk c layers 31..41).
     static constexpr std::size_t kMaxEngramOrdinals = 8U;
     static constexpr std::size_t kEngramStageBanks = 2U;
     std::uint8_t* d_erows = nullptr;
+    std::size_t engram_stage_slots = 1U;
+    std::size_t engram_slot_bytes = 0U;
     std::uint8_t* d_gate_off = nullptr;
     float *d_e = nullptr, *d_kvout = nullptr;
     std::array<std::vector<PinnedBuf>, kEngramStageBanks> h_engram_stage;
+    std::array<std::array<cudaEvent_t, kMaxEngramOrdinals>, kEngramStageBanks> engram_h2d_events{};
     PinnedBuf h_gate_off_pin;
     PinnedBuf h_tok_pin;
     PinnedBuf h_img_row_ids_pin;
@@ -478,6 +483,8 @@ struct Hy4CudaForward::Impl {
         Job job;
         bool busy = false;
         bool active = false;
+        bool copy_submitted = false;
+        std::array<bool, kEngramStageBanks> bank_copy_pending{};
         std::uint32_t active_bank = 0U;
         bool lookahead_active = false;
         std::uint32_t lookahead_slot = 0U;
@@ -767,17 +774,29 @@ struct Hy4CudaForward::Impl {
             whole_trunk_graphs.configure(engram_span_starts.size() + 1U, 128U);
         }
 
-        // 3. Initialize Engram hasher & out-of-core Windows/Linux RowReader if any active layer has full Engram weights.
+        check_cuda(cudaStreamSynchronize(stream), "init sync");
+
+        // 3. Initialize Engram hasher, dedicated async H2D stream/events & out-of-core Windows/Linux RowReader if any
+        //    active layer has full Engram weights.
         if (opts.enable_engram && active_engram_ordinals > 0U && cfg.engram_heads() > 0U && scaffold->has_engram()) {
             engram_hash.emplace(cfg);
             scaffold->init_engram_reader(opts.engram_direct_io, opts.engram_threads, opts.engram_cache_bytes);
-            start_engram_worker();
+            try {
+                init_engram_async_resources();
+                start_engram_worker();
+            } catch (...) {
+                stop_engram_worker();
+                destroy_engram_async_resources();
+                throw;
+            }
         }
-        check_cuda(cudaStreamSynchronize(stream), "init sync");
     }
 
     ~Impl() {
         stop_engram_worker();
+        if (engram_copy_stream) {
+            (void)cudaStreamSynchronize(engram_copy_stream);
+        }
         if (stream) {
             (void)cudaStreamSynchronize(stream);
         }
@@ -788,6 +807,7 @@ struct Hy4CudaForward::Impl {
         trunk_graphs.clear();
         slot_images.clear();
         mrope.free_all();
+        destroy_engram_async_resources();
         if (stream) {
             (void)cudaStreamDestroy(stream);
             stream = nullptr;
@@ -801,9 +821,51 @@ struct Hy4CudaForward::Impl {
         q8_split_arena.release();
     }
 
+    std::uint8_t* engram_device_rows(std::uint32_t stage_bank, std::uint32_t slot) const noexcept {
+        const std::size_t bank = stage_bank % kEngramStageBanks;
+        return d_erows + (bank * engram_stage_slots + static_cast<std::size_t>(slot)) * engram_slot_bytes;
+    }
+
+    void init_engram_async_resources() {
+        int least_prio = 0, greatest_prio = 0;
+        const cudaError_t prio_err = cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
+        if (prio_err == cudaSuccess && greatest_prio != least_prio) {
+            check_cuda(cudaStreamCreateWithPriority(&engram_copy_stream, cudaStreamNonBlocking, greatest_prio),
+                       "cudaStreamCreateWithPriority engram_copy_stream");
+        } else {
+            check_cuda(cudaStreamCreateWithFlags(&engram_copy_stream, cudaStreamNonBlocking),
+                       "cudaStreamCreateWithFlags engram_copy_stream");
+        }
+        for (std::size_t bank = 0U; bank < kEngramStageBanks; ++bank) {
+            for (std::uint32_t slot = 0U; slot < active_engram_ordinals; ++slot) {
+                check_cuda(cudaEventCreateWithFlags(&engram_h2d_events[bank][slot], cudaEventDisableTiming),
+                           "cudaEventCreateWithFlags engram_h2d_events");
+            }
+        }
+    }
+
+    void destroy_engram_async_resources() noexcept {
+        if (engram_copy_stream) {
+            (void)cudaStreamSynchronize(engram_copy_stream);
+        }
+        for (auto& bank_evs : engram_h2d_events) {
+            for (auto& ev : bank_evs) {
+                if (ev != nullptr) {
+                    (void)cudaEventDestroy(ev);
+                    ev = nullptr;
+                }
+            }
+        }
+        if (engram_copy_stream) {
+            (void)cudaStreamDestroy(engram_copy_stream);
+            engram_copy_stream = nullptr;
+        }
+    }
+
     void start_engram_worker() {
         async_engram.row_ids.resize(cfg.engram_heads());
         async_engram.worker = std::thread([this] {
+            const cudaError_t worker_dev_err = cudaSetDevice(opts.loader.device_index);
             std::uint64_t seen_gen = 0ULL;
             AsyncEngram::Job local_job;
             for (;;) {
@@ -825,12 +887,26 @@ struct Hy4CudaForward::Impl {
                 const bool speculative = local_job.speculative;
                 auto& stage_bank = h_engram_stage[bank];
                 try {
+                    check_cuda(worker_dev_err, "engram worker cudaSetDevice");
                     auto* reader = scaffold->engram_reader();
                     const std::uint32_t eheads = cfg.engram_heads();
                     const std::size_t raw_row_b = scaffold->engram_tables().row_format.bytes();
                     const bool multi_table = scaffold->engram_tables().multi_table();
                     const std::size_t row_bytes = std::size_t{eheads} * raw_row_b;
                     const std::size_t per_ord_bytes = std::size_t{R} * row_bytes;
+
+                    auto stage_ordinal_h2d = [&](std::uint32_t slot, std::size_t copy_bytes, bool flush) {
+                        if (copy_bytes > 0U) {
+                            check_cuda(cudaMemcpyAsync(engram_device_rows(bank, slot),
+                                                       stage_bank[slot].as<std::uint8_t>(),
+                                                       copy_bytes, cudaMemcpyHostToDevice, engram_copy_stream),
+                                       "engram async erows H2D");
+                        }
+                        check_cuda(cudaEventRecord(engram_h2d_events[bank][slot], engram_copy_stream),
+                                   "engram async erows event record");
+                        // Flush pushbuffer immediately on WDDM so the Copy Engine overlaps DMA with earlier layers.
+                        if (flush) (void)cudaStreamQuery(engram_copy_stream);
+                    };
 
                     auto fill_row_reqs = [&](std::uint32_t r_idx, std::uint32_t table_ord,
                                              std::vector<engram::RowRequest>& dst) {
@@ -857,7 +933,8 @@ struct Hy4CudaForward::Impl {
                         continue;
                     }
 
-                    // 1. Fetch slot 0 (normally layer 1 / ordinal 0) first so GPU can consume it immediately after layer 0.
+                    // 1. Fetch slot 0 (normally layer 1 / ordinal 0) first and launch its async H2D immediately so
+                    //    GPU can consume it right after layer 0 without serializing PCIe copy on the compute stream.
                     {
                         const std::uint32_t table_ord0 = active_engram_table_ords[0];
                         async_engram.reqs_ord0.clear();
@@ -871,6 +948,7 @@ struct Hy4CudaForward::Impl {
                         } else {
                             reader->read(async_engram.reqs_ord0, dst0);
                         }
+                        stage_ordinal_h2d(0U, per_ord_bytes, true);
                         {
                             std::lock_guard<std::mutex> lk(async_engram.mu);
                             async_engram.bytes[0] = per_ord_bytes;
@@ -880,10 +958,10 @@ struct Hy4CudaForward::Impl {
                         async_engram.cv_done.notify_all();
                     }
 
-                    // 2. Fetch slots 1..n_ord-1 while GPU executes layers 2..31.
+                    // 2. Fetch slots 1..n_ord-1 and stage their H2D copies while GPU executes layers 2..31.
                     // For large non-speculative prefill chunks (R >= 64), each ordinal already has >= 1024 requests
-                    // (fully saturating NVMe), so streaming per-ordinal directly into pinned buffers lets layer 12
-                    // proceed as soon as ordinal 1 finishes (overlapping ordinals 2 & 3 with layers 12..31!).
+                    // (fully saturating NVMe), so streaming per-ordinal directly into pinned buffers and launching
+                    // async H2D lets layer 12 proceed as soon as ordinal 1 finishes (overlapping ordinals 2 & 3).
                     // For small decode/verify/speculative chunks, batch slots 1..n_ord-1 in token-major order so
                     // NVMe threads stay saturated and token_index == r for speculative cache admission gating.
                     if (n_ord > 1U && !speculative && R >= 64U) {
@@ -896,6 +974,7 @@ struct Hy4CudaForward::Impl {
                             }
                             std::span<std::uint8_t> dst(stage_bank[slot].as<std::uint8_t>(), per_ord_bytes);
                             reader->read(async_engram.reqs_ord0, dst);
+                            stage_ordinal_h2d(slot, per_ord_bytes, true);
                             {
                                 std::lock_guard<std::mutex> lk(async_engram.mu);
                                 async_engram.bytes[slot] = per_ord_bytes;
@@ -933,6 +1012,9 @@ struct Hy4CudaForward::Impl {
                                             row_bytes);
                             }
                         }
+                        for (std::uint32_t slot = 1U; slot < n_ord; ++slot) {
+                            stage_ordinal_h2d(slot, per_ord_bytes, slot + 1U == n_ord);
+                        }
                         {
                             std::lock_guard<std::mutex> lk(async_engram.mu);
                             for (std::uint32_t slot = 1U; slot < n_ord; ++slot) {
@@ -968,19 +1050,33 @@ struct Hy4CudaForward::Impl {
 
     void wait_engram_idle() noexcept {
         if (!async_engram.worker.joinable()) return;
-        std::unique_lock<std::mutex> lk(async_engram.mu);
-        if (async_engram.busy) {
-            async_engram.cv_done.wait(lk, [&] { return !async_engram.busy; });
+        bool need_copy_sync = false;
+        {
+            std::unique_lock<std::mutex> lk(async_engram.mu);
+            if (async_engram.busy) {
+                async_engram.cv_done.wait(lk, [&] { return !async_engram.busy; });
+            }
+            need_copy_sync = async_engram.copy_submitted;
+            async_engram.copy_submitted = false;
+            async_engram.bank_copy_pending = {};
+            async_engram.active = false;
+            async_engram.lookahead_active = false;
         }
-        async_engram.active = false;
-        async_engram.lookahead_active = false;
+        if (need_copy_sync && engram_copy_stream) {
+            (void)cudaStreamSynchronize(engram_copy_stream);
+        }
     }
 
     struct EngramIdleGuard {
         Impl* self = nullptr;
         void dismiss() noexcept { self = nullptr; }
         ~EngramIdleGuard() noexcept {
-            if (self) self->wait_engram_idle();
+            if (self) {
+                if (std::uncaught_exceptions() > 0 && self->stream) {
+                    (void)cudaStreamSynchronize(self->stream);
+                }
+                self->wait_engram_idle();
+            }
         }
     };
 
@@ -1375,6 +1471,8 @@ struct Hy4CudaForward::Impl {
             }
             async_engram.busy = true;
             async_engram.active = true;
+            async_engram.copy_submitted = true;
+            async_engram.bank_copy_pending[0] = true;
             async_engram.active_bank = 0U;
             async_engram.lookahead_active = false;
             ++async_engram.gen;
@@ -1383,8 +1481,8 @@ struct Hy4CudaForward::Impl {
         return 0U;
     }
 
-    // Kicks chunk c+1's Engram prefetch into the alternate pinned bank right after chunk c's last Engram layer
-    // (layer 31), overlapping chunk c+1's Ord 0 NVMe read with chunk c's layers 31..41 GPU compute.
+    // Kicks chunk c+1's Engram prefetch into the alternate pinned+device bank right after chunk c's last Engram
+    // layer (layer 31), overlapping chunk c+1's NVMe read + async H2D copy with chunk c's layers 31..41 GPU compute.
     [[nodiscard]] bool kick_engram_lookahead(std::uint32_t slot, std::uint32_t next_pos0,
                                              std::span<const std::uint32_t> next_chunk,
                                              std::uint32_t next_bank) {
@@ -1406,6 +1504,15 @@ struct Hy4CudaForward::Impl {
             if (async_engram.busy) {
                 async_engram.cv_done.wait(lk, [&] { return !async_engram.busy; });
             }
+            if (async_engram.bank_copy_pending[bank] && active_engram_ordinals > 0U) {
+                cudaEvent_t last_ev = engram_h2d_events[bank][active_engram_ordinals - 1U];
+                lk.unlock();
+                if (last_ev != nullptr) {
+                    check_cuda(cudaEventSynchronize(last_ev), "engram lookahead bank sync");
+                }
+                lk.lock();
+                async_engram.bank_copy_pending[bank] = false;
+            }
             async_engram.job.R = next_R;
             async_engram.job.num_ordinals = active_engram_ordinals;
             async_engram.job.stage_bank = bank;
@@ -1421,6 +1528,8 @@ struct Hy4CudaForward::Impl {
             }
             async_engram.busy = true;
             async_engram.active = true;
+            async_engram.copy_submitted = true;
+            async_engram.bank_copy_pending[bank] = true;
             async_engram.active_bank = bank;
             async_engram.lookahead_active = true;
             async_engram.lookahead_slot = slot;
@@ -1466,6 +1575,8 @@ struct Hy4CudaForward::Impl {
             }
             async_engram.busy = true;
             async_engram.active = true;
+            async_engram.copy_submitted = true;
+            async_engram.bank_copy_pending[0] = true;
             async_engram.active_bank = 0U;
             async_engram.lookahead_active = false;
             ++async_engram.gen;
@@ -1535,7 +1646,10 @@ struct Hy4CudaForward::Impl {
         bytes += R * (3ULL * ff + cfg.experts + 2ULL * L + 2ULL * H + K * I + K * L) * sizeof(float);
         bytes += R * (K * sizeof(std::uint32_t) + K * sizeof(float));
         bytes += i4::prefill_csr_workspace_bytes(cand_rows, cfg.top_k, cfg.experts);
-        bytes += R * (eheads * raw_row_b + 1ULL + (eheads * cfg.engram_dim + 5ULL * H) * sizeof(float));
+        const std::uint64_t est_stage_slots = std::max<std::uint64_t>(1ULL, active_engram_ordinals);
+        const std::uint64_t est_slot_bytes = (std::max<std::uint64_t>(R * eheads * raw_row_b, 16ULL) + 255ULL) & ~255ULL;
+        bytes += kEngramStageBanks * est_stage_slots * est_slot_bytes +
+                 R * (1ULL + (eheads * cfg.engram_dim + 5ULL * H) * sizeof(float));
 
         bytes += head_rows * (cfg.vocab + H) * sizeof(float);
         bytes += static_cast<std::uint64_t>(split_max_rows) * max_heads * kMaxMlaSplits * (2ULL + kl) * sizeof(float);
@@ -1731,20 +1845,21 @@ struct Hy4CudaForward::Impl {
             }
         }
 
-        // Engram scratch (double-buffered pinned host staging banks, one slot per active Engram ordinal,
-        // enabling cross-chunk async read-ahead across prefill chunks).
+        // Engram scratch (double-buffered pinned host + device staging banks, one slot per active Engram ordinal,
+        // enabling dedicated-stream async H2D overlap within chunks and cross-chunk async read-ahead).
         const std::size_t eheads = cfg.engram_heads();
         const std::size_t raw_row_b = scaffold->has_engram() ? scaffold->engram_tables().row_format.bytes() : 192U;
         const std::size_t erows_bytes = R * eheads * raw_row_b;
-        d_erows = alloc_ws<std::uint8_t>(erows_bytes);
+        engram_stage_slots = std::max<std::size_t>(1U, active_engram_ordinals);
+        engram_slot_bytes = (std::max<std::size_t>(erows_bytes, 16U) + 255U) & ~std::size_t{255U};
+        d_erows = alloc_ws<std::uint8_t>(kEngramStageBanks * engram_stage_slots * engram_slot_bytes);
         d_gate_off = alloc_ws<std::uint8_t>(R);
         d_e = alloc_ws<float>(R * eheads * cfg.engram_dim);
         d_kvout = alloc_ws<float>(R * 5U * H);
-        const std::size_t stage_slots = std::max<std::size_t>(1U, active_engram_ordinals);
         for (std::size_t bank = 0U; bank < kEngramStageBanks; ++bank) {
             h_engram_stage[bank].clear();
-            h_engram_stage[bank].reserve(stage_slots);
-            for (std::size_t slot = 0U; slot < stage_slots; ++slot) {
+            h_engram_stage[bank].reserve(engram_stage_slots);
+            for (std::size_t slot = 0U; slot < engram_stage_slots; ++slot) {
                 h_engram_stage[bank].emplace_back(erows_bytes);
             }
         }
@@ -3092,20 +3207,21 @@ struct Hy4CudaForward::Impl {
         return total_bytes;
     }
 
+    void wait_engram_h2d_on_stream(std::uint32_t stage_bank, std::uint32_t slot) {
+        const std::uint32_t bank = stage_bank % static_cast<std::uint32_t>(kEngramStageBanks);
+        check_cuda(cudaStreamWaitEvent(stream, engram_h2d_events[bank][slot], 0U), "engram h2d wait event");
+    }
+
     void run_engram_gpu(const Hy4CudaLayerWeights& lw, std::uint32_t slot, std::uint32_t stage_bank,
-                        std::uint32_t R, std::size_t total_bytes, double& gpu_ms) {
+                        std::uint32_t R, double& gpu_ms) {
         const auto t_gpu0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const std::uint32_t eheads = cfg.engram_heads();
         const auto row_fmt = scaffold->engram_tables().row_format;
-        const std::uint32_t bank = stage_bank % static_cast<std::uint32_t>(kEngramStageBanks);
-        check_cuda(cudaMemcpyAsync(d_erows, h_engram_stage[bank][slot].as<std::uint8_t>(), total_bytes,
-                                   cudaMemcpyHostToDevice, stream),
-                   "engram erows H2D");
 
         ::strix::engram::RowPrepView pv{};
         pv.form = ::strix::engram::RowPrepForm::head_rms_bf16;
         pv.fmt = row_fmt;
-        pv.rows = d_erows;
+        pv.rows = engram_device_rows(stage_bank, slot);
         pv.row_count = std::size_t{R} * eheads;
         pv.out = d_e;
         pv.norm_weight = static_cast<const float*>(lw.engram_lookup_norm->data);
@@ -3135,8 +3251,9 @@ struct Hy4CudaForward::Impl {
             slot >= active_engram_ordinals || !has_all_engram_weights(lw)) {
             return;
         }
-        const std::size_t total_bytes = wait_engram_ordinal(slot, io_ms);
-        run_engram_gpu(lw, slot, stage_bank, R, total_bytes, gpu_ms);
+        (void)wait_engram_ordinal(slot, io_ms);
+        wait_engram_h2d_on_stream(stage_bank, slot);
+        run_engram_gpu(lw, slot, stage_bank, R, gpu_ms);
     }
 
     hck::FusedHcRmsView make_hc_rms_view(const ::strix::hc::Spec& spec, const float* stream_in,
@@ -4112,17 +4229,16 @@ struct Hy4CudaForward::Impl {
                     emit_layer_range(0U, span0_end);
                 });
 
-                const std::size_t per_ord_bytes =
-                    std::size_t{R} * cfg.engram_heads() * scaffold->engram_tables().row_format.bytes();
                 for (std::size_t s = 0U; s < engram_span_starts.size(); ++s) {
                     const std::uint32_t l_start = engram_span_starts[s];
                     const std::uint32_t l_end =
                         (s + 1U < engram_span_starts.size()) ? engram_span_starts[s + 1U] : active_layers;
                     const std::uint32_t ord_slot = engram_ordinals[l_start];
                     (void)wait_engram_ordinal(ord_slot, tm.engram_io);
+                    wait_engram_h2d_on_stream(cur_engram_bank, ord_slot);
                     const bool is_last_span = (s + 1U == engram_span_starts.size());
                     SegmentedGraphPool<WholeSpanGraphKey>::run_stage(wg, s + 1U, stream, [&] {
-                        run_engram_gpu(layers[l_start], ord_slot, cur_engram_bank, R, per_ord_bytes, tm.engram_gpu);
+                        run_engram_gpu(layers[l_start], ord_slot, cur_engram_bank, R, tm.engram_gpu);
                         emit_layer_range(l_start, l_end);
                         if (is_last_span) emit_tail_head();
                     });
@@ -4152,6 +4268,10 @@ struct Hy4CudaForward::Impl {
                 host_greedy.assign(argmax_h, argmax_h + head_rows);
             } else {
                 check_cuda(cudaStreamSynchronize(stream), "whole chunk sync");
+            }
+            if (engram_on) {
+                std::lock_guard<std::mutex> lk(async_engram.mu);
+                async_engram.bank_copy_pending[cur_engram_bank % kEngramStageBanks] = false;
             }
 
             if (lookahead_kicked) idle_guard.dismiss();
@@ -4328,6 +4448,10 @@ struct Hy4CudaForward::Impl {
             }
         } else {
             check_cuda(cudaStreamSynchronize(stream), "chunk sync");
+        }
+        if (async_engram.worker.joinable()) {
+            std::lock_guard<std::mutex> lk(async_engram.mu);
+            async_engram.bank_copy_pending[cur_engram_bank % kEngramStageBanks] = false;
         }
 
         if (lookahead_kicked) idle_guard.dismiss();
