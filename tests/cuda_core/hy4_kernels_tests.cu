@@ -1075,6 +1075,55 @@ void test_dfly2_block_chain_parity(std::mt19937& rng) {
         expect(d_stat.download<std::uint32_t>(1)[0] == 0U && d_tok.download<std::uint32_t>(1)[0] == 17U,
                "full_vocab_lc_argmax bf16 tie-break lowest index failed");
 
+        // A single exact BF16 correction breaks the tie. The shortlist excludes
+        // the full-vocab winner and must apply both the base dot and correction.
+        {
+            constexpr std::uint32_t H = 8U;
+            std::vector<float> unit(R, 0.0F);
+            unit[0] = 1.0F;
+            std::vector<std::uint16_t> corr(std::size_t{V} * R, 0U), head(std::size_t{V} * H, 0U);
+            DevBuf partials(cuda_bc::kFullLogitCorrMaxBlocks * sizeof(cuda_bc::LcTop2Partial)),
+                second(4), gap(4), feature(R * sizeof(float)), weights(head.size() * sizeof(std::uint16_t)),
+                ids(64 * sizeof(std::uint32_t)), correction(corr.size() * sizeof(std::uint16_t));
+            feature.upload(unit.data(), feature.bytes);
+            const auto check_pair = [&](std::uint32_t first, std::uint32_t next, float delta) {
+                correction.upload(corr.data(), correction.bytes);
+                ck(cuda_bc::enqueue_full_vocab_lc_top2(
+                       d_btie.as<float>(), correction.as<std::uint8_t>(), cuda_bc::LogitCorrWeightFormat::bf16,
+                       feature.as<float>(), 0.5F, V, R, partials.as<cuda_bc::LcTop2Partial>(),
+                       d_tok.as<std::uint32_t>(), second.as<std::uint32_t>(), gap.as<float>(), d_stat.as<std::uint32_t>()),
+                   "full_vocab_lc_top2");
+                expect(d_stat.download<std::uint32_t>(1)[0] == 0U && d_tok.download<std::uint32_t>(1)[0] == first &&
+                       second.download<std::uint32_t>(1)[0] == next && gap.download<float>(1)[0] == delta,
+                       "full_vocab_lc_top2 IDs or gap");
+            };
+            check_pair(17U, 1029U, 0.0F);
+            corr[1029U * R] = strix::weight::scalar_float::bf16_encode(4.0F);
+            corr[63U * R] = strix::weight::scalar_float::bf16_encode(2.0F);
+            check_pair(1029U, 17U, 2.0F);
+
+            head[17U * H] = strix::weight::scalar_float::bf16_encode(3.0F);
+            head[63U * H] = strix::weight::scalar_float::bf16_encode(2.5F);
+            head[1029U * H] = strix::weight::scalar_float::bf16_encode(100.0F);
+            weights.upload(head.data(), weights.bytes);
+            std::vector<std::uint32_t> candidates(64);
+            for (std::uint32_t i = 0; i < 64U; ++i) candidates[i] = i;
+            const auto check_list = [&](std::uint32_t count, std::uint32_t winner, std::uint32_t status) {
+                ids.upload(candidates.data(), ids.bytes);
+                ck(cuda_bc::enqueue_rescore_top64_lc(
+                       ids.as<std::uint32_t>(), weights.as<std::uint16_t>(), feature.as<float>(),
+                       correction.as<std::uint8_t>(), cuda_bc::LogitCorrWeightFormat::bf16, feature.as<float>(),
+                       0.5F, V, H, R, count, d_part.as<strix::head_argmax::Pick>(), d_tok.as<std::uint32_t>(),
+                       d_stat.as<std::uint32_t>()), "rescore_top64_lc");
+                expect(d_stat.download<std::uint32_t>(1)[0] == status &&
+                       d_tok.download<std::uint32_t>(1)[0] == winner, "rescore_top64_lc status or ID");
+            };
+            check_list(63U, 17U, 0U);
+            check_list(64U, 63U, 0U);
+            candidates[63] = V;
+            check_list(64U, 0U, 1U);
+        }
+
         // 3. q8_0 + non-finite detection
         std::vector<std::uint8_t> lc_q8(std::size_t{V} * (R / 32U) * 34U);
         std::uniform_int_distribution<int> qdist(-127, 127);

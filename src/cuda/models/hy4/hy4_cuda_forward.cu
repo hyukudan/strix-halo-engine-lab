@@ -626,10 +626,13 @@ struct Hy4CudaForward::Impl {
         struct Result {
             std::uint32_t picks[8], status[8];
             float confidence[8];
+            std::uint32_t second[8];
+            float gap[8];
         };
         Result* result = nullptr;
         std::uint32_t *picks_dev = nullptr, *status_dev = nullptr;
         ::strix::head_argmax::Pick* lc_partials = nullptr;
+        bcc::LcTop2Partial* top2_partials = nullptr;
         PinnedBuf result_pin;
 
         struct DflyGraphKey {
@@ -701,10 +704,6 @@ struct Hy4CudaForward::Impl {
             loader_opts.dfly_int4_head = true;
         }
         scaffold = Hy4CudaForwardScaffold::load(loader_opts);
-        if (scaffold->moe_split_scales()) {
-            throw std::runtime_error(
-                "hy4 cuda forward: STRIX_HY4_MOE_SPLIT_SCALES=1 is not yet supported by 68 B/group MoE kernels");
-        }
         check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
 
         cfg = scaffold->config();
@@ -2254,6 +2253,7 @@ struct Hy4CudaForward::Impl {
         df.status_dev = df.result->status;
         df.lc_partials = alloc_ws<::strix::head_argmax::Pick>(bcc::kFullLogitCorrMaxBlocks);
 
+        df.top2_partials = alloc_ws<bcc::LcTop2Partial>(bcc::kFullLogitCorrMaxBlocks);
         df.result_pin = PinnedBuf(sizeof(DflyState::Result));
 
         if (graphs_enabled) {
@@ -2315,7 +2315,7 @@ struct Hy4CudaForward::Impl {
     }
 
     void run_dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uint32_t* out,
-                        float* confidence, std::span<const std::uint32_t> prefix) {
+                        float* confidence, std::span<const std::uint32_t> prefix, DflyLcOptions lc) {
         if (!df.on) throw std::logic_error("hy4 cuda forward: dfly_block called without DFly2 loaded");
         if (confidence != nullptr && !df.confidence) {
             throw std::logic_error("hy4 cuda forward: confidence requested but DFly2 confidence head disabled");
@@ -2362,13 +2362,21 @@ struct Hy4CudaForward::Impl {
         const bool pred_dense = gi::dense(preset::indexer, p - 1U);
         const auto* slot_img = slot_image(0U);
         const bool has_image = (slot_img != nullptr && p < slot_img->override_until);
-        const bool use_dfly_whole = whole_graphs_enabled && !timing && !has_image;
+        const bool top2 = lc.second != nullptr;
+        const bool rescore = lc.device_ids != nullptr;
+        if (top2 != (lc.gap != nullptr) || rescore != (lc.count != 0U) || lc.count > 64U || (rescore && top2))
+            throw std::invalid_argument("invalid DFly2 LC outputs or shortlist");
+        // Cached graphs bind the default head, output addresses and argmax.
+        const bool graph_ok = !timing && !has_image && !top2 && !rescore;
+        const bool use_dfly_whole = whole_graphs_enabled && graph_ok;
 
         const auto emb_w = make_dense_weight(gl.token_embd, H, cfg.vocab);
         const std::size_t row0_off = std::size_t{bc::proposal_row_offset(df.traits) + n} * H;
         const bool use_int4_head = (dw.lm_head_int4 != nullptr);
         const DeviceTensor* head_t = (dw.lm_head != nullptr) ? dw.lm_head : gl.output;
         const cc::DenseWeight head_w = use_int4_head ? cc::DenseWeight{} : make_dense_weight(head_t, H, cfg.vocab);
+        if (rescore && (use_int4_head || head_w.format != cc::WeightFormat::bf16))
+            throw std::invalid_argument("DFly2 shortlist requires a BF16 head");
         const cc::DenseArith head_arith =
             (dfly_lm_head_mma1_enabled && k >= 2U) ? cc::DenseArith::mma1 : cc::DenseArith::fp32;
         const bcc::LogitCorrWeightFormat lc_out_fmt = [&] {
@@ -2482,12 +2490,13 @@ struct Hy4CudaForward::Impl {
                            df.x + row0_off, H, static_cast<const float*>(dw.final_norm->data),
                            df.y, H, k, H, cfg.rms_eps, stream),
                        "dfly final_norm");
-            if (use_int4_head) {
+            // Shortlist rescoring computes the base dot itself.
+            if (!rescore && use_int4_head) {
                 check_cuda(i4::enqueue_linear_rows(
                                static_cast<const std::uint8_t*>(dw.lm_head_int4->data),
                                df.y, d_logits, k, H, cfg.vocab, stream),
                            "dfly lm_head int4_g128");
-            } else {
+            } else if (!rescore) {
                 check_cuda(cc::dense_rows(head_w, df.y, d_logits, k, nullptr, stream, head_arith), "dfly lm_head");
             }
 
@@ -2531,7 +2540,7 @@ struct Hy4CudaForward::Impl {
                     d.out[1] = df.traits.lc_ff;
                     d.n = 2U;
                     d.round_bf16 = true;
-                    check_cuda(mla::enqueue_q8_linear_f32_multi(d, df.cat, H, 1U, stream), "dfly lc W_e multi");
+                    check_cuda(enqueue_q8(d, df.cat, H, 1U), "dfly lc W_e multi");
                 } else {
                     linear_q8_single(dw.lc_gate_e, df.cat, df.g, H, df.traits.lc_ff, 1U, true, gh_bias);
                     linear_q8_single(dw.lc_up_e, df.cat, df.up, H, df.traits.lc_ff, 1U, true, uh_bias);
@@ -2556,6 +2565,24 @@ struct Hy4CudaForward::Impl {
                     }
                 }
 
+                const auto* weights = static_cast<const std::uint8_t*>(dw.lc_out->data);
+                if (rescore) {
+                    check_cuda(bcc::enqueue_rescore_top64_lc(
+                                   lc.device_ids + j * lc.count, static_cast<const std::uint16_t*>(head_t->data),
+                                   yj, weights, lc_out_fmt, df.lc_lat, slot_scale, cfg.vocab, H, df.traits.lc_rank,
+                                   lc.count, df.lc_partials, df.picks_dev + j, df.status_dev + j, stream),
+                               "dfly rescore_top64_lc");
+                    continue;
+                }
+                if (top2) {
+                    check_cuda(bcc::enqueue_full_vocab_lc_top2(
+                                   d_logits + std::size_t{j} * cfg.vocab, weights, lc_out_fmt,
+                                   df.lc_lat, slot_scale, cfg.vocab, df.traits.lc_rank, df.top2_partials,
+                                   df.picks_dev + j, df.result->second + j, df.result->gap + j,
+                                   df.status_dev + j, stream),
+                               "dfly full_vocab_lc_top2");
+                    continue;
+                }
                 check_cuda(bcc::enqueue_full_vocab_lc_argmax(
                                d_logits + std::size_t{j} * cfg.vocab,
                                static_cast<const std::uint8_t*>(dw.lc_out->data), lc_out_fmt,
@@ -2636,7 +2663,7 @@ struct Hy4CudaForward::Impl {
                 emit_final_stage();
             });
         } else {
-            auto* g_entry = (graphs_enabled && !timing && !has_image)
+            auto* g_entry = (graphs_enabled && graph_ok)
                 ? df.graphs.find_or_create(DflyState::DflyGraphKey{k, n, want_conf})
                 : nullptr;
             auto run_stage = [&](std::size_t idx, auto&& fn) {
@@ -2705,15 +2732,20 @@ struct Hy4CudaForward::Impl {
         const auto* h_picks = result->picks;
         const auto* h_status = result->status;
         const auto* h_conf = result->confidence;
-        const auto bytes = want_conf ? sizeof(*result) : offsetof(DflyState::Result, confidence);
+        const auto bytes = top2 ? sizeof(*result) : (want_conf ? offsetof(DflyState::Result, second)
+                                                              : offsetof(DflyState::Result, confidence));
         check_cuda(cudaMemcpyAsync(result, df.result, bytes, cudaMemcpyDeviceToHost, stream), "dfly results D2H");
         check_cuda(cudaStreamSynchronize(stream), "dfly block sync");
 
         for (std::uint32_t j = 0U; j < k; ++j) {
             if (h_status[j] != 0U) {
-                throw std::runtime_error("hy4 cuda forward: non-finite full-vocab LC scores in DFly2");
+                throw std::runtime_error("hy4 cuda forward: invalid candidate or non-finite LC scores in DFly2");
             }
             out[j] = h_picks[j];
+            if (top2) {
+                lc.second[j] = result->second[j];
+                lc.gap[j] = result->gap[j];
+            }
         }
         if (want_conf) {
             for (std::uint32_t j = 0U; j < k; ++j) {
@@ -2725,6 +2757,26 @@ struct Hy4CudaForward::Impl {
     }
 
     // ---- Dense linear dispatch helpers -----------------------------------------------------------------------------
+
+    cudaError_t enqueue_q8(const mla::Q8MultiDesc& d, const float* x, std::uint32_t width, std::uint32_t rows) {
+        // Packing is opportunistic. Keep the raw launch intact on any segment miss.
+        if (rows >= 1U && rows <= 8U && !q8_split_cache.empty()) {
+            mla::Q8SplitMultiDesc packed{};
+            packed.n = d.n;
+            packed.round_bf16 = d.round_bf16;
+            for (std::uint32_t i = 0; i < d.n; ++i) {
+                const auto it = q8_split_cache.find(d.w[i]);
+                if (it == q8_split_cache.end() || it->second.rows != d.out[i] || it->second.width != width)
+                    return mla::enqueue_q8_linear_f32_multi(d, x, width, rows, stream);
+                packed.w[i] = {it->second.codes, it->second.scales};
+                packed.bias[i] = d.bias[i];
+                packed.y[i] = d.y[i];
+                packed.out[i] = d.out[i];
+            }
+            return mla::enqueue_q8_linear_f32_multi(packed, x, width, rows, stream);
+        }
+        return mla::enqueue_q8_linear_f32_multi(d, x, width, rows, stream);
+    }
 
     void dense_rows_batched(const cc::DenseWeight& w, const float* x, float* y,
                             std::uint32_t R, cc::DenseArith arith, const char* what) {
@@ -3002,7 +3054,7 @@ struct Hy4CudaForward::Impl {
             d.out[0] = out_rows;
             d.n = 1U;
             d.round_bf16 = round_bf16;
-            check_cuda(mla::enqueue_q8_linear_f32_multi(d, x, in_cols, R, stream), "q8_linear_f32");
+            check_cuda(enqueue_q8(d, x, in_cols, R), "q8_linear_f32");
             return false;
         }
         const auto w = make_dense_weight(tw, in_cols, out_rows);
@@ -3156,7 +3208,7 @@ struct Hy4CudaForward::Impl {
                 d.y[i] = ys[i];
                 d.out[i] = outs[i];
             }
-            check_cuda(mla::enqueue_q8_linear_f32_multi(d, x, in_cols, R, stream), "q8_linear_f32_multi");
+            check_cuda(enqueue_q8(d, x, in_cols, R), "q8_linear_f32_multi");
             return false;
         }
         for (std::uint32_t i = 0U; i < count; ++i) {
@@ -3563,7 +3615,27 @@ struct Hy4CudaForward::Impl {
                 check_cuda(cudaStreamSynchronize(stream), "ffn_pre_moe timing sync");
             }
             const auto t_moe0 = (active_tm != nullptr) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            if (R == 1U) {
+            if (scaffold->moe_split_scales()) {
+                // The shared overload checks 64 B payload and 4 B scale alignment before launch.
+                // Split weights cannot be passed to the interleaved prefill kernels.
+                if (mb.fused_gate_up) throw std::logic_error("split MoE requires unfused gate/up");
+                const i4::MoeSplitScales scales{
+                    static_cast<const float*>(lw.ffn_gate_exps_scales->data),
+                    static_cast<const float*>(lw.ffn_up_exps_scales->data),
+                    static_cast<const float*>(lw.ffn_down_exps_scales->data)};
+                mb.raw_bf16 = false;
+                for (std::uint32_t off = 0; off < R; off += i4::kMaxUnionRows) {
+                    ms.rows = std::min(R - off, i4::kMaxUnionRows);
+                    mb.input = z + std::size_t{off} * ms.hidden;
+                    mb.routes = routes + std::size_t{off} * ms.top_k;
+                    mb.route_weights = rweights + std::size_t{off} * ms.top_k;
+                    mb.combined = acc + std::size_t{off} * ms.hidden;
+                    auto* plan = static_cast<::strix::moe::expert_union::Plan*>(union_plan);
+                    check_cuda(ms.rows == 1U ? i4::enqueue_moe_decode_r1(ms, mb, scales, stream)
+                                             : i4::enqueue_moe_union(ms, mb, plan, scales, stream),
+                               "int4_g128 split MoE (requires aligned payloads and scales)");
+                }
+            } else if (R == 1U) {
                 check_cuda(i4::enqueue_moe_decode_r1(ms, mb, stream), "int4_g128 moe decode_r1");
             } else if (R <= i4::kMaxUnionRows) {
                 check_cuda(i4::enqueue_moe_union(
@@ -4994,8 +5066,8 @@ void Hy4CudaForward::dfly_hidden(const float* device_row, std::uint32_t position
     impl_->dfly_capture_hidden_device(device_row, position);
 }
 void Hy4CudaForward::dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uint32_t* out,
-                                float* confidence, std::span<const std::uint32_t> prefix) {
-    impl_->run_dfly_block(anchor, p, k, out, confidence, prefix);
+                                float* confidence, std::span<const std::uint32_t> prefix, DflyLcOptions lc) {
+    impl_->run_dfly_block(anchor, p, k, out, confidence, prefix, lc);
 }
 std::uint64_t Hy4CudaForward::dfly_blocks() const noexcept { return impl_->df.blocks; }
 double Hy4CudaForward::dfly_ms() const noexcept { return impl_->df.ms; }
