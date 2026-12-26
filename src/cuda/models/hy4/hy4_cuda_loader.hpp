@@ -87,6 +87,7 @@ struct DeviceTensor {
     std::uint64_t byte_size = 0;
     const void* nvfp4_data = nullptr;
     float nvfp4_scale = 1.0f;
+    std::uint32_t nvfp4_splits = 0;  // Fixed at load for workspace sizing and dispatch.
 };
 
 // Direct device pointer bindings for global trunk tensors.
@@ -403,6 +404,7 @@ struct EngramSmokeReport {
 
 struct LoaderOptions {
     bool nvfp4_dense = false;
+    bool nvfp4_dense_implicit = false;  // Only the TURBO default may yield to memory pressure.
     std::filesystem::path checkpoint_path;
     std::filesystem::path dfly_shard;  // Optional: auto-discovered from model.safetensors.index.json when empty.
     dfly::PackFormat dfly_format = dfly::PackFormat::q8_0;
