@@ -140,7 +140,8 @@ void Engine::Impl::exchange_post(std::size_t n, std::uint32_t layer, std::uint32
         const mx::Tag tag{which == 0 ? mx::Kind::attn_sum : mx::Kind::ffn_sum, layer, calls};
         const auto plan = decode_join->plan(*xf, n, kHidden);
         const auto warm_pt = xf->producer_target();  // this message's TX flag and sequence (STRIX_MM_XB_WARM gate)
-        decode_join->send(*xf, plan, local, tag, xb_fold);
+        // Publish from the pack kernels. The FP32 producers cannot write a packed slot.
+        decode_join->send(*xf, plan, local, tag, xb_fold, split_on(static_cast<unsigned>(n)) ? n : 0);
         if (xb_warm_mb != 0) xb_warm(layer, which, warm_pt.flag, warm_pt.sequence);
         const auto o = decode_join->receive(*xf, plan, xb_wait);
         if (xb_wait) ++xb_count[0];

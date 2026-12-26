@@ -118,8 +118,7 @@ void plan() {
 }
 
 // The join a packed plan describes: each rank packs its own partial, both sum the two wire payloads rank 0 first.
-void parity() {
-    constexpr std::size_t width = 256;
+void parity(std::size_t width) {
     std::uint32_t seed = 0x9e3779b9U;
     const auto next = [&] {
         seed ^= seed << 13U;
@@ -128,7 +127,7 @@ void parity() {
         return static_cast<float>(static_cast<std::int32_t>(seed)) * (1.0F / 1073741824.0F);
     };
     for (const Format wire : {Format::f32, Format::bf16, Format::i8b64, Format::i4b64}) {
-        for (const std::size_t rows : {std::size_t{1}, std::size_t{3}}) {
+        for (const std::size_t rows : {std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
             const auto p = x::plan_pair_join(wire, rows, width, std::size_t{1} << 20U);
             require(p.format == wire, "plan keeps the wire");
             std::vector<float> part0(p.elems), part1(p.elems);
@@ -136,6 +135,17 @@ void parity() {
             for (auto& v : part1) v = next() * 3.0F;
             std::vector<std::byte> wire0(p.bytes), wire1(p.bytes);
             require(x::pack_exchange(p.format, part0, wire0) && x::pack_exchange(p.format, part1, wire1), "finite partials pack");
+            const auto head = x::packed_row_head(p, rows);
+            require(head == (p.packed() && rows >= 2 ? width * (rows / 2) : 0), "packed row split admission");
+            if (head != 0) {
+                std::vector<std::byte> split(p.bytes);
+                const auto bytes = x::exchange_segment_bytes(wire, head);
+                const std::span<const float> input(part0);
+                const std::span<std::byte> output(split);
+                require(x::pack_exchange(wire, input.first(head), output.first(bytes)) &&
+                        x::pack_exchange(wire, input.subspan(head), output.subspan(bytes)) && split == wire0,
+                        "split packs reproduce the full frame byte for byte");
+            }
             // Rank 0 holds (own wire, peer wire); rank 1 holds (peer wire, own wire): peer_order gives both the same operands.
             const auto order0 = x::peer_order<const std::vector<std::byte>*>(&wire0, &wire1, 0);
             const auto order1 = x::peer_order<const std::vector<std::byte>*>(&wire1, &wire0, 1);
@@ -207,7 +217,8 @@ int main() {
     try {
         wire();
         plan();
-        parity();
+        require(x::packed_row_head(x::plan_pair_join(Format::i8b64, 2, 65, 1024), 2) == 0, "no partial group cut");
+        for (const auto width : {256U, 4096U, 6144U}) parity(width);
         gate();
         run_ahead();
         std::printf("PASS pair exchange adapter: wire resolution, join plans, rank parity, invalid gate, run-ahead (%d checks)\n",
