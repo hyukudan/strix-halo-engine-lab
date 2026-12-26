@@ -18,6 +18,15 @@ inline constexpr std::uint32_t kMaxMultiQ8 = 4U;
 cudaError_t enqueue_broadcast_4stream(const float* emb, float* stream_x, std::uint32_t rows,
                                       std::uint32_t hidden, cudaStream_t stream = nullptr);
 
+// FP32 output, BF16 gain, 256-lane halving tree. Allows x == y.
+// Leaves launch errors for the caller's existing stream/launch checks.
+void launch_rms_bf16_gain(const float* x, const std::uint16_t* gain, float* y, unsigned rows,
+                          unsigned width, float epsilon, cudaStream_t stream, bool double_root = false);
+
+// Fixed-width variant retains the final scratch-read barrier and FP32 square root.
+void launch_rms_bf16_gain_4096(const float* x, const std::uint16_t* gain, float* y, unsigned rows,
+                               float epsilon, cudaStream_t stream);
+
 // RMSNorm with BF16 double rounding: y[r, i] = bf16(gain[i] * bf16(x[r, i] * r)),
 // where r = 1 / declared_sqrt(ss / width + eps). Supports contiguous or strided rows (in-place allowed),
 // plus optional fused A8 g32 store (requires width % 32 == 0 and a8_deltas != nullptr).
