@@ -48,6 +48,10 @@
 #include "strix/cuda/qwen_transcode.hpp"
 #include "strix/cuda/core/moe_route_tap.hpp"
 #include "strix/cuda/core/nvfp4_a8_cuda.hpp"
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+#include "strix/cuda_core/nvfp4.hpp"
+#include <cuda_bf16.h>
+#endif
 #include "strix/weight/formats/nvfp4_a8_pack.hpp"
 #include "strix/described_admission.hpp"
 #include "strix/gguf_reader.hpp"
@@ -223,6 +227,13 @@ QsaOutputLaunch bind_qsa_output_launch(const weight::TensorLaunchPlan& plan) {
 #endif
 // Per-layer tensors the step loop reads, resolved once after the upload (no name lookups per step).
 enum LayerTensor : std::uint32_t { k_attn_gate_weight, k_attn_k_weight, k_attn_k_norm_weight, k_attn_output_weight, k_attn_q_weight, k_attn_q_norm_weight, k_attn_qkv_weight, k_attn_v_weight, k_ffn_down_exps_weight, k_ffn_down_shexp_weight, k_ffn_gate_exps_weight, k_ffn_gate_inp_weight, k_ffn_gate_inp_shexp_weight, k_ffn_gate_shexp_weight, k_ffn_up_exps_weight, k_ffn_up_shexp_weight, k_indexer_k_norm_weight, k_indexer_k_proj_weight, k_indexer_q_norm_weight, k_indexer_q_proj_weight, k_ssm_a, k_ssm_alpha_weight, k_ssm_beta_weight, k_ssm_conv1d_weight, k_ssm_dt_bias, k_ssm_norm_weight, k_ssm_out_weight, k_hc_attn_norm, k_hc_attn_inject, k_hc_ffn_norm, k_hc_ffn_inject, kLayerTensors };
+constexpr LayerTensor kDenseRoles[] = {k_attn_qkv_weight, k_attn_gate_weight, k_ssm_out_weight, k_attn_q_weight,
+                                      k_attn_k_weight, k_attn_v_weight, k_attn_output_weight, k_ffn_gate_shexp_weight,
+                                      k_ffn_up_shexp_weight, k_ffn_down_shexp_weight};
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+namespace cc = ::strix::cuda_core;
+#include "cuda/core/dense/q8_0_to_bf16.inc"
+#endif
 constexpr const char* kLayerTensorSuffix[] = {".attn_gate.weight", ".attn_k.weight", ".attn_k_norm.weight", ".attn_output.weight", ".attn_q.weight", ".attn_q_norm.weight", ".attn_qkv.weight", ".attn_v.weight", ".ffn_down_exps.weight", ".ffn_down_shexp.weight", ".ffn_gate_exps.weight", ".ffn_gate_inp.weight", ".ffn_gate_inp_shexp.weight", ".ffn_gate_shexp.weight", ".ffn_up_exps.weight", ".ffn_up_shexp.weight", ".indexer.k_norm.weight", ".indexer.k_proj.weight", ".indexer.q_norm.weight", ".indexer.q_proj.weight", ".ssm_a", ".ssm_alpha.weight", ".ssm_beta.weight", ".ssm_conv1d.weight", ".ssm_dt.bias", ".ssm_norm.weight", ".ssm_out.weight", ".hc_attn_norm.weight", ".hc_attn_inject.weight", ".hc_ffn_norm.weight", ".hc_ffn_inject.weight"};
 
 // Device arena of the uploaded model: one cudaMalloc per tensor (keeps alignment simple; ~1200 tensors).
@@ -765,6 +776,10 @@ struct Prefill::Impl : BlockFields {
     std::uint64_t onfly_source_bytes = 0, onfly_image_bytes = 0;
     double onfly_seconds = 0;
     void convert_onfly();
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+    std::unordered_map<std::string, cc::DenseWeight> dense_tiles;
+    void pack_dense_tiles();
+#endif
     struct FreeOnfly {
         void operator()(void* p) const { if (p) (void)cudaFree(p); }
     };
@@ -856,6 +871,15 @@ struct Prefill::Impl : BlockFields {
 // the definition in the host pass, with the same flags and implementation.
 #if !defined(__CUDA_ARCH__)
 void Prefill::Impl::upload_model() {
+    const bool pack_dense = strix::envcfg::flag("STRIX_QRTX_NVFP4_DENSE", false);
+    if (pack_dense) {
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+        if (!cc::nvfp4_supported())
+            throw std::runtime_error("Qwen NVFP4 dense requires a matching native image and device");
+#else
+        throw std::runtime_error("Qwen NVFP4 dense requires STRIX_CUDA_CORE=ON");
+#endif
+    }
     // Retain admission of the original merged headers. `info` below describes device storage after transcode.
     if (!admission.pack)
         admission = qwen_packs::admit_model(cfg.model_gguf,qwen_packs::expert_arithmetic_name(cfg.expert_arithmetic));
@@ -1086,6 +1110,88 @@ void Prefill::Impl::upload_model() {
     } else if (cfg.turbo_onfly_nvfp4) {
         convert_onfly();
     }
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+    if (pack_dense) pack_dense_tiles();
+#endif
+}
+#endif
+
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+// Loader experiment only. A8 segments and FP32-input dense tiles are not interchangeable.
+// Plan after incumbent allocations. Read BF16 directly from its part because the resident
+// copy has already been transcoded to Q8_0 for the incumbent path.
+void Prefill::Impl::pack_dense_tiles() {
+    struct Source {
+        std::string part;
+        gguf::TensorInfo tensor;
+        const void* q8;
+    };
+    std::unordered_map<std::string, const void*> roles;
+    for (std::uint32_t l = 0; l < geometry.model.layers; ++l)
+        for (const auto role : kDenseRoles)
+            if (lw[l].p[role]) roles.emplace("blk." + std::to_string(l) + kLayerTensorSuffix[role], lw[l].p[role]);
+
+    std::vector<Source> sources;
+    std::size_t bytes = 0, scratch_bytes = 0;
+    const auto parts = model_parts(cfg.model_gguf);
+    for (const auto& part : parts) {
+        const auto header = read_gguf_split(part, parts.front());
+        for (const auto& t : header.tensors) {
+            const auto it = roles.find(t.name);
+            if (it == roles.end() || t.dimensions.size() != 2 || (t.ggml_type != 8 && t.ggml_type != 30)) continue;
+            const auto k = t.dimensions[0], n = t.dimensions[1];
+            if (!k || !n || k > UINT32_MAX || n > UINT32_MAX ||
+                !cc::nvfp4_shape_ok(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k))) continue;
+            const std::size_t count = std::size_t{n} * k;
+            const bool q8 = t.ggml_type == 8;
+            if (count > UINT32_MAX || t.byte_size != (q8 ? count / 32 * 34 : count * 2))
+                throw std::runtime_error("Invalid NVFP4 dense source: " + t.name);
+            const auto size = cc::nvfp4_bytes(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k));
+            if (size > SIZE_MAX - bytes) throw std::overflow_error("NVFP4 dense arena overflow");
+            bytes += size;
+            scratch_bytes = std::max(scratch_bytes, count * 2);
+            sources.push_back({part, t, q8 ? it->second : nullptr});
+        }
+    }
+    if (!bytes) throw std::runtime_error("Qwen NVFP4 dense: no eligible Q8_0 or BF16 projections");
+    std::size_t available = 0, total = 0;
+    ck(cudaMemGetInfo(&available, &total), "NVFP4 dense memory");
+    // Include the shared converter's two device scalars even when sysmem spill is allowed.
+    for (const std::size_t need : {vram_headroom_bytes(), bytes, scratch_bytes, std::size_t{8}}) {
+        if (need > available) throw std::runtime_error("Qwen NVFP4 dense: insufficient VRAM headroom");
+        available -= need;
+    }
+    tiered::require_budget(bytes + scratch_bytes + 8, "NVFP4 dense");
+    std::unique_ptr<std::uint8_t, FreeOnfly> arena(dev_alloc<std::uint8_t>(bytes, "NVFP4 dense tiles"));
+    std::unique_ptr<__nv_bfloat16, FreeOnfly> scratch(dev_alloc<__nv_bfloat16>(scratch_bytes / 2, "NVFP4 dense scratch"));
+    std::size_t offset = 0;
+    for (const auto& source : sources) {
+        const auto& t = source.tensor;
+        const auto in = static_cast<std::uint32_t>(t.dimensions[0]);
+        const auto out = static_cast<std::uint32_t>(t.dimensions[1]);
+        if (source.q8) {
+            const auto blocks = t.byte_size / 34;
+            dequant_q8_0_to_bf16_kernel<<<static_cast<unsigned>((blocks + 7) / 8), 256, 0, stream>>>(
+                static_cast<const std::uint8_t*>(source.q8), scratch.get(), blocks);
+            ck(cudaGetLastError(), "NVFP4 dense Q8_0 unpack");
+        } else {
+            std::ifstream file(source.part, std::ios::binary);
+            std::vector<char> raw(t.byte_size);
+            if (!file.seekg(t.absolute_offset).read(raw.data(), static_cast<std::streamsize>(raw.size())))
+                throw std::runtime_error("Short BF16 read: " + t.name);
+            ck(cudaMemcpyAsync(scratch.get(), raw.data(), raw.size(), cudaMemcpyHostToDevice, stream), "NVFP4 BF16");
+            ck(cudaStreamSynchronize(stream), "NVFP4 BF16 upload");
+        }
+        auto* dst = arena.get() + offset;
+        cc::DenseWeight tile{dst, cc::WeightFormat::nvfp4, out, in};
+        ck(cc::nvfp4_quantize_bf16(scratch.get(), out, in, dst, &tile.gscale, stream), "NVFP4 dense pack");
+        if (!dense_tiles.emplace(t.name, tile).second) throw std::runtime_error("Duplicate dense tensor: " + t.name);
+        offset += cc::nvfp4_bytes(out, in);
+    }
+    ck(cudaStreamSynchronize(stream), "NVFP4 dense ready");
+    onfly_allocations.emplace_back(std::move(arena));
+    std::fprintf(stderr, "Qwen NVFP4 dense: packed %zu projections (%zu bytes), loader only, inference unchanged\n",
+                 dense_tiles.size(), bytes);
 }
 #endif
 
@@ -1125,16 +1231,13 @@ void Prefill::Impl::convert_onfly() {
         if (!in) throw std::runtime_error("cannot open " + it->second.first);
         return pk::source_of(in, it->second.second);
     };
-    constexpr LayerTensor kRoles[] = {k_attn_qkv_weight, k_attn_gate_weight, k_ssm_out_weight, k_attn_q_weight,
-                                      k_attn_k_weight, k_attn_v_weight, k_attn_output_weight, k_ffn_gate_shexp_weight,
-                                      k_ffn_up_shexp_weight, k_ffn_down_shexp_weight};
     constexpr std::uint32_t kQ8_0 = 8;
     const auto t0 = Clock::now();
     const std::unique_ptr<float, FreeOnfly> scratch(dev_alloc<float>(1, "turbo onfly scratch"));
     for (std::uint32_t l = 0; l < geometry.model.layers; ++l) {
         const std::string blk = "blk." + std::to_string(l);
         const auto& chosen = allocated_prefill[l];
-        for (const LayerTensor role : kRoles) {
+        for (const LayerTensor role : kDenseRoles) {
             const bool prefill = role == k_attn_qkv_weight || role == k_attn_gate_weight ? chosen.gdn_in :
                 role == k_ssm_out_weight ? chosen.gdn_out :
                 role == k_attn_output_weight ? chosen.attention_out :

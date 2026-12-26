@@ -8,6 +8,14 @@ as the node server: OpenAI chat completions and completions, Anthropic messages,
 Output is exact greedy: every request gets the token ids it gets when it runs alone, at any slot count and
 with every default below.
 
+`STRIX_QRTX_NVFP4_DENSE=1` enables an experimental loader check in builds with
+`STRIX_CUDA_CORE=ON` and a matching native NVFP4 image (such as `120a`).
+It packs eligible Q8_0 and BF16 dense projections into an additional tile arena,
+rereading BF16 sources before packing. Startup refuses insufficient VRAM or
+missing native support. Prefill and decode still use their original operands.
+Leave the switch unset or set it to `0` for normal loading. Dense tile dispatch,
+device benchmarks and quality qualification remain pending.
+
 ## Build
 
 Windows, Visual Studio 2022 and CUDA 13.0, `sm_120`:
