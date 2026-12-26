@@ -17,6 +17,8 @@
 #include "strix/token_sampling_device.hpp"
 #include "strix/spec/verify/engine_target.hpp"
 #include "strix/spec/verify/greedy_continuation.hpp"
+#include "strix/serve/mtp_engine.hpp"
+#include "strix/spec/mtp/mtp_logits.hpp"
 #include "strix/spec/mtp/mtp_chain.hpp"
 
 namespace sp = strix::spec;
@@ -625,6 +627,10 @@ struct HostMemory {
     static void copy(HostMtpEngine&, float* dst, const float* src, std::size_t n) { std::copy_n(src, n, dst); }
 };
 
+struct SplitMtpEngine : HostMtpEngine {
+    bool mtp_logits_available() const { return false; }
+};
+
 struct IdOnlyMtpEngine : HostMtpEngine {
     void read_mtp_logits(const MtpOut&, std::uint32_t, std::vector<float>&, std::vector<std::uint32_t>&) = delete;
 };
@@ -649,7 +655,7 @@ void mtp_slot_sampling() {
         engine.top_reads = engine.logit_reads = 0;
         lane->draft({}, 3, output);
         check(output.size() == 3, "MTP slot depth");
-        const bool coupled = pass == 0 && sp::MtpLogitsEngine<Engine>;
+        const bool coupled = pass == 0 && sp::MtpLogitsEngine<Engine> && !std::same_as<Engine, SplitMtpEngine>;
         check(engine.logit_reads == (coupled ? 3U : 0U) && engine.top_reads == (coupled ? 0U : 3U),
               "MTP slot reads only the selected output");
         auto input = anchor;
@@ -667,6 +673,80 @@ void mtp_slot_sampling() {
         }
     }
     check(differs_from_greedy, "MTP fixture distinguishes sampling from argmax");
+}
+
+struct NextForward : HostMtpEngine {
+    float* alloc_f32(std::size_t n) { return new float[n]{}; }
+    void free_f32(float* p) { delete[] p; }
+    void copy_f32_async(float* d, const float* s, std::size_t n) { std::copy_n(s, n, d); }
+    void read_ids(const std::uint32_t* src, std::uint32_t n, std::uint32_t* dst) {
+        ++top_reads;
+        std::copy_n(src, n, dst);
+    }
+    Rows nextn_rows(const std::uint32_t* input, const float* h, std::uint32_t n, std::uint32_t pos, bool top) {
+        last = n - 1;
+        return mtp_forward(input, h, n, pos, top);
+    }
+    std::vector<float> nextn_logits() {
+        ++logit_reads;
+        std::vector<float> dense(vocab, -1000.0F);
+        for (std::size_t i = 0; i < ids.size(); ++i) dense[ids[i]] = output[last][i];
+        return dense;
+    }
+    std::uint32_t last = 0;
+};
+
+void mtp_backend_rows() {
+    sp::DraftRowsConfig cfg;
+    cfg.vocab = vocab;
+    cfg.group = 2;
+    cfg.core_groups = 1;
+    cfg.fallback_groups = 0;
+    cfg.always = {6};
+    sp::DraftRows subset(cfg);
+    const float padded[]{0, 0, 0, 0, 99, 99, 1, 2, 3, 4, 99, 99};
+    std::vector<float> values;
+    std::vector<std::uint32_t> tokens;
+    const auto copy = [](const float* src, float* dst, std::size_t n) { std::copy_n(src, n, dst); };
+    sp::read_mtp_row(padded, 2, 1, 6, &subset, values, tokens, copy);
+    check(values == std::vector<float>({1, 2, 3, 4}) && tokens == std::vector<std::uint32_t>({0, 1, 6, 7}),
+          "compact draft skips padding and restores vocabulary ids");
+    sp::read_mtp_row(padded, 2, 1, 4, nullptr, values, tokens, copy);
+    check(tokens.empty() && values == std::vector<float>({99, 99, 1, 2}), "dense draft clears compact ids");
+
+    bool rejected = false;
+    try {
+        sp::read_mtp_row(padded, 2, 2, 6, &subset, values, tokens, copy);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "MTP read rejects a row outside the forward");
+
+    constexpr History prompt{1, 2, 3};
+    bool different = false;
+    for (float temperature : {0.0F, 0.8F}) {
+        NextForward f;
+        strix::serve::MtpEngine<NextForward> engine(f);
+        sp::MtpChain<decltype(engine), sp::EngineChainDev> chain(engine, false, 3);
+        const sp::RowRule rule({.temperature = temperature, .top_k = 3, .seed = 11}, request);
+        chain.set_row_rule(rule);
+        const std::array<float, 3> hidden{};
+        chain.observe_prefill({nullptr, hidden.data(), hidden.data()}, 3, prompt.data(), 4);
+        chain.draft({}, 3, tokens);
+        check(tokens.size() == 3 && f.logit_reads == (temperature > 0 ? 3U : 0U) &&
+              f.top_reads == (temperature > 0 ? 0U : 3U), "next-token adapter reads only the selected output");
+        std::uint32_t input = 4;
+        for (std::size_t j = 0; j < tokens.size(); ++j) {
+            const auto compact = f.logits(input, 4 + j);
+            Logits dense;
+            dense.fill(-1000.0F);
+            for (std::size_t i = 0; i < compact.size(); ++i) dense[f.ids[i]] = compact[i];
+            input = rule.row_token(dense, 4 + j);
+            check(tokens[j] == input, "next-token adapter matches target row draw");
+            different |= input != sp::RowRule{}.row_token(dense, 4 + j);
+        }
+    }
+    check(different, "next-token sampling differs from greedy");
 }
 
 void mtp_host_logits() {
@@ -1299,7 +1379,9 @@ int main() {
     block_continuation<FakeEngine>(sampled);
     block_continuation<DecodeRowEngine>(sampled);
     block_continuation<DecodeRowEngine>(TokenSamplingPolicy{});
+    mtp_backend_rows();
     mtp_host_logits();
     mtp_slot_sampling<HostMtpEngine>();
     mtp_slot_sampling<IdOnlyMtpEngine>();
+    mtp_slot_sampling<SplitMtpEngine>();
 }

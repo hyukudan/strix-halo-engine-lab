@@ -428,7 +428,11 @@ public:
 
 private:
     // Id-only engines retain the argmax feed even for sampled targets.
-    [[nodiscard]] bool coupled_host_draft() const { return MtpLogitsEngine<Engine> && rule_.sampled(); }
+    [[nodiscard]] bool coupled_host_draft() const {
+        if (!MtpLogitsEngine<Engine> || !rule_.sampled()) return false;
+        if constexpr (requires { e_.mtp_logits_available(); }) return e_.mtp_logits_available();
+        return true;
+    }
 
     std::uint32_t read_draft(const MtpOut& out, std::uint32_t rows, std::uint64_t position) {
         ++reads_;

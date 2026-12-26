@@ -155,6 +155,7 @@ struct HipMtpOut {
     const std::uint32_t* top = nullptr;
     const float* hidden_pre = nullptr;   // MTP block output before shared_head_norm
     const float* hidden_post = nullptr;  // after shared_head_norm
+    std::uint32_t logits_rows = 0;
 };
 
 class HipEngine {
@@ -327,6 +328,9 @@ public:
     [[nodiscard]] bool supports_draft_rows() const;
     void set_draft_rows(strix::spec::DraftRows* rows);
     [[nodiscard]] static constexpr std::uint32_t mtp_max_rows() { return 16U; }
+    [[nodiscard]] bool mtp_logits_available() const;
+    void read_mtp_logits(const MtpOut& out, std::uint32_t row, std::vector<float>& logits,
+                         std::vector<std::uint32_t>& ids) const;
     // Row r runs at position pos0 + r with input token next_tokens[r] (the token FOLLOWING the hidden's position) and
     // hidden_dev[r] = the trunk hidden of position pos0 + r. Rows are causal inside the call; earlier positions must have been
     // written by earlier calls (own bf16 KV, positions explicit). want_top=false skips lm_head + argmax.

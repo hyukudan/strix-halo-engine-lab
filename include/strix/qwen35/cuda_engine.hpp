@@ -299,7 +299,10 @@ public:
         const std::uint32_t* top = nullptr;
         const float* hidden_pre = nullptr;   // MTP block output before mtp.norm (feed back for chains, convention 'pre')
         const float* hidden_post = nullptr;  // after mtp.norm
+        std::uint32_t logits_rows = 0;
     };
+    void read_mtp_logits(const MtpOut& out, std::uint32_t row, std::vector<float>& logits,
+                         std::vector<std::uint32_t>& ids) const;
     MtpOut mtp_forward(const std::uint32_t* next_tokens, const float* hidden_dev, std::uint32_t rows, std::uint32_t pos0,
                     bool want_top = true);  // want_top=false: skip lm_head + argmax (logits/top null): KV/hidden only
     // K/V-only MTP rows: writes exactly the MTP K/V that mtp_forward(next_tokens, hidden_dev, rows, pos0, *) writes (same
