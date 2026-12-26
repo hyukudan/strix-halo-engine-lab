@@ -6,6 +6,7 @@
 #include "strix/core/profile_name.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/gpu_rows.cuh"
+#include "strix/pair/int8_g256_wire.hpp"
 #ifndef __HIPCC__
 #include "strix/exec/gpu_rows_screen.cuh"
 #endif
@@ -1141,13 +1142,38 @@ int main(int argc, char **argv) try {
 
 #ifdef STRIX_ROW_EP2
         dist::OpenedTransport opened;
+        std::unique_ptr<dist::PairAbortOnUnwind> abort_on_failure;
         std::unique_ptr<flash_fast::PartialLink> plink;
         if (paired) {
             dist::PairOptions wait;
             wait.timeout = std::chrono::seconds(pair_wait);
             wait.print_receipt = true;
             opened = dist::open_pair(pair_spec(pair_peer, rank), std::uint32_t(rank), wait);
+            abort_on_failure = std::make_unique<dist::PairAbortOnUnwind>(opened.host.get(), std::uint32_t(rank));
+
+            // Symmetric startup capability & decode-wire negotiation (min(mine, peer) so ranks never mismatch).
+            const auto req_decode_wire = fast_model.decode_wire_format();
+            std::array<std::uint32_t, 4> my_caps{
+                0x32323446U, // "F422"
+                rank,
+                pair::int8_g256_wire::encode_decode_compact_wire(req_decode_wire),
+                0U,
+            };
+            std::array<std::uint32_t, 4> peer_caps{};
+            opened.host->exchange(std::as_bytes(std::span(my_caps)),
+                                  std::as_writable_bytes(std::span(peer_caps)));
+            if (peer_caps[0] != my_caps[0] || peer_caps[1] > 1U || peer_caps[1] == rank) {
+                opened.host->abort_pair({rank, pair::FailureReason::protocol},
+                                        "flash_fast pair capability handshake mismatch");
+                throw pair::ProtocolError("flash_fast pair capability handshake mismatch");
+            }
+            const auto peer_decode_wire = pair::int8_g256_wire::decode_decode_compact_wire(peer_caps[2] & 3U);
+            const auto agreed_decode_wire =
+                pair::int8_g256_wire::negotiate_decode_compact_wire(req_decode_wire, peer_decode_wire);
+            fast_model.set_decode_wire_format(agreed_decode_wire);
+
             plink = std::make_unique<flash_fast::PartialLink>(*opened.host, rank, flash_fast::kLatent);
+            plink->set_batch_wire(agreed_decode_wire);
             fast_model.set_direct_exchange(opened.direct.get());
             fast_model.set_argmax_reduce([&](unsigned *ids, float *vals, unsigned n) {
                 if (plink) plink->exchange_argmax_batch(ids, vals, n);
@@ -1168,9 +1194,14 @@ int main(int argc, char **argv) try {
                 std::cerr << " + direct=" << opened.direct->name()
                           << " (" << opened.direct->rings() << " rings, cap "
                           << (opened.direct->capacity() / (1024U * 1024U)) << " MiB)";
+            std::cerr << ", decode_wire=" << pair::int8_g256_wire::wire_format_name(agreed_decode_wire);
+            if (agreed_decode_wire != req_decode_wire) {
+                std::cerr << " (downgraded from "
+                          << pair::int8_g256_wire::wire_format_name(req_decode_wire)
+                          << " to match peer)";
+            }
             std::cerr << ", experts " << rank * 256U << ".." << rank * 256U + 255U << "\n";
         }
-        const dist::PairAbortOnUnwind abort_on_failure(opened.host.get(), std::uint32_t(paired ? pair_rank : 0));
         auto exchange_fn = [&](std::span<const unsigned> r_ids, float *partial) {
             if (plink) plink->exchange_and_add(r_ids, partial);
         };
@@ -1488,7 +1519,8 @@ int main(int argc, char **argv) try {
                       << " hip_graphs " << fast_model.graphs_captured() << "/" << fast_model.graphs_replayed()
                       << " prefill_chunk " << prefill_chunk
                       << " ragged_layers " << rl << " ep_world " << world << " mtp_k " << eff_mtp_k
-                      << " concurrency " << concurrency << "\n";
+                      << " concurrency " << concurrency
+                      << " decode_wire " << pair::int8_g256_wire::wire_format_name(fast_model.decode_wire_format()) << "\n";
             if (use_multislot) {
                 std::cerr << "Decode (C=" << concurrency << (distinct_prompts ? " distinct" : " cloned") << "): "
                           << multislot_total_gen << " tok ("
