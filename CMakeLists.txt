@@ -5504,6 +5504,12 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-f16-dense-tall-smallm-plan-tests)
     add_test(NAME strix-f16-dense-tall-smallm-plan-tests COMMAND strix-f16-dense-tall-smallm-plan-tests)
 
+    add_executable(strix-shared-expert-partition-tests tests/shared_expert_partition_tests.cpp)
+    target_compile_features(strix-shared-expert-partition-tests PRIVATE cxx_std_20)
+    target_include_directories(strix-shared-expert-partition-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    strix_target_warnings(strix-shared-expert-partition-tests)
+    add_test(NAME strix-shared-expert-partition-tests COMMAND strix-shared-expert-partition-tests)
+
     add_executable(strix-ple-direct-tests tests/ple_direct_tests.cpp)
     target_link_libraries(strix-ple-direct-tests PRIVATE strix_core)
     strix_target_warnings(strix-ple-direct-tests)
