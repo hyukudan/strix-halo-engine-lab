@@ -1,3 +1,4 @@
+#include "../../core/common.cuh"
 #include "strix/cuda/core/lossless_rows.cuh"
 #include "../../core/attn_index_bf16.cuh"
 #include "ops/norm/row_reduction.hpp"
@@ -23,18 +24,13 @@ namespace {
 constexpr unsigned kFull = 0xffffffffU;
 
 
-__device__ __forceinline__ float warp_sum(float v) {  // butterfly: v[l] + v[l ^ d], d = 16..1
-#pragma unroll
-    for (unsigned d = 16; d != 0; d /= 2) v = v + __shfl_xor_sync(kFull, v, d);
-    return v;
-}
 __device__ __forceinline__ float warp_max(float v, unsigned from) {
     for (unsigned d = from; d != 0; d /= 2) v = fmaxf(v, __shfl_xor_sync(kFull, v, d));
     return v;
 }
 // RMS norm of the warp's 512 vector (lane: dims 16l..16l+15), in place: (x * r) * w.
 __device__ __forceinline__ void norm512(float (&x)[16], const float* w, unsigned lane) {
-    ops::norm::rmsnorm_contiguous_lane<512>(x, w, lane, kNormEps, [](float sum) { return warp_sum(sum); });
+    ops::norm::rmsnorm_contiguous_lane<512>(x, w, lane, kNormEps, [](float sum) { return ::strix::cuda_core::warp_sum_xor(sum); });
 }
 // lanes 28..31 own dims 448..511 = RoPE pairs 8(lane - 28) .. +7
 __device__ __forceinline__ void rope512(float (&x)[16], const RopePhase& rope, unsigned lane, bool inverse) {
@@ -115,7 +111,7 @@ __global__ __launch_bounds__(kF16Warps * 32) void f16_rows_kernel(F16Launch L) {
     for (unsigned o = 0; o < OW; ++o)
 #pragma unroll
         for (unsigned r = 0; r < RT; ++r) {
-            const float s = warp_sum(acc[o][r]);
+            const float s = ::strix::cuda_core::warp_sum_xor(acc[o][r]);
             if (lane == r && r < nr) job.out[std::size_t{r0 + r} * job.out_stride + o0 + o] = s;
         }
 }
@@ -250,7 +246,7 @@ __global__ __launch_bounds__(256) void compress_kernel(CompressView v) {
         float acc = 0.0F;
 #pragma unroll
         for (unsigned i = 0; i < 4; ++i) { k[i] = ks[w][4 * lane + i]; acc = fmaf(k[i], k[i], acc); }
-        const float rk = 1.0F / sqrtf(warp_sum(acc) / 128.0F + kNormEps);
+        const float rk = 1.0F / sqrtf(::strix::cuda_core::warp_sum_xor(acc) / 128.0F + kNormEps);
 #pragma unroll
         for (unsigned i = 0; i < 4; ++i) k[i] = (k[i] * rk) * v.knorm[4 * lane + i];
         if (lane >= 16U) {  // dims 64..127: pairs 2(lane - 16), +1

@@ -1,3 +1,4 @@
+#include "cuda/core/selection_key.cuh"
 // CUDA port of project-owned node mHC kernels; retain ascending chains and FP32 nonlinear arithmetic.
 // Shared CUDA bodies first: <windows.h> (below) defines `small`, a name the shared numeric headers use.
 #include "cuda/core/router_logit_projection_serial.cuh"
@@ -62,7 +63,7 @@ void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorSt
 void need(bool b,const char* s){if(!b)throw std::runtime_error(s);}
 __device__ float bf16_to_float(U16 v){return __uint_as_float(U32(v)<<16);}
 __device__ float sigmoid(float x){return 1.f/(1.f+declared_exp(-x));}
-__device__ U32 ordered(float v){U32 bits=__float_as_uint(v);if((bits&0x7fffffffu)==0)bits=0;return bits&0x80000000u?~bits:bits^0x80000000u;}
+using ::strix::cuda_core::ordered;
 __device__ void flag_if(unsigned* f,float x){if(f&&!isfinite(x))atomicOr(f,1u);}
 // HC pre site, packed form (opt-in switch hc_projection=packed): the shared CUDA packed projection
 // (src/cuda/core/hc_projection.cuh) in the R1b order of the node engine (256 lane-strided squares + tree,

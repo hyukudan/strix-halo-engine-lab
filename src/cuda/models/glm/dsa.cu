@@ -1,3 +1,4 @@
+#include "cuda/core/selection_key.cuh"
 #include "cuda/core/compressed_index_attention.cuh"
 #include "cuda/models/glm/indexed_mtp_bind.hpp"
 #include "cuda/core/few_row_schedule.hpp"
@@ -55,7 +56,7 @@ struct Arena {
     }
 };
 __device__ U16 tobf(float f){return __bfloat16_as_ushort(__float2bfloat16_rn(f));}
-__device__ U32 ordered(float f){U32 b=__float_as_uint(f);if((b&0x7fffffff)==0)b=0;return b&0x80000000?~b:b|0x80000000;}
+using ::strix::cuda_core::ordered;
 __device__ void finite(float f,unsigned* flag){if(!isfinite(f))atomicOr(flag,1u);}
 #include "cuda/core/compressed_index_state.inl"
 // Bounded [64,capacity/4] folded scores only, never [C,C].
