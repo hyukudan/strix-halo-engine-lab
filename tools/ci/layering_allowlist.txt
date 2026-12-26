@@ -155,7 +155,7 @@ model-kernel src/minimax/moe/mmx_prefill_core.hpp 7
 model-kernel src/minimax/rtxpf/fp32_identity.hip 5
 model-kernel src/models/muse_glimmer/reference.cu 1
 model-kernel src/models/nemochonk/flash_fast.cuh 56
-model-kernel src/models/nemochonk/flash_fast_cuda.cuh 55
+model-kernel src/models/nemochonk/flash_fast_cuda.cuh 54
 model-kernel src/models/nemochonk/flash_w4a16.cuh 11
 model-kernel src/models/nemochonk/flash_wy_fa.cuh 8
 model-kernel src/models/nemochonk/gguf_nano_adapter.cuh 151
@@ -164,7 +164,7 @@ model-kernel src/models/nemochonk/ragged_bank.cuh 8
 model-kernel src/moe_core/hip_ds41_prefill_grouped.inc 4
 model-kernel src/moe_core/hip_ds41_prefill_variants.inc 5
 model-kernel src/moe_core/qwen_grouped_tiles.inc 2
-model-kernel src/nemotron_cascade3/cuda/engine.cu 9
+model-kernel src/nemotron_cascade3/cuda/engine.cu 7
 model-kernel src/nemotron_cascade3/cuda/engine_decode.cu 7
 model-kernel src/nemotron_cascade3/cuda/engine_prefill.cu 5
 model-kernel src/nemotron_cascade3/cuda/quant_kernels.cu 29
