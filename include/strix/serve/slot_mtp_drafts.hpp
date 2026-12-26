@@ -203,6 +203,7 @@ public:
         });
     }
     void release(std::uint32_t lane) {
+        if (lane < drafts_.size() && drafts_[lane]) drafts_[lane]->set_row_rule({});
         if (lane < round_.size()) round_[lane].held = false;
     }
 
@@ -292,6 +293,7 @@ private:
         [[nodiscard]] const float* tail() const noexcept { return tail_; }
         void restore(std::uint32_t mtp_pos, std::span<const float> tail_host)
             requires kDraftState {
+            chain_.set_row_rule({});
             chain_.restore_position(mtp_pos);
             engine_.write_f32(tail_, tail_host.data(), tail_host.size());
             tail_pending_ = true;

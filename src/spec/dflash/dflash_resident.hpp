@@ -1012,7 +1012,7 @@ private:
         // entry point's lookup; an explicit 1 the tier, backend or sibling lever does not admit is refused there.
         split_half_ = resolve_split_half(tier, env);
         ragged_head_ = profile::drafter::ragged_head(tier, env);
-        if (profile::drafter::shortlist_head(tier, true, shortlist_lookup(tier, env))) bind_shortlist_head();
+        if (profile::drafter::shortlist_head(tier, kGpuDrafter, shortlist_lookup(tier, env))) bind_shortlist_head();
         if constexpr (requires(const Target& bound) { { bound.shortlist_chain_feed() } -> std::convertible_to<bool>; })
             chain_feed_ = target_.shortlist_chain_feed();
 #if defined(__HIPCC__)
@@ -3789,6 +3789,11 @@ private:
         return graphs_;
     }
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+    static constexpr bool kGpuDrafter = true;
+#else
+    static constexpr bool kGpuDrafter = false;
+#endif
 #if defined(__HIPCC__)
     static constexpr bool kHipDrafter = true;
 #else
@@ -3873,7 +3878,7 @@ private:
     // one (shortlist_default_on(): the model's policy and a head this drafter can score).
     [[nodiscard]] profile::Lookup shortlist_lookup([[maybe_unused]] profile::Name tier, const profile::Lookup& env) const {
         if constexpr (requires(const Target& target) { { target.shortlist_default_on() } -> std::convertible_to<bool>; })
-            return profile::drafter::with_shortlist_default(env, tier, kHipDrafter && target_.shortlist_default_on());
+            return profile::drafter::with_shortlist_default(env, tier, kGpuDrafter && target_.shortlist_default_on());
         else
             return env;
     }
@@ -3935,7 +3940,7 @@ private:
         }
 #else
         throw std::invalid_argument("STRIX_DFLASH_SHORTLIST_HEAD=1: the target adapter supplies no shortlist head "
-                                    "(shortlist_geometry, shortlist_pressure, shortlist_head_table; HIP drafter)");
+                                    "(shortlist_geometry, shortlist_pressure, shortlist_head_table; drafter)");
 #endif
     }
 

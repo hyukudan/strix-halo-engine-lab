@@ -39,7 +39,7 @@ __global__ __launch_bounds__(128) void ordered_bf16_rows_kernel(
     for (unsigned r = 0; r < Rows; ++r) {
         float v = sum[r];
 #if defined(__CUDA_ARCH__)
-        const unsigned mask = __activemask();
+        const unsigned mask = 0xffU << (threadIdx.x & 24U);
         v += __shfl_xor_sync(mask, v, 1, 8);
         v += __shfl_xor_sync(mask, v, 2, 8);
         v += __shfl_xor_sync(mask, v, 4, 8);
