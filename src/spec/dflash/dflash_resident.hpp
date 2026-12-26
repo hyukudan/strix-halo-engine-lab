@@ -95,7 +95,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #include "strix/spec/dflash/block_proposal.hpp"
 #endif
 
