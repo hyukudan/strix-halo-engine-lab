@@ -103,8 +103,7 @@ public:
         request_.bind_sampler(sampler);
     }
     void bind_score_selection(std::uint32_t) override { request_.bind_score_selection(); }
-    // TP / persistent local: the lane's speculative route is fixed for its life, so the end-of-context guard of the
-    // one-node Engine (available - length >= kMaxVerifyRows) becomes a per-position window cap (speculative_window).
+    // All lanes cap speculation at the current position, including requests that fill the context.
     std::uint32_t max_window(std::uint32_t lane) const override {
         if (!speculative_) return CohortBackend::max_window(lane);
         return speculative_window(forward_.position(), rows::kMaxVerifyRows, options_.context);
@@ -230,7 +229,6 @@ public:
         if (!dfly_) return {};
         const auto& prices = active_prices();
         const auto block_prices = rows::block_options(prices);
-        dfly_->price_confidence(block_prices.verify_ms, block_prices.chain_flush_ms);
         auto block = rows::block_arm(dfly_->chain(), dfly_->chain().policy(), block_prices,
             [this](std::uint64_t position, std::uint32_t width) { return forward_.dfly_room(position, width); },
             mtp_.has_value(), pair);
@@ -434,7 +432,7 @@ public:
         }
         const auto available = options_.context - static_cast<std::uint32_t>(job.prompt.size());
         const auto length = std::min(available, job.max_tokens);
-        const bool speculative = speculation_ && length > 1U && available - length >= rows::kMaxVerifyRows;
+        const bool speculative = speculation_ && length > 1U;  // Lane::max_window caps each round.
         Lane lane(forward_, options_, speculative, Lane::Role::solo, window_band_, &cached_solo_step_ms_);
         sv::CohortConfig config;
         config.context_draft = false;  // the LaneSpeculator owns lookup alongside the model arms

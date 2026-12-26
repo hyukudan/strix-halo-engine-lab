@@ -194,7 +194,7 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         }
         const bool dfly_q6 = format == "q8" && strix::q6p::kernels_enabled() &&
                              strix::envcfg::flag("STRIX_HY4_DFLY_Q6", true);
-        const int dfly_iu4_mode = format == "q8" ? strix::envcfg::integer("STRIX_HY4_DFLY_IU4", 2) : 0;
+        const int dfly_iu4_mode = format == "q8" ? strix::envcfg::integer("STRIX_HY4_DFLY_IU4", 0) : 0;
         int dfly_hip_dev = 0;
         if (dfly_iu4_mode > 0) check(hipGetDevice(&dfly_hip_dev), "dfly iu4 device");
         const auto register_dfly_iu4 = [&](const std::string& name, const std::uint8_t* dev_src,
@@ -202,7 +202,10 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
             if (dfly_iu4_mode <= 0 || cols % 64U != 0U ||
                 !strix::core::iu4_rows::supports_groups(cols / 64U))
                 return false;
-            if (name == "dfly.lm_head" && dfly_iu4_mode < 2) return false;
+            // Preserve the rank bottlenecks and draft logits even for legacy mode 2.
+            if (name == "dfly.lm_head" || name == "dfly.eh_proj" || name.starts_with("dfly.lc_") ||
+                name.ends_with(".attn_q_a.weight") || name.ends_with(".attn_kv_a_mqa.weight"))
+                return false;
             const auto bytes = strix::core::onfly::copy_bytes(rows, cols);
             void* d_iu4 = nullptr;
             check(hipMalloc(&d_iu4, bytes), "dfly iu4 copy allocation");
@@ -260,10 +263,8 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
                 w[pt.name + "_h"] = Tensor{dh, pt.ggml_type, half_dims, half_bytes};
                 w[pt.name + "_e"] = Tensor{de, pt.ggml_type, half_dims, half_bytes};
                 if (pt.ggml_type == 8U) {
-                    if (!register_dfly_iu4(pt.name + "_h", dh, df.traits.lc_ff, c.hidden))
-                        register_dfly_q6(dh, h_host.data(), df.traits.lc_ff, c.hidden);
-                    if (!register_dfly_iu4(pt.name + "_e", de, df.traits.lc_ff, c.hidden))
-                        register_dfly_q6(de, e_host.data(), df.traits.lc_ff, c.hidden);
+                    register_dfly_q6(dh, h_host.data(), df.traits.lc_ff, c.hidden);
+                    register_dfly_q6(de, e_host.data(), df.traits.lc_ff, c.hidden);
                 }
                 continue;
             }
@@ -445,7 +446,7 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
     if (k == 0U || k > spec::max_drafts(df.policy, n) || R > max_rows)
         throw std::invalid_argument("hy4 hip forward: DFly2 block rows outside verify rows");
     const bool logit_corr = df.traits.correction == bc::ChainCorrection::logit_low_rank;
-    if (logit_corr && (n > df.traits.lc_slots || k > df.traits.lc_slots - n))
+    if (logit_corr && k > df.traits.lc_slots)
         throw std::invalid_argument("hy4 hip forward: DFly2 proposals exceed logit_correction slots");
     if (!dfly_room(p, R) || df.history[bound].predecessor != p - 1U)
         throw std::invalid_argument("hy4 hip forward: DFly2 block position or predecessor");
@@ -463,14 +464,21 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
     splice_image_embeddings_range(slot_image(bound), &anchor, p, 1U, 1U, df.x);
     // Input fusion: eh0 = eh_proj(cat(enorm(e0), hnorm(h))).
     // v4.0 (slot0): gate was folded into eh_proj rows at pack time -> x0 = bf(x0 + eh0).
-    // v4.1 (fuse012): eh_proj is unfolded -> x_s = bf(x_s + bf(gate_s * eh0)) for s = 0 .. min(R, 3) - 1.
+    // v4.1 gates the anchor and first two masks. Lexical prefix rows consume no gates.
     norm(df.x, t("dfly.enorm").f(), h, c.rms_eps, df.cat);
     norm(df.history[bound].hidden, t("dfly.hnorm").f(), h, c.rms_eps, df.cat + h);
     linear("dfly.eh_proj", df.cat, 2U * h, h, df.eh);
     if (df.traits.fusion == spec::Fusion::fuse012) {
-        const std::uint32_t fslots = bc::fusion_slots(df.traits, R);
-        bc::launch_fuse_slots_bf16(df.x, df.eh, t("dfly.fusion_gate0").f(), t("dfly.fusion_gate1").f(),
-                                   t("dfly.fusion_gate2").f(), h, fslots, s);
+        const std::uint32_t fslots = bc::fusion_slots(df.traits, R - n);
+        const auto* gate0 = t("dfly.fusion_gate0").f();
+        const auto* gate1 = t("dfly.fusion_gate1").f();
+        const auto* gate2 = t("dfly.fusion_gate2").f();
+        bc::launch_fuse_slots_bf16(df.x, df.eh, gate0, gate1, gate2, h, n == 0U ? fslots : 1U, s);
+        if (n != 0U && fslots > 1U) {
+            check(hipGetLastError(), "dfly anchor fusion launch");
+            bc::launch_fuse_slots_bf16(df.x + std::size_t{n + 1U} * h, df.eh, gate1, gate2, nullptr,
+                                       h, fslots - 1U, s);
+        }
         check(hipGetLastError(), "dfly fuse012 launch");
     } else {
         glu::launch_epilogue<glu::Round::bf16>(df.x, df.eh, h, h, df.x, s);
@@ -641,7 +649,7 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
         }
         glu::launch_epilogue<glu::Round::bf16>(df.e, nullptr, h, h, df.e, s);
         if (j == 0U && has_image) splice_image_embeddings_range(img, &prev, p + n, 1U, 1U, df.e);
-        const float slot_scale = df.lc_slot_scale.at(n + j);
+        const float slot_scale = df.lc_slot_scale.at(j);
         norm(df.e, t("dfly.lc_enorm").f(), h, c.rms_eps, df.cat);
         const float* gh_bias = df.lc_gh + std::size_t{j} * df.traits.lc_ff;
         const float* uh_bias = df.lc_uh + std::size_t{j} * df.traits.lc_ff;

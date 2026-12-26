@@ -640,10 +640,6 @@ public:
     }
     [[nodiscard]] spec::ParallelBlockDrafter& chain() { return drafter_; }
     [[nodiscard]] DflyForward<Fwd>& forward() noexcept { return fwd_; }
-    void price_confidence(std::span<const double> verify_ms, double draft_ms) {
-        if (f_.dfly_confidence() && !verify_ms.empty())
-            drafter_.bind_row_prior_curve(verify_ms, {.draft_ms = draft_ms});
-    }
 
 private:
     Fwd& f_;
@@ -836,7 +832,7 @@ private:
 struct SpecOptions {
     spec::RowRule row_rule;
     std::uint32_t max_rows = kMaxVerifyRows;  // anchor + drafts per pass
-    std::vector<double> verify_ms;            // seeds ms[R - 1], R = 1 .. max_rows (fixed costs: the Arbiter's model)
+    std::vector<double> verify_ms;            // seeds ms[R - 1], R = 1 .. max_rows
     std::uint32_t trace = 0;                  // first steps printed by the caller from SpecResult::steps
     // chain arm (spec_decode with an MtpSource): the drafter's wall seeds (block row + head; the first step after a pass
     // also flushes the committed rows) and its stated confidence, conditional survival by depth (the host oracle's
@@ -856,6 +852,7 @@ struct SpecOptions {
     // miss-budget width gating (STRIX_SPEC_MISS_BUDGET=1, default off).
     bool suffix_tail = suffix_tail_enabled();
     bool miss_budget = miss_budget_enabled();
+    bool estimated_verify = false;  // Let live observations refine startup estimates, including TP at context zero.
 };
 // Exact prompt rows are a Hy4 adapter over the same target used by both launchers.
 template <class Fwd>
@@ -906,6 +903,7 @@ inline void seed_spec_options(SpecOptions& options, double plain_ms, std::uint32
                               std::uint32_t gathers = 0U, std::span<const double> measured = {},
                               bool int4_experts = false) {
     options.chain_survival.assign(kChainSurvival.begin(), kChainSurvival.end());
+    options.estimated_verify = measured.empty();
     if (!measured.empty()) {
         options.verify_ms.assign(measured.begin(), measured.end());
         return;
@@ -967,7 +965,7 @@ inline void tune_drafter(spec::BlockConfig& config, const SpecOptions& o) {
     config.chain_max_k = std::max(1U, o.max_rows - 1U);
     config.chain_seed_step_ms = o.chain_step_ms;
     config.chain_seed_flush_ms = o.chain_flush_ms;
-    config.fixed_costs = !o.verify_ms.empty();
+    config.fixed_costs = !o.estimated_verify && !o.verify_ms.empty();
     config.suffix_tail.enabled = o.suffix_tail;
     config.suffix_tail.min_match = 3U;
 }
@@ -1155,7 +1153,7 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
 template <class Fwd>
 SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint32_t anchor, std::uint32_t n, const SpecOptions& o,
                        DflySource<Fwd>& dfly, const spec::pair_round::Exchange* pair = nullptr) {
-    dfly.price_confidence(o.verify_ms, o.chain_flush_ms);
+    // ParallelBlockDrafter::price_verify honors STRIX_DRAFT_ROW_PRIOR and tracks the live context.
     auto& ch = dfly.chain();
     RowsTarget<Fwd> target(f);
     const auto blocks0 = f.dfly_blocks();
@@ -1191,7 +1189,6 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
                        const spec::pair_round::Exchange* pair = nullptr, const spec::ArmSelectorConfig& cfg = {}) {
     auto& mc = mtp.chain();
     mc.settle_prompt();
-    dfly.price_confidence(dfo.verify_ms, dfo.chain_flush_ms);
     auto& dc = dfly.chain();
     RowsTarget<Fwd> target(f, &mc);
     const auto blocks0 = f.dfly_blocks();
