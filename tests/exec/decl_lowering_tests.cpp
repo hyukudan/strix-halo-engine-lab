@@ -44,17 +44,20 @@ std::size_t lowered(const fs::path& root, std::string_view name, std::size_t min
     const auto lowering = ex::lower(decl, ex::Backend::hip, strix::device::ArchMask::gfx1151);
     for (const auto& miss : lowering.missing) std::cerr << "  missing " << miss << '\n';
     check(lowering.complete(), std::string(name) + ": every stage must resolve to a HIP catalogue row");
-    std::size_t entries = 0, fused = 0, native = 0;
+    std::size_t entries = 0, fused = 0, native = 0, priced = 0, missing_counts = 0;
     for (const auto& s : lowering.stages) {
         if (s.kind == ex::LowerKind::fused) { ++fused; continue; }
         if (s.kind == ex::LowerKind::native) { ++native; continue; }
         ++entries;
+        if (s.fallback_reason == ex::SelectionFallbackReason::none) ++priced;
+        if (s.fallback_reason == ex::SelectionFallbackReason::missing_workload_counts) ++missing_counts;
         check(s.entry && (s.entry->arch & strix::device::ArchMask::gfx1151) != strix::device::ArchMask::none,
               s.stage + ": row is not a gfx1151 row");
         check(s.entry->exact == strix::lever::Exactness::bitwise, s.stage + ": EXACT spec bound a bit-changing row");
         check(fs::exists(root / std::string(s.entry->launcher->source)), s.stage + ": launcher source missing");
     }
     check(entries >= min_rows, std::string(name) + ": too few bound rows");
+    check(priced > 0 && missing_counts > 0, std::string(name) + ": expected both priced and missing-workload stages");
     // A binder per resolved launcher makes the spec compilable; none leaves every non-fused stage unbound.
     std::vector<ex::HipStageBinder> binders;
     const auto noop = [](const ex::LaunchBindingRequest&, const ex::LoweredStage&) { return ex::KernelBinding{}; };
@@ -440,6 +443,134 @@ void cost_based_selection() {
         check(env_pick && key.act == ex::OperandClass::f32_fma,
               "STRIX_EXEC_COST_ROOFLINE=0 must restore legacy f32_fma selection on unpriced dp4a");
     }
+
+    // Missing-cost policy (H3) & unknown-arch conservatism (H2):
+    // 1. select_kernel must NEVER fabricate synthetic 4096*4096 MACs when workload counts are absent.
+    static std::uint64_t observed_macs = 12345ULL;
+    const auto spy_zero_roof = [](const ex::LaunchSite& s, const strix::device::Profile&) -> ex::EntryCost {
+        observed_macs = s.macs;
+        return {0.0, s.weight_bytes, s.state_bytes, s.macs, 1U};
+    };
+    const auto explicit_custom_cost = [](const ex::LaunchSite& s, const strix::device::Profile&) -> ex::EntryCost {
+        return {7.5, s.weight_bytes, s.state_bytes, s.macs, 1U};
+    };
+    const std::array missing_entries{
+        ex::KernelEntry{.key = {gr::Op::linear, "missing.test", {"plain.bf16", 1U}, ex::OperandClass::f32_fma,
+                                ex::RowsClass::r1},
+                        .arch = ArchMask::sm120,
+                        .identity = "test-zero-roof-f32",
+                        .exact = Exactness::bitwise,
+                        .cost = spy_zero_roof,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &slow_ref},
+        ex::KernelEntry{.key = {gr::Op::linear, "missing.test", {"plain.bf16", 1U}, ex::OperandClass::bf16_mma,
+                                ex::RowsClass::r1},
+                        .arch = ArchMask::sm120,
+                        .identity = "test-custom-bf16",
+                        .exact = Exactness::bitwise,
+                        .cost = explicit_custom_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &fast_ref},
+    };
+    ex::Catalog missing_cat;
+    missing_cat.add(missing_entries);
+    ex::SelectionFallbackReason reason = ex::SelectionFallbackReason::none;
+    const auto* custom_over_zero = ex::select_kernel(
+        missing_cat, ArchMask::sm120, gr::Op::linear, "missing.test", {"plain.bf16", 1U}, ex::RowsClass::r1, key, {},
+        ex::LowerOptions{.fallback_reason = &reason});
+    check(observed_macs == 0ULL, "select_kernel must not fabricate synthetic MACs on missing workload counts");
+    check(reason == ex::SelectionFallbackReason::missing_workload_counts,
+          "select_kernel must record missing_workload_counts fallback reason");
+    check(custom_over_zero && custom_over_zero->identity == "test-custom-bf16",
+          "explicit positive custom cost must beat zero-work roofline entry when workload counts are absent");
+
+    // 2. Concrete workload clears fallback_reason to none.
+    const auto* priced_pick = ex::select_kernel(
+        cuda, ArchMask::sm120, gr::Op::linear, "rows.multi", {"plain.bf16", 1U}, ex::RowsClass::r1, key, mem_bound,
+        ex::LowerOptions{.fallback_reason = &reason});
+    check(priced_pick && reason == ex::SelectionFallbackReason::none,
+          "concrete workload on profiled arch must record SelectionFallbackReason::none");
+
+    // 3. strict_incumbent_only prefers canonical incumbent (f32_fma) when workload counts are missing.
+    const auto* strict_pick = ex::select_kernel(
+        cuda, ArchMask::sm120, gr::Op::linear, "rows.multi", {"plain.bf16", 1U}, ex::RowsClass::r2_8, key, {},
+        ex::LowerOptions{.missing_cost_policy = ex::MissingCostPolicy::strict_incumbent_only,
+                         .fallback_reason = &reason});
+    check(strict_pick && key.act == ex::OperandClass::f32_fma &&
+              reason == ex::SelectionFallbackReason::missing_workload_counts,
+          "strict_incumbent_only must keep canonical f32_fma incumbent when workload counts are missing");
+
+    // 4. Unknown/unprofiled arch (sm100) uses conservative zero-rate profile (no Blackwell fallback)
+    //    and falls back to canonical incumbent f32_fma with explicit fallback reason.
+    const std::array sm100_entries{
+        ex::KernelEntry{.key = {gr::Op::linear, "unk.test", {"plain.bf16", 1U}, ex::OperandClass::f32_fma,
+                                ex::RowsClass::r2_8},
+                        .arch = ArchMask::sm100,
+                        .identity = "test-sm100-f32",
+                        .exact = Exactness::bitwise,
+                        .cost = unpriced_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &slow_ref},
+        ex::KernelEntry{.key = {gr::Op::linear, "unk.test", {"plain.bf16", 1U}, ex::OperandClass::bf16_mma,
+                                ex::RowsClass::r2_8},
+                        .arch = ArchMask::sm100,
+                        .identity = "test-sm100-bf16",
+                        .exact = Exactness::bitwise,
+                        .cost = unpriced_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &fast_ref},
+    };
+    ex::Catalog sm100_cat;
+    sm100_cat.add(sm100_entries);
+    const auto* sm100_missing = ex::select_kernel(
+        sm100_cat, ArchMask::sm100, gr::Op::linear, "unk.test", {"plain.bf16", 1U}, ex::RowsClass::r2_8, key, {},
+        ex::LowerOptions{.fallback_reason = &reason});
+    check(sm100_missing && key.act == ex::OperandClass::f32_fma &&
+              reason == ex::SelectionFallbackReason::missing_workload_and_profile,
+          "unprofiled arch without workload must stay on canonical incumbent with missing_workload_and_profile");
+    const auto* sm100_priced = ex::select_kernel(
+        sm100_cat, ArchMask::sm100, gr::Op::linear, "unk.test", {"plain.bf16", 1U}, ex::RowsClass::r2_8, key, mem_bound,
+        ex::LowerOptions{.fallback_reason = &reason});
+    check(sm100_priced && key.act == ex::OperandClass::f32_fma &&
+              reason == ex::SelectionFallbackReason::unmeasured_arch_profile,
+          "unprofiled arch with concrete workload must record unmeasured_arch_profile and keep canonical incumbent");
+
+    // 5. CDNA3 (gfx942) vs CDNA4 (gfx950) separation affects operand selection:
+    //    gfx942 has no native FP4 (fp4=0) so bf16_mma wins; gfx950 has native FP4 so fp4_mma wins.
+    const std::array cdna_entries{
+        ex::KernelEntry{.key = {gr::Op::linear, "cdna.fp4", {"plain.bf16", 1U}, ex::OperandClass::bf16_mma,
+                                ex::RowsClass::tall},
+                        .arch = ArchMask::gfx942 | ArchMask::gfx950,
+                        .identity = "test-cdna-bf16",
+                        .exact = Exactness::bitwise,
+                        .cost = unpriced_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &slow_ref},
+        ex::KernelEntry{.key = {gr::Op::linear, "cdna.fp4", {"plain.bf16", 1U}, ex::OperandClass::fp4_mma,
+                                ex::RowsClass::tall},
+                        .arch = ArchMask::gfx942 | ArchMask::gfx950,
+                        .identity = "test-cdna-fp4",
+                        .exact = Exactness::bitwise,
+                        .cost = unpriced_cost,
+                        .workspace = no_ws,
+                        .bind = no_bind,
+                        .launcher = &fast_ref},
+    };
+    ex::Catalog cdna_cat;
+    cdna_cat.add(cdna_entries);
+    const auto* cdna3_pick = ex::select_kernel(cdna_cat, ArchMask::gfx942, gr::Op::linear, "cdna.fp4",
+                                               {"plain.bf16", 1U}, ex::RowsClass::tall, key, mem_bound);
+    const auto* cdna4_pick = ex::select_kernel(cdna_cat, ArchMask::gfx950, gr::Op::linear, "cdna.fp4",
+                                               {"plain.bf16", 1U}, ex::RowsClass::tall, key, mem_bound);
+    check(cdna3_pick && cdna3_pick->identity == "test-cdna-bf16",
+          "gfx942 must prefer bf16_mma over fp4_mma (no native FP4 on CDNA3)");
+    check(cdna4_pick && cdna4_pick->identity == "test-cdna-fp4",
+          "gfx950 must prefer fp4_mma over bf16_mma (native FP4 on CDNA4)");
 }
 
 void cuda_lowering_and_int4_g128(const fs::path& root) {
@@ -483,7 +614,7 @@ void cuda_lowering_and_int4_g128(const fs::path& root) {
               tall_nvfp4_exact->launcher->symbol == "strix::cuda_core::dense_big_gemm",
           "CUDA tall nvfp4_tile default EXACT must select f16_mma on sm120");
     const auto* tall_nvfp4_fast = ex::select_kernel(cuda_cat, ArchMask::sm120, gr::Op::linear, "tall",
-                                                    {"gguf.nvfp4_tile.strix", 1U}, ex::RowsClass::tall, tall_key,
+                                                    {"gguf.nvfp4_tile.strix", 1U}, ex::RowsClass::tall, tall_key, {},
                                                     ex::LowerOptions{.allow_bit_changing = true});
     check(tall_nvfp4_fast && tall_key.act == ex::OperandClass::fp4_mma &&
               tall_nvfp4_fast->launcher->symbol == "strix::cuda::core::nvfp4::tile::gemm_enqueue",

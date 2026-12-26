@@ -479,7 +479,8 @@ void check_calibrated_cost_and_profiles() {
     // 1. operand_peak_tops covers a4_imma (2x int8 on RDNA 3.5 when fp4 == 0, fp4 on Blackwell),
     //    f16_hilo (fp16), and i8_dp4a (4x fp32 when enabled, 0 when disabled).
     const auto halo = default_arch_profile(ArchMask::gfx1151);
-    require(halo.memory_gbytes_ps == 243.0 && halo.unified && halo.peaks.fp32 == 29.7 && halo.peaks.int8 == 59.4 &&
+    require(halo.arch == "gfx1151" && halo.memory_gbytes_ps == 243.0 && halo.unified && !halo.unmeasured &&
+                halo.units == 40U && halo.peaks.fp32 == 29.7 && halo.peaks.int8 == 59.4 &&
                 halo.peaks.int4 == 118.8,
             "gfx1151 default arch profile mismatch");
     require(operand_peak_tops(a8_imma, halo.peaks) == 59.4, "gfx1151 a8_imma peak mismatch");
@@ -491,14 +492,42 @@ void check_calibrated_cost_and_profiles() {
             "i8_dp4a peak must honor dp4a_from_fp32");
 
     const auto bw = default_arch_profile(ArchMask::sm120);
-    require(bw.memory_gbytes_ps == 1792.0 && bw.peaks.fp4 == 2000.0 &&
+    require(bw.arch == "sm_120" && !bw.unmeasured && bw.memory_gbytes_ps == 1792.0 && bw.peaks.fp4 == 2000.0 &&
                 operand_peak_tops(a4_imma, bw.peaks) == 2000.0 &&
                 operand_peak_tops(fp4_mma, bw.peaks) == 2000.0,
             "sm120 default arch profile and fp4/a4 peak mismatch");
     require(default_arch_profile(ArchMask::gfx1201).memory_gbytes_ps == 640.0 &&
+                default_arch_profile(ArchMask::gfx1201).unmeasured &&
                 default_arch_profile(ArchMask::sm89).memory_gbytes_ps == 1008.0 &&
-                default_arch_profile(ArchMask::sm121).unified,
+                default_arch_profile(ArchMask::sm89).unmeasured &&
+                default_arch_profile(ArchMask::sm121).unified &&
+                default_arch_profile(ArchMask::sm121).unmeasured,
             "sibling default arch profiles mismatch");
+
+    // 1b. CDNA3 (gfx942) vs CDNA4 (gfx950) must be separated honestly and labeled unmeasured.
+    const auto cdna3 = default_arch_profile(ArchMask::gfx942);
+    const auto cdna4 = default_arch_profile(ArchMask::gfx950);
+    require(cdna3.arch == "gfx942" && cdna3.unmeasured && !cdna3.note.empty() && cdna3.units == 304U &&
+                cdna3.memory_gbytes_ps == 5300.0 && cdna3.peaks.fp4 == 0.0 && cdna3.peaks.fp8 == 2614.0 &&
+                operand_peak_tops(fp4_mma, cdna3.peaks) == 0.0,
+            "gfx942 default profile must reflect unmeasured CDNA3 (304 CUs, no native FP4)");
+    require(cdna4.arch == "gfx950" && cdna4.unmeasured && !cdna4.note.empty() && cdna4.units == 256U &&
+                cdna4.memory_gbytes_ps == 8000.0 && cdna4.peaks.fp4 == 9228.0 && cdna4.peaks.bf16 == 2309.0 &&
+                cdna4.units != cdna3.units && cdna4.memory_gbytes_ps != cdna3.memory_gbytes_ps &&
+                operand_peak_tops(fp4_mma, cdna4.peaks) == 9228.0,
+            "gfx950 default profile must be distinct from gfx942 (256 CUs, HBM3E, native FP4, unmeasured)");
+
+    // 1c. Unknown, unprofiled, or ambiguous architecture masks must return a conservative
+    //     unqualified fallback (zero rates, unmeasured=true), never Blackwell defaults.
+    for (const auto unknown_mask : {ArchMask::none, ArchMask::sm100, ArchMask::sm103, ArchMask::sm130,
+                                    static_cast<ArchMask>(1U << 30U), ArchMask::gfx942 | ArchMask::gfx950,
+                                    ArchMask::gfx1151 | ArchMask::sm120}) {
+        const auto unk = default_arch_profile(unknown_mask);
+        require(unk.unmeasured && !unk.unified && unk.units == 0U && unk.memory_gbytes_ps == 0.0 &&
+                    unk.peaks.fp32 == 0.0 && unk.peaks.fp16 == 0.0 && unk.peaks.bf16 == 0.0 &&
+                    unk.peaks.fp8 == 0.0 && unk.peaks.fp4 == 0.0 && unk.peaks.int8 == 0.0 && unk.peaks.int4 == 0.0,
+                "unknown/unprofiled/ambiguous arch must use conservative unqualified zero-rate fallback");
+    }
 
     // 2. calibrated_cost prices unpriced_single_launch entries via operand roofline fallback,
     //    applies launch overhead, efficiency scaling, and bytes_written.
@@ -541,6 +570,8 @@ void check_calibrated_cost_and_profiles() {
     const auto rw_cost = calibrated_cost(*rows_found.front(), rw_site, unit, cal);
     require(std::abs(rw_cost.us - 8.0) < 1e-9 && rw_cost.bytes_written == 250U && rw_cost.launches == 2U,
             "calibrated_cost must include launch_overhead_us, bandwidth_efficiency, and bytes_written");
+    require(std::isinf(calibrated_cost(*rows_found.front(), rw_site, default_arch_profile(ArchMask::none)).us),
+            "calibrated_cost on conservative unknown-arch profile must stay unpriced (+inf)");
 }
 
 } // namespace
@@ -563,11 +594,54 @@ int main() {
             strix::ExecutionKernelBinding binding;
             binding.op = op;
             require(bind_hip_serial_stage(binding, 1U, &native) == &native, "missing typed HIP serial stage");
-            for (const std::uint32_t rows : {2U, 8U, 9U, 32U, 33U, 4096U})
+            require(bind_hip_serial_stage_for_arch(binding, 1U, &native, device::ArchMask::gfx1151) == &native,
+                    "explicit gfx1151 serial stage binding must match default");
+            for (const std::uint32_t rows : {2U, 8U, 9U, 32U, 33U, 4096U}) {
                 require(bind_hip_serial_stage(binding, rows, &native) == &native,
                         "window / prompt rows class missing a typed HIP serial stage");
+                require(bind_hip_serial_stage_for_arch(binding, rows, &native, device::ArchMask::gfx1151) == &native,
+                        "explicit gfx1151 window / prompt rows class missing a typed HIP serial stage");
+            }
+            for (const auto unsupported :
+                 {device::ArchMask::none, device::ArchMask::gfx1150, device::ArchMask::gfx1200,
+                  device::ArchMask::gfx1201, device::ArchMask::gfx942, device::ArchMask::gfx950,
+                  device::ArchMask::sm120, device::ArchMask::gfx1151 | device::ArchMask::gfx950}) {
+                require(!bind_hip_serial_stage_for_arch(binding, 1U, &native, unsupported),
+                        "unsupported or mixed arch mask must refuse HIP serial stage binding");
+            }
             require(!bind_hip_serial_stage(binding, 0U, &native), "empty site admitted by serial stage");
             require(!bind_hip_serial_stage(binding, 1U, nullptr), "stage admitted without a launcher");
+            require(!bind_hip_serial_stage_for_arch(binding, 0U, &native, device::ArchMask::gfx1151),
+                    "empty site admitted by arch-aware serial stage");
+            require(!bind_hip_serial_stage_for_arch(binding, 1U, nullptr, device::ArchMask::gfx1151),
+                    "null launcher admitted by arch-aware serial stage");
+        }
+        {
+            const bool enable_catalogue = true;
+            const strix::SerialLauncherBinder legacy_binder = enable_catalogue ? bind_hip_serial_stage : nullptr;
+            require(legacy_binder == bind_hip_serial_stage,
+                    "bind_hip_serial_stage must stay unambiguously convertible to SerialLauncherBinder");
+            strix::ExecutionKernelBinding binding;
+            binding.op = SerialOp::lm_head;
+            device::Capabilities caps{};
+            caps.hip_arch = "gfx1151:xnack-";
+            caps.wave_size = 32U;
+            require(bind_hip_serial_stage_for_arch(binding, 1U, &native, caps) == &native,
+                    "qualified gfx1151 capabilities must bind HIP serial stage");
+            caps.wave_size = 64U;
+            require(!bind_hip_serial_stage_for_arch(binding, 1U, &native, caps),
+                    "wrong wave size must refuse HIP serial stage");
+            caps.hip_arch = "gfx950:sramecc+";
+            caps.wave_size = 64U;
+            require(!bind_hip_serial_stage_for_arch(binding, 1U, &native, caps),
+                    "unqualified gfx950 capabilities must refuse HIP serial stage");
+            caps.hip_arch = "gfx942";
+            require(!bind_hip_serial_stage_for_arch(binding, 1U, &native, caps),
+                    "unqualified gfx942 capabilities must refuse HIP serial stage");
+            require(!bind_hip_serial_stage_for_arch(binding, 1U, &native, device::Capabilities{12, 0}),
+                    "CUDA capabilities must refuse HIP serial stage");
+            require(!bind_hip_serial_stage_for_arch(binding, 1U, &native, device::Capabilities{}),
+                    "empty capabilities must refuse HIP serial stage");
         }
         check_launchsite_cost_scratch();
         check_calibrated_cost_and_profiles();

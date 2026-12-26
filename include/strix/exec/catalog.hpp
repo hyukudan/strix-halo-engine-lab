@@ -186,10 +186,21 @@ private:
     std::map<KernelKey, std::list<const KernelEntry*>, Less> entries_;
 };
 
-// Bind one step of the compiled serial schedule to a typed HIP launcher. The
-// native launcher data is retained by the existing model/runtime owner.
+// Bind one step of the compiled serial schedule to a typed HIP launcher for the
+// qualified gfx1151 default target (preserved for SerialLauncherBinder callers).
+// The native launcher data is retained by the existing model/runtime owner.
 [[nodiscard]] const ExecutionLauncher* bind_hip_serial_stage(
     const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher);
+
+// Bind one step of the compiled serial schedule for an explicit observed HIP
+// architecture mask or runtime capabilities. Explicitly refuses (returns nullptr)
+// any target whose serial stage is not registered/qualified for the observed arch.
+[[nodiscard]] const ExecutionLauncher* bind_hip_serial_stage_for_arch(
+    const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher,
+    device::ArchMask arch);
+[[nodiscard]] const ExecutionLauncher* bind_hip_serial_stage_for_arch(
+    const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher,
+    const device::Capabilities& caps);
 
 // Dense peak TFLOPS / TOPS for an operand class from a device profile.
 // a4_imma uses peaks.fp4 when stated, else 2x peaks.int8 (e.g. RDNA 3.5 IU4 WMMA).
@@ -204,8 +215,10 @@ private:
                                         const device::Profile& profile,
                                         const CostCalibration& calibration = {}) noexcept;
 
-// Default hardware-calibrated device profile for an architecture mask when no explicit
-// device::Profile is supplied by the caller.
+// Default architecture planning profile when no explicit device::Profile is supplied.
+// Measured/qualified targets populate their calibrated rates; unmeasured targets label
+// public-spec constants with unmeasured=true; unknown/ambiguous targets return a
+// conservative unqualified profile (zero rates, unmeasured=true).
 [[nodiscard]] device::Profile default_arch_profile(device::ArchMask arch) noexcept;
 
 } // namespace strix::exec
