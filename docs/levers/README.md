@@ -68,7 +68,6 @@ Removal candidates, not proven dead.
 - `STRIX_DENSE_WIDE_VERIFY`
 - `STRIX_DFLASH_BATCH_POINTWISE`
 - `STRIX_DFLASH_BATCH_SAMPLED`
-- `STRIX_DFLASH_BLOCK`
 - `STRIX_DFLASH_PINNED_REPLY`
 - `STRIX_DFLASH_STAGED_LANE_GRAPH`
 - `STRIX_DIST_LATENCY_TRACE`
@@ -162,7 +161,6 @@ Removal candidates, not proven dead.
 - `STRIX_INKLING_PF_WINDOW_RING`
 - `STRIX_INKLING_SERVE_DRAFT_TAPS`
 - `STRIX_INKLING_SERVE_TAPES`
-- `STRIX_INT4_FP8_PREFILL`
 - `STRIX_IU4A4_R16_WMMA`
 - `STRIX_MM_AB_STATE`
 - `STRIX_MM_DRAFT_AB`
@@ -189,8 +187,6 @@ Removal candidates, not proven dead.
 - `STRIX_MTP_FLASH_VOCAB`
 - `STRIX_MTP_VERIFY_WIDTH_PROOF`
 - `STRIX_MTP_WIDE_ANCHOR`
-- `STRIX_MUSE_COHORT_TILE_ROWS`
-- `STRIX_MUSE_PREFILL_TILE`
 - `STRIX_NANO_ATTN_SCALAR`
 - `STRIX_NANO_DENSE_BF16`
 - `STRIX_NANO_DRAFT_SL_SHARD`
@@ -304,7 +300,6 @@ Removal candidates, not proven dead.
 - `STRIX_TIERSTREAM_WB_DEFER`
 - `STRIX_TIERSTREAM_WINPF_PRIOR`
 - `STRIX_TIER_PROTECT_DRAFT_RESIDENCY`
-- `STRIX_TP2_AR_CHUNKS`
 - `STRIX_WMMA_PREFILL_PANEL`
 - `STRIX_WMMA_PREFILL_PANEL_TRACE`
 
@@ -2781,6 +2776,7 @@ Removal candidates, not proven dead.
 | `STRIX_TOPOLOGY` | text | site | unclassified | `docs/engine/topology.es.md` |
 | `STRIX_TP2_AR_CHUNKS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_TP2_DECODE_COMPACT_WIRE` | text | site | unclassified | `docs/toggles.md` |
+| `STRIX_TP2_LOCAL_PEAKS` | flag | off | fast | `docs/toggles.md` |
 | `STRIX_TP2_WIRE_INT8` | flag | off | unclassified | `docs/models/minimax-m3.1/README.md` |
 | `STRIX_TP_CHANNEL` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_TP_F16_GATHER` | flag | on | unclassified | `docs/optimizations.json` |
