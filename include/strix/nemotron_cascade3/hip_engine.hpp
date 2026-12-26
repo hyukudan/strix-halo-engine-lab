@@ -126,6 +126,9 @@ struct HipEngineOptions {
     bool shard_lm_head_tp = false;            // Shard lm_head across TP2 vocab rows when exchange_bytes is provided
     bool quiet = false;                       // Suppress load progress messages
     bool split_gqa_scores = false;           // Experimental tiled QK with ordered online BF16 decode
+    // Optional transport verdict per decode step or prefill chunk, including calls without logits.
+    std::function<void(void*)> enqueue_wire_status{};  // After all reductions, outside graph capture
+    std::function<void(std::uint32_t)> settle_wire_status{};  // After stream completion, before commit
 };
 
 struct HipEngineStats {
@@ -173,7 +176,7 @@ public:
     [[nodiscard]] std::uint32_t prefill(std::span<const std::uint32_t> token_ids, bool compute_logits = true);
 
     // Runs single-token (C=1) decode at current position(), advancing position() by 1.
-    // Uses HIP Graph capture/replay when using_hip_graph() && world_size() == 1 && compute_logits.
+    // Uses HIP Graph capture/replay when using_hip_graph() && compute_logits (segmented for TP2).
     [[nodiscard]] std::uint32_t decode_step(std::uint32_t token_id, bool compute_logits = true);
 
     // Copies the last computed logits [vocab] from device to `dst` (must have size == config().vocab).
