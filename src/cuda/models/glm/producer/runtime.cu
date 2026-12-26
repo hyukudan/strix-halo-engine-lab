@@ -957,7 +957,7 @@ struct Runtime::Impl {
         need(b.refuse.empty(),b.refuse.empty()?"":b.refuse.c_str());
         const std::string resolved_evict_str(strix::tier::to_string(resolved_policy.evict));
         TierOpenConfig cfg;cfg.max_ids=tier_ids();// The cache opens the canonical held path, never the operator's (possibly aliased) name.
-        const auto order=placement_order();cfg.tiers=tier_assignment(b,keys,order);cfg.seed=order;cfg.policy=policy_code(resolved_evict_str);cfg.budget=b;cfg.unit_bytes=stride;cfg.disk_prefetch=dopt.disk_prefetch;cfg.flush_ready=dopt.tier_flush_ready;cfg.ledger=ledger.l.get();
+        const auto order=placement_order(stride,resolved_policy.evict);cfg.tiers=tier_assignment(b,keys,order);cfg.seed=order;cfg.policy=policy_code(resolved_evict_str);cfg.budget=b;cfg.unit_bytes=stride;cfg.disk_prefetch=dopt.disk_prefetch;cfg.flush_ready=dopt.tier_flush_ready;cfg.ledger=ledger.l.get();
         cfg.weight_dirs=dopt.weight_dirs;cfg.drive_readers=dopt.drive_readers;cfg.disk_queue=resolved_disk_queue(eff_dopt.tier_disk_queue,b.disk_readers);cfg.clean_evict=dopt.tier_clean_evict;
         if(b.three_tier){
             resolved_policy.disk_queue=cfg.disk_queue?std::optional<unsigned>(cfg.disk_queue):std::nullopt;
@@ -1022,18 +1022,21 @@ struct Runtime::Impl {
     static int policy_code(const std::string& p){if(p=="lru")return 0;if(p=="scored")return 1;need(p=="auto","--tier-policy must be lru, scored or auto");return 2;}
     static std::string read_small(const std::filesystem::path& f){std::error_code ec;const auto n=std::filesystem::file_size(f,ec);need(!ec&&n<=(64ULL<<20),("placement input missing or over 64 MiB: "+f.string()).c_str());
         std::ifstream in(f,std::ios::binary);std::string s(std::size_t(n),'\0');in.read(s.data(),std::streamsize(n));need(bool(in),("cannot read "+f.string()).c_str());return s;}
-    std::vector<std::uint32_t> placement_order(){
+    std::vector<std::uint32_t> placement_order(std::uint64_t stride, strix::tier::Evict eviction){
         placement=Json::object();std::vector<std::uint32_t> res;std::vector<std::uint64_t> counts;std::uint64_t tokens=0;
         if(dopt.expert_residency!="none"){residency_path=dopt.expert_residency.empty()?std::filesystem::path(dopt.unit_file+".residency"):std::filesystem::path(dopt.expert_residency);
             std::error_code ec;if(std::filesystem::exists(residency_path,ec))try{res=parse_residency(read_small(residency_path),model_hash);}
                 catch(const std::exception& e){placement.set("residency_ignored",std::string(e.what()));res.clear();}}
-        for(std::size_t pos=0;!dopt.expert_routes.empty();){const auto next=dopt.expert_routes.find(',',pos);
+        const bool cost=dopt.expert_routes.rfind("cost-v1:",0)==0;
+        if(cost)need(eviction!=strix::tier::Evict::lru,"cost-v1 requires scored or auto tier policy");
+        for(std::size_t pos=0;!cost&&!dopt.expert_routes.empty();){const auto next=dopt.expert_routes.find(',',pos);
             const auto one=dopt.expert_routes.substr(pos,next==std::string::npos?std::string::npos:next-pos);if(!one.empty())tokens+=count_routes(read_small(one),counts);
             if(next==std::string::npos)break;pos=next+1;}
         const unsigned uniform_layers=tokens?fill_unobserved_layers(counts):0u; // e.g. the MTP layer of a prefill census
         auto order=seed_order(res,counts);
+        if(cost)::strix::exec::ts_policy::rank_cost(order,res.size(),stride,read_small(dopt.expert_routes.substr(8)));
         placement.set("residency_file",residency_path.string());placement.set("residency_keys",std::uint64_t(res.size()));placement.set("routes_files",dopt.expert_routes);placement.set("routes_tokens",tokens);placement.set("routes_uniform_layers",std::uint64_t(uniform_layers));
-        placement.set("order",std::string(res.empty()?"":"residency of the previous run, then ")+(tokens?"route counts, then ":"")+"expert-major round-robin across all routed layers");
+        placement.set("order",std::string(res.empty()?"":"residency of the previous run, then ")+(cost?"cost-v1 avoided stall time, then ":tokens?"route counts, then ":"")+"expert-major round-robin across all routed layers");
         return order;}
     std::string save_residency(){
         if(!ts_tier||residency_path.empty())return "";const auto keys=ts_tier->api->residency();if(keys.empty())return "";

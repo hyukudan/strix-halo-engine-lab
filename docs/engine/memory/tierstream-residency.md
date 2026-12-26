@@ -50,8 +50,35 @@ write v2. A seed affects placement only and contains no model weights.
   accept `layer_offset` and slice static recipe `layer_weights` with `slice_layer_weights` when
   leading layers are omitted into a compacted `RaggedExpertBank`.
 - **GLM `disk_queue=auto`** (`src/cuda/models/glm/producer/disk_queue.hpp`): `auto_disk_queue_bound`
-  computes `clamp(6 * L, 8, 24)` (where `L` is the number of read locations: unit file plus
+  reserves `clamp(6 * L, 8, 24)` (where `L` is the number of read locations: unit file plus
   `--weight-dirs` entries), capped by the staging buffer count when nonzero.
+
+  This is a planning allowance. GLM probes `ts_budget_in_dg_library` with the final
+  descriptor and directories before open and refuses an unbudgeted depth. Shared
+  rows also probe AUTO for disk landings, including primary-only layouts. A
+  landing requires at least two readers. Explicit depths from the existing
+  resolver (`STRIX_TIERSTREAM_DISK_QUEUE`, then CLI precedence) bypass AUTO.
+
+## GLM placement and cache telemetry
+
+The default placement keeps the existing routes census and residency ordering.
+With scored or auto eviction, `--expert-routes cost-v1:placement.txt` selects
+experimental EXACT startup admission. Each non-comment line gives a unique
+flattened key, prefill heat, decode heat and estimated bytes per second.
+Heat is nonnegative. Blank lines and lines beginning with `#` are ignored.
+The saved residency prefix stays first. Remaining keys sort by descending
+`unit_bytes / bandwidth * (decode + prefill / (1 + prefill))`, with zero
+for missing keys and round-robin ties. At equal cost a sweep contributes
+less than one decode hit. This changes initial placement only. Live victim
+selection remains with the resolved library policy. Device identity is pending.
+
+GLM interval and since-open diagnostic ratios use promoted / issued
+(`landing_precision`) and late / promoted (`late_ratio`). A zero denominator
+or missing evidence gives JSON null. For a key trace, `transfer_amplification`
+divides H2D bytes by demanded miss bytes counted once per key in the window.
+`thrash_rate_k` counts evictions followed by demand within `thrash_k` passes
+(inclusive) divided by all window evictions. Reuse consumes the eviction.
+Aggregate stats lack these key events, so both trace metrics remain null there.
 
 ## Runtime policy (`[tierstream.policy]`)
 

@@ -36,7 +36,7 @@ struct DecodeOptions {
     // a device victim with no free pinned block goes to its file with no D2H copy and displaces no
     // pinned unit). Placement / IO only: same bytes. Unset = regime: queue-1 plan, then auto only when
     // three-tier with at least 70 % of routed units on file. 0 = explicit auto at any file share.
-    // Auto bills auto_disk_queue_bound readers; if they fit, the open passes TS_DG_DISK_QUEUE_AUTO, else 1.
+    // Auto bills auto_disk_queue_bound readers; if they fit, the binding probes TS_DG_DISK_QUEUE_AUTO, else 1.
     unsigned tier_disk_queue=disk_queue_regime;bool tier_clean_evict=false;
     bool tier_disk_queue_cli=false;
     // Two-stage file prefetch (tierstream dg_landing_*): predictions of file-homed units are read into
@@ -161,7 +161,7 @@ inline std::string row_kernels_name(const DecodeOptions& d){
 inline unsigned disk_bounce_readers(const DecodeOptions& d){return d.tier_disk_queue!=disk_queue_regime&&d.tier_disk_queue>1?d.tier_disk_queue:0;}
 // Explicit or regime auto: readers billed only when the plan is three-tier (0 = none: a numeric queue,
 // or fewer than two staging buffers), and the queue an open passes from the readers its plan billed
-// (0 = the library's auto, which never exceeds them: auto_disk_queue_bound for these read locations).
+// (0 = library auto, checked against the reservation before open).
 inline unsigned disk_auto_readers(const DecodeOptions& d){const unsigned q=auto_disk_queue_bound(d.weight_dirs,d.tier_staging);return (d.tier_disk_queue&&d.tier_disk_queue!=disk_queue_regime)||q<2?0:q;}
 inline strix::tier::TierPolicy resolve_glm_tier_policy(const DecodeOptions& d){
     strix::tier::TierPolicy defaults{};
