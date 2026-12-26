@@ -364,6 +364,13 @@ TierPolicy resolve(const model_description::ModelDescription& model, const Overr
     if (p.disk_queue) check_range(*p.disk_queue, 1U, 64U, "disk_queue");
     check_range(p.winpf.prior_layers, 0U, 64U, "winpf.prior_layers");
     check_prob(p.winpf.prior_pmin, "winpf.prior_pmin");
+    if (p.heat_half_life_decode)
+        check_range(*p.heat_half_life_decode, 1U, std::numeric_limits<unsigned>::max(), "heat_half_life_decode");
+    if (p.heat_half_life_prefill)
+        check_range(*p.heat_half_life_prefill, 1U, std::numeric_limits<unsigned>::max(), "heat_half_life_prefill");
+    if (p.hysteresis_ratio) check_prob(*p.hysteresis_ratio, "hysteresis_ratio");
+    if (p.landing_deadline_margin) check_prob(*p.landing_deadline_margin, "landing_deadline_margin");
+    if (p.topic_shift_threshold) check_prob(*p.topic_shift_threshold, "topic_shift_threshold");
 
     // 2. Apply TOML [tierstream.policy] and [tierstream.policy.winpf].
     if (const auto* policy_val = model.find("tierstream.policy")) {

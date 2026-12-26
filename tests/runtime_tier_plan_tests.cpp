@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -44,6 +45,26 @@ static void transport_policy_tests() {
     const auto base = parse_policy("");
     require(!base.heat_half_life_decode && !base.heat_half_life_prefill && !base.hysteresis_ratio &&
             !base.landing_deadline_margin && !base.topic_shift_threshold);
+    const auto empty = strix::model_description::parse("");
+    for (auto field : {&TierPolicy::heat_half_life_decode, &TierPolicy::heat_half_life_prefill}) {
+        TierPolicy defaults;
+        defaults.*field = 0U;
+        rejects([&] { (void)resolve(empty, {}, defaults); });
+        defaults.*field = 1U;
+        (void)resolve(empty, {}, defaults);
+    }
+    for (auto field : {&TierPolicy::hysteresis_ratio, &TierPolicy::landing_deadline_margin,
+                       &TierPolicy::topic_shift_threshold}) {
+        TierPolicy defaults;
+        for (float value : {-0.1f, 1.1f, std::nanf(""), std::numeric_limits<float>::infinity()}) {
+            defaults.*field = value;
+            rejects([&] { (void)resolve(empty, {}, defaults); });
+        }
+        for (float value : {0.0f, 1.0f}) {
+            defaults.*field = value;
+            (void)resolve(empty, {}, defaults);
+        }
+    }
     const auto hints = parse_policy(R"(
 heat_half_life_decode = 64
 heat_half_life_prefill = 8

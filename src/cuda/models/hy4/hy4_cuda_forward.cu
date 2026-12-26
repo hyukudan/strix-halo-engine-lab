@@ -679,8 +679,13 @@ struct Hy4CudaForward::Impl {
         // Promote compact int4_g128 DFly2 draft head under FAST/TURBO (lossless under greedy verify;
         // rollback via STRIX_HY4_DFLY_INT4_HEAD=0; EXACT keeps default false).
         LoaderOptions loader_opts = opts.loader;
-        loader_opts.nvfp4_dense = ::strix::envcfg::strict_flag(
-            "STRIX_HY4_CUDA_NVFP4_DENSE", opts.prefill_tier == ::strix::exec::PrefillTier::turbo);
+        check_cuda(cudaSetDevice(opts.loader.device_index), "cudaSetDevice");
+        const bool default_nvfp4 = loader_opts.nvfp4_dense ||
+            (opts.prefill_tier == ::strix::exec::PrefillTier::turbo && cc::nvfp4_supported());
+        loader_opts.nvfp4_dense = ::strix::envcfg::strict_flag("STRIX_HY4_CUDA_NVFP4_DENSE", default_nvfp4);
+        const char* nvfp4_env = ::strix::envcfg::lookup_unrecorded("STRIX_HY4_CUDA_NVFP4_DENSE");
+        loader_opts.nvfp4_dense_implicit = loader_opts.nvfp4_dense && !opts.loader.nvfp4_dense &&
+                                           (!nvfp4_env || !*nvfp4_env);
         if (::strix::exec::prefill_tier_admits_bit_changing(opts.prefill_tier)) {
             loader_opts.dfly_int4_head = true;
         }
@@ -689,7 +694,6 @@ struct Hy4CudaForward::Impl {
             throw std::runtime_error(
                 "hy4 cuda forward: STRIX_HY4_MOE_SPLIT_SCALES=1 is not yet supported by 68 B/group MoE kernels");
         }
-        check_cuda(cudaSetDevice(opts.loader.device_index), "cudaSetDevice");
         check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
 
         cfg = scaffold->config();
@@ -814,6 +818,7 @@ struct Hy4CudaForward::Impl {
     }
 
     ~Impl() {
+        (void)cudaSetDevice(opts.loader.device_index);
         stop_engram_worker();
         if (engram_copy_stream) {
             (void)cudaStreamSynchronize(engram_copy_stream);
@@ -1669,6 +1674,7 @@ struct Hy4CudaForward::Impl {
                 cand_rows, max_in, max_q8, prefill_policy.q8_imma_enabled);
             bytes += static_cast<std::uint64_t>(sp.total_bytes);
         }
+        bytes += scaffold->summary().nvfp4_workspace_bytes;
         if (scaffold->has_dfly()) bytes += 96ULL << 20U;
         return bytes;
     }
@@ -2899,7 +2905,7 @@ struct Hy4CudaForward::Impl {
 
     static cc::DenseWeight compact_weight(const DeviceTensor* t, std::uint32_t in, std::uint32_t out) {
         if (t->dims[0] != in || t->dims[1] != out) throw std::runtime_error("Hy4 NVFP4 shape: " + t->name);
-        return {t->nvfp4_data, cc::WeightFormat::nvfp4, out, in, t->nvfp4_scale};
+        return {t->nvfp4_data, cc::WeightFormat::nvfp4, out, in, t->nvfp4_scale, t->nvfp4_splits};
     }
 
     bool linear_q8_single(const DeviceTensor* tw, const float* x, float* y,
@@ -3376,7 +3382,9 @@ struct Hy4CudaForward::Impl {
 
     bool direct_q8_qt(const Hy4CudaLayerWeights& lw, std::uint32_t rows) const {
         // Keep quantized activation routes on their original arithmetic.
-        return !(rows == 1U && r1_dp4a_enabled) &&
+        return cfg.qk_nope <= 512U && lw.attn_k_b &&
+               (lw.attn_k_b->encoding == TensorEncoding::q8_0 || lw.attn_k_b->ggml_type == 8U) &&
+               !(rows == 1U && r1_dp4a_enabled) &&
                !can_prefill_head_q8_imma(rows, lw.heads, cfg.qk_nope, cfg.kv_lora) &&
                (reinterpret_cast<std::uintptr_t>(lw.attn_k_b->data) & 15U) == 0U;
     }
