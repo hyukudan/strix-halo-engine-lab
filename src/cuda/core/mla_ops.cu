@@ -69,6 +69,17 @@ __global__ __launch_bounds__(256) void broadcast_4stream_kernel(
 
 constexpr unsigned kRmsThreads = 256U;
 
+__device__ __forceinline__ float row_inverse_rms(
+    const float* xr, std::uint32_t width, float eps, float (&sums)[kRmsThreads]) {
+    float a = 0.0F;
+    for (std::uint32_t i = threadIdx.x; i < width; i += kRmsThreads) {
+        const float v = xr[i];
+        a = __fmaf_rn(v, v, a);
+    }
+    const float ss = ::strix::ops::norm::lds_halving_sum<kRmsThreads>(sums, a);
+    return 1.0F / ::strix::numeric::declared_sqrt(ss / static_cast<float>(width) + eps);
+}
+
 template <bool StoreA8 = false>
 __global__ __launch_bounds__(kRmsThreads) void rmsnorm_bf16_double_kernel(
     const float* __restrict__ x, std::uint32_t in_stride, const float* __restrict__ gain,
@@ -79,13 +90,7 @@ __global__ __launch_bounds__(kRmsThreads) void rmsnorm_bf16_double_kernel(
     const float* xr = x + static_cast<std::size_t>(r) * in_stride;
     float* yr = y ? (y + static_cast<std::size_t>(r) * out_stride) : nullptr;
 
-    float a = 0.0F;
-    for (std::uint32_t i = threadIdx.x; i < width; i += kRmsThreads) {
-        const float v = xr[i];
-        a = __fmaf_rn(v, v, a);
-    }
-    const float ss = ::strix::ops::norm::lds_halving_sum<kRmsThreads>(sums, a);
-    const float rr = 1.0F / ::strix::numeric::declared_sqrt(ss / static_cast<float>(width) + eps);
+    const float rr = row_inverse_rms(xr, width, eps, sums);
     const bool has_gain = (gain != nullptr);
     if constexpr (StoreA8) {
         const std::uint32_t warp = threadIdx.x >> 5U;
@@ -108,6 +113,43 @@ __global__ __launch_bounds__(kRmsThreads) void rmsnorm_bf16_double_kernel(
 }
 
 // ---- 3. Interleaved BF16 RoPE --------------------------------------------------------------------------------------
+
+__device__ __forceinline__ float2 rotate_bf16(float a, float b, float c, float s) {
+    const float ac = a * c;
+    const float bs = b * s;
+    const float as = a * s;
+    const float bc = b * c;
+    const float out0 = ::strix::numeric::round_to_bf16(ac - bs);
+    const float out1 = ::strix::numeric::round_to_bf16(as + bc);
+    return make_float2(out0, out1);
+}
+
+template<bool Rope>
+__global__ __launch_bounds__(kRmsThreads) void norm_store_bf16_kernel(
+    const float* x, const float* gain, std::uint16_t* dst, std::uint32_t width, float eps,
+    std::uint32_t pairs, const float* cos_table, const float* sin_table,
+    std::uint32_t pos0, std::uint32_t ring_slots, const std::uint32_t* d_pos0) {
+    __shared__ float sums[kRmsThreads];
+    const unsigned pos = (d_pos0 ? *d_pos0 : pos0) + blockIdx.x;
+    const unsigned stride = width + 2U * pairs;
+    const float* xr = x + static_cast<std::size_t>(blockIdx.x) * stride;
+    auto* out = dst + static_cast<std::size_t>(ring_slots ? pos % ring_slots : pos) * stride;
+    const float rr = row_inverse_rms(xr, width, eps, sums);
+    for (unsigned i = threadIdx.x; i < width; i += kRmsThreads) {
+        const float v = ::strix::ops::norm::finish<::strix::ops::norm::OutputForm::bf16_double>(
+            xr[i] * rr, gain ? gain[i] : 1.0F, gain != nullptr);
+        out[i] = f32_to_bf16_u16(v);
+    }
+    if constexpr (Rope) {
+        for (unsigned i = threadIdx.x; i < pairs; i += kRmsThreads) {
+            const auto t = static_cast<std::size_t>(pos) * pairs + i;
+            const unsigned j = width + 2U * i;
+            const auto v = rotate_bf16(xr[j], xr[j + 1U], cos_table[t], sin_table[t]);
+            out[j] = f32_to_bf16_u16(v.x);
+            out[j + 1U] = f32_to_bf16_u16(v.y);
+        }
+    }
+}
 
 __global__ __launch_bounds__(256) void rope_interleaved_bf16_kernel(
     float* __restrict__ x, std::uint32_t rows, std::uint32_t heads,
@@ -133,12 +175,7 @@ __global__ __launch_bounds__(256) void rope_interleaved_bf16_kernel(
     float* ptr = x + static_cast<std::size_t>(r) * row_stride + static_cast<std::size_t>(h) * head_stride + dim_offset;
     const float a = ptr[2U * p];
     const float b = ptr[2U * p + 1U];
-    const float ac = a * c;
-    const float bs = b * s;
-    const float as = a * s;
-    const float bc = b * c;
-    const float out0 = ::strix::numeric::round_to_bf16(ac - bs);
-    const float out1 = ::strix::numeric::round_to_bf16(as + bc);
+    const auto [out0, out1] = rotate_bf16(a, b, c, s);
     if (dst_bf16 != nullptr) {
         std::uint16_t* dptr = dst_bf16 + static_cast<std::size_t>(r) * dst_row_stride +
                               static_cast<std::size_t>(h) * dst_head_stride + dst_dim_offset + 2U * p;
@@ -615,7 +652,7 @@ __global__ __launch_bounds__(kHeadQ8Warps * 32U) void head_q8_linear_f32_fast_ke
     const std::uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
     std::uint32_t rows, std::uint32_t heads, std::uint32_t head_in, std::uint32_t head_out,
     std::uint32_t x_row_stride, std::uint32_t x_head_stride,
-    std::uint32_t y_row_stride, std::uint32_t y_head_stride, bool round_bf16) {
+    std::uint32_t y_row_stride, std::uint32_t y_head_stride, bool round_bf16, std::uint16_t* dst_bf16) {
     constexpr unsigned kCtaRows = kHeadQ8Warps * RowsPerWarp;
     constexpr unsigned kMaxStageBytes = kCtaRows * (HeadMaxElems / 32U) * 34U;
     __shared__ __align__(16) std::uint8_t stage[kMaxStageBytes];
@@ -698,7 +735,10 @@ __global__ __launch_bounds__(kHeadQ8Warps * 32U) void head_q8_linear_f32_fast_ke
                 float v = warp_sum(acc[r]);
                 if (lane == 0U) {
                     if (round_bf16) v = ::strix::numeric::round_to_bf16(v);
-                    y[static_cast<std::size_t>(r) * y_row_stride + static_cast<std::size_t>(h) * y_head_stride + o] = v;
+                    const auto idx = static_cast<std::size_t>(r) * y_row_stride +
+                                     static_cast<std::size_t>(h) * y_head_stride + o;
+                    if (dst_bf16) dst_bf16[idx] = f32_to_bf16_u16(v);
+                    else y[idx] = v;
                 }
             }
         }
@@ -1035,27 +1075,24 @@ __global__ __launch_bounds__(Warps * 32U) void mla_attn_split_multirow_kernel(
     }
 
     constexpr std::uint32_t kMlaSplitChunk = 64U;
-    const std::uint32_t chunk = (num_splits == 1U)
-        ? u_total
-        : ((u_total <= num_splits * kMlaSplitChunk) ? kMlaSplitChunk : ((u_total + num_splits - 1U) / num_splits));
-    const std::uint32_t t_begin = sp * chunk;
-    const std::uint32_t t_end = (t_begin + chunk < u_total) ? (t_begin + chunk) : u_total;
-
+    const bool swa = window != 0U && !(sparse_lists && shared_sparse_list);
+    // Match the single-row split schedule, including when max_splits caps the grid.
+    // Both endpoints advance monotonically. Stage the union, then mask per warp.
+    auto split_range = [&](std::uint32_t row) {
+        const std::uint32_t end = pos0 + row + 1U;
+        const std::uint32_t count = swa ? min(end, window) : u_total;
+        const std::uint32_t offset = swa ? end - count - u_begin : 0U;
+        const std::uint32_t chunk = num_splits == 1U ? count :
+            (count <= num_splits * kMlaSplitChunk ? kMlaSplitChunk : (count + num_splits - 1U) / num_splits);
+        return make_uint2(offset + min(sp * chunk, count), offset + min((sp + 1U) * chunk, count));
+    };
+    const std::uint32_t t_begin = split_range(0U).x;
+    const std::uint32_t t_end = split_range(rows - 1U).y;
     const bool valid = (h < heads) && (r < rows);
-    std::uint32_t r_min_t = 0U;
-    std::uint32_t r_max_t = 0U;
-    if (sparse_lists != nullptr && shared_sparse_list) {
-        r_min_t = 0U;
-        r_max_t = base_sparse_cnt + r + 1U;
-    } else if (window != 0U) {
-        const std::uint32_t pos = pos0 + r;
-        const std::uint32_t wb = (pos + 1U > window) ? (pos + 1U - window) : 0U;
-        r_min_t = wb - u_begin;
-        r_max_t = (pos + 1U) - u_begin;
-    } else {
-        r_min_t = 0U;
-        r_max_t = pos0 + r + 1U;
-    }
+    const uint2 range = split_range(r);
+    const std::uint32_t r_min_t = range.x;
+    const std::uint32_t r_max_t = swa ? range.y :
+        ((sparse_lists && shared_sparse_list) ? base_sparse_cnt : pos0) + r + 1U;
 
     if (t_begin >= t_end) {
         if (num_splits > 1U && valid) {
@@ -2996,15 +3033,23 @@ __global__ __launch_bounds__(32) void sigmoid_route_select_ascending_kernel(
         }
     }
 
-    std::uint32_t chosen[32];
-    float chosen_score[32];
+    __shared__ std::uint32_t chosen[32];
+    __shared__ float chosen_score[32];
     for (std::uint32_t k = 0U; k < top_k; ++k) {
         const std::uint32_t pick = ::strix::cuda::core::ordered_route_pick(key, experts, taken, lane);
         const std::uint32_t owner = pick & 31U;
         const std::uint32_t slot = pick >> 5U;
-        const float sc = __shfl_sync(kFullMask, score[slot], static_cast<int>(owner));
-        chosen[k] = pick;
-        chosen_score[k] = sc;
+        // Constant indices keep the per-lane scores out of local memory.
+        float selected = score[0];
+#pragma unroll
+        for (unsigned t = 1U; t < kMaxRouterPerLane; ++t) {
+            if (slot == t) selected = score[t];
+        }
+        const float sc = __shfl_sync(kFullMask, selected, static_cast<int>(owner));
+        if (lane == 0U) {
+            chosen[k] = pick;
+            chosen_score[k] = sc;
+        }
         if (owner == lane) taken |= (1U << slot);
     }
 
@@ -3133,6 +3178,26 @@ cudaError_t enqueue_add_bf16(const float* a, const float* b, float* out, std::si
     return cudaGetLastError();
 }
 
+cudaError_t enqueue_ckv_norm_rope_store_bf16(
+    const float* x, const float* gain, std::uint16_t* dst, std::uint32_t rows, std::uint32_t width, float eps,
+    std::uint32_t pairs, const float* cos_table, const float* sin_table,
+    std::uint32_t pos0, std::uint32_t ring_slots, cudaStream_t stream, const std::uint32_t* d_pos0) {
+    if (!x || !dst || !rows || !width || (ring_slots && rows > ring_slots)) return cudaErrorInvalidValue;
+    if (!pairs || !cos_table || !sin_table || pairs > (UINT32_MAX - width) / 2U) return cudaErrorInvalidValue;
+    norm_store_bf16_kernel<true><<<rows, kRmsThreads, 0, stream>>>(
+        x, gain, dst, width, eps, pairs, cos_table, sin_table, pos0, ring_slots, d_pos0);
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_ik_norm_store_bf16(
+    const float* x, const float* gain, std::uint16_t* dst, std::uint32_t rows, std::uint32_t width, float eps,
+    std::uint32_t pos0, std::uint32_t ring_slots, cudaStream_t stream, const std::uint32_t* d_pos0) {
+    if (!x || !dst || !rows || !width || (ring_slots && rows > ring_slots)) return cudaErrorInvalidValue;
+    norm_store_bf16_kernel<false><<<rows, kRmsThreads, 0, stream>>>(
+        x, gain, dst, width, eps, 0U, nullptr, nullptr, pos0, ring_slots, d_pos0);
+    return cudaGetLastError();
+}
+
 cudaError_t enqueue_store_bf16_rows(const float* src, std::uint32_t src_stride, std::uint16_t* dst,
                                     std::uint32_t rows, std::uint32_t width, std::uint32_t pos0,
                                     std::uint32_t ring_slots, cudaStream_t stream,
@@ -3227,29 +3292,32 @@ cudaError_t enqueue_head_q8_linear_f32(const std::uint8_t* w, const float* x, fl
                                        std::uint32_t head_in, std::uint32_t head_out,
                                        std::uint32_t x_row_stride, std::uint32_t x_head_stride,
                                        std::uint32_t y_row_stride, std::uint32_t y_head_stride,
-                                       bool round_bf16, cudaStream_t stream) {
-    if (!w || !x || !y || rows == 0U || heads == 0U || head_in == 0U || (head_in % 32U) != 0U || head_out == 0U) {
+                                       bool round_bf16, cudaStream_t stream, std::uint16_t* dst_bf16) {
+    if (!w || !x || ((y == nullptr) == (dst_bf16 == nullptr)) || rows == 0U || heads == 0U || head_in == 0U || (head_in % 32U) != 0U || head_out == 0U) {
         return cudaErrorInvalidValue;
     }
     const bool w_aligned16 = (reinterpret_cast<std::uintptr_t>(w) & 15U) == 0U;
     const bool fast_small = w_aligned16 && (head_in <= 256U) && ((head_out % (kHeadQ8Warps * 2U)) == 0U);
     const bool fast_med = !fast_small && w_aligned16 && (head_in <= 512U) && ((head_out % kHeadQ8Warps) == 0U);
+    if (dst_bf16 && !fast_small && !fast_med) return cudaErrorNotSupported;
     const dim3 grid_fast_small(head_out / (kHeadQ8Warps * 2U), heads);
     const dim3 grid_std((head_out + kHeadQ8Warps - 1U) / kHeadQ8Warps, heads);
 
     for (std::uint32_t r0 = 0U; r0 < rows; r0 += 8U) {
         const std::uint32_t nr = (rows - r0 < 8U) ? (rows - r0) : 8U;
         const float* xr = x + static_cast<std::size_t>(r0) * x_row_stride;
-        float* yr = y + static_cast<std::size_t>(r0) * y_row_stride;
+        const auto offset = static_cast<std::size_t>(r0) * y_row_stride;
+        float* yr = y ? y + offset : nullptr;
+        auto* dr = dst_bf16 ? dst_bf16 + offset : nullptr;
         auto launch_r = [&]<int NR>() {
             if (fast_small) {
                 head_q8_linear_f32_fast_kernel<NR, 256U, 2U><<<grid_fast_small, kHeadQ8Warps * 32U, 0, stream>>>(
                     w, xr, yr, static_cast<std::uint32_t>(NR), heads, head_in, head_out,
-                    x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16);
+                    x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16, dr);
             } else if (fast_med) {
                 head_q8_linear_f32_fast_kernel<NR, 512U, 1U><<<grid_std, kHeadQ8Warps * 32U, 0, stream>>>(
                     w, xr, yr, static_cast<std::uint32_t>(NR), heads, head_in, head_out,
-                    x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16);
+                    x_row_stride, x_head_stride, y_row_stride, y_head_stride, round_bf16, dr);
             } else {
                 head_q8_linear_f32_kernel<NR><<<grid_std, kHeadQ8Warps * 32U, 0, stream>>>(
                     w, xr, yr, static_cast<std::uint32_t>(NR), heads, head_in, head_out,
@@ -3346,12 +3414,8 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
         }
     }
     if (!p.out) return cudaErrorInvalidValue;
-    // Keep sliding-window wrapping rows (and d_pos0 SWA graphs) on mla_attn_split_kernel so 64-key split
-    // boundaries stay row-invariant (0-ULP vs R=1) across window wraparound.
-    const bool swa_wraps =
-        (p.window != 0U) && ((p.d_pos0 != nullptr) || (p.pos0 + p.rows - 1U >= p.window));
     const bool shared_kv_multirow = (p.positions == nullptr) && (p.slot_ids == nullptr) &&
-                                    !swa_wraps && (p.rows >= 2U) && (p.rows <= 8U) &&
+                                    (p.rows >= 2U) && (p.rows <= 8U) &&
                                     (p.sparse_lists == nullptr || p.shared_sparse_list);
 
     constexpr std::uint32_t kMlaSplitChunk = 64U;
@@ -3375,11 +3439,10 @@ cudaError_t enqueue_mla_attention(const MlaAttentionParams& p, cudaStream_t stre
         const std::uint32_t sparse_bound = p.shared_sparse_list ? (p.list_stride + p.rows) : p.list_stride;
         max_kv = (p.d_pos0 != nullptr && p.split_max_kv != 0U) ? std::min(sparse_bound, p.split_max_kv) : sparse_bound;
     } else if (p.window != 0U) {
-        const std::uint32_t eff_win = shared_kv_multirow ? (p.window + p.rows - 1U) : p.window;
         if (p.d_pos0 != nullptr && p.split_max_kv == 0U && p.max_pos == 0U) {
-            max_kv = eff_win;
+            max_kv = p.window;
         } else {
-            max_kv = std::min(max_kv, eff_win);
+            max_kv = std::min(max_kv, p.window);
         }
     }
 
