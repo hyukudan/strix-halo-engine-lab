@@ -9,6 +9,7 @@
 #include "strix/qwen35/iu4_draft_head.hpp"
 #include "strix/session/embed_rows.hpp"
 #include "strix/spec/draft/draft_rows.hpp"
+#include "strix/spec/mtp/mtp_logits.hpp"
 
 namespace strix::qwen35 {
 
@@ -322,6 +323,23 @@ void HipEngine::Impl::draft_rows_sync() {
     drows->mark_materialised();
 }
 
+bool HipEngine::mtp_logits_available() const {
+    // Split draft ranks exchange picks only.
+    return !(p_->tp.on && p_->tp.split_draft);
+}
+
+void HipEngine::read_mtp_logits(const MtpOut& out, std::uint32_t row, std::vector<float>& logits,
+                                std::vector<std::uint32_t>& ids) const {
+    const auto pitch = p_->drows ? p_->dcols : p_->V;
+    spec::read_mtp_row(out.logits, out.logits_rows, row, pitch, p_->drows, logits, ids,
+                       [&](const float* src, float* dst, std::size_t count) {
+        p_->materialize_logits(out.logits);
+        HK(hipMemcpyAsync(dst, src, count * sizeof(float), hipMemcpyDeviceToHost, p_->stream));
+        HK(hipStreamSynchronize(p_->stream));
+        p_->pick.check("read_mtp_logits");
+    });
+}
+
 HipMtpOut HipEngine::Impl::mtp_run(const std::uint32_t* next_tokens, const float* hidden_dev, unsigned n, unsigned pos0, bool want_top) {
     if (!mtp.ok) throw std::runtime_error("mtp_forward: no MTP tensors loaded");
     if (n < 1U || n > kMaxRows) throw std::invalid_argument("mtp_forward: rows must be 1..16");
@@ -430,6 +448,7 @@ HipMtpOut HipEngine::Impl::mtp_layer(const int* ids, const float* hidden_dev, un
     STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{mtp.mx, proj, mtp.mx}));
     rmsnorm(mtp.mx, mtp.shnorm, H, cfg.rms_eps, mtp.mxn, n, stream);  // mx (pre-norm block output) stays intact for 'pre'
     HipMtpOut o;
+    o.logits_rows = want_top ? n : 0U;
     if (want_top && drows) {  // draft-only subset head: the same IU4 bytes per column, compact out, ids mapped on the device
         draft_rows_sync();
         Tensor w = head;
