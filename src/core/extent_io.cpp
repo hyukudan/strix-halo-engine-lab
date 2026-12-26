@@ -84,21 +84,35 @@ struct Slab {
     std::size_t capacity = 0, length = 0;
     SlabState state = SlabState::FREE;
     ExtentTicket ticket{};
-    bool cancelled = false, writing = false;
+    bool cancelled = false, writing = false, locked = false;
     std::future<void> task;
 #ifdef STRIX_HAVE_LIBURING
     io_uring ring{};
     bool initialized = false, broken = false;
 #endif
 
-    void allocate(std::size_t bytes) {
-        data = static_cast<std::byte *>(::operator new(bytes, std::align_val_t{extent_page}));
+    void allocate(std::size_t bytes, ExtentStats &receipt) {
 #ifdef _WIN32
-        if (!VirtualLock(data, bytes))
+        void *mem = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!mem) throw std::system_error(os_error(), "extent slab alloc");
+        data = static_cast<std::byte *>(mem);
+        if (VirtualLock(data, bytes)) {
+            locked = true;
+            receipt.pinned = true;
+        } else if (!receipt.pin_fallback) {
+            receipt.pin_fallback = os_error();
+        }
 #else
-        if (mlock(data, bytes) != 0)
+        void *mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) throw std::system_error(os_error(), "extent slab alloc");
+        data = static_cast<std::byte *>(mem);
+        if (mlock(data, bytes) == 0) {
+            locked = true;
+            receipt.pinned = true;
+        } else if (!receipt.pin_fallback) {
+            receipt.pin_fallback = os_error();
+        }
 #endif
-            throw std::system_error(os_error(), "extent slab pin");
         capacity = bytes;
     }
     ~Slab() {
@@ -106,14 +120,15 @@ struct Slab {
 #ifdef STRIX_HAVE_LIBURING
         if (initialized) io_uring_queue_exit(&ring);
 #endif
-        if (capacity) {
+        if (data && capacity) {
 #ifdef _WIN32
-            VirtualUnlock(data, capacity);
+            if (locked) VirtualUnlock(data, capacity);
+            VirtualFree(data, 0, MEM_RELEASE);
 #else
-            munlock(data, capacity);
+            if (locked) munlock(data, capacity);
+            munmap(data, capacity);
 #endif
         }
-        ::operator delete(data, std::align_val_t{extent_page});
     }
 };
 
@@ -150,6 +165,7 @@ struct File {
     }
 #else
     int fd = -1;
+    bool direct_mode = false;
     ~File() {
         if (fd >= 0) close(fd);
     }
@@ -164,49 +180,60 @@ struct File {
         }
 #endif
         fd = ::open(path.c_str(), flags | O_CLOEXEC, 0600);
+        if (fd >= 0) direct_mode = direct;
         return fd >= 0;
     }
     void transfer(Slab &slab, std::uint64_t offset) const {
-        const auto pos = static_cast<off_t>(offset);
-        if (pos < 0 || static_cast<std::uint64_t>(pos) != offset) throw std::overflow_error("extent offset");
-        ssize_t done;
+        if (offset > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()) ||
+            slab.length > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()) - offset)
+            throw std::overflow_error("extent offset");
+        std::size_t total = 0;
+        while (total < slab.length) {
+            const std::size_t remaining = slab.length - total;
+            const std::uint64_t cur_offset = offset + total;
+            std::byte *cur_ptr = slab.data + total;
+            ssize_t done = 0;
 #ifdef STRIX_HAVE_LIBURING
-        if (slab.broken) throw std::runtime_error("extent queue unavailable after failure");
-        if (slab.initialized) {
-            auto &ring = slab.ring;
-            auto *entry = io_uring_get_sqe(&ring);
-            if (!entry) throw std::runtime_error("extent queue full");
-            const auto size = static_cast<unsigned>(slab.length);
-            if (slab.writing)
-                io_uring_prep_write(entry, fd, slab.data, size, offset);
-            else
-                io_uring_prep_read(entry, fd, slab.data, size, offset);
-            int result = io_uring_submit(&ring);
-            io_uring_cqe *completion = nullptr;
-            if (result == 1) {
-                do {
-                    result = io_uring_wait_cqe(&ring, &completion);
-                } while (result == -EINTR);
-            }
-            if (!completion) {
-                io_uring_queue_exit(&ring);
-                slab.initialized = false;
-                slab.broken = true;
-                throw std::system_error(result < 0 ? -result : EIO, std::generic_category(), "extent queue");
-            }
-            done = completion->res;
-            io_uring_cqe_seen(&ring, completion);
-            if (done < 0)
-                throw std::system_error(static_cast<int>(-done), std::generic_category(), "extent completion");
-        } else
+            if (slab.broken) throw std::runtime_error("extent queue unavailable after failure");
+            if (slab.initialized) {
+                auto &ring = slab.ring;
+                auto *entry = io_uring_get_sqe(&ring);
+                if (!entry) throw std::runtime_error("extent queue full");
+                const auto size = static_cast<unsigned>(remaining);
+                if (slab.writing)
+                    io_uring_prep_write(entry, fd, cur_ptr, size, cur_offset);
+                else
+                    io_uring_prep_read(entry, fd, cur_ptr, size, cur_offset);
+                int result = io_uring_submit(&ring);
+                io_uring_cqe *completion = nullptr;
+                if (result == 1) {
+                    do {
+                        result = io_uring_wait_cqe(&ring, &completion);
+                    } while (result == -EINTR);
+                }
+                if (!completion) {
+                    io_uring_queue_exit(&ring);
+                    slab.initialized = false;
+                    slab.broken = true;
+                    throw std::system_error(result < 0 ? -result : EIO, std::generic_category(), "extent queue");
+                }
+                done = completion->res;
+                io_uring_cqe_seen(&ring, completion);
+                if (done < 0)
+                    throw std::system_error(static_cast<int>(-done), std::generic_category(), "extent completion");
+            } else
 #endif
-        {
-            do {
-                done = slab.writing ? pwrite(fd, slab.data, slab.length, pos) : pread(fd, slab.data, slab.length, pos);
-            } while (done < 0 && errno == EINTR);
-            if (done < 0) throw std::system_error(os_error(), "extent transfer");
+            {
+                const auto pos = static_cast<off_t>(cur_offset);
+                do {
+                    done = slab.writing ? pwrite(fd, cur_ptr, remaining, pos) : pread(fd, cur_ptr, remaining, pos);
+                } while (done < 0 && errno == EINTR);
+                if (done < 0) throw std::system_error(os_error(), "extent transfer");
+            }
+            if (done == 0 || (direct_mode && (static_cast<std::size_t>(done) % extent_page != 0)))
+                throw std::runtime_error("short extent transfer");
+            total += static_cast<std::size_t>(done);
         }
-        if (static_cast<std::size_t>(done) != slab.length) throw std::runtime_error("short extent transfer");
     }
 #endif
 };
@@ -251,7 +278,7 @@ ExtentIo::ExtentIo(const std::filesystem::path &path, std::size_t slab_bytes, bo
     auto &stats = impl_->receipt;
     impl_->read_only = read_only;
     for (auto &slab : impl_->slabs)
-        slab.allocate(slab_bytes);
+        slab.allocate(slab_bytes, stats);
     stats.direct_requested = direct;
     if (direct) {
         stats.direct = impl_->file.open(path, true, read_only);

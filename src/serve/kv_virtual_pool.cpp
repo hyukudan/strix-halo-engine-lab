@@ -1,5 +1,9 @@
 #include "strix/session/kv_virtual_pool.hpp"
+#if __has_include("strix/crc32c.hpp")
 #include "strix/crc32c.hpp"
+#else
+#define STRIX_KV_STANDALONE_CRC32C 1
+#endif
 
 #include <algorithm>
 #include <climits>
@@ -8,6 +12,25 @@
 #include <stdexcept>
 
 namespace strix::session {
+#ifdef STRIX_KV_STANDALONE_CRC32C
+namespace crc32c {
+constexpr std::array<std::uint32_t, 256> make_table() noexcept {
+    std::array<std::uint32_t, 256> t{};
+    for (std::uint32_t i = 0; i < 256U; ++i) {
+        std::uint32_t c = i;
+        for (int k = 0; k < 8; ++k) c = (c & 1U) ? ((c >> 1U) ^ 0x82F63B78U) : (c >> 1U);
+        t[i] = c;
+    }
+    return t;
+}
+inline std::uint32_t compute(std::span<const std::byte> data) noexcept {
+    static constexpr auto table = make_table();
+    std::uint32_t crc = 0xFFFFFFFFU;
+    for (std::byte b : data) crc = table[(crc ^ static_cast<std::uint8_t>(b)) & 0xFFU] ^ (crc >> 8U);
+    return ~crc;
+}
+} // namespace crc32c
+#endif
 namespace {
 using Id = std::uint32_t;
 using Size = std::uint64_t;

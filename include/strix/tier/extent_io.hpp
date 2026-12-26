@@ -39,8 +39,8 @@ struct ExtentTicket {
     bool operator==(const ExtentTicket &) const = default;
 };
 struct ExtentStats {
-    bool direct_requested = false, direct = false, uring = false;
-    std::error_code direct_fallback, uring_fallback;
+    bool direct_requested = false, direct = false, uring = false, pinned = false;
+    std::error_code direct_fallback, uring_fallback, pin_fallback;
     std::uint64_t read_bytes = 0, written_bytes = 0, failed = 0, cancelled = 0;
 };
 
