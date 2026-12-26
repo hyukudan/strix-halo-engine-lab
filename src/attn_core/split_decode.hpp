@@ -38,6 +38,7 @@
 #include "strix/attn/decode_kv.hpp"
 #include "strix/attn/kv_bf16_window.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -56,6 +57,45 @@ constexpr cs::Form shadow_form(Read r) {
            : r == Read::k8v4 ? cs::Form::k8v4 : cs::Form::none;
 }
 inline constexpr unsigned threads = 256U, waves = threads / 32U;
+
+// Register DPP / permlanex16 lane exchange on gfx1151 wave32 (strix/hip_wave32_dpp.hpp); HIP shuffle on wave64
+// (e.g. gfx950) and every other ISA, preserving identical bits and butterfly order either way. DppExchange is named
+// explicitly because targets linking strix_hip_policy build with STRIX_DPP_REDUCE=0 by default.
+template <unsigned D>
+__device__ __forceinline__ float lane_xor(float x) {
+    return strix::hip_wave32_dpp::xor32<D, strix::hip_wave32_dpp::DppExchange>(x);
+}
+__device__ __forceinline__ float wave_max32(float x) {
+    x = fmaxf(x, lane_xor<16U>(x));
+    x = fmaxf(x, lane_xor<8U>(x));
+    x = fmaxf(x, lane_xor<4U>(x));
+    x = fmaxf(x, lane_xor<2U>(x));
+    return fmaxf(x, lane_xor<1U>(x));
+}
+__device__ __forceinline__ float wave_sum32(float x) {
+#pragma clang fp contract(off)
+    x += lane_xor<16U>(x);
+    x += lane_xor<8U>(x);
+    x += lane_xor<4U>(x);
+    x += lane_xor<2U>(x);
+    return x + lane_xor<1U>(x);
+}
+template <unsigned D, unsigned Group>
+__device__ __forceinline__ void xor_add_group(float (&s)[Group]) {
+#pragma clang fp contract(off)
+#pragma unroll
+    for (unsigned h = 0; h < Group; ++h)
+        s[h] += lane_xor<D>(s[h]);
+}
+template <unsigned D, unsigned Group, unsigned Count>
+__device__ __forceinline__ void xor_add_acc(float (&acc)[Group][Count]) {
+#pragma clang fp contract(off)
+#pragma unroll
+    for (unsigned h = 0; h < Group; ++h)
+#pragma unroll
+        for (unsigned e = 0; e < Count; ++e)
+            acc[h][e] += lane_xor<D>(acc[h][e]);
+}
 
 // K / V of one attention layer. `width` = kv_heads * Dim (row stride of the cache and of the shadow) for both forms.
 struct Kv {
@@ -197,11 +237,11 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
                     for (unsigned i = 0; i < per_lane; ++i)
                         s[h] = __builtin_fmaf(query[h][i], key[i], s[h]);
                 }
-#pragma unroll
-                for (unsigned o = 16U; o > 0U; o >>= 1U)
-#pragma unroll
-                    for (unsigned h = 0; h < Group; ++h)
-                        s[h] += __shfl_xor(s[h], int(o), 32);
+                xor_add_group<16U>(s);
+                xor_add_group<8U>(s);
+                xor_add_group<4U>(s);
+                xor_add_group<2U>(s);
+                xor_add_group<1U>(s);
                 if (lane == 0U)
 #pragma unroll
                     for (unsigned h = 0; h < Group; ++h)
@@ -215,18 +255,14 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
         float m = -INFINITY;
         for (unsigned j = lane; j < count; j += 32U)
             m = fmaxf(m, prob[h][j]);
-#pragma unroll
-        for (unsigned o = 16U; o > 0U; o >>= 1U)
-            m = fmaxf(m, __shfl_xor(m, int(o), 32));
+        m = wave_max32(m);
         float l = 0.0F;
         for (unsigned j = lane; j < count; j += 32U) {
             const float e = expf(prob[h][j] - m);
             prob[h][j] = e;
             l += e;
         }
-#pragma unroll
-        for (unsigned o = 16U; o > 0U; o >>= 1U)
-            l += __shfl_xor(l, int(o), 32);
+        l = wave_sum32(l);
         if (lane == 0U) {
             out[h] = m;
             out[Group + h] = l;
@@ -244,13 +280,9 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
             for (unsigned e = 0; e < per_lane; ++e)
                 acc[h][e] = 0.0F;
         accumulate_values<Group, Tile, per_lane, R, Custom, ValueBatch>(kv, begin, count, first, at, prob, acc);
-#pragma unroll
-        for (unsigned o = 4U; o <= 16U; o <<= 1U)
-#pragma unroll
-            for (unsigned h = 0; h < Group; ++h)
-#pragma unroll
-                for (unsigned e = 0; e < per_lane; ++e)
-                    acc[h][e] += __shfl_xor(acc[h][e], int(o), 32);
+        xor_add_acc<4U>(acc);
+        xor_add_acc<8U>(acc);
+        xor_add_acc<16U>(acc);
         if (lane < 4U)
 #pragma unroll
             for (unsigned h = 0; h < Group; ++h)
@@ -299,9 +331,7 @@ __global__ void __launch_bounds__(threads) merge_kernel(Args a, unsigned tiles_s
     float m = -INFINITY;
     for (unsigned t = threadIdx.x; t < count; t += threads)
         m = fmaxf(m, base[std::size_t(t) * stride + h]);
-#pragma unroll
-    for (unsigned o = 16U; o > 0U; o >>= 1U)
-        m = fmaxf(m, __shfl_xor(m, int(o), 32));
+    m = wave_max32(m);
     if (lane == 0U)
         red[wave] = m;
     __syncthreads();
@@ -315,9 +345,7 @@ __global__ void __launch_bounds__(threads) merge_kernel(Args a, unsigned tiles_s
         const float* pt = base + std::size_t(t) * stride;
         l += expf(pt[h] - M) * pt[Group + h];
     }
-#pragma unroll
-    for (unsigned o = 16U; o > 0U; o >>= 1U)
-        l += __shfl_xor(l, int(o), 32);
+    l = wave_sum32(l);
     if (lane == 0U)
         red[wave] = l;
     const unsigned d = slice * 32U + lane;
