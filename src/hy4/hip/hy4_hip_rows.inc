@@ -245,18 +245,22 @@ void linear_vrows_w(const std::uint8_t* weights, std::uint32_t type, const float
 // Same-input Q8_0 verify-row projections (each a rounded linear_vrows / linear_vrows_range call) in ONE launch per
 // <= 8-row window of the shared q8_rows::LinearGroupF32 / LinearGroupRowsF32<R>. Each part writes tight rows
 // [R][p.r.count] starting at p.y (no + p.r.first offset, matching linear_vrows_range). Returns false without launching
-// if any part cannot join the group (rot-lut, IU4, mixed/sliced Q6, non-Q8_0, unaligned count, or switch off).
+// if any part cannot join the group (rot-lut, mixed/sliced IU4, mixed Q6, non-Q8_0, unaligned count, or switch off).
 bool try_linear_group_vrows(const float* x, std::uint32_t width, std::uint32_t R,
                             std::initializer_list<GroupPart> parts) {
     if (!decode_fuse || !store_epilogue || !attn_group || !vr.attn_group || R == 0U || width % 32U != 0U ||
         parts.size() == 0U || parts.size() > strix::q8_rows::kMaxSegments || strix::q6p::iu4::tap_active())
         return false;
     std::array<strix::q8_rows::LinearGroupSegment, strix::q8_rows::kMaxSegments> segs{};
-    std::size_t count = 0U, with_q6 = 0U;
+    std::size_t count = 0U, with_q6 = 0U, with_iu4 = 0U;
     for (const auto& p : parts) {
         if (rot_dense.count(p.name) != 0U) return false;
         const auto& weight = t(p.name);
-        if (iu4.sources.count(weight.p) != 0U) return false;
+        if (iu4.sources.count(weight.p) != 0U) {
+            // The IU4 registry matches whole tensors by original address and row count.
+            if (p.r.first != 0U || p.r.count != p.outputs) return false;
+            ++with_iu4;
+        }
         if (weight.type != 8U || weight.dims.at(0) != width || weight.bytes != row_bytes(8U, width) * p.outputs ||
             p.r.first > p.outputs || p.r.count == 0U || p.r.count > p.outputs - p.r.first || p.r.count % 4U != 0U)
             return false;
@@ -264,6 +268,7 @@ bool try_linear_group_vrows(const float* x, std::uint32_t width, std::uint32_t R
         const auto seg_outputs = static_cast<std::uint32_t>(p.r.count);
         segs[count++] = {weight.p + row_bytes(8U, width) * p.r.first, seg_outputs, p.y, seg_outputs, nullptr, true};
     }
+    if (with_iu4 != 0U && with_iu4 != count) return false;
     if (with_q6 != 0U && with_q6 != count) return false;
     strix::q8_rows::launch_linear_group_rows_f32(std::span<const strix::q8_rows::LinearGroupSegment>(segs.data(), count),
                                                  width, x, R, s);
