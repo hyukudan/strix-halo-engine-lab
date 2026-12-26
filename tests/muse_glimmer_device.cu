@@ -8,6 +8,9 @@
 #endif
 #include "strix/exec/dense_step_device.hpp"
 #include "strix/exec/gqa_step_device.hpp"
+#if defined(__HIPCC__)
+#include "attn_core/split_gate.hpp"
+#endif
 #include "spec/dflash/packed_step.hpp"
 #include "strix/weight/formats/packed_four_device.hpp"
 #include <cmath>
@@ -755,7 +758,7 @@ int main() try {
     // scores, gates, a full prefix, and a sliding window across ring wrap.
     for (unsigned i=0; i<20*256; ++i)
         cache[i]=__float2half(float(int((i*37)%101)-50)/32.F);
-    auto* partial=buffer<float>(tokens*op::gate_workspace);
+    auto* partial=buffer<float>(tokens*strix::attn_core::split_decode::gate_workspace);
     auto* starts=buffer<unsigned>(tokens);
     for (unsigned window : {0U,4U}) {
         *pos=window ? 18 : 4;
@@ -771,9 +774,9 @@ int main() try {
         // Each committed row must see the same window and partition
         // boundaries as the corresponding row of a speculative block.
         for (unsigned r=0; r<tokens; ++r) starts[r]=*pos+r;
-        op::split_gate(query,gate,cache,pos,20,window,1,1,tokens,partial,stream);
+        strix::attn_core::split_decode::split_gate(query,gate,cache,pos,20,window,1,1,tokens,partial,stream);
         for (unsigned r=0; r<tokens; ++r)
-            op::split_gate(key+r*128,gate+r*128,cache,starts+r,20,window,1,1,1,partial,stream);
+            strix::attn_core::split_decode::split_gate(key+r*128,gate+r*128,cache,starts+r,20,window,1,1,1,partial,stream);
         check(hipStreamSynchronize(stream));
         for (unsigned i=0; i<tokens*128; ++i)
             if (query[i]!=key[i]) throw std::runtime_error("partitioned causal attention mismatch");
