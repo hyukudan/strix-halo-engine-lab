@@ -36,6 +36,10 @@ add_library(strix_qwen_cuda STATIC
 # Public headers reach shared src/ headers (strix/onfly_i4.hpp -> core/iu4_rows_plan.hpp), as strix_core exports.
 target_include_directories(strix_qwen_cuda PUBLIC include src src/cuda/models/qwen)
 target_link_libraries(strix_qwen_cuda PUBLIC strix-weight strix_nvfp4)
+if(TARGET strix_cuda_core_kernels)
+    target_link_libraries(strix_qwen_cuda PUBLIC strix_cuda_core_kernels)
+    target_compile_definitions(strix_qwen_cuda PRIVATE STRIX_QWEN_CUDA_DENSE_CORE=1)
+endif()
 # Tiered expert residency: the host planner/resolver and the CPU routed-expert executor (bitwise = the card's A8 chains).
 # Only the library targets are needed; the Qwen-only build has no strix_target_warnings, so a no-op stands in for it.
 if(NOT COMMAND strix_target_warnings)
