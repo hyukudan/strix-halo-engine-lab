@@ -169,7 +169,7 @@ model-kernel src/nemotron_cascade3/cuda/engine_decode.cu 7
 model-kernel src/nemotron_cascade3/cuda/engine_prefill.cu 5
 model-kernel src/nemotron_cascade3/cuda/quant_kernels.cu 29
 model-kernel src/nemotron_cascade3/hip/engine.hip 20
-model-kernel src/nemotron_cascade3/hip/engine_decode.hip 6
+model-kernel src/nemotron_cascade3/hip/engine_decode.hip 5
 model-kernel src/nemotron_cascade3/hip/engine_prefill.hip 16
 model-kernel src/nemotron_cascade3/hip/moe_iu4a4_turbo.hpp 1
 spin-wait apps/cuda_ds41_prefill_service_main.cu 1

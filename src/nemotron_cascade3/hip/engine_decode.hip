@@ -1,3 +1,4 @@
+#include "attn_core/split_decode.hpp"
 #include "engine_internal.hpp"
 
 #include <cmath>
@@ -506,140 +507,6 @@ __global__ __launch_bounds__(128) void kv_append_decode_kernel(const float* __re
     v_cache[dst_off] = c3_f32_to_bf16(qkv_f32[local_q_w + local_kv_w + idx]);
 }
 
-// NoPE GQA Attention decode kernel for C=1 (gfx1151 Wave32 DPP + coalesced BF16 loads).
-__global__ __launch_bounds__(256) void nope_gqa_decode_kernel(const float* __restrict__ q_f32,
-                                                              const std::uint16_t* __restrict__ k_cache,
-                                                              const std::uint16_t* __restrict__ v_cache,
-                                                              const std::uint32_t* __restrict__ d_pos,
-                                                              std::uint32_t local_q_heads,
-                                                              std::uint32_t local_kv_heads,
-                                                              std::uint32_t head_dim,
-                                                              float* __restrict__ out_f32) {
-    const std::uint32_t q_h = static_cast<std::uint32_t>(blockIdx.x);
-    if (q_h >= local_q_heads) return;
-
-    const std::uint32_t group = local_q_heads / local_kv_heads;
-    const std::uint32_t kv_h = q_h / group;
-    const std::uint32_t seq_len = d_pos[0] + 1U;
-    const float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
-
-    constexpr std::uint32_t kWaves = 8U;
-    constexpr std::uint32_t kMaxHeadDim = 256U;
-    const std::uint32_t tid = static_cast<std::uint32_t>(threadIdx.x);
-    const std::uint32_t wave = tid >> 5U;
-    const std::uint32_t lane = tid & 31U;
-
-    __shared__ float s_m[kWaves];
-    __shared__ float s_l[kWaves];
-    __shared__ float s_o[kWaves * kMaxHeadDim];
-
-    const float* q_ptr = q_f32 + static_cast<std::size_t>(q_h) * head_dim;
-    const std::size_t kv_stride_pos = static_cast<std::size_t>(local_kv_heads) * head_dim;
-    const std::size_t kv_head_off = static_cast<std::size_t>(kv_h) * head_dim;
-
-    float m_val = c3_neg_inf();
-    float l_val = 0.0f;
-
-    if (head_dim == 128U) {
-        const std::uint32_t d0 = lane * 4U;
-        const float4 q4 = *reinterpret_cast<const float4*>(q_ptr + d0);
-        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-
-        for (std::uint32_t pos = wave; pos < seq_len; pos += kWaves) {
-            const std::size_t base = pos * kv_stride_pos + kv_head_off + d0;
-            const uint2 k2 = *reinterpret_cast<const uint2*>(k_cache + base);
-            const uint2 v2 = *reinterpret_cast<const uint2*>(v_cache + base);
-
-            float dot = 0.0f;
-            dot = fmaf(q4.x, c3_bf16_to_f32(static_cast<std::uint16_t>(k2.x & 0xFFFFU)), dot);
-            dot = fmaf(q4.y, c3_bf16_to_f32(static_cast<std::uint16_t>(k2.x >> 16U)), dot);
-            dot = fmaf(q4.z, c3_bf16_to_f32(static_cast<std::uint16_t>(k2.y & 0xFFFFU)), dot);
-            dot = fmaf(q4.w, c3_bf16_to_f32(static_cast<std::uint16_t>(k2.y >> 16U)), dot);
-            dot = c3_wave32_sum(dot) * scale;
-
-            const float m_new = fmaxf(m_val, dot);
-            const float alpha = isfinite(m_val) ? expf(m_val - m_new) : 0.0f;
-            const float p = expf(dot - m_new);
-            l_val = l_val * alpha + p;
-            m_val = m_new;
-
-            o0 = fmaf(p, c3_bf16_to_f32(static_cast<std::uint16_t>(v2.x & 0xFFFFU)), o0 * alpha);
-            o1 = fmaf(p, c3_bf16_to_f32(static_cast<std::uint16_t>(v2.x >> 16U)), o1 * alpha);
-            o2 = fmaf(p, c3_bf16_to_f32(static_cast<std::uint16_t>(v2.y & 0xFFFFU)), o2 * alpha);
-            o3 = fmaf(p, c3_bf16_to_f32(static_cast<std::uint16_t>(v2.y >> 16U)), o3 * alpha);
-        }
-
-        if (lane == 0U) {
-            s_m[wave] = m_val;
-            s_l[wave] = l_val;
-        }
-        s_o[wave * 128U + d0 + 0U] = o0;
-        s_o[wave * 128U + d0 + 1U] = o1;
-        s_o[wave * 128U + d0 + 2U] = o2;
-        s_o[wave * 128U + d0 + 3U] = o3;
-    } else {
-        float q_reg[8];
-        float o_reg[8];
-        const std::uint32_t n_iters = (head_dim + 31U) >> 5U;
-        for (std::uint32_t it = 0U; it < n_iters; ++it) {
-            const std::uint32_t d = lane + it * 32U;
-            q_reg[it] = (d < head_dim) ? q_ptr[d] : 0.0f;
-            o_reg[it] = 0.0f;
-        }
-
-        for (std::uint32_t pos = wave; pos < seq_len; pos += kWaves) {
-            const std::uint16_t* k_ptr = k_cache + pos * kv_stride_pos + kv_head_off;
-            const std::uint16_t* v_ptr = v_cache + pos * kv_stride_pos + kv_head_off;
-
-            float dot = 0.0f;
-            for (std::uint32_t it = 0U; it < n_iters; ++it) {
-                const std::uint32_t d = lane + it * 32U;
-                if (d < head_dim) dot = fmaf(q_reg[it], c3_bf16_to_f32(k_ptr[d]), dot);
-            }
-            dot = c3_wave32_sum(dot) * scale;
-
-            const float m_new = fmaxf(m_val, dot);
-            const float alpha = isfinite(m_val) ? expf(m_val - m_new) : 0.0f;
-            const float p = expf(dot - m_new);
-            l_val = l_val * alpha + p;
-            m_val = m_new;
-
-            for (std::uint32_t it = 0U; it < n_iters; ++it) {
-                const std::uint32_t d = lane + it * 32U;
-                if (d < head_dim) o_reg[it] = fmaf(p, c3_bf16_to_f32(v_ptr[d]), o_reg[it] * alpha);
-            }
-        }
-
-        if (lane == 0U) {
-            s_m[wave] = m_val;
-            s_l[wave] = l_val;
-        }
-        for (std::uint32_t it = 0U; it < n_iters; ++it) {
-            const std::uint32_t d = lane + it * 32U;
-            if (d < head_dim) s_o[wave * head_dim + d] = o_reg[it];
-        }
-    }
-    __syncthreads();
-
-    if (tid < head_dim) {
-        const std::uint32_t d = tid;
-        float global_m = c3_neg_inf();
-        for (std::uint32_t w = 0U; w < kWaves; ++w) {
-            if (s_l[w] > 0.0f) global_m = fmaxf(global_m, s_m[w]);
-        }
-        float total_l = 0.0f;
-        float total_o = 0.0f;
-        for (std::uint32_t w = 0U; w < kWaves; ++w) {
-            if (s_l[w] > 0.0f) {
-                const float scale_w = expf(s_m[w] - global_m);
-                total_l += s_l[w] * scale_w;
-                total_o += s_o[w * head_dim + d] * scale_w;
-            }
-        }
-        out_f32[static_cast<std::size_t>(q_h) * head_dim + d] = total_o / total_l;
-    }
-}
-
 inline HipNextNormHint make_next_norm_hint(HipEngine::Impl& impl, std::uint32_t layer_idx,
                                              std::uint32_t rows, bool compute_logits,
                                              bool use_f16_act) noexcept {
@@ -734,11 +601,10 @@ void enqueue_decode_layer_compute(HipEngine::Impl& impl, std::uint32_t l, bool n
                            impl.d_decode_pos, tp.local_q_w, tp.local_kv_w);
         C3_HIP_CK(hipGetLastError());
 
-        hipLaunchKernelGGL(nope_gqa_decode_kernel, dim3(tp.local_q_heads), dim3(256U), 0, stream,
-                           impl.d_attn_qkv_f32, impl.attn_k_caches[a], impl.attn_v_caches[a],
-                           impl.d_decode_pos, tp.local_q_heads, tp.local_kv_heads, c.head_dim,
-                           impl.d_attn_out_f32);
-        C3_HIP_CK(hipGetLastError());
+        C3_HIP_CK(::strix::attn_core::split_decode::launch_online_bf16(
+            impl.d_attn_qkv_f32, impl.attn_k_caches[a], impl.attn_v_caches[a], impl.d_decode_pos,
+            tp.local_q_heads, tp.local_kv_heads, c.head_dim, impl.d_attn_out_f32,
+            impl.options.max_positions, impl.options.split_gqa_scores ? impl.d_attn_flash_ws : nullptr, stream));
 
         const std::uint16_t* o_act_f16 = nullptr;
         if (format_uses_fp16_act(ld.attn.o_proj.format)) {

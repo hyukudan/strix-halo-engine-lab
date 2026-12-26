@@ -1092,6 +1092,7 @@ void print_usage() {
         "  --profile <exact|turbo>      Execution profile: exact (default, FP32 wire) or turbo (INT8_G256 TP2 wire)\n"
         "  --wire-format <FMT>          TP2 all-reduce wire format: fp32, bf16, int8_g256, or i4b64/int4 (requires --profile turbo; overrides --profile)\n"
         "  --no-lm-tp                   Disable vocab-sharded LM head in TP2 (default: enabled for TP2)\n"
+        "  --split-gqa-scores           Experimental tiled QK for 128-wide decode heads\n"
         "  --tp2-graph                  Enable segmented HIP Graph capture for TP2 C=1 decode\n"
         "  --no-fused-norm              Disable fused tp_sum_add + residual + next RMSNorm in TP2 decode/prefill\n"
         "  --ring-chunk-bytes <N>       Cascade-3 direct-ring subchunk cap in bytes (default: 0 for usb4-gpu packed wire, 1048576 otherwise)\n"
@@ -1177,6 +1178,8 @@ int main(int argc, char** argv) try {
             wire_override = std::string(next());
         } else if (arg == "--no-lm-tp") {
             lm_tp_enabled = false;
+        } else if (arg == "--split-gqa-scores") {
+            opts.split_gqa_scores = true;
         } else if (arg == "--tp2-graph") {
             opts.use_tp2_graph = true;
         } else if (arg == "--no-fused-norm") {
