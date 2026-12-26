@@ -2600,6 +2600,192 @@ void run_handoff(bool deferred) {
           stats.find("splits")->as_int() == 1 && stats.find("joins")->as_int() == 1, "handoff receipt");
 }
 
+void run_handoff_request_concurrency() {
+    using namespace std::chrono_literals;
+    using Owner = ClusterOwnership;
+    {
+        Pair link;
+        SwitchFixture a(link.t0, 0), b(link.t1, 1);
+        Follower follower;
+        follower.start(b.device, link.t1, b.options);
+        {
+            ReplicatedCohort rep(a.device, link.t0, a.options);
+            std::atomic<unsigned> wake_calls{0};
+            a.options.handoff->set_owner_wake([&] { wake_calls.fetch_add(1, std::memory_order_relaxed); });
+
+            // 1. Coalescing identical waiters + single writer: N concurrent split requests share one generation & one apply.
+            constexpr std::size_t kWaiters = 6;
+            std::atomic<std::size_t> entered{0};
+            std::array<bool, kWaiters> results{};
+            std::vector<std::thread> waiters;
+            waiters.reserve(kWaiters);
+            for (std::size_t i = 0; i < kWaiters; ++i) {
+                waiters.emplace_back([&, i] {
+                    entered.fetch_add(1, std::memory_order_release);
+                    results[i] = a.options.handoff->request(Owner::local, 5s);
+                });
+            }
+            const auto until1 = std::chrono::steady_clock::now() + 5s;
+            while ((entered.load(std::memory_order_acquire) < kWaiters || !a.options.handoff->pending()) &&
+                   std::chrono::steady_clock::now() < until1) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(15ms);
+            unsigned apply_calls = 0;
+            a.options.handoff->service([&](Owner t) {
+                ++apply_calls;
+                return rep.handoff(t, 0);
+            });
+            for (auto& w : waiters) w.join();
+            const bool all_ok = std::all_of(results.begin(), results.end(), [](bool ok) { return ok; });
+            check(all_ok && apply_calls == 1U && wake_calls.load() == 1U &&
+                      a.options.handoff->ownership() == Owner::local,
+                  "coalesced identical waiters share one generation and single writer apply");
+
+            // 2. Mixed timeouts on coalesced waiters: short waiter timing out does not cancel long waiter.
+            check(rep.handoff(Owner::joint, 0), "concurrency fixture reset to joint");
+            a.ready = false;
+            bool short_ok = true, long_ok = false;
+            std::thread short_waiter([&] { short_ok = a.options.handoff->request(Owner::local, 30ms); });
+            const auto until2 = std::chrono::steady_clock::now() + 5s;
+            while (!a.options.handoff->pending() && std::chrono::steady_clock::now() < until2) std::this_thread::yield();
+            std::thread long_waiter([&] { long_ok = a.options.handoff->request(Owner::local, 5s); });
+            std::this_thread::sleep_for(10ms);
+            a.options.handoff->service([&](Owner t) { return rep.handoff(t, 0); });  // retryable decline
+            short_waiter.join();
+            check(!short_ok && a.options.handoff->pending() && a.options.handoff->ownership() == Owner::joint,
+                  "timed-out short waiter must not cancel coalesced long waiter");
+            a.ready = true;
+            a.options.handoff->service([&](Owner t) { return rep.handoff(t, 0); });
+            long_waiter.join();
+            check(long_ok && a.options.handoff->ownership() == Owner::local,
+                  "coalesced long waiter completes after short waiter times out");
+
+            // 3. Timeout while applying: bounded return (no unbounded second wait), while preserving full
+            //    protection against abandoning or racing the in-flight ownership transition.
+            check(rep.handoff(Owner::joint, 0), "concurrency fixture reset to joint before apply-timeout test");
+            std::promise<void> in_apply, release_apply;
+            auto in_apply_fut = in_apply.get_future();
+            auto release_apply_fut = release_apply.get_future();
+            bool timed_out_ok = true;
+            std::chrono::milliseconds timed_out_elapsed{0};
+            std::thread timed_out_waiter([&] {
+                const auto t0 = std::chrono::steady_clock::now();
+                timed_out_ok = a.options.handoff->request(Owner::local, 40ms);
+                timed_out_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0);
+            });
+            const auto until3 = std::chrono::steady_clock::now() + 5s;
+            while (!a.options.handoff->pending() && std::chrono::steady_clock::now() < until3) std::this_thread::yield();
+            std::thread owner_apply([&] {
+                a.options.handoff->service([&](Owner t) {
+                    in_apply.set_value();
+                    release_apply_fut.wait();
+                    return rep.handoff(t, 0);
+                });
+            });
+            in_apply_fut.wait();
+            // Timed-out waiter must return promptly while apply is still blocked in flight.
+            timed_out_waiter.join();
+            check(!timed_out_ok && timed_out_elapsed < 1000ms,
+                  "request timed out while applying without unbounded second wait");
+
+            // While apply(local) is STILL in flight:
+            //  - a conflicting request(joint) must NOT prematurely return true,
+            //  - an identical request(local) coalesces onto the in-flight apply.
+            std::atomic<bool> conflict_done{false}, coalesced_done{false};
+            bool conflict_ok = false, coalesced_ok = false;
+            std::thread conflict_waiter([&] {
+                conflict_ok = a.options.handoff->request(Owner::joint, 5s);
+                conflict_done.store(true, std::memory_order_release);
+            });
+            std::thread coalesced_waiter([&] {
+                coalesced_ok = a.options.handoff->request(Owner::local, 5s);
+                coalesced_done.store(true, std::memory_order_release);
+            });
+            std::this_thread::sleep_for(20ms);
+            check(!conflict_done.load(std::memory_order_acquire) && !coalesced_done.load(std::memory_order_acquire),
+                  "in-flight apply blocks conflicting target and holds coalesced waiter until commit");
+
+            release_apply.set_value();
+            owner_apply.join();
+            coalesced_waiter.join();
+            check(coalesced_ok && a.options.handoff->ownership() == Owner::local,
+                  "in-flight apply finished cleanly without abandonment and woke coalesced waiter");
+
+            const auto until4 = std::chrono::steady_clock::now() + 5s;
+            while (!a.options.handoff->pending() && std::chrono::steady_clock::now() < until4) std::this_thread::yield();
+            a.options.handoff->service([&](Owner t) { return rep.handoff(t, 0); });
+            conflict_waiter.join();
+            check(conflict_ok && a.options.handoff->ownership() == Owner::joint,
+                  "conflicting target waiter serialized cleanly after in-flight apply completed");
+
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty(), "concurrency test follower stayed clean");
+    }
+
+    // 4. Synchronous wake calling service() on the same thread (no deadlock) + concurrent stress & close.
+    {
+        Pair link;
+        SwitchFixture a(link.t0, 0), b(link.t1, 1);
+        Follower follower;
+        follower.start(b.device, link.t1, b.options);
+        {
+            ReplicatedCohort rep(a.device, link.t0, a.options);
+            a.options.handoff->set_owner_wake([&] {
+                a.options.handoff->service([&](Owner t) { return rep.handoff(t, 0); });
+            });
+            check(a.options.handoff->request(Owner::local, 5s) && a.options.handoff->ownership() == Owner::local,
+                  "synchronous wake calling service() completed without deadlock");
+            check(a.options.handoff->request(Owner::joint, 5s) && a.options.handoff->ownership() == Owner::joint,
+                  "synchronous wake rejoin completed without deadlock");
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty(), "synchronous wake follower stayed clean");
+    }
+
+    // 5. Multi-threaded split/join/close stress (no deadlock, clean termination).
+    {
+        Pair link;
+        SwitchFixture a(link.t0, 0), b(link.t1, 1);
+        Follower follower;
+        follower.start(b.device, link.t1, b.options);
+        {
+            ReplicatedCohort rep(a.device, link.t0, a.options);
+            std::atomic<bool> stop_service{false};
+            std::thread owner([&] {
+                while (!stop_service.load(std::memory_order_acquire)) {
+                    if (a.options.handoff->pending()) {
+                        a.options.handoff->service([&](Owner t) { return rep.handoff(t, 0); });
+                    } else {
+                        std::this_thread::yield();
+                    }
+                }
+            });
+            std::vector<std::thread> callers;
+            for (int i = 0; i < 4; ++i) {
+                callers.emplace_back([&, i] {
+                    const Owner target = (i % 2 == 0) ? Owner::local : Owner::joint;
+                    for (int iter = 0; iter < 12; ++iter) {
+                        (void)a.options.handoff->request(target, 30ms);
+                    }
+                });
+            }
+            for (auto& c : callers) c.join();
+            stop_service.store(true, std::memory_order_release);
+            owner.join();
+            rep.close();
+            check(a.options.handoff->ownership() == Owner::closed && !a.options.handoff->pending(),
+                  "concurrent split/join stress closed cleanly");
+        }
+        follower.thread.join();
+        check(follower.error.empty(), "stress test follower stayed clean");
+    }
+}
+
 #ifdef STRIX_TEST_LANE_HOME
 void run_idle_handoff() {
     using namespace std::chrono_literals;
@@ -3984,6 +4170,7 @@ int main() {
     run_join_admission_race();
     run_handoff(true);
     run_handoff(false);
+    run_handoff_request_concurrency();
     run_handoff_failures();
     run_multi_lane_handoff();
     run_multi_lane_handoff_failures();
