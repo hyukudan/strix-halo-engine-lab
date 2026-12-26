@@ -261,6 +261,7 @@ private:
         SlotDraft& operator=(const SlotDraft&) = delete;
         void reset() {
             chain_.reset();
+            chain_.set_row_rule({});
             tail_pending_ = false;
         }
         [[nodiscard]] bool ready() const { return !tail_pending_; }
@@ -295,6 +296,7 @@ private:
             engine_.write_f32(tail_, tail_host.data(), tail_host.size());
             tail_pending_ = true;
         }
+        void set_row_rule(const spec::RowRule& rule) override { chain_.set_row_rule(rule); }
         void draft(std::span<const std::uint32_t> prefix, std::uint32_t depth, std::vector<std::uint32_t>& tokens) override {
             if (slot_) engine_.select_mtp_slot(*slot_);
             chain_.draft(prefix, depth, tokens);

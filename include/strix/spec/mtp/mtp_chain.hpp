@@ -36,6 +36,14 @@
 
 namespace strix::spec {
 
+// Optional synchronous read of one logical MTP output row. Leave ids empty for
+// full vocabulary logits, or supply the token id of each compact candidate.
+template <class E>
+concept MtpLogitsEngine = requires(E& e, const typename E::MtpOut& out, std::uint32_t row,
+                                   std::vector<float>& logits, std::vector<std::uint32_t>& ids) {
+    e.read_mtp_logits(out, row, logits, ids);
+};
+
 template <class E>
 concept MtpFeedEngine = requires(E& e, const std::uint32_t* t, std::uint32_t* h, const float* x, std::uint32_t u) {
     { E::kMtpFeedSlots } -> std::convertible_to<std::uint32_t>;
@@ -419,22 +427,17 @@ public:
     [[nodiscard]] std::uint64_t kv_calls() const { return kv_calls_; }  // K/V-only catch-up calls (not in calls())
 
 private:
-    // Optional synchronized host read of one logical output row. ids is empty for the full vocabulary, or maps
-    // each compact logit to its token. Id-only engines keep deterministic drafts under sampling. Device-side
-    // coupled drafting belongs to the sampler owner's kernel (phase 2).
-    static constexpr bool has_draft_logits = requires(Engine& e, const MtpOut& out, std::uint32_t row,
-                                                     std::vector<float>& logits, std::vector<std::uint32_t>& ids) {
-        e.read_mtp_logits(out, row, logits, ids);
-    };
-    [[nodiscard]] bool coupled_host_draft() const { return has_draft_logits && rule_.sampled(); }
+    // Id-only engines retain the argmax feed even for sampled targets.
+    [[nodiscard]] bool coupled_host_draft() const { return MtpLogitsEngine<Engine> && rule_.sampled(); }
 
     std::uint32_t read_draft(const MtpOut& out, std::uint32_t rows, std::uint64_t position) {
         ++reads_;
-        if constexpr (has_draft_logits) {
-            if (rule_.sampled()) {
+        if constexpr (MtpLogitsEngine<Engine>) {
+            if (coupled_host_draft()) {
                 draft_logits_.clear();
                 draft_ids_.clear();
                 e_.read_mtp_logits(out, rows - 1, draft_logits_, draft_ids_);
+                // Share the target draw at context + 1 + j (the anchor occupies context).
                 return rule_.draft_token(draft_logits_, draft_ids_, position);
             }
         }
