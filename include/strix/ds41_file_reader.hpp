@@ -53,8 +53,9 @@ public:
     // io_uring is unavailable).
     void read_records_queued(std::span<const std::uint64_t> offsets, std::size_t record, std::uint8_t* out);
     // read_records_queued over consecutive stages: records [ends[s-1], ends[s]) form stage s (ends ascending, the last
-    // = offsets.size()). On Windows and Linux (io_uring) small jobs share a queue across stages with 4 KiB page dedup.
-    // Wide jobs deduplicate immutable records per stage and bound outstanding reads. stage_done(s) runs as soon as stage
+    // = offsets.size()). On Windows a bounded rolling overlapped queue deduplicates 4 KiB/8 KiB page spans across all
+    // stages (small and wide jobs alike) with pooled events and bounce ring reuse; on Linux (io_uring) stages share
+    // the ring up to its depth with 4 KiB LBA coalescing. stage_done(s) runs as soon as stage
     // s's records are in `out`, in stage order (the same bytes as one read_records_queued per stage; overlapping the
     // stages' latencies when one_queue is active). The request is refused as a whole before any
     // read is issued when record is 0 or larger than `alignment` or the slices overflow (std::invalid_argument), or a

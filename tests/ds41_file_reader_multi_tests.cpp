@@ -296,6 +296,68 @@ void exercise(FileReader& single, FileReader& reader, const std::vector<std::uin
         for (std::size_t i = 0; i < dedup_offs.size(); ++i)
             check(std::memcmp(out_dedup.data() + i * 264, data.data() + dedup_offs[i], 264) == 0, "recovery after callback throw");
     }
+    // Wide rolling window (> 1024 unique pages, > 4096 total records across multiple stages):
+    // exercises dynamic page-table growth, ring-slot wrap-around, cross-stage 4 KiB/8 KiB dedup + upgrades,
+    // empty stages, EOF partial page, and mid-flight callback cancellation + recovery.
+    {
+        std::vector<std::uint64_t> wide_offs;
+        wide_offs.reserve(6000);
+        // Stage 1: 1400 unique 4 KiB pages (spaced by 3 pages so no accidental adjacency) + page-crossing records
+        for (std::uint64_t p = 0; p < 1400U; ++p) {
+            wide_offs.push_back(p * 3U * 4096U + ((p * 37U) % 3500U));
+            if ((p % 7U) == 0U) wide_offs.push_back(p * 3U * 4096U + 4000U);  // right-upgrade to 8 KiB
+        }
+        const std::size_t end1 = wide_offs.size();
+        // Stage 2: 1200 more unique pages + cross-stage repeats + left-upgrade of stage-1 page + EOF partial page
+        for (std::uint64_t p = 0; p < 1200U; ++p) {
+            wide_offs.push_back((1500U + p) * 3U * 4096U + ((p * 53U) % 3500U));
+        }
+        for (std::uint64_t p = 0; p < 400U; ++p) {
+            wide_offs.push_back(p * 3U * 4096U + 128U);  // shares page with stage 1
+        }
+        // Left-upgrade of stage 1's page p=1 (page 3 -> pages 2..3)
+        wide_offs.push_back(2U * 4096U + 4000U);
+        wide_offs.push_back(data.size() - 264U);  // EOF partial page
+        const std::size_t end2 = wide_offs.size();
+        // Stage 4: pure duplicates of stage 1 & 2 pages (0 new reads on Win32 cross-stage dedup!)
+        for (std::uint64_t p = 0; p < 500U; ++p) {
+            wide_offs.push_back(wide_offs[p]);
+        }
+        const std::vector<std::size_t> wide_ends = {0U, end1, end2, end2, wide_offs.size(), wide_offs.size()};
+        std::vector<std::uint8_t> wide_out(wide_offs.size() * 264U, 0xCC);
+        for (unsigned iter = 0; iter < 2U; ++iter) {
+            std::fill(wide_out.begin(), wide_out.end(), std::uint8_t{0xCC});
+            const auto reads0 = single.stats().reads;
+            std::vector<std::size_t> stages;
+            single.read_records_queued_staged(wide_offs, 264U, wide_out.data(), wide_ends, [&](std::size_t s) {
+                const std::size_t lo = s ? wide_ends[s - 1U] : 0U;
+                for (std::size_t i = lo; i < wide_ends[s]; ++i)
+                    check(std::memcmp(wide_out.data() + i * 264U, data.data() + wide_offs[i], 264U) == 0,
+                          "wide rolling staged oracle");
+                stages.push_back(s);
+            });
+            check(stages == std::vector<std::size_t>({0U, 1U, 2U, 3U, 4U, 5U}), "wide rolling stage order");
+#ifdef _WIN32
+            // 1400 (stage 1) + 1200 (stage 2) + 1 (EOF) = 2601 unique 4K/8K reads (stage 4 + cross-stage repeats = 0!)
+            check(single.stats().reads - reads0 == 2601U, "Win32 wide rolling exact cross-stage dedup read count");
+#endif
+        }
+        // Callback throw mid-flight on wide rolling window: stops later stages, cancels/drains, keeps reader healthy.
+        bool wide_threw = false;
+        std::vector<std::size_t> wide_seen;
+        try {
+            single.read_records_queued_staged(wide_offs, 264U, wide_out.data(), wide_ends, [&](std::size_t s) {
+                wide_seen.push_back(s);
+                if (s == 1U) throw std::runtime_error("stop wide after stage 1");
+            });
+        } catch (const std::runtime_error&) { wide_threw = true; }
+        check(wide_threw && wide_seen == std::vector<std::size_t>({0U, 1U}), "wide callback throw stops later stages");
+        std::fill(wide_out.begin(), wide_out.end(), std::uint8_t{0x55});
+        single.read_records_queued_staged(wide_offs, 264U, wide_out.data(), wide_ends, nullptr);
+        for (std::size_t i = 0; i < wide_offs.size(); ++i)
+            check(std::memcmp(wide_out.data() + i * 264U, data.data() + wide_offs[i], 264U) == 0,
+                  "wide recovery after callback throw");
+    }
     bool threw = false;
     try {
         const std::size_t bad[2] = {4, 2};
