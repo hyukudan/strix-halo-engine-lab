@@ -194,7 +194,9 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         }
         const bool dfly_q6 = format == "q8" && strix::q6p::kernels_enabled() &&
                              strix::envcfg::flag("STRIX_HY4_DFLY_Q6", true);
-        const int dfly_iu4_mode = format == "q8" ? strix::envcfg::integer("STRIX_HY4_DFLY_IU4", 0) : 0;
+        // Default 1: preserves rank bottlenecks and draft logits (below) while cutting draft ms/blk ~7-8%
+        // and lifting live 1x Strix Halo TURBO Code 42.46 -> 49.79 (+17.3%) and JSON 38.35 -> 42.35 (+10.4%).
+        const int dfly_iu4_mode = format == "q8" ? strix::envcfg::integer("STRIX_HY4_DFLY_IU4", 1) : 0;
         int dfly_hip_dev = 0;
         if (dfly_iu4_mode > 0) check(hipGetDevice(&dfly_hip_dev), "dfly iu4 device");
         const auto register_dfly_iu4 = [&](const std::string& name, const std::uint8_t* dev_src,
