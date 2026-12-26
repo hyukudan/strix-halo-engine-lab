@@ -111,11 +111,14 @@ public:
     [[nodiscard]] bool supports_multi_lane() const noexcept { return static_cast<bool>(hooks_.quiesce_lanes); }
     [[nodiscard]] Json status() const;
 
-    // Admission thread on the leader. A remote admission forwards its intent
+    // Admission threads on the leader. A remote admission forwards its intent
     // here via its binding's independent control path, never on the step wire.
-    // Install the owner's queue wake before starting admission. A timeout
-    // cancels an untaken request. A vote in flight finishes under the link's
-    // deadline. A busy split may retry at the next complete step until timeout.
+    // Install the owner's queue wake before starting admission. Identical
+    // concurrent requests coalesce onto the active generation; conflicting
+    // targets serialize until the in-flight transition finishes. A timeout
+    // cancels an untaken request once no waiters remain. A vote in flight
+    // finishes under the link's deadline without being abandoned. A busy split
+    // may retry at the next complete step while any waiter remains before timeout.
     void set_owner_wake(std::function<void()> wake);
     bool request(ClusterOwnership target, std::chrono::milliseconds timeout);
     bool wait_for(ClusterOwnership target, std::chrono::milliseconds timeout);
@@ -148,17 +151,24 @@ private:
     std::atomic<std::uint32_t> heartbeat_ms_{0};
     std::atomic<ClusterOwnership> ownership_{ClusterOwnership::joint};
     std::atomic<std::uint64_t> epoch_{0}, splits_{0}, joins_{0}, declined_{0}, exchanges_{0}, control_tx_bytes_{0};
-    std::timed_mutex admission_;
+    struct RequestState {
+        std::uint64_t generation = 0;
+        ClusterOwnership target = ClusterOwnership::joint;
+        std::size_t waiters = 0;
+        bool done = false;
+        bool accepted = false;
+    };
     mutable std::mutex mailbox_;
     std::function<void()> wake_owner_;
     std::condition_variable done_;
     std::atomic<bool> pending_{false};
-    bool applying_ = false, accepted_ = false, expired_ = false;
+    bool applying_ = false;
+    std::uint64_t request_generation_ = 0;
+    std::shared_ptr<RequestState> active_request_;
     // Interlock the independent queue with the entire join, including the
     // interval between quiescence and publication of the new role.
     bool joining_ = false;
     std::atomic<std::uint64_t> local_leases_{0};
-    ClusterOwnership target_ = ClusterOwnership::joint;
 };
 
 // Bound once per peer incarnation. Reserve must check the actual request's

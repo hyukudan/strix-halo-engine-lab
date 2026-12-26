@@ -150,6 +150,7 @@ ClusterHandoff::ClusterHandoff(std::uint32_t rank, std::uint64_t generation, Clu
 }
 
 void ClusterHandoff::set_owner_wake(std::function<void()> wake) {
+    const std::lock_guard lock(mailbox_);
     if (rank() != 0 || !wake || wake_owner_)
         throw std::invalid_argument("cluster handoff: invalid or duplicate leader wake");
     wake_owner_ = std::move(wake);
@@ -158,30 +159,76 @@ void ClusterHandoff::set_owner_wake(std::function<void()> wake) {
 bool ClusterHandoff::request(Owner target, std::chrono::milliseconds timeout) {
     if (rank() != 0 || !running(target)) return false;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
-    std::unique_lock admission(admission_, deadline);
-    if (!admission.owns_lock()) return false;
     std::unique_lock lock(mailbox_);
-    if (!running(ownership())) return false;
-    if (target == ownership()) return true;
-    target_ = target;
-    accepted_ = false;
-    expired_ = false;
-    pending_ = true;
-    try {
-        if (wake_owner_) wake_owner_();
-    } catch (...) {
-        pending_ = false;
-        throw;
-    }
-    if (!done_.wait_until(lock, deadline, [&] { return !pending(); })) {
-        expired_ = true;
-        if (!applying_) {
-            pending_ = false;
-            return false;
+    std::shared_ptr<RequestState> state;
+    bool notify_owner = false;
+    for (;;) {
+        if (!running(ownership())) return false;
+        if (active_request_ && !active_request_->done) {
+            if (active_request_->target == target) {
+                state = active_request_;
+                const bool revived = state->waiters == 0;
+                ++state->waiters;
+                pending_.store(true);
+                notify_owner = revived;
+                break;
+            }
+            // Serialize conflicting target requests until the in-flight generation
+            // completes so a partially applied ownership transition is never raced.
+            const auto blocking = active_request_;
+            const auto blocking_gen = blocking->generation;
+            if (!done_.wait_until(lock, deadline, [&] {
+                    return blocking->done || !active_request_ ||
+                           active_request_->generation != blocking_gen || !running(ownership());
+                })) {
+                return false;
+            }
+            continue;
         }
-        done_.wait(lock, [&] { return !pending(); });
+        if (target == ownership()) return true;
+        auto next = std::make_shared<RequestState>();
+        next->generation = ++request_generation_;
+        next->target = target;
+        next->waiters = 1;
+        state = next;
+        active_request_ = std::move(next);
+        pending_.store(true);
+        notify_owner = true;
+        break;
     }
-    return accepted_ && ownership() == target;
+    const auto my_gen = state->generation;
+    auto detach_waiter = [&]() noexcept {
+        if (state->waiters > 0) --state->waiters;
+        if (active_request_ && active_request_->generation == my_gen && !state->done && state->waiters == 0) {
+            pending_.store(false);
+            if (!applying_) {
+                state->done = true;
+                active_request_.reset();
+                done_.notify_all();
+            }
+        }
+    };
+    if (notify_owner && wake_owner_) {
+        const auto wake = wake_owner_;
+        lock.unlock();
+        try {
+            wake();
+        } catch (...) {
+            lock.lock();
+            detach_waiter();
+            throw;
+        }
+        lock.lock();
+    }
+    const bool completed = done_.wait_until(lock, deadline, [&] {
+        return state->done || !running(ownership());
+    });
+    if (!completed || !state->done) {
+        detach_waiter();
+        return false;
+    }
+    if (state->waiters > 0) --state->waiters;
+    return state->accepted && ownership() == target;
 }
 
 bool ClusterHandoff::wait_for(Owner target, std::chrono::milliseconds timeout) {
@@ -193,7 +240,12 @@ bool ClusterHandoff::wait_for(Owner target, std::chrono::milliseconds timeout) {
 void ClusterHandoff::close() noexcept {
     const std::lock_guard lock(mailbox_);
     if (running(ownership())) ownership_ = Owner::closed;
-    pending_ = false;
+    if (active_request_) {
+        active_request_->accepted = false;
+        active_request_->done = true;
+        if (!applying_) active_request_.reset();
+    }
+    pending_.store(false);
     done_.notify_all();
 }
 
@@ -201,7 +253,12 @@ void ClusterHandoff::fail() noexcept {
     {
         const std::lock_guard lock(mailbox_);
         if (ownership_.exchange(Owner::failed) == Owner::failed) return;
-        pending_ = false;
+        if (active_request_) {
+            active_request_->accepted = false;
+            active_request_->done = true;
+            if (!applying_) active_request_.reset();
+        }
+        pending_.store(false);
         done_.notify_all();
     }
     try { hooks_.abort(); } catch (...) {} // preserve the initiating fault
@@ -209,15 +266,46 @@ void ClusterHandoff::fail() noexcept {
 
 void ClusterHandoff::service(const std::function<bool(Owner)>& apply) {
     std::unique_lock lock(mailbox_);
-    if (!pending() || applying_) return;
+    if (!active_request_ || active_request_->done || !pending() || applying_) return;
+    const auto state = active_request_;
+    const auto target = state->target;
+    if (!running(ownership())) {
+        state->accepted = false;
+        state->done = true;
+        active_request_.reset();
+        pending_.store(false);
+        done_.notify_all();
+        return;
+    }
+    if (target == ownership()) {
+        state->accepted = true;
+        state->done = true;
+        active_request_.reset();
+        pending_.store(false);
+        done_.notify_all();
+        return;
+    }
     applying_ = true;
-    const auto target = target_;
     lock.unlock();
     auto finish = [&](bool ok, bool retry) {
         lock.lock();
-        accepted_ = ok;
         applying_ = false;
-        pending_ = !ok && retry && !expired_ && target == Owner::local && ownership() == Owner::joint;
+        const bool current = active_request_ && active_request_->generation == state->generation;
+        const bool keep_retrying = current && !ok && retry && !state->done && state->waiters > 0 &&
+                                   target == Owner::local && ownership() == Owner::joint;
+        if (keep_retrying) {
+            pending_.store(true);
+            done_.notify_all();
+            return;
+        }
+        if (!state->done) {
+            state->accepted = ok;
+            state->done = true;
+        }
+        if (current) {
+            active_request_.reset();
+            pending_.store(false);
+        }
         done_.notify_all();
     };
     try {
