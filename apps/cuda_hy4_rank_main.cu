@@ -123,7 +123,12 @@ public:
     }
 
     void commit(std::uint32_t k) override {
-        if (!stepped_) f_.commit_rows(k);
+        if (stepped_) {
+            if (k != 1U) throw std::logic_error("hy4 cuda spec: a one-row window commits one row");
+            stepped_ = false;
+            return;
+        }
+        f_.commit_rows(k);
     }
     [[nodiscard]] double verify_ms() const noexcept { return verify_ms_; }
 

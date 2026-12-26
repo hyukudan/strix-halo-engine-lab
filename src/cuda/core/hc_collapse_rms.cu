@@ -297,6 +297,8 @@ __global__ __launch_bounds__(32U * Waves) void hc_expand_mix_partial_kernel(
         if (l == 0U) {
             next_partial[(static_cast<std::size_t>(r) * mix_waves + m) * chunks + c] = acc;
         }
+        // Finish reading the single buffer before the next row overwrites it.
+        if (Waves != mix_waves && r + 1U < r_end) __syncthreads();
     }
 }
 
