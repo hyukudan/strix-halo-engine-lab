@@ -332,7 +332,6 @@ DeepSeek and GLM bind the HIP option. Inkling, both Qwen engines, MiniMax, Hy4 a
 
 `STRIX_HIP_PREFILL_CSR_ARENA=1` defers the tiled A8 MoE prefill CSR reservation and its static admission to the first live block. One slab per native prefill owner is sized for its compiled tile and serves subsequent full and partial blocks on that owner's stream. Each partial row count gets its own view of the slab, with its own byte count and the same generation as the eager allocation for that row count, so full and partial bindings never share an identity. The owner retains it between requests and releases it after draining at teardown. The default `0` retains eager full-tile setup and independent partial-row allocations. The existing prefill memory admission remains conservative on both paths. Native identity and timing qualification are pending for both controls.
 
-<a id="hy4-engram-request-staging-reuse"></a>
 ### Hy4.1 CUDA on-load NVFP4 dense conversion
 
 `--profile turbo` enables conversion when the native CUDA image and device support NVFP4
@@ -349,6 +348,7 @@ back to `cudaMemGetInfo`. It checks space for the converted weights plus the lar
 the reserve and conversion scratch space. If memory is insufficient, the TURBO default
 skips conversion. An explicit `=1` fails the load.
 
+<a id="hy4-engram-request-staging-reuse"></a>
 ### Hy4 Engram request staging reuse
 
 Single-row Engram reads. Hash, row requests, read order and upload bytes are preserved. Reuses host vectors across layers and tokens. Device timing pending. The host code lives in `src/hy4/hip/hy4_hip_forward.hip`.
