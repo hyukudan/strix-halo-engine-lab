@@ -5,6 +5,7 @@
 #include "strix/core/rows_plan.hpp"
 #include "strix/cuda_core/norms.hpp"
 #include "strix/weight/registry.hpp"
+#include "strix/numeric/declared.hpp"
 
 #include <algorithm>
 #include <array>
@@ -74,6 +75,41 @@ std::vector<float> activations(std::size_t count, std::mt19937& rng) {
         value = static_cast<float>(mantissa) * 0x1p-23f;
     }
     return result;
+}
+
+// Nine rows select the incumbent NT=2 schedule. Its first rows must
+// match both the compact decode tile and its separately rounded result.
+void verify_q8_decode(cudaStream_t stream) {
+    std::mt19937 rng(0x8100U);
+    constexpr unsigned out = 32;
+    for (unsigned in : {160U, 256U, 2304U, 4128U}) {
+        const auto weights_device = upload(stream, weights(cc::WeightFormat::q8_0, out, in, rng));
+        const auto input = upload(stream, activations(9 * in, rng));
+        const cc::DenseWeight w{weights_device.get(), cc::WeightFormat::q8_0, out, in};
+        std::vector<float> expected(9 * out), actual(8 * out);
+        auto reference = upload(stream, expected);
+        auto result = upload(stream, actual);
+        float* y = result.get();
+        check_cuda(cc::dense_rows(w, input.get(), reference.get(), 9, nullptr, stream, cc::DenseArith::mma1));
+        check_cuda(cudaMemcpyAsync(expected.data(), reference.get(), expected.size() * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream));
+        check_cuda(cudaStreamSynchronize(stream));
+        for (unsigned live : {1U, 8U}) {
+            for (bool round : {false, true}) {
+                if (round)
+                    check_cuda(cc::dense_q8_mma1_rows_round(&w, &y, 1, input.get(), live, stream));
+                else
+                    check_cuda(cc::dense_rows(w, input.get(), y, live, nullptr, stream, cc::DenseArith::mma1));
+                check_cuda(cudaMemcpyAsync(actual.data(), y, live * out * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                check_cuda(cudaStreamSynchronize(stream));
+                for (unsigned i = 0; i < live * out; ++i) {
+                    const float value = round ? strix::numeric::round_to_bf16(expected[i]) : expected[i];
+                    if (std::bit_cast<std::uint32_t>(actual[i]) != std::bit_cast<std::uint32_t>(value))
+                        throw std::runtime_error("Q8 MMA1 decode differs from NT=2");
+                }
+            }
+        }
+    }
 }
 
 constexpr auto force_split = rows::Bf16KChainPolicy::force_multirow;
@@ -380,6 +416,7 @@ int main(int argc, char** argv) {
             for (const unsigned rows : {1U, 8U, 32U, 64U}) verify_a8(stream.get(), rows, order);
             return 0;
         }
+        verify_q8_decode(stream.get());
         for (auto format : {cc::WeightFormat::bf16, cc::WeightFormat::q8_0})
             for (auto row_count : {1U, 2U, 4U, 8U, 16U, 24U, 32U}) run(format, row_count, device, stream.get());
         auto narrow_fixture = device;

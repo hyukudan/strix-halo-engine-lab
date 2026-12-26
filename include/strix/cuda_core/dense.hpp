@@ -36,6 +36,10 @@ cudaError_t dense_rows(const DenseWeight& w, const float* x, float* y, std::uint
 cudaError_t dense_fp32_rows_grid(const DenseWeight& w, const float* x, float* y, std::uint32_t rows,
                                 cudaStream_t stream);
 
+// Q8_0 MMA1, 1..8 rows. Round the completed FP32 sums to BF16, stored as FP32.
+cudaError_t dense_q8_mma1_rows_round(const DenseWeight* ws, float* const* ys, int n, const float* x,
+                                    std::uint32_t rows, cudaStream_t stream);
+
 // MMA3 BF16 tile shapes only. Round each completed FP32 sum to BF16, stored as FP32.
 cudaError_t dense_bf16_mma3_rows_round(const DenseWeight* ws, float* const* ys, int n, const float* x,
                                       std::uint32_t rows, cudaStream_t stream);
@@ -51,7 +55,7 @@ cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, i
 
 // Grouped MMA3 row tiles (1..32, up to 64 for verify). Empty epilogue (0) stores FP32.
 // The residual chain adds aux[0] as FP32 [rows][out], and the round chain is
-// available for BF16 weights. Supports plain.bf16@1 and gguf.q8_0@1 weights,
+// available for both formats. Supports plain.bf16@1 and gguf.q8_0@1 weights,
 // contiguous, 16-byte-aligned FP32 [rows][in] inputs and empty prologues.
 inline constexpr std::uint16_t kRowsAddResidual = 1;
 inline constexpr std::uint16_t kRowsRoundBf16 = 2;
