@@ -1079,7 +1079,7 @@ public:
                      static_cast<unsigned long long>(passes_ - pinned_replies_));
         auto captures = graphs_.instantiations();
         auto launches = graphs_.submissions().launches;
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (exact_) {
             for (const auto& cache : exact_->graphs) if (cache) {
                 captures += cache->instantiations();
@@ -2183,7 +2183,7 @@ public:
         }
     }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     // The pinned rows remain valid until the next solo pass. Stage the request
     // separately so a graph replay never reuses a captured seed or position.
     std::span<const ExactSelectorRow> draft_exact(unsigned count, double temperature,
@@ -3678,11 +3678,12 @@ private:
 
     // The synchronous greedy adapter owns staging until completion. A
     // width-specific weight image also keys the actual context tail width.
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     struct Draw {
         double temperature;
         std::uint64_t key, first;
     };
+public:  // CUDA kernel template arguments must be accessible.
     struct ExactPath {
         const float* edges;
         const unsigned* ids;
@@ -3701,9 +3702,10 @@ private:
                 reply[0].count = 0;
         }
     };
+private:
 #endif
     void enqueue_solo_path(unsigned count) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (exact_active_) {
             device_ops::transform<true>(1U, ExactPath{path_scores(), cand_.data(), count, plan_.top_k,
                 vocab_out_, exact_->input.data(), failure_.data(), exact_->reply.data()},
@@ -3761,7 +3763,7 @@ private:
                                                       exec::kResidentDraftVerifyRows>;
 
     [[nodiscard]] SoloGraphs& solo_graphs([[maybe_unused]] bool fuse_tail) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (exact_active_) {
             auto& cache = exact_->graphs[fuse_tail ? 1U : 0U];
             if (!cache) cache.emplace();
@@ -4039,7 +4041,7 @@ private:
             ~ShortlistScope() { flag = false; }
         } scope{shortlist_pass_};
         shortlist_pass_ = shortlist_solo_pass(anchor.token);
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (exact_active_)
             device_ops::gpu::copy(exact_->input.data(), exact_->host.span().data(), sizeof(Draw),
                                   device_ops::gpu::host_to_device, stream_);
@@ -4052,7 +4054,7 @@ private:
 
         // Proposal j is read from row j + 1. Confidence is the selector's per-pick softmax.
         const auto scores = confidence.subspan(1U, k);
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
         if (exact_active_) {
             const auto rows_out = exact_->rows.span().first(k);
             device_ops::gpu::copy(rows_out.data(), exact_->reply.data(), rows_out.size_bytes(),
@@ -4203,7 +4205,7 @@ private:
     // Exact: one-pass top-k (STRIX_DFLASH_TOPK_ONEPASS, both backends; see topk_onepass()).
     bool one_pass_top_k_ = topk_onepass();
     SoloGraphs graphs_;
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     struct ExactState {
         explicit ExactState(unsigned count) : rows(count), reply(count) {}
         resident_block_detail::PinnedRows<Draw> host{1U};

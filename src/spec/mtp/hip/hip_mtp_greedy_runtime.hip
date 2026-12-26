@@ -166,7 +166,7 @@ struct HipMtpGreedyRuntime::Impl {
     // Choose the deterministic source before drawing any predictor token.
     // Switching sources after observing a draw would change its proposal law.
     bool draft_from_history(std::uint32_t pending,std::uint32_t room,TokenSampler* sampler) {
-        if(!room || (sampler && sampler->coupled())) return false;
+        if(!room) return false;
         std::vector<double> frame_acceptance,context_acceptance,lookup_acceptance;
         auto context_tokens=context && !context_observe
             ? context->begin_lookup_first(pending,room,context_acceptance)

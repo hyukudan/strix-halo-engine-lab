@@ -22,6 +22,7 @@ struct SuffixTailPolicy {
     unsigned min_match = 4;
     unsigned wide_match = 8;
     unsigned max_tail = kSamMaxDraft;
+    unsigned wide_single_match = 12;
 };
 
 // The caller admits the neural chain first. A miss, a price cliff or an
@@ -59,7 +60,8 @@ template<class Draft>
     if (!copy.count || !copy.hit_count || copy.match_len < policy.min_match) return 0;
 
     double survival = policy.survival, expected = policy.expected;
-    const bool wide = copy.match_len >= policy.wide_match && copy.hit_count >= 2;
+    const bool wide = (copy.match_len >= policy.wide_match && copy.hit_count >= 2) ||
+                      copy.match_len >= policy.wide_single_match;
     unsigned added = 0;
     for (auto token : copy.ids()) {
         // In the winning index each occurrence of anchor + copied prefix

@@ -37,6 +37,12 @@ void gates() {
     check(run(repeated,p) == 1);
     costs.fill(8.);
     check(run(repeated,p) == 4);
+    // Leave a successor so the last copied token still has an indexed vote.
+    const Ids unique{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17};
+    DualSam single(unique);
+    Ids prefix(unique.begin(), unique.begin() + 11);
+    check(append_suffix_tail(single, prefix, p) == 1);
+    check(append_suffix_tail(single, prefix, p) == 4 && std::ranges::equal(prefix, std::span(unique).first(16)));
     p.route_budget = 64;
     p.top_k = 6;
     check(run(repeated,p) == 1);
