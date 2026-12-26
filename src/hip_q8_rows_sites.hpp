@@ -25,6 +25,26 @@
 
 namespace strix::q8_rows {
 
+// Plain Q8_0 rows with prequantized contiguous A8 inputs and a byte stride for weights.
+struct LinearBlockA8 {
+    unsigned width, count, rows;
+    std::uint64_t row_bytes;
+    unsigned per_group, x_stride, out_stride;
+    static constexpr unsigned first = 0, k_offset = 0, block_bytes = 34;
+    static constexpr bool accumulate = false, lane_zero = true;
+    static constexpr const unsigned* table = nullptr;
+    __device__ static auto stride(const LinearBlockA8& v) { return v.row_bytes; }
+    __device__ static auto load(const std::uint8_t* row, unsigned g, const unsigned*) { return block_a8::load_q8(row, g); }
+    __device__ static float scale(unsigned short d) { return __half2float(__ushort_as_half(d)); }
+};
+
+template <unsigned R>
+__global__ __launch_bounds__(kThreads) void linear_block_a8_kernel(const std::uint8_t* weights, std::uint64_t row_bytes,
+    unsigned width, unsigned outputs, const std::int8_t* codes, const float* deltas, unsigned rows, float* out) {
+    const LinearBlockA8 v{width, outputs, rows, row_bytes, outputs, width, outputs};
+    block_a8::direct<R, 1, LinearBlockA8>(v, weights, codes, deltas, out, blockIdx.x);
+}
+
 struct StockQ8Arithmetic {
     // fma is the fused single-rounding v_fmac_f32 of the R1 kernel, so 4- and 8-row windows of FP32 inputs take the
     // shared 4 x 4 VOPD coefficient kernels (hip_q8_rows_gemv.hpp launch) like every other fused site: same chains and

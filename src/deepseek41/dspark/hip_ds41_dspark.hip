@@ -14,6 +14,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "hip_q8_rows_sites.hpp"
 #include "strix/levers.hpp"
 #include "../../moe_core/route.hpp"
 #include "../../core/hc_core.hpp"
@@ -190,52 +191,6 @@ __global__ void build_routes_kernel(const std::uint32_t* ids, unsigned rows, uns
 // the pass's rows and slots (ds41_dspark_batch_plan.hpp build_lane_routes).
 #include "moe_core/lane_routes_kernel.inc"
 #include "moe_core/ep_routes_kernels.inc"
-
-// ---- Q8_0 rows of a wide input: one wave per output, activations read from memory (no LDS
-// staging), the declared Q8_0 product per (row, output) ----
-template <unsigned R>
-__global__ __launch_bounds__(256) void q8_rows_kernel(const std::uint8_t* weights, unsigned long long row_bytes, unsigned width,
-                                                      unsigned outputs, const signed char* codes, const float* deltas, unsigned rows,
-                                                      float* out) {
-    const unsigned lane = threadIdx.x % 32U, o = blockIdx.x * 8U + threadIdx.x / 32U;
-    if (o >= outputs) return;
-    const unsigned groups = width / 32U;
-    const std::uint8_t* row = weights + static_cast<unsigned long long>(o) * row_bytes;
-    float acc[R];
-#pragma unroll
-    for (unsigned r = 0; r < R; ++r) acc[r] = 0.0F;
-    for (unsigned g = lane; g < groups; g += 32U) {
-        const std::uint8_t* block = row + 34ULL * g;
-        std::uint16_t half[17];
-        __builtin_memcpy(half, block, 34);
-        const float scale = f16_device(half[0]);
-        int w[8];
-#pragma unroll
-        for (unsigned k = 0; k < 8U; ++k) w[k] = static_cast<int>(half[1U + 2U * k] | (static_cast<unsigned>(half[2U + 2U * k]) << 16U));
-#pragma unroll
-        for (unsigned r = 0; r < R; ++r)
-            if (r < rows) {
-                const int4* x = reinterpret_cast<const int4*>(codes + static_cast<unsigned long long>(r) * width + 32U * g);
-                const int4 x0 = x[0], x1 = x[1];
-                int dot = 0;
-                dot = STRIX_HIP_SUDOT4(true, w[0], true, x0.x, dot, false);
-                dot = STRIX_HIP_SUDOT4(true, w[1], true, x0.y, dot, false);
-                dot = STRIX_HIP_SUDOT4(true, w[2], true, x0.z, dot, false);
-                dot = STRIX_HIP_SUDOT4(true, w[3], true, x0.w, dot, false);
-                dot = STRIX_HIP_SUDOT4(true, w[4], true, x1.x, dot, false);
-                dot = STRIX_HIP_SUDOT4(true, w[5], true, x1.y, dot, false);
-                dot = STRIX_HIP_SUDOT4(true, w[6], true, x1.z, dot, false);
-                dot = STRIX_HIP_SUDOT4(true, w[7], true, x1.w, dot, false);
-                acc[r] = acc[r] + static_cast<float>(dot) * (scale * deltas[static_cast<unsigned long long>(r) * groups + g]);
-            }
-    }
-#pragma unroll
-    for (unsigned r = 0; r < R; ++r)
-        if (r < rows) {
-            const float v = butterfly(acc[r]);
-            if (lane == 0U) out[static_cast<unsigned long long>(r) * outputs + o] = v;
-        }
-}
 
 // ---- Markov chain: one pass over the Markov head per step, fused with a partial argmax ----
 // The rows of this rank: j < core (logits_core[step][j], id core_base + j) then j - core < extra
@@ -1019,8 +974,8 @@ struct DeviceDrafter::Impl {
                  std::uint32_t rows, float* out) {
         for (std::uint32_t r0 = 0; r0 < rows; r0 += R) {
             const std::uint32_t n = std::min<std::uint32_t>(R, rows - r0);
-            STRIX_HIP_LAUNCH_GGL(Wave32, q8_rows_kernel<R>, dim3((outputs + 7U) / 8U), dim3(256), 0, stream, weights, w.row_bytes, w.width, outputs,
-                               reinterpret_cast<const signed char*>(in_codes) + static_cast<std::size_t>(r0) * w.width,
+            STRIX_HIP_LAUNCH_GGL(Wave32, ::strix::q8_rows::linear_block_a8_kernel<R>, dim3((outputs + 7U) / 8U), dim3(256), 0, stream, weights, w.row_bytes, w.width, outputs,
+                               in_codes + static_cast<std::size_t>(r0) * w.width,
                                in_deltas + static_cast<std::size_t>(r0) * (w.width / 32U), n, out + static_cast<std::size_t>(r0) * outputs);
         }
         check(hipGetLastError(), "q8 rows launch");
