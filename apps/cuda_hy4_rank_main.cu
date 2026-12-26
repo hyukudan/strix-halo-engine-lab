@@ -3,6 +3,7 @@
 
 #include "cuda/models/hy4/hy4_cuda_forward.hpp"
 #include "hy4/ref/hy4_host_ref.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/hy4/hf_assets.hpp"
 #include "strix/hy4/tensor_source.hpp"
 #include "strix/numeric/declared.hpp"
@@ -110,19 +111,25 @@ public:
 
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
         const auto t0 = std::chrono::steady_clock::now();
-        f_.forward_rows(tokens, false);
+        stepped_ = tokens.size() == 1U;
+        if (stepped_) greedy.assign(1U, f_.step_greedy(tokens.front()));
+        else f_.forward_rows(tokens, false);
         verify_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (stepped_) return;
         const auto g = f_.rows_greedy();
         const auto R = static_cast<std::uint32_t>(tokens.size());
         if (g.size() < R) throw std::logic_error("hy4 cuda spec: verify greedy row count mismatch");
         greedy.assign(g.begin(), g.begin() + R);
     }
 
-    void commit(std::uint32_t k) override { f_.commit_rows(k); }
+    void commit(std::uint32_t k) override {
+        if (!stepped_) f_.commit_rows(k);
+    }
     [[nodiscard]] double verify_ms() const noexcept { return verify_ms_; }
 
 private:
     Hy4CudaForward& f_;
+    bool stepped_ = false;  // step_greedy commits the single row itself
     double verify_ms_ = 0.0;
 };
 
@@ -207,7 +214,7 @@ strix::spec::AutoVerifyPricing build_auto_pricing(const Hy4CudaForward& fwd,
     std::uint64_t draft_step_bytes = 0ULL;
     if (sc.has_dfly()) {
         const auto& dw = *sc.dfly();
-        if (dw.shared_base_head && sc.globals().output != nullptr) {
+        if (dw.shared_base_head && dw.lm_head_int4 == nullptr && sc.globals().output != nullptr) {
             draft_flush_bytes += sc.globals().output->byte_size;
         }
         if (dw.lc_gate_e != nullptr) draft_step_bytes += dw.lc_gate_e->byte_size;
@@ -217,8 +224,8 @@ strix::spec::AutoVerifyPricing build_auto_pricing(const Hy4CudaForward& fwd,
     }
 
     const bool whole_g = fwd.whole_graphs_active();
-    const std::uint32_t draft_flush_launches = whole_g ? 115U : 130U;
-    const std::uint32_t draft_step_launches = whole_g ? 11U : 16U;
+    const std::uint32_t draft_flush_launches = whole_g ? 5U : 130U;
+    const std::uint32_t draft_step_launches = whole_g ? 0U : 16U;
     const std::uint32_t verify_launches = whole_g ? (fwd.engram_stats().has_value() ? 5U : 1U) : 130U;
 
     const auto moe_bytes = strix::spec::derive_moe_verify_bytes(tb);
@@ -269,6 +276,9 @@ CudaSpecSummary run_dfly_spec_decode(Hy4CudaForward& fwd, std::span<const std::u
         c.chain_seed_step_ms = draft_step_ms;
         c.chain_seed_flush_ms = draft_flush_ms;
         c.fixed_costs = true;
+        c.learn_chain_costs = true;
+        c.suffix_tail.enabled = strix::envcfg::flag("STRIX_HY4_SPEC_SUFFIX_TAIL", true);
+        c.suffix_tail.min_match = 3U;
     };
 
     strix::spec::ChainArm block_arm{&drafter, "dfly", 0.0, true};
@@ -587,7 +597,7 @@ void print_usage(const char* argv0) {
                  "  --cohort-verify-slots <n>   Slots to check vs serial C1 in --bench-cohort (default: min(C,4); all with --verify-exact)\n"
                  "  --cohort-prompt-len <n>     Synthetic heterogeneous prompt length center for --bench-cohort (e.g. 2050 for sparse DSA)\n"
                  "  --prefill-chunk <n>         Max prefill chunk rows 1..2048 (default: 0 = auto from free VRAM; alias: --chunk)\n"
-                 "  --profile <tier>            Prefill operand tier: exact|default|fast|turbo (default: exact; fast/turbo admits tall-prefill IMMA)\n"
+                 "  --profile <tier>            Prefill operand tier: exact|default|fast|turbo (default: fast; fast/turbo admits tall-prefill IMMA)\n"
                  "  --baseline                  Alias for --profile exact\n"
                  "  --device <idx>              CUDA device index (default: 0)\n"
                  "  --threads <n>               Weight loader worker threads (default: 8)\n"
@@ -614,6 +624,7 @@ void print_usage(const char* argv0) {
 
 int main(int argc, char** argv) {
     ForwardOptions opts{};
+    opts.prefill_tier = strix::exec::PrefillTier::fast;
     opts.loader.load_dfly = true;  // Default ON: auto-discover DFly2 v4.1 sidecar (--dfly off rollback)
     std::string prompt_text;
     std::string prompts_file;

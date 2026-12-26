@@ -3936,10 +3936,10 @@ void test_chain_forwards_price_verify_and_defer_draft() {
             ++defer_calls;
             return defer;
         }
-        void price_verify(const spec::Arbiter&, std::uint64_t context, double draft_ms) override {
+        void price_verify(const spec::Arbiter&, std::uint64_t context, strix::spec::ChainPrice price) override {
             ++price_calls;
             last_context = context;
-            last_draft_ms = draft_ms;
+            last_draft_ms = price.draft_ms;
         }
         void draft(std::span<const std::uint32_t>, std::uint32_t k, std::vector<std::uint32_t>& out) override {
             ++draft_calls;

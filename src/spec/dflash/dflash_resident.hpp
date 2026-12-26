@@ -2225,8 +2225,8 @@ public:
         controller_.accept(emitted);
     }
     [[nodiscard]] bool defer_draft() noexcept override { return controller_.defer_draft(); }
-    void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override {
-        controller_.price_verify(arbiter, context, draft_ms);
+    void price_verify(const Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) override {
+        controller_.price_verify(arbiter, context, price);
     }
 
 private:

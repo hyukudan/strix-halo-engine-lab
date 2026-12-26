@@ -24,10 +24,10 @@ public:
     explicit BlockChain(Proposal proposal) : proposal_(std::move(proposal)) {}
     explicit BlockChain(ScoredProposal proposal) : scored_proposal_(std::move(proposal)) {}
     void position(std::uint32_t anchor, std::uint64_t pos) { anchor_ = anchor; pos_ = pos; }
-    void price_verify(const spec::Arbiter& arbiter, std::uint64_t context, double draft_ms) override {
+    void price_verify(const spec::Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) override {
         price_ = &arbiter;
         price_context_ = context;
-        price_draft_ms_ = std::isfinite(draft_ms) && draft_ms > 0.0 ? draft_ms : 0.0;
+        price_draft_ms_ = std::isfinite(price.draft_ms) && price.draft_ms > 0.0 ? price.draft_ms : 0.0;
     }
     void draft(std::span<const std::uint32_t>, std::uint32_t k, std::vector<std::uint32_t>& out) override {
         struct ClearPrice {

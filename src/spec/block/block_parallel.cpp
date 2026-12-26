@@ -117,7 +117,8 @@ ParallelBlockDrafter::ParallelBlockDrafter(const BlockPolicy& policy, BlockForwa
     validate(policy_);
 }
 
-void ParallelBlockDrafter::price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) {
+void ParallelBlockDrafter::price_verify(const Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) {
+    trim_price_ = price;
     if (!row_prior_on_) return;
     if (!row_verify_ms_) {
         RowPriorConfig config;
@@ -129,7 +130,6 @@ void ParallelBlockDrafter::price_verify(const Arbiter& arbiter, std::uint64_t co
     if (!priced_binding_) return;  // an explicit binding keeps its own prices
     price_ = &arbiter;
     price_context_ = context;
-    row_cfg_.draft_ms = std::isfinite(draft_ms) && draft_ms > 0.0 ? draft_ms : 0.0;
 }
 
 void ParallelBlockDrafter::start(std::uint32_t anchor, std::uint64_t anchor_pos) {
@@ -143,8 +143,9 @@ void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uin
     // A priced binding trims only the draft its price was given for (price_verify is one-shot).
     struct Unprice {
         const Arbiter*& price;
-        ~Unprice() { price = nullptr; }
-    } unprice{price_};
+        ChainPrice& terms;
+        ~Unprice() { price = nullptr; terms = {}; }
+    } unprice{price_, trim_price_};
     const bool priced = !priced_binding_ || price_ != nullptr;
     k = std::min(k, max_drafts(policy_, n));  // a block holds at most this many; the caller sees out.size()
     out.clear();
@@ -164,14 +165,16 @@ void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uin
     out.assign(proposals_.begin(), proposals_.end());
     pending_.clear();
     pending_conf_.clear();
-    if (row_verify_ms_ && priced && n == 0U && !confidence_.empty()) {
-        const std::uint32_t keep = trim(k);
+    if (row_verify_ms_ && priced && !confidence_.empty()) {
+        const std::uint32_t keep = trim(n, k);
         if (row_cfg_.plain_skip) plain_skip_.observe(keep == 0U);
         if (keep < k) {
             out.resize(keep);
             ++trimmed_;
         }
-        pending_.assign(out.begin(), out.end());
+        pending_prefix_ = prefix.size();
+        pending_.assign(prefix.begin(), prefix.end());
+        pending_.insert(pending_.end(), out.begin(), out.end());
         pending_conf_.assign(confidence_.begin(), confidence_.begin() + std::ptrdiff_t(keep));
     }
 }
@@ -184,7 +187,7 @@ void ParallelBlockDrafter::bind_row_prior(std::function<double(std::uint32_t row
     row_verify_ms_ = std::move(verify_ms);
     row_cfg_ = config;
     plain_skip_ = {};
-    bins_.assign(config.bins, {0.0, 0.0});
+    bins_.assign(std::size_t(config.bins) + 3U * (config.bins / 4U), {0.0, 0.0});
 }
 
 void ParallelBlockDrafter::bind_row_prior_curve(std::span<const double> verify_ms, RowPriorConfig config) {
@@ -197,8 +200,9 @@ void ParallelBlockDrafter::bind_row_prior_curve(std::span<const double> verify_m
 
 std::size_t ParallelBlockDrafter::bin_of(float confidence) const {
     if (!(confidence > 0.0f)) return 0;
-    const auto b = static_cast<std::size_t>(double(confidence) * double(bins_.size()));
-    return std::min(b, bins_.size() - 1U);
+    const auto split = row_cfg_.bins - row_cfg_.bins / 4U;
+    const double x = std::min(double(confidence), 1.0) * row_cfg_.bins;
+    return std::min(static_cast<std::size_t>(x + 3.0 * std::max(0.0, x - split)), bins_.size() - 1U);
 }
 
 double ParallelBlockDrafter::row_prior(float confidence) const {
@@ -207,25 +211,31 @@ double ParallelBlockDrafter::row_prior(float confidence) const {
     const auto& b = bins_[i];
     const double evidence = b[0] + b[1];
     if (row_cfg_.prior_weight > 0.0) {
-        const double mid = (double(i) + 0.5) / double(bins_.size());
+        const double split = row_cfg_.bins - row_cfg_.bins / 4U;
+        const double x = double(i) + 0.5;
+        const double mid = (x - 0.75 * std::max(0.0, x - split)) / row_cfg_.bins;
         return (b[0] + row_cfg_.prior_weight * mid) / (evidence + row_cfg_.prior_weight);
     }
     if (evidence < row_cfg_.min_evidence) return -1.0;
     return (b[0] + 1.0) / (evidence + 2.0);
 }
 
-// Pass rate of keeping kk proposals: expected emitted ids over (verify(kk + 1) + draft). Ties keep the longer block (the
-// controller's pick); every row must be priced by evidence or the block is kept whole.
-std::uint32_t ParallelBlockDrafter::trim(std::uint32_t k) {
+// Draft cost is sunk. Only surviving prefixes earn extra tokens, but every verify pays for all rows.
+// Compare with keeping the prefix alone. Ties keep the longer block.
+std::uint32_t ParallelBlockDrafter::trim(std::uint32_t n, std::uint32_t k) {
     if (draft::forced_fixed_depth() != 0U) return k;  // forced fixed-K rounds verify every drafted row
     for (std::uint32_t j = 0; j < k; ++j)
         if (row_prior(confidence_[j]) < 0.0) return k;
-    double best = -1.0;
+    const double base = row_verify_ms_(n + 1U);
+    const double rate = trim_price_.tokens_per_ms > 0.0 ? trim_price_.tokens_per_ms
+                                                        : 1.0 / std::max(row_verify_ms_(1U), 1e-9);
+    double best = 0.0;
     WindowExpectation<double> expected;
-    std::uint32_t pick = k;
-    for (std::uint32_t kk = 0; kk <= k; ++kk) {
-        if (kk > 0U) expected.extend(row_prior(confidence_[kk - 1U]));
-        const double score = expected.tokens / std::max(row_verify_ms_(kk + 1U) + row_cfg_.draft_ms, 1e-9);
+    std::uint32_t pick = 0;
+    for (std::uint32_t kk = 1; kk <= k; ++kk) {
+        expected.extend(row_prior(confidence_[kk - 1U]));
+        const double score = trim_price_.prefix_survival * (expected.tokens - 1.0) -
+                             rate * (row_verify_ms_(n + kk + 1U) - base);
         if (score >= best) {
             best = score;
             pick = kk;
@@ -243,19 +253,21 @@ std::uint32_t ParallelBlockDrafter::trim(std::uint32_t k) {
 void ParallelBlockDrafter::label(std::span<const std::uint32_t> emitted) {
     const double decay = std::exp2(-1.0 / row_cfg_.half_life);
     const std::size_t n = std::min(pending_.size(), emitted.size());
-    for (std::size_t j = 0; j < n; ++j) {
-        for (auto& b : bins_) {
-            b[0] *= decay;
-            b[1] *= decay;
-        }
+    for (auto& b : bins_) {
+        b[0] *= decay;
+        b[1] *= decay;
+    }
+    if (n <= pending_prefix_ || !std::equal(pending_.begin(), pending_.begin() + std::ptrdiff_t(pending_prefix_),
+                                            emitted.begin())) return;
+    for (std::size_t j = pending_prefix_; j < n; ++j) {
         const bool ok = pending_[j] == emitted[j];
-        bins_[bin_of(pending_conf_[j])][ok ? 0U : 1U] += 1.0;
+        bins_[bin_of(pending_conf_[j - pending_prefix_])][ok ? 0U : 1U] += 1.0;
         if (!ok) break;
     }
 }
 
 void ParallelBlockDrafter::accept(std::span<const std::uint32_t> emitted) {
-    if (!pending_.empty()) label(emitted);
+    if (!bins_.empty()) label(emitted);
     pending_.clear();
     pending_conf_.clear();
     if (emitted.empty()) return;
@@ -269,6 +281,7 @@ BlockConfig parallel_block_config(const BlockPolicy& p, double pass_ms, BlockCon
     base.chain = true;
     const auto verify_cap = base.max_block > 1U ? base.max_block - 1U : 1U;
     base.chain_max_k = std::min(max_drafts(p, 0U), verify_cap);
+    base.parallel_chain = true;
     base.chain_seed_flush_ms = pass_ms;
     base.chain_seed_step_ms = correction_ms;
     base.hybrid = base.hybrid && p.prefix_in_block;

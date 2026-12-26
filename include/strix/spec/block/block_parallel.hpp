@@ -116,15 +116,15 @@ public:
         if (prefix > 0U && !policy_.prefix_in_block) return 0U;
         return std::min(chain_max_k, max_drafts(policy_, prefix));
     }
-    void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override;
+    void price_verify(const Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) override;
     [[nodiscard]] const BlockPolicy& policy() const { return policy_; }
     [[nodiscard]] std::uint64_t passes() const { return passes_; }
     [[nodiscard]] std::uint64_t anchor_pos() const { return anchor_pos_; }
     [[nodiscard]] std::span<const float> last_confidence() const { return confidence_; }
 
     // The drafter's confidence as a per-row prior (opt-in; unbound = no trim). After the block
-    // pass (its cost is flat in k, so it is already paid) a model block without a prefix keeps the k' <= k proposals that
-    // maximise (1 + sum_j prod_{i<=j} p_i) / (verify_ms(k' + 1) + draft_ms), p_i = calibrated acceptance of row i given
+    // pass (its cost is flat in k, so it is already paid) a model block keeps the k' <= k proposals that
+    // maximise expected extra tokens minus the run rate times extra verify ms, p_i = calibrated acceptance of row i given
     // its prefix accepted, learned per confidence bin from the verified rows. prior_weight = 0: a block whose rows' bins
     // lack evidence is not trimmed. prior_weight > 0: every bin starts with that many pseudo-labels at its midpoint (the
     // drafter's confidence read as its acceptance), so the trim prices rows from the first block and the verified labels
@@ -132,11 +132,11 @@ public:
     // one row every explore_every times so the first-row bins keep learning. Only the rows verified change; emitted
     // tokens never do.
     struct RowPriorConfig {
-        std::uint32_t bins = 8;           // confidence bins over [0, 1]
+        std::uint32_t bins = 4;           // base bins, subdivide the upper quartile fourfold
         double min_evidence = 8.0;        // decayed labels a bin needs before it prices a row (prior_weight == 0 only)
         double prior_weight = 2.0;        // pseudo-labels per bin at the bin midpoint (0: evidence only, min_evidence)
-        double half_life = 256.0;         // labels
-        double draft_ms = 0.0;            // the block pass (part of the pass the rate divides by)
+        double half_life = 256.0;         // rounds
+        double draft_ms = 0.0;            // retained for existing explicit bindings
         std::uint32_t explore_every = 16;
         bool plain_skip = false;          // skip 1, 2, 3, 3, ... offers after successive plain decisions
     };
@@ -146,13 +146,15 @@ public:
     [[nodiscard]] std::uint64_t trimmed() const { return trimmed_; }
 
 private:
-    [[nodiscard]] std::uint32_t trim(std::uint32_t k);
+    [[nodiscard]] std::uint32_t trim(std::uint32_t n, std::uint32_t k);
     void label(std::span<const std::uint32_t> emitted);
     [[nodiscard]] std::size_t bin_of(float confidence) const;
     BlockPolicy policy_;
     BlockForward& forward_;
     std::function<double(std::uint32_t)> row_verify_ms_;
     RowPriorConfig row_cfg_{};
+    ChainPrice trim_price_{};
+    std::size_t pending_prefix_ = 0;
     const Arbiter* price_ = nullptr;  // this draft's verify price (price_verify), cleared by draft()
     std::uint64_t price_context_ = 0;
     bool priced_binding_ = false;     // the row prior was bound by price_verify (needs a price per draft)

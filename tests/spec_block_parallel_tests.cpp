@@ -164,6 +164,21 @@ void prefix_tests() {  // hybrid extension: copy tokens fill the leading rows, t
     BP_CHECK(pbd.last_confidence().size() == 3, "confidence per proposal");
     pbd.draft({}, 0, out);
     BP_CHECK(out.empty() && pbd.passes() == 1, "k = 0 runs no pass");
+    sp::BlockDrafter prices;
+    const std::array curve{1.0, 3.0, 5.0, 5.5, 6.0, 6.5};
+    pbd.bind_row_prior_curve(curve, {.half_life = 1.0, .explore_every = 0U});
+    pbd.price_verify(prices.arbiter(), 0, {100.0, 1.0, 0.4});
+    pbd.draft(pre, 3, out);
+    BP_CHECK(out.empty(), "prefix survival discounts reward, not verify cost");
+    pbd.price_verify(prices.arbiter(), 0, {100.0, 2.0, 1.0});
+    pbd.draft(pre, 3, out);
+    BP_CHECK(out.empty(), "high run rate trims even after an expensive draft");
+    pbd.price_verify(prices.arbiter(), 0, {100.0, 1.0, 1.0});
+    pbd.draft(pre, 3, out);
+    BP_CHECK(out.size() == 3U, "hybrid charges only incremental verify rows");
+    pbd.accept(std::span(w.response).subspan(1, 5));
+    BP_CHECK(std::fabs(pbd.row_prior(1.0f) - (3.0 + 2.0 * 0.96875) / 5.0) < 1e-12,
+             "only model rows label the bin, all with equal weight");
     sp::ParallelBlockDrafter strict(sp::hy4_dfly2(), f);
     bool threw = false;
     try { strict.draft(pre, 3, out); } catch (const std::invalid_argument&) { threw = true; }
@@ -440,7 +455,7 @@ void pick_confidence_tests() {
     std::vector<std::uint32_t> out;
     const std::uint32_t k = std::min<std::uint32_t>(4U, sp::max_drafts(policy, 0));
     for (int round = 0; round < 40; ++round) {
-        ctl.price_verify(prices.arbiter(), w.prompt.size(), 2.0);
+        ctl.price_verify(prices.arbiter(), w.prompt.size(), {2.0});
         ctl.draft({}, k, out);
         const std::uint64_t a = fwd.anchor_pos - w.prompt.size();
         const std::vector<std::uint32_t> emitted{w.response[a + 1]};  // first row rejected: the correction only
@@ -653,12 +668,15 @@ void test_plain_skip_ids() {
         chain.start(ids.front(), world.prompt.size());
         sp::BlockSpeculator speculator(drafter, target);
         speculator.start(ids.front());
+        const auto initial = drafter.arbiter().survival(sp::Source::model, 0U, 1U);
         while (ids.size() <= steps) {
             const auto step = speculator.step(ids, {.remaining = steps + 1U - static_cast<std::uint32_t>(ids.size()),
                 .max_rows = 6U, .context = world.prompt.size() + ids.size()});
             BP_CHECK(step.rows == 1U && step.emitted == 1U, "low-confidence offer verifies only the anchor");
         }
         BP_CHECK(std::ranges::equal(ids, std::span(world.response).first(steps + 1U)), "same complete greedy IDs");
+        BP_CHECK(drafter.arbiter().survival(sp::Source::model, 0U, 1U) < initial,
+                 "a zero-keep model pass lowers first-row survival");
         return chain.passes();
     };
     const auto deferred = run(true), every_step = run(false);
@@ -1017,8 +1035,8 @@ void replay_tests() {
         BP_CHECK(p0.row_prior(0.3f) < 0.0, "evidence-only bin without labels must not price");
         rc0.prior_weight = 2.0;
         p0.bind_row_prior_curve(curve, rc0);
-        BP_CHECK(std::fabs(p0.row_prior(0.3f) - 0.3125) < 1e-12 && std::fabs(p0.row_prior(1.0f) - 0.9375) < 1e-12 &&
-                     std::fabs(p0.row_prior(0.0f) - 0.0625) < 1e-12,
+        BP_CHECK(std::fabs(p0.row_prior(0.3f) - 0.375) < 1e-12 && std::fabs(p0.row_prior(1.0f) - 0.96875) < 1e-12 &&
+                     std::fabs(p0.row_prior(0.0f) - 0.125) < 1e-12,
                  "midpoint prior must price the bin midpoint before labels");
         rc0.prior_weight = -1.0;
         bool threw = false;

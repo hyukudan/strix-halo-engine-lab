@@ -207,8 +207,8 @@ public:
     [[nodiscard]] std::uint32_t max_extension(std::uint32_t prefix, std::uint32_t chain_max_k) const noexcept override {
         return inner_.max_extension(prefix, chain_max_k);
     }
-    void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override {
-        inner_.price_verify(arbiter, context, draft_ms);
+    void price_verify(const Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) override {
+        inner_.price_verify(arbiter, context, price);
     }
     [[nodiscard]] std::span<const std::uint32_t> runner_ups() const override { return inner_.runner_ups(); }
     [[nodiscard]] std::span<const float> runner_up_gaps() const override { return inner_.runner_up_gaps(); }
@@ -325,7 +325,7 @@ public:
             return;
         }
         served_ = false;
-        if (priced_) inner_.price_verify(*priced_->arbiter, priced_->context, priced_->draft_ms);
+        if (priced_) inner_.price_verify(*priced_->arbiter, priced_->context, priced_->price);
         priced_.reset();
         inner_.draft(prefix, k, out);
     }
@@ -349,8 +349,8 @@ public:
         return inner_.max_extension(prefix, chain_max_k);
     }
     // The inner drafter prices its own pass: it hears the price only when the pass is its own.
-    void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override {
-        priced_ = Price{&arbiter, context, draft_ms};
+    void price_verify(const Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) override {
+        priced_ = Price{&arbiter, context, price};
     }
     [[nodiscard]] std::span<const std::uint32_t> runner_ups() const override {
         return served_ ? std::span<const std::uint32_t>{} : inner_.runner_ups();
@@ -364,7 +364,7 @@ private:
     struct Price {
         const Arbiter* arbiter;
         std::uint64_t context;
-        double draft_ms;
+        ChainPrice price;
     };
     // True when the lookup serves a pass of depth k (the proposal is cached for the draft() of the same pass).
     bool probe(std::span<const std::uint32_t> prefix, std::uint32_t k) {

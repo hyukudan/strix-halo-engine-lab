@@ -186,7 +186,7 @@ spec::AutoVerifyPricing build_auto_pricing(const cb::Hy4CudaForward& fwd, std::o
     std::uint64_t draft_step_bytes = 0ULL;
     if (sc.has_dfly()) {
         const auto& dw = *sc.dfly();
-        if (dw.shared_base_head && sc.globals().output != nullptr) {
+        if (dw.shared_base_head && dw.lm_head_int4 == nullptr && sc.globals().output != nullptr) {
             draft_flush_bytes += sc.globals().output->byte_size;
         }
         if (dw.lc_gate_e != nullptr) draft_step_bytes += dw.lc_gate_e->byte_size;
@@ -196,8 +196,8 @@ spec::AutoVerifyPricing build_auto_pricing(const cb::Hy4CudaForward& fwd, std::o
     }
 
     const bool whole_g = fwd.whole_graphs_active();
-    const std::uint32_t draft_flush_launches = whole_g ? 115U : 130U;
-    const std::uint32_t draft_step_launches = whole_g ? 11U : 16U;
+    const std::uint32_t draft_flush_launches = whole_g ? 5U : 130U;
+    const std::uint32_t draft_step_launches = whole_g ? 0U : 16U;
     const std::uint32_t verify_launches = whole_g ? (fwd.engram_stats().has_value() ? 5U : 1U) : 130U;
 
     const auto moe_bytes = spec::derive_moe_verify_bytes(tb);
@@ -436,6 +436,9 @@ private:
         c.chain_seed_step_ms = step_ms;
         c.chain_seed_flush_ms = flush_ms;
         c.fixed_costs = true;
+        c.learn_chain_costs = true;
+        c.suffix_tail.enabled = strix::envcfg::flag("STRIX_HY4_SPEC_SUFFIX_TAIL", true);
+        c.suffix_tail.min_match = 3U;
     }
 
     void discard_pending() {
