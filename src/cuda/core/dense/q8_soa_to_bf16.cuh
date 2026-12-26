@@ -21,7 +21,7 @@ __device__ __forceinline__ float4 cuda_decode_i8x4(std::uint32_t packed) {
 
 // Separate FP16 scales. Codes and destination require 8 and 16 byte alignment respectively.
 // 4 threads per 32-weight Q8_0 block: each thread reads 8 int8 (uint2) and stores 8 BF16 (uint4) coalesced.
-static __global__ void dequant_q8_0_soa_to_bf16_cuda_kernel(const std::int8_t *__restrict__ codes,
+[[maybe_unused]] static __global__ void dequant_q8_0_soa_to_bf16_cuda_kernel(const std::int8_t *__restrict__ codes,
                                                      const std::uint16_t *__restrict__ scales,
                                                      std::uint16_t *__restrict__ dst,
                                                      size_t n_blocks) {

@@ -7,7 +7,7 @@
 namespace strix::hip::core {
 
 // One lane per 32 signed codes and separate FP16 scale.
-static __global__ void dequant_q8_0_soa_to_bf16_kernel(const std::int8_t *__restrict__ codes,
+[[maybe_unused]] static __global__ void dequant_q8_0_soa_to_bf16_kernel(const std::int8_t *__restrict__ codes,
                                                 const std::uint16_t *__restrict__ scales,
                                                 std::uint16_t *__restrict__ dst,
                                                 size_t n_blocks) {

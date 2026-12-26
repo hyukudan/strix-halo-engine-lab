@@ -3,6 +3,7 @@
 #include "../ptx.cuh"
 #include "../reduce.cuh"
 #include "a8_helpers.cuh"
+#include <atomic>
 
 namespace strix::cuda::core::dense::q8_rows {
 namespace {
@@ -174,10 +175,10 @@ __global__ void __launch_bounds__(32 * WM * WN) q8_rows_kernel(const Args a) {
                 for (int n = 0; n < NT; ++n) {
                     int c[4];
                     mma_s8(w[i], b[n].x, b[n].y, c);
-                    cur[i][n][0] = cur[i][n][0] + dot_float(c[0]) * (s0[i] * d[n].x);
-                    cur[i][n][1] = cur[i][n][1] + dot_float(c[1]) * (s0[i] * d[n].y);
-                    cur[i][n][2] = cur[i][n][2] + dot_float(c[2]) * (s1[i] * d[n].x);
-                    cur[i][n][3] = cur[i][n][3] + dot_float(c[3]) * (s1[i] * d[n].y);
+                    cur[i][n][0] = __fadd_rn(cur[i][n][0], __fmul_rn(dot_float(c[0]), __fmul_rn(s0[i], d[n].x)));
+                    cur[i][n][1] = __fadd_rn(cur[i][n][1], __fmul_rn(dot_float(c[1]), __fmul_rn(s0[i], d[n].y)));
+                    cur[i][n][2] = __fadd_rn(cur[i][n][2], __fmul_rn(dot_float(c[2]), __fmul_rn(s1[i], d[n].x)));
+                    cur[i][n][3] = __fadd_rn(cur[i][n][3], __fmul_rn(dot_float(c[3]), __fmul_rn(s1[i], d[n].y)));
                 }
         }
         // fold class j into the tree
@@ -227,12 +228,15 @@ template <int MT, int NT, int WM, int WN, int KG, int STAGES>
 void launch(const Args& a, cudaStream_t stream) {
     using S = Shape<MT, NT, WM, WN, KG, STAGES>;
     const auto kernel = q8_rows_kernel<MT, NT, WM, WN, KG, STAGES>;
-    static const bool configured = [&] {
+    static std::atomic<std::uint64_t> configured_mask{0ULL};
+    int dev = 0;
+    const bool track = cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64;
+    const std::uint64_t bit = track ? (1ULL << static_cast<unsigned>(dev)) : 0ULL;
+    if (!track || (configured_mask.load(std::memory_order_acquire) & bit) == 0ULL) {
         detail::check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(S::smem)),
                       "cudaFuncSetAttribute", __FILE__, __LINE__);
-        return true;
-    }();
-    (void)configured;
+        if (track) configured_mask.fetch_or(bit, std::memory_order_release);
+    }
     const dim3 grid((a.rows + S::BN - 1U) / S::BN, (a.tiles + S::BT - 1U) / S::BT);
     kernel<<<grid, S::threads, S::smem, stream>>>(a);
     detail::check(cudaGetLastError(), "cudaGetLastError()", __FILE__, __LINE__);

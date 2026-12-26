@@ -1293,7 +1293,7 @@ __global__ void dsa_index_scores_kernel(const std::uint8_t *__restrict__ keys,
 // Decodes shared E4M3 K and V ONCE per 4 heads (4x fewer decodes & global reads)
 // and computes softmax peak via parallel block reduction (eliminates 256x serial scan).
 // Dynamic smem = 4 * n_end * sizeof(float) (<= 32 KiB for n_end <= 2048).
-__global__ void dsa_attend_causal_batch_h4_kernel(const std::uint8_t *__restrict__ kv,
+__global__ __launch_bounds__(256) void dsa_attend_causal_batch_h4_kernel(const std::uint8_t *__restrict__ kv,
                                                   const float *__restrict__ kv_scales,
                                                   const float *__restrict__ plain,
                                                   const float *__restrict__ q_all,

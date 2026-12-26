@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/hip/legacy_intrinsics.hpp"
 #include "wmma_fragment.hpp"
 #include "attn_core/wmma_types.hpp"
 #include <cstddef>

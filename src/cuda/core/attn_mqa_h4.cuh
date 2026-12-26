@@ -2,6 +2,7 @@
 
 #include "strix/weight/formats/scalar_float.hpp"
 #include <cuda_runtime.h>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 
@@ -15,6 +16,8 @@ __device__ __forceinline__ void attend_mqa_h4(
     const float *__restrict__ plain, const unsigned *__restrict__ ids_all,
     const float *__restrict__ q_all, float *__restrict__ out_all, unsigned n, unsigned stride) {
     static_assert(Dim == 256 && Heads % 4 == 0);
+    assert(blockDim.x == 256U && n <= stride);
+    if (n == 0U) return;
     const unsigned h_base = blockIdx.x * 4U;
     const unsigned t = blockIdx.y;
     const unsigned *ids = Selected ? ids_all + std::size_t(t) * n : nullptr;
