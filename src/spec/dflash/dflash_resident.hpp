@@ -937,8 +937,8 @@ public:
     // STRIX_SERVE_PRESET binds the shared drafter levers the same way for the command line and the server.
     Resident(Target target, const std::filesystem::path& dir, profile::Name tier = profile::Name::standard,
              BlockSplitQualification split = {}, unsigned lane_slots = 1U, unsigned cohort_rows = 0U,
-             unsigned wide_lanes = 0U, const profile::Lookup& env = {})
-        : Resident(std::move(target), open_asset(dir), tier, split, lane_slots, cohort_rows, wide_lanes, env) {}
+             unsigned wide_lanes = 0U, const profile::Lookup& env = {}, float path_gamma = 1.F)
+        : Resident(std::move(target), open_asset(dir), tier, split, lane_slots, cohort_rows, wide_lanes, env, path_gamma) {}
 
 private:
     using Rings = std::vector<std::unique_ptr<device_ops::KvRing>>;
@@ -957,12 +957,13 @@ private:
     };
 
     Resident(Target target, Asset asset, profile::Name tier, BlockSplitQualification split, unsigned lane_slots,
-             unsigned cohort_rows, unsigned wide_lanes, const profile::Lookup& env)
+             unsigned cohort_rows, unsigned wide_lanes, const profile::Lookup& env, float path_gamma)
         : target_(std::move(target)), stream_(target_.stream()), vocab_out_(target_.vocab_out()),
           // Retain the measured anchored path by default. The query-relative path uses the host mask.
           plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
                 envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact),
                 profile::drafter::context_rows(tier, env)),
+          path_gamma_(path_gamma),
           w6_options_(device_ops::w6_options(target_, tier)),
           weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier),
                    draft_tensor_schedule(target_, tier), context_bf16_requested(tier), draft_w8a8_band(target_, tier),
@@ -2145,7 +2146,7 @@ private:
                 device_input, picks_.data(), storage.tokens.data(), storage.probabilities.data(), storage.batch,
                 failure_.data()}, stream_, "sample DFlash selector path");
         } else {
-            enqueue_greedy_path(count);
+            enqueue_selector_path(count);
         }
         return {picks_.data(), failure_.data(), storage.batch};
     }
@@ -2785,6 +2786,8 @@ private:
     };
     struct LaneGraphKey : serve::StagedDraftReplayKey {
         std::array<unsigned, exec::kCohortTableMaxRows> slots{};
+        // The captured MAP suffix must end at each lane's last live row.
+        std::array<unsigned, exec::kCohortTableMaxRows> counts{};
         bool operator==(const LaneGraphKey&) const = default;
     };
 
@@ -3152,7 +3155,7 @@ private:
             for (unsigned lane = 0U; lane < blocks; ++lane) {
                 const auto first = lane * depth;
                 score_token_transitions(first, depth, lanes[lane].anchor, device_lanes ? device_lanes + lane : nullptr);
-                enqueue_greedy_path(depth, first);
+                enqueue_selector_path(std::min(depth, lanes[lane].count), first);
             }
         }
     }
@@ -3208,6 +3211,7 @@ private:
             LaneGraphKey key{{static_cast<unsigned>(lanes.size()), depth, context_identity(target_.graph_identity())}};
             for (std::size_t lane = 0U; lane < lanes.size(); ++lane) {
                 key.slots[lane] = lanes[lane].slot;
+                key.counts[lane] = lanes[lane].count;
                 input.rows[lane] = {lanes[lane].position, lanes[lane].anchor};
             }
             prepare_capture_dense();
@@ -3634,20 +3638,22 @@ private:
                 device_ops::BatchEdgeScores{edge_scores(0U, 0U), lanes, depth}, stream_, "DFlash batch selector scores");
         }
         const auto* scores = path_scores();
+        const auto threads = blocks * device_ops::ViterbiPath::width;
         if (sampled) {
-            device_ops::transform(blocks, device_ops::BatchPaths<true>{scores, cand_.data(), lanes, depth,
-                K, vocab_out_, picks_.data(), confidence_.data(), failure_.data()}, stream_, "DFlash batch sample paths");
+            device_ops::transform(threads, device_ops::BatchPaths<true, true>{scores, cand_.data(), lanes, depth,
+                K, vocab_out_, picks_.data(), confidence_.data(), failure_.data(), path_gamma_}, stream_, "DFlash batch sample paths");
         } else {
-            device_ops::transform(blocks, device_ops::BatchPaths<false>{scores, cand_.data(), lanes, depth,
-                K, vocab_out_, picks_.data(), confidence_.data(), failure_.data()}, stream_, "DFlash batch greedy paths");
+            device_ops::transform(threads, device_ops::BatchPaths<false, true>{scores, cand_.data(), lanes, depth,
+                K, vocab_out_, picks_.data(), confidence_.data(), failure_.data(), path_gamma_}, stream_, "DFlash batch MAP paths");
         }
     }
 
-    void enqueue_greedy_path(unsigned count, unsigned first = 0U) {
+    void enqueue_selector_path(unsigned count, unsigned first = 0U) {
         const auto K = plan_.top_k;
         const auto offset = std::size_t{first} * K;
-        device_ops::transform<true>(1U, device_ops::GreedyPath{path_scores() + offset * K, cand_.data() + offset,
-            count, K, picks_.data() + first, confidence_.data() + first}, stream_, "DFlash selector path");
+        device_ops::transform<true>(device_ops::ViterbiPath::width,
+            device_ops::ViterbiPath{{path_scores() + offset * K, cand_.data() + offset,
+            count, K, picks_.data() + first, confidence_.data() + first}, path_gamma_}, stream_, "DFlash selector path");
     }
 
     [[nodiscard]] exec::DraftGraphInput stage_context(unsigned anchor, unsigned token, bool graph_io = false,
@@ -3711,7 +3717,7 @@ private:
             return;
         }
 #endif
-        enqueue_greedy_path(count);
+        enqueue_selector_path(count);
     }
 
     bool try_graph(unsigned token, unsigned anchor, unsigned proposals, bool fuse_tail) {
@@ -4118,6 +4124,7 @@ private:
     device_ops::gpu::Stream stream_;
     unsigned vocab_out_;
     ResidentPlan plan_;
+    const float path_gamma_;
     const lowprec::w6::Options w6_options_;
     ResidentWeights weights_;
     const Config& c_;
