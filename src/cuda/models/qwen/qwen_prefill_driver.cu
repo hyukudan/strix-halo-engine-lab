@@ -49,7 +49,7 @@
 #include "strix/cuda/core/moe_route_tap.hpp"
 #include "strix/cuda/core/nvfp4_a8_cuda.hpp"
 #ifdef STRIX_QWEN_CUDA_DENSE_CORE
-#include "strix/cuda_core/nvfp4.hpp"
+#include "qwen_dense_tiles.hpp"
 #include <cuda_bf16.h>
 #endif
 #include "strix/weight/formats/nvfp4_a8_pack.hpp"
@@ -778,7 +778,7 @@ struct Prefill::Impl : BlockFields {
     double onfly_seconds = 0;
     void convert_onfly();
 #ifdef STRIX_QWEN_CUDA_DENSE_CORE
-    std::unordered_map<std::string, cc::DenseWeight> dense_tiles;
+    dn::DecodeTiles dense_tiles;
     void pack_dense_tiles();
 #endif
     struct FreeOnfly {
@@ -1119,7 +1119,7 @@ void Prefill::Impl::upload_model() {
 
 #ifdef STRIX_QWEN_CUDA_DENSE_CORE
 struct DenseTileBudget {
-    std::size_t bytes = 0, scratch_bytes = 0;
+    std::size_t bytes = 0, scratch_bytes = 0, stage = 0;
     static constexpr std::size_t converter_bytes = 2 * sizeof(float);
 
     bool add(const gguf::TensorInfo& t) {
@@ -1135,12 +1135,12 @@ struct DenseTileBudget {
         if (size > SIZE_MAX - bytes) throw std::overflow_error("NVFP4 dense arena overflow");
         bytes += size;
         scratch_bytes = std::max(scratch_bytes, count * 2);
+        stage = std::max(stage, std::size_t{k + n} * dn::DecodeTiles::chunk);
         return true;
     }
 };
 
-// Loader experiment only. A8 segments and FP32-input dense tiles are not interchangeable.
-// Read BF16 directly from its part because the resident
+// Plan after incumbent allocations. Read BF16 directly from its part because the resident
 // copy has already been transcoded to Q8_0 for the incumbent path.
 void Prefill::Impl::pack_dense_tiles() {
     struct Source {
@@ -1164,7 +1164,7 @@ void Prefill::Impl::pack_dense_tiles() {
             sources.push_back({part, t, t.ggml_type == 8 ? it->second : nullptr});
         }
     }
-    const auto [bytes, scratch_bytes] = budget;
+    const auto [bytes, scratch_bytes, stage] = budget;
     if (!bytes) throw std::runtime_error("Qwen NVFP4 dense: no eligible Q8_0 or BF16 projections");
     std::size_t available = 0, total = 0;
     ck(cudaMemGetInfo(&available, &total), "NVFP4 dense memory");
@@ -1197,13 +1197,18 @@ void Prefill::Impl::pack_dense_tiles() {
         auto* dst = arena.get() + offset;
         cc::DenseWeight tile{dst, cc::WeightFormat::nvfp4, out, in};
         ck(cc::nvfp4_quantize_bf16(scratch.get(), out, in, dst, &tile.gscale, stream), "NVFP4 dense pack");
-        if (!dense_tiles.emplace(t.name, tile).second) throw std::runtime_error("Duplicate dense tensor: " + t.name);
+        tile.nvfp4_splits = 1;  // no lazy workspace allocation during graph capture
+        if (!dense_tiles.weights.emplace(roles.at(t.name), tile).second) throw std::runtime_error("Duplicate dense tensor: " + t.name);
         offset += cc::nvfp4_bytes(out, in);
     }
     ck(cudaStreamSynchronize(stream), "NVFP4 dense ready");
     onfly_allocations.emplace_back(std::move(arena));
-    std::fprintf(stderr, "Qwen NVFP4 dense: packed %zu projections (%zu bytes), loader only, inference unchanged\n",
-                 dense_tiles.size(), bytes);
+    scratch.reset();
+    std::unique_ptr<float, FreeOnfly> staging(dev_alloc<float>(stage, "NVFP4 decode staging"));
+    dense_tiles.scratch = staging.get();
+    onfly_allocations.emplace_back(std::move(staging));
+    std::fprintf(stderr, "Qwen NVFP4 dense: packed %zu projections (%zu bytes), decode windows only\n",
+                 dense_tiles.weights.size(), bytes);
 }
 #endif
 
@@ -2349,6 +2354,9 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         rows += seg[i].rows;
     }
     const bool lowbit_prompt = cfg.prefill_allocation && ::strix::qwen::prefill_lowbit::cuda_dense_rows(window, rows);
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+    const dn::TileScope tiles(window && dense_tiles.scratch ? &dense_tiles : nullptr);
+#endif
     const dn::OnflyScope onfly(window ? cfg.turbo_onfly_nvfp4 : lowbit_prompt,
                                window ? &decode_onfly_images : &prefill_lowbit_images);
     if (trace_file && rows > trace_cap) {

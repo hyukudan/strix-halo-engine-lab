@@ -24,6 +24,13 @@
 #include "../../core/dense/a8_quad_quantize.cuh"
 #include "strix/cuda/core/decode_rows.hpp"
 #include "strix/cuda/qwen_dense.hpp"
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+#include "qwen_dense_tiles.hpp"
+#include <cub/device/device_for.cuh>
+#ifdef OUT
+#undef OUT  // Windows annotations collide with the NVFP4 A8 template parameter.
+#endif
+#endif
 #include "strix/cuda/core/nvfp4_a8.cuh"
 #include "../../core/imma_dense.cuh"
 #include "../../weight/arch/sm120_sources.cuh"
@@ -318,6 +325,45 @@ cudaError_t quantize(cudaStream_t stream, std::uint32_t rows, std::uint32_t widt
     return cudaGetLastError();
 }
 
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+namespace {
+thread_local const DecodeTiles* active_tiles = nullptr;
+
+struct ExpandRows {
+    float* x;
+    const std::int8_t* codes;
+    const float* deltas;
+    unsigned pitch, width, first;
+
+    __device__ void operator()(unsigned i) const {
+        const unsigned row = first + i / width, col = i % width;
+        x[i] = codes[std::size_t{first} * width + i] * deltas[std::size_t{col / 32} * pitch + row];
+    }
+};
+
+struct StoreRows {
+    KSite k;
+    Store store;
+    unsigned first, begin, width;
+    const float* y;
+
+    __device__ void operator()(unsigned i) const {
+        const unsigned row = first + i / width, n = begin + i % width;
+        const float v = y[i];
+        switch (store) {
+        case Store::f32: DenseNumeric::store<Store::f32>(k, row, n, v); break;
+        case Store::f32_round_bf16: DenseNumeric::store<Store::f32_round_bf16>(k, row, n, v); break;
+        case Store::bf16: DenseNumeric::store<Store::bf16>(k, row, n, v); break;
+        case Store::bf16_gated: DenseNumeric::store<Store::bf16_gated>(k, row, n, v); break;
+        }
+    }
+};
+}  // namespace
+
+TileScope::TileScope(const DecodeTiles* tiles) : previous_(active_tiles) { active_tiles = tiles; }
+TileScope::~TileScope() { active_tiles = previous_; }
+#endif
+
 template<class Capture>
 cudaError_t project_observed(cudaStream_t stream, const Site& site, std::uint32_t rows, const std::int8_t* codes, const float* deltas,
                     std::uint32_t pitch) {
@@ -336,6 +382,51 @@ cudaError_t project_observed(cudaStream_t stream, const Site& site, std::uint32_
         n += s.outputs;
     }
     k.nseg = site.segments; k.width = site.width; k.outputs = n; k.gate = site.gate; k.gate_stride = site.gate_stride;
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+    if (active_tiles) {
+        const auto& tiles = *active_tiles;
+        const ::strix::cuda_core::DenseWeight* packed[kMaxSegments]{};
+        unsigned hits = 0;
+        for (unsigned m = 0; m < site.segments; ++m) {
+            const auto it = tiles.weights.find(site.segment[m].weight);
+            if (it == tiles.weights.end()) continue;
+            if (it->second.in != site.width || it->second.out != site.segment[m].outputs)
+                return cudaErrorInvalidValue;
+            packed[m] = &it->second;
+            ++hits;
+        }
+        if (hits) {
+            // Mixed sites retain the incumbent projection for each unpacked segment.
+            TileScope suspend(nullptr);
+            for (unsigned m = 0; m < site.segments; ++m) {
+                if (packed[m]) continue;
+                Site single = site;
+                single.segments = 1;
+                single.segment[0] = site.segment[m];
+                const auto e = project(stream, single, rows, codes, deltas, pitch);
+                if (e != cudaSuccess) return e;
+            }
+            float* x = tiles.scratch;
+            float* y = x + DecodeTiles::chunk * site.width;
+            for (unsigned first = 0; first < rows; first += DecodeTiles::chunk) {
+                const unsigned count = std::min(rows - first, DecodeTiles::chunk);
+                const auto expanded = cub::DeviceFor::Bulk(count * site.width,
+                    ExpandRows{x, codes, deltas, pitch, site.width, first}, stream);
+                if (expanded != cudaSuccess) return expanded;
+                for (unsigned m = 0; m < site.segments; ++m) {
+                    if (!packed[m]) continue;
+                    const auto& w = *packed[m];
+                    const auto e = ::strix::cuda_core::nvfp4_dense_rows(w, x, y, count, nullptr, stream);
+                    if (e != cudaSuccess) return e;
+                    const auto stored = cub::DeviceFor::Bulk(count * w.out,
+                        StoreRows{k, site.store, first, k.seg[m].begin, w.out, y}, stream);
+                    if (stored != cudaSuccess) return stored;
+                }
+            }
+            return cudaSuccess;
+        }
+    }
+#endif
     if (K4Site k4{}; onfly_site(site, k, k4)) {
         switch (site.store) {
         case Store::f32: return launch_nvfp4<Store::f32>(stream, k4, rows, codes, deltas, pitch);
@@ -682,7 +773,13 @@ bool try_quantize_project(cudaStream_t stream, const Site& site, std::uint32_t r
 cudaError_t quantize_project(cudaStream_t stream, const Site& site, std::uint32_t rows, Input type, const void* input,
                              std::uint64_t input_stride, std::int8_t* codes, float* deltas, std::uint32_t pitch) {
 #if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
-    if (dense_lt::try_quantize_project(stream, site, rows, type, input, input_stride)) return cudaGetLastError();
+#ifdef STRIX_QWEN_CUDA_DENSE_CORE
+    const bool allow_lt = !active_tiles;
+#else
+    constexpr bool allow_lt = true;
+#endif
+    if (allow_lt && dense_lt::try_quantize_project(stream, site, rows, type, input, input_stride))
+        return cudaGetLastError();
 #endif
     const cudaError_t e = quantize(stream, rows, site.width, type, input, input_stride, codes, deltas, pitch);
     return e != cudaSuccess ? e : project(stream, site, rows, codes, deltas, pitch);
