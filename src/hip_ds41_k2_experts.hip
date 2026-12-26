@@ -3,6 +3,7 @@
 #include "strix/hip_ds41_k2_experts.hpp"
 
 #include "strix/env_flags.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "moe_core/split_trellis_kernels.hpp"
 
 #include <hip/hip_runtime.h>
@@ -369,6 +370,7 @@ void enqueue_routed(const RoutedView& v, void* stream) {
 
 // The FP16 WMMA prompt form (k21-wmma-f16-v2) of one pass: the raw slots of enqueue_routed with full-K WMMA sums.
 static void enqueue_wmma(const RoutedView& v, void* stream) {
+    hip::arch::require_current_device(hip::arch::LaunchRequirement::Rdna3Layout);
     const auto s = static_cast<hipStream_t>(stream);
     const unsigned entries = v.rows * v.top_k;
     if (entries == 0U) return;

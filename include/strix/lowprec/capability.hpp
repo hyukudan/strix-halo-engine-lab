@@ -74,7 +74,10 @@ struct DeviceCaps {
         const bool narrow_float = matrix == fp4 || matrix == mxfp4 || matrix == fp6;
         switch (family) {
             case InstructionFamily::rdna_wmma: return {16, 16, 16};
-            case InstructionFamily::cdna_mfma: return {16, 16, half ? 16U : narrow_float ? 128U : 32U};
+            case InstructionFamily::cdna_mfma: {
+                const auto& arch = device == Device::cdna4 ? hip::arch::kGfx950 : hip::arch::kGfx942;
+                return {arch.matrix_m, arch.matrix_n, half ? arch.matrix_k : narrow_float ? 128U : 32U};
+            }
             case InstructionFamily::nv_mma: return {16, 8, half ? 16U : 32U};
             case InstructionFamily::nv_wgmma: return {64, 8, half ? 16U : 32U};
             case InstructionFamily::nv_blackwell: {

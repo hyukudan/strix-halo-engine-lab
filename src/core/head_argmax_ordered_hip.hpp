@@ -4,6 +4,7 @@
 // NaNs are skipped, infinities retain their order, and the lower id wins a tie.
 // Include from a HIP translation unit after the runtime declarations.
 #include "strix/head_argmax.hpp"
+#include "strix/hip/arch.hpp"
 
 namespace strix::argmax::ordered {
 
@@ -43,17 +44,25 @@ static __device__ void keep_better(float& value, unsigned& id, float other, unsi
 }
 template <class Candidate>
 __device__ void block_select(float value, unsigned id, Candidate* out) {
-    __shared__ float values[8];
-    __shared__ unsigned ids[8];
-    for (unsigned d = 16; d; d >>= 1U)
-        keep_better(value, id, __shfl_down(value, d, 32), unsigned(__shfl_down(int(id), d, 32)));
-    if (threadIdx.x % 32U == 0) {
-        values[threadIdx.x / 32U] = value;
-        ids[threadIdx.x / 32U] = id;
+    // unmeasured-pending-mi350p: same 256-thread block, four wave winners instead of eight.
+#if defined(STRIX_GFX950_WAVE64_ARGMAX) && STRIX_GFX950_WAVE64_ARGMAX
+    constexpr bool native = hip::arch::kCompileTarget == hip::arch::Target::Gfx950;
+#else
+    constexpr bool native = false;
+#endif
+    constexpr unsigned width = native ? hip::arch::kGfx950.wave_size : 32U;
+    constexpr unsigned waves = native ? hip::arch::waves_per_block(hip::arch::Target::Gfx950, 256U) : 8U;
+    __shared__ float values[waves];
+    __shared__ unsigned ids[waves];
+    for (unsigned d = width / 2U; d; d >>= 1U)
+        keep_better(value, id, __shfl_down(value, d, width), unsigned(__shfl_down(int(id), d, width)));
+    if (threadIdx.x % width == 0) {
+        values[threadIdx.x / width] = value;
+        ids[threadIdx.x / width] = id;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        for (unsigned w = 1; w < blockDim.x / 32U; ++w)
+        for (unsigned w = 1; w < blockDim.x / width; ++w)
             keep_better(value, id, values[w], ids[w]);
         *out = {value, id};
     }
