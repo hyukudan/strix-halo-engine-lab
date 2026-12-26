@@ -176,6 +176,7 @@ inline void launch_linear_rows_f32(const std::uint8_t* w, std::uint32_t width, s
 // arithmetic, rows and traits are LinearF32's, so the launcher takes the same kernel form and every output has the bits of
 // LinearF32 on its own segment. Segment sizes that are multiples of 4 keep each wave's outputs inside one segment.
 struct LinearGroupF32 : StockQ8Arithmetic {
+    static constexpr unsigned turbo_group = kIu4AnyCopy;
     using Input = float;
     static constexpr unsigned rows = 1U;
     const void* input[1];
@@ -197,6 +198,7 @@ struct LinearGroupF32 : StockQ8Arithmetic {
 // (and LinearF32) on that segment.
 template <unsigned R>
 struct LinearGroupRowsF32 : StockQ8Arithmetic {
+    static constexpr unsigned turbo_group = kIu4AnyCopy;
     using Input = float;
     static constexpr unsigned rows = R;
     static constexpr bool allow_lane = false;  // read Q8_0 in-place (no repacked residency cache / graph capture repack)
