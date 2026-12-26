@@ -27,6 +27,7 @@
 #include "strix/spec/lookup/suffix_tail.hpp"
 #include "strix/spec/verify/predictable_depth.hpp"
 #include "strix/spec/verify/device_window_accept.hpp"
+#include <deque>
 #include <random>
 #include "strix/models/muse_glimmer/tp.hpp"
 #include "resident.hpp"
@@ -344,6 +345,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         gpu::Buffer<__half> kv;
         gpu::Buffer<weight::FractionalKV> kv_q4;
 #if defined(__HIPCC__)
+        gpu::BasicStepGraph<> prompt_body_graph;
         dist::MappedReduction::Graph direct_plain, direct_single, direct_four, direct_verify, direct_speculative, direct_spec_four;
         dist::MappedReduction::Graph direct_selector, direct_propose;
         std::map<unsigned, dist::MappedReduction::Graph> direct_batch_step_graphs;
@@ -420,6 +422,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     unsigned block_ = 16U;
 #if defined(__HIPCC__)
     unsigned prefill_tile_ = 256U;
+    bool aligned_body_ = false;
     bool int8_wire_ = false;
     unsigned ar_chunks_ = 3U;
 #endif
@@ -491,21 +494,35 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         bool empty() const noexcept { return segs.empty() || !device_rows; }
     };
 
+    unsigned prompt_pass(unsigned left) const {
+        if (!device_target_ || !wide_) return std::min(block_,left);
+        const unsigned count = moe_prompt_pass::next_pass(left,prompt_tile_rows());
+#if defined(__HIPCC__)
+        // Opt in to a full WMMA body and a separate tail. A split can change
+        // attention and wire arithmetic, and costs another pass over weights.
+        if (aligned_body_ && count >= 128U) return count - count % 128U;
+#endif
+        return count;
+    }
+
+    using PromptCommand = std::array<unsigned,scratch+1>;
     Tokens resident_forward(std::span<const unsigned> ids, unsigned start, bool proposals=false,
                             PackedSelector* selector=nullptr, bool plain=false, bool calibrating=false,
                             bool selector_peer=false,
-                            const DeviceSplice* chunk_splice=nullptr) {
+                            const DeviceSplice* chunk_splice=nullptr, PromptCommand* body=nullptr) {
         namespace op = strix::exec::dense_step;
         auto& w = *work_;
         const auto stream = stream_.get();
         const unsigned rows = static_cast<unsigned>(ids.size());
         const bool nv = plan_.nvfp4;
-        std::array<unsigned,scratch+1> cmd{start};
+        PromptCommand local{};
+        auto& cmd = body ? *body : local;
+        cmd[0] = start;
         for (unsigned r=0; r<rows; ++r) {
             if (ids[r]>=vocab) throw std::invalid_argument("Muse token");
             cmd[r+1]=ids[r];
         }
-        Tokens result((rows>block_ ? 1U : rows)+unsigned(proposals));
+        Tokens result(body ? 0U : (rows>block_ ? 1U : rows)+unsigned(proposals));
         if (proposals) std::fill(cmd.begin()+2,cmd.end(),draft_config_.mask_token);
         gpu::StreamDrainOnError drain(stream,poisoned_);
         gpu::copy(w.command.data(),cmd.data(),sizeof(cmd),gpu::host_to_device,stream);
@@ -1016,26 +1033,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             dist::ColChunks col_chunks{};
             if ((fuse_int8_norm || fuse_bf16_norm) && direct_ && !mapped_->is_recording() &&
                 rows >= 128U && (rows % 128U) == 0U && ar_chunks_ >= 2U && hidden == 6656U) {
-                const unsigned k = ar_chunks_;
-                unsigned widths[5]{};
-                if (k == 2U) { widths[0]=3328U; widths[1]=3328U; }
-                else if (k == 3U) { widths[0]=2304U; widths[1]=2304U; widths[2]=2048U; }
-                else if (k == 4U) {
-                    if (fuse_bf16_norm) { widths[0]=1280U; widths[1]=1792U; widths[2]=1792U; widths[3]=1792U; }
-                    else { widths[0]=1792U; widths[1]=1792U; widths[2]=1536U; widths[3]=1536U; }
-                } else { widths[0]=1536U; widths[1]=1280U; widths[2]=1280U; widths[3]=1280U; widths[4]=1280U; }
-                col_chunks.count = k;
-                unsigned col_off = 0U, f_off = 0U;
-                for (unsigned c = 0U; c < k; ++c) {
-                    const unsigned cw = widths[c];
-                    col_chunks.floats_off[c] = f_off;
-                    col_chunks.vec_off[c] = col_off / 4U;
-                    col_chunks.vec_end[c] = (col_off + cw) / 4U;
-                    col_chunks.chunk_grps[c] = (rows * cw) / 256U;
-                    const unsigned wf = fuse_int8_norm ? dist::int8_g256_floats(rows * cw) : (rows * cw / 2U);
-                    f_off += (wf + 15U) & ~15U;
-                    col_off += cw;
-                }
+                col_chunks = build_col_chunks(rows, ar_chunks_, fuse_int8_norm);
             }
             const dist::ColChunks* col_ptr = col_chunks.count ? &col_chunks : nullptr;
             if (fuse_norms) norm(std::string(root)+"layers.0.input_layernorm",false,true,input_.data());
@@ -1298,10 +1296,16 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     op::store_tap<<<dim3((hidden+255)/256,rows),256,0,stream>>>(
                         w.taps.data()+(l/12)*hidden,x,hidden,5*hidden);
             }
-            if (!rank_) {
-                norm(std::string(root)+"norm",false,false);
-                // Prompt tiles consume only the terminal logits. Keep the decode graph unchanged.
+            if (!rank_ && !body) {
                 const unsigned heads_out=rows>block_ ? 1U : rows;
+#if defined(__HIPCC__)
+                if (rows>block_) {
+                    const auto last = std::size_t{rows-1}*hidden;
+                    auto weights = reinterpret_cast<const unsigned short*>(ptr(std::string(root)+"norm.weight"));
+                    op::norm<<<1,256,0,stream>>>(x+last,y+last,weights,hidden,1e-5F,false,false,1);
+                } else
+#endif
+                norm(std::string(root)+"norm",false,false);
                 linear("lm_head",y+(rows-heads_out)*hidden,output_.data(),hidden,vocab,false,false,heads_out);
                 op::capped_argmax<<<heads_out,256,0,stream>>>(output_.data(),vocab,plan_.multiplier,plan_.cap,w.result.data());
                 if (proposals) df::packed::verify_prefix<<<1,1,0,stream>>>(
@@ -1333,7 +1337,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #endif
 #if defined(__HIPCC__)
         if (!has_splice && !peer_ && !proposals && (rows==4 || rows==prefill_tile_))
-            launched=(rows==4?w.verify_four:w.prompt_graph).try_launch_resident(stream,rows,step,rows);
+            launched=(rows==4?w.verify_four:body?w.prompt_body_graph:w.prompt_graph)
+                .try_launch_resident(stream,rows,step,rows);
 #else
         if (!has_splice && !peer_ && !proposals && (rows==4 || rows==256))
             launched=(rows==4?w.verify_four:w.prompt_graph).try_launch_resident(stream,rows,step,rows);
@@ -1347,7 +1352,10 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         if (launched && rows>block_) ++prompt_launches_;
         if (launched) ++graph_launches_;
         else step();
-        if (!rank_) gpu::copy(result.data(),w.result.data(),result.size()*sizeof(unsigned),gpu::device_to_host,stream);
+        // A single rank queues body tiles on the terminal tile's stream.
+        // TP2 still needs the per-step transport fence and error check.
+        if (body && !peer_) return {};
+        if (!rank_ && !body) gpu::copy(result.data(),w.result.data(),result.size()*sizeof(unsigned),gpu::device_to_host,stream);
         gpu::synchronize(stream);
 #if defined(__HIPCC__)
         if (mapped_) mapped_->check();
@@ -1460,6 +1468,7 @@ public:
         }
         if (wmma_) {
             prefill_tile_ = 512U;
+            aligned_body_ = envcfg::flag("STRIX_MUSE_PREFILL_ALIGNED_BODY", false, EnvFlagMatch::exact);
             if (const char* env = envcfg::lookup_unrecorded("STRIX_MUSE_PREFILL_TILE")) {
                 const unsigned v = static_cast<unsigned>(std::strtoul(env, nullptr, 10));
                 if (v == 256U || v == 512U || v == 1024U) prefill_tile_ = v;
@@ -1556,6 +1565,7 @@ public:
         wmma_=first.wmma_;
 #if defined(__HIPCC__)
         prefill_tile_=first.prefill_tile_;
+        aligned_body_=first.aligned_body_;
         int8_wire_=first.int8_wire_;
         ar_chunks_=first.ar_chunks_;
 #endif
@@ -1741,16 +1751,14 @@ public:
             return select_bonus(law,choose.key,position,enabled);
         };
         unsigned pos = 0, pending = 0, suffix_rows=0;
+#if defined(__HIPCC__)
+        // Keep asynchronous upload sources stable through the final readback.
+        std::deque<PromptCommand> body_commands;
+        gpu::StreamDrainOnError prompt_drain(stream_.get(),poisoned_);
+#endif
         while (pos<prompt.size()) {
             const unsigned left=static_cast<unsigned>(prompt.size())-pos;
-            const unsigned active_tile =
-#if defined(__HIPCC__)
-                wmma_ ? prefill_tile_ : 256U;
-#else
-                tensor_ ? prompt_tile : 256U;
-#endif
-            const unsigned count = device_target_ && wide_ ? moe_prompt_pass::next_pass(left,active_tile)
-                                                           : std::min(block_,left);
+            const unsigned count = prompt_pass(left);
             DeviceSplice chunk_splice;
             if (!splice_segs.empty()) {
                 chunk_splice.device_rows = splice_buf_->data();
@@ -1766,8 +1774,16 @@ public:
                     }
                 }
             }
-            pending = forward(prompt.subspan(pos,count),pos,
-                              chunk_splice.empty() ? nullptr : &chunk_splice).back();
+            const auto* splice = chunk_splice.empty() ? nullptr : &chunk_splice;
+#if defined(__HIPCC__)
+            if (device_target_ && count>block_ && count<left) {
+                resident_forward(prompt.subspan(pos,count),pos,false,nullptr,false,false,false,
+                                 splice,&body_commands.emplace_back());
+            } else
+#endif
+            {
+                pending = forward(prompt.subspan(pos,count),pos,splice).back();
+            }
             if (draft_) draft_->append_context(taps_,count);
             pos += count;
             if (sampled && pos==prompt.size()) pending=bonus(count>block_?0:count-1,pos);
@@ -1904,6 +1920,12 @@ public:
             stats.engine_extra.emplace_back("draft_bailout",plain?"1":"0");
         }
         if (wmma_) stats.engine_extra.emplace_back("fractional_wmma_v2","1");
+#if defined(__HIPCC__)
+        if (wmma_ && wide_) {
+            stats.engine_extra.emplace_back("prefill_tile",std::to_string(prefill_tile_));
+            stats.engine_extra.emplace_back("prefill_aligned_body",aligned_body_?"1":"0");
+        }
+#endif
         if (planned) stats.engine_extra.emplace_back("selector_graph_launches",std::to_string(selector_launches_));
         if (wide_) stats.engine_extra.emplace_back("prompt_graph_launches",std::to_string(prompt_launches_));
         if (planned) stats.engine_extra.emplace_back("suffix_proposed",std::to_string(suffix_rows));
@@ -2596,8 +2618,9 @@ public:
             if (is_last && !rank_) {
                 float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
                 auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
-                op::norm<<<count, 256, 0, stream>>>(w.x.data(), w.y.data(), weights, hidden, 1e-5F, false, false, 1);
-                linear_batched("lm_head", w.y.data() + std::size_t{count - 1} * hidden,
+                const auto last = std::size_t{count - 1} * hidden;
+                op::norm<<<1, 256, 0, stream>>>(w.x.data()+last, w.y.data()+last, weights, hidden, 1e-5F, false, false, 1);
+                linear_batched("lm_head", w.y.data() + last,
                     logits_out, hidden, vocab, 1);
                 op::capped_argmax<<<1, 256, 0, stream>>>(logits_out, vocab, plan_.multiplier, plan_.cap, w.result.data());
             }
@@ -2628,18 +2651,22 @@ public:
             throw std::invalid_argument("Muse prefill_slot: prompt out of bounds");
         auto& w = *work_;
         const auto stream = stream_.get();
-        gpu::StreamDrainOnError drain(stream, poisoned_);
-        std::vector<unsigned> cmd;
-        std::vector<op::RowPos> rpos;
+        // The owner fences only after the final tile. Do not overwrite
+        // earlier command/position uploads while they may still be in flight.
+        struct Upload {
+            std::vector<unsigned> cmd;
+            std::vector<op::RowPos> rpos;
+        };
+        std::deque<Upload> uploads;
         std::uint32_t next_id = 0;
-        const unsigned tile = prompt_tile_rows();
+        gpu::StreamDrainOnError drain(stream, poisoned_);
         unsigned done = 0;
         while (done < tokens.size()) {
             const unsigned left = static_cast<unsigned>(tokens.size()) - done;
-            const unsigned count = wide_ ? moe_prompt_pass::next_pass(left, tile)
-                                         : std::min(block_, left);
+            const unsigned count = prompt_pass(left);
             const unsigned cur = pos + done;
             const bool is_last = (done + count == tokens.size());
+            auto& [cmd, rpos] = uploads.emplace_back();
             cmd.resize(count + 1);
             cmd[0] = cur;
             rpos.resize(count);
