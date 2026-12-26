@@ -25,6 +25,7 @@
 #include "strix/dist/open_transport.hpp"
 #include "xport/exchange_format_hip.hpp"
 #include "xport/exchange_join_hip.hpp"
+#include "xport/pair_exchange_adapter_hip.hpp"
 #include "xport/int8_g256_wire_hip.hpp"
 #endif
 
@@ -1046,7 +1047,7 @@ void run_benchmarks(c3::HipEngine& eng, std::uint32_t max_positions, const char*
     for (std::uint32_t i = 0U; i < prompt_len; ++i) prompt[i] = 200U + (i * 37U) % 20000U;
 
     const std::vector<bool> graph_modes = (eng.world_size() == 1U) ? std::vector<bool>{false, true}
-                                                                   : std::vector<bool>{false};
+                                                                   : std::vector<bool>{eng.using_hip_graph()};
     for (const bool use_graph : graph_modes) {
         eng.set_use_hip_graph(use_graph);
         eng.reset();
@@ -1199,6 +1200,7 @@ int main(int argc, char** argv) try {
             opts.max_prefill_chunk = static_cast<std::uint32_t>(std::stoul(std::string(next())));
         } else if (arg == "--no-graph") {
             opts.use_hip_graph = false;
+            opts.use_tp2_graph = false;
         } else if (arg == "--bench") {
             run_bench = true;
         } else if (arg == "--parity-test") {
@@ -1249,19 +1251,17 @@ int main(int argc, char** argv) try {
 
     void* d_wire_tx = nullptr;
     void* d_wire_rx = nullptr;
-    unsigned* d_i4b64_invalid = nullptr;
     struct WireBufGuard {
         void** tx = nullptr;
         void** rx = nullptr;
-        unsigned** i4b64_invalid = nullptr;
         ~WireBufGuard() noexcept {
             if (tx && *tx) (void)hipFree(*tx);
             if (rx && *rx) (void)hipFree(*rx);
-            if (i4b64_invalid && *i4b64_invalid) (void)hipFree(*i4b64_invalid);
         }
-    } wire_guard{&d_wire_tx, &d_wire_rx, &d_i4b64_invalid};
+    } wire_guard{&d_wire_tx, &d_wire_rx};
 
 #if !defined(STRIX_C3_MOCK_HIP)
+    strix::xport::hip::PackedInvalidCounter local_invalid, peer_invalid;
     std::unique_ptr<strix::dist::Communicator> comm;
     if (opts.world_size > 1U) {
         // Cascade-3-scoped direct-ring default: on usb4-gpu with packed wire (e.g. i4b64), route all sizes over
@@ -1299,10 +1299,7 @@ int main(int argc, char** argv) try {
             std::max<std::size_t>(wire_bytes_for(max_elems), static_cast<std::size_t>(cfg.vocab / 2U) * sizeof(float));
         if (hipSetDevice(opts.device_index) != hipSuccess ||
             hipMalloc(&d_wire_rx, max_wire_bytes) != hipSuccess ||
-            (wire_mode != TpWireMode::fp32 && hipMalloc(&d_wire_tx, max_wire_bytes) != hipSuccess) ||
-            (wire_mode == TpWireMode::i4b64 &&
-             (hipMalloc(reinterpret_cast<void**>(&d_i4b64_invalid), sizeof(unsigned)) != hipSuccess ||
-              hipMemset(d_i4b64_invalid, 0, sizeof(unsigned)) != hipSuccess))) {
+            (wire_mode != TpWireMode::fp32 && hipMalloc(&d_wire_tx, max_wire_bytes) != hipSuccess)) {
             throw std::runtime_error("strix-hip-nemotron-cascade3: failed to allocate TP2 wire buffers");
         }
         strix::dist::PairOptions po{};
@@ -1380,6 +1377,32 @@ int main(int argc, char** argv) try {
             comm->exchange(stream, local_dev, remote_dev, bytes, tag);
         };
 
+        if (wire_mode == TpWireMode::i4b64) {
+            // Bound the count even if every packet in every row of the chunk is invalid.
+            const auto packets_per_row = strix::dist::block_partials::blocks(cfg.hidden) *
+                                         strix::dist::block_partials::kPackets;
+            if (!cfg.layers || packets_per_row * std::max(1U, opts.max_prefill_chunk) >
+                                   std::numeric_limits<unsigned>::max() / cfg.layers) {
+                throw std::invalid_argument("i4b64 prefill chunk exceeds invalid counter capacity");
+            }
+            local_invalid = strix::xport::hip::PackedInvalidCounter(true);
+            peer_invalid = strix::xport::hip::PackedInvalidCounter(true);
+            // Substitution can look finite to the receiver. Both ranks must reject a bad step.
+            opts.enqueue_wire_status = [exchange = opts.exchange_bytes, layers = cfg.layers,
+                                        &local_invalid, &peer_invalid](void* stream) {
+                constexpr std::uint32_t wire_status_tag = 6U;
+                exchange(local_invalid.device(), peer_invalid.device(), sizeof(unsigned), stream, layers, wire_status_tag);
+            };
+            opts.settle_wire_status = [&local_invalid, &peer_invalid,
+                gate = strix::xport::PackedInvalidGate("cascade3", strix::xport::ExchangeFormat::i4b64)]
+                (std::uint32_t step) mutable {
+                // Successful steps leave zero. A failed step aborts generation on both ranks.
+                auto& local = *local_invalid.host();
+                auto& peer = *peer_invalid.host();
+                gate.settle(local != 0U ? local : peer, step);
+            };
+        }
+        unsigned* const d_i4b64_invalid = local_invalid.device();
         const std::size_t ring_chunk_cap = opts.max_ring_chunk_bytes;
         const std::uint32_t local_rank = opts.rank;
         auto exchange_direct_subchunked = [&comm, ring_chunk_cap, ar_breakdown, ar_bd](hipStream_t stream,
@@ -1473,29 +1496,12 @@ int main(int argc, char** argv) try {
                 return d_wire_tx;
             }
             // i4b64: 36 bytes per 64 elements (interleaved blocks -> trivially subchunkable at 36B boundary!)
-            if (const hipError_t err = hipMemsetAsync(d_i4b64_invalid, 0, sizeof(unsigned), stream); err != hipSuccess) {
-                throw std::runtime_error(std::string("i4b64 invalid counter reset: ") + hipGetErrorString(err));
-            }
             if (count > 0U) {
                 const strix::xport::hip::PackArgs pack_args{d_wire_tx, local_partial, count, d_i4b64_invalid};
                 if (const hipError_t err = strix::xport::hip::enqueue_pack(strix::xport::ExchangeFormat::i4b64, stream, pack_args);
                     err != hipSuccess) {
                     throw std::runtime_error(std::string("i4b64 enqueue_pack: ") + hipGetErrorString(err));
                 }
-            }
-            unsigned invalid_count = 0U;
-            if (const hipError_t err =
-                    hipMemcpyAsync(&invalid_count, d_i4b64_invalid, sizeof(unsigned), hipMemcpyDeviceToHost, stream);
-                err != hipSuccess) {
-                throw std::runtime_error(std::string("i4b64 invalid counter copy: ") + hipGetErrorString(err));
-            }
-            if (const hipError_t err = hipStreamSynchronize(stream); err != hipSuccess) {
-                throw std::runtime_error(std::string("i4b64 invalid counter sync: ") + hipGetErrorString(err));
-            }
-            if (invalid_count != 0U) {
-                throw std::runtime_error(
-                    "strix-hip-nemotron-cascade3: i4b64 enqueue_pack encountered " +
-                    std::to_string(invalid_count) + " non-finite (NaN/Inf) lane(s)");
             }
             if (ar_breakdown) (void)hipEventRecord(ar_bd->e1, stream);
             exchange_direct_subchunked(stream, d_wire_tx, d_wire_rx, bytes, next_bytes,

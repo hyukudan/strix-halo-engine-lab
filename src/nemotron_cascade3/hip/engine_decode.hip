@@ -844,6 +844,7 @@ std::uint32_t run_decode_step(HipEngine::Impl& impl, std::uint32_t token_id, boo
         enqueue_decode_body(impl, compute_logits);
     }
 
+    if (impl.options.enqueue_wire_status) impl.options.enqueue_wire_status(impl.stream);
     std::uint32_t next_token = 0xFFFFFFFFU;
     if (compute_logits) {
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
@@ -875,6 +876,7 @@ std::uint32_t run_decode_step(HipEngine::Impl& impl, std::uint32_t token_id, boo
         C3_HIP_CK(hipStreamSynchronize(impl.stream));
     }
 
+    if (impl.options.settle_wire_status) impl.options.settle_wire_status(impl.position);
     ++impl.position;
     return next_token;
 }

@@ -2526,21 +2526,21 @@ std::uint32_t run_prefill(HipEngine::Impl& impl, std::span<const std::uint32_t> 
         const std::size_t n = std::min<std::size_t>(max_chunk, token_ids.size() - offset);
         const bool is_last = (offset + n == token_ids.size());
         run_prefill_chunk(impl, token_ids.subspan(offset, n), impl.position, compute_logits && is_last);
+        if (impl.options.enqueue_wire_status) impl.options.enqueue_wire_status(impl.stream);
+        if (is_last && compute_logits) {
+            C3_HIP_CK(hipMemcpyAsync(impl.h_pinned_out_token, impl.d_out_token, sizeof(std::uint32_t),
+                                     hipMemcpyDeviceToHost, impl.stream));
+        }
+        if (is_last || impl.options.settle_wire_status) {
+            C3_HIP_CK(hipStreamSynchronize(impl.stream));
+            if (impl.options.settle_wire_status) impl.options.settle_wire_status(impl.position);
+        }
         impl.position += static_cast<std::uint32_t>(n);
         offset += n;
     }
 
-    std::uint32_t next_token = 0xFFFFFFFFU;
     impl.last_step_screened = false;
-    if (compute_logits) {
-        C3_HIP_CK(hipMemcpyAsync(impl.h_pinned_out_token, impl.d_out_token, sizeof(std::uint32_t),
-                                 hipMemcpyDeviceToHost, impl.stream));
-        C3_HIP_CK(hipStreamSynchronize(impl.stream));
-        next_token = *impl.h_pinned_out_token;
-    } else {
-        C3_HIP_CK(hipStreamSynchronize(impl.stream));
-    }
-    return next_token;
+    return compute_logits ? *impl.h_pinned_out_token : 0xFFFFFFFFU;
 }
 
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)

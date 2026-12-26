@@ -2749,7 +2749,8 @@ bool HipEngine::has_full_weights() const noexcept {
 }
 
 void HipEngine::set_use_hip_graph(bool enabled) {
-    impl_->options.use_hip_graph = enabled;
+    if (impl_->tp.world_size == 1U) impl_->options.use_hip_graph = enabled;
+    else impl_->options.use_tp2_graph = enabled;
     if (!enabled) {
         hip_detail::invalidate_decode_graph(*impl_);
     }
