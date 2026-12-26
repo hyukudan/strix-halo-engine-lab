@@ -12596,6 +12596,8 @@ if((STRIX_ENABLE_CUDA_HY4 OR STRIX_ENABLE_CUDA_RUNTIME OR STRIX_ENABLE_CUDA OR S
     endif()
 
     if(TARGET strix_cuda_core_kernels)
+        target_link_libraries(strix_hy4_cuda_loader PRIVATE strix_cuda_core_kernels)
+        target_compile_definitions(strix_hy4_cuda_loader PRIVATE STRIX_HY4_CUDA_CORE=1)
         include(cmake/StrixSpec.cmake)
         add_library(strix_hy4_cuda_forward STATIC
             src/cuda/models/hy4/hy4_cuda_forward.cu)
