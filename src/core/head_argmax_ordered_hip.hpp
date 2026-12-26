@@ -64,10 +64,23 @@ __device__ void block_select(float value, unsigned id, Candidate* out) {
         ids[threadIdx.x / width] = id;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        for (unsigned w = 1; w < blockDim.x / width; ++w)
-            keep_better(value, id, values[w], ids[w]);
-        *out = {value, id};
+    if constexpr (native) {
+        static_assert(waves == 4U && waves <= width);
+        if (threadIdx.x < waves) {
+            value = values[threadIdx.x];
+            id = ids[threadIdx.x];
+#pragma unroll
+            for (unsigned d = waves / 2U; d; d >>= 1U)
+                keep_better(value, id, __shfl_down(value, d, waves), unsigned(__shfl_down(int(id), d, waves)));
+            if (threadIdx.x == 0)
+                *out = {value, id};
+        }
+    } else {
+        if (threadIdx.x == 0) {
+            for (unsigned w = 1; w < blockDim.x / width; ++w)
+                keep_better(value, id, values[w], ids[w]);
+            *out = {value, id};
+        }
     }
 }
 template <class Candidate>
