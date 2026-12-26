@@ -37,7 +37,74 @@ struct ScopedEnv {
 #endif
     }
 };
+static void transport_policy_tests() {
+    const auto parse_policy = [](const std::string& fields) {
+        return resolve(strix::model_description::parse("[tierstream.policy]\n" + fields + "\n"));
+    };
+    const auto base = parse_policy("");
+    require(!base.heat_half_life_decode && !base.heat_half_life_prefill && !base.hysteresis_ratio &&
+            !base.landing_deadline_margin && !base.topic_shift_threshold);
+    const auto hints = parse_policy(R"(
+heat_half_life_decode = 64
+heat_half_life_prefill = 8
+hysteresis_ratio = 0.125
+landing_deadline_margin = 0.25
+topic_shift_threshold = 0.5
+)");
+    require(hints.heat_half_life_decode == 64U && hints.heat_half_life_prefill == 8U &&
+            hints.hysteresis_ratio == 0.125f && hints.landing_deadline_margin == 0.25f &&
+            hints.topic_shift_threshold == 0.5f);
+    require(describe(hints).find("heat_half_life_decode=64") != std::string::npos);
+    for (const auto* field : {"heat_half_life_decode = 0", "heat_half_life_prefill = 1.5",
+                              "hysteresis_ratio = -1", "landing_deadline_margin = 1.1",
+                              "topic_shift_threshold = true"})
+        rejects([&] { (void)parse_policy(field); });
+}
+
+static void layer_budget_tests() {
+    LayerBudget layers[] = {{5, 3, 1, 6, 0}, {3, 0, 2, 6, 1}, {1, 0, 0, 4, 100}};
+    require(rebalance(layers, 9, 0.1) == Keys{4, 3, 2});
+    require(rebalance(layers, 9, 0.1, 20) == Keys{3, 2, 4});
+    rejects([&] { (void)rebalance(layers, 8, 0.1); });
+    layers[0].pins = 6;
+    rejects([&] { (void)rebalance(layers, 9, 0.1); });
+
+    LayerBudget pair[] = {{2, 0, 0, 4, 100}, {2, 0, 0, 4, 155}};
+    require(rebalance(pair, 4, 0.1) == Keys{2, 2});
+    pair[1].missed_bytes_per_pass = 180;
+    require(rebalance(pair, 4, 0.1) == Keys{1, 3});
+    pair[0].slots = 1;
+    pair[1].slots = 3;
+    for (double pressure : {180., 149., 151., 145.}) {
+        pair[1].missed_bytes_per_pass = pressure;
+        require(rebalance(pair, 4, 0.1, 10) == Keys{1, 3});
+    }
+}
+
+static void shift_and_landing_tests() {
+    TopicShift shift;
+    require(shift.observe(Keys{10, 0}, 0.5) == 1);
+    require(shift.observe(Keys{90, 10}, 0.5) == 1);
+    require(shift.observe(Keys{0, 0}, 0.5) == 1);
+    require(shift.observe(Keys{0, 10}, 0.5) > 1.8);
+    require(shift.observe(Keys{10, 0}, 0.5) == 1);
+    require(shift.observe(Keys{20, 0}, 0.5) == 1);
+    require(shift.observe(Keys{0, 10}, 0.5) == 2);
+    rejects([&] { (void)shift.observe(Keys{1}, 0.5); });
+
+    const auto score = [](Landing read) { return landing_priority(read, 0.5, 0.25); };
+    require(score({0.5, 6, 8, 10}) == 5);
+    require(score({1, 1, 8, 4}) == 4);
+    require(!score({0.49, 1, 8, 100}));
+    require(!score({1, 7, 8, 100}));
+    require(!score({1, 9, 8, 100}));
+    require(!score({1, 1, 8, 0}));
+}
+
 int main(int argc, char** argv) {
+    transport_policy_tests();
+    layer_budget_tests();
+    shift_and_landing_tests();
     require(argc == 2);
     const auto& ds = strix::ds41::tier_profile();
     require(ds.guard_layers == Keys{0, 1, 13, 14} && ds.layer_weights.at(15) == 100);
