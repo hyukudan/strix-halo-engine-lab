@@ -36,7 +36,8 @@
 // Refreshed 16 receipts and added src/moe_core/grouped_int4_g128.hpp (Hy4 INT4 g128 reference, not selected by MiniMax) after Hy4/CUDA/TierStream/cache/review3/opt-in DeviceExchange routing merges through 8b98c933e1; no MiniMax arithmetic selector changed.
 // Refreshed context_proposer.hpp receipt after enabling default edit_copy_scan=256 (lookup-miss fallback, STRIX_SPEC_EDIT_COPY_SCAN=0 disables); no MiniMax selector changed.
 // Refreshed lane_speculation.{hpp,cpp} receipts after forwarding ChainDrafter::price_verify and defer_draft in LaneSpeculator::Chain; no MiniMax selector changed.
-{"CMakeLists.txt", 0xd5b7468ee8e0c6d5ULL},
+// Refreshed CMakeLists.txt (added standalone strix-f16-dense-tall-smallm-plan-tests) and src/moe_core/decode_schedule.hpp (unconditional #include <cstdint>), and added src/moe_core/grouped_mxfp4_dispatch.hpp (nemochonk HIP MXFP4 dispatch, not selected by MiniMax); no MiniMax selector changed.
+{"CMakeLists.txt", 0xe44e97402f9b45f6ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x047a9d7bf502ce2cULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -328,7 +329,7 @@
 {"src/moe_core/compact_route_plan.hpp", 0x453930c0e3c05ec9ULL},
 {"src/moe_core/cooperative_ep_plan_hip.hpp", 0x97ea1abef97346a2ULL},
 {"src/moe_core/decode.hpp", 0xe89207eba88cdc5bULL},
-{"src/moe_core/decode_schedule.hpp", 0xc91d3bd492a902d6ULL},
+{"src/moe_core/decode_schedule.hpp", 0x8be8c4ab2d4d9490ULL},
 {"src/moe_core/dense_a8_small.inc", 0xa998b9fea75015dfULL},
 {"src/moe_core/dense_a8_small_layout.hpp", 0x61bf1cc95aac0b4aULL},
 {"src/moe_core/device_grouped_plan.hpp", 0x7b350b75a6be3b0eULL},
@@ -366,6 +367,7 @@
 {"src/moe_core/grouped_iu4a4_plan.hpp", 0x39d0682f6b095e15ULL},
 {"src/moe_core/grouped_microscaled.hpp", 0x46b4b6f1ca368723ULL},
 {"src/moe_core/grouped_microscaled_rows.hpp", 0xa535acf1846d35bfULL},
+{"src/moe_core/grouped_mxfp4_dispatch.hpp", 0x8429303c2f7c584bULL},
 {"src/moe_core/grouped_mxfp8.hpp", 0x25d60a487dc6c740ULL},
 {"src/moe_core/grouped_plan_tile.hpp", 0x8c972429bc0f0120ULL},
 {"src/moe_core/grouped_policy.hpp", 0xd87d22c4872f6182ULL},
