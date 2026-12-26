@@ -61,6 +61,16 @@ int main() {
     const float parts[8] = {0x1p30F, 1, -0x1p30F, 1, 2, 4, 8, 16};
     if (bits(Rows::tree(parts)) != bits(30.0F)) return 1;
     static_assert(Math::blocks == 16 && Math::inputs_per_block == 256);
+    static_assert(blocked16_workspace_floats() == static_cast<std::size_t>(kBlockedOutputs) * Math::blocks);
+    static_assert(blocked16_workspace_bytes() == blocked16_workspace_floats() * sizeof(float));
+    static_assert(blocked16_workspace_floats(288U, Blocked16Form::split) == 288U * Math::blocks);
+    static_assert(blocked16_workspace_bytes(288U, Blocked16Form::split) == 288U * Math::blocks * sizeof(float));
+    static_assert(blocked16_workspace_floats(288U, Blocked16Form::staged) == 0U);
+    static_assert(blocked16_workspace_floats(288U, Blocked16Form::staged_packed) == 0U);
+    static_assert(blocked16_workspace_floats(288U, Blocked16Form::packed) == 0U);
+    static_assert(blocked16_workspace_bytes(kBlockedOutputs, Blocked16Form::packed) == 0U);
+    constexpr Blocked16Workspace empty_ws{};
+    static_assert(empty_ws.parts == nullptr && empty_ws.floats == 0U);
     for (unsigned i = 0; i <= std::numeric_limits<std::uint16_t>::max(); ++i) {
         const auto h = static_cast<std::uint16_t>(i);
         if (bits(Math::widen(h)) != bits(reference_widen(h))) {
