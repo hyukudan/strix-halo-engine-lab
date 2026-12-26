@@ -30,6 +30,7 @@
 #include "iu4a4_dense_types.hpp"
 #include "f16_dense_tall.hpp"
 #include "iu4a4_rot.hpp"
+#include "strix/weight/formats/packed_four.hpp"
 #include "strix/env_flags.hpp"
 #include <hip/hip_runtime.h>
 #include "strix/hip/legacy_launch.hpp"
@@ -63,6 +64,25 @@ struct Weights {
     const float* step;          // step_index order
     unsigned in, n;
 };
+// Row-major unsigned Q4, low nibble first, with one FP16 scale and fractional
+// offset per 256 inputs. Decode the checkpoint value before the lossy W4 rotation.
+// Both consecutive 128-input rotation blocks use the same metadata pair.
+struct FractionalG256Source {
+    const std::uint8_t* codes;
+    const std::uint16_t* scales;
+    const std::uint16_t* offsets;
+    unsigned in;  // multiple of 256
+
+    __host__ __device__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+        const std::size_t first = std::size_t(col) * in + b * rot::kBlock;
+        const float scale = onfly::f16_bits_to_f32(scales[first / 256U]);
+        const float offset = onfly::f16_bits_to_f32(offsets[first / 256U]);
+        return rot::requantise_values([&](unsigned i) {
+            return weight::fractional_q4(weight::nibble(codes[(first + i) / 2U], i), offset, scale);
+        }, b, col, n, dst);
+    }
+};
+
 // Cols policy for a plain row-major output: column tile i = outputs 16 i .. 16 i + 15 of y[r * stride + o].
 struct OutCols {
     float* y;
