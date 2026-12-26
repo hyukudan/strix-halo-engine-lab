@@ -201,6 +201,15 @@ __device__ __forceinline__ float wave_butterfly_sum(float v) {
     return v;
 }
 
+// Caller synchronizes the chunk sums. Fold from +0 in index order, including any padded zero chunks.
+template <class InvSqrt>
+__device__ __forceinline__ float rmsnorm_chunk_factor(const float* sums, unsigned chunks, unsigned n, float eps,
+                                                      InvSqrt inv_sqrt) {
+    float total = 0.0F;
+    for (unsigned j = 0; j < chunks; ++j) total = total + sums[j];
+    return inv_sqrt(total / static_cast<float>(n) + eps);
+}
+
 // Register form for one wave per contiguous chunk, whole waves of values only.
 // Split blocks reread their output chunk and therefore require disjoint input/output.
 template <unsigned Regs, bool Gather, bool Split, class Load, class InvSqrt, class Emit>
@@ -231,9 +240,7 @@ __device__ __forceinline__ void rmsnorm_row_regs(float* sums, unsigned n, float 
     acc = wave_butterfly_sum(acc);
     if (lane == 0) sums[c] = acc;
     __syncthreads();
-    float total = 0.0F;
-    for (unsigned j = 0; j < chunks; ++j) total = total + sums[j];
-    const float rr = inv_sqrt(total / static_cast<float>(n) + eps);
+    const float rr = rmsnorm_chunk_factor(sums, chunks, n, eps, inv_sqrt);
     if constexpr (Split) {
         const unsigned base = blockIdx.x * span;
         for (unsigned k = c; k < Regs; k += chunks) {

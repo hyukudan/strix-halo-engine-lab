@@ -6,6 +6,7 @@
 #include "../../core/hc_sinkhorn.cuh"
 #include "ds41_cuda_common.cuh"
 
+#include "ops/norm/norm_device.hpp"
 #include "strix/cuda/ds41_core.hpp"
 
 namespace strix::ds41::cuda {
@@ -85,10 +86,8 @@ __device__ __forceinline__ void norm_body(std::uint32_t r, std::uint32_t part_in
     }
     __syncthreads();
     if (tid == 0) {
-        float total = 0.0F;
-        for (std::uint32_t c = 0; c < chunks; ++c) total = total + part[c];
-        const float mean = total / static_cast<float>(n);
-        rr = declared_rsqrt(mean + eps);
+        rr = ops::norm::rmsnorm_chunk_factor(part, chunks, n, eps,
+            [](float value) { return declared_rsqrt(value); });
     }
     __syncthreads();
     const float rv = rr;
@@ -256,10 +255,8 @@ __global__ void __launch_bounds__(kNormThreads + 32U) hc_split_norm_cluster_kern
     }
     asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
-    float total = 0.0F;
-    for (std::uint32_t c = 0; c < parts; ++c) total = total + sq[c];
-    const float mean = total / static_cast<float>(nn);
-    const float rv = declared_rsqrt(mean + n.eps);
+    const float rv = ops::norm::rmsnorm_chunk_factor(sq, parts, nn, n.eps,
+        [](float value) { return declared_rsqrt(value); });
     for (std::uint32_t i = lo + tid; i < hi; i += kNormThreads) {
         const float y = n.weight[i] * (xs[i - lo] * rv);
         xs[i - lo] = y;
