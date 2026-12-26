@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -254,6 +255,80 @@ std::optional<unsigned> parse_disk_queue(std::string_view text) {
     return x;
 }
 
+Keys rebalance(std::span<const LayerBudget> layers, std::uint64_t budget,
+               double hysteresis_ratio, unsigned max_moves) {
+    check(hysteresis_ratio >= 0 && hysteresis_ratio <= 1, "invalid hysteresis ratio");
+    Keys slots;
+    for (const auto& layer : layers) {
+        check(std::max(layer.pins, layer.minimum) <= layer.slots && layer.slots <= layer.maximum &&
+              layer.slots <= budget, "invalid layer allocation");
+        check(std::isfinite(layer.missed_bytes_per_pass) && layer.missed_bytes_per_pass >= 0,
+              "invalid layer pressure");
+        slots.push_back(layer.slots);
+        budget -= layer.slots;
+    }
+    check(budget == 0, "layer allocation must exhaust budget");
+
+    // Diminishing returns: flexible slot k is worth pressure/k. Compare the
+    // next gain to the last allocated gain, so reversing a move cannot pay
+    // under unchanged pressure, even with a zero deadband.
+    for (unsigned move = 0; move < max_moves; ++move) {
+        auto donor = layers.size(), receiver = layers.size();
+        double loss = std::numeric_limits<double>::infinity(), gain = 0;
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            const auto& layer = layers[i];
+            const unsigned n = slots[i] - std::max(layer.pins, layer.minimum);
+            const double pressure = layer.missed_bytes_per_pass;
+            if (n && pressure / n < loss) {
+                donor = i;
+                loss = pressure / n;
+            }
+            if (slots[i] < layer.maximum && pressure / (n + 1U) > gain) {
+                receiver = i;
+                gain = pressure / (n + 1U);
+            }
+        }
+        if (gain <= loss * (1 + hysteresis_ratio)) break;
+        --slots[donor];
+        ++slots[receiver];
+    }
+    return slots;
+}
+
+double TopicShift::observe(View counts, double threshold) {
+    check(threshold >= 0 && threshold <= 1, "invalid shift threshold");
+    check(previous_.empty() || counts.size() == previous_.size(), "changed expert count");
+    const double total = std::accumulate(counts.begin(), counts.end(), 0.0);
+    if (!total) return 1;
+    const bool first = previous_.empty();
+    previous_.resize(counts.size());
+    double distance = 0;
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        const double probability = counts[i] / total;
+        distance += std::abs(previous_[i] - probability);
+        previous_[i] = probability;
+    }
+    distance = std::min(1.0, distance * 0.5);
+    if (!first && armed_ && distance > 0 && distance >= threshold) {
+        armed_ = false;
+        return 1 + distance;
+    }
+    if (distance <= threshold * 0.5) armed_ = true;
+    return 1;
+}
+
+std::optional<double> landing_priority(Landing read, double min_precision, double margin) {
+    check(min_precision >= 0 && min_precision <= 1 && margin >= 0 && margin <= 1,
+          "invalid landing policy");
+    if (!(read.probability >= min_precision && read.probability <= 1 &&
+          std::isfinite(read.deadline_in) && read.deadline_in > 0 &&
+          read.ready_in >= 0 && read.ready_in <= read.deadline_in * (1 - margin) &&
+          std::isfinite(read.stall_saved) && read.stall_saved > 0)) return std::nullopt;
+    const double score = read.probability * read.stall_saved;
+    if (score <= 0) return std::nullopt;
+    return score;
+}
+
 std::string describe(const TierPolicy& policy) {
     std::ostringstream out;
     out << "evict=" << to_string(policy.evict)
@@ -269,6 +344,11 @@ std::string describe(const TierPolicy& policy) {
         << " winpf.prior=" << policy.winpf.prior
         << " winpf.prior_layers=" << policy.winpf.prior_layers
         << " winpf.prior_pmin=" << policy.winpf.prior_pmin;
+    if (policy.heat_half_life_decode) out << " heat_half_life_decode=" << *policy.heat_half_life_decode;
+    if (policy.heat_half_life_prefill) out << " heat_half_life_prefill=" << *policy.heat_half_life_prefill;
+    if (policy.hysteresis_ratio) out << " hysteresis_ratio=" << *policy.hysteresis_ratio;
+    if (policy.landing_deadline_margin) out << " landing_deadline_margin=" << *policy.landing_deadline_margin;
+    if (policy.topic_shift_threshold) out << " topic_shift_threshold=" << *policy.topic_shift_threshold;
     return out.str();
 }
 
@@ -315,6 +395,16 @@ TierPolicy resolve(const model_description::ModelDescription& model, const Overr
                 p.bank_keep = policy_uint(val, "bank_keep", 0U, 2U);
             } else if (key == "wb_defer") {
                 p.wb_defer = policy_bool(val, "wb_defer");
+            } else if (key == "heat_half_life_decode") {
+                p.heat_half_life_decode = policy_uint(val, key, 1U, std::numeric_limits<unsigned>::max());
+            } else if (key == "heat_half_life_prefill") {
+                p.heat_half_life_prefill = policy_uint(val, key, 1U, std::numeric_limits<unsigned>::max());
+            } else if (key == "hysteresis_ratio") {
+                p.hysteresis_ratio = policy_prob(val, key);
+            } else if (key == "landing_deadline_margin") {
+                p.landing_deadline_margin = policy_prob(val, key);
+            } else if (key == "topic_shift_threshold") {
+                p.topic_shift_threshold = policy_prob(val, key);
             } else if (key == "wb_stream") {
                 p.wb_stream = policy_bool(val, "wb_stream");
             } else if (key == "winpf") {

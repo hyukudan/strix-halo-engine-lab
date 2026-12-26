@@ -56,8 +56,40 @@ struct TierPolicy {
     bool wb_defer = true;
     bool wb_stream = true;
     WinpfPolicy winpf{};
+    // Absent hints retain the binding's existing policy. Half-lives count passes,
+    // margin reserves a fraction of remaining time, threshold is total variation.
+    std::optional<unsigned> heat_half_life_decode{}, heat_half_life_prefill{};
+    std::optional<float> hysteresis_ratio{}, landing_deadline_margin{}, topic_shift_threshold{};
     bool operator==(const TierPolicy&) const = default;
 };
+
+struct LayerBudget {
+    unsigned slots, pins, minimum, maximum;
+    double missed_bytes_per_pass;
+};
+
+// Repartition an existing full allocation of equal-sized slots. Pins count toward
+// the minimum. At most max_moves transfers per observation, ties keep incumbents.
+Keys rebalance(std::span<const LayerBudget> layers, std::uint64_t budget,
+               double hysteresis_ratio, unsigned max_moves = 1);
+
+class TopicShift {
+    std::vector<double> previous_;
+    bool armed_ = true;
+
+public:
+    // One instance per stream. Divide heat half-life by the returned multiplier
+    // for this window only. Empty traffic leaves history unchanged.
+    double observe(View counts, double threshold);
+};
+
+struct Landing {
+    double probability, ready_in, deadline_in, stall_saved;
+};
+
+// Times share a unit and origin (now). ready_in includes queueing.
+// Rank descending by expected time saved. Absence means skip this read.
+std::optional<double> landing_priority(Landing read, double min_precision, double margin);
 
 struct WinpfOverrides {
     std::optional<bool> enable;
