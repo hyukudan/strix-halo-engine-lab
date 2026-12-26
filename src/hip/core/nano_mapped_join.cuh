@@ -5,13 +5,18 @@
 
 #include <hip/hip_runtime.h>
 
+#include "strix/dist/deadline.hpp"
 #include "strix/dist/int8_g256_wire_hip.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/int8_g256_wire.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -174,7 +179,41 @@ class MappedJoinFrame {
 
     Slot tx_;
     Slot rx_;
+    std::uint64_t* flag_cpu_ = nullptr;
+    std::uint64_t* flag_gpu_ = nullptr;
+    std::uint64_t done_seq_ = 0;
     std::size_t cap_elems_ = 0;
+
+    static void cpu_pause() noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        asm volatile("yield");
+#endif
+    }
+
+    void ensure_flag() {
+        if (flag_cpu_ != nullptr) return;
+        hipError_t st = hipHostMalloc(reinterpret_cast<void**>(&flag_cpu_), 64U,
+                                      hipHostMallocMapped | hipHostMallocCoherent);
+        if (st != hipSuccess) {
+            flag_cpu_ = nullptr;
+            throw std::runtime_error(std::string("nano_mapped_join: hipHostMalloc flag failed: ") +
+                                     hipGetErrorString(st));
+        }
+        st = hipHostGetDevicePointer(reinterpret_cast<void**>(&flag_gpu_), flag_cpu_, 0);
+        if (st != hipSuccess) {
+            (void)hipHostFree(flag_cpu_);
+            flag_cpu_ = nullptr;
+            flag_gpu_ = nullptr;
+            throw std::runtime_error(std::string("nano_mapped_join: hipHostGetDevicePointer flag failed: ") +
+                                     hipGetErrorString(st));
+        }
+        *flag_cpu_ = 0U;
+        done_seq_ = 0U;
+    }
 
 public:
     MappedJoinFrame() = default;
@@ -188,13 +227,43 @@ public:
         cap_elems_ = 0;
         tx_.alloc(n_elems);
         rx_.alloc(n_elems);
+        ensure_flag();
         cap_elems_ = n_elems;
     }
 
     void release() noexcept {
         tx_.release();
         rx_.release();
+        if (flag_cpu_) {
+            (void)hipHostFree(flag_cpu_);
+            flag_cpu_ = nullptr;
+        }
+        flag_gpu_ = nullptr;
+        done_seq_ = 0;
         cap_elems_ = 0;
+    }
+
+    // Stream-ordered system-scope completion signal (avoids blocking hipStreamSynchronize ioctl/futex).
+    hipError_t signal_tx_ready(hipStream_t stream) noexcept {
+        if (flag_gpu_ == nullptr) return hipErrorNotInitialized;
+        const std::uint64_t target = done_seq_ + 1U;
+        const hipError_t st = hipStreamWriteValue64(stream, flag_gpu_, target, 0U);
+        if (st == hipSuccess) done_seq_ = target;
+        return st;
+    }
+
+    // Low-latency bounded spin on the coherent completion flag; falls back to hipStreamSynchronize on timeout.
+    hipError_t wait_tx_ready(hipStream_t stream, unsigned spin_us = 2000U) noexcept {
+        if (flag_cpu_ == nullptr) return hipStreamSynchronize(stream);
+        const std::uint64_t target = done_seq_;
+        if (__atomic_load_n(flag_cpu_, __ATOMIC_ACQUIRE) >= target) return hipSuccess;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+        const bool ready = strix::dist::wait_until(
+            deadline,
+            [&] { return __atomic_load_n(flag_cpu_, __ATOMIC_ACQUIRE) >= target; },
+            [] { return false; },
+            [] { cpu_pause(); });
+        return ready ? hipSuccess : hipStreamSynchronize(stream);
     }
 
     std::size_t capacity() const noexcept { return cap_elems_; }
@@ -295,12 +364,70 @@ static __global__ void sum_bf16_pair_kernel(const std::uint16_t* __restrict__ lo
     else dst2[i - n1] = sum;
 }
 
+static __device__ __forceinline__ std::uint32_t pack_bf16_2(float a, float b) noexcept {
+    unsigned ua = weight::scalar_float::f2u(a);
+    ua += 0x7FFFU + ((ua >> 16U) & 1U);
+    unsigned ub = weight::scalar_float::f2u(b);
+    ub += 0x7FFFU + ((ub >> 16U) & 1U);
+    return (ua >> 16U) | (ub & 0xFFFF0000U);
+}
+
+static __global__ __launch_bounds__(128) void pack_bf16_pair_vec4_kernel(
+    const float* __restrict__ src1, std::size_t v1,
+    const float* __restrict__ src2, std::size_t v_total,
+    std::uint16_t* __restrict__ dst_bf16) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= v_total) return;
+    const float4 v = (i < v1)
+        ? reinterpret_cast<const float4*>(src1)[i]
+        : reinterpret_cast<const float4*>(src2)[i - v1];
+    reinterpret_cast<uint2*>(dst_bf16)[i] = uint2{pack_bf16_2(v.x, v.y), pack_bf16_2(v.z, v.w)};
+}
+
+static __global__ __launch_bounds__(128) void sum_bf16_pair_vec4_kernel(
+    const std::uint16_t* __restrict__ local_bf16,
+    const std::uint16_t* __restrict__ remote_bf16,
+    float* __restrict__ dst1, std::size_t v1,
+    float* __restrict__ dst2, std::size_t v_total) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= v_total) return;
+    const uint2 lw = reinterpret_cast<const uint2*>(local_bf16)[i];
+    const uint2 rw = reinterpret_cast<const uint2*>(remote_bf16)[i];
+    auto sum2 = [](unsigned l, unsigned r) -> float2 {
+        const float l0 = weight::scalar_float::u2f(l << 16U);
+        const float r0 = weight::scalar_float::u2f(r << 16U);
+        const float l1 = weight::scalar_float::u2f(l & 0xFFFF0000U);
+        const float r1 = weight::scalar_float::u2f(r & 0xFFFF0000U);
+        return float2{l0 + r0, l1 + r1};
+    };
+    const float2 p0 = sum2(lw.x, rw.x);
+    const float2 p1 = sum2(lw.y, rw.y);
+    const float4 out{p0.x, p0.y, p1.x, p1.y};
+    if (i < v1) reinterpret_cast<float4*>(dst1)[i] = out;
+    else reinterpret_cast<float4*>(dst2)[i - v1] = out;
+}
+
 static inline void launch_pack_bf16_pair(hipStream_t stream,
                                          const float* src1, std::size_t n1,
                                          const float* src2, std::size_t n2,
                                          std::uint16_t* dst_bf16) {
     const std::size_t total = n1 + n2;
     if (total == 0) return;
+    const bool contig = (n2 == 0U || src2 == src1 + n1);
+    const bool aligned_vec4 =
+        ((total & 3U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(src1) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(dst_bf16) & 7U) == 0U) &&
+        (contig || (src2 != nullptr && (n1 & 3U) == 0U &&
+                    (reinterpret_cast<std::uintptr_t>(src2) & 15U) == 0U));
+    if (aligned_vec4) {
+        const std::size_t v_total = total >> 2U;
+        const std::size_t v1 = contig ? v_total : (n1 >> 2U);
+        constexpr unsigned kThreads = 128U;
+        const unsigned blocks = static_cast<unsigned>((v_total + kThreads - 1U) / kThreads);
+        pack_bf16_pair_vec4_kernel<<<blocks, kThreads, 0, stream>>>(src1, v1, src2, v_total, dst_bf16);
+        return;
+    }
     constexpr unsigned kThreads = 256U;
     const unsigned blocks = static_cast<unsigned>((total + kThreads - 1U) / kThreads);
     pack_bf16_pair_kernel<<<blocks, kThreads, 0, stream>>>(src1, n1, src2, n2, dst_bf16);
@@ -313,6 +440,23 @@ static inline void launch_sum_bf16_pair(hipStream_t stream,
                                         float* dst2, std::size_t n2) {
     const std::size_t total = n1 + n2;
     if (total == 0) return;
+    const bool contig = (n2 == 0U || dst2 == dst1 + n1);
+    const bool aligned_vec4 =
+        ((total & 3U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(dst1) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(local_bf16) & 7U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(remote_bf16) & 7U) == 0U) &&
+        (contig || (dst2 != nullptr && (n1 & 3U) == 0U &&
+                    (reinterpret_cast<std::uintptr_t>(dst2) & 15U) == 0U));
+    if (aligned_vec4) {
+        const std::size_t v_total = total >> 2U;
+        const std::size_t v1 = contig ? v_total : (n1 >> 2U);
+        constexpr unsigned kThreads = 128U;
+        const unsigned blocks = static_cast<unsigned>((v_total + kThreads - 1U) / kThreads);
+        sum_bf16_pair_vec4_kernel<<<blocks, kThreads, 0, stream>>>(
+            local_bf16, remote_bf16, dst1, v1, dst2, v_total);
+        return;
+    }
     constexpr unsigned kThreads = 256U;
     const unsigned blocks = static_cast<unsigned>((total + kThreads - 1U) / kThreads);
     sum_bf16_pair_kernel<<<blocks, kThreads, 0, stream>>>(local_bf16, remote_bf16, dst1, n1, dst2, n2);
@@ -327,48 +471,39 @@ static inline void launch_sum_bf16_pair(hipStream_t stream,
     const std::size_t total = n1 + n2;
     if (total == 0U || (total % kG) != 0U) return false;
     if (buf1 == nullptr || (reinterpret_cast<std::uintptr_t>(buf1) & 15U) != 0U) return false;
-    if (n2 == 0U || buf2 == nullptr || buf2 == buf1 + n1) return true;
+    if (n2 == 0U) return true;
+    if (buf2 == nullptr) return false;
+    if (buf2 == buf1 + n1) return true;
     return (n1 % kG) == 0U && (n2 % kG) == 0U &&
            (reinterpret_cast<std::uintptr_t>(buf2) & 15U) == 0U;
 }
 
-// Split-buffer INT8_G256 pack matching strix::dist::pack_int8_g256 bit-for-bit.
-static __global__ void pack_int8_g256_split_pair_kernel(const float* __restrict__ src1, unsigned groups1,
-                                                        const float* __restrict__ src2, unsigned total_groups,
-                                                        float* __restrict__ dst) {
+// Single-wave (32 threads/group, zero LDS, zero __syncthreads()) split-buffer INT8_G256 pack
+// matching strix::dist::pack_int8_g256 bit-for-bit.
+static __global__ __launch_bounds__(32) void pack_int8_g256_split_pair_kernel(
+    const float* __restrict__ src1, unsigned groups1,
+    const float* __restrict__ src2, unsigned total_groups,
+    float* __restrict__ dst) {
     const unsigned g = blockIdx.x;
     const unsigned t = threadIdx.x;
     const float* base = (g < groups1)
         ? (src1 + static_cast<std::size_t>(g) * 256U)
         : (src2 + static_cast<std::size_t>(g - groups1) * 256U);
-    const float4 v = reinterpret_cast<const float4*>(base)[t];
-    float peak = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-#if defined(__gfx1151__)
-    __shared__ float wave_max[2];
+    const auto* src4 = reinterpret_cast<const float4*>(base);
+    const float4 v0 = src4[t];
+    const float4 v1 = src4[t + 32U];
+    const float p0 = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+    const float p1 = fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w)));
+    float peak = fmaxf(p0, p1);
 #pragma unroll
     for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 32));
-    if ((t & 31U) == 0U) wave_max[t >> 5] = peak;
-    __syncthreads();
-    const float gmax = fmaxf(wave_max[0], wave_max[1]);
-#else
-    __shared__ float peaks[64];
-    peaks[t] = peak;
-    __syncthreads();
-    for (unsigned d = 32U; d; d >>= 1) {
-        if (t < d) peaks[t] = fmaxf(peaks[t], peaks[t + d]);
-        __syncthreads();
-    }
-    const float gmax = peaks[0];
-#endif
-    const float raw_scale = (gmax <= 65504.0F * 127.0F) ? (gmax / 127.0F) : 65504.0F;
+    const float raw_scale = (peak <= 65504.0F * 127.0F) ? (peak / 127.0F) : 65504.0F;
     const __half h_scale = __float2half(fminf(65504.0F, fmaxf(raw_scale, 0x1p-24F)));
     const float inv = 1.0F / __half2float(h_scale);
-    auto q8 = [&](float x) -> unsigned {
-        int q = static_cast<int>(nearbyintf(fminf(127.0F, fmaxf(-127.0F, x * inv))));
-        return static_cast<unsigned>(static_cast<unsigned char>(static_cast<signed char>(q)));
-    };
-    reinterpret_cast<unsigned*>(dst)[static_cast<std::size_t>(g) * 64U + t] =
-        q8(v.x) | (q8(v.y) << 8) | (q8(v.z) << 16) | (q8(v.w) << 24);
+    auto* dst_u32 = reinterpret_cast<unsigned*>(dst);
+    const std::size_t out_base = static_cast<std::size_t>(g) * 64U;
+    dst_u32[out_base + t] = strix::dist::pack_int8_g256_q4(v0, inv);
+    dst_u32[out_base + t + 32U] = strix::dist::pack_int8_g256_q4(v1, inv);
     if (t == 0U) {
         auto* scales = reinterpret_cast<__half*>(dst + static_cast<std::size_t>(total_groups) * 64U);
         scales[g] = h_scale;
@@ -376,29 +511,32 @@ static __global__ void pack_int8_g256_split_pair_kernel(const float* __restrict_
     }
 }
 
-// Split-buffer INT8_G256 sum matching strix::dist::sum_mapped_int8_g256 bit-for-bit.
-static __global__ void sum_int8_g256_split_pair_kernel(const float* __restrict__ local,
-                                                       const float* __restrict__ remote,
-                                                       float* __restrict__ dst1, unsigned groups1,
-                                                       float* __restrict__ dst2, unsigned total_groups) {
+// Single-wave (32 threads/group, 2x MLP) split-buffer INT8_G256 sum matching strix::dist::sum_mapped_int8_g256.
+static __global__ __launch_bounds__(32) void sum_int8_g256_split_pair_kernel(
+    const float* __restrict__ local,
+    const float* __restrict__ remote,
+    float* __restrict__ dst1, unsigned groups1,
+    float* __restrict__ dst2, unsigned total_groups) {
     const unsigned g = blockIdx.x;
     const unsigned t = threadIdx.x;
+    const std::size_t in_base = static_cast<std::size_t>(g) * 64U;
     const float l_scale = __half2float(reinterpret_cast<const __half*>(local + static_cast<std::size_t>(total_groups) * 64U)[g]);
     const float r_scale = __half2float(reinterpret_cast<const __half*>(remote + static_cast<std::size_t>(total_groups) * 64U)[g]);
-    const unsigned lw = reinterpret_cast<const unsigned*>(local)[static_cast<std::size_t>(g) * 64U + t];
-    const unsigned rw = reinterpret_cast<const unsigned*>(remote)[static_cast<std::size_t>(g) * 64U + t];
-    auto add_lane = [&](unsigned shift) -> float {
-        const float lv = static_cast<float>(static_cast<signed char>((lw >> shift) & 0xFFU));
-        const float rv = static_cast<float>(static_cast<signed char>((rw >> shift) & 0xFFU));
-        return weight::scalar_float::bf16_round(l_scale * lv + r_scale * rv);
-    };
+    const auto* l_u32 = reinterpret_cast<const unsigned*>(local);
+    const auto* r_u32 = reinterpret_cast<const unsigned*>(remote);
+    const unsigned lw0 = l_u32[in_base + t];
+    const unsigned rw0 = r_u32[in_base + t];
+    const unsigned lw1 = l_u32[in_base + t + 32U];
+    const unsigned rw1 = r_u32[in_base + t + 32U];
     float* base = (g < groups1)
         ? (dst1 + static_cast<std::size_t>(g) * 256U)
         : (dst2 + static_cast<std::size_t>(g - groups1) * 256U);
-    reinterpret_cast<float4*>(base)[t] = float4{add_lane(0U), add_lane(8U), add_lane(16U), add_lane(24U)};
+    auto* dst4 = reinterpret_cast<float4*>(base);
+    dst4[t] = strix::dist::sum_int8_g256_4(lw0, rw0, l_scale, r_scale);
+    dst4[t + 32U] = strix::dist::sum_int8_g256_4(lw1, rw1, l_scale, r_scale);
 }
 
-// Reuses strix::dist::pack_int8_g256 directly whenever the pair is contiguous (e.g. fused MoE+shared buffer).
+// Reuses strix::dist::launch_pack_int8_g256 directly whenever the pair is contiguous (e.g. fused MoE+shared buffer).
 static inline void launch_pack_int8_g256_pair(hipStream_t stream,
                                               const float* src1, std::size_t n1,
                                               const float* src2, std::size_t n2,
@@ -406,17 +544,16 @@ static inline void launch_pack_int8_g256_pair(hipStream_t stream,
     const std::size_t total = n1 + n2;
     if (total == 0U) return;
     const unsigned total_groups = static_cast<unsigned>(total / strix::pair::int8_g256_wire::kGroupElems);
-    if (n2 == 0U || src2 == nullptr || src2 == src1 + n1) {
-        strix::dist::pack_int8_g256<<<total_groups, 64U, 0, stream>>>(
-            src1, reinterpret_cast<float*>(dst_wire), total_groups);
+    if (n2 == 0U || src2 == src1 + n1) {
+        strix::dist::launch_pack_int8_g256(stream, src1, reinterpret_cast<float*>(dst_wire), total_groups);
     } else {
         const unsigned groups1 = static_cast<unsigned>(n1 / strix::pair::int8_g256_wire::kGroupElems);
-        pack_int8_g256_split_pair_kernel<<<total_groups, 64U, 0, stream>>>(
+        pack_int8_g256_split_pair_kernel<<<total_groups, 32U, 0, stream>>>(
             src1, groups1, src2, total_groups, reinterpret_cast<float*>(dst_wire));
     }
 }
 
-// Reuses strix::dist::sum_mapped_int8_g256 directly whenever the pair is contiguous.
+// Reuses strix::dist::launch_sum_mapped_int8_g256 directly whenever the pair is contiguous.
 static inline void launch_sum_int8_g256_pair(hipStream_t stream,
                                              const std::uint16_t* local_wire,
                                              const std::uint16_t* remote_wire,
@@ -425,14 +562,15 @@ static inline void launch_sum_int8_g256_pair(hipStream_t stream,
     const std::size_t total = n1 + n2;
     if (total == 0U) return;
     const unsigned total_groups = static_cast<unsigned>(total / strix::pair::int8_g256_wire::kGroupElems);
-    if (n2 == 0U || dst2 == nullptr || dst2 == dst1 + n1) {
-        strix::dist::sum_mapped_int8_g256<<<total_groups, 64U, 0, stream>>>(
+    if (n2 == 0U || dst2 == dst1 + n1) {
+        strix::dist::launch_sum_mapped_int8_g256(
+            stream,
             reinterpret_cast<const float*>(local_wire),
             reinterpret_cast<const float*>(remote_wire),
             dst1, total_groups);
     } else {
         const unsigned groups1 = static_cast<unsigned>(n1 / strix::pair::int8_g256_wire::kGroupElems);
-        sum_int8_g256_split_pair_kernel<<<total_groups, 64U, 0, stream>>>(
+        sum_int8_g256_split_pair_kernel<<<total_groups, 32U, 0, stream>>>(
             reinterpret_cast<const float*>(local_wire),
             reinterpret_cast<const float*>(remote_wire),
             dst1, groups1, dst2, total_groups);
