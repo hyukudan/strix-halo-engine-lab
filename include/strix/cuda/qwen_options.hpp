@@ -4,6 +4,8 @@
 // Each app keeps only its own non-engine options and calls take() for the rest; resolve() then turns the request into a
 // Config for its entry, and names every value that differs between entries (serve_differences) with its reason.
 #include "strix/cuda/qwen_prefill.hpp"
+#include "strix/cuda/qwen_exp_shape.hpp"
+#include "strix/serve/kv_virtual_json.hpp"
 #include "strix/cuda/qwen_turbo.hpp"
 #include "strix/profiles/qwen_cuda.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
@@ -49,6 +51,7 @@ struct Request {
     bool auto_mtp = true;
     bool blocks_typed = false;             // --blocks / --block-rows typed: the schedule is the caller's
     bool no_mtp = false;                   // --no-mtp: skip the default sidecar or disable a typed one
+    ::strix::session::KvVirtualCli virtual_kv{};
     ::strix::session::kv_precision::Request kv;  // --kv (strix/session/kv_precision.hpp)
 };
 
@@ -80,6 +83,7 @@ struct Resolved {
     std::string contract;                  // arithmetic_contract
     std::vector<Difference> differences;   // named entry-role differences, each with its reason
     std::string moe_real_rows_origin = "default";  // lever origin of config.moe_real_rows (default | explicit)
+    std::optional<::strix::session::KvVirtualPlan> virtual_kv{};
     ::strix::session::kv_precision::Resolution kv;  // KV precision of the run (always in the effective config)
 };
 
@@ -140,6 +144,7 @@ inline bool take(int argc, char** argv, int& i, Request& r) {
         c.block_schedule = {rows};
     } else if (a == "--release-by-layer") r.release_by_layer = true;
     else if (a == "--no-release-by-layer") r.release_by_layer = false;
+    else if (r.virtual_kv.consume(argc, argv, i)) {}
     else if (::strix::session::kv_precision::take(argc, argv, i, r.kv)) {}
     else return cp::take_option(argc, argv, i, r.profile, r.inputs);
     return true;
@@ -475,6 +480,10 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
     if (c.block_schedule.empty() ||
         c.final_block_rows > *std::max_element(c.block_schedule.begin(), c.block_schedule.end()))
         throw std::invalid_argument("invalid final block rows");
+    const auto& shape = qwen_exp::kShape;
+    out.virtual_kv = ::strix::session::plan_sparse_decode_kv(
+        ::strix::session::parse_virtual_kv_options({}, r.virtual_kv), false, c.max_positions,
+        shape.qsa_layers(), shape.compress_ratio, shape.index_budget, shape.qsa_kv_heads * shape.qsa_head_dim * 4U);
     return out;
 }
 
@@ -505,6 +514,7 @@ inline std::string effective_config_json(const Resolved& r) {
     out.set("profile", J(pr::name(r.resolution.profile)));
     out.set("gdn_recurrent_state", J(std::string(::strix::recurrent_state_type_name(c.recurrent_state))));
     out.set("gdn_recurrent_state_cadence", J(std::string(::strix::recurrent_state_cadence_name(c.recurrent_state_cadence))));
+    if (r.virtual_kv) out.set("virtual_kv", ::strix::serve::virtual_kv_json(*r.virtual_kv));
     out.set("kv", ::strix::serve::parse_json(r.kv.json()));
     out.set("arithmetic_contract", J(r.contract));
     out.set("expert_arithmetic",J(std::string(qwen_packs::expert_arithmetic_name(c.expert_arithmetic))));

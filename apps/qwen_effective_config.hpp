@@ -56,6 +56,7 @@
 #endif
 #include "strix/session_state_layout.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/serve/kv_virtual_json.hpp"
 #include "strix/prefill_piece_plan.hpp"
 #include <fstream>
 #include <iterator>
@@ -183,6 +184,7 @@ struct EffectiveConfig {
     QwenRouterBf16Reservation router_bf16_reservation;
     RotaryIdentity rotary_identity;
     std::shared_ptr<const strix::weight::FamilyPlans> weight_plans{};
+    std::optional<session::KvVirtualPlan> virtual_kv{};
     qwen::CohortRegimeResolution cohort_regimes{};
     std::string cohort_regimes_gpu_arch{};
     bool cohort_regimes_gpu_arch_assumed = true;
@@ -3351,6 +3353,9 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         const std::string_view resolved_arch = has_runtime_arch
             ? qwen::normalize_gpu_arch(request.runtime_gpu_arch)
             : std::string_view(hip::arch::Tuning::value.name);
+        result.virtual_kv = session::plan_sparse_decode_kv(
+            o.virtual_kv, resolved_arch == "gfx1151", o.context_tokens, model.full_attention_layers,
+            model.indexer_compress_ratio, model.indexer_budget, model.kv_heads * model.head_dim * 4U);
         result.cohort_regimes_gpu_arch = std::string(resolved_arch);
         result.cohort_regimes_gpu_arch_assumed = !has_runtime_arch;
         result.cohort_regimes = qwen::resolve_cohort_regimes(
@@ -3662,6 +3667,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     out << "\"ple_paged_inflight_ios\":" << o.ple_paged_inflight_ios << ',';
     out << "\"q8_decode_layout\":\"" << q8_weight_projection_organization::decode_layout_name(qwen::profile::q8_layout(o.product_profile))
         << "\",\"q8_planes4_tensors\":" << o.q8_planes4_tensors << ',';
+    if (config.virtual_kv)
+        out << "\"virtual_kv\":" << serve::virtual_kv_json(*config.virtual_kv).dump() << ',';
     out << "\"kv\":" << o.kv.json() << ',';
     if (o.qwen_hc_q4_only)
         out << "\"hc_q4_pack_identity\":\"" << o.product_profile.decode_q4_pack_identity << "\",";

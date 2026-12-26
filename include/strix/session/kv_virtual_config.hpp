@@ -72,6 +72,7 @@ inline KvVirtualOptions parse_virtual_kv_options(
 struct KvVirtualPlan {
     KvVirtualConfig pool;
     KvVirtualAccounting accounting;
+    std::string disk_dir;
 };
 
 // L2 holds logical records. Only disk I/O groups them into super-extents.
@@ -89,7 +90,28 @@ inline std::optional<KvVirtualPlan> resolve_virtual_kv(
     pool.enable_host_l2 = pool.host_slots != 0;
     if (!pool.uma && !pool.enable_host_l2)
         throw std::invalid_argument("discrete virtual KV requires a positive host budget");
-    return KvVirtualPlan{pool, plan_virtual_kv(pool)};
+    return KvVirtualPlan{pool, plan_virtual_kv(pool), options.kv_disk_dir};
+}
+
+// Single-session decode estimate. Share one host budget across layers, with
+// one provisional block and one selected working set per layer. Multi-row
+// admission still needs the actual verify/prefill union and buffer bindings.
+inline std::optional<KvVirtualPlan> plan_sparse_decode_kv(
+    KvVirtualOptions options, bool integrated, std::uint64_t context,
+    std::uint64_t layers, std::uint64_t group, std::uint64_t token_budget,
+    std::uint64_t bytes_per_token) {
+    if (!options.enabled) return std::nullopt;
+    if (group != 4 || bytes_per_token != 2048 || !context || !layers || token_budget < group)
+        throw std::invalid_argument("unsupported virtual KV decode geometry");
+    const auto blocks = 1 + (context - 1) / group;
+    if (blocks > UINT32_MAX / layers)
+        throw std::invalid_argument("virtual KV directory exceeds block range");
+    const auto selected = std::min(blocks, token_budget / group);
+    options.uma = integrated;
+    return resolve_virtual_kv(options, {
+        static_cast<std::uint32_t>(blocks * layers), 8192, static_cast<std::uint32_t>(layers),
+        static_cast<std::uint32_t>(selected * layers), static_cast<std::uint32_t>(selected),
+        false, false, 0, {}, {}});
 }
 
 } // namespace strix::session

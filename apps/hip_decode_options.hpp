@@ -34,6 +34,7 @@
 #include "strix/raw_baseline_recording.hpp"
 #include "strix/final_generation_state_export.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/session/kv_virtual_config.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/wave_router_contract.hpp"
 #include <algorithm>
@@ -783,6 +784,7 @@ struct Options {
     strix::AttentionKvStorage attention_kv_storage = strix::AttentionKvStorage::bf16;
     bool attention_kv_storage_explicit = false;
     // --kv (and its serve-config key `kv`): the shared KV precision toggle; --attention-kv-storage is its legacy spelling.
+    strix::session::KvVirtualOptions virtual_kv{};
     strix::session::kv_precision::Request kv_request;
     strix::session::kv_precision::Resolution kv;  // resolved with the product tier at the end of parse_options
     // The fast prefill QSA kernels read kv-int8-tok-v1 through their int8 loaders: STRIX_QSA_FAST_INT8=1, or the TURBO

@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <climits>
 #include <cstring>
-#include <limits>
 #include <stdexcept>
 
 namespace strix::session {
@@ -38,11 +37,6 @@ constexpr Size page = 4096;
 
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
-}
-
-std::size_t add(std::size_t a, Size b) {
-    require(b <= std::numeric_limits<std::size_t>::max() - a, "KV capacity overflow");
-    return a + static_cast<std::size_t>(b);
 }
 
 // Native-endian, session-local v1. The remainder of page zero is reserved.
@@ -96,29 +90,6 @@ void KvStreamFile::write(Size pos, std::span<const std::byte> bytes) {
 void KvStreamFile::read(Size pos, std::span<std::byte> bytes) {
     seek(pos);
     require(std::fread(bytes.data(), 1, bytes.size(), stream_) == bytes.size(), "KV short read");
-}
-
-KvVirtualAccounting plan_virtual_kv(const KvVirtualConfig& c) {
-    require(c.blocks && c.block_bytes && c.block_bytes % 4 == 0 && c.ring_blocks &&
-            c.hot_slots && c.max_selected && c.host_slots <= c.blocks, "invalid KV geometry");
-    require(c.enable_host_l2 == (c.host_slots != 0) && c.enable_host_l2 != c.uma,
-            "KV L2 requires discrete memory and nonzero host capacity");
-    KvVirtualAccounting a{};
-    const Size width = c.block_bytes;
-    a.ring_bytes = add(0, width * c.ring_blocks);
-    a.hot_bytes = add(0, width * c.hot_slots);
-    a.directory_bytes = add(0, Size(c.blocks) * sizeof(KvDirEntry));
-    a.owner_bytes = add(0, Size(c.hot_slots) * sizeof(Id));
-    a.mailbox_bytes = sizeof(BailoutMailbox);
-    a.union_bytes = add(0, Size(c.max_selected) * 2 * sizeof(Id));
-    for (auto bytes : {a.ring_bytes, a.hot_bytes, a.directory_bytes, a.owner_bytes,
-                       a.mailbox_bytes, a.union_bytes})
-        a.total_device_bytes = add(a.total_device_bytes, bytes);
-    a.dma_bytes = add(0, 2 * width);
-    a.host_l2_bytes = add(0, width * c.host_slots);
-    const Size payload = width * (c.blocks - c.host_slots);
-    if (payload) a.disk_bytes = page + (payload + page - 1) / page * page;
-    return a;
 }
 
 KvBlockDirectory::KvBlockDirectory(KvVirtualConfig c, KvVirtualBuffers b, KvBackingFile* file)
