@@ -352,7 +352,8 @@ __global__ void causal_gate(float* q, const float* gate, const weight::Fractiona
                             unsigned heads, unsigned kv, unsigned noncausal=0,
                             float* partial=nullptr) {
     constexpr unsigned tile=Waves==1 ? 1 : 16;
-    __shared__ weight::FractionalKV staged[tile][8];
+    __shared__ alignas(weight::FractionalKV) unsigned char staged_raw[tile][8][sizeof(weight::FractionalKV)];
+    auto* staged=reinterpret_cast<weight::FractionalKV (*)[8]>(staged_raw);
     const unsigned base=blockIdx.y*Queries*Waves;
     const unsigned row=base+threadIdx.x/32*Queries;
     unsigned h=blockIdx.x, t=threadIdx.x%32;

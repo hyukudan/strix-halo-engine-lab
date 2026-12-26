@@ -2000,7 +2000,8 @@ public:
             stats.engine_extra.emplace_back("draft_bailout",plain?"1":"0");
         }
 #if defined(__HIPCC__)
-        if (!mlp_images_.empty()) stats.engine_extra.emplace_back("mlp_prefill_gate_up",a4::kIdentity);
+        if (!mlp_images_.empty())
+            stats.engine_extra.emplace_back("mlp_prefill_gate_up",std::string("\"")+a4::kIdentity+"\"");
 #endif
         if (wmma_) stats.engine_extra.emplace_back("fractional_wmma_v2","1");
 #if defined(__HIPCC__)
