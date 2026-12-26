@@ -444,9 +444,10 @@ inline void launch_fractional_wmma(const unsigned* codes, const __half* scales,
     }
 }
 
+template<class Stream>
 inline void launch_fractional_wmma_packed_bf16(const unsigned* codes, const __half* scales,
         const __half* offsets, const float* input, float* output, unsigned width,
-        unsigned rows, unsigned parts, unsigned n, hipStream_t stream) {
+        unsigned rows, unsigned parts, unsigned n, Stream stream) {
     launch_fractional_wmma<FractionalWmmaEpilogue::pack_bf16>(
         codes, scales, offsets, input, output, width, rows, parts, false, n, stream);
 }
