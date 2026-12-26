@@ -76,6 +76,13 @@ struct DraftFeed {
 // prefix = the host tokens the chain consumed before its drafts (the hybrid copy span; empty for a chain-only block).
 using PrelaunchFn = std::function<void(std::span<const std::uint32_t> prefix, const DraftFeed& feed)>;
 
+// One draft call. The draft wall is sunk when trimming the verify window.
+struct ChainPrice {
+    double draft_ms = 0.0;
+    double tokens_per_ms = 0.0;
+    double prefix_survival = 1.0;
+};
+
 // A learned drafter that continues the stream by a chain of tokens (e.g. a native MTP head).
 class ChainDrafter {
 public:
@@ -114,8 +121,8 @@ public:
     // Optional: the verify price of the draft() call that follows (the block's arbiter, the context in positions and the
     // drafter's own expected wall for this draft). A drafter that keeps fewer rows by its own confidence prices them
     // with it; emitted ids never change. Called only before draft(), never before draft_prelaunch().
-    virtual void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) {
-        (void)arbiter, (void)context, (void)draft_ms;
+    virtual void price_verify(const Arbiter& arbiter, std::uint64_t context, ChainPrice price) {
+        (void)arbiter, (void)context, (void)price;
     }
     // Optional: runner-up id (second most likely) of each position written by the last draft(), aligned with its `out`;
     // kNoToken where none. Empty span: the drafter has no runner-ups (no siblings, no probe).
@@ -158,6 +165,7 @@ struct BlockConfig {
     std::uint32_t chain_max_k = 7;    // deepest chain draft (also the hybrid extension)
     bool copy = true, chain = true, hybrid = true;
     double hybrid_switch_in = 1.05;   // the extension must beat the copy-only block by this factor
+    bool parallel_chain = false;  // copied rows occupy block space but require no correction steps
     double chain_seed_step_ms = 1.5;  // chain wall seed per chain step until measured (engine: MTP layer + lm_head)
     double chain_seed_flush_ms = 1.5; // first step after a verify (catch-up of the accepted rows)
     // true: the seeds ARE the cost model. The chain costs flush + step x (k - 1), or its seeded per-depth walls
@@ -236,6 +244,7 @@ struct Block {
     std::vector<float> alt_gap;  // aligned with alts when the drafter reports margins (else empty)
     std::vector<std::uint8_t> sib;
     std::uint32_t siblings = 0;  // sibling rows placed
+    bool model_trimmed_empty = false;
     double sib_gain = 0.0;       // predicted extra tokens of the placed siblings (before calibration)
     std::vector<ExactDistribution> q{};  // linear drafts only, including any copy prefix
     [[nodiscard]] ProposalView proposal() const noexcept { return {drafts, q}; }

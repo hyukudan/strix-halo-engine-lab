@@ -388,8 +388,8 @@ std::uint32_t LaneSpeculator::Chain::max_extension(std::uint32_t prefix, std::ui
     return engine_ ? engine_->max_extension(prefix, chain_max_k) : chain_max_k;
 }
 
-void LaneSpeculator::Chain::price_verify(const spec::Arbiter& arbiter, std::uint64_t context, double draft_ms) {
-    if (engine_) engine_->price_verify(arbiter, context, draft_ms);
+void LaneSpeculator::Chain::price_verify(const spec::Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) {
+    if (engine_) engine_->price_verify(arbiter, context, price);
 }
 
 std::span<const std::uint32_t> LaneSpeculator::Chain::runner_ups() const {

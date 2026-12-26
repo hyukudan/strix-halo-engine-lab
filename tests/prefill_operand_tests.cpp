@@ -125,13 +125,13 @@ void test_cohorts_never_get_bm64_imma() {
     FakeEnv forced_env;
     forced_env.vars["STRIX_PREFILL_IMMA"] = "1";
     forced_env.vars["STRIX_PREFILL_Q8_IMMA"] = "1";
-    forced_env.vars["STRIX_PREFILL_IMMA_MIN_ROWS"] = "1";
+    forced_env.vars["STRIX_PREFILL_IMMA_MIN_ROWS"] = "9";
 
     for (const PrefillTier tier : {PrefillTier::exact, PrefillTier::fast, PrefillTier::turbo}) {
         const auto policy = resolve_prefill_operand_policy_with_lookup(tier, forced_env);
         CHECK(policy.imma_enabled);
         CHECK(policy.q8_imma_enabled);
-        CHECK(policy.min_rows == 1U);
+        CHECK(policy.min_rows == 9U);
 
         for (const std::uint32_t N : {1U, 4U, 16U, 32U, 64U, 128U, 256U}) {
             const auto dec = admit_prefill_operands(policy, PrefillPassContext{N, /*speculative=*/false, /*cohort=*/true});

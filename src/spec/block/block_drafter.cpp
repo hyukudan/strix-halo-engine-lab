@@ -259,7 +259,8 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
                 const double s = arbiter_.survival(Source::model, 0, m);
                 surv *= (e[0] + 2.0 * s) / (e[0] + e[1] + 2.0);
                 gain += full * surv;
-                const double ms = d.expected_ms + (arbiter_.verify_ms(n + m + 1, params.context) - v0) + chain_ms(n + m);
+                const double ms = d.expected_ms + (arbiter_.verify_ms(n + m + 1, params.context) - v0) +
+                                  chain_ms(config_.parallel_chain ? m : n + m);
                 const double score = (d.expected_tokens + gain) / std::max(ms, 1e-9);
                 if (score > best) {
                     best = score;
@@ -300,7 +301,7 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
                     surv *= (e[0] + 2.0 * s) / (e[0] + e[1] + 2.0);
                     gain += full * surv;
                     const double ms = arbiter_.verify_ms(n + m + 1U, params.context) +
-                                      arbiter_.lookup_ms(n) + chain_ms(n + m);
+                                      arbiter_.lookup_ms(n) + chain_ms(config_.parallel_chain ? m : n + m);
                     const double score = (copy_e + gain) / std::max(ms, 1e-9);
                     if (score > best) {
                         best = score;
@@ -321,7 +322,13 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
 }
 
 ChainDrafter& BlockDrafter::prepare_chain(const Plan& plan, const StepParams& params) {
-    if (!config_.fixed_model_depth) chain_->price_verify(arbiter_, params.context, chain_ms(plan.chain_depth));
+    if (!config_.fixed_model_depth) {
+        const double serial = 1.0 / std::max(arbiter_.verify_ms(1U, params.context), 1e-9);
+        ChainPrice price{chain_ms(plan.chain_depth), std::max(serial, run_ms_ > 0.0 ? run_tok_ / run_ms_ : 0.0)};
+        for (std::uint32_t j = 1; j <= plan.block.copy; ++j)
+            price.prefix_survival *= arbiter_.survival(Source::lookup, plan.block.bucket, j);
+        chain_->price_verify(arbiter_, params.context, price);
+    }
     return *chain_;
 }
 
@@ -336,9 +343,10 @@ Block BlockDrafter::complete(Plan&& plan, const StepParams& params, bool trim_st
     auto& b = plan.block;
     if (plan.chain_depth != 0U) {
         b.draft_ms = plan.chain_wall_ms;
-        learn_chain_ms(b.copy + plan.chain_depth, b.draft_ms);
+        learn_chain_ms(config_.parallel_chain ? plan.chain_depth : b.copy + plan.chain_depth, b.draft_ms);
         b.ext = static_cast<std::uint32_t>(std::min<std::size_t>(plan.chain_depth, plan.chain_ids.size()));
         b.drafts.insert(b.drafts.end(), plan.chain_ids.begin(), plan.chain_ids.begin() + b.ext);
+        b.model_trimmed_empty = config_.parallel_chain && b.ext == 0U;
         if (b.drafts.empty()) b.source = Source::serial;
         else take_runner_ups(b, b.copy, b.ext);
     }
@@ -669,6 +677,12 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     stats_.record(o, std::uint32_t(emitted.size()));
     if (config_.adaptive_draft.enabled())
         adaptive_acceptance_.observe(static_cast<std::uint32_t>(b.drafts.size()), accepted);
+    // Keep actual verify rows in receipts. Charge the discarded model pass one first-row miss.
+    if (b.model_trimmed_empty && accepted >= b.copy) {
+        oa.source = Source::model;
+        oa.proposed = 1U;
+        oa.accepted = 0U;
+    }
     arbiter_.observe(oa, emitted);
     stats_.cost_fit = arbiter_.cost_fit();  // printed in strix-spec-stats (context cost mode and coefficients)
     stats_.has_cost_fit = true;

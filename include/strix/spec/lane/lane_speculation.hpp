@@ -221,7 +221,7 @@ private:
         void accept(std::span<const std::uint32_t> emitted) override;
         [[nodiscard]] bool defer_draft() noexcept override;
         [[nodiscard]] std::uint32_t max_extension(std::uint32_t prefix, std::uint32_t chain_max_k) const noexcept override;
-        void price_verify(const spec::Arbiter& arbiter, std::uint64_t context, double draft_ms) override;
+        void price_verify(const spec::Arbiter& arbiter, std::uint64_t context, strix::spec::ChainPrice price) override;
         [[nodiscard]] std::span<const std::uint32_t> runner_ups() const override;
         [[nodiscard]] std::span<const float> runner_up_gaps() const override;
         void accept_path(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> rows) override;
