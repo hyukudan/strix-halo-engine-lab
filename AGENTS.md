@@ -118,6 +118,34 @@ reason why the specification and shared components cannot express the model's re
   `set_next_direct_hint`, and dedicated comm-stream overlap.
 - **Declarative TOML config:** prefer optional opt-in tables (`[params.moe.layout]`,
   `[params.gdp.layout]`, `[params.head.screened]`, `[params.mtp.graph]`).
+
+## Adding or optimizing a hardware target
+
+Follow [`skills/hardware-optimization/SKILL.md`](skills/hardware-optimization/SKILL.md)
+(with [`common-core-map.md`](skills/hardware-optimization/references/common-core-map.md) and
+the four parameterized phase prompts in
+[`agent-prompts.md`](skills/hardware-optimization/references/agent-prompts.md)) whenever
+bringing up or tuning **any** GPU architecture (AMD RDNA 3/3.5/4, AMD CDNA 3/4, NVIDIA
+Ada/Hopper/Blackwell, Intel Arc Xe2, Apple Silicon, or Vulkan).
+
+1. **Inspect declarations first:** check existing target traits, guards, build lists, and
+   instruction capabilities (`include/strix/hip/arch.hpp`, `include/strix/hip_arch_caps.hpp`,
+   `include/strix/lowprec/capability.hpp`, `include/strix/exec/catalog.hpp`,
+   `cmake/StrixHipArchs.cmake`, and the CUDA/Intel/Metal/Vulkan equivalents listed in
+   `common-core-map.md`). Never invent a parallel macro system.
+2. **Extend shared cores, preserve incumbents:** keep tile/window planning, cost models,
+   and numerical contracts in shared code; guard arch-specific builtins (e.g. wave32 RDNA
+   WMMA vs wave64 CDNA MFMA) so existing qualified targets emit identical code and
+   unsupported routes fail closed before launch with clear refusal reasons.
+3. **Calibrate locally, keep switches governed:** never transplant tuning tables across
+   memory classes (UMA vs HBM3E vs GDDR7). Gate every env switch through
+   `include/strix/env_flags.hpp` (`strix::envcfg::*`), keep defaults unchanged until
+   qualified, and separate compile success from native execution and perf receipts.
+4. **One worktree, one slice, mandatory gates:** run
+   `python3 -I -B tools/ci/check_layering.py`,
+   `python3 -B tools/env_switch_census.py --check --root .`, relevant `ctest` targets,
+   and `git diff --check` before merging. For a worked dual-GPU example, see
+   [`mi350p-gfx950-roadmap.md`](skills/hardware-optimization/references/examples/mi350p-gfx950-roadmap.md).
 - **CUDA + HIP parity:** every new model adapter must compile cleanly with both `nvcc`
   (`sm_120a`) and `hipcc` (`gfx1151`), wire real BLAS (`cublasGemmEx` /
   `hipblasGemmEx`) and real CUDA/HIP Graphs (no silent eager fallbacks), and verify
