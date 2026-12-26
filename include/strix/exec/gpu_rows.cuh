@@ -230,6 +230,51 @@ static __device__ float cached(const Byte *data, const float *scales, size_t row
     return sf::e4m3(data[row * size_t(width) + col]) *
            scales[row * size_t((width + 127) / 128) + col / 128];
 }
+// One thread owns a score. Stage aligned key vectors cooperatively, then
+// read one word per lane from transposed LDS in the scalar reference order.
+template <unsigned Block>
+static __global__ void index_scores_8x128(const Byte *keys, const float *scales,
+                                         const float *q, const float *w, float *scores, unsigned n) {
+    static_assert(Block % 8U == 0U);
+    __shared__ float query[8][128], weight[8];
+    __shared__ unsigned words[32][Block];
+    const unsigned tid = threadIdx.x;
+    const unsigned base = blockIdx.x * Block;
+    for (unsigned j = tid; j < 1024U; j += Block)
+        query[j / 128U][j % 128U] = q[j];
+    if (tid < 8U) weight[tid] = w[tid];
+    for (unsigned v = tid; v < Block * 8U; v += Block) {
+        const unsigned row = v / 8U;
+        if (base + row < n) {
+            const uint4 k = reinterpret_cast<const uint4 *>(keys + size_t(base) * 128U)[v];
+            const unsigned col = (v % 8U) * 4U;
+            words[col][row] = k.x;
+            words[col + 1U][row] = k.y;
+            words[col + 2U][row] = k.z;
+            words[col + 3U][row] = k.w;
+        }
+    }
+    __syncthreads();
+    const unsigned i = base + tid;
+    if (i >= n) return;
+    const float scale = scales[i];
+    float dot[8] = {};
+    for (unsigned j = 0; j < 32U; ++j) {
+        const unsigned word = words[j][tid];
+#pragma unroll
+        for (unsigned b = 0; b < 4U; ++b) {
+            const float k = sf::e4m3((word >> (8U * b)) & 255U) * scale;
+#pragma unroll
+            for (unsigned h = 0; h < 8U; ++h)
+                dot[h] += query[h][4U * j + b] * k;
+        }
+    }
+    float sum = 0.0f;
+    for (unsigned h = 0; h < 8U; ++h)
+        sum += weight[h] * fmaxf(dot[h], 0.0f);
+    scores[i] = sum / 32.0f;
+}
+
 static __global__ void index_scores(const Byte *keys, const float *scales, const float *q, const float *w,
                                     float *scores, unsigned n, unsigned m, unsigned heads) {
     unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
