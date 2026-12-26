@@ -150,6 +150,37 @@ void layout_tests() {
     BP_CHECK(threw, "own ring needs entries");
 }
 
+void boundary_window_tests() {
+    struct CodeForward final : sp::BlockForward {
+        void forward(const sp::BlockRequest& req, std::vector<std::uint32_t>& ids,
+                     std::vector<float>& conf) override {
+            ids.assign(req.k, 42U);
+            conf.assign(req.k, 1.0f);
+        }
+        void accept(std::span<const std::uint32_t>) override {}
+    } forward;
+    sp::BlockDrafter prices;
+    for (const unsigned rows : {5U, 6U, 7U}) {
+        sp::ParallelBlockDrafter chain(sp::hy4_dfly2_v41(), forward);
+        chain.start(1U, 68U);
+        const std::array curve{1.0, 1.1, 1.2, 1.3, 1.9, 2.5, 3.1, 3.7};
+        chain.bind_row_prior_curve(curve, {});
+        std::vector<std::uint32_t> out;
+        chain.price_verify(prices.arbiter(), 68, {0.0, 2.0, 1.0});
+        chain.draft({}, 7U, out);
+        BP_CHECK(out.size() == 3U, "initial price should select R4");
+        chain.accept(std::array{42U, 42U, 42U, 17U});
+        BP_CHECK(chain.row_prior(1.0f, 3U) < chain.row_prior(1.0f, 2U), "miss must still inform slot four");
+        // The fourth proposal missed. Earlier and later slots share its confidence bin.
+        for (unsigned round = 0; round < 3U; ++round) {
+            chain.draft({}, rows - 1U, out);
+            BP_CHECK(out.size() + 1U == rows, "boundary miss narrowed R%u to R%zu", rows, out.size() + 1U);
+            out.push_back(42U);
+            chain.accept(out);
+        }
+    }
+}
+
 void prefix_tests() {  // hybrid extension: copy tokens fill the leading rows, the block holds the rest (clamped)
     auto c = sp::hy4_dfly2();
     c.mask = sp::BlockMask::causal;
@@ -210,7 +241,7 @@ void prefix_tests() {  // hybrid extension: copy tokens fill the leading rows, t
         BP_CHECK(out.size() == keep, "unexpected boundary trim");
         boundary.accept(std::span(w.response).subspan(1, 2 + keep + 1));
         const double hits = keep + 1.0;
-        BP_CHECK(std::fabs(boundary.row_prior(1.0f) - (hits + 2.0 * 0.96875) / (hits + 2.0)) < 1e-12,
+        BP_CHECK(std::fabs(boundary.row_prior(1.0f, 2U + keep) - (hits + 2.0 * 0.96875) / (hits + 2.0)) < 1e-12,
                  "score the first discarded proposal after a matching prefix");
     }
     pbd.price_verify(prices.arbiter(), 0, {100.0, 1.0, 1.0});
@@ -1257,6 +1288,7 @@ int main() {
     draft_reference_cases();
     bundled_markov_verify();
     cost_tests();
+    boundary_window_tests();
     prefix_tests();
     test_plan_caps_hybrid_room_by_block_capacity();
     pricing_tests();

@@ -144,7 +144,8 @@ public:
     void enable_logit_offset() noexcept { calibrate_ = true; }
     void bind_row_prior(std::function<double(std::uint32_t rows)> verify_ms, RowPriorConfig config);
     void bind_row_prior_curve(std::span<const double> verify_ms, RowPriorConfig config);
-    [[nodiscard]] double row_prior(float confidence) const;  // calibrated acceptance; < 0: no evidence (or unbound)
+    // Zero-based proposal slot including the copy prefix. Negative result means insufficient evidence or unbound.
+    [[nodiscard]] double row_prior(float confidence, std::size_t slot = 0) const;
     [[nodiscard]] std::uint64_t trimmed() const { return trimmed_; }
 
 private:
@@ -157,6 +158,7 @@ private:
     RowPriorConfig row_cfg_{};
     ChainPrice trim_price_{};
     std::size_t pending_prefix_ = 0;
+    std::size_t pending_kept_ = 0;
     const Arbiter* price_ = nullptr;  // this draft's verify price (price_verify), cleared by draft()
     std::uint64_t price_context_ = 0;
     bool priced_binding_ = false;     // the row prior was bound by price_verify (needs a price per draft)
@@ -166,6 +168,7 @@ private:
     double labels_ = 0.0;
     PlainDraftSkip plain_skip_;
     std::vector<std::array<double, 2>> bins_;  // decayed (accepted, rejected) per confidence bin
+    std::vector<std::array<double, 2>> boundary_bins_;  // discarded proposals, indexed by slot then confidence
     std::vector<std::uint32_t> pending_;       // verified proposals of the last model block (labelled on accept)
     std::vector<float> pending_conf_;
     std::uint64_t trimmed_ = 0, zero_picks_ = 0;

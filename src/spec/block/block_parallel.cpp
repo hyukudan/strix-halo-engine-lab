@@ -176,6 +176,7 @@ void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uin
             ++trimmed_;
         }
         pending_prefix_ = prefix.size();
+        pending_kept_ = pending_prefix_ + keep;
         pending_.assign(prefix.begin(), prefix.end());
         // The target also emits the next token when the kept prefix matches.
         const auto labels = std::ptrdiff_t(keep < k ? keep + 1U : keep);
@@ -194,6 +195,7 @@ void ParallelBlockDrafter::bind_row_prior(std::function<double(std::uint32_t row
     offset_ = labels_ = 0.0;
     plain_skip_ = {};
     bins_.assign(std::size_t(config.bins) + 3U * (config.bins / 4U), {0.0, 0.0});
+    boundary_bins_.assign(max_drafts(policy_, 0U) * bins_.size(), {0.0, 0.0});
 }
 
 void ParallelBlockDrafter::bind_row_prior_curve(std::span<const double> verify_ms, RowPriorConfig config) {
@@ -211,10 +213,15 @@ std::size_t ParallelBlockDrafter::bin_of(float confidence) const {
     return std::min(static_cast<std::size_t>(x + 3.0 * std::max(0.0, x - split)), bins_.size() - 1U);
 }
 
-double ParallelBlockDrafter::row_prior(float confidence) const {
+double ParallelBlockDrafter::row_prior(float confidence, std::size_t slot) const {
     if (bins_.empty()) return -1.0;
     const std::size_t i = bin_of(confidence);
-    const auto& b = bins_[i];
+    auto b = bins_[i];
+    // A discarded row is selected by the trim decision. Pooling its label across slots
+    // would apply one boundary miss repeatedly in the same survival product.
+    const auto& boundary = boundary_bins_.at(slot * bins_.size() + i);
+    b[0] += boundary[0];
+    b[1] += boundary[1];
     const double evidence = b[0] + b[1];
     if (row_cfg_.prior_weight > 0.0) {
         const double split = row_cfg_.bins - row_cfg_.bins / 4U;
@@ -233,7 +240,7 @@ double ParallelBlockDrafter::row_prior(float confidence) const {
 std::uint32_t ParallelBlockDrafter::trim(std::uint32_t n, std::uint32_t k) {
     if (draft::forced_fixed_depth() != 0U) return k;  // forced fixed-K rounds verify every drafted row
     for (std::uint32_t j = 0; j < k; ++j)
-        if (row_prior(confidence_[j]) < 0.0) return k;
+        if (row_prior(confidence_[j], n + j) < 0.0) return k;
     const double base = row_verify_ms_(n + 1U);
     const double rate = trim_price_.tokens_per_ms > 0.0 ? trim_price_.tokens_per_ms
                                                         : 1.0 / std::max(row_verify_ms_(1U), 1e-9);
@@ -241,7 +248,7 @@ std::uint32_t ParallelBlockDrafter::trim(std::uint32_t n, std::uint32_t k) {
     WindowExpectation<double> expected;
     std::uint32_t pick = 0;
     for (std::uint32_t kk = 1; kk <= k; ++kk) {
-        expected.extend(row_prior(confidence_[kk - 1U]));
+        expected.extend(row_prior(confidence_[kk - 1U], n + kk - 1U));
         const double score = trim_price_.prefix_survival * (expected.tokens - 1.0) -
                              rate * (row_verify_ms_(n + kk + 1U) - base);
         if (score >= best) {
@@ -263,22 +270,25 @@ void ParallelBlockDrafter::label(std::span<const std::uint32_t> emitted) {
     const std::size_t n = std::min(pending_.size(), emitted.size());
     labels_ *= decay;
     offset_ *= decay;
-    for (auto& b : bins_) {
-        b[0] *= decay;
-        b[1] *= decay;
-    }
+    for (auto* table : {&bins_, &boundary_bins_})
+        for (auto& b : *table) {
+            b[0] *= decay;
+            b[1] *= decay;
+        }
     if (n <= pending_prefix_ || !std::equal(pending_.begin(), pending_.begin() + std::ptrdiff_t(pending_prefix_),
                                             emitted.begin())) return;
     for (std::size_t j = pending_prefix_; j < n; ++j) {
         const bool ok = pending_[j] == emitted[j];
         const float confidence = pending_conf_[j - pending_prefix_];
-        if (calibrate_ && std::isfinite(confidence)) {
+        if (calibrate_ && j != pending_kept_ && std::isfinite(confidence)) {
             const double p = std::clamp(double(confidence), 0.001, 0.999);
             const double predicted = p / (p + (1.0 - p) * std::exp(-offset_));
             offset_ = std::clamp(offset_ + 0.125 * (double(ok) - predicted), -2.0, 2.0);
             labels_ += 1.0;
         }
-        bins_[bin_of(confidence)][ok ? 0U : 1U] += 1.0;
+        const auto i = bin_of(confidence);
+        auto& bin = j == pending_kept_ ? boundary_bins_[j * bins_.size() + i] : bins_[i];
+        bin[ok ? 0U : 1U] += 1.0;
         if (!ok) break;
     }
 }
