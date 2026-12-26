@@ -514,16 +514,22 @@ inline Parts parts(const Launch& a) {
              narrow(layout.y_stride)}};
 }
 
+// The block limit covers both dynamic xs and static nxs[Lanes]. Reserve
+// the largest nxs when planning so smaller devices split into lane groups.
+inline constexpr std::size_t pass1_static_bytes = plan::kMaxPass1Lanes * sizeof(float);
+inline constexpr std::size_t default_dynamic_limit = 48U * 1024U - pass1_static_bytes;
+
 inline std::size_t shared_limit(int device) {
     int optin = 0;
     if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess || optin <= 0)
-        return 48U * 1024U;
-    return static_cast<std::size_t>(optin);
+        return default_dynamic_limit;
+    const auto limit = static_cast<std::size_t>(optin);
+    return limit > pass1_static_bytes ? limit - pass1_static_bytes : 0U;
 }
 
 template <unsigned Bits, unsigned Lanes, bool Top2, bool Pdl, bool StreamWeights>
 cudaError_t ensure_pass1_shared(std::size_t bytes) {
-    if (bytes <= 48U * 1024U) return cudaSuccess;
+    if (bytes <= default_dynamic_limit) return cudaSuccess;
     int device = 0;
     if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return e;
     static ::strix::core::KernelSharedMemoryGrants grants;
