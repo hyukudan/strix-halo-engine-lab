@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "strix/serial_request.hpp"
+#include "strix/serve/slot_mtp_drafts.hpp"
 #include "strix/token_sampling_device.hpp"
 #include "strix/spec/verify/engine_target.hpp"
 #include "strix/spec/verify/greedy_continuation.hpp"
@@ -579,6 +580,8 @@ void block_continuation(const TokenSamplingPolicy& policy) {
 }
 
 struct HostMtpEngine {
+    bool has_mtp() const { return true; }
+    void select_mtp_slot(std::uint32_t) {}
     struct Rows {
         const std::uint32_t* top = nullptr;
         const float* hidden_pre = nullptr;
@@ -621,6 +624,50 @@ struct HostMemory {
     static void release(HostMtpEngine&, float* p) { delete[] p; }
     static void copy(HostMtpEngine&, float* dst, const float* src, std::size_t n) { std::copy_n(src, n, dst); }
 };
+
+struct IdOnlyMtpEngine : HostMtpEngine {
+    void read_mtp_logits(const MtpOut&, std::uint32_t, std::vector<float>&, std::vector<std::uint32_t>&) = delete;
+};
+
+template<class Engine>
+void mtp_slot_sampling() {
+    constexpr History prompt{1, 2, 3};
+    constexpr std::uint32_t anchor = 4;
+    Engine engine;
+    strix::serve::SlotMtpDrafts<Engine, HostMemory> slots(engine, 1, {.mtp_rows = 3});
+    const std::array<float, 3> hidden{};
+    const HostMtpEngine::Rows prefill{nullptr, hidden.data(), hidden.data()};
+    std::vector<std::uint32_t> output;
+    bool differs_from_greedy = false;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        slots.prompt(0, true, prefill, prompt);
+        auto* lane = slots.lane_chain_drafter(0, anchor);
+        check(lane != nullptr, "MTP lane available");
+        const sp::RowRule rule({.temperature = pass == 0 ? 0.8F : 0.0F, .top_k = 3, .seed = 11}, request);
+        // Reuse the slot once without a rule, then explicitly select greedy.
+        if (pass != 1) lane->set_row_rule(rule);
+        engine.top_reads = engine.logit_reads = 0;
+        lane->draft({}, 3, output);
+        check(output.size() == 3, "MTP slot depth");
+        const bool coupled = pass == 0 && sp::MtpLogitsEngine<Engine>;
+        check(engine.logit_reads == (coupled ? 3U : 0U) && engine.top_reads == (coupled ? 0U : 3U),
+              "MTP slot reads only the selected output");
+        auto input = anchor;
+        for (std::size_t j = 0; j < output.size(); ++j) {
+            const auto position = prompt.size() + 1 + j;
+            const auto compact = engine.logits(input, position);
+            Logits dense;
+            dense.fill(-1000.0F);
+            for (std::size_t i = 0; i < compact.size(); ++i) dense[engine.ids[i]] = compact[i];
+            const auto greedy = sp::RowRule{}.row_token(dense, position);
+            const auto target = rule.row_token(dense, position);
+            differs_from_greedy |= target != greedy;
+            check(output[j] == (coupled ? target : greedy), "MTP slot matches target draw or argmax fallback");
+            input = output[j];
+        }
+    }
+    check(differs_from_greedy, "MTP fixture distinguishes sampling from argmax");
+}
 
 void mtp_host_logits() {
     constexpr History prompt{1, 2, 3};
@@ -1253,4 +1300,6 @@ int main() {
     block_continuation<DecodeRowEngine>(sampled);
     block_continuation<DecodeRowEngine>(TokenSamplingPolicy{});
     mtp_host_logits();
+    mtp_slot_sampling<HostMtpEngine>();
+    mtp_slot_sampling<IdOnlyMtpEngine>();
 }
