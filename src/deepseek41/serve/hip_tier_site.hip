@@ -106,6 +106,16 @@ struct HipTierSite::State {
     unsigned* retired_files = nullptr;
     unsigned long long skipped = 0, files = 0, windows = 0, replays = 0;
     std::unique_ptr<::strix::hip::core::SubsetStreamer> subsets;
+    struct SubsetStage {
+        unsigned count = 0;
+        unsigned groups[experts]{};
+        std::uint8_t ready[experts]{};
+    };
+    SubsetStage* subset_stage = nullptr;
+    std::vector<unsigned> subset_misses;
+    hipEvent_t subset_done = nullptr;
+    hipStream_t subset_stream = nullptr;
+    bool subset_pending = false;
     std::vector<::strix::moe::SubsetSource> sources;
     std::unique_ptr<::strix::hip::core::PrefillBanks> banks;
 #ifdef STRIX_TS_PROMPT_TAIL
@@ -138,6 +148,17 @@ struct HipTierSite::State {
         auto queue = static_cast<hipStream_t>(stream);
         if (!map_ready) require_hip(hipEventCreateWithFlags(&map_ready, hipEventDisableTiming));
         require_hip(hipEventRecord(map_ready, queue));
+    }
+    void subset_fence(hipStream_t queue) {
+        require_hip(hipEventRecord(subset_done, queue));
+        subset_stream = queue;
+        subset_pending = true;
+    }
+    void drain_subset() {
+        if (!subset_pending) return;
+        require_hip(hipEventSynchronize(subset_done));
+        subset_pending = false;
+        subset_stream = nullptr;
     }
     // Estimate the current consumer's share of the ring. Existing hits
     // can themselves be transient, so TierStream still decides admission.
@@ -207,6 +228,7 @@ struct HipTierSite::State {
     std::vector<::strix::exec::HotPromoter::Rank> priority;
     void release_warm(unsigned layer) {
         if (warm[layer].empty()) return;
+        drain_subset();
         require_ts(protection.apply(ts_dg_keep, ctx.get(),static_cast<int>(layer),nullptr,0));
         warm[layer].clear();
     }
@@ -217,6 +239,11 @@ struct HipTierSite::State {
     std::vector<std::int32_t> deferred_chunk;
     ~State() {
         if (loading.valid()) loading.wait();
+        if (subset_pending && subset_done) (void)hipEventSynchronize(subset_done);
+        subset_pending = false;
+        subset_stream = nullptr;
+        if (subset_done) (void)hipEventDestroy(subset_done);
+        if (subset_stage) (void)hipHostFree(subset_stage);
         if (consumer_done) (void)hipEventDestroy(consumer_done);
         if (map_ready) (void)hipEventDestroy(map_ready);
         if (!save_path.empty()) {
@@ -349,6 +376,10 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         using Spans = std::vector<::strix::moe::SubsetSpan>;
         s.subsets = std::make_unique<::strix::hip::core::SubsetStreamer>(
             Spans{{0,matrix},{2*matrix,matrix}}, Spans{{matrix,matrix}});
+        require_hip(hipHostMalloc(&s.subset_stage, sizeof(*s.subset_stage)));
+        *s.subset_stage = {};
+        require_hip(hipEventCreateWithFlags(&s.subset_done, hipEventDisableTiming));
+        s.subset_misses.reserve(slice.count);
     }
     if (ooo_subset || ::strix::env_flag_default_off("STRIX_DS41_PREFILL_GU_FIRST")) {
         for (const auto& bank : field(doc, "layers").as_array()) {
@@ -679,6 +710,7 @@ void HipTierSite::bind_warm(const ::strix::exec::SpanPolicy& policy) {
         if (row.size()<std::min(s.warm_cap,policy.warm_per_layer))
             row.push_back(static_cast<std::int32_t>(r.expert));
     }
+    s.drain_subset();
     for (unsigned l=0;l<layers;++l) {
         auto& row = s.warm[l];
         if (row.empty()) continue;
@@ -691,6 +723,7 @@ void HipTierSite::bind_warm(const ::strix::exec::SpanPolicy& policy) {
 void HipTierSite::hold(unsigned layer, unsigned end, bool lookahead) {
     auto& s = *state_;
     std::lock_guard lock(s.boundary);
+    s.drain_subset();
     if (!lookahead) s.release_warm(layer);
     else if (s.held == layers) s.protect_sweep();
     s.partial_hold = false;
@@ -721,6 +754,7 @@ void HipTierSite::hold(unsigned layer, unsigned end, bool lookahead) {
     s.loading = std::async(std::launch::async, [&s, next = layer + 1, lookahead] {
         require_hip(hipSetDevice(s.device));
         std::lock_guard guard(s.boundary);
+        s.drain_subset();
         if (!lookahead) s.release_warm(next);
         s.pin(next);
         s.staged = next;
@@ -746,6 +780,7 @@ void* HipTierSite::borrow_prompt_bytes(std::uint64_t bytes) {
     if (!state_->banks && (slots > ::strix::exec::LayerSpanPrefill::sweep_spare(state_->resident_slots, state_->local_count) ||
         std::any_of(state_->protection.rows.begin(), state_->protection.rows.end(),
                     [](const auto& row) { return !row.empty(); }))) return nullptr;
+    state_->drain_subset();
     const auto status = lease.borrow(state_->ctx.get(), bytes);
     if (status == TS_E_CAPACITY) return nullptr;
     require_ts(status);
@@ -868,6 +903,7 @@ void HipTierSite::stage_prompt(unsigned layer, unsigned rows) {
         require_hip(hipSetDevice(s.device));
         if (s.map_ready) require_hip(hipEventSynchronize(s.map_ready));
         std::lock_guard lock(s.boundary);
+        s.drain_subset();
         const auto present = s.prompt_residents(layer);
         std::array<unsigned, experts> local{};
         std::iota(local.begin(), local.begin() + s.local_count, 0U);
@@ -912,6 +948,7 @@ unsigned HipTierSite::join_prompt(unsigned layer) {
         throw std::logic_error("wrong prompt lease");
     // A single-rank sweep can enqueue attention before retiring the old
     // consumer. Its slots stay protected until this event completes.
+    s.drain_subset();
     if (s.held != layers && s.consumer_done) require_hip(hipEventSynchronize(s.consumer_done));
     if (s.held != layers)
         require_ts(s.protection.apply(ts_dg_keep, s.ctx.get(), static_cast<int>(s.held), nullptr, 0));
@@ -944,6 +981,7 @@ unsigned HipTierSite::stage_chunk(unsigned layer, std::span<const unsigned> rema
         require_hip(hipSetDevice(s.device));
         if (s.map_ready) require_hip(hipEventSynchronize(s.map_ready));
         std::lock_guard guard(s.boundary);
+        s.drain_subset();
         const auto status = s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
                                                demand.data(), static_cast<int>(demand.size()));
         // A hit in the consumer can itself occupy a transient slot. A
@@ -965,6 +1003,7 @@ void HipTierSite::join_chunk(void* stream) {
     if (s.deferred_chunk.empty()) return;
     require_hip(hipEventSynchronize(s.consumer_done));
     std::lock_guard lock(s.boundary);
+    s.drain_subset();
     auto demand = std::exchange(s.deferred_chunk, {});
     const auto layer = static_cast<int>(s.held);
     // Drop only the finished consumer, preserving fixed protection.
@@ -983,6 +1022,7 @@ void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsi
                              std::span<const unsigned> predictions) {
     auto& s = *state_;
     std::lock_guard lock(s.boundary);
+    s.drain_subset();
     if ((s.held != layers && s.held != layer) || s.loading.valid())
         throw std::logic_error("invalid native span hold");
     const auto previous = s.warm[layer];
@@ -1036,6 +1076,7 @@ void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsi
         s.loading = std::async(std::launch::async,[&s,next=layer+1,ahead=std::move(ahead)] {
             require_hip(hipSetDevice(s.device));
             std::lock_guard guard(s.boundary);
+            s.drain_subset();
             s.release_warm(next);
             require_ts(s.protection.apply(ts_dg_make_resident, s.ctx.get(),static_cast<int>(next),ahead.data(),static_cast<int>(ahead.size())));
             s.staged = next;
@@ -1062,6 +1103,7 @@ void HipTierSite::advance(unsigned layer, void* stream, bool partial) {
     require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
     if (s.loading.valid()) s.loading.get();
     std::lock_guard lock(s.boundary);
+    s.drain_subset();
     if (partial && s.held == layers) return; // empty replay cone
     if (s.held != layer) throw std::logic_error("native prefill lost its held layer");
     // Retain already registered slots until the first decode export.
@@ -1086,6 +1128,11 @@ void HipTierSite::drain(void* stream) noexcept {
     s.deferred_chunk.clear();
     s.retiring.clear();
     s.prompt_pending = layers;
+    if (s.subset_pending && s.subset_done) {
+        if (hipEventSynchronize(s.subset_done) != hipSuccess) return;
+        s.subset_pending = false;
+        s.subset_stream = nullptr;
+    }
     if (s.held == layers && s.staged == layers) return;
     // Cancellation may arrive between chunks. Never recycle a live slot.
     if (hipStreamSynchronize(static_cast<hipStream_t>(stream)) != hipSuccess) return;
@@ -1361,6 +1408,10 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
         if (s.partial_hold) throw std::logic_error("decode during unsliced span");
         all_hit();
         require_hip(hipStreamSynchronize(queue));
+        if (s.subset_pending && s.subset_stream == queue) {
+            s.subset_pending = false;
+            s.subset_stream = nullptr;
+        }
         s.hits[layer] = 1.0;
         return;
     }
@@ -1368,22 +1419,78 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     if (s.subsets) {
         // Snapshot the stationary arena outside a DG layer token. The union
         // is already rank-local, and its begins still address original slots.
-        std::vector<unsigned> groups(std::min(rows*top_k, s.local_count));
-        std::vector<std::uint8_t> ready(s.local_count);
-        unsigned n = 0;
-        ds41::enqueue_resident_snapshot(w.resident, s.local_count, s.ready, stream);
-        require_hip(hipMemcpyAsync(&n, gate.routes.counts, sizeof(n), hipMemcpyDeviceToHost, queue));
-        require_hip(hipMemcpyAsync(groups.data(), gate.routes.experts, groups.size()*sizeof(unsigned), hipMemcpyDeviceToHost, queue));
-        require_hip(hipMemcpyAsync(ready.data(), s.ready, ready.size(), hipMemcpyDeviceToHost, queue));
+        if (s.subset_pending && s.subset_stream != queue) s.drain_subset();
+        const auto launch_hits_deferred = [&] {
+            try {
+                ds41::enqueue_gate_up(w.gate_up_format, gate, stream);
+                ds41::enqueue_routes_product(w.down_format, down, stream);
+                s.subset_fence(queue);
+            } catch (...) {
+                (void)hipStreamSynchronize(queue);
+                s.subset_pending = false;
+                s.subset_stream = nullptr;
+                throw;
+            }
+        };
+        if (rows && s.mapped_slots) {
+            const ::strix::tier::RouteDirectory directory{s.mapped_slots};
+            const unsigned base = layer * s.local_count;
+            bool all_resident = true;
+            for (unsigned e = 0; e < s.local_count; ++e) {
+                if (directory.lookup(base + e) < 0) {
+                    all_resident = false;
+                    break;
+                }
+            }
+            if (all_resident) {
+                gate.resident.ready = down.resident.ready = nullptr;
+                launch_hits_deferred();
+                s.hits[layer] = 1.0;
+                return;
+            }
+        }
+        const auto max_groups = static_cast<unsigned>(std::min<std::size_t>(std::size_t{rows} * top_k, s.local_count));
+        auto& stage = *s.subset_stage;
+        stage.count = 0;
+        if (!s.mapped_slots) ds41::enqueue_resident_snapshot(w.resident, s.local_count, s.ready, stream);
+        require_hip(hipMemcpyAsync(&stage.count, gate.routes.counts, sizeof(stage.count), hipMemcpyDeviceToHost, queue));
+        if (max_groups)
+            require_hip(hipMemcpyAsync(stage.groups, gate.routes.experts, max_groups * sizeof(unsigned), hipMemcpyDeviceToHost, queue));
+        if (!s.mapped_slots)
+            require_hip(hipMemcpyAsync(stage.ready, s.ready, s.local_count, hipMemcpyDeviceToHost, queue));
         require_hip(hipStreamSynchronize(queue));
-        if (n > groups.size()) throw std::runtime_error("invalid native subset union");
-        std::vector<unsigned> misses;
-        for (unsigned j = 0; j < n; ++j) if (!ready.at(groups[j])) misses.push_back(j);
+        s.subset_pending = false;
+        s.subset_stream = nullptr;
+        const unsigned n = stage.count;
+        if (n > max_groups) throw std::runtime_error("invalid native subset union");
+        auto& misses = s.subset_misses;
+        misses.clear();
+        if (s.mapped_slots) {
+            const ::strix::tier::RouteDirectory directory{s.mapped_slots};
+            const unsigned base = layer * s.local_count;
+            for (unsigned j = 0; j < n; ++j) {
+                const unsigned expert = stage.groups[j];
+                if (expert >= s.local_count) throw std::out_of_range("invalid native subset expert");
+                if (directory.lookup(base + expert) < 0) misses.push_back(j);
+            }
+        } else {
+            for (unsigned j = 0; j < n; ++j) {
+                const unsigned expert = stage.groups[j];
+                if (expert >= s.local_count) throw std::out_of_range("invalid native subset expert");
+                if (!stage.ready[expert]) misses.push_back(j);
+            }
+        }
         s.demand += n;
         s.missed += misses.size();
         s.hits[layer] = n ? 1.0 - double(misses.size())/n : 1.0;
+        if (!n) return;
+        if (misses.empty()) {
+            gate.resident.ready = down.resident.ready = nullptr;
+            launch_hits_deferred();
+            return;
+        }
         gate.resident.hits = down.resident.hits = true;
-        s.subsets->run(s.sources.at(layer), groups.data(), misses, queue,
+        s.subsets->run(s.sources.at(layer), stage.groups, misses, queue,
             [&](unsigned j, const unsigned char* base, bool first) {
                 // A zero expert stride selects this single mapped weight slot.
                 const auto narrow = [j](auto& v) {
@@ -1408,11 +1515,13 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
                 }
             }, [&] {
                 if (misses.size() < n) {
+                    if (s.mapped_slots) ds41::enqueue_resident_snapshot(w.resident, s.local_count, s.ready, stream);
                     ds41::enqueue_gate_up(w.gate_up_format, gate, stream);
                     ds41::enqueue_routes_product(w.down_format, down, stream);
                 }
             });
-        require_hip(hipStreamSynchronize(queue));
+        // Every miss retires its own consumer event on queue inside subsets->run,
+        // ordered after the hit launches above, so queue is already drained here.
         return;
     }
     unsigned count = rows * top_k;
