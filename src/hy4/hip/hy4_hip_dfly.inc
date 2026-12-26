@@ -32,7 +32,7 @@ struct Dfly {
     float *lc_gh = nullptr, *lc_uh = nullptr;                         // v4.1 [max_k][lc_ff] precomputed W_h @ lc_hnorm(y)
     std::vector<float> lc_slot_scale;                                 // v4.1 [lc_slots] per-slot logit correction scales
     std::uint16_t* cand_rows = nullptr;                               // [cand][gather_width] BF16 gathered candidate rows
-    const std::uint8_t* rank_head = nullptr;                          // Q8_0 head the uncorrected ranking reads
+    const std::uint8_t* rank_head = nullptr;                          // Q8_0 source for ranking and optional IU4 copy
     float* scores = nullptr;                                          // [cand]
     PinnedRows logits_pin, scores_pin, ids_pin, picks_pin, anchor_pin;
     PinnedRows confidence_pin;
@@ -178,6 +178,34 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         if (df.share[i] >= c.layers || !indexed_of(df.share[i]) || heads_of(df.share[i]) != 32U)
             throw std::runtime_error("hy4 hip forward: DFly2 KV-share layer is not an indexed 32-head layer of this pack");
     }
+    const int dfly_iu4_mode = format == "q8" ? strix::envcfg::integer("STRIX_HY4_DFLY_IU4", 1) : 0;
+    int dfly_hip_dev = 0;
+    if (dfly_iu4_mode > 0) check(hipGetDevice(&dfly_hip_dev), "dfly iu4 device");
+    const auto register_dfly_iu4 = [&](const std::string& name, const std::uint8_t* dev_src,
+                                       std::uint32_t rows, std::uint32_t cols) -> bool {
+        if (dfly_iu4_mode <= 0 || cols % 64U != 0U ||
+            !strix::core::iu4_rows::supports_groups(cols / 64U))
+            return false;
+        // Keep the original LM head and rank bottlenecks out of the IU4 registry.
+        if (name == "dfly.lm_head" || name == "dfly.eh_proj" || name.starts_with("dfly.lc_") ||
+            name.ends_with(".attn_q_a.weight") || name.ends_with(".attn_kv_a_mqa.weight"))
+            return false;
+        const auto bytes = strix::core::onfly::copy_bytes(rows, cols);
+        void* d_iu4 = nullptr;
+        check(hipMalloc(&d_iu4, bytes), "dfly iu4 copy allocation");
+        auto lease = strix::lowbit_iu4::device_copy_backing(d_iu4, dfly_hip_dev);
+        auto* base = static_cast<std::uint8_t*>(d_iu4);
+        check(strix::core::convert_q8_0_iu4(
+                  dev_src, static_cast<int>(cols), static_cast<int>(rows), base,
+                  reinterpret_cast<std::uint16_t*>(base + strix::core::onfly::packed_bytes(
+                                                              strix::core::onfly::padded_outputs(rows), cols)),
+                  s, strix::core::iu4_scale_rule_mse),
+              "dfly iu4 copy");
+        strix::q6p::iu4::register_tensor(dev_src, {base, rows, cols, lease});
+        df.iu4_copies.emplace_back(dev_src, std::move(lease));
+        iu4.sources.insert(dev_src);
+        return true;
+    };
     {
         auto weights = dp::shard_weights(shard);
         const auto pack_fmt = dp::parse_pack_format(format);
@@ -194,36 +222,6 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         }
         const bool dfly_q6 = format == "q8" && strix::q6p::kernels_enabled() &&
                              strix::envcfg::flag("STRIX_HY4_DFLY_Q6", true);
-        // Default 1: preserves rank bottlenecks and draft logits (below) while cutting draft ms/blk ~7-8%
-        // and lifting live 1x Strix Halo TURBO Code 42.46 -> 49.79 (+17.3%) and JSON 38.35 -> 42.35 (+10.4%).
-        const int dfly_iu4_mode = format == "q8" ? strix::envcfg::integer("STRIX_HY4_DFLY_IU4", 1) : 0;
-        int dfly_hip_dev = 0;
-        if (dfly_iu4_mode > 0) check(hipGetDevice(&dfly_hip_dev), "dfly iu4 device");
-        const auto register_dfly_iu4 = [&](const std::string& name, const std::uint8_t* dev_src,
-                                           std::uint32_t rows, std::uint32_t cols) -> bool {
-            if (dfly_iu4_mode <= 0 || cols % 64U != 0U ||
-                !strix::core::iu4_rows::supports_groups(cols / 64U))
-                return false;
-            // Preserve the rank bottlenecks and draft logits even for legacy mode 2.
-            if (name == "dfly.lm_head" || name == "dfly.eh_proj" || name.starts_with("dfly.lc_") ||
-                name.ends_with(".attn_q_a.weight") || name.ends_with(".attn_kv_a_mqa.weight"))
-                return false;
-            const auto bytes = strix::core::onfly::copy_bytes(rows, cols);
-            void* d_iu4 = nullptr;
-            check(hipMalloc(&d_iu4, bytes), "dfly iu4 copy allocation");
-            auto lease = strix::lowbit_iu4::device_copy_backing(d_iu4, dfly_hip_dev);
-            auto* base = static_cast<std::uint8_t*>(d_iu4);
-            check(strix::core::convert_q8_0_iu4(
-                      dev_src, static_cast<int>(cols), static_cast<int>(rows), base,
-                      reinterpret_cast<std::uint16_t*>(base + strix::core::onfly::packed_bytes(
-                                                                  strix::core::onfly::padded_outputs(rows), cols)),
-                      s, strix::core::iu4_scale_rule_mse),
-                  "dfly iu4 copy");
-            strix::q6p::iu4::register_tensor(dev_src, {base, rows, cols, lease});
-            df.iu4_copies.emplace_back(dev_src, std::move(lease));
-            iu4.sources.insert(dev_src);
-            return true;
-        };
         const auto register_dfly_q6 = [&](const std::uint8_t* dev_src, const std::uint8_t* host_q8,
                                           std::uint32_t rows, std::uint32_t cols) {
             if (!dfly_q6 || cols % 32U != 0U) return;
@@ -345,8 +343,9 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     }
     if (vrows_graphs) df.graphs.emplace(3U * std::size_t{df.layers} + max_k + 1U);
     // The uncorrected ranking only chooses the candidate shortlist (and supplies base logits for v4.1 logit correction):
-    // it reads a Q8_0 head, the FAST decode copy when present, else a drafter-only copy (shared transcode, ggml Q8_0 rule).
-    // Drafter numerics change acceptance only, so EXACT keeps its BF16 decode head and still drafts from the Q8_0 copy.
+    // Start from the FAST Q8_0 head when present, else use the shared ggml Q8_0 transcode.
+    // Drafter numerics change acceptance only. EXACT keeps its BF16 decode head.
+    bool private_rank_head = false;
     if (!df.has_own_lm_head && head_q8 != nullptr) df.rank_head = head_q8;
     else {
         const auto& tw = df.has_own_lm_head ? t("dfly.lm_head") : t("output.weight");
@@ -360,6 +359,7 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
                   "dfly rank head q8 convert");
             check(hipStreamSynchronize(s), "dfly rank head q8 convert sync");
             df.rank_head = d;
+            private_rank_head = true;
             df.bytes += q8_bytes;
             // For v4.1 logit correction, ranking uses the Q8_0 copy and gather uses dfly.lc_out:
             // the BF16 upload of dfly.lm_head is unused after conversion, so free it.
@@ -370,6 +370,19 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
                 if (free_device(bf16_ptr) && df.bytes >= bf16_bytes) df.bytes -= bf16_bytes;
             }
         }
+    }
+    if (tp.world == 1U && dfly_iu4_mode > 0 && c.hidden % 64U == 0U &&
+        strix::core::iu4_rows::supports_groups(c.hidden / 64U)) {
+        // Registration is address-wide. Keep a private Q8 fallback when ranking aliases a live head.
+        if (!private_rank_head) {
+            const auto bytes = row_bytes(8U, c.hidden) * c.vocab;
+            auto* copy = alloc<std::uint8_t>(bytes);
+            check(hipMemcpyAsync(copy, df.rank_head, bytes, hipMemcpyDeviceToDevice, s), "dfly private rank head");
+            df.rank_head = copy;
+            df.bytes += bytes;
+        }
+        register_dfly_iu4("df.rank_head", df.rank_head, c.vocab, c.hidden);
+        check(hipStreamSynchronize(s), "dfly rank head iu4 sync");
     }
     df.on = true;
     const char* lc_out_tag = "";

@@ -300,6 +300,8 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
         case 48U: dispatch.template operator()<48U>(); break;
         case 64U: dispatch.template operator()<64U>(); break;
         case 96U: dispatch.template operator()<96U>(); break;
+        case 128U: dispatch.template operator()<128U>(); break;
+        case 144U: dispatch.template operator()<144U>(); break;
         default: return false;
         }
         if (!launched) return false;
