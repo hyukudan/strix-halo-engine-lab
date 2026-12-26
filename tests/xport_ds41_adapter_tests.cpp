@@ -89,6 +89,80 @@ void decode_wire_test() {
     rejected("i8b64", T::standard, false, i8, UINT32_MAX);
     rejected("i8b64", T::turbo, true, i8, UINT32_MAX);
     rejected("i4b64", T::turbo, false, i8, UINT32_MAX);
+
+    require(!decode_wire_needs_peer_settle(F::f32));
+    require(!decode_wire_needs_peer_settle(F::bf16));
+    require(decode_wire_needs_peer_settle(F::i8b64));
+
+    // f32 and bf16 incur zero peer-exchange overhead.
+    {
+        unsigned local_calls = 0, wire_calls = 0;
+        settle_decode_wire_pair(F::f32, 1U, [&] { ++local_calls; }, [&](std::uint32_t w) { ++wire_calls; return w; });
+        require(local_calls == 0U && wire_calls == 0U);
+
+        strix::xport::PackedInvalidGate bf16_gate("ds41", F::bf16);
+        std::uint32_t bf16_counter = 0U;
+        settle_decode_wire_pair(F::bf16, 2U, [&] { bf16_gate.settle(bf16_counter, 2U); },
+                                [&](std::uint32_t w) { ++wire_calls; return w; });
+        require(wire_calls == 0U && bf16_gate.checks() == 1U && bf16_gate.discarded() == 0U);
+    }
+
+    // i8b64 exchanges a 4-byte verdict symmetrically so both ranks discard a single-rank NaN/Inf together.
+    {
+        strix::xport::PackedInvalidGate g0("ds41", F::i8b64);
+        strix::xport::PackedInvalidGate g1("ds41", F::i8b64);
+        auto run_pair = [&](std::uint32_t& c0, std::uint32_t& c1, std::uint64_t step) {
+            std::array<std::uint32_t, 2> sent{UINT32_MAX, UINT32_MAX};
+            std::array<std::string, 2> err;
+            auto settle_rank = [&](unsigned r, strix::xport::PackedInvalidGate& g, std::uint32_t& c,
+                                   std::uint32_t peer_flag) {
+                try {
+                    settle_decode_wire_pair(F::i8b64, step, [&] { g.settle(c, step); },
+                                            [&](std::uint32_t local_flag) {
+                                                sent[r] = local_flag;
+                                                return peer_flag;
+                                            });
+                } catch (const std::runtime_error& e) {
+                    err[r] = e.what();
+                }
+            };
+            const std::uint32_t flag0 = c0 != 0U ? 1U : 0U;
+            const std::uint32_t flag1 = c1 != 0U ? 1U : 0U;
+            settle_rank(0U, g0, c0, flag1);
+            settle_rank(1U, g1, c1, flag0);
+            require(sent[0] == flag0 && sent[1] == flag1);
+            return err;
+        };
+
+        std::uint32_t c0 = 0U, c1 = 0U;
+        auto err = run_pair(c0, c1, 10U);
+        require(err[0].empty() && err[1].empty() && c0 == 0U && c1 == 0U);
+
+        // Single-rank invalid on rank 0: both ranks throw and rank 0 clears its counter.
+        c0 = 3U; c1 = 0U;
+        err = run_pair(c0, c1, 11U);
+        require(c0 == 0U && c1 == 0U);
+        require(err[0].find("3 pack lane") != std::string::npos);
+        require(err[1].find("peer discarded step 11") != std::string::npos);
+
+        // Single-rank invalid on rank 1: both ranks throw and rank 1 clears its counter.
+        c0 = 0U; c1 = 5U;
+        err = run_pair(c0, c1, 12U);
+        require(c0 == 0U && c1 == 0U);
+        require(err[0].find("peer discarded step 12") != std::string::npos);
+        require(err[1].find("5 pack lane") != std::string::npos);
+
+        // Both ranks invalid: both throw their local errors and clear their counters.
+        c0 = 2U; c1 = 4U;
+        err = run_pair(c0, c1, 13U);
+        require(c0 == 0U && c1 == 0U);
+        require(err[0].find("2 pack lane") != std::string::npos);
+        require(err[1].find("4 pack lane") != std::string::npos);
+
+        // Next clean step succeeds on both ranks.
+        err = run_pair(c0, c1, 14U);
+        require(err[0].empty() && err[1].empty());
+    }
 }
 void run() {
     decode_wire_test();
