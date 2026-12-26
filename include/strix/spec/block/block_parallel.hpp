@@ -140,6 +140,8 @@ public:
         std::uint32_t explore_every = 16;
         bool plain_skip = false;          // skip 1, 2, 3, 3, ... offers after successive plain decisions
     };
+    // Opt in per request. A shared intercept adjusts only the bin pseudo-counts.
+    void enable_logit_offset() noexcept { calibrate_ = true; }
     void bind_row_prior(std::function<double(std::uint32_t rows)> verify_ms, RowPriorConfig config);
     void bind_row_prior_curve(std::span<const double> verify_ms, RowPriorConfig config);
     [[nodiscard]] double row_prior(float confidence) const;  // calibrated acceptance; < 0: no evidence (or unbound)
@@ -159,6 +161,9 @@ private:
     std::uint64_t price_context_ = 0;
     bool priced_binding_ = false;     // the row prior was bound by price_verify (needs a price per draft)
     bool row_prior_on_ = false;       // STRIX_DRAFT_ROW_PRIOR
+    bool calibrate_ = false;
+    double offset_ = 0.0;
+    double labels_ = 0.0;
     PlainDraftSkip plain_skip_;
     std::vector<std::array<double, 2>> bins_;  // decayed (accepted, rejected) per confidence bin
     std::vector<std::uint32_t> pending_;       // verified proposals of the last model block (labelled on accept)

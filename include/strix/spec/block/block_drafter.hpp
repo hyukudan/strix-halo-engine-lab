@@ -277,6 +277,8 @@ struct TreeAccept {
 TreeAccept accept_tree(const TreeRows& rows, std::span<const std::uint32_t> greedy,
                        std::optional<std::uint32_t> eos = {});
 
+struct MoeVerifyCost;
+
 class BlockDrafter {
 public:
     explicit BlockDrafter(BlockConfig config = {}, ChainDrafter* chain = nullptr);
@@ -288,6 +290,8 @@ public:
         return proposer_ ? proposer_->sam_prompt() : config_.proposer.dual_sam.prefix;
     }
     // Engine's tabled verify wall at `rows` (shape of the cost curve; measured walls rescale it).
+    // Per-drafter online prices for estimated curves only. Persisted tables win.
+    void bind_moe_fit(const MoeVerifyCost& seed);
     void seed_verify_ms(std::uint32_t rows, double ms) { arbiter_.seed_cost(rows, ms); }
     // Accountant for calibrated linear passes: charge the verify rows actually used and
     // the offered draft work, even if a stop or a short reply cut the verified prefix.
@@ -363,6 +367,7 @@ private:
     void fold_chain_ms(std::uint32_t steps, double ms);  // chain_ms_ EWMA and the marginal step slope
     BlockConfig config_;
     ChainDrafter* chain_;
+    std::function<void(Arbiter&, std::uint32_t, double)> fit_verify_;
     std::optional<ContextProposer> proposer_;
     std::optional<DualSam> suffix_sam_;
     Arbiter arbiter_;

@@ -35,12 +35,18 @@ ContextProposer::ContextProposer(const ProposerConfig& config) : config_(config)
         policy_.emplace(sam);
         return;
     }
-    index_ = strix::lookup::make_ngram_index(config.index);
+    if (!config.defer_index) materialize_index();
     if (config_.min_match == 0) throw std::invalid_argument("lookup min_match must be >= 1");
     constexpr std::uint32_t max_edit_scan = 4096;
     if (config_.edit_copy_scan > max_edit_scan) throw std::invalid_argument("lookup edit_copy_scan exceeds 4096");
     config_.edit_copy_scan = envcfg::number<std::uint32_t>("STRIX_SPEC_EDIT_COPY_SCAN", config_.edit_copy_scan,
                                                          0U, max_edit_scan);
+}
+
+void ContextProposer::materialize_index() {
+    index_ = strix::lookup::make_ngram_index(config_.index);
+    for (auto id : deferred_) index_->append(id);
+    std::vector<std::uint32_t>().swap(deferred_);
 }
 
 void ContextProposer::observe_sam(std::uint32_t proposed, std::uint32_t accepted) noexcept {
@@ -81,6 +87,13 @@ void ContextProposer::commit(std::span<const std::uint32_t> tokens, const SamPro
         }
         sam_->commit(tokens);
         return;
+    }
+    if (!index_) {
+        if (tokens.size() <= config_.index.capacity - deferred_.size()) {
+            deferred_.insert(deferred_.end(), tokens.begin(), tokens.end());
+            return;
+        }
+        materialize_index();
     }
     for (const auto token : tokens) {
         if (cursor_valid_) {
@@ -305,7 +318,8 @@ void ContextProposer::propose(Proposal& p, std::span<const std::uint32_t> extra,
         return;
     }
     max_len = std::min(max_len, max_proposal);
-    if (max_len == 0 || index_->tokens() < 2) return;
+    if (max_len == 0 || tokens() < 2) return;
+    if (!index_) materialize_index();
     std::array<std::uint32_t, max_proposal> buffer{};
     const std::span<std::uint32_t> out(buffer.data(), max_len);
     if (cursor_valid_) {
