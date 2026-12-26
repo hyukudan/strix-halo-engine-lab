@@ -617,14 +617,12 @@ int main(int argc, char** argv) {
             hb::rows::SpecOptions so;
             so.max_rows = max_rows;
             if (!verify_ms.empty()) so.verify_ms = verify_ms;
-            // tensor-parallel: each rank reads half the bytes and pays the gathers (the one-node seed exceeds the pair's
-            // plain wall and was refused): the seed rule strix-hy4-rank calls
-            else if (tpg) hb::rows::seed_spec_options(so, step_ms, 2U, tp_trip_ms, f.tp_gathers_per_step(), {}, f.has_int4_experts());
-            else {
-                const bool int4_exps = f.has_int4_experts();
-                const auto vbytes = int4_exps ? strix::spec::hy4_int4_verify_bytes() : strix::spec::hy4_verify_bytes();
-                const double seed_gbps = (!gbps_explicit && int4_exps) ? hb::rows::kVerifySeedInt4Gbps : gbps;
-                so.verify_ms = strix::spec::moe_verify_seed_ms(vbytes, step_ms, seed_gbps, max_rows);
+            else if (tpg || !gbps_explicit) {
+                hb::rows::seed_spec_options(so, step_ms, tpg ? 2U : 1U, tpg ? tp_trip_ms : 0.0,
+                                            tpg ? f.tp_gathers_per_step() : 0U, {}, f.has_int4_experts(), /*online_fit=*/true);
+            } else {
+                const auto vbytes = f.has_int4_experts() ? strix::spec::hy4_int4_verify_bytes() : strix::spec::hy4_verify_bytes();
+                so.verify_ms = strix::spec::moe_verify_seed_ms(vbytes, step_ms, gbps, max_rows);
             }
             std::uint64_t plain_fnv = 1469598103934665603ULL;  // the plain ids (compared across one node / pair runs)
             for (const auto id : plain) plain_fnv = (plain_fnv ^ id) * 1099511628211ULL;
@@ -676,6 +674,7 @@ int main(int argc, char** argv) {
             std::unique_ptr<hb::rows::ArmsFeed<hb::Forward>> both;
             if (dfly_arm || sel_arm) {  // the block drafter as a chain arm: flush = the block pass, step = one chain slot
                 dsrc = std::make_unique<hb::rows::DflySource<hb::Forward>>(f, dfly_block);
+                if (dsrc->chain().policy().logit_correction) dsrc->chain().enable_logit_offset();
                 dso.copy = mtp_copy;
                 dso.chain_step_ms = dfly_ms.empty() ? hb::rows::kDflySeedStepMs : dfly_ms[0];
                 dso.chain_flush_ms = dfly_ms.empty() ? hb::rows::kDflySeedFlushMs : dfly_ms[1];

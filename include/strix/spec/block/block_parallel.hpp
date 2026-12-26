@@ -122,8 +122,10 @@ public:
     [[nodiscard]] std::uint64_t anchor_pos() const { return anchor_pos_; }
     [[nodiscard]] std::span<const float> last_confidence() const { return confidence_; }
 
+    // Hybrid blocks keep the extension priced by plan(). Pure blocks keep at least one proposal
+    // when its expected gain covers the incremental verify cost at the serial rate.
     // The drafter's confidence as a per-row prior (opt-in; unbound = no trim). After the block
-    // pass (its cost is flat in k, so it is already paid) a model block keeps the k' <= k proposals that
+    // pass (its cost is flat in k, so it is already paid) a pure model block keeps the k' <= k proposals that
     // maximise expected extra tokens minus the run rate times extra verify ms, p_i = calibrated acceptance of row i given
     // its prefix accepted, learned per confidence bin from the verified rows. prior_weight = 0: a block whose rows' bins
     // lack evidence is not trimmed. prior_weight > 0: every bin starts with that many pseudo-labels at its midpoint (the
@@ -132,7 +134,7 @@ public:
     // one row every explore_every times so the first-row bins keep learning. Only the rows verified change; emitted
     // tokens never do.
     struct RowPriorConfig {
-        std::uint32_t bins = 4;           // base bins, subdivide the upper quartile fourfold
+        std::uint32_t bins = 8U;           // base bins, subdivide the upper quartile fourfold
         double min_evidence = 8.0;        // decayed labels a bin needs before it prices a row (prior_weight == 0 only)
         double prior_weight = 2.0;        // pseudo-labels per bin at the bin midpoint (0: evidence only, min_evidence)
         double half_life = 256.0;         // rounds

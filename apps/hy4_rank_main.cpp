@@ -1328,7 +1328,8 @@ int run(int argc, char** argv) {
         // Arbiter seeds: the shared routed-MoE pass model over this topology's plain step (one node = moe_verify_seed_ms;
         // TP: every rank reads half of every weight, plus the pass's gathers at the measured trip)
         hr::seed_spec_options(so, step_ms.value_or(0.0), tpg ? 2U : 1U, trip_ms, tpg ? fwd.tp_gathers_per_step() : 0U,
-                              verify_seeds, fwd.has_int4_experts());
+                              verify_seeds, fwd.has_int4_experts(), /*online_fit=*/true);
+        if (dfly && dfly->chain().policy().logit_correction) dfly->chain().enable_logit_offset();
         so.draft_tp = draft_tp;
         so.dfly_tp = dfly_tp;
         if (!verify_seeds.empty()) std::cout << "spec verify seeds explicit\n";
