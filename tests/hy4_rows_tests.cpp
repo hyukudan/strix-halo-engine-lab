@@ -505,7 +505,17 @@ void check_spec_mtp() {
     hb::rows::seed_spec_options(oo, seeds.front(), 2);
     hb::rows::tune_drafter(pricing, oo);
     CHECK(!oo.verify_ms.empty() && !pricing.fixed_costs);
-    hb::rows::seed_spec_options(oo, skipped.value_or(0.0), 2, 0, 0, seeds);
+    hb::rows::seed_spec_options(oo, seeds.front(), 2, 0, 0, {}, false, true);
+    hb::rows::tune_drafter(pricing, oo);
+    CHECK(oo.online_seed && !pricing.arbiter.learn_costs);
+    pricing.max_block = oo.max_rows;
+    strix::spec::BlockDrafter online(pricing);
+    hb::rows::seed_drafter(online, oo, {});
+    const std::array verified{anchor};
+    online.observe({}, 0, seeds.front() * 1.1, verified, 100);
+    CHECK(online.arbiter().verify_ms(1, 100) > seeds.front());
+    hb::rows::seed_spec_options(oo, skipped.value_or(0.0), 2, 0, 0, seeds, false, true);
+    CHECK(!oo.online_seed);
     hb::rows::tune_drafter(pricing, oo);
     CHECK(pricing.fixed_costs);
     CHECK(oo.verify_ms == seeds);
@@ -617,7 +627,7 @@ void check_dfly_first() {
 // DFly2 v4.1 (block=7, sample_from_anchor=true, logit_correction=true) through DflySource / DflyForward / block_arm /
 // spec_decode: policy auto-detection from Forward::dfly_policy(), rows_needed == k (not k + 1), override bounds,
 // confidence trimming, and exact greedy ID parity against plain decode.
-void check_dfly_v41_source() {
+void check_dfly_v41_source(double row_ms, std::uint32_t expected_k) {
     struct FakeDflyForward {
         struct Cfg { std::uint32_t hidden = 4; } cfg;
         strix::spec::BlockPolicy pol = strix::spec::hy4_dfly2_v41();
@@ -722,10 +732,10 @@ void check_dfly_v41_source() {
     hb::rows::SpecOptions o;
     o.max_rows = hb::rows::kMaxVerifyRows;
     o.copy = false;
-    for (std::uint32_t r = 1; r <= o.max_rows; ++r) o.verify_ms.push_back(50.0 + 12.0 * (r - 1U));
+    for (std::uint32_t r = 1; r <= o.max_rows; ++r) o.verify_ms.push_back(50.0 + row_ms * (r - 1U));
     const auto res = hb::rows::spec_decode(f, prompt, plain[0], n, hb::rows::block_options(o), dsrc);
     CHECK(res.ids == plain);
-    CHECK(f.calls > 0U && f.max_k_seen == 7U);
+    CHECK(f.calls > 0U && f.max_k_seen == expected_k);
     CHECK(res.accepted > 0U && res.chain_calls == f.calls);
     std::printf("dfly v4.1 source: block=7 anchor_proposes ids == plain (%u ids, %llu blocks, max_k=%u, accepted=%llu) PASS\n",
                 n, static_cast<unsigned long long>(f.calls), f.max_k_seen, static_cast<unsigned long long>(res.accepted));
@@ -1234,7 +1244,9 @@ int main(int argc, char** argv) {
         check_spec_mtp();
         check_survival_seed();
         check_dfly_first();
-        check_dfly_v41_source();
+        // The rising curve prices six proposals. Flat verify prices exercise the full block.
+        check_dfly_v41_source(12.0, 6U);
+        check_dfly_v41_source(0.0, 7U);
         check_block_lookup_fallback_availability();
         check_dfly_v41_hybrid_prefix_composition();
         check_tp_dfly_shard_switch_and_lockstep();

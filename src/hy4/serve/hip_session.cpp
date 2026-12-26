@@ -228,6 +228,7 @@ public:
         if (!pair) price_step(anchor);  // TP2: priced once at start-up; one-node / DP2: priced once and cached
         if (!dfly_) return {};
         const auto& prices = active_prices();
+        dfly_->chain().enable_logit_offset();
         const auto block_prices = rows::block_options(prices);
         auto block = rows::block_arm(dfly_->chain(), dfly_->chain().policy(), block_prices,
             [this](std::uint64_t position, std::uint32_t width) { return forward_.dfly_room(position, width); },
@@ -254,7 +255,7 @@ public:
         forward_.reset();
         const double best = spec::probe_verify_step(forward_, 0U).value();
         forward_.reset();
-        rows::seed_spec_options(prices_, best, 2U, trip_ms, gathers, {}, forward_.has_int4_experts());
+        rows::seed_spec_options(prices_, best, 2U, trip_ms, gathers, {}, forward_.has_int4_experts(), /*online_fit=*/true);
         return best;
     }
 
@@ -355,7 +356,7 @@ private:
             step_ms = spec::probe_verify_step(forward_, anchor).value();
             if (cached_solo_step_ms_ != nullptr) *cached_solo_step_ms_ = step_ms;
         }
-        rows::seed_spec_options(solo_prices_, step_ms, 1U, 0.0, 0U, {}, forward_.has_int4_experts());
+        rows::seed_spec_options(solo_prices_, step_ms, 1U, 0.0, 0U, {}, forward_.has_int4_experts(), /*online_fit=*/true);
     }
 
     hb::Forward& forward_;
