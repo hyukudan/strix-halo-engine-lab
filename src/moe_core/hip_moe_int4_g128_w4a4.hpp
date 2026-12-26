@@ -1640,6 +1640,64 @@ __device__ __forceinline__ int dot_w4a8_group_unpacked(
     return r;
 }
 
+// Both half-waves use the same column scale. Load adjacent blocks as a
+// wave-wide pair, then exchange scales without changing the FMA order.
+template <class Consume>
+__device__ __forceinline__ void decode_weight_phase(
+    const I4* w_i4, const float* w_steps, unsigned lane, unsigned step_lane_off,
+    unsigned b0, unsigned phase_blocks, Consume consume) {
+    constexpr unsigned kFixedBlocks = 12U;
+    if (phase_blocks == kFixedBlocks) {
+        float paired[kFixedBlocks / 2U];
+#pragma unroll
+        for (unsigned i = 0U; i < kFixedBlocks / 2U; ++i) {
+            paired[i] = w_steps[std::size_t{b0 + 2U * i} * 16U + (lane & 16U) + step_lane_off];
+        }
+        float steps[kFixedBlocks];
+#pragma unroll
+        for (unsigned i = 0U; i < kFixedBlocks / 2U; ++i) {
+            const float peer = __shfl_xor(paired[i], 16, 32);
+            steps[2U * i] = lane < 16U ? paired[i] : peer;
+            steps[2U * i + 1U] = lane < 16U ? peer : paired[i];
+        }
+
+#pragma unroll
+        for (unsigned base = 0U; base < kFixedBlocks; base += 4U) {
+            I4 raw0[4], raw1[4];
+#pragma unroll
+            for (unsigned i = 0U; i < 4U; ++i) {
+                const std::size_t offset = std::size_t{b0 + base + i} * 64U + lane;
+                raw0[i] = w_i4[offset];
+                raw1[i] = w_i4[offset + 32U];
+            }
+#pragma unroll
+            for (unsigned i = 0U; i < 4U; ++i) {
+                consume(base + i, raw0[i], raw1[i], steps[base + i]);
+            }
+        }
+        return;
+    }
+
+    I4 raw0 = w_i4[std::size_t{b0} * 64U + lane];
+    I4 raw1 = w_i4[std::size_t{b0} * 64U + 32U + lane];
+    float w_step = w_steps[std::size_t{b0} * 16U + step_lane_off];
+#pragma unroll 1
+    for (unsigned lb = 0U; lb < phase_blocks; ++lb) {
+        const unsigned b_next = b0 + lb + 1U;
+        I4 next0 = raw0, next1 = raw1;
+        float next_step = w_step;
+        if (lb + 1U < phase_blocks) {
+            next0 = w_i4[std::size_t{b_next} * 64U + lane];
+            next1 = w_i4[std::size_t{b_next} * 64U + 32U + lane];
+            next_step = w_steps[std::size_t{b_next} * 16U + step_lane_off];
+        }
+        consume(lb, raw0, raw1, w_step);
+        raw0 = next0;
+        raw1 = next1;
+        w_step = next_step;
+    }
+}
+
 // Single-row (R=1) W4A8 decode GEMV body directly from W4A4Matrix (shared by unsharded and EP2 range kernels
 // for guaranteed 0-ULP bit-identical arithmetic).
 template <unsigned Waves, bool IsProject>
@@ -1694,19 +1752,8 @@ __device__ __forceinline__ void gemv_w4a8_single_body(
         }
         __syncthreads();
 
-        I4 raw0 = w_i4[std::size_t{b0} * 64U + lane];
-        I4 raw1 = w_i4[std::size_t{b0} * 64U + 32U + lane];
-        float w_step = w_steps[std::size_t{b0} * 16U + step_lane_off];
-#pragma unroll 1
-        for (unsigned lb = 0U; lb < phase_blocks; ++lb) {
-            const unsigned b_next = b0 + lb + 1U;
-            I4 next0 = raw0, next1 = raw1;
-            float next_step = w_step;
-            if (lb + 1U < phase_blocks) {
-                next0 = w_i4[std::size_t{b_next} * 64U + lane];
-                next1 = w_i4[std::size_t{b_next} * 64U + 32U + lane];
-                next_step = w_steps[std::size_t{b_next} * 16U + step_lane_off];
-            }
+        auto consume = [&](unsigned lb, I4 raw0, I4 raw1, float w_step) {
+#pragma clang fp contract(off)
             unsigned u0e[4], u0o[4], u1e[4], u1o[4];
             unpack_w4_group_off8(raw0, u0e, u0o);
             unpack_w4_group_off8(raw1, u1e, u1o);
@@ -1717,10 +1764,8 @@ __device__ __forceinline__ void gemv_w4a8_single_body(
             const float t0 = static_cast<float>(d0 - 8 * s_sums[lg0]) * s_deltas[lg0];
             const float t1 = static_cast<float>(d1 - 8 * s_sums[lg1]) * s_deltas[lg1];
             acc = __builtin_fmaf(t0 + t1, w_step, acc);
-            raw0 = next0;
-            raw1 = next1;
-            w_step = next_step;
-        }
+        };
+        decode_weight_phase(w_i4, w_steps, lane, step_lane_off, b0, phase_blocks, consume);
     }
 
     acc = acc + __shfl_xor(acc, 16, 32);
@@ -1735,7 +1780,7 @@ __device__ __forceinline__ void gemv_w4a8_single_body(
 }
 
 // Single-row (R=1) W4A8 decode GEMV directly from W4A4Matrix.
-// Waves = 4 (128 threads = 4 N-tiles = 64 output cols/CTA). 512B coalesced weight loads, 1.9 KiB LDS.
+// Each wave computes one 16-column tile.
 template <unsigned Waves, bool IsProject>
 __global__ __launch_bounds__(32U * Waves) void gemv_w4a8_single_kernel(
     W4A4Matrix m0,
@@ -1964,19 +2009,8 @@ __global__ __launch_bounds__(32U * Waves) void gemv_w4a8_union_kernel(
             }
             __syncthreads();
 
-            I4 raw0 = w_i4[std::size_t{b0} * 64U + lane];
-            I4 raw1 = w_i4[std::size_t{b0} * 64U + 32U + lane];
-            float w_step = w_steps[std::size_t{b0} * 16U + step_lane_off];
-#pragma unroll 1
-            for (unsigned lb = 0U; lb < phase_blocks; ++lb) {
-                const unsigned b_next = b0 + lb + 1U;
-                I4 next0 = raw0, next1 = raw1;
-                float next_step = w_step;
-                if (lb + 1U < phase_blocks) {
-                    next0 = w_i4[std::size_t{b_next} * 64U + lane];
-                    next1 = w_i4[std::size_t{b_next} * 64U + 32U + lane];
-                    next_step = w_steps[std::size_t{b_next} * 16U + step_lane_off];
-                }
+            auto consume = [&](unsigned lb, I4 raw0, I4 raw1, float w_step) {
+#pragma clang fp contract(off)
                 unsigned u0e[4], u0o[4], u1e[4], u1o[4];
                 unpack_w4_group_off8(raw0, u0e, u0o);
                 unpack_w4_group_off8(raw1, u1e, u1o);
@@ -1991,10 +2025,8 @@ __global__ __launch_bounds__(32U * Waves) void gemv_w4a8_union_kernel(
                     const float t1 = static_cast<float>(d1 - 8 * s_sums[c][lg1]) * s_deltas[c][lg1];
                     acc[c] = __builtin_fmaf(t0 + t1, w_step, acc[c]);
                 }
-                raw0 = next0;
-                raw1 = next1;
-                w_step = next_step;
-            }
+            };
+            decode_weight_phase(w_i4, w_steps, lane, step_lane_off, b0, phase_blocks, consume);
         }
 
         const unsigned col = nt * kTileCols + l16;
@@ -2325,8 +2357,8 @@ inline hipError_t enqueue_decode_w4a8_row(const DecodeRowArgs& args, hipStream_t
     hipError_t e = enqueue_quantise_input_w4a8(args.input, 1U, bank.hidden, args.tok_a8, args.gate_status, stream);
     if (e != hipSuccess) return e;
 
-    constexpr unsigned kWaves = 4U;
-    constexpr unsigned kColsPerCta = kWaves * kTileCols;  // 64 (divides any multiple of 128)
+    constexpr unsigned kWaves = 2U;
+    constexpr unsigned kColsPerCta = kWaves * kTileCols;  // 32 (divides any multiple of 128)
     const dim3 proj_grid(bank.inter / kColsPerCta, 2U, args.top_k);
     const bool range_active = args.expert_range.active();
     if (range_active) {
@@ -2493,8 +2525,8 @@ inline hipError_t enqueue_decode_w4a8_union(const DecodeUnionArgs& args, hipStre
     e = enqueue_quantise_input_w4a8(args.input, args.rows, bank.hidden, args.tok_a8, args.gate_status, stream);
     if (e != hipSuccess) return e;
 
-    constexpr unsigned kWaves = 4U;
-    constexpr unsigned kColsPerCta = kWaves * kTileCols;  // 64
+    constexpr unsigned kWaves = 2U;
+    constexpr unsigned kColsPerCta = kWaves * kTileCols;  // 32
     if (args.compact_plan) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::gemv_w4a8_union_kernel<kWaves, true, grouped::CompactOutput>),
                              dim3(bank.inter / kColsPerCta, 2U, tiles), dim3(32U * kWaves), 0, stream,
