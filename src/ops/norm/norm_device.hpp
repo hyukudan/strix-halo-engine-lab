@@ -209,7 +209,7 @@ __device__ __forceinline__ void rmsnorm_row_regs(float* sums, unsigned n, float 
     constexpr unsigned span = Regs * kWaveLanes;
     const unsigned c = threadIdx.x / kWaveLanes, lane = threadIdx.x % kWaveLanes;
     const unsigned chunks = blockDim.x / kWaveLanes, first = c * span + lane;
-    const unsigned count = n - c * span < span ? (n - c * span) / kWaveLanes : Regs;
+    const unsigned count = c * span >= n ? 0U : (n - c * span < span ? (n - c * span) / kWaveLanes : Regs);
     float x[Regs], w[Regs];
     if constexpr (Gather) {
 #pragma unroll

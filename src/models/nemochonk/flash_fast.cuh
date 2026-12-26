@@ -2806,7 +2806,7 @@ private:
     float *d_ver_decay_ = nullptr;            // [4, 40]
     float *d_ver_gate_ = nullptr;             // [4, 2560]
     float *d_ver_index_ = nullptr;  // [B, cap + 1024 + 1024 + 8]
-    unsigned *d_ver_ids_ = nullptr; // [B, 2048]
+    unsigned *d_ver_idx_ids_ = nullptr; // [B, 2048]
     float *d_ver_idx_k_ = nullptr;            // [4, 128]
     float *d_ver_z_ = nullptr;                // [4, kLatent]
     float *d_ver_z_gather_ = nullptr;         // [4, kLatent]
@@ -3110,7 +3110,7 @@ private:
         bm_gemv(layer.idx_wq_b, d_ver_tmp_, iq, BM);
         bm_gemv(layer.idx_weights, xn, weights, BM);
         round_iq_e4m3_batch_kernel<<<dim3(8U, BM), 128, 0, stream_>>>(iq, qr, 128U, 8U);
-        launch_index_batch(cache, qr, weights, scores, d_ver_ids_,
+        launch_index_batch(cache, qr, weights, scores, d_ver_idx_ids_,
                            d_ver_q_ + size_t(row) * dsa_q_dim_, d_ver_y_ + size_t(row) * dsa_q_dim_,
                            cache.used, BM, cap_);
     }
@@ -3500,7 +3500,7 @@ private:
         gpu::check(hipMalloc(&d_ver_decay_, B * gdp_heads_ * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_gate_, B * gdp_g_dim_ * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_index_, B * (size_t(cap_) + 2056U) * sizeof(float)));
-        gpu::check(hipMalloc(&d_ver_ids_, B * 2048U * sizeof(unsigned)));
+        gpu::check(hipMalloc(&d_ver_idx_ids_, B * 2048U * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_idx_k_, B * 128U * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_z_, B * kLatent * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_z_gather_, B * kLatent * sizeof(float)));
@@ -3646,7 +3646,7 @@ private:
             f(d_ver_emb_bf16_); f(d_ver_lanes_); f(d_ver_x_norm_); f(d_ver_shortcut_);
             f(d_ver_y_); f(d_ver_tmp_); f(d_ver_q_); f(d_ver_k_); f(d_ver_v_); f(d_ver_qkv_);
             f(d_ver_beta_); f(d_ver_decay_); f(d_ver_gate_); f(d_ver_idx_k_);
-            f(d_ver_index_); f(d_ver_ids_); f(d_ver_z_);
+            f(d_ver_index_); f(d_ver_idx_ids_); f(d_ver_z_);
             f(d_ver_z_gather_); f(d_ver_logits_); f(d_ver_ids_); f(d_ver_wts_);
             f(d_ver_moe_act_); f(d_ver_moe_act_slots_); f(d_ver_moe_y_slots_);
             f(d_ver_groups_); f(d_ver_grp_n_);
@@ -6008,7 +6008,7 @@ private:
             f(d_ver_emb_bf16_); f(d_ver_lanes_); f(d_ver_x_norm_); f(d_ver_shortcut_);
             f(d_ver_y_); f(d_ver_tmp_); f(d_ver_q_); f(d_ver_k_); f(d_ver_v_); f(d_ver_qkv_);
             f(d_ver_beta_); f(d_ver_decay_); f(d_ver_gate_); f(d_ver_idx_k_);
-            f(d_ver_index_); f(d_ver_ids_); f(d_ver_z_);
+            f(d_ver_index_); f(d_ver_idx_ids_); f(d_ver_z_);
             f(d_ver_z_gather_); f(d_ver_logits_); f(d_ver_ids_); f(d_ver_wts_);
             f(d_ver_moe_act_); f(d_ver_moe_act_slots_); f(d_ver_moe_y_slots_);
             f(d_ver_groups_); f(d_ver_grp_n_);
@@ -6045,7 +6045,7 @@ private:
         gpu::check(hipMalloc(&d_ver_decay_, B * gdp_heads_ * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_gate_, B * gdp_g_dim_ * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_index_, B * (size_t(cap_) + 2056U) * sizeof(float)));
-        gpu::check(hipMalloc(&d_ver_ids_, B * 2048U * sizeof(unsigned)));
+        gpu::check(hipMalloc(&d_ver_idx_ids_, B * 2048U * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_idx_k_, B * 128U * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_z_, B * kLatent * sizeof(float)));
         gpu::check(hipMalloc(&d_ver_z_gather_, B * kLatent * sizeof(float)));

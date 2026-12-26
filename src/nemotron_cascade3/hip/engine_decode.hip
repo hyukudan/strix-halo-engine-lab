@@ -604,7 +604,8 @@ void enqueue_decode_layer_compute(HipEngine::Impl& impl, std::uint32_t l, bool n
         C3_HIP_CK(::strix::attn_core::split_decode::launch_online_bf16(
             impl.d_attn_qkv_f32, impl.attn_k_caches[a], impl.attn_v_caches[a], impl.d_decode_pos,
             tp.local_q_heads, tp.local_kv_heads, c.head_dim, impl.d_attn_out_f32,
-            impl.options.max_positions, impl.options.split_gqa_scores ? impl.d_attn_flash_ws : nullptr, stream));
+            impl.options.max_positions,
+            (impl.options.split_gqa_scores && c.head_dim == 128U) ? impl.d_attn_flash_ws : nullptr, stream));
 
         const std::uint16_t* o_act_f16 = nullptr;
         if (format_uses_fp16_act(ld.attn.o_proj.format)) {

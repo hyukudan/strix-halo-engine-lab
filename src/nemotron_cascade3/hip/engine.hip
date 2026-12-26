@@ -1656,7 +1656,7 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
             max_ws_floats, static_cast<std::size_t>(8U) * chunk_sz * impl.tp.local_q_heads * (c.head_dim + 2U));
         impl.attn_flash_ws_floats = need_floats;
         // Prefill and decode are serialized. Keep the prefill workspace limit unchanged.
-        const std::size_t score_floats = impl.options.split_gqa_scores
+        const std::size_t score_floats = (impl.options.split_gqa_scores && c.head_dim == 128U)
             ? static_cast<std::size_t>(impl.options.max_positions) * impl.tp.local_q_heads : 0U;
         impl.d_attn_flash_ws = alloc_ws_f32(std::max(need_floats, score_floats));
         impl.d_attn_flash_fail = alloc_ws_u32(1U);
