@@ -2,7 +2,7 @@
 // src/spec/dflash/post_mix_target.hpp):
 //   1. Causal-block DFlash-2 (is_causal=true, GQA-8, block=8) with TargetTapPoint::block_input, Q8_0 lent tables,
 //      ring + batched tap capture on a separate producer stream, speculation arm (block_proposer), eager vs
-//      STRIX_DFLASH_GRAPH=1 CUDA Graph bit-for-bit proposal parity, and CUDA sampling(T>0) clean refusal.
+//      STRIX_DFLASH_GRAPH=1 CUDA Graph bit-for-bit proposal parity, and coupled sampling admission.
 //   2. Host reference (dflash::Drafter) proposal parity on the same synthetic weights, taps, and dequantized Q8_0 tables.
 //   3. Acceptance arm (observe()) with post_mix_stream0 and post_mix_stream_mean (4 residual streams) + BF16 lent tables.
 //   4. Non-finite tap fail-closed: a NaN tap closes the plane and declines subsequent drafts.
@@ -226,8 +226,8 @@ std::vector<std::vector<std::uint32_t>> run_speculation_scenario(
 
     auto proposer = drafter.block_proposer();
     check(proposer != nullptr, "block_proposer returns controller");
+    check(proposer->sampling(0.8, 42ULL), "CUDA PostMixDrafter admits coupled draft_exact");
     check(proposer->sampling(0.0, 0ULL), "CUDA PostMixDrafter admits greedy sampling(0.0)");
-    check(!proposer->sampling(0.8, 42ULL), "CUDA PostMixDrafter declines sampled draft_exact cleanly");
 
     proposer->begin_sequence();
     const auto capture_range = [&](std::uint64_t begin, std::uint64_t end) {
@@ -357,7 +357,7 @@ void test_synthetic_cuda_post_mix() {
         }
         host_drafter.append_context(h_ctx, 10U);
         dflash::Draft host_draft;
-        host_drafter.draft(7U, 7U, host_draft);
+        host_drafter.draft(7U, 7U, host_draft, dflash::Path::resident_map);
         check(host_draft.tokens == eager_flat[0],
               "CUDA PostMixDrafter matches host dflash::Drafter proposals on synthetic causal block");
         std::printf("PASS synthetic CUDA PostMixDrafter vs host dflash::Drafter parity\n");

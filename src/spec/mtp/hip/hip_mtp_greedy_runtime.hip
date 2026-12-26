@@ -295,26 +295,26 @@ void HipMtpGreedyRuntime::use_window_verifier(std::shared_ptr<HipMtpWindowVerifi
 }
 void HipMtpGreedyRuntime::enable_ngram_draft(std::span<const std::uint32_t> prompt,MtpNgramDraftConfig config) {
     auto& i=*impl_;
-    require(!i.busy && !i.cycled && i.window && (!i.target->token_sampler() || !i.target->token_sampler()->coupled()),
-        "MTP n-gram draft extension needs the window verifier with greedy or rejection sampling and no cycle yet");
+    require(!i.busy && !i.cycled && i.window,
+        "MTP n-gram draft extension needs the window verifier and no cycle yet");
     i.ngram=std::make_unique<MtpNgramDraft>(config);
     i.ngram->reset(prompt);
 }
 void HipMtpGreedyRuntime::enable_context_draft(std::span<const std::uint32_t> prompt,MtpContextDraftConfig config,bool observe_only,
     bool lookup_first,bool cohort_lookup_first) {
     auto& i=*impl_;
-    require(!i.busy && !i.cycled && i.window && (!i.target->token_sampler() || !i.target->token_sampler()->coupled()) &&
+    require(!i.busy && !i.cycled && i.window &&
         (observe_only || !i.ngram) && (!lookup_first || !observe_only) &&
         !(lookup_first && cohort_lookup_first),
-        "MTP context draft needs the window verifier with greedy or rejection sampling, no n-gram extension and no cycle yet");
+        "MTP context draft needs the window verifier, no n-gram extension and no cycle yet");
     i.context=std::make_unique<MtpContextDraft>(config);i.context_observe=observe_only;i.context_first=lookup_first;
     i.cohort_lookup_first=cohort_lookup_first;
     i.context->reset(prompt);
 }
 void HipMtpGreedyRuntime::enable_frame_draft(std::span<const std::uint32_t> prompt,MtpFrameDraftConfig config) {
     auto& i=*impl_;
-    require(!i.busy && !i.cycled && i.window && (!i.target->token_sampler() || !i.target->token_sampler()->coupled()),
-        "MTP frame draft needs the window verifier with greedy or rejection sampling and no cycle yet");
+    require(!i.busy && !i.cycled && i.window,
+        "MTP frame draft needs the window verifier and no cycle yet");
     i.frame=std::make_unique<MtpFrameDraft>(config);
     i.frame->reset(prompt);
 }

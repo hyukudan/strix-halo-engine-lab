@@ -146,7 +146,7 @@ public:
     virtual void head(std::span<const float> rows, std::uint32_t count, std::span<float> logits) = 0;
 };
 
-enum class Path : std::uint8_t { greedy, viterbi };
+enum class Path : std::uint8_t { greedy, viterbi, resident_map };
 
 struct Draft {
     std::vector<std::uint32_t> tokens;  // the proposals

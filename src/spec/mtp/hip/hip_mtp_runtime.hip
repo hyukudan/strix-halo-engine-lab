@@ -488,8 +488,8 @@ struct HipMtpRuntime::Impl {
         const spec::MtpDraftSchedule& schedule={}) {
         require(draft && checkpoint.live() && !active && !validation && candidates.empty() &&
             depth<=owner->budget().maximum_candidate_depth,"MTP draft chain requires a fresh bounded proposal");
-        require(lookup_prefix.empty() || (lookup_prefix.size()<depth && (!sampler || !sampler->coupled())),
-            "MTP lookup prefix needs a remaining head step under greedy or rejection sampling");
+        require(lookup_prefix.empty() || lookup_prefix.size()<depth,
+            "MTP lookup prefix needs a remaining head step");
         require(!confidence_depth.enabled() || (!sampler && depth<=confidence_depth.limit(depth)),
             "MTP confidence depth requires a bounded greedy head chain");
         sampled.clear();

@@ -54,11 +54,9 @@ __global__ __launch_bounds__(kThreads) void score_kernel(typename V::Rows d, con
     for (unsigned e = l; e < V::kHeads * V::kDim / 4; e += kThreads) smem.qs[e] = q4[e];
     __syncthreads();
     const unsigned p = p0 + l;
-    float dot[V::kHeads];
+    float dot[V::kHeads]{};
     if (p < P) {
         const typename V::Key* K = V::keys(d, r) + static_cast<std::size_t>(p) * V::kDim;
-#pragma unroll
-        for (unsigned h = 0; h < V::kHeads; ++h) dot[h] = 0.0F;
         if constexpr (sizeof(typename V::Key) == 2 && (V::kDim % 32U) == 0U) {
             const uint4* k8 = reinterpret_cast<const uint4*>(K);
             for (unsigned c = 0; c < V::kDim / 32U; ++c) {
