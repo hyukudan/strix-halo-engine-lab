@@ -2233,7 +2233,6 @@ struct Hy4CudaForward::Impl {
             df.graphs.configure(3U * static_cast<std::size_t>(df.layers) + 2U, 32U);
         }
         if (whole_graphs_enabled) {
-            // Whole-span d_pos0 DFly2 graph: 1 single graph for all dense (p <= 2048) block steps!
             df.whole_graphs.configure(1U, 128U);
         }
 
@@ -2336,7 +2335,7 @@ struct Hy4CudaForward::Impl {
         const bool pred_dense = gi::dense(preset::indexer, p - 1U);
         const auto* slot_img = slot_image(0U);
         const bool has_image = (slot_img != nullptr && p < slot_img->override_until);
-        const bool use_dfly_whole = whole_graphs_enabled && !timing && pred_dense && !has_image;
+        const bool use_dfly_whole = whole_graphs_enabled && !timing && !has_image;
 
         const auto emb_w = make_dense_weight(gl.token_embd, H, cfg.vocab);
         const std::size_t row0_off = std::size_t{bc::proposal_row_offset(df.traits) + n} * H;
@@ -2404,20 +2403,11 @@ struct Hy4CudaForward::Impl {
                            qa, cfg.q_lora, R, cfg.q_lora, cfg.rms_eps, stream),
                        "dfly q_a_norm");
             linear_q8_single(dl.attn_q_b, qa, qv, cfg.q_lora, heads * qk, R, true);
-            check_cuda(mla::enqueue_rmsnorm_bf16_double(
-                           ckv, row_w, static_cast<const float*>(dl.attn_kv_a_norm->data),
-                           ckv, row_w, R, kl, cfg.rms_eps, stream),
-                       "dfly kv_a_norm");
         };
 
         auto emit_layer_b = [&](std::uint32_t layer_idx) {
             const auto& dl = dw.layers[layer_idx];
-            check_cuda(mla::enqueue_head_q8_linear_f32(
-                           static_cast<const std::uint8_t*>(dl.attn_k_b->data), qv, q_lat,
-                           R, heads, cfg.qk_nope, kl, heads * qk, qk, heads * kl, kl, true, stream),
-                       "dfly k_b absorb");
-            check_cuda(mla::enqueue_pack_mla_query_bf16(q_lat, qv, qt, R, heads, kl, cfg.qk_nope, rope, stream),
-                       "dfly pack qt");
+            absorb_q8_bf16(dl.attn_k_b, R, heads);
         };
 
         auto emit_layer_c = [&](std::uint32_t layer_idx) {
@@ -2544,7 +2534,10 @@ struct Hy4CudaForward::Impl {
             const std::uint32_t end_kv = p + R;
             std::uint32_t dfly_bucket = 5U;
             std::uint32_t dfly_split_max_kv = kMaxMlaSplits * 64U;
-            if (end_kv <= 64U) {
+            if (!pred_dense) {
+                dfly_bucket = 0U;
+                dfly_split_max_kv = gi::max_tokens(preset::indexer) + R;
+            } else if (end_kv <= 64U) {
                 dfly_bucket = 1U;
                 dfly_split_max_kv = 64U;
             } else if (end_kv <= 256U) {
@@ -2566,15 +2559,12 @@ struct Hy4CudaForward::Impl {
                     emit_layer_a(i);
                     check_cuda(mla::enqueue_rope_interleaved_bf16(
                                    qv, R, heads, heads * qk, qk, cfg.qk_nope, rope / 2U,
-                                   cos_idx, sin_idx, 0U, nullptr, stream, d_pos0),
+                                   cos_idx, sin_idx, 0U, nullptr, stream, d_pos0, qt, heads * row_w, row_w, kl),
                                "dfly dpos0 q rope");
-                    check_cuda(mla::enqueue_rope_interleaved_bf16(
-                                   ckv, R, 1U, row_w, row_w, kl, rope / 2U,
-                                   cos_idx, sin_idx, 0U, nullptr, stream, d_pos0),
-                               "dfly dpos0 k rope");
-                    check_cuda(mla::enqueue_store_bf16_rows(
-                                   ckv, row_w, latent[share_l], R, row_w, 0U, 0U, stream, d_pos0),
-                               "dfly dpos0 store latent");
+                    check_cuda(mla::enqueue_ckv_norm_rope_store_bf16(
+                                   ckv, static_cast<const float*>(dl.attn_kv_a_norm->data), latent[share_l], R, kl, cfg.rms_eps,
+                                   rope / 2U, cos_idx, sin_idx, 0U, 0U, stream, d_pos0),
+                               "ckv norm rope store");
                     emit_layer_b(i);
                     mla::MlaAttentionParams ap{};
                     ap.qt = qt;
@@ -2592,6 +2582,18 @@ struct Hy4CudaForward::Impl {
                     ap.scale = attn_scale;
                     ap.d_pos0 = d_pos0;
                     ap.split_max_kv = dfly_split_max_kv;
+                    if (!pred_dense) {
+                        const auto stride = gi::max_tokens(preset::indexer);
+                        const auto base = std::size_t{i} * df.sel_slots;
+                        check_cuda(mla::enqueue_selection_ring(
+                                       df.sel_lists + base * stride, df.sel_counts + base, ilist, list_n,
+                                       1U, stride, df.sel_slots, d_pos0, true, stream),
+                                   "dfly gather predecessor");
+                        ap.sparse_lists = ilist;
+                        ap.sparse_counts = list_n;
+                        ap.list_stride = stride;
+                        ap.shared_sparse_list = true;
+                    }
                     check_cuda(mla::enqueue_mla_attention(ap, stream), "dfly dpos0 mla attention");
                     emit_layer_c(i);
                 }
@@ -2620,13 +2622,13 @@ struct Hy4CudaForward::Impl {
                 // Position-dependent RoPE + shared KV latent store at p .. p + R - 1.
                 const auto [df_cos_idx, df_sin_idx] = rope_tables_for_slot(0U, true, p, p + R);
                 check_cuda(mla::enqueue_rope_interleaved_bf16(
-                               qv, R, heads, heads * qk, qk, cfg.qk_nope, rope / 2U, df_cos_idx, df_sin_idx, p, nullptr, stream),
+                               qv, R, heads, heads * qk, qk, cfg.qk_nope, rope / 2U, df_cos_idx, df_sin_idx, p, nullptr,
+                               stream, nullptr, qt, heads * row_w, row_w, kl),
                            "dfly q rope");
-                check_cuda(mla::enqueue_rope_interleaved_bf16(
-                               ckv, R, 1U, row_w, row_w, kl, rope / 2U, df_cos_idx, df_sin_idx, p, nullptr, stream),
-                           "dfly k rope");
-                check_cuda(mla::enqueue_store_bf16_rows(ckv, row_w, latent[share_l], R, row_w, p, 0U, stream),
-                           "dfly store latent");
+                check_cuda(mla::enqueue_ckv_norm_rope_store_bf16(
+                               ckv, static_cast<const float*>(dl.attn_kv_a_norm->data), latent[share_l], R, kl, cfg.rms_eps,
+                               rope / 2U, df_cos_idx, df_sin_idx, p, 0U, stream),
+                           "ckv norm rope store");
 
                 run_stage(base_stage + 1U, [&] { emit_layer_b(i); });
 
@@ -2935,6 +2937,10 @@ struct Hy4CudaForward::Impl {
             }
             if (R >= active_mma_min_rows && opts.q8_prefill_mma1 && (in_cols % 32U == 0U) && (out_rows % 16U == 0U)) {
                 const auto w = make_dense_weight(tw, in_cols, out_rows);
+                if (round_bf16 && !bias && R <= 8U) {
+                    check_cuda(cc::dense_q8_mma1_rows_round(&w, &y, 1, x, R, stream), "q8 mma1 round");
+                    return false;
+                }
                 dense_rows_batched(w, x, y, R, cc::DenseArith::mma1, "dense_rows q8 mma1");
                 if (round_bf16 || bias != nullptr) {
                     check_cuda(mla::enqueue_bf16_round_bias(y, bias, R, out_rows, stream), "bf16_round_bias");
@@ -3061,6 +3067,11 @@ struct Hy4CudaForward::Impl {
             for (std::uint32_t i = 0U; i < count; ++i) {
                 ws[i] = make_dense_weight(tws[i], in_cols, outs[i]);
                 yp[i] = ys[i];
+            }
+            if (round_bf16 && R <= 8U) {
+                check_cuda(cc::dense_q8_mma1_rows_round(ws, yp, static_cast<int>(count), x, R, stream),
+                           "multi q8 mma1 round");
+                return false;
             }
             dense_rows_multi_batched(ws, yp, count, x, R, cc::DenseArith::mma1, "dense_rows_multi q8 mma1");
             if (round_bf16) {
@@ -3312,20 +3323,27 @@ struct Hy4CudaForward::Impl {
                        qa_a8 ? d_pf_a8_codes : nullptr, qa_a8 ? d_pf_a8_deltas : nullptr),
                    "attn_q_a_norm");
         const bool qb_imma = linear_q8_single(lw.attn_q_b, qa, qv, cfg.q_lora, H * qk, R, true, nullptr, qa_a8);
-        check_cuda(mla::enqueue_rmsnorm_bf16_double(
-                       ckv, row_w, static_cast<const float*>(lw.attn_kv_a_norm->data),
-                       ckv, row_w, R, kl, cfg.rms_eps, stream),
-                   "attn_kv_a_norm");
-        if (lw.indexed) {
-            check_cuda(mla::enqueue_rmsnorm_bf16_double(
-                           ik, cfg.index_dim, static_cast<const float*>(lw.indexer_k_norm->data),
-                           ik, cfg.index_dim, R, cfg.index_dim, cfg.rms_eps, stream),
-                       "indexer k_norm");
-        }
         return qa_a8 || qb_imma;
     }
 
-    void run_attn_absorb_qt(const Hy4CudaLayerWeights& lw, std::uint32_t R, bool direct_qt = false) {
+    void absorb_q8_bf16(const DeviceTensor* w, std::uint32_t rows, std::uint32_t heads) {
+        const auto qk = cfg.qk_head();
+        const auto width = cfg.kv_lora + cfg.qk_rope;
+        check_cuda(mla::enqueue_head_q8_linear_f32(
+                       static_cast<const std::uint8_t*>(w->data), qv, nullptr, rows, heads, cfg.qk_nope,
+                       cfg.kv_lora, heads * qk, qk, heads * width, width, true, stream, qt),
+                   "absorb q8 into qt");
+    }
+
+    bool direct_q8_qt(const Hy4CudaLayerWeights& lw, std::uint32_t rows) const {
+        // Keep quantized activation routes on their original arithmetic.
+        return !(rows == 1U && r1_dp4a_enabled) &&
+               !can_prefill_head_q8_imma(rows, lw.heads, cfg.qk_nope, cfg.kv_lora) &&
+               (reinterpret_cast<std::uintptr_t>(lw.attn_k_b->data) & 15U) == 0U;
+    }
+
+    void run_attn_absorb_qt(const Hy4CudaLayerWeights& lw, std::uint32_t R, bool direct_qt = false,
+                            bool direct_q8 = false) {
         const auto t_hq0 = (active_tm != nullptr) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const std::uint32_t H = lw.heads;
         const std::uint32_t qk = cfg.qk_head();
@@ -3338,6 +3356,8 @@ struct Hy4CudaForward::Impl {
                        "prefill head quantize_a8 direct_qt");
             q8_imma_project_bf16(static_cast<const std::uint8_t*>(lw.attn_k_b->data), H * kl, cfg.qk_nope, kl,
                                  d_pf_a8_codes, d_pf_a8_deltas, R, H * cfg.qk_nope, qt, H * row_w, row_w);
+        } else if (direct_q8) {
+            absorb_q8_bf16(lw.attn_k_b, R, H);
         } else {
             head_q8_linear(lw.attn_k_b, qv, q_lat, R, H, cfg.qk_nope, kl, H * qk, qk, H * kl, kl, true, "attn_k_b absorb");
             check_cuda(mla::enqueue_pack_mla_query_bf16(q_lat, qv, qt, R, H, kl, cfg.qk_nope, rope, stream),
@@ -3553,21 +3573,23 @@ struct Hy4CudaForward::Impl {
         const float* sin_t = lw.indexed ? sin_idx : sin_swa;
         std::uint16_t* lat_ptr = slot_latent(l, 0U);
 
+        const bool direct_q8 = direct_q8_qt(lw, R);
         check_cuda(mla::enqueue_rope_interleaved_bf16(
-                       qv, R, H, H * qk, qk, cfg.qk_nope, rope / 2U, cos_t, sin_t, 0U, nullptr, stream, d_pos0),
+                       qv, R, H, H * qk, qk, cfg.qk_nope, rope / 2U, cos_t, sin_t, 0U, nullptr, stream, d_pos0,
+                       direct_q8 ? qt : nullptr, H * row_w, row_w, kl),
                    "dpos0 q rope");
-        check_cuda(mla::enqueue_rope_interleaved_bf16(
-                       ckv, R, 1U, row_w, row_w, kl, rope / 2U, cos_t, sin_t, 0U, nullptr, stream, d_pos0),
-                   "dpos0 k rope");
-        check_cuda(mla::enqueue_store_bf16_rows(ckv, row_w, lat_ptr, R, row_w, 0U, latent_ring[l], stream, d_pos0),
-                   "dpos0 store latent");
+        check_cuda(mla::enqueue_ckv_norm_rope_store_bf16(
+                       ckv, static_cast<const float*>(lw.attn_kv_a_norm->data), lat_ptr, R, kl, cfg.rms_eps,
+                       rope / 2U, cos_t, sin_t, 0U, latent_ring[l], stream, d_pos0),
+                   "ckv norm rope store");
 
         if (lw.indexed) {
             std::uint16_t* tk_ptr = slot_tkeys(l, 0U);
             std::uint16_t* gk_ptr = slot_gkeys(l, 0U);
-            check_cuda(mla::enqueue_store_bf16_rows(
-                           ik, cfg.index_dim, tk_ptr, R, cfg.index_dim, 0U, token_ring_slots, stream, d_pos0),
-                       "dpos0 store tkeys");
+            check_cuda(mla::enqueue_ik_norm_store_bf16(
+                           ik, static_cast<const float*>(lw.indexer_k_norm->data), tk_ptr, R,
+                           cfg.index_dim, cfg.rms_eps, 0U, token_ring_slots, stream, d_pos0),
+                       "indexer norm store");
 
             mla::IndexerPoolParams pp{};
             pp.token_ring = tk_ptr;
@@ -3612,10 +3634,17 @@ struct Hy4CudaForward::Impl {
                 sp.d_pos0 = d_pos0;
                 sp.max_pos = 0U;
                 check_cuda(mla::enqueue_indexer_score_select(sp, stream), "dpos0 indexer score select");
+                if (df.on && df.share_to_idx[l] != UINT32_MAX) {
+                    const auto base = std::size_t{df.share_to_idx[l]} * df.sel_slots;
+                    check_cuda(mla::enqueue_selection_ring(
+                                   ilist, list_n, df.sel_lists + base * sp.list_stride, df.sel_counts + base,
+                                   R, sp.list_stride, df.sel_slots, d_pos0, false, stream),
+                               "dfly scatter selections");
+                }
             }
         }
 
-        run_attn_absorb_qt(lw, R);
+        run_attn_absorb_qt(lw, R, false, direct_q8);
 
         const float attn_scale = 1.0F / std::sqrt(static_cast<float>(qk));
         const float* sinks = static_cast<const float*>(lw.attn_sinks->data);
@@ -3667,26 +3696,26 @@ struct Hy4CudaForward::Impl {
         const auto [cos_t, sin_t] = rope_tables_for_slot(slot, lw.indexed, pos0, pos0 + R);
         std::uint16_t* lat_ptr = slot_latent(l, slot);
         const bool direct_qt = (g_entry == nullptr) && can_direct_bf16_qt(lw, R);
+        const bool direct_q8 = !direct_qt && direct_q8_qt(lw, R);
 
         check_cuda(mla::enqueue_rope_interleaved_bf16(
                        qv, R, H, H * qk, qk, cfg.qk_nope, rope / 2U, cos_t, sin_t, pos0, nullptr, stream, nullptr,
-                       direct_qt ? qt : nullptr, direct_qt ? (H * row_w) : 0U, direct_qt ? row_w : 0U,
-                       direct_qt ? kl : 0U),
+                       (direct_qt || direct_q8) ? qt : nullptr, H * row_w, row_w, kl),
                    "q rope");
-        check_cuda(mla::enqueue_rope_interleaved_bf16(
-                       ckv, R, 1U, row_w, row_w, kl, rope / 2U, cos_t, sin_t, pos0, nullptr, stream),
-                   "k rope");
-        check_cuda(mla::enqueue_store_bf16_rows(ckv, row_w, lat_ptr, R, row_w, pos0, latent_ring[l], stream),
-                   "store latent");
+        check_cuda(mla::enqueue_ckv_norm_rope_store_bf16(
+                       ckv, static_cast<const float*>(lw.attn_kv_a_norm->data), lat_ptr, R, kl, cfg.rms_eps,
+                       rope / 2U, cos_t, sin_t, pos0, latent_ring[l], stream),
+                   "ckv norm rope store");
 
         std::uint32_t dense_n = R;
         std::uint32_t sparse_n = 0U;
         if (lw.indexed) {
             std::uint16_t* tk_ptr = slot_tkeys(l, slot);
             std::uint16_t* gk_ptr = slot_gkeys(l, slot);
-            check_cuda(mla::enqueue_store_bf16_rows(
-                           ik, cfg.index_dim, tk_ptr, R, cfg.index_dim, pos0, token_ring_slots, stream),
-                       "store tkeys");
+            check_cuda(mla::enqueue_ik_norm_store_bf16(
+                           ik, static_cast<const float*>(lw.indexer_k_norm->data), tk_ptr, R,
+                           cfg.index_dim, cfg.rms_eps, pos0, token_ring_slots, stream),
+                       "indexer norm store");
 
             const std::uint32_t g_first = pos0 / cfg.index_ratio;
             const std::uint32_t g_end = (pos0 + R) / cfg.index_ratio;
@@ -3766,7 +3795,7 @@ struct Hy4CudaForward::Impl {
 
         // K_b absorb + pack BF16 qt (graphed when g_entry != nullptr).
         SegmentedGraphPool<TrunkGraphKey>::run_stage(g_entry, absorb_stage, stream, [&] {
-            run_attn_absorb_qt(lw, R, direct_qt);
+            run_attn_absorb_qt(lw, R, direct_qt, direct_q8);
         });
 
         const float attn_scale = 1.0F / std::sqrt(static_cast<float>(qk));
@@ -3873,9 +3902,21 @@ struct Hy4CudaForward::Impl {
         const float* cos_t = lw.indexed ? cos_idx : cos_swa;
         const float* sin_t = lw.indexed ? sin_idx : sin_swa;
 
+        check_cuda(mla::enqueue_rmsnorm_bf16_double(
+                       ckv, row_w, static_cast<const float*>(lw.attn_kv_a_norm->data),
+                       ckv, row_w, N, kl, cfg.rms_eps, stream),
+                   "attn_kv_a_norm");
+        if (lw.indexed) {
+            check_cuda(mla::enqueue_rmsnorm_bf16_double(
+                           ik, cfg.index_dim, static_cast<const float*>(lw.indexer_k_norm->data),
+                           ik, cfg.index_dim, N, cfg.index_dim, cfg.rms_eps, stream),
+                       "indexer k_norm");
+        }
+        const bool direct_q8 = direct_q8_qt(lw, N);
         if (!any_mrope) {
             check_cuda(mla::enqueue_rope_interleaved_bf16(
-                           qv, N, H, H * qk, qk, cfg.qk_nope, rope / 2U, cos_t, sin_t, 0U, d_cohort_pos, stream),
+                           qv, N, H, H * qk, qk, cfg.qk_nope, rope / 2U, cos_t, sin_t, 0U, d_cohort_pos, stream,
+                           nullptr, direct_q8 ? qt : nullptr, H * row_w, row_w, kl),
                        "cohort q rope");
             check_cuda(mla::enqueue_rope_interleaved_bf16(
                            ckv, N, 1U, row_w, row_w, kl, rope / 2U, cos_t, sin_t, 0U, d_cohort_pos, stream),
@@ -3885,7 +3926,8 @@ struct Hy4CudaForward::Impl {
                 const auto [cs, sn] = rope_tables_for_slot(h_slots[r], lw.indexed, h_pos[r], h_pos[r] + 1U);
                 check_cuda(mla::enqueue_rope_interleaved_bf16(
                                qv + std::size_t{r} * H * qk, 1U, H, H * qk, qk, cfg.qk_nope, rope / 2U,
-                               cs, sn, h_pos[r], nullptr, stream),
+                               cs, sn, h_pos[r], nullptr, stream, nullptr,
+                               direct_q8 ? qt + std::size_t{r} * H * row_w : nullptr, H * row_w, row_w, kl),
                            "cohort mrope q rope");
                 check_cuda(mla::enqueue_rope_interleaved_bf16(
                                ckv + std::size_t{r} * row_w, 1U, 1U, row_w, row_w, kl, rope / 2U,
@@ -4007,7 +4049,7 @@ struct Hy4CudaForward::Impl {
 
         // K_b absorb + pack BF16 qt (graphed when g_entry != nullptr).
         SegmentedGraphPool<TrunkGraphKey>::run_stage(g_entry, absorb_stage, stream, [&] {
-            run_attn_absorb_qt(lw, N);
+            run_attn_absorb_qt(lw, N, false, direct_q8);
         });
 
         const float attn_scale = 1.0F / std::sqrt(static_cast<float>(qk));
@@ -4088,9 +4130,7 @@ struct Hy4CudaForward::Impl {
         const bool has_image_override = (slot_img != nullptr && pos0 < slot_img->override_until);
         const bool all_dense = gi::dense(preset::indexer, pos0 + R - 1U);
         const bool all_sparse = !gi::dense(preset::indexer, pos0);
-        // Sparse DFly2 needs a device-indexed ilist store into df.sel_lists at
-        // (pos0 + row) % sel_slots. Capturing the eager host D2D destination freezes the slot.
-        const bool whole_pos_ok = all_dense || (all_sparse && !df.on);
+        const bool whole_pos_ok = all_dense || all_sparse;
         const bool use_whole_graphs =
             whole_graphs_enabled && !timing && (slot == 0U) && (R <= i4::kMaxUnionRows) && whole_pos_ok &&
             !has_image_override;
@@ -4241,6 +4281,15 @@ struct Hy4CudaForward::Impl {
                 host_greedy.assign(argmax_h, argmax_h + head_rows);
             } else {
                 check_cuda(cudaStreamSynchronize(stream), "whole chunk sync");
+            }
+            if (sparse_mode && df.on) {
+                // Replay writes the device ring even for verify chunks without a head.
+                for (std::uint32_t i = 0; i < df.layers; ++i) {
+                    for (std::uint32_t r = 0; r < R; ++r) {
+                        const auto pos = pos0 + r;
+                        df.sel_pos[std::size_t{i} * df.sel_slots + pos % df.sel_slots] = pos;
+                    }
+                }
             }
             if (engram_on) finish_engram_bank(cur_engram_bank);
 

@@ -3078,6 +3078,18 @@ __global__ __launch_bounds__(32) void sigmoid_route_select_ascending_kernel(
     }
 }
 
+__global__ void selection_ring_kernel(
+    const std::uint32_t* lists, const std::uint32_t* counts, std::uint32_t* dst_lists, std::uint32_t* dst_counts,
+    std::uint32_t rows, std::uint32_t stride, std::uint32_t slots, const std::uint32_t* d_pos0, bool predecessor) {
+    const auto row = rows - gridDim.x + blockIdx.x;
+    const auto src = predecessor ? (*d_pos0 - 1U) % slots : row;
+    const auto dst = predecessor ? 0U : (*d_pos0 + row) % slots;
+    const auto count = counts[src];
+    if (threadIdx.x == 0U) dst_counts[dst] = count;
+    for (auto j = threadIdx.x; j < count && j < stride; j += blockDim.x)
+        dst_lists[std::size_t{dst} * stride + j] = lists[std::size_t{src} * stride + j];
+}
+
 }  // namespace
 
 // ---- Host Launchers ------------------------------------------------------------------------------------------------
@@ -3175,6 +3187,18 @@ cudaError_t enqueue_add_bf16(const float* a, const float* b, float* out, std::si
     if (!a || !b || !out || count == 0U) return cudaErrorInvalidValue;
     const unsigned blocks = static_cast<unsigned>((count + 255U) / 256U);
     add_bf16_kernel<<<blocks, 256U, 0, stream>>>(a, b, out, count);
+    return cudaGetLastError();
+}
+
+// Scatter the last ring-sized suffix, or gather the single predecessor for shared-list attention.
+cudaError_t enqueue_selection_ring(
+    const std::uint32_t* lists, const std::uint32_t* counts, std::uint32_t* dst_lists, std::uint32_t* dst_counts,
+    std::uint32_t rows, std::uint32_t stride, std::uint32_t slots, const std::uint32_t* d_pos0,
+    bool predecessor, cudaStream_t stream) {
+    if (!lists || !counts || !dst_lists || !dst_counts || !rows || !stride || !slots || !d_pos0 ||
+        (predecessor && rows != 1U)) return cudaErrorInvalidValue;
+    selection_ring_kernel<<<std::min(rows, slots), 256, 0, stream>>>(
+        lists, counts, dst_lists, dst_counts, rows, stride, slots, d_pos0, predecessor);
     return cudaGetLastError();
 }
 

@@ -132,6 +132,12 @@ cudaError_t enqueue_head_q8_linear_f32(const std::uint8_t* w, const float* x, fl
                                        bool round_bf16, cudaStream_t stream = nullptr,
                                        std::uint16_t* dst_bf16 = nullptr);
 
+// Scatter the last ring-sized suffix, or gather the single predecessor for shared-list attention.
+cudaError_t enqueue_selection_ring(
+    const std::uint32_t* lists, const std::uint32_t* counts, std::uint32_t* dst_lists, std::uint32_t* dst_counts,
+    std::uint32_t rows, std::uint32_t stride, std::uint32_t slots, const std::uint32_t* d_pos0,
+    bool predecessor, cudaStream_t stream);
+
 // Absorbed MLA attention over BF16 latent cache [slots, 576] (kv_lora=512, qk_rope=64) with learnable sinks.
 // Supports:
 //   - Sliding window ring (window > 0, ring_mask = ring_slots - 1, sparse_lists == nullptr)
