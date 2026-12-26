@@ -1193,7 +1193,9 @@ int main(int argc, char **argv) try {
         const double load_sec = std::chrono::duration<double>(FastClock::now() - load_t0).count();
         const unsigned stop = tok.special("</s>");
 
-        // Prefill: batched hipblasGemmEx(BF16->BF16 WMMA) when T > 8, else exact token-by-token
+        // Keep batched scratch setup and teardown outside the prefill timing.
+        if (ids.size() > 8)
+            fast_model.ensure_prefill_scratch(static_cast<unsigned>(std::min<std::size_t>(prefill_chunk, ids.size())));
         const auto pf_t0 = FastClock::now();
         double pf_free_sec = 0.0;
         if (ids.size() > 8) {

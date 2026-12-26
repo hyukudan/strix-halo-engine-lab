@@ -507,14 +507,16 @@ template <unsigned Waves, unsigned H = 40U> struct Gdp6Iu4Cols {
     static constexpr unsigned kB = H * 3U;
     static constexpr unsigned kDec = H;
     static constexpr unsigned kTot = H * 772U;
-    Gdp6View v;
+    const std::uint8_t *w_row;
+    const std::uint16_t *s_row;
+    unsigned tile0;
     __device__ __forceinline__ f16t::ColumnTile tile(unsigned i) const {
-        const unsigned o = 16U * (v.tile0 + i);
-        return {nullptr, nullptr, 0U, o < kTot};
+        return {nullptr, nullptr, 0U, 16U * (tile0 + i) < kTot};
     }
-    using Raw = typename RmIu4Cols<Waves>::Raw;
-    __device__ __forceinline__ Raw stage_load(unsigned tile, unsigned col, unsigned unit) const {
-        const unsigned o0 = 16U * (v.tile0 + tile) + col;
+    // X16Cols is column-fast. Each stager owns the same output column for all K steps.
+    template <unsigned TC>
+    __device__ __forceinline__ static Gdp6Iu4Cols resolve(const Gdp6View &v) {
+        const unsigned o0 = 16U * (v.tile0 + blockIdx.x * TC) + threadIdx.x;
         const unsigned o = o0 < kTot ? o0 : (kTot - 1U);
         unsigned mi = 0, lo = o;
         if (o < kQ) { mi = 0; lo = o; }
@@ -523,7 +525,22 @@ template <unsigned Waves, unsigned H = 40U> struct Gdp6Iu4Cols {
         else if (o < kQ + kK + kV + kB) { mi = 3; lo = o - (kQ + kK + kV); }
         else if (o < kQ + kK + kV + kB + kDec) { mi = 4; lo = o - (kQ + kK + kV + kB); }
         else { mi = 5; lo = o - (kQ + kK + kV + kB + kDec); }
-        return RmIu4Cols<Waves>::load(v.w[mi], v.s[mi], v.in, lo, unit);
+        // Select after broadcasting each constant-index base. A wave can span projections.
+        const auto *w = f16t::detail::uniform(v.w[0]);
+        const auto *s = f16t::detail::uniform(v.s[0]);
+#pragma unroll
+        for (unsigned i = 1U; i < 6U; ++i) {
+            const auto *wi = f16t::detail::uniform(v.w[i]);
+            const auto *si = f16t::detail::uniform(v.s[i]);
+            w = mi == i ? wi : w;
+            s = mi == i ? si : s;
+        }
+        const std::size_t group = std::size_t(lo) * (v.in >> 6);
+        return {w + group * 32U, s + group, v.tile0};
+    }
+    using Raw = typename RmIu4Cols<Waves>::Raw;
+    __device__ __forceinline__ Raw stage_load(unsigned, unsigned, unsigned unit) const {
+        return RmIu4Cols<Waves>::load(w_row, s_row, 0U, 0U, unit);
     }
     __device__ __forceinline__ void stage_decode(const Raw &raw, U4 *nb) const {
         Raw r = raw;
@@ -548,7 +565,9 @@ template <unsigned Waves, unsigned H = 40U> struct Gdp6Iu4Cols {
 template <unsigned TC, unsigned Waves, unsigned H = 40U>
 __global__ __launch_bounds__(32 * Waves) void gdp6_iu4_x16_kernel(Gdp6View v, const _Float16 *xt) {
     __shared__ f16t::Storage<TC> lds;
-    f16t::core<TC>(nullptr, v.in, v.rows, f16t::X16Cols<Gdp6Iu4Cols<Waves, H>>{{v}, xt, v.rows}, lds,
+    using Cols = Gdp6Iu4Cols<Waves, H>;
+    const auto cols = Cols::template resolve<TC>(v);
+    f16t::core<TC>(nullptr, v.in, v.rows, f16t::X16Cols<Cols>{cols, xt, v.rows}, lds,
                    Gdp6Store<H>{v.qkv, v.beta, v.decay, v.gate, v.tile0});
 }
 
