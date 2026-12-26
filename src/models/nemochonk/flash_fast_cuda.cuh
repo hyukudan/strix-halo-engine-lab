@@ -17,6 +17,8 @@
 //     MXFP4 kernels + 2-stage GPU LM-head argmax.
 #if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
 
+#include "cuda/core/common.cuh"
+#include "cuda/core/attn_mqa_h4.cuh"
 #include "cuda/core/dense/bf16_gemv.cuh"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
@@ -278,12 +280,6 @@ inline WriteCoeff make_write_coeff(const float *write_logits, const float *ret_l
 // ---------------------------------------------------------------------------
 // Device math helpers
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ float warp_sum32(float v) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1)
-        v += __shfl_xor_sync(0xffffffffU, v, offset);
-    return v;
-}
 
 __device__ __forceinline__ float apply_sq_clamp(float v, float clamp) {
     if (clamp >= 0.0f) {
@@ -468,7 +464,7 @@ __global__ void matvec_iu4_g64_kernel(const std::uint8_t *__restrict__ Wq,
     const unsigned r = blockIdx.x * RPB + wid;
     if (r >= rows) return;
     const unsigned n_grp = k >> 6U;
-    const float sum = warp_sum32(dot_iu4_g64_row_warp(
+    const float sum = ::strix::cuda_core::warp_sum_xor(dot_iu4_g64_row_warp(
         Wq + std::size_t(r) * (n_grp * 32U),
         Wdm + std::size_t(r) * n_grp,
         X, n_grp, lane));
@@ -529,7 +525,7 @@ __global__ void matmat_iu4_g64_small_kernel(const std::uint8_t *__restrict__ Wq,
     }
 #pragma unroll
     for (int t = 0; t < TM; ++t) {
-        const float v = warp_sum32(sum[t]);
+        const float v = ::strix::cuda_core::warp_sum_xor(sum[t]);
         if (lane == 0)
             Y[std::size_t(t) * rows + r] = apply_sq_clamp(v, clamp);
     }
@@ -549,7 +545,7 @@ __global__ void lm_head_argmax_iu4_g64_s1(const std::uint8_t *__restrict__ Wq,
     unsigned best_i = 0;
     if (r < vocab) {
         const unsigned n_grp = k >> 6U;
-        const float v = warp_sum32(dot_iu4_g64_row_warp(
+        const float v = ::strix::cuda_core::warp_sum_xor(dot_iu4_g64_row_warp(
             Wq + std::size_t(r) * (n_grp * 32U),
             Wdm + std::size_t(r) * n_grp,
             X, n_grp, lane));
@@ -644,7 +640,7 @@ __global__ void lm_head_argmax_iu4_g64_batch_s1(const std::uint8_t *__restrict__
 #pragma unroll
         for (int b = 0; b < MAX_BM; ++b) {
             if (unsigned(b) < bm) {
-                const float v = warp_sum32(sum[b]);
+                const float v = ::strix::cuda_core::warp_sum_xor(sum[b]);
                 if (lane == 0) {
                     best_v[b] = v;
                     best_i[b] = r;
@@ -709,7 +705,7 @@ __global__ void lm_head_argmax_bf16_s1(const std::uint16_t *__restrict__ W,
             sum = fmaf(bf16_lo(wv.w), x1.z, sum);
             sum = fmaf(bf16_hi(wv.w), x1.w, sum);
         }
-        const float v = warp_sum32(sum);
+        const float v = ::strix::cuda_core::warp_sum_xor(sum);
         if (lane == 0) {
             best_v = v;
             best_i = r;
@@ -823,7 +819,7 @@ __global__ void lm_head_argmax_bf16_batch_s1(const std::uint16_t *__restrict__ W
 #pragma unroll
         for (int b = 0; b < MAX_BM; ++b) {
             if (unsigned(b) < bm) {
-                const float v = warp_sum32(sum[b]);
+                const float v = ::strix::cuda_core::warp_sum_xor(sum[b]);
                 if (lane == 0) {
                     best_v[b] = v;
                     best_i[b] = r;
@@ -1305,128 +1301,9 @@ __global__ void dsa_attend_causal_batch_h4_kernel(const std::uint8_t *__restrict
                                                   unsigned start_pos, unsigned T,
                                                   unsigned n_end,
                                                   const unsigned *__restrict__ d_start_pos = nullptr) {
-    const unsigned h_base = blockIdx.x * 4U;
-    const unsigned t = blockIdx.y;
-    const unsigned n = (d_start_pos ? *d_start_pos : start_pos) + t + 1U;
-    const unsigned tid = threadIdx.x;
-    const float *q0 = q_all + (std::size_t(t) * kDsaHeads + h_base) * kDsaDim;
-    const float *q1 = q0 + kDsaDim;
-    const float *q2 = q1 + kDsaDim;
-    const float *q3 = q2 + kDsaDim;
-
-    extern __shared__ float scores[];
-    float *s0 = scores;
-    float *s1 = s0 + n_end;
-    float *s2 = s1 + n_end;
-    float *s3 = s2 + n_end;
-
-    __shared__ float rmax[4][256];
-    __shared__ float peak[4];
-
-    const float inv_sqrt_d = 1.0f / sqrtf(float(kDsaDim));
-    float lmax0 = -INFINITY, lmax1 = -INFINITY, lmax2 = -INFINITY, lmax3 = -INFINITY;
-    for (unsigned p = tid; p < n; p += blockDim.x) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        if (plain) {
-            const float *kp = plain + std::size_t(p) * 2U * kDsaDim;
-            for (unsigned i = 0; i < kDsaDim; ++i) {
-                const float kv_i = kp[i];
-                a0 = fmaf(q0[i], kv_i, a0);
-                a1 = fmaf(q1[i], kv_i, a1);
-                a2 = fmaf(q2[i], kv_i, a2);
-                a3 = fmaf(q3[i], kv_i, a3);
-            }
-        } else {
-            const std::uint8_t *kp = kv + std::size_t(p) * 2U * kDsaDim;
-            const float sc0 = kv_scales[std::size_t(p) * 4U];
-            const float sc1 = kv_scales[std::size_t(p) * 4U + 1U];
-            for (unsigned i = 0; i < 128U; ++i) {
-                const float kv_i = sf::e4m3(kp[i]) * sc0;
-                a0 = fmaf(q0[i], kv_i, a0);
-                a1 = fmaf(q1[i], kv_i, a1);
-                a2 = fmaf(q2[i], kv_i, a2);
-                a3 = fmaf(q3[i], kv_i, a3);
-            }
-            for (unsigned i = 128U; i < kDsaDim; ++i) {
-                const float kv_i = sf::e4m3(kp[i]) * sc1;
-                a0 = fmaf(q0[i], kv_i, a0);
-                a1 = fmaf(q1[i], kv_i, a1);
-                a2 = fmaf(q2[i], kv_i, a2);
-                a3 = fmaf(q3[i], kv_i, a3);
-            }
-        }
-        const float v0 = a0 * inv_sqrt_d;
-        const float v1 = a1 * inv_sqrt_d;
-        const float v2 = a2 * inv_sqrt_d;
-        const float v3 = a3 * inv_sqrt_d;
-        s0[p] = v0;
-        s1[p] = v1;
-        s2[p] = v2;
-        s3[p] = v3;
-        lmax0 = fmaxf(lmax0, v0);
-        lmax1 = fmaxf(lmax1, v1);
-        lmax2 = fmaxf(lmax2, v2);
-        lmax3 = fmaxf(lmax3, v3);
-    }
-    rmax[0][tid] = lmax0;
-    rmax[1][tid] = lmax1;
-    rmax[2][tid] = lmax2;
-    rmax[3][tid] = lmax3;
-    for (unsigned s = 128U; s; s >>= 1) {
-        __syncthreads();
-        if (tid < s) {
-            rmax[0][tid] = fmaxf(rmax[0][tid], rmax[0][tid + s]);
-            rmax[1][tid] = fmaxf(rmax[1][tid], rmax[1][tid + s]);
-            rmax[2][tid] = fmaxf(rmax[2][tid], rmax[2][tid + s]);
-            rmax[3][tid] = fmaxf(rmax[3][tid], rmax[3][tid + s]);
-        }
-    }
-    __syncthreads();
-    if (tid < 4U)
-        peak[tid] = rmax[tid][0];
-    __syncthreads();
-
-    {
-        const float pk0 = peak[0], pk1 = peak[1], pk2 = peak[2], pk3 = peak[3];
-        for (unsigned p = tid; p < n; p += blockDim.x) {
-            s0[p] = expf(s0[p] - pk0);
-            s1[p] = expf(s1[p] - pk1);
-            s2[p] = expf(s2[p] - pk2);
-            s3[p] = expf(s3[p] - pk3);
-        }
-    }
-    __syncthreads();
-
-    if (tid < kDsaDim) {
-        float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
-        float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
-        const unsigned sc_off = 2U + (tid >> 7);
-        for (unsigned p = 0; p < n; ++p) {
-            const float w0 = s0[p];
-            const float w1 = s1[p];
-            const float w2 = s2[p];
-            const float w3 = s3[p];
-            tot0 += w0;
-            tot1 += w1;
-            tot2 += w2;
-            tot3 += w3;
-            float v;
-            if (plain)
-                v = plain[(std::size_t(p) * 2U + 1U) * kDsaDim + tid];
-            else
-                v = sf::e4m3(kv[(std::size_t(p) * 2U + 1U) * kDsaDim + tid]) *
-                    kv_scales[std::size_t(p) * 4U + sc_off];
-            sum0 = fmaf(w0, v, sum0);
-            sum1 = fmaf(w1, v, sum1);
-            sum2 = fmaf(w2, v, sum2);
-            sum3 = fmaf(w3, v, sum3);
-        }
-        float *out0 = out_all + (std::size_t(t) * kDsaHeads + h_base) * kDsaDim;
-        out0[tid] = sum0 / tot0;
-        out0[kDsaDim + tid] = sum1 / tot1;
-        out0[2U * kDsaDim + tid] = sum2 / tot2;
-        out0[3U * kDsaDim + tid] = sum3 / tot3;
-    }
+    const unsigned n = (d_start_pos ? *d_start_pos : start_pos) + blockIdx.y + 1U;
+    ::strix::cuda_core::attend_mqa_h4<kDsaHeads, kDsaDim, false>(
+        kv, kv_scales, plain, nullptr, q_all, out_all, n, n_end);
 }
 
 __global__ void dsa_attend_causal_batch_kernel(const std::uint8_t *__restrict__ kv,
@@ -1868,115 +1745,8 @@ __global__ __launch_bounds__(256) void dsa_attend_selected_batch_h4_kernel(
     const float *__restrict__ q_all,
     float *__restrict__ out_all,
     unsigned n_sel) {
-    const unsigned h_base = blockIdx.x * 4U;
-    const unsigned t = blockIdx.y;
-    const unsigned tid = threadIdx.x;
-    const unsigned *ids = ids_all + std::size_t(t) * n_sel;
-    const float *q0 = q_all + std::size_t(t) * kDsaHeads * kDsaDim + h_base * kDsaDim;
-    const float *q1 = q0 + kDsaDim;
-    const float *q2 = q1 + kDsaDim;
-    const float *q3 = q2 + kDsaDim;
-    float *out0 = out_all + std::size_t(t) * kDsaHeads * kDsaDim + h_base * kDsaDim;
-
-    extern __shared__ float scores[];
-    float *s0 = scores;
-    float *s1 = s0 + n_sel;
-    float *s2 = s1 + n_sel;
-    float *s3 = s2 + n_sel;
-
-    __shared__ float rmax[4][256];
-    __shared__ float peak[4];
-
-    const float inv_sqrt_d = 1.0f / sqrtf(float(kDsaDim));
-    float lmax0 = -INFINITY, lmax1 = -INFINITY, lmax2 = -INFINITY, lmax3 = -INFINITY;
-    for (unsigned s = tid; s < n_sel; s += blockDim.x) {
-        const unsigned p = ids[s];
-        const std::uint8_t *kp = kv + std::size_t(p) * 2U * kDsaDim;
-        const float sc0 = kv_scales[std::size_t(p) * 4U];
-        const float sc1 = kv_scales[std::size_t(p) * 4U + 1U];
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        for (unsigned i = 0; i < 128U; ++i) {
-            const float kv_i = sf::e4m3(kp[i]) * sc0;
-            a0 = fmaf(q0[i], kv_i, a0);
-            a1 = fmaf(q1[i], kv_i, a1);
-            a2 = fmaf(q2[i], kv_i, a2);
-            a3 = fmaf(q3[i], kv_i, a3);
-        }
-        for (unsigned i = 128U; i < kDsaDim; ++i) {
-            const float kv_i = sf::e4m3(kp[i]) * sc1;
-            a0 = fmaf(q0[i], kv_i, a0);
-            a1 = fmaf(q1[i], kv_i, a1);
-            a2 = fmaf(q2[i], kv_i, a2);
-            a3 = fmaf(q3[i], kv_i, a3);
-        }
-        const float v0 = a0 * inv_sqrt_d;
-        const float v1 = a1 * inv_sqrt_d;
-        const float v2 = a2 * inv_sqrt_d;
-        const float v3 = a3 * inv_sqrt_d;
-        s0[s] = v0;
-        s1[s] = v1;
-        s2[s] = v2;
-        s3[s] = v3;
-        lmax0 = fmaxf(lmax0, v0);
-        lmax1 = fmaxf(lmax1, v1);
-        lmax2 = fmaxf(lmax2, v2);
-        lmax3 = fmaxf(lmax3, v3);
-    }
-    rmax[0][tid] = lmax0;
-    rmax[1][tid] = lmax1;
-    rmax[2][tid] = lmax2;
-    rmax[3][tid] = lmax3;
-    for (unsigned s = 128U; s; s >>= 1) {
-        __syncthreads();
-        if (tid < s) {
-            rmax[0][tid] = fmaxf(rmax[0][tid], rmax[0][tid + s]);
-            rmax[1][tid] = fmaxf(rmax[1][tid], rmax[1][tid + s]);
-            rmax[2][tid] = fmaxf(rmax[2][tid], rmax[2][tid + s]);
-            rmax[3][tid] = fmaxf(rmax[3][tid], rmax[3][tid + s]);
-        }
-    }
-    __syncthreads();
-    if (tid < 4U)
-        peak[tid] = rmax[tid][0];
-    __syncthreads();
-
-    {
-        const float pk0 = peak[0], pk1 = peak[1], pk2 = peak[2], pk3 = peak[3];
-        for (unsigned s = tid; s < n_sel; s += blockDim.x) {
-            s0[s] = expf(s0[s] - pk0);
-            s1[s] = expf(s1[s] - pk1);
-            s2[s] = expf(s2[s] - pk2);
-            s3[s] = expf(s3[s] - pk3);
-        }
-    }
-    __syncthreads();
-
-    if (tid < kDsaDim) {
-        float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
-        float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
-        const unsigned sc_off = 2U + (tid >> 7);
-        for (unsigned s = 0; s < n_sel; ++s) {
-            const float w0 = s0[s];
-            const float w1 = s1[s];
-            const float w2 = s2[s];
-            const float w3 = s3[s];
-            tot0 += w0;
-            tot1 += w1;
-            tot2 += w2;
-            tot3 += w3;
-            const unsigned p = ids[s];
-            const float v = sf::e4m3(kv[(std::size_t(p) * 2U + 1U) * kDsaDim + tid]) *
-                            kv_scales[std::size_t(p) * 4U + sc_off];
-            sum0 = fmaf(w0, v, sum0);
-            sum1 = fmaf(w1, v, sum1);
-            sum2 = fmaf(w2, v, sum2);
-            sum3 = fmaf(w3, v, sum3);
-        }
-        out0[tid] = sum0 / tot0;
-        out0[kDsaDim + tid] = sum1 / tot1;
-        out0[2U * kDsaDim + tid] = sum2 / tot2;
-        out0[3U * kDsaDim + tid] = sum3 / tot3;
-    }
+    ::strix::cuda_core::attend_mqa_h4<kDsaHeads, kDsaDim, true>(
+        kv, kv_scales, nullptr, ids_all, q_all, out_all, n_sel, n_sel);
 }
 
 __global__ void fill_iota_kernel(unsigned *out, unsigned n) {
@@ -2132,7 +1902,7 @@ __global__ void mxfp4_w1_routed_ts_kernel(ts_dg_device_view view,
         dot_u32(wv.w, 6U);
         acc = fmaf(part_sum, sc, acc);
     }
-    acc = warp_sum32(acc);
+    acc = ::strix::cuda_core::warp_sum_xor(acc);
     if (lane == 0)
         act_slots[std::size_t(slot_k) * kHidden + r] = apply_sq_clamp(acc, clamp);
 }
@@ -2184,7 +1954,7 @@ __global__ void mxfp4_w2_routed_ts_kernel(ts_dg_device_view view,
         dot_u32(wv.w, 6U);
         acc = fmaf(part_sum, sc, acc);
     }
-    acc = warp_sum32(acc);
+    acc = ::strix::cuda_core::warp_sum_xor(acc);
     if (lane == 0)
         y_slots[std::size_t(slot_k) * kLatent + r] = acc;
 }
@@ -2310,7 +2080,7 @@ __global__ void mxfp4_w1_one_batch_ts_kernel(ts_dg_device_view view,
         dot_u32(wv.w, 6U);
         acc = fmaf(part_sum, sc, acc);
     }
-    acc = warp_sum32(acc);
+    acc = ::strix::cuda_core::warp_sum_xor(acc);
     if (lane == 0)
         act_out[std::size_t(ri) * kHidden + r] = apply_sq_clamp(acc, clamp);
 }
@@ -2363,7 +2133,7 @@ __global__ void mxfp4_w2_one_batch_ts_kernel(ts_dg_device_view view,
         dot_u32(wv.w, 6U);
         acc = fmaf(part_sum, sc, acc);
     }
-    acc = warp_sum32(acc);
+    acc = ::strix::cuda_core::warp_sum_xor(acc);
     if (lane == 0)
         y_slots_all[std::size_t(slot_idx[ri]) * kLatent + r] = acc;
 }
@@ -2458,7 +2228,7 @@ __global__ void mxfp4_w1_multi_batch_ts_kernel(ts_dg_device_view view,
 
 #pragma unroll
     for (unsigned ri = 0; ri < NROWS; ++ri) {
-        const float v = warp_sum32(acc[ri]);
+        const float v = ::strix::cuda_core::warp_sum_xor(acc[ri]);
         if (lane == 0)
             act_out[std::size_t(ri) * kHidden + r] = apply_sq_clamp(v, clamp);
     }
@@ -2495,7 +2265,7 @@ __global__ void mxfp4_w2_multi_batch_ts_kernel(ts_dg_device_view view,
 
 #pragma unroll
     for (unsigned ri = 0; ri < NROWS; ++ri) {
-        const float v = warp_sum32(acc[ri]);
+        const float v = ::strix::cuda_core::warp_sum_xor(acc[ri]);
         if (lane == 0)
             y_slots_all[std::size_t(slot_idx[ri]) * kLatent + r] = v;
     }

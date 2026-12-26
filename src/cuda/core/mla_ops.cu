@@ -2,6 +2,7 @@
 // Compiled with --fmad=false --prec-div=true --prec-sqrt=true --ftz=false for declared-arithmetic parity,
 // with explicit __fmaf_rn inside bandwidth-bound inner dot loops where appropriate.
 
+#include "common.cuh"
 #include "mla_ops.cuh"
 #include "norms/bf16_halving.cuh"
 
@@ -33,13 +34,6 @@ namespace {
 
 constexpr std::uint32_t kFullMask = 0xFFFFFFFFU;
 
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int d = 16; d > 0; d >>= 1) {
-        v = __fadd_rn(v, __shfl_xor_sync(kFullMask, v, d, 32));
-    }
-    return v;
-}
 
 __device__ __forceinline__ float bf16_u16_to_f32(std::uint16_t h) {
     return __uint_as_float(static_cast<std::uint32_t>(h) << 16U);
@@ -660,7 +654,7 @@ __global__ __launch_bounds__(kQ8Warps * 32U) void q8_linear_f32_multi_kernel(
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         if (static_cast<std::uint32_t>(r) < rows) {
-            float v = warp_sum(acc[r]);
+            float v = ::strix::cuda_core::warp_sum_xor(acc[r]);
             if (lane == 0U) {
                 if (ma.bias[seg] != nullptr) v = v + b_val;
                 if (ma.round_bf16) v = ::strix::numeric::round_to_bf16(v);
@@ -758,7 +752,7 @@ __global__ __launch_bounds__(kHeadQ8Warps * 32U) void head_q8_linear_f32_fast_ke
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             if (static_cast<std::uint32_t>(r) < rows) {
-                float v = warp_sum(acc[r]);
+                float v = ::strix::cuda_core::warp_sum_xor(acc[r]);
                 if (lane == 0U) {
                     if (round_bf16) v = ::strix::numeric::round_to_bf16(v);
                     const auto idx = static_cast<std::size_t>(r) * y_row_stride +
@@ -865,7 +859,7 @@ __global__ __launch_bounds__(kHeadQ8Warps * 32U, 4) void head_q8_linear_f32_kern
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         if (static_cast<std::uint32_t>(r) < rows) {
-            float v = warp_sum(acc[r]);
+            float v = ::strix::cuda_core::warp_sum_xor(acc[r]);
             if (lane == 0U) {
                 if (round_bf16) v = ::strix::numeric::round_to_bf16(v);
                 y[static_cast<std::size_t>(r) * y_row_stride + static_cast<std::size_t>(h) * y_head_stride + o] = v;
@@ -1016,7 +1010,7 @@ __global__ __launch_bounds__(kMlaHeadsPerCta * 32U) void mla_attn_split_kernel(
                 dot = __fmaf_rn(qreg[16], bf16_u16_to_f32(kptr[lane + 16U * 32U]), dot);
                 dot = __fmaf_rn(qreg[17], bf16_u16_to_f32(kptr[lane + 17U * 32U]), dot);
 
-                const float score = warp_sum(dot) * scale;
+                const float score = ::strix::cuda_core::warp_sum_xor(dot) * scale;
                 const float m_new = (score > m) ? score : m;
                 const float alpha = (l > 0.0F) ? ::strix::numeric::declared_exp(m - m_new) : 0.0F;
                 const float p = ::strix::numeric::declared_exp(score - m_new);
@@ -1203,7 +1197,7 @@ __global__ __launch_bounds__(Warps * 32U) void mla_attn_split_multirow_kernel(
                 dot = __fmaf_rn(qreg[16], bf16_u16_to_f32(kptr[lane + 16U * 32U]), dot);
                 dot = __fmaf_rn(qreg[17], bf16_u16_to_f32(kptr[lane + 17U * 32U]), dot);
 
-                const float score = warp_sum(dot) * scale;
+                const float score = ::strix::cuda_core::warp_sum_xor(dot) * scale;
                 const float m_new = (score > m) ? score : m;
                 const float alpha = (l > 0.0F) ? ::strix::numeric::declared_exp(m - m_new) : 0.0F;
                 const float p = ::strix::numeric::declared_exp(score - m_new);
@@ -1447,7 +1441,7 @@ __global__ __launch_bounds__(256) void mla_attn_flash_bf16_kernel(
                 const float m_new = (l_old > 0.0F && m_old > rmax) ? m_old : rmax;
                 const float alpha = (l_old > 0.0F) ? __expf(m_old - m_new) : 0.0F;
                 const float p_val = valid_key ? __expf(score - m_new) : 0.0F;
-                const float rsum = warp_sum(p_val);
+                const float rsum = ::strix::cuda_core::warp_sum_xor(p_val);
                 if (lane == 0U) {
                     s_m[r] = m_new;
                     s_l[r] = l_old * alpha + rsum;
@@ -2036,7 +2030,7 @@ __global__ __launch_bounds__(256, 1) void mla_attn_flash_bf16_v2_kernel(
                     m_reg[idx] = mn;
                     row_init_mask |= (1U << idx);
                     const float p_val = valid_key ? fast_exp2f(score - mn) : 0.0F;
-                    const float rsum = warp_sum(p_val);
+                    const float rsum = ::strix::cuda_core::warp_sum_xor(p_val);
                     if (lane == 0U) {
                         sm.l[r] = has_prev ? __fmaf_rn(sm.l[r], al, rsum) : rsum;
                         sm.alpha[r] = al;
