@@ -52,11 +52,7 @@ private:
     return static_cast<std::uint32_t>(std::ranges::max_element(logits) - logits.begin());
 }
 
-// End-of-context guard of a lane whose speculative route is fixed for its life (the TP pair: the hello agrees it once).
-// The one-node Engine speculates only while `available - length >= rows` (one verify pass of `rows` rows and the
-// drafter's look-ahead fit behind the request's last id); this lane cannot see the request's budget, so it holds each
-// verify window to one row (plain decode, the same ids) once a pass of `rows` rows plus a look-ahead of `rows` would
-// reach the context end. Returns the most rows the lane's next verify may carry (CohortBackend::max_window).
+// Fall back to one row when a full verify pass plus drafter look-ahead would exceed the context.
 [[nodiscard]] constexpr std::uint32_t speculative_window(std::uint64_t position, std::uint32_t rows,
                                                          std::uint64_t context) noexcept {
     return position + 2U * std::uint64_t{rows} <= context ? rows : 1U;

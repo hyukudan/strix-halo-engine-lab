@@ -501,7 +501,13 @@ void check_spec_mtp() {
     CHECK(!skipped && probe.steps == 0U && probe.rewinds == 0U);
     CHECK(strix::spec::probe_verify_step(probe, anchor).has_value());
     CHECK(probe.steps == 2U && probe.rewinds == 2U && probe.token == anchor);
+    strix::spec::BlockConfig pricing;
+    hb::rows::seed_spec_options(oo, seeds.front(), 2);
+    hb::rows::tune_drafter(pricing, oo);
+    CHECK(!oo.verify_ms.empty() && !pricing.fixed_costs);
     hb::rows::seed_spec_options(oo, skipped.value_or(0.0), 2, 0, 0, seeds);
+    hb::rows::tune_drafter(pricing, oo);
+    CHECK(pricing.fixed_costs);
     CHECK(oo.verify_ms == seeds);
     const auto result = hb::rows::spec_decode(seeded, prompt, anchor, n, oo, source);
     CHECK(result.ids == plain);
