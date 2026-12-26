@@ -47,10 +47,10 @@ inline KvVirtualOptions parse_virtual_kv_options(
     KvVirtualOptions defaults, KvVirtualCli cli = {}) {
     auto [ram, disk] = cli;
     if (!ram) {
-        if (const char* value = envcfg::text("STRIX_KV_RAM_GIB")) ram = value;
+        if (const char* value = envcfg::text("STRIX_KV_RAM_GIB"); value && *value) ram = value;
     }
     if (!disk) {
-        if (const char* value = envcfg::text("STRIX_KV_DISK_DIR")) disk = value;
+        if (const char* value = envcfg::text("STRIX_KV_DISK_DIR"); value && *value) disk = value;
     }
     if (ram) {
         if (ram->empty()) throw std::invalid_argument("--kv-ram-gib requires a value");

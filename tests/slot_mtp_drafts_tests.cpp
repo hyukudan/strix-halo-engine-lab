@@ -806,7 +806,32 @@ void lane_state_with_mtp_drafts_over_512() {
 
 }  // namespace
 
+static void row_rule_reuse() {
+    struct Engine : MtpPart {
+        bool slot_state_includes_mtp() const { return true; }
+        void read_f32(const float* src, std::size_t n, float* dst) { std::copy_n(src, n, dst); }
+        void write_f32(float* dst, const float* src, std::size_t n) { std::copy_n(src, n, dst); }
+        void read_mtp_logits(const FakeRows&, std::uint32_t, std::vector<float>&, std::vector<std::uint32_t>&) {
+            throw std::logic_error("sampled rule leaked into greedy draft");
+        }
+    } engine;
+    using Slots = sv::SlotMtpDrafts<Engine, Dev>;
+    Slots slots(engine, 1U, {});
+    const Slots::DraftSnapshot snap{0U, true, std::vector<float>(kH)};
+    const sp::RowRule sampled({.temperature = 1.0F}, 42U);
+    for (bool release : {false, true}) {
+        SB_CHECK(slots.restore_lane_state(0, snap, 1), "initialize draft slot");
+        slots.lane_chain_drafter(0, 7)->set_row_rule(sampled);
+        if (release) slots.release(0);
+        else SB_CHECK(slots.restore_lane_state(0, snap, 1), "restore sampled slot");
+        std::vector<std::uint32_t> ids;
+        slots.lane_chain_drafter(0, 7)->draft({}, 1U, ids);
+        SB_CHECK(ids.size() == 1U, "greedy draft after slot reuse");
+    }
+}
+
 int main() {
+    row_rule_reuse();
     slot_book_contract();
     packed_cohort_drafts_equal_lone();
     serial_cohort_drafts_equal_lone();

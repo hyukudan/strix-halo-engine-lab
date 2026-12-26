@@ -670,9 +670,12 @@ public:
         return drafter_->tap_point() == sp::TargetTapPoint::block_input;
     }
     [[nodiscard]] bool taps(std::uint32_t layer) const noexcept override { return drafter_->taps(layer); }
-    void begin_sequence(std::uint64_t prompt_rows) noexcept override {
+    void set_prompt_floor(std::uint64_t prompt_rows) noexcept {
         const std::uint64_t keep = drafter_->context_rows();
         prompt_floor_ = (drafter_->tap_tail() && keep != 0U && prompt_rows > keep) ? (prompt_rows - keep) : 0U;
+    }
+    void begin_sequence(std::uint64_t prompt_rows) noexcept override {
+        set_prompt_floor(prompt_rows);
         proposer_->begin_sequence();
     }
     void capture(std::uint32_t layer, const void* data, std::uint64_t first_position, std::uint32_t rows,
@@ -771,6 +774,7 @@ public:
     [[nodiscard]] bool tap_block_input() const noexcept override { return true; }
     [[nodiscard]] bool taps(std::uint32_t) const noexcept override { return false; }
     void capture(std::uint32_t, const void*, std::uint64_t, std::uint32_t, unsigned, bool, bool, void*) override {}
+    void set_prompt_floor(std::uint64_t) noexcept {}
     void begin_sequence(std::uint64_t) noexcept override {}
     void commit_through(std::uint64_t) override {}
     void rollback(std::uint64_t) noexcept override {}
@@ -1634,6 +1638,16 @@ private:
                     dflash_->start_request(history);
                     if (end) {
                         if (e_.capacity(scratch.session) < end) {
+                            // reserve_session frees the old rows before allocating their replacement.
+                            const auto current = e_.session_bytes(scratch.session);
+                            const auto required = e_.session_bytes_at(end);
+                            const auto growth = required > current ? required - current : 0U;
+                            const auto margin = std::uint64_t{o_.slot_margin_mib} << 20U;
+                            const auto free = vram().first;
+                            if (free < margin || growth > free - margin) {
+                                dflash_->abandoned();
+                                return;
+                            }
                             try { e_.reserve_session(scratch.session, end); }
                             catch (const std::exception& ex) {
                                 recover_resize(scratch);
@@ -1647,6 +1661,8 @@ private:
                         e_.set_tap_observer(scratch.session, nullptr);
                         taps.active = false;
                     }
+                    // Replay begins a sequence of only end rows. Keep its taps for the remaining prompt.
+                    if (phase == Phase::prefill) dflash_->set_prompt_floor(s.n - 1U);
                     e_.set_tap_observer(s.session, dflash_);
                     dflash_owner_ = &s;
                     return;
@@ -2243,7 +2259,7 @@ private:
         extra += "}";
         st.engine_extra.emplace_back("rtx", extra);
         if (dflash_owner_ == &s) {
-            e_.set_tap_observer(s.session, nullptr);
+            try { e_.set_tap_observer(s.session, nullptr); } catch (...) {}
             dflash_owner_ = nullptr;
             dflash_released_ = &s;
         }

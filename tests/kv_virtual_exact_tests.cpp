@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -46,6 +47,15 @@ std::FILE* temporary() {
 }
 
 void configuration() {
+#ifndef _WIN32
+    check(setenv("STRIX_KV_RAM_GIB", "", 1) == 0 && setenv("STRIX_KV_DISK_DIR", "", 1) == 0,
+          "set empty KV environment");
+    KvVirtualOptions defaults;
+    defaults.kv_ram_gib = 2;
+    defaults.kv_disk_dir = "fallback";
+    const auto inherited = parse_virtual_kv_options(defaults);
+    check(inherited.kv_ram_gib == 2 && inherited.kv_disk_dir == "fallback", "empty environment preserves defaults");
+#endif
     KvVirtualConfig pool{300000, 8192, 2, 2, 4, false, false, 0, {}, {}};
     const auto off = parse_virtual_kv_options({}, {"0", "cache"});
     check(!resolve_virtual_kv(off, pool), "zero budget must leave virtualization off");
