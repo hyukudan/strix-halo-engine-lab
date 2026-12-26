@@ -26,17 +26,23 @@ __global__ void engram_gather_kernel(const std::uint8_t* __restrict__ table, con
 }
 
 // emb[r][k * 256 + j] = round_to_bf16(e4m3(code j) * e8m0(scale j / 32)) of row (r, k).
-template <bool Pdl>
-__global__ void engram_decode_kernel(const std::uint8_t* __restrict__ rows, std::uint32_t n_rows, float* __restrict__ emb) {
-    const std::size_t idx = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+// Indexed=false reads contiguous packed staging (async prefetch); Indexed=true decodes directly
+// from a resident table via ids[row] without materializing an intermediate packed staging buffer.
+template <bool Pdl, bool Indexed>
+__global__ void __launch_bounds__(kPackedElements)
+engram_decode_kernel(const std::uint8_t* __restrict__ src, const std::uint64_t* __restrict__ ids,
+                     std::uint32_t n_rows, float* __restrict__ emb) {
     if constexpr (Pdl) {
         ::strix::cuda_core::pdl_wait();
         ::strix::cuda_core::pdl_trigger();
     }
-    if (idx >= std::size_t{n_rows} * kPackedElements) return;
-    const std::size_t row = idx / kPackedElements, j = idx % kPackedElements;
-    const std::uint8_t* p = rows + row * kPackedBytes;
-    emb[idx] = round_to_bf16(codec::e4m3(p[j]) * codec::e8m0(p[kPackedElements + j / 32U]));
+    const std::uint32_t row = blockIdx.x, j = threadIdx.x;
+    if (row >= n_rows) return;
+    std::uint64_t src_row = row;
+    if constexpr (Indexed) src_row = ids[row];
+    const std::uint8_t* p = src + static_cast<std::size_t>(src_row) * kPackedBytes;
+    const float scale = codec::e8m0(p[kPackedElements + (j >> 5U)]);
+    emb[std::size_t{row} * kPackedElements + j] = round_to_bf16(codec::e4m3(p[j]) * scale);
 }
 
 constexpr std::uint32_t kInjectThreads = 256;
@@ -47,7 +53,8 @@ template <bool Pdl>
 __global__ void __launch_bounds__(kInjectThreads)
 engram_inject_kernel(float* stream, const float* __restrict__ kv, const float* __restrict__ qn, const float* __restrict__ kn,
                      std::uint32_t hidden, float eps, float inv_sqrt_hidden) {
-    __shared__ float part[3][folded_max_chunks];
+    // +1 stride avoids 3-way shared-memory bank conflicts when lanes 0..2 read part[lane][ch] in parallel.
+    __shared__ float part[3][folded_max_chunks + 1U];
     __shared__ float gate_s;
     const std::uint32_t r = blockIdx.x, c = blockIdx.y, lane = threadIdx.x & 31U, warp = threadIdx.x / 32U, warps = blockDim.x / 32U;
     float* h = stream + (std::size_t{r} * 4U + c) * hidden;
@@ -78,14 +85,21 @@ engram_inject_kernel(float* stream, const float* __restrict__ kv, const float* _
         if (lane == 0) { part[0][ch] = a; part[1][ch] = b; part[2][ch] = d; }
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float t[3] = {0.0F, 0.0F, 0.0F};
-        for (int s = 0; s < 3; ++s)
-            for (std::uint32_t ch = 0; ch < chunks; ++ch) t[s] = t[s] + part[s][ch];
-        const float rh = declared_rsqrt(t[0] / static_cast<float>(hidden) + eps);
-        const float rk = declared_rsqrt(t[1] / static_cast<float>(hidden) + eps);
-        const float dot = (t[2] * (rh * rk)) * inv_sqrt_hidden;
-        gate_s = engram_gate_of(dot);
+    if (warp == 0U) {
+        // Distribute the three independent ordered chunk reductions across lanes 0..2,
+        // preserving exact ascending chunk order (ch = 0..chunks-1) for each sum.
+        float sum = 0.0F;
+        if (lane < 3U) {
+            for (std::uint32_t ch = 0; ch < chunks; ++ch) sum = sum + part[lane][ch];
+        }
+        const float val = lane < 2U ? declared_rsqrt(sum / static_cast<float>(hidden) + eps) : sum;
+        const float rh = __shfl_sync(0xffffffffU, val, 0);
+        const float rk = __shfl_sync(0xffffffffU, val, 1);
+        const float t2 = __shfl_sync(0xffffffffU, val, 2);
+        if (lane == 0U) {
+            const float dot = (t2 * (rh * rk)) * inv_sqrt_hidden;
+            gate_s = engram_gate_of(dot);
+        }
     }
     __syncthreads();
     const float g = gate_s;
@@ -136,9 +150,22 @@ cudaError_t gather_e4m3_e8m0_256(const std::uint8_t* table, const std::uint64_t*
 
 cudaError_t decode_e4m3_e8m0_256_bf16(const std::uint8_t* rows, std::uint32_t count, std::size_t values, float* out,
                                      cudaStream_t stream, bool pdl) {
-    const unsigned blocks = static_cast<unsigned>((values + 255U) / 256U);
-    if (pdl) return ::strix::cuda_core::launch_pdl(engram_decode_kernel<true>, blocks, 256, stream, rows, count, out);
-    engram_decode_kernel<false><<<blocks, 256, 0, stream>>>(rows, count, out);
+    const unsigned blocks = static_cast<unsigned>((values + kPackedElements - 1U) / kPackedElements);
+    if (pdl)
+        return ::strix::cuda_core::launch_pdl(engram_decode_kernel<true, false>, blocks, kPackedElements, stream, rows,
+                                              static_cast<const std::uint64_t*>(nullptr), count, out);
+    engram_decode_kernel<false, false><<<blocks, kPackedElements, 0, stream>>>(rows, nullptr, count, out);
+    return cudaGetLastError();
+}
+
+cudaError_t decode_indexed_e4m3_e8m0_256_bf16(const std::uint8_t* table, const std::uint64_t* ids, std::uint32_t count,
+                                             float* out, cudaStream_t stream, bool pdl) {
+    if (count == 0U) return cudaSuccess;
+    if (table == nullptr || ids == nullptr || out == nullptr) return cudaErrorInvalidValue;
+    if (pdl)
+        return ::strix::cuda_core::launch_pdl(engram_decode_kernel<true, true>, count, kPackedElements, stream, table,
+                                              ids, count, out);
+    engram_decode_kernel<false, true><<<count, kPackedElements, 0, stream>>>(table, ids, count, out);
     return cudaGetLastError();
 }
 
