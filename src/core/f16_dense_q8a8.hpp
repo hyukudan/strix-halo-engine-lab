@@ -425,8 +425,8 @@ struct StoreSigmoidGateA8 {
     template <class F> __device__ void run(F&& f) { f(*this); }
     __device__ void close() const {}
 };
-// 32-k stages with kHold load hiding (form 61: 30,720 B LDS -> 2 CTAs/WGP, 0 scratch, overlapped loads).
-inline constexpr unsigned kSigmoidA8Form = kWPacked | kStageA | kColFast | kRows4 | kStage32;
+// 32-k stages with kLate load staging (form 189: 30,720 B LDS, <= 192 VGPRs -> 4 CTAs/WGP, 0 scratch).
+inline constexpr unsigned kSigmoidA8Form = kWPacked | kStageA | kColFast | kRows4 | kStage32 | kLate;
 template <class Exp = ::strix::ops::glu::DeclaredExp, ::strix::ops::glu::Round R = ::strix::ops::glu::Round::bf16>
 __global__ __launch_bounds__(256) void kernel_sigmoid_gate_a8(View v, A8Output dst, const std::uint16_t* gate_bf16) {
     __shared__ LdsOf<16, 8, kSigmoidA8Form> lds;
@@ -960,19 +960,17 @@ struct MultiOut {
 template <unsigned Waves, unsigned Form = 0U> struct MultiCols {
     using WeightSource = ::strix::weight::hip::Q8F16Source;
     static constexpr unsigned kWaves = Waves;
-    MultiIn v;
+    // Per-thread stager weight row resolved once at kernel entry (uniform segment pointers -> 0 private scratch).
+    const std::uint8_t* w_row;
+    const std::int8_t* codes;
+    const float* deltas;
+    std::uint32_t count, x_stride, tile0;
     __device__ __forceinline__ ColumnTile tile(unsigned i) const {
-        const unsigned o = 16U * (v.tile0 + i);
-        return {nullptr, nullptr, 0U, o < v.count};
+        const unsigned o = 16U * (tile0 + i);
+        return {nullptr, nullptr, 0U, o < count};
     }
-    __device__ __forceinline__ const std::uint8_t* stage_at(unsigned tile, unsigned col, unsigned unit) const {
-        const unsigned o0 = 16U * (v.tile0 + tile) + col, o = o0 < v.count ? o0 : v.count - 1U;
-        const std::uint8_t* base = v.w0;
-        unsigned lo = o;
-        if (o >= v.end0) { base = v.w1; lo = o - v.end0; }
-        if (o >= v.end1) { base = v.w2; lo = o - v.end1; }
-        if (o >= v.end2) { base = v.w3; lo = o - v.end2; }
-        return base + static_cast<std::size_t>(lo) * v.row_bytes + v.k_bytes + (unit / 2U) * 34U;
+    __device__ __forceinline__ const std::uint8_t* stage_at(unsigned, unsigned, unsigned unit) const {
+        return w_row + (unit / 2U) * 34U;
     }
     __device__ __forceinline__ WeightSource::StageRaw stage_load(unsigned tile, unsigned col, unsigned unit) const {
         return WeightSource::stage_load(stage_at(tile, col, unit));
@@ -990,7 +988,7 @@ template <unsigned Waves, unsigned Form = 0U> struct MultiCols {
         stage_decode(stage_load(tile, col, unit), nb);
     }
     __device__ __forceinline__ WeightSource::ActivationRaw fragment_load(unsigned row, unsigned unit) const {
-        return WeightSource::activation_load(v.codes, v.deltas, v.x_stride, row, unit);
+        return WeightSource::activation_load(codes, deltas, x_stride, row, unit);
     }
     __device__ __forceinline__ Half16 fragment_half(const WeightSource::ActivationRaw& raw) const {
         return WeightSource::activation_half(raw);
@@ -1014,9 +1012,27 @@ template <unsigned Waves, unsigned Form>
 using MultiColsOf = std::conditional_t<(Form & kStageA) != 0U, StagedCols<MultiGeometryOf<Waves, Form>, Form>,
                                        std::conditional_t<(Form & kRows2) != 0U, MultiRows2Cols<Waves, Form & kWPacked>,
                                                           MultiCols<Waves, Form>>>;
-template <unsigned Waves, unsigned Form> __device__ __forceinline__ MultiColsOf<Waves, Form> multi_cols_of(const MultiIn& v) {
-    MultiColsOf<Waves, Form> c{};
-    c.v = v;
+template <unsigned TC, unsigned Waves, unsigned Form>
+__device__ __forceinline__ MultiColsOf<Waves, Form> multi_cols_of(const MultiIn& v) {
+    using ColsT = MultiColsOf<Waves, Form>;
+    const unsigned tid = threadIdx.x;
+    const unsigned cblock = kColumnFast<ColsT> ? blockIdx.x : blockIdx.y;
+    const unsigned stile = cblock * TC + (tid < 16U * TC ? tid / 16U : 0U);
+    const unsigned o0 = 16U * (v.tile0 + stile) + (tid & 15U);
+    const unsigned o = o0 < v.count ? o0 : v.count - 1U;
+    // Uniform segment bases prevent LLVM from folding pointer selects into an indexed alloca load of MultiIn.
+    const std::uint8_t* base = f16_dense_tall::detail::uniform(v.w0);
+    unsigned lo = o;
+    if (o >= v.end0) { base = f16_dense_tall::detail::uniform(v.w1); lo = o - v.end0; }
+    if (o >= v.end1) { base = f16_dense_tall::detail::uniform(v.w2); lo = o - v.end1; }
+    if (o >= v.end2) { base = f16_dense_tall::detail::uniform(v.w3); lo = o - v.end2; }
+    ColsT c{};
+    c.w_row = base + static_cast<std::size_t>(lo) * v.row_bytes + v.k_bytes;
+    c.codes = v.codes;
+    c.deltas = v.deltas;
+    c.count = v.count;
+    c.x_stride = v.x_stride;
+    c.tile0 = v.tile0;
     return c;
 }
 
@@ -1052,7 +1068,7 @@ template <bool RoundBf16> struct StoreMulti {
 template <unsigned TC, unsigned Waves, unsigned Form, bool RoundBf16>
 __global__ __launch_bounds__(32 * Waves) void kernel_multi(MultiIn in_v, MultiOut out_v, unsigned in_k, unsigned rows) {
     __shared__ LdsOf<TC, Waves, Form> lds;
-    core<TC>(nullptr, in_k, rows, multi_cols_of<Waves, Form>(in_v), lds, StoreMulti<RoundBf16>{out_v});
+    core<TC>(nullptr, in_k, rows, multi_cols_of<TC, Waves, Form>(in_v), lds, StoreMulti<RoundBf16>{out_v});
 }
 
 inline bool supported_multi(const MultiView& v) {

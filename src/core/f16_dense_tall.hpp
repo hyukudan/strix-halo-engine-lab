@@ -470,10 +470,11 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     [[maybe_unused]] std::uint32_t (*lda)[StageK / 2U + 4U] = nullptr;
     [[maybe_unused]] unsigned sa_row = 0U, sa_unit = 0U, sa_xr = 0U, la_row = 0U;
     if constexpr (StageA) {
-        static_assert(ColsFragmentSplit<Cols> && !Panel && !ColsHiLo<Cols> && (StageK == 64U || (StageK == 32U && ColsStageHalf<Cols>)));
+        static_assert(ColsFragmentSplit<Cols> && !Panel && !ColsHiLo<Cols> && CtaRows % 64U == 0U &&
+                      (StageK == 64U || (StageK == 32U && ColsStageHalf<Cols>)));
         lda = static_cast<StorageA<TC, CtaRows, StageK>&>(lds).a;
         sa_row = tid % CtaRows;
-        sa_unit = (kStageUnits / 2U) * (tid / CtaRows);  // 64-k stage: units 0 or 2 (and + 1); 32-k stage: unit 0 or 1
+        sa_unit = detail::uni((kStageUnits / 2U) * (tid / CtaRows));  // wave-uniform: 64-k stage 0/2, 32-k stage 0/1
         sa_xr = rblock * CtaRows + sa_row < nr ? rblock * CtaRows + sa_row : 0U;  // the in-register path's row rule
         la_row = (wave / Groups) * (16U * RowTiles) + c;                          // the lane's row inside the A stage
     }
@@ -641,19 +642,28 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
                 detail::sched_fence();
                 multiply_stage(u0, more);
                 if constexpr (LateLoads) {  // the same loads, issued after the WMMAs (kStageLate)
+                    static_assert(16U * TC == 32U * kCtaWaves<Cols>, "kStageLate expects every CTA thread to stage");
                     detail::sched_fence();
-                    if (stager && more) sraw = cols.stage_half_load(stile, tid & 15U, u0 + kStageUnits);
-                    if (more) sa_r0 = cols.fragment_load(sa_xr, u0 + kStageUnits + sa_unit);
-                }
-                if constexpr (HalfStage) {
-                    cols.stage_half_decode(sraw, nb);
-                } else if constexpr (ColsStageSplit<Cols>) {
-                    if constexpr (DecodeAlways) cols.stage_decode(sraw, nb);
-                    else if (stager && more) cols.stage_decode(sraw, nb);
-                }
-                if constexpr (StageA) {
-                    sa_h0 = cols.fragment_half(sa_r0);
-                    if constexpr (!HalfStage) sa_h1 = cols.fragment_half(sa_r1);
+                    // Local raw values (not loop-carried sraw) keep the 9-VGPR weight buffer out of the WMMA live set.
+                    // Branchless un re-issues u0 on the last stage (in-bounds, cached, never stored) so weight and A8
+                    // loads issue together in one burst before any s_waitcnt/decode; inner unrolled stages are always < units.
+                    const unsigned un = (s + 1U < kPanelUnits / kStageUnits || more) ? u0 + kStageUnits : u0;
+                    const auto late_sraw = cols.stage_half_load(stile, tid & 15U, un);
+                    const auto late_sa_r0 = cols.fragment_load(sa_xr, un + sa_unit);
+                    detail::sched_fence();
+                    cols.stage_half_decode(late_sraw, nb);
+                    sa_h0 = cols.fragment_half(late_sa_r0);
+                } else {
+                    if constexpr (HalfStage) {
+                        cols.stage_half_decode(sraw, nb);
+                    } else if constexpr (ColsStageSplit<Cols>) {
+                        if constexpr (DecodeAlways) cols.stage_decode(sraw, nb);
+                        else if (stager && more) cols.stage_decode(sraw, nb);
+                    }
+                    if constexpr (StageA) {
+                        sa_h0 = cols.fragment_half(sa_r0);
+                        if constexpr (!HalfStage) sa_h1 = cols.fragment_half(sa_r1);
+                    }
                 }
             }
         }
