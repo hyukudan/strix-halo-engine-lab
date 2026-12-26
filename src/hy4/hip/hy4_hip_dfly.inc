@@ -371,7 +371,10 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     if (!df.has_own_lm_head && head_q8 != nullptr) df.rank_head = head_q8;
     else {
         const auto& tw = df.has_own_lm_head ? t("dfly.lm_head") : t("output.weight");
-        if (tw.type == 8U) df.rank_head = tw.p;
+        if (tw.type == 8U) {
+            df.rank_head = tw.p;
+            df.private_rank_head = df.has_own_lm_head;
+        }
         else {
             if (tw.type != 30U || tw.dims.size() != 2U || tw.dims[0] % 32U) throw std::runtime_error("hy4 dfly: BF16 [K % 32] head");
             const auto K = static_cast<std::uint32_t>(tw.dims[0]), N = static_cast<std::uint32_t>(tw.dims[1]);

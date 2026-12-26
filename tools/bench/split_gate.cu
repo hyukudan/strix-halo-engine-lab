@@ -1,3 +1,4 @@
+#include "attn_core/split_gate.hpp"
 #include "strix/exec/gqa_step_device.hpp"
 #include <cmath>
 #include <cstdio>
@@ -26,13 +27,13 @@ void run(unsigned length, unsigned rows, unsigned heads, unsigned window) {
     auto x=upload(q), gate=upload(q);
     auto k=upload(cache);
     auto start=upload<unsigned>({length-rows});
-    auto workspace=upload(std::vector<float>(rows*heads*op::gate_workspace));
+    auto workspace=upload(std::vector<float>(rows*heads*strix::attn_core::split_decode::gate_workspace));
     hipEvent_t a{},b{};
     check(hipEventCreate(&a));
     check(hipEventCreate(&b));
     auto measure=[&](bool split) {
         auto launch=[&] {
-            if (split) op::split_gate(x,gate,k,start,capacity,window,heads,kv,rows,workspace,nullptr);
+            if (split) strix::attn_core::split_decode::split_gate(x,gate,k,start,capacity,window,heads,kv,rows,workspace,nullptr);
             else if (rows==16)
                 op::causal_gate<4,4><<<heads,128>>>(x,gate,k,start,capacity,window,heads,kv);
             else op::causal_gate<<<dim3(heads,rows),32>>>(x,gate,k,start,capacity,window,heads,kv);

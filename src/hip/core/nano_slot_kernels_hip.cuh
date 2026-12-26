@@ -303,7 +303,7 @@ __global__ void attn_decode_mqa_multislot_dev_kernel(const std::uint8_t *__restr
             }
             return;
         }
-        strix::attn_core::split_decode::online_e4m3_256<false>(kv, kv_scales, q, out, 0U, n, inv_sqrt_d);
+        strix::attn_core::split_decode::online_e4m3_256<false>(kv, kv_scales, q, out, 0U, n, inv_sqrt_d, s_m, s_l, s_o);
         return;
     }
 

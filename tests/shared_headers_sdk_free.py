@@ -114,6 +114,8 @@ NATIVE_HEADERS = {
     "src/attn_core/dense_decode.hpp",
     "src/attn_core/shadow_kv_read.hpp",
     "src/attn_core/split_decode.hpp",
+    "src/attn_core/split_decode_e4m3.cuh",
+    "src/attn_core/split_gate.hpp",
     "src/attn_core/tagged_block_attention.hpp",
     "src/attn_core/dense_decode_flash.hpp",
     "src/attn_core/dense_flash_prefill.hpp",

@@ -10,7 +10,9 @@ namespace strix::attn_core::split_decode {
 template<bool Partial>
 __device__ __forceinline__ void online_e4m3_256(
     const std::uint8_t* kv, const float* kv_scales, const float* q, float* out,
-    unsigned begin, unsigned end, float inv_sqrt_d, float* maximum = nullptr, float* mass = nullptr) {
+    unsigned begin, unsigned end, float inv_sqrt_d,
+    float* s_m, float* s_l, float (*s_o)[256],
+    float* maximum = nullptr, float* mass = nullptr) {
     namespace sf = ::strix::weight::scalar_float;
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
     float qv[8], ov[8]{};
@@ -55,7 +57,6 @@ __device__ __forceinline__ void online_e4m3_256(
         l_sum = l_sum * alpha + beta;
         m_max = new_max;
     }
-    __shared__ float s_m[8], s_l[8], s_o[8][256];
     if (lane == 0) { s_m[wid] = m_max; s_l[wid] = l_sum; }
 #pragma unroll
     for (int k = 0; k < 8; ++k) s_o[wid][lane + k * 32U] = ov[k];
@@ -84,6 +85,14 @@ __device__ __forceinline__ void online_e4m3_256(
 #pragma unroll
         for (int k = 0; k < 8; ++k) out[lane + k * 32U] = Partial ? go[k] : go[k] / gl;
     }
+}
+
+template<bool Partial>
+__device__ __forceinline__ void online_e4m3_256(
+    const std::uint8_t* kv, const float* kv_scales, const float* q, float* out,
+    unsigned begin, unsigned end, float inv_sqrt_d, float* maximum = nullptr, float* mass = nullptr) {
+    __shared__ float s_m[8], s_l[8], s_o[8][256];
+    online_e4m3_256<Partial>(kv, kv_scales, q, out, begin, end, inv_sqrt_d, s_m, s_l, s_o, maximum, mass);
 }
 
 }  // namespace strix::attn_core::split_decode
