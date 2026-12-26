@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include "strix/weight/formats/packed_four_tile.hpp"
 
 namespace strix::weight {
@@ -173,6 +174,11 @@ inline void launch_quantized_fractional_fragments(const float* x, float* packed,
         x, packed, lpeaks, remote_peaks, width, rows);
 }
 
+enum class FractionalWmmaEpilogue : unsigned char {
+    fp32 = 0,
+    pack_bf16 = 1,
+};
+
 // Algebraic group-scaled INT4 WMMA:
 //   sum(x * ((q + offset) * scale))
 //     = scale * (sum(x * (q + 16)) + (offset - 16) * sum(x))
@@ -180,11 +186,17 @@ inline void launch_quantized_fractional_fragments(const float* x, float* packed,
 // shift + mask + OR 0x4C004C00 with no LUT or byte-plane permutes.
 // Grid maps blockIdx.x to row panels and blockIdx.y to column tiles so
 // co-scheduled row blocks share weight lines in MALL/L2.
-template<unsigned Panels=1, unsigned Waves=1, bool MultiPart=false, bool Tail=true, bool Accumulate=false>
+// When Epilogue == pack_bf16, adjacent even/odd column lanes in each row are
+// packed directly into little-endian BF16 pairs in `output` (half as many
+// 32-bit words as FP32 output), eliminating a separate BF16 pack pass.
+template<unsigned Panels=1, unsigned Waves=1, bool MultiPart=false, bool Tail=true, bool Accumulate=false,
+         FractionalWmmaEpilogue Epilogue=FractionalWmmaEpilogue::fp32>
 __global__ void fractional_wmma(const unsigned* codes, const __half* scales,
                                 const __half* offsets, const float* input, float* output,
                                 unsigned width, unsigned rows, unsigned parts, bool round,
                                 unsigned part_idx=0) {
+    static_assert(!(Epilogue == FractionalWmmaEpilogue::pack_bf16 && Accumulate),
+                  "packed BF16 epilogue cannot accumulate into an FP32 output buffer");
 #if defined(__gfx1151__)
     using Fragment = _Float16 __attribute__((ext_vector_type(16)));
     using Acc = float __attribute__((ext_vector_type(8)));
@@ -315,23 +327,56 @@ __global__ void fractional_wmma(const unsigned* codes, const __half* scales,
             for (unsigned m = 0; m < Panels; ++m) total[m] += sum[m];
         }
     }
+    if constexpr (Epilogue == FractionalWmmaEpilogue::pack_bf16) {
+        (void)round;
+        // Within a half-wave (16 lanes, fixed half_id), all lanes share the
+        // same row r, and adjacent lanes (2k, 2k+1) hold columns (col, col+1).
+        // __shfl_xor(..., 1, 16) pairs (2k, 2k+1) in both Wave32 and Wave64
+        // before any Tail predicate so both partner lanes remain active.
+        auto* const out_u32 = reinterpret_cast<unsigned*>(output);
+        const std::size_t half_n = n >> 1;
+        const unsigned col_pair = col >> 1;
 #pragma unroll
-    for (unsigned m = 0; m < Panels; ++m) {
+        for (unsigned m = 0; m < Panels; ++m) {
+            unsigned packed[8];
 #pragma unroll
-        for (unsigned i = 0; i < 8; ++i) {
-            const unsigned r = first + 16 * m + 2 * i + half_id;
-            if constexpr (!Tail) {
-                const float result = Accumulate ? (output[r * n + col] + total[m][i]) : total[m][i];
-                output[r * n + col] = round ? scalar_float::bf16_round(result) : result;
-            } else if (r < rows) {
-                const float result = Accumulate ? (output[r * n + col] + total[m][i]) : total[m][i];
-                output[r * n + col] = round ? scalar_float::bf16_round(result) : result;
+            for (unsigned i = 0; i < 8; ++i) {
+                const unsigned lo = static_cast<unsigned>(scalar_float::bf16_encode(total[m][i]));
+                const unsigned hi = static_cast<unsigned>(__shfl_xor(static_cast<int>(lo), 1, 16));
+                packed[i] = lo | (hi << 16U);
+            }
+            if ((lane & 1U) == 0U) {
+#pragma unroll
+                for (unsigned i = 0; i < 8; ++i) {
+                    const unsigned r = first + 16 * m + 2 * i + half_id;
+                    if constexpr (!Tail) {
+                        out_u32[std::size_t{r} * half_n + col_pair] = packed[i];
+                    } else if (r < rows) {
+                        out_u32[std::size_t{r} * half_n + col_pair] = packed[i];
+                    }
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (unsigned m = 0; m < Panels; ++m) {
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                const unsigned r = first + 16 * m + 2 * i + half_id;
+                if constexpr (!Tail) {
+                    const float result = Accumulate ? (output[r * n + col] + total[m][i]) : total[m][i];
+                    output[r * n + col] = round ? scalar_float::bf16_round(result) : result;
+                } else if (r < rows) {
+                    const float result = Accumulate ? (output[r * n + col] + total[m][i]) : total[m][i];
+                    output[r * n + col] = round ? scalar_float::bf16_round(result) : result;
+                }
             }
         }
     }
 #endif
 }
 
+template<FractionalWmmaEpilogue Epilogue = FractionalWmmaEpilogue::fp32>
 inline void launch_fractional_wmma(const unsigned* codes, const __half* scales,
         const __half* offsets, const float* input, float* output, unsigned width,
         unsigned rows, unsigned parts, bool round, unsigned n, hipStream_t stream) {
@@ -340,50 +385,54 @@ inline void launch_fractional_wmma(const unsigned* codes, const __half* scales,
         const bool tail = (rows % (16 * M)) != 0;
         if (parts == 1) {
             if (!tail)
-                fractional_wmma<M, 4, false, false><<<grid, 128, 0, stream>>>(
+                fractional_wmma<M, 4, false, false, false, Epilogue><<<grid, 128, 0, stream>>>(
                     codes, scales, offsets, input, output, width, rows, parts, round);
             else
-                fractional_wmma<M, 4, false, true><<<grid, 128, 0, stream>>>(
+                fractional_wmma<M, 4, false, true, false, Epilogue><<<grid, 128, 0, stream>>>(
                     codes, scales, offsets, input, output, width, rows, parts, round);
         } else {
             if (!tail)
-                fractional_wmma<M, 4, true, false><<<grid, 128, 0, stream>>>(
+                fractional_wmma<M, 4, true, false, false, Epilogue><<<grid, 128, 0, stream>>>(
                     codes, scales, offsets, input, output, width, rows, parts, round);
             else
-                fractional_wmma<M, 4, true, true><<<grid, 128, 0, stream>>>(
+                fractional_wmma<M, 4, true, true, false, Epilogue><<<grid, 128, 0, stream>>>(
                     codes, scales, offsets, input, output, width, rows, parts, round);
         }
     };
     if (rows >= 128 && parts == 1) {
         if (n <= 256) {
             if ((rows % 128) == 0 && rows >= 512) {
-                fractional_wmma<4, 1, false, false, false><<<dim3(rows / 64, n / 16), 32, 0, stream>>>(
+                fractional_wmma<4, 1, false, false, false, Epilogue><<<dim3(rows / 64, n / 16), 32, 0, stream>>>(
                     codes, scales, offsets, input, output, width, rows, 1, round, 0);
             } else if ((rows % 32) == 0) {
-                fractional_wmma<2, 1, false, false, false><<<dim3(rows / 32, n / 16), 32, 0, stream>>>(
+                fractional_wmma<2, 1, false, false, false, Epilogue><<<dim3(rows / 32, n / 16), 32, 0, stream>>>(
                     codes, scales, offsets, input, output, width, rows, 1, round, 0);
             } else {
-                fractional_wmma<2, 1, false, true, false><<<dim3((rows + 31) / 32, n / 16), 32, 0, stream>>>(
+                fractional_wmma<2, 1, false, true, false, Epilogue><<<dim3((rows + 31) / 32, n / 16), 32, 0, stream>>>(
                     codes, scales, offsets, input, output, width, rows, 1, round, 0);
             }
         } else if ((rows % 128) == 0) {
-            fractional_wmma<8, 4, false, false, false><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
+            fractional_wmma<8, 4, false, false, false, Epilogue><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
                 codes, scales, offsets, input, output, width, rows, 1, round, 0);
         } else {
-            fractional_wmma<8, 4, false, true, false><<<dim3((rows + 127) / 128, n / 64), 128, 0, stream>>>(
+            fractional_wmma<8, 4, false, true, false, Epilogue><<<dim3((rows + 127) / 128, n / 64), 128, 0, stream>>>(
                 codes, scales, offsets, input, output, width, rows, 1, round, 0);
         }
     } else if (rows >= 128 && parts == 2) {
-        if ((rows % 128) == 0) {
-            fractional_wmma<8, 4, false, false, false><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
-                codes, scales, offsets, input, output, width, rows, 2, false, 0);
-            fractional_wmma<8, 4, false, false, true><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
-                codes, scales, offsets, input, output, width, rows, 2, round, 1);
+        if constexpr (Epilogue == FractionalWmmaEpilogue::fp32) {
+            if ((rows % 128) == 0) {
+                fractional_wmma<8, 4, false, false, false, Epilogue><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
+                    codes, scales, offsets, input, output, width, rows, 2, false, 0);
+                fractional_wmma<8, 4, false, false, true, Epilogue><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
+                    codes, scales, offsets, input, output, width, rows, 2, round, 1);
+            } else {
+                fractional_wmma<8, 4, false, true, false, Epilogue><<<dim3((rows + 127) / 128, n / 64), 128, 0, stream>>>(
+                    codes, scales, offsets, input, output, width, rows, 2, false, 0);
+                fractional_wmma<8, 4, false, true, true, Epilogue><<<dim3((rows + 127) / 128, n / 64), 128, 0, stream>>>(
+                    codes, scales, offsets, input, output, width, rows, 2, round, 1);
+            }
         } else {
-            fractional_wmma<8, 4, false, true, false><<<dim3((rows + 127) / 128, n / 64), 128, 0, stream>>>(
-                codes, scales, offsets, input, output, width, rows, 2, false, 0);
-            fractional_wmma<8, 4, false, true, true><<<dim3((rows + 127) / 128, n / 64), 128, 0, stream>>>(
-                codes, scales, offsets, input, output, width, rows, 2, round, 1);
+            launch.template operator()<4>();
         }
     } else if (rows > 32) {
         launch.template operator()<4>();
@@ -393,5 +442,12 @@ inline void launch_fractional_wmma(const unsigned* codes, const __half* scales,
     } else {
         launch.template operator()<1>();
     }
+}
+
+inline void launch_fractional_wmma_packed_bf16(const unsigned* codes, const __half* scales,
+        const __half* offsets, const float* input, float* output, unsigned width,
+        unsigned rows, unsigned parts, unsigned n, hipStream_t stream) {
+    launch_fractional_wmma<FractionalWmmaEpilogue::pack_bf16>(
+        codes, scales, offsets, input, output, width, rows, parts, false, n, stream);
 }
 } // namespace strix::weight
