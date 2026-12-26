@@ -3473,6 +3473,7 @@ struct Hy4CudaForward::Impl {
 
             i4::MoeBindings mb{};
             mb.input = z;
+            mb.input_bf16_exact = true;  // linear_q8_multi above requests round_bf16 for z.
             if (lw.ffn_gate_up_exps != nullptr) {
                 mb.gate = static_cast<const std::uint8_t*>(lw.ffn_gate_up_exps->data);
                 mb.up = nullptr;
