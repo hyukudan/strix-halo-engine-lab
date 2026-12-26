@@ -2,6 +2,7 @@
 // and scaled confidence input assembly. Compiled with --fmad=false --prec-div=true --prec-sqrt=true --ftz=false.
 
 #include "block_chain.cuh"
+#include "int4_unpack.cuh"
 
 #include "strix/numeric/declared.hpp"
 #include "strix/weight/formats/int4_g128.hpp"
@@ -56,26 +57,17 @@ constexpr unsigned blocks_for(std::size_t n) noexcept {
     return static_cast<unsigned>((n + 255U) / 256U);
 }
 
-// Exact IEEE binary32 magic-bias unpack + FMA dot of 8 offset-8 4-bit nibbles (q = nibble - 8 in [-8, +7]).
-__device__ __forceinline__ float dot8_nibble_f32(std::uint32_t packed, float4 x0, float4 x1) {
-    constexpr float kBias = 8388616.0F;
-    const float q0 = __fsub_rn(__uint_as_float(0x4B000000U | (packed & 0xFU)), kBias);
-    const float q1 = __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> 4U) & 0xFU)), kBias);
-    const float q2 = __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> 8U) & 0xFU)), kBias);
-    const float q3 = __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> 12U) & 0xFU)), kBias);
-    const float q4 = __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> 16U) & 0xFU)), kBias);
-    const float q5 = __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> 20U) & 0xFU)), kBias);
-    const float q6 = __fsub_rn(__uint_as_float(0x4B000000U | ((packed >> 24U) & 0xFU)), kBias);
-    const float q7 = __fsub_rn(__uint_as_float(0x4B000000U | (packed >> 28U)), kBias);
-    float s = __fmul_rn(q0, x0.x);
-    s = __fmaf_rn(q1, x0.y, s);
-    s = __fmaf_rn(q2, x0.z, s);
-    s = __fmaf_rn(q3, x0.w, s);
-    s = __fmaf_rn(q4, x1.x, s);
-    s = __fmaf_rn(q5, x1.y, s);
-    s = __fmaf_rn(q6, x1.z, s);
-    s = __fmaf_rn(q7, x1.w, s);
-    return s;
+using int4_detail::dot8_nibble_f32;
+
+// A 68-byte group rotates payload alignment by four bytes each row.
+// Adjacent quartets consume consecutive vectors without crossing the payload.
+__device__ __forceinline__ unsigned load_int4_word(const std::uint8_t* blk, unsigned lane) {
+    const auto* payload = blk + sizeof(float);
+    if ((reinterpret_cast<std::uintptr_t>(payload) & 15U) == 0U) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(payload) + lane / 4U);
+        return (lane & 2U) ? ((lane & 1U) ? v.w : v.z) : ((lane & 1U) ? v.y : v.x);
+    }
+    return __ldg(reinterpret_cast<const unsigned*>(payload) + lane);
 }
 
 __device__ __forceinline__ ::strix::head_argmax::Pick merge_shfl_xor(::strix::head_argmax::Pick p, unsigned d) {
@@ -155,9 +147,9 @@ __global__ __launch_bounds__(256) void full_vocab_lc_argmax_partials_kernel(
                 const std::uint8_t* const blk0 = lc_out + static_cast<std::size_t>(row) * row_stride;
                 const std::uint8_t* const blk1 = lc_out + static_cast<std::size_t>(row + grid_rows) * row_stride;
                 const float sc0 = __ldg(reinterpret_cast<const float*>(blk0));
-                const std::uint32_t w0 = __ldg(reinterpret_cast<const std::uint32_t*>(blk0 + 4U) + lane);
+                const std::uint32_t w0 = load_int4_word(blk0, lane);
                 const float sc1 = __ldg(reinterpret_cast<const float*>(blk1));
-                const std::uint32_t w1 = __ldg(reinterpret_cast<const std::uint32_t*>(blk1 + 4U) + lane);
+                const std::uint32_t w1 = load_int4_word(blk1, lane);
                 float a0 = __fmul_rn(dot8_nibble_f32(w0, x0, x1), sc0);
                 float a1 = __fmul_rn(dot8_nibble_f32(w1, x0, x1), sc1);
                 a0 = __fadd_rn(a0, __shfl_down_sync(half_mask, a0, 8U, 16));
@@ -189,7 +181,7 @@ __global__ __launch_bounds__(256) void full_vocab_lc_argmax_partials_kernel(
             for (; row < vocab; row += grid_rows) {
                 const std::uint8_t* const blk = lc_out + static_cast<std::size_t>(row) * row_stride;
                 const float sc = __ldg(reinterpret_cast<const float*>(blk));
-                const std::uint32_t w = __ldg(reinterpret_cast<const std::uint32_t*>(blk + 4U) + lane);
+                const std::uint32_t w = load_int4_word(blk, lane);
                 float a = __fmul_rn(dot8_nibble_f32(w, x0, x1), sc);
                 a = __fadd_rn(a, __shfl_down_sync(half_mask, a, 8U, 16));
                 a = __fadd_rn(a, __shfl_down_sync(half_mask, a, 4U, 16));
@@ -217,7 +209,7 @@ __global__ __launch_bounds__(256) void full_vocab_lc_argmax_partials_kernel(
                     std::uint32_t word;
                     if (aligned4) {
                         scale = __ldg(reinterpret_cast<const float*>(blk));
-                        word = __ldg(reinterpret_cast<const std::uint32_t*>(blk + 4U) + lane);
+                        word = load_int4_word(blk, lane);
                     } else {
                         const std::uint32_t scale_bits =
                             static_cast<std::uint32_t>(blk[0]) | (static_cast<std::uint32_t>(blk[1]) << 8U) |
