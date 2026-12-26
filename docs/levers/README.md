@@ -1431,6 +1431,7 @@ Removal candidates, not proven dead.
 | `STRIX_HTTP_SLOT_TIMING` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HTTP_SPARE_SLOTS` | flag | on | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_HY4_CUDA_GRAPHS` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_HY4_CUDA_NVFP4_DENSE` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_HY4_DECODE_IU4` | text | site | profile | `models/hy4.1-flash-int4.toml` |
 | `STRIX_HY4_DECODE_Q6` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_HY4_DFLY_CONFIDENCE` | flag | site | unclassified | **UNDOCUMENTED** |
