@@ -85,6 +85,8 @@ struct DeviceTensor {
     std::uint32_t ggml_type = 0;
     std::vector<std::uint64_t> dims;
     std::uint64_t byte_size = 0;
+    const void* nvfp4_data = nullptr;
+    float nvfp4_scale = 1.0f;
 };
 
 // Direct device pointer bindings for global trunk tensors.
@@ -286,6 +288,8 @@ struct LoadSummary {
     EncodingStats dfly;
 
     // Arena accounting.
+    std::size_t nvfp4_workspace_bytes = 0;
+    std::uint64_t nvfp4_dense_bytes = 0;
     std::uint64_t trunk_requested_bytes = 0;
     std::uint64_t trunk_allocated_bytes = 0;
     std::size_t trunk_slabs = 0;
@@ -398,6 +402,7 @@ struct EngramSmokeReport {
 };
 
 struct LoaderOptions {
+    bool nvfp4_dense = false;
     std::filesystem::path checkpoint_path;
     std::filesystem::path dfly_shard;  // Optional: auto-discovered from model.safetensors.index.json when empty.
     dfly::PackFormat dfly_format = dfly::PackFormat::q8_0;
@@ -513,6 +518,7 @@ private:
     std::optional<HfCheckpointAssets> hf_assets_;
     std::string source_identity_;
     DeviceArena trunk_arena_;
+    DeviceArena nvfp4_arena_;
     DeviceArena dfly_arena_;
     std::unordered_map<std::string, DeviceTensor> tensors_;
     Hy4CudaGlobalWeights globals_{};

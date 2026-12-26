@@ -13,6 +13,11 @@
 #include "strix/weight/shard_name.hpp"
 
 #include <cuda_runtime.h>
+#ifdef STRIX_HY4_CUDA_CORE
+#include "strix/cuda_core/nvfp4.hpp"
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -52,6 +57,11 @@
 
 namespace strix::hy4::cuda_backend {
 namespace {
+
+#ifdef STRIX_HY4_CUDA_CORE
+namespace cc = ::strix::cuda_core;
+#include "cuda/core/dense/q8_0_to_bf16.inc"
+#endif
 
 struct NvmlMemInfo {
     std::uint64_t total = 0;
@@ -1320,12 +1330,76 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
     }
     if (first_error) std::rethrow_exception(first_error);
 
+    if (options.nvfp4_dense) {
+#ifdef STRIX_HY4_CUDA_CORE
+        if (!cc::nvfp4_supported())
+            throw std::runtime_error("Hy4 NVFP4 dense requires a native CUDA image and matching device");
+        std::vector<DeviceTensor*> compact;
+        std::vector<std::uint64_t> tile_sizes;
+        std::size_t scratch_bytes = 0;
+        // Same trunk roles as kTurboDecodeQ6Set. Keep original operands for prefill.
+        for (std::uint32_t layer = 0; layer < active_layers; ++layer) {
+            for (const auto* role : {"attn_gate", "attn_output", "attn_q_a", "attn_q_b", "attn_kv_a_mqa",
+                                     "indexer.attn_k", "indexer.attn_q_b", "ffn_gate_shexp", "ffn_up_shexp",
+                                     "ffn_down_shexp", "ffn_routed_up", "ffn_routed_down"}) {
+                const auto it = out->tensors_.find(blk(layer, role) + ".weight");
+                if (it == out->tensors_.end()) continue;
+                auto& t = it->second;
+                if (t.dims.size() != 2 || t.dims[0] > UINT32_MAX || t.dims[1] > UINT32_MAX) continue;
+                const auto in = static_cast<std::uint32_t>(t.dims[0]);
+                const auto rows = static_cast<std::uint32_t>(t.dims[1]);
+                if (!in || !rows || !cc::nvfp4_shape_ok(rows, in)) continue;
+                const auto enc = resolve_head_encoding(t.encoding, t.ggml_type);
+                if (enc != TensorEncoding::q8_0 && enc != TensorEncoding::bf16) continue;
+                const auto n = std::size_t{rows} * in;
+                const bool q8 = enc == TensorEncoding::q8_0;
+                if (t.byte_size != (q8 ? n / 32 * 34 : n * 2))
+                    throw std::runtime_error("Hy4 NVFP4 dense size mismatch: " + t.name);
+                if (q8) scratch_bytes = std::max(scratch_bytes, n * 2);
+                compact.push_back(&t);
+                tile_sizes.push_back(cc::nvfp4_bytes(rows, in));
+                // Four simultaneous split-K jobs, eight activation rows each.
+                sum.nvfp4_workspace_bytes = std::max(sum.nvfp4_workspace_bytes,
+                    4 * sizeof(float) * 8 * rows * cc::nvfp4_split_k(rows, in));
+            }
+        }
+        if (compact.empty()) throw std::runtime_error("Hy4 NVFP4 dense found no eligible weights");
+        auto& arena = out->nvfp4_arena_;
+        const auto tiles = arena.plan(tile_sizes, options.max_slab_bytes, 256ULL);
+        arena.commit();
+        cc::UniqueHandle<void*, cudaFree> scratch;
+        if (scratch_bytes) cuda_check(cudaMalloc(scratch.put(), scratch_bytes), "NVFP4 BF16 scratch");
+        for (std::size_t i = 0; i < compact.size(); ++i) {
+            auto& t = *compact[i];
+            const void* src = t.data;
+            if (resolve_head_encoding(t.encoding, t.ggml_type) == TensorEncoding::q8_0) {
+                const auto blocks = t.byte_size / 34;
+                dequant_q8_0_to_bf16_kernel<<<static_cast<unsigned>((blocks + 7) / 8), 256>>>(
+                    static_cast<const std::uint8_t*>(src), static_cast<__nv_bfloat16*>(scratch.get()), blocks);
+                cuda_check(cudaGetLastError(), "NVFP4 Q8_0 to BF16");
+                src = scratch.get();
+            }
+            void* dst = arena.resolve(tiles[i]);
+            cuda_check(cc::nvfp4_quantize_bf16(src, static_cast<std::uint32_t>(t.dims[1]),
+                       static_cast<std::uint32_t>(t.dims[0]), dst, &t.nvfp4_scale, nullptr), "NVFP4 dense pack");
+            t.nvfp4_data = dst;
+        }
+        cuda_check(cudaStreamSynchronize(nullptr), "NVFP4 dense ready");
+        sum.nvfp4_dense_bytes = arena.requested_bytes();
+        sum.trunk_allocated_bytes += arena.allocated_bytes();
+        sum.trunk_slabs += arena.slab_count();
+#else
+        throw std::runtime_error("Hy4 NVFP4 dense requires CUDA core");
+#endif
+    }
+
     const auto t_trunk1 = std::chrono::steady_clock::now();
     sum.trunk_load_seconds = std::chrono::duration<double>(t_trunk1 - t_trunk0).count();
     if (sum.trunk_load_seconds > 0.0) {
         sum.trunk_gb_per_s = static_cast<double>(sum.trunk_requested_bytes) / (1e9 * sum.trunk_load_seconds);
     }
 
+    sum.trunk_requested_bytes += sum.nvfp4_dense_bytes;
     cuda_check(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo after trunk");
     sum.vram_free_after_trunk = static_cast<std::uint64_t>(free_b);
     sum.vram_free_after_dfly = sum.vram_free_after_trunk;

@@ -16,6 +16,7 @@
 #include "strix/attn/group_indexer.hpp"
 #include "strix/cuda/core/dense.hpp"
 #include "strix/cuda_core/dense.hpp"
+#include "strix/cuda_core/nvfp4.hpp"
 #include "strix/cuda_core/dense_big.hpp"
 #include "strix/engram/hasher.hpp"
 #include "strix/env_flags.hpp"
@@ -527,6 +528,7 @@ struct Hy4CudaForward::Impl {
     ::strix::exec::PrefillOperandPolicy configured_prefill_policy{};
     ::strix::exec::PrefillOperandPolicy prefill_policy{};
     ::strix::exec::PrefillOperandDecision active_prefill_decision{};
+    bool nvfp4_decode = false;
     StepTimingMs* active_tm = nullptr;
     StepTimingMs last_time{};
     // Auto-enabled EXACT Cauchy-Schwarz screened greedy LM head when free VRAM allows (rollback: STRIX_HY4_SCREENED_LM_HEAD=0).
@@ -677,6 +679,8 @@ struct Hy4CudaForward::Impl {
         // Promote compact int4_g128 DFly2 draft head under FAST/TURBO (lossless under greedy verify;
         // rollback via STRIX_HY4_DFLY_INT4_HEAD=0; EXACT keeps default false).
         LoaderOptions loader_opts = opts.loader;
+        loader_opts.nvfp4_dense = ::strix::envcfg::strict_flag(
+            "STRIX_HY4_CUDA_NVFP4_DENSE", opts.prefill_tier == ::strix::exec::PrefillTier::turbo);
         if (::strix::exec::prefill_tier_admits_bit_changing(opts.prefill_tier)) {
             loader_opts.dfly_int4_head = true;
         }
@@ -775,6 +779,10 @@ struct Hy4CudaForward::Impl {
         build_rope_tables();
         build_screened_head();
         allocate_dfly();
+        if (const auto bytes = scaffold->summary().nvfp4_workspace_bytes) {
+            check_cuda(cc::nvfp4_reserve_workspace(bytes, stream), "Hy4 NVFP4 graph workspace");
+            ws_bytes += bytes;
+        }
         build_q8_split_pack_cache();
 
         if (graphs_enabled) {
@@ -822,6 +830,7 @@ struct Hy4CudaForward::Impl {
         mrope.free_all();
         destroy_engram_async_resources();
         if (stream) {
+            if (scaffold->summary().nvfp4_workspace_bytes) cc::nvfp4_release_workspace(stream);
             (void)cudaStreamDestroy(stream);
             stream = nullptr;
         }
@@ -2801,7 +2810,7 @@ struct Hy4CudaForward::Impl {
     }
 
     [[nodiscard]] bool can_prefill_linear_a8(std::uint32_t R, std::uint32_t in_cols) const noexcept {
-        return a8_producer_fusion_enabled && active_prefill_decision.q8_a8_imma &&
+        return !nvfp4_decode && a8_producer_fusion_enabled && active_prefill_decision.q8_a8_imma &&
                d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr && R > 0U &&
                (in_cols % 32U) == 0U &&
                static_cast<std::size_t>(R) * static_cast<std::size_t>(in_cols) <= pf_a8_max_elems;
@@ -2809,7 +2818,7 @@ struct Hy4CudaForward::Impl {
 
     [[nodiscard]] bool can_prefill_linear_q8_single(const DeviceTensor* tw, std::uint32_t R,
                                                     std::uint32_t in_cols, std::uint32_t out_rows) const noexcept {
-        return tw != nullptr && (tw->encoding == TensorEncoding::q8_0 || tw->ggml_type == 8U) &&
+        return !nvfp4_decode && tw != nullptr && (tw->encoding == TensorEncoding::q8_0 || tw->ggml_type == 8U) &&
                d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr &&
                ::strix::exec::admit_q8_a8_imma_linear(
                    active_prefill_decision, R, in_cols, out_rows, pf_a8_max_elems, q8_tiled_max_elems);
@@ -2888,10 +2897,22 @@ struct Hy4CudaForward::Impl {
         check_cuda(q8a8::launch_q8_0_a8_gemm_prefill(gd, stream), "prefill q8_0_a8_gemm64_bf16");
     }
 
+    static cc::DenseWeight compact_weight(const DeviceTensor* t, std::uint32_t in, std::uint32_t out) {
+        if (t->dims[0] != in || t->dims[1] != out) throw std::runtime_error("Hy4 NVFP4 shape: " + t->name);
+        return {t->nvfp4_data, cc::WeightFormat::nvfp4, out, in, t->nvfp4_scale};
+    }
+
     bool linear_q8_single(const DeviceTensor* tw, const float* x, float* y,
                           std::uint32_t in_cols, std::uint32_t out_rows, std::uint32_t R,
                           bool round_bf16, const float* bias = nullptr,
                           bool x_a8_ready = false, std::size_t a8_row_offset = 0U) {
+        if (nvfp4_decode && tw->nvfp4_data) {
+            check_cuda(cc::nvfp4_dense_rows(compact_weight(tw, in_cols, out_rows), x, y, R, nullptr, stream),
+                       "Hy4 NVFP4 dense");
+            if (round_bf16 || bias)
+                check_cuda(mla::enqueue_bf16_round_bias(y, bias, R, out_rows, stream), "NVFP4 round bias");
+            return false;  // No A8 activation was produced.
+        }
         if (tw->encoding == TensorEncoding::q8_0 || tw->ggml_type == 8U) {
             if (d_pf_a8_codes != nullptr && d_q8_tiled_codes != nullptr &&
                 ::strix::exec::admit_q8_a8_imma_linear(
@@ -2971,6 +2992,24 @@ struct Hy4CudaForward::Impl {
                          const std::array<std::uint32_t, 4>& outs,
                          std::uint32_t count, const float* x, std::uint32_t in_cols,
                          std::uint32_t R, bool round_bf16, bool x_a8_ready = false) {
+        if (nvfp4_decode) {
+            cc::Nvfp4Job jobs[4]{};
+            std::uint32_t n = 0;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (tws[i]->nvfp4_data)
+                    jobs[n++] = {compact_weight(tws[i], in_cols, outs[i]), ys[i], nullptr};
+            }
+            if (n) {
+                check_cuda(cc::nvfp4_dense_rows_multi(jobs, n, x, R, stream), "Hy4 NVFP4 multi");
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    if (!tws[i]->nvfp4_data)
+                        linear_q8_single(tws[i], x, ys[i], in_cols, outs[i], R, round_bf16);
+                    else if (round_bf16)
+                        check_cuda(mla::enqueue_bf16_round_bias(ys[i], nullptr, R, outs[i], stream), "NVFP4 round");
+                }
+                return false;
+            }
+        }
         bool all_q8 = true;
         bool all_mma_ok = (R >= active_mma_min_rows && opts.q8_prefill_mma1 && (in_cols % 32U == 0U));
         for (std::uint32_t i = 0U; i < count; ++i) {
@@ -4111,6 +4150,7 @@ struct Hy4CudaForward::Impl {
         // for slot-0 R <= 8 decode/verify when not doing per-stage timing; fallback cleanly to segmented/eager graphs
         // under STRIX_HY4_CUDA_WHOLE_GRAPHS=0, on pos0 straddling 2048, or on pos0 >= 2048 with DFly2 sparse capture.
         active_mma_min_rows = mma1_min_rows_cfg;
+        nvfp4_decode = R <= 8U && scaffold->summary().nvfp4_dense_bytes != 0;
         active_prefill_decision = ::strix::exec::admit_prefill_operands(
             prefill_policy, ::strix::exec::PrefillPassContext{R, speculative, /*cohort=*/false});
         active_tm = timing ? &tm : nullptr;
@@ -4550,6 +4590,7 @@ struct Hy4CudaForward::Impl {
 
         // 0. Kick async Engram NVMe/CLOCK prefetch for all N active slots.
         // Decode cohorts strictly never admit BM=64 prefill IMMA (enforced by shared PrefillOperandPolicy).
+        nvfp4_decode = N <= 8U && scaffold->summary().nvfp4_dense_bytes != 0;
         active_prefill_decision = ::strix::exec::admit_prefill_operands(
             prefill_policy, ::strix::exec::PrefillPassContext{N, /*speculative=*/false, /*cohort=*/true});
         active_tm = timing ? &tm : nullptr;
