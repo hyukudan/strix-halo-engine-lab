@@ -74,6 +74,15 @@ struct MemoryUsageSnapshot {
     std::uint64_t host_peak_rss_bytes = 0;
 };
 
+// Optional DFly2 LC modes. Supply both host outputs [k] for full-vocab top-2,
+// or device IDs [k, count] for BF16-head FP32 rescoring (1..64 candidates per slot).
+struct DflyLcOptions {
+    std::uint32_t* second = nullptr;
+    float* gap = nullptr;
+    const std::uint32_t* device_ids = nullptr;
+    std::uint32_t count = 0;
+};
+
 class Hy4CudaForward {
 public:
     explicit Hy4CudaForward(const ForwardOptions& options);
@@ -142,7 +151,7 @@ public:
     [[nodiscard]] bool dfly_room(std::uint64_t p, std::uint32_t R) const noexcept;
     void dfly_hidden(const float* device_row, std::uint32_t position);
     void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uint32_t* out,
-                    float* confidence = nullptr, std::span<const std::uint32_t> prefix = {});
+                    float* confidence = nullptr, std::span<const std::uint32_t> prefix = {}, DflyLcOptions lc = {});
     [[nodiscard]] std::uint64_t dfly_blocks() const noexcept;
     [[nodiscard]] double dfly_ms() const noexcept;
     void reset_dfly_stats() noexcept;
