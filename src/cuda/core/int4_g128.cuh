@@ -120,6 +120,21 @@ cudaError_t enqueue_moe_decode_r1(const MoeShape& shape, const MoeBindings& b, c
 cudaError_t enqueue_moe_union(const MoeShape& shape, const MoeBindings& b,
                               ::strix::moe::expert_union::Plan* union_plan, cudaStream_t stream = nullptr);
 
+// Split decode/union overloads require unfused MoeBindings. Each weight pointer
+// addresses 64-byte-aligned groups of four uint4 payloads. The matching plane
+// stores one FP32 scale per group in the same [expert, output, group] order.
+struct MoeSplitScales {
+    const float* gate = nullptr;
+    const float* up = nullptr;
+    const float* down = nullptr;
+};
+
+cudaError_t enqueue_moe_decode_r1(const MoeShape& shape, const MoeBindings& b,
+                                  const MoeSplitScales& scales, cudaStream_t stream = nullptr);
+cudaError_t enqueue_moe_union(const MoeShape& shape, const MoeBindings& b,
+                              ::strix::moe::expert_union::Plan* union_plan,
+                              const MoeSplitScales& scales, cudaStream_t stream = nullptr);
+
 // R=1..4096 grouped/batched prefill: builds CSR expert tiles on device, then runs grouped gate/up + SwiGLU -> down -> combine.
 // Tiles with count <= 8 use the register-tiled FP32 body; tiles with count > 8 use the TF32 Tensor Core (m16n8k8) body.
 // Both paths apply the 128-group FP32 scale outside the integer nibble dot so sub-FP16 BF16 scales remain lossless.

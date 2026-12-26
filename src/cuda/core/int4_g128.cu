@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <type_traits>
 
 namespace strix::cuda::core::int4_g128 {
 namespace {
@@ -115,6 +116,65 @@ __device__ __forceinline__ void cp_async16_l2_128b(std::uint32_t dst, const void
     asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(dst), "l"(src));
 }
 
+using Interleaved = const std::uint8_t*;
+
+struct SplitWeight {
+    const uint4* codes;
+    const float* scales;
+};
+
+__device__ __forceinline__ Interleaved advance_groups(Interleaved w, std::size_t n) {
+    return w + n * kBlockBytes;
+}
+
+__device__ __forceinline__ SplitWeight advance_groups(SplitWeight w, std::size_t n) {
+    return {w.codes + 4U * n, w.scales + n};
+}
+
+__device__ __forceinline__ SplitWeight operator+(SplitWeight w, std::size_t n) {
+    return advance_groups(w, n);
+}
+
+// Interleaved pointers advance in bytes, split views advance both planes in groups.
+template <typename Weight>
+__device__ __forceinline__ std::size_t row_step(unsigned groups) {
+    if constexpr (std::is_same_v<Weight, SplitWeight>) return groups;
+    return static_cast<std::size_t>(groups) * kBlockBytes;
+}
+
+__device__ __forceinline__ float group_scale(Interleaved w) {
+    return ld_f32_ro(reinterpret_cast<const float*>(w));
+}
+
+__device__ __forceinline__ float group_scale(SplitWeight w) {
+    return ld_f32_ro(w.scales);
+}
+
+__device__ __forceinline__ unsigned group_word(Interleaved w, unsigned sub) {
+    return ld_u32_cs(reinterpret_cast<const std::uint32_t*>(w + 4U) + sub);
+}
+
+__device__ __forceinline__ unsigned group_word(SplitWeight w, unsigned sub) {
+    // Each aligned quad loads one vector. Keep the original word per lane
+    // even for an odd final group where only half the warp participates.
+    uint4 v{};
+    if ((sub & 3U) == 0U) v = w.codes[sub >> 2U];
+    const unsigned mask = 0xFU << (threadIdx.x & 28U);
+    const unsigned x = __shfl_sync(mask, v.x, 0, 4);
+    const unsigned y = __shfl_sync(mask, v.y, 0, 4);
+    const unsigned z = __shfl_sync(mask, v.z, 0, 4);
+    const unsigned t = __shfl_sync(mask, v.w, 0, 4);
+    return (sub & 2U) ? ((sub & 1U) ? t : z) : ((sub & 1U) ? y : x);
+}
+
+__device__ __forceinline__ void resolve_gate_up_rows(
+    SplitWeight gate, SplitWeight up, bool, std::uint32_t expert, std::uint32_t intermediate,
+    std::uint32_t o, std::size_t groups, SplitWeight& g_row, SplitWeight& u_row) {
+    const std::size_t first = (static_cast<std::size_t>(expert) * intermediate + o) * groups;
+    g_row = advance_groups(gate, first);
+    u_row = advance_groups(up, first);
+}
+
 __device__ __forceinline__ void resolve_gate_up_rows(
     const std::uint8_t* gate, const std::uint8_t* up, bool fused_gate_up,
     std::uint32_t expert, std::uint32_t intermediate, std::uint32_t o, std::size_t row_stride,
@@ -132,7 +192,7 @@ __device__ __forceinline__ void resolve_gate_up_rows(
 
 // ============================================================================================================
 // 1. Decode (R=1): Full-warp contiguous-pair coalescing (lanes 0..15 = even groups, 16..31 = odd groups ->
-//    136 B contiguous span per warp load, eliminating 68 B half-warp sector splits!)
+//    136 B interleaved or 128 B split payload per warp, plus separate scales for split.)
 // ============================================================================================================
 
 constexpr unsigned kDecodeThreads = 256U;
@@ -144,9 +204,9 @@ constexpr unsigned kDecodeChunkGroups = 16U;                    // 2048 floats =
 
 // Shared single-row gate/up + SwiGLU inner loop (2 output rows per full warp, contiguous even/odd group pairs,
 // 4-group pipelined loads). Used by BOTH R=1 decode and m==1 union/prefill entries -> 0 ULP bitwise parity!
-template <unsigned Threads>
+template <unsigned Threads, typename Weight>
 __device__ __forceinline__ void single_row_gate_up_swiglu(
-    const float* __restrict__ x_row, const std::uint8_t* __restrict__ gate, const std::uint8_t* __restrict__ up,
+    const float* __restrict__ x_row, Weight gate, Weight up,
     std::uint32_t expert, std::uint32_t hidden, std::uint32_t intermediate, std::uint32_t out0,
     bool fused_gate_up, float swiglu_limit, float* __restrict__ act_out, float* sx) {
     constexpr unsigned kWarps = Threads / 32U;
@@ -160,10 +220,10 @@ __device__ __forceinline__ void single_row_gate_up_swiglu(
     const bool v0 = (o0 < intermediate);
     const bool v1 = (o1 < intermediate);
     const unsigned groups = hidden / kGroupSize;
-    const std::size_t row_stride = static_cast<std::size_t>(groups) * kBlockBytes;
+    const std::size_t row_stride = row_step<Weight>(groups);
 
-    const std::uint8_t *g0_row = nullptr, *u0_row = nullptr;
-    const std::uint8_t *g1_row = nullptr, *u1_row = nullptr;
+    Weight g0_row{}, u0_row{};
+    Weight g1_row{}, u1_row{};
     if (v0) resolve_gate_up_rows(gate, up, fused_gate_up, expert, intermediate, o0, row_stride, g0_row, u0_row);
     if (v1) resolve_gate_up_rows(gate, up, fused_gate_up, expert, intermediate, o1, row_stride, g1_row, u1_row);
 
@@ -179,7 +239,7 @@ __device__ __forceinline__ void single_row_gate_up_swiglu(
 
         const auto* sx4 = reinterpret_cast<const float4*>(sx);
         unsigned lg_pair = 0U;
-        // Process 2 contiguous group pairs (4 groups = 272 B contiguous per row) in flight per iteration!
+        // Process two contiguous group pairs per row in flight.
         for (; lg_pair + 3U < cg; lg_pair += 4U) {
             const unsigned ga = g0 + lg_pair + grp_half;
             const unsigned gb = ga + 2U;
@@ -188,32 +248,32 @@ __device__ __forceinline__ void single_row_gate_up_swiglu(
             std::uint32_t gw0a = 0U, uw0a = 0U, gw1a = 0U, uw1a = 0U;
             std::uint32_t gw0b = 0U, uw0b = 0U, gw1b = 0U, uw1b = 0U;
             if (v0) {
-                const std::uint8_t* pga = g0_row + static_cast<std::size_t>(ga) * kBlockBytes;
-                const std::uint8_t* pua = u0_row + static_cast<std::size_t>(ga) * kBlockBytes;
-                const std::uint8_t* pgb = g0_row + static_cast<std::size_t>(gb) * kBlockBytes;
-                const std::uint8_t* pub = u0_row + static_cast<std::size_t>(gb) * kBlockBytes;
-                gs0a = ld_f32_ro(reinterpret_cast<const float*>(pga));
-                gw0a = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pga + 4U) + sub);
-                us0a = ld_f32_ro(reinterpret_cast<const float*>(pua));
-                uw0a = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pua + 4U) + sub);
-                gs0b = ld_f32_ro(reinterpret_cast<const float*>(pgb));
-                gw0b = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pgb + 4U) + sub);
-                us0b = ld_f32_ro(reinterpret_cast<const float*>(pub));
-                uw0b = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pub + 4U) + sub);
+                const auto pga = advance_groups(g0_row, ga);
+                const auto pua = advance_groups(u0_row, ga);
+                const auto pgb = advance_groups(g0_row, gb);
+                const auto pub = advance_groups(u0_row, gb);
+                gs0a = group_scale(pga);
+                gw0a = group_word(pga, sub);
+                us0a = group_scale(pua);
+                uw0a = group_word(pua, sub);
+                gs0b = group_scale(pgb);
+                gw0b = group_word(pgb, sub);
+                us0b = group_scale(pub);
+                uw0b = group_word(pub, sub);
             }
             if (v1) {
-                const std::uint8_t* pga = g1_row + static_cast<std::size_t>(ga) * kBlockBytes;
-                const std::uint8_t* pua = u1_row + static_cast<std::size_t>(ga) * kBlockBytes;
-                const std::uint8_t* pgb = g1_row + static_cast<std::size_t>(gb) * kBlockBytes;
-                const std::uint8_t* pub = u1_row + static_cast<std::size_t>(gb) * kBlockBytes;
-                gs1a = ld_f32_ro(reinterpret_cast<const float*>(pga));
-                gw1a = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pga + 4U) + sub);
-                us1a = ld_f32_ro(reinterpret_cast<const float*>(pua));
-                uw1a = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pua + 4U) + sub);
-                gs1b = ld_f32_ro(reinterpret_cast<const float*>(pgb));
-                gw1b = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pgb + 4U) + sub);
-                us1b = ld_f32_ro(reinterpret_cast<const float*>(pub));
-                uw1b = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pub + 4U) + sub);
+                const auto pga = advance_groups(g1_row, ga);
+                const auto pua = advance_groups(u1_row, ga);
+                const auto pgb = advance_groups(g1_row, gb);
+                const auto pub = advance_groups(u1_row, gb);
+                gs1a = group_scale(pga);
+                gw1a = group_word(pga, sub);
+                us1a = group_scale(pua);
+                uw1a = group_word(pua, sub);
+                gs1b = group_scale(pgb);
+                gw1b = group_word(pgb, sub);
+                us1b = group_scale(pub);
+                uw1b = group_word(pub, sub);
             }
             const unsigned xb_a = ((lg_pair + grp_half) * kGroupSize + sub * 8U) >> 2;
             const float4 xa0 = sx4[xb_a], xa1 = sx4[xb_a + 1U];
@@ -239,23 +299,23 @@ __device__ __forceinline__ void single_row_gate_up_swiglu(
                 const unsigned xb = (lg * kGroupSize + sub * 8U) >> 2;
                 const float4 x0 = sx4[xb], x1 = sx4[xb + 1U];
                 if (v0) {
-                    const std::uint8_t* pg = g0_row + static_cast<std::size_t>(g) * kBlockBytes;
-                    const std::uint8_t* pu = u0_row + static_cast<std::size_t>(g) * kBlockBytes;
-                    ga0 = __fmaf_rn(ld_f32_ro(reinterpret_cast<const float*>(pg)),
-                                    dot8_nibble_f32(ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pg + 4U) + sub), x0, x1),
+                    const auto pg = advance_groups(g0_row, g);
+                    const auto pu = advance_groups(u0_row, g);
+                    ga0 = __fmaf_rn(group_scale(pg),
+                                    dot8_nibble_f32(group_word(pg, sub), x0, x1),
                                     ga0);
-                    ua0 = __fmaf_rn(ld_f32_ro(reinterpret_cast<const float*>(pu)),
-                                    dot8_nibble_f32(ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pu + 4U) + sub), x0, x1),
+                    ua0 = __fmaf_rn(group_scale(pu),
+                                    dot8_nibble_f32(group_word(pu, sub), x0, x1),
                                     ua0);
                 }
                 if (v1) {
-                    const std::uint8_t* pg = g1_row + static_cast<std::size_t>(g) * kBlockBytes;
-                    const std::uint8_t* pu = u1_row + static_cast<std::size_t>(g) * kBlockBytes;
-                    ga1 = __fmaf_rn(ld_f32_ro(reinterpret_cast<const float*>(pg)),
-                                    dot8_nibble_f32(ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pg + 4U) + sub), x0, x1),
+                    const auto pg = advance_groups(g1_row, g);
+                    const auto pu = advance_groups(u1_row, g);
+                    ga1 = __fmaf_rn(group_scale(pg),
+                                    dot8_nibble_f32(group_word(pg, sub), x0, x1),
                                     ga1);
-                    ua1 = __fmaf_rn(ld_f32_ro(reinterpret_cast<const float*>(pu)),
-                                    dot8_nibble_f32(ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pu + 4U) + sub), x0, x1),
+                    ua1 = __fmaf_rn(group_scale(pu),
+                                    dot8_nibble_f32(group_word(pu, sub), x0, x1),
                                     ua1);
                 }
             }
@@ -278,9 +338,9 @@ __device__ __forceinline__ void single_row_gate_up_swiglu(
 // Shared single-row down inner loop (2 output rows per full warp, contiguous even/odd group pairs, 4-group pipelined).
 // FastBothValid=true groups a-pair and b-pair dots inside `if (v0 && v1)` so xa and xb activation float4s do not overlap
 // in registers while keeping 2x FMA ILP across v0/v1 (lets moe_decode_r1_down_kernel hit 48 regs / 5 CTAs/SM, 0 spills).
-template <unsigned Threads, bool FastBothValid = false>
+template <unsigned Threads, bool FastBothValid = false, typename Weight>
 __device__ __forceinline__ void single_row_down(
-    const float* __restrict__ act_row, const std::uint8_t* __restrict__ down,
+    const float* __restrict__ act_row, Weight down,
     std::uint32_t expert, std::uint32_t hidden, std::uint32_t intermediate, std::uint32_t out0,
     float* __restrict__ raw_out, float* sx) {
     constexpr unsigned kWarps = Threads / 32U;
@@ -294,10 +354,10 @@ __device__ __forceinline__ void single_row_down(
     const bool v0 = (o0 < hidden);
     const bool v1 = (o1 < hidden);
     const unsigned groups = intermediate / kGroupSize;
-    const std::size_t row_stride = static_cast<std::size_t>(groups) * kBlockBytes;
+    const std::size_t row_stride = row_step<Weight>(groups);
 
-    const std::uint8_t* d0_row = v0 ? (down + (static_cast<std::size_t>(expert) * hidden + o0) * row_stride) : nullptr;
-    const std::uint8_t* d1_row = v1 ? (down + (static_cast<std::size_t>(expert) * hidden + o1) * row_stride) : nullptr;
+    const auto d0_row = v0 ? (down + (static_cast<std::size_t>(expert) * hidden + o0) * row_stride) : Weight{};
+    const auto d1_row = v1 ? (down + (static_cast<std::size_t>(expert) * hidden + o1) * row_stride) : Weight{};
 
     float a0 = 0.0F, a1 = 0.0F;
     for (unsigned g0 = 0U; g0 < groups; g0 += kDecodeChunkGroups) {
@@ -316,20 +376,20 @@ __device__ __forceinline__ void single_row_down(
             float s0a = 0.0F, s0b = 0.0F, s1a = 0.0F, s1b = 0.0F;
             std::uint32_t w0a = 0U, w0b = 0U, w1a = 0U, w1b = 0U;
             if (v0) {
-                const std::uint8_t* pa = d0_row + static_cast<std::size_t>(ga) * kBlockBytes;
-                const std::uint8_t* pb = d0_row + static_cast<std::size_t>(gb) * kBlockBytes;
-                s0a = ld_f32_ro(reinterpret_cast<const float*>(pa));
-                w0a = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pa + 4U) + sub);
-                s0b = ld_f32_ro(reinterpret_cast<const float*>(pb));
-                w0b = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pb + 4U) + sub);
+                const auto pa = advance_groups(d0_row, ga);
+                const auto pb = advance_groups(d0_row, gb);
+                s0a = group_scale(pa);
+                w0a = group_word(pa, sub);
+                s0b = group_scale(pb);
+                w0b = group_word(pb, sub);
             }
             if (v1) {
-                const std::uint8_t* pa = d1_row + static_cast<std::size_t>(ga) * kBlockBytes;
-                const std::uint8_t* pb = d1_row + static_cast<std::size_t>(gb) * kBlockBytes;
-                s1a = ld_f32_ro(reinterpret_cast<const float*>(pa));
-                w1a = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pa + 4U) + sub);
-                s1b = ld_f32_ro(reinterpret_cast<const float*>(pb));
-                w1b = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pb + 4U) + sub);
+                const auto pa = advance_groups(d1_row, ga);
+                const auto pb = advance_groups(d1_row, gb);
+                s1a = group_scale(pa);
+                w1a = group_word(pa, sub);
+                s1b = group_scale(pb);
+                w1b = group_word(pb, sub);
             }
             const unsigned xb_a = ((lg_pair + grp_half) * kGroupSize + sub * 8U) >> 2;
             const unsigned xb_b = ((lg_pair + grp_half + 2U) * kGroupSize + sub * 8U) >> 2;
@@ -373,15 +433,15 @@ __device__ __forceinline__ void single_row_down(
                 const unsigned xb = (lg * kGroupSize + sub * 8U) >> 2;
                 const float4 x0 = sx4[xb], x1 = sx4[xb + 1U];
                 if (v0) {
-                    const std::uint8_t* p = d0_row + static_cast<std::size_t>(g) * kBlockBytes;
-                    a0 = __fmaf_rn(ld_f32_ro(reinterpret_cast<const float*>(p)),
-                                   dot8_nibble_f32(ld_u32_cs(reinterpret_cast<const std::uint32_t*>(p + 4U) + sub), x0, x1),
+                    const auto p = advance_groups(d0_row, g);
+                    a0 = __fmaf_rn(group_scale(p),
+                                   dot8_nibble_f32(group_word(p, sub), x0, x1),
                                    a0);
                 }
                 if (v1) {
-                    const std::uint8_t* p = d1_row + static_cast<std::size_t>(g) * kBlockBytes;
-                    a1 = __fmaf_rn(ld_f32_ro(reinterpret_cast<const float*>(p)),
-                                   dot8_nibble_f32(ld_u32_cs(reinterpret_cast<const std::uint32_t*>(p + 4U) + sub), x0, x1),
+                    const auto p = advance_groups(d1_row, g);
+                    a1 = __fmaf_rn(group_scale(p),
+                                   dot8_nibble_f32(group_word(p, sub), x0, x1),
                                    a1);
                 }
             }
@@ -399,8 +459,9 @@ __device__ __forceinline__ void single_row_down(
     }
 }
 
+template <typename Weight>
 __global__ __launch_bounds__(kDecodeR1Threads) void moe_decode_r1_gate_up_swiglu_kernel(
-    const float* __restrict__ input, const std::uint8_t* __restrict__ gate, const std::uint8_t* __restrict__ up,
+    const float* __restrict__ input, Weight gate, Weight up,
     const std::uint32_t* __restrict__ routes, std::uint32_t hidden, std::uint32_t intermediate,
     std::uint32_t experts, bool fused_gate_up, float swiglu_limit,
     float* __restrict__ act_scratch, std::uint32_t* __restrict__ status) {
@@ -417,8 +478,9 @@ __global__ __launch_bounds__(kDecodeR1Threads) void moe_decode_r1_gate_up_swiglu
 }
 
 // __launch_bounds__(256, 5) caps regs at 48/thread -> 5 CTAs/SM (40 warps/SM, 8 KB smem, 0 spills on sm_120a).
+template <typename Weight>
 __global__ __launch_bounds__(kDecodeR1Threads, 5) void moe_decode_r1_down_kernel(
-    const float* __restrict__ act_scratch, const std::uint8_t* __restrict__ down,
+    const float* __restrict__ act_scratch, Weight down,
     const std::uint32_t* __restrict__ routes, std::uint32_t hidden, std::uint32_t intermediate,
     std::uint32_t experts, float* __restrict__ rawdots) {
     const std::uint32_t slot = blockIdx.y;
@@ -529,9 +591,9 @@ __device__ __forceinline__ float4 load_union_x4(const T* src) {
 }
 
 // 16 outputs/CTA. The singleton path reuses the same allocation as FP32.
-template <typename T>
+template <typename T, typename Weight>
 __global__ __launch_bounds__(kDecodeThreads, 4) void moe_union_gate_up_swiglu_kernel(
-    const float* __restrict__ input, const std::uint8_t* __restrict__ gate, const std::uint8_t* __restrict__ up,
+    const float* __restrict__ input, Weight gate, Weight up,
     const eu::Plan* __restrict__ plan, std::uint32_t hidden, std::uint32_t intermediate,
     std::uint32_t top_k, bool fused_gate_up, float swiglu_limit, unsigned chunk_groups,
     float* __restrict__ act_scratch) {
@@ -581,7 +643,7 @@ __global__ __launch_bounds__(kDecodeThreads, 4) void moe_union_gate_up_swiglu_ke
     const unsigned lane = t & 31U;
     const unsigned grp_half = lane >> 4U;
     const unsigned sub = lane & 15U;
-    const std::size_t row_stride = static_cast<std::size_t>(groups) * kBlockBytes;
+    const std::size_t row_stride = row_step<Weight>(groups);
     const unsigned sx_row_stride = chunk_groups * kGroupSize;
     const bool single_load = (chunk_groups >= groups);
 
@@ -600,8 +662,8 @@ __global__ __launch_bounds__(kDecodeThreads, 4) void moe_union_gate_up_swiglu_ke
     for (unsigned pass = 0U; pass < 2U; ++pass) {
         const std::uint32_t o = out0 + pass * 8U + warp;
         const bool valid_o = (o < intermediate);
-        const std::uint8_t* g_row = nullptr;
-        const std::uint8_t* u_row = nullptr;
+        Weight g_row{};
+        Weight u_row{};
         if (valid_o) {
             resolve_gate_up_rows(gate, up, fused_gate_up, expert, intermediate, o, row_stride, g_row, u_row);
         }
@@ -633,12 +695,12 @@ __global__ __launch_bounds__(kDecodeThreads, 4) void moe_union_gate_up_swiglu_ke
                     const unsigned lg = lg_pair + grp_half;
                     if (lg < cg) {
                         const unsigned g = g0 + lg;
-                        const std::uint8_t* gblk = g_row + static_cast<std::size_t>(g) * kBlockBytes;
-                        const std::uint8_t* ublk = u_row + static_cast<std::size_t>(g) * kBlockBytes;
-                        const float gs = ld_f32_ro(reinterpret_cast<const float*>(gblk));
-                        const std::uint32_t gw = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(gblk + 4U) + sub);
-                        const float us = ld_f32_ro(reinterpret_cast<const float*>(ublk));
-                        const std::uint32_t uw = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(ublk + 4U) + sub);
+                        const auto gblk = advance_groups(g_row, g);
+                        const auto ublk = advance_groups(u_row, g);
+                        const float gs = group_scale(gblk);
+                        const std::uint32_t gw = group_word(gblk, sub);
+                        const float us = group_scale(ublk);
+                        const std::uint32_t uw = group_word(ublk, sub);
                         float qg[8], qu[8];
                         unpack8_nibble_f32(gw, qg);
                         unpack8_nibble_f32(uw, qu);
@@ -672,8 +734,9 @@ __global__ __launch_bounds__(kDecodeThreads, 4) void moe_union_gate_up_swiglu_ke
 
 // Single-launch Verify Union down projection (16 outputs/CTA, dynamic SMEM sized to R, ZERO reload across passes!).
 // __launch_bounds__(256, 4) caps regs at 64/thread -> 4 CTAs/SM (+33% occ vs 3 CTAs/SM at 80r), 0 stack, 0 spills.
+template <typename Weight>
 __global__ __launch_bounds__(kDecodeThreads, 4) void moe_union_down_kernel(
-    const float* __restrict__ act_scratch, const std::uint8_t* __restrict__ down,
+    const float* __restrict__ act_scratch, Weight down,
     const eu::Plan* __restrict__ plan, std::uint32_t hidden, std::uint32_t intermediate,
     std::uint32_t top_k, unsigned chunk_groups, float* __restrict__ rawdots) {
     const std::uint32_t uid = blockIdx.y;
@@ -717,7 +780,7 @@ __global__ __launch_bounds__(kDecodeThreads, 4) void moe_union_down_kernel(
     const unsigned lane = t & 31U;
     const unsigned grp_half = lane >> 4U;
     const unsigned sub = lane & 15U;
-    const std::size_t row_stride = static_cast<std::size_t>(groups) * kBlockBytes;
+    const std::size_t row_stride = row_step<Weight>(groups);
     const unsigned sx_row_stride = chunk_groups * kGroupSize;
     const bool single_load = (chunk_groups >= groups);
 
@@ -738,10 +801,11 @@ __global__ __launch_bounds__(kDecodeThreads, 4) void moe_union_down_kernel(
     {
         const std::uint32_t o0 = out0 + warp;
         const std::uint32_t o1 = out0 + 8U + warp;
-        const bool v0 = (o0 < hidden);
-        const bool v1 = (o1 < hidden);
-        const std::uint8_t* d0_row = v0 ? (down + (static_cast<std::size_t>(expert) * hidden + o0) * row_stride) : nullptr;
-        const std::uint8_t* d1_row = v1 ? (down + (static_cast<std::size_t>(expert) * hidden + o1) * row_stride) : nullptr;
+        // Split launches admit only multiples of 128, hence every 16-output tile is full.
+        const bool v0 = std::is_same_v<Weight, SplitWeight> || (o0 < hidden);
+        const bool v1 = std::is_same_v<Weight, SplitWeight> || (o1 < hidden);
+        const auto d0_row = v0 ? (down + (static_cast<std::size_t>(expert) * hidden + o0) * row_stride) : Weight{};
+        const auto d1_row = v1 ? (down + (static_cast<std::size_t>(expert) * hidden + o1) * row_stride) : Weight{};
 
         float acc0[kMaxUnionRows], acc1[kMaxUnionRows];
 #pragma unroll
@@ -773,14 +837,14 @@ __global__ __launch_bounds__(kDecodeThreads, 4) void moe_union_down_kernel(
                     float s0 = 0.0F, s1 = 0.0F;
                     std::uint32_t w0 = 0U, w1 = 0U;
                     if (v0) {
-                        const std::uint8_t* blk = d0_row + static_cast<std::size_t>(g) * kBlockBytes;
-                        s0 = ld_f32_ro(reinterpret_cast<const float*>(blk));
-                        w0 = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(blk + 4U) + sub);
+                        const auto blk = advance_groups(d0_row, g);
+                        s0 = group_scale(blk);
+                        w0 = group_word(blk, sub);
                     }
                     if (v1) {
-                        const std::uint8_t* blk = d1_row + static_cast<std::size_t>(g) * kBlockBytes;
-                        s1 = ld_f32_ro(reinterpret_cast<const float*>(blk));
-                        w1 = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(blk + 4U) + sub);
+                        const auto blk = advance_groups(d1_row, g);
+                        s1 = group_scale(blk);
+                        w1 = group_word(blk, sub);
                     }
                     float q0[8], q1[8];
                     if (v0) unpack8_nibble_f32(w0, q0);
@@ -3428,18 +3492,20 @@ cudaError_t enqueue_moe_combine(std::uint32_t rows, std::uint32_t top_k, std::ui
     return cudaGetLastError();
 }
 
-cudaError_t enqueue_moe_decode_r1(const MoeShape& s, const MoeBindings& b, cudaStream_t stream) {
+template <typename Weight>
+static cudaError_t launch_moe_decode_r1(const MoeShape& s, const MoeBindings& b, Weight gate, Weight up, Weight down,
+                                      cudaStream_t stream) {
     if (s.rows != 1U || !valid_moe_shape_bindings(s, b)) return cudaErrorInvalidValue;
 
     const dim3 gu_grid((s.intermediate + kDecodeR1RowsPerBlock - 1U) / kDecodeR1RowsPerBlock, s.top_k);
     moe_decode_r1_gate_up_swiglu_kernel<<<gu_grid, kDecodeR1Threads, 0, stream>>>(
-        b.input, b.gate, b.up, b.routes, s.hidden, s.intermediate, s.experts,
+        b.input, gate, up, b.routes, s.hidden, s.intermediate, s.experts,
         b.fused_gate_up, b.swiglu_limit, b.act_scratch, b.status);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
 
     const dim3 dn_grid((s.hidden + kDecodeR1RowsPerBlock - 1U) / kDecodeR1RowsPerBlock, s.top_k);
     moe_decode_r1_down_kernel<<<dn_grid, kDecodeR1Threads, 0, stream>>>(
-        b.act_scratch, b.down, b.routes, s.hidden, s.intermediate, s.experts, b.rawdots);
+        b.act_scratch, down, b.routes, s.hidden, s.intermediate, s.experts, b.rawdots);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
 
     if (b.combined != nullptr) {
@@ -3449,7 +3515,9 @@ cudaError_t enqueue_moe_decode_r1(const MoeShape& s, const MoeBindings& b, cudaS
     return cudaSuccess;
 }
 
-cudaError_t enqueue_moe_union(const MoeShape& s, const MoeBindings& b, eu::Plan* union_plan, cudaStream_t stream) {
+template <typename Weight>
+static cudaError_t launch_moe_union(const MoeShape& s, const MoeBindings& b, Weight gate, Weight up, Weight down,
+                                      eu::Plan* union_plan, cudaStream_t stream) {
     if (!eu::admits(s.rows, s.top_k) || union_plan == nullptr || !valid_moe_shape_bindings(s, b)) {
         return cudaErrorInvalidValue;
     }
@@ -3467,10 +3535,10 @@ cudaError_t enqueue_moe_union(const MoeShape& s, const MoeBindings& b, eu::Plan*
     const std::size_t gu_m2_smem = static_cast<std::size_t>(s.rows) * gu_chunk * kGroupSize * x_bytes;
     const std::size_t gu_smem = (gu_min_m1 > gu_m2_smem) ? gu_min_m1 : gu_m2_smem;
     const dim3 gu_grid((s.intermediate + kDecodeRowsPerBlock - 1U) / kDecodeRowsPerBlock, max_entries);
-    const auto gu_kernel = b.input_bf16_exact ? moe_union_gate_up_swiglu_kernel<std::uint16_t>
-                                              : moe_union_gate_up_swiglu_kernel<float>;
+    const auto gu_kernel = b.input_bf16_exact ? moe_union_gate_up_swiglu_kernel<std::uint16_t, Weight>
+                                              : moe_union_gate_up_swiglu_kernel<float, Weight>;
     gu_kernel<<<gu_grid, kDecodeThreads, gu_smem, stream>>>(
-        b.input, b.gate, b.up, union_plan, s.hidden, s.intermediate, s.top_k,
+        b.input, gate, up, union_plan, s.hidden, s.intermediate, s.top_k,
         b.fused_gate_up, b.swiglu_limit, gu_chunk, b.act_scratch);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
 
@@ -3483,7 +3551,7 @@ cudaError_t enqueue_moe_union(const MoeShape& s, const MoeBindings& b, eu::Plan*
     const std::size_t dn_smem = (dn_min_m1 > dn_m2_smem) ? dn_min_m1 : dn_m2_smem;
     const dim3 dn_grid((s.hidden + kDecodeRowsPerBlock - 1U) / kDecodeRowsPerBlock, max_entries);
     moe_union_down_kernel<<<dn_grid, kDecodeThreads, dn_smem, stream>>>(
-        b.act_scratch, b.down, union_plan, s.hidden, s.intermediate, s.top_k, dn_chunk, b.rawdots);
+        b.act_scratch, down, union_plan, s.hidden, s.intermediate, s.top_k, dn_chunk, b.rawdots);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
 
     if (b.combined != nullptr) {
@@ -3491,6 +3559,39 @@ cudaError_t enqueue_moe_union(const MoeShape& s, const MoeBindings& b, eu::Plan*
                                    b.combined, stream);
     }
     return cudaSuccess;
+}
+
+static bool valid_split(const MoeBindings& b, const MoeSplitScales& scales) {
+    const auto aligned = [](const void* p, std::size_t alignment) {
+        return p && reinterpret_cast<std::uintptr_t>(p) % alignment == 0;
+    };
+    return !b.fused_gate_up && aligned(b.gate, 64) && aligned(b.up, 64) && aligned(b.down, 64) &&
+           aligned(scales.gate, alignof(float)) && aligned(scales.up, alignof(float)) &&
+           aligned(scales.down, alignof(float));
+}
+
+cudaError_t enqueue_moe_decode_r1(const MoeShape& s, const MoeBindings& b, cudaStream_t stream) {
+    return launch_moe_decode_r1(s, b, b.gate, b.up, b.down, stream);
+}
+
+cudaError_t enqueue_moe_decode_r1(const MoeShape& s, const MoeBindings& b,
+                                  const MoeSplitScales& scales, cudaStream_t stream) {
+    if (!valid_split(b, scales)) return cudaErrorInvalidValue;
+    return launch_moe_decode_r1(s, b, SplitWeight{reinterpret_cast<const uint4*>(b.gate), scales.gate},
+                                SplitWeight{reinterpret_cast<const uint4*>(b.up), scales.up},
+                                SplitWeight{reinterpret_cast<const uint4*>(b.down), scales.down}, stream);
+}
+
+cudaError_t enqueue_moe_union(const MoeShape& s, const MoeBindings& b, eu::Plan* plan, cudaStream_t stream) {
+    return launch_moe_union(s, b, b.gate, b.up, b.down, plan, stream);
+}
+
+cudaError_t enqueue_moe_union(const MoeShape& s, const MoeBindings& b, eu::Plan* plan,
+                              const MoeSplitScales& scales, cudaStream_t stream) {
+    if (!valid_split(b, scales)) return cudaErrorInvalidValue;
+    return launch_moe_union(s, b, SplitWeight{reinterpret_cast<const uint4*>(b.gate), scales.gate},
+                            SplitWeight{reinterpret_cast<const uint4*>(b.up), scales.up},
+                            SplitWeight{reinterpret_cast<const uint4*>(b.down), scales.down}, plan, stream);
 }
 
 cudaError_t enqueue_build_prefill_csr(const std::uint32_t* routes, std::uint32_t rows, std::uint32_t top_k,
