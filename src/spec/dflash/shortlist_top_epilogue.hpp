@@ -43,6 +43,7 @@
 //     comparable bit for bit.
 
 #include "dflash_rows.hpp"
+#include "strix/device/runtime.hpp"
 #include "strix/spec/dflash/shortlist_head.hpp"
 
 #include <cstddef>
@@ -130,7 +131,7 @@ inline void host_tournament(row_ops::RegTopList<K>* lists) {
             row_ops::TopOnePass::absorb(lists[t], lists[t + s].value, lists[t + s].id);
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 template <unsigned K, class Score>
 __global__ __launch_bounds__(kEpilogueThreads) void top_epilogue_kernel(TopEpilogue<Score> top) {
     constexpr unsigned T = kEpilogueThreads;
@@ -153,27 +154,26 @@ __global__ __launch_bounds__(kEpilogueThreads) void top_epilogue_kernel(TopEpilo
 
 namespace detail {
 template <unsigned K, class Score>
-inline bool launch_top_epilogue_if(unsigned k, unsigned rows, const TopEpilogue<Score>& top, hipStream_t stream) {
+inline bool launch_top_epilogue_if(unsigned k, unsigned rows, const TopEpilogue<Score>& top, device::native::Stream stream) {
     if (k != K) return false;
-    hipLaunchKernelGGL((top_epilogue_kernel<K, Score>), dim3(rows, top.segments), dim3(kEpilogueThreads), 0, stream,
-                       top);
+    top_epilogue_kernel<K, Score><<<dim3(rows, top.segments), kEpilogueThreads, 0, stream>>>(top);
     return true;
 }
 
 template <class Score, unsigned... I>
-inline hipError_t launch_top_epilogue(std::integer_sequence<unsigned, I...>, unsigned k, unsigned rows,
-                                      const TopEpilogue<Score>& top, hipStream_t stream) {
+inline device::native::Status launch_top_epilogue(std::integer_sequence<unsigned, I...>, unsigned k, unsigned rows,
+                                      const TopEpilogue<Score>& top, device::native::Stream stream) {
     const bool launched = (launch_top_epilogue_if<I + 1U, Score>(k, rows, top, stream) || ...);
-    return launched ? hipGetLastError() : hipErrorInvalidValue;
+    return launched ? device::native::take_last_error() : device::native::invalid_value;
 }
 }  // namespace detail
 
 // k in [1, row_ops::kMaxTopK]. Output layout [rows][top.segments][k]; a caller with segments > 1 runs top.merge
 // over `rows` elements afterwards.
 template <class Score>
-inline hipError_t launch_top_epilogue(unsigned k, unsigned rows, const TopEpilogue<Score>& top, hipStream_t stream) {
-    if (rows == 0U) return hipSuccess;
-    if (top.segments == 0U || top.score.candidates() == 0U) return hipErrorInvalidValue;
+inline device::native::Status launch_top_epilogue(unsigned k, unsigned rows, const TopEpilogue<Score>& top, device::native::Stream stream) {
+    if (rows == 0U) return device::native::success;
+    if (top.segments == 0U || top.score.candidates() == 0U) return device::native::invalid_value;
     return detail::launch_top_epilogue(std::make_integer_sequence<unsigned, row_ops::kMaxTopK>{}, k, rows, top,
                                        stream);
 }

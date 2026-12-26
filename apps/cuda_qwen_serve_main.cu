@@ -1215,7 +1215,9 @@ public:
         using strix::levers::RequestScope;
         const RequestScope scope(*queue_.request_levers(), RequestScope::Layer::startup);
         for (;;) {
-            admit(!until_drained);
+            // All survivors have published their step tokens before a released session is reused.
+            if (dflash_released_ && !inflight_ && !queue_.stopping()) handoff_dflash();
+            if (!dflash_released_ || queue_.stopping()) admit(!until_drained);
             if (until_drained && queue_.drained()) return;
             if (queue_.stopping()) {
                 if (inflight_) {  // the chunk in flight completes before its request is finished
@@ -1262,7 +1264,7 @@ public:
             }
             if (inflight_) {
                 std::optional<qp::PrefillChunk> r;
-                const bool block = !o_.prefill_poll || !decoding();
+                const bool block = dflash_released_ || !o_.prefill_poll || !decoding();
                 const auto tw = Clock::now();
                 try {
                     r = block ? std::optional<qp::PrefillChunk>(e_.prefill_wait()) : e_.prefill_poll();
@@ -1452,14 +1454,7 @@ private:
         } catch (const std::exception& ex) {
             // an allocation the observation allowed failed: a re-sized slot keeps no session (session 0: the smallest)
             std::cerr << "strix-cuda-qwen-serve: session of " << need << " positions failed (" << ex.what() << ")" << std::endl;
-            if (plan.action == serve::AdmitAction::resize) {
-                if (plan.slot == 0) {
-                    try { e_.reserve_session(0, cuda_qwen_serve::initial_positions(o_.session)); } catch (...) {}
-                } else {
-                    try { e_.destroy_session(slot.session); } catch (...) {}
-                    slot.has_session = false;
-                }
-            }
+            if (plan.action == serve::AdmitAction::resize) recover_resize(slot);
             bool busy = false;
             for (const auto& x : slots_) busy = busy || x.job.has_value();
             if (busy) return false;
@@ -1608,6 +1603,59 @@ private:
         s.marks = cache_.plan(job, s.prefilled);
         join_or_announce(s);
         if (job.on_progress) job.on_progress({serve::GenerationPhase::prefill, s.prefilled, 0, s.n});
+    }
+
+    void recover_resize(Slot& slot) {
+        if (slot.session == 0) {
+            try { e_.reserve_session(0, cuda_qwen_serve::initial_positions(o_.session)); } catch (...) {}
+        } else {
+            try { e_.destroy_session(slot.session); } catch (...) {}
+            slot.has_session = false;
+        }
+    }
+
+    void handoff_dflash() {
+        Slot& scratch = *dflash_released_;
+        dflash_released_ = nullptr;
+        if (!qc::speculation_enabled()) return;
+        // Prefer a decoding lane. Image rows cannot be reconstructed from token ids alone.
+        for (const auto phase : {Phase::decode, Phase::prefill}) {
+            for (auto& s : slots_) {
+                if (!s.job || s.phase != phase || s.sampler || !s.image_key.empty() ||
+                    s.job->ticket->cancelled() || s.join_entry) continue;
+                auto history = s.job->job.prompt;
+                history.insert(history.end(), s.emitted.begin(), s.emitted.end());
+                const auto end = phase == Phase::decode ? s.stream.position : s.prefilled;
+                if (end >= history.size() || (phase == Phase::decode &&
+                    (end + 1U != history.size() || history.back() != s.stream.pending))) continue;
+                // Replay only committed rows on the idle session. Never rewind the live KV,
+                // recurrent state or selection transaction. The pending anchor is excluded.
+                try {
+                    dflash_->start_request(history);
+                    if (end) {
+                        if (e_.capacity(scratch.session) < end) {
+                            try { e_.reserve_session(scratch.session, end); }
+                            catch (const std::exception& ex) {
+                                recover_resize(scratch);
+                                dflash_->abandoned();
+                                std::cerr << "DFlash replay allocation failed: " << ex.what() << '\n';
+                                return;
+                            }
+                        }
+                        ScopedTapAttach taps(e_, scratch.session, dflash_);
+                        e_.run(scratch.session, history, end, [](const qp::Piece&) {});
+                        e_.set_tap_observer(scratch.session, nullptr);
+                        taps.active = false;
+                    }
+                    e_.set_tap_observer(s.session, dflash_);
+                    dflash_owner_ = &s;
+                    return;
+                } catch (const std::exception& ex) {
+                    dflash_->abandoned();
+                    std::cerr << "DFlash handoff skipped: " << ex.what() << '\n';
+                }
+            }
+        }
     }
 
     bool decoding() const {
@@ -2195,8 +2243,9 @@ private:
         extra += "}";
         st.engine_extra.emplace_back("rtx", extra);
         if (dflash_owner_ == &s) {
-            try { e_.set_tap_observer(s.session, nullptr); } catch (...) {}
+            e_.set_tap_observer(s.session, nullptr);
             dflash_owner_ = nullptr;
+            dflash_released_ = &s;
         }
         if (error.empty() && s.phase == Phase::decode && st.finish != "cancelled")
             cache_.capture_reply(e_, s.session, cache_key(s), s.emitted);
@@ -2218,6 +2267,7 @@ private:
     serve::ArgmaxConstraintRequests& constraints_;
     CudaQwenDflash* dflash_ = nullptr;
     Slot* dflash_owner_ = nullptr;
+    Slot* dflash_released_ = nullptr;
     std::vector<Slot> slots_;
     bool mtp_ = false;
     std::vector<qc::DraftRoundCost> round_costs_;
