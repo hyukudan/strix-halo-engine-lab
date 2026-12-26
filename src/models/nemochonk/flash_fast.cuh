@@ -4733,7 +4733,7 @@ private:
                         std::size_t total_assign = 0;
                         for (unsigned lid = 0; lid < expert_count_; ++lid) total_assign += exp_bins[lid].size();
                         static const bool cost_overlap_en =
-                            strix::envcfg::flag("STRIX_F422_COST_OVERLAP", false, strix::EnvFlagMatch::exact);
+                            strix::envcfg::flag("STRIX_F422_COST_OVERLAP", true, strix::EnvFlagMatch::exact);
                         unsigned lid_split = 0;
                         std::size_t acc_assign = 0;
                         std::array<std::uint64_t, kExperts> expert_costs{};

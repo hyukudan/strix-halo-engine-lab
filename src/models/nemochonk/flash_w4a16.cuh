@@ -715,7 +715,7 @@ __global__ __launch_bounds__(32 * Waves) void planar_w2_x16_kernel(
 }
 
 inline bool smallm_tiles_enabled() {
-    static const bool on = strix::envcfg::flag("STRIX_F422_SMALLM_TILES", false, strix::EnvFlagMatch::exact);
+    static const bool on = strix::envcfg::flag("STRIX_F422_SMALLM_TILES", true, strix::EnvFlagMatch::exact);
     return on;
 }
 

@@ -562,7 +562,7 @@ __global__ __launch_bounds__(32 * Waves) void planar_w1_grouped_kernel(
         const _Float16* x_row = z_f16 + std::size_t(src_tok) * it.in_pad;
 
         const auto load_a = [&](unsigned unit) __attribute__((always_inline)) -> detail::Half16 {
-            return *reinterpret_cast<detail::GlobalH16*>(x_row + unit * 16U);
+            return *reinterpret_cast<detail::GlobalH16*>(reinterpret_cast<std::uintptr_t>(x_row + unit * 16U));
         };
         const auto put_out = [&](unsigned r, unsigned col, float v) __attribute__((always_inline)) {
             if (col < it.out_dim) {
@@ -603,7 +603,7 @@ __global__ __launch_bounds__(32 * Waves) void planar_w2_grouped_kernel(
         const _Float16* h_row = h_f16 + std::size_t(it.h_begin + xr) * h_stride;
 
         const auto load_a = [&](unsigned unit) __attribute__((always_inline)) -> detail::Half16 {
-            return *reinterpret_cast<detail::GlobalH16*>(h_row + unit * 16U);
+            return *reinterpret_cast<detail::GlobalH16*>(reinterpret_cast<std::uintptr_t>(h_row + unit * 16U));
         };
         const auto put_out = [&](unsigned r, unsigned col, float v) __attribute__((always_inline)) {
             if (col < latent) {
@@ -644,7 +644,7 @@ __global__ __launch_bounds__(32 * Waves) void compact_w1_grouped_kernel(
         const _Float16* x_row = z_f16 + std::size_t(src_tok) * it.in_pad;
 
         const auto load_a = [&](unsigned unit) __attribute__((always_inline)) -> detail::Half16 {
-            return *reinterpret_cast<detail::GlobalH16*>(x_row + unit * 16U);
+            return *reinterpret_cast<detail::GlobalH16*>(reinterpret_cast<std::uintptr_t>(x_row + unit * 16U));
         };
         const auto put_out = [&](unsigned r, unsigned col, float v) __attribute__((always_inline)) {
             if (col < it.out_pad) {
@@ -719,7 +719,7 @@ __global__ __launch_bounds__(32 * Waves) void compact_w2_grouped_kernel(
         const _Float16* h_row = h_f16 + std::size_t(it.h_begin + xr) * h_stride;
 
         const auto load_a = [&](unsigned unit) __attribute__((always_inline)) -> detail::Half16 {
-            return *reinterpret_cast<detail::GlobalH16*>(h_row + unit * 16U);
+            return *reinterpret_cast<detail::GlobalH16*>(reinterpret_cast<std::uintptr_t>(h_row + unit * 16U));
         };
         const auto put_out = [&](unsigned r, unsigned col, float v) __attribute__((always_inline)) {
             if (col < latent) {
