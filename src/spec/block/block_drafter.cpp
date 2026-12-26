@@ -680,6 +680,10 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     if (config_.adaptive_draft.enabled())
         adaptive_acceptance_.observe(static_cast<std::uint32_t>(b.drafts.size()), accepted);
     arbiter_.observe(oa, emitted);
+    // Keep tree surcharges and identifiable long-context KV costs out of the base curve.
+    if (fit_verify_ && !b.siblings && verify_ms > 0.0 && std::isfinite(verify_ms) &&
+        !arbiter_.kv_identified(context))
+        fit_verify_(arbiter_, b.rows(), verify_ms);
     stats_.cost_fit = arbiter_.cost_fit();  // printed in strix-spec-stats (context cost mode and coefficients)
     stats_.has_cost_fit = true;
     commit(emitted);

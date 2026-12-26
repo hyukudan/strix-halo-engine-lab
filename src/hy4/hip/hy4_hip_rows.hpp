@@ -852,6 +852,7 @@ struct SpecOptions {
     // miss-budget width gating (STRIX_SPEC_MISS_BUDGET=1, default off).
     bool suffix_tail = suffix_tail_enabled();
     bool miss_budget = miss_budget_enabled();
+    std::optional<spec::MoeVerifyCost> online_seed{};
     bool estimated_verify = false;  // Let live observations refine startup estimates, including TP at context zero.
 };
 // Exact prompt rows are a Hy4 adapter over the same target used by both launchers.
@@ -901,7 +902,8 @@ inline std::vector<double> parse_verify_seeds(const std::string& text) {
 
 inline void seed_spec_options(SpecOptions& options, double plain_ms, std::uint32_t ranks = 1U, double trip_ms = 0.0,
                               std::uint32_t gathers = 0U, std::span<const double> measured = {},
-                              bool int4_experts = false) {
+                              bool int4_experts = false, bool online_fit = false) {
+    options.online_seed.reset();
     options.chain_survival.assign(kChainSurvival.begin(), kChainSurvival.end());
     options.estimated_verify = measured.empty();
     if (!measured.empty()) {
@@ -911,6 +913,7 @@ inline void seed_spec_options(SpecOptions& options, double plain_ms, std::uint32
     const auto bytes = int4_experts ? spec::hy4_int4_verify_bytes() : spec::hy4_verify_bytes();
     const double gbps = int4_experts ? kVerifySeedInt4Gbps : kVerifySeedGbps;
     const auto cost = spec::moe_verify_cost(bytes, plain_ms, gbps, ranks, trip_ms, gathers);
+    if (online_fit) options.online_seed = cost;
     options.verify_ms.clear();
     for (std::uint32_t r = 1; r <= options.max_rows; ++r) options.verify_ms.push_back(spec::seed_ms(cost, r));
 }
@@ -965,12 +968,14 @@ inline void tune_drafter(spec::BlockConfig& config, const SpecOptions& o) {
     config.chain_max_k = std::max(1U, o.max_rows - 1U);
     config.chain_seed_step_ms = o.chain_step_ms;
     config.chain_seed_flush_ms = o.chain_flush_ms;
+    if (o.online_seed) config.arbiter.learn_costs = false;  // fit owns verify prices, chain learning stays live
     config.fixed_costs = !o.estimated_verify && !o.verify_ms.empty();
     config.suffix_tail.enabled = o.suffix_tail;
     config.suffix_tail.min_match = 3U;
 }
 inline void seed_drafter(spec::BlockDrafter& d, const SpecOptions& o, std::span<const double> survival) {
     d.seed_verify_curve(std::span(o.verify_ms), o.max_rows);
+    if (o.online_seed) d.bind_moe_fit(*o.online_seed);
     if (!survival.empty()) d.seed_chain_survival(survival, o.survival_weight);
 }
 

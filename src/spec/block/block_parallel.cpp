@@ -134,6 +134,9 @@ void ParallelBlockDrafter::price_verify(const Arbiter& arbiter, std::uint64_t co
 
 void ParallelBlockDrafter::start(std::uint32_t anchor, std::uint64_t anchor_pos) {
     plain_skip_ = {};
+    offset_ = labels_ = 0.0;
+    pending_.clear();
+    pending_conf_.clear();
     anchor_ = anchor;
     anchor_pos_ = anchor_pos;
 }
@@ -188,6 +191,7 @@ void ParallelBlockDrafter::bind_row_prior(std::function<double(std::uint32_t row
             "block_parallel: row prior needs a verify cost, bins > 0, half_life > 0, draft_ms >= 0, finite prior_weight >= 0");
     row_verify_ms_ = std::move(verify_ms);
     row_cfg_ = config;
+    offset_ = labels_ = 0.0;
     plain_skip_ = {};
     bins_.assign(std::size_t(config.bins) + 3U * (config.bins / 4U), {0.0, 0.0});
 }
@@ -216,7 +220,9 @@ double ParallelBlockDrafter::row_prior(float confidence) const {
         const double split = row_cfg_.bins - row_cfg_.bins / 4U;
         const double x = double(i) + 0.5;
         const double mid = (x - 0.75 * std::max(0.0, x - split)) / row_cfg_.bins;
-        return (b[0] + row_cfg_.prior_weight * mid) / (evidence + row_cfg_.prior_weight);
+        // Preserve the incumbent cold start. Shift log odds only after verified evidence.
+        const double prior = labels_ < 8.0 ? mid : mid / (mid + (1.0 - mid) * std::exp(-offset_));
+        return (b[0] + row_cfg_.prior_weight * prior) / (evidence + row_cfg_.prior_weight);
     }
     if (evidence < row_cfg_.min_evidence) return -1.0;
     return (b[0] + 1.0) / (evidence + 2.0);
@@ -255,6 +261,8 @@ std::uint32_t ParallelBlockDrafter::trim(std::uint32_t n, std::uint32_t k) {
 void ParallelBlockDrafter::label(std::span<const std::uint32_t> emitted) {
     const double decay = std::exp2(-1.0 / row_cfg_.half_life);
     const std::size_t n = std::min(pending_.size(), emitted.size());
+    labels_ *= decay;
+    offset_ *= decay;
     for (auto& b : bins_) {
         b[0] *= decay;
         b[1] *= decay;
@@ -263,7 +271,14 @@ void ParallelBlockDrafter::label(std::span<const std::uint32_t> emitted) {
                                             emitted.begin())) return;
     for (std::size_t j = pending_prefix_; j < n; ++j) {
         const bool ok = pending_[j] == emitted[j];
-        bins_[bin_of(pending_conf_[j - pending_prefix_])][ok ? 0U : 1U] += 1.0;
+        const float confidence = pending_conf_[j - pending_prefix_];
+        if (calibrate_ && std::isfinite(confidence)) {
+            const double p = std::clamp(double(confidence), 0.001, 0.999);
+            const double predicted = p / (p + (1.0 - p) * std::exp(-offset_));
+            offset_ = std::clamp(offset_ + 0.125 * (double(ok) - predicted), -2.0, 2.0);
+            labels_ += 1.0;
+        }
+        bins_[bin_of(confidence)][ok ? 0U : 1U] += 1.0;
         if (!ok) break;
     }
 }
@@ -401,6 +416,18 @@ double prior_reads(const MoeVerifyCost& c, std::uint32_t rows) {
 
 double verify_ms(const MoeVerifyCost& c, std::uint32_t rows, double reads) {
     return c.fixed_ms + double(c.trips) * c.trip_ms + c.per_row_ms * double(rows) + c.per_expert_ms * reads;
+}
+
+void BlockDrafter::bind_moe_fit(const MoeVerifyCost& seed) {
+    const auto& cfg = arbiter_.config();
+    if (config_.frozen_prices || !cfg.fixed_verify_ms.empty() || cfg.learn_costs ||
+        cfg.mode != ArbiterMode::Adaptive || cfg.windows.back() > MoeVerifyFit::max_rows) return;
+    fit_verify_ = [fit = MoeVerifyFit(seed)](Arbiter& arbiter, std::uint32_t rows, double ms) mutable {
+        const auto skipped = fit.skipped();
+        fit.observe(rows, ms);
+        if (fit.skipped() != skipped) return;
+        for (auto width : arbiter.config().windows) arbiter.seed_cost(width, fit.verify_ms(width));
+    };
 }
 
 MoeVerifyFit::MoeVerifyFit(const MoeVerifyCost& seed, MoeFitConfig config) : seed_(seed), config_(config) {

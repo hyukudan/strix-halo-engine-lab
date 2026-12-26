@@ -388,6 +388,7 @@ public:
         ensure_pricing(anchor);
         const auto policy = spec::block_chain::override_block_policy(forward_.dfly_policy(), 0U, kMaxCudaVerifyRows);
         dfly_chain_.emplace(policy, dfly_forward_);
+        dfly_chain_->enable_logit_offset();
         dfly_chain_->start(anchor, position);
 
         const double flush_ms = pricing_->draft_costs.flush_ms;
@@ -403,8 +404,9 @@ public:
             tune_base_config(c, flush_ms, step_ms);
             c = spec::parallel_block_config(policy, flush_ms, std::move(c), step_ms);
         };
-        block.seed = [verify_curve](spec::BlockDrafter& d) {
+        block.seed = [verify_curve, cost = pricing_->verify_cost](spec::BlockDrafter& d) {
             d.seed_verify_curve(std::span<const double>(verify_curve), kMaxCudaVerifyRows);
+            d.bind_moe_fit(cost);
             d.seed_chain_survival(std::span<const double>(kCudaDflySurvival), 2.0);
         };
 
@@ -423,6 +425,7 @@ public:
 
     void seed_lane_speculation(spec::BlockDrafter& drafter) const override {
         if (!pricing_) return;
+        drafter.bind_moe_fit(pricing_->verify_cost);
         drafter.seed_verify_curve(std::span<const double>(pricing_->verify_curve), kMaxCudaVerifyRows);
     }
 

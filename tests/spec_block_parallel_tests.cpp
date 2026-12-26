@@ -68,6 +68,7 @@ struct Forward final : sp::BlockForward {
     const World& w;
     sp::BlockPolicy p;
     double acc;
+    bool overconfident = false;
     std::uint64_t anchor_pos;  // its own view, advanced by accept()
     std::uint64_t forwards = 0, proposals = 0;
     Forward(const World& world, const sp::BlockPolicy& policy, double a)
@@ -84,7 +85,7 @@ struct Forward final : sp::BlockForward {
             const std::uint64_t pos = a + 1 + req.prefix + j;
             const bool right = double(mix(pos * 0x9E3779B97F4A7C15ULL + 7) % 1000U) < acc * 1000.0;
             out.push_back(right ? w.response[pos] : 3U);
-            conf.push_back(right ? 1.0f : 0.0f);
+            conf.push_back((right || overconfident) ? 1.0f : 0.0f);
         }
         proposals += req.k;
         g_clock += 2.0;  // one pass, any k
@@ -164,6 +165,31 @@ void prefix_tests() {  // hybrid extension: copy tokens fill the leading rows, t
     BP_CHECK(pbd.last_confidence().size() == 3, "confidence per proposal");
     pbd.draft({}, 0, out);
     BP_CHECK(out.empty() && pbd.passes() == 1, "k = 0 runs no pass");
+    {
+        Forward online(w, c, 1.0);
+        sp::ParallelBlockDrafter adaptive(c, online);
+        adaptive.enable_logit_offset();
+        adaptive.start(w.response[0], w.prompt.size());
+        const std::array flat{1.0, 1.0, 1.0, 1.0};
+        adaptive.bind_row_prior_curve(flat, {});
+        const double cold = adaptive.row_prior(0.3f);
+        for (unsigned i = 0; i < 4; ++i) {
+            adaptive.draft({}, 3, out);
+            adaptive.accept(std::span(w.response).subspan(1 + i * 3, 3));
+        }
+        BP_CHECK(adaptive.row_prior(0.3f) > cold, "prefix hits inform unseen bins");
+        adaptive.start(w.response[0], w.prompt.size());
+        BP_CHECK(adaptive.row_prior(0.3f) == cold, "new request resets offset");
+        online.anchor_pos = w.prompt.size();
+        online.acc = 0.0;
+        online.overconfident = true;
+        for (unsigned i = 0; i < 10; ++i) {
+            adaptive.draft({}, 3, out);
+            adaptive.accept(std::span(w.response).subspan(1 + i * 3, 3));
+            if (i == 6) BP_CHECK(adaptive.row_prior(0.3f) == cold, "ignore rows after first miss");
+        }
+        BP_CHECK(adaptive.row_prior(0.3f) < cold, "overconfidence lowers unseen priors");
+    }
     sp::BlockDrafter prices;
     const std::array curve{1.0, 3.0, 5.0, 5.5, 6.0, 6.5};
     pbd.bind_row_prior_curve(curve, {.half_life = 1.0, .explore_every = 0U});
@@ -795,6 +821,37 @@ void fit_tests() {
     const sp::MoeVerifyBytes m = sp::hy4_verify_bytes();
     const sp::MoeVerifyCost seed = sp::moe_verify_cost(m, 57.7, 207.0);  // uniform-overlap seeds
     const double row_reads = 16.0 * 41.0;                                 // today's rows path: no expert dedup
+    {
+        sp::BlockConfig cfg;
+        cfg.fixed_costs = true;
+        cfg.copy = false;
+        cfg.arbiter.windows = {1, 2, 3, 4, 5, 6, 7, 8};
+        cfg.max_block = 8;
+        sp::BlockDrafter live(cfg);
+        for (auto r : cfg.arbiter.windows) live.seed_verify_ms(r, sp::seed_ms(seed, r));
+        live.bind_moe_fit(seed);
+        const std::array emitted{1U};
+        const double cold = live.arbiter().verify_ms(1, 100);
+        live.observe({}, 0, cold * 1.1, emitted, 100);
+        const double warm = live.arbiter().verify_ms(1, 100);
+        BP_CHECK(warm > cold, "measured verify pass reprices short context");
+        live.observe({}, 0, cold * 0.9, emitted, 16000);
+        BP_CHECK(live.arbiter().verify_ms(1, 100) == warm, "KV wall must not reprice base");
+    }
+    {
+        sp::ProposerConfig cfg;
+        cfg.dual_sam.mode = sp::SamMode::off;
+        sp::ContextProposer eager(cfg);
+        cfg.defer_index = true;
+        sp::ContextProposer lazy(cfg);
+        const std::array ids{1U, 2U, 3U, 1U, 2U};
+        eager.commit(ids);
+        lazy.commit(std::span(ids).first(3));
+        lazy.commit(std::span(ids).last(2));
+        BP_CHECK(lazy.bytes() < eager.bytes() && lazy.tokens() == ids.size(), "lookup deferred");
+        BP_CHECK(lazy.propose({}, 3).tokens == eager.propose({}, 3).tokens &&
+                 lazy.bytes() == eager.bytes(), "first lookup replays all commits");
+    }
     // (a) today's walls through the online fit: the price follows the measured curve at every R seen.
     sp::MoeVerifyFit fit(seed);
     const std::uint32_t order[8] = {2, 1, 4, 2, 8, 2, 4, 1};
