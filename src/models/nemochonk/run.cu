@@ -658,6 +658,19 @@ int main(int argc, char **argv) try {
                           << (ep_state->opened.direct->capacity() / 1024U) << " KiB)";
             std::cerr << "\n";
             gguf_nano::Ep2Hooks hooks;
+            // Compact joins already pack on device. Keep the staged fallback FP32.
+            ep_state->plink->set_batch_wire(pair::int8_g256_wire::WireFormat::fp32);
+            hooks.agree = [ep_state, rank](const gguf_nano::EpPolicy& local) {
+                gguf_nano::EpPolicy remote{};
+                ep_state->opened.host->exchange(std::as_bytes(std::span(local)),
+                                                std::as_writable_bytes(std::span(remote)));
+                remote[1] ^= 1U; // The peer must have the complementary rank.
+                if (local != remote) {
+                    constexpr auto reason = "EP2 peers disagree on rank, layout, wire, transport, overlap or batch policy";
+                    ep_state->opened.host->abort_pair({rank, pair::FailureReason::protocol}, reason);
+                    throw pair::ProtocolError(reason);
+                }
+            };
             hooks.has_direct = (ep_state->opened.direct != nullptr && ep_state->opened.direct->capacity() > 0U);
             hooks.exchange_sum_f32 = [ep_state, width](std::span<const unsigned> r_ids, float *partial,
                                                        std::size_t n_floats) {
@@ -673,9 +686,10 @@ int main(int argc, char **argv) try {
             };
             hooks.direct_exchange = [ep_state](hipStream_t stream, const std::byte *tx_bytes, std::byte *rx_bytes,
                                                std::size_t payload_bytes, unsigned layer,
-                                               std::size_t next_payload_bytes) -> bool {
+                                               std::size_t next_payload_bytes, bool decode) -> bool {
                 auto *direct = ep_state->opened.direct.get();
-                if (!direct || direct->capacity() == 0U || payload_bytes < gguf_nano::kDirectMinBytes) return false;
+                if (!direct || direct->capacity() == 0U ||
+                    (!decode && payload_bytes < gguf_nano::kDirectMinBytes)) return false;
                 const std::size_t hint_next =
                     (next_payload_bytes >= gguf_nano::kDirectMinBytes) ? next_payload_bytes : 0U;
                 const std::size_t cap = direct->capacity();

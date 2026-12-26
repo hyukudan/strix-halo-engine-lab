@@ -9418,8 +9418,6 @@ struct MtpDrafter {
     gpu::Buffer<unsigned> moe_ids;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     gpu::Buffer<unsigned> ep_local_ids;
-    std::vector<unsigned> ep_h_ids;
-    std::vector<float> ep_h_mixed;
 #endif
     unsigned ep_rank = 0U, ep_world = 1U, ep_exp_start = 0U, ep_exp_count = 0U;
     bool tp2_moe = false;
@@ -9434,7 +9432,7 @@ struct MtpDrafter {
           moe_weights(c.top_k), moe_act(size_t(c.top_k) * 4096), moe_slots(size_t(c.top_k) * c.latent),
           shexp_act(4096), shexp_out(c.hidden), moe_ids(c.top_k)
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-          , ep_local_ids(c.top_k), ep_h_ids(c.top_k), ep_h_mixed(c.latent)
+          , ep_local_ids(c.top_k)
 #endif
           , ep_exp_count(c.experts) {
         attn_cache = std::make_unique<DeviceAttnCache>(cap, c.head_dim, c.idx_dim, c.idx_top_k);
@@ -9912,7 +9910,12 @@ struct MtpDrafter {
 // Match src/dist_communicator.cpp mixed-layout 65536:host rule: smaller payloads use usb4-host.
 inline constexpr std::size_t kDirectMinBytes = 65536U;
 
+namespace wire = strix::pair::int8_g256_wire;
+namespace join = strix::hip::core::nano_mapped_join;
+using EpPolicy = std::array<std::uint32_t, 11>;
+
 struct Ep2Hooks {
+    std::function<void(const EpPolicy&)> agree;
     std::function<void(std::span<const unsigned>, float *, std::size_t)> exchange_sum_f32;
     std::function<void(std::span<const unsigned>, const std::uint16_t *, std::uint16_t *, std::size_t)> exchange_raw_u16;
     std::function<void(unsigned *, float *, unsigned)> exchange_argmax;
@@ -9925,7 +9928,7 @@ struct Ep2Hooks {
         explicit operator bool() const noexcept { return bool(finish); }
     };
     // Returns true if GPU-direct handled the exchange on `stream`.
-    std::function<bool(hipStream_t, const std::byte *, std::byte *, std::size_t, unsigned, std::size_t)> direct_exchange;
+    std::function<bool(hipStream_t, const std::byte *, std::byte *, std::size_t, unsigned, std::size_t, bool)> direct_exchange;
     std::function<SplitExchange(hipStream_t, const std::byte *, std::byte *, std::size_t, unsigned, std::size_t)> direct_split_start;
     std::function<std::size_t(std::size_t)> split_first_chunk_bytes;
     std::function<void(hipStream_t)> direct_quiesce;
@@ -10008,7 +10011,31 @@ struct NanoRunner {
     strix::hip::core::nano_mapped_join::PinnedHostBuffer<float> ep_h_vals;
     strix::hip::core::nano_mapped_join::PinnedHostBuffer<float> ep_h_mixed;
     strix::hip::core::nano_mapped_join::PinnedHostBuffer<std::uint16_t> ep_h_tx_u16, ep_h_rx_u16;
-    strix::hip::core::nano_mapped_join::MappedJoinFrame ep_mapped_join;
+    join::StreamJoin ep_mapped_join;
+    wire::WireFormat decode_wire = wire::WireFormat::fp32;
+
+    void agree_ep_policy(unsigned draft, std::string_view tier, unsigned batch) {
+        const auto requested = wire::decode_compact_wire_mode(wire::WireFormat::bf16);
+        const bool mapped = join::mapped_decode_join_enabled() && !window_ring_mode;
+        decode_wire = mapped ? requested : wire::WireFormat::fp32;
+        const unsigned layout = unsigned(tp2_shexp) | (unsigned(tp2_dense) << 1U) |
+            (unsigned(tp2_gdp) << 2U) | (unsigned(tp2_attn) << 3U) | (unsigned(tp2_moe) << 4U) |
+            (unsigned(window_ring_mode) << 5U);
+        const unsigned overlap = unsigned(pf_mixer_overlap_enabled()) | (unsigned(pf_ffn_overlap_enabled()) << 1U);
+        ep_hooks.agree({0x45503201U, ep_rank, layout, wire::encode_decode_compact_wire(decode_wire),
+                        unsigned(ep_hooks.has_direct), overlap, prefill_chunk, draft, batch,
+                        tier == "exact" ? 0U : (tier == "fast" ? 1U : 2U),
+                        unsigned(draft_shortlist_enabled) | (unsigned(draft_shortlist_replicated) << 1U)});
+        if (tier == "exact" && decode_wire == wire::WireFormat::int8_g256)
+            throw std::invalid_argument("INT8 decode wire requires fast or turbo");
+        std::cout << "EP2 decode wire=" << wire::wire_format_name(decode_wire)
+                  << " direct_decode=" << (direct_decode() ? "on" : "off")
+                  << " shared_inter=" << local_shexp_inter << "\n";
+    }
+
+    bool direct_decode() const {
+        return decode_wire == wire::WireFormat::int8_g256 && ep_hooks.has_direct;
+    }
     static constexpr unsigned kEpMaxGraphT = 4U;
     struct EpExchangePt {
         float *d_mixed = nullptr;
@@ -10494,6 +10521,15 @@ struct NanoRunner {
     }
 
     ~NanoRunner() {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        // Callback storage and the link must outlive queued work, including on unwind.
+        if (stream && ep_mapped_join.capacity()) {
+            if (std::uncaught_exceptions() && ep_hooks.host_abort) {
+                try { ep_hooks.host_abort("EP2 stream failed"); } catch (...) {}
+            }
+            (void)hipStreamSynchronize(stream);
+        }
+#endif
         decode_graph.reset();
         multislot_decode_graph.reset();
 #ifndef __HIPCC__
@@ -10691,8 +10727,11 @@ struct NanoRunner {
             pf.ep_local_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
             const size_t max_dec_w = tp2_shexp ? size_t(cfg.latent + cfg.hidden)
                                    : ((tp2_dense || tp2_gdp || tp2_attn) ? size_t(cfg.hidden) : size_t(cfg.latent));
-            if (max_t > 8) {
-                const unsigned max_n_ep = unsigned(max_t * max_dec_w);
+            const size_t max_dec_elems = T * max_dec_w;
+            if (max_dec_elems > std::numeric_limits<unsigned>::max())
+                throw std::length_error("EP2 scratch exceeds wire index range");
+            if (max_t > 8 || direct_decode()) {
+                const unsigned max_n_ep = unsigned(max_dec_elems);
                 const unsigned wire_f32 = dist::int8_g256_floats(max_n_ep);
                 pf.ep_tx_i8 = std::make_unique<gpu::Buffer<float>>(wire_f32);
                 pf.ep_rx_i8 = std::make_unique<gpu::Buffer<float>>(wire_f32);
@@ -10700,12 +10739,12 @@ struct NanoRunner {
                 ep_h_tx_u16.resize(wire_u16);
                 ep_h_rx_u16.resize(wire_u16);
             }
-            ep_h_ids.resize(std::max<size_t>(ep_h_ids.size(), T * cfg.top_k));
-            ep_h_vals.resize(std::max<size_t>(ep_h_vals.size(), 16U));
-            const size_t max_dec_elems = size_t(std::min<unsigned>(max_t, 8U)) * max_dec_w;
-            ep_h_mixed.resize(std::max<size_t>(ep_h_mixed.size(), max_dec_elems));
-            if (strix::hip::core::nano_mapped_join::mapped_decode_join_enabled() && ep_hooks.exchange_raw_u16) {
-                ep_mapped_join.ensure(max_dec_elems);
+            const size_t route_count = T * cfg.top_k;
+            ep_h_ids.resize(std::max<size_t>(route_count, argmax_batch_cap));
+            ep_h_vals.resize(argmax_batch_cap);
+            ep_h_mixed.resize(max_dec_elems);
+            if (!direct_decode() && decode_wire != wire::WireFormat::fp32) {
+                ep_mapped_join.prepare(max_dec_elems, route_count, ep_hooks.exchange_raw_u16, ep_hooks.host_abort);
             }
         }
 #endif
@@ -11473,7 +11512,7 @@ struct NanoRunner {
             ep_hooks.direct_exchange(stream,
                                      reinterpret_cast<const std::byte *>(pf.ep_tx_i8->p),
                                      reinterpret_cast<std::byte *>(pf.ep_rx_i8->p),
-                                     wire_bytes, layer_tag, next_payload_bytes)) {
+                                     wire_bytes, layer_tag, next_payload_bytes, false)) {
             // Completed via USB4 GPU-direct rings.
         } else {
             const std::size_t wire_u16 = wire_bytes / sizeof(std::uint16_t);
@@ -11481,6 +11520,7 @@ struct NanoRunner {
             gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_tx_u16.data(), pf.ep_tx_i8->p, wire_bytes,
                                                  STRIX_GN_API(MemcpyDeviceToHost), stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            ep_mapped_join.check();
             ep_hooks.exchange_raw_u16(std::span<const unsigned>(&tag, 1),
                                       ep_h_tx_u16.data(), ep_h_rx_u16.data(), wire_u16);
             gpu::check(STRIX_GN_API(MemcpyAsync)(pf.ep_rx_i8->p, ep_h_rx_u16.data(), wire_bytes,
@@ -11500,7 +11540,7 @@ struct NanoRunner {
         return enabled;
     }
 
-    // Both ranks must configure identical STRIX_NANO_PF_FFN_OVERLAP values (matching STRIX_NANO_PF_MIXER_OVERLAP).
+    // Split FFN exchange is opt-in and only applies to sharded shared experts.
     static bool pf_ffn_overlap_enabled() noexcept {
         static const bool enabled = [] {
             const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_FFN_OVERLAP");
@@ -11528,29 +11568,37 @@ struct NanoRunner {
         dist::sum_mapped_int8_g256<<<g1, 64, 0, stream>>>(pf.ep_tx_i8->p, pf.ep_rx_i8->p, d_buf, g1);
     }
 
+    static constexpr unsigned kDraftJoin = 0xFFFFFFFFU;
+
     void ep2_do_decode_join(float *d_buf, size_t n_floats, const unsigned *d_ids, size_t n_ids,
                             unsigned tag, float *d_buf2, size_t n_floats2) {
         const size_t total_n = n_floats + n_floats2;
-        const bool use_mapped = strix::hip::core::nano_mapped_join::mapped_decode_join_enabled() &&
-                                bool(ep_hooks.exchange_raw_u16) &&
-                                total_n >= 1024U &&
-                                total_n != cfg.latent &&
-                                ep_mapped_join.capacity() >= total_n;
-        if (use_mapped) {
-            strix::hip::core::nano_mapped_join::launch_pack_bf16_pair(
-                stream, d_buf, n_floats, d_buf2, n_floats2, ep_mapped_join.tx_gpu());
-            if (d_ids && n_ids > 0U) {
-                gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_ids.data(), d_ids, n_ids * sizeof(unsigned),
-                                                     STRIX_GN_API(MemcpyDeviceToHost), stream));
+        if (n_floats > ep_h_mixed.size() || n_floats2 > ep_h_mixed.size() - n_floats ||
+            n_ids > ep_h_ids.size() || (n_floats2 && !d_buf2) || (n_ids && !d_ids))
+            throw std::length_error("EP2 decode join exceeds scratch or lacks operands");
+        // Preserve the drafter's FP32 reference unless compact INT8 was requested.
+        const auto fmt = (tag == kDraftJoin && decode_wire != wire::WireFormat::int8_g256)
+            ? wire::WireFormat::fp32 : wire::resolve_decode_wire(decode_wire, total_n, cfg.latent);
+        if (fmt != wire::WireFormat::fp32) {
+            const bool i8 = fmt == wire::WireFormat::int8_g256;
+            if (i8 && !join::can_use_int8_g256_pair(d_buf, n_floats, d_buf2, n_floats2))
+                throw std::invalid_argument("unaligned EP2 INT8 operands");
+            const size_t bytes = wire::wire_payload_bytes(fmt, total_n);
+            const bool direct = direct_decode();
+            if (direct && !i8) throw std::invalid_argument("unaligned direct decode wire");
+            auto* tx = direct ? reinterpret_cast<std::uint16_t*>(pf.ep_tx_i8->p) : ep_mapped_join.tx_gpu();
+            auto* rx = direct ? reinterpret_cast<std::uint16_t*>(pf.ep_rx_i8->p) : ep_mapped_join.rx_gpu();
+            if (i8) join::launch_pack_int8_g256_pair(stream, d_buf, n_floats, d_buf2, n_floats2, tx);
+            else join::launch_pack_bf16_pair(stream, d_buf, n_floats, d_buf2, n_floats2, tx);
+            if (direct) {
+                if (!ep_hooks.direct_exchange(stream, reinterpret_cast<const std::byte*>(tx),
+                                              reinterpret_cast<std::byte*>(rx), bytes, tag, 0U, true))
+                    throw std::runtime_error("negotiated EP2 direct decode unavailable");
+            } else {
+                gpu::check(ep_mapped_join.submit(stream, tag, d_ids, n_ids, bytes / sizeof(*tx)));
             }
-            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
-            const std::span<const unsigned> ids_span = (d_ids && n_ids > 0U)
-                ? std::span<const unsigned>(ep_h_ids.data(), n_ids)
-                : std::span<const unsigned>(&tag, 1);
-            ep_hooks.exchange_raw_u16(ids_span, ep_mapped_join.tx_cpu(), ep_mapped_join.rx_cpu(), total_n);
-            strix::hip::core::nano_mapped_join::launch_sum_bf16_pair(
-                stream, ep_mapped_join.tx_gpu(), ep_mapped_join.rx_gpu(),
-                d_buf, n_floats, d_buf2, n_floats2);
+            if (i8) join::launch_sum_int8_g256_pair(stream, tx, rx, d_buf, n_floats, d_buf2, n_floats2);
+            else join::launch_sum_bf16_pair(stream, tx, rx, d_buf, n_floats, d_buf2, n_floats2);
             return;
         }
         gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_mixed.data(), d_buf, n_floats * sizeof(float),
@@ -11564,6 +11612,7 @@ struct NanoRunner {
                                                  STRIX_GN_API(MemcpyDeviceToHost), stream));
         }
         gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+        ep_mapped_join.check();
         if (d_ids && n_ids > 0U) {
             ep_hooks.exchange_sum_f32(std::span<const unsigned>(ep_h_ids.data(), n_ids),
                                       ep_h_mixed.data(), total_n);
@@ -11579,7 +11628,7 @@ struct NanoRunner {
         }
     }
 
-    void ep2_exchange_f32_decode(float *d_buf, size_t n_floats, const unsigned *d_ids, size_t n_ids,
+    void ep2_exchange_decode(float *d_buf, size_t n_floats, const unsigned *d_ids, size_t n_ids,
                                  unsigned tag, float *d_buf2 = nullptr, size_t n_floats2 = 0U) {
         if (ep_active_seq && ep_active_seq->capturing) {
             DecodeGraph *g = ep_active_seq->cur_graph;
@@ -11706,7 +11755,7 @@ struct NanoRunner {
             launch_matmat(p + "attn_output.weight", pf.gdp_out->p, pf.y->p, 1, GH * 64, cfg.hidden);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
             if (tp2_gdp) {
-                ep2_exchange_f32_decode(pf.y->p, size_t(cfg.hidden), nullptr, 0U, (l << 4U) | 1U);
+                ep2_exchange_decode(pf.y->p, size_t(cfg.hidden), nullptr, 0U, (l << 4U) | 1U);
             }
 #endif
             prof_dec_mark(&dec_prof.gdp_out_proj_ms);
@@ -12126,7 +12175,7 @@ struct NanoRunner {
             if (T > 8U) {
                 ep2_exchange_i8_prefill(pf.y->p, T * cfg.hidden, (l << 4U) | 1U, next_ep_bytes(l, T, 0));
             } else {
-                ep2_exchange_f32_decode(pf.y->p, size_t(T) * cfg.hidden, nullptr, 0U, (l << 4U) | 1U);
+                ep2_exchange_decode(pf.y->p, size_t(T) * cfg.hidden, nullptr, 0U, (l << 4U) | 1U);
             }
         }
 #else
@@ -12443,7 +12492,7 @@ struct NanoRunner {
             if (T > 8U) {
                 ep2_exchange_i8_prefill(pf.y->p, T * cfg.hidden, (l << 4U) | 2U, next_ep_bytes(l, T, 0));
             } else {
-                ep2_exchange_f32_decode(pf.y->p, size_t(T) * cfg.hidden, nullptr, 0U, (l << 4U) | 2U);
+                ep2_exchange_decode(pf.y->p, size_t(T) * cfg.hidden, nullptr, 0U, (l << 4U) | 2U);
             }
         }
 #else
@@ -12534,7 +12583,7 @@ struct NanoRunner {
             if (T > 8U) {
                 ep2_exchange_i8_prefill(pf.y->p, T * cfg.hidden, (l << 4U) | 3U, next_ep_bytes(l, T, 1));
             } else {
-                ep2_exchange_f32_decode(pf.y->p, size_t(T) * cfg.hidden, nullptr, 0U, (l << 4U) | 3U);
+                ep2_exchange_decode(pf.y->p, size_t(T) * cfg.hidden, nullptr, 0U, (l << 4U) | 3U);
             }
         }
 #else
@@ -12957,7 +13006,7 @@ struct NanoRunner {
                             ep_hooks.direct_exchange(stream,
                                                      reinterpret_cast<const std::byte *>(pf.ep_tx_i8->p),
                                                      reinterpret_cast<std::byte *>(pf.ep_rx_i8->p),
-                                                     wire_bytes, l, next_bytes)) {
+                                                     wire_bytes, l, next_bytes, false)) {
                             // Completed via USB4 GPU-direct rings.
                         } else {
                             const std::size_t wire_u16 = wire_bytes / sizeof(std::uint16_t);
@@ -12967,6 +13016,7 @@ struct NanoRunner {
                                                                  size_t(total_slots) * sizeof(unsigned),
                                                                  STRIX_GN_API(MemcpyDeviceToHost), stream));
                             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+                            ep_mapped_join.check();
                             ep_hooks.exchange_raw_u16(std::span<const unsigned>(ep_h_ids.data(), total_slots),
                                                       ep_h_tx_u16.data(), ep_h_rx_u16.data(), wire_u16);
                             gpu::check(STRIX_GN_API(MemcpyAsync)(pf.ep_rx_i8->p, ep_h_rx_u16.data(), wire_bytes,
@@ -13225,10 +13275,10 @@ struct NanoRunner {
                 if (tp2_shexp) {
                     run_shexp_local();
                     shexp_done_pre_ep = true;
-                    ep2_exchange_f32_decode(pf.moe_mixed->p, n_ep, pf.moe_ids->p, total_slots,
+                    ep2_exchange_decode(pf.moe_mixed->p, n_ep, pf.moe_ids->p, total_slots,
                                             (l << 4U) | 4U, pf.shexp_out->p, size_t(T) * cfg.hidden);
                 } else {
-                    ep2_exchange_f32_decode(pf.moe_mixed->p, n_ep, pf.moe_ids->p, total_slots,
+                    ep2_exchange_decode(pf.moe_mixed->p, n_ep, pf.moe_ids->p, total_slots,
                                             (l << 4U) | 4U);
                 }
                 rmsnorm_rows_inplace_kernel<<<T, 256, 0, stream>>>(
@@ -13976,9 +14026,11 @@ struct NanoRunner {
                     gpu::check(hipMemcpyAsync(ep_h_vals.data(), d_batch_best_val.p, sizeof(float), hipMemcpyDeviceToHost, stream));
                     gpu::check(hipStreamSynchronize(stream));
                 } else {
+                    gpu::check(hipStreamSynchronize(stream));
                     ep_h_ids[0] = 0xFFFFFFFFU;
                     ep_h_vals[0] = -INFINITY;
                 }
+                ep_mapped_join.check();
                 ep_hooks.exchange_argmax(ep_h_ids.data(), ep_h_vals.data(), 1U);
                 gpu::check(hipMemcpyAsync(out_id, ep_h_ids.data(), sizeof(unsigned), hipMemcpyHostToDevice, stream));
                 return;
@@ -14060,12 +14112,13 @@ struct NanoRunner {
                                                                  d_batch_best_val.p);
             }
             if (ep_vocab_start > 0U)
-                ep_add_offset_kernel<<<1, 32, 0, stream>>>(d_batch_best_id.p, M, ep_vocab_start);
+                ep_add_offset_kernel<<<(M + 31U) / 32U, 32, 0, stream>>>(d_batch_best_id.p, M, ep_vocab_start);
             gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_ids.data(), d_batch_best_id.p, M * sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyDeviceToHost), stream));
             gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_vals.data(), d_batch_best_val.p, M * sizeof(float),
                                                  STRIX_GN_API(MemcpyDeviceToHost), stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            ep_mapped_join.check();
             ep_hooks.exchange_argmax(ep_h_ids.data(), ep_h_vals.data(), M);
             gpu::check(STRIX_GN_API(MemcpyAsync)(d_batch_best_id.p, ep_h_ids.data(), M * sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyHostToDevice), stream));
@@ -14209,6 +14262,7 @@ struct NanoRunner {
             gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_vals.data(), d_batch_best_val.p, sizeof(float),
                                                  STRIX_GN_API(MemcpyDeviceToHost), stream));
             gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            ep_mapped_join.check();
             ep_hooks.exchange_argmax(ep_h_ids.data(), ep_h_vals.data(), 1U);
             gpu::check(STRIX_GN_API(MemcpyAsync)(out_id, ep_h_ids.data(), sizeof(unsigned),
                                                  STRIX_GN_API(MemcpyHostToDevice), stream));
@@ -14296,15 +14350,8 @@ struct NanoRunner {
                 };
                 if (use_mg) mg.pre_graph.launch(stream, emit_pre);
                 else emit_pre();
-                gpu::check(hipMemcpyAsync(mtp_drafter->ep_h_mixed.data(), mtp_drafter->moe_mixed.p,
-                                          size_t(cfg.latent) * sizeof(float), hipMemcpyDeviceToHost, stream));
-                gpu::check(hipMemcpyAsync(mtp_drafter->ep_h_ids.data(), mtp_drafter->moe_ids.p,
-                                          size_t(cfg.top_k) * sizeof(unsigned), hipMemcpyDeviceToHost, stream));
-                gpu::check(hipStreamSynchronize(stream));
-                ep_hooks.exchange_sum_f32(std::span<const unsigned>(mtp_drafter->ep_h_ids.data(), cfg.top_k),
-                                          mtp_drafter->ep_h_mixed.data(), cfg.latent);
-                gpu::check(hipMemcpyAsync(mtp_drafter->moe_mixed.p, mtp_drafter->ep_h_mixed.data(),
-                                          size_t(cfg.latent) * sizeof(float), hipMemcpyHostToDevice, stream));
+                ep2_do_decode_join(mtp_drafter->moe_mixed.p, cfg.latent, mtp_drafter->moe_ids.p,
+                                    cfg.top_k, kDraftJoin, nullptr, 0U);
                 auto emit_post = [&]() {
                     mtp_drafter->draft_step_ep2_post(mtp_h_out.p, stream);
                     if (draft_shortlist_enabled && draft_head_shortlist_iu4 &&
@@ -14327,9 +14374,11 @@ struct NanoRunner {
                                                       hipMemcpyDeviceToHost, stream));
                             gpu::check(hipStreamSynchronize(stream));
                         } else {
+                            gpu::check(hipStreamSynchronize(stream));
                             ep_h_ids[0] = 0xFFFFFFFFU;
                             ep_h_vals[0] = -INFINITY;
                         }
+                        ep_mapped_join.check();
                         ep_hooks.exchange_argmax(ep_h_ids.data(), ep_h_vals.data(), 1U);
                         gpu::check(hipMemcpyAsync(d_draft_ids.p + k, ep_h_ids.data(), sizeof(unsigned),
                                                   hipMemcpyHostToDevice, stream));
@@ -15236,6 +15285,10 @@ inline int run_main(int argc, char **argv) {
         if (fb >= (4ULL << 30)) runner.prefill_chunk = 4096U;
     }
 #endif
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    if (eff_ep_world > 1U)
+        runner.agree_ep_policy(runner.mtp_drafter ? mtp_draft : 0U, profile, concurrency);
+#endif
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, std::max(mtp_draft + 1, concurrency * (mtp_draft > 0U ? 2U : 1U))));
     if (concurrency > 1U) runner.init_multislot(concurrency,
 #ifdef __HIPCC__
@@ -15783,8 +15836,11 @@ inline int run_main(int argc, char **argv) {
     for (unsigned id : generated) std::cout << " " << id;
     std::cout << "\n";
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-    if (runner.ep_hooks.print_stats)
+    if (runner.ep_hooks.print_stats) {
+        gpu::check(hipStreamSynchronize(runner.stream));
+        runner.ep_mapped_join.check();
         runner.ep_hooks.print_stats(std::cout);
+    }
 #endif
     if (!set.vocab_tokens.empty()) {
         std::cout << "Text: ";
