@@ -224,6 +224,7 @@ class SegmentedGraphPool {
 public:
     struct Entry {
         Key key{};
+        double capture_ms = 0.0;
         std::vector<cudaGraphExec_t> stages;
     };
 
@@ -252,6 +253,12 @@ public:
         entries_.clear();
     }
 
+    double capture_ms() const noexcept {
+        double ms = 0.0;
+        for (const auto& entry : entries_) ms += entry.capture_ms;
+        return ms;
+    }
+
     Entry* find_or_create(const Key& key) {
         for (auto& e : entries_) {
             if (e.key == key) return &e;
@@ -275,6 +282,7 @@ public:
             check_cuda(cudaGraphLaunch(exec, stream), "cudaGraphLaunch");
             return;
         }
+        const auto start = std::chrono::steady_clock::now();
         check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
         cudaGraph_t graph = nullptr;
         try {
@@ -288,6 +296,8 @@ public:
         const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0U);
         (void)cudaGraphDestroy(graph);
         check_cuda(inst_err, "cudaGraphInstantiate");
+        entry->capture_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
         check_cuda(cudaGraphLaunch(exec, stream), "cudaGraphLaunch first");
     }
 
@@ -2099,6 +2109,9 @@ struct Hy4CudaForward::Impl {
             sizes.push_back(c.code_bytes);
             sizes.push_back(c.scale_bytes);
         }
+        // Under pressure keep the original Q8_0 prefill path and leave the
+        // remaining memory for graph captures instead of a partial duplicate.
+        if (scaffold->summary().nvfp4_dense_bytes && selected.size() != cands.size()) return;
         if (selected.empty()) return;
 
         try {
@@ -5067,6 +5080,12 @@ bool Hy4CudaForward::screened_head_active() const noexcept { return impl_->scree
 bool Hy4CudaForward::r1_dp4a_active() const noexcept { return impl_->r1_dp4a_enabled; }
 bool Hy4CudaForward::mma1_r2_active() const noexcept { return impl_->mma1_r2_enabled; }
 bool Hy4CudaForward::fused_hc_expand_active() const noexcept { return impl_->fused_hc_expand_enabled; }
+double Hy4CudaForward::graph_capture_ms() const noexcept {
+    return impl_->trunk_graphs.capture_ms() + impl_->head_graphs.capture_ms() +
+           impl_->whole_trunk_graphs.capture_ms() + impl_->df.graphs.capture_ms() +
+           impl_->df.whole_graphs.capture_ms();
+}
+
 bool Hy4CudaForward::whole_graphs_active() const noexcept { return impl_->whole_graphs_enabled; }
 bool Hy4CudaForward::dfly_int4_head_active() const noexcept { return impl_->df.on && impl_->df.int4_head; }
 bool Hy4CudaForward::moe_fused_gate_up_active() const noexcept { return impl_->scaffold->moe_fused_gate_up(); }

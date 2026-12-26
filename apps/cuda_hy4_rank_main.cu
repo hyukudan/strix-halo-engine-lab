@@ -246,6 +246,16 @@ strix::spec::AutoVerifyPricing build_auto_pricing(const Hy4CudaForward& fwd,
                                                     plain_probe_ms, nullptr, cal);
 }
 
+// Capture can recur for new verify widths. Host capture can overlap device
+// work, so subtracting it from wall time would overstate replay throughput.
+void report_capture(const Hy4CudaForward& fwd, double before, const char* route) {
+    const double ms = fwd.graph_capture_ms() - before;
+    if (ms > 0.0) {
+        std::printf("  %s capture_ms=%.3f (host capture + instantiate included in wall time, cold tok/s)\n",
+                    route, ms);
+    }
+}
+
 CudaSpecSummary run_dfly_spec_decode(Hy4CudaForward& fwd, std::span<const std::uint32_t> prompt,
                                      std::uint32_t anchor, std::uint32_t gen_tokens, std::uint32_t eos_id,
                                      bool ignore_eos, std::span<const double> explicit_verify_ms,
@@ -334,11 +344,13 @@ CudaSpecSummary run_dfly_spec_decode(Hy4CudaForward& fwd, std::span<const std::u
         anchor, pos0, fwd.config().vocab, std::min<std::uint64_t>(pos0 + gen_tokens, fwd.context()),
         gen_tokens, eos_id, !ignore_eos};
 
+    const double capture_before = fwd.graph_capture_ms();
     const auto t0 = std::chrono::steady_clock::now();
     res.ids = strix::spec::execute_block_token_continuation(req, prompt, selector, target, kMaxVerifyRows, {},
                                                             strix::spec::RowRule{}, &res)
                   .generated_tokens;
     res.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    report_capture(fwd, capture_before, "dfly");
     res.dfly_blocks = fwd.dfly_blocks() - blocks0;
     res.dfly_ms = fwd.dfly_ms() - df_ms0;
     res.verify_ms = target.verify_ms();
@@ -358,6 +370,7 @@ PlainDecodeSummary run_plain_decode(Hy4CudaForward& fwd, std::uint32_t anchor, s
     res.ids.reserve(gen_tokens);
     res.ids.push_back(anchor);
     std::uint32_t next_tok = anchor;
+    const double capture_before = fwd.graph_capture_ms();
     const auto td0 = std::chrono::steady_clock::now();
     for (std::uint32_t step = 1U; step < gen_tokens; ++step) {
         if (!ignore_eos && next_tok == eos_id) break;
@@ -376,6 +389,7 @@ PlainDecodeSummary run_plain_decode(Hy4CudaForward& fwd, std::uint32_t anchor, s
         }
     }
     res.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+    report_capture(fwd, capture_before, "plain");
     return res;
 }
 
@@ -786,9 +800,10 @@ int main(int argc, char** argv) {
         std::printf("model: active_layers=%u/%u hidden=%u vocab=%u experts=%u top_k=%u context=%u slots=%u chunk=%u\n",
                     fwd.active_layers(), fwd.config().layers, fwd.config().hidden, fwd.config().vocab,
                     fwd.config().experts, fwd.config().top_k, fwd.context(), fwd.slots(), fwd.max_chunk_rows());
-        std::printf("load: %.2f s (%.2f GB/s) | weights=%.3f GiB (trunk=%.3f dfly=%.3f) | kv=%.1f MiB | ws=%.1f MiB | nvml_used=%.3f/%.3f GiB (free=%.3f GiB) | rss=%.1f MiB\n",
+        std::printf("load: %.2f s (%.2f GB/s) | weights=%.3f GiB (trunk=%.3f nvfp4=%.3f dfly=%.3f) | kv=%.1f MiB | ws=%.1f MiB | nvml_used=%.3f/%.3f GiB (free=%.3f GiB) | rss=%.1f MiB\n",
                     sum.total_seconds, sum.total_gb_per_s, to_gib(sum.total_resident_bytes()),
-                    to_gib(sum.trunk_requested_bytes), to_gib(sum.dfly_requested_bytes),
+                    to_gib(sum.trunk_requested_bytes - sum.nvfp4_dense_bytes), to_gib(sum.nvfp4_dense_bytes),
+                    to_gib(sum.dfly_requested_bytes),
                     to_mib(mem0.kv_cache_bytes), to_mib(mem0.workspace_bytes),
                     to_gib(mem0.nvml_used_bytes), to_gib(mem0.nvml_total_bytes), to_gib(mem0.nvml_free_bytes),
                     to_mib(mem0.host_rss_bytes));
@@ -803,6 +818,10 @@ int main(int argc, char** argv) {
                     fwd.prefill_q8_imma_active() ? 1 : 0,
                     fwd.prefill_q8_split_pack_active() ? 1 : 0, fwd.q8_split_pack_tensors(),
                     opts.enable_cuda_graphs ? 1 : 0, fwd.whole_graphs_active() ? 1 : 0);
+        if (verify_exact && fwd.mma1_r2_active()) {
+            std::printf("verify-exact: mma1_r2=1 can change multi-row arithmetic vs --no-mma1. "
+                        "Any ID difference still fails. Use --no-mma1 to isolate the effect.\n");
+        }
         if (fwd.has_dfly()) {
             std::printf("dfly: %s\n", fwd.dfly_summary_line().c_str());
         } else {

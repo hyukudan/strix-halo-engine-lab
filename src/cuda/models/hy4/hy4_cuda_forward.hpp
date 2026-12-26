@@ -163,6 +163,7 @@ public:
     [[nodiscard]] bool r1_dp4a_active() const noexcept;
     [[nodiscard]] bool mma1_r2_active() const noexcept;
     [[nodiscard]] bool fused_hc_expand_active() const noexcept;
+    [[nodiscard]] double graph_capture_ms() const noexcept;
     [[nodiscard]] bool whole_graphs_active() const noexcept;
     [[nodiscard]] bool dfly_int4_head_active() const noexcept;
     [[nodiscard]] bool moe_fused_gate_up_active() const noexcept;

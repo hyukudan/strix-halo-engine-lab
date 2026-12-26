@@ -149,6 +149,10 @@ private:
     int (*mem_info_fn_)(void*, NvmlMemInfo*) = nullptr;
 };
 
+struct DeviceOutOfMemory : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 void cuda_check(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string("hy4 cuda loader: ") + what + ": " + cudaGetErrorString(err));
@@ -639,9 +643,12 @@ void DeviceArena::commit() {
         if (slabs_[i].bytes == 0ULL) continue;
         const cudaError_t err = cudaMalloc(&slabs_[i].ptr, static_cast<std::size_t>(slabs_[i].bytes));
         if (err != cudaSuccess) {
+            const auto failed_bytes = slabs_[i].bytes;
             release();
-            throw std::runtime_error("hy4 cuda loader: cudaMalloc failed on slab " + std::to_string(i) + " (" +
-                                     std::to_string(slabs_[i].bytes) + " B): " + cudaGetErrorString(err));
+            const auto message = "hy4 cuda loader: cudaMalloc failed on slab " + std::to_string(i) + " (" +
+                                 std::to_string(failed_bytes) + " B): " + cudaGetErrorString(err);
+            if (err == cudaErrorMemoryAllocation) throw DeviceOutOfMemory(message);
+            throw std::runtime_error(message);
         }
     }
 }
@@ -1369,20 +1376,55 @@ std::unique_ptr<Hy4CudaForwardScaffold> Hy4CudaForwardScaffold::load(const Loade
         if (compact.empty()) throw std::runtime_error("Hy4 NVFP4 dense found no eligible weights");
         auto& arena = out->nvfp4_arena_;
         const auto tiles = arena.plan(tile_sizes, options.max_slab_bytes, 256ULL);
-        // Leave 1.5 GiB for DFly2, KV and workspace after packing.
-        constexpr std::size_t reserve = 1536ULL << 20;
-        std::size_t free_bytes = 0, total_bytes = 0;
-        cuda_check(cudaMemGetInfo(&free_bytes, &total_bytes), "NVFP4 memory headroom");
-        if (free_bytes < arena.allocated_bytes() ||
-            free_bytes - arena.allocated_bytes() < std::max(reserve, scratch_bytes)) {
-            if (!options.nvfp4_dense_implicit)
-                throw std::runtime_error("Hy4 NVFP4 dense: insufficient CUDA memory headroom");
-            std::fprintf(stderr, "Hy4 warning: skipping TURBO NVFP4 dense due to insufficient CUDA memory headroom\n");
-            arena.release();
-        } else {
+        // Packing scratch dies before graph workspace allocation. Keep the driver cushion
+        // in addition to the latter. The forward planner sizes KV and prefill after DFly.
+        const std::size_t reserve_bytes = (1536ULL << 20) + workspace_bytes;
+        const auto nvfp4_bytes = arena.allocated_bytes();
+        std::size_t cuda_free = 0, total_bytes = 0;
+        cuda_check(cudaMemGetInfo(&cuda_free, &total_bytes), "NVFP4 memory headroom");
+        // Use the same PCI-matched physical budget as forward planning. WDDM can
+        // exhaust the CUDA soft budget while physical memory is still available.
+        NvmlMemInfo physical{};
+#if defined(_WIN32)
+        const bool use_nvml = !prop.tccDriver && nvml.query(physical) && physical.total &&
+                              physical.free <= physical.total;
+#else
+        constexpr bool use_nvml = false;
+#endif
+        const auto free_bytes = use_nvml ? physical.free : cuda_free;
+        const auto accounting = " free_bytes=" + std::to_string(free_bytes) +
+            " source=" + (use_nvml ? "NVML" : "CUDA") + " cuda_free_bytes=" + std::to_string(cuda_free) +
+            " nvfp4_bytes=" + std::to_string(nvfp4_bytes) + " scratch_bytes=" + std::to_string(scratch_bytes) +
+            " reserve_bytes=" + std::to_string(reserve_bytes);
+        cc::UniqueHandle<void*, cudaFree> scratch;
+        const auto allocate_pack = [&]() {
+            if (free_bytes < nvfp4_bytes ||
+                free_bytes - nvfp4_bytes < std::max(reserve_bytes, scratch_bytes))
+                throw DeviceOutOfMemory("insufficient CUDA memory headroom");
             arena.commit();
-            cc::UniqueHandle<void*, cudaFree> scratch;
-            if (scratch_bytes) cuda_check(cudaMalloc(scratch.put(), scratch_bytes), "NVFP4 BF16 scratch");
+            if (scratch_bytes) {
+                const auto err = cudaMalloc(scratch.put(), scratch_bytes);
+                if (err == cudaErrorMemoryAllocation) throw DeviceOutOfMemory("NVFP4 BF16 scratch allocation failed");
+                cuda_check(err, "NVFP4 BF16 scratch");
+            }
+        };
+        // A physical snapshot cannot guarantee allocation. Only recover before
+        // publishing any packed pointers, and only for the implicit TURBO route.
+        bool allocated = false;
+        try {
+            allocate_pack();
+            allocated = true;
+        } catch (const DeviceOutOfMemory& e) {
+            if (!options.nvfp4_dense_implicit)
+                throw std::runtime_error("Hy4 NVFP4 dense: " + std::string(e.what()) + accounting);
+            arena.release();
+            if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) (void)cudaGetLastError();
+            std::fprintf(stderr, "Hy4 warning: skipping TURBO NVFP4 dense: %s%s\n", e.what(), accounting.c_str());
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::string(e.what()) + accounting);
+        }
+        if (allocated) {
+            std::fprintf(stderr, "Hy4 NVFP4 dense pack:%s\n", accounting.c_str());
             for (std::size_t i = 0; i < compact.size(); ++i) {
                 auto& t = *compact[i];
                 const void* src = t.data;
