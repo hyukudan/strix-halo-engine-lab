@@ -4,6 +4,8 @@
 
 #include "mla_ops.cuh"
 
+#include <type_traits>
+
 #include "dense/a8_helpers.cuh"
 #include "dense/q8_a8_packed.cuh"
 #include "launch_smem.hpp"
@@ -366,8 +368,9 @@ __device__ __forceinline__ float dot4_s8_f4(std::uint32_t w4, float4 x4) {
     return s;
 }
 
+template <typename Weight>
 struct Q8MultiKernelArgs {
-    const std::uint8_t* w[kMaxMultiQ8];
+    Weight w[kMaxMultiQ8];
     const float* bias[kMaxMultiQ8];
     float* y[kMaxMultiQ8];
     std::uint32_t out[kMaxMultiQ8];
@@ -382,9 +385,11 @@ struct Q8MultiKernelArgs {
 //   - R >= 2: 2-stage cp.async.cg.shared.global pipeline + CTA-shared conflict-free SMEM x staging
 //             (36-float padded block stride -> zero LDS.128 bank conflicts) + unpack-once across all R rows.
 // 0-ULP bit-exact with single-row execution across all R=1..8.
-template <int R, bool Aligned16>
+template <int R, bool Aligned16, typename Weight>
 __global__ __launch_bounds__(kQ8Warps * 32U) void q8_linear_f32_multi_kernel(
-    Q8MultiKernelArgs ma, const float* __restrict__ x, std::uint32_t in_cols, std::uint32_t rows) {
+    Q8MultiKernelArgs<Weight> ma, const float* __restrict__ x, std::uint32_t in_cols, std::uint32_t rows) {
+    constexpr bool split = std::is_same_v<Weight, Q8SplitWeight>;
+    constexpr unsigned block_bytes = split ? 32U : 34U;
     constexpr unsigned kStages = (R == 1 && Aligned16) ? 3U : (Aligned16 ? 2U : 1U);
     __shared__ __align__(16) std::uint8_t stage[kStages][kQ8Warps][kQ8ChunkPadBytes32];
     // For R >= 2, stage up to 4 rows at a time into conflict-free SMEM [<=4][32 blocks][36 floats]
@@ -406,13 +411,20 @@ __global__ __launch_bounds__(kQ8Warps * 32U) void q8_linear_f32_multi_kernel(
     std::uint32_t seg = 0U;
     std::uint32_t o = 0U;
     const std::uint32_t nb = in_cols >> 5U;
-    const std::size_t row_bytes = static_cast<std::size_t>(nb) * 34U;
+    const std::size_t row_bytes = static_cast<std::size_t>(nb) * block_bytes;
     const std::uint8_t* wrow = nullptr;
+    const std::uint16_t* scales = nullptr;
     if (active_row) {
         while (seg + 1U < ma.n && g_row >= ma.row_end[seg]) ++seg;
         const std::uint32_t base_row = (seg == 0U) ? 0U : ma.row_end[seg - 1U];
         o = g_row - base_row;
-        wrow = ma.w[seg] + static_cast<std::size_t>(o) * row_bytes;
+        const auto offset = static_cast<std::size_t>(o) * row_bytes;
+        if constexpr (split) {
+            wrow = reinterpret_cast<const std::uint8_t*>(ma.w[seg].codes) + offset;
+            scales = ma.w[seg].scales + static_cast<std::size_t>(o) * nb;
+        } else {
+            wrow = ma.w[seg] + offset;
+        }
     }
 
     float acc[R];
@@ -423,12 +435,12 @@ __global__ __launch_bounds__(kQ8Warps * 32U) void q8_linear_f32_multi_kernel(
     auto issue_chunk_async = [&](std::uint32_t chunk_idx, unsigned buf_idx) {
         const std::uint32_t b0 = chunk_idx * kQ8ChunkBlocks32;
         const std::uint32_t nblk = (nb - b0 < kQ8ChunkBlocks32) ? (nb - b0) : kQ8ChunkBlocks32;
-        // When Aligned16 is true, row_bytes % 16 == 0 => nb % 8 == 0 => nblk % 8 == 0 => (nblk * 34) % 16 == 0.
-        const std::uint32_t v16 = (nblk * 34U) >> 4U;
-        const uint4* src = reinterpret_cast<const uint4*>(wrow + static_cast<std::size_t>(b0) * 34U);
+        // Split blocks always span two aligned vectors, including a partial chunk.
+        const std::uint32_t v16 = (nblk * block_bytes) >> 4U;
+        const uint4* src = reinterpret_cast<const uint4*>(wrow + static_cast<std::size_t>(b0) * block_bytes);
         uint4* dst = reinterpret_cast<uint4*>(stage[buf_idx][wib]);
 #pragma unroll
-        for (unsigned k = 0U; k < 3U; ++k) {
+        for (unsigned k = 0U; k < (split ? 2U : 3U); ++k) {
             const std::uint32_t idx = lane + 32U * k;
             if (idx < v16) {
                 cp_async_cg_16(dst + idx, src + idx);
@@ -503,20 +515,33 @@ __global__ __launch_bounds__(kQ8Warps * 32U) void q8_linear_f32_multi_kernel(
         std::uint32_t wc[8];
         if (active_row) {
             if (lane < nblk) {
-                const std::uint32_t off = lane * 34U;
-                const std::uint32_t cstart = off + 2U;
-                const std::uint32_t base = cstart & ~3U;
-                const std::uint32_t sh = (cstart & 3U) * 8U;
-                const std::uint32_t dword = lds_u32_q8(s + (off & ~3U));
-                const auto dbits = static_cast<std::uint16_t>((off & 3U) ? (dword >> 16U) : (dword & 0xFFFFU));
-                d = __half2float(__ushort_as_half(dbits));
-
-                std::uint32_t prev = lds_u32_q8(s + base);
+                if constexpr (split) {
+                    d = __half2float(__ushort_as_half(__ldg(scales + b0 + lane)));
+                    const auto* codes = reinterpret_cast<const uint4*>(s) + 2U * lane;
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const std::uint32_t next = lds_u32_q8(s + base + 4U * static_cast<std::uint32_t>(j + 1));
-                    wc[j] = __funnelshift_r(prev, next, sh);
-                    prev = next;
+                    for (int k = 0; k < 2; ++k) {
+                        const uint4 v = codes[k];
+                        wc[4 * k] = v.x;
+                        wc[4 * k + 1] = v.y;
+                        wc[4 * k + 2] = v.z;
+                        wc[4 * k + 3] = v.w;
+                    }
+                } else {
+                    const std::uint32_t off = lane * 34U;
+                    const std::uint32_t cstart = off + 2U;
+                    const std::uint32_t base = cstart & ~3U;
+                    const std::uint32_t sh = (cstart & 3U) * 8U;
+                    const std::uint32_t dword = lds_u32_q8(s + (off & ~3U));
+                    const auto dbits = static_cast<std::uint16_t>((off & 3U) ? (dword >> 16U) : (dword & 0xFFFFU));
+                    d = __half2float(__ushort_as_half(dbits));
+
+                    std::uint32_t prev = lds_u32_q8(s + base);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const std::uint32_t next = lds_u32_q8(s + base + 4U * static_cast<std::uint32_t>(j + 1));
+                        wc[j] = __funnelshift_r(prev, next, sh);
+                        prev = next;
+                    }
                 }
             }
 
@@ -3262,20 +3287,28 @@ cudaError_t enqueue_pack_mla_query_bf16(const float* q_lat, const float* qv, std
     return cudaGetLastError();
 }
 
-cudaError_t enqueue_q8_linear_f32_multi(const Q8MultiDesc& desc, const float* x, std::uint32_t in_cols,
+template <typename Weight>
+static cudaError_t launch_q8_multi(const Q8MultiDescT<Weight>& desc, const float* x, std::uint32_t in_cols,
                                         std::uint32_t rows, cudaStream_t stream) {
     if (!x || desc.n == 0U || desc.n > kMaxMultiQ8 || in_cols == 0U || (in_cols % 32U) != 0U || rows == 0U) {
         return cudaErrorInvalidValue;
     }
-    Q8MultiKernelArgs ma{};
+    Q8MultiKernelArgs<Weight> ma{};
     ma.n = desc.n;
     ma.round_bf16 = desc.round_bf16;
     const std::size_t row_bytes = static_cast<std::size_t>(in_cols >> 5U) * 34U;
     bool aligned16 = (row_bytes % 16U) == 0U;
     std::uint32_t total_out = 0U;
     for (std::uint32_t i = 0U; i < desc.n; ++i) {
-        if (!desc.w[i] || !desc.y[i] || desc.out[i] == 0U) return cudaErrorInvalidValue;
-        if ((reinterpret_cast<std::uintptr_t>(desc.w[i]) & 15U) != 0U) aligned16 = false;
+        if (!desc.y[i] || desc.out[i] == 0U) return cudaErrorInvalidValue;
+        if constexpr (std::is_same_v<Weight, Q8SplitWeight>) {
+            const auto w = desc.w[i];
+            if (!w.codes || !w.scales || (reinterpret_cast<std::uintptr_t>(w.codes) & 15U) ||
+                (reinterpret_cast<std::uintptr_t>(w.scales) & 1U)) return cudaErrorInvalidValue;
+        } else {
+            if (!desc.w[i]) return cudaErrorInvalidValue;
+            if ((reinterpret_cast<std::uintptr_t>(desc.w[i]) & 15U) != 0U) aligned16 = false;
+        }
         ma.w[i] = desc.w[i];
         ma.bias[i] = desc.bias[i];
         ma.y[i] = desc.y[i];
@@ -3287,7 +3320,7 @@ cudaError_t enqueue_q8_linear_f32_multi(const Q8MultiDesc& desc, const float* x,
 
     for (std::uint32_t r0 = 0U; r0 < rows; r0 += 8U) {
         const std::uint32_t nr = (rows - r0 < 8U) ? (rows - r0) : 8U;
-        Q8MultiKernelArgs sub = ma;
+        Q8MultiKernelArgs<Weight> sub = ma;
         for (std::uint32_t i = 0U; i < desc.n; ++i) {
             sub.y[i] = desc.y[i] + static_cast<std::size_t>(r0) * desc.out[i];
         }
@@ -3304,11 +3337,22 @@ cudaError_t enqueue_q8_linear_f32_multi(const Q8MultiDesc& desc, const float* x,
             default: q8_linear_f32_multi_kernel<8, A16><<<blocks, kQ8Warps * 32U, 0, stream>>>(sub, xr, in_cols, 8U); break;
             }
         };
-        if (aligned16) dispatch.template operator()<true>();
+        if constexpr (std::is_same_v<Weight, Q8SplitWeight>) dispatch.template operator()<true>();
+        else if (aligned16) dispatch.template operator()<true>();
         else dispatch.template operator()<false>();
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
     }
     return cudaSuccess;
+}
+
+cudaError_t enqueue_q8_linear_f32_multi(const Q8MultiDesc& desc, const float* x, std::uint32_t in_cols,
+                                        std::uint32_t rows, cudaStream_t stream) {
+    return launch_q8_multi(desc, x, in_cols, rows, stream);
+}
+
+cudaError_t enqueue_q8_linear_f32_multi(const Q8SplitMultiDesc& desc, const float* x, std::uint32_t in_cols,
+                                        std::uint32_t rows, cudaStream_t stream) {
+    return launch_q8_multi(desc, x, in_cols, rows, stream);
 }
 
 cudaError_t enqueue_head_q8_linear_f32(const std::uint8_t* w, const float* x, float* y,
