@@ -63,8 +63,8 @@ mtp = false
 # JSON 33.05 / Summary 30.17 / Prose-tech 24.47 / Prose-creative 19.31 tok/s vs ~19.0 plain. Rollback: --dfly off.
 block = true
 block_sidecar = "model-00132-of-00132.safetensors"
-block_probe_min_tokens = 2.5
-block_probe_min_tokens_pair = 2.7
+block_probe_min_tokens = 1.5
+block_probe_min_tokens_pair = 1.5
 block_wins_ties = true
 block_confidence = true
 block_device_chain = true

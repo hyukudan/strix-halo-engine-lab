@@ -217,6 +217,7 @@ struct SlotRows {
 
 class CudaEngine {
 public:
+    static constexpr bool stream_ordered_commit = true;
     using Rows = RowsOut;  // shared MtpChain binding (strix/spec/mtp_chain.hpp)
     using LogitRows = qwen35::LogitRows;
     ~CudaEngine();

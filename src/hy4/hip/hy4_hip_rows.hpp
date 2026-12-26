@@ -68,6 +68,8 @@ inline constexpr double kDflySeedStepMs = draft_data::block_step_ms, kDflySeedFl
 inline constexpr double kDflyV41SeedStepMs = 0.05, kDflyV41SeedFlushMs = 5.0;
 inline constexpr double kDflyProbeMinTokens = draft_data::block_probe_min_tokens;
 inline constexpr double kDflyProbeMinTokensPair = draft_data::block_probe_min_tokens_pair;
+inline constexpr double kDflyV41ProbeMinTokens =
+    ::strix::model_data::hy4_1_flash_int4::drafter::policy::block_probe_min_tokens;
 inline constexpr double kDflyV41ProbeMinTokensPair =
     ::strix::model_data::hy4_1_flash_int4::drafter::policy::block_probe_min_tokens_pair;
 // The selector's DFly2 arm starts from this stated confidence (conditional survival by depth, BlockDrafter::
@@ -1001,7 +1003,8 @@ inline std::array<spec::ChainArm, 2> ordered_arms(spec::ChainArm mtp, spec::Chai
 inline spec::ChainArm block_arm(spec::ChainDrafter& chain, const spec::BlockPolicy& policy,
                                const SpecOptions& options, spec::ArmSelector::Available room, bool with_mtp, bool pair = false) {
     const double pair_gate = policy.logit_correction ? kDflyV41ProbeMinTokensPair : kDflyProbeMinTokensPair;
-    const double gate = !with_mtp ? 0.0 : pair ? pair_gate : kDflyProbeMinTokens;
+    const double single_gate = policy.logit_correction ? kDflyV41ProbeMinTokens : kDflyProbeMinTokens;
+    const double gate = !with_mtp ? 0.0 : pair ? pair_gate : single_gate;
     spec::ChainArm arm{&chain, "dfly", gate, draft_data::block_wins_ties};
     arm.available = [room = std::move(room), policy](std::uint64_t position, std::uint32_t width) {
         const std::uint32_t draft_rows = spec::block_chain::arm_draft_rows(policy, width);

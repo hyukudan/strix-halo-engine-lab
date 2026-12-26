@@ -1,4 +1,5 @@
 #include "cuda_program_recipe.hpp"
+#include "strix/exec/verify_program.hpp"
 
 #include <array>
 #include <cstddef>
@@ -115,7 +116,7 @@ void check_descriptor(const Program& program, StepBlock& descriptor) {
         check(step_row_valid(descriptor, i) == (rows == 1 || i + 1 < rows), "padding lost row mask");
     }
     auto wrong = descriptor;
-    wrong.h.rows = 3;
+    wrong.h.rows = rows + 1U;
     refuses([&] { cuda_detail::validate_x3_input(program, wrong, 1); }, "invalid CUDA X3 step header");
 }
 
@@ -197,7 +198,19 @@ void test_policy_and_refusals() {
         (void)recipe.compile({.phase = Phase::verify, .rows = rows}, CudaReadback::executor);
     };
     refuses([&] { compile(4); }, "CUDA recipe width unsupported at legacy-pick/1: requested R=4, bound R=1");
-    refuses([&] { compile(3); }, "unsupported CUDA step width R=3");
+    refuses([&] { compile(3); }, "CUDA recipe width unsupported at gather/0: requested R=3, bound R=4");
+    refuses([&] { compile(9); }, "unsupported CUDA step width R=9");
+    refuses([&] { (void)lower(descriptor, {.phase = Phase::decode, .rows = 3}); },
+            "unsupported CUDA step width R=3");
+    for (unsigned rows = 1; rows <= 8; ++rows) {
+        const auto key = verify_program_key({}, verify_bucket(rows, VerifyFamily::moe));
+        check(key.rows == rows, "small MoE verify window was padded");
+        const auto exact = lower(descriptor, key);
+        check_launches(exact, descriptor, rows);
+        check_descriptor(exact.program, descriptor);
+    }
+    check(verify_bucket(9, VerifyFamily::moe) == 16 && verify_bucket(17, VerifyFamily::moe) == 32,
+          "large MoE verify bucket changed");
 
     CudaProgramRecipe transfer;
     transfer.stage("clear");

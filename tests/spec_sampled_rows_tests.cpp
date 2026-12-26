@@ -770,6 +770,7 @@ struct ScopedEnv {
 };
 
 struct AsyncStreamEngine : TreeEngine {
+    static constexpr bool stream_ordered_commit = true;
     enum class LogitRows { all, scores };
     using TreeEngine::TreeEngine;
 
@@ -856,34 +857,37 @@ void async_commit_and_error_safety() {
     const std::array<std::uint32_t, 2> path{0, 2};
     std::vector<std::uint32_t> picks;
 
-    // 1. Default behavior: safe synchronous commit/commit_path/discard.
+    // 1. The rollback switch restores immediate waits.
     {
+        ScopedEnv env("STRIX_VERIFY_ASYNC_COMMIT", "0");
         double clock = 0.0;
         AsyncStreamEngine engine(prompt, clock, {});
         sp::EngineVerifyTarget<AsyncStreamEngine> target(engine);
-        check(!target.async_commit() && !target.sync_pending(), "async commit is off by default");
+        check(!target.async_commit() && !target.sync_pending(), "rollback disables async commit");
         target.verify(window, picks);
         target.commit(2U);
         check(engine.sync_calls == 1U && !engine.stream_dirty && !target.sync_pending(),
-              "default commit synchronizes immediately");
+              "rollback commit synchronizes immediately");
         target.verify_tree(tree, picks);
         target.commit_path(path);
         check(engine.sync_calls == 2U && !engine.stream_dirty && !target.sync_pending(),
-              "default commit_path synchronizes immediately");
+              "rollback commit_path synchronizes immediately");
         target.verify_scored(window, picks);
         target.discard();
         check(engine.sync_calls == 3U && engine.discards == 1U && !engine.stream_dirty && !target.sync_pending(),
-              "default discard synchronizes immediately");
+              "rollback discard synchronizes immediately");
     }
 
-    // 2. Opt-in async commit via API: defers e_.sync() across commit/commit_path/discard,
+    // 2. Default stream-ordered commit: defers e_.sync() across commit/commit_path/discard,
     //    clears sync_pending on the next synchronizing read, explicit sync(), disable, or teardown.
     {
+        ScopedEnv env("STRIX_VERIFY_ASYNC_COMMIT", nullptr);
         double clock = 0.0;
+        FakeEngine unordered(prompt, clock, {});
+        check(!sp::EngineVerifyTarget(unordered).async_commit(), "undeclared engines retain immediate waits");
         AsyncStreamEngine engine(prompt, clock, {});
         {
             sp::EngineVerifyTarget<AsyncStreamEngine> target(engine);
-            target.set_async_commit(true);
             check(target.async_commit() && !target.sync_pending(), "async commit enabled");
 
             target.verify(window, picks);
@@ -1001,7 +1005,7 @@ void async_commit_and_error_safety() {
         const auto expected = reference(policy, long_prompt, 48U);
 
         double clock = 0.0;
-        AsyncStreamEngine engine(std::span(long_prompt).first(long_prompt.size() - 1U), clock, {});
+        AsyncStreamEngine engine{std::span(long_prompt).first(long_prompt.size() - 1U), clock, {}};
         {
             sp::EngineVerifyTarget<AsyncStreamEngine> target(engine);
             check(target.async_commit(), "STRIX_VERIFY_ASYNC_COMMIT=1 enables async commit");
@@ -1103,7 +1107,7 @@ void tree_device_sampling() {
         const TokenSamplingPolicy policy{.temperature = 0.85F, .top_p = 0.9F, .seed = seed};
         const auto expected = reference(policy, prompt, 64U);
         double clock = 0.0;
-        PositionsDeviceTreeEngine engine(std::span(prompt).first(prompt.size() - 1U), clock, {});
+        PositionsDeviceTreeEngine engine{std::span(prompt).first(prompt.size() - 1U), clock, {}};
         sp::EngineVerifyTarget<PositionsDeviceTreeEngine> target(engine);
         strix::TokenSampler device_sampler(policy, sampler_options());
         target.bind_device_sampler(&device_sampler);

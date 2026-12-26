@@ -6,9 +6,9 @@
 //   - linear windows: sample_logits_rows(Out, TokenSampler&, uint64_t first, span<uint32_t> ids) -> bool
 //   - tree/general windows: sample_logits_rows(Out, TokenSampler&, span<const uint64_t> positions, span<uint32_t> ids) -> bool
 //     or sample_logits_rows(Out, TokenSampler&, uint64_t first, span<const uint32_t> depth, span<uint32_t> ids) -> bool
-// Both reads synchronize. By default commit(k) / commit_path(path) / discard() call e_.sync() after committing; with
-// async commit enabled (STRIX_VERIFY_ASYNC_COMMIT=1 or set_async_commit(true)), the stream-ordered commit omits that
-// host wait and defers synchronization until the next host-synchronizing read, explicit sync(), or target teardown.
+// Both reads synchronize. Stream-ordered commit(k), commit_path(path) and discard() defer the host wait
+// until the next synchronizing read, explicit sync(), or teardown. Engines declare stream_ordered_commit
+// to enable this default. STRIX_VERIFY_ASYNC_COMMIT=0 restores immediate waits.
 // An engine whose LogitRows names `scores` gets it for windows whose scores may be read (sampled verification, or any
 // window an observer sees unless the observer declared it reads no scores), `all` only for greedy windows nobody else
 // reads, so it may serve those with a pick form that writes no scores.
@@ -35,15 +35,14 @@
 
 namespace strix::spec {
 
-// Opt-in deferred sync for EngineVerifyTarget commit/commit_path/discard: off by default so unverified backends keep
-// immediate host waits after every commit; set STRIX_VERIFY_ASYNC_COMMIT=1 on stream-ordered engines.
-[[nodiscard]] inline bool verify_async_commit_enabled() {
-    return strix::envcfg::flag("STRIX_VERIFY_ASYNC_COMMIT", false, strix::EnvFlagMatch::exact);
+[[nodiscard]] inline bool verify_async_commit_enabled(bool stream_ordered = true) {
+    return strix::envcfg::flag("STRIX_VERIFY_ASYNC_COMMIT", stream_ordered, strix::EnvFlagMatch::exact);
 }
 
 template <class Engine>
 class EngineVerifyTarget final : public VerifyTarget {
     using Rows = typename Engine::Rows;
+    static constexpr bool stream_ordered = requires { requires Engine::stream_ordered_commit; };
     static constexpr bool has_logits = requires(Engine& e, const Rows& out, std::uint32_t rows, float* host) {
         { e.vocab() } -> std::convertible_to<std::uint32_t>;
         e.read_logits_rows(out, rows, host);
@@ -78,7 +77,7 @@ class EngineVerifyTarget final : public VerifyTarget {
     };
 
 public:
-    explicit EngineVerifyTarget(Engine& e, bool async_commit = verify_async_commit_enabled())
+    explicit EngineVerifyTarget(Engine& e, bool async_commit = verify_async_commit_enabled(stream_ordered))
         : e_(e), async_commit_(async_commit) {}
     ~EngineVerifyTarget() override {
         if (!sync_pending_) return;

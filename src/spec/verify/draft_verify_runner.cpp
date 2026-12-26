@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <limits>
 
 namespace strix::session {
@@ -15,10 +14,11 @@ constexpr auto max_position = std::numeric_limits<std::uint32_t>::max();
 
 }  // namespace
 
-VerifyWindowPlan::VerifyWindowPlan(const RingPlan& ring, exec::ProgramKey target_key) {
+VerifyWindowPlan::VerifyWindowPlan(const RingPlan& ring, exec::ProgramKey target_key, exec::VerifyFamily family) {
     if (target_key.graph_id != 0 || target_key.tree || target_key.sampled)
         throw std::invalid_argument("draft verify requires a linear greedy target key");
-    for (std::uint32_t width = 1; width <= max_width && width <= ring.max_window(); width *= 2) {
+    for (std::uint32_t width = 1; width <= max_width && width <= ring.max_window(); ++width) {
+        if (exec::verify_bucket(width, family) != width) continue;
         widths_.push_back(width);
         auto key = exec::verify_program_key(target_key, width);
         for (std::size_t bucket = 1; bucket <= spec::context_bins; ++bucket) {
@@ -38,12 +38,14 @@ const exec::ProgramKey& VerifyWindowPlan::key(std::uint32_t width, std::uint64_t
 std::uint32_t VerifyWindowPlan::row_limit(std::uint64_t frontier, std::uint32_t max_rows) const noexcept {
     if (frontier >= max_position) return 0;
     const auto room = max_position - static_cast<std::uint32_t>(frontier);
-    return std::bit_floor(std::min({room, max_rows, widths_.back()}));
+    const auto limit = std::min(room, max_rows);
+    const auto next = std::ranges::upper_bound(widths_, limit);
+    return next == widths_.begin() ? 0U : *(next - 1);
 }
 
 exec::StepBlock VerifyWindowPlan::describe(std::uint32_t width, std::uint64_t frontier, std::uint32_t slot,
                                            std::uint32_t anchor, std::span<const std::uint32_t> drafts) const {
-    if (!std::has_single_bit(width) || width > row_limit(frontier, max_width) || drafts.size() >= width)
+    if (width > row_limit(frontier, max_width) || drafts.size() >= width)
         throw std::invalid_argument("draft verify rows exceed program width or position room");
     if (anchor == spec::kNoToken || std::ranges::find(drafts, spec::kNoToken) != drafts.end())
         throw std::invalid_argument("draft verify requires token IDs");

@@ -33,12 +33,13 @@ public:
     Match longest(std::span<const std::uint32_t> extra, std::uint32_t min_length, std::uint32_t want) const override {
         Match m;
         const std::uint64_t total = n_ + extra.size();
-        if (total < 2 || n_ < 2) return m;
+        if (min_length > levels.front() || n_ < 2) return m;
         const std::uint64_t cur = total - 1, low = n_ > cap_ ? n_ - cap_ : 0;
         const auto tok = [&](std::uint64_t i) { return i < n_ ? ring_[i % cap_] : extra[std::size_t(i - n_)]; };
+        const auto keys = prefix_keys(tok, cur, low);
         for (const auto L : levels) {
             if (L < std::max(1U, min_length) || cur + 1 < L + low) continue;
-            const auto key = hash(tok, cur, L);
+            const auto key = keys[L - 1];
             const auto e = find(key);
             if (e == empty || e >= cur || e + 1 < L + low) continue;
             bool same = true;
@@ -69,10 +70,18 @@ public:
     std::size_t bytes() const override { return ring_.size() * 4 + keys_.size() * 16; }
 
 private:
-    template <class Tok> static std::uint64_t hash(const Tok& tok, std::uint64_t end, std::uint32_t L) {
-        std::uint64_t h = 0x9e3779b97f4a7c15ULL * (L + 1);
-        for (std::uint32_t j = 0; j < L; ++j) h = mix(h ^ (std::uint64_t(tok(end - j)) + 0x632be59bd9b4e019ULL * j));
-        return h | 1; // never the empty marker's low bit pattern collision: keys are odd
+    // Build newest-first prefixes once, then probe longest first. Only the
+    // retained prefixes are read, and token comparisons still confirm hits.
+    template <class Tok>
+    static std::array<std::uint64_t, levels.front()> prefix_keys(const Tok& tok, std::uint64_t end, std::uint64_t low) {
+        std::array<std::uint64_t, levels.front()> keys{};
+        std::uint64_t h = 0x9e3779b97f4a7c15ULL;
+        const auto count = std::min<std::uint64_t>(keys.size(), end + 1 - low);
+        for (std::uint32_t j = 0; j < count; ++j) {
+            h = mix(h ^ (std::uint64_t(tok(end - j)) + 0x632be59bd9b4e019ULL * j));
+            keys[j] = h == empty ? 0 : h;
+        }
+        return keys;
     }
     std::uint64_t find(std::uint64_t key) const {
         for (std::size_t p = 0; p < probes; ++p) {
@@ -85,9 +94,10 @@ private:
     void insert_windows(std::uint64_t end) {
         const std::uint64_t low = n_ > cap_ ? n_ - cap_ : 0;
         const auto tok = [&](std::uint64_t i) { return ring_[i % cap_]; };
+        const auto keys = prefix_keys(tok, end, low);
         for (const auto L : levels) {
             if (end + 1 < L + low) continue;
-            const auto key = hash(tok, end, L);
+            const auto key = keys[L - 1];
             std::size_t victim = (key) & mask_;
             std::uint64_t oldest = empty;
             bool placed = false;
