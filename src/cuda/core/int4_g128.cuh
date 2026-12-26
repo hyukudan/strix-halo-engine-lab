@@ -73,6 +73,7 @@ struct MoeBindings {
     bool raw_bf16 = false;                  // When true (and STRIX_CUDA_INT4_RAW_BF16 unset), prefill IMMA v2 stores BF16 rawdots
     float swiglu_limit = 10.0F;             // pass +inf for unclamped SwiGLU
     CombineMode combine_mode = CombineMode::plain_f32;
+    bool input_bf16_exact = false;  // Union only. All FP32 input words have zero low 16 bits.
 };
 
 // Device-resident CSR schedule for grouped prefill (R=1..4096).
@@ -113,6 +114,7 @@ struct PrefillCsrPlan {
 cudaError_t enqueue_moe_decode_r1(const MoeShape& shape, const MoeBindings& b, cudaStream_t stream = nullptr);
 
 // R=2..8 verify union: builds expert_union::Plan on device, then runs weight-reusing gate/up + SwiGLU -> down -> combine.
+// Active entries are sorted by expert ID and retain the original per-row slots.
 // `union_plan` must point to at least strix::moe::expert_union::plan_bytes of device memory.
 // Bitwise 0 ULP identical to calling enqueue_moe_decode_r1 R times.
 cudaError_t enqueue_moe_union(const MoeShape& shape, const MoeBindings& b,

@@ -322,7 +322,9 @@ __device__ __forceinline__ void single_row_gate_up_swiglu(
 }
 
 // Shared single-row down inner loop (2 output rows per full warp, contiguous even/odd group pairs, 4-group pipelined).
-template <unsigned Threads>
+// FastBothValid=true groups a-pair and b-pair dots inside `if (v0 && v1)` so xa and xb activation float4s do not overlap
+// in registers while keeping 2x FMA ILP across v0/v1 (lets moe_decode_r1_down_kernel hit 48 regs / 5 CTAs/SM, 0 spills).
+template <unsigned Threads, bool FastBothValid = false>
 __device__ __forceinline__ void single_row_down(
     const float* __restrict__ act_row, const std::uint8_t* __restrict__ down,
     std::uint32_t expert, std::uint32_t hidden, std::uint32_t intermediate, std::uint32_t out0,
@@ -376,16 +378,38 @@ __device__ __forceinline__ void single_row_down(
                 w1b = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pb + 4U) + sub);
             }
             const unsigned xb_a = ((lg_pair + grp_half) * kGroupSize + sub * 8U) >> 2;
-            const float4 xa0 = sx4[xb_a], xa1 = sx4[xb_a + 1U];
             const unsigned xb_b = ((lg_pair + grp_half + 2U) * kGroupSize + sub * 8U) >> 2;
-            const float4 xb0 = sx4[xb_b], xb1 = sx4[xb_b + 1U];
-            if (v0) {
-                a0 = __fmaf_rn(s0a, dot8_nibble_f32(w0a, xa0, xa1), a0);
-                a0 = __fmaf_rn(s0b, dot8_nibble_f32(w0b, xb0, xb1), a0);
-            }
-            if (v1) {
-                a1 = __fmaf_rn(s1a, dot8_nibble_f32(w1a, xa0, xa1), a1);
-                a1 = __fmaf_rn(s1b, dot8_nibble_f32(w1b, xb0, xb1), a1);
+            if constexpr (FastBothValid) {
+                if (v0 && v1) {
+                    const float4 xa0 = sx4[xb_a], xa1 = sx4[xb_a + 1U];
+                    a0 = __fmaf_rn(s0a, dot8_nibble_f32(w0a, xa0, xa1), a0);
+                    a1 = __fmaf_rn(s1a, dot8_nibble_f32(w1a, xa0, xa1), a1);
+                    const float4 xb0 = sx4[xb_b], xb1 = sx4[xb_b + 1U];
+                    a0 = __fmaf_rn(s0b, dot8_nibble_f32(w0b, xb0, xb1), a0);
+                    a1 = __fmaf_rn(s1b, dot8_nibble_f32(w1b, xb0, xb1), a1);
+                } else {
+                    const float4 xa0 = sx4[xb_a], xa1 = sx4[xb_a + 1U];
+                    const float4 xb0 = sx4[xb_b], xb1 = sx4[xb_b + 1U];
+                    if (v0) {
+                        a0 = __fmaf_rn(s0a, dot8_nibble_f32(w0a, xa0, xa1), a0);
+                        a0 = __fmaf_rn(s0b, dot8_nibble_f32(w0b, xb0, xb1), a0);
+                    }
+                    if (v1) {
+                        a1 = __fmaf_rn(s1a, dot8_nibble_f32(w1a, xa0, xa1), a1);
+                        a1 = __fmaf_rn(s1b, dot8_nibble_f32(w1b, xb0, xb1), a1);
+                    }
+                }
+            } else {
+                const float4 xa0 = sx4[xb_a], xa1 = sx4[xb_a + 1U];
+                const float4 xb0 = sx4[xb_b], xb1 = sx4[xb_b + 1U];
+                if (v0) {
+                    a0 = __fmaf_rn(s0a, dot8_nibble_f32(w0a, xa0, xa1), a0);
+                    a0 = __fmaf_rn(s0b, dot8_nibble_f32(w0b, xb0, xb1), a0);
+                }
+                if (v1) {
+                    a1 = __fmaf_rn(s1a, dot8_nibble_f32(w1a, xa0, xa1), a1);
+                    a1 = __fmaf_rn(s1b, dot8_nibble_f32(w1b, xb0, xb1), a1);
+                }
             }
         }
         for (; lg_pair < cg; lg_pair += 2U) {
@@ -438,7 +462,8 @@ __global__ __launch_bounds__(kDecodeR1Threads) void moe_decode_r1_gate_up_swiglu
                                                 act_scratch + static_cast<std::size_t>(slot) * intermediate, sx);
 }
 
-__global__ __launch_bounds__(kDecodeR1Threads) void moe_decode_r1_down_kernel(
+// __launch_bounds__(256, 5) caps regs at 48/thread -> 5 CTAs/SM (40 warps/SM, 8 KB smem, 0 spills on sm_120a).
+__global__ __launch_bounds__(kDecodeR1Threads, 5) void moe_decode_r1_down_kernel(
     const float* __restrict__ act_scratch, const std::uint8_t* __restrict__ down,
     const std::uint32_t* __restrict__ routes, std::uint32_t hidden, std::uint32_t intermediate,
     std::uint32_t experts, float* __restrict__ rawdots) {
@@ -446,16 +471,16 @@ __global__ __launch_bounds__(kDecodeR1Threads) void moe_decode_r1_down_kernel(
     const std::uint32_t expert = routes[slot];
     if (expert >= experts) return;
     __shared__ __align__(16) float sx[kDecodeChunkGroups * kGroupSize];
-    single_row_down<kDecodeR1Threads>(act_scratch + static_cast<std::size_t>(slot) * intermediate, down, expert,
-                                      hidden, intermediate, blockIdx.x * kDecodeR1RowsPerBlock,
-                                      rawdots + static_cast<std::size_t>(slot) * hidden, sx);
+    single_row_down<kDecodeR1Threads, true>(act_scratch + static_cast<std::size_t>(slot) * intermediate, down, expert,
+                                            hidden, intermediate, blockIdx.x * kDecodeR1RowsPerBlock,
+                                            rawdots + static_cast<std::size_t>(slot) * hidden, sx);
 }
 
 // ============================================================================================================
 // 2. Verify Union (R=2..8): Parallel smem union builder (<2 us) + fast weight-reusing kernels (0 ULP vs R x R=1)
 // ============================================================================================================
 
-// Parallel 128-thread builder in shared memory: exact first-occurrence order of expert_union::build().
+// Parallel 128-thread builder in shared memory: same slots as expert_union::build(), scheduled by ascending expert ID.
 __global__ __launch_bounds__(128) void build_expert_union_kernel(
     const std::uint32_t* __restrict__ routes, std::uint32_t rows, std::uint32_t top_k,
     std::uint32_t experts, eu::Plan* __restrict__ plan, std::uint32_t* __restrict__ status) {
@@ -489,17 +514,7 @@ __global__ __launch_bounds__(128) void build_expert_union_kernel(
         }
     }
     s_first[t] = is_first;
-    __syncthreads();
-
-    // Exclusive scan over s_first[0..127] (7-step Hillis-Steele in smem).
-    for (unsigned offset = 1U; offset < 128U; offset <<= 1U) {
-        const std::uint32_t val = (t >= offset) ? s_first[t - offset] : 0U;
-        __syncthreads();
-        s_first[t] += val;
-        __syncthreads();
-    }
-
-    const std::uint32_t count = s_first[127];
+    const unsigned count = __syncthreads_count(is_first != 0U);
     if (t == 0U) {
         plan->header.count = s_err ? 0U : count;
         plan->header.rows = rows;
@@ -509,32 +524,22 @@ __global__ __launch_bounds__(128) void build_expert_union_kernel(
     }
     if (s_err != 0U || is_first == 0U) return;
 
-    const std::uint32_t u = s_first[t] - 1U;
+    // Rank distinct experts directly. Scheduling order never changes the original combine slots.
     const std::uint32_t e = s_routes[t];
-    eu::Entry entry{};
-    entry.expert = e;
-#pragma unroll
-    for (unsigned r = 0U; r < eu::max_rows; ++r) entry.slot[r] = eu::no_slot;
-    for (std::uint32_t r = 0U; r < rows; ++r) {
-        const std::uint32_t base = r * top_k;
-        for (std::uint32_t s = 0U; s < top_k; ++s) {
-            if (s_routes[base + s] == e) {
-                entry.slot[r] = static_cast<std::uint8_t>(s);
-                break;
-            }
-        }
-    }
+    unsigned u = 0U;
+    for (unsigned i = 0U; i < total; ++i) u += (s_first[i] != 0U && s_routes[i] < e) ? 1U : 0U;
+    const auto entry = eu::collect_entry(s_routes, e, rows, top_k);
     plan->entries[u] = entry;
 }
 
 constexpr unsigned kUnionChunkGroups = 4U;       // For prefill count<=8 (512 floats x 8 rows = 16 KB)
-constexpr unsigned kUnionMaxSmemBytes = 24576U;  // 24 KiB: 0 reloads for R<=4, 4 CTAs/SM occupancy for R=5..8!
+constexpr unsigned kUnionMaxSmemBytes = 24576U;  // 24 KiB: 8 x 1536 BF16 values
 constexpr unsigned kUnionDownMaxSmemBytes = 16384U;  // Down is 1-pass (zero reload), so 16 KB gives 6 CTAs/SM occupancy!
 
 // Computes how many 128-element groups fit in `max_smem` bytes for `rows` union rows.
 constexpr unsigned union_chunk_groups(std::uint32_t rows, std::uint32_t groups,
-                                      unsigned max_smem = kUnionMaxSmemBytes) noexcept {
-    unsigned max_g = (max_smem / static_cast<unsigned>(sizeof(float))) / (rows * kGroupSize);
+                                      unsigned max_smem, unsigned element_bytes = sizeof(float)) noexcept {
+    unsigned max_g = (max_smem / element_bytes) / (rows * kGroupSize);
     if (max_g == 0U) return 1U;
     if (max_g < groups) {
         // Keep multi-chunk steps even so lanes 0..15 / 16..31 preserve even/odd group parity (0-ULP vs R=1).
@@ -544,13 +549,34 @@ constexpr unsigned union_chunk_groups(std::uint32_t rows, std::uint32_t groups,
     return groups;
 }
 
-// Single-launch Verify Union gate/up + SwiGLU (32 outputs/CTA, dynamic SMEM sized to R -> 12/24/48 KB for R=2/4/8):
-//   - Early-exits uid >= count in registers (zero __syncthreads()).
-//   - m == 1: loads x ONCE into SMEM (6 KB for L=1536) and computes 32 outputs (2x16 full-warp contiguous pairs).
-//   - m >= 2: stages ALL 12 groups (L=1536) ONCE into dynamic SMEM across all 4 passes (ZERO pass-1 global input reload,
-//     only ONE __syncthreads() per CTA for the entire matrix!) + 4-group pipelined full-warp loads.
-//   - 0-ULP bitwise identical to R independent moe_decode_r1 calls!
-__global__ __launch_bounds__(kDecodeThreads) void moe_union_gate_up_swiglu_kernel(
+// Only drop the low half when the producer already rounded to BF16. Copy bits
+// directly to preserve signed zero and NaN payloads without a second rounding.
+template <typename T>
+__device__ __forceinline__ void stage_union_x4(T* dst, float4 x) {
+    if constexpr (sizeof(T) == 2U) {
+        const auto pack = [](float a, float b) {
+            return (__float_as_uint(a) >> 16U) | (__float_as_uint(b) & 0xffff0000U);
+        };
+        *reinterpret_cast<uint2*>(dst) = make_uint2(pack(x.x, x.y), pack(x.z, x.w));
+    } else {
+        *reinterpret_cast<float4*>(dst) = x;
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ float4 load_union_x4(const T* src) {
+    if constexpr (sizeof(T) == 2U) {
+        const uint2 p = *reinterpret_cast<const uint2*>(src);
+        return make_float4(__uint_as_float(p.x << 16U), __uint_as_float(p.x & 0xffff0000U),
+                           __uint_as_float(p.y << 16U), __uint_as_float(p.y & 0xffff0000U));
+    } else {
+        return *reinterpret_cast<const float4*>(src);
+    }
+}
+
+// 16 outputs/CTA. The singleton path reuses the same allocation as FP32.
+template <typename T>
+__global__ __launch_bounds__(kDecodeThreads, 4) void moe_union_gate_up_swiglu_kernel(
     const float* __restrict__ input, const std::uint8_t* __restrict__ gate, const std::uint8_t* __restrict__ up,
     const eu::Plan* __restrict__ plan, std::uint32_t hidden, std::uint32_t intermediate,
     std::uint32_t top_k, bool fused_gate_up, float swiglu_limit, unsigned chunk_groups,
@@ -560,35 +586,41 @@ __global__ __launch_bounds__(kDecodeThreads) void moe_union_gate_up_swiglu_kerne
 
     const eu::Entry entry = plan->entries[uid];
     const std::uint32_t num_rows = plan->header.rows;
-    std::uint32_t r_arr[kMaxUnionRows];
-    std::uint32_t s_arr[kMaxUnionRows];
+    // Bitpack row indices (8 x 4b) and slot indices (8 x 8b) into registers to avoid a 64 B local stack frame.
+    std::uint32_t r_packed = 0U;
+    std::uint64_t s_packed = 0ULL;
     std::uint32_t m = 0U;
 #pragma unroll
     for (std::uint32_t r = 0U; r < eu::max_rows; ++r) {
         if (r < num_rows && entry.slot[r] != eu::no_slot) {
-            r_arr[m] = r;
-            s_arr[m] = entry.slot[r];
+            r_packed |= (r << (m * 4U));
+            s_packed |= (static_cast<std::uint64_t>(entry.slot[r]) << (m * 8U));
             ++m;
         }
     }
     if (m == 0U) return;
+    auto get_r = [r_packed](unsigned a) -> std::uint32_t { return (r_packed >> (a * 4U)) & 0xFU; };
+    auto get_s = [s_packed](unsigned a) -> std::uint32_t {
+        return static_cast<std::uint32_t>((s_packed >> (a * 8U)) & 0xFFULL);
+    };
 
-    extern __shared__ __align__(16) float sx[];
+    extern __shared__ __align__(16) float storage[];
+    auto* sx = reinterpret_cast<T*>(storage);
     const std::uint32_t expert = entry.expert;
     const std::uint32_t out0 = blockIdx.x * kDecodeRowsPerBlock;
     const unsigned groups = hidden / kGroupSize;
 
     // Fast path for m == 1 (majority of entries for E=512, R<=8): 16 outputs/CTA, exact R=1 full-warp path!
     if (m == 1U) {
-        const std::size_t out_slot = static_cast<std::size_t>(r_arr[0]) * top_k + s_arr[0];
+        const std::size_t out_slot = static_cast<std::size_t>(get_r(0U)) * top_k + get_s(0U);
         single_row_gate_up_swiglu<kDecodeThreads>(
-            input + static_cast<std::size_t>(r_arr[0]) * hidden, gate, up, expert, hidden, intermediate, out0,
-            fused_gate_up, swiglu_limit, act_scratch + out_slot * intermediate, sx);
+            input + static_cast<std::size_t>(get_r(0U)) * hidden, gate, up, expert, hidden, intermediate, out0,
+            fused_gate_up, swiglu_limit, act_scratch + out_slot * intermediate, storage);
         return;
     }
 
     // Multi-row path (m in 2..8): 8 warps x 2 passes = 16 outputs/CTA.
-    // When chunk_groups >= groups (ALWAYS true for L=1536, R<=8!), ALL input rows are loaded ONCE into dynamic SMEM
+    // When chunk_groups >= groups (BF16 L=1536, R<=8), ALL input rows are loaded ONCE into dynamic SMEM
     // before the pass loop -> ZERO pass-1 global input reload and only ONE __syncthreads()!
     const unsigned t = threadIdx.x;
     const unsigned warp = t >> 5U;
@@ -605,8 +637,8 @@ __global__ __launch_bounds__(kDecodeThreads) void moe_union_gate_up_swiglu_kerne
         for (unsigned i = t; i < total_f4; i += kDecodeThreads) {
             const unsigned a = i / f4_per_row;
             const unsigned col4 = i - a * f4_per_row;
-            const auto* src4 = reinterpret_cast<const float4*>(input + static_cast<std::size_t>(r_arr[a]) * hidden);
-            reinterpret_cast<float4*>(sx + a * sx_row_stride)[col4] = src4[col4];
+            const auto* src4 = reinterpret_cast<const float4*>(input + static_cast<std::size_t>(get_r(a)) * hidden);
+            stage_union_x4(sx + a * sx_row_stride + col4 * 4U, src4[col4]);
         }
         __syncthreads();
     }
@@ -636,52 +668,14 @@ __global__ __launch_bounds__(kDecodeThreads) void moe_union_gate_up_swiglu_kerne
                     const unsigned a = i / f4_per_row;
                     const unsigned col4 = i - a * f4_per_row;
                     const auto* src4 = reinterpret_cast<const float4*>(
-                        input + static_cast<std::size_t>(r_arr[a]) * hidden + static_cast<std::size_t>(g0) * kGroupSize);
-                    reinterpret_cast<float4*>(sx + a * sx_row_stride)[col4] = src4[col4];
+                        input + static_cast<std::size_t>(get_r(a)) * hidden + static_cast<std::size_t>(g0) * kGroupSize);
+                    stage_union_x4(sx + a * sx_row_stride + col4 * 4U, src4[col4]);
                 }
                 __syncthreads();
             }
 
             if (valid_o) {
-                unsigned lg_pair = 0U;
-                for (; lg_pair + 3U < cg; lg_pair += 4U) {
-                    const unsigned ga = g0 + lg_pair + grp_half;
-                    const unsigned gb = ga + 2U;
-                    const std::uint8_t* gblk_a = g_row + static_cast<std::size_t>(ga) * kBlockBytes;
-                    const std::uint8_t* ublk_a = u_row + static_cast<std::size_t>(ga) * kBlockBytes;
-                    const std::uint8_t* gblk_b = g_row + static_cast<std::size_t>(gb) * kBlockBytes;
-                    const std::uint8_t* ublk_b = u_row + static_cast<std::size_t>(gb) * kBlockBytes;
-                    const float gsa = ld_f32_ro(reinterpret_cast<const float*>(gblk_a));
-                    const std::uint32_t gwa = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(gblk_a + 4U) + sub);
-                    const float usa = ld_f32_ro(reinterpret_cast<const float*>(ublk_a));
-                    const std::uint32_t uwa = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(ublk_a + 4U) + sub);
-                    const float gsb = ld_f32_ro(reinterpret_cast<const float*>(gblk_b));
-                    const std::uint32_t gwb = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(gblk_b + 4U) + sub);
-                    const float usb = ld_f32_ro(reinterpret_cast<const float*>(ublk_b));
-                    const std::uint32_t uwb = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(ublk_b + 4U) + sub);
-
-                    float qg[8], qu[8];
-                    unpack8_nibble_f32(gwa, qg);
-                    unpack8_nibble_f32(uwa, qu);
-                    const unsigned xb_a = ((lg_pair + grp_half) * kGroupSize + sub * 8U) >> 2;
-                    for (unsigned a = 0U; a < m; ++a) {
-                        const auto* sx4 = reinterpret_cast<const float4*>(sx + a * sx_row_stride);
-                        const float4 x0 = sx4[xb_a], x1 = sx4[xb_a + 1U];
-                        g_acc[a] = __fmaf_rn(gsa, dot8_preunpacked(qg, x0, x1), g_acc[a]);
-                        u_acc[a] = __fmaf_rn(usa, dot8_preunpacked(qu, x0, x1), u_acc[a]);
-                    }
-
-                    unpack8_nibble_f32(gwb, qg);
-                    unpack8_nibble_f32(uwb, qu);
-                    const unsigned xb_b = ((lg_pair + grp_half + 2U) * kGroupSize + sub * 8U) >> 2;
-                    for (unsigned a = 0U; a < m; ++a) {
-                        const auto* sx4 = reinterpret_cast<const float4*>(sx + a * sx_row_stride);
-                        const float4 x0 = sx4[xb_b], x1 = sx4[xb_b + 1U];
-                        g_acc[a] = __fmaf_rn(gsb, dot8_preunpacked(qg, x0, x1), g_acc[a]);
-                        u_acc[a] = __fmaf_rn(usb, dot8_preunpacked(qu, x0, x1), u_acc[a]);
-                    }
-                }
-                for (; lg_pair < cg; lg_pair += 2U) {
+                for (unsigned lg_pair = 0U; lg_pair < cg; lg_pair += 2U) {
                     const unsigned lg = lg_pair + grp_half;
                     if (lg < cg) {
                         const unsigned g = g0 + lg;
@@ -694,10 +688,12 @@ __global__ __launch_bounds__(kDecodeThreads) void moe_union_gate_up_swiglu_kerne
                         float qg[8], qu[8];
                         unpack8_nibble_f32(gw, qg);
                         unpack8_nibble_f32(uw, qu);
-                        const unsigned xbase4 = (lg * kGroupSize + sub * 8U) >> 2;
-                        for (unsigned a = 0U; a < m; ++a) {
-                            const auto* sx4 = reinterpret_cast<const float4*>(sx + a * sx_row_stride);
-                            const float4 x0 = sx4[xbase4], x1 = sx4[xbase4 + 1U];
+                        const unsigned xbase = lg * kGroupSize + sub * 8U;
+#pragma unroll
+                        for (unsigned a = 0U; a < kMaxUnionRows; ++a) {
+                            if (a >= m) break;
+                            const T* px = sx + a * sx_row_stride + xbase;
+                            const float4 x0 = load_union_x4(px), x1 = load_union_x4(px + 4U);
                             g_acc[a] = __fmaf_rn(gs, dot8_preunpacked(qg, x0, x1), g_acc[a]);
                             u_acc[a] = __fmaf_rn(us, dot8_preunpacked(qu, x0, x1), u_acc[a]);
                         }
@@ -712,7 +708,7 @@ __global__ __launch_bounds__(kDecodeThreads) void moe_union_gate_up_swiglu_kerne
                 const float gv = full_warp_sum(g_acc[a]);
                 const float uv = full_warp_sum(u_acc[a]);
                 if (lane == 0U) {
-                    const std::size_t out_slot = static_cast<std::size_t>(r_arr[a]) * top_k + s_arr[a];
+                    const std::size_t out_slot = static_cast<std::size_t>(get_r(a)) * top_k + get_s(a);
                     act_scratch[out_slot * intermediate + o] = swiglu_clamped(gv, uv, swiglu_limit);
                 }
             }
@@ -720,8 +716,9 @@ __global__ __launch_bounds__(kDecodeThreads) void moe_union_gate_up_swiglu_kerne
     }
 }
 
-// Single-launch Verify Union down projection (32 outputs/CTA, dynamic SMEM sized to R, ZERO reload across passes!).
-__global__ __launch_bounds__(kDecodeThreads) void moe_union_down_kernel(
+// Single-launch Verify Union down projection (16 outputs/CTA, dynamic SMEM sized to R, ZERO reload across passes!).
+// __launch_bounds__(256, 4) caps regs at 64/thread -> 4 CTAs/SM (+33% occ vs 3 CTAs/SM at 80r), 0 stack, 0 spills.
+__global__ __launch_bounds__(kDecodeThreads, 4) void moe_union_down_kernel(
     const float* __restrict__ act_scratch, const std::uint8_t* __restrict__ down,
     const eu::Plan* __restrict__ plan, std::uint32_t hidden, std::uint32_t intermediate,
     std::uint32_t top_k, unsigned chunk_groups, float* __restrict__ rawdots) {
@@ -730,16 +727,23 @@ __global__ __launch_bounds__(kDecodeThreads) void moe_union_down_kernel(
 
     const eu::Entry entry = plan->entries[uid];
     const std::uint32_t num_rows = plan->header.rows;
-    std::uint32_t assign_arr[kMaxUnionRows];
+    // Bitpack row indices (8 x 4b) and slot indices (8 x 8b) into registers to avoid a 32 B local stack frame.
+    std::uint32_t r_packed = 0U;
+    std::uint64_t s_packed = 0ULL;
     std::uint32_t m = 0U;
 #pragma unroll
     for (std::uint32_t r = 0U; r < eu::max_rows; ++r) {
         if (r < num_rows && entry.slot[r] != eu::no_slot) {
-            assign_arr[m] = r * top_k + entry.slot[r];
+            r_packed |= (r << (m * 4U));
+            s_packed |= (static_cast<std::uint64_t>(entry.slot[r]) << (m * 8U));
             ++m;
         }
     }
     if (m == 0U) return;
+    auto get_assign = [r_packed, s_packed, top_k](unsigned a) -> std::uint32_t {
+        return ((r_packed >> (a * 4U)) & 0xFU) * top_k +
+               static_cast<std::uint32_t>((s_packed >> (a * 8U)) & 0xFFULL);
+    };
 
     extern __shared__ __align__(16) float sx[];
     const std::uint32_t expert = entry.expert;
@@ -747,7 +751,7 @@ __global__ __launch_bounds__(kDecodeThreads) void moe_union_down_kernel(
     const unsigned groups = intermediate / kGroupSize;
 
     if (m == 1U) {
-        const std::size_t assign = assign_arr[0];
+        const std::size_t assign = get_assign(0U);
         single_row_down<kDecodeThreads>(
             act_scratch + assign * intermediate, down, expert, hidden, intermediate, out0,
             rawdots + assign * hidden, sx);
@@ -770,7 +774,7 @@ __global__ __launch_bounds__(kDecodeThreads) void moe_union_down_kernel(
             const unsigned a = i / f4_per_row;
             const unsigned col4 = i - a * f4_per_row;
             const auto* src4 = reinterpret_cast<const float4*>(
-                act_scratch + static_cast<std::size_t>(assign_arr[a]) * intermediate);
+                act_scratch + static_cast<std::size_t>(get_assign(a)) * intermediate);
             reinterpret_cast<float4*>(sx + a * sx_row_stride)[col4] = src4[col4];
         }
         __syncthreads();
@@ -801,77 +805,51 @@ __global__ __launch_bounds__(kDecodeThreads) void moe_union_down_kernel(
                     const unsigned a = i / f4_per_row;
                     const unsigned col4 = i - a * f4_per_row;
                     const auto* src4 = reinterpret_cast<const float4*>(
-                        act_scratch + static_cast<std::size_t>(assign_arr[a]) * intermediate +
+                        act_scratch + static_cast<std::size_t>(get_assign(a)) * intermediate +
                         static_cast<std::size_t>(g0) * kGroupSize);
                     reinterpret_cast<float4*>(sx + a * sx_row_stride)[col4] = src4[col4];
                 }
                 __syncthreads();
             }
 
-            unsigned lg_pair = 0U;
-            for (; lg_pair + 3U < cg; lg_pair += 4U) {
-                const unsigned ga = g0 + lg_pair + grp_half;
-                const unsigned gb = ga + 2U;
-                float s0a = 0.0F, s0b = 0.0F, s1a = 0.0F, s1b = 0.0F;
-                std::uint32_t w0a = 0U, w0b = 0U, w1a = 0U, w1b = 0U;
-                if (v0) {
-                    const std::uint8_t* pa = d0_row + static_cast<std::size_t>(ga) * kBlockBytes;
-                    const std::uint8_t* pb = d0_row + static_cast<std::size_t>(gb) * kBlockBytes;
-                    s0a = ld_f32_ro(reinterpret_cast<const float*>(pa));
-                    w0a = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pa + 4U) + sub);
-                    s0b = ld_f32_ro(reinterpret_cast<const float*>(pb));
-                    w0b = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pb + 4U) + sub);
-                }
-                if (v1) {
-                    const std::uint8_t* pa = d1_row + static_cast<std::size_t>(ga) * kBlockBytes;
-                    const std::uint8_t* pb = d1_row + static_cast<std::size_t>(gb) * kBlockBytes;
-                    s1a = ld_f32_ro(reinterpret_cast<const float*>(pa));
-                    w1a = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pa + 4U) + sub);
-                    s1b = ld_f32_ro(reinterpret_cast<const float*>(pb));
-                    w1b = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(pb + 4U) + sub);
-                }
-                float q0[8], q1[8];
-                if (v0) unpack8_nibble_f32(w0a, q0);
-                if (v1) unpack8_nibble_f32(w1a, q1);
-                const unsigned xb_a = ((lg_pair + grp_half) * kGroupSize + sub * 8U) >> 2;
-                for (unsigned a = 0U; a < m; ++a) {
-                    const auto* sx4 = reinterpret_cast<const float4*>(sx + a * sx_row_stride);
-                    const float4 x0 = sx4[xb_a], x1 = sx4[xb_a + 1U];
-                    if (v0) acc0[a] = __fmaf_rn(s0a, dot8_preunpacked(q0, x0, x1), acc0[a]);
-                    if (v1) acc1[a] = __fmaf_rn(s1a, dot8_preunpacked(q1, x0, x1), acc1[a]);
-                }
-                if (v0) unpack8_nibble_f32(w0b, q0);
-                if (v1) unpack8_nibble_f32(w1b, q1);
-                const unsigned xb_b = ((lg_pair + grp_half + 2U) * kGroupSize + sub * 8U) >> 2;
-                for (unsigned a = 0U; a < m; ++a) {
-                    const auto* sx4 = reinterpret_cast<const float4*>(sx + a * sx_row_stride);
-                    const float4 x0 = sx4[xb_b], x1 = sx4[xb_b + 1U];
-                    if (v0) acc0[a] = __fmaf_rn(s0b, dot8_preunpacked(q0, x0, x1), acc0[a]);
-                    if (v1) acc1[a] = __fmaf_rn(s1b, dot8_preunpacked(q1, x0, x1), acc1[a]);
-                }
-            }
-            for (; lg_pair < cg; lg_pair += 2U) {
+            for (unsigned lg_pair = 0U; lg_pair < cg; lg_pair += 2U) {
                 const unsigned lg = lg_pair + grp_half;
                 if (lg < cg) {
                     const unsigned g = g0 + lg;
-                    float q0[8], q1[8];
                     float s0 = 0.0F, s1 = 0.0F;
+                    std::uint32_t w0 = 0U, w1 = 0U;
                     if (v0) {
                         const std::uint8_t* blk = d0_row + static_cast<std::size_t>(g) * kBlockBytes;
                         s0 = ld_f32_ro(reinterpret_cast<const float*>(blk));
-                        unpack8_nibble_f32(ld_u32_cs(reinterpret_cast<const std::uint32_t*>(blk + 4U) + sub), q0);
+                        w0 = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(blk + 4U) + sub);
                     }
                     if (v1) {
                         const std::uint8_t* blk = d1_row + static_cast<std::size_t>(g) * kBlockBytes;
                         s1 = ld_f32_ro(reinterpret_cast<const float*>(blk));
-                        unpack8_nibble_f32(ld_u32_cs(reinterpret_cast<const std::uint32_t*>(blk + 4U) + sub), q1);
+                        w1 = ld_u32_cs(reinterpret_cast<const std::uint32_t*>(blk + 4U) + sub);
                     }
+                    float q0[8], q1[8];
+                    if (v0) unpack8_nibble_f32(w0, q0);
+                    if (v1) unpack8_nibble_f32(w1, q1);
                     const unsigned xbase4 = (lg * kGroupSize + sub * 8U) >> 2;
-                    for (unsigned a = 0U; a < m; ++a) {
-                        const auto* sx4 = reinterpret_cast<const float4*>(sx + a * sx_row_stride);
-                        const float4 x0 = sx4[xbase4], x1 = sx4[xbase4 + 1U];
-                        if (v0) acc0[a] = __fmaf_rn(s0, dot8_preunpacked(q0, x0, x1), acc0[a]);
-                        if (v1) acc1[a] = __fmaf_rn(s1, dot8_preunpacked(q1, x0, x1), acc1[a]);
+                    if (v0 && v1) {
+#pragma unroll
+                        for (unsigned a = 0U; a < kMaxUnionRows; ++a) {
+                            if (a >= m) break;
+                            const auto* sx4 = reinterpret_cast<const float4*>(sx + a * sx_row_stride);
+                            const float4 x0 = sx4[xbase4], x1 = sx4[xbase4 + 1U];
+                            acc0[a] = __fmaf_rn(s0, dot8_preunpacked(q0, x0, x1), acc0[a]);
+                            acc1[a] = __fmaf_rn(s1, dot8_preunpacked(q1, x0, x1), acc1[a]);
+                        }
+                    } else {
+#pragma unroll
+                        for (unsigned a = 0U; a < kMaxUnionRows; ++a) {
+                            if (a >= m) break;
+                            const auto* sx4 = reinterpret_cast<const float4*>(sx + a * sx_row_stride);
+                            const float4 x0 = sx4[xbase4], x1 = sx4[xbase4 + 1U];
+                            if (v0) acc0[a] = __fmaf_rn(s0, dot8_preunpacked(q0, x0, x1), acc0[a]);
+                            if (v1) acc1[a] = __fmaf_rn(s1, dot8_preunpacked(q1, x0, x1), acc1[a]);
+                        }
                     }
                 }
             }
@@ -881,11 +859,11 @@ __global__ __launch_bounds__(kDecodeThreads) void moe_union_down_kernel(
         for (unsigned a = 0U; a < m; ++a) {
             if (v0) {
                 const float y0 = full_warp_sum(acc0[a]);
-                if (lane == 0U) rawdots[static_cast<std::size_t>(assign_arr[a]) * hidden + o0] = y0;
+                if (lane == 0U) rawdots[static_cast<std::size_t>(get_assign(a)) * hidden + o0] = y0;
             }
             if (v1) {
                 const float y1 = full_warp_sum(acc1[a]);
-                if (lane == 0U) rawdots[static_cast<std::size_t>(assign_arr[a]) * hidden + o1] = y1;
+                if (lane == 0U) rawdots[static_cast<std::size_t>(get_assign(a)) * hidden + o1] = y1;
             }
         }
     }
@@ -3527,14 +3505,17 @@ cudaError_t enqueue_moe_union(const MoeShape& s, const MoeBindings& b, eu::Plan*
 
     const std::uint32_t max_entries = s.rows * s.top_k;
     const unsigned gu_groups = s.hidden / kGroupSize;
-    const unsigned gu_chunk = union_chunk_groups(s.rows, gu_groups);
+    const unsigned x_bytes = b.input_bf16_exact ? sizeof(std::uint16_t) : sizeof(float);
+    const unsigned gu_chunk = union_chunk_groups(s.rows, gu_groups, kUnionMaxSmemBytes, x_bytes);
     const std::size_t gu_min_m1 =
         static_cast<std::size_t>((gu_groups < kDecodeChunkGroups ? gu_groups : kDecodeChunkGroups) * kGroupSize) *
         sizeof(float);
-    const std::size_t gu_m2_smem = static_cast<std::size_t>(s.rows) * gu_chunk * kGroupSize * sizeof(float);
+    const std::size_t gu_m2_smem = static_cast<std::size_t>(s.rows) * gu_chunk * kGroupSize * x_bytes;
     const std::size_t gu_smem = (gu_min_m1 > gu_m2_smem) ? gu_min_m1 : gu_m2_smem;
     const dim3 gu_grid((s.intermediate + kDecodeRowsPerBlock - 1U) / kDecodeRowsPerBlock, max_entries);
-    moe_union_gate_up_swiglu_kernel<<<gu_grid, kDecodeThreads, gu_smem, stream>>>(
+    const auto gu_kernel = b.input_bf16_exact ? moe_union_gate_up_swiglu_kernel<std::uint16_t>
+                                              : moe_union_gate_up_swiglu_kernel<float>;
+    gu_kernel<<<gu_grid, kDecodeThreads, gu_smem, stream>>>(
         b.input, b.gate, b.up, union_plan, s.hidden, s.intermediate, s.top_k,
         b.fused_gate_up, b.swiglu_limit, gu_chunk, b.act_scratch);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
@@ -3766,7 +3747,7 @@ cudaError_t enqueue_moe_prefill_a8_imma(const MoeShape& s, const MoeBindings& b,
 namespace {
 
 constexpr unsigned kLinearMaxRows = 8U;
-constexpr unsigned kLinearMaxSmemBytes = 16384U;
+constexpr unsigned kLinearMaxSmemBytes = 48U * 1024U;
 
 template <unsigned R>
 __global__ __launch_bounds__(kDecodeThreads) void int4_g128_linear_rows_kernel(

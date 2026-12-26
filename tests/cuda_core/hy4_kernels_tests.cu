@@ -279,9 +279,12 @@ void test_int4_g128_moe_parity(std::mt19937& rng) {
     std::normal_distribution<float> nd(0.0F, 1.2F);
     std::uniform_real_distribution<float> wd(0.02F, 0.25F);
 
-    auto run_r_case = [&](std::uint32_t R, bool skewed_routing, const char* label) {
+    auto run_r_case = [&](std::uint32_t R, bool skewed_routing, const char* label, bool bf16_input = false) {
         std::vector<float> x(std::size_t{R} * L);
         for (float& v : x) v = nd(rng);
+        if (bf16_input) {
+            for (float& v : x) v = strix::numeric::round_to_bf16(v);
+        }
         std::vector<std::uint32_t> routes(std::size_t{R} * K);
         std::vector<float> weights(std::size_t{R} * K);
         for (std::uint32_t r = 0; r < R; ++r) {
@@ -322,6 +325,7 @@ void test_int4_g128_moe_parity(std::mt19937& rng) {
 
         cuda_g128::MoeBindings b{};
         b.input = d_x.as<float>();
+        b.input_bf16_exact = bf16_input;
         b.gate = d_gu.as<std::uint8_t>();
         b.down = d_dn.as<std::uint8_t>();
         b.routes = d_routes.as<std::uint32_t>();
@@ -359,6 +363,13 @@ void test_int4_g128_moe_parity(std::mt19937& rng) {
             DevBuf d_plan(eu::plan_bytes);
             ck(cuda_g128::enqueue_moe_union({L, I, E, K, R}, b, d_plan.as<eu::Plan>()), "union");
             ck(cudaDeviceSynchronize(), "union sync");
+            auto expected = eu::build(routes, R, K, E);
+            std::sort(expected.begin(), expected.end(),
+                      [](const eu::Entry& a, const eu::Entry& other) { return a.expert < other.expert; });
+            const auto plan = d_plan.download<eu::Plan>(1U);
+            expect(plan[0].header.count == expected.size() &&
+                       std::memcmp(plan[0].entries, expected.data(), expected.size() * sizeof(eu::Entry)) == 0,
+                   std::string(label) + ": sorted union preserves slot maps");
             const auto got_union = d_comb.download<float>(std::size_t{R} * L);
             const auto ps = compare_f32(ref_out, got_union);
             expect(ps.cosine > 0.999999, std::string(label) + ": union cosine > 0.999999");
@@ -405,6 +416,7 @@ void test_int4_g128_moe_parity(std::mt19937& rng) {
     run_r_case(1U, false, "int4_g128 MoE decode R=1 (L=1536,I=1536,K=16)");
     run_r_case(4U, false, "int4_g128 MoE union  R=4 (L=1536,I=1536,K=16)");
     run_r_case(8U, false, "int4_g128 MoE union  R=8 (L=1536,I=1536,K=16)");
+    run_r_case(8U, true, "int4_g128 MoE union R=8 BF16 input, shared experts", true);
     run_r_case(32U, false, "int4_g128 MoE prefill R=32 spread (L=1536,I=1536,K=16)");
     run_r_case(32U, true, "int4_g128 MoE prefill R=32 skewed-TF32 (L=1536,I=1536,K=16)");
 
