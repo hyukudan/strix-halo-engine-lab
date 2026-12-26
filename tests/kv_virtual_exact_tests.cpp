@@ -46,6 +46,47 @@ std::FILE* temporary() {
 #endif
 }
 
+void environment(const char* key, const char* value) {
+#ifdef _WIN32
+    check(_putenv_s(key, value) == 0, "set KV environment");
+#else
+    check(setenv(key, value, 1) == 0, "set KV environment");
+#endif
+}
+
+void session_configuration() {
+    const auto plan = [](bool integrated, KvVirtualCli cli = {}) {
+        return plan_sparse_decode_kv(parse_virtual_kv_options({}, cli), integrated,
+                                     262144, 10, 4, 2048, 2048);
+    };
+    environment("STRIX_KV_RAM_GIB", "");
+    environment("STRIX_KV_DISK_DIR", "");
+    check(!plan(true) && !plan(false), "default session stays native");
+    environment("STRIX_KV_DISK_DIR", "env-cache");
+    check(!plan(false), "directory alone preserves the enable policy");
+    environment("STRIX_KV_RAM_GIB", "2");
+    const auto inherited = plan(false).value();
+    check(inherited.disk_dir == "env-cache" && inherited.accounting.host_l2_bytes == (2ULL << 30),
+          "discrete session inherits environment");
+    const char* args[] = {"--kv-ram-gib", "1"};
+    int index = 0;
+    KvVirtualCli cli;
+    check(cli.consume(2, args, index), "parse session RAM override");
+    const auto discrete = plan(false, cli).value();
+    check(discrete.disk_dir == "env-cache" && discrete.accounting.host_l2_bytes == (1ULL << 30) &&
+          discrete.accounting.disk_bytes == 4096 + (4ULL << 30), "one RAM budget across layers");
+    cli.disk = "cli-cache";
+    const auto uma = plan(true, cli).value();
+    check(uma.disk_dir == "cli-cache" && uma.accounting.host_l2_bytes == 0 &&
+          uma.accounting.disk_bytes == 4096 + (5ULL << 30) &&
+          uma.accounting.total_device_bytes == discrete.accounting.total_device_bytes,
+          "UMA bypasses host tier");
+    cli.ram = "0";
+    check(!plan(false, cli) && !plan(true, cli), "zero overrides environment");
+    environment("STRIX_KV_RAM_GIB", "");
+    environment("STRIX_KV_DISK_DIR", "");
+}
+
 void configuration() {
 #ifndef _WIN32
     check(setenv("STRIX_KV_RAM_GIB", "", 1) == 0 && setenv("STRIX_KV_DISK_DIR", "", 1) == 0,
@@ -256,6 +297,7 @@ void exercise(bool uma, Id width) {
 } // namespace
 
 int main() {
+    session_configuration();
     configuration();
     pressure();
     exercise(true, 8192);

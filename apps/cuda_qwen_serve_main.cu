@@ -2359,6 +2359,7 @@ int main(int argc, char** argv) {
     {
         if (strix::device::wants_help(argc, argv)) {
             std::cout << "usage: strix-cuda-qwen-serve --model FIRST_PART.gguf --tables DIR --rope-table FILE\n"
+                         "         [--kv-ram-gib N] [--kv-disk-dir DIR]\n"
                          "         [--mtp-sidecar FILE | --no-mtp] [--draft-vocab FILE] [--bind ADDR] [--port N]\n"
                          "         [--dflash DIR [--dflash-tap block-input|stream0|mean] [--dflash-block B]]\n"
                          "         [--api-key-file FILE] [--prefix-cache on|off] [--devices FILE | --device-id ID]\n"
