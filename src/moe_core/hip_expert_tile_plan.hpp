@@ -113,7 +113,12 @@ inline constexpr unsigned kMaxWaveHistWords = 2048U;
 
 // Compile-pass wave width: 32 on RDNA3/3.5/4 (gfx1151), 64 on CDNA3/4 (gfx942/gfx950).
 constexpr unsigned target_wave_width() {
-#if defined(__HIP_DEVICE_COMPILE__) && STRIX_HIP_TARGET_WAVE_SIZE != 0
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+    constexpr unsigned expected = STRIX_HIP_TARGET_WAVE_SIZE != 0
+        ? static_cast<unsigned>(STRIX_HIP_TARGET_WAVE_SIZE)
+        : ::strix::hip::arch::caps(::strix::hip::arch::kCompileTarget).wave_size;
+    return (expected != 0U && expected == static_cast<unsigned>(__AMDGCN_WAVEFRONT_SIZE)) ? expected : 0U;
+#elif defined(__HIP_DEVICE_COMPILE__) && STRIX_HIP_TARGET_WAVE_SIZE != 0
     return static_cast<unsigned>(STRIX_HIP_TARGET_WAVE_SIZE);
 #else
     constexpr unsigned width = ::strix::hip::arch::caps(::strix::hip::arch::kCompileTarget).wave_size;

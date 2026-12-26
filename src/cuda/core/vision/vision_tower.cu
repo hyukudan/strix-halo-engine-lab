@@ -350,12 +350,14 @@ void probabilities_block_online(const float* __restrict__ scores, __nv_bfloat16*
         if (s > top) {
             sum = sum * expf(top - s) + 1.0F;
             top = s;
+        } else if (s == __int_as_float(0xff800000)) {
+            continue;
         } else {
             sum += expf(s - top);
         }
     }
     const float global_top = block_max(top, sh);
-    const float rescaled = sum > 0.0F ? sum * expf(top - global_top) : 0.0F;
+    const float rescaled = isnan(sum) ? sum : (sum > 0.0F ? sum * expf(top - global_top) : 0.0F);
     const float inv_sum = 1.0F / block_sum(rescaled, sh);
     for (unsigned j = threadIdx.x; j < n; j += 256U) {
         store_split_bf16(expf(row_scores[j] - global_top) * inv_sum, row_p + j, row_p + plane + j);
