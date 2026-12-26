@@ -1,10 +1,11 @@
 // Chunked gated-delta-rule prefill, FAST contract gdn-chunk16-f32-v1 (see include/strix/cuda_core/gdn_chunk.hpp for the algebra).
 // K1 chunk_prep_kernel  grid (chunks, value heads): A, T = (I + A)^-1, W, U~, P, G of one chunk; all chunks in parallel.
 // K2 chunk_scan_kernel  grid (value heads, 128 / 32 value tiles) = 192 blocks: the chunks in order, state tile [128 k][32 v] on chip.
-// K3 chunk_norm_kernel  grid (value heads, rows): gated RMSNorm of o (same formula as the serial kernel).
+// K3 chunk_norm_kernel  barrier-free warp-per-head gated RMSNorm of o (4 heads/CTA, same bitwise formula as recur_norm.cuh).
 // FP32 FFMA everywhere (no operand rounding); the order of the sums differs from the serial recurrence (FAST class).
 #include "strix/cuda_core/gdn.hpp"
 #include "strix/cuda_core/gdn_chunk.hpp"
+#include "strix/env_flags.hpp"
 
 #include "recur_math.cuh"
 #include "recur_norm.cuh"
@@ -17,6 +18,12 @@ constexpr int C = static_cast<int>(gc::kChunk);
 constexpr int D = static_cast<int>(gc::kDim);
 constexpr int VT = static_cast<int>(gc::kVTile);
 using L = gc::Layout;
+
+// Bitwise-identical barrier-free warp-per-head K3 (default on; =0 restores the incumbent 128-thread-per-head kernel).
+bool gdn_chunk_warp_norm_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_CUDA_GDN_CHUNK_WARP_NORM", true, EnvFlagMatch::exact);
+    return enabled;
+}
 
 // ---- K1: one (chunk, value head) per block, thread t = key/value column t.
 __global__ void __launch_bounds__(128) chunk_prep_kernel(const float* __restrict__ qkvc, const float* __restrict__ a_raw,
@@ -497,6 +504,42 @@ __global__ void __launch_bounds__(128) chunk_norm_kernel(float* __restrict__ out
     out[o] = gated_head_value(acc, gated_head_inv(red[0], red[1], red[2], red[3], eps), gain[t], z[o]);
 }
 
+// Barrier-free warp-per-head K3 (4 contiguous heads per 128-thread CTA, zero smem, zero __syncthreads()).
+// Each warp evaluates the four 32-lane quarters (0..31, 32..63, 64..95, 96..127) in exact lane order through warp_sum_xor +
+// gated_head_inv + gated_head_value, so every output bit matches chunk_norm_kernel and GatedHeadNorm identically.
+constexpr std::uint32_t kChunkNormWarps = 4u;
+__global__ void __launch_bounds__(kChunkNormWarps * 32u) chunk_norm_warp_kernel(float* __restrict__ out, const float* __restrict__ z,
+                                                                                const float* __restrict__ gain,
+                                                                                std::uint64_t total_heads, float eps) {
+    static_assert(static_cast<unsigned>(D) == kGatedHead, "chunk_norm_warp: one warp = one gated-norm head");
+    const std::uint32_t warp = threadIdx.x >> 5;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint64_t head = static_cast<std::uint64_t>(blockIdx.x) * kChunkNormWarps + warp;
+    if (head >= total_heads) return;
+    const std::size_t base = static_cast<std::size_t>(head) * D + lane;
+    const float a0 = out[base + 0u];
+    const float a1 = out[base + 32u];
+    const float a2 = out[base + 64u];
+    const float a3 = out[base + 96u];
+    const float z0 = z[base + 0u];
+    const float z1 = z[base + 32u];
+    const float z2 = z[base + 64u];
+    const float z3 = z[base + 96u];
+    const float g0 = gain[lane + 0u];
+    const float g1 = gain[lane + 32u];
+    const float g2 = gain[lane + 64u];
+    const float g3 = gain[lane + 96u];
+    const float s0 = warp_sum_xor(__fmul_rn(a0, a0));
+    const float s1 = warp_sum_xor(__fmul_rn(a1, a1));
+    const float s2 = warp_sum_xor(__fmul_rn(a2, a2));
+    const float s3 = warp_sum_xor(__fmul_rn(a3, a3));
+    const float inv = gated_head_inv(s0, s1, s2, s3, eps);
+    out[base + 0u] = gated_head_value(a0, inv, g0, z0);
+    out[base + 32u] = gated_head_value(a1, inv, g1, z1);
+    out[base + 64u] = gated_head_value(a2, inv, g2, z2);
+    out[base + 96u] = gated_head_value(a3, inv, g3, z3);
+}
+
 }  // namespace
 
 std::size_t gdn_chunk_workspace_floats(const GdnDims& d, std::uint32_t rows) { return gc::workspace_floats(d.value_heads, rows); }
@@ -528,8 +571,15 @@ cudaError_t gdn_chunk_delta(const GdnDims& d, const GdnLayer& layer, const GdnSt
 
 cudaError_t gdn_chunk_norm(const GdnDims& d, const float* norm_gain, const float* z, float* out, std::uint32_t rows, float eps,
                            cudaStream_t stream) {
-    if (d.value_dim != gc::kDim || rows == 0 || rows > 65535u || norm_gain == nullptr || z == nullptr || out == nullptr)
+    if (d.value_dim != gc::kDim || d.value_heads == 0 || rows == 0 || rows > 65535u || norm_gain == nullptr || z == nullptr ||
+        out == nullptr)
         return cudaErrorInvalidValue;
+    if (gdn_chunk_warp_norm_enabled()) {
+        const std::uint64_t total_heads = static_cast<std::uint64_t>(rows) * d.value_heads;
+        const auto blocks = static_cast<unsigned>((total_heads + kChunkNormWarps - 1u) / kChunkNormWarps);
+        chunk_norm_warp_kernel<<<dim3(blocks), kChunkNormWarps * 32u, 0, stream>>>(out, z, norm_gain, total_heads, eps);
+        return cudaGetLastError();
+    }
     chunk_norm_kernel<<<dim3(d.value_heads, rows), 128, 0, stream>>>(out, z, norm_gain, d, eps);
     return cudaGetLastError();
 }
