@@ -52,6 +52,9 @@ __device__ void block_select(float value, unsigned id, Candidate* out) {
 #endif
     constexpr unsigned width = native ? hip::arch::kGfx950.wave_size : 32U;
     constexpr unsigned waves = native ? hip::arch::waves_per_block(hip::arch::Target::Gfx950, 256U) : 8U;
+    if constexpr (native) {
+        if (blockDim.x != 256U) __builtin_trap();
+    }
     __shared__ float values[waves];
     __shared__ unsigned ids[waves];
     for (unsigned d = width / 2U; d; d >>= 1U)

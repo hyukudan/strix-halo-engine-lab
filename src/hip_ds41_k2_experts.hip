@@ -333,6 +333,7 @@ std::size_t down_part_floats(const DeviceLayer& layer, std::uint32_t entries) no
 }
 
 void enqueue_k2_experts(const DecodeView& v, void* stream) {
+    hip::arch::require_current_device(hip::arch::LaunchRequirement::Rdna3Layout);
     const auto s = static_cast<hipStream_t>(stream);
     if (v.rows * v.top_k == 0U) return;
     switch (v.layer->bits) {
@@ -343,6 +344,7 @@ void enqueue_k2_experts(const DecodeView& v, void* stream) {
 }
 
 void enqueue_k2_down_finish(const DecodeView& v, void* stream) {
+    hip::arch::require_current_device(hip::arch::LaunchRequirement::Rdna3Layout);
     const DeviceLayer& L = *v.layer;
     if (v.rows == 0U) return;
     const auto s = static_cast<hipStream_t>(stream);
@@ -356,6 +358,7 @@ std::size_t routed_workspace_bytes(const DeviceLayer& layer, std::uint32_t entri
 }
 
 void enqueue_routed(const RoutedView& v, void* stream) {
+    hip::arch::require_current_device(hip::arch::LaunchRequirement::Rdna3Layout);
     const auto s = static_cast<hipStream_t>(stream);
     const unsigned entries = v.rows * v.top_k;
     if (entries == 0U) return;
@@ -553,6 +556,7 @@ std::string Experts::identity() const {
 
 void Experts::enqueue(std::uint32_t layer, const float* x, const std::uint32_t* ids, float* raw, std::uint32_t rows, float swiglu_limit,
                       void* stream) const {
+    hip::arch::require_current_device(hip::arch::LaunchRequirement::Rdna3Layout);
     if (!replaces(layer)) throw std::invalid_argument("ds41 k2 experts: layer " + std::to_string(layer) + " is not bound");
     const DeviceLayer& L = banks_->layers[layer - banks_->first_layer];
     static const bool direct_r1 = envcfg::flag("STRIX_DS41_K2_DIRECT_R1", false);
