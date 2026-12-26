@@ -1,9 +1,9 @@
 // Shared scalar MMA tile schedule and descriptor-row stripe.
-    constexpr int U = F == WeightFormat::bf16 ? 4 : 8;
-    constexpr std::size_t kRed = (FUSED ? 2 : 1) * 8 * NT * 128 * sizeof(float), kStg = F == WeightFormat::q8_0 ? 8 * 272 * 16 : 0;
+    constexpr int U = F == WeightFormat::bf16 || compact_q8<F, NT> ? 4 : 8;
+    constexpr std::size_t kRed = (FUSED ? 2 : 1) * 8 * NT * 128 * sizeof(float), kStg = F == WeightFormat::q8_0 ? 8 * stage_vectors<F, NT> * 16 : 0;
     __shared__ __align__(16) unsigned char smem[kRed > kStg ? kRed : kStg];
     float(*red)[8][NT * 128] = reinterpret_cast<float(*)[8][NT * 128]>(smem);
-    uint4* stg = reinterpret_cast<uint4*>(smem) + warp_id_of(threadIdx.x) * 272;
+    uint4* stg = reinterpret_cast<uint4*>(smem) + warp_id_of(threadIdx.x) * stage_vectors<F, NT>;
     pdl_trigger();
     const std::uint32_t tile = blockIdx.x * OT;  // OT consecutive tiles of one projection
     const void* wsel = ma.w[0];
