@@ -140,9 +140,9 @@ inline bool verify_q8_glu_enabled() noexcept {
     return strix::envcfg::flag("STRIX_HY4_VERIFY_Q8_GLU", true, strix::EnvFlagMatch::exact);
 }
 
-// O(1) incremental DualSam suffix-tail extension on Hy4 / Hy4.1-flash (default on; rollback: STRIX_SPEC_SUFFIX_TAIL=0).
+// O(1) incremental DualSam suffix-tail extension on Hy4 / Hy4.1-flash (default on; rollback: STRIX_HY4_SPEC_SUFFIX_TAIL=0).
 inline bool suffix_tail_enabled() noexcept {
-    return strix::envcfg::flag("STRIX_SPEC_SUFFIX_TAIL", true);
+    return strix::envcfg::flag("STRIX_HY4_SPEC_SUFFIX_TAIL", true);
 }
 
 // Miss-budget width gating hook (default off, opt-in via STRIX_SPEC_MISS_BUDGET=1).
@@ -850,7 +850,7 @@ struct SpecOptions {
     // (Forward::set_dfly_tp; rank 1 replays kBlockDraft rounds). Default false until enabled by TP2 launcher when
     // STRIX_HY4_TP_DFLY_SHARD=1 and dfly_supports_tp_shard(). Both ranks must agree.
     bool dfly_tp = false;
-    // O(1) incremental DualSam suffix-tail extension (default on; rollback: STRIX_SPEC_SUFFIX_TAIL=0) and
+    // O(1) incremental DualSam suffix-tail extension (default on; rollback: STRIX_HY4_SPEC_SUFFIX_TAIL=0) and
     // miss-budget width gating (STRIX_SPEC_MISS_BUDGET=1, default off).
     bool suffix_tail = suffix_tail_enabled();
     bool miss_budget = miss_budget_enabled();

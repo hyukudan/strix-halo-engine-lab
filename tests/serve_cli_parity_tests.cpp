@@ -728,7 +728,7 @@ void glm() {
               rd::serve_prefill_work(true, true, 31258, 36864, 8192, 64, true)),
           "GLM serve does not select the CLI-only 32K TURBO receipt");
     // Plain-only (--mtp-spec 0): CLI and serve match inside the FAST band and both decline the literal MTP 32K receipt.
-    const auto c1_plain_rank = rd::scan(rd::cli_request_args({"--world", "2", "--profile", "turbo", "--mtp-spec", "0"}));
+    const auto c1_plain_rank = rd::scan(rd::serve_request_args({"--world", "2", "--profile", "turbo", "--mtp-spec", "0"}, true));
     const auto c1_plain_cli = rd::resolve(c1_plain_rank, none, complete);
     const auto c1_plain_srv = rd::scan(rd::serve_request_args({"--world", "2", "--profile", "turbo", "--mtp-spec", "0"}, true));
     const auto c1_plain_serve = rd::resolve(c1_plain_srv, none, complete);

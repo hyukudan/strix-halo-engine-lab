@@ -97,9 +97,9 @@ void test_glm_suffix_tail_adapter() {
 
 void test_hy4_suffix_tail_adapter() {
     using strix::hy4::hipbind::rows::extend_hy4_suffix_tail;
-    // PR-4: Hy4 suffix_tail defaults ON (rollback: STRIX_SPEC_SUFFIX_TAIL=0); miss_budget remains off.
+    // PR-4: Hy4 suffix_tail defaults ON (rollback: STRIX_HY4_SPEC_SUFFIX_TAIL=0); miss_budget remains off.
     {
-        ScopedEnvVar guard("STRIX_SPEC_SUFFIX_TAIL");
+        ScopedEnvVar guard("STRIX_HY4_SPEC_SUFFIX_TAIL");
         guard.set(nullptr);
         check(strix::hy4::hipbind::rows::suffix_tail_enabled(), "Hy4 suffix_tail default must be on");
         check(!strix::hy4::hipbind::rows::miss_budget_enabled(), "Hy4 miss_budget default must be off");
@@ -109,7 +109,7 @@ void test_hy4_suffix_tail_adapter() {
         check(!opts.miss_budget, "Hy4 SpecOptions::miss_budget default must be off");
 
         guard.set("0");
-        check(!strix::hy4::hipbind::rows::suffix_tail_enabled(), "STRIX_SPEC_SUFFIX_TAIL=0 must roll back Hy4 suffix_tail");
+        check(!strix::hy4::hipbind::rows::suffix_tail_enabled(), "STRIX_HY4_SPEC_SUFFIX_TAIL=0 must roll back Hy4 suffix_tail");
         strix::hy4::hipbind::rows::SpecOptions off_opts;
         check(!off_opts.suffix_tail, "Hy4 SpecOptions::suffix_tail must respect rollback flag");
     }

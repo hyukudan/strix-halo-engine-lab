@@ -44,14 +44,6 @@ std::string optional_string(const Json& obj, std::string_view key, std::string_v
     return v->as_string();
 }
 
-bool require_bool(const Json& obj, std::string_view key, std::string_view ctx) {
-    const Json& v = require_field(obj, key, ctx);
-    if (!v.is_bool()) {
-        throw std::runtime_error(std::string(ctx) + "." + std::string(key) + ": expected boolean");
-    }
-    return v.as_bool();
-}
-
 bool optional_bool(const Json& obj, std::string_view key, std::string_view ctx, bool fallback) {
     const Json* v = obj.find(key);
     if (!v || v->is_null()) return fallback;

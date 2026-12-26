@@ -1585,8 +1585,8 @@ struct Hy4CudaForward::Impl {
             const std::uint64_t free_after_kv = free_vram - kv_est;
             const std::uint64_t ws_est = estimate_workspace_bytes(cand);
             const std::uint64_t min_post_kv =
-                std::max(ws_est + screen_est + kDriverHeadroomBytes,
-                         cand >= 2048U ? (4ULL << 30U) : 0ULL);
+                std::max<std::uint64_t>(ws_est + screen_est + kDriverHeadroomBytes,
+                                        cand >= 2048U ? (4ULL << 30U) : 0ULL);
             if (free_after_kv >= min_post_kv) return cand;
         }
         return floor_rows;

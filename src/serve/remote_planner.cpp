@@ -196,7 +196,8 @@ bool is_safe_planner_url(std::string_view url) noexcept {
         }
     }
 
-    for (unsigned char c : url) {
+    for (char ch : url) {
+        const auto c = static_cast<unsigned char>(ch);
         if (c <= 0x20u || c >= 0x7fu) return false;
         switch (static_cast<char>(c)) {
             case ';':

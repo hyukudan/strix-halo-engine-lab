@@ -263,7 +263,8 @@ std::string sanitize_preview(std::string_view text, std::size_t edge = 120) {
     auto escape = [](std::string_view s) {
         std::string out;
         out.reserve(s.size());
-        for (unsigned char c : s) {
+        for (char ch : s) {
+            const auto c = static_cast<unsigned char>(ch);
             if (c == '\n') out += "\\n";
             else if (c == '\r') out += "\\r";
             else if (c == '\t') out += "\\t";

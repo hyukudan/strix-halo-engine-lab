@@ -2055,7 +2055,7 @@ struct HipKnownPrefixWindow::Impl {
         if(!screened_head && (config.product_tier_fast || tiered) && config.prefetch_q8_lm_head &&
             config.activation==HipActivationStorage::bf16) {
             const bool screen_on=core::screened_head_plan::enabled() &&
-                strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD",false);
+                strix::envcfg::flag("STRIX_QWEN_PREFIX_SCREENED_LM_HEAD",false);
             if((tiered || screen_on) && resources.model_manifest && resources.model_weights) {
                 for(std::size_t ti=0;ti<resources.model_manifest->tensors.size();++ti) {
                     const auto& mt=resources.model_manifest->tensors[ti];
