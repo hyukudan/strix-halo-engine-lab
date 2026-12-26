@@ -62,56 +62,80 @@ __device__ __forceinline__ void rmsnorm_emit(const typename Traits::Scale* w, ty
     }
 }
 
-// Register form of rmsnorm_row (n <= L * Regs): a lane's row values are all loaded before its FMA chain and its weights
-// before the reduction, so one block pays about two memory round trips instead of 2 n / L dependent ones (the loop form
-// waits for each load before its FMA). The FMA chain, the tree and every expression are the loop form's: the same bits.
+// Register form of rmsnorm_row (n <= L * Regs): a lane's row values are loaded in clamped chunks with uniform early
+// exit before its FMA chain, and weights are streamed in small chunks (chunk 0 preloaded before the reduction) so
+// live VGPRs stay low (full occupancy on gfx1151) without holding full weight/temp arrays across the reduction.
+// The FMA chain, the tree and every expression are the loop form's: the same bits.
 template <class Traits, unsigned L, bool Residual, unsigned Regs, class Store,
           ResidualForm ResForm = ResidualForm::plain, bool WriteResidual = true>
 __device__ __forceinline__ void rmsnorm_row_regs(float* s, const float* xr, float* xw, const float* rr,
                                                  const typename Traits::Scale* w, typename Traits::ScaleFormat wt, unsigned n,
                                                  float eps, float* yr, std::size_t base, const Store& store) {
     constexpr bool weighted = !requires(float x, typename Traits::ScaleFormat f) { Traits::finish(x, f); };
-    float v[Regs], wv[Regs];
+    constexpr unsigned kChunk = (Regs >= 4U && (Regs % 4U) == 0U) ? 4U : 1U;
+    float v[Regs];
+    if (n != 0U) {
 #pragma unroll
-    for (unsigned k = 0; k < Regs; ++k) {
-        const unsigned i = threadIdx.x + k * L;
-        v[k] = 0.0F;
-        if (i < n) {
-            if constexpr (Residual) v[k] = residual_combine<ResForm>(xr[i], rr[i]);
-            else v[k] = xr[i];
+        for (unsigned k0 = 0; k0 < Regs; k0 += kChunk) {
+            if (k0 * L >= n) break;
+#pragma unroll
+            for (unsigned c = 0; c < kChunk; ++c) {
+                const unsigned k = k0 + c;
+                const unsigned i = threadIdx.x + k * L;
+                const unsigned ci = i < n ? i : n - 1U;
+                if constexpr (Residual) v[k] = residual_combine<ResForm>(xr[ci], rr[ci]);
+                else v[k] = xr[ci];
+            }
         }
     }
     float a = 0.0F;
 #pragma unroll
-    for (unsigned k = 0; k < Regs; ++k) {
-        const unsigned i = threadIdx.x + k * L;
-        if (i < n) {
-            if constexpr (Residual && WriteResidual) xw[i] = v[k];
-            a = square_step<square_form_of<Traits>()>(a, v[k]);
+    for (unsigned k0 = 0; k0 < Regs; k0 += kChunk) {
+        if (k0 * L >= n) break;
+#pragma unroll
+        for (unsigned c = 0; c < kChunk; ++c) {
+            const unsigned k = k0 + c;
+            const unsigned i = threadIdx.x + k * L;
+            if (i < n) {
+                if constexpr (Residual && WriteResidual) xw[i] = v[k];
+                a = square_step<square_form_of<Traits>()>(a, v[k]);
+            }
         }
     }
-    // Every lane loads its weights (index clamped into the row) and then selects: a load under the per-lane i < n
-    // branch waits for its own round trip before the next one is issued; these issue together.
+    // Preload the first chunk of weights (clamped into the row) ahead of the reduction; subsequent chunks load on
+    // demand in the emit loop so wv stays kChunk VGPRs instead of Regs (plus temp) across the reduction.
+    float wv[kChunk];
 #pragma unroll
-    for (unsigned k = 0; k < Regs; ++k) wv[k] = 1.0F;
+    for (unsigned c = 0; c < kChunk; ++c) wv[c] = 1.0F;
     if constexpr (weighted) {
         if (w != nullptr && n != 0U) {
-            float x[Regs];
 #pragma unroll
-            for (unsigned k = 0; k < Regs; ++k) {
-                const unsigned i = threadIdx.x + k * L;
-                x[k] = Traits::load(w, wt, i < n ? i : n - 1U);
+            for (unsigned c = 0; c < kChunk; ++c) {
+                const unsigned i = threadIdx.x + c * L;
+                wv[c] = Traits::load(w, wt, i < n ? i : n - 1U);
             }
-#pragma unroll
-            for (unsigned k = 0; k < Regs; ++k) wv[k] = threadIdx.x + k * L < n ? x[k] : 1.0F;
         }
     }
     const float ss = Traits::template reduce<L>(s, a);
     const float r = Traits::inv_sqrt(ss / static_cast<float>(n) + eps);
 #pragma unroll
-    for (unsigned k = 0; k < Regs; ++k) {
-        const unsigned i = threadIdx.x + k * L;
-        if (i < n) rmsnorm_emit<Traits>(w, wt, yr, base, store, i, v[k], r, wv[k]);
+    for (unsigned k0 = 0; k0 < Regs; k0 += kChunk) {
+        if (k0 * L >= n) break;
+        if constexpr (weighted) {
+            if (k0 > 0U && w != nullptr) {
+#pragma unroll
+                for (unsigned c = 0; c < kChunk; ++c) {
+                    const unsigned i = threadIdx.x + (k0 + c) * L;
+                    wv[c] = Traits::load(w, wt, i < n ? i : n - 1U);
+                }
+            }
+        }
+#pragma unroll
+        for (unsigned c = 0; c < kChunk; ++c) {
+            const unsigned k = k0 + c;
+            const unsigned i = threadIdx.x + k * L;
+            if (i < n) rmsnorm_emit<Traits>(w, wt, yr, base, store, i, v[k], r, wv[c]);
+        }
     }
 }
 
