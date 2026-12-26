@@ -2337,7 +2337,7 @@ class PartialLink {
             mine.crc = dist::crc32c(tx_s.subspan(sizeof(PartialHeader)));
         mine.checksum = seal(mine);
         std::memcpy(tx_.data(), &mine, sizeof(mine));
-        transport_.exchange(tx_s, rx_s);
+        transport_.exchange_eager(tx_s, rx_s, frame_bytes);
         bytes_ += frame_bytes * 2U;
 
         PartialHeader peer;
@@ -2400,7 +2400,7 @@ class PartialLink {
             mine.crc = dist::crc32c(tx_s.subspan(sizeof(PartialHeader)));
         mine.checksum = seal(mine);
         std::memcpy(tx_.data(), &mine, sizeof(mine));
-        transport_.exchange(tx_s, rx_s);
+        transport_.exchange_eager(tx_s, rx_s, frame_bytes);
         bytes_ += frame_bytes * 2U;
 
         PartialHeader peer;
@@ -2459,7 +2459,7 @@ class PartialLink {
             mine.crc = dist::crc32c(tx_s.subspan(sizeof(PartialHeader)));
         mine.checksum = seal(mine);
         std::memcpy(tx_.data(), &mine, sizeof(mine));
-        transport_.exchange(tx_s, rx_s);
+        transport_.exchange_eager(tx_s, rx_s, frame_bytes);
         bytes_ += frame_bytes * 2U;
 
         PartialHeader peer;
@@ -2502,7 +2502,7 @@ class PartialLink {
             mine.crc = dist::crc32c(tx_s.subspan(sizeof(PartialHeader)));
         mine.checksum = seal(mine);
         std::memcpy(tx_.data(), &mine, sizeof(mine));
-        transport_.exchange(tx_s, rx_s);
+        transport_.exchange_eager(tx_s, rx_s, frame_bytes);
         bytes_ += frame_bytes * 2U;
 
         PartialHeader peer;
@@ -2551,7 +2551,7 @@ class PartialLink {
             mine.crc = dist::crc32c(tx_s.subspan(sizeof(PartialHeader)));
         mine.checksum = seal(mine);
         std::memcpy(tx_.data(), &mine, sizeof(mine));
-        transport_.exchange(tx_s, rx_s);
+        transport_.exchange_eager(tx_s, rx_s, frame_bytes);
         bytes_ += frame_bytes * 2U;
 
         PartialHeader peer;
@@ -2708,6 +2708,7 @@ class FlashFastRunner {
     bool ep2_int8_wire_en_ = true;
     pair::int8_g256_wire::WireFormat decode_wire_fmt_ = pair::int8_g256_wire::WireFormat::bf16;
     bool mapped_join_en_ = true;
+    bool dev_reduce_bufs_ = false;
     bool prof_en_ = false;
     bool pf_prof_en_ = false;
     bool mtp_prof_en_ = false;
@@ -3064,17 +3065,15 @@ private:
         }
     }
 
-    void launch_shared_async_single(const FastMoE &m, const float *x_norm, float *sh_act, float *sh_out) {
-        gpu::check(hipEventRecord(ev_ffn_norm_, stream_));
-        gpu::check(hipStreamWaitEvent(stream_sh_, ev_ffn_norm_, 0));
+    // Launches replicated shared_w1/w2 on low-priority stream_sh_ AFTER stream_ has already drained
+    // (post-pack completion flag), so x_norm is ready with zero ev_ffn_norm_ sync and zero pack contention.
+    void launch_shared_post_sync_single(const FastMoE &m, const float *x_norm, float *sh_act, float *sh_out) {
         gemv(m.shared_w1, x_norm, sh_act, kClamp, stream_sh_);
         gemv(m.shared_w2, sh_act, sh_out, -1.0f, stream_sh_);
         gpu::check(hipEventRecord(ev_sh_done_, stream_sh_));
     }
 
-    void launch_shared_async_bm(const FastMoE &m, const float *x_norm, float *sh_act, float *sh_out, unsigned BM) {
-        gpu::check(hipEventRecord(ev_ffn_norm_, stream_));
-        gpu::check(hipStreamWaitEvent(stream_sh_, ev_ffn_norm_, 0));
+    void launch_shared_post_sync_bm(const FastMoE &m, const float *x_norm, float *sh_act, float *sh_out, unsigned BM) {
         bm_gemv(m.shared_w1, x_norm, sh_act, BM, kClamp, stream_sh_);
         bm_gemv(m.shared_w2, sh_act, sh_out, BM, -1.0f, stream_sh_);
         gpu::check(hipEventRecord(ev_sh_done_, stream_sh_));
@@ -3117,9 +3116,20 @@ private:
         gpu::check(hipMalloc(&d_best_id_, sizeof(unsigned)));
         gpu::check(hipMalloc(&d_best_val_, sizeof(float)));
 
-        // Coherent host-mapped buffers for fused EP2+TP2 partial-sum exchange (zero hipMemcpy!)
-        gpu::check(hipHostMalloc(&h_ep_moe_sh_, (kLatent + kD) * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
-        gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ep_moe_sh_), h_ep_moe_sh_, 0));
+        // Keep hot reduction buffers in L2-cached device memory when mapped_join_ handles wire packing/summing;
+        // fall back to coherent mapped aliases only when STRIX_F422_MAPPED_JOIN=0.
+        dev_reduce_bufs_ = mapped_join_en_;
+        if (dev_reduce_bufs_) {
+            gpu::check(hipMalloc(&d_ep_moe_sh_, (kLatent + kD) * sizeof(float)));
+            gpu::check(hipHostMalloc(&h_ep_moe_sh_, (kLatent + kD) * sizeof(float), hipHostMallocDefault));
+            gpu::check(hipMalloc(&d_tp_tmp_, kD * sizeof(float)));
+            gpu::check(hipHostMalloc(&h_tp_tmp_, kD * sizeof(float), hipHostMallocDefault));
+        } else {
+            gpu::check(hipHostMalloc(&h_ep_moe_sh_, (kLatent + kD) * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
+            gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ep_moe_sh_), h_ep_moe_sh_, 0));
+            gpu::check(hipHostMalloc(&h_tp_tmp_, kD * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
+            gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_tp_tmp_), h_tp_tmp_, 0));
+        }
         h_moe_mixed_ = h_ep_moe_sh_;
         d_moe_mixed_ = d_ep_moe_sh_;
         if (shared_needs_ar()) {
@@ -3128,8 +3138,6 @@ private:
             gpu::check(hipMalloc(&d_sh_out_dev_, kD * sizeof(float)));
             d_sh_out_ = d_sh_out_dev_;
         }
-        gpu::check(hipHostMalloc(&h_tp_tmp_, kD * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
-        gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_tp_tmp_), h_tp_tmp_, 0));
         gpu::check(hipHostMalloc(&h_moe_ids_, kTopK * sizeof(unsigned), hipHostMallocMapped | hipHostMallocCoherent));
         if (wmma_decode_en_) {
             const std::size_t max_cols = std::max({std::size_t(tp_dense_dim_), std::size_t(tp_sh_dim_), std::size_t(2U * kD)});
@@ -3293,9 +3301,16 @@ private:
           use_hip_graphs_(use_hip_graphs && !prof_en_) {
         if (layer_paths.size() < 36)
             throw std::invalid_argument("flash_fast: need at least 36 MoE layer files");
-        gpu::check(hipStreamCreate(&stream_));
-        gpu::check(hipStreamCreateWithFlags(&stream_sh_, hipStreamNonBlocking));
-        gpu::check(hipStreamCreateWithFlags(&stream_comm_, hipStreamNonBlocking));
+        int least_prio = 0, greatest_prio = 0;
+        if (hipDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == hipSuccess && greatest_prio < least_prio) {
+            gpu::check(hipStreamCreateWithPriority(&stream_, hipStreamDefault, greatest_prio));
+            gpu::check(hipStreamCreateWithPriority(&stream_sh_, hipStreamNonBlocking, least_prio));
+            gpu::check(hipStreamCreateWithPriority(&stream_comm_, hipStreamNonBlocking, greatest_prio));
+        } else {
+            gpu::check(hipStreamCreate(&stream_));
+            gpu::check(hipStreamCreateWithFlags(&stream_sh_, hipStreamNonBlocking));
+            gpu::check(hipStreamCreateWithFlags(&stream_comm_, hipStreamNonBlocking));
+        }
         gpu::check(hipEventCreateWithFlags(&ev_ffn_norm_, hipEventDisableTiming));
         gpu::check(hipEventCreateWithFlags(&ev_sh_done_, hipEventDisableTiming));
         gpu::check(hipEventCreateWithFlags(&ev_ep_pack_, hipEventDisableTiming));
@@ -3617,10 +3632,17 @@ private:
         gpu::check(hipMalloc(&d_ver_lm_idx_, B * size_t(lm_blocks) * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_best_ids_, B * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_best_vals_, B * sizeof(float)));
-        gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
-        gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_moe_mixed_), h_ver_moe_mixed_, 0));
-        gpu::check(hipHostMalloc(&h_ver_tp_tmp_, B * kD * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
-        gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_tp_tmp_), h_ver_tp_tmp_, 0));
+        if (dev_reduce_bufs_) {
+            gpu::check(hipMalloc(&d_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float)));
+            gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float), hipHostMallocDefault));
+            gpu::check(hipMalloc(&d_ver_tp_tmp_, B * kD * sizeof(float)));
+            gpu::check(hipHostMalloc(&h_ver_tp_tmp_, B * kD * sizeof(float), hipHostMallocDefault));
+        } else {
+            gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
+            gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_moe_mixed_), h_ver_moe_mixed_, 0));
+            gpu::check(hipHostMalloc(&h_ver_tp_tmp_, B * kD * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
+            gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_tp_tmp_), h_ver_tp_tmp_, 0));
+        }
         gpu::check(hipHostMalloc(&h_ver_ids_, B * kTopK * sizeof(unsigned), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostMalloc(&h_ver_wts_, B * kTopK * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
 
@@ -3726,6 +3748,10 @@ private:
         if (dsa_sel_wmma_ws_.part_m) (void)hipFree(dsa_sel_wmma_ws_.part_m);
         if (dsa_sel_wmma_ws_.part_l) (void)hipFree(dsa_sel_wmma_ws_.part_l);
         if (dsa_sel_wmma_ws_.part_o) (void)hipFree(dsa_sel_wmma_ws_.part_o);
+        if (dev_reduce_bufs_) {
+            if (d_ep_moe_sh_) (void)hipFree(d_ep_moe_sh_);
+            if (d_tp_tmp_) (void)hipFree(d_tp_tmp_);
+        }
         (void)hipHostFree(h_ep_moe_sh_);
         (void)hipHostFree(h_tp_tmp_);
         (void)hipHostFree(h_moe_ids_);
@@ -3748,6 +3774,10 @@ private:
             f(d_ver_moe_out_); f(d_ver_moe_up_); f(d_ver_sh_act_);
             f(d_ver_sh_out_); f(d_ver_hidden_); f(d_ver_tok_idx_); f(d_ver_tok_wts_);
             f(d_ver_lm_val_); f(d_ver_lm_idx_); f(d_ver_best_ids_); f(d_ver_best_vals_);
+            if (dev_reduce_bufs_) {
+                f(d_ver_moe_mixed_);
+                f(d_ver_tp_tmp_);
+            }
             if (h_ver_moe_mixed_) (void)hipHostFree(h_ver_moe_mixed_);
             if (h_ver_tp_tmp_) (void)hipHostFree(h_ver_tp_tmp_);
             if (h_ver_ids_) (void)hipHostFree(h_ver_ids_);
@@ -3798,9 +3828,11 @@ private:
         }
         return fmt;
     }
-    bool mapped_decode_reduce_pair(std::span<const unsigned> r_ids,
-                                   float *d_buf1, std::size_t n1,
-                                   float *d_buf2, std::size_t n2) {
+    template <class OnTxReady>
+    bool mapped_decode_reduce_pair_with_overlap(std::span<const unsigned> r_ids,
+                                                float *d_buf1, std::size_t n1,
+                                                float *d_buf2, std::size_t n2,
+                                                OnTxReady &&on_tx_ready) {
         namespace wire = pair::int8_g256_wire;
         const std::size_t total = n1 + n2;
         if (!mapped_join_en_ || !bf16_exchange_fn_ || total < 1024U) return false;
@@ -3820,7 +3852,15 @@ private:
             strix::hip::core::nano_mapped_join::launch_pack_bf16_pair(
                 stream_, d_buf1, n1, d_buf2, n2, mapped_join_.tx_gpu());
         }
-        gpu::check(hipStreamSynchronize(stream_));
+        // Replace blocking hipStreamSynchronize ioctl/futex with stream-ordered mapped flag + bounded CPU spin.
+        if (mapped_join_.signal_tx_ready(stream_) == hipSuccess) {
+            gpu::check(mapped_join_.wait_tx_ready(stream_));
+        } else {
+            (void)hipGetLastError();
+            gpu::check(hipStreamSynchronize(stream_));
+        }
+        // Launch overlapped GPU work (e.g. replicated shared_w1/w2) AFTER pack finished and BEFORE USB4 exchange.
+        on_tx_ready();
         bf16_exchange_fn_(r_ids, mapped_join_.tx_cpu(), mapped_join_.rx_cpu(), wire_u16);
         std::atomic_thread_fence(std::memory_order_release);
         if (fmt == wire::WireFormat::int8_g256) {
@@ -3832,9 +3872,29 @@ private:
         }
         return true;
     }
+    bool mapped_decode_reduce_pair(std::span<const unsigned> r_ids,
+                                   float *d_buf1, std::size_t n1,
+                                   float *d_buf2, std::size_t n2) {
+        return mapped_decode_reduce_pair_with_overlap(r_ids, d_buf1, n1, d_buf2, n2, []() {});
+    }
+    template <class OnReady, class HostReduce>
+    void fallback_host_reduce(float *d_buf, float *h_buf, std::size_t n, OnReady &&on_ready, HostReduce &&host_reduce) {
+        if (dev_reduce_bufs_) {
+            gpu::check(hipMemcpyAsync(h_buf, d_buf, n * sizeof(float), hipMemcpyDeviceToHost, stream_));
+        }
+        gpu::check(hipStreamSynchronize(stream_));
+        on_ready();
+        host_reduce();
+        if (dev_reduce_bufs_) {
+            gpu::check(hipMemcpyAsync(d_buf, h_buf, n * sizeof(float), hipMemcpyHostToDevice, stream_));
+        } else {
+            std::atomic_thread_fence(std::memory_order_release);
+        }
+    }
     struct DecodeArState {
         bool active = false;
         bool use_mapped = false;
+        bool signaled = false;
         pair::int8_g256_wire::WireFormat wire_fmt = pair::int8_g256_wire::WireFormat::bf16;
         float *d_buf = nullptr;
         float *h_buf = nullptr;
@@ -3870,13 +3930,24 @@ private:
                 strix::hip::core::nano_mapped_join::launch_pack_bf16_pair(
                     stream_comm_, d_buf, n, nullptr, 0U, mapped_join_.tx_gpu());
             }
+            if (mapped_join_.signal_tx_ready(stream_comm_) == hipSuccess) {
+                st.signaled = true;
+            } else {
+                (void)hipGetLastError();
+            }
+        } else if (dev_reduce_bufs_) {
+            gpu::check(hipMemcpyAsync(h_buf, d_buf, n * sizeof(float), hipMemcpyDeviceToHost, stream_comm_));
         }
         return st;
     }
     void decode_ar_finish(const DecodeArState &st) {
         namespace wire = pair::int8_g256_wire;
         if (!st.active) return;
-        gpu::check(hipStreamSynchronize(stream_comm_));
+        if (st.signaled) {
+            gpu::check(mapped_join_.wait_tx_ready(stream_comm_));
+        } else {
+            gpu::check(hipStreamSynchronize(stream_comm_));
+        }
         if (st.use_mapped) {
             bf16_exchange_fn_(std::span<const unsigned>{}, mapped_join_.tx_cpu(), mapped_join_.rx_cpu(), st.wire_u16);
             std::atomic_thread_fence(std::memory_order_release);
@@ -3889,7 +3960,11 @@ private:
             }
         } else {
             if (tp_reduce_fn_) tp_reduce_fn_(st.h_buf, st.n);
-            std::atomic_thread_fence(std::memory_order_release);
+            if (dev_reduce_bufs_) {
+                gpu::check(hipMemcpyAsync(st.d_buf, st.h_buf, st.n * sizeof(float), hipMemcpyHostToDevice, stream_comm_));
+            } else {
+                std::atomic_thread_fence(std::memory_order_release);
+            }
         }
         gpu::check(hipEventRecord(ev_ar_done_, stream_comm_));
         gpu::check(hipStreamWaitEvent(stream_, ev_ar_done_, 0));
@@ -4147,8 +4222,7 @@ private:
             ? std::size_t(dist::int8_g256_floats(static_cast<unsigned>(n_elems))) * sizeof(float)
             : n_elems * sizeof(std::uint16_t);
         if (st.use_int8) {
-            dist::pack_int8_g256<<<st.ep_groups, 64, 0, st.comm_stream>>>(
-                d_buf, reinterpret_cast<float *>(d_pf_ep_tx_bf16_), st.ep_groups);
+            dist::launch_pack_int8_g256(st.comm_stream, d_buf, reinterpret_cast<float *>(d_pf_ep_tx_bf16_), st.ep_groups);
         } else {
             pf_ep2_pack_bf16_kernel<<<unsigned((n_elems + 255U) / 256U), 256, 0, st.comm_stream>>>(
                 d_buf, d_pf_ep_tx_bf16_, n_elems);
@@ -4203,7 +4277,8 @@ private:
             }
 #ifdef STRIX_ROW_EP2
             if (st.use_int8) {
-                dist::sum_mapped_int8_g256<<<st.ep_groups, 64, 0, ar_stream>>>(
+                dist::launch_sum_mapped_int8_g256(
+                    ar_stream,
                     reinterpret_cast<const float *>(d_pf_ep_tx_bf16_),
                     reinterpret_cast<const float *>(d_pf_ep_rx_bf16_),
                     st.d_buf, st.ep_groups);
@@ -5004,8 +5079,8 @@ private:
                                 ? std::size_t(dist::int8_g256_floats(static_cast<unsigned>(n_ep))) * sizeof(float)
                                 : n_ep * sizeof(std::uint16_t);
                             if (use_int8) {
-                                dist::pack_int8_g256<<<ep_groups, 64, 0, ep_stream>>>(
-                                    d_pf_moe_mixed_, reinterpret_cast<float *>(d_pf_ep_tx_bf16_), ep_groups);
+                                dist::launch_pack_int8_g256(
+                                    ep_stream, d_pf_moe_mixed_, reinterpret_cast<float *>(d_pf_ep_tx_bf16_), ep_groups);
                             } else {
                                 pf_ep2_pack_bf16_kernel<<<unsigned((n_ep + 255U) / 256U), 256, 0, ep_stream>>>(
                                     d_pf_moe_mixed_, d_pf_ep_tx_bf16_, n_ep);
@@ -5070,7 +5145,8 @@ private:
                             }
 #ifdef STRIX_ROW_EP2
                             if (use_int8) {
-                                dist::sum_mapped_int8_g256<<<ep_groups, 64, 0, ep_stream>>>(
+                                dist::launch_sum_mapped_int8_g256(
+                                    ep_stream,
                                     reinterpret_cast<const float *>(d_pf_ep_tx_bf16_),
                                     reinterpret_cast<const float *>(d_pf_ep_rx_bf16_),
                                     d_pf_moe_mixed_, ep_groups);
@@ -5367,9 +5443,9 @@ private:
             }
             if (world_ > 1 && (fl.kind == 'M' || fl.kind == '*')) {
                 if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_tp_tmp_, kD, nullptr, 0U)) {
-                    gpu::check(hipStreamSynchronize(stream_));
-                    if (tp_reduce_fn_) tp_reduce_fn_(h_tp_tmp_, kD);
-                    std::atomic_thread_fence(std::memory_order_release);
+                    fallback_host_reduce(d_tp_tmp_, h_tp_tmp_, kD, []() {}, [&]() {
+                        if (tp_reduce_fn_) tp_reduce_fn_(h_tp_tmp_, kD);
+                    });
                 }
                 wide_write_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_lanes_, fl.attn_write, d_tp_tmp_, kD);
             }
@@ -5435,20 +5511,23 @@ private:
                 // with replicated shared_w1/w2 overlapped on stream_sh_!
                 if (world_ > 1) {
                     const auto px0 = prof_en_ ? pnow() : PClk::time_point{};
-                    if (!shared_needs_ar()) {
-                        launch_shared_async_single(m, d_x_norm_, d_sh_act_, d_sh_out_);
-                    }
                     const auto route_span = std::span<const unsigned>(h_moe_ids_, kTopK);
                     const std::size_t sh_n = shared_needs_ar() ? std::size_t(kD) : 0U;
                     float *sh_buf = shared_needs_ar() ? d_sh_out_ : nullptr;
-                    if (!mapped_decode_reduce_pair(route_span, d_moe_mixed_, kLatent, sh_buf, sh_n)) {
-                        gpu::check(hipStreamSynchronize(stream_));
-                        if (tp_moe_sh_reduce_fn_) {
-                            tp_moe_sh_reduce_fn_(route_span, h_ep_moe_sh_, kLatent + sh_n);
-                        } else {
-                            exchange_partial(route_span, h_moe_mixed_);
+                    auto launch_rep_sh = [&]() {
+                        if (!shared_needs_ar()) {
+                            launch_shared_post_sync_single(m, d_x_norm_, d_sh_act_, d_sh_out_);
                         }
-                        std::atomic_thread_fence(std::memory_order_release);
+                    };
+                    if (!mapped_decode_reduce_pair_with_overlap(
+                            route_span, d_moe_mixed_, kLatent, sh_buf, sh_n, launch_rep_sh)) {
+                        fallback_host_reduce(d_ep_moe_sh_, h_ep_moe_sh_, kLatent + sh_n, launch_rep_sh, [&]() {
+                            if (tp_moe_sh_reduce_fn_) {
+                                tp_moe_sh_reduce_fn_(route_span, h_ep_moe_sh_, kLatent + sh_n);
+                            } else {
+                                exchange_partial(route_span, h_moe_mixed_);
+                            }
+                        });
                     }
                     if (!shared_needs_ar()) {
                         gpu::check(hipStreamWaitEvent(stream_, ev_sh_done_, 0));
@@ -5483,9 +5562,9 @@ private:
                 });
                 if (world_ > 1) {
                     if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_tp_tmp_, kD, nullptr, 0U)) {
-                        gpu::check(hipStreamSynchronize(stream_));
-                        if (tp_reduce_fn_) tp_reduce_fn_(h_tp_tmp_, kD);
-                        std::atomic_thread_fence(std::memory_order_release);
+                        fallback_host_reduce(d_tp_tmp_, h_tp_tmp_, kD, []() {}, [&]() {
+                            if (tp_reduce_fn_) tp_reduce_fn_(h_tp_tmp_, kD);
+                        });
                     }
                     wide_write_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_lanes_, fl.ffn_write, d_tp_tmp_, kD);
                 }
@@ -5747,9 +5826,9 @@ private:
         if (world_ > 1) {
             gemv(d.wo, d_y_, d_tp_tmp_);
             if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_tp_tmp_, kD, nullptr, 0U)) {
-                gpu::check(hipStreamSynchronize(stream_));
-                if (tp_reduce_fn_) tp_reduce_fn_(h_tp_tmp_, kD);
-                std::atomic_thread_fence(std::memory_order_release);
+                fallback_host_reduce(d_tp_tmp_, h_tp_tmp_, kD, []() {}, [&]() {
+                    if (tp_reduce_fn_) tp_reduce_fn_(h_tp_tmp_, kD);
+                });
             }
             vec_add_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(mtp.d_fused, d_tp_tmp_, kD);
         } else {
@@ -5779,20 +5858,23 @@ private:
         }
         if (world_ > 1) {
             gpu::check(hipMemcpyAsync(h_moe_ids_, d_moe_ids_, kTopK * sizeof(unsigned), hipMemcpyDeviceToHost, stream_));
-            if (!shared_needs_ar()) {
-                launch_shared_async_single(m, d_x_norm_, d_sh_act_, d_sh_out_);
-            }
             const auto route_span = std::span<const unsigned>(h_moe_ids_, kTopK);
             const std::size_t sh_n = shared_needs_ar() ? std::size_t(kD) : 0U;
             float *sh_buf = shared_needs_ar() ? d_sh_out_ : nullptr;
-            if (!mapped_decode_reduce_pair(route_span, d_moe_mixed_, kLatent, sh_buf, sh_n)) {
-                gpu::check(hipStreamSynchronize(stream_));
-                if (tp_moe_sh_reduce_fn_) {
-                    tp_moe_sh_reduce_fn_(route_span, h_ep_moe_sh_, kLatent + sh_n);
-                } else {
-                    exchange_partial(route_span, h_moe_mixed_);
+            auto launch_rep_sh = [&]() {
+                if (!shared_needs_ar()) {
+                    launch_shared_post_sync_single(m, d_x_norm_, d_sh_act_, d_sh_out_);
                 }
-                std::atomic_thread_fence(std::memory_order_release);
+            };
+            if (!mapped_decode_reduce_pair_with_overlap(
+                    route_span, d_moe_mixed_, kLatent, sh_buf, sh_n, launch_rep_sh)) {
+                fallback_host_reduce(d_ep_moe_sh_, h_ep_moe_sh_, kLatent + sh_n, launch_rep_sh, [&]() {
+                    if (tp_moe_sh_reduce_fn_) {
+                        tp_moe_sh_reduce_fn_(route_span, h_ep_moe_sh_, kLatent + sh_n);
+                    } else {
+                        exchange_partial(route_span, h_moe_mixed_);
+                    }
+                });
             }
             if (!shared_needs_ar()) {
                 gpu::check(hipStreamWaitEvent(stream_, ev_sh_done_, 0));
@@ -5998,9 +6080,9 @@ private:
                             moe_routed_done = true;
                         } else {
                             if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
-                                gpu::check(hipStreamSynchronize(stream_));
-                                if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
-                                std::atomic_thread_fence(std::memory_order_release);
+                                fallback_host_reduce(d_ver_tp_tmp_, h_ver_tp_tmp_, std::size_t(BM) * kD, []() {}, [&]() {
+                                    if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
+                                });
                             }
                             auto emit_ver_gdp_post_ar = [&]() {
                                 wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
@@ -6127,9 +6209,9 @@ private:
                             moe_routed_done = true;
                         } else {
                             if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
-                                gpu::check(hipStreamSynchronize(stream_));
-                                if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
-                                std::atomic_thread_fence(std::memory_order_release);
+                                fallback_host_reduce(d_ver_tp_tmp_, h_ver_tp_tmp_, std::size_t(BM) * kD, []() {}, [&]() {
+                                    if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
+                                });
                             }
                             wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
                                 d_ver_lanes_, fl.attn_write, d_ver_tp_tmp_, kD, BM);
@@ -6222,23 +6304,25 @@ private:
 
                     const auto vx0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     if (world_ > 1) {
-                        if (!shared_needs_ar()) {
-                            launch_shared_async_bm(m, d_ver_x_norm_, d_ver_sh_act_, d_ver_sh_out_, BM);
-                        }
                         const auto route_span = std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK);
                         const std::size_t sh_n = shared_needs_ar() ? (std::size_t(BM) * kD) : 0U;
                         float *sh_buf = shared_needs_ar() ? (d_ver_moe_mixed_ + std::size_t(BM) * kLatent) : nullptr;
-                        if (!mapped_decode_reduce_pair(route_span, d_ver_moe_mixed_, std::size_t(BM) * kLatent,
-                                                       sh_buf, sh_n)) {
-                            gpu::check(hipStreamSynchronize(stream_));
-                            if (tp_moe_sh_reduce_fn_) {
-                                tp_moe_sh_reduce_fn_(route_span, h_ver_moe_mixed_, std::size_t(BM) * kLatent + sh_n);
-                            } else {
-                                exchange_batch(route_span, h_ver_moe_mixed_, std::size_t(BM) * kLatent);
-                                if (shared_needs_ar() && tp_reduce_fn_)
-                                    tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(BM) * kLatent, std::size_t(BM) * kD);
+                        auto launch_rep_sh = [&]() {
+                            if (!shared_needs_ar()) {
+                                launch_shared_post_sync_bm(m, d_ver_x_norm_, d_ver_sh_act_, d_ver_sh_out_, BM);
                             }
-                            std::atomic_thread_fence(std::memory_order_release);
+                        };
+                        if (!mapped_decode_reduce_pair_with_overlap(
+                                route_span, d_ver_moe_mixed_, std::size_t(BM) * kLatent, sh_buf, sh_n, launch_rep_sh)) {
+                            fallback_host_reduce(d_ver_moe_mixed_, h_ver_moe_mixed_, std::size_t(BM) * kLatent + sh_n, launch_rep_sh, [&]() {
+                                if (tp_moe_sh_reduce_fn_) {
+                                    tp_moe_sh_reduce_fn_(route_span, h_ver_moe_mixed_, std::size_t(BM) * kLatent + sh_n);
+                                } else {
+                                    exchange_batch(route_span, h_ver_moe_mixed_, std::size_t(BM) * kLatent);
+                                    if (shared_needs_ar() && tp_reduce_fn_)
+                                        tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(BM) * kLatent, std::size_t(BM) * kD);
+                                }
+                            });
                         }
                         if (!shared_needs_ar()) {
                             gpu::check(hipStreamWaitEvent(stream_, ev_sh_done_, 0));
@@ -6276,9 +6360,9 @@ private:
                         emit_ver_ffn();
                     if (world_ > 1) {
                         if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
-                            gpu::check(hipStreamSynchronize(stream_));
-                            if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
-                            std::atomic_thread_fence(std::memory_order_release);
+                            fallback_host_reduce(d_ver_tp_tmp_, h_ver_tp_tmp_, std::size_t(BM) * kD, []() {}, [&]() {
+                                if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
+                            });
                         }
                         wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
                             d_ver_lanes_, fl.ffn_write, d_ver_tp_tmp_, kD, BM);
@@ -6372,6 +6456,10 @@ private:
             f(d_ver_moe_out_); f(d_ver_moe_up_); f(d_ver_sh_act_);
             f(d_ver_sh_out_); f(d_ver_hidden_); f(d_ver_tok_idx_); f(d_ver_tok_wts_);
             f(d_ver_lm_val_); f(d_ver_lm_idx_); f(d_ver_best_ids_); f(d_ver_best_vals_);
+            if (dev_reduce_bufs_) {
+                f(d_ver_moe_mixed_);
+                f(d_ver_tp_tmp_);
+            }
             if (h_ver_moe_mixed_) { (void)hipHostFree(h_ver_moe_mixed_); h_ver_moe_mixed_ = nullptr; d_ver_moe_mixed_ = nullptr; }
             if (h_ver_tp_tmp_) { (void)hipHostFree(h_ver_tp_tmp_); h_ver_tp_tmp_ = nullptr; d_ver_tp_tmp_ = nullptr; }
             if (h_ver_ids_) { (void)hipHostFree(h_ver_ids_); h_ver_ids_ = nullptr; }
@@ -6426,10 +6514,17 @@ private:
         gpu::check(hipMalloc(&d_ver_lm_idx_, B * size_t(lm_blocks) * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_best_ids_, B * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_best_vals_, B * sizeof(float)));
-        gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
-        gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_moe_mixed_), h_ver_moe_mixed_, 0));
-        gpu::check(hipHostMalloc(&h_ver_tp_tmp_, B * kD * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
-        gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_tp_tmp_), h_ver_tp_tmp_, 0));
+        if (dev_reduce_bufs_) {
+            gpu::check(hipMalloc(&d_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float)));
+            gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float), hipHostMallocDefault));
+            gpu::check(hipMalloc(&d_ver_tp_tmp_, B * kD * sizeof(float)));
+            gpu::check(hipHostMalloc(&h_ver_tp_tmp_, B * kD * sizeof(float), hipHostMallocDefault));
+        } else {
+            gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
+            gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_moe_mixed_), h_ver_moe_mixed_, 0));
+            gpu::check(hipHostMalloc(&h_ver_tp_tmp_, B * kD * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
+            gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_tp_tmp_), h_ver_tp_tmp_, 0));
+        }
         gpu::check(hipHostMalloc(&h_ver_ids_, B * kTopK * sizeof(unsigned), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostMalloc(&h_ver_wts_, B * kTopK * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
     }
@@ -6661,9 +6756,9 @@ private:
         if (world_ > 1) {
             bm_gemv(d.wo, d_ver_y_, d_ver_tp_tmp_, C);
             if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(C) * kD, nullptr, 0U)) {
-                gpu::check(hipStreamSynchronize(stream_));
-                if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(C) * kD);
-                std::atomic_thread_fence(std::memory_order_release);
+                fallback_host_reduce(d_ver_tp_tmp_, h_ver_tp_tmp_, std::size_t(C) * kD, []() {}, [&]() {
+                    if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(C) * kD);
+                });
             }
             vec_add_kernel<<<unsigned((std::size_t(C) * kD + 255U) / 256U), 256, 0, stream_>>>(
                 d_slot_mtp_fused_, d_ver_tp_tmp_, unsigned(std::size_t(C) * kD));
@@ -6699,23 +6794,25 @@ private:
             }
             gpu::check(hipMemcpyAsync(h_ver_ids_, d_ver_ids_, std::size_t(C) * kTopK * sizeof(unsigned),
                                       hipMemcpyDeviceToHost, stream_));
-            if (!shared_needs_ar()) {
-                launch_shared_async_bm(m, d_ver_x_norm_, d_ver_sh_act_, d_ver_sh_out_, C);
-            }
             const auto route_span = std::span<const unsigned>(h_ver_ids_, std::size_t(C) * kTopK);
             const std::size_t sh_n = shared_needs_ar() ? (std::size_t(C) * kD) : 0U;
             float *sh_buf = shared_needs_ar() ? (d_ver_moe_mixed_ + std::size_t(C) * kLatent) : nullptr;
-            if (!mapped_decode_reduce_pair(route_span, d_ver_moe_mixed_, std::size_t(C) * kLatent,
-                                           sh_buf, sh_n)) {
-                gpu::check(hipStreamSynchronize(stream_));
-                if (tp_moe_sh_reduce_fn_) {
-                    tp_moe_sh_reduce_fn_(route_span, h_ver_moe_mixed_, std::size_t(C) * kLatent + sh_n);
-                } else {
-                    exchange_batch(route_span, h_ver_moe_mixed_, std::size_t(C) * kLatent);
-                    if (shared_needs_ar() && tp_reduce_fn_)
-                        tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(C) * kLatent, std::size_t(C) * kD);
+            auto launch_rep_sh = [&]() {
+                if (!shared_needs_ar()) {
+                    launch_shared_post_sync_bm(m, d_ver_x_norm_, d_ver_sh_act_, d_ver_sh_out_, C);
                 }
-                std::atomic_thread_fence(std::memory_order_release);
+            };
+            if (!mapped_decode_reduce_pair_with_overlap(
+                    route_span, d_ver_moe_mixed_, std::size_t(C) * kLatent, sh_buf, sh_n, launch_rep_sh)) {
+                fallback_host_reduce(d_ver_moe_mixed_, h_ver_moe_mixed_, std::size_t(C) * kLatent + sh_n, launch_rep_sh, [&]() {
+                    if (tp_moe_sh_reduce_fn_) {
+                        tp_moe_sh_reduce_fn_(route_span, h_ver_moe_mixed_, std::size_t(C) * kLatent + sh_n);
+                    } else {
+                        exchange_batch(route_span, h_ver_moe_mixed_, std::size_t(C) * kLatent);
+                        if (shared_needs_ar() && tp_reduce_fn_)
+                            tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(C) * kLatent, std::size_t(C) * kD);
+                    }
+                });
             }
             if (!shared_needs_ar()) {
                 gpu::check(hipStreamWaitEvent(stream_, ev_sh_done_, 0));
@@ -6911,9 +7008,9 @@ private:
                 if (world_ > 1) {
                     const auto tx0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
                     if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
-                        gpu::check(hipStreamSynchronize(stream_));
-                        if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
-                        std::atomic_thread_fence(std::memory_order_release);
+                        fallback_host_reduce(d_ver_tp_tmp_, h_ver_tp_tmp_, std::size_t(BM) * kD, []() {}, [&]() {
+                            if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
+                        });
                     }
                     if (prof_en_) t_tp_ar += mdiff(tx0, mclk());
                 }
@@ -6994,23 +7091,25 @@ private:
                     }
                     const auto tx0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
                     if (world_ > 1) {
-                        if (!shared_needs_ar()) {
-                            launch_shared_async_bm(m, d_ver_x_norm_, d_ver_sh_act_, d_ver_sh_out_, BM);
-                        }
                         const auto route_span = std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK);
                         const std::size_t sh_n = shared_needs_ar() ? (std::size_t(BM) * kD) : 0U;
                         float *sh_buf = shared_needs_ar() ? (d_ver_moe_mixed_ + std::size_t(BM) * kLatent) : nullptr;
-                        if (!mapped_decode_reduce_pair(route_span, d_ver_moe_mixed_, std::size_t(BM) * kLatent,
-                                                       sh_buf, sh_n)) {
-                            gpu::check(hipStreamSynchronize(stream_));
-                            if (tp_moe_sh_reduce_fn_) {
-                                tp_moe_sh_reduce_fn_(route_span, h_ver_moe_mixed_, std::size_t(BM) * kLatent + sh_n);
-                            } else {
-                                exchange_batch(route_span, h_ver_moe_mixed_, std::size_t(BM) * kLatent);
-                                if (shared_needs_ar() && tp_reduce_fn_)
-                                    tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(BM) * kLatent, std::size_t(BM) * kD);
+                        auto launch_rep_sh = [&]() {
+                            if (!shared_needs_ar()) {
+                                launch_shared_post_sync_bm(m, d_ver_x_norm_, d_ver_sh_act_, d_ver_sh_out_, BM);
                             }
-                            std::atomic_thread_fence(std::memory_order_release);
+                        };
+                        if (!mapped_decode_reduce_pair_with_overlap(
+                                route_span, d_ver_moe_mixed_, std::size_t(BM) * kLatent, sh_buf, sh_n, launch_rep_sh)) {
+                            fallback_host_reduce(d_ver_moe_mixed_, h_ver_moe_mixed_, std::size_t(BM) * kLatent + sh_n, launch_rep_sh, [&]() {
+                                if (tp_moe_sh_reduce_fn_) {
+                                    tp_moe_sh_reduce_fn_(route_span, h_ver_moe_mixed_, std::size_t(BM) * kLatent + sh_n);
+                                } else {
+                                    exchange_batch(route_span, h_ver_moe_mixed_, std::size_t(BM) * kLatent);
+                                    if (shared_needs_ar() && tp_reduce_fn_)
+                                        tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(BM) * kLatent, std::size_t(BM) * kD);
+                                }
+                            });
                         }
                         if (!shared_needs_ar()) {
                             gpu::check(hipStreamWaitEvent(stream_, ev_sh_done_, 0));
@@ -7052,9 +7151,9 @@ private:
                         emit_ffn();
                     if (world_ > 1) {
                         if (!mapped_decode_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
-                            gpu::check(hipStreamSynchronize(stream_));
-                            if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
-                            std::atomic_thread_fence(std::memory_order_release);
+                            fallback_host_reduce(d_ver_tp_tmp_, h_ver_tp_tmp_, std::size_t(BM) * kD, []() {}, [&]() {
+                                if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
+                            });
                         }
                         wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
                             d_ver_lanes_, fl.ffn_write, d_ver_tp_tmp_, kD, BM);

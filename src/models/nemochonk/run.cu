@@ -1220,14 +1220,16 @@ int main(int argc, char **argv) try {
             const std::uint64_t local_sh_cfg = fast_model.shared_expert_config_word();
             const std::uint64_t peer_sh_cfg = plink->exchange_config_word(local_sh_cfg);
             if (!strix::moe::shared_expert_config_matches(local_sh_cfg, peer_sh_cfg)) {
-                throw pair::ProtocolError(
+                const std::string msg =
                     std::string("flash_fast: rank peer config mismatch (shared_expert placement: local=") +
                     strix::moe::shared_expert_placement_name(
                         strix::moe::shared_expert_placement_from_config_word(local_sh_cfg)) +
                     ", peer=" +
                     strix::moe::shared_expert_placement_name(
                         strix::moe::shared_expert_placement_from_config_word(peer_sh_cfg)) +
-                    "; ensure STRIX_F422_REPLICATE_SHARED matches on both ranks)");
+                    "; ensure STRIX_F422_REPLICATE_SHARED matches on both ranks)";
+                opened.host->abort_pair({rank, pair::FailureReason::protocol}, msg);
+                throw pair::ProtocolError(msg);
             }
         }
         auto exchange_fn = [&](std::span<const unsigned> r_ids, float *partial) {
