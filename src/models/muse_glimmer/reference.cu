@@ -629,7 +629,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             const unsigned wire_floats=int8_wire ? dist::int8_g256_floats(count*n)
                                      : compact_wire ? (count*n/2U) : (count*n);
             const bool fused_frag=use_wmma && !assistant_matrix && count>=16 &&
-                ((count%16)==0 || (!split && precomputed_peaks));
+                ((count%16)==0 || reuse || (!split && precomputed_peaks));
             const bool use_col_overlap=distributed && !assistant_matrix && !nv && use_wmma && compact_wire &&
                 mapped_->has_direct() && !mapped_->is_recording() && col_chunks && col_chunks->count>=2U;
             if (distributed) {
@@ -1190,6 +1190,12 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     cache+=capacity*512;
                 }
 #if defined(__HIPCC__)
+                const bool use_iu4a4_mlp = !mlp_images_.empty() && !proposals && rows>block_;
+                float* const ffn_peaks = use_iu4a4_mlp ? nullptr : input_.data();
+#else
+                constexpr bool use_iu4a4_mlp = false;
+#endif
+#if defined(__HIPCC__)
                 linear(att+"o_proj",w.q.data(),y,heads*128,hidden,true,false,0,0,false,nullptr,
                        fuse_int8_norm || fuse_bf16_norm, col_ptr, rows);
                 if (fuse_int8_norm) {
@@ -1199,14 +1205,14 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                             x,y,
                             reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
                             reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
-                            hidden,1e-8F,1e-5F,input_.data());
+                            hidden,1e-8F,1e-5F,ffn_peaks);
                     } else {
                         dist::sum_mapped_int8_norm_residual_prenorm<<<rows,256,0,stream>>>(
                             mapped_->local(),mapped_->remote(),(rows*hidden)/256U,
                             x,y,
                             reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
                             reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
-                            hidden,1e-8F,1e-5F,input_.data());
+                            hidden,1e-8F,1e-5F,ffn_peaks);
                     }
                 } else if (fuse_bf16_norm) {
                     dist::sum_mapped_bf16_cols_norm_residual_prenorm<<<rows,256,0,stream>>>(
@@ -1214,7 +1220,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                         x,y,
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
-                        hidden,1e-8F,1e-5F,input_.data());
+                        hidden,1e-8F,1e-5F,ffn_peaks);
                 } else
 #else
                 linear(att+"o_proj",w.q.data(),y,heads*128,hidden,true,false,0,0,false,nullptr,false);
@@ -1246,15 +1252,15 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                         y,x,
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
-                        hidden,1e-8F,1e-5F,input_.data());
+                        hidden,1e-8F,1e-5F,ffn_peaks);
                 } else
 #endif
                 {
                     norm(prefix+"post_attention_layernorm",true);
-                    norm(prefix+"pre_feedforward_layernorm",false,true,norm_peaks);
+                    norm(prefix+"pre_feedforward_layernorm",false,true,use_iu4a4_mlp ? nullptr : norm_peaks);
                 }
 #if defined(__HIPCC__)
-                if (!mlp_images_.empty() && !proposals && rows>block_) {
+                if (use_iu4a4_mlp) {
                     project_mlp_pair(l,rows,ff);
                 } else
 #endif
@@ -1528,9 +1534,13 @@ public:
             wmma_=hipGetDevice(&device)==hipSuccess && hipGetDeviceProperties(&prop,device)==hipSuccess &&
                 std::string_view(prop.gcnArchName).starts_with("gfx1151");
         }
+#if defined(__HIPCC__)
+        bool want_mlp_iu4a4 = false;
+#endif
         if (wmma_) {
-            if (wide_ && envcfg::flag("STRIX_MUSE_MLP_IU4A4",false,EnvFlagMatch::exact))
-                prepare_mlp_images();
+#if defined(__HIPCC__)
+            want_mlp_iu4a4 = wide_ && envcfg::flag("STRIX_MUSE_MLP_IU4A4",false,EnvFlagMatch::exact);
+#endif
             prefill_tile_ = 512U;
             aligned_body_ = envcfg::flag("STRIX_MUSE_PREFILL_ALIGNED_BODY", false, EnvFlagMatch::exact);
             if (const char* env = envcfg::lookup_unrecorded("STRIX_MUSE_PREFILL_TILE")) {
@@ -1580,6 +1590,7 @@ public:
             unsigned want = ((!draft.empty() && !plan_.nvfp4) ? 1U : 0U) | (block_ << 8U), peer_want = 0;
 #if defined(__HIPCC__)
             if (int8_wire_) want |= 2U;
+            if (want_mlp_iu4a4) want |= 4U;
 #endif
             peer_->exchange(std::as_bytes(std::span(&want,1)),std::as_writable_bytes(std::span(&peer_want,1)));
             sharded_draft_ = (want & 1U) && (peer_want & 1U);
@@ -1587,9 +1598,13 @@ public:
                 block_ = std::min(block_, peer_block);
 #if defined(__HIPCC__)
             int8_wire_ = (want & 2U) && (peer_want & 2U);
+            want_mlp_iu4a4 = (want & 4U) && (peer_want & 4U);
             ar_chunks_ = static_cast<unsigned>(envcfg::number<int>("STRIX_TP2_AR_CHUNKS", int8_wire_ ? 3 : 4, 1, 5));
 #endif
         }
+#if defined(__HIPCC__)
+        if (want_mlp_iu4a4) prepare_mlp_images();
+#endif
         if ((!rank_ && !draft.empty()) || sharded_draft_) {
             const auto config = assistant(draft,plan_.nvfp4);
             if (device_target_) {

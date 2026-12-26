@@ -613,6 +613,8 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_SERVE_DISK_ROOT_MAX_MB` | shared serve cohort | `4096` (MiB, `>= 1`) | Byte quota for `STRIX_SERVE_DISK_ROOT_CACHE` directory; oldest `root-*` entries are evicted under nonblocking exclusive lock (`src/serve/cohort_lane_store.cpp`). |
 | `STRIX_CUDA_QWEN_CACHE_ROOT` | qwen (CUDA) | off (`0`, strict flag) | Opt-in root prefix checkpoint caching in CUDA Qwen serving (`include/strix/cuda/qwen_prefix_plan.hpp`). |
 | `STRIX_MUSE_KV4_PACK` | muse_glimmer | off (`0`, strict flag) | Opt-in 4-bit KV cache packing when `nvfp4` is not active (`src/models/muse_glimmer/reference.cu`). |
+| `STRIX_MUSE_MLP_IU4A4` | muse_glimmer | off (`0`, exact flag) | Opt-in native `gfx1151` IU4/W4A4 dense MLP gate/up prefill (requires `STRIX_FRACTIONAL_WMMA=1`, TP2-negotiated, rollback `=0`; `src/models/muse_glimmer/reference.cu`). |
+| `STRIX_MUSE_PREFILL_ALIGNED_BODY` | muse_glimmer | off (`0`, exact flag) | Opt-in 128-row aligned body/tail prompt pass splitting for Muse-Glimmer HIP prefill (`src/models/muse_glimmer/reference.cu`). |
 | `STRIX_SERIAL_GRAPH_UMA_ZERO_COPY` | qwen (HIP UMA) | on (`1`, exact flag) | Uses mapped coherent UMA zero-copy auxiliary allocation for whole-graph execution on integrated `gfx1151` devices; `0` forces separate device `hipMalloc` (`src/hip_serial_graph.hip`). |
 | `STRIX_EMBED_BUILD_INFO` | qwen | ON | [configured-build-evidence](operations/startup-preflight.md#configured-build-evidence) |
 | `STRIX_GLM_ATTN` | glm | fast | [glm-attn-fast](optimizations.md#glm-attn-fast) |

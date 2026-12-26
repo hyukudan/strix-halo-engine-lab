@@ -72,6 +72,7 @@ struct FractionalG256Source {
     const std::uint16_t* scales;
     const std::uint16_t* offsets;
     unsigned in;  // multiple of 256
+    rot::WeightRule rule = rot::WeightRule::amax;
 
     __host__ __device__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
         const std::size_t first = std::size_t(col) * in + b * rot::kBlock;
@@ -79,7 +80,7 @@ struct FractionalG256Source {
         const float offset = onfly::f16_bits_to_f32(offsets[first / 256U]);
         return rot::requantise_values([&](unsigned i) {
             return weight::fractional_q4(weight::nibble(codes[(first + i) / 2U], i), offset, scale);
-        }, b, col, n, dst);
+        }, b, col, n, dst, rule);
     }
 };
 
