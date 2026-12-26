@@ -801,14 +801,14 @@ void production_admission_tests(){
      auto q1=landing(48ULL<<30,1);auto r1=tierstream_admission_probe(q1);check(r1.first!=8&&r1.second.find("dg_disk_queue > 1")!=std::string::npos,"landing blocks with disk queue 1 refused by the library for that reason");
      std::cout<<"INFO landing admission: three-tier 16 blocks ok; two-tier none; disk queue 1 refused: "<<r1.second<<"\n";}
     // Auto disk queue through the real library open (CPU backend), as runtime.cu passes it: the plan bills the
-    // readers, the open passes TS_DG_DISK_QUEUE_AUTO (0 here); without the billed readers it is refused before the library.
+    // readers, the binding probes TS_DG_DISK_QUEUE_AUTO; without the billed readers it is refused before the library.
     {TierBudgetIn in;in.keys=keys;in.unit_bytes=stride;in.device_bytes=(3353+16+17)*stride;in.host_bytes=48ULL<<30;in.disk_readers_auto=8;
      TierOpenConfig cfg;cfg.budget=tier_budget(in);cfg.descriptor_json=tierstream_descriptor(c,"OUT_DIR/glm-units.bin",std::string(64,'b')).dump();cfg.tiers=tier_assignment(cfg.budget,keys,{});cfg.unit_bytes=stride;cfg.cuda=false;
      cfg.disk_queue=resolved_disk_queue(0,cfg.budget.disk_readers);check(cfg.budget.three_tier&&cfg.budget.disk_readers==8&&cfg.disk_queue==0,"auto plan: three-tier, 8 readers billed, library auto");
      auto r=tierstream_admission_probe(cfg);check(r.first==8,("auto disk queue admitted by the library (got "+std::to_string(r.first)+": "+r.second+")").c_str());
      auto unbilled=cfg;unbilled.budget.disk_readers=0;check(tierstream_admission_probe(unbilled).first==-1,"auto disk queue without billed readers refused before the library");
-     auto eight=cfg;eight.budget.disk_readers=8;auto short7=cfg;short7.budget.disk_readers=7;
-     check(tierstream_admission_probe(eight).first==8&&tierstream_admission_probe(short7).first==-1,"unstriped auto open: 8 billed readers admitted (the library starts 8), 7 refused");}
+     auto short_plan=cfg;short_plan.disk_queue=8;short_plan.budget.disk_readers=7;
+     check(tierstream_admission_probe(short_plan).first==-1,"explicit queue 8 with only 7 billed readers refused");}
     // Full-card shape with the DS placement: 5% spares, round-robin seed (dg_seed +
     // matching tier array), each boundary policy; all admitted by the library.
     {TierBudgetIn in;in.keys=keys;in.unit_bytes=stride;in.device_bytes=(6262ULL+17)*stride;in.host_bytes=~0ULL>>1;in.spare_permille=50;

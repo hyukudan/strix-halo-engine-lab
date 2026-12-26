@@ -404,6 +404,9 @@ inline Json cache_delta(const CacheCounters& a,const CacheCounters& b,std::uint6
     j.set("file_wait_ns",d(a.file_wait_ns,b.file_wait_ns));j.set("clean_drops",d(a.clean_drops,b.clean_drops));j.set("clean_drop_bytes",d(a.clean_drop_bytes,b.clean_drop_bytes));
     // Two-stage file prefetch (landing blocks): promoted = demand misses served from a landing block.
     j.set("landing_issued",d(a.landing_issued,b.landing_issued));j.set("landing_promoted",d(a.landing_promoted,b.landing_promoted));j.set("landing_late",d(a.landing_late,b.landing_late));j.set("landing_wait_ns",d(a.landing_wait_ns,b.landing_wait_ns));
+    ::strix::exec::ts_policy::Metrics{d(a.landing_issued,b.landing_issued),
+        d(a.landing_promoted,b.landing_promoted), d(a.landing_late,b.landing_late),
+        (fetch+pre)*unit_bytes, d(a.evicted,b.evicted), {}, {}, {}}.report(j);
     j.set("landing_expired",d(a.landing_expired,b.landing_expired));j.set("landing_dropped_full",d(a.landing_dropped_full,b.landing_dropped_full));j.set("landing_read_bytes",d(a.landing_read_bytes,b.landing_read_bytes));j.set("landing_cancelled",d(a.landing_cancelled,b.landing_cancelled));
     j.set("landing_expired_layer",d(a.landing_expired_layer,b.landing_expired_layer));j.set("landing_skipped_passed",d(a.landing_skipped_passed,b.landing_skipped_passed));
     // Chunked landing reads (dg_landing_chunk): chunk boundaries that yielded to a demand read, and bytes of cancelled landings not read.

@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/exec/tierstream_policy.hpp"
 #include "strix/exec/gated_layer_map.hpp"
 #include "strix/exec/prefill_lookahead_policy.hpp"
 #include "strix/exec/gpu_rows.cuh"
@@ -461,11 +462,9 @@ class GatedBank {
             // A landing outlives the layers between its prediction and its demand.
             opt.dg_landing_ttl = options.policy ? options.policy->landing_ttl : 4U;
             opt.dg_landing_max_queued = ::strix::exec::available_prefetch(opt.dg_landing_blocks, 0, 24);
-            // Resolve TS_DG_DISK_QUEUE_AUTO with opt.weight_dirs set so multi-NVMe
-            // setups (e.g. 3x NVMe -> q=18, staging=18) are properly budgeted before
-            // ts_open instead of being clamped to 8.
-            if (opt.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO && opt.dg_disk_tier &&
-                !dirs.empty() && !opt.pin_planned && seed.pinned.empty()) {
+            // Probe the final descriptor and options, including the primary-only
+            // and pinned cases. Never substitute a guessed depth for AUTO.
+            if (opt.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO && opt.dg_disk_tier) {
                 constexpr uint64_t kGiB = 1ull << 30;
                 ts_budget_in in{};
                 ts_budget_in_defaults(&in);
@@ -479,17 +478,13 @@ class GatedBank {
                 in.ram_total_bytes = budget.host_pinned_bytes;
                 in.max_pinned_bytes = budget.host_pinned_bytes;
                 in.load_staging_bytes = std::max(kGiB / 4, 4 * in.unit_bytes);
-                if (ts_budget_in_dg_library(&in, d, &opt) == TS_OK &&
-                    in.dg_disk_queue >= 2 && in.dg_disk_queue <= 24) {
-                    opt.dg_disk_queue = in.dg_disk_queue;
-                    if (!opt.dg_disk_staging)
-                        opt.dg_disk_staging = in.staging;
-                }
+                checked(ts_budget_in_dg_library(&in, d, &opt));
+                opt.dg_disk_queue = in.dg_disk_queue;
+                if (!opt.dg_disk_staging)
+                    opt.dg_disk_staging = in.staging;
             }
-            // TierStream requires dg_disk_queue > 1 with landing blocks (dg_layout.cpp:254).
-            // Fall back to 8 if AUTO was not resolved above.
-            if (opt.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO || opt.dg_disk_queue < 2)
-                opt.dg_disk_queue = 8;
+            if (opt.dg_disk_tier)
+                ::strix::exec::ts_policy::checked_depth(opt.dg_disk_queue, opt.dg_disk_staging, 64, true);
         }
         std::string prior_bytes, score_profile_bytes;
         std::string effective_prior_path = options.prior_path;

@@ -25,10 +25,6 @@ void configure(const TierOpenConfig& c,Handles& h,ts_budget& b,ts_options& o){
     expert_need(p.spare_slots>=1,"the global spare count must be positive");o.dg_max_ids=c.max_ids;o.dg_spare_slots=std::uint32_t(p.spare_slots);
     expert_need(c.disk_queue<=64,"disk queue must be auto (0) or 1..64");
     if(p.three_tier){o.dg_disk_tier=1;o.dg_disk_prefetch=c.disk_prefetch?1u:0u;o.dg_disk_staging=std::uint32_t(p.staging);
-        // Each read in flight holds one staging buffer. Auto resolves at the open to clamp(6 x locations, 8, 24),
-        // at most this staging: the plan must have billed a bounce buffer for each of those readers.
-        expert_need(c.disk_queue<=std::max<std::uint64_t>(p.staging,1),"disk queue exceeds the staging buffers (raise --tier-staging)");
-        expert_need(c.disk_queue||p.disk_readers>=auto_disk_queue_bound(c.weight_dirs,unsigned(std::max<std::uint64_t>(p.staging,1))),"auto disk queue without its reader bounce buffers billed");
         o.dg_disk_queue=c.disk_queue?c.disk_queue:TS_DG_DISK_QUEUE_AUTO;o.dg_clean_evict=c.clean_evict?1u:0u;
         if(c.landing_blocks){o.dg_landing_blocks=c.landing_blocks;o.dg_landing_max_queued=c.landing_max_queued;o.dg_landing_ttl=c.landing_ttl;
 #ifdef SS_DG_LANDING_YIELD
@@ -63,6 +59,16 @@ void configure(const TierOpenConfig& c,Handles& h,ts_budget& b,ts_options& o){
     // Multi-disk: the library copies the directory list at open (c outlives ts_open).
     expert_need(c.drive_readers<=32,"drive readers must be 1..32");
     if(!c.weight_dirs.empty()){o.weight_dirs=c.weight_dirs.c_str();if(c.drive_readers)o.drive_readers=c.drive_readers;}
+    if (p.three_tier) {
+        if (o.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO) {
+            ts_budget_in in{};
+            ts_budget_in_defaults(&in);
+            ts_ok(ts_budget_in_dg_library(&in, h.desc, &o), "auto queue probe");
+            o.dg_disk_queue = in.dg_disk_queue;
+        }
+        ::strix::exec::ts_policy::checked_depth(o.dg_disk_queue, p.staging,
+            std::max<std::uint64_t>(1, p.disk_readers), c.landing_blocks != 0);
+    }
 }
 class Binding final:public TierCacheApi {
     // ss_dg_set_budgets takes all three: the open-time prefetch budgets and spare target (library defaults resolved).
@@ -113,6 +119,8 @@ public:
     // submission setting, so a hang reports where and under which configuration.
     Json diagnostics()override{auto j=Json::object();j.set("flush_ready",flush_ready_);if(!last_error_.empty())j.set("last_token_error",last_error_);
         ts_dg_stats s{};s.struct_size=sizeof s;if(ts_stats_dg(h_.ctx,&s)!=TS_OK){const char* e=ts_last_error();j.set("stats_error",std::string(e?e:"stats failed"));return j;}
+        ::strix::exec::ts_policy::Metrics{s.landing_issued, s.landing_promoted, s.landing_late,
+            (s.fetched + s.prefetched) * unit_, s.evicted, {}, {}, {}}.report(j);
         j.set("tokens",s.tokens);j.set("device_timeouts",s.device_timeouts);j.set("stalled",s.stalled);j.set("miss_layers",s.miss_layers);j.set("lookups",s.lookups);j.set("misses",s.misses);
         j.set("covered_waits",s.covered_waits);j.set("fetched",s.fetched);j.set("prefetched",s.prefetched);j.set("free_slots",s.free_slots);j.set("slots",s.slots);j.set("blocks",s.blocks);
         j.set("wb_forced",s.wb_forced);j.set("wb_outstanding_bytes",s.wb_outstanding_bytes);
