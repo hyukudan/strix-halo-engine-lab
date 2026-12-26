@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -241,6 +242,60 @@ int main() {
         bool finite_ok = true;
         for (std::size_t i = 0; i < n; ++i) finite_ok = finite_ok && std::isfinite(sum_out[i]);
         check(finite_ok, "sum_ref produces zero NaN and zero Inf on extreme/outlier inputs");
+    }
+
+    // Shared compact decode wire policy (STRIX_TP2_DECODE_COMPACT_WIRE) & symmetric negotiation.
+    {
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", nullptr);
+        check(w::decode_compact_wire_mode() == w::WireFormat::fp32, "unset decode compact wire => fp32");
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", "");
+        check(w::decode_compact_wire_mode() == w::WireFormat::fp32, "empty decode compact wire => fp32");
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", "fp32");
+        check(w::decode_compact_wire_mode() == w::WireFormat::fp32, "fp32 decode compact wire");
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", "f32");
+        check(w::decode_compact_wire_mode() == w::WireFormat::fp32, "f32 alias decode compact wire");
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", "bf16");
+        check(w::decode_compact_wire_mode() == w::WireFormat::bf16, "bf16 decode compact wire");
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", "int8");
+        check(w::decode_compact_wire_mode() == w::WireFormat::int8_g256, "int8 decode compact wire");
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", "int8_g256");
+        check(w::decode_compact_wire_mode() == w::WireFormat::int8_g256, "int8_g256 alias decode compact wire");
+        bool threw = false;
+        try {
+            (void)w::parse_decode_compact_wire("fp8");
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "invalid decode compact wire value throws invalid_argument");
+        set_env("STRIX_TP2_DECODE_COMPACT_WIRE", nullptr);
+
+        // Symmetric 2-bit handshake negotiation: fp32 wins against any peer, (bf16, int8) -> bf16.
+        check(w::negotiate_decode_compact_wire(w::WireFormat::fp32, w::WireFormat::int8_g256) == w::WireFormat::fp32,
+              "negotiate(fp32, int8) => fp32");
+        check(w::negotiate_decode_compact_wire(w::WireFormat::int8_g256, w::WireFormat::fp32) == w::WireFormat::fp32,
+              "negotiate(int8, fp32) => fp32");
+        check(w::negotiate_decode_compact_wire(w::WireFormat::bf16, w::WireFormat::int8_g256) == w::WireFormat::bf16,
+              "negotiate(bf16, int8) => bf16");
+        check(w::negotiate_decode_compact_wire(w::WireFormat::int8_g256, w::WireFormat::bf16) == w::WireFormat::bf16,
+              "negotiate(int8, bf16) => bf16");
+        check(w::negotiate_decode_compact_wire(w::WireFormat::bf16, w::WireFormat::bf16) == w::WireFormat::bf16,
+              "negotiate(bf16, bf16) => bf16");
+        check(w::negotiate_decode_compact_wire(w::WireFormat::int8_g256, w::WireFormat::int8_g256) == w::WireFormat::int8_g256,
+              "negotiate(int8, int8) => int8");
+        check(w::decode_decode_compact_wire(3U) == w::WireFormat::fp32, "unknown 2-bit wire code falls back to fp32");
+
+        // Alignment & exact Muse-Glimmer DF_B=16 (16 x 6656) wire sizes.
+        constexpr std::size_t muse_df16 = 16U * 6656U;
+        check(w::resolve_aligned_wire(w::WireFormat::bf16, muse_df16) == w::WireFormat::bf16,
+              "Muse DF_B=16 aligns for bf16");
+        check(w::resolve_aligned_wire(w::WireFormat::int8_g256, muse_df16) == w::WireFormat::int8_g256,
+              "Muse DF_B=16 aligns for int8_g256");
+        check(w::wire_floats(w::WireFormat::bf16, muse_df16) == 53248U,
+              "Muse DF_B=16 bf16 wire floats = 53248 (212992 B)");
+        check(w::wire_floats(w::WireFormat::int8_g256, muse_df16) == 26832U,
+              "Muse DF_B=16 int8_g256 wire floats = 26832 (107328 B)");
+        check(w::resolve_aligned_wire(w::WireFormat::bf16, 3328U) == w::WireFormat::fp32,
+              "unaligned 3328 elems falls back from bf16 to fp32");
     }
 
     if (failures != 0) return 1;

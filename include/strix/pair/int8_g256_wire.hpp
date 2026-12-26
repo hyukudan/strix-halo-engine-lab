@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 
 namespace strix::pair::int8_g256_wire {
 
@@ -65,6 +66,76 @@ enum class WireFormat : std::uint8_t { fp32 = 0, bf16 = 1, f16 = 2, int8_g256 = 
 // Unset/empty follows `turbo` (default false outside turbo so exact BF16/FP32 parity stays intact).
 [[nodiscard]] inline bool int8_wire_enabled(bool turbo = false) {
     return envcfg::flag("STRIX_TP2_WIRE_INT8", turbo, EnvFlagMatch::exact);
+}
+
+// Shared compact decode wire policy (STRIX_TP2_DECODE_COMPACT_WIRE=fp32|bf16|int8; default fp32).
+// Unset/empty resolves to fp32 for safe rollback; unknown values fail closed with std::invalid_argument.
+inline constexpr const char* kDecodeCompactWireEnv = "STRIX_TP2_DECODE_COMPACT_WIRE";
+
+[[nodiscard]] constexpr const char* wire_format_name(WireFormat fmt) noexcept {
+    switch (fmt) {
+    case WireFormat::fp32: return "fp32";
+    case WireFormat::bf16: return "bf16";
+    case WireFormat::f16: return "f16";
+    case WireFormat::int8_g256: return "int8_g256";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] inline WireFormat parse_decode_compact_wire(const char* raw) {
+    if (raw == nullptr || raw[0] == '\0') return WireFormat::fp32;
+    const std::string_view v(raw);
+    if (v == "fp32" || v == "f32") return WireFormat::fp32;
+    if (v == "bf16") return WireFormat::bf16;
+    if (v == "int8" || v == "int8_g256") return WireFormat::int8_g256;
+    detail::env_reject(kDecodeCompactWireEnv, raw, "expected fp32, bf16, or int8");
+}
+
+[[nodiscard]] inline WireFormat decode_compact_wire_mode() {
+    return parse_decode_compact_wire(envcfg::text("STRIX_TP2_DECODE_COMPACT_WIRE"));
+}
+
+// 2-bit startup-handshake code for compact decode wire negotiation:
+//   0 = fp32 (default / older peers), 1 = bf16, 2 = int8_g256.
+// Symmetric negotiation picks the safer common precision min(mine, peer), so
+// fp32 on either rank (or an older peer sending 0) forces fp32 on both ranks,
+// (bf16, int8) downgrades to bf16, and ranks never mismatch.
+[[nodiscard]] constexpr std::uint32_t encode_decode_compact_wire(WireFormat fmt) noexcept {
+    switch (fmt) {
+    case WireFormat::bf16: return 1U;
+    case WireFormat::int8_g256: return 2U;
+    default: return 0U;
+    }
+}
+
+[[nodiscard]] constexpr WireFormat decode_decode_compact_wire(std::uint32_t code) noexcept {
+    switch (code) {
+    case 1U: return WireFormat::bf16;
+    case 2U: return WireFormat::int8_g256;
+    default: return WireFormat::fp32;
+    }
+}
+
+[[nodiscard]] constexpr WireFormat negotiate_decode_compact_wire(WireFormat mine, WireFormat peer) noexcept {
+    const std::uint32_t a = encode_decode_compact_wire(mine);
+    const std::uint32_t b = encode_decode_compact_wire(peer);
+    return decode_decode_compact_wire(a < b ? a : b);
+}
+
+// Effective compact wire format for an `elems`-element reduction given alignment constraints:
+// INT8_G256 requires 256-element groups; packed BF16 requires 512-element blocks.
+[[nodiscard]] constexpr WireFormat resolve_aligned_wire(WireFormat requested, std::size_t elems) noexcept {
+    if (elems == 0U) return WireFormat::fp32;
+    if (requested == WireFormat::int8_g256 && (elems % kGroupElems) == 0U) return WireFormat::int8_g256;
+    if (requested == WireFormat::bf16 && (elems % 512U) == 0U) return WireFormat::bf16;
+    return WireFormat::fp32;
+}
+
+// Wire payload size in 32-bit float words (for MappedReduction::submit) for an aligned compact format.
+[[nodiscard]] constexpr std::size_t wire_floats(WireFormat fmt, std::size_t elems) noexcept {
+    if (fmt == WireFormat::int8_g256) return wire_words(elems);
+    if (fmt == WireFormat::bf16) return elems / 2U;
+    return elems;
 }
 
 // Pure C++ IEEE-754 binary32 <-> binary16 conversion (round-to-nearest-even) for host reference and tests.

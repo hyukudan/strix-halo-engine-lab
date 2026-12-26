@@ -4,6 +4,7 @@
 #include "core/iu4a4_dense.hpp"
 #include "strix/weight/formats/fractional_wmma.hpp"
 #include "strix/dist/mapped_reduction_hip.hpp"
+#include "strix/pair/int8_g256_wire.hpp"
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
 #include "cuda/core/arch/sm120/four_prefill.cuh"
@@ -479,7 +480,36 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     unsigned prefill_tile_ = 256U;
     bool aligned_body_ = false;
     bool int8_wire_ = false;
+    pair::int8_g256_wire::WireFormat decode_wire_ = pair::int8_g256_wire::WireFormat::fp32;
     unsigned ar_chunks_ = 3U;
+
+    pair::int8_g256_wire::WireFormat resolve_wire(unsigned count, unsigned n, bool allow_prefill_wire = true) const noexcept {
+        namespace wire = pair::int8_g256_wire;
+        const std::size_t elems = std::size_t{count} * n;
+        if (allow_prefill_wire && count > block_) {
+            if (int8_wire_ && (elems % wire::kGroupElems) == 0U) return wire::WireFormat::int8_g256;
+            if ((elems % 512U) == 0U) return wire::WireFormat::bf16;
+            return wire::WireFormat::fp32;
+        }
+        return wire::resolve_aligned_wire(decode_wire_, elems);
+    }
+
+    bool fc_compact_bf16(unsigned count) const noexcept {
+        return (count > block_ || decode_wire_ != pair::int8_g256_wire::WireFormat::fp32) &&
+               (std::size_t{count} * (hidden / 2U)) % 512U == 0U;
+    }
+
+    unsigned max_wire_floats(unsigned count, bool allow_prefill_wire, bool include_fc) const noexcept {
+        namespace wire = pair::int8_g256_wire;
+        const std::size_t elems = std::size_t{count} * hidden;
+        const auto fmt = resolve_wire(count, hidden, allow_prefill_wire);
+        unsigned need = std::max(count, static_cast<unsigned>(wire::wire_floats(fmt, elems)));
+        if (include_fc) {
+            const unsigned fc_floats = fc_compact_bf16(count) ? (count * (hidden / 4U)) : (count * (hidden / 2U));
+            need = std::max(need, fc_floats);
+        }
+        return std::min(count * hidden, (need + 15U) & ~15U);
+    }
 #endif
     WindowPrices prices_{};
 #if defined(__HIPCC__)
@@ -623,11 +653,11 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             float* partial=dst;
 #if defined(__HIPCC__)
             const unsigned parts=split && !peer_ ? 2 : 1;
-            const bool int8_wire=distributed && count>block_ && int8_wire_ && (count*n)%256==0;
-            const bool compact_wire=int8_wire || (distributed && count>block_ && (count*n)%512==0);
+            const auto wire_fmt=distributed ? resolve_wire(count, n, true) : pair::int8_g256_wire::WireFormat::fp32;
+            const bool int8_wire=wire_fmt==pair::int8_g256_wire::WireFormat::int8_g256;
+            const bool compact_wire=wire_fmt!=pair::int8_g256_wire::WireFormat::fp32;
             const bool use_wmma=!nv && wmma_ && count>0 && n%64==0 && width%(256*parts)==0;
-            const unsigned wire_floats=int8_wire ? dist::int8_g256_floats(count*n)
-                                     : compact_wire ? (count*n/2U) : (count*n);
+            const unsigned wire_floats=static_cast<unsigned>(pair::int8_g256_wire::wire_floats(wire_fmt, std::size_t{count}*n));
             const bool fused_frag=use_wmma && !assistant_matrix && count>=16 &&
                 ((count%16)==0 || reuse || (!split && precomputed_peaks));
             const bool use_col_overlap=distributed && !assistant_matrix && !nv && use_wmma && compact_wire &&
@@ -856,7 +886,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             if (context) {
 #if defined(__HIPCC__)
                 if (shard) {
-                    const bool fc_bf16 = count > block_ && (count * (hidden / 2)) % 512 == 0;
+                    const bool fc_bf16 = fc_compact_bf16(count);
                     if (fc_bf16) {
                         project_draft("fc",w.taps.data(),y,5*hidden,hidden/2);
                         dist::pack_bf16<<<(count*(hidden/4))/256,256,0,stream>>>(y,mapped_->local());
@@ -1018,7 +1048,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     command.tokens[0]=ids.front();
                     peer_->send(std::as_bytes(std::span(&command,1)));
                 }
-                mapped_->begin_step(stream,block_*hidden);
+                mapped_->begin_step(stream, std::max(max_wire_floats(block_, true, false), (block_ - 1U) * 32U));
                 constexpr unsigned selector_messages=5*2+1;
                 if (direct_) {
                     if (mapped_->launch(w.direct_selector,stream,selector_messages,prepare)) ++selector_launches_;
@@ -1052,7 +1082,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     Command command{start,block_ | selector_flag,w.capacity,{}};
                     command.tokens[0]=ids.front();
                     peer_->send(std::as_bytes(std::span(&command,1)));
-                    mapped_->begin_step(stream,block_*hidden);
+                    mapped_->begin_step(stream, std::max(max_wire_floats(block_, true, false), (block_ - 1U) * 32U));
                     constexpr unsigned selector_messages=5*2+1;
                     if (!direct_ || !mapped_->launch(w.direct_propose,stream,selector_messages,propose)) propose();
                 } else
@@ -1069,7 +1099,11 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             peer_->send(std::as_bytes(std::span(&command,1)));
         }
 #if defined(__HIPCC__)
-        if (mapped_) mapped_->begin_step(stream,rows*hidden);
+        if (mapped_) {
+            const unsigned max_msg = rows > block_ ? (rows * hidden)
+                                                   : max_wire_floats(rows, true, !plain && packed_draft_ && sharded_draft_);
+            mapped_->begin_step(stream, max_msg);
+        }
 #endif
         auto step = [&] {
             if (proposals && !peer_) assistant_step(false);
@@ -1083,8 +1117,9 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             // in the ordinary pre-norm for the shared Q/K/V/gate and gate/up inputs.
             float* const norm_peaks = wmma_ && !nv && rows >= 16 ? input_.data() : nullptr;
             const bool fuse_norms = norm_peaks && (rows % 16) == 0;
-            const bool fuse_int8_norm = fuse_norms && peer_ && rows > block_ && int8_wire_ && (rows * hidden) % 256 == 0;
-            const bool fuse_bf16_norm = fuse_norms && peer_ && rows > block_ && !int8_wire_ && (rows * hidden) % 512 == 0;
+            const auto step_wire = peer_ ? resolve_wire(rows, hidden, true) : pair::int8_g256_wire::WireFormat::fp32;
+            const bool fuse_int8_norm = fuse_norms && step_wire == pair::int8_g256_wire::WireFormat::int8_g256;
+            const bool fuse_bf16_norm = fuse_norms && step_wire == pair::int8_g256_wire::WireFormat::bf16;
             dist::ColChunks col_chunks{};
             if ((fuse_int8_norm || fuse_bf16_norm) && direct_ && !mapped_->is_recording() &&
                 rows >= 128U && (rows % 128U) == 0U && ar_chunks_ >= 2U && hidden == 6656U) {
@@ -1527,6 +1562,8 @@ public:
         prices_=prices.value_or(packed_prices());
         wide_=wide;
 #if defined(__HIPCC__)
+        if (peer_ && device_target && !plan_.nvfp4)
+            decode_wire_ = pair::int8_g256_wire::decode_compact_wire_mode();
         if (device_target && !plan_.nvfp4 && envcfg::flag("STRIX_FRACTIONAL_WMMA",false,EnvFlagMatch::exact) &&
             !envcfg::flag("STRIX_PREFILL_EXACT_FP16",false)) {
             int device;
@@ -1591,6 +1628,7 @@ public:
 #if defined(__HIPCC__)
             if (int8_wire_) want |= 2U;
             if (want_mlp_iu4a4) want |= 4U;
+            want |= pair::int8_g256_wire::encode_decode_compact_wire(decode_wire_) << 3U;
 #endif
             peer_->exchange(std::as_bytes(std::span(&want,1)),std::as_writable_bytes(std::span(&peer_want,1)));
             sharded_draft_ = (want & 1U) && (peer_want & 1U);
@@ -1599,6 +1637,8 @@ public:
 #if defined(__HIPCC__)
             int8_wire_ = (want & 2U) && (peer_want & 2U);
             want_mlp_iu4a4 = (want & 4U) && (peer_want & 4U);
+            decode_wire_ = pair::int8_g256_wire::negotiate_decode_compact_wire(
+                decode_wire_, pair::int8_g256_wire::decode_decode_compact_wire((peer_want >> 3U) & 3U));
             ar_chunks_ = static_cast<unsigned>(envcfg::number<int>("STRIX_TP2_AR_CHUNKS", int8_wire_ ? 3 : 4, 1, 5));
 #endif
         }
@@ -2002,6 +2042,8 @@ public:
 #if defined(__HIPCC__)
         if (!mlp_images_.empty())
             stats.engine_extra.emplace_back("mlp_prefill_gate_up",std::string("\"")+a4::kIdentity+"\"");
+        if (peer_ && decode_wire_ != pair::int8_g256_wire::WireFormat::fp32)
+            stats.engine_extra.emplace_back("tp2_decode_wire",std::string("\"")+pair::int8_g256_wire::wire_format_name(decode_wire_)+"\"");
 #endif
         if (wmma_) stats.engine_extra.emplace_back("fractional_wmma_v2","1");
 #if defined(__HIPCC__)
@@ -2042,14 +2084,8 @@ public:
         }
         return col_chunks;
     }
-    unsigned cohort_max_wire_floats(unsigned count, bool allow_wire_compress) const {
-        if (allow_wire_compress && count > block_) {
-            if (int8_wire_ && (count * hidden) % 256U == 0U)
-                return std::max(count, dist::int8_g256_floats(count * hidden));
-            if ((count * hidden) % 512U == 0U)
-                return std::max(count, count * hidden / 2U);
-        }
-        return count * hidden;
+    unsigned cohort_max_wire_floats(unsigned count, bool allow_wire_compress, bool include_fc = true) const {
+        return max_wire_floats(count, allow_wire_compress, include_fc && packed_draft_ && sharded_draft_);
     }
 #endif
 
@@ -2115,11 +2151,12 @@ public:
         float* partial = dst;
 #if defined(__HIPCC__)
         const unsigned parts = split && !peer_ ? 2 : 1;
-        const bool int8_wire = distributed && allow_wire_compress && count > block_ && int8_wire_ && (count * n) % 256U == 0U;
-        const bool compact_wire = int8_wire || (distributed && allow_wire_compress && count > block_ && (count * n) % 512U == 0U);
+        const auto wire_fmt = distributed ? resolve_wire(count, n, allow_wire_compress)
+                                          : pair::int8_g256_wire::WireFormat::fp32;
+        const bool int8_wire = wire_fmt == pair::int8_g256_wire::WireFormat::int8_g256;
+        const bool compact_wire = wire_fmt != pair::int8_g256_wire::WireFormat::fp32;
         const bool use_wmma = !nv && wmma_ && count > 0 && n % 64 == 0 && width % (256 * parts) == 0;
-        const unsigned wire_floats = int8_wire ? dist::int8_g256_floats(count * n)
-                                 : compact_wire ? (count * n / 2U) : (count * n);
+        const unsigned wire_floats = static_cast<unsigned>(pair::int8_g256_wire::wire_floats(wire_fmt, std::size_t{count} * n));
         const bool fused_frag = use_wmma && !assistant_matrix && count >= 16 && (count % 16) == 0;
         const bool use_col_overlap = distributed && !assistant_matrix && !nv && use_wmma && compact_wire &&
             mapped_->has_direct() && !mapped_->is_recording() && col_chunks && col_chunks->count >= 2U;
@@ -2285,7 +2322,7 @@ public:
         constexpr unsigned slots_cap = 2048 + scratch;
 #if defined(__HIPCC__)
         if (shard) {
-            const bool fc_bf16 = count > block_ && (count * (hidden / 2U)) % 512U == 0U;
+            const bool fc_bf16 = fc_compact_bf16(count);
             if (fc_bf16) {
                 linear_batched("fc", w.taps.data(), w.y.data(), 5*hidden, hidden/2, count, false, true);
                 dist::pack_bf16<<<(count*(hidden/4U))/256U, 256, 0, stream>>>(w.y.data(), mapped_->local());
@@ -2350,8 +2387,10 @@ public:
         auto cache_q4 = w.kv_q4.data();
 #if defined(__HIPCC__)
         const bool fuse_norms = wmma_ && !nv && total_rows >= 16 && (total_rows % 16) == 0;
-        const bool fuse_int8_norm = fuse_norms && peer_ && allow_wire && total_rows > block_ && int8_wire_ && (total_rows * hidden) % 256U == 0U;
-        const bool fuse_bf16_norm = fuse_norms && peer_ && allow_wire && total_rows > block_ && !int8_wire_ && (total_rows * hidden) % 512U == 0U;
+        const auto step_wire = peer_ ? resolve_wire(total_rows, hidden, allow_wire)
+                                     : pair::int8_g256_wire::WireFormat::fp32;
+        const bool fuse_int8_norm = fuse_norms && step_wire == pair::int8_g256_wire::WireFormat::int8_g256;
+        const bool fuse_bf16_norm = fuse_norms && step_wire == pair::int8_g256_wire::WireFormat::bf16;
         dist::ColChunks col_chunks{};
         if ((fuse_int8_norm || fuse_bf16_norm) && direct_ && !mapped_->is_recording() &&
             total_rows >= 128U && (total_rows % 128U) == 0U && ar_chunks_ >= 2U && hidden == 6656U) {
@@ -2941,7 +2980,7 @@ public:
         gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
 #if defined(__HIPCC__)
         if (mapped_ && shard)
-            mapped_->begin_step(stream, std::max(cohort_max_wire_floats(total_rows, allow_wire), draft_rows * 32U));
+            mapped_->begin_step(stream, std::max(cohort_max_wire_floats(total_rows, allow_wire, false), draft_rows * 32U));
 #endif
         auto step_propose = [&] {
             auto ptr = [&](const std::string& name) { return model_.tensor(name).data(); };
