@@ -404,6 +404,7 @@ struct TierSite::Impl {
 
     using Ids = std::vector<std::int32_t>;
     std::vector<Ids> protected_ids;
+    ::strix::tier::PromptFeedback feedback;
     std::future<ss_status> lookahead;
     Ids predicted;
     unsigned ring_width = 0, previous_prompt_misses = 0;
@@ -524,17 +525,21 @@ struct TierSite::Impl {
 #ifdef STRIX_TS_PROMPT_LANDINGS
             // No speculative VRAM holds. Two groups can be live during upload,
             // leaving two widths for hot replacements until active victims retire.
-            auto job = ::strix::exec::SpanJob::make(o.layer_span, layer, s.experts, K, matrix, false, {}, disk);
+            constexpr bool final_span = false;
+#else
+            constexpr bool final_span = true;
+#endif
+            auto job = ::strix::exec::SpanJob::make(o.layer_span, layer, s.experts, K, matrix, final_span, {}, disk);
+            const double now_ns = feedback.timing() ? std::chrono::duration<double, std::nano>(
+                std::chrono::steady_clock::now().time_since_epoch()).count() : 0;
+            feedback.step(layer, matrix, double(job.plan.reads.size()) * double(s.expert_bytes()), now_ns);
+#ifdef STRIX_TS_PROMPT_LANDINGS
             if (o.layer_span.warm_per_layer) {
                 const auto tail = matrix.last(std::min<std::size_t>(rows, 2048U) * K);
                 job.hot = ::strix::exec::HotPromoter::rank(layer, tail, K, s.experts, {}, 0, 0, s.experts);
             }
-            hot = job.keep_ranked(protected_ids[layer], 2U * width);
-#else
-            const auto job = ::strix::exec::SpanJob::make(o.layer_span, layer, s.experts, K, matrix, true, {}, disk);
-            const auto quota = width / L + unsigned(layer < width % L);
-            hot = job.keep(protected_ids[layer], quota);
 #endif
+            hot = job.prompt_keep(feedback, layer, L, protected_ids[layer], width, !final_span);
             // DG protects every decode resident in transient mode. Holding newly
             // ranked experts across layers would eventually pin the entire ring.
             if (transient_prefill) hot = protected_ids[layer];
@@ -546,6 +551,7 @@ struct TierSite::Impl {
             });
 #ifdef STRIX_TS_PROMPT_LANDINGS
             unsigned second_budget = 0;
+            double read_ns = 0;
 #endif
             if (rows >= prompt_probe_rows && layer + 1 < L) {
                 const auto sample = probe ? std::span<const unsigned>(prompt_routes.value + count, prompt_probe_rows * K) : matrix;
@@ -563,11 +569,20 @@ struct TierSite::Impl {
                 const auto current = std::min(capacity / 2U, static_cast<unsigned>(job.plan.reads.size()));
                 const ::strix::exec::PrefillLookahead policy{capacity, layer ? previous_prompt_misses : 0U};
                 const auto budget = policy.budget(capacity, current);
+#ifdef SS_DG_DISK_TIER
+                if (feedback.timing() && budget) {
+                    ss_dg_stats stats{};
+                    if (ts_stats_dg(c, &stats) == TS_OK && stats.disk_reads)
+                        read_ns = double(stats.disk_read_ns) / double(stats.disk_reads);
+                }
+#endif
+                feedback.land(next, sample, K, read_ns, current, 1);
                 if (next.size() > budget) next.resize(budget);
                 second_budget = ::strix::exec::available_prefetch(budget, static_cast<unsigned>(next.size()), 32U);
                 previous_prompt_misses = current;
-#endif
+#else
                 std::sort(next.begin(), next.end());
+#endif
             }
             // Keep the original residents and any speculative hits until
             // their final group. Only the misses require placement.
@@ -582,8 +597,9 @@ struct TierSite::Impl {
             if (probe && second_budget && layer + 2 < L) {
                 const std::span<const unsigned> sample(prompt_routes.value + count + prompt_probe_rows * K, prompt_probe_rows * K);
                 const auto ids2 = Plan::predictions(sample, s.experts, second_budget);
-                if (!ids2.empty()) {
-                    Ids ahead(ids2.begin(), ids2.end());
+                Ids ahead(ids2.begin(), ids2.end());
+                feedback.land(ahead, sample, K, read_ns, previous_prompt_misses + unsigned(next.size()), 2);
+                if (!ahead.empty()) {
                     ts_check(ts_dg_prefetch_landings(c, g+2, ahead.data(), int(ahead.size())), "second prompt lookahead");
                     ++prompt_prefetches;
                 }
@@ -799,6 +815,8 @@ struct TierSite::Impl {
                 logical_slots.resize(s.experts);
                 if (o.layer_span.dense_coverage > 0 && o.spare_slots >= 4) {
                     STRIX_CUDA_CHECK(cudaMallocHost(&prompt_routes.value, (std::size_t{o.prompt_rows} + probe_depth * prompt_probe_rows) * K * sizeof(unsigned)));
+                    if (o.policy)
+                        feedback.configure(*o.policy, L, s.experts, std::min(s.experts, o.spare_slots / 4U));
                     probe_ids.resize(prompt_probe_rows * K);
                     probe_weights.resize(prompt_probe_rows * K);
                     probe_scores.resize(prompt_probe_rows * s.experts);

@@ -444,11 +444,11 @@ struct SpanJob {
     // prefer frequent recent routes over cold tail entries after their last
     // use. Active victims remain held until completion, consuming at most
     // the supplied overlap budget while the layer is executing.
-    std::vector<std::int32_t> keep_ranked(std::span<const std::int32_t> mru, unsigned overlap) const {
+    std::vector<std::int32_t> keep_ranked(std::span<const std::int32_t> mru, unsigned overlap, unsigned extra = 0) const {
         if (hot.empty()) return {mru.begin(), mru.end()};
         const auto floor = HotPromoter::protected_floor(static_cast<unsigned>(mru.size()));
         std::vector<std::int32_t> result(mru.begin(), mru.begin() + floor);
-        const auto capacity = mru.size();
+        const auto capacity = mru.size() + extra;
         auto room = overlap;
         for (auto id : mru.subspan(floor))
             if (!std::binary_search(active.begin(), active.end(), unsigned(id))) ++room;
@@ -471,6 +471,20 @@ struct SpanJob {
                     std::find(result.begin(), result.end(), id) == result.end()) result.push_back(id);
             }
         return result;
+    }
+
+    // Two widths serve uploads. With landings, the remaining two can
+    // cover local overlap, or one shared promotion pool plus local overlap.
+    template<class Feedback>
+    std::vector<std::int32_t> prompt_keep(const Feedback& feedback, unsigned layer, unsigned layers,
+                                          std::span<const std::int32_t> mru, unsigned width, bool landings) {
+        feedback.rank(layer, hot);
+        if (!feedback.balancing()) {
+            if (landings) return keep_ranked(mru, 2U * width);
+            return keep(mru, width / layers + unsigned(layer < width % layers));
+        }
+        const unsigned extra = feedback.allocation()[layer];
+        return landings ? keep_ranked(mru, width + extra, extra) : keep(mru, extra);
     }
 
     static SpanJob make(const SpanPolicy &policy, unsigned layer, unsigned experts, unsigned top_k,

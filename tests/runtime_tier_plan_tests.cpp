@@ -1,4 +1,5 @@
 #include "core/sha256.hpp"
+#include "strix/exec/layer_span_prefill.hpp"
 #include "strix/ds41_tier_order.hpp"
 #include "strix/glm_tier_order.hpp"
 #include "strix/model_description.hpp"
@@ -122,7 +123,57 @@ static void shift_and_landing_tests() {
     require(!score({1, 1, 8, 0}));
 }
 
+static void prompt_feedback_tests() {
+    using Ids = std::vector<std::int32_t>;
+    const Keys cold{0, 0, 0, 0}, hot{2, 2, 2, 2}, sample{1, 2, 2, 2};
+    PromptFeedback loop;
+    loop.configure({}, 2, 4, 2);
+    Ids ids{1, 2};
+    const Ids mru{3};
+    strix::exec::SpanJob job;
+    job.active = {0, 2, 3};
+    job.hot = {{1, 0, 4}, {1, 2, 1}};
+    require(loop.step(0, cold, 0, 100) == 1 && loop.step(1, hot, 100, 200) == 1);
+    require(loop.allocation().empty());
+    require(job.prompt_keep(loop, 1, 2, mru, 2, true) == job.keep_ranked(mru, 4));
+    require(job.prompt_keep(loop, 1, 2, mru, 2, false) == job.keep(mru, 1));
+    loop.land(ids, sample, 1, 500, 10, 1);
+    require(ids == Ids({1, 2}));
+
+    TierPolicy p;
+    p.hysteresis_ratio = 0.1f;
+    p.topic_shift_threshold = 0.5f;
+    p.landing_deadline_margin = 0.25f;
+    p.heat_half_life_prefill = 1;
+    loop.configure(p, 2, 4, 2);
+    const auto* slots = loop.allocation().data();
+    const auto capacity = ids.capacity();
+    require(loop.step(0, hot, 0, 100) == 1);
+    loop.land(ids, sample, 1, 500, 10, 1); // no measured interval yet
+    require(ids.size() == 2);
+    require(loop.step(1, cold, 100, 200) == 1);
+    require(slots[0] == 1 && slots[1] == 1);
+    require(loop.step(0, hot, 0, 300) == 1);
+    require(slots[0] == 0 && slots[1] == 2);
+    require(loop.step(1, hot, 100, 400) == 2);
+    require(job.prompt_keep(loop, 1, 2, mru, 2, true) == Ids({3, 2, 0}));
+    require(job.hot.front().score == 0.75);
+    loop.land(ids, sample, 1, 40, 0, 1);
+    require(ids == Ids{2});
+    loop.land(ids, sample, 1, 40, 1, 1);
+    require(ids.empty());
+    for (unsigned i = 0; i < 4096; ++i) {
+        loop.step(0, {}, 0, 500);
+        require(loop.step(1, hot, 100, 600) == 1);
+        ids.assign({1, 2});
+        loop.land(ids, sample, 1, 40, 2, 2);
+        require(ids.size() == 1 && ids.front() == 2);
+        require(loop.allocation().data() == slots && ids.capacity() == capacity);
+    }
+}
+
 int main(int argc, char** argv) {
+    prompt_feedback_tests();
     transport_policy_tests();
     layer_budget_tests();
     shift_and_landing_tests();
