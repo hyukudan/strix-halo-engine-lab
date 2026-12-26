@@ -1900,14 +1900,7 @@ struct Hy4CudaForward::Impl {
         if (!out || !out->data) return;
         namespace hs = ::strix::cuda::core::head_screened;
         namespace plan = ::strix::core::screened_head_plan;
-        // Guard against head_screened.cuh's 48 KiB exact-equality threshold when pass1_lanes * hidden * 4 == 49152
-        // (+ static __shared__ nxs[Lanes] > 48 KiB without cudaFuncSetAttribute): keep dynamic smem strictly < 48 KiB.
-        unsigned lanes = std::min<unsigned>(max_head_rows, plan::kMaxLanes);
-        while (lanes > 1U &&
-               std::size_t{plan::pass1_lanes(cfg.hidden, lanes, 48U * 1024U)} * cfg.hidden * sizeof(float) >=
-                   48U * 1024U) {
-            lanes /= 2U;
-        }
+        const unsigned lanes = std::min<unsigned>(max_head_rows, plan::kMaxLanes);
         const auto fmt = to_cc_format(*out);
 
         const std::uint64_t free_vram = query_free_vram_bytes();

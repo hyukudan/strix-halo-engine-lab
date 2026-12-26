@@ -151,7 +151,9 @@ struct EngineHead {
     ha::Pick2* out2;
     cudaError_t enqueue(const std::uint16_t* w, const float* x, unsigned width, float cap, cudaStream_t s) const {
         const strix::core::Bf16RowProjection projection{w, rows, y};
-        const auto status = lanes > cc::kMaxShortRows
+        const auto status = cap == 0.0F
+            ? cc::enqueue_bf16_dense_rows(x, width, lanes, {&projection, 1U}, s, cc::DenseArith::mma3, nullptr)
+            : lanes > cc::kMaxShortRows
             ? cc::dense_bf16_fp32_softcap_rows(w, x, y, width, rows, lanes, rows, cap, s)
             : strix::core::enqueue_bf16_softcap_head(lanes, projection, cap, s,
                 [&](std::span<const strix::core::Bf16RowProjection> p) {
@@ -482,9 +484,8 @@ void run(const Case& c, unsigned width, float cap, unsigned bits_per_code, std::
 // that is not a multiple of 16 (the FP32 rows kernel, as at 200,058). Lane kinds by l % 5: random, a tie of the best row,
 // a peaked row, a non-finite activation (that lane falls back to all rows, the others stay screened), an overflow
 // activation (lane 0 stays random).
-void lanes_case(unsigned lanes, unsigned width, unsigned bits_per_code, std::mt19937& rng) {
+void lanes_case(unsigned lanes, unsigned width, unsigned bits_per_code, std::mt19937& rng, float cap = 30.0F) {
     constexpr unsigned rows = 6002U;
-    constexpr float cap = 30.0F;
     std::normal_distribution<float> normal(0.0F, 1.0F);
     std::vector<std::uint16_t> w(std::size_t{rows} * width);
     for (auto& v : w) v = to_bf16(0.02F * normal(rng));
@@ -786,6 +787,10 @@ bool run_tests() {
     lanes_case(5U, 512U, 8U, rng);
     fused_verify_rows(rng);
     raster_head_rows(rng);
+    // At width 3072 the four-lane form needs exactly 48 KiB dynamic
+    // plus static norms. Eight lanes need 96 KiB or smaller groups.
+    for (unsigned lanes = 3U; lanes <= 8U; ++lanes)
+        for (const unsigned bits : {8U, 4U}) lanes_case(lanes, 3072U, bits, rng, 0.0F);
     return failures == 0;
 }
 
