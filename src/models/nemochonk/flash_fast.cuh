@@ -3871,7 +3871,7 @@ private:
                 dst, n_groups);
         } else {
             const std::size_t n_blocks = n_elem / 32U;
-            gguf_nano::dequant_q8_0_soa_to_bf16_kernel<<<unsigned((n_blocks + 255U) / 256U), 256, 0, stream_>>>(
+            ::strix::hip::core::dequant_q8_0_soa_to_bf16_kernel<<<unsigned((n_blocks + 255U) / 256U), 256, 0, stream_>>>(
                 reinterpret_cast<const std::int8_t *>(m.ptr),
                 reinterpret_cast<const std::uint16_t *>(m.ptr + n_elem),
                 dst, n_blocks);
