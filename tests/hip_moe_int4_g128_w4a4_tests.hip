@@ -428,31 +428,33 @@ void test_w4a4_vs_host_oracle(
         gpu_raw = d_raw.host_floats();
     }
 
-    // Verify opt-in 6-block 64-row schedule (<= 32 KiB LDS) is 0-ULP bit-identical to 12-block incumbent.
-    Buffer d_ws6(ws_lay.total_bytes);
-    Buffer d_raw6(std::size_t{R} * raw_row_bytes);
-    args.workspace = static_cast<std::uint8_t*>(d_ws6.p);
-    args.rawdots = d_raw6.p;
-    args.phase_blocks = w4::kPhaseBlocksCompact;
-    hip_ok(w4::enqueue_prefill_w4a4_stage64(args, s), "enqueue_prefill_w4a4_stage64 (6-block)");
-    hip_ok(hipStreamSynchronize(s), "w4a4 sync (6-block)");
-    bool phase6_exact = true;
-    if (compact_bf16) {
-        const auto raw6_u16 = d_raw6.host_u16();
-        phase6_exact = (raw6_u16 == gpu_raw_u16);
-    } else {
-        const auto raw6_f32 = d_raw6.host_floats();
-        for (std::size_t i = 0; i < raw6_f32.size(); ++i) {
-            if (std::bit_cast<std::uint32_t>(raw6_f32[i]) != std::bit_cast<std::uint32_t>(gpu_raw[i])) {
-                phase6_exact = false;
-                break;
+    // Verify all supported phase_blocks schedules (12-block full & 6-block compact) are 0-ULP bit-identical to 8-block default.
+    for (unsigned alt_pb : {w4::kPhaseBlocksFull, w4::kPhaseBlocksCompact}) {
+        Buffer d_ws_alt(ws_lay.total_bytes);
+        Buffer d_raw_alt(std::size_t{R} * raw_row_bytes);
+        args.workspace = static_cast<std::uint8_t*>(d_ws_alt.p);
+        args.rawdots = d_raw_alt.p;
+        args.phase_blocks = alt_pb;
+        hip_ok(w4::enqueue_prefill_w4a4_stage64(args, s), "enqueue_prefill_w4a4_stage64 (alt phase_blocks)");
+        hip_ok(hipStreamSynchronize(s), "w4a4 sync (alt phase_blocks)");
+        bool alt_exact = true;
+        if (compact_bf16) {
+            const auto raw_alt_u16 = d_raw_alt.host_u16();
+            alt_exact = (raw_alt_u16 == gpu_raw_u16);
+        } else {
+            const auto raw_alt_f32 = d_raw_alt.host_floats();
+            for (std::size_t i = 0; i < raw_alt_f32.size(); ++i) {
+                if (std::bit_cast<std::uint32_t>(raw_alt_f32[i]) != std::bit_cast<std::uint32_t>(gpu_raw[i])) {
+                    alt_exact = false;
+                    break;
+                }
             }
         }
+        expect(alt_exact,
+               "W4A4 PB=" + std::to_string(alt_pb) + " schedule is 0-ULP bit-identical to default PB=8 (L=" +
+                   std::to_string(L) + " I=" + std::to_string(I) + " R=" + std::to_string(R) +
+                   " bf16=" + std::to_string(compact_bf16) + " ntw=" + std::to_string(ntw) + ")");
     }
-    expect(phase6_exact,
-           "W4A4 6-block schedule is 0-ULP bit-identical to 12-block incumbent (L=" + std::to_string(L) +
-               " I=" + std::to_string(I) + " R=" + std::to_string(R) + " bf16=" + std::to_string(compact_bf16) +
-               " ntw=" + std::to_string(ntw) + ")");
 
     // Host exact W4A4 oracle over a sample of rows (or all rows for small R).
     const unsigned check_rows = std::min(R, 12U);
@@ -696,12 +698,16 @@ void print_kernel_attrs() {
     };
     show("convert_int4_g128_to_w4a4<-8>", reinterpret_cast<const void*>(w4::detail::convert_int4_g128_to_w4a4_kernel<-8>));
     show("quantise_input_fwht128<BF16>", reinterpret_cast<const void*>(w4::detail::quantise_input_fwht128_kernel<true>));
-    show("project_prefill_w4a4_stage64<16,0,12>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, false, w4::kPhaseBlocks>));
-    show("project_prefill_w4a4_stage64<16,1,12>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, true, w4::kPhaseBlocks>));
+    show("project_prefill_w4a4_stage64<16,0,8>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, false, w4::kPhaseBlocks>));
+    show("project_prefill_w4a4_stage64<16,1,8>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, true, w4::kPhaseBlocks>));
+    show("project_prefill_w4a4_stage64<16,0,12>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, false, w4::kPhaseBlocksFull>));
+    show("project_prefill_w4a4_stage64<16,1,12>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, true, w4::kPhaseBlocksFull>));
     show("project_prefill_w4a4_stage64<16,0,6>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, false, w4::kPhaseBlocksCompact>));
     show("project_prefill_w4a4_stage64<16,1,6>", reinterpret_cast<const void*>(w4::detail::project_prefill_w4a4_stage64<16U, true, w4::kPhaseBlocksCompact>));
-    show("down_prefill_w4a4_stage64<16,bf16,0,12>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, false, w4::kPhaseBlocks>));
-    show("down_prefill_w4a4_stage64<16,bf16,1,12>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, true, w4::kPhaseBlocks>));
+    show("down_prefill_w4a4_stage64<16,bf16,0,8>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, false, w4::kPhaseBlocks>));
+    show("down_prefill_w4a4_stage64<16,bf16,1,8>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, true, w4::kPhaseBlocks>));
+    show("down_prefill_w4a4_stage64<16,bf16,0,12>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, false, w4::kPhaseBlocksFull>));
+    show("down_prefill_w4a4_stage64<16,bf16,1,12>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, true, w4::kPhaseBlocksFull>));
     show("down_prefill_w4a4_stage64<16,bf16,0,6>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, false, w4::kPhaseBlocksCompact>));
     show("down_prefill_w4a4_stage64<16,bf16,1,6>", reinterpret_cast<const void*>(w4::detail::down_prefill_w4a4_stage64<16U, true, true, w4::kPhaseBlocksCompact>));
 }
@@ -855,7 +861,7 @@ void run_bench(std::mt19937& rng, hipStream_t s) {
         E, L, I};
     const w4::CsrView csr_view{v.csr.summary, v.csr.rows, v.csr.slots, v.csr.experts, v.csr.begins};
 
-    for (unsigned pb : {w4::kPhaseBlocks, w4::kPhaseBlocksCompact}) {
+    for (unsigned pb : {w4::kPhaseBlocks, w4::kPhaseBlocksFull, w4::kPhaseBlocksCompact}) {
         for (bool ntw : {false, true}) {
             w4::PrefillLaunchArgs args{};
             args.bank = &bank;
@@ -899,7 +905,17 @@ void run_bench(std::mt19937& rng, hipStream_t s) {
             const dim3 proj_grid(I / 128U, max_batches);
             const dim3 down_grid((L + 255U) / 256U, max_batches);
             const float ms_proj = time_ms(2, 6, [&] {
-                if (pb == w4::kPhaseBlocksCompact) {
+                if (pb == w4::kPhaseBlocksFull) {
+                    if (ntw) {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::project_prefill_w4a4_stage64<16U, true, w4::kPhaseBlocksFull>),
+                                             proj_grid, dim3(512U), 0, s,
+                                             bank.gate, bank.up, tok_act, inner_act, csr_view, L, I, swiglu_limit, nullptr);
+                    } else {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::project_prefill_w4a4_stage64<16U, false, w4::kPhaseBlocksFull>),
+                                             proj_grid, dim3(512U), 0, s,
+                                             bank.gate, bank.up, tok_act, inner_act, csr_view, L, I, swiglu_limit, nullptr);
+                    }
+                } else if (pb == w4::kPhaseBlocksCompact) {
                     if (ntw) {
                         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::project_prefill_w4a4_stage64<16U, true, w4::kPhaseBlocksCompact>),
                                              proj_grid, dim3(512U), 0, s,
@@ -920,7 +936,17 @@ void run_bench(std::mt19937& rng, hipStream_t s) {
                 }
             });
             const float ms_down = time_ms(2, 6, [&] {
-                if (pb == w4::kPhaseBlocksCompact) {
+                if (pb == w4::kPhaseBlocksFull) {
+                    if (ntw) {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::down_prefill_w4a4_stage64<16U, true, true, w4::kPhaseBlocksFull>),
+                                             down_grid, dim3(512U), 0, s,
+                                             bank.down, inner_act, csr_view, p_compact_w4.p, compact_row_bytes, L, I);
+                    } else {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::down_prefill_w4a4_stage64<16U, true, false, w4::kPhaseBlocksFull>),
+                                             down_grid, dim3(512U), 0, s,
+                                             bank.down, inner_act, csr_view, p_compact_w4.p, compact_row_bytes, L, I);
+                    }
+                } else if (pb == w4::kPhaseBlocksCompact) {
                     if (ntw) {
                         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (w4::detail::down_prefill_w4a4_stage64<16U, true, true, w4::kPhaseBlocksCompact>),
                                              down_grid, dim3(512U), 0, s,
@@ -1267,17 +1293,18 @@ void test_w4a8_grid_guards_and_status_propagation(std::mt19937& rng, hipStream_t
         expect(w4::enqueue_prefill_w4a4_stage64(pa, s) == hipErrorInvalidValue,
                "prefill_w4a4_stage64 rejects max_batches > 65535 (grid.y)");
         pa.max_batches = 1U;
-        pa.phase_blocks = 8U;
+        pa.phase_blocks = 7U;
         expect(w4::enqueue_prefill_w4a4_stage64(pa, s) == hipErrorInvalidValue,
                "prefill_w4a4_stage64 rejects unsupported phase_blocks");
         expect(w4::parse_prefill_phase_blocks(nullptr) == w4::kPhaseBlocks &&
                    w4::parse_prefill_phase_blocks("") == w4::kPhaseBlocks &&
-                   w4::parse_prefill_phase_blocks("12") == w4::kPhaseBlocks &&
+                   w4::parse_prefill_phase_blocks("8") == w4::kPhaseBlocks &&
+                   w4::parse_prefill_phase_blocks("12") == w4::kPhaseBlocksFull &&
                    w4::parse_prefill_phase_blocks("6") == w4::kPhaseBlocksCompact,
-               "parse_prefill_phase_blocks accepts unset/empty/12/6");
+               "parse_prefill_phase_blocks accepts unset/empty/8/12/6");
         bool bad_pb = false;
         try {
-            (void)w4::parse_prefill_phase_blocks("8");
+            (void)w4::parse_prefill_phase_blocks("7");
         } catch (const std::invalid_argument&) {
             bad_pb = true;
         }
