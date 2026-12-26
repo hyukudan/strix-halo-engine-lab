@@ -3382,7 +3382,7 @@ private:
             if (s.request.draft_depth_max) s.greedy->set_draft_depth_max(s.request.draft_depth_max);
             if (!s.request.constraint && (s.request.tool_draft.value_or(s.request.sampler
                     ? mtp_sampled_tool_draft_default() : tool_draft_default)) &&
-                frame_tokens[0] != frame_tokens[1] && (!s.request.sampler || !s.request.sampler->coupled()) && s.window && m.draft_chain) {
+                frame_tokens[0] != frame_tokens[1] && s.window && m.draft_chain) {
                 if(const auto frame=mtp_tool_frame_config(frame_tokens[0],frame_tokens[1]))
                     s.greedy->enable_frame_draft(s.request.prompt,*frame);
             }
@@ -4233,9 +4233,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(!q.constraint && window && m.draft_chain) {
                             if(!q.sampler ? (q.ngram_draft ? *q.ngram_draft && ngram_wanted(false) :
                                     !m.ngram_off && ngram_wanted(m.ngram_draft)) :
-                                    !q.sampler->coupled() && q.ngram_draft.value_or(m.ngram_draft))
+                                    q.ngram_draft.value_or(m.ngram_draft))
                                 enable_ngram(greedy,q.prompt);
-                            if(q.frame_draft && (!q.sampler || !q.sampler->coupled()))
+                            if(q.frame_draft)
                                 greedy.enable_frame_draft(q.prompt,*q.frame_draft);
                         }
                         bind_mtp_history_copy(options,greedy,q.prompt,
@@ -4426,9 +4426,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         };
                     }
                     runner.enable_context=[lookup,&enable_ngram,&m](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt,
-                        const std::shared_ptr<TokenSampler>& request_sampler,std::optional<bool> request) {
+                        const std::shared_ptr<TokenSampler>&,std::optional<bool> request) {
                         const bool wanted=request.value_or(lookup.on);
-                        if(!wanted || (request_sampler && request_sampler->coupled()) || !greedy.window_verifier() ||
+                        if(!wanted || !greedy.window_verifier() ||
                            (greedy.window_verifier()->survival_controller() && !request && !m.ngram_draft && !lookup.cohort_first) ||
                            !m.draft_chain) return;
                         if(!lookup.default_context) {enable_ngram(greedy,prompt);return;}
@@ -4949,8 +4949,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         greedy.set_draft_confidence_depth(m.confidence_depth);
         greedy.set_depth_grouping(!sampler && m.decode_policy.group_by_depth);
         if(!qualify && !m.ngram_off && (!sampler ? ngram_wanted(m.ngram_draft) :
-            !sampler->coupled() && m.ngram_draft && m.sample_speculation)) enable_ngram(greedy,options.tokens);
-        if(!qualify && sampler && !sampler->coupled() && m.sample_speculation &&
+            m.ngram_draft && m.sample_speculation)) enable_ngram(greedy,options.tokens);
+        if(!qualify && sampler && m.sample_speculation &&
             window && mtp_sampled_tool_draft_default()) {
             const auto tokenizer=serve::BpeTokenizer::load_gguf(options.model_path);
             if(const auto frame=mtp_tool_frame_config(*tokenizer)) greedy.enable_frame_draft(options.tokens,*frame);

@@ -1149,7 +1149,8 @@ struct BatchPaths {
         auto* selected = picks + first;
         auto* claims = confidence + first;
         const auto input = lanes[lane];
-        if (input.count == 0U) {
+        const unsigned count = input.count < depth ? input.count : depth;
+        if (count == 0U) {
             if (thread) return;
             for (unsigned row = 0U; row < depth; ++row) {
                 selected[row] = 0U;
@@ -1161,8 +1162,8 @@ struct BatchPaths {
         greedy = greedy || input.temperature == 0.0 || K == 1U;
         if (greedy) {
             if constexpr (Warp) {
-                ViterbiPath{{edges, ids, input.count, K, selected, claims}, gamma}(thread);
-                if (!thread) for (unsigned j = input.count; j < depth; ++j) {
+                ViterbiPath{{edges, ids, count, K, selected, claims}, gamma}(thread);
+                if (!thread) for (unsigned j = count; j < depth; ++j) {
                     selected[j] = 0U;
                     claims[j] = 0.F;
                 }
@@ -1175,7 +1176,7 @@ struct BatchPaths {
         unsigned previous = 0U;
         std::uint32_t tokens[kMaxTopK];
         double probabilities[kMaxTopK];
-        for (unsigned row = 0; row < input.count; ++row) {
+        for (unsigned row = 0; row < count; ++row) {
             const auto offset = std::size_t{row} * K;
             const auto position = std::uint64_t{input.position} + row + 1U;
             const auto draw = speculation_rng_detail::uniform(input.rng_key, position, SpeculationRandomDrawClass::serial_target);
@@ -1190,7 +1191,7 @@ struct BatchPaths {
             for (unsigned col = 0; col < K; ++col)
                 if (tokens[col] == draft.token) claims[row] = static_cast<float>(probabilities[col]);
         }
-        for (unsigned row = input.count; row < depth; ++row) {
+        for (unsigned row = count; row < depth; ++row) {
             selected[row] = 0U;
             claims[row] = 0.0F;
         }

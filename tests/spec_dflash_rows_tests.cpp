@@ -588,6 +588,14 @@ void test_viterbi() {
     const LaneInput lane{0, 0, 2};
     run(32, BatchPaths<false, true>{edges, ids, &lane, 3, 2, 16, picks, claims, nullptr});
     expect(picks[0] == 11 && picks[1] == 13 && !picks[2], "padding cannot change MAP");
+    const LaneInput oversized{0, 0, 3};
+    picks[2] = 99;
+    run(32, BatchPaths<false, true>{edges, ids, &oversized, 2, 2, 16, picks, claims, nullptr});
+    expect(picks[0] == 11 && picks[1] == 13 && picks[2] == 99, "MAP stays within lane depth");
+    const LaneInput sampled{0, 0, 3, 0.8};
+    unsigned failure = 0;
+    run(1, BatchPaths<true>{edges, ids, &sampled, 2, 2, 16, picks, claims, &failure});
+    expect(!failure && picks[2] == 99, "sampling stays within lane depth");
 
     std::vector<float> wide(15 * 32 * 32);
     std::array<unsigned, 15 * 32> columns{};
