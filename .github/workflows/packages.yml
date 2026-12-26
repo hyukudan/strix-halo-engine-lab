@@ -205,7 +205,8 @@ jobs:
         uses: Jimver/cuda-toolkit@v0.2.29
         with:
           cuda: '13.0.2'
-          method: 'network'
+          # Use the self-contained installer so setup needs no further downloads.
+          method: 'local'
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "cccl"]'
 
       - name: Build Windows CUDA unified public bundle
